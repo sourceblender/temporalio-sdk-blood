@@ -46,7 +46,7 @@ jobs:
             exit 0
           fi
           if changed=$(git diff --name-only "$BASE_SHA" "$HEAD_SHA" -- \
-                packages/client packages/common packages/protos); then
+                packages/client packages/common packages/protos examples); then
             if [ -n "$changed" ]; then
               echo "live=true" >> "$GITHUB_OUTPUT"
             else
@@ -238,3 +238,159 @@ jobs:
           if [ -f "$RUNNER_TEMP/temporal-dev.pid" ]; then
             kill "$(cat "$RUNNER_TEMP/temporal-dev.pid")" 2>/dev/null || true
           fi
+
+  # Interop with Temporal's OWN Rust SDK: build their hello-world worker from the pinned
+  # reference commit and let the Blood client drive it (get_result + concurrent long polls) and
+  # be driven by it (examples starter). This is the acceptance artifact a submission reviewer
+  # clicks — proof the wire, payloads, and close-event semantics match, judged by their code.
+  interop-rust:
+    name: interop-rust (Blood x temporalio/sdk-rust worker)
+    needs: changes
+    if: needs.changes.outputs.live == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    env:
+      TEMPORAL_LIVE: "1"
+      TEMPORAL_RUST_WORKER: "1"
+      TEMPORAL_CLI_VERSION: "1.11.0"
+      # The reference commit this port was measured against (docs/CLONE-MAP.md,
+      # parity/interop/2026-12-31-rust-worker.md). Bump deliberately, together with a
+      # re-verification of the parity evidence.
+      SDK_RUST_REF: "5aee6c92"
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+
+      - name: Install the pinned Blood toolchain
+        run: tools/ci-setup.sh blood
+
+      - name: Install the Temporal CLI
+        run: tools/ci-setup.sh temporal
+
+      - name: Start the Temporal dev server
+        shell: bash
+        run: |
+          set -euo pipefail
+          nohup temporal server start-dev --headless --ip 127.0.0.1 --port 7233 \
+            > "$RUNNER_TEMP/temporal-dev.log" 2>&1 &
+          echo $! > "$RUNNER_TEMP/temporal-dev.pid"
+          for attempt in $(seq 1 60); do
+            if temporal operator namespace describe --namespace default \
+                 --address 127.0.0.1:7233 >/dev/null 2>&1; then
+              echo "dev server ready after $attempt attempt(s)"
+              exit 0
+            fi
+            sleep 2
+          done
+          echo "::error title=Temporal dev server never became ready::"
+          tail -n 80 "$RUNNER_TEMP/temporal-dev.log" || true
+          exit 1
+
+      # rust-toolchain.toml in sdk-rust pins channel "1.100"; plain rustup init + any cargo
+      # invocation auto-installs the pinned channel, so no explicit toolchain arg is needed.
+      - name: Install Rust (channel pinned by sdk-rust's rust-toolchain.toml)
+        run: |
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
+            | sh -s -- -y --default-toolchain minimal --profile minimal
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+
+      - name: Checkout temporalio/sdk-rust (pinned reference commit)
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          repository: temporalio/sdk-rust
+          ref: ${{ env.SDK_RUST_REF }}
+          path: .sdk-rust
+          persist-credentials: false
+
+      - name: Cache the worker build
+        uses: actions/cache@v4
+        with:
+          path: .sdk-rust/target
+          key: sdk-rust-worker-${{ env.SDK_RUST_REF }}-${{ hashFiles('.sdk-rust/Cargo.lock') }}
+
+      - name: Build their hello-world worker
+        working-directory: .sdk-rust
+        run: cargo build --release --features examples --example hello-world-worker
+
+      - name: Run their worker (background)
+        shell: bash
+        run: |
+          set -euo pipefail
+          # TEMPORAL_ADDRESS must be the IPv4 URL: the dev server does not bind IPv6 and the
+          # example's default is localhost:7233 (parity/interop/2026-12-31-rust-worker.md).
+          nohup env TEMPORAL_ADDRESS=http://127.0.0.1:7233 \
+            .sdk-rust/target/release/examples/hello-world-worker \
+            > "$RUNNER_TEMP/rust-worker.log" 2>&1 &
+          echo $! > "$RUNNER_TEMP/rust-worker.pid"
+          for attempt in $(seq 1 30); do
+            if grep -q 'Worker started on task queue: hello-world' "$RUNNER_TEMP/rust-worker.log" 2>/dev/null; then
+              echo "rust worker ready after $attempt attempt(s)"
+              exit 0
+            fi
+            sleep 1
+          done
+          echo "::error title=Rust worker never reported started::"
+          tail -n 50 "$RUNNER_TEMP/rust-worker.log" || true
+          exit 1
+
+      - name: Blood client live suite against the Rust worker
+        shell: bash
+        run: |
+          set -o pipefail
+          blood test packages/client -k live --show-output 2>&1 | tee "$RUNNER_TEMP/interop.log"
+
+      - name: The interop suite must actually have run
+        shell: bash
+        run: |
+          set -euo pipefail
+          log="$RUNNER_TEMP/interop.log"
+          if ! grep -q '^ok ' "$log"; then
+            echo "::error title=Interop run did not finish clean::see the transcript above"
+            exit 1
+          fi
+          passed=$(grep -o 'passed=[0-9][0-9]*' "$log" | tail -n 1 | cut -d= -f2)
+          if [ "${passed:-0}" -lt 1 ]; then
+            echo "::error title=No interop test passed::the gates (TEMPORAL_LIVE/TEMPORAL_RUST_WORKER) did not reach the test process."
+            exit 1
+          fi
+          # Unlike live-client, EVERY sdk-rust-gated test must run here — a skip means the
+          # worker or a gate silently regressed.
+          skips=$(grep -c 'skip cases=' "$log" || true)
+          if [ "${skips:-0}" -gt 0 ]; then
+            echo "::error title=An interop test skipped::with TEMPORAL_RUST_WORKER=1 nothing in -k live should skip here; reasons are in the transcript."
+            exit 1
+          fi
+          echo "interop: ${passed} test(s) passed, 0 skipped"
+
+      - name: examples starter against the Rust worker
+        shell: bash
+        run: |
+          set -euo pipefail
+          # The printed line is the parity contract with their starter (examples/README.md).
+          out=$(TEMPORAL_ADDRESS=http://127.0.0.1:7233 blood run temporalio.examples.main 2>&1) || {
+            printf '%s\n' "$out"
+            echo "::error title=Blood starter failed against the Rust worker::"
+            exit 1
+          }
+          printf '%s\n' "$out"
+          echo "$out" | grep -q 'Workflow result: Hello, Temporal!' || {
+            echo "::error title=Starter output line mismatch::expected 'Workflow result: Hello, Temporal!'"
+            exit 1
+          }
+
+      - name: Dump logs on failure
+        if: failure()
+        run: |
+          echo '--- rust worker ---'; tail -n 100 "$RUNNER_TEMP/rust-worker.log" || true
+          echo '--- dev server ---'; tail -n 200 "$RUNNER_TEMP/temporal-dev.log" || true
+
+      - name: Stop worker and dev server
+        if: always()
+        run: |
+          for pidfile in rust-worker temporal-dev; do
+            if [ -f "$RUNNER_TEMP/$pidfile.pid" ]; then
+              kill "$(cat "$RUNNER_TEMP/$pidfile.pid")" 2>/dev/null || true
+            fi
+          done
