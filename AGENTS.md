@@ -15,15 +15,15 @@ reason in docs/CLONE-MAP.md.
 4. Read [docs/CLONE-MAP.md](docs/CLONE-MAP.md) before porting a crate.
 5. Reference checkout: `~/Projects/sdk-rust` — READ-ONLY, never edit.
 
-## Layout (mirrors sdk-rust's crates/)
+## Layout (Blood packages; mirrors sdk-rust crates 1:1 — `temporalio-X` crate → `temporalio.X` package)
 
-- `crates/protos` ← `temporalio-protos` (103 vendored .proto files + generated code)
-- `crates/common` ← `temporalio-common` (shared types, retry policy, telemetry)
-- `crates/client` ← `temporalio-client` (gRPC service client, workflows, schedules, Nexus)
-- `crates/core` ← `temporalio-sdk-core` (the engine: workers, task machines, replay — 110k LOC)
-- `crates/workflow` ← `temporalio-workflow` (workflow determinism, wft runner)
-- `crates/sdk` ← `temporalio-sdk` (user-facing ergonomic layer)
-- `crates/streams` ← `temporalio-streams`
+- `packages/protos` ← `temporalio-protos` crate (103 vendored .proto files + generated code)
+- `packages/common` ← `temporalio-common` crate (shared types, retry policy, telemetry)
+- `packages/client` ← `temporalio-client` crate (gRPC service client, workflows, schedules, Nexus)
+- `packages/core` ← `temporalio-sdk-core` crate (the engine: workers, task machines, replay — 110k LOC)
+- `packages/workflow` ← `temporalio-workflow` crate (workflow determinism, wft runner)
+- `packages/sdk` ← `temporalio-sdk` crate (user-facing ergonomic layer)
+- `packages/streams` ← `temporalio-streams` crate
 - NOT ported (decide per docs/CLONE-MAP.md): `sdk-core-c-bridge` (Blood needs no C FFI bridge —
   it compiles natively), `common-wasm`, `macros` (→ Blood `@derive`), `contrib/*`, examples.
 
