@@ -1,0 +1,516 @@
+namespace temporalio.client
+
+// Workflow handles: the `get_result` history long-poll loop, signal, query, describe, history
+// fetching and the untyped definitions.
+//
+// Ported from temporalio/sdk-rust `crates/client/src/workflow_handle.rs` @ 5aee6c9.
+//
+// Phase-1 subset. Deferred (docs/CLONE-MAP.md): updates (`start_update` / `execute_update` /
+// `WorkflowUpdateHandle`), cancel, terminate, `WorkflowHistory`'s lazy `Stream` (this slice
+// fetches every page eagerly), and the typed `WorkflowHandle<ClientT, W>` generic (the untyped
+// handle is what the Phase-1 starter needs; typed handles come with `temporalio-workflow`).
+
+/// Details attached to a cancelled or terminated workflow result (their `WorkflowResultDetails`).
+pub struct WorkflowResultDetails {
+    /// The codec-decoded payloads.
+    pub payloads: std.Vec<temporal.api.common.v1.Payload>
+}
+
+/// Their `WorkflowResultDetails::new`.
+pub fn WorkflowResultDetails.new(move payloads: std.Vec<temporal.api.common.v1.Payload>) -> WorkflowResultDetails {
+    WorkflowResultDetails { payloads: payloads }
+}
+
+/// Returns the codec-decoded payloads (their `WorkflowResultDetails::raw`).
+pub fn WorkflowResultDetails.raw(d: WorkflowResultDetails) -> std.Vec<temporal.api.common.v1.Payload> {
+    d.payloads.clone()
+}
+
+/// Consume these details and return their codec-decoded payloads (their
+/// `WorkflowResultDetails::into_raw`).
+pub fn WorkflowResultDetails.into_raw(move d: WorkflowResultDetails) -> std.Vec<temporal.api.common.v1.Payload> {
+    d.payloads
+}
+
+/// Deserialize the details into a typed value using the JSON payload converter (their
+/// `WorkflowResultDetails::deserialize`).
+pub fn WorkflowResultDetails.deserialize<T: std.Json>(d: WorkflowResultDetails) -> T
+    fails { temporalio.common.PayloadConversionError } {
+    if d.payloads.len() == 0 { fail .WrongEncoding }
+    temporalio.common.from_json_payload<T>(d.payloads[0].clone())?
+}
+
+/// Enumerates terminal states for a particular workflow execution (their
+/// `WorkflowExecutionResult<T>`).
+///
+/// Divergence from sdk-rust: their `T` is the workflow's output type; the Phase-1 untyped handle
+/// carries `RawValue`.
+pub enum WorkflowExecutionResult {
+    /// The workflow finished successfully.
+    Succeeded { result: temporalio.common.RawValue },
+    /// The workflow finished in failure.
+    Failed { error: temporalio.common.IncomingError },
+    /// The workflow was cancelled.
+    Cancelled { details: WorkflowResultDetails },
+    /// The workflow was terminated.
+    Terminated { details: WorkflowResultDetails },
+    /// The workflow timed out.
+    TimedOut,
+    /// The workflow continued as new.
+    ContinuedAsNew,
+}
+
+/// Holds needed information to refer to a specific workflow run, or workflow execution chain
+/// (their `WorkflowExecutionInfo`).
+pub struct WorkflowExecutionInfo {
+    /// Namespace the workflow lives in.
+    ///
+    /// Named `r#namespace` because `namespace` is a Blood keyword.
+    pub r#namespace: str,
+    /// The workflow's id.
+    pub workflow_id: str,
+    /// If set, target this specific run of the workflow.
+    pub run_id: std.Option<str>,
+    /// Run ID used for cancellation and termination to ensure they happen on a workflow starting
+    /// with this run ID.
+    pub first_execution_run_id: std.Option<str>,
+}
+
+/// Their `WorkflowExecutionInfo::builder()`.
+pub fn WorkflowExecutionInfo.new(
+    move r#namespace: str,
+    move workflow_id: str,
+    move run_id: std.Option<str>,
+    move first_execution_run_id: std.Option<str>,
+) -> WorkflowExecutionInfo {
+    WorkflowExecutionInfo {
+        r#namespace: r#namespace,
+        workflow_id: workflow_id,
+        run_id: run_id,
+        first_execution_run_id: first_execution_run_id,
+    }
+}
+
+/// Marker type for untyped workflow handles. Stores the workflow type name (their
+/// `temporalio_common::UntypedWorkflow`).
+pub struct UntypedWorkflow {
+    pub name: str,
+}
+
+/// Create a new `UntypedWorkflow` with the given workflow type name.
+pub fn UntypedWorkflow.new(move name: str) -> UntypedWorkflow {
+    UntypedWorkflow { name: name }
+}
+
+/// Marker type for sending untyped signals. Stores the signal name for runtime lookup (their
+/// `UntypedSignal`).
+pub struct UntypedSignal {
+    pub name: str,
+}
+
+/// Create a new `UntypedSignal` with the given signal name.
+pub fn UntypedSignal.new(move name: str) -> UntypedSignal {
+    UntypedSignal { name: name }
+}
+
+/// Marker type for sending untyped queries. Stores the query name for runtime lookup (their
+/// `UntypedQuery`).
+pub struct UntypedQuery {
+    pub name: str,
+}
+
+/// Create a new `UntypedQuery` with the given query name.
+pub fn UntypedQuery.new(move name: str) -> UntypedQuery {
+    UntypedQuery { name: name }
+}
+
+/// A workflow handle which can refer to a specific workflow run, or a chain of workflow runs with
+/// the same workflow id.
+pub struct WorkflowHandle {
+    pub client: Client,
+    pub info: WorkflowExecutionInfo,
+}
+
+/// Create a workflow handle from a client and identifying information (their
+/// `WorkflowHandle::new`).
+pub fn WorkflowHandle.new(move client: Client, move info: WorkflowExecutionInfo) -> WorkflowHandle {
+    WorkflowHandle { client: client, info: info }
+}
+
+/// Return the run id of the Workflow Execution pointed at by this handle, if there is one.
+pub fn WorkflowHandle.run_id(h: WorkflowHandle) -> std.Option<str> {
+    h.info.run_id.clone()
+}
+
+/// Get the workflow execution info (their `WorkflowHandle::info`).
+pub fn WorkflowHandle.info(h: WorkflowHandle) -> WorkflowExecutionInfo {
+    h.info.clone()
+}
+
+/// Get the client attached to this handle (their `WorkflowHandle::client`).
+pub fn WorkflowHandle.client(h: WorkflowHandle) -> Client {
+    h.client.clone()
+}
+
+/// Workflow execution history returned by `WorkflowHandle.fetch_history` (their
+/// `WorkflowHistory`).
+///
+/// Divergence from sdk-rust: theirs is a lazy `Stream` that fetches pages as it is polled; this
+/// slice fetches every page eagerly and hands back the events.
+pub struct WorkflowHistory {
+    pub events: std.Vec<temporal.api.history.v1.HistoryEvent>,
+    pub workflow_id: std.Option<str>,
+}
+
+/// Return the workflow ID when it is known (their `WorkflowHistory::workflow_id`).
+pub fn WorkflowHistory.workflow_id(h: WorkflowHistory) -> std.Option<str> {
+    h.workflow_id.clone()
+}
+
+/// Fetch all history events (their `WorkflowHistory::into_events`).
+pub fn WorkflowHistory.into_events(move h: WorkflowHistory) -> std.Vec<temporal.api.history.v1.HistoryEvent> {
+    h.events
+}
+
+/// The workflow ID recorded by the first `WorkflowExecutionStarted` event, if any (their
+/// `From<history::v1::History> for WorkflowHistory`).
+pub fn history_workflow_id(events: std.Vec<temporal.api.history.v1.HistoryEvent>) -> std.Option<str> {
+    if events.len() == 0 { return .None }
+    match events[0].attributes {
+        .Some(.WorkflowExecutionStartedEventAttributes(attrs)) => {
+            if attrs.workflow_id == "" {
+                .None
+            } else {
+                .Some(attrs.workflow_id.clone())
+            }
+        },
+        _ => .None,
+    }
+}
+
+/// Fetch every event of `run_id`'s history, following pages (their
+/// `WorkflowHandle::fetch_history_for_run` + `WorkflowHistory::into_events`).
+pub fn WorkflowHandle.fetch_history_for_run(
+    h: WorkflowHandle,
+    run_id: str,
+    opts: WorkflowFetchHistoryOptions,
+) -> std.Vec<temporal.api.history.v1.HistoryEvent>
+    needs { GrpcCaller, std.sys.Clock, std.sys.Random }
+    fails { WorkflowInteractionError } {
+    let initial_token: std.Vec<u8> = []
+    let initial_events: std.Vec<temporal.api.history.v1.HistoryEvent> = []
+    loop (next_page_token: std.Vec<u8> = initial_token, exhausted: bool = false, buffer: std.Vec<temporal.api.history.v1.HistoryEvent> = initial_events) {
+        if exhausted { break(buffer) }
+
+        let request = temporal.api.workflowservice.v1.GetWorkflowExecutionHistoryRequest {
+            r#namespace: h.client.options.r#namespace.clone(),
+            execution: .Some(temporal.api.common.v1.WorkflowExecution {
+                workflow_id: h.info.workflow_id.clone(),
+                run_id: run_id.clone(),
+            }),
+            next_page_token: next_page_token,
+            skip_archival: opts.skip_archival,
+            wait_new_event: opts.wait_new_event,
+            history_event_filter_type: HistoryEventFilterType.to_proto(opts.event_filter_type),
+        }
+        let controls = CallControls {
+            call_type: if opts.wait_new_event { .UserLongPoll } else { .Normal },
+            rpc_options: opts.rpc_options.clone(),
+            retry_short_circuit: .None,
+        }
+        let response = try {
+            Client.get_workflow_execution_history(h.client, request, controls)?
+        } catch {
+            CallFailure { status, .. } => fail WorkflowInteractionError.from_status(status),
+        }
+        let page: std.Vec<temporal.api.history.v1.HistoryEvent> = match response.history {
+            .None => [],
+            .Some(history) => history.events,
+        }
+        buffer.append_cloned(page)
+        continue(response.next_page_token.clone(), response.next_page_token.len() == 0, buffer)
+    }
+}
+
+/// Fetch workflow execution history (their `WorkflowHandle::fetch_history`).
+pub fn WorkflowHandle.fetch_history(
+    h: WorkflowHandle,
+    opts: WorkflowFetchHistoryOptions,
+) -> WorkflowHistory
+    needs { GrpcCaller, std.sys.Clock, std.sys.Random }
+    fails { WorkflowInteractionError } {
+    let run_id: str = h.info.run_id.clone() ?? ""
+    let events = WorkflowHandle.fetch_history_for_run(h, run_id, opts)?
+    let workflow_id: std.Option<str> = history_workflow_id(events)
+    WorkflowHistory { events: events, workflow_id: workflow_id }
+}
+
+/// Await the result of the workflow execution, returning the full
+/// `WorkflowExecutionResult` enum for callers that need to inspect non-success outcomes
+/// directly (their `WorkflowHandle::get_result_raw`).
+pub fn WorkflowHandle.get_result_raw(
+    h: WorkflowHandle,
+    opts: WorkflowGetResultOptions,
+) -> WorkflowExecutionResult
+    needs { GrpcCaller, std.sys.Clock, std.sys.Random }
+    fails { WorkflowInteractionError } {
+    let initial_run: str = h.info.run_id.clone() ?? ""
+    let fetch_opts = WorkflowFetchHistoryOptions {
+        skip_archival: true,
+        wait_new_event: true,
+        event_filter_type: .CloseEvent,
+        rpc_options: opts.rpc_options.clone(),
+    }
+
+    loop (run_id: str = initial_run) {
+        let events: std.Vec<temporal.api.history.v1.HistoryEvent> =
+            WorkflowHandle.fetch_history_for_run(h, run_id, fetch_opts)?
+
+        if events.len() == 0 {
+            // The long poll returned nothing; poll again (their `continue`).
+            continue(run_id.clone())
+        }
+
+        let close_event: temporal.api.history.v1.HistoryEvent =
+            events.remove(events.len() - 1) ?? temporal.api.history.v1.HistoryEvent {}
+        let event_attrs: std.Option<temporal.api.history.v1.HistoryEvent_Attributes> = close_event.attributes
+
+        match move event_attrs {
+            .Some(.WorkflowExecutionCompletedEventAttributes(attrs)) => {
+                if opts.follow_runs && attrs.new_execution_run_id != "" {
+                    continue(attrs.new_execution_run_id)
+                }
+                let payload: temporal.api.common.v1.Payload = match attrs.result {
+                    .None => temporal.api.common.v1.Payload {},
+                    .Some(p) => {
+                        if p.payloads.len() == 0 {
+                            temporal.api.common.v1.Payload {}
+                        } else {
+                            p.payloads[0].clone()
+                        }
+                    },
+                }
+                break(WorkflowExecutionResult.Succeeded {
+                    result: temporalio.common.RawValue.new([payload]),
+                })
+            },
+            .Some(.WorkflowExecutionFailedEventAttributes(attrs)) => {
+                if opts.follow_runs && attrs.new_execution_run_id != "" {
+                    continue(attrs.new_execution_run_id)
+                }
+                let failure: temporal.api.failure.v1.Failure = attrs.failure ?? temporal.api.failure.v1.Failure {}
+                break(WorkflowExecutionResult.Failed {
+                    error: temporalio.common.to_incoming_error(failure),
+                })
+            },
+            .Some(.WorkflowExecutionCanceledEventAttributes(attrs)) => {
+                break(WorkflowExecutionResult.Cancelled {
+                    details: WorkflowResultDetails.new(temporalio.common.from_payloads(attrs.details)),
+                })
+            },
+            .Some(.WorkflowExecutionTimedOutEventAttributes(attrs)) => {
+                if opts.follow_runs && attrs.new_execution_run_id != "" {
+                    continue(attrs.new_execution_run_id)
+                }
+                break(WorkflowExecutionResult.TimedOut)
+            },
+            .Some(.WorkflowExecutionTerminatedEventAttributes(attrs)) => {
+                break(WorkflowExecutionResult.Terminated {
+                    details: WorkflowResultDetails.new(temporalio.common.from_payloads(attrs.details)),
+                })
+            },
+            .Some(.WorkflowExecutionContinuedAsNewEventAttributes(attrs)) => {
+                if opts.follow_runs {
+                    if attrs.new_execution_run_id != "" {
+                        continue(attrs.new_execution_run_id)
+                    }
+                    fail .Other { message: "New execution run id was empty in continue as new event!" }
+                }
+                break(WorkflowExecutionResult.ContinuedAsNew)
+            },
+            _ => fail .Other {
+                message: "Server returned an event that didn't match the CloseEvent filter. This is either a server bug or a new event the SDK does not understand.",
+            },
+        }
+    }
+}
+
+/// Await the result of the workflow execution (their `WorkflowHandle::get_result`).
+pub fn WorkflowHandle.get_result(
+    h: WorkflowHandle,
+    opts: WorkflowGetResultOptions,
+) -> temporalio.common.RawValue
+    needs { GrpcCaller, std.sys.Clock, std.sys.Random }
+    fails { WorkflowGetResultError } {
+    let raw: WorkflowExecutionResult = try {
+        WorkflowHandle.get_result_raw(h, opts)?
+    } catch {
+        e => fail WorkflowGetResultError.from_interaction(e),
+    }
+    match move raw {
+        .Succeeded { result } => result,
+        .Failed { error } => fail .Failed { error: error },
+        .Cancelled { details } => fail .Cancelled { details: details },
+        .Terminated { details } => fail .Terminated { details: details },
+        .TimedOut => fail .TimedOut,
+        .ContinuedAsNew => fail .ContinuedAsNew,
+    }
+}
+
+/// Send a signal to the workflow (their `WorkflowHandle::signal`).
+pub fn WorkflowHandle.signal(
+    h: WorkflowHandle,
+    signal: UntypedSignal,
+    move input: temporalio.common.RawValue,
+    move opts: WorkflowSignalOptions,
+) -> ()
+    needs { GrpcCaller, std.sys.Clock, std.sys.Random }
+    fails { WorkflowInteractionError } {
+    let request_id: str = match opts.request_id {
+        .Some(id) => id,
+        .None => new_uuid_v4(),
+    }
+    let run_id: str = h.info.run_id.clone() ?? ""
+    let workflow_id: str = h.info.workflow_id.clone()
+    let ns: str = h.client.options.r#namespace.clone()
+    let identity: str = h.client.connection.identity.clone()
+    let request = temporal.api.workflowservice.v1.SignalWorkflowExecutionRequest {
+        r#namespace: ns,
+        workflow_execution: .Some(temporal.api.common.v1.WorkflowExecution {
+            workflow_id: workflow_id,
+            run_id: run_id,
+        }),
+        signal_name: signal.name.clone(),
+        input: temporalio.common.into_payloads(temporalio.common.RawValue.to_payloads(move input)),
+        identity: identity,
+        request_id: request_id,
+        header: opts.header,
+    }
+    let controls = CallControls.with_rpc_options(CallControls.normal(), opts.rpc_options)
+    try {
+        Client.signal_workflow_execution(h.client, request, controls)?
+    } catch {
+        CallFailure { status, .. } => fail WorkflowInteractionError.from_status(status),
+    }
+    ()
+}
+
+/// Query the workflow (their `WorkflowHandle::query`).
+pub fn WorkflowHandle.query(
+    h: WorkflowHandle,
+    query: UntypedQuery,
+    move input: temporalio.common.RawValue,
+    move opts: WorkflowQueryOptions,
+) -> temporalio.common.RawValue
+    needs { GrpcCaller, std.sys.Clock, std.sys.Random }
+    fails { WorkflowQueryError } {
+    let reject_condition: temporal.api.enums.v1.QueryRejectCondition = match opts.reject_condition {
+        .None => .None,
+        .Some(c) => QueryRejectCondition.to_proto(c),
+    }
+    let run_id: str = h.info.run_id.clone() ?? ""
+    let workflow_id: str = h.info.workflow_id.clone()
+    let ns: str = h.client.options.r#namespace.clone()
+    let request = temporal.api.workflowservice.v1.QueryWorkflowRequest {
+        r#namespace: ns,
+        execution: .Some(temporal.api.common.v1.WorkflowExecution {
+            workflow_id: workflow_id,
+            run_id: run_id,
+        }),
+        query: .Some(temporal.api.query.v1.WorkflowQuery {
+            query_type: query.name.clone(),
+            query_args: temporalio.common.into_payloads(temporalio.common.RawValue.to_payloads(move input)),
+            header: opts.header,
+        }),
+        query_reject_condition: reject_condition,
+    }
+    let controls = CallControls.with_rpc_options(CallControls.normal(), opts.rpc_options)
+    let response = try {
+        Client.query_workflow(h.client, request, controls)?
+    } catch {
+        CallFailure { status, .. } => fail WorkflowQueryError.from_status(status),
+    }
+
+    if response.query_rejected is .Some(rejected) {
+        let status: std.Option<WorkflowExecutionStatus> = if rejected.status == .Unspecified {
+            .None
+        } else {
+            .Some(WorkflowExecutionStatus.from_proto(rejected.status))
+        }
+        fail .Rejected { status: status }
+    }
+
+    let result_payloads: std.Vec<temporal.api.common.v1.Payload> = temporalio.common.from_payloads(response.query_result)
+    temporalio.common.RawValue.new(result_payloads)
+}
+
+/// Description of a workflow execution returned by `WorkflowHandle.describe` (their
+/// `WorkflowExecutionDescription`).
+pub struct WorkflowExecutionDescription {
+    /// The raw proto response from the server.
+    pub raw_description: temporal.api.workflowservice.v1.DescribeWorkflowExecutionResponse,
+    history_length: u64,
+}
+
+/// Their `WorkflowExecutionDescription::new`.
+pub fn WorkflowExecutionDescription.new(
+    move raw_description: temporal.api.workflowservice.v1.DescribeWorkflowExecutionResponse,
+) -> WorkflowExecutionDescription
+    fails { temporalio.common.PayloadConversionError } {
+    let history_length_raw: i64 = match raw_description.workflow_execution_info {
+        .None => 0,
+        .Some(info) => info.history_length,
+    }
+    if history_length_raw < 0 {
+        fail .EncodingError { message: "workflow history_length must be non-negative" }
+    }
+    WorkflowExecutionDescription {
+        raw_description: raw_description,
+        history_length: history_length_raw.to_u64(),
+    }
+}
+
+/// Number of events in history.
+pub fn WorkflowExecutionDescription.history_length(d: WorkflowExecutionDescription) -> u64 {
+    d.history_length
+}
+
+/// Access the raw proto for additional fields not exposed via accessors.
+pub fn WorkflowExecutionDescription.raw(d: WorkflowExecutionDescription) -> temporal.api.workflowservice.v1.DescribeWorkflowExecutionResponse {
+    d.raw_description.clone()
+}
+
+/// Consume the wrapper and return the raw proto.
+pub fn WorkflowExecutionDescription.into_raw(move d: WorkflowExecutionDescription) -> temporal.api.workflowservice.v1.DescribeWorkflowExecutionResponse {
+    d.raw_description
+}
+
+/// Get workflow execution description/metadata (their `WorkflowHandle::describe`).
+pub fn WorkflowHandle.describe(
+    h: WorkflowHandle,
+    move opts: WorkflowDescribeOptions,
+) -> WorkflowExecutionDescription
+    needs { GrpcCaller, std.sys.Clock, std.sys.Random }
+    fails { WorkflowInteractionError } {
+    let run_id: str = h.info.run_id.clone() ?? ""
+    let workflow_id: str = h.info.workflow_id.clone()
+    let ns: str = h.client.options.r#namespace.clone()
+    let request = temporal.api.workflowservice.v1.DescribeWorkflowExecutionRequest {
+        r#namespace: ns,
+        execution: .Some(temporal.api.common.v1.WorkflowExecution {
+            workflow_id: workflow_id,
+            run_id: run_id,
+        }),
+    }
+    let controls = CallControls.with_rpc_options(CallControls.normal(), opts.rpc_options)
+    let response = try {
+        Client.describe_workflow_execution(h.client, request, controls)?
+    } catch {
+        CallFailure { status, .. } => fail WorkflowInteractionError.from_status(status),
+    }
+    try {
+        WorkflowExecutionDescription.new(response)?
+    } catch {
+        e => fail .PayloadConversion { error: e },
+    }
+}

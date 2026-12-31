@@ -15,7 +15,7 @@ WorkflowService closure, the Phase-2 `coresdk` closure (core↔lang messages) an
 | `tools/generate.sh` | stages a merged `--proto-path` root, overlays `patches/`, runs `bproto` into a work root, applies the namespace rewrite, installs/diffs `gen/` |
 | `tools/closure.txt` | the 66 schemas `bproto` is asked to emit (WorkflowService closure + `coresdk` + `grpc.health.v1`). **One relative path per line, no comments** — it is passed to `bproto` verbatim |
 | `gen/` | **generated, DO NOT EDIT** — 66 `.pb.blood` + 2 `.grpc.blood` + `bproto.manifest` |
-| `protos.blood` | hand-written glue for this crate (still a skeleton) |
+| `protos.blood` | hand-written glue for this package. Phase 1 WKT bridges, `TaskToken`, and payload-key constants currently live in `temporalio.common`; proto-JSON, oneof constructors, and `sdk_helpers` are still to land here |
 | `protos_tests.blood` | smoke tests over the generated types |
 
 Only `.proto` files (plus upstream `LICENSE`/`README.md`) were vendored; sdk-rust's copies of the

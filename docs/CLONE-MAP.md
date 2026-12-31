@@ -6,7 +6,7 @@ follow theirs; see AGENTS.md.
 
 | Crate (rust) | LOC | Blood crate | Plan |
 |---|---|---|---|
-| `temporalio-protos` | 103 .proto (25.1k) + 3.5k hand glue | `packages/protos` | **Decided 2026-12-31: codegen via `proto.gen`/`bproto --grpc`, not a port.** Generated code checked in + `bproto check` in CI. ~1.2k LOC hand glue (WKT bridges, `TaskToken`, `sdk_helpers`, proto-JSON). Blockers + workarounds in docs/protos-grpc-evaluation.md. |
+| `temporalio-protos` | 103 .proto (25.1k) + 3.5k hand glue | `packages/protos` | **Decided 2026-12-31: codegen via `proto.gen`/`bproto --grpc`, not a port.** Generated code checked in. ~1.2k LOC hand glue (`sdk_helpers`, proto-JSON). Phase 1 moved WKT bridges, `TaskToken`, and payload-key constants into `packages/common`. Blockers + workarounds in docs/protos-grpc-evaluation.md. |
 | `temporalio-common` | 10,975 | `packages/common` | Mostly re-exports from `common-wasm` (below). Telemetry → `std.Log`+`metrics` (~80 shim). envconfig/external_storage/payload_limits deferred. |
 | `temporalio-common-wasm` | 9,006 | → `packages/common` | **Promoted 2026-12-31 from "deferred" — Phase 1 dependency**: `RetryPolicy` (wire type, ~120 LOC — `schedule` does NOT replace it), `data_converters` (JSON-only converter ~250), `error`/failure decode (~200). |
 | `temporalio-client` | 26,561 | `packages/client` | **Port first (Phase 1, ~3.1k LOC + ~900 tests).** `grpc.rs` (2.5k of proxied RPCs) replaced by `grpc`+codegen; port Connection/retry-on-`schedule`/WorkflowHandle subset. Full classification in docs/client-evaluation.md. |
@@ -71,7 +71,8 @@ follow theirs; see AGENTS.md.
 - 2026-12-31 — gRPC retry/interceptor/reconnect/envelope-limit policy lives in `temporalio.client`
   (on `schedule`), not in the `grpc` package — `grpc` has no retry/reconnect (sticky
   `Channel.failure()` → retry loop must open a new Channel).
-- 2026-12-31 — `tokio::time::advance` test idiom → `std.sim` / `std.sys.Clock.{Test,Fixed}`.- 2026-12-31 — generated protos are **wire-identical but name-shifted** (proto.gen rules):
+- 2026-12-31 — `tokio::time::advance` test idiom → `std.sim` / `std.sys.Clock.{Test,Fixed}`.
+- 2026-12-31 — generated protos are **wire-identical but name-shifted** (proto.gen rules):
   `namespace`→`r#namespace` segments/fields, `type`/`service` field escapes, enum variants drop
   the proto prefix, RPCs → snake_case methods, oneofs → `Msg_Oneof` enums, maps → synthetic
   `KEntry` vecs. Audit against their public API at submission time.
@@ -98,7 +99,76 @@ follow theirs; see AGENTS.md.
   post-generation rewrite to `grpc_health.v1` for Blood namespaces ONLY; wire paths
   (`/grpc.health.v1.Health/Check`) and proto package names unchanged. `--check` = generate →
   rewrite → diff (superset of `bproto check`).
+- 2026-12-31 — Phase 1 client needs WKT bridges, `TaskToken`, payload conversion, `RetryPolicy`,
+  and failure decode before the rest of `temporalio.protos` glue lands, so those types live in
+  `temporalio.common` for now. sdk-rust keeps `TaskToken` and the payload-key statics in
+  `temporalio-protos`; move them back when the protos hand-glue slice lands, or log the keep.
 - 2026-12-31 — codegen: coresdk `child_workflow` + `nexus` schemas CANNOT be skipped —
   `workflow_activation`/`workflow_commands` reference 6 of their types; fully-qualified
   generated refs would dangle. `external_data` + `core_interface` are skipped (unused; the
   latter is the C-bridge service).
+
+## Phase-1 client slice (2026-12-31, `packages/common` + `packages/client`)
+
+Shipped: `packages/common` (837 src / 651 test LOC) and `packages/client` (3,005 src / 2,005 test
+LOC). `blood check` clean, `blood lint` 0 findings for both packages, 98 workspace tests pass
+(3 marked skips). Live acceptance against `temporal server start-dev` (h2c 127.0.0.1:7233):
+start → `WorkflowExecutionStarted` → signal → `WorkflowExecutionSignaled` → `describe`.
+
+- 2026-12-31 — `namespace` is a Blood keyword: `ClientOptions.namespace`, `WorkflowExecutionInfo.namespace`
+  and every `namespace` parameter are spelled `r#namespace` (the same escape the generated protos use).
+- 2026-12-31 — `std.time.Duration` / `std.time.Timestamp` keep their `ns` field private and expose no
+  accessor in blood 0.0.28, so the `google.protobuf` WKT bridges read the derived `Show` rendering
+  (`Duration { ns: 90000000000 }`). `packages/common/wkt_tests.blood` pins the shape, so a change to
+  `std`'s derived `Show` fails there rather than silently corrupting the wire.
+- 2026-12-31 — `is_transport_cancelled` / `is_unsent_request` read `tonic::Status`'s error source
+  chain; blood's `grpc` has none. The call layer supplies both out of band as
+  `CallFailureKind::{Transport, Unsent}`. `Transport` is retried whatever the status code, because
+  `grpc` reports transport death with any code (measured `Internal: http/2 protocol error`,
+  docs/grpc-spike.md §5) — a deliberate widening of their `Code::Cancelled && transport-source`.
+- 2026-12-31 — The `ERROR_RETURNED_DUE_TO_SHORT_CIRCUIT` / `MESSAGE_TOO_LARGE_KEY` status-metadata
+  markers become `short_circuited` / `message_too_large` fields on `RetryDecision.ForwardError` and
+  `CallFailure`: `grpc.Status` has no mutable metadata.
+- 2026-12-31 — `schedule` supplies backoff primitives, but the retry **policy** is ported verbatim as
+  `RetryHandler` and driven by an explicit loop: `schedule.retry_if` cannot express a per-error delay
+  override (ResourceExhausted throttle, task-long-poll fatal grace) or the unsent-request path that
+  must not spend the retry budget. The arithmetic matches `backon`'s `ExponentialBackoff`
+  (min delay, factor, max delay, unlimited times) plus their jitter and wall-clock
+  `max_elapsed_time`, so their exact-duration assertions port unchanged.
+- 2026-12-31 — `maybe_log_retry`'s `tracing` warnings are deferred (Phase 2, `std.Log`), so
+  `RetryHandler.handle` needs only `{ std.sys.Clock, std.sys.Random }`.
+- 2026-12-31 — Interceptors deferred (already logged). Header injection is
+  `Connection.call_metadata`, which ports `ServiceCallInterceptor::call` +
+  `ClientHeaders::apply_to_metadata` + `namespaced_request!` onto `grpc.CallOptions.with_metadata`:
+  per-call metadata first, then the request's `temporal-namespace`, then `client-name` /
+  `client-version` / user headers / user binary headers / `authorization`, each only when absent.
+- 2026-12-31 — `Uuid::new_v4()` → hand-rolled `new_uuid_v4()`; blood 0.0.28 ships no UUID package
+  (`blood pkg search uuid` finds none).
+- 2026-12-31 — `decode_status_detail` deferred: `google.rpc.Status` and
+  `temporal.api.errordetails.v1` are not in the generated closure, so
+  `WorkflowStartError.AlreadyStarted.run_id` is always `.None`.
+- 2026-12-31 — `WorkflowHistory` is a lazy `Stream` in sdk-rust; this slice fetches every page eagerly
+  and hands back the events. `WorkflowExecutionResult<T>`'s `T` is `RawValue` (the untyped handle);
+  typed handles arrive with `temporalio-workflow`.
+- 2026-12-31 — `IncomingError` keeps all ten variants and the `failure_info` mapping (including
+  `Some(ApplicationFailureInfo(_)) | None => Application`); their `Box<dyn Error>` source, the
+  per-variant `Display` impls, `FailureDecodeHint`/`FailureConverter` and
+  `encode_common_attributes` / `encoded_attributes` round-tripping are deferred.
+- 2026-12-31 — `RawValue.to_payload` / `to_payloads` / `to_json` consume the `RawValue` (their
+  `&self` forms clone); `Vec.remove` avoids the copy.
+- 2026-12-31 — `Connection` and `Client` are plain values, not `Arc`-cloneable. The concurrency seam
+  is the `ChannelPool` `shareable service`: a call checks a channel out, runs, and returns it;
+  `ChannelPool.Live` discards it when `grpc.Channel.failure()` is `.Some(_)`, so the next checkout
+  opens a fresh one. `Connection` itself holds configuration only (docs/grpc-spike.md).
+- 2026-12-31 — Root `workspace.blood`: the `Grant { via: ["grpc","http"] }` and
+  `Grant { via: ["grpc","http","schedule"] }` entries were removed because `temporalio.client`
+  declares `http` and `schedule` as direct dependencies — a direct dependency's authority stays on
+  its `Dep` edge, not a grant. `package.lock` was re-locked accordingly.
+- 2026-12-31 — `get_result` live interop is **Phase-2-pending**: no `cargo`/`rustc` is available on
+  this machine, so their `hello-world-worker` cannot run. `get_result` is proven against the
+  call-layer fake (`workflow_handle_tests.blood`): completed / failed / cancelled / terminated /
+  timed-out / continued-as-new close events, `follow_runs`, empty long polls, page following and the
+  non-close-event rejection.
+- 2026-12-31 — Envelope blocker test marked: `packages/client/envelope_tests.blood` asserts what is
+  configured (`with_envelope_limits` at the connection's 128 MiB caps, queue limits) and skips the
+  >4 MiB end-to-end case with a reason pointing at this log.

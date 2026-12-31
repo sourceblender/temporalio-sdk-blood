@@ -29,7 +29,7 @@ Its README lists as **not supported**: *interceptors, retry, reconnect, connecti
 ## 4. Pipeline
 
 ```
-sdk-rust/crates/protos/protos/**   copied verbatim (Apache-2.0, attribution kept)
+sdk-rust/crates/protos/protos/**   copied verbatim (sdk-rust is MIT; vendored trees keep their own upstream licenses)
   + 6 patched/added .proto files   annotations + descriptor + field_mask (~165 LOC, §5)
       ↓ bproto generate --grpc --proto-path <staged-root> --out crates/protos/gen
   crates/protos/gen/**.pb.blood, **.grpc.blood, bproto.manifest   (checked in, DO NOT EDIT)

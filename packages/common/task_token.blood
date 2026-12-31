@@ -1,0 +1,80 @@
+namespace temporalio.common
+
+// Type-safe wrapper for task token bytes.
+//
+// Ported from temporalio/sdk-rust `crates/protos/src/protos/task_token.rs` @ 5aee6c9.
+
+/// Task tokens for local activities are always prefixed with a special sigil so they can be
+/// identified easily.
+priv const LOCAL_ACT_TASK_TOKEN_PREFIX: str = "local_act_"
+
+/// Type-safe wrapper for task token bytes.
+@derive(std.Eq, std.Hash)
+pub struct TaskToken {
+    priv bytes: std.Vec<u8>
+}
+
+/// Consumes this token and returns its underlying bytes.
+pub fn TaskToken.into_inner(move t: TaskToken) -> std.Vec<u8> {
+    t.bytes
+}
+
+/// The token's bytes.
+pub fn TaskToken.bytes(t: TaskToken) -> [u8] {
+    t.bytes.view_of()
+}
+
+/// Create a token from raw bytes.
+pub fn TaskToken.new(move bytes: std.Vec<u8>) -> TaskToken {
+    TaskToken { bytes: bytes }
+}
+
+/// Task tokens for local activities are always prefixed with a special sigil so they can be
+/// identified easily.
+pub fn TaskToken.new_local_activity_token(unique_data: [u8]) -> TaskToken {
+    let bytes: std.Vec<u8> = std.bytes.of_str(LOCAL_ACT_TASK_TOKEN_PREFIX)
+    bytes.push_bytes(unique_data)
+    TaskToken { bytes: bytes }
+}
+
+/// Returns true if the task token is for a local activity.
+pub fn TaskToken.is_local_activity_task(t: TaskToken) -> bool {
+    let prefix: std.Vec<u8> = std.bytes.of_str(LOCAL_ACT_TASK_TOKEN_PREFIX)
+    if t.bytes.len() < prefix.len() { return false }
+    t.bytes.slice(0, prefix.len()) == prefix
+}
+
+/// Base64 (standard alphabet) rendering of a task token, used by `Display`/`Debug`.
+pub fn format_task_token(tt: [u8]) -> str {
+    std.enc.base64_str(tt, .Standard)
+}
+
+// The poll response has no scheduling event ID, so Core reads the Server's private token format.
+// TODO(moe) replace this decode when `PollActivityTaskQueueResponse` exposes `scheduled_event_id`.
+// A change to the Server's private token format must not stop Activity delivery: any decode
+// failure answers 0.
+priv const SERVER_ACTIVITY_TOKEN_SCHEDULED_EVENT_ID_FIELD: u32 = 4u32
+
+/// Read the scheduled event ID out of the server's private activity task token.
+///
+/// Mirrors their `ServerActivityToken { #[prost(int64, tag = "4")] scheduled_event_id }` decode:
+/// only field 4 encoded as a varint counts, a negative value clamps to 0, and any malformed
+/// token answers 0.
+pub fn scheduled_event_id(task_token: [u8]) -> i64 {
+    let found: i64 = try {
+        let r = proto.Reader.new(task_token, proto.Options.standard())?
+        let out: i64 = 0
+        let unknown = proto.UnknownFields.empty()
+        while r.next(task_token)? is .Some(f) {
+            if f.number() == SERVER_ACTIVITY_TOKEN_SCHEDULED_EVENT_ID_FIELD && f.wire() is .Varint {
+                out = r.int64(task_token, f)?
+            } else {
+                r.keep_unknown(task_token, f, mut unknown)?
+            }
+        }
+        out
+    } catch {
+        proto.Error { .. } => 0,
+    }
+    if found < 0 { 0 } else { found }
+}

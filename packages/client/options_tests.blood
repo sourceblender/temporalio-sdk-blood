@@ -1,0 +1,215 @@
+namespace temporalio.client
+
+// Tests for the per-RPC options and the metadata container.
+//
+// Parity oracle: temporalio/sdk-rust `crates/client/src/rpc_options.rs` tests
+// (`metadata_validates_and_exposes_values`) and `crates/client/src/options_structs.rs`
+// (`From<…> for Proto…` conversions) @ 5aee6c9.
+
+test "metadata_validates_and_exposes_values" {
+    let m: RpcMetadata = RpcMetadata.new()
+
+    let first: std.Result<std.Option<str>, RpcMetadataError> = RpcMetadata.insert(mut m, "trace-id", "first")
+    if first is .Ok(previous) {
+        if previous is .None {
+            assert true
+        } else {
+            assert false
+        }
+    } else {
+        assert false
+    }
+
+    let second: std.Result<std.Option<str>, RpcMetadataError> = RpcMetadata.insert(mut m, "trace-id", "second")
+    if second is .Ok(previous) {
+        if previous is .Some(p) {
+            assert p == "first"
+        } else {
+            assert false
+        }
+    } else {
+        assert false
+    }
+
+    let binary: std.Result<std.Option<std.Vec<u8>>, RpcMetadataError> =
+        RpcMetadata.insert_binary(mut m, "trace-data-bin", [0u8, 255u8])
+    if binary is .Ok(previous) {
+        if previous is .None {
+            assert true
+        } else {
+            assert false
+        }
+    } else {
+        assert false
+    }
+
+    assert (RpcMetadata.get_ascii(m, "trace-id") ?? "") == "second"
+    let bin = RpcMetadata.get_binary(m, "trace-data-bin") ?? []
+    assert bin.len() == 2
+    assert bin[0] == 0u8
+    assert bin[1] == 255u8
+
+    // Invalid keys and values are refused.
+    if RpcMetadata.insert(mut m, "bad key", "value") is .Err(.InvalidAsciiKey { key }) {
+        assert key == "bad key"
+    } else {
+        assert false
+    }
+    if RpcMetadata.insert(mut m, "valid-key", "bad\nvalue") is .Err(.InvalidAsciiValue { key, value }) {
+        assert key == "valid-key"
+        assert value == "bad\nvalue"
+    } else {
+        assert false
+    }
+    if RpcMetadata.insert_binary(mut m, "missing-suffix", []) is .Err(.InvalidBinaryKey { key }) {
+        assert key == "missing-suffix"
+    } else {
+        assert false
+    }
+
+    // Removal returns the value that was stored.
+    let removed: std.Option<str> = RpcMetadata.remove_ascii(mut m, "trace-id")
+    if removed is .Some(v) {
+        assert v == "second"
+    } else {
+        assert false
+    }
+    let removed_bin: std.Option<std.Vec<u8>> = RpcMetadata.remove_binary(mut m, "trace-data-bin")
+    if removed_bin is .Some(v) {
+        assert v.len() == 2
+    } else {
+        assert false
+    }
+    if RpcMetadata.get_ascii(m, "trace-id") is .None {
+        assert true
+    } else {
+        assert false
+    }
+}
+
+test "metadata key and value validation matches tonic's rules" {
+    assert is_valid_ascii_metadata_key("trace-id")
+    assert is_valid_ascii_metadata_key("a.b_c-1")
+    assert !is_valid_ascii_metadata_key("")
+    assert !is_valid_ascii_metadata_key("bad key")
+    assert !is_valid_ascii_metadata_key("UpperCase")
+    assert !is_valid_ascii_metadata_key("colon:key")
+
+    assert is_valid_ascii_metadata_value("plain value")
+    assert is_valid_ascii_metadata_value("")
+    assert !is_valid_ascii_metadata_value("bad\nvalue")
+    assert !is_valid_ascii_metadata_value("tab\tvalue")
+
+    assert is_valid_binary_metadata_key("trace-data-bin")
+    assert !is_valid_binary_metadata_key("trace-data")
+    assert !is_valid_binary_metadata_key("bad key-bin")
+}
+
+test "option enums map onto their proto counterparts" {
+    assert WorkflowIdReusePolicy.to_proto(.Unspecified) == .Unspecified
+    assert WorkflowIdReusePolicy.to_proto(.AllowDuplicate) == .AllowDuplicate
+    assert WorkflowIdReusePolicy.to_proto(.AllowDuplicateFailedOnly) == .AllowDuplicateFailedOnly
+    assert WorkflowIdReusePolicy.to_proto(.RejectDuplicate) == .RejectDuplicate
+
+    assert WorkflowIdConflictPolicy.to_proto(.Unspecified) == .Unspecified
+    assert WorkflowIdConflictPolicy.to_proto(.Fail) == .Fail
+    assert WorkflowIdConflictPolicy.to_proto(.UseExisting) == .UseExisting
+    assert WorkflowIdConflictPolicy.to_proto(.TerminateExisting) == .TerminateExisting
+
+    assert QueryRejectCondition.to_proto(.Unspecified) == .Unspecified
+    assert QueryRejectCondition.to_proto(.None) == .None
+    assert QueryRejectCondition.to_proto(.NotOpen) == .NotOpen
+    assert QueryRejectCondition.to_proto(.NotCompletedCleanly) == .NotCompletedCleanly
+
+    assert HistoryEventFilterType.to_proto(.Unspecified) == .Unspecified
+    assert HistoryEventFilterType.to_proto(.AllEvent) == .AllEvent
+    assert HistoryEventFilterType.to_proto(.CloseEvent) == .CloseEvent
+}
+
+test "workflow status maps from the proto enum" {
+    assert WorkflowExecutionStatus.from_raw(0) == .Unspecified
+    assert WorkflowExecutionStatus.from_raw(1) == .Running
+    assert WorkflowExecutionStatus.from_raw(2) == .Completed
+    assert WorkflowExecutionStatus.from_raw(3) == .Failed
+    assert WorkflowExecutionStatus.from_raw(4) == .Canceled
+    assert WorkflowExecutionStatus.from_raw(5) == .Terminated
+    assert WorkflowExecutionStatus.from_raw(6) == .ContinuedAsNew
+    assert WorkflowExecutionStatus.from_raw(7) == .TimedOut
+    assert WorkflowExecutionStatus.from_raw(8) == .Paused
+    // A status introduced by a newer server reads as `Unknown`.
+    assert WorkflowExecutionStatus.from_raw(99) == .Unknown
+
+    assert WorkflowExecutionStatus.from_proto(.Running) == .Running
+    assert WorkflowExecutionStatus.from_proto(temporal.api.enums.v1.WorkflowExecutionStatus.Unknown(42)) == .Unknown
+}
+
+test "option defaults match the sdk builders" {
+    let start = WorkflowStartOptions.new("tq", "wf-id")
+    assert start.task_queue == "tq"
+    assert start.workflow_id == "wf-id"
+    assert start.id_reuse_policy == .Unspecified
+    assert start.id_conflict_policy == .Unspecified
+    assert !start.enable_eager_workflow_start
+    if start.execution_timeout is .None {
+        assert true
+    } else {
+        assert false
+    }
+
+    // `WorkflowGetResultOptions::default()` follows runs.
+    let get_result = WorkflowGetResultOptions.default()
+    assert get_result.follow_runs
+
+    // `WorkflowFetchHistoryOptions::default()` fetches all events without waiting.
+    let fetch = WorkflowFetchHistoryOptions.default()
+    assert !fetch.skip_archival
+    assert !fetch.wait_new_event
+    assert fetch.event_filter_type == .AllEvent
+
+    // `RpcOptions::default()` carries nothing.
+    let rpc = RpcOptions.default()
+    if rpc.timeout is .None {
+        assert true
+    } else {
+        assert false
+    }
+    if rpc.retry_options is .None {
+        assert true
+    } else {
+        assert false
+    }
+
+    // `RetryOptions::default()` matches theirs.
+    let retry = RetryOptions.default()
+    assert (temporalio.common.duration_nanos(retry.initial_interval) ?? 0i64) == 100_000_000
+    assert retry.randomization_factor == 0.2
+    assert retry.multiplier == 1.7
+    assert (temporalio.common.duration_nanos(retry.max_interval) ?? 0i64) == 5_000_000_000
+    assert retry.max_retries == 10u64
+    if retry.max_elapsed_time is .Some(d) {
+        assert (temporalio.common.duration_nanos(d) ?? 0i64) == 10_000_000_000
+    } else {
+        assert false
+    }
+
+    // `RetryOptions::task_poll_retry_policy()` retries forever.
+    let task_poll = RetryOptions.task_poll_retry_policy()
+    assert (temporalio.common.duration_nanos(task_poll.initial_interval) ?? 0i64) == 200_000_000
+    assert task_poll.multiplier == 2.0
+    assert task_poll.max_retries == 0u64
+    if task_poll.max_elapsed_time is .None {
+        assert true
+    } else {
+        assert false
+    }
+
+    // `RetryOptions::throttle_retry_policy()` starts at one second.
+    let throttle = RetryOptions.throttle_retry_policy()
+    assert (temporalio.common.duration_nanos(throttle.initial_interval) ?? 0i64) == 1_000_000_000
+    assert throttle.multiplier == 2.0
+
+    // `RetryOptions::no_retries()` allows exactly one attempt.
+    let none = RetryOptions.no_retries()
+    assert none.max_retries == 1u64
+    assert none.randomization_factor == 0.0
+}

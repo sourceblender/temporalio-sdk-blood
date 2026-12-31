@@ -1,0 +1,306 @@
+namespace temporalio.common
+
+// Minimal decoding of `temporal.api.failure.v1.Failure` into a normalized error, for
+// `WorkflowHandle::get_result`'s `Failed` branch.
+//
+// Ported from temporalio/sdk-rust `crates/common-wasm/src/error.rs` (`IncomingError` and the
+// per-kind `*Error` structs) and
+// `crates/common-wasm/src/data_converters/failure_converter.rs`
+// (`DefaultFailureConverter::to_error` / `decode_failure`) @ 5aee6c9.
+//
+// Phase-1 subset, ported faithfully:
+//   * the ten `IncomingError` variants and the `failure_info` -> variant mapping (including
+//     `Some(ApplicationFailureInfo(_)) | None => Application`);
+//   * each per-kind struct keeps the original proto plus its normalized cause and the scalar
+//     fields its `*FailureInfo` carries.
+// Deferred (Phase 2, see docs/CLONE-MAP.md): their `Box<dyn Error>` source on every variant
+// (Blood has no erased error trait), `FailureDecodeHint`/`FailureConverter` traits,
+// `encode_common_attributes` / `encoded_attributes` round-tripping, and the `Display` impls.
+
+/// The part every decoded failure carries: the original proto and its normalized cause.
+pub struct FailureDetail {
+    /// The original failure proto.
+    pub raw: temporal.api.failure.v1.Failure,
+    /// The normalized cause, if any.
+    pub cause: std.Option<std.Box<IncomingError>>,
+}
+
+/// A decoded application failure.
+pub struct ApplicationFailure {
+    pub detail: FailureDetail,
+    /// The application error's `type`.
+    pub type_name: str,
+    pub non_retryable: bool,
+    pub category: temporal.api.enums.v1.ApplicationErrorCategory,
+    /// The failure's `details` payloads.
+    pub details: std.Vec<temporal.api.common.v1.Payload>,
+    pub next_retry_delay: std.Option<std.time.Duration>,
+}
+
+/// A decoded timeout failure.
+pub struct TimeoutError {
+    pub detail: FailureDetail,
+    pub timeout_type: temporal.api.enums.v1.TimeoutType,
+    pub last_heartbeat_details: std.Vec<temporal.api.common.v1.Payload>,
+}
+
+/// A decoded cancellation failure.
+pub struct CancelledError {
+    pub detail: FailureDetail,
+    pub details: std.Vec<temporal.api.common.v1.Payload>,
+    pub identity: str,
+}
+
+/// A decoded terminated failure.
+pub struct TerminatedError {
+    pub detail: FailureDetail,
+}
+
+/// A decoded server failure.
+pub struct ServerError {
+    pub detail: FailureDetail,
+    pub non_retryable: bool,
+}
+
+/// A decoded reset-workflow failure.
+pub struct ResetWorkflowError {
+    pub detail: FailureDetail,
+    pub last_heartbeat_details: std.Vec<temporal.api.common.v1.Payload>,
+}
+
+/// A decoded activity failure wrapper.
+pub struct ActivityFailureError {
+    pub detail: FailureDetail,
+    pub activity_id: str,
+    pub activity_type: str,
+    pub scheduled_event_id: i64,
+    pub started_event_id: i64,
+    pub identity: str,
+    pub retry_state: temporal.api.enums.v1.RetryState,
+}
+
+/// A decoded child-workflow failure wrapper.
+pub struct ChildWorkflowFailureError {
+    pub detail: FailureDetail,
+    pub r#namespace: str,
+    pub workflow_id: str,
+    pub run_id: str,
+    pub workflow_type: str,
+    pub initiated_event_id: i64,
+    pub started_event_id: i64,
+    pub retry_state: temporal.api.enums.v1.RetryState,
+}
+
+/// A decoded nexus operation failure wrapper.
+pub struct NexusOperationFailureError {
+    pub detail: FailureDetail,
+    pub endpoint: str,
+    pub r#service: str,
+    pub operation: str,
+    pub operation_id: str,
+    pub scheduled_event_id: i64,
+}
+
+/// A decoded nexus handler failure.
+pub struct IncomingNexusHandlerError {
+    pub detail: FailureDetail,
+    pub r#type: str,
+}
+
+/// A normalized incoming Temporal failure decoded from a protobuf `Failure`.
+pub enum IncomingError {
+    /// A decoded application failure.
+    Application(ApplicationFailure),
+    /// A decoded timeout failure.
+    Timeout(TimeoutError),
+    /// A decoded cancellation failure.
+    Cancelled(CancelledError),
+    /// A decoded terminated failure.
+    Terminated(TerminatedError),
+    /// A decoded server failure.
+    Server(ServerError),
+    /// A decoded reset-workflow failure.
+    ResetWorkflow(ResetWorkflowError),
+    /// A decoded activity failure wrapper.
+    Activity(ActivityFailureError),
+    /// A decoded child-workflow failure wrapper.
+    ChildWorkflowExecution(ChildWorkflowFailureError),
+    /// A decoded nexus operation failure wrapper.
+    NexusOperationExecution(NexusOperationFailureError),
+    /// A decoded nexus handler failure wrapper.
+    NexusHandler(IncomingNexusHandlerError),
+}
+
+/// The shared part of a normalized error, borrowed from `e`.
+pub fn IncomingError.detail(e: IncomingError) -> view FailureDetail from { e } {
+    match e {
+        .Application(v) => v.detail,
+        .Timeout(v) => v.detail,
+        .Cancelled(v) => v.detail,
+        .Terminated(v) => v.detail,
+        .Server(v) => v.detail,
+        .ResetWorkflow(v) => v.detail,
+        .Activity(v) => v.detail,
+        .ChildWorkflowExecution(v) => v.detail,
+        .NexusOperationExecution(v) => v.detail,
+        .NexusHandler(v) => v.detail,
+    }
+}
+
+/// The original failure proto for this normalized error (their `IncomingError::failure`).
+pub fn IncomingError.failure(e: IncomingError) -> view temporal.api.failure.v1.Failure from { e } {
+    IncomingError.detail(e).raw
+}
+
+/// The failure message.
+pub fn IncomingError.message(e: IncomingError) -> str {
+    IncomingError.detail(e).raw.message.clone()
+}
+
+/// The failure stack trace.
+pub fn IncomingError.stack_trace(e: IncomingError) -> str {
+    IncomingError.detail(e).raw.stack_trace.clone()
+}
+
+/// The failure `source`.
+pub fn IncomingError.source(e: IncomingError) -> str {
+    IncomingError.detail(e).raw.source.clone()
+}
+
+/// If this is a timeout failure, its timeout type (their `as_timeout`).
+pub fn IncomingError.timeout_type(e: IncomingError) -> std.Option<temporal.api.enums.v1.TimeoutType> {
+    match e {
+        .Timeout(v) => .Some(v.timeout_type),
+        _ => .None,
+    }
+}
+
+/// If this is a cancellation failure, its details payloads (their `as_cancelled`).
+pub fn IncomingError.cancelled_details(e: IncomingError) -> std.Vec<temporal.api.common.v1.Payload> {
+    match e {
+        .Cancelled(v) => v.details.clone(),
+        _ => [],
+    }
+}
+
+/// If this is an application failure, its `type` name.
+pub fn IncomingError.application_type_name(e: IncomingError) -> str {
+    match e {
+        .Application(v) => v.type_name.clone(),
+        _ => "",
+    }
+}
+
+/// Whether this failure is non-retryable (application or server failures).
+pub fn IncomingError.is_non_retryable(e: IncomingError) -> bool {
+    match e {
+        .Application(v) => v.non_retryable,
+        .Server(v) => v.non_retryable,
+        _ => false,
+    }
+}
+
+/// If this is an application failure, its details payloads.
+pub fn IncomingError.application_details(e: IncomingError) -> std.Vec<temporal.api.common.v1.Payload> {
+    match e {
+        .Application(v) => v.details.clone(),
+        _ => [],
+    }
+}
+
+/// Normalize a protobuf `Failure` into an `IncomingError` (their
+/// `DefaultFailureConverter::to_error` -> `decode_failure`).
+///
+/// Divergence from sdk-rust: their `to_error` returns `Result<_, PayloadConversionError>` because
+/// it runs the payload codec over the failure's payloads; the Phase-1 converter has no codec, so
+/// decoding is infallible.
+pub fn to_incoming_error(failure: temporal.api.failure.v1.Failure) -> IncomingError {
+    let cause: std.Option<std.Box<IncomingError>> = match failure.cause {
+        .None => .None,
+        .Some(inner) => .Some(std.Box.new(to_incoming_error(std.Box.get(inner)))),
+    }
+    let info: std.Option<temporal.api.failure.v1.Failure_FailureInfo> = failure.failure_info.clone()
+    let detail = FailureDetail { raw: failure.clone(), cause: cause }
+
+    match move info {
+        // Their `Some(FailureInfo::ApplicationFailureInfo(_)) | None => IncomingError::Application`.
+        .None => .Application(ApplicationFailure {
+            detail: detail,
+            type_name: "",
+            non_retryable: false,
+            category: .Unspecified,
+            details: [],
+            next_retry_delay: .None,
+        }),
+        .Some(.ApplicationFailureInfo(app)) => .Application(ApplicationFailure {
+            detail: detail,
+            type_name: app.r#type.clone(),
+            non_retryable: app.non_retryable,
+            category: app.category,
+            details: from_payloads(app.details),
+            next_retry_delay: match app.next_retry_delay {
+                .None => .None,
+                .Some(d) => proto_duration_to_duration(d),
+            },
+        }),
+        .Some(.TimeoutFailureInfo(t)) => .Timeout(TimeoutError {
+            detail: detail,
+            timeout_type: t.timeout_type,
+            last_heartbeat_details: from_payloads(t.last_heartbeat_details),
+        }),
+        .Some(.CanceledFailureInfo(c)) => .Cancelled(CancelledError {
+            detail: detail,
+            details: from_payloads(c.details),
+            identity: c.identity.clone(),
+        }),
+        .Some(.TerminatedFailureInfo(_)) => .Terminated(TerminatedError { detail: detail }),
+        .Some(.ServerFailureInfo(s)) => .Server(ServerError { detail: detail, non_retryable: s.non_retryable }),
+        .Some(.ResetWorkflowFailureInfo(r)) => .ResetWorkflow(ResetWorkflowError {
+            detail: detail,
+            last_heartbeat_details: from_payloads(r.last_heartbeat_details),
+        }),
+        .Some(.ActivityFailureInfo(a)) => .Activity(ActivityFailureError {
+            detail: detail,
+            activity_id: a.activity_id.clone(),
+            activity_type: match a.activity_type {
+                .None => "",
+                .Some(t) => t.name.clone(),
+            },
+            scheduled_event_id: a.scheduled_event_id,
+            started_event_id: a.started_event_id,
+            identity: a.identity.clone(),
+            retry_state: a.retry_state,
+        }),
+        .Some(.ChildWorkflowExecutionFailureInfo(c)) => .ChildWorkflowExecution(ChildWorkflowFailureError {
+            detail: detail,
+            r#namespace: c.r#namespace.clone(),
+            workflow_id: match c.workflow_execution {
+                .None => "",
+                .Some(e) => e.workflow_id.clone(),
+            },
+            run_id: match c.workflow_execution {
+                .None => "",
+                .Some(e) => e.run_id.clone(),
+            },
+            workflow_type: match c.workflow_type {
+                .None => "",
+                .Some(t) => t.name.clone(),
+            },
+            initiated_event_id: c.initiated_event_id,
+            started_event_id: c.started_event_id,
+            retry_state: c.retry_state,
+        }),
+        .Some(.NexusOperationExecutionFailureInfo(n)) => .NexusOperationExecution(NexusOperationFailureError {
+            detail: detail,
+            endpoint: n.endpoint.clone(),
+            r#service: n.r#service.clone(),
+            operation: n.operation.clone(),
+            operation_id: n.operation_id.clone(),
+            scheduled_event_id: n.scheduled_event_id,
+        }),
+        .Some(.NexusHandlerFailureInfo(h)) => .NexusHandler(IncomingNexusHandlerError {
+            detail: detail,
+            r#type: h.r#type.clone(),
+        }),
+    }
+}

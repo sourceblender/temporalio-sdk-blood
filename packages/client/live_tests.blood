@@ -1,0 +1,191 @@
+namespace temporalio.client
+
+// Live acceptance against a running `temporal server start-dev` (h2c, `127.0.0.1:7233`).
+//
+// Enabled with `TEMPORAL_LIVE=1`; skipped otherwise so `blood test` stays green without a server.
+//
+// The acceptance bar (AGENTS.md DoD #2) for this slice is: start a workflow with no worker,
+// assert `WorkflowExecutionStarted` in its history, signal it, assert `WorkflowExecutionSignaled`.
+// `get_result` needs a worker, and the Rust worker cannot be built here (no `cargo`/`rustc` on
+// this machine), so the `get_result` live interop is **Phase-2-pending** and `get_result` is
+// proven against the call-layer fake in `workflow_handle_tests.blood`.
+
+fn live_enabled() -> bool needs { std.sys.Env } {
+    if std.sys.Env.var("TEMPORAL_LIVE") is .Some(v) {
+        v == "1"
+    } else {
+        false
+    }
+}
+
+fn live_has_event(
+    events: std.Vec<temporal.api.history.v1.HistoryEvent>,
+    want: temporal.api.enums.v1.EventType,
+) -> bool {
+    let i: u64 = 0
+    while i < events.len() {
+        if events[i].event_type == want { return true }
+        i += 1
+    }
+    false
+}
+
+/// A one-line summary of a history's event types, for the live-run transcript.
+fn live_event_summary(events: std.Vec<temporal.api.history.v1.HistoryEvent>) -> str {
+    let out: str = ""
+    let i: u64 = 0
+    while i < events.len() {
+        if i > 0u64 { out.push(", ") }
+        out.push(std.text.show(events[i].event_type))
+        i += 1
+    }
+    out
+}
+
+fn live_event_count(
+    events: std.Vec<temporal.api.history.v1.HistoryEvent>,
+    want: temporal.api.enums.v1.EventType,
+) -> u64 {
+    let n: u64 = 0
+    let i: u64 = 0
+    while i < events.len() {
+        if events[i].event_type == want { n = n + 1u64 }
+        i += 1
+    }
+    n
+}
+
+test "live: start a workflow, signal it, and assert both history events" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, tls.Disabled } {
+        if !live_enabled() {
+            std.test.skip("set TEMPORAL_LIVE=1 with `temporal server start-dev` running on 127.0.0.1:7233")
+        }
+
+        let options = ConnectionOptions.new("http://127.0.0.1:7233")
+        let options = ConnectionOptions.set_client_name(move options, "temporal-blood-live")
+        let options = ConnectionOptions.with_compression(move options, .None)
+        let pool_config: Connection = Connection.from_options(options.clone())
+
+        provide { ChannelPool.Live(pool_config), GrpcCaller.Network } {
+            // `connect` makes the `get_system_info` call through the same pool.
+            let conn: Connection = Connection.connect(move options)?
+            let client = Client.new(conn, ClientOptions.new("default"))
+            let workflow_id: str = "blood-live-${new_uuid_v4()}"
+
+            // 1. Start a workflow. No worker is needed: the server records the start event.
+            let handle = Client.start_workflow(
+                client,
+                UntypedWorkflow.new("LiveAcceptanceWorkflow"),
+                temporalio.common.RawValue.from_json("Temporal"),
+                WorkflowStartOptions.new("blood-live-tq", workflow_id.clone()),
+            )?
+            let run_id: str = WorkflowHandle.run_id(handle) ?? ""
+            assert run_id != ""
+            let _ = dbg("blood-client: started workflow_id=${workflow_id} run_id=${run_id}")
+
+            // 2. `WorkflowExecutionStarted` is in history.
+            let started = WorkflowHandle.fetch_history_for_run(
+                handle,
+                run_id,
+                WorkflowFetchHistoryOptions.default(),
+            )?
+            assert live_has_event(started, .WorkflowExecutionStarted)
+            assert live_has_event(started, .WorkflowTaskScheduled)
+            let _ = dbg("blood-client: history after start = ${live_event_summary(started)}")
+
+            // 3. Signal it.
+            WorkflowHandle.signal(
+                handle,
+                UntypedSignal.new("live-signal"),
+                temporalio.common.RawValue.from_json("hello"),
+                WorkflowSignalOptions.default(),
+            )?
+
+            // 4. `WorkflowExecutionSignaled` is in history. The server writes the event before
+            //    the signal RPC answers; re-fetch a few times as a safety net.
+            let found: bool = false
+            let attempt: u64 = 0
+            while attempt < 5u64 && !found {
+                let polled = WorkflowHandle.fetch_history_for_run(
+                    handle,
+                    run_id,
+                    WorkflowFetchHistoryOptions.default(),
+                )?
+                if live_has_event(polled, .WorkflowExecutionSignaled) {
+                    found = true
+                }
+                attempt = attempt + 1u64
+            }
+            assert found
+            let _ = dbg("blood-client: signal accepted after ${attempt} fetch(es)")
+
+            // 5. The signal payload survived the round trip.
+            let events = WorkflowHandle.fetch_history_for_run(
+                handle,
+                run_id,
+                WorkflowFetchHistoryOptions.default(),
+            )?
+            assert live_event_count(events, .WorkflowExecutionStarted) == 1u64
+            assert live_event_count(events, .WorkflowExecutionSignaled) == 1u64
+            let _ = dbg("blood-client: history after signal = ${live_event_summary(events)}")
+            let i: u64 = 0
+            while i < events.len() {
+                if events[i].event_type == .WorkflowExecutionSignaled {
+                    if events[i].attributes is .Some(.WorkflowExecutionSignaledEventAttributes(attrs)) {
+                        assert attrs.signal_name == "live-signal"
+                        let _ = dbg("blood-client: WorkflowExecutionSignaled signal_name=${attrs.signal_name}")
+                        if attrs.input is .Some(input) {
+                            assert input.payloads.len() == 1
+                            assert temporalio.common.is_json_payload(input.payloads[0])
+                            let value = temporalio.common.from_json_payload<str>(input.payloads[0].clone())?
+                            assert value == "hello"
+                            let _ = dbg("blood-client: signal payload decoded = ${value}")
+                        } else {
+                            assert false
+                        }
+                    } else {
+                        assert false
+                    }
+                }
+                i += 1
+            }
+
+            // 6. `describe` sees the running execution.
+            let description = WorkflowHandle.describe(handle, WorkflowDescribeOptions.default())?
+            let raw = WorkflowExecutionDescription.into_raw(move description)
+            if raw.workflow_execution_info is .Some(info) {
+                assert info.status == .Running
+                let _ = dbg("blood-client: describe status=Running history_length=${info.history_length}")
+                if info.execution is .Some(execution) {
+                    assert execution.workflow_id == workflow_id
+                    assert execution.run_id == run_id
+                } else {
+                    assert false
+                }
+            } else {
+                assert false
+            }
+        }
+    }
+}
+
+test "live: connect reads the dev server's capabilities" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, tls.Disabled } {
+        if !live_enabled() {
+            std.test.skip("set TEMPORAL_LIVE=1 with `temporal server start-dev` running on 127.0.0.1:7233")
+        }
+        let options = ConnectionOptions.new("http://127.0.0.1:7233")
+        let options = ConnectionOptions.with_compression(move options, .None)
+        let pool_config: Connection = Connection.from_options(options.clone())
+
+        provide { ChannelPool.Live(pool_config), GrpcCaller.Network } {
+            let conn: Connection = Connection.connect(move options)?
+            if conn.capabilities is .Some(caps) {
+                // The dev server advertises these.
+                assert caps.signal_and_query_header
+            } else {
+                assert false
+            }
+        }
+    }
+}

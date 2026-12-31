@@ -1,0 +1,608 @@
+namespace temporalio.client
+
+// A connection to the Temporal service, and the channel pool behind it.
+//
+// Ported from temporalio/sdk-rust `crates/client/src/lib.rs` (`Connection`, `ConnectionOptions`,
+// `ClientHeaders`, `ServiceCallInterceptor`, `TemporalServiceClient`, `get_decode_max_size`) and
+// `crates/client/src/grpc.rs` (`namespaced_request!`) @ 5aee6c9.
+//
+// Ownership model (docs/grpc-spike.md, "Recommended `temporalio.client.Connection` ownership
+// model"): `Connection` holds **configuration, not a channel**. Channels are handed out one per
+// concurrent call lane by the `ChannelPool` service and discarded when their sticky
+// `failure()` is `.Some(_)`.
+
+/// The `client-name` header key.
+pub const CLIENT_NAME_HEADER_KEY: str = "client-name"
+/// The `client-version` header key.
+pub const CLIENT_VERSION_HEADER_KEY: str = "client-version"
+/// The `temporal-namespace` header key.
+pub const TEMPORAL_NAMESPACE_HEADER_KEY: str = "temporal-namespace"
+/// The `authorization` header key.
+pub const AUTHORIZATION_HEADER_KEY: str = "authorization"
+
+/// The server times out polls after 60 seconds. Set our timeout to be slightly beyond that.
+pub const LONG_POLL_TIMEOUT_MS: u64 = 70_000u64
+/// The default deadline for every other call.
+pub const OTHER_CALL_TIMEOUT_MS: u64 = 30_000u64
+
+/// The version reported in `client-version` (their `env!("CARGO_PKG_VERSION")`).
+pub const VERSION: str = "0.1.0"
+
+/// We up the limit on incoming messages from server from the 4Mb default to 128Mb. If for
+/// whatever reason this needs to be changed by the user, we support overriding it via env var.
+pub const DEFAULT_MAX_INCOMING_GRPC_BYTES: u64 = 134_217_728u64
+
+/// The environment variable that overrides `DEFAULT_MAX_INCOMING_GRPC_BYTES`.
+pub const MAX_INCOMING_GRPC_BYTES_ENV: str = "TEMPORAL_MAX_INCOMING_GRPC_BYTES"
+
+/// Their `get_decode_max_size`: `TEMPORAL_MAX_INCOMING_GRPC_BYTES`, else 128 MiB.
+pub fn get_decode_max_size() -> u64 needs { std.sys.Env } {
+    if std.sys.Env.var(MAX_INCOMING_GRPC_BYTES_ENV) is .Some(raw) {
+        let parsed: std.Option<u64> = try {
+            .Some(std.num.parse_u64(raw)?)
+        } catch {
+            std.Malformed { .. } => .None,
+            std.Overflow => .None,
+        }
+        if parsed is .Some(v) { return v }
+    }
+    DEFAULT_MAX_INCOMING_GRPC_BYTES
+}
+
+/// Selects the transport-level compression used for gRPC calls (their `GrpcCompression`).
+@derive(std.Eq, std.Show, Copy)
+pub enum GrpcCompression {
+    /// Do not compress requests or advertise acceptance of compressed responses.
+    None,
+    /// Gzip-compress outbound requests and accept gzip-compressed responses.
+    Gzip,
+}
+
+/// Their `GrpcCompression` -> `grpc.Compression`.
+pub fn GrpcCompression.to_grpc(c: GrpcCompression) -> grpc.Compression {
+    match c {
+        .None => .Identity,
+        .Gzip => .Gzip,
+    }
+}
+
+/// One user-configured ASCII header.
+pub struct HeaderPair {
+    pub key: str,
+    pub value: str,
+}
+
+/// One user-configured binary header.
+pub struct BinaryHeaderPair {
+    pub key: str,
+    pub value: std.Vec<u8>,
+}
+
+/// Options for `Connection.connect` (their `ConnectionOptions`).
+pub struct ConnectionOptions {
+    /// The server to connect to, as a URL (`http://127.0.0.1:7233`).
+    pub target: str,
+    /// A human-readable string that can identify this process. Defaults to empty string.
+    pub identity: str,
+    /// An API key to use for auth. If set, TLS is expected but not configured by this slice.
+    pub api_key: std.Option<str>,
+    /// When set, limits the time allowed to establish the initial TCP/TLS connection to the
+    /// server.
+    pub connect_timeout: std.Option<std.time.Duration>,
+    /// Retry configuration for the server client. Default is `RetryOptions.default()`.
+    pub retry_options: RetryOptions,
+    /// HTTP headers to include on every RPC call.
+    pub headers: std.Vec<HeaderPair>,
+    /// HTTP headers to include on every RPC call as binary gRPC metadata.
+    pub binary_headers: std.Vec<BinaryHeaderPair>,
+    /// If set true, `get_system_info` will not be called upon connection.
+    pub skip_get_system_info: bool,
+    /// The name of the SDK being implemented on top of core (`client-name` header).
+    pub client_name: str,
+    /// The version of the SDK (`client-version` header).
+    pub client_version: str,
+    /// Controls transport-level gRPC compression for the client. Defaults to `Gzip`.
+    pub grpc_compression: GrpcCompression,
+    /// Largest accepted inbound message, in bytes (their `max_decoding_message_size`).
+    pub max_incoming_grpc_bytes: u64,
+    /// Largest accepted outbound message, in bytes.
+    pub max_outgoing_grpc_bytes: u64,
+    /// Inbound queue limits (`grpc.ChannelConfig.with_queue_limits`).
+    pub queue_max_messages: u64,
+    pub queue_max_bytes: u64,
+    /// Allow loopback / private-IP targets (`grpc.ChannelConfig.with_private_ips`). The dev
+    /// server is `127.0.0.1`, which `grpc` refuses without it.
+    pub allow_private_ips: bool,
+}
+
+/// Their `ConnectionOptions::new(target)` with every other field defaulted.
+pub fn ConnectionOptions.new(move target: str) -> ConnectionOptions needs { std.sys.Env } {
+    ConnectionOptions {
+        target: target,
+        identity: "",
+        api_key: .None,
+        connect_timeout: .None,
+        retry_options: RetryOptions.default(),
+        headers: [],
+        binary_headers: [],
+        skip_get_system_info: false,
+        client_name: "temporal-blood",
+        client_version: VERSION,
+        grpc_compression: .Gzip,
+        max_incoming_grpc_bytes: get_decode_max_size(),
+        max_outgoing_grpc_bytes: DEFAULT_MAX_INCOMING_GRPC_BYTES,
+        queue_max_messages: 64u64,
+        queue_max_bytes: 8_388_608u64,
+        allow_private_ips: true,
+    }
+}
+
+/// Copy `options` with a different transport compression (their builder setter).
+pub fn ConnectionOptions.with_compression(move options: ConnectionOptions, compression: GrpcCompression) -> ConnectionOptions {
+    options.grpc_compression = compression
+    options
+}
+
+/// Set the identity (their builder setter).
+pub fn ConnectionOptions.set_identity(move options: ConnectionOptions, move identity: str) -> ConnectionOptions {
+    options.identity = identity
+    options
+}
+
+/// Set the API key (their builder setter).
+pub fn ConnectionOptions.set_api_key(move options: ConnectionOptions, move api_key: std.Option<str>) -> ConnectionOptions {
+    options.api_key = api_key
+    options
+}
+
+/// Set the connect timeout (their builder setter).
+pub fn ConnectionOptions.set_connect_timeout(
+    move options: ConnectionOptions,
+    move connect_timeout: std.Option<std.time.Duration>,
+) -> ConnectionOptions {
+    options.connect_timeout = connect_timeout
+    options
+}
+
+/// Set the retry configuration (their `retry_options` builder setter).
+pub fn ConnectionOptions.set_retry_options(move options: ConnectionOptions, move retry_options: RetryOptions) -> ConnectionOptions {
+    options.retry_options = retry_options
+    options
+}
+
+/// Set the ASCII headers included on every RPC (their `headers` builder setter).
+pub fn ConnectionOptions.set_headers(move options: ConnectionOptions, move headers: std.Vec<HeaderPair>) -> ConnectionOptions {
+    options.headers = headers
+    options
+}
+
+/// Set the binary headers included on every RPC (their `binary_headers` builder setter).
+pub fn ConnectionOptions.set_binary_headers(
+    move options: ConnectionOptions,
+    move binary_headers: std.Vec<BinaryHeaderPair>,
+) -> ConnectionOptions {
+    options.binary_headers = binary_headers
+    options
+}
+
+/// Set whether `get_system_info` is called on connection (their `skip_get_system_info`).
+pub fn ConnectionOptions.set_skip_get_system_info(move options: ConnectionOptions, skip: bool) -> ConnectionOptions {
+    options.skip_get_system_info = skip
+    options
+}
+
+/// Set the `client-name` header value.
+pub fn ConnectionOptions.set_client_name(move options: ConnectionOptions, move client_name: str) -> ConnectionOptions {
+    options.client_name = client_name
+    options
+}
+
+/// Set the `client-version` header value.
+pub fn ConnectionOptions.set_client_version(move options: ConnectionOptions, move client_version: str) -> ConnectionOptions {
+    options.client_version = client_version
+    options
+}
+
+/// Validate the configured headers (their `parse_ascii_headers` / `parse_binary_headers`).
+pub fn ConnectionOptions.validate_headers(o: ConnectionOptions) -> () fails { InvalidHeaderError } {
+    let i: u64 = 0
+    while i < o.headers.len() {
+        if !is_valid_ascii_metadata_key(o.headers[i].key) {
+            fail .InvalidAsciiHeaderKey { key: o.headers[i].key.clone(), message: "not a valid ASCII gRPC metadata key" }
+        }
+        if !is_valid_ascii_metadata_value(o.headers[i].value) {
+            fail .InvalidAsciiHeaderValue {
+                key: o.headers[i].key.clone(),
+                value: o.headers[i].value.clone(),
+                message: "not a valid ASCII gRPC metadata value",
+            }
+        }
+        i += 1
+    }
+    let j: u64 = 0
+    while j < o.binary_headers.len() {
+        if !is_valid_binary_metadata_key(o.binary_headers[j].key) {
+            fail .InvalidBinaryHeaderKey {
+                key: o.binary_headers[j].key.clone(),
+                message: "not a valid binary gRPC metadata key",
+            }
+        }
+        j += 1
+    }
+}
+
+/// A connection to the Temporal service.
+///
+/// Holds configuration only, never a channel — see the module docs.
+pub struct Connection {
+    /// The server to connect to, as a URL.
+    pub target: str,
+    /// A human-readable string that can identify this process.
+    pub identity: str,
+    /// An API key to use for auth.
+    pub api_key: std.Option<str>,
+    /// Limits the time allowed to establish the initial connection.
+    pub connect_timeout: std.Option<std.time.Duration>,
+    /// Retry configuration for the server client.
+    pub retry_options: RetryOptions,
+    /// HTTP headers to include on every RPC call.
+    pub headers: std.Vec<HeaderPair>,
+    /// HTTP headers to include on every RPC call as binary gRPC metadata.
+    pub binary_headers: std.Vec<BinaryHeaderPair>,
+    /// The `client-name` header value.
+    pub client_name: str,
+    /// The `client-version` header value.
+    pub client_version: str,
+    /// Transport-level compression.
+    pub grpc_compression: GrpcCompression,
+    /// Largest accepted inbound message, in bytes.
+    pub max_incoming_grpc_bytes: u64,
+    /// Largest accepted outbound message, in bytes.
+    pub max_outgoing_grpc_bytes: u64,
+    /// Inbound queue limits.
+    pub queue_max_messages: u64,
+    pub queue_max_bytes: u64,
+    /// Allow loopback / private-IP targets.
+    pub allow_private_ips: bool,
+    /// Capabilities as read from the `get_system_info` RPC call made on client connection.
+    pub capabilities: std.Option<temporal.api.workflowservice.v1.GetSystemInfoResponse_Capabilities>,
+}
+
+/// Set API key, overwriting any previous one (their `Connection::set_api_key`).
+pub fn Connection.set_api_key(move c: Connection, move api_key: std.Option<str>) -> Connection {
+    c.api_key = api_key
+    c
+}
+
+/// Set HTTP request headers overwriting previous headers (their `Connection::set_headers`).
+pub fn Connection.set_headers(move c: Connection, move headers: std.Vec<HeaderPair>) -> Connection {
+    c.headers = headers
+    c
+}
+
+/// Set the retry configuration (their `Connection::retry_options_mut`).
+pub fn Connection.set_retry_options(move c: Connection, move retry_options: RetryOptions) -> Connection {
+    c.retry_options = retry_options
+    c
+}
+
+/// Set binary HTTP request headers overwriting previous headers (their
+/// `Connection::set_binary_headers`).
+pub fn Connection.set_binary_headers(move c: Connection, move headers: std.Vec<BinaryHeaderPair>) -> Connection {
+    c.binary_headers = headers
+    c
+}
+
+/// The `grpc.ChannelConfig` this connection opens channels with.
+pub fn Connection.channel_config(c: Connection) -> grpc.ChannelConfig fails { grpc.Status } {
+    let url: http.Url = try {
+        http.parse_url(c.target)?
+    } catch {
+        http.BadUrl { .. } => fail grpc.Status.invalid_argument("invalid Temporal target URL"),
+    }
+    let cfg: grpc.ChannelConfig = grpc.ChannelConfig.cleartext_url(move url)?
+    let cfg: grpc.ChannelConfig = if c.allow_private_ips { cfg.with_private_ips() } else { cfg }
+    let cfg: grpc.ChannelConfig = match c.connect_timeout {
+        .None => cfg,
+        .Some(t) => cfg.with_connect_timeout_ms((temporalio.common.duration_nanos(t) ?? 0i64).to_u64() / 1_000_000u64),
+    }
+    let limits = grpc.EnvelopeLimits {
+        max_recv_message_bytes: c.max_incoming_grpc_bytes,
+        max_send_message_bytes: c.max_outgoing_grpc_bytes,
+    }
+    cfg.with_envelope_limits(limits)
+        .with_queue_limits(c.queue_max_messages, c.queue_max_bytes)
+        .with_default_timeout_ms(OTHER_CALL_TIMEOUT_MS)
+}
+
+/// Build the per-call metadata for one RPC.
+///
+/// Ports their `ServiceCallInterceptor::call` + `ClientHeaders::apply_to_metadata` +
+/// `namespaced_request!`: per-call metadata is applied first, then the request's namespace
+/// header, then `client-name` / `client-version` / user headers / user binary headers /
+/// `authorization`, each only when not already present.
+pub fn Connection.call_metadata(c: Connection, r#namespace: str, per_call: RpcMetadata) -> grpc.Metadata fails { grpc.Status } {
+    let m: grpc.Metadata = grpc.Metadata.new()
+
+    // Per-call metadata wins over the connection defaults, so it goes on first.
+    let i: u64 = 0
+    while i < per_call.ascii.len() {
+        if per_call.ascii[i].key != TEMPORAL_NAMESPACE_HEADER_KEY {
+            m.append(per_call.ascii[i].key, per_call.ascii[i].value)?
+        }
+        i += 1
+    }
+    let j: u64 = 0
+    while j < per_call.binary.len() {
+        m.append_bytes(per_call.binary[j].key, per_call.binary[j].value.view_of())?
+        j += 1
+    }
+
+    // Their `namespaced_request!` overwrites `temporal-namespace` with the request's namespace.
+    m.append(TEMPORAL_NAMESPACE_HEADER_KEY, r#namespace)?
+
+    if m.get(CLIENT_NAME_HEADER_KEY) is .None {
+        m.append(CLIENT_NAME_HEADER_KEY, c.client_name)?
+    }
+    if m.get(CLIENT_VERSION_HEADER_KEY) is .None {
+        m.append(CLIENT_VERSION_HEADER_KEY, c.client_version)?
+    }
+    let k: u64 = 0
+    while k < c.headers.len() {
+        // Only if not already present
+        if m.get(c.headers[k].key) is .None {
+            m.append(c.headers[k].key, c.headers[k].value)?
+        }
+        k += 1
+    }
+    let b: u64 = 0
+    while b < c.binary_headers.len() {
+        // Only if not already present
+        if m.get_bin(c.binary_headers[b].key) is .None {
+            m.append_bytes(c.binary_headers[b].key, c.binary_headers[b].value.view_of())?
+        }
+        b += 1
+    }
+    if c.api_key is .Some(key) {
+        // Only if not already present
+        if m.get(AUTHORIZATION_HEADER_KEY) is .None {
+            m.append(AUTHORIZATION_HEADER_KEY, "Bearer ${key}")?
+        }
+    }
+    m
+}
+
+/// Connect to a Temporal service (their `Connection::connect`).
+///
+/// `get_system_info` establishes server capabilities and verifies the server is responding; a
+/// server that answers `Unimplemented` for an unknown method leaves `capabilities` at `.None`.
+pub fn Connection.connect(move options: ConnectionOptions) -> Connection
+    needs { GrpcCaller, std.sys.Clock, std.sys.Random }
+    fails { ClientConnectError } {
+    try {
+        ConnectionOptions.validate_headers(options)?
+    } catch {
+        e => fail .InvalidHeaders { error: e },
+    }
+    let wants_gzip: bool = options.grpc_compression == .Gzip
+
+    let first: std.Option<Connection> = try {
+        .Some(Connection.connect_once(options.clone())?)
+    } catch {
+        ClientConnectError.SystemInfoCallError { status } => {
+            // Their gzip fallback: a server that cannot decompress answers `Unimplemented`, so
+            // retry once without transport compression.
+            if wants_gzip && status.code is .Unimplemented && mentions_compression(status.message) {
+                .None
+            } else {
+                fail ClientConnectError.SystemInfoCallError { status: status }
+            }
+        },
+        e => fail e,
+    }
+    if first is .Some(conn) { return conn }
+
+    let plain: ConnectionOptions = ConnectionOptions.with_compression(move options, .None)
+    Connection.connect_once(plain)?
+}
+
+/// Build a connection's configuration without contacting the server.
+///
+/// `Connection` is config-only, so this is everything except `capabilities`; a channel pool can
+/// be built from it before `Connection.connect` makes its `get_system_info` call.
+pub fn Connection.from_options(move options: ConnectionOptions) -> Connection {
+    Connection {
+        target: options.target.clone(),
+        identity: options.identity.clone(),
+        api_key: options.api_key.clone(),
+        connect_timeout: options.connect_timeout,
+        retry_options: options.retry_options,
+        headers: options.headers.clone(),
+        binary_headers: options.binary_headers.clone(),
+        client_name: options.client_name.clone(),
+        client_version: options.client_version.clone(),
+        grpc_compression: options.grpc_compression,
+        max_incoming_grpc_bytes: options.max_incoming_grpc_bytes,
+        max_outgoing_grpc_bytes: options.max_outgoing_grpc_bytes,
+        queue_max_messages: options.queue_max_messages,
+        queue_max_bytes: options.queue_max_bytes,
+        allow_private_ips: options.allow_private_ips,
+        capabilities: .None,
+    }
+}
+
+/// Their `Connection::connect_once`.
+priv fn Connection.connect_once(move options: ConnectionOptions) -> Connection
+    needs { GrpcCaller, std.sys.Clock, std.sys.Random }
+    fails { ClientConnectError } {
+    let conn: Connection = Connection.from_options(options.clone())
+    if options.skip_get_system_info { return conn }
+
+    let request = temporal.api.workflowservice.v1.GetSystemInfoRequest {}
+    let reply: std.Vec<u8> = try {
+        call_bytes(
+            conn,
+            "",
+            "get_system_info",
+            RpcTarget { service: WORKFLOW_SERVICE, rpc: "GetSystemInfo" },
+            temporal.api.workflowservice.v1.GetSystemInfoRequest.encode(request),
+            CallControls.normal(),
+        )?
+    } catch {
+        CallFailure { status, .. } => {
+            // A server that does not know the method still counts as connected.
+            if status.code is .Unimplemented && is_missing_method(status.message) {
+                return conn
+            }
+            fail .SystemInfoCallError { status: status }
+        },
+    }
+    let response = try {
+        temporal.api.workflowservice.v1.GetSystemInfoResponse.decode(reply.view_of(), proto.Options.standard())?
+    } catch {
+        proto.Error { .. } => fail .SystemInfoCallError { status: grpc.Status.internal("invalid get_system_info response") },
+    }
+    conn.capabilities = response.capabilities
+    conn
+}
+
+/// Their `msg.contains("decompress") || msg.contains("grpc-encoding") || msg.contains("compressor")`
+/// on the lowercased message.
+priv fn mentions_compression(message: str) -> bool {
+    let lower: str = std.text.ascii_lower_str(message)
+    lower.contains("decompress") || lower.contains("grpc-encoding") || lower.contains("compressor")
+}
+
+/// Their `get_system_info` "missing method" fallback test.
+pub fn is_missing_method(message: str) -> bool {
+    let lower: str = std.text.ascii_lower_str(message)
+    lower.contains("unknown method")
+        || lower.contains("unknown service")
+        || lower.contains("method not found")
+        || (lower.contains("getsysteminfo") && (lower.contains("is unimplemented") || lower.contains("not implement")))
+}
+
+/// The channel pool: one `grpc.Channel` per concurrent call lane.
+///
+/// A call checks one out, runs, and returns it; a channel whose sticky `failure()` is
+/// `.Some(_)` is discarded instead of returned, so the next checkout opens a fresh one
+/// (docs/grpc-spike.md §5).
+pub shareable service ChannelPool {
+    fn checkout() -> grpc.Channel fails { grpc.Status };
+    fn checkin(move ch: grpc.Channel);
+}
+
+/// Close every channel left in a free list.
+priv fn close_channels(move channels: std.Vec<grpc.Channel>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
+    for ch in move channels {
+        grpc.Channel.close(move ch)
+    }
+}
+
+/// Release a channel free list, closing whatever it still holds.
+///
+/// `Shared<Mutex<T>>` over linear `T` needs an explicit `defer` helper calling
+/// `Shared.release_mutex_with`, which consumes `T` on the last release.
+priv fn close_free_list(move free: std.sync.Shared<std.sync.Mutex<std.Vec<grpc.Channel>>>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
+    std.sync.Shared.release_mutex_with(move free) { move channels => close_channels(move channels) }
+}
+
+/// The live channel pool for one connection.
+pub layer ChannelPool.Live(move conn: Connection): ChannelPool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, tls.Tls } {
+    let free: std.sync.Shared<std.sync.Mutex<std.Vec<grpc.Channel>>> =
+        std.sync.Shared.new_mutex(std.Vec.new_linear<grpc.Channel>())
+    defer close_free_list(move free)
+
+    fn checkout() -> grpc.Channel fails { grpc.Status } {
+        let reused: std.Option<grpc.Channel> = std.sync.Shared.with_mutex(free, { mut v => {
+            let taken: std.Option<grpc.Channel> = try {
+                let ch: grpc.Channel = v.pop_linear()?
+                std.Option<grpc.Channel>.Some(ch)
+            } catch {
+                std.NotFound => std.Option<grpc.Channel>.None,
+            }
+            taken
+        } })
+        match move reused {
+            .Some(ch) => ch,
+            .None => grpc.Channel.open(Connection.channel_config(conn)?)?,
+        }
+    }
+
+    fn checkin(move ch: grpc.Channel) {
+        if grpc.Channel.failure(ch) is .Some(_) {
+            // Transport death: the failure is sticky, so this channel can never be reused.
+            grpc.Channel.close(move ch)
+        } else {
+            let _ = std.sync.Shared.with_mutex(free, { mut v => { v.push_linear(move ch) } })
+        }
+    }
+}
+
+/// The network call layer: checks a channel out of the pool, runs one unary RPC on it, and
+/// returns it (or discards it).
+///
+/// The stream is opened and the body sent before the response is awaited, so a failure before
+/// the body is on the wire is reported as `CallFailureKind.Unsent` — the server cannot have run
+/// that request (their `is_unsent_request`).
+pub layer GrpcCaller.Network: GrpcCaller
+    needs { ChannelPool, std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
+    fn call(req: GrpcRequest) -> GrpcSuccessResponse fails { CallFailure } {
+        let ch: grpc.Channel = try {
+            ChannelPool.checkout()?
+        } catch {
+            // A cold `Channel.open` failure is `Unavailable` and retryable by code.
+            st => fail CallFailure.plain(st),
+        }
+
+        let path: str = "/${req.service}/${req.rpc}"
+        let opts: grpc.CallOptions = grpc.CallOptions.default()
+            .with_metadata(req.metadata.clone())
+            .with_timeout_ms(req.timeout_ms)
+            .with_compression(req.compression)
+
+        let sent: bool = false
+        let outcome: AttemptOutcome = try {
+            let pair = grpc.Channel.open_call(mut ch, path, move opts, .Open)?
+            grpc.Channel.send_last(mut ch, pair.0, req.proto.view_of())?
+            sent = true
+            let rx: grpc.CallReceiver = pair.1
+            let first: std.Option<std.Vec<u8>> = grpc.Channel.recv(mut ch, rx)?
+            let .Some(payload) = first else {
+                fail grpc.Status.internal("unary RPC returned no message")
+            }
+            if grpc.Channel.recv(mut ch, rx)? is .Some(_) {
+                fail grpc.Status.internal("unary RPC returned more than one message")
+            }
+            let headers: grpc.Metadata = grpc.Channel.headers(ch, rx) ?? grpc.Metadata.new()
+            grpc.Channel.release(mut ch, rx)
+            AttemptOutcome.Ok { response: GrpcSuccessResponse { headers: headers, proto: payload } }
+        } catch {
+            st => AttemptOutcome.Failed {
+                status: st,
+                kind: if !sent {
+                    .Unsent
+                } else if grpc.Channel.failure(ch) is .Some(_) {
+                    .Transport
+                } else {
+                    .Plain
+                },
+            },
+        }
+        ChannelPool.checkin(move ch)
+
+        match move outcome {
+            .Ok { response } => response,
+            .Failed { status, kind } => fail CallFailure { status: status, kind: kind },
+        }
+    }
+}
+
+/// The outcome of one network call attempt.
+pub enum AttemptOutcome {
+    Ok { response: GrpcSuccessResponse },
+    Failed { status: grpc.Status, kind: CallFailureKind },
+}

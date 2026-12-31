@@ -1,0 +1,619 @@
+namespace temporalio.client
+
+// Tests for `WorkflowHandle`: the `get_result` history long-poll loop, close-event matching,
+// signal / query / describe request shapes and history pagination.
+//
+// Parity oracle: temporalio/sdk-rust `crates/client/src/workflow_handle.rs`
+// (`get_result_raw` at :625-750, `signal` at :756, `query` at :847, `fetch_history_for_run` at
+// :1323) @ 5aee6c9.
+
+fn wh_connection() -> Connection {
+    Connection {
+        target: "http://127.0.0.1:7233",
+        identity: "blood-test",
+        api_key: .None,
+        connect_timeout: .None,
+        retry_options: RetryOptions {
+            initial_interval: std.time.millis(1),
+            randomization_factor: 0.0,
+            multiplier: 1.1,
+            max_interval: std.time.millis(2),
+            max_elapsed_time: .None,
+            max_retries: 10u64,
+        },
+        headers: [],
+        binary_headers: [],
+        client_name: "cute-kitty",
+        client_version: "0.1.0",
+        grpc_compression: .None,
+        max_incoming_grpc_bytes: 4_194_304u64,
+        max_outgoing_grpc_bytes: 4_194_304u64,
+        queue_max_messages: 64u64,
+        queue_max_bytes: 8_388_608u64,
+        allow_private_ips: true,
+        capabilities: .None,
+    }
+}
+
+fn wh_handle(move run_id: str) -> WorkflowHandle {
+    WorkflowHandle.new(
+        Client.new(wh_connection(), ClientOptions.new("default")),
+        WorkflowExecutionInfo.new("default", "wf-1", .Some(run_id.clone()), .Some(run_id)),
+    )
+}
+
+fn wh_history_reply(
+    move events: std.Vec<temporal.api.history.v1.HistoryEvent>,
+    move next_page_token: std.Vec<u8>,
+) -> std.Vec<u8> {
+    temporal.api.workflowservice.v1.GetWorkflowExecutionHistoryResponse.encode(
+        temporal.api.workflowservice.v1.GetWorkflowExecutionHistoryResponse {
+            history: .Some(temporal.api.history.v1.History { events: events }),
+            next_page_token: next_page_token,
+        },
+    )
+}
+
+fn wh_completed(move result: temporal.api.common.v1.Payloads, move new_execution_run_id: str) -> temporal.api.history.v1.HistoryEvent {
+    temporal.api.history.v1.HistoryEvent {
+        event_id: 5,
+        event_type: .WorkflowExecutionCompleted,
+        attributes: .Some(.WorkflowExecutionCompletedEventAttributes(
+            temporal.api.history.v1.WorkflowExecutionCompletedEventAttributes {
+                result: .Some(result),
+                new_execution_run_id: new_execution_run_id,
+            },
+        )),
+    }
+}
+
+fn wh_started() -> temporal.api.history.v1.HistoryEvent {
+    temporal.api.history.v1.HistoryEvent {
+        event_id: 1,
+        event_type: .WorkflowExecutionStarted,
+        attributes: .Some(.WorkflowExecutionStartedEventAttributes(
+            temporal.api.history.v1.WorkflowExecutionStartedEventAttributes {
+                workflow_id: "wf-1",
+                original_execution_run_id: "run-1",
+            },
+        )),
+    }
+}
+
+fn wh_script(move steps: std.Vec<ScriptStep>) -> std.sync.Shared<std.sync.Mutex<Script>> {
+    std.sync.Shared.new_mutex(Script.empty().with("GetWorkflowExecutionHistory", move steps))
+}
+
+fn wh_calls(state: std.sync.Shared<std.sync.Mutex<Script>>) -> u64 {
+    std.sync.Shared.with_mutex(state, { mut s => { Script.calls(s, "GetWorkflowExecutionHistory") } })
+}
+
+fn wh_requests(state: std.sync.Shared<std.sync.Mutex<Script>>) -> std.Vec<GrpcRequest> {
+    std.sync.Shared.with_mutex(state, { mut s => { Script.requests(s) } })
+}
+
+test "get_result_returns_the_completed_payload" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let payloads = temporal.api.common.v1.Payloads {
+            payloads: [temporalio.common.to_json_payload("Hello, Temporal!")],
+        }
+        let steps: std.Vec<ScriptStep> = [
+            ScriptStep.Reply { proto: wh_history_reply([wh_started(), wh_completed(payloads, "")], []) },
+        ]
+        let state = wh_script(steps)
+        defer std.sync.Shared.release_mutex(move state)
+
+        provide { GrpcCaller.Scripted(state) } {
+            let result = WorkflowHandle.get_result(wh_handle("run-1"), WorkflowGetResultOptions.default())?
+            let value = temporalio.common.RawValue.to_json<str>(move result)?
+            assert value == "Hello, Temporal!"
+        }
+        assert wh_calls(state) == 1u64
+
+        // The request long-polls for the close event and skips archival.
+        let seen = wh_requests(state)
+        assert seen.len() == 1
+        assert seen[0].rpc == "GetWorkflowExecutionHistory"
+        assert seen[0].timeout_ms == LONG_POLL_TIMEOUT_MS
+        let request = temporal.api.workflowservice.v1.GetWorkflowExecutionHistoryRequest.decode(
+            seen[0].proto.view_of(),
+            proto.Options.standard(),
+        )?
+        assert request.wait_new_event
+        assert request.skip_archival
+        assert request.history_event_filter_type == .CloseEvent
+        assert request.r#namespace == "default"
+        if request.execution is .Some(execution) {
+            assert execution.workflow_id == "wf-1"
+            assert execution.run_id == "run-1"
+        } else {
+            assert false
+        }
+    }
+}
+
+test "get_result_reports_a_failed_workflow" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let failure = temporal.api.failure.v1.Failure {
+            message: "workflow blew up",
+            stack_trace: "at main",
+            failure_info: .Some(.ApplicationFailureInfo(temporal.api.failure.v1.ApplicationFailureInfo {
+                r#type: "Boom",
+                non_retryable: true,
+            })),
+        }
+        let event = temporal.api.history.v1.HistoryEvent {
+            event_id: 5,
+            event_type: .WorkflowExecutionFailed,
+            attributes: .Some(.WorkflowExecutionFailedEventAttributes(
+                temporal.api.history.v1.WorkflowExecutionFailedEventAttributes { failure: .Some(failure) },
+            )),
+        }
+        let steps: std.Vec<ScriptStep> = [ScriptStep.Reply { proto: wh_history_reply([event], []) }]
+        let state = wh_script(steps)
+        defer std.sync.Shared.release_mutex(move state)
+
+        provide { GrpcCaller.Scripted(state) } {
+            let outcome: std.Result<temporalio.common.RawValue, WorkflowGetResultError> = try {
+                WorkflowHandle.get_result(wh_handle("run-1"), WorkflowGetResultOptions.default())?
+            }
+            if outcome is .Err(.Failed { error }) {
+                assert temporalio.common.IncomingError.message(error) == "workflow blew up"
+                assert temporalio.common.IncomingError.application_type_name(error) == "Boom"
+                assert temporalio.common.IncomingError.is_non_retryable(error)
+            } else {
+                assert false
+            }
+        }
+    }
+}
+
+test "get_result_reports_cancelled_terminated_and_timed_out" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let cancelled = temporal.api.history.v1.HistoryEvent {
+            event_id: 5,
+            event_type: .WorkflowExecutionCanceled,
+            attributes: .Some(.WorkflowExecutionCanceledEventAttributes(
+                temporal.api.history.v1.WorkflowExecutionCanceledEventAttributes {
+                    details: .Some(temporal.api.common.v1.Payloads {
+                        payloads: [temporalio.common.to_json_payload("why")],
+                    }),
+                },
+            )),
+        }
+        let terminated = temporal.api.history.v1.HistoryEvent {
+            event_id: 5,
+            event_type: .WorkflowExecutionTerminated,
+            attributes: .Some(.WorkflowExecutionTerminatedEventAttributes(
+                temporal.api.history.v1.WorkflowExecutionTerminatedEventAttributes {
+                    reason: "because",
+                    details: .Some(temporal.api.common.v1.Payloads {
+                        payloads: [temporalio.common.to_json_payload("details")],
+                    }),
+                },
+            )),
+        }
+        let timed_out = temporal.api.history.v1.HistoryEvent {
+            event_id: 5,
+            event_type: .WorkflowExecutionTimedOut,
+            attributes: .Some(.WorkflowExecutionTimedOutEventAttributes(
+                temporal.api.history.v1.WorkflowExecutionTimedOutEventAttributes {},
+            )),
+        }
+
+        let events: std.Vec<temporal.api.history.v1.HistoryEvent> = [cancelled, terminated, timed_out]
+        for event in events {
+            let owned: temporal.api.history.v1.HistoryEvent = event.clone()
+            let steps: std.Vec<ScriptStep> = [ScriptStep.Reply { proto: wh_history_reply([owned], []) }]
+            let state = wh_script(steps)
+            defer std.sync.Shared.release_mutex(move state)
+
+            provide { GrpcCaller.Scripted(state) } {
+                let outcome: std.Result<temporalio.common.RawValue, WorkflowGetResultError> = try {
+                    WorkflowHandle.get_result(wh_handle("run-1"), WorkflowGetResultOptions.default())?
+                }
+                match outcome {
+                    .Err(.Cancelled { details }) => {
+                        assert WorkflowResultDetails.raw(details).len() == 1
+                        assert WorkflowGetResultError.is_workflow_outcome(.Cancelled { details: details })
+                    },
+                    .Err(.Terminated { details }) => {
+                        assert WorkflowResultDetails.raw(details).len() == 1
+                    },
+                    .Err(.TimedOut) => assert true,
+                    _ => assert false,
+                }
+            }
+        }
+    }
+}
+
+test "get_result_follows_continue_as_new_when_asked" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let continued = temporal.api.history.v1.HistoryEvent {
+            event_id: 5,
+            event_type: .WorkflowExecutionContinuedAsNew,
+            attributes: .Some(.WorkflowExecutionContinuedAsNewEventAttributes(
+                temporal.api.history.v1.WorkflowExecutionContinuedAsNewEventAttributes {
+                    new_execution_run_id: "run-2",
+                },
+            )),
+        }
+        let payloads = temporal.api.common.v1.Payloads {
+            payloads: [temporalio.common.to_json_payload("second run")],
+        }
+        let steps: std.Vec<ScriptStep> = [
+            ScriptStep.Reply { proto: wh_history_reply([continued], []) },
+            ScriptStep.Reply { proto: wh_history_reply([wh_completed(payloads, "")], []) },
+        ]
+        let state = wh_script(steps)
+        defer std.sync.Shared.release_mutex(move state)
+
+        provide { GrpcCaller.Scripted(state) } {
+            let result = WorkflowHandle.get_result(wh_handle("run-1"), WorkflowGetResultOptions.default())?
+            let value = temporalio.common.RawValue.to_json<str>(move result)?
+            assert value == "second run"
+        }
+        assert wh_calls(state) == 2u64
+
+        // The second fetch targets the new run.
+        let seen = wh_requests(state)
+        let second = temporal.api.workflowservice.v1.GetWorkflowExecutionHistoryRequest.decode(
+            seen[1].proto.view_of(),
+            proto.Options.standard(),
+        )?
+        if second.execution is .Some(execution) {
+            assert execution.run_id == "run-2"
+        } else {
+            assert false
+        }
+    }
+}
+
+test "get_result_reports_continued_as_new_when_not_following" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let continued = temporal.api.history.v1.HistoryEvent {
+            event_id: 5,
+            event_type: .WorkflowExecutionContinuedAsNew,
+            attributes: .Some(.WorkflowExecutionContinuedAsNewEventAttributes(
+                temporal.api.history.v1.WorkflowExecutionContinuedAsNewEventAttributes {
+                    new_execution_run_id: "run-2",
+                },
+            )),
+        }
+        let steps: std.Vec<ScriptStep> = [ScriptStep.Reply { proto: wh_history_reply([continued], []) }]
+        let state = wh_script(steps)
+        defer std.sync.Shared.release_mutex(move state)
+
+        let opts = WorkflowGetResultOptions { follow_runs: false, rpc_options: RpcOptions.default() }
+        provide { GrpcCaller.Scripted(state) } {
+            let outcome: std.Result<temporalio.common.RawValue, WorkflowGetResultError> = try {
+                WorkflowHandle.get_result(wh_handle("run-1"), opts)?
+            }
+            if outcome is .Err(.ContinuedAsNew) {
+                assert true
+            } else {
+                assert false
+            }
+        }
+        assert wh_calls(state) == 1u64
+    }
+}
+
+test "get_result_polls_again_when_the_long_poll_returns_nothing" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let payloads = temporal.api.common.v1.Payloads {
+            payloads: [temporalio.common.to_json_payload("eventually")],
+        }
+        let steps: std.Vec<ScriptStep> = [
+            ScriptStep.Reply { proto: wh_history_reply([], []) },
+            ScriptStep.Reply { proto: wh_history_reply([wh_completed(payloads, "")], []) },
+        ]
+        let state = wh_script(steps)
+        defer std.sync.Shared.release_mutex(move state)
+
+        provide { GrpcCaller.Scripted(state) } {
+            let result = WorkflowHandle.get_result(wh_handle("run-1"), WorkflowGetResultOptions.default())?
+            let value = temporalio.common.RawValue.to_json<str>(move result)?
+            assert value == "eventually"
+        }
+        assert wh_calls(state) == 2u64
+    }
+}
+
+test "get_result_follows_a_completed_event_with_a_new_run_id" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let first = temporal.api.common.v1.Payloads {
+            payloads: [temporalio.common.to_json_payload("first")],
+        }
+        let second = temporal.api.common.v1.Payloads {
+            payloads: [temporalio.common.to_json_payload("second")],
+        }
+        let steps: std.Vec<ScriptStep> = [
+            ScriptStep.Reply { proto: wh_history_reply([wh_completed(first, "run-2")], []) },
+            ScriptStep.Reply { proto: wh_history_reply([wh_completed(second, "")], []) },
+        ]
+        let state = wh_script(steps)
+        defer std.sync.Shared.release_mutex(move state)
+
+        provide { GrpcCaller.Scripted(state) } {
+            let result = WorkflowHandle.get_result(wh_handle("run-1"), WorkflowGetResultOptions.default())?
+            let value = temporalio.common.RawValue.to_json<str>(move result)?
+            assert value == "second"
+        }
+        assert wh_calls(state) == 2u64
+    }
+}
+
+test "get_result_rejects_an_event_that_is_not_a_close_event" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let steps: std.Vec<ScriptStep> = [ScriptStep.Reply { proto: wh_history_reply([wh_started()], []) }]
+        let state = wh_script(steps)
+        defer std.sync.Shared.release_mutex(move state)
+
+        provide { GrpcCaller.Scripted(state) } {
+            let outcome: std.Result<temporalio.common.RawValue, WorkflowGetResultError> = try {
+                WorkflowHandle.get_result(wh_handle("run-1"), WorkflowGetResultOptions.default())?
+            }
+            if outcome is .Err(.Other { message }) {
+                assert message.contains("CloseEvent")
+            } else {
+                assert false
+            }
+        }
+    }
+}
+
+test "fetch_history_follows_pages" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let page1 = temporal.api.history.v1.HistoryEvent {
+            event_id: 1,
+            event_type: .WorkflowExecutionStarted,
+            attributes: .Some(.WorkflowExecutionStartedEventAttributes(
+                temporal.api.history.v1.WorkflowExecutionStartedEventAttributes {
+                    workflow_id: "wf-1",
+                },
+            )),
+        }
+        let page2 = temporal.api.history.v1.HistoryEvent {
+            event_id: 2,
+            event_type: .WorkflowTaskScheduled,
+        }
+        let steps: std.Vec<ScriptStep> = [
+            ScriptStep.Reply { proto: wh_history_reply([page1], [7u8]) },
+            ScriptStep.Reply { proto: wh_history_reply([page2], []) },
+        ]
+        let state = wh_script(steps)
+        defer std.sync.Shared.release_mutex(move state)
+
+        provide { GrpcCaller.Scripted(state) } {
+            let history = WorkflowHandle.fetch_history(wh_handle("run-1"), WorkflowFetchHistoryOptions.default())?
+            assert WorkflowHistory.into_events(move history).len() == 2
+        }
+        assert wh_calls(state) == 2u64
+
+        // The second request carries the first page's token, and neither long-polls.
+        let seen = wh_requests(state)
+        let second = temporal.api.workflowservice.v1.GetWorkflowExecutionHistoryRequest.decode(
+            seen[1].proto.view_of(),
+            proto.Options.standard(),
+        )?
+        assert second.next_page_token == [7u8]
+        assert !second.wait_new_event
+        assert seen[0].timeout_ms == OTHER_CALL_TIMEOUT_MS
+    }
+}
+
+test "signal_builds_the_expected_request" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let reply = temporal.api.workflowservice.v1.SignalWorkflowExecutionResponse.encode(
+            temporal.api.workflowservice.v1.SignalWorkflowExecutionResponse {},
+        )
+        let steps: std.Vec<ScriptStep> = [ScriptStep.Reply { proto: reply }]
+        let state = std.sync.Shared.new_mutex(Script.empty().with("SignalWorkflowExecution", steps))
+        defer std.sync.Shared.release_mutex(move state)
+
+        provide { GrpcCaller.Scripted(state) } {
+            let input = temporalio.common.RawValue.from_json("hi")
+            WorkflowHandle.signal(
+                wh_handle("run-1"),
+                UntypedSignal.new("greet"),
+                input,
+                WorkflowSignalOptions.default(),
+            )?
+        }
+
+        let seen = std.sync.Shared.with_mutex(state, { mut s => { Script.requests(s) } })
+        assert seen.len() == 1
+        let request = temporal.api.workflowservice.v1.SignalWorkflowExecutionRequest.decode(
+            seen[0].proto.view_of(),
+            proto.Options.standard(),
+        )?
+        assert request.r#namespace == "default"
+        assert request.signal_name == "greet"
+        assert request.identity == "blood-test"
+        assert request.request_id.len() == 36
+        if request.workflow_execution is .Some(execution) {
+            assert execution.workflow_id == "wf-1"
+            assert execution.run_id == "run-1"
+        } else {
+            assert false
+        }
+        if request.input is .Some(input) {
+            assert input.payloads.len() == 1
+            assert temporalio.common.is_json_payload(input.payloads[0])
+        } else {
+            assert false
+        }
+    }
+}
+
+test "query_returns_the_result_payloads_and_reports_rejection" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let reply = temporal.api.workflowservice.v1.QueryWorkflowResponse.encode(
+            temporal.api.workflowservice.v1.QueryWorkflowResponse {
+                query_result: .Some(temporal.api.common.v1.Payloads {
+                    payloads: [temporalio.common.to_json_payload("answer")],
+                }),
+            },
+        )
+        let steps: std.Vec<ScriptStep> = [ScriptStep.Reply { proto: reply }]
+        let state = std.sync.Shared.new_mutex(Script.empty().with("QueryWorkflow", steps))
+        defer std.sync.Shared.release_mutex(move state)
+
+        provide { GrpcCaller.Scripted(state) } {
+            let input = temporalio.common.RawValue.from_json("q")
+            let result = WorkflowHandle.query(
+                wh_handle("run-1"),
+                UntypedQuery.new("state"),
+                input,
+                WorkflowQueryOptions.default(),
+            )?
+            let value = temporalio.common.RawValue.to_json<str>(move result)?
+            assert value == "answer"
+        }
+
+        let seen = std.sync.Shared.with_mutex(state, { mut s => { Script.requests(s) } })
+        let request = temporal.api.workflowservice.v1.QueryWorkflowRequest.decode(
+            seen[0].proto.view_of(),
+            proto.Options.standard(),
+        )?
+        if request.query is .Some(query) {
+            assert query.query_type == "state"
+        } else {
+            assert false
+        }
+        assert request.query_reject_condition == .None
+    }
+}
+
+test "query_reports_a_rejected_query" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let reply = temporal.api.workflowservice.v1.QueryWorkflowResponse.encode(
+            temporal.api.workflowservice.v1.QueryWorkflowResponse {
+                query_rejected: .Some(temporal.api.query.v1.QueryRejected { status: .Completed }),
+            },
+        )
+        let steps: std.Vec<ScriptStep> = [ScriptStep.Reply { proto: reply }]
+        let state = std.sync.Shared.new_mutex(Script.empty().with("QueryWorkflow", steps))
+        defer std.sync.Shared.release_mutex(move state)
+
+        provide { GrpcCaller.Scripted(state) } {
+            let input = temporalio.common.RawValue.from_json("q")
+            let outcome: std.Result<temporalio.common.RawValue, WorkflowQueryError> = try {
+                WorkflowHandle.query(
+                    wh_handle("run-1"),
+                    UntypedQuery.new("state"),
+                    input,
+                    WorkflowQueryOptions.default(),
+                )?
+            }
+            if outcome is .Err(.Rejected { status }) {
+                if status is .Some(s) {
+                    assert s == .Completed
+                } else {
+                    assert false
+                }
+            } else {
+                assert false
+            }
+        }
+    }
+}
+
+test "describe_exposes_the_raw_response_and_history_length" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let reply = temporal.api.workflowservice.v1.DescribeWorkflowExecutionResponse.encode(
+            temporal.api.workflowservice.v1.DescribeWorkflowExecutionResponse {
+                workflow_execution_info: .Some(temporal.api.workflow.v1.WorkflowExecutionInfo {
+                    execution: .Some(temporal.api.common.v1.WorkflowExecution { workflow_id: "wf-1", run_id: "run-1" }),
+                    r#type: .Some(temporal.api.common.v1.WorkflowType { name: "Greet" }),
+                    status: .Running,
+                    history_length: 12,
+                    task_queue: "tq",
+                }),
+            },
+        )
+        let steps: std.Vec<ScriptStep> = [ScriptStep.Reply { proto: reply }]
+        let state = std.sync.Shared.new_mutex(Script.empty().with("DescribeWorkflowExecution", steps))
+        defer std.sync.Shared.release_mutex(move state)
+
+        provide { GrpcCaller.Scripted(state) } {
+            let description = WorkflowHandle.describe(wh_handle("run-1"), WorkflowDescribeOptions.default())?
+            assert WorkflowExecutionDescription.history_length(description) == 12u64
+            let raw = WorkflowExecutionDescription.into_raw(move description)
+            if raw.workflow_execution_info is .Some(info) {
+                assert info.status == .Running
+                assert info.task_queue == "tq"
+                if info.r#type is .Some(t) {
+                    assert t.name == "Greet"
+                } else {
+                    assert false
+                }
+            } else {
+                assert false
+            }
+        }
+    }
+}
+
+test "start_workflow_builds_the_start_request" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let reply = temporal.api.workflowservice.v1.StartWorkflowExecutionResponse.encode(
+            temporal.api.workflowservice.v1.StartWorkflowExecutionResponse { run_id: "run-9" },
+        )
+        let steps: std.Vec<ScriptStep> = [ScriptStep.Reply { proto: reply }]
+        let state = std.sync.Shared.new_mutex(Script.empty().with("StartWorkflowExecution", steps))
+        defer std.sync.Shared.release_mutex(move state)
+
+        let options = WorkflowStartOptions.new("hello-world", "hello-world-workflow-id")
+        let options = WorkflowStartOptions.with_execution_timeout(move options, .Some(std.time.seconds(30)))
+
+        provide { GrpcCaller.Scripted(state) } {
+            let handle = Client.start_workflow(
+                Client.new(wh_connection(), ClientOptions.new("default")),
+                UntypedWorkflow.new("HelloWorldWorkflow"),
+                temporalio.common.RawValue.from_json("Temporal"),
+                move options,
+            )?
+            if WorkflowHandle.run_id(handle) is .Some(run_id) {
+                assert run_id == "run-9"
+            } else {
+                assert false
+            }
+        }
+
+        let seen = std.sync.Shared.with_mutex(state, { mut s => { Script.requests(s) } })
+        let request = temporal.api.workflowservice.v1.StartWorkflowExecutionRequest.decode(
+            seen[0].proto.view_of(),
+            proto.Options.standard(),
+        )?
+        assert request.r#namespace == "default"
+        assert request.workflow_id == "hello-world-workflow-id"
+        assert request.identity == "blood-test"
+        assert request.request_id.len() == 36
+        if request.workflow_type is .Some(t) {
+            assert t.name == "HelloWorldWorkflow"
+        } else {
+            assert false
+        }
+        if request.task_queue is .Some(tq) {
+            assert tq.name == "hello-world"
+            assert tq.kind == .Unspecified
+        } else {
+            assert false
+        }
+        if request.input is .Some(input) {
+            assert input.payloads.len() == 1
+            assert temporalio.common.is_json_payload(input.payloads[0])
+        } else {
+            assert false
+        }
+        if request.workflow_execution_timeout is .Some(d) {
+            assert d.seconds == 30
+            assert d.nanos == 0
+        } else {
+            assert false
+        }
+    }
+}

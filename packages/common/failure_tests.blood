@@ -1,0 +1,206 @@
+namespace temporalio.common
+
+// Tests for `failure.blood` — the minimal `Failure` -> `IncomingError` decode.
+//
+// Parity oracle: temporalio/sdk-rust
+// `crates/common-wasm/src/data_converters/failure_converter.rs` (`decode_failure`) @ 5aee6c9.
+
+fn app_failure(move type_name: str, non_retryable: bool, move message: str) -> temporal.api.failure.v1.Failure {
+    temporal.api.failure.v1.Failure {
+        message: message,
+        source: "GoSDK",
+        stack_trace: "at main",
+        failure_info: .Some(.ApplicationFailureInfo(temporal.api.failure.v1.ApplicationFailureInfo {
+            r#type: type_name,
+            non_retryable: non_retryable,
+            details: .Some(temporal.api.common.v1.Payloads {
+                payloads: [to_json_payload("detail")],
+            }),
+        })),
+    }
+}
+
+test "a missing failure_info decodes as an application failure" {
+    // Their `Some(FailureInfo::ApplicationFailureInfo(_)) | None => IncomingError::Application`.
+    let err = to_incoming_error(temporal.api.failure.v1.Failure { message: "boom" })
+    assert IncomingError.message(err) == "boom"
+    assert IncomingError.application_type_name(err) == ""
+    assert !IncomingError.is_non_retryable(err)
+    if IncomingError.timeout_type(err) is .None {
+        assert true
+    } else {
+        assert false
+    }
+}
+
+test "an application failure keeps its type, retryability and details" {
+    let err = to_incoming_error(app_failure("InvalidInput", true, "bad input"))
+    assert IncomingError.message(err) == "bad input"
+    assert IncomingError.stack_trace(err) == "at main"
+    assert IncomingError.source(err) == "GoSDK"
+    assert IncomingError.application_type_name(err) == "InvalidInput"
+    assert IncomingError.is_non_retryable(err)
+
+    let details = IncomingError.application_details(err)
+    assert details.len() == 1
+    assert is_json_payload(details[0])
+
+    // The original proto is retained (their `IncomingError::failure`).
+    let raw: view temporal.api.failure.v1.Failure = IncomingError.failure(err)
+    assert raw.message == "bad input"
+    if raw.failure_info is .Some(.ApplicationFailureInfo(app)) {
+        assert app.r#type == "InvalidInput"
+    } else {
+        assert false
+    }
+}
+
+test "a timeout failure decodes to Timeout with its timeout type" {
+    let err = to_incoming_error(temporal.api.failure.v1.Failure {
+        message: "timed out",
+        failure_info: .Some(.TimeoutFailureInfo(temporal.api.failure.v1.TimeoutFailureInfo {
+            timeout_type: .StartToClose,
+        })),
+    })
+    if IncomingError.timeout_type(err) is .Some(t) {
+        assert t == .StartToClose
+    } else {
+        assert false
+    }
+}
+
+test "a cancelled failure decodes to Cancelled with its details" {
+    let err = to_incoming_error(temporal.api.failure.v1.Failure {
+        message: "cancelled",
+        failure_info: .Some(.CanceledFailureInfo(temporal.api.failure.v1.CanceledFailureInfo {
+            details: .Some(temporal.api.common.v1.Payloads { payloads: [to_json_payload("why")] }),
+            identity: "me",
+        })),
+    })
+    assert IncomingError.cancelled_details(err).len() == 1
+    if err is .Cancelled(v) {
+        assert v.identity == "me"
+    } else {
+        assert false
+    }
+}
+
+test "the cause chain is decoded recursively" {
+    let err = to_incoming_error(temporal.api.failure.v1.Failure {
+        message: "outer",
+        failure_info: .Some(.ApplicationFailureInfo(temporal.api.failure.v1.ApplicationFailureInfo {
+            r#type: "Outer",
+        })),
+        cause: .Some(std.Box.new(app_failure("Inner", false, "inner"))),
+    })
+    assert IncomingError.message(err) == "outer"
+
+    if err is .Application(v) {
+        if v.detail.cause is .Some(inner) {
+            assert IncomingError.message(std.Box.view(inner)) == "inner"
+            assert IncomingError.application_type_name(std.Box.view(inner)) == "Inner"
+        } else {
+            assert false
+        }
+    } else {
+        assert false
+    }
+}
+
+test "the remaining failure_info variants map to their own IncomingError variants" {
+    let terminated = to_incoming_error(temporal.api.failure.v1.Failure {
+        failure_info: .Some(.TerminatedFailureInfo(temporal.api.failure.v1.TerminatedFailureInfo { identity: "x" })),
+    })
+    if terminated is .Terminated(_) {
+        assert true
+    } else {
+        assert false
+    }
+
+    let server = to_incoming_error(temporal.api.failure.v1.Failure {
+        failure_info: .Some(.ServerFailureInfo(temporal.api.failure.v1.ServerFailureInfo { non_retryable: true })),
+    })
+    if server is .Server(v) {
+        assert v.non_retryable
+        assert IncomingError.is_non_retryable(server)
+    } else {
+        assert false
+    }
+
+    let activity = to_incoming_error(temporal.api.failure.v1.Failure {
+        failure_info: .Some(.ActivityFailureInfo(temporal.api.failure.v1.ActivityFailureInfo {
+            activity_id: "act-1",
+            scheduled_event_id: 5,
+            started_event_id: 6,
+            activity_type: .Some(temporal.api.common.v1.ActivityType { name: "Greet" }),
+        })),
+    })
+    if activity is .Activity(v) {
+        assert v.activity_id == "act-1"
+        assert v.activity_type == "Greet"
+        assert v.scheduled_event_id == 5
+        assert v.started_event_id == 6
+    } else {
+        assert false
+    }
+
+    let child = to_incoming_error(temporal.api.failure.v1.Failure {
+        failure_info: .Some(.ChildWorkflowExecutionFailureInfo(
+            temporal.api.failure.v1.ChildWorkflowExecutionFailureInfo {
+                r#namespace: "ns",
+                workflow_execution: .Some(temporal.api.common.v1.WorkflowExecution { workflow_id: "wf", run_id: "run" }),
+                workflow_type: .Some(temporal.api.common.v1.WorkflowType { name: "Child" }),
+                initiated_event_id: 7,
+                started_event_id: 8,
+            },
+        )),
+    })
+    if child is .ChildWorkflowExecution(v) {
+        assert v.r#namespace == "ns"
+        assert v.workflow_id == "wf"
+        assert v.run_id == "run"
+        assert v.workflow_type == "Child"
+    } else {
+        assert false
+    }
+
+    let nexus = to_incoming_error(temporal.api.failure.v1.Failure {
+        failure_info: .Some(.NexusOperationExecutionFailureInfo(
+            temporal.api.failure.v1.NexusOperationFailureInfo {
+                endpoint: "ep",
+                r#service: "svc",
+                operation: "op",
+                operation_id: "oid",
+                scheduled_event_id: 9,
+            },
+        )),
+    })
+    if nexus is .NexusOperationExecution(v) {
+        assert v.endpoint == "ep"
+        assert v.r#service == "svc"
+        assert v.operation == "op"
+        assert v.operation_id == "oid"
+    } else {
+        assert false
+    }
+
+    let handler = to_incoming_error(temporal.api.failure.v1.Failure {
+        failure_info: .Some(.NexusHandlerFailureInfo(temporal.api.failure.v1.NexusHandlerFailureInfo {
+            r#type: "BAD_REQUEST",
+        })),
+    })
+    if handler is .NexusHandler(v) {
+        assert v.r#type == "BAD_REQUEST"
+    } else {
+        assert false
+    }
+
+    let reset = to_incoming_error(temporal.api.failure.v1.Failure {
+        failure_info: .Some(.ResetWorkflowFailureInfo(temporal.api.failure.v1.ResetWorkflowFailureInfo {})),
+    })
+    if reset is .ResetWorkflow(_) {
+        assert true
+    } else {
+        assert false
+    }
+}

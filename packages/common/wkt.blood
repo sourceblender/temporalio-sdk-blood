@@ -1,0 +1,102 @@
+namespace temporalio.common
+
+// Bridges between the generated `google.protobuf` well-known types and `std.time`.
+//
+// Ported from temporalio/sdk-rust `crates/protos/src/protos/mod.rs`
+// (`proto_ts_to_system_time`) and `crates/common-wasm/src/retry_policy.rs`
+// (`duration_to_proto`, `MAX_PROTO_DURATION`) @ 5aee6c9.
+
+/// Nanoseconds in one second.
+pub const NANOS_PER_SECOND: i64 = 1_000_000_000
+
+/// The largest valid protobuf duration (10,000 years), which `duration_to_proto_duration` clamps
+/// to when a span cannot be represented — their `MAX_PROTO_DURATION`.
+pub const MAX_PROTO_DURATION_SECONDS: i64 = 315_576_000_000
+pub const MAX_PROTO_DURATION_NANOS: i32 = 999_999_999
+
+/// The Unix epoch as an RFC 3339 instant, used as the base for timestamp arithmetic.
+priv const EPOCH_RFC3339: str = "1970-01-01T00:00:00Z"
+
+/// The nanosecond span of `d`. Always `.Some`; the `Option` is kept for existing callers.
+pub fn duration_nanos(d: std.time.Duration) -> std.Option<i64> {
+    .Some(d.ns)
+}
+
+/// The nanoseconds since the Unix epoch of `t`. Always `.Some`; the `Option` is kept for
+/// existing callers.
+pub fn timestamp_nanos(t: std.time.Timestamp) -> std.Option<i64> {
+    .Some(t.ns)
+}
+
+/// Split a nanosecond count into whole seconds and a non-negative nanosecond remainder — the
+/// shape `google.protobuf.Duration` and `google.protobuf.Timestamp` carry.
+pub fn split_nanos(ns: i64) -> (i64, i32) {
+    let secs: i64 = ns / NANOS_PER_SECOND
+    let rem: i64 = ns - secs * NANOS_PER_SECOND
+    if rem < 0 {
+        (secs - 1, (rem + NANOS_PER_SECOND).to_i32())
+    } else {
+        (secs, rem.to_i32())
+    }
+}
+
+/// The maximum valid protobuf duration.
+pub fn max_proto_duration() -> google.protobuf.Duration {
+    google.protobuf.Duration { seconds: MAX_PROTO_DURATION_SECONDS, nanos: MAX_PROTO_DURATION_NANOS }
+}
+
+/// `google.protobuf.Duration` -> `std.time.Duration`.
+///
+/// Mirrors prost's `TryFrom<prost_types::Duration> for std::time::Duration`: a negative or
+/// out-of-range proto duration is invalid, so `.None` comes back and callers fall back to zero
+/// (their `duration.try_into().ok().unwrap_or(Duration::ZERO)`).
+pub fn proto_duration_to_duration(d: google.protobuf.Duration) -> std.Option<std.time.Duration> {
+    if d.seconds < 0 { return .None }
+    if d.nanos < 0 { return .None }
+    if d.nanos.to_i64() >= NANOS_PER_SECOND { return .None }
+    if d.seconds > std.i64.MAX / NANOS_PER_SECOND { return .None }
+    let total: i64 = d.seconds * NANOS_PER_SECOND + d.nanos.to_i64()
+    .Some(std.time.nanos(total.to_u64()))
+}
+
+/// `std.time.Duration` -> `google.protobuf.Duration`, clamped to the maximum valid protobuf
+/// duration when the span cannot be represented (their `duration_to_proto`).
+///
+/// Divergence from sdk-rust: `std.time.Duration` admits negative spans where `std::time::Duration`
+/// does not, so a negative span is treated as unrepresentable and clamped too.
+pub fn duration_to_proto_duration(d: std.time.Duration) -> google.protobuf.Duration {
+    let ns: i64 = duration_nanos(d) ?? std.i64.MAX
+    if ns < 0 { return max_proto_duration() }
+    let parts: (i64, i32) = split_nanos(ns)
+    if parts.0 > MAX_PROTO_DURATION_SECONDS { return max_proto_duration() }
+    google.protobuf.Duration { seconds: parts.0, nanos: parts.1 }
+}
+
+/// `google.protobuf.Timestamp` -> `std.time.Timestamp` (their `proto_ts_to_system_time`).
+///
+/// `checked_add` semantics: a negative or out-of-range timestamp is `.None`.
+pub fn proto_ts_to_system_time(ts: google.protobuf.Timestamp) -> std.Option<std.time.Timestamp> {
+    if ts.seconds < 0 { return .None }
+    if ts.nanos < 0 { return .None }
+    if ts.nanos.to_i64() >= NANOS_PER_SECOND { return .None }
+    if ts.seconds > std.i64.MAX / NANOS_PER_SECOND { return .None }
+    let total: i64 = ts.seconds * NANOS_PER_SECOND + ts.nanos.to_i64()
+    let epoch: std.Option<std.time.Timestamp> = try {
+        .Some(std.time.parse_rfc3339(EPOCH_RFC3339)?)
+    } catch {
+        std.Malformed { .. } => .None,
+    }
+    let .Some(base) = epoch else { return .None }
+    try {
+        .Some(std.time.add(base, std.time.nanos(total.to_u64()))?)
+    } catch {
+        std.Overflow => .None,
+    }
+}
+
+/// `std.time.Timestamp` -> `google.protobuf.Timestamp`.
+pub fn system_time_to_proto_ts(t: std.time.Timestamp) -> google.protobuf.Timestamp {
+    let ns: i64 = timestamp_nanos(t) ?? 0
+    let parts: (i64, i32) = split_nanos(ns)
+    google.protobuf.Timestamp { seconds: parts.0, nanos: parts.1 }
+}

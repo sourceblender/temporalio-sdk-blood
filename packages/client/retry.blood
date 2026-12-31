@@ -1,0 +1,386 @@
+namespace temporalio.client
+
+// Configuration and policy for retrying requests to the server.
+//
+// Ported from temporalio/sdk-rust `crates/client/src/retry.rs` @ 5aee6c9.
+//
+// `schedule` provides the exponential-with-jitter *schedule* primitives, but the policy — which
+// status is retryable, how long to wait, when to give up — is theirs, and it is what this file
+// ports. The loop that drives it lives in `call.blood`.
+//
+// Divergences (docs/CLONE-MAP.md):
+//   * `is_transport_cancelled` / `is_unsent_request` read `tonic::Status`'s error source chain;
+//     blood's `grpc` has none, so the call layer supplies the same two predicates out of band as
+//     `CallFailureKind`.
+//   * The `ERROR_RETURNED_DUE_TO_SHORT_CIRCUIT` / `MESSAGE_TOO_LARGE_KEY` metadata markers become
+//     fields on `RetryDecision.ForwardError`, because `grpc.Status` has no mutable metadata.
+//   * `maybe_log_retry`'s `tracing` warnings are deferred (Phase 2, `std.Log`).
+
+/// List of gRPC error codes that client will retry.
+pub const RETRYABLE_ERROR_CODES: [grpc.Code; 7] = [
+    .DataLoss,
+    .Internal,
+    .Unknown,
+    .ResourceExhausted,
+    .Aborted,
+    .OutOfRange,
+    .Unavailable,
+]
+
+/// Long polls tolerate "fatal" errors for this long, measured from the first such error.
+pub const LONG_POLL_FATAL_GRACE_NS: u64 = 60_000_000_000u64
+
+/// More than one, because a retry can land on the same closing connection before it is replaced.
+pub const MAX_UNSENT_REQUEST_RETRIES: u64 = 3u64
+
+/// Key used to communicate when a GRPC message is too large (their `MESSAGE_TOO_LARGE_KEY`).
+pub const MESSAGE_TOO_LARGE_KEY: str = "message-too-large"
+
+/// Key used to indicate an error was returned by the retryer because of the short-circuit
+/// predicate (their `ERROR_RETURNED_DUE_TO_SHORT_CIRCUIT`).
+pub const ERROR_RETURNED_DUE_TO_SHORT_CIRCUIT: str = "short-circuit"
+
+/// Whether `code` is one of the seven codes the client retries.
+pub fn is_retryable_code(code: grpc.Code) -> bool {
+    let i: u64 = 0
+    while i < RETRYABLE_ERROR_CODES.len() {
+        if RETRYABLE_ERROR_CODES[i] == code { return true }
+        i += 1
+    }
+    false
+}
+
+/// Configuration for retrying requests to the server (their `RetryOptions`).
+@derive(std.Eq, std.Show, Copy)
+pub struct RetryOptions {
+    /// initial wait time before the first retry.
+    pub initial_interval: std.time.Duration,
+    /// randomization jitter that is used as a multiplier for the current retry interval
+    /// and is added or subtracted from the interval length.
+    pub randomization_factor: f64,
+    /// rate at which retry time should be increased, until it reaches max_interval.
+    pub multiplier: f64,
+    /// maximum amount of time to wait between retries.
+    pub max_interval: std.time.Duration,
+    /// maximum total amount of time requests should be retried for, if `.None` is set then no
+    /// limit will be used.
+    pub max_elapsed_time: std.Option<std.time.Duration>,
+    /// maximum number of retry attempts; 0 means unlimited.
+    pub max_retries: u64,
+}
+
+/// Their `RetryOptions::default()`.
+pub fn RetryOptions.default() -> RetryOptions {
+    RetryOptions {
+        initial_interval: std.time.millis(100),
+        randomization_factor: 0.2,
+        multiplier: 1.7,
+        max_interval: std.time.seconds(5),
+        max_elapsed_time: .Some(std.time.seconds(10)),
+        max_retries: 10u64,
+    }
+}
+
+/// Their `RetryOptions::task_poll_retry_policy()`.
+pub fn RetryOptions.task_poll_retry_policy() -> RetryOptions {
+    RetryOptions {
+        initial_interval: std.time.millis(200),
+        randomization_factor: 0.2,
+        multiplier: 2.0,
+        max_interval: std.time.seconds(10),
+        max_elapsed_time: .None,
+        max_retries: 0u64,
+    }
+}
+
+/// Their `RetryOptions::throttle_retry_policy()`.
+pub fn RetryOptions.throttle_retry_policy() -> RetryOptions {
+    RetryOptions {
+        initial_interval: std.time.seconds(1),
+        randomization_factor: 0.2,
+        multiplier: 2.0,
+        max_interval: std.time.seconds(10),
+        max_elapsed_time: .None,
+        max_retries: 0u64,
+    }
+}
+
+/// A retry policy that never retries (their `RetryOptions::no_retries()`).
+pub fn RetryOptions.no_retries() -> RetryOptions {
+    RetryOptions {
+        initial_interval: std.time.seconds(0),
+        randomization_factor: 0.0,
+        multiplier: 1.0,
+        max_interval: std.time.seconds(0),
+        max_elapsed_time: .None,
+        max_retries: 1u64,
+    }
+}
+
+/// A request extension that, when set, and a call is being processed by a retrying client, allows
+/// the caller to request certain matching errors to short-circuit-return immediately and not
+/// follow normal retry logic (their `request_extensions::NoRetryOnMatching`).
+@derive(Copy)
+pub struct NoRetryOnMatching {
+    /// Return true if the passed-in gRPC error should be immediately returned to the caller.
+    pub predicate: fn(grpc.Status) -> bool,
+}
+
+/// What kind of call this is (their `retry::CallType`).
+@derive(std.Eq, std.Show, Copy)
+pub enum CallType {
+    Normal,
+    /// A long poll but won't always retry timeouts/cancels. EX: Get workflow history
+    UserLongPoll,
+    /// A worker is polling for a task
+    TaskLongPoll,
+}
+
+/// Whether this call type is a long poll.
+pub fn CallType.is_long(t: CallType) -> bool {
+    t == .UserLongPoll || t == .TaskLongPoll
+}
+
+/// Everything the retry policy needs to know about one call (their `retry::CallInfo`).
+pub struct CallInfo {
+    pub call_type: CallType,
+    pub call_name: str,
+    pub retry_cfg: RetryOptions,
+    pub retry_short_circuit: std.Option<NoRetryOnMatching>,
+}
+
+/// The retry configuration and call type for one call (their `RetryOptions::get_call_info`).
+///
+/// Divergence from sdk-rust: their version reads the call type out of tonic request extensions;
+/// here the caller states it (the per-call options struct).
+pub fn RetryOptions.get_call_info(
+    cfg: RetryOptions,
+    call_name: str,
+    call_type: CallType,
+    move retry_short_circuit: std.Option<NoRetryOnMatching>,
+) -> CallInfo {
+    let retry_cfg: RetryOptions = if call_type == .TaskLongPoll {
+        RetryOptions.task_poll_retry_policy()
+    } else {
+        cfg
+    }
+    CallInfo {
+        call_type: call_type,
+        call_name: call_name.clone(),
+        retry_cfg: retry_cfg,
+        retry_short_circuit: retry_short_circuit,
+    }
+}
+
+/// What the retry policy decided to do with a failed attempt (their
+/// `futures_retry::RetryPolicy<tonic::Status>`).
+pub enum RetryDecision {
+    /// Send the request again immediately, without spending the retry budget.
+    Repeat,
+    /// Wait `delay` and send it again.
+    WaitRetry { delay: std.time.Duration },
+    /// Return `status` to the caller. The two flags mirror the metadata their handler inserts.
+    ForwardError { status: grpc.Status, short_circuited: bool, message_too_large: bool },
+}
+
+/// A uniform draw in `[0, 1)`.
+priv fn random_unit() -> f64 needs { std.sys.Random } {
+    let word: u64 = try {
+        std.rand.below(1_000_000_000u64)?
+    } catch {
+        std.os.Errno { .. } => 0u64,
+    }
+    word.to_f64() / 1_000_000_000.0
+}
+
+/// Reproduce the `backoff` crate's documented jitter for backward compatibility:
+///   randomized interval = retry_interval * (random value in range [1 - randomization_factor, 1 + randomization_factor])
+/// Docs: https://github.com/ihrwein/backoff/blob/587e2da8fb2dcfc65ca544cb9249022c51f1406e/src/lib.rs#L4
+pub fn jittered(base: std.time.Duration, randomization_factor: f64) -> std.time.Duration needs { std.sys.Random } {
+    if randomization_factor <= 0.0 { return base }
+    let base_ns: f64 = (temporalio.common.duration_nanos(base) ?? 0i64).to_f64()
+    let spread: f64 = randomization_factor * base_ns
+    let offset: f64 = spread * (2.0 * random_unit() - 1.0)
+    let jittered_ns: f64 = base_ns + offset
+    if jittered_ns <= 0.0 { std.time.nanos(0u64) } else { std.time.nanos(jittered_ns.to_u64()) }
+}
+
+/// `backon`'s `ExponentialBackoff` (min delay, factor, max delay, unlimited times) plus their
+/// jitter and wall-clock `max_elapsed_time` budget.
+@derive(Copy)
+pub struct JitteredBackoff {
+    priv current_ns: f64,
+    priv factor: f64,
+    priv max_delay_ns: f64,
+    priv randomization_factor: f64,
+    priv max_elapsed_ns: std.Option<u64>,
+    priv started_at_ns: u64,
+}
+
+/// Build the backoff for `o` (their `RetryOptions::jittered_backoff`).
+pub fn RetryOptions.jittered_backoff(o: RetryOptions) -> JitteredBackoff needs { std.sys.Clock } {
+    JitteredBackoff {
+        current_ns: (temporalio.common.duration_nanos(o.initial_interval) ?? 0i64).to_f64(),
+        factor: o.multiplier,
+        max_delay_ns: (temporalio.common.duration_nanos(o.max_interval) ?? 0i64).to_f64(),
+        randomization_factor: o.randomization_factor,
+        max_elapsed_ns: match o.max_elapsed_time {
+            .None => .None,
+            .Some(d) => .Some((temporalio.common.duration_nanos(d) ?? 0i64).to_u64()),
+        },
+        started_at_ns: std.sys.Clock.now(),
+    }
+}
+
+/// The next delay, or `.None` when the total retry budget has run out (their
+/// `JitteredBackoff::next_backoff`).
+pub fn JitteredBackoff.next_backoff(mut b: JitteredBackoff) -> std.Option<std.time.Duration>
+    needs { std.sys.Clock, std.sys.Random } {
+    let base_ns: u64 = b.current_ns.to_u64()
+    let grown: f64 = b.current_ns * b.factor
+    b.current_ns = if grown > b.max_delay_ns { b.max_delay_ns } else { grown }
+    let delay: std.time.Duration = jittered(std.time.nanos(base_ns), b.randomization_factor)
+    // `inner` never stops on its own; the total retry budget is enforced here against wall-clock
+    // time so the jittered delay we actually return is what counts toward `max_elapsed_time`.
+    if b.max_elapsed_ns is .Some(limit) {
+        let elapsed: u64 = std.sys.Clock.now() - b.started_at_ns
+        if elapsed + (temporalio.common.duration_nanos(delay) ?? 0i64).to_u64() > limit {
+            return .None
+        }
+    }
+    .Some(delay)
+}
+
+/// Whether a `ResourceExhausted` status is the "message too large" short circuit.
+///
+/// Their three Go-server prefixes, with an optional `grpc: ` prefix, plus the two wordings
+/// blood's `grpc` produces locally (`message exceeds send limit` from `frame_message`,
+/// `received message exceeds limit` from `Deframer`) — docs/grpc-spike.md §4.
+pub fn is_message_too_large(status: grpc.Status) -> bool {
+    let message: str = if status.message.starts_with("grpc: ") {
+        status.message[6..status.message.len()]
+    } else {
+        status.message
+    }
+    message.starts_with("received message larger than max")
+        || message.starts_with("message after decompression larger than max")
+        || message.starts_with("received message after decompression larger than max")
+        || message.starts_with("message exceeds send limit")
+        || message.starts_with("received message exceeds limit")
+}
+
+/// The retry policy's per-call state machine (their `TonicErrorHandler`).
+pub struct RetryHandler {
+    priv backoff: JitteredBackoff,
+    priv throttle_backoff: JitteredBackoff,
+    priv max_interval: std.time.Duration,
+    priv first_fatal_error_at_ns: std.Option<u64>,
+    priv max_retries: u64,
+    priv unsent_request_retries: u64,
+    priv call_type: CallType,
+    priv call_name: str,
+    priv retry_short_circuit: std.Option<NoRetryOnMatching>,
+}
+
+/// Their `TonicErrorHandler::new`.
+pub fn RetryHandler.new(move info: CallInfo, throttle_cfg: RetryOptions) -> RetryHandler needs { std.sys.Clock } {
+    RetryHandler {
+        backoff: RetryOptions.jittered_backoff(info.retry_cfg),
+        throttle_backoff: RetryOptions.jittered_backoff(throttle_cfg),
+        max_interval: info.retry_cfg.max_interval,
+        first_fatal_error_at_ns: .None,
+        max_retries: info.retry_cfg.max_retries,
+        unsent_request_retries: 0u64,
+        call_type: info.call_type,
+        call_name: info.call_name.clone(),
+        retry_short_circuit: info.retry_short_circuit,
+    }
+}
+
+/// The call name this handler was built for.
+pub fn RetryHandler.call_name(h: RetryHandler) -> str {
+    h.call_name.clone()
+}
+
+/// How many unsent-request resends have been spent.
+pub fn RetryHandler.unsent_request_retries(h: RetryHandler) -> u64 {
+    h.unsent_request_retries
+}
+
+/// Decide what to do with a failed attempt (their `ErrorHandler::handle`).
+pub fn RetryHandler.handle(mut h: RetryHandler, current_attempt: u64, move e: CallFailure) -> RetryDecision
+    needs { std.sys.Clock, std.sys.Random } {
+    let kind: CallFailureKind = e.kind
+    let status: grpc.Status = e.status
+
+    // The server can't have run this request: the client cancelled it before sending, typically
+    // because the server was closing the connection. Sending it again is safe even when this
+    // call asked for no retries, as other gRPC clients do. There is nothing to back off from,
+    // and it doesn't count against the call's retry limit.
+    if status.code is .Cancelled && h.unsent_request_retries < MAX_UNSENT_REQUEST_RETRIES && kind is .Unsent {
+        h.unsent_request_retries = h.unsent_request_retries + 1u64
+        return .Repeat
+    }
+    let attempt: u64 = if current_attempt > h.unsent_request_retries {
+        current_attempt - h.unsent_request_retries
+    } else {
+        0u64
+    }
+
+    // 0 max retries means unlimited retries
+    if h.max_retries > 0u64 && attempt >= h.max_retries {
+        return .ForwardError { status: status, short_circuited: false, message_too_large: false }
+    }
+
+    if h.retry_short_circuit is .Some(sc) {
+        if (sc.predicate)(status) {
+            return .ForwardError { status: status, short_circuited: true, message_too_large: false }
+        }
+    }
+
+    // Short circuit if message is too large - this is not retryable
+    if status.code is .ResourceExhausted && is_message_too_large(status) {
+        return .ForwardError { status: status, short_circuited: false, message_too_large: true }
+    }
+
+    // Task polls are OK with being cancelled or running into the timeout because there's
+    // nothing to do but retry anyway
+    let long_poll_allowed: bool = h.call_type == .TaskLongPoll
+        && (status.code is .Cancelled || status.code is .DeadlineExceeded)
+
+    // When Code::Cancelled originates from a transport-level error (e.g. GOAWAY, connection
+    // closed during an AZ outage), it should be retried like Unavailable. Blood classifies
+    // transport death on `Channel.failure()` being `.Some(_)`, whatever the code.
+    let transport_retry_allowed: bool = kind is .Transport
+
+    if is_retryable_code(status.code) || long_poll_allowed || transport_retry_allowed {
+        let next: std.Option<std.time.Duration> = JitteredBackoff.next_backoff(mut h.backoff)
+        if next is .None {
+            // `None` is returned when we've ran out of time
+            return .ForwardError { status: status, short_circuited: false, message_too_large: false }
+        }
+        let backoff: std.time.Duration = next ?? std.time.nanos(0u64)
+        if status.code is .ResourceExhausted {
+            // We treat ResourceExhausted as a special case and backoff more
+            // so we don't overload the server
+            let throttle: std.time.Duration = JitteredBackoff.next_backoff(mut h.throttle_backoff) ?? std.time.nanos(0u64)
+            let extended: std.time.Duration = if throttle > backoff { throttle } else { backoff }
+            return .WaitRetry { delay: extended }
+        }
+        return .WaitRetry { delay: backoff }
+    }
+
+    if h.call_type == .TaskLongPoll {
+        // Measured from the first such error, since a healthy poll can itself outlast the grace
+        let now: u64 = std.sys.Clock.now()
+        let first: u64 = if h.first_fatal_error_at_ns is .Some(t) { t } else { now }
+        if h.first_fatal_error_at_ns is .None { h.first_fatal_error_at_ns = .Some(now) }
+        if now - first <= LONG_POLL_FATAL_GRACE_NS {
+            // We permit "fatal" errors while long polling for a while, because some proxies return
+            // stupid error codes while getting ready, among other weird infra issues
+            return .WaitRetry { delay: h.max_interval }
+        }
+    }
+
+    .ForwardError { status: status, short_circuited: false, message_too_large: false }
+}

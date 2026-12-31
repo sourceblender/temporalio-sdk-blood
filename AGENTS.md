@@ -11,7 +11,7 @@ reason in docs/CLONE-MAP.md.
 
 1. Load the `blood` skill (global, `~/.config/opencode/skills/blood`).
 2. `blood --version` must print 0.0.28 (pinned in `workspace.blood`).
-3. `blood test` — the skeleton should pass.
+3. `blood test` — packages other than an in-flight slice should pass.
 4. Read [docs/CLONE-MAP.md](docs/CLONE-MAP.md) before porting a crate.
 5. Reference checkout: `~/Projects/sdk-rust` — READ-ONLY, never edit.
 
@@ -32,8 +32,9 @@ reason in docs/CLONE-MAP.md.
 - **Faithful first.** Match their public API names and module docs; keep their doc comments'
   Temporal concept explanations (with links to docs.temporal.io). When Blood idiom forces a
   change, log it in the CLONE-MAP divergence section with a dated entry.
-- **Attribution stays.** Apache-2.0 license file, credit to temporalio in README and in each
-  ported file's doc header ("Ported from temporalio/sdk-rust `<path>` @ `<commit>`").
+- **Attribution stays.** MIT license file (`LICENSE.txt`, matching sdk-rust), credit to
+  temporalio in README and in each ported file's doc header
+  ("Ported from temporalio/sdk-rust `<path>` @ `<commit>`").
 - **Before writing any reusable helper:** `blood pkg search <kw>` + `blood map --sig 'std.*<kw>*'`
   — see docs/BLOOD-FIRST.md; `grpc`, `proto`/`proto.gen`, `tls`, `schedule` (retry/backoff) may
   erase whole source modules.

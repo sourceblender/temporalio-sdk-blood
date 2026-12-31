@@ -1,0 +1,199 @@
+namespace temporalio.client
+
+// The call-layer seam.
+//
+// Ported from temporalio/sdk-rust `crates/client/src/callback_based.rs` (`GrpcRequest`,
+// `GrpcSuccessResponse`, `CallbackBasedGrpcService`) @ 5aee6c9.
+//
+// Divergence (docs/CLONE-MAP.md): their `service_override` is a `tower::Service` over
+// `http::Request<tonic::body::Body>` that unwraps the gRPC frame and invokes a callback. Blood
+// services are the effect mechanism, so the same seam is a `needs { GrpcCaller }` service whose
+// op takes the decoded request (qualified service + RPC names, call metadata, per-call deadline,
+// encoded request proto) and answers with the encoded response proto. Tests `provide` a scripted
+// layer in place of `GrpcCaller.Network`.
+
+/// gRPC request for use by a call layer.
+pub struct GrpcRequest {
+    /// Fully qualified gRPC service name.
+    pub service: str,
+    /// RPC name.
+    pub rpc: str,
+    /// Request metadata (the per-call headers).
+    pub metadata: grpc.Metadata,
+    /// Per-call deadline in milliseconds.
+    pub timeout_ms: u64,
+    /// Transport-level compression for this call.
+    pub compression: grpc.Compression,
+    /// Protobuf bytes of the request.
+    pub proto: std.Vec<u8>,
+}
+
+/// Successful gRPC response returned by a call layer.
+pub struct GrpcSuccessResponse {
+    /// Response headers.
+    pub headers: grpc.Metadata,
+    /// Response proto bytes.
+    pub proto: std.Vec<u8>,
+}
+
+/// How a failed call reached the retry layer.
+///
+/// blood's `grpc` package exposes no error source chain, so the two predicates their
+/// `TonicErrorHandler` derives from `tonic::Status::source()` are supplied out of band here
+/// instead. See docs/CLONE-MAP.md.
+@derive(std.Eq, std.Show, Copy)
+pub enum CallFailureKind {
+    /// A status from the server, or one synthesized by the transport for a call that was sent.
+    Plain,
+    /// The channel reported a sticky `failure()`, i.e. transport death.
+    ///
+    /// Their `is_transport_cancelled` only fires for `Code::Cancelled` with a transport source;
+    /// blood's `grpc` reports transport death with any code (measured: `Internal: http/2 protocol
+    /// error`), so this kind is retried like `Unavailable` whatever the code — which is what
+    /// docs/grpc-spike.md §5 recommends.
+    Transport,
+    /// The request never reached the server (the stream never opened, or the body was never
+    /// sent), so sending it again is safe. Their `is_unsent_request`.
+    Unsent,
+}
+
+/// A failed call: the status plus how it failed.
+///
+/// `short_circuited` / `message_too_large` carry the two markers their retry handler inserts into
+/// the status metadata (`ERROR_RETURNED_DUE_TO_SHORT_CIRCUIT`, `MESSAGE_TOO_LARGE_KEY`);
+/// `grpc.Status` has no mutable metadata, so they ride on the failure instead.
+pub struct CallFailure {
+    pub status: grpc.Status,
+    pub kind: CallFailureKind,
+    pub short_circuited: bool = false,
+    pub message_too_large: bool = false,
+}
+
+/// A status returned by the server, or synthesized for a call that was sent.
+pub fn CallFailure.plain(move status: grpc.Status) -> CallFailure {
+    CallFailure { status: status, kind: .Plain }
+}
+
+/// Transport death: the channel's `failure()` is sticky.
+pub fn CallFailure.transport(move status: grpc.Status) -> CallFailure {
+    CallFailure { status: status, kind: .Transport }
+}
+
+/// The server cannot have run this request.
+pub fn CallFailure.unsent(move status: grpc.Status) -> CallFailure {
+    CallFailure { status: status, kind: .Unsent }
+}
+
+/// The call layer: one unary RPC over an encoded request.
+///
+/// The op's `fails` row is `CallFailure` rather than `grpc.Status` so a layer can report
+/// `Unsent` / `Transport`; layers may narrow it, never widen it.
+pub service GrpcCaller {
+    fn call(req: GrpcRequest) -> GrpcSuccessResponse fails { CallFailure };
+}
+
+/// What a scripted call layer does for one attempt of one RPC name.
+pub enum ScriptStep {
+    /// Answer with an encoded response proto.
+    Reply { proto: std.Vec<u8> },
+    /// Fail with a status.
+    Fail { status: grpc.Status, kind: CallFailureKind },
+}
+
+/// One RPC name's scripted steps, consumed in order; the last step repeats once exhausted.
+pub struct ScriptEntry {
+    pub rpc: str,
+    pub steps: std.Vec<ScriptStep>,
+}
+
+/// A scripted call layer's state: steps per RPC name, how many calls each has seen, and every
+/// request that went through it.
+///
+/// Divergence from sdk-rust: their callback is an `Arc<dyn Fn>` closure with interior mutability.
+/// Blood cannot store a capturing closure, so the script is data and `GrpcCaller.Scripted` drives
+/// it from a `Shared<Mutex<Script>>` the test creates and keeps.
+pub struct Script {
+    /// Steps per RPC name, in order.
+    pub steps: std.Vec<ScriptEntry>,
+    /// How many calls each entry has seen.
+    pub consumed: std.Vec<u64>,
+    /// Every request the layer saw, in order.
+    pub seen: std.Vec<GrpcRequest>,
+}
+
+/// An empty script.
+pub fn Script.empty() -> Script {
+    Script { steps: [], consumed: [], seen: [] }
+}
+
+/// Add one RPC name's steps to the script.
+pub fn Script.with(move s: Script, move rpc: str, move steps: std.Vec<ScriptStep>) -> Script {
+    s.steps.push(ScriptEntry { rpc: rpc, steps: steps })
+    s.consumed.push(0u64)
+    s
+}
+
+/// How many times `rpc` was called.
+pub fn Script.calls(s: Script, rpc: str) -> u64 {
+    let total: u64 = 0
+    let i: u64 = 0
+    while i < s.steps.len() {
+        if s.steps[i].rpc == rpc { total = total + s.consumed[i] }
+        i += 1
+    }
+    total
+}
+
+/// Every request the layer saw, in order.
+pub fn Script.requests(s: Script) -> std.Vec<GrpcRequest> {
+    s.seen.clone()
+}
+
+/// The next scripted step for `req.rpc`.
+pub fn Script.next(mut s: Script, req: GrpcRequest) -> GrpcSuccessResponse fails { CallFailure } {
+    let at: u64 = 0
+    let found: bool = false
+    let i: u64 = 0
+    while i < s.steps.len() {
+        if s.steps[i].rpc == req.rpc {
+            at = i
+            found = true
+        }
+        i += 1
+    }
+    if !found {
+        fail CallFailure.plain(grpc.Status.unimplemented("no scripted reply for ${req.rpc}"))
+    }
+    let taken: u64 = s.consumed[at]
+    s.consumed[at] = taken + 1u64
+    s.seen.push(req.clone())
+
+    let steps: std.Vec<ScriptStep> = s.steps[at].steps.clone()
+    if steps.len() == 0 {
+        fail CallFailure.plain(grpc.Status.internal("scripted entry has no steps"))
+    }
+    let last: u64 = steps.len() - 1
+    let idx: u64 = if taken > last { last } else { taken }
+    let step: ScriptStep = steps[idx].clone()
+    match move step {
+        .Reply { proto } => GrpcSuccessResponse { headers: grpc.Metadata.new(), proto: proto },
+        .Fail { status, kind } => fail CallFailure { status: status, kind: kind },
+    }
+}
+
+/// Scripted call layer for tests: answers from a canned reply table, or fails with a scripted
+/// status. Mirrors their `CallbackBasedGrpcService` closure.
+///
+/// The script lives in a `Shared<Mutex<Script>>` the caller creates and keeps, so a test can
+/// inspect how many times each RPC was called and which requests went through afterwards.
+pub layer GrpcCaller.Scripted(state: view std.sync.Shared<std.sync.Mutex<Script>>): GrpcCaller {
+    fn call(req: GrpcRequest) -> GrpcSuccessResponse fails { CallFailure } {
+        std.sync.Shared.with_mutex(state, { mut s => {
+            try {
+                Script.next(mut s, req)?
+            } catch {
+                e => fail e,
+            }
+        } })
+    }
+}

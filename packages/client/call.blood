@@ -1,0 +1,155 @@
+namespace temporalio.client
+
+// The per-call wrapper: metadata, call-type tagging, deadline selection and the retry loop.
+//
+// Ported from temporalio/sdk-rust `crates/client/src/grpc.rs` (`proxier!`,
+// `TemporalServiceClient::call`, `namespaced_request!`) and `crates/client/src/retry.rs`
+// (`make_future_retry`) @ 5aee6c9.
+//
+// Divergence (docs/CLONE-MAP.md): their `proxier!` macro generates 241 typed RPC proxies over
+// tonic stubs. The checked-in `bproto` output already provides the typed codecs, so this slice
+// keeps only the "call + metadata + retry" wrapper their `grpc.rs` puts around every RPC, and the
+// six Phase-1 RPCs are spelled out in `client.blood`.
+
+/// The fully qualified WorkflowService name.
+pub const WORKFLOW_SERVICE: str = "temporal.api.workflowservice.v1.WorkflowService"
+
+/// The gRPC service and RPC a call targets.
+pub struct RpcTarget {
+    /// Fully qualified gRPC service name.
+    pub service: str,
+    /// RPC name.
+    pub rpc: str,
+}
+
+/// Per-call controls: the call type (their tonic request extensions) and the RPC options.
+pub struct CallControls {
+    /// The call type, which decides the default deadline and the retry classification.
+    pub call_type: CallType,
+    /// Metadata, deadline and retry overrides for this RPC.
+    pub rpc_options: RpcOptions,
+    /// Short-circuit predicate for this RPC (their `NoRetryOnMatching` extension).
+    pub retry_short_circuit: std.Option<NoRetryOnMatching>,
+}
+
+/// An ordinary (non-long-poll) call with default options.
+pub fn CallControls.normal() -> CallControls {
+    CallControls {
+        call_type: .Normal,
+        rpc_options: RpcOptions.default(),
+        retry_short_circuit: .None,
+    }
+}
+
+/// A user long poll (`get_workflow_execution_history` with `wait_new_event`) with default options.
+pub fn CallControls.user_long_poll() -> CallControls {
+    CallControls {
+        call_type: .UserLongPoll,
+        rpc_options: RpcOptions.default(),
+        retry_short_circuit: .None,
+    }
+}
+
+/// A worker task long poll with default options.
+pub fn CallControls.task_long_poll() -> CallControls {
+    CallControls {
+        call_type: .TaskLongPoll,
+        rpc_options: RpcOptions.default(),
+        retry_short_circuit: .None,
+    }
+}
+
+/// Copy `controls` with different RPC options.
+pub fn CallControls.with_rpc_options(move controls: CallControls, move rpc_options: RpcOptions) -> CallControls {
+    controls.rpc_options = rpc_options
+    controls
+}
+
+/// Select the per-call deadline.
+///
+/// Their order: an explicit `RpcOptions.timeout` wins (`RpcOptions::apply_to` calls
+/// `set_timeout`), else `LONG_POLL_TIMEOUT` for a long poll, else `OTHER_CALL_TIMEOUT`
+/// (`ServiceCallInterceptor` + `set_default_timeout`).
+pub fn call_timeout_ms(controls: CallControls) -> u64 {
+    if controls.rpc_options.timeout is .Some(t) {
+        let ns: i64 = temporalio.common.duration_nanos(t) ?? 0i64
+        return (ns / 1_000_000i64).to_u64()
+    }
+    if CallType.is_long(controls.call_type) { LONG_POLL_TIMEOUT_MS } else { OTHER_CALL_TIMEOUT_MS }
+}
+
+/// Run one unary RPC with metadata, call-type tagging and the retry policy, returning the
+/// encoded response proto.
+///
+/// Ports their `TemporalServiceClient::call` + `make_future_retry`: the request is re-created for
+/// every attempt, the retry handler decides `Repeat` / `WaitRetry` / `ForwardError`, and
+/// `WaitRetry` sleeps through `std.sys.Clock` (instant under `std.sys.Clock.Test` / `.Fixed`).
+pub fn call_bytes(
+    conn: Connection,
+    r#namespace: str,
+    call_name: str,
+    target: RpcTarget,
+    move body: std.Vec<u8>,
+    move controls: CallControls,
+) -> std.Vec<u8>
+    needs { GrpcCaller, std.sys.Clock, std.sys.Random }
+    fails { CallFailure } {
+    let metadata: grpc.Metadata = try {
+        Connection.call_metadata(conn, r#namespace, controls.rpc_options.metadata)?
+    } catch {
+        st => fail CallFailure.plain(st),
+    }
+    let timeout_ms: u64 = call_timeout_ms(controls)
+
+    // Their `get_call_info`, then the `RetryConfigForCall` extension override.
+    let base: CallInfo = RetryOptions.get_call_info(
+        conn.retry_options,
+        call_name,
+        controls.call_type,
+        controls.retry_short_circuit,
+    )
+    let info: CallInfo = if controls.rpc_options.retry_options is .Some(ovr) {
+        CallInfo {
+            call_type: base.call_type,
+            call_name: base.call_name,
+            retry_cfg: ovr,
+            retry_short_circuit: base.retry_short_circuit,
+        }
+    } else {
+        base
+    }
+    let handler: RetryHandler = RetryHandler.new(info, RetryOptions.throttle_retry_policy())
+
+    let attempt: u64 = 0
+    loop {
+        attempt = attempt + 1u64
+        let req = GrpcRequest {
+            service: target.service.clone(),
+            rpc: target.rpc.clone(),
+            metadata: metadata.clone(),
+            timeout_ms: timeout_ms,
+            compression: GrpcCompression.to_grpc(conn.grpc_compression),
+            proto: body.clone(),
+        }
+        let outcome: std.Result<GrpcSuccessResponse, CallFailure> = try { GrpcCaller.call(req)? }
+        match move outcome {
+            .Ok(response) => return response.proto,
+            .Err(failure) => {
+                let decision = RetryHandler.handle(mut handler, attempt, failure)
+                match decision {
+                    // Send it again without backing off and without spending the retry budget.
+                    .Repeat => (),
+                    .WaitRetry { delay } => std.time.sleep(delay),
+                    .ForwardError { status, short_circuited, message_too_large } => {
+                        fail CallFailure {
+                            status: status,
+                            kind: .Plain,
+                            short_circuited: short_circuited,
+                            message_too_large: message_too_large,
+                        }
+                    },
+                }
+            },
+        }
+    }
+}

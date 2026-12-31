@@ -1,0 +1,139 @@
+namespace temporalio.common
+
+// Tests for the `google.protobuf` <-> `std.time` bridges (`wkt.blood`).
+
+test "duration_nanos and timestamp_nanos read the public ns field" {
+    let d = std.time.seconds(90)
+    assert d.ns == 90_000_000_000
+    if duration_nanos(d) is .Some(ns) {
+        assert ns == 90_000_000_000
+    } else {
+        assert false
+    }
+
+    let t = std.time.add(std.time.parse_rfc3339("1970-01-01T00:00:00Z")?, std.time.seconds(1_700_000_000))?
+    assert t.ns == 1_700_000_000_000_000_000
+    if timestamp_nanos(t) is .Some(ns) {
+        assert ns == 1_700_000_000_000_000_000
+    } else {
+        assert false
+    }
+
+    let neg = std.time.seconds(-5)
+    if duration_nanos(neg) is .Some(ns) {
+        assert ns == -5_000_000_000
+    } else {
+        assert false
+    }
+}
+
+test "split_nanos floors towards negative infinity" {
+    let a = split_nanos(1_500_000_000)
+    assert a.0 == 1
+    assert a.1 == 500_000_000
+
+    let b = split_nanos(0)
+    assert b.0 == 0
+    assert b.1 == 0
+
+    let c = split_nanos(-1_500_000_000)
+    assert c.0 == -2
+    assert c.1 == 500_000_000
+
+    let d = split_nanos(999_999_999)
+    assert d.0 == 0
+    assert d.1 == 999_999_999
+}
+
+test "duration <-> google.protobuf.Duration round-trips" {
+    let proto = duration_to_proto_duration(std.time.millis(250))
+    assert proto.seconds == 0
+    assert proto.nanos == 250_000_000
+
+    let back = proto_duration_to_duration(proto)
+    if back is .Some(d) {
+        assert (duration_nanos(d) ?? 0i64) == 250_000_000
+    } else {
+        assert false
+    }
+
+    let ten_secs = duration_to_proto_duration(std.time.seconds(10))
+    assert ten_secs.seconds == 10
+    assert ten_secs.nanos == 0
+}
+
+test "invalid proto durations decode to None (prost TryFrom semantics)" {
+    // Negative seconds / nanos are not representable as a `std::time::Duration`.
+    if proto_duration_to_duration(google.protobuf.Duration { seconds: -1, nanos: 0 }) is .None {
+        assert true
+    } else {
+        assert false
+    }
+    if proto_duration_to_duration(google.protobuf.Duration { seconds: 0, nanos: -1 }) is .None {
+        assert true
+    } else {
+        assert false
+    }
+    // `nanos` must be in `0..1_000_000_000`.
+    if proto_duration_to_duration(google.protobuf.Duration { seconds: 0, nanos: 1_000_000_000 }) is .None {
+        assert true
+    } else {
+        assert false
+    }
+    // `seconds * 1e9` must fit in an i64 nanosecond span.
+    if proto_duration_to_duration(google.protobuf.Duration { seconds: std.i64.MAX, nanos: 0 }) is .None {
+        assert true
+    } else {
+        assert false
+    }
+}
+
+test "out-of-range durations clamp to the maximum protobuf duration" {
+    let clamped = duration_to_proto_duration(std.time.seconds(-1))
+    assert clamped.seconds == MAX_PROTO_DURATION_SECONDS
+    assert clamped.nanos == MAX_PROTO_DURATION_NANOS
+}
+
+test "timestamp <-> google.protobuf.Timestamp round-trips" {
+    let proto = google.protobuf.Timestamp { seconds: 1_700_000_000, nanos: 123_456_789 }
+    let back = proto_ts_to_system_time(proto)
+    if back is .Some(t) {
+        assert (timestamp_nanos(t) ?? 0i64) == 1_700_000_000_123_456_789
+        let again = system_time_to_proto_ts(t)
+        assert again.seconds == 1_700_000_000
+        assert again.nanos == 123_456_789
+    } else {
+        assert false
+    }
+
+    // The epoch itself decodes to a zero reading.
+    let zero = proto_ts_to_system_time(google.protobuf.Timestamp { seconds: 0, nanos: 0 })
+    if zero is .Some(t) {
+        assert (timestamp_nanos(t) ?? -1i64) == 0
+    } else {
+        assert false
+    }
+}
+
+test "invalid proto timestamps decode to None (checked_add semantics)" {
+    if proto_ts_to_system_time(google.protobuf.Timestamp { seconds: -1, nanos: 0 }) is .None {
+        assert true
+    } else {
+        assert false
+    }
+    if proto_ts_to_system_time(google.protobuf.Timestamp { seconds: 0, nanos: -1 }) is .None {
+        assert true
+    } else {
+        assert false
+    }
+    if proto_ts_to_system_time(google.protobuf.Timestamp { seconds: 0, nanos: 1_000_000_000 }) is .None {
+        assert true
+    } else {
+        assert false
+    }
+    if proto_ts_to_system_time(google.protobuf.Timestamp { seconds: std.i64.MAX, nanos: 0 }) is .None {
+        assert true
+    } else {
+        assert false
+    }
+}

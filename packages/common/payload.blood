@@ -1,0 +1,190 @@
+namespace temporalio.common
+
+// Payload metadata keys, the JSON-only payload converter, `Payloads` helpers and `RawValue`.
+//
+// Ported from temporalio/sdk-rust `crates/protos/src/protos/mod.rs` (payload-key statics and the
+// `IntoPayloadsExt` / `FromPayloadsExt` / `AsJsonPayloadExt` helpers),
+// `crates/common-wasm/src/data_converters.rs` (`SerdeJsonPayloadConverter`, `RawValue`,
+// `PayloadConversionError`) and `crates/common-wasm/src/data_converters/well_known.rs`
+// (`binary_null_payload`, `binary_plain_payload`) @ 5aee6c9.
+
+/// Payload metadata key that identifies the encoding format.
+pub const ENCODING_PAYLOAD_KEY: str = "encoding"
+/// The metadata value for JSON-encoded payloads.
+pub const JSON_ENCODING_VAL: str = "json/plain"
+/// The metadata value for the `binary/null` well-known payload.
+pub const BINARY_NULL_ENCODING_VAL: str = "binary/null"
+/// The metadata value for `binary/plain` payloads.
+pub const BINARY_PLAIN_ENCODING_VAL: str = "binary/plain"
+/// The details key used in patched marker payloads.
+pub const PATCHED_MARKER_DETAILS_KEY: str = "patch-data"
+/// The search attribute key used when registering change versions.
+pub const VERSION_SEARCH_ATTR_KEY: str = "TemporalChangeVersion"
+
+/// Errors that can occur during payload conversion (their `PayloadConversionError`).
+///
+/// Divergence from sdk-rust: their `EncodingError(Box<dyn Error>)` and `ExternalStorage(..)`
+/// variants have no Blood analogue, so the message is carried as a `str` and external storage is
+/// deferred (docs/CLONE-MAP.md).
+pub enum PayloadConversionError {
+    /// The payload's encoding does not match what the converter expects.
+    WrongEncoding,
+    /// An error occurred during encoding or decoding.
+    EncodingError { message: str },
+}
+
+/// The last `encoding` metadata value on `p`, matching prost's `HashMap` last-wins map decode.
+priv fn payload_encoding(p: temporal.api.common.v1.Payload) -> std.Option<std.Vec<u8>> {
+    let found: std.Option<std.Vec<u8>> = .None
+    for e in p.metadata {
+        if e.key == ENCODING_PAYLOAD_KEY { found = .Some(e.value.clone()) }
+    }
+    found
+}
+
+/// Whether `p`'s `encoding` metadata equals `want`.
+pub fn payload_has_encoding(p: temporal.api.common.v1.Payload, want: str) -> bool {
+    let want_bytes: std.Vec<u8> = std.bytes.of_str(want)
+    match payload_encoding(p) {
+        .Some(v) => v == want_bytes,
+        .None => false,
+    }
+}
+
+/// A payload whose only metadata is `encoding: <value>`.
+pub fn encoded_payload(encoding: str, move data: std.Vec<u8>) -> temporal.api.common.v1.Payload {
+    let metadata: std.Vec<temporal.api.common.v1.Payload_MetadataEntry> = []
+    metadata.push(temporal.api.common.v1.Payload_MetadataEntry {
+        key: ENCODING_PAYLOAD_KEY,
+        value: std.bytes.of_str(encoding),
+    })
+    temporal.api.common.v1.Payload { metadata: metadata, data: data }
+}
+
+/// A `binary/null` payload — what `SerdeJsonPayloadConverter` writes for a JSON `null`.
+pub fn binary_null_payload() -> temporal.api.common.v1.Payload {
+    encoded_payload(BINARY_NULL_ENCODING_VAL, [])
+}
+
+/// A `binary/plain` payload carrying `data` verbatim.
+pub fn binary_plain_payload(move data: std.Vec<u8>) -> temporal.api.common.v1.Payload {
+    encoded_payload(BINARY_PLAIN_ENCODING_VAL, move data)
+}
+
+/// Whether `p` is a `binary/null` payload (their `is_binary_null_payload`).
+pub fn is_binary_null_payload(p: temporal.api.common.v1.Payload) -> bool {
+    p.data.len() == 0 && payload_has_encoding(p, BINARY_NULL_ENCODING_VAL)
+}
+
+/// Whether `p` is a `json/plain` payload (their `Payload::is_json_payload`).
+pub fn is_json_payload(p: temporal.api.common.v1.Payload) -> bool {
+    payload_has_encoding(p, JSON_ENCODING_VAL)
+}
+
+/// Serialize `value` as a `json/plain` payload (their `SerdeJsonPayloadConverter::to_payload`).
+///
+/// A JSON `null` becomes a `binary/null` payload, matching their
+/// `if as_json.as_slice() == b"null" { return Ok(binary_null_payload()) }`.
+pub fn to_json_payload<T: std.Json>(value: T) -> temporal.api.common.v1.Payload {
+    let as_json: str = std.json.encode(value)
+    if as_json == "null" { return binary_null_payload() }
+    encoded_payload(JSON_ENCODING_VAL, std.bytes.of_str(as_json))
+}
+
+/// Deserialize a `json/plain` (or `binary/null`) payload into `T` (their
+/// `SerdeJsonPayloadConverter::from_payload`). Any other encoding is `WrongEncoding`.
+///
+/// Their converter treats `binary/null` as JSON null from the encoding alone; empty `data` is
+/// required only by `is_binary_null_payload`.
+pub fn from_json_payload<T: std.Json>(p: temporal.api.common.v1.Payload) -> T fails { PayloadConversionError } {
+    let encoding: std.Option<std.Vec<u8>> = payload_encoding(p)
+    let json_plain: std.Vec<u8> = std.bytes.of_str(JSON_ENCODING_VAL)
+    let binary_null: std.Vec<u8> = std.bytes.of_str(BINARY_NULL_ENCODING_VAL)
+    let text: str = if encoding is .Some(v) && v == json_plain {
+        try {
+            std.text.from_utf8_slice(p.data.view_of())?
+        } catch {
+            std.Malformed { .. } => fail .EncodingError { message: "payload data is not valid UTF-8" },
+        }
+    } else if encoding is .Some(v) && v == binary_null {
+        "null"
+    } else {
+        fail .WrongEncoding
+    }
+    try {
+        std.json.decode<T>(text)?
+    } catch {
+        std.json.Bad { .. } => fail .EncodingError { message: "payload data is not valid JSON for the requested type" },
+    }
+}
+
+/// `.None` for an empty list, `Some(Payloads)` otherwise (their `IntoPayloadsExt::into_payloads`).
+pub fn into_payloads(move payloads: std.Vec<temporal.api.common.v1.Payload>) -> std.Option<temporal.api.common.v1.Payloads> {
+    if payloads.is_empty() {
+        .None
+    } else {
+        .Some(temporal.api.common.v1.Payloads { payloads: payloads })
+    }
+}
+
+/// The payloads of `p`, or an empty list (their `FromPayloadsExt::from_payloads`).
+pub fn from_payloads(p: std.Option<temporal.api.common.v1.Payloads>) -> std.Vec<temporal.api.common.v1.Payload> {
+    match p {
+        .None => [],
+        .Some(payloads) => payloads.payloads,
+    }
+}
+
+/// An unconverted set of payloads, used when the caller wants to defer deserialization.
+///
+/// Ported from `crates/common-wasm/src/data_converters.rs` (`RawValue`); their
+/// `TemporalSerializable` / `TemporalDeserializable` impls become the free functions below.
+pub struct RawValue {
+    /// The underlying payloads.
+    pub payloads: std.Vec<temporal.api.common.v1.Payload>
+}
+
+/// A `RawValue` representing no meaningful data, containing a single default payload. This
+/// ensures the value can still be serialized as a single payload.
+pub fn RawValue.empty() -> RawValue {
+    RawValue { payloads: [temporal.api.common.v1.Payload {}] }
+}
+
+/// Create a new `RawValue` from a list of payloads.
+pub fn RawValue.new(move payloads: std.Vec<temporal.api.common.v1.Payload>) -> RawValue {
+    RawValue { payloads: payloads }
+}
+
+/// Create a `RawValue` by serializing `value` with the JSON payload converter (their
+/// `RawValue::from_value`).
+pub fn RawValue.from_json<T: std.Json>(value: T) -> RawValue {
+    RawValue { payloads: [to_json_payload(value)] }
+}
+
+/// The first payload, or a default one (their `TemporalSerializable for RawValue::to_payload`).
+///
+/// Divergence from sdk-rust: their `to_payload(&self)` clones; the generated payload structs have
+/// no `std.Clone` in blood 0.0.28, so this consumes the `RawValue`.
+pub fn RawValue.to_payload(move r: RawValue) -> temporal.api.common.v1.Payload {
+    if r.payloads.len() == 0 {
+        temporal.api.common.v1.Payload {}
+    } else {
+        r.payloads.remove(0) ?? temporal.api.common.v1.Payload {}
+    }
+}
+
+/// Every payload (their `TemporalSerializable for RawValue::to_payloads`). Consumes the
+/// `RawValue`, for the same reason as `to_payload`.
+pub fn RawValue.to_payloads(move r: RawValue) -> std.Vec<temporal.api.common.v1.Payload> {
+    r.payloads
+}
+
+/// Deserialize the first payload into `T` (their `RawValue::to_value`).
+pub fn RawValue.to_json<T: std.Json>(move r: RawValue) -> T fails { PayloadConversionError } {
+    let first: temporal.api.common.v1.Payload = try {
+        r.payloads.remove(0)?
+    } catch {
+        std.NotFound => fail .WrongEncoding,
+    }
+    from_json_payload<T>(first)?
+}

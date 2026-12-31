@@ -1,0 +1,115 @@
+namespace temporalio.common
+
+// Tests for `retry_policy.blood`.
+//
+// Ported from temporalio/sdk-rust `crates/common-wasm/src/retry_policy.rs` tests @ 5aee6c9.
+
+test "defaults_match_temporal_retry_defaults" {
+    // Their three cases: `RetryPolicy::default()`, `RetryPolicy::builder().build()` and
+    // `RetryPolicy::from(ProtoRetryPolicy::default())`.
+    let policies: std.Vec<temporalio.common.RetryPolicy> = [
+        RetryPolicy.default(),
+        RetryPolicy.from_raw(temporal.api.common.v1.RetryPolicy {}),
+    ]
+    for policy in policies {
+        assert (duration_nanos(RetryPolicy.initial_interval(policy)) ?? 0i64) == 1_000_000_000
+        assert RetryPolicy.backoff_coefficient(policy) == 2.0
+        assert RetryPolicy.maximum_attempts(policy) == 0u32
+        if RetryPolicy.maximum_interval(policy) is .None {
+            assert true
+        } else {
+            assert false
+        }
+    }
+}
+
+test "retry_policy_round_trips" {
+    let policy = RetryPolicy.new(
+        std.time.millis(250),
+        1.5,
+        .Some(std.time.seconds(10)),
+        5u32,
+        ["InvalidInput"],
+    )
+
+    let round_tripped = RetryPolicy.from_raw(RetryPolicy.into_raw(move policy))
+    assert (duration_nanos(RetryPolicy.initial_interval(round_tripped)) ?? 0i64) == 250_000_000
+    assert RetryPolicy.backoff_coefficient(round_tripped) == 1.5
+    if RetryPolicy.maximum_interval(round_tripped) is .Some(d) {
+        assert (duration_nanos(d) ?? 0i64) == 10_000_000_000
+    } else {
+        assert false
+    }
+    assert RetryPolicy.maximum_attempts(round_tripped) == 5u32
+    assert RetryPolicy.non_retryable_error_types(round_tripped) == ["InvalidInput"]
+}
+
+test "setters_update_raw_proto" {
+    let policy: RetryPolicy = RetryPolicy.default()
+    policy = RetryPolicy.set_initial_interval(move policy, std.time.millis(250))
+    policy = RetryPolicy.set_backoff_coefficient(move policy, 1.5)
+    policy = RetryPolicy.set_maximum_interval(move policy, .Some(std.time.seconds(10)))
+    policy = RetryPolicy.set_maximum_attempts(move policy, 5u32)
+    policy = RetryPolicy.set_non_retryable_error_types(move policy, ["InvalidInput"])
+
+    assert (duration_nanos(RetryPolicy.initial_interval(policy)) ?? 0i64) == 250_000_000
+    assert RetryPolicy.backoff_coefficient(policy) == 1.5
+    if RetryPolicy.maximum_interval(policy) is .Some(d) {
+        assert (duration_nanos(d) ?? 0i64) == 10_000_000_000
+    } else {
+        assert false
+    }
+    assert RetryPolicy.maximum_attempts(policy) == 5u32
+    assert RetryPolicy.non_retryable_error_types(policy) == ["InvalidInput"]
+
+    let raw: view temporal.api.common.v1.RetryPolicy = RetryPolicy.raw(policy)
+    if raw.initial_interval is .Some(d) {
+        assert d.seconds == 0
+        assert d.nanos == 250_000_000
+    } else {
+        assert false
+    }
+    assert raw.backoff_coefficient == 1.5
+    if raw.maximum_interval is .Some(d) {
+        assert d.seconds == 10
+        assert d.nanos == 0
+    } else {
+        assert false
+    }
+    assert raw.maximum_attempts == 5
+    assert raw.non_retryable_error_types == ["InvalidInput"]
+}
+
+test "invalid_raw_values_are_normalized_by_getters" {
+    let raw = temporal.api.common.v1.RetryPolicy {
+        initial_interval: .Some(google.protobuf.Duration { seconds: std.i64.MIN, nanos: 999_999_999 }),
+        maximum_interval: .Some(google.protobuf.Duration { seconds: std.i64.MIN, nanos: 999_999_999 }),
+        maximum_attempts: -1,
+    }
+    let policy = RetryPolicy.from_raw(raw)
+
+    assert (duration_nanos(RetryPolicy.initial_interval(policy)) ?? -1i64) == 0
+    if RetryPolicy.maximum_interval(policy) is .Some(d) {
+        assert (duration_nanos(d) ?? -1i64) == 0
+    } else {
+        assert false
+    }
+    assert RetryPolicy.maximum_attempts(policy) == 0u32
+
+    // The wrapper keeps the raw proto verbatim.
+    let kept: view temporal.api.common.v1.RetryPolicy = RetryPolicy.raw(policy)
+    assert kept.maximum_attempts == -1
+    if kept.initial_interval is .Some(d) {
+        assert d.seconds == std.i64.MIN
+        assert d.nanos == 999_999_999
+    } else {
+        assert false
+    }
+}
+
+test "maximum_attempts_clamps_above_i32_max" {
+    let policy = RetryPolicy.set_maximum_attempts(RetryPolicy.default(), 4294967295u32)
+    assert RetryPolicy.maximum_attempts(policy) == 2147483647u32
+    let raw: view temporal.api.common.v1.RetryPolicy = RetryPolicy.raw(policy)
+    assert raw.maximum_attempts == std.i32.MAX
+}

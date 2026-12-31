@@ -1,0 +1,157 @@
+namespace temporalio.common
+
+// Tests for `payload.blood` — the JSON-only payload converter, `Payloads` helpers and `RawValue`.
+//
+// Parity oracle: temporalio/sdk-rust `crates/common-wasm/src/data_converters.rs`
+// (`SerdeJsonPayloadConverter`, `RawValue`) and
+// `crates/common-wasm/src/data_converters/well_known.rs` @ 5aee6c9.
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct ProbeValue {
+    pub name: str,
+    pub count: i64,
+}
+
+test "to_json_payload writes encoding json/plain" {
+    let p = to_json_payload(ProbeValue { name: "Temporal", count: 3 })
+    assert is_json_payload(p)
+    assert !is_binary_null_payload(p)
+    assert p.metadata.len() == 1
+    assert p.metadata[0].key == ENCODING_PAYLOAD_KEY
+    assert p.data == std.bytes.of_str("{\"name\":\"Temporal\",\"count\":3}")
+}
+
+test "json payload round-trips through from_json_payload" {
+    let value = ProbeValue { name: "hi", count: 7 }
+    let back = from_json_payload<ProbeValue>(to_json_payload(value))?
+    assert back == value
+}
+
+test "binary/null payloads decode as JSON null and carry no data" {
+    let p = binary_null_payload()
+    assert is_binary_null_payload(p)
+    assert !is_json_payload(p)
+    assert p.data.len() == 0
+    assert p.metadata[0].value == std.bytes.of_str(BINARY_NULL_ENCODING_VAL)
+
+    // Their `from_payload` maps `binary/null` to `serde_json::Value::Null`, so a type that can
+    // hold null decodes.
+    let decoded = from_json_payload<std.Option<str>>(p)?
+    if decoded is .None {
+        assert true
+    } else {
+        assert false
+    }
+}
+
+test "a JSON null encodes as binary/null" {
+    // Their `to_payload`: `if as_json.as_slice() == b"null" { return Ok(binary_null_payload()) }`.
+    let none: std.Option<str> = .None
+    let p = to_json_payload(none)
+    assert is_binary_null_payload(p)
+    assert p.data.len() == 0
+}
+
+test "binary/null encoding decodes as JSON null even when data is present" {
+    // Their `SerdeJsonPayloadConverter::from_payload` keys off encoding alone:
+    // `encoding == Some(BINARY_NULL_ENCODING_VAL.as_bytes())` -> `Value::Null`.
+    let p = encoded_payload(BINARY_NULL_ENCODING_VAL, std.bytes.of_str("ignored"))
+    assert !is_binary_null_payload(p)
+    let decoded = from_json_payload<std.Option<str>>(p)?
+    if decoded is .None {
+        assert true
+    } else {
+        assert false
+    }
+}
+
+test "the last encoding metadata entry wins" {
+    let metadata: std.Vec<temporal.api.common.v1.Payload_MetadataEntry> = [
+        temporal.api.common.v1.Payload_MetadataEntry {
+            key: ENCODING_PAYLOAD_KEY,
+            value: std.bytes.of_str(BINARY_PLAIN_ENCODING_VAL),
+        },
+        temporal.api.common.v1.Payload_MetadataEntry {
+            key: ENCODING_PAYLOAD_KEY,
+            value: std.bytes.of_str(JSON_ENCODING_VAL),
+        },
+    ]
+    let p = temporal.api.common.v1.Payload {
+        metadata: metadata,
+        data: std.bytes.of_str("{\"name\":\"Temporal\",\"count\":3}"),
+    }
+    assert is_json_payload(p)
+    let back = from_json_payload<ProbeValue>(p)?
+    assert back == ProbeValue { name: "Temporal", count: 3 }
+}
+
+test "an unknown encoding is WrongEncoding" {
+    let p = binary_plain_payload([1u8, 2u8, 3u8])
+    let outcome: std.Result<ProbeValue, PayloadConversionError> = try { from_json_payload<ProbeValue>(p)? }
+    if outcome is .Err(.WrongEncoding) {
+        assert true
+    } else {
+        assert false
+    }
+}
+
+test "a json/plain payload with non-JSON data is an EncodingError" {
+    let p = encoded_payload(JSON_ENCODING_VAL, std.bytes.of_str("not json"))
+    let outcome: std.Result<ProbeValue, PayloadConversionError> = try { from_json_payload<ProbeValue>(p)? }
+    if outcome is .Err(.EncodingError { message }) {
+        assert message.len() > 0
+    } else {
+        assert false
+    }
+}
+
+test "into_payloads and from_payloads mirror the sdk helpers" {
+    // Their `IntoPayloadsExt::into_payloads`: empty -> `None`.
+    let empty: std.Vec<temporal.api.common.v1.Payload> = []
+    if into_payloads(empty) is .None {
+        assert true
+    } else {
+        assert false
+    }
+
+    let one: std.Vec<temporal.api.common.v1.Payload> = [to_json_payload(ProbeValue { name: "a", count: 1 })]
+    if into_payloads(one) is .Some(payloads) {
+        assert payloads.payloads.len() == 1
+        assert from_payloads(.Some(payloads)).len() == 1
+    } else {
+        assert false
+    }
+
+    // Their `FromPayloadsExt::from_payloads`: `None` -> empty.
+    assert from_payloads(.None).len() == 0
+}
+
+test "RawValue wraps payloads and defers deserialization" {
+    let r = RawValue.from_json(ProbeValue { name: "x", count: 2 })
+    assert r.payloads.len() == 1
+
+    let back = RawValue.to_json<ProbeValue>(move r)?
+    assert back == ProbeValue { name: "x", count: 2 }
+
+    let empty = RawValue.empty()
+    assert empty.payloads.len() == 1
+    assert empty.payloads[0].data.len() == 0
+
+    let none: std.Vec<temporal.api.common.v1.Payload> = []
+    let bare = RawValue.new(none)
+    let outcome: std.Result<ProbeValue, PayloadConversionError> = try { RawValue.to_json<ProbeValue>(move bare)? }
+    if outcome is .Err(.WrongEncoding) {
+        assert true
+    } else {
+        assert false
+    }
+}
+
+test "payload metadata keys match the sdk constants" {
+    assert ENCODING_PAYLOAD_KEY == "encoding"
+    assert JSON_ENCODING_VAL == "json/plain"
+    assert BINARY_NULL_ENCODING_VAL == "binary/null"
+    assert BINARY_PLAIN_ENCODING_VAL == "binary/plain"
+    assert PATCHED_MARKER_DETAILS_KEY == "patch-data"
+    assert VERSION_SEARCH_ATTR_KEY == "TemporalChangeVersion"
+}

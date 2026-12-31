@@ -1,0 +1,536 @@
+namespace temporalio.client
+
+// Tests for the call layer: metadata, call-type tagging, deadline selection, the retry loop and
+// `Connection.connect`.
+//
+// Parity oracle: temporalio/sdk-rust `crates/client/src/lib.rs` tests (`applies_headers`,
+// `invalid_ascii_header_key`, `invalid_ascii_header_value`, `invalid_binary_header_key`,
+// `get_system_info_missing_method_falls_back_to_empty_capabilities`,
+// `get_system_info_non_missing_unimplemented_fails_connect`,
+// `rpc_metadata_combines_with_and_overrides_connection_defaults`) and
+// `crates/client/src/retry.rs` tests (`retryable_errors`, …) @ 5aee6c9. Their
+// `service_override` closure becomes `GrpcCaller.Scripted`.
+
+fn ct_retry_config() -> RetryOptions {
+    RetryOptions {
+        initial_interval: std.time.millis(1),
+        randomization_factor: 0.0,
+        multiplier: 1.1,
+        max_interval: std.time.millis(2),
+        max_elapsed_time: .None,
+        max_retries: 10u64,
+    }
+}
+
+fn ct_connection(
+    move headers: std.Vec<HeaderPair>,
+    move binary_headers: std.Vec<BinaryHeaderPair>,
+    move api_key: std.Option<str>,
+) -> Connection {
+    Connection {
+        target: "http://127.0.0.1:7233",
+        identity: "blood-test",
+        api_key: api_key,
+        connect_timeout: .None,
+        retry_options: ct_retry_config(),
+        headers: headers,
+        binary_headers: binary_headers,
+        client_name: "cute-kitty",
+        client_version: "0.1.0",
+        grpc_compression: .None,
+        max_incoming_grpc_bytes: 4_194_304u64,
+        max_outgoing_grpc_bytes: 4_194_304u64,
+        queue_max_messages: 64u64,
+        queue_max_bytes: 8_388_608u64,
+        allow_private_ips: true,
+        capabilities: .None,
+    }
+}
+
+fn ct_client() -> Client {
+    Client.new(ct_connection([], [], .None), ClientOptions.new("default"))
+}
+
+fn ct_system_info_reply() -> std.Vec<u8> {
+    temporal.api.workflowservice.v1.GetSystemInfoResponse.encode(
+        temporal.api.workflowservice.v1.GetSystemInfoResponse { server_version: "1.0.0" },
+    )
+}
+
+fn ct_script(move rpc: str, move steps: std.Vec<ScriptStep>) -> std.sync.Shared<std.sync.Mutex<Script>> {
+    std.sync.Shared.new_mutex(Script.empty().with(move rpc, move steps))
+}
+
+fn ct_calls(state: std.sync.Shared<std.sync.Mutex<Script>>, rpc: str) -> u64 {
+    std.sync.Shared.with_mutex(state, { mut s => { Script.calls(s, rpc) } })
+}
+
+fn ct_requests(state: std.sync.Shared<std.sync.Mutex<Script>>) -> std.Vec<GrpcRequest> {
+    std.sync.Shared.with_mutex(state, { mut s => { Script.requests(s) } })
+}
+
+fn ct_fail(code: grpc.Code, message: str, kind: CallFailureKind) -> ScriptStep {
+    ScriptStep.Fail { status: grpc.Status.new(code, message), kind: kind }
+}
+
+test "retryable_errors_through_the_call_layer" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        // Resource exhausted has a separate retry policy and is covered below.
+        let codes: std.Vec<grpc.Code> = [.DataLoss, .Internal, .Unknown, .Aborted, .OutOfRange, .Unavailable]
+        for code in codes {
+            let steps: std.Vec<ScriptStep> = [
+                ct_fail(code, "retryable", .Plain),
+                ct_fail(code, "retryable", .Plain),
+                ct_fail(code, "retryable", .Plain),
+                ScriptStep.Reply { proto: ct_system_info_reply() },
+            ]
+            let state = ct_script("GetSystemInfo", steps)
+            defer std.sync.Shared.release_mutex(move state)
+
+            provide { GrpcCaller.Scripted(state) } {
+                let response = Client.get_system_info(
+                    ct_client(),
+                    temporal.api.workflowservice.v1.GetSystemInfoRequest {},
+                    CallControls.normal(),
+                )?
+                assert response.server_version == "1.0.0"
+            }
+            assert ct_calls(state, "GetSystemInfo") == 4u64
+        }
+    }
+}
+
+test "a non-retryable status is returned after one attempt" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let steps: std.Vec<ScriptStep> = [ct_fail(.InvalidArgument, "nope", .Plain)]
+        let state = ct_script("GetSystemInfo", steps)
+        defer std.sync.Shared.release_mutex(move state)
+
+        provide { GrpcCaller.Scripted(state) } {
+            let outcome: std.Result<temporal.api.workflowservice.v1.GetSystemInfoResponse, CallFailure> = try {
+                Client.get_system_info(
+                    ct_client(),
+                    temporal.api.workflowservice.v1.GetSystemInfoRequest {},
+                    CallControls.normal(),
+                )?
+            }
+            if outcome is .Err(failure) {
+                assert failure.status.code is .InvalidArgument
+                assert failure.status.message == "nope"
+            } else {
+                assert false
+            }
+        }
+        assert ct_calls(state, "GetSystemInfo") == 1u64
+    }
+}
+
+test "applies_headers" {
+    let conn = ct_connection(
+        [HeaderPair { key: "my-meta-key", value: "my-meta-val" }],
+        [BinaryHeaderPair { key: "my-bin-meta-key-bin", value: [1u8, 2u8, 3u8] }],
+        .Some("my-api-key"),
+    )
+
+    // Confirm on metadata
+    let m = Connection.call_metadata(conn, "default", RpcMetadata.new())?
+    assert (m.get("my-meta-key") ?? "") == "my-meta-val"
+    assert (m.get("authorization") ?? "") == "Bearer my-api-key"
+    assert (m.get_bin("my-bin-meta-key-bin") ?? []).len() == 3
+    assert (m.get(CLIENT_NAME_HEADER_KEY) ?? "") == "cute-kitty"
+    assert (m.get(CLIENT_VERSION_HEADER_KEY) ?? "") == "0.1.0"
+    assert (m.get(TEMPORAL_NAMESPACE_HEADER_KEY) ?? "") == "default"
+
+    // Overwrite at request time: per-call metadata wins.
+    let per_call: RpcMetadata = RpcMetadata.new()
+    let _ = RpcMetadata.insert(mut per_call, "my-meta-key", "my-meta-val2")?
+    let _ = RpcMetadata.insert(mut per_call, "authorization", "my-api-key2")?
+    let _ = RpcMetadata.insert_binary(mut per_call, "my-bin-meta-key-bin", [4u8, 5u8, 6u8])?
+    let overwritten = Connection.call_metadata(conn, "default", per_call)?
+    assert (overwritten.get("my-meta-key") ?? "") == "my-meta-val2"
+    assert (overwritten.get("authorization") ?? "") == "my-api-key2"
+    assert ct_bytes(overwritten.get_bin("my-bin-meta-key-bin") ?? [], [4u8, 5u8, 6u8])
+
+    // Overwrite auth on the connection header
+    let conn2 = ct_connection(
+        [HeaderPair { key: "authorization", value: "my-api-key3" }],
+        [],
+        .Some("my-api-key"),
+    )
+    let auth = Connection.call_metadata(conn2, "default", RpcMetadata.new())?
+    assert (auth.get("authorization") ?? "") == "my-api-key3"
+
+    // Remove headers and auth and confirm gone
+    let bare = ct_connection([], [], .None)
+    let none = Connection.call_metadata(bare, "default", RpcMetadata.new())?
+    if none.get("my-meta-key") is .None {
+        assert true
+    } else {
+        assert false
+    }
+    if none.get("authorization") is .None {
+        assert true
+    } else {
+        assert false
+    }
+    if none.get_bin("my-bin-meta-key-bin") is .None {
+        assert true
+    } else {
+        assert false
+    }
+}
+
+test "rpc_metadata_combines_with_and_overrides_connection_defaults" {
+    let conn = ct_connection(
+        [
+            HeaderPair { key: "shared-meta", value: "connection-value" },
+            HeaderPair { key: "connection-meta", value: "connection-only" },
+        ],
+        [
+            BinaryHeaderPair { key: "shared-meta-bin", value: [1u8] },
+            BinaryHeaderPair { key: "connection-meta-bin", value: [2u8] },
+        ],
+        .None,
+    )
+
+    let per_call: RpcMetadata = RpcMetadata.new()
+    let _ = RpcMetadata.insert(mut per_call, "shared-meta", "call-value")?
+    let _ = RpcMetadata.insert(mut per_call, "call-meta", "call-only")?
+    let _ = RpcMetadata.insert_binary(mut per_call, "shared-meta-bin", [3u8])?
+    let _ = RpcMetadata.insert_binary(mut per_call, "call-meta-bin", [4u8])?
+
+    let m = Connection.call_metadata(conn, "default", per_call)?
+    assert (m.get("shared-meta") ?? "") == "call-value"
+    assert (m.get("call-meta") ?? "") == "call-only"
+    assert (m.get("connection-meta") ?? "") == "connection-only"
+    assert (m.get_bin("shared-meta-bin") ?? []) == [3u8]
+    assert (m.get_bin("call-meta-bin") ?? []) == [4u8]
+    assert (m.get_bin("connection-meta-bin") ?? []) == [2u8]
+}
+
+test "invalid_ascii_header_key" {
+    provide { std.sys.Env.Empty } {
+    let options = ConnectionOptions.new("http://127.0.0.1:7233")
+    let bad = ConnectionOptions.set_headers(move options, [HeaderPair { key: "bad key", value: "value" }])
+    let outcome: std.Result<(), InvalidHeaderError> = try { ConnectionOptions.validate_headers(bad)? }
+    if outcome is .Err(.InvalidAsciiHeaderKey { key, .. }) {
+        assert key == "bad key"
+    } else {
+        assert false
+    }
+    }
+}
+
+test "invalid_ascii_header_value" {
+    provide { std.sys.Env.Empty } {
+    let options = ConnectionOptions.new("http://127.0.0.1:7233")
+    let bad = ConnectionOptions.set_headers(move options, [HeaderPair { key: "valid-key", value: "bad\nvalue" }])
+    let outcome: std.Result<(), InvalidHeaderError> = try { ConnectionOptions.validate_headers(bad)? }
+    if outcome is .Err(.InvalidAsciiHeaderValue { key, value, .. }) {
+        assert key == "valid-key"
+        assert value == "bad\nvalue"
+    } else {
+        assert false
+    }
+    }
+}
+
+test "invalid_binary_header_key" {
+    provide { std.sys.Env.Empty } {
+    let options = ConnectionOptions.new("http://127.0.0.1:7233")
+    let bad = ConnectionOptions.set_binary_headers(
+        move options,
+        [BinaryHeaderPair { key: "missing-suffix", value: [] }],
+    )
+    let outcome: std.Result<(), InvalidHeaderError> = try { ConnectionOptions.validate_headers(bad)? }
+    if outcome is .Err(.InvalidBinaryHeaderKey { key, .. }) {
+        assert key == "missing-suffix"
+    } else {
+        assert false
+    }
+    }
+}
+
+test "call_type_selects_the_deadline" {
+    // An explicit `RpcOptions.timeout` wins, then the long-poll timeout, then the other timeout.
+    let plain = CallControls.normal()
+    assert call_timeout_ms(plain) == OTHER_CALL_TIMEOUT_MS
+
+    let long_poll = CallControls.user_long_poll()
+    assert call_timeout_ms(long_poll) == LONG_POLL_TIMEOUT_MS
+
+    let task_poll = CallControls.task_long_poll()
+    assert call_timeout_ms(task_poll) == LONG_POLL_TIMEOUT_MS
+
+    let explicit = CallControls.with_rpc_options(
+        CallControls.user_long_poll(),
+        RpcOptions { metadata: RpcMetadata.new(), timeout: .Some(std.time.millis(1500)), retry_options: .None },
+    )
+    assert call_timeout_ms(explicit) == 1500u64
+}
+
+test "the request carries the service, rpc, namespace and deadline" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let steps: std.Vec<ScriptStep> = [ScriptStep.Reply { proto: ct_system_info_reply() }]
+        let state = ct_script("GetSystemInfo", steps)
+        defer std.sync.Shared.release_mutex(move state)
+
+        provide { GrpcCaller.Scripted(state) } {
+            let _ = Client.get_system_info(
+                ct_client(),
+                temporal.api.workflowservice.v1.GetSystemInfoRequest {},
+                CallControls.normal(),
+            )?
+        }
+
+        let seen = ct_requests(state)
+        assert seen.len() == 1
+        assert seen[0].service == WORKFLOW_SERVICE
+        assert seen[0].rpc == "GetSystemInfo"
+        assert seen[0].timeout_ms == OTHER_CALL_TIMEOUT_MS
+        assert (seen[0].metadata.get(TEMPORAL_NAMESPACE_HEADER_KEY) ?? "") == ""
+    }
+}
+
+test "unsent requests are repeated without spending the retry budget" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        // Two unsent attempts, then a plain retryable failure, then success — with only one
+        // retry left in the budget, which the unsent resends must not consume.
+        let steps: std.Vec<ScriptStep> = [
+            ct_fail(.Cancelled, "not sent", .Unsent),
+            ct_fail(.Cancelled, "not sent", .Unsent),
+            ct_fail(.Unavailable, "retryable", .Plain),
+            ScriptStep.Reply { proto: ct_system_info_reply() },
+        ]
+        let state = ct_script("GetSystemInfo", steps)
+        defer std.sync.Shared.release_mutex(move state)
+
+        let conn = Connection.set_retry_options(ct_connection([], [], .None), RetryOptions {
+            initial_interval: std.time.millis(1),
+            randomization_factor: 0.0,
+            multiplier: 1.1,
+            max_interval: std.time.millis(2),
+            max_elapsed_time: .None,
+            max_retries: 2u64,
+        })
+
+        provide { GrpcCaller.Scripted(state) } {
+            let response = Client.get_system_info(
+                Client.new(conn, ClientOptions.new("default")),
+                temporal.api.workflowservice.v1.GetSystemInfoRequest {},
+                CallControls.normal(),
+            )?
+            assert response.server_version == "1.0.0"
+        }
+        assert ct_calls(state, "GetSystemInfo") == 4u64
+    }
+}
+
+test "transport death is retried whatever the code" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let steps: std.Vec<ScriptStep> = [
+            ct_fail(.InvalidArgument, "connection died", .Transport),
+            ScriptStep.Reply { proto: ct_system_info_reply() },
+        ]
+        let state = ct_script("GetSystemInfo", steps)
+        defer std.sync.Shared.release_mutex(move state)
+
+        provide { GrpcCaller.Scripted(state) } {
+            let response = Client.get_system_info(
+                ct_client(),
+                temporal.api.workflowservice.v1.GetSystemInfoRequest {},
+                CallControls.normal(),
+            )?
+            assert response.server_version == "1.0.0"
+        }
+        assert ct_calls(state, "GetSystemInfo") == 2u64
+    }
+}
+
+test "a message-too-large status short-circuits with its marker" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let steps: std.Vec<ScriptStep> = [
+            ct_fail(.ResourceExhausted, "grpc: received message larger than max", .Plain),
+        ]
+        let state = ct_script("GetSystemInfo", steps)
+        defer std.sync.Shared.release_mutex(move state)
+
+        provide { GrpcCaller.Scripted(state) } {
+            let outcome: std.Result<temporal.api.workflowservice.v1.GetSystemInfoResponse, CallFailure> = try {
+                Client.get_system_info(
+                    ct_client(),
+                    temporal.api.workflowservice.v1.GetSystemInfoRequest {},
+                    CallControls.normal(),
+                )?
+            }
+            if outcome is .Err(failure) {
+                assert failure.message_too_large
+                assert !failure.short_circuited
+            } else {
+                assert false
+            }
+        }
+        assert ct_calls(state, "GetSystemInfo") == 1u64
+    }
+}
+
+test "a short-circuit predicate forwards immediately" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let steps: std.Vec<ScriptStep> = [ct_fail(.ResourceExhausted, "leave me alone", .Plain)]
+        let state = ct_script("GetSystemInfo", steps)
+        defer std.sync.Shared.release_mutex(move state)
+
+        let controls = CallControls {
+            call_type: .Normal,
+            rpc_options: RpcOptions.default(),
+            retry_short_circuit: .Some(NoRetryOnMatching { predicate: ct_is_resource_exhausted }),
+        }
+
+        provide { GrpcCaller.Scripted(state) } {
+            let outcome: std.Result<temporal.api.workflowservice.v1.GetSystemInfoResponse, CallFailure> = try {
+                Client.get_system_info(
+                    ct_client(),
+                    temporal.api.workflowservice.v1.GetSystemInfoRequest {},
+                    controls,
+                )?
+            }
+            if outcome is .Err(failure) {
+                assert failure.short_circuited
+                assert !failure.message_too_large
+            } else {
+                assert false
+            }
+        }
+        assert ct_calls(state, "GetSystemInfo") == 1u64
+    }
+}
+
+fn ct_is_resource_exhausted(s: grpc.Status) -> bool {
+    s.code is .ResourceExhausted
+}
+
+fn ct_bytes(got: std.Vec<u8>, want: [u8]) -> bool {
+    if got.len() != want.len() { return false }
+    let i: u64 = 0
+    while i < want.len() {
+        if got[i] != want[i] { return false }
+        i += 1
+    }
+    true
+}
+
+test "get_system_info_missing_method_falls_back_to_empty_capabilities" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Env.Empty } {
+        let messages: std.Vec<str> = [
+            "unknown method GetSystemInfo for service temporal.api.workflowservice.v1.WorkflowService",
+            "Method temporal.api.workflowservice.v1.WorkflowService/GetSystemInfo is unimplemented",
+            "The server does not implement the method /temporal.api.workflowservice.v1.WorkflowService/GetSystemInfo",
+        ]
+        for message in messages {
+            let steps: std.Vec<ScriptStep> = [ct_fail(.Unimplemented, message, .Plain)]
+            let state = ct_script("GetSystemInfo", steps)
+            defer std.sync.Shared.release_mutex(move state)
+
+            let options = ConnectionOptions.new("http://127.0.0.1:7233")
+            provide { GrpcCaller.Scripted(state) } {
+                let conn = Connection.connect(move options)?
+                if conn.capabilities is .None {
+                    assert true
+                } else {
+                    assert false
+                }
+            }
+            assert ct_calls(state, "GetSystemInfo") == 1u64
+        }
+    }
+}
+
+test "get_system_info_non_missing_unimplemented_fails_connect" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Env.Empty } {
+        let steps: std.Vec<ScriptStep> = [ct_fail(.Unimplemented, "backend temporarily unimplemented", .Plain)]
+        let state = ct_script("GetSystemInfo", steps)
+        defer std.sync.Shared.release_mutex(move state)
+
+        let options = ConnectionOptions.new("http://127.0.0.1:7233")
+        provide { GrpcCaller.Scripted(state) } {
+            let outcome: std.Result<Connection, ClientConnectError> = try { Connection.connect(move options)? }
+            if outcome is .Err(.SystemInfoCallError { status }) {
+                assert status.code is .Unimplemented
+                assert status.message == "backend temporarily unimplemented"
+            } else {
+                assert false
+            }
+        }
+        assert ct_calls(state, "GetSystemInfo") == 1u64
+    }
+}
+
+test "connect_reads_capabilities_from_get_system_info" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Env.Empty } {
+        let reply = temporal.api.workflowservice.v1.GetSystemInfoResponse.encode(
+            temporal.api.workflowservice.v1.GetSystemInfoResponse {
+                server_version: "1.2.3",
+                capabilities: .Some(temporal.api.workflowservice.v1.GetSystemInfoResponse_Capabilities {
+                    signal_and_query_header: true,
+                    nexus: true,
+                }),
+            },
+        )
+        let steps: std.Vec<ScriptStep> = [ScriptStep.Reply { proto: reply }]
+        let state = ct_script("GetSystemInfo", steps)
+        defer std.sync.Shared.release_mutex(move state)
+
+        let options = ConnectionOptions.new("http://127.0.0.1:7233")
+        provide { GrpcCaller.Scripted(state) } {
+            let conn = Connection.connect(move options)?
+            if conn.capabilities is .Some(caps) {
+                assert caps.signal_and_query_header
+                assert caps.nexus
+                assert !caps.supports_schedules
+            } else {
+                assert false
+            }
+        }
+    }
+}
+
+test "connect_rejects_invalid_configured_headers" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Env.Empty } {
+        let options = ConnectionOptions.new("http://127.0.0.1:7233")
+        let options = ConnectionOptions.set_headers(move options, [HeaderPair { key: "bad key", value: "v" }])
+        let steps: std.Vec<ScriptStep> = [ScriptStep.Reply { proto: ct_system_info_reply() }]
+        let state = ct_script("GetSystemInfo", steps)
+        defer std.sync.Shared.release_mutex(move state)
+
+        provide { GrpcCaller.Scripted(state) } {
+            let outcome: std.Result<Connection, ClientConnectError> = try { Connection.connect(move options)? }
+            if outcome is .Err(.InvalidHeaders { .. }) {
+                assert true
+            } else {
+                assert false
+            }
+        }
+        // `get_system_info` is never reached.
+        assert ct_calls(state, "GetSystemInfo") == 0u64
+    }
+}
+
+test "skip_get_system_info_does_not_call_the_server" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Env.Empty } {
+        let options = ConnectionOptions.new("http://127.0.0.1:7233")
+        let options = ConnectionOptions.set_skip_get_system_info(move options, true)
+        let steps: std.Vec<ScriptStep> = []
+        let state = ct_script("GetSystemInfo", steps)
+        defer std.sync.Shared.release_mutex(move state)
+
+        provide { GrpcCaller.Scripted(state) } {
+            let conn = Connection.connect(move options)?
+            if conn.capabilities is .None {
+                assert true
+            } else {
+                assert false
+            }
+        }
+        assert ct_calls(state, "GetSystemInfo") == 0u64
+    }
+}
