@@ -1,0 +1,303 @@
+namespace temporalio.core
+
+// Workflow-task extraction: turns incoming validated WFTs and history-fetch requests into
+// `PermittedWFT`s ready for application to workflow state.
+//
+// Ported from temporalio/sdk-rust `crates/sdk-core/src/worker/workflow/wft_extraction.rs` @ 5aee6c9
+// — `WFTExtractor`, `WFTExtractorOutput`, `WFTStreamIn`, `HistoryFetchReq`, `HistfetchRC` — plus the
+// types it carries from `crates/sdk-core/src/worker/workflow/mod.rs`: `PreparedWFT`, `PermittedWFT`,
+// `CacheMissFetchReq`, `NextPageReq`, `WftFailureKind`, `UnstoredWftFailInfo`,
+// `FailedActivationWFTReport`, `WFTReportStatus`, and `Workflows::handle_activation_failed`.
+//
+// Divergences (docs/CLONE-MAP.md, 2026-12-31):
+//
+// * **Functions, not a `Stream`.** Their extractor is `stream::select_with_strategy` over the WFT
+//   stream and the fetch stream, `buffer_unordered(max_fetch_concurrency)`, with priority always
+//   going to fetches. Blood has no stream combinators, so each input is one function
+//   (`extract_new_wft`, `extract_full_history`, `extract_next_page`) returning one
+//   `WFTExtractorOutput`; the caller sequences them. Concurrency (`fetching_concurrency`) and the
+//   fetch-priority ordering are therefore not expressed here.
+// * **No `HistfetchRC`.** Their zero-sized `Arc` keeps shutdown from completing while fetches are
+//   outstanding. Blood's concurrency is structured — a fork is joined by its scope — so an
+//   outstanding fetch already holds shutdown open.
+// * **No `Span`.** `NextPageReq.span` is `tracing`; `std.Log` spans are deferred (Phase 2).
+// * **The permit is released explicitly on the failure path.** Theirs is dropped; Blood has no
+//   `Drop`, so `extract_new_wft` calls `OwnedMeteredSemPermit.release` when extraction fails.
+// * **`WFTReportStatus` loses its timings.** `completion_time` / `reset_last_started_to` belong to
+//   the completion path (step 4), so the failure path reports `Reported` / `DropWft` / `NotReported`.
+
+/// A copy of a task token. `temporalio.common.TaskToken` is not `Clone` and `packages/common` is
+/// outside this slice, so the copy goes through the public byte view.
+pub fn copy_task_token(t: temporalio.common.TaskToken) -> temporalio.common.TaskToken {
+    temporalio.common.TaskToken.new(temporalio.common.TaskToken.bytes(t).to_vec())
+}
+
+/// A WFT which has been validated and had a history update extracted from it (their `PreparedWFT`).
+pub struct PreparedWFT {
+    pub task_token: temporalio.common.TaskToken,
+    pub attempt: u32 = 0,
+    pub started_time: std.Option<google.protobuf.Timestamp> = .None,
+    pub execution: temporal.api.common.v1.WorkflowExecution,
+    pub workflow_type: str = "",
+    pub legacy_query: std.Option<temporal.api.query.v1.WorkflowQuery> = .None,
+    pub query_requests: std.Vec<coresdk.workflow_activation.QueryWorkflow> = [],
+    pub update: HistoryUpdate,
+    pub messages: std.Vec<temporal.api.protocol.v1.Message> = [],
+}
+
+/// Returns true if the contained history update is incremental (IE: expects to hit a cached
+/// workflow) (their `PreparedWFT::is_incremental`).
+pub fn PreparedWFT.is_incremental(w: PreparedWFT) -> bool {
+    let start_event_id: std.Option<i64> = w.update.first_event_id()
+    let poll_resp_is_incremental: bool = match start_event_id {
+        .Some(eid) => eid > 1,
+        .None => false,
+    }
+    poll_resp_is_incremental || (start_event_id is .None)
+}
+
+/// A legacy query task with no new history (their `PreparedWFT::is_query_only`).
+pub fn PreparedWFT.is_query_only(w: PreparedWFT) -> bool {
+    w.update.wft_started_id == 0 && (w.legacy_query is .Some(_))
+}
+
+/// A WFT with a permit and the paginator that produced its history update (their `PermittedWFT`).
+pub struct PermittedWFT {
+    pub work: PreparedWFT,
+    pub permit: UsedMeteredSemPermit,
+    pub paginator: HistoryPaginator,
+}
+
+/// A full-history reload for a run whose cache entry is gone (their `CacheMissFetchReq`).
+pub struct CacheMissFetchReq {
+    pub original_wft: PermittedWFT,
+}
+
+/// The next page of a run whose history update ran out (their `NextPageReq`, minus its span).
+pub struct NextPageReq {
+    pub paginator: HistoryPaginator,
+}
+
+/// How a workflow task failure must be reported (their `WftFailureKind`).
+@derive(Copy, std.Show)
+pub enum WftFailureKind {
+    /// A normal workflow task, failed via the task failure API.
+    Task,
+    /// A legacy query, answered through the query response API rather than by failing the task. The
+    /// caller is blocked until an answer arrives, so these are always reported.
+    LegacyQuery,
+    /// A legacy query whose failure is transient and may succeed if retried. Failing the query would
+    /// surface that transient error to the caller, so the task is dropped unanswered.
+    RetryableLegacyQuery,
+}
+
+/// Their `WftFailureKind::for_history_fetch`.
+pub fn WftFailureKind.for_history_fetch(is_legacy_query: bool) -> WftFailureKind {
+    if is_legacy_query { .RetryableLegacyQuery } else { .Task }
+}
+
+/// Identifies a WFT whose failure must be reported outside the normal activation completion path,
+/// because the run it belongs to was never stored or is being torn down (their
+/// `UnstoredWftFailInfo`).
+pub struct UnstoredWftFailInfo {
+    pub task_token: temporalio.common.TaskToken,
+    pub workflow_id: str = "",
+    pub attempt: u32 = 0,
+    pub workflow_type: str = "",
+    pub kind: WftFailureKind = .Task,
+    /// Started event ID of the task a full history reload is for. A failed fetch loses the task, so
+    /// the stream uses this to ignore errors from reloads the run has already moved past. `.None` for
+    /// other fetches and legacy queries.
+    pub full_reload_started_event_id: std.Option<i64> = .None,
+}
+
+/// Everything needed to tell the server a workflow task failed (their `FailedActivationWFTReport`).
+pub struct FailedActivationWFTReport {
+    pub task_token: temporalio.common.TaskToken,
+    pub workflow_id: str = "",
+    pub attempt: u32 = 0,
+    pub cause: temporal.api.enums.v1.WorkflowTaskFailedCause = .Unspecified,
+    pub failure: temporal.api.failure.v1.Failure = temporal.api.failure.v1.Failure {},
+    pub kind: WftFailureKind = .Task,
+}
+
+/// What the extractor's caller must do with a task (their `WFTExtractorOutput`).
+pub enum WFTExtractorOutput {
+    NewWFT { wft: PermittedWFT },
+    /// A cache miss that has been reloaded from the start of history (their `FetchResult`, whose
+    /// second field is the `HistfetchRC` this port does not need).
+    FetchResult { wft: PermittedWFT },
+    NextPage { paginator: HistoryPaginator, update: HistoryUpdate },
+    FailedFetch {
+        run_id: str,
+        err: WorkerRpcError,
+        auto_reply_fail: std.Option<UnstoredWftFailInfo>,
+    },
+    PollerDead,
+}
+
+/// One item of the poll stream (their `WFTStreamIn`).
+pub struct WFTStreamIn {
+    pub wft: ValidPollWFTQResponse,
+    pub permit: OwnedMeteredSemPermit,
+}
+
+/// The failure info a poll-derived fetch failure carries (their `UnstoredWftFailInfo` built in
+/// `WFTExtractor::build`'s `wft_stream` arm).
+pub fn fail_info_for_poll(wft: ValidPollWFTQResponse) -> UnstoredWftFailInfo {
+    UnstoredWftFailInfo {
+        task_token: copy_task_token(wft.task_token),
+        workflow_id: wft.workflow_execution.workflow_id.clone(),
+        attempt: wft.attempt,
+        workflow_type: wft.workflow_type.clone(),
+        kind: WftFailureKind.for_history_fetch(wft.legacy_query is .Some(_)),
+        full_reload_started_event_id: .None,
+    }
+}
+
+/// The failure info a full-history reload carries (their `UnstoredWftFailInfo` built in the
+/// `HistoryFetchReq::Full` arm).
+pub fn fail_info_for_reload(req: CacheMissFetchReq) -> UnstoredWftFailInfo {
+    let work = req.original_wft.work
+    let is_legacy_query: bool = work.legacy_query is .Some(_)
+    UnstoredWftFailInfo {
+        task_token: copy_task_token(work.task_token),
+        workflow_id: work.execution.workflow_id.clone(),
+        attempt: work.attempt,
+        workflow_type: work.workflow_type.clone(),
+        kind: WftFailureKind.for_history_fetch(is_legacy_query),
+        full_reload_started_event_id: if is_legacy_query { .None } else { .Some(work.update.wft_started_id) },
+    }
+}
+
+/// Turn one polled, validated workflow task into a `PermittedWFT` (their `wft_stream` arm of
+/// `WFTExtractor::build`).
+pub fn extract_new_wft(
+    move wft: ValidPollWFTQResponse,
+    move permit: OwnedMeteredSemPermit,
+    move client: WorkerClient,
+) -> WFTExtractorOutput
+    needs { SlotDealer, temporalio.client.GrpcCaller, std.sys.Clock, std.sys.Random } {
+    let run_id: str = wft.workflow_execution.run_id.clone()
+    let fail_info = fail_info_for_poll(wft)
+
+    let built: std.Result<(HistoryPaginator, PreparedWFT), WorkerRpcError> = try {
+        HistoryPaginator.from_poll(move wft, move client)?
+    }
+    match move built {
+        .Ok(pair) => {
+            let (paginator, prepared) = pair
+            let used = OwnedMeteredSemPermit.into_used(
+                move permit,
+                .Workflow(WorkflowSlotInfo {
+                    workflow_type: prepared.workflow_type.clone(),
+                    is_sticky: PreparedWFT.is_incremental(prepared),
+                }),
+            )
+            .NewWFT { wft: PermittedWFT { work: prepared, permit: used, paginator: paginator } }
+        },
+        .Err(err) => {
+            OwnedMeteredSemPermit.release(move permit)
+            .FailedFetch { run_id: run_id, err: err, auto_reply_fail: .Some(fail_info) }
+        },
+    }
+}
+
+/// Reload a run's history from the start after a cache miss (their `HistoryFetchReq::Full` arm).
+pub fn extract_full_history(
+    move req: CacheMissFetchReq,
+    move client: WorkerClient,
+) -> WFTExtractorOutput
+    needs { temporalio.client.GrpcCaller, std.sys.Clock, std.sys.Random } {
+    let run_id: str = req.original_wft.work.execution.run_id.clone()
+    let fail_info = fail_info_for_reload(req)
+    let reloaded: std.Result<PermittedWFT, WorkerRpcError> = try {
+        HistoryPaginator.from_fetchreq(move req, move client)?
+    }
+    match move reloaded {
+        .Ok(wft) => .FetchResult { wft: wft },
+        .Err(err) => .FailedFetch { run_id: run_id, err: err, auto_reply_fail: .Some(fail_info) },
+    }
+}
+
+/// Fetch the next page for a run whose update ran out (their `HistoryFetchReq::NextPage` arm).
+pub fn extract_next_page(move req: NextPageReq) -> WFTExtractorOutput
+    needs { temporalio.client.GrpcCaller, std.sys.Clock, std.sys.Random } {
+    let paginator = req.paginator
+    let run_id: str = paginator.run_id.clone()
+    let next: std.Result<HistoryUpdate, WorkerRpcError> = try {
+        HistoryPaginator.extract_next_update(mut paginator)?
+    }
+    match move next {
+        .Ok(update) => .NextPage { paginator: paginator, update: update },
+        .Err(err) => .FailedFetch { run_id: run_id, err: err, auto_reply_fail: .None },
+    }
+}
+
+/// Did we report, or not, a workflow task failure to the server (their `WFTReportStatus`, minus the
+/// completion timings that belong to the completion path)?
+@derive(Copy, std.Show)
+pub enum WFTReportStatus {
+    Reported,
+    /// Nothing was reported.
+    NotReported,
+    /// We didn't report, but the outstanding task should be dropped anyway.
+    DropWft,
+}
+
+/// The single point through which every workflow task failure passes on its way to the server. A
+/// task failure is only sent for the first attempt of a task. Later attempts almost always fail the
+/// same way, so reporting them would just spam the server with failures it already knows about.
+/// Instead they are left to time out (their `Workflows::handle_activation_failed`).
+pub fn report_wft_failure(
+    move client: WorkerClient,
+    move report: FailedActivationWFTReport,
+) -> WFTReportStatus
+    needs { temporalio.client.GrpcCaller, std.sys.Clock, std.sys.Random } {
+    match report.kind {
+        .LegacyQuery => {
+            // Their `respond_legacy_query(task_token, LegacyQueryResult::Failed(failure))`; the
+            // legacy-query response RPC is deferred with queries, so nothing is reported.
+            .NotReported
+        },
+        .RetryableLegacyQuery => {
+            // "Dropping legacy query with retryable failure"
+            .DropWft
+        },
+        .Task => {
+            if report.attempt > 1u32 {
+                // "Not reporting workflow task failure on non-first attempt"
+                return .DropWft
+            }
+            let task = TaskInfo {
+                task_token: report.task_token,
+                resource_id: "workflow:${report.workflow_id}",
+            }
+            let sent: std.Result<temporal.api.workflowservice.v1.RespondWorkflowTaskFailedResponse, WorkerRpcError> = try {
+                WorkerClient.fail_workflow_task(client, move task, report.cause, .Some(report.failure))?
+            }
+            if sent is .Err(e) {
+                // Their `handle_wft_reporting_errs` logs and continues: a failure to report a failure
+                // must not take the worker down.
+                let _ = dbg("blood-core: failing workflow task errored: ${e.status.message}")
+            }
+            .Reported
+        },
+    }
+}
+
+/// Build the report a failed history fetch produces (their `FailedActivationWFTReport::new` in the
+/// `WFStreamInput::FailedFetch` arm).
+pub fn failed_fetch_report(
+    move info: UnstoredWftFailInfo,
+    move message: str,
+) -> FailedActivationWFTReport {
+    FailedActivationWFTReport {
+        task_token: info.task_token,
+        workflow_id: info.workflow_id,
+        attempt: info.attempt,
+        cause: .WorkflowWorkerUnhandledFailure,
+        failure: application_failure(move message, true),
+        kind: info.kind,
+    }
+}

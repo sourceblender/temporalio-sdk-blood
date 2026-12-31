@@ -1,0 +1,787 @@
+namespace temporalio.core
+
+// Test-support history builder: the subset of their `replay/history_builder.rs` +
+// `replay/history_info.rs` + the four `replay/canned_histories.rs` fixtures the step-3 chunking and
+// pagination tests need.
+//
+// Ported from temporalio/sdk-rust @ 5aee6c9:
+//   * `crates/sdk-core/src/replay/history_builder.rs` — `TestHistoryBuilder`
+//     (`add_by_type`, `add_full_wf_task`, `add_workflow_task_*`, `add_we_signaled`, `add_timer_*`,
+//     `add_activity_task_*`, `add_local_activity_result_marker`, `add_update_accepted`,
+//     `add_update_completed`, `set_flags_first_wft`, `set_flags_last_wft`, `default_wes_attribs`).
+//   * `crates/sdk-core/src/replay/history_info.rs` — `HistoryInfo` (`from_events`,
+//     `make_incremental`, `as_poll_wft_response`, `previous_started_event_id`,
+//     `workflow_task_started_event_id`).
+//   * `crates/sdk-core/src/replay/canned_histories.rs` — `single_timer`,
+//     `workflow_fails_with_reset_after_timer`, `wft_timeout_repro`, `long_sequential_timers`.
+//
+// docs/core-evaluation.md §2 classifies `replay/` as **D** (fixtures) and `core_tests` /
+// `test_help` as "port the *assertions*, not the harness" — so this file is deliberately the
+// smallest builder that lets the assertions port unchanged, not a port of the fixture module:
+//
+// * `HistoryInfo`'s structural validation (`bail!("Invalid history! …")`, "History is empty!") is
+//   not ported: the tests build valid histories, and the validation is not what they assert.
+// * The local-activity marker's *details* (`build_local_activity_marker_details`) are not built —
+//   chunking only needs the `MarkerRecorded` event and its marker name; decoding the marker payload
+//   belongs to the local-activity subsystem (deferred).
+// * `add_update_accepted` fills the fields chunking reads (`accepted_request_sequencing_event_id`,
+//   the protocol instance id, the accepted message id) and leaves `accepted_request` empty.
+// * `default_wes_attribs` uses a fixed original run id instead of `Uuid::new_v4()`, so the
+//   randomness seed a test asserts on is deterministic.
+
+/// The workflow type name used by default in test histories (their `DEFAULT_WORKFLOW_TYPE`).
+pub const DEFAULT_WORKFLOW_TYPE: str = "default_wf_type"
+
+/// The activity type name used by default in test histories (their `DEFAULT_ACTIVITY_TYPE`).
+pub const DEFAULT_ACTIVITY_TYPE: str = "default_act_type"
+
+/// The local-activity marker name (their `LOCAL_ACTIVITY_MARKER_NAME`).
+pub const LOCAL_ACTIVITY_MARKER_NAME: str = "core_local_activity_result"
+
+/// The original run id every builder history uses (their `default_wes_attribs` uses a random uuid).
+pub const TEST_ORIGINAL_RUN_ID: str = "test-original-run-id"
+
+/// Default `WorkflowExecutionStarted` attributes (their `default_wes_attribs`).
+pub fn default_wes_attribs() -> temporal.api.history.v1.WorkflowExecutionStartedEventAttributes {
+    temporal.api.history.v1.WorkflowExecutionStartedEventAttributes {
+        original_execution_run_id: TEST_ORIGINAL_RUN_ID,
+        workflow_type: .Some(temporal.api.common.v1.WorkflowType { name: DEFAULT_WORKFLOW_TYPE }),
+        workflow_task_timeout: .Some(google.protobuf.Duration { seconds: 5, nanos: 0 }),
+        task_queue: .Some(temporal.api.taskqueue.v1.TaskQueue { name: "q", kind: .Normal, normal_name: "" }),
+    }
+}
+
+/// Builder for constructing synthetic workflow histories for testing (their `TestHistoryBuilder`).
+pub struct TestHistoryBuilder {
+    pub events: std.Vec<temporal.api.history.v1.HistoryEvent> = [],
+    /// Is incremented every time a new event is added, and that *new* value is used as that event's
+    /// id (their `current_event_id`).
+    pub current_event_id: i64 = 0,
+    pub workflow_task_scheduled_event_id: i64 = 0,
+    pub final_workflow_task_started_event_id: i64 = 0,
+    pub previous_task_completed_id: i64 = 0,
+    pub original_run_id: str = TEST_ORIGINAL_RUN_ID,
+}
+
+/// Push one event with an incrementing id (their `build_and_push_event`).
+pub fn TestHistoryBuilder.push_event(
+    mut t: TestHistoryBuilder,
+    event_type: temporal.api.enums.v1.EventType,
+    move attributes: temporal.api.history.v1.HistoryEvent_Attributes,
+) -> i64 {
+    t.current_event_id = t.current_event_id + 1
+    let event = temporal.api.history.v1.HistoryEvent {
+        event_id: t.current_event_id,
+        event_type: event_type,
+        event_time: .Some(google.protobuf.Timestamp { seconds: 1_700_000_000 + t.current_event_id, nanos: 0 }),
+        attributes: .Some(attributes),
+    }
+    match event.attributes {
+        .Some(.WorkflowExecutionStartedEventAttributes(a)) => {
+            t.original_run_id = a.original_execution_run_id.clone()
+        },
+        _ => (),
+    }
+    t.events.push(event)
+    t.current_event_id
+}
+
+/// Add an event by type with default attributes (their `add_by_type`).
+pub fn TestHistoryBuilder.add_by_type(
+    mut t: TestHistoryBuilder,
+    event_type: temporal.api.enums.v1.EventType,
+) -> i64 {
+    let attributes: temporal.api.history.v1.HistoryEvent_Attributes = match event_type {
+        .WorkflowExecutionStarted => .WorkflowExecutionStartedEventAttributes(default_wes_attribs()),
+        .WorkflowTaskScheduled => .WorkflowTaskScheduledEventAttributes(
+            temporal.api.history.v1.WorkflowTaskScheduledEventAttributes {},
+        ),
+        .TimerStarted => .TimerStartedEventAttributes(temporal.api.history.v1.TimerStartedEventAttributes {}),
+        _ => .WorkflowTaskScheduledEventAttributes(temporal.api.history.v1.WorkflowTaskScheduledEventAttributes {}),
+    }
+    TestHistoryBuilder.push_event(mut t, event_type, move attributes)
+}
+
+/// Add a workflow task scheduled event (their `add_workflow_task_scheduled`).
+pub fn TestHistoryBuilder.add_workflow_task_scheduled(mut t: TestHistoryBuilder) -> i64 {
+    t.workflow_task_scheduled_event_id = TestHistoryBuilder.add_by_type(mut t, .WorkflowTaskScheduled)
+    t.workflow_task_scheduled_event_id
+}
+
+/// Add a workflow task started event (their `add_workflow_task_started`).
+pub fn TestHistoryBuilder.add_workflow_task_started(mut t: TestHistoryBuilder) -> i64 {
+    let attrs = temporal.api.history.v1.WorkflowTaskStartedEventAttributes {
+        scheduled_event_id: t.workflow_task_scheduled_event_id,
+        history_size_bytes: ((t.events.len() + 1u64) * 10u64).to_i64(),
+    }
+    t.final_workflow_task_started_event_id = TestHistoryBuilder.push_event(
+        mut t,
+        .WorkflowTaskStarted,
+        .WorkflowTaskStartedEventAttributes(attrs),
+    )
+    t.final_workflow_task_started_event_id
+}
+
+/// Add a workflow task completed event (their `add_workflow_task_completed`).
+pub fn TestHistoryBuilder.add_workflow_task_completed(mut t: TestHistoryBuilder) -> i64 {
+    let attrs = temporal.api.history.v1.WorkflowTaskCompletedEventAttributes {
+        scheduled_event_id: t.workflow_task_scheduled_event_id,
+    }
+    t.previous_task_completed_id = TestHistoryBuilder.push_event(
+        mut t,
+        .WorkflowTaskCompleted,
+        .WorkflowTaskCompletedEventAttributes(attrs),
+    )
+    t.previous_task_completed_id
+}
+
+/// Add a workflow task timed out event (their `add_workflow_task_timed_out`).
+pub fn TestHistoryBuilder.add_workflow_task_timed_out(mut t: TestHistoryBuilder) -> i64 {
+    let attrs = temporal.api.history.v1.WorkflowTaskTimedOutEventAttributes {
+        scheduled_event_id: t.workflow_task_scheduled_event_id,
+    }
+    TestHistoryBuilder.push_event(mut t, .WorkflowTaskTimedOut, .WorkflowTaskTimedOutEventAttributes(attrs))
+}
+
+/// Add scheduled + started (their `add_workflow_task_scheduled_and_started`).
+pub fn TestHistoryBuilder.add_workflow_task_scheduled_and_started(mut t: TestHistoryBuilder) -> () {
+    let _ = TestHistoryBuilder.add_workflow_task_scheduled(mut t)
+    let _ = TestHistoryBuilder.add_workflow_task_started(mut t)
+}
+
+/// Add scheduled + started + completed (their `add_full_wf_task`).
+pub fn TestHistoryBuilder.add_full_wf_task(mut t: TestHistoryBuilder) -> () {
+    TestHistoryBuilder.add_workflow_task_scheduled_and_started(mut t)
+    let _ = TestHistoryBuilder.add_workflow_task_completed(mut t)
+}
+
+/// Add a workflow execution completed event (their `add_workflow_execution_completed`).
+pub fn TestHistoryBuilder.add_workflow_execution_completed(mut t: TestHistoryBuilder) -> i64 {
+    let attrs = temporal.api.history.v1.WorkflowExecutionCompletedEventAttributes {
+        workflow_task_completed_event_id: t.previous_task_completed_id,
+    }
+    TestHistoryBuilder.push_event(
+        mut t,
+        .WorkflowExecutionCompleted,
+        .WorkflowExecutionCompletedEventAttributes(attrs),
+    )
+}
+
+/// Add a workflow execution terminated event (their `add_workflow_execution_terminated`).
+pub fn TestHistoryBuilder.add_workflow_execution_terminated(mut t: TestHistoryBuilder) -> i64 {
+    let attrs = temporal.api.history.v1.WorkflowExecutionTerminatedEventAttributes {}
+    TestHistoryBuilder.push_event(
+        mut t,
+        .WorkflowExecutionTerminated,
+        .WorkflowExecutionTerminatedEventAttributes(attrs),
+    )
+}
+
+/// Add a workflow task failed event with a cause and failure (their
+/// `add_workflow_task_failed_with_failure`).
+pub fn TestHistoryBuilder.add_workflow_task_failed_with_failure(
+    mut t: TestHistoryBuilder,
+    cause: temporal.api.enums.v1.WorkflowTaskFailedCause,
+    move failure: temporal.api.failure.v1.Failure,
+) -> i64 {
+    let attrs = temporal.api.history.v1.WorkflowTaskFailedEventAttributes {
+        scheduled_event_id: t.workflow_task_scheduled_event_id,
+        cause: cause,
+        failure: .Some(failure),
+    }
+    TestHistoryBuilder.push_event(mut t, .WorkflowTaskFailed, .WorkflowTaskFailedEventAttributes(attrs))
+}
+
+/// Add a workflow task failed event that names a new run id (their `add_workflow_task_failed_new_id`).
+pub fn TestHistoryBuilder.add_workflow_task_failed_new_id(
+    mut t: TestHistoryBuilder,
+    cause: temporal.api.enums.v1.WorkflowTaskFailedCause,
+    move new_run_id: str,
+) -> i64 {
+    let attrs = temporal.api.history.v1.WorkflowTaskFailedEventAttributes {
+        scheduled_event_id: t.workflow_task_scheduled_event_id,
+        cause: cause,
+        new_run_id: new_run_id,
+    }
+    TestHistoryBuilder.push_event(mut t, .WorkflowTaskFailed, .WorkflowTaskFailedEventAttributes(attrs))
+}
+
+/// Add a timer started event (their `add_timer_started`).
+pub fn TestHistoryBuilder.add_timer_started(mut t: TestHistoryBuilder, move timer_id: str) -> i64 {
+    let attrs = temporal.api.history.v1.TimerStartedEventAttributes {
+        timer_id: timer_id,
+        workflow_task_completed_event_id: t.previous_task_completed_id,
+    }
+    TestHistoryBuilder.push_event(mut t, .TimerStarted, .TimerStartedEventAttributes(attrs))
+}
+
+/// Add a timer fired event (their `add_timer_fired`).
+pub fn TestHistoryBuilder.add_timer_fired(
+    mut t: TestHistoryBuilder,
+    timer_started_evt_id: i64,
+    move timer_id: str,
+) -> i64 {
+    let attrs = temporal.api.history.v1.TimerFiredEventAttributes {
+        started_event_id: timer_started_evt_id,
+        timer_id: timer_id,
+    }
+    TestHistoryBuilder.push_event(mut t, .TimerFired, .TimerFiredEventAttributes(attrs))
+}
+
+/// Add a workflow execution signaled event (their `add_we_signaled`).
+pub fn TestHistoryBuilder.add_we_signaled(
+    mut t: TestHistoryBuilder,
+    move signal_name: str,
+    move payloads: std.Vec<temporal.api.common.v1.Payload>,
+) -> i64 {
+    let attrs = temporal.api.history.v1.WorkflowExecutionSignaledEventAttributes {
+        signal_name: signal_name,
+        input: .Some(temporal.api.common.v1.Payloads { payloads: payloads }),
+    }
+    TestHistoryBuilder.push_event(
+        mut t,
+        .WorkflowExecutionSignaled,
+        .WorkflowExecutionSignaledEventAttributes(attrs),
+    )
+}
+
+/// Add an activity task scheduled event (their `add_activity_task_scheduled`).
+pub fn TestHistoryBuilder.add_activity_task_scheduled(mut t: TestHistoryBuilder, move activity_id: str) -> i64 {
+    let attrs = temporal.api.history.v1.ActivityTaskScheduledEventAttributes {
+        activity_id: activity_id,
+        activity_type: .Some(temporal.api.common.v1.ActivityType { name: DEFAULT_ACTIVITY_TYPE }),
+    }
+    TestHistoryBuilder.push_event(mut t, .ActivityTaskScheduled, .ActivityTaskScheduledEventAttributes(attrs))
+}
+
+/// Add an activity task started event (their `add_activity_task_started`).
+pub fn TestHistoryBuilder.add_activity_task_started(mut t: TestHistoryBuilder, scheduled_event_id: i64) -> i64 {
+    let attrs = temporal.api.history.v1.ActivityTaskStartedEventAttributes {
+        scheduled_event_id: scheduled_event_id,
+    }
+    TestHistoryBuilder.push_event(mut t, .ActivityTaskStarted, .ActivityTaskStartedEventAttributes(attrs))
+}
+
+/// Add an activity task completed event (their `add_activity_task_completed`).
+pub fn TestHistoryBuilder.add_activity_task_completed(
+    mut t: TestHistoryBuilder,
+    scheduled_event_id: i64,
+    started_event_id: i64,
+) -> i64 {
+    let attrs = temporal.api.history.v1.ActivityTaskCompletedEventAttributes {
+        scheduled_event_id: scheduled_event_id,
+        started_event_id: started_event_id,
+        result: .Some(temporal.api.common.v1.Payloads { payloads: [] }),
+    }
+    TestHistoryBuilder.push_event(mut t, .ActivityTaskCompleted, .ActivityTaskCompletedEventAttributes(attrs))
+}
+
+/// Add a local-activity result marker (their `add_local_activity_result_marker`).
+pub fn TestHistoryBuilder.add_local_activity_result_marker(
+    mut t: TestHistoryBuilder,
+    seq: u32,
+    move activity_id: str,
+) -> i64 {
+    let attrs = temporal.api.history.v1.MarkerRecordedEventAttributes {
+        marker_name: LOCAL_ACTIVITY_MARKER_NAME,
+        workflow_task_completed_event_id: t.previous_task_completed_id,
+        details: [temporal.api.history.v1.MarkerRecordedEventAttributes_DetailsEntry { key: "seq" }],
+    }
+    let _ = activity_id
+    let _ = seq
+    TestHistoryBuilder.push_event(mut t, .MarkerRecorded, .MarkerRecordedEventAttributes(attrs))
+}
+
+/// Add a workflow execution update accepted event, returning the event id (their
+/// `add_update_accepted`).
+pub fn TestHistoryBuilder.add_update_accepted(
+    mut t: TestHistoryBuilder,
+    move instance_id: str,
+    move update_name: str,
+) -> i64 {
+    let _ = update_name
+    // Their builder takes the most recent `WorkflowTaskScheduled` event id as the sequencing id.
+    let last_wft_scheduled_id: i64 = 0
+    let i: u64 = 0
+    while i < t.events.len() {
+        let maybe = t.events.get_view(i)
+        if maybe is .Some(e) {
+            if e.event_type is .WorkflowTaskScheduled { last_wft_scheduled_id = e.event_id }
+        }
+        i += 1
+    }
+    let attrs = temporal.api.history.v1.WorkflowExecutionUpdateAcceptedEventAttributes {
+        accepted_request_message_id: "${instance_id}/request",
+        accepted_request_sequencing_event_id: last_wft_scheduled_id,
+        protocol_instance_id: instance_id,
+    }
+    TestHistoryBuilder.push_event(
+        mut t,
+        .WorkflowExecutionUpdateAccepted,
+        .WorkflowExecutionUpdateAcceptedEventAttributes(attrs),
+    )
+}
+
+/// Add a workflow execution update completed event (their `add_update_completed`).
+pub fn TestHistoryBuilder.add_update_completed(mut t: TestHistoryBuilder, accepted_event_id: i64) -> i64 {
+    let attrs = temporal.api.history.v1.WorkflowExecutionUpdateCompletedEventAttributes {
+        accepted_event_id: accepted_event_id,
+    }
+    TestHistoryBuilder.push_event(
+        mut t,
+        .WorkflowExecutionUpdateCompleted,
+        .WorkflowExecutionUpdateCompletedEventAttributes(attrs),
+    )
+}
+
+/// Set the core/lang flags recorded on the first `WorkflowTaskCompleted` (their
+/// `set_flags_first_wft`).
+pub fn TestHistoryBuilder.set_flags_first_wft(
+    mut t: TestHistoryBuilder,
+    move core: std.Vec<u32>,
+    move lang: std.Vec<u32>,
+) -> () {
+    TestHistoryBuilder.set_flags(mut t, core, lang, false)
+}
+
+/// Set the core/lang flags recorded on the most recent `WorkflowTaskCompleted` (their
+/// `set_flags_last_wft`).
+pub fn TestHistoryBuilder.set_flags_last_wft(
+    mut t: TestHistoryBuilder,
+    move core: std.Vec<u32>,
+    move lang: std.Vec<u32>,
+) -> () {
+    TestHistoryBuilder.set_flags(mut t, core, lang, true)
+}
+
+priv fn TestHistoryBuilder.set_flags(
+    mut t: TestHistoryBuilder,
+    move core: std.Vec<u32>,
+    move lang: std.Vec<u32>,
+    from_end: bool,
+) -> () {
+    let count: u64 = t.events.len()
+    let i: u64 = 0
+    while i < count {
+        let at: u64 = if from_end { count - 1u64 - i } else { i }
+        let maybe = t.events.get_view(at)
+        if maybe is .Some(e) {
+            if e.event_type is .WorkflowTaskCompleted {
+                let owned = t.events.get_cloned(at) ?? temporal.api.history.v1.HistoryEvent {}
+                match owned.attributes {
+                    .Some(.WorkflowTaskCompletedEventAttributes(a)) => {
+                        let updated = temporal.api.history.v1.WorkflowTaskCompletedEventAttributes {
+                            scheduled_event_id: a.scheduled_event_id,
+                            started_event_id: a.started_event_id,
+                            identity: a.identity,
+                            binary_checksum: a.binary_checksum,
+                            sdk_metadata: .Some(temporal.api.sdk.v1.WorkflowTaskCompletedMetadata {
+                                core_used_flags: core,
+                                lang_used_flags: lang,
+                                sdk_name: "",
+                                sdk_version: "",
+                            }),
+                        }
+                        let event = temporal.api.history.v1.HistoryEvent {
+                            event_id: owned.event_id,
+                            event_time: owned.event_time,
+                            event_type: owned.event_type,
+                            version: owned.version,
+                            task_id: owned.task_id,
+                            worker_may_ignore: owned.worker_may_ignore,
+                            user_metadata: owned.user_metadata,
+                            links: owned.links,
+                            principal: owned.principal,
+                            event_group_markers: owned.event_group_markers,
+                            attributes: .Some(.WorkflowTaskCompletedEventAttributes(updated)),
+                            unknown: owned.unknown,
+                        }
+                        t.events = replace_event_at(move t.events, at, event)
+                        return
+                    },
+                    _ => (),
+                }
+            }
+        }
+        i += 1
+    }
+}
+
+priv fn replace_event_at(
+    move events: std.Vec<temporal.api.history.v1.HistoryEvent>,
+    at: u64,
+    move event: temporal.api.history.v1.HistoryEvent,
+) -> std.Vec<temporal.api.history.v1.HistoryEvent> {
+    let out: std.Vec<temporal.api.history.v1.HistoryEvent> = []
+    let i: u64 = 0
+    while i < events.len() {
+        if i == at {
+            out.push(event.clone())
+        } else {
+            out.push(events.get_cloned(i) ?? temporal.api.history.v1.HistoryEvent {})
+        }
+        i += 1
+    }
+    out
+}
+
+/// Alter the workflow type of the history (their `set_wf_type`).
+pub fn TestHistoryBuilder.set_wf_type(mut t: TestHistoryBuilder, move name: str) -> () {
+    TestHistoryBuilder.patch_started(mut t, "", move name, .None, "")
+}
+
+/// Alter the input to the workflow (their `set_wf_input`).
+pub fn TestHistoryBuilder.set_wf_input(
+    mut t: TestHistoryBuilder,
+    move input: temporal.api.common.v1.Payloads,
+) -> () {
+    TestHistoryBuilder.patch_started(mut t, "", "", .Some(input), "")
+}
+
+/// Set the identity recorded on `WorkflowExecutionStarted` (the starter's identity, which is what an
+/// `InitializeWorkflow` job carries).
+pub fn TestHistoryBuilder.set_wf_identity(mut t: TestHistoryBuilder, move identity: str) -> () {
+    TestHistoryBuilder.patch_started(mut t, "", "", .None, move identity)
+}
+
+priv fn TestHistoryBuilder.patch_started(
+    mut t: TestHistoryBuilder,
+    move workflow_id: str,
+    move workflow_type: str,
+    move input: std.Option<temporal.api.common.v1.Payloads>,
+    move identity: str,
+) -> () {
+    let first = t.events.get_cloned(0u64) ?? temporal.api.history.v1.HistoryEvent {}
+    match first.attributes {
+        .Some(.WorkflowExecutionStartedEventAttributes(a)) => {
+            let workflow_type_value: std.Option<temporal.api.common.v1.WorkflowType> =
+                if workflow_type == "" { a.workflow_type } else { .Some(temporal.api.common.v1.WorkflowType { name: workflow_type }) }
+            let input_value: std.Option<temporal.api.common.v1.Payloads> =
+                if input is .Some(payloads) { .Some(payloads) } else { a.input }
+            let identity_value: str = if identity == "" { a.identity } else { identity }
+            let updated = temporal.api.history.v1.WorkflowExecutionStartedEventAttributes {
+                workflow_type: workflow_type_value,
+                parent_workflow_namespace: a.parent_workflow_namespace,
+                parent_workflow_namespace_id: a.parent_workflow_namespace_id,
+                parent_workflow_execution: a.parent_workflow_execution,
+                parent_initiated_event_id: a.parent_initiated_event_id,
+                task_queue: a.task_queue,
+                input: input_value,
+                workflow_execution_timeout: a.workflow_execution_timeout,
+                workflow_run_timeout: a.workflow_run_timeout,
+                workflow_task_timeout: a.workflow_task_timeout,
+                continued_execution_run_id: a.continued_execution_run_id,
+                initiator: a.initiator,
+                continued_failure: a.continued_failure,
+                last_completion_result: a.last_completion_result,
+                original_execution_run_id: a.original_execution_run_id,
+                identity: identity_value,
+                first_execution_run_id: a.first_execution_run_id,
+                retry_policy: a.retry_policy,
+                attempt: a.attempt,
+                workflow_execution_expiration_time: a.workflow_execution_expiration_time,
+                cron_schedule: a.cron_schedule,
+                first_workflow_task_backoff: a.first_workflow_task_backoff,
+                memo: a.memo,
+                search_attributes: a.search_attributes,
+                prev_auto_reset_points: a.prev_auto_reset_points,
+                header: a.header,
+                parent_initiated_event_version: a.parent_initiated_event_version,
+                workflow_id: if workflow_id == "" { a.workflow_id } else { workflow_id },
+                source_version_stamp: a.source_version_stamp,
+                completion_callbacks: a.completion_callbacks,
+                root_workflow_execution: a.root_workflow_execution,
+                inherited_build_id: a.inherited_build_id,
+                versioning_override: a.versioning_override,
+                parent_pinned_worker_deployment_version: a.parent_pinned_worker_deployment_version,
+                priority: a.priority,
+                inherited_pinned_version: a.inherited_pinned_version,
+                inherited_auto_upgrade_info: a.inherited_auto_upgrade_info,
+                eager_execution_accepted: a.eager_execution_accepted,
+                declined_target_version_upgrade: a.declined_target_version_upgrade,
+                time_skipping_config: a.time_skipping_config,
+                time_skipping_state_propagation: a.time_skipping_state_propagation,
+                propagated_nexus_serialization_context: a.propagated_nexus_serialization_context,
+                inherited_session_info: a.inherited_session_info,
+                unknown: a.unknown,
+            }
+            let event = temporal.api.history.v1.HistoryEvent {
+                event_id: first.event_id,
+                event_time: first.event_time,
+                event_type: first.event_type,
+                version: first.version,
+                task_id: first.task_id,
+                worker_may_ignore: first.worker_may_ignore,
+                user_metadata: first.user_metadata,
+                links: first.links,
+                principal: first.principal,
+                event_group_markers: first.event_group_markers,
+                attributes: .Some(.WorkflowExecutionStartedEventAttributes(updated)),
+                unknown: first.unknown,
+            }
+            t.events = replace_event_at(move t.events, 0u64, event)
+        },
+        _ => (),
+    }
+}
+
+/// The event id of the most recently added event (their `current_event_id`).
+pub fn TestHistoryBuilder.current_event_id(t: TestHistoryBuilder) -> i64 {
+    t.current_event_id
+}
+
+/// The original run id from the workflow execution started event (their `get_orig_run_id`).
+pub fn TestHistoryBuilder.get_orig_run_id(t: TestHistoryBuilder) -> str {
+    t.original_run_id.clone()
+}
+
+/// All events in this builder (their `get_full_history_info().into_events()`).
+pub fn TestHistoryBuilder.into_events(move t: TestHistoryBuilder) -> std.Vec<temporal.api.history.v1.HistoryEvent> {
+    t.events
+}
+
+// ---------------------------------------------------------------------------------------------
+// HistoryInfo
+// ---------------------------------------------------------------------------------------------
+
+/// Information about a validated history, used for replay and other testing (their `HistoryInfo`).
+pub struct HistoryInfo {
+    pub previous_started_event_id: i64 = 0,
+    pub workflow_task_started_event_id: i64 = 0,
+    pub events: std.Vec<temporal.api.history.v1.HistoryEvent> = [],
+    pub wf_task_count: u64 = 0,
+    pub wf_type: str = "",
+}
+
+/// Retain only enough events to reach `to_wf_task_num` (`.None` keeps everything) — their
+/// `HistoryInfo::from_events`, without its structural `bail!`s.
+pub fn history_info_from_events(
+    move events: std.Vec<temporal.api.history.v1.HistoryEvent>,
+    to_wf_task_num: std.Option<u64>,
+) -> HistoryInfo {
+    let is_all_hist: bool = to_wf_task_num is .None
+    let want: u64 = to_wf_task_num ?? std.u64.MAX
+
+    let wf_type: str = match events.get_view(0u64) {
+        .Some(first) => {
+            match first.attributes {
+                .Some(.WorkflowExecutionStartedEventAttributes(a)) => {
+                    match a.workflow_type {
+                        .Some(wt) => wt.name.clone(),
+                        .None => "",
+                    }
+                },
+                _ => "",
+            }
+        },
+        .None => "",
+    }
+
+    let workflow_task_started_event_id: i64 = 0
+    let previous_started_event_id: i64 = 0
+    let wf_task_count: u64 = 0
+    let event_count: u64 = events.len()
+    let i: u64 = 0
+    let done: bool = false
+    while i < events.len() && !done {
+        let maybe = events.get_view(i)
+        let has_next: bool = i + 1u64 < events.len()
+        if maybe is .Some(event) {
+            if event.event_type is .WorkflowTaskStarted {
+                let next_is_completed: bool = if has_next {
+                    let next = events.get_view(i + 1u64)
+                    if next is .Some(n) { n.event_type is .WorkflowTaskCompleted } else { false }
+                } else {
+                    false
+                }
+                if !has_next || next_is_completed {
+                    previous_started_event_id = workflow_task_started_event_id
+                    workflow_task_started_event_id = event.event_id
+                    wf_task_count = wf_task_count + 1u64
+                    if wf_task_count == want || !has_next {
+                        event_count = i + 1u64
+                        done = true
+                    }
+                }
+            }
+            if !done && !has_next {
+                if is_final_wf_execution_event(event) || is_all_hist {
+                    // Since this is the end of execution, we are pretending that the SDK is
+                    // replaying *complete* history, which would mean the previously started ID is in
+                    // fact the last task.
+                    previous_started_event_id = workflow_task_started_event_id
+                    event_count = i + 1u64
+                    done = true
+                }
+            }
+        }
+        i += 1
+    }
+
+    HistoryInfo {
+        previous_started_event_id: previous_started_event_id,
+        workflow_task_started_event_id: workflow_task_started_event_id,
+        events: events.slice(0u64, event_count),
+        wf_task_count: wf_task_count,
+        wf_type: wf_type,
+    }
+}
+
+/// A `HistoryInfo` over all of a builder's events (their `get_full_history_info`).
+pub fn TestHistoryBuilder.full_history_info(t: TestHistoryBuilder) -> HistoryInfo {
+    history_info_from_events(t.events.clone(), .None)
+}
+
+/// A `HistoryInfo` up to `to_wf_task_num` (their `get_history_info`).
+pub fn TestHistoryBuilder.history_info(t: TestHistoryBuilder, to_wf_task_num: u64) -> HistoryInfo {
+    history_info_from_events(t.events.clone(), .Some(to_wf_task_num))
+}
+
+/// One incremental workflow task's worth of history (their `get_one_wft`).
+pub fn TestHistoryBuilder.one_wft(t: TestHistoryBuilder, from_wft_number: u64) -> HistoryInfo {
+    let info = TestHistoryBuilder.history_info(t, from_wft_number)
+    HistoryInfo.make_incremental(mut info)
+    info
+}
+
+/// Drop events from the beginning so the history looks like what a sticky queue would have delivered
+/// (their `HistoryInfo::make_incremental`).
+pub fn HistoryInfo.make_incremental(mut h: HistoryInfo) -> () {
+    let last_complete_ix: u64 = 0u64
+    let found: bool = false
+    let i: u64 = h.events.len()
+    while i > 0u64 {
+        let at: u64 = i - 1u64
+        let maybe = h.events.get_view(at)
+        if maybe is .Some(e) {
+            if e.event_type is .WorkflowTaskCompleted {
+                last_complete_ix = at
+                found = true
+                break
+            }
+        }
+        i = at
+    }
+    if found {
+        h.events = h.events.slice(last_complete_ix, h.events.len())
+    }
+}
+
+/// A poll response carrying all the events in this history (their
+/// `HistoryInfo::as_poll_wft_response`).
+pub fn HistoryInfo.as_poll_wft_response(h: HistoryInfo) -> temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse {
+    temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse {
+        task_token: std.bytes.of_str("test-task-token"),
+        workflow_execution: .Some(temporal.api.common.v1.WorkflowExecution { workflow_id: "wfid", run_id: "runid" }),
+        workflow_type: .Some(temporal.api.common.v1.WorkflowType { name: h.wf_type.clone() }),
+        workflow_execution_task_queue: .Some(temporal.api.taskqueue.v1.TaskQueue { name: "q", kind: .Normal, normal_name: "" }),
+        history: .Some(temporal.api.history.v1.History { events: h.events.clone() }),
+        previous_started_event_id: h.previous_started_event_id,
+        started_event_id: h.workflow_task_started_event_id,
+        started_time: .Some(google.protobuf.Timestamp { seconds: 1_700_000_000, nanos: 0 }),
+    }
+}
+
+/// The events as a `GetWorkflowExecutionHistoryResponse` (their `impl From<HistoryInfo>`).
+pub fn HistoryInfo.into_get_history_response(
+    h: HistoryInfo,
+) -> temporal.api.workflowservice.v1.GetWorkflowExecutionHistoryResponse {
+    temporal.api.workflowservice.v1.GetWorkflowExecutionHistoryResponse {
+        history: .Some(temporal.api.history.v1.History { events: h.events.clone() }),
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Canned histories (their `replay/canned_histories.rs`)
+// ---------------------------------------------------------------------------------------------
+
+/// ```text
+/// 1: EVENT_TYPE_WORKFLOW_EXECUTION_STARTED
+/// 2: EVENT_TYPE_WORKFLOW_TASK_SCHEDULED
+/// 3: EVENT_TYPE_WORKFLOW_TASK_STARTED
+/// 4: EVENT_TYPE_WORKFLOW_TASK_COMPLETED
+/// 5: EVENT_TYPE_TIMER_STARTED
+/// 6: EVENT_TYPE_TIMER_FIRED
+/// 7: EVENT_TYPE_WORKFLOW_TASK_SCHEDULED
+/// 8: EVENT_TYPE_WORKFLOW_TASK_STARTED
+/// ```
+pub fn canned_single_timer(move timer_id: str) -> TestHistoryBuilder {
+    let t = TestHistoryBuilder {}
+    let t2 = t
+    let _ = TestHistoryBuilder.add_by_type(mut t2, .WorkflowExecutionStarted)
+    TestHistoryBuilder.add_full_wf_task(mut t2)
+    let timer_started_event_id = TestHistoryBuilder.add_by_type(mut t2, .TimerStarted)
+    let _ = TestHistoryBuilder.add_timer_fired(mut t2, timer_started_event_id, timer_id)
+    TestHistoryBuilder.add_workflow_task_scheduled_and_started(mut t2)
+    t2
+}
+
+/// `single_timer` plus a reset-failed task and a new scheduled/started pair (their
+/// `workflow_fails_with_reset_after_timer`).
+pub fn canned_workflow_fails_with_reset_after_timer(
+    move timer_id: str,
+    move original_run_id: str,
+) -> TestHistoryBuilder {
+    let t = canned_single_timer(timer_id)
+    let _ = TestHistoryBuilder.add_workflow_task_failed_new_id(mut t, .ResetWorkflow, original_run_id)
+    TestHistoryBuilder.add_workflow_task_scheduled_and_started(mut t)
+    t
+}
+
+/// Their `wft_timeout_repro`: an activity, signals around a scheduled task, a timed-out task, then a
+/// full task and workflow completion.
+pub fn canned_wft_timeout_repro() -> TestHistoryBuilder {
+    let t = TestHistoryBuilder {}
+    let t2 = t
+    let _ = TestHistoryBuilder.add_by_type(mut t2, .WorkflowExecutionStarted)
+    TestHistoryBuilder.add_full_wf_task(mut t2)
+    let scheduled_event_id = TestHistoryBuilder.add_activity_task_scheduled(mut t2, "1")
+    let _ = TestHistoryBuilder.add_we_signaled(mut t2, "at-started", [])
+    let _ = TestHistoryBuilder.add_workflow_task_scheduled(mut t2)
+    let _ = TestHistoryBuilder.add_we_signaled(mut t2, "at-completed", [])
+    let started_event_id = TestHistoryBuilder.add_activity_task_started(mut t2, scheduled_event_id)
+    let _ = TestHistoryBuilder.add_activity_task_completed(mut t2, scheduled_event_id, started_event_id)
+    let _ = TestHistoryBuilder.add_workflow_task_started(mut t2)
+    let _ = TestHistoryBuilder.add_workflow_task_timed_out(mut t2)
+    TestHistoryBuilder.add_full_wf_task(mut t2)
+    let _ = TestHistoryBuilder.add_workflow_execution_completed(mut t2)
+    t2
+}
+
+/// `num_tasks` sequential timers, each in its own workflow task (their
+/// `long_sequential_timers`).
+pub fn canned_long_sequential_timers(num_tasks: u64) -> TestHistoryBuilder {
+    let t = TestHistoryBuilder {}
+    let t2 = t
+    let _ = TestHistoryBuilder.add_by_type(mut t2, .WorkflowExecutionStarted)
+    TestHistoryBuilder.add_full_wf_task(mut t2)
+    let i: u64 = 1u64
+    while i <= num_tasks {
+        let timer_started_event_id = TestHistoryBuilder.add_by_type(mut t2, .TimerStarted)
+        let _ = TestHistoryBuilder.add_timer_fired(mut t2, timer_started_event_id, "${i}")
+        TestHistoryBuilder.add_full_wf_task(mut t2)
+        i += 1
+    }
+    let _ = TestHistoryBuilder.add_workflow_execution_completed(mut t2)
+    t2
+}
+
+/// Three real workflow tasks, then a long chain of commandless heartbeats (their
+/// `three_wfts_then_heartbeats` in the `history_update` tests).
+pub fn canned_three_wfts_then_heartbeats() -> TestHistoryBuilder {
+    let t = TestHistoryBuilder {}
+    let t2 = t
+    let _ = TestHistoryBuilder.add_by_type(mut t2, .WorkflowExecutionStarted)
+    TestHistoryBuilder.add_full_wf_task(mut t2)
+    let _ = TestHistoryBuilder.add_by_type(mut t2, .TimerStarted)
+    TestHistoryBuilder.add_full_wf_task(mut t2)
+    let _ = TestHistoryBuilder.add_by_type(mut t2, .TimerStarted)
+    TestHistoryBuilder.add_full_wf_task(mut t2)
+    let i: u64 = 1u64
+    while i < 50u64 {
+        TestHistoryBuilder.add_full_wf_task(mut t2)
+        i += 1
+    }
+    let _ = TestHistoryBuilder.add_workflow_execution_completed(mut t2)
+    t2
+}

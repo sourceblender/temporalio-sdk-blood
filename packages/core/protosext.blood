@@ -1,0 +1,334 @@
+namespace temporalio.core
+
+// Proto extensions: the validated poll response, the history-event predicates the chunking logic
+// needs, and the `coresdk` job builders that come off `WorkflowExecutionStarted`.
+//
+// Ported from temporalio/sdk-rust @ 5aee6c9:
+//   * `crates/sdk-core/src/protosext/mod.rs` — `ValidPollWFTQResponse`,
+//     `TryFrom<PollWorkflowTaskQueueResponse>`, `HistoryEventExt`, `legacy_query_failure`.
+//   * `crates/protos/src/protos/mod.rs` (`sdk_helpers`) — `HistoryEvent::is_command_event`,
+//     `is_final_wf_execution_event`, `is_wft_closed_event`, `query_to_job`,
+//     `start_workflow_from_attribs`, `fix_retry_policy`, `ApiFailure::application_failure`.
+//   * `crates/sdk-core/src/internal_flags.rs` — `CoreInternalFlags::DisableWorkflowTaskChunking`.
+//   * `crates/sdk-core/src/worker/workflow/machines/workflow_machines.rs` —
+//     `str_to_randomness_seed`.
+//
+// These live in `temporalio.core` rather than `temporalio.protos` because that package's
+// `sdk_helpers` glue has not landed (packages/protos/README.md, "Not here yet"); they move there
+// when it does, exactly like `query_result_components`.
+//
+// Divergences (docs/CLONE-MAP.md, 2026-12-31):
+//
+// * **A `fails` row, not `anyhow::Error`.** Their `TryFrom` returns `anyhow::Error` and the poller
+//   turns it into a `DataLoss` status. Here `validate_wft` fails with a `WftValidationError` whose
+//   `message` is the same string.
+// * **Protocol messages are carried raw.** Their `TryFrom` also runs
+//   `messages.into_iter().map(TryInto::try_into).try_collect()?`, so a protocol message core cannot
+//   decode fails the whole poll response. Decoding them means the update protocol
+//   (`protosext/protocol_messages.rs`), which is deferred with updates (docs/core-evaluation.md §4
+//   step 6), so `messages` keeps the wire `temporal.api.protocol.v1.Message` values and validation
+//   does not reject them.
+// * **`started_time` stays a `google.protobuf.Timestamp`.** Theirs converts to `SystemTime` and
+//   drops an out-of-range value; the activation's `timestamp` field is a proto timestamp anyway, so
+//   the conversion (and its range check) is deferred to whoever needs a `std.time.Timestamp`.
+
+/// Core SDK flag 5 — recorded on the first successful `WorkflowTaskCompleted` to preserve task
+/// boundaries on replay (their `CoreInternalFlags::DisableWorkflowTaskChunking`).
+pub const DISABLE_WORKFLOW_TASK_CHUNKING_FLAG: u32 = 5u32
+
+/// The id the server uses for "legacy" queries — those that arrive in the `query` rather than the
+/// `queries` field of a workflow task (their `LEGACY_QUERY_ID`).
+pub const LEGACY_QUERY_ID: str = "legacy_query"
+
+/// Returns true if this history event mirrors a command (their `HistoryEvent::is_command_event`).
+pub fn is_command_event(e: view temporal.api.history.v1.HistoryEvent) -> bool {
+    match e.event_type {
+        .ActivityTaskScheduled => true,
+        .ActivityTaskCancelRequested => true,
+        .MarkerRecorded => true,
+        .RequestCancelExternalWorkflowExecutionInitiated => true,
+        .SignalExternalWorkflowExecutionInitiated => true,
+        .StartChildWorkflowExecutionInitiated => true,
+        .TimerCanceled => true,
+        .TimerStarted => true,
+        .UpsertWorkflowSearchAttributes => true,
+        .WorkflowPropertiesModified => true,
+        .NexusOperationScheduled => true,
+        .NexusOperationCancelRequested => true,
+        .WorkflowExecutionCanceled => true,
+        .WorkflowExecutionCompleted => true,
+        .WorkflowExecutionContinuedAsNew => true,
+        .WorkflowExecutionFailed => true,
+        .WorkflowExecutionUpdateAccepted => true,
+        .WorkflowExecutionUpdateRejected => true,
+        .WorkflowExecutionUpdateCompleted => true,
+        _ => false,
+    }
+}
+
+/// Returns true if this event would end a workflow (their `is_final_wf_execution_event`).
+pub fn is_final_wf_execution_event(e: view temporal.api.history.v1.HistoryEvent) -> bool {
+    match e.event_type {
+        .WorkflowExecutionCompleted => true,
+        .WorkflowExecutionCanceled => true,
+        .WorkflowExecutionFailed => true,
+        .WorkflowExecutionTimedOut => true,
+        .WorkflowExecutionContinuedAsNew => true,
+        .WorkflowExecutionTerminated => true,
+        _ => false,
+    }
+}
+
+/// Returns true if this event closes a workflow task (their `is_wft_closed_event`).
+pub fn is_wft_closed_event(e: view temporal.api.history.v1.HistoryEvent) -> bool {
+    match e.event_type {
+        .WorkflowTaskCompleted => true,
+        .WorkflowTaskFailed => true,
+        .WorkflowTaskTimedOut => true,
+        _ => false,
+    }
+}
+
+/// Does this `WorkflowTaskCompleted` record core SDK flag 5 (their `disables_chunking`)?
+pub fn disables_chunking(e: view temporal.api.history.v1.HistoryEvent) -> bool {
+    match e.attributes {
+        .Some(.WorkflowTaskCompletedEventAttributes(a)) => {
+            match a.sdk_metadata {
+                .Some(meta) => meta.core_used_flags.contains(DISABLE_WORKFLOW_TASK_CHUNKING_FLAG),
+                .None => false,
+            }
+        },
+        _ => false,
+    }
+}
+
+/// The accepted request's sequencing event id, when this event is an update acceptance.
+pub fn update_accepted_sequencing_event_id(e: view temporal.api.history.v1.HistoryEvent) -> std.Option<i64> {
+    match e.attributes {
+        .Some(.WorkflowExecutionUpdateAcceptedEventAttributes(a)) => .Some(a.accepted_request_sequencing_event_id),
+        _ => .None,
+    }
+}
+
+/// The workflow-run randomness seed (their `str_to_randomness_seed`).
+///
+/// This was originally `DefaultHasher` but that is potentially unstable across Rust releases; it
+/// must forever be `SipHasher13` now or history compat breaks. Rust hashes a `str` by writing its
+/// bytes and then a `0xff` byte, so this is SipHash-1-3 with the zero key over `bytes ++ [0xff]`.
+pub fn str_to_randomness_seed(run_id: str) -> u64 {
+    let data = std.bytes.of_str(run_id)
+    data.push_byte(255u8)
+    std.crypto.siphash13(0u64, 0u64, data.view_of())
+}
+
+/// Their `fix_retry_policy`: a retry policy that reached us without an initial interval gets the
+/// default (zero) one, so downstream code never has to handle `.None`.
+pub fn fix_retry_policy(move policy: temporal.api.common.v1.RetryPolicy) -> temporal.api.common.v1.RetryPolicy {
+    if policy.initial_interval is .None {
+        policy.initial_interval = .Some(google.protobuf.Duration { seconds: 0, nanos: 0 })
+    }
+    policy
+}
+
+/// Their `ApiFailure::application_failure`.
+pub fn application_failure(move message: str, non_retryable: bool) -> temporal.api.failure.v1.Failure {
+    temporal.api.failure.v1.Failure {
+        message: message,
+        failure_info: .Some(.ApplicationFailureInfo(temporal.api.failure.v1.ApplicationFailureInfo {
+            non_retryable: non_retryable,
+        })),
+    }
+}
+
+/// A query from the poll response's `queries` map as an activation job (their `query_to_job`).
+pub fn query_to_job(
+    move id: str,
+    move q: temporal.api.query.v1.WorkflowQuery,
+) -> coresdk.workflow_activation.QueryWorkflow {
+    let headers: std.Vec<coresdk.workflow_activation.QueryWorkflow_HeadersEntry> = []
+    if q.header is .Some(header) {
+        let i: u64 = 0
+        while i < header.fields.len() {
+            headers.push(coresdk.workflow_activation.QueryWorkflow_HeadersEntry {
+                key: header.fields[i].key.clone(),
+                value: header.fields[i].value.clone(),
+            })
+            i += 1
+        }
+    }
+    coresdk.workflow_activation.QueryWorkflow {
+        query_id: id,
+        query_type: q.query_type,
+        arguments: temporalio.common.from_payloads(q.query_args),
+        headers: headers,
+    }
+}
+
+/// Create an `InitializeWorkflow` job from `WorkflowExecutionStarted`'s attributes (their
+/// `start_workflow_from_attribs`).
+pub fn start_workflow_from_attribs(
+    move attrs: temporal.api.history.v1.WorkflowExecutionStartedEventAttributes,
+    move workflow_id: str,
+    randomness_seed: u64,
+    move start_time: std.Option<google.protobuf.Timestamp>,
+) -> coresdk.workflow_activation.InitializeWorkflow {
+    let workflow_type: str = match attrs.workflow_type {
+        .Some(wt) => wt.name,
+        .None => "",
+    }
+    let headers: std.Vec<coresdk.workflow_activation.InitializeWorkflow_HeadersEntry> = []
+    if attrs.header is .Some(header) {
+        let i: u64 = 0
+        while i < header.fields.len() {
+            headers.push(coresdk.workflow_activation.InitializeWorkflow_HeadersEntry {
+                key: header.fields[i].key.clone(),
+                value: header.fields[i].value.clone(),
+            })
+            i += 1
+        }
+    }
+    let parent_workflow_info: std.Option<coresdk.common.NamespacedWorkflowExecution> =
+        match attrs.parent_workflow_execution {
+            .Some(pe) => .Some(coresdk.common.NamespacedWorkflowExecution {
+                r#namespace: attrs.parent_workflow_namespace.clone(),
+                run_id: pe.run_id.clone(),
+                workflow_id: pe.workflow_id.clone(),
+            }),
+            .None => .None,
+        }
+    let retry_policy: std.Option<temporal.api.common.v1.RetryPolicy> = match attrs.retry_policy {
+        .Some(policy) => .Some(fix_retry_policy(move policy)),
+        .None => .None,
+    }
+    coresdk.workflow_activation.InitializeWorkflow {
+        workflow_type: workflow_type,
+        workflow_id: workflow_id,
+        arguments: temporalio.common.from_payloads(attrs.input),
+        randomness_seed: randomness_seed,
+        headers: headers,
+        identity: attrs.identity,
+        parent_workflow_info: parent_workflow_info,
+        workflow_execution_timeout: attrs.workflow_execution_timeout,
+        workflow_run_timeout: attrs.workflow_run_timeout,
+        workflow_task_timeout: attrs.workflow_task_timeout,
+        continued_from_execution_run_id: attrs.continued_execution_run_id,
+        continued_initiator: attrs.initiator,
+        continued_failure: attrs.continued_failure,
+        last_completion_result: attrs.last_completion_result,
+        first_execution_run_id: attrs.first_execution_run_id,
+        retry_policy: retry_policy,
+        attempt: attrs.attempt,
+        cron_schedule: attrs.cron_schedule,
+        workflow_execution_expiration_time: attrs.workflow_execution_expiration_time,
+        cron_schedule_to_schedule_interval: attrs.first_workflow_task_backoff,
+        memo: attrs.memo,
+        search_attributes: attrs.search_attributes,
+        start_time: start_time,
+        root_workflow: attrs.root_workflow_execution,
+        priority: attrs.priority,
+        original_execution_run_id: attrs.original_execution_run_id,
+        propagated_nexus_serialization_context: attrs.propagated_nexus_serialization_context,
+    }
+}
+
+/// Why a poll response could not be interpreted (their `anyhow!("missing task token")` /
+/// `anyhow!("Unable to interpret poll response: …")`).
+@derive(Copy)
+pub enum WftValidationError {
+    MissingTaskToken,
+    MissingWorkflowExecution,
+    MissingWorkflowType,
+    MissingTaskQueue,
+    MissingHistory,
+}
+
+/// The failure message their `TryFrom` produces.
+pub fn WftValidationError.message(e: WftValidationError) -> str {
+    match e {
+        .MissingTaskToken => "missing task token",
+        .MissingWorkflowExecution => "Unable to interpret poll response: missing workflow execution",
+        .MissingWorkflowType => "Unable to interpret poll response: missing workflow type",
+        .MissingTaskQueue => "Unable to interpret poll response: missing workflow execution task queue",
+        .MissingHistory => "Unable to interpret poll response: missing history",
+    }
+}
+
+/// A validated version of a `PollWorkflowTaskQueueResponse` (their `ValidPollWFTQResponse`).
+pub struct ValidPollWFTQResponse {
+    pub task_token: temporalio.common.TaskToken,
+    pub task_queue: str,
+    pub workflow_execution: temporal.api.common.v1.WorkflowExecution,
+    pub workflow_type: str,
+    pub history: temporal.api.history.v1.History,
+    pub next_page_token: std.Vec<u8> = [],
+    pub attempt: u32 = 0,
+    pub previous_started_event_id: i64 = 0,
+    pub started_event_id: i64 = 0,
+    /// When the server started the task (the `started_time` field).
+    pub started_time: std.Option<google.protobuf.Timestamp> = .None,
+    /// If this is present, `history` will be empty. From the `query` field.
+    pub legacy_query: std.Option<temporal.api.query.v1.WorkflowQuery> = .None,
+    /// Query requests from the `queries` field, as activation jobs.
+    pub query_requests: std.Vec<coresdk.workflow_activation.QueryWorkflow> = [],
+    /// Protocol messages, undecoded (see the module docs).
+    pub messages: std.Vec<temporal.api.protocol.v1.Message> = [],
+}
+
+/// Validate a workflow-task poll response (their `validate_wft`, which is
+/// `ValidPollWFTQResponse::try_from`).
+pub fn validate_wft(
+    move resp: temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse,
+) -> ValidPollWFTQResponse fails { WftValidationError } {
+    if resp.task_token.len() == 0u64 { fail .MissingTaskToken }
+    let .Some(execution) = resp.workflow_execution else { fail .MissingWorkflowExecution }
+    let .Some(workflow_type) = resp.workflow_type else { fail .MissingWorkflowType }
+    let .Some(task_queue) = resp.workflow_execution_task_queue else { fail .MissingTaskQueue }
+    let .Some(history) = resp.history else { fail .MissingHistory }
+
+    let query_requests: std.Vec<coresdk.workflow_activation.QueryWorkflow> = []
+    let i: u64 = 0
+    while i < resp.queries.len() {
+        let entry: std.Option<temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse_QueriesEntry> =
+            resp.queries.get_cloned(i)
+        if entry is .Some(owned_entry) {
+            if owned_entry.value is .Some(query) {
+                query_requests.push(query_to_job(owned_entry.key, move query))
+            }
+        }
+        i += 1
+    }
+
+    ValidPollWFTQResponse {
+        task_token: temporalio.common.TaskToken.new(resp.task_token),
+        task_queue: task_queue.name,
+        workflow_execution: execution,
+        workflow_type: workflow_type.name,
+        history: history,
+        next_page_token: resp.next_page_token,
+        attempt: resp.attempt.to_u32(),
+        previous_started_event_id: resp.previous_started_event_id,
+        started_event_id: resp.started_event_id,
+        started_time: resp.started_time,
+        legacy_query: resp.query,
+        query_requests: query_requests,
+        messages: resp.messages,
+    }
+}
+
+/// True when this activation has one and only one job performing a legacy query (their
+/// `WorkflowActivationExt::is_legacy_query`).
+pub fn is_legacy_query_activation(a: coresdk.workflow_activation.WorkflowActivation) -> bool {
+    if a.jobs.len() != 1u64 { return false }
+    match a.jobs[0].variant {
+        .Some(.QueryWorkflow(q)) => q.query_id == LEGACY_QUERY_ID,
+        _ => false,
+    }
+}
+
+/// Create a legacy query failure result (their `legacy_query_failure`).
+pub fn legacy_query_failure(move fail: temporal.api.failure.v1.Failure) -> coresdk.workflow_commands.QueryResult {
+    coresdk.workflow_commands.QueryResult {
+        query_id: LEGACY_QUERY_ID,
+        variant: .Some(.Failed(fail)),
+    }
+}

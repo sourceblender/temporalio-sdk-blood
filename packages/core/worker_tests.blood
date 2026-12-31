@@ -30,25 +30,45 @@ fn wt_connection() -> temporalio.client.Connection {
     }
 }
 
+/// A poll response for a real one-task history: `WorkflowExecutionStarted` (with the workflow type,
+/// the starter's identity and one input payload) → `WorkflowTaskScheduled` → `WorkflowTaskStarted`.
+///
+/// Step 3 extracts the activation from that history, so the fixture has to be a history a real
+/// server could have sent (their `hist_to_poll_resp(..., ResponseType::AllHistory)`).
 fn wt_wft_response() -> temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse {
-    temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse {
-        task_token: std.bytes.of_str("wft-token"),
-        workflow_execution: .Some(temporal.api.common.v1.WorkflowExecution {
-            workflow_id: "wf-id",
-            run_id: "run-id",
-        }),
-        workflow_type: .Some(temporal.api.common.v1.WorkflowType { name: "StubWorkflow" }),
-        workflow_execution_task_queue: .Some(temporal.api.taskqueue.v1.TaskQueue { name: "tq" }),
-        history: .Some(temporal.api.history.v1.History {
-            events: [
-                temporal.api.history.v1.HistoryEvent { event_id: 1 },
-                temporal.api.history.v1.HistoryEvent { event_id: 2 },
-            ],
-        }),
-        attempt: 1,
-        started_event_id: 2,
-        previous_started_event_id: 0,
-    }
+    let t = TestHistoryBuilder {}
+    let builder = t
+    let _ = TestHistoryBuilder.add_by_type(mut builder, .WorkflowExecutionStarted)
+    TestHistoryBuilder.add_workflow_task_scheduled_and_started(mut builder)
+    TestHistoryBuilder.set_wf_type(mut builder, "StubWorkflow")
+    TestHistoryBuilder.set_wf_identity(mut builder, "blood-test-identity")
+    TestHistoryBuilder.set_wf_input(mut builder, temporal.api.common.v1.Payloads {
+        payloads: [temporal.api.common.v1.Payload { data: std.bytes.of_str("\"Temporal\"") }],
+    })
+    let info = TestHistoryBuilder.full_history_info(builder)
+    let resp = HistoryInfo.as_poll_wft_response(info)
+    resp.task_token = std.bytes.of_str("wft-token")
+    resp.workflow_execution = .Some(temporal.api.common.v1.WorkflowExecution {
+        workflow_id: "wf-id",
+        run_id: "run-id",
+    })
+    resp.workflow_execution_task_queue = .Some(temporal.api.taskqueue.v1.TaskQueue { name: "tq" })
+    resp.attempt = 1
+    resp
+}
+
+/// A poll response whose history has no `WorkflowExecutionStarted` event.
+fn wt_wft_response_without_start() -> temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse {
+    let resp = wt_wft_response()
+    resp.history = .Some(temporal.api.history.v1.History {
+        events: [
+            temporal.api.history.v1.HistoryEvent { event_id: 1, event_type: .WorkflowTaskScheduled },
+            temporal.api.history.v1.HistoryEvent { event_id: 2, event_type: .WorkflowTaskStarted },
+        ],
+    })
+    resp.started_event_id = 2
+    resp.previous_started_event_id = 0
+    resp
 }
 
 fn wt_act_response() -> temporal.api.workflowservice.v1.PollActivityTaskQueueResponse {
@@ -212,23 +232,37 @@ test "workflows_stub_polls_activates_and_completes" {
             Workflows.Stub(workflows.share(), client, NamespaceCapabilities {}),
             temporalio.client.GrpcCaller.Scripted(script.share()),
         } {
-            // 1. Poll: a real workflow task comes off the (scripted) wire.
+            // 1. Poll: a real workflow task comes off the (scripted) wire, and step 3 extracts the
+            //    activation from its history.
             let activation = Worker.poll_workflow_activation(worker)?
             assert activation.run_id == "run-id"
-            assert activation.history_length == 2u32
+            // Their `history_length` is the machines' `last_processed_event`; with no machines it is
+            // the last event id of the extracted update.
+            assert activation.history_length == 3u32
             assert !activation.is_replaying
             assert activation.jobs.len() == 1u64
             if activation.jobs[0].variant is .Some(.InitializeWorkflow(job)) {
                 assert job.workflow_id == "wf-id"
+                // The type, identity, arguments and randomness seed all come from
+                // `WorkflowExecutionStarted` (their `start_workflow_from_attribs`), not from the poll
+                // response.
                 assert job.workflow_type == "StubWorkflow"
                 assert job.identity == "blood-test-identity"
-                assert job.attempt == 1
-                // Step 3 fills these from the history.
-                assert job.arguments.len() == 0u64
-                assert job.randomness_seed == 0u64
+                assert job.attempt == 0
+                assert job.arguments.len() == 1u64
+                assert job.arguments[0].data == std.bytes.of_str("\"Temporal\"")
+                assert job.randomness_seed == str_to_randomness_seed(TEST_ORIGINAL_RUN_ID)
+                assert job.start_time is .Some(_)
             } else {
                 assert false
             }
+            assert activation.timestamp is .Some(_)
+            // The extracted history rode through onto the outstanding task — this is what step 4's
+            // machines receive (their `RunBasics.history`).
+            let carried = Workflows.outstanding_update_events("run-id")
+            assert carried.len() == 3u64
+            assert carried[0].event_id == 1
+            assert carried[2].event_type is .WorkflowTaskStarted
 
             // 2. The task is outstanding and holds exactly one slot, marked used.
             assert Workflows.outstanding_workflow_tasks() == 1u64
@@ -510,6 +544,97 @@ test "activity_manager_ignores_a_completion_for_an_untracked_token" {
             } else {
                 assert false
             }
+        }
+    }
+}
+
+test "an unparseable poll response is skipped and polling continues" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let counters = std.sync.Shared.new_mutex(dealer_counters(2u64, 2u64))
+        defer std.sync.Shared.release_mutex(move counters)
+        let unparseable = temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse {
+            task_token: std.bytes.of_str("no-execution"),
+        }
+        let manual = std.sync.Shared.new_mutex(ManualPoller {
+            steps: [
+                .Ok { resp: .Workflow(move unparseable) },
+                .Ok { resp: .Workflow(wt_wft_response()) },
+            ],
+        })
+        defer std.sync.Shared.release_mutex(move manual)
+        let script = std.sync.Shared.new_mutex(temporalio.client.Script.empty())
+        defer std.sync.Shared.release_mutex(move script)
+        let workflows = new_workflows_state()
+        defer std.sync.Shared.release_mutex(move workflows)
+
+        let worker = Worker.new(WorkerConfig.new("default", "tq"), wt_connection())
+        let client = WorkerClient.new(wt_connection(), "default", "worker-key")
+
+        provide {
+            Shutdown.Source(new_shutdown_state(), new_shutdown_wake()),
+            SlotDealer.Fixed(counters.share()),
+            PollerCountObserver.None,
+            WorkflowTaskPollSource.Manual(manual.share()),
+            WorkflowTaskPollBuffer.Permitted,
+            Workflows.Stub(workflows.share(), client, NamespaceCapabilities {}),
+            temporalio.client.GrpcCaller.Scripted(script.share()),
+        } {
+            // Their `new_wft_poller`: "Server returned an unparseable workflow task", logged and
+            // skipped — the next poll delivers the real one, and its slot is the only one held.
+            let activation = Worker.poll_workflow_activation(worker)?
+            assert activation.run_id == "run-id"
+            assert Workflows.dropped_tasks() == 1u64
+            assert Workflows.activations_returned() == 1u64
+            assert SlotDealer.extant(.Workflow) == 1u64
+            assert SlotDealer.used_slots(.Workflow) == 1u64
+        }
+    }
+}
+
+test "a task with no WorkflowExecutionStarted event is dropped" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let counters = std.sync.Shared.new_mutex(dealer_counters(2u64, 2u64))
+        defer std.sync.Shared.release_mutex(move counters)
+        let manual = std.sync.Shared.new_mutex(ManualPoller {
+            steps: [.Ok { resp: .Workflow(wt_wft_response_without_start()) }, .Dead {}],
+        })
+        defer std.sync.Shared.release_mutex(move manual)
+        let script = std.sync.Shared.new_mutex(temporalio.client.Script.empty())
+        defer std.sync.Shared.release_mutex(move script)
+        let workflows = new_workflows_state()
+        defer std.sync.Shared.release_mutex(move workflows)
+
+        let worker = Worker.new(WorkerConfig.new("default", "tq"), wt_connection())
+        let client = WorkerClient.new(wt_connection(), "default", "worker-key")
+
+        provide {
+            Shutdown.Source(new_shutdown_state(), new_shutdown_wake()),
+            SlotDealer.Fixed(counters.share()),
+            PollerCountObserver.None,
+            WorkflowTaskPollSource.Manual(manual.share()),
+            WorkflowTaskPollBuffer.Permitted,
+            Workflows.Stub(workflows.share(), client, NamespaceCapabilities {}),
+            temporalio.client.GrpcCaller.Scripted(script.share()),
+        } {
+            // Their machines `fatal!` on such a history; the task is dropped, its slot comes back,
+            // and the poller keeps going until it dies.
+            let out: std.Result<coresdk.workflow_activation.WorkflowActivation, PollError> = try {
+                Worker.poll_workflow_activation(worker)?
+            }
+            if out is .Err(e) {
+                match move e {
+                    .ShutDown => (),
+                    .TonicError { status } => {
+                        let _ = status
+                        assert false
+                    },
+                }
+            } else {
+                assert false
+            }
+            assert Workflows.dropped_tasks() == 1u64
+            assert Workflows.activations_returned() == 0u64
+            assert SlotDealer.extant(.Workflow) == 0u64
         }
     }
 }

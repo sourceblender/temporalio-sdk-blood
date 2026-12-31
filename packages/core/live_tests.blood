@@ -24,6 +24,19 @@ fn live_enabled() -> bool needs { std.sys.Env } {
     }
 }
 
+/// The dev server to run against: `TEMPORAL_ADDRESS`, else `http://127.0.0.1:7233`.
+///
+/// A second `temporal server start-dev --port 7234 --dynamic-config-value history.defaultPageSize=20
+/// --dynamic-config-value history.maxPageSize=20` is how the multi-page path was exercised live —
+/// the stock dev server serves a 250-event poll response inline.
+fn live_address() -> str needs { std.sys.Env } {
+    if std.sys.Env.var("TEMPORAL_ADDRESS") is .Some(v) {
+        v
+    } else {
+        "http://127.0.0.1:7233"
+    }
+}
+
 fn live_has_event(
     events: std.Vec<temporal.api.history.v1.HistoryEvent>,
     want: temporal.api.enums.v1.EventType,
@@ -83,7 +96,7 @@ test "live: a Blood worker receives a real workflow task, completes it, and shut
             std.test.skip("set TEMPORAL_LIVE=1 with `temporal server start-dev` running on 127.0.0.1:7233")
         }
 
-        let options = temporalio.client.ConnectionOptions.new("http://127.0.0.1:7233")
+        let options = temporalio.client.ConnectionOptions.new(live_address())
         let options = temporalio.client.ConnectionOptions.set_client_name(move options, "temporal-blood-worker")
         let options = temporalio.client.ConnectionOptions.with_compression(move options, .None)
         let options = temporalio.client.ConnectionOptions.set_identity(move options, "blood-worker-live")
@@ -191,15 +204,30 @@ test "live: a Blood worker receives a real workflow task, completes it, and shut
                     assert activation.jobs.len() == 1u64
                     if activation.jobs[0].variant is .Some(.InitializeWorkflow(job)) {
                         let _ = dbg(
-                            "blood-worker: InitializeWorkflow workflow_id=${job.workflow_id} workflow_type=${job.workflow_type} attempt=${job.attempt}",
+                            "blood-worker: InitializeWorkflow workflow_id=${job.workflow_id} workflow_type=${job.workflow_type} attempt=${job.attempt} arguments=${job.arguments.len()} randomness_seed=${job.randomness_seed} identity=${job.identity}",
                         )
                         assert job.workflow_id == workflow_id
+                        // Everything below comes from the run's `WorkflowExecutionStarted` event
+                        // (their `start_workflow_from_attribs`), not from the poll response.
                         assert job.workflow_type == "BloodStubWorkflow"
                         assert job.identity == "blood-worker-live"
+                        assert job.arguments.len() == 1u64
+                        assert job.randomness_seed == str_to_randomness_seed(job.original_execution_run_id)
+                        assert job.original_execution_run_id != ""
+                        assert job.first_execution_run_id != ""
+                        assert job.start_time is .Some(_)
                     } else {
                         assert false
                     }
                     assert activation.timestamp is .Some(_)
+                    // The extracted history rode through onto the outstanding task; step 4's machines
+                    // receive exactly these events (their `RunBasics.history`).
+                    let carried = Workflows.outstanding_update_events(run_id)
+                    let _ = dbg("blood-worker: outstanding update carries ${carried.len()} events")
+                    assert carried.len() == 3u64
+                    assert carried[0].event_type is .WorkflowExecutionStarted
+                    assert carried[1].event_type is .WorkflowTaskScheduled
+                    assert carried[2].event_type is .WorkflowTaskStarted
 
                     // Slot accounting: the outstanding task is genuinely *used*, and the poller's
                     // next long poll holds a second slot as an unused claimant (their
@@ -255,6 +283,236 @@ test "live: a Blood worker receives a real workflow task, completes it, and shut
                 assert !live_has_event(events, .WorkflowExecutionCompleted)
                 assert live_count(events, .WorkflowTaskScheduled) == 1u64
             }
+        }
+    }
+}
+
+test "live: a many-signal history is chunked and paginated by the real paginator" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, tls.Disabled } {
+        if !live_enabled() {
+            std.test.skip("set TEMPORAL_LIVE=1 with `temporal server start-dev` running on 127.0.0.1:7233")
+        }
+
+        let options = temporalio.client.ConnectionOptions.new(live_address())
+        let options = temporalio.client.ConnectionOptions.set_client_name(move options, "temporal-blood-paginator")
+        let options = temporalio.client.ConnectionOptions.with_compression(move options, .None)
+        let options = temporalio.client.ConnectionOptions.set_identity(move options, "blood-paginator-live")
+
+        provide {
+            temporalio.client.ChannelPool.Live(temporalio.client.Connection.from_options(options.clone())),
+            temporalio.client.GrpcCaller.Network,
+            std.sys.Clock.Live,
+            std.sys.Random.Live,
+            Shutdown.Source(new_shutdown_state(), new_shutdown_wake()),
+        } {
+            let conn: temporalio.client.Connection = temporalio.client.Connection.connect(move options)?
+            let client = temporalio.client.Client.new(
+                conn.clone(),
+                temporalio.client.ClientOptions.new("default"),
+            )
+            let task_queue: str = "blood-paginator-live-tq-${temporalio.client.new_uuid_v4()}"
+            let workflow_id: str = "blood-paginator-live-${temporalio.client.new_uuid_v4()}"
+            let handle = temporalio.client.Client.start_workflow(
+                client,
+                temporalio.client.UntypedWorkflow.new("BloodPaginatorWorkflow"),
+                temporalio.common.RawValue.from_json("Temporal"),
+                temporalio.client.WorkflowStartOptions.new(task_queue.clone(), workflow_id.clone()),
+            )?
+            let run_id: str = temporalio.client.WorkflowHandle.run_id(handle) ?? ""
+            assert run_id != ""
+
+            // The classic chunking trigger: many signals before any worker polls, so the run has a
+            // long history by the time the first workflow task is delivered.
+            let signal_count: u64 = 250u64
+            let i: u64 = 0
+            while i < signal_count {
+                temporalio.client.WorkflowHandle.signal(
+                    handle,
+                    temporalio.client.UntypedSignal.new("tick"),
+                    temporalio.common.RawValue.from_json("tick"),
+                    temporalio.client.WorkflowSignalOptions.default(),
+                )?
+                i += 1
+            }
+
+            // Poll the workflow task directly — no worker on the queue — and look at what the server
+            // sent: how much history came inline, and whether it carries a page token.
+            let poll_client = WorkerClient.new(conn.clone(), "default", "blood-paginator-live-key")
+            let resp: temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse =
+                WorkerClient.poll_workflow_task(
+                    poll_client,
+                    PollOptions.new(task_queue.clone()),
+                    PollWorkflowOptions {},
+                )?
+            let inline_len: u64 = match resp.history {
+                .Some(history) => history.events.len(),
+                .None => 0u64,
+            }
+            let resp_started_event_id: i64 = resp.started_event_id
+            let _ = dbg(
+                "blood-paginator: poll response inline_history=${inline_len} next_page_token_bytes=${resp.next_page_token.len()} started_event_id=${resp.started_event_id}",
+            )
+
+            // Extract it for real: validate → paginate → chunk.
+            let validated: std.Result<ValidPollWFTQResponse, WftValidationError> = try {
+                validate_wft(move resp)?
+            }
+            let .Ok(wft) = validated else {
+                assert false
+                return
+            }
+            let extracted: std.Result<(HistoryPaginator, PreparedWFT), WorkerRpcError> = try {
+                HistoryPaginator.from_poll(move wft, WorkerClient.duplicate(poll_client))?
+            }
+            let .Ok(pair) = extracted else {
+                assert false
+                return
+            }
+            let (_paginator, prepared) = pair
+
+            // The whole history — every signal and the started task — is in the update, whether the
+            // server sent it inline or the paginator fetched the remaining pages.
+            let events = prepared.update.get_events()
+            let last_id: i64 = prepared.update.last_event_id() ?? 0
+            let _ = dbg("blood-paginator: extracted update events=${events.len()} last_event_id=${last_id} wft_count=${prepared.update.wft_count}")
+            assert events.len() > signal_count
+            assert events[0].event_type is .WorkflowExecutionStarted
+            assert HistoryUpdate.is_contiguous(prepared.update)
+
+            // Chunking: taking sequences from the update must tile the whole history exactly once,
+            // and the last sequence must end at the task's started event.
+            let update = prepared.update
+            let taken_total: u64 = 0u64
+            let from_id: i64 = 0
+            let sequences: u64 = 0u64
+            let tiling: bool = true
+            while tiling {
+                let next = HistoryUpdate.take_next_wft_sequence(mut update, from_id)
+                match move next {
+                    .WFT { events: seq, last } => {
+                        let _ = last
+                        let i: u64 = 0
+                        while i < seq.len() {
+                            assert seq[i].event_id == from_id + 1 + i.to_i64()
+                            i += 1
+                        }
+                        taken_total = taken_total + seq.len()
+                        sequences = sequences + 1u64
+                        from_id = from_id + seq.len().to_i64()
+                    },
+                    .ReplayOver => break,
+                    .NeedFetch => break,
+                }
+            }
+            let _ = dbg("blood-paginator: ${sequences} chunked sequences cover ${taken_total} events")
+            assert taken_total == events.len()
+            assert from_id == last_id
+
+            // The paginator path itself, against the real server: a cache-miss-shaped paginator (no
+            // initial history, `FetchFromStart`) has to page `GetWorkflowExecutionHistory` until it
+            // has the whole run.
+            let reload = HistoryPaginator.new(
+                temporal.api.history.v1.History { events: [] },
+                0,
+                resp_started_event_id,
+                workflow_id.clone(),
+                run_id.clone(),
+                .FetchFromStart,
+                WorkerClient.duplicate(poll_client),
+            )
+            let pages: u64 = 0u64
+            let paged_events: u64 = 0u64
+            let paging: bool = true
+            while paging {
+                let more: std.Result<bool, WorkerRpcError> = try {
+                    HistoryPaginator.get_next_page(mut reload)?
+                }
+                let .Ok(has_more) = more else {
+                    assert false
+                    return
+                }
+                pages = pages + 1u64
+                paged_events = paged_events + reload.event_queue.len()
+                reload.event_queue = []
+                if !has_more { break }
+            }
+            let _ = dbg("blood-paginator: a from-scratch reload fetched ${pages} page(s) covering ${paged_events} events")
+            assert paged_events == events.len()
+            assert pages >= 1u64
+
+            // A real server page token: ask for a small first page, then hand that page and its token
+            // to a paginator — exactly the shape a partial poll response produces — and let it walk
+            // the server's tokens to the end of history.
+            let first_page_request = temporal.api.workflowservice.v1.GetWorkflowExecutionHistoryRequest {
+                r#namespace: "default",
+                execution: .Some(temporal.api.common.v1.WorkflowExecution {
+                    workflow_id: workflow_id.clone(),
+                    run_id: run_id.clone(),
+                }),
+                maximum_page_size: 20,
+            }
+            let first_page: temporal.api.workflowservice.v1.GetWorkflowExecutionHistoryResponse =
+                temporalio.client.Client.get_workflow_execution_history(
+                    temporalio.client.WorkflowHandle.client(handle),
+                    first_page_request,
+                    temporalio.client.CallControls.normal(),
+                )?
+            let first_page_events: std.Vec<temporal.api.history.v1.HistoryEvent> = match first_page.history {
+                .Some(history) => history.events,
+                .None => [],
+            }
+            let _ = dbg(
+                "blood-paginator: server page 1 events=${first_page_events.len()} next_page_token_bytes=${first_page.next_page_token.len()}",
+            )
+            // The server really did split the history.
+            assert first_page_events.len() < events.len()
+            assert first_page.next_page_token.len() > 0u64
+
+            let paged = HistoryPaginator.new(
+                temporal.api.history.v1.History { events: first_page_events },
+                0,
+                resp_started_event_id,
+                workflow_id.clone(),
+                run_id.clone(),
+                .Next { token: first_page.next_page_token },
+                WorkerClient.duplicate(poll_client),
+            )
+            let paged_out: std.Result<HistoryUpdate, WorkerRpcError> = try {
+                HistoryPaginator.extract_next_update(mut paged)?
+            }
+            let .Ok(paged_update) = paged_out else {
+                let _ = dbg("blood-paginator: paged extraction failed")
+                assert false
+                return
+            }
+            let paged_all = paged_update.get_events()
+            let _ = dbg(
+                "blood-paginator: the paginator walked server tokens to ${paged_all.len()} events (last ${paged_update.last_event_id()})",
+            )
+            assert paged_all.len() == events.len()
+            assert HistoryUpdate.is_contiguous(paged_update)
+            let paged_last: i64 = paged_update.last_event_id() ?? 0
+            assert paged_last == last_id
+
+            // Leave the run tidy: complete the task with no commands.
+            let completion = WorkflowTaskCompletion {
+                task_token: prepared.task_token,
+                commands: [],
+                pagination_enabled: false,
+                resource_id: "workflow:${workflow_id}",
+            }
+            let _done: temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedResponse =
+                WorkerClient.complete_workflow_task(WorkerClient.duplicate(poll_client), move completion)?
+
+            // The server's own view of the history, for the transcript.
+            let history = temporalio.client.WorkflowHandle.fetch_history_for_run(
+                handle,
+                run_id,
+                temporalio.client.WorkflowFetchHistoryOptions.default(),
+            )?
+            let _ = dbg("blood-paginator: server history = ${live_event_summary(history)}")
+            assert live_count(history, .WorkflowExecutionSignaled) == signal_count
+            assert live_has_event(history, .WorkflowTaskCompleted)
         }
     }
 }
