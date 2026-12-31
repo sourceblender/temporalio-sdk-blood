@@ -71,4 +71,10 @@ follow theirs; see AGENTS.md.
 - 2026-12-31 — gRPC retry/interceptor/reconnect/envelope-limit policy lives in `temporalio.client`
   (on `schedule`), not in the `grpc` package — `grpc` has no retry/reconnect (sticky
   `Channel.failure()` → retry loop must open a new Channel).
-- 2026-12-31 — `tokio::time::advance` test idiom → `std.sim` / `std.sys.Clock.{Test,Fixed}`.
+- 2026-12-31 — `tokio::time::advance` test idiom → `std.sim` / `std.sys.Clock.{Test,Fixed}`.- 2026-12-31 — generated protos are **wire-identical but name-shifted** (proto.gen rules):
+  `namespace`→`r#namespace` segments/fields, `type`/`service` field escapes, enum variants drop
+  the proto prefix, RPCs → snake_case methods, oneofs → `Msg_Oneof` enums, maps → synthetic
+  `KEntry` vecs. Audit against their public API at submission time.
+- 2026-12-31 — codegen blocker solved via **shadowed annotation stubs** (`packages/protos/patches/`)
+  + added `field_mask.proto`; `service.proto` stays byte-identical in the staging root. Vendored
+  trees remain verbatim copies of sdk-rust's.

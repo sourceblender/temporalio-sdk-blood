@@ -1,0 +1,133 @@
+syntax = "proto3";
+
+package temporal.api.streamservice.v1;
+
+option go_package = "go.temporal.io/api/streamservice/v1;streamservice";
+option java_package = "io.temporal.api.streamservice.v1";
+option java_multiple_files = true;
+option java_outer_classname = "RequestResponseProto";
+option ruby_package = "Temporalio::Api::StreamService::V1";
+option csharp_namespace = "Temporalio.Api.StreamService.V1";
+
+// Store requests omit the SDK Store name because routing is complete.
+// Nexus envelopes contain the request id. Direct Store calls pass it beside the request.
+// All offsets, including read cursors, are at most 1,024 bytes.
+
+import "google/protobuf/duration.proto";
+
+import "temporal/api/enums/v1/stream.proto";
+import "temporal/api/stream/v1/message.proto";
+
+// Experimental. Might change in the future.
+// `FAIL` returns `ALREADY_EXISTS` for an existing Stream. `USE_EXISTING` returns `created` false.
+// A retry with the original create request id returns `created` true, even with `FAIL`.
+// Either policy returns `EXPIRED` while the Store remembers an expired Stream.
+//
+// Retention is a Store policy. Keep Records for as long as a Workflow History can replay them,
+// including after a Workflow reset.
+// (-- api-linter: core::0133=disabled
+//     aip.dev/not-precedent: The request identifies a Stream by its id. --)
+message CreateStreamRequest {
+    // Required. The id of the Stream to create. It must not be empty.
+    string stream_id = 1;
+    // What the create does if the Stream already exists. Unspecified means `FAIL`.
+    temporal.api.enums.v1.StreamIdConflictPolicy id_conflict_policy = 2;
+}
+
+// Experimental. Might change in the future.
+message CreateStreamResponse {
+    // False when `USE_EXISTING` found a Stream that already existed.
+    bool created = 1;
+}
+
+// Experimental. Might change in the future.
+// A batch of Records to append to a Stream.
+//
+// A Store writes the Records of a batch one time, also when it gets them again.
+//
+// - A retry repeats the request id. A Store remembers the request ids of the recent batches that
+//   it wrote. If it still remembers the id, it returns the original response and does not write
+//   the batch again. A retry with an empty or forgotten request id can write the batch a second
+//   time.
+// - A Store keeps nothing about a batch that it refused, because the SDK sends the Records of a
+//   refused batch of a `workflow` Producer again, with the same attempt and `sequence`.
+// - A Worker that replays a Workflow sends Records again, with the same `workflow` Producer and
+//   attempt. It can group them in other batches. A Store recognizes the Records by their
+//   positions (see `sequence`), so it doesn't keep the request id of each batch of a Workflow.
+message AppendRecordsRequest {
+    // Required.
+    string stream_id = 1;
+    // Required. The Producer that writes the batch.
+    temporal.api.stream.v1.Producer producer = 2;
+    // Required. A batch has at least one Record.
+    repeated temporal.api.stream.v1.AppendRecord records = 3;
+    // Required for a `workflow` Producer, and 0 for any other Producer.
+    //
+    // The Records that one Workflow Task attempt appends to a Stream have the positions 1, 2, 3
+    // and so on. `sequence` is the position of the first Record of this batch.
+    //
+    // For each attempt on a Stream, a Store keeps the positions of the first and the last Record
+    // that it wrote. So it writes each Record one time, also when it gets the Record again in
+    // another batch. For example, a Store wrote Records 1 to 3 of an attempt. Then it gets one of
+    // these batches.
+    //
+    // - For Records 4 to 5, it writes both.
+    // - For Records 2 to 5, it writes only 4 and 5.
+    // - For Records 1 to 3, it writes nothing and returns success.
+    // - For Records 5 to 6, it returns `OUT_OF_SEQUENCE`, because Record 4 is missing.
+    //
+    // The first Record that a Store writes for an attempt can have a position above 1, for example
+    // after a Workflow reset. A batch that starts before that Record gets `OUT_OF_SEQUENCE`.
+    //
+    // A Store that fences may keep the positions for the newest attempt only.
+    int64 sequence = 4;
+}
+
+// Experimental. Might change in the future.
+// The offset of the last Record of the batch.
+message AppendRecordsResponse {
+    // Optional. Empty if the Store writes the batch without learning its offset. A flush returns
+    // the last one to user code.
+    bytes last_offset = 2;
+}
+
+// Experimental. Might change in the future.
+// Reads after an offset. When no Record is available, `wait` controls how long the read waits.
+message ReadRecordsRequest {
+    // Required.
+    string stream_id = 1;
+    // The read returns the Records after this offset. Empty means from the beginning. An offset
+    // past the newest one fails with `OFFSET_TOO_HIGH`. To read only new Records, a caller gets
+    // `last_offset` from a describe and reads after it.
+    // (-- api-linter: core::0140::prepositions=disabled
+    //     aip.dev/not-precedent: "after" marks an exclusive read boundary. --)
+    bytes after_offset = 2;
+    // The maximum number of Records in one page. Zero uses the Store default.
+    int32 max_records = 3;
+    // The target size of a page in bytes. A larger Record is returned alone so the read can
+    // advance. Zero uses the Store default.
+    int64 max_bytes = 4;
+    // How long the read waits for a new Record before it returns an empty page. When it's unset,
+    // the read returns immediately.
+    google.protobuf.Duration wait = 5;
+}
+
+// Experimental. Might change in the future.
+message ReadRecordsResponse {
+    // Resume after the last Record. An empty page leaves the request's `after_offset` unchanged.
+    repeated temporal.api.stream.v1.StreamRecord records = 1;
+}
+
+// Experimental. Might change in the future.
+message DescribeStreamRequest {
+    // Required.
+    string stream_id = 1;
+}
+
+// Experimental. Might change in the future.
+// Retention is a Store setting and is not returned here.
+message DescribeStreamResponse {
+    // The offset of the newest Record. A read after it returns only later Records.
+    // Empty when the Stream has no Record.
+    bytes last_offset = 1;
+}
