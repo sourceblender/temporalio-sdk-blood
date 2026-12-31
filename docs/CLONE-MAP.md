@@ -289,3 +289,28 @@ log is complete; fixes marked → are being landed by the surface-hardening pass
   `Connection::set_retry_options` renamed; `VERSION`/`client_name` header values hardcoded.
 - 2026-12-31 — `NexusOperationFailureError.operation_id` vs upstream `operation_token()`
   (renaming).
+
+## Surface hardening landed (2026-12-31, PR #7) — corrections + new entries
+
+Corrections to entries above:
+- `WorkflowExecutionDescription`: the `history_length < 0` validation is NOT invented —
+  upstream validates it (`workflow_description_rejects_negative_history_length`); it stays with
+  their exact message. All 13 accessors restored; `new` private as upstream.
+- `RetryOptions` pub-widening: narrowed back (only `CallType` stays `pub` — core constructs
+  `CallControls`); `Script`/`ScriptStep`/`GrpcCaller.Scripted` stay `pub` while core/examples
+  build them cross-package — revisit (test-only capability) once both land.
+- Failure structs: accessors added on all ten wrappers; nine keep public fields alongside.
+- `operation_id`→`operation_token`: DONE — and it was a **wire bug**, not a rename: our port
+  read proto field 5 (`operation_id`), upstream reads field 6 (`operation_token`).
+
+New divergences (dated 2026-12-31):
+- Description accessors return `""`/`.None`/`.Unspecified` where upstream `expect`s (panics) on
+  missing info; `memo()`/`search_attributes()` return raw protos (codec seam deferred); static
+  summary/details decode JSON-only.
+- `NexusOperationFailureError` keeps our shared `FailureDetail` field (upstream: private
+  `failure` + `cause`); wrapper `cause()` returns an owned copy (Blood views can't escape).
+- Error texts: where upstream interpolates a `tonic::Status`, `grpc.Status`'s `Show` stands in;
+  `Option` interpolations reproduce Rust's `Debug` (`Some("x")`/`None`).
+- File placement: `call_bytes`/`call_timeout_ms` + retry tests live in `retry.blood` (upstream
+  splits them across `retry.rs`/`grpc.rs`); names/signatures unchanged, core's call site
+  unaffected. Driven by Blood's file-scoped `priv`.
