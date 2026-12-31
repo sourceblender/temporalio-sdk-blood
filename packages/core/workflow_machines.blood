@@ -14,14 +14,15 @@ namespace temporalio.core
 // `activation_needed`, `note_wft_events`), plus `MachineResponse`/`WFMachinesError` (in
 // `machines.blood`), `WFCommand`, `CommandIdKind`, and `ProtoCommand::new`.
 //
-// **M4a scope.** This is the orchestrator's structure with the machines that exist: the
-// workflow-task machine (M4a) and the complete/fail workflow machines. The local-activity,
-// patch-marker, update/protocol-message, sticky/deployment and metrics machinery is their
-// `LocalActivityData` / `ActivationOrder` / `encountered_patch_markers` / `message_outbox` /
-// `MetricsContext` fields and the matching arms of `apply_next_wft_from_history` /
-// `handle_driven_results` / `process_machine_responses` — those arrive with M4b (timer) and M4c
-// (activity + the hello-world wiring). The deferred arms are marked and fall through to a
-// nondeterminism error rather than being silently dropped.
+// **M4c scope.** This is the orchestrator's structure with the machines that exist: the
+// workflow-task / complete / fail machines (M4a), the timer machine (M4b) and the activity
+// machine (M4c, with `determine_use_compatible_flag` and the hello-world worker wiring). The
+// local-activity, patch-marker, update/protocol-message, sticky/deployment and metrics machinery
+// is their `LocalActivityData` / `ActivationOrder` / `encountered_patch_markers` /
+// `message_outbox` / `MetricsContext` fields and the matching arms of
+// `apply_next_wft_from_history` / `handle_driven_results` / `process_machine_responses` — those
+// arrive with the patch / local-activity / update machines. The deferred arms are marked and fall
+// through to a nondeterminism error rather than being silently dropped.
 //
 // Divergences (docs/CLONE-MAP.md, 2026-12-31):
 //
@@ -37,7 +38,8 @@ namespace temporalio.core
 //   has no clock, so `workflow_end_time` is set from `current_wf_time` (it is only `is_some`-checked
 //   by `workflow_is_finished`, whose consumer is the deferred metrics).
 // * **`Rc<RefCell<InternalFlags>>` is a plain field** (`observed_internal_flags`); the activity
-//   machine's flag-ref sharing (their `InternalFlagsRef`) is an M4c concern.
+//   machine owns a clone of it (their `AddActivity` arm clones `observed_internal_flags` into
+//   `new_scheduled`), and its `try_use` is a `mut`-param call.
 // * **Signal/cancel-workflow job headers** reuse the `Header.fields → *_HeadersEntry` shape; the
 //   `Vec::from_payloads` helper is inlined as `payloads_to_vec`.
 
@@ -653,9 +655,9 @@ pub fn wm_handle_event(
 /// Their `handle_command_event` — a command event mirrors a command we emitted; find the machine
 /// from the commands queue and apply the event to it.
 ///
-/// **M4b scope.** The loop drops commands whose machine was cancelled before sent and feeds the
+/// **M4c scope.** The loop drops commands whose machine was cancelled before sent and feeds the
 /// first one that wasn't (their `loop` + `break command`); the patch-marker handling before the
-/// pop and the local-activity marker are M4c.
+/// pop and the local-activity marker arrive with the patch / local-activity machines.
 pub fn wm_handle_command_event(
     mut wfm: WorkflowMachines,
     event_dat: HistEventData,
@@ -914,12 +916,51 @@ pub fn wm_cancel_timer(
     wm_process_machine_responses(mut wfm, mkey, responses)
 }
 
+/// Their `cancel_machine!` macro for the activity — `ActivityMachine::cancel` on the machine the
+/// command id maps to, then `process_machine_responses` with its responses (same shape as
+/// `wm_cancel_timer`).
+pub fn wm_cancel_activity(
+    mut wfm: WorkflowMachines,
+    seq: u32,
+    move annotations: CommandAnnotations,
+) -> std.Result<(), WFMachinesError> {
+    let mkey = wm_get_machine_key(wfm, .Activity { seq: seq })?
+    let machine = wm_machine(wfm, mkey)?
+    let am = match machine {
+        .Activity { machine: a } => a,
+        _ => {
+            return .Err(nondeterminism(
+                "Machine was not an ActivityMachine when it should have been during cancellation",
+            ))
+        },
+    }
+    let responses = activity_machine_cancel(mut am, annotations)?
+    let _ = wfm.all_machines.insert(mkey, .Activity { machine: am })
+    wm_process_machine_responses(mut wfm, mkey, responses)
+}
+
+/// Their `determine_use_compatible_flag` — whether a command should set the flag for attempting
+/// to stick within the compatible version set. `Compatible` always, `Default` never, and
+/// `Unspecified` (plus unknown wire values — their enum has no such variant) when the target TQ
+/// is empty (meaning "same TQ") or equal to this worker's task queue.
+pub fn wf_determine_use_compatible_flag(
+    intent: coresdk.common.VersioningIntent,
+    move target_tq: str,
+    move worker_task_queue: str,
+) -> bool {
+    match intent {
+        .Compatible => true,
+        .Default => false,
+        _ => target_tq.len() == 0u64 || target_tq == worker_task_queue,
+    }
+}
+
 /// Their `handle_driven_results` — apply lang's workflow commands to the machines.
 ///
-/// **M4b scope.** The timer (AddTimer/CancelTimer) and the complete/fail terminal commands map to
-/// machines that exist. The activity (M4c) arms, plus local activities, child workflows, signals,
-/// patches, updates and Nexus, are their lines 1556–1800 and return a nondeterminism error until
-/// their machines land.
+/// **M4c scope.** The timer (AddTimer/CancelTimer), activity (AddActivity/RequestCancelActivity)
+/// and complete/fail terminal commands map to machines that exist. Local activities, child
+/// workflows, signals, patches, updates and Nexus are their lines 1588–1800 and return a
+/// nondeterminism error until their machines land.
 pub fn wm_handle_driven_results(
     mut wfm: WorkflowMachines,
     results: std.Vec<WFCommand>,
@@ -953,14 +994,37 @@ pub fn wm_handle_driven_results(
                 // Their `cancel_machine!(self, CommandID::Timer(attrs.seq), TimerMachine, cancel, annotations)`.
                 wm_cancel_timer(mut wfm, attrs.seq, cmd.annotations.clone())?
             },
-            .ScheduleActivity(_) => {
-                return .Err(nondeterminism("ScheduleActivity requires the activity machine (M4c)"))
+            .ScheduleActivity(attrs) => {
+                // Their `WFCommandVariant::AddActivity(attrs)`: `determine_use_compatible_flag` +
+                // `ActivityMachine::new_scheduled` + `add_cmd_to_wf_task(…,
+                // CommandID::Activity(seq))`. Their `observed_internal_flags.clone()` feeds the
+                // machine's id/type determinism check.
+                let seq = attrs.seq
+                let use_compat = wf_determine_use_compatible_flag(
+                    attrs.versioning_intent,
+                    attrs.task_queue.clone(),
+                    wfm.task_queue.clone(),
+                )
+                let annotations = cmd.annotations.clone()
+                let nmc = activity_new_scheduled(
+                    attrs.clone(),
+                    wfm.observed_internal_flags.clone(),
+                    use_compat,
+                    annotations.clone(),
+                )
+                let _ = wm_add_cmd_to_wf_task(
+                    mut wfm,
+                    nmc,
+                    annotations,
+                    .LangIssued { id: .Activity { seq: seq } },
+                )
             },
-            .RequestCancelActivity(_) => {
-                return .Err(nondeterminism("RequestCancelActivity requires the activity machine (M4c)"))
+            .RequestCancelActivity(attrs) => {
+                // Their `cancel_machine!(self, CommandID::Activity(attrs.seq), ActivityMachine, cancel, annotations)`.
+                wm_cancel_activity(mut wfm, attrs.seq, cmd.annotations.clone())?
             },
             _ => {
-                return .Err(nondeterminism("Workflow command not yet supported by the M4a machines"))
+                return .Err(nondeterminism("Workflow command not yet supported by the M4c machines"))
             },
         }
         i += 1

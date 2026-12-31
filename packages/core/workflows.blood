@@ -15,12 +15,14 @@ namespace temporalio.core
 //   history: the activation — `InitializeWorkflow` first, then the signal / cancel / seed jobs the
 //   machines queue — comes out of `wm_get_wf_activation`, and a completion's `coresdk` commands go
 //   through `wm_iterate_machines` + `wm_get_commands` on their way to the server.
-// * The machines are still the M4a set (workflow-task / complete / fail); timer and activity
-//   commands fail with a nondeterminism error until M4b / M4c land.
-// * No run cache / `ManagedRun`, no eviction, no local activities, no sticky queues, no queries
-//   (a legacy-query task is dropped unanswered — their `WftFailureKind::RetryableLegacyQuery`), and
-//   a `Failed` activation completion sends no commands (their `failed_completion` reports a WFT
-//   failure; the worker-level failure wiring is M4c).
+// * The machines are the full M4 set (workflow-task / complete / fail / timer / activity).
+// * Run retention stands in for their `RunCache` / `ManagedRun`: a run whose activation completed
+//   with the workflow unfinished keeps its machines (`WorkflowsState.retained`), and the next WFT
+//   for that run reuses them instead of bootstrapping fresh. Retained entries hold no permit;
+//   `shutdown` drains them. There is no cache eviction, no local activities, no sticky queues, no
+//   queries (a legacy-query task is dropped unanswered — their `WftFailureKind::RetryableLegacyQuery`),
+//   and a `Failed` activation completion sends no commands (their `failed_completion` reports a WFT
+//   failure; the worker-level failure wiring is deferred).
 //
 // **A blood 0.0.28 constraint worth knowing before step 4.** The native test engine refuses a child
 // process whose reachable code is over its window with `File too large (EFBIG, errno 27)` — measured
@@ -32,7 +34,9 @@ namespace temporalio.core
 //
 // What step 4 plugged in: `workflow_machines` replaced `stub_commands` with the command translation
 // and `build_activation` with the orchestrator's activation; `OutstandingWft` carries the run's
-// `WorkflowMachines` (their `ManagedRun.machines`; the paginator stays for the next page).
+// `WorkflowMachines` (their `ManagedRun.machines`; the paginator stays for the next page). M4c added
+// run retention (`WorkflowsState.retained`): completed-but-unfinished runs keep their machines for
+// the next WFT sequence — the harness's stand-in for their `RunCache`.
 
 /// Errors thrown by the worker's polling methods (their `PollError`).
 pub enum PollError {
@@ -78,8 +82,9 @@ pub struct OutstandingWft {
     /// run out of events (their `ManagedRun.paginator`).
     pub paginator: HistoryPaginator,
     /// The run's state machines (their `ManagedRun.machines`): history applied, jobs queued,
-    /// commands pending. Their `RunCache` owns this per cached run; here it rides the outstanding
-    /// task (this worker has no run cache — `max_cached_workflows = 0`).
+    /// commands pending. While the task is outstanding the machines ride here; between tasks they
+    /// move to `WorkflowsState.retained` (the harness's stand-in for their `RunCache` —
+    /// `max_cached_workflows = 0`, no sticky poller).
     pub machines: WorkflowMachines,
 }
 
@@ -98,6 +103,11 @@ pub struct WorkflowsState {
     /// Workflow-task failures reported to the server (`RespondWorkflowTaskFailed`).
     pub reported_failures: u64 = 0,
     pub shutdown: bool = false,
+    /// Run retention (the harness's stand-in for their `RunCache`): a run's `WorkflowMachines`
+    /// after an activation completed with the workflow unfinished, keyed by run id. The next WFT
+    /// for that run reuses them instead of bootstrapping fresh. Retained entries hold no permit;
+    /// `shutdown` drains them.
+    pub retained: std.Map<str, WorkflowMachines> = std.Map.new<str, WorkflowMachines>(),
 }
 
 /// The workflow subsystem (their `Workflows`).
@@ -118,6 +128,9 @@ pub shareable service Workflows {
     fn outstanding_workflow_tasks() -> u64;
     /// Their `get_state_info().cached_workflows`, always 0 with `max_cached_workflows = 0`.
     fn cached_workflows() -> u64;
+    /// How many runs' machines are retained for their next WFT sequence — the harness's stand-in
+    /// for their `RunCache` (`WorkflowsState.retained`).
+    fn retained_workflows() -> u64;
     /// Their `available_wft_permits`.
     fn available_wft_permits() -> u64;
     /// How many activations this subsystem has handed to lang.
@@ -184,6 +197,9 @@ pub layer Workflows.Stub(
             match move extracted {
                 .NewWFT { wft: permitted } => {
                     let run_id: str = permitted.work.execution.run_id.clone()
+                    let _ = dbg(
+                        "blood-core: NewWFT run=${run_id} prev_started=${permitted.work.update.previous_wft_started_id} wft_started=${permitted.work.update.wft_started_id}",
+                    )
                     let workflow_id: str = permitted.work.execution.workflow_id.clone()
                     let workflow_type: str = permitted.work.workflow_type.clone()
                     let attempt: u32 = permitted.work.attempt
@@ -191,7 +207,11 @@ pub layer Workflows.Stub(
                     let task_token = copy_task_token(permitted.work.task_token)
                     // Their `RunCache` → `ManagedRun::new` → `new_work_from_server`: the run's
                     // machines are bootstrapped from the polled history, and the first activation
-                    // comes straight out of them (their `get_next_activation`).
+                    // comes straight out of them (their `get_next_activation`). Run retention (the
+                    // harness's stand-in for their run cache): a run that completed a previous WFT
+                    // with the workflow unfinished kept its machines in `retained` — reuse them
+                    // for this sequence instead.
+                    let cached: std.Option<WorkflowMachines> = std.sync.Shared.with_mutex(state, { mut s => { s.retained.remove(run_id.clone()) } })
                     let (sdk_name, sdk_version) = WorkerClient.sdk_name_and_version(client)
                     let basics = RunBasics {
                         workflow_id: workflow_id.clone(),
@@ -203,7 +223,10 @@ pub layer Workflows.Stub(
                         sdk_version: sdk_version,
                         task_queue: task_queue,
                     }
-                    let wfm = wm_new(basics)
+                    let wfm = match move cached {
+                        .Some(m) => m,
+                        .None => wm_new(basics),
+                    }
                     let applied = wm_new_work_from_server(mut wfm, permitted.work.update.clone(), false)
                     if applied is .Err(e) {
                         let _ = dbg("blood-core: machines failed on first history: ${wm_error_message(e)}")
@@ -268,6 +291,7 @@ pub layer Workflows.Stub(
             std.sync.Shared.with_mutex(state, { mut s => { s.outstanding.remove(run_id.clone()) } })
         if outstanding is .None {
             // Their `warn!("Tried to complete a workflow activation for a run we don't know")`.
+            let _ = dbg("blood-core: completion for an unknown run ${run_id}")
             let _ = std.sync.Shared.with_mutex(state, { mut s => {
                 s.unknown_completions = s.unknown_completions + 1u64
             } })
@@ -311,7 +335,13 @@ pub layer Workflows.Stub(
             fail .MalformedWorkflowCompletion { reason: msg, run_id: run_id }
         }
         let commands = wm_get_commands(mut wfm)
-        let sdk_metadata = wm_metadata_for_wft_complete(wfm)
+        // Run retention (the harness's stand-in for their `RunCache`): a run whose workflow is
+        // unfinished keeps its machines for the next WFT sequence. The clone happens before
+        // `wm_metadata_for_wft_complete(move wfm)` consumes the machines; the retained entry
+        // holds no permit (the task's permit is released below, like their `ManagedRun`'s).
+        let retained_machines: std.Option<WorkflowMachines> =
+            if wm_workflow_is_finished(wfm) { .None } else { .Some(wfm.clone()) }
+        let sdk_metadata = wm_metadata_for_wft_complete(move wfm)
 
         let versioning_behavior: temporal.api.enums.v1.VersioningBehavior = match completion.status {
             .Some(.Successful(success)) => success.versioning_behavior,
@@ -344,8 +374,19 @@ pub layer Workflows.Stub(
         let _ = std.sync.Shared.with_mutex(state, { mut s => {
             s.completions_accepted = s.completions_accepted + 1u64
         } })
+        // Retention lands here — outside the outstanding map, so no permit rides with it.
+        match move retained_machines {
+            .Some(m) => {
+                let _ = std.sync.Shared.with_mutex(state, { mut s => {
+                    s.retained.insert(run_id.clone(), m)
+                } })
+            },
+            .None => (),
+        }
         if sent is .Err(e) {
-            fail .MalformedWorkflowCompletion { reason: e.status.message, run_id: run_id }
+            let reason: str = e.status.message
+            let _ = dbg("blood-core: server rejected the completion: ${reason}")
+            fail .MalformedWorkflowCompletion { reason: reason, run_id: run_id }
         }
     }
 
@@ -375,6 +416,16 @@ pub layer Workflows.Stub(
             UsedMeteredSemPermit.release(move task.permit)
             i += 1
         }
+        // Retained runs (the run-cache stand-in) are dropped with the worker.
+        let _ = std.sync.Shared.with_mutex(state, { mut s => {
+            let retained_keys: std.Vec<str> = []
+            for k in s.retained.keys_view() {
+                retained_keys.push(k.clone())
+            }
+            for k in retained_keys {
+                let _ = s.retained.remove(k)
+            }
+        } })
     }
 
     fn ever_polled() -> bool {
@@ -387,6 +438,10 @@ pub layer Workflows.Stub(
 
     fn cached_workflows() -> u64 {
         0u64
+    }
+
+    fn retained_workflows() -> u64 {
+        std.sync.Shared.with_mutex(state, { s => { s.retained.len() } })
     }
 
     fn available_wft_permits() -> u64 {

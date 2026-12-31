@@ -10,6 +10,8 @@ namespace temporalio.core
 //  * `simple_timer_fail_wf_execution` — ported by name.
 //  * `single_timer` / `timer_cancel` / `cancel_timer_before_sent_wf_bridge` /
 //    `parallel_timer_test_across_wf_bridge` — the timer legs, ported by name.
+//  * `single_activity_completion` (+ its `*_activity_failure` cases) — the activity legs, ported
+//    by name.
 //  * `complete_activation_with_failure` — the complete leg (its init leg is the hello-world
 //    test below).
 // The worker-level histories here are single `HistoryUpdate`s applied in WFT sequences (the
@@ -462,6 +464,119 @@ test "parallel_timer_test_across_wf_bridge" {
     }
 
     // Lang completes the workflow.
+    let _ = wm_iterate_machines(mut wfm, [complete_workflow_cmd()])
+    let cmds2 = wm_get_commands(mut wfm)
+    assert cmds2.len() == 1u64
+    assert cmds2[0].command_type is .CompleteWorkflowExecution
+}
+
+// ---------------------------------------------------------------------------------------------
+// The activity legs (their `core_tests/workflow_tasks.rs` activity tests, by name)
+// ---------------------------------------------------------------------------------------------
+
+/// Their `ScheduleActivity { activity_id, ..default_act_sched() }` — `default_act_sched()` is
+/// `ScheduleActivity { activity_type: DEFAULT_ACTIVITY_TYPE, ..Default }`
+/// (`replay/history_builder.rs`).
+fn schedule_activity_cmd(seq: u32, move activity_id: str) -> WFCommand {
+    WFCommand {
+        variant: .ScheduleActivity(coresdk.workflow_commands.ScheduleActivity {
+            seq: seq,
+            activity_id: activity_id,
+            activity_type: DEFAULT_ACTIVITY_TYPE,
+            start_to_close_timeout: .Some(google.protobuf.Duration { seconds: 10, nanos: 0 }),
+        }),
+        annotations: empty_annotations(),
+    }
+}
+
+test "single_activity_completion" {
+    // Their `single_activity_completion` (the `incremental` / `replay` cases): lang's
+    // `ScheduleActivity` becomes the `ScheduleActivityTask` server command; the next WFT sequence's
+    // `ActivityTaskCompleted` resolves the activity as a `ResolveActivity` job carrying the result
+    // payload; lang completes the workflow.
+    let t = canned_single_activity("fake_activity")
+    let hist = wm_test_update(t)
+    let wfm = wm_new(wm_test_basics(hist.clone()))
+    let _ = wm_new_work_from_server(mut wfm, hist.clone(), false)
+    let act1 = wm_get_wf_activation(mut wfm)
+    wf_prepare_to_ship_activation(mut act1)
+    assert_init_job(act1)
+
+    let _ = wm_iterate_machines(mut wfm, [schedule_activity_cmd(1u32, "fake_activity")])
+    let cmds = wm_get_commands(mut wfm)
+    assert cmds.len() == 1u64
+    assert cmds[0].command_type is .ScheduleActivityTask
+
+    // The next WFT sequence: WFTC + ATS + ATStarted + ATCompleted + WTFS + WFTS.
+    let _ = wm_new_work_from_server(mut wfm, hist.clone(), false)
+    let act2 = wm_get_wf_activation(mut wfm)
+    wf_prepare_to_ship_activation(mut act2)
+    assert act2.jobs.len() == 1u64
+    if act2.jobs[0].variant is .Some(.ResolveActivity(ra)) {
+        assert ra.seq == 1u32
+        if ra.result is .Some(res) {
+            if res.status is .Some(.Completed(success)) {
+                // The activity's single result payload (the builder's default empty payload).
+                assert success.result is .Some(_)
+            } else {
+                assert false
+            }
+        } else {
+            assert false
+        }
+    } else {
+        assert false
+    }
+
+    // Lang completes the workflow.
+    let _ = wm_iterate_machines(mut wfm, [complete_workflow_cmd()])
+    let cmds2 = wm_get_commands(mut wfm)
+    assert cmds2.len() == 1u64
+    assert cmds2[0].command_type is .CompleteWorkflowExecution
+}
+
+test "single_activity_completion_failure" {
+    // Their `single_activity_completion`'s `incremental_activity_failure` /
+    // `replay_activity_failure` cases (the `single_failed_activity` history):
+    // `ActivityTaskFailed` resolves the activity as a *failed* `ResolveActivity` job, and lang
+    // completes the workflow the same way.
+    let t = canned_single_failed_activity("fake_activity")
+    let hist = wm_test_update(t)
+    let wfm = wm_new(wm_test_basics(hist.clone()))
+    let _ = wm_new_work_from_server(mut wfm, hist.clone(), false)
+    let act1 = wm_get_wf_activation(mut wfm)
+    wf_prepare_to_ship_activation(mut act1)
+    assert_init_job(act1)
+
+    let _ = wm_iterate_machines(mut wfm, [schedule_activity_cmd(1u32, "fake_activity")])
+    let cmds = wm_get_commands(mut wfm)
+    assert cmds.len() == 1u64
+    assert cmds[0].command_type is .ScheduleActivityTask
+
+    let _ = wm_new_work_from_server(mut wfm, hist.clone(), false)
+    let act2 = wm_get_wf_activation(mut wfm)
+    wf_prepare_to_ship_activation(mut act2)
+    assert act2.jobs.len() == 1u64
+    if act2.jobs[0].variant is .Some(.ResolveActivity(ra)) {
+        assert ra.seq == 1u32
+        if ra.result is .Some(res) {
+            if res.status is .Some(.Failed(failure)) {
+                // Their `ar::Failure { failure: Some(new_failure(dat, attrs)) }`.
+                if failure.failure is .Some(f) {
+                    assert f.message == "Activity task failed"
+                } else {
+                    assert false
+                }
+            } else {
+                assert false
+            }
+        } else {
+            assert false
+        }
+    } else {
+        assert false
+    }
+
     let _ = wm_iterate_machines(mut wfm, [complete_workflow_cmd()])
     let cmds2 = wm_get_commands(mut wfm)
     assert cmds2.len() == 1u64

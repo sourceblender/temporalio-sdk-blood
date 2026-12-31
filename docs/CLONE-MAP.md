@@ -528,3 +528,64 @@ against `temporal server start-dev`, h2c 127.0.0.1:7233):
   shipped order `[UpdateRandomSeed, FireTimer]` — which only the job sort explains; the
   chunking-disable flag trick it needed in M4a is gone. `workflow_machines_fail_emits_the_fail_command`
   becomes the full `simple_timer_fail_wf_execution`.
+
+## Phase-2 step 4, M4c — the activity machine, worker wiring, hello-world mini-runner (2026-12-31, `packages/core`)
+
+Shipped (`blood check` clean, `blood lint packages/core` exits 0 — the same 3 pre-existing
+advisories, **236 workspace tests pass**, up from 227 — 7 activity machine tests + 2 orchestrator
+tests, plus the live mini-runner which is gated; **242 under `TEMPORAL_LIVE=1`**, the remaining
+skips being the Rust-worker interop gates; live acceptance GREEN against `temporal server
+start-dev`, h2c 127.0.0.1:7233):
+
+| file | their source |
+|---|---|
+| `activity_machine.blood` (926, new) | `machines/activity_state_machine.rs` — the `fsm!` block (12 states / 12 events / 29 transitions), `ActivityMachineCommand`, `SharedState` (+ the plain `internal_flags` field), `new` / `new_scheduled` / `cancel` / `was_cancelled_before_sent_to_server`, `schedule_activity_cmd_to_api`, both `TryFrom` conversions (`activity_convert_payloads`), `adapt_response`, the `notify_if_not_already_cancelled` / `create_cancelation_resolve` helpers, `new_failure` / `new_timeout_failure` / `new_cancel_failure`, and the three unit tests (`cancels_ignored_terminal`, `cancel_in_schedule_command_created_for_abandon`, `late_events_after_cancellation`) |
+| `machines.blood` | the `Machines::Activity` variant + its five dispatch arms; `ACTIVITY_TRANSITIONS` (29 rows) |
+| `workflow_machines.blood` | the `.ScheduleActivity` / `.RequestCancelActivity` arms of `wm_handle_driven_results` (+ the `cancel_machine!` port, `wm_cancel_activity`); `wf_determine_use_compatible_flag` |
+| `history_builder.blood` | `add_activity_task_failed`; `add_activity_task_completed`'s result fixed to one empty payload (their canned passes `Default::default()`, which `convert_payloads` requires); `canned_single_activity` / `canned_single_failed_activity` (their `canned_histories::single_activity` / `single_failed_activity`) |
+| `workflows.blood` | **run retention**: `WorkflowsState.retained`; the `.NewWFT` arm reuses a retained run's machines instead of `wm_new`; `activation_completed` clones before `wm_metadata_for_wft_complete(move wfm)` consumes it and retains when `!wm_workflow_is_finished`; `shutdown` drains; the `retained_workflows()` counter |
+| `hello_world_live_tests.blood` (268, new) | the mini-runner — hello-world end to end in pure Blood: starter → WFT #1 (`InitializeWorkflow` → `ScheduleActivity`) → activity task (`"Temporal"` → `"Hello, Temporal!"`) → WFT #2 (**via the retained machines** → `[ResolveActivity]`) → `CompleteWorkflowExecution` → `get_result` |
+| tests | `machines_tests.blood` (+7: the 29-row coverage driver, the three unit-test ports by name, the constructor / cancel-command / adapt ports), `workflow_machines_tests.blood` (+2: `single_activity_completion` + its `*_activity_failure` case) |
+
+- 2026-12-31 — **The activity machine's `is_final_state` is `Completed` / `Failed` / `TimedOut`
+  only.** Their macro rule is "a state with no outgoing transitions"; `Canceled` self-loops on all
+  four late outcomes (the server keeps recording abandoned / late-cancelled activities), so it is
+  not final and the machine stays in the arena — `activity_cancels_ignored_terminal` is that leg.
+- 2026-12-31 — **`InternalFlagsRef` is a plain field, now live** (the M4a divergence said "an M4c
+  concern"): the activity machine carries `internal_flags` as a field, and the orchestrator clones
+  its `observed_internal_flags` into each activity machine at `AddActivity` time — exactly as their
+  `AddActivity` arm clones `observed_internal_flags` into the `InternalFlagsRef`. The id/type
+  determinism check (`IdAndTypeDeterminismChecks`, adopted when the scheduled event is the last in
+  history) runs for real: `activity_machine_transition_coverage`'s checked-machine leg asserts the
+  mismatched id / type `Err`s leave the state alone.
+- 2026-12-31 — **`ActivityCancellationType` / `VersioningIntent` carry `Unknown(i32)`** (blood-only
+  variants; their prost enums have exactly the named variants, so their matches are exhaustive).
+  Every three-arm match falls through to the `TryCancel` / `Unspecified` behavior — where their
+  `try_from(...).unwrap_or(TryCancel)` lands.
+- 2026-12-31 — **The machine-internal error-message details** (file header of
+  `activity_machine.blood`): `identity: Option<String>` is a plain `str` (their
+  `identity.unwrap_or_default()` collapses both call shapes); the `{attrs:?}` / `{event_info:?}`
+  debug payloads are dropped (no `Debug` for generated protos); their `panic!("Invalid cancel event
+  response …")` is a `fatal` (unreachable) and `on_canceled`'s Abandon-branch `dbg_panic!` is a
+  `dbg`; `schedule_activity_cmd_to_api`'s `header: Some(s.headers.into())` becomes the explicit
+  `activity_headers_to_header_fields` mapping.
+- 2026-12-31 — **Run retention replaces the run cache.** Their `RunCache` (`max_cached_workflows >
+  0`, LRU eviction, `RemoveFromCache` jobs, sticky queues) is deferred; the harness's stand-in is
+  `WorkflowsState.retained`: a completed-but-unfinished run's `WorkflowMachines` wait by run id
+  (holding **no permit** — the task's permit is released like their `ManagedRun` entry's), the next
+  WFT sequence for that run applies onto them, and `shutdown` drains them. `cached_workflows()`
+  stays 0 (their field is the cache's, not retention's); `retained_workflows()` is the new counter.
+- 2026-12-31 — **The multi-sequence replay loop is deferred.** Their
+  `ManagedRun::apply_next_task_if_ready` (managed_run.rs:1693) loops `get_next_activation` until
+  the machines need a fetch; here the happy path delivers one WFT sequence per poll (the Stub
+  returns after one activation), which the two-WFT hello-world flow exercises end to end.
+- 2026-12-31 — **The mini-runner's lang side fills what their `execute_activity` fills**:
+  `activity_id = seq.to_string()` and the task queue from the worker (`if opts.task_queue.is_none()`),
+  because the server rejects `ScheduleActivityTaskCommandAttributes` with an empty task queue name
+  (`BadScheduleActivityAttributes: missing task queue name`). Their typed macro does the same in
+  `ActivityOptions::into_command`.
+- 2026-12-31 — **The second activation's `is_replaying` is `false`, by their own rule.** Replay
+  starts `true` (the server's `previous_started_event_id = 3`), but `apply_next_wft_from_history`'s
+  replaying rule ends it on the sequence's `ActivityTaskStarted` — a fresh non-command event on the
+  final WFT (`has_final_event`, `eid > previous_wft_started_id`). The mini-runner asserts the
+  polarity; the orchestrator's `single_activity_completion` exercises the same shape offline.
