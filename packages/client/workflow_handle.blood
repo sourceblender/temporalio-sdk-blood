@@ -72,7 +72,8 @@ pub struct WorkflowExecutionInfo {
     /// If set, target this specific run of the workflow.
     pub run_id: std.Option<str>,
     /// Run ID used for cancellation and termination to ensure they happen on a workflow starting
-    /// with this run ID.
+    /// with this run ID. This can be set when getting a workflow handle. When starting a workflow,
+    /// this is set as the resulting run ID if no start signal was provided.
     pub first_execution_run_id: std.Option<str>,
 }
 
@@ -155,8 +156,12 @@ pub fn WorkflowHandle.client(h: WorkflowHandle) -> Client {
 /// Workflow execution history returned by `WorkflowHandle.fetch_history` (their
 /// `WorkflowHistory`).
 ///
-/// Divergence from sdk-rust: theirs is a lazy `Stream` that fetches pages as it is polled; this
-/// slice fetches every page eagerly and hands back the events.
+/// Events and their containing pages are fetched lazily as this stream is polled. Use
+/// `into_events` to fetch and collect all events at once.
+///
+/// Divergence from sdk-rust (docs/CLONE-MAP.md): the lazy `Stream` described above is not ported —
+/// this slice fetches every page eagerly and hands back the events, so the two sentences above
+/// document their type, not this one.
 pub struct WorkflowHistory {
     pub events: std.Vec<temporal.api.history.v1.HistoryEvent>,
     pub workflow_id: std.Option<str>,
@@ -446,14 +451,22 @@ pub fn WorkflowHandle.query(
 
 /// Description of a workflow execution returned by `WorkflowHandle.describe` (their
 /// `WorkflowExecutionDescription`).
+///
+/// Divergence from sdk-rust: theirs keeps the client's `DataConverter` and decodes the memo, the
+/// search attributes and the user metadata through the payload converter and codec. This slice has
+/// no converter seam (docs/CLONE-MAP.md), so `memo` / `search_attributes` hand back the raw
+/// protos and only the static summary / details — plain JSON strings — are decoded here.
 pub struct WorkflowExecutionDescription {
     /// The raw proto response from the server.
     pub raw_description: temporal.api.workflowservice.v1.DescribeWorkflowExecutionResponse,
     history_length: u64,
+    static_summary: std.Option<str>,
+    static_details: std.Option<str>,
 }
 
-/// Their `WorkflowExecutionDescription::new`.
-pub fn WorkflowExecutionDescription.new(
+/// Their `WorkflowExecutionDescription::new`, which is private upstream and only reached through
+/// `describe`.
+priv fn WorkflowExecutionDescription.new(
     move raw_description: temporal.api.workflowservice.v1.DescribeWorkflowExecutionResponse,
 ) -> WorkflowExecutionDescription
     fails { temporalio.common.PayloadConversionError } {
@@ -462,17 +475,202 @@ pub fn WorkflowExecutionDescription.new(
         .Some(info) => info.history_length,
     }
     if history_length_raw < 0 {
-        fail .EncodingError { message: "workflow history_length must be non-negative" }
+        fail .EncodingError { message: "workflow history_length must be non-negative, got ${history_length_raw}" }
     }
+
+    // Their `decode_user_metadata`: `execution_config.user_metadata`'s two payloads, decoded with
+    // the payload converter. This slice's converter is JSON-only, so they decode as JSON strings.
+    let user_metadata: std.Option<temporal.api.sdk.v1.UserMetadata> = match raw_description.execution_config {
+        .None => .None,
+        .Some(config) => config.user_metadata,
+    }
+    let static_summary: std.Option<str> = .None
+    let static_details: std.Option<str> = .None
+    if user_metadata is .Some(metadata) {
+        if metadata.summary is .Some(payload) {
+            static_summary = .Some(temporalio.common.from_json_payload<str>(payload)?)
+        }
+        if metadata.details is .Some(payload) {
+            static_details = .Some(temporalio.common.from_json_payload<str>(payload)?)
+        }
+    }
+
     WorkflowExecutionDescription {
         raw_description: raw_description,
         history_length: history_length_raw.to_u64(),
+        static_summary: static_summary,
+        static_details: static_details,
+    }
+}
+
+/// The `workflow_execution_info` of `d`, or `.None` when the server omitted it (their private
+/// `workflow_info`, which `expect`s instead).
+priv fn WorkflowExecutionDescription.workflow_info(
+    d: WorkflowExecutionDescription,
+) -> std.Option<temporal.api.workflow.v1.WorkflowExecutionInfo> {
+    match d.raw_description.workflow_execution_info {
+        .None => .None,
+        .Some(info) => .Some(info.clone()),
+    }
+}
+
+/// The `execution` of `d`'s workflow info, or `.None` when the server omitted it (their private
+/// `execution`).
+priv fn WorkflowExecutionDescription.execution(
+    d: WorkflowExecutionDescription,
+) -> std.Option<temporal.api.common.v1.WorkflowExecution> {
+    match WorkflowExecutionDescription.workflow_info(d) {
+        .None => .None,
+        .Some(info) => info.execution,
+    }
+}
+
+/// The workflow ID (their `WorkflowExecutionDescription::id`).
+///
+/// Divergence from sdk-rust: their `id` / `run_id` / `workflow_type` / `task_queue` / `status` /
+/// `start_time` / `execution_time` / `close_time` `expect` (panic) when the response is missing
+/// `workflow_execution_info`, `execution` or `type`; these return an empty string / `.None` /
+/// `.Unspecified` instead, and `raw` is always available.
+pub fn WorkflowExecutionDescription.id(d: WorkflowExecutionDescription) -> str {
+    match WorkflowExecutionDescription.execution(d) {
+        .None => "",
+        .Some(execution) => execution.workflow_id.clone(),
+    }
+}
+
+/// The run ID (their `WorkflowExecutionDescription::run_id`).
+pub fn WorkflowExecutionDescription.run_id(d: WorkflowExecutionDescription) -> str {
+    match WorkflowExecutionDescription.execution(d) {
+        .None => "",
+        .Some(execution) => execution.run_id.clone(),
+    }
+}
+
+/// The workflow type name (their `WorkflowExecutionDescription::workflow_type`).
+pub fn WorkflowExecutionDescription.workflow_type(d: WorkflowExecutionDescription) -> str {
+    match WorkflowExecutionDescription.workflow_info(d) {
+        .None => "",
+        .Some(info) => match info.r#type {
+            .None => "",
+            .Some(workflow_type) => workflow_type.name.clone(),
+        },
+    }
+}
+
+/// The current status of the workflow execution (their `WorkflowExecutionDescription::status`).
+pub fn WorkflowExecutionDescription.status(d: WorkflowExecutionDescription) -> WorkflowExecutionStatus {
+    match WorkflowExecutionDescription.workflow_info(d) {
+        .None => .Unspecified,
+        .Some(info) => WorkflowExecutionStatus.from_proto(info.status),
+    }
+}
+
+/// When the workflow was created (their `WorkflowExecutionDescription::start_time`).
+pub fn WorkflowExecutionDescription.start_time(d: WorkflowExecutionDescription) -> std.Option<std.time.Timestamp> {
+    match WorkflowExecutionDescription.workflow_info(d) {
+        .None => .None,
+        .Some(info) => match info.start_time {
+            .None => .None,
+            .Some(ts) => temporalio.common.proto_ts_to_system_time(ts),
+        },
+    }
+}
+
+/// When the workflow run started or should start (their
+/// `WorkflowExecutionDescription::execution_time`).
+pub fn WorkflowExecutionDescription.execution_time(d: WorkflowExecutionDescription) -> std.Option<std.time.Timestamp> {
+    match WorkflowExecutionDescription.workflow_info(d) {
+        .None => .None,
+        .Some(info) => match info.execution_time {
+            .None => .None,
+            .Some(ts) => temporalio.common.proto_ts_to_system_time(ts),
+        },
+    }
+}
+
+/// When the workflow was closed, if closed (their `WorkflowExecutionDescription::close_time`).
+pub fn WorkflowExecutionDescription.close_time(d: WorkflowExecutionDescription) -> std.Option<std.time.Timestamp> {
+    match WorkflowExecutionDescription.workflow_info(d) {
+        .None => .None,
+        .Some(info) => match info.close_time {
+            .None => .None,
+            .Some(ts) => temporalio.common.proto_ts_to_system_time(ts),
+        },
+    }
+}
+
+/// The task queue the workflow runs on (their `WorkflowExecutionDescription::task_queue`).
+pub fn WorkflowExecutionDescription.task_queue(d: WorkflowExecutionDescription) -> str {
+    match WorkflowExecutionDescription.workflow_info(d) {
+        .None => "",
+        .Some(info) => info.task_queue.clone(),
     }
 }
 
 /// Number of events in history.
 pub fn WorkflowExecutionDescription.history_length(d: WorkflowExecutionDescription) -> u64 {
     d.history_length
+}
+
+/// Workflow memo (their `WorkflowExecutionDescription::memo`).
+///
+/// Divergence from sdk-rust: theirs returns a `Memo` wrapper whose values decode through the
+/// client's payload converter; `Memo` / `MemoValues` are deferred (docs/CLONE-MAP.md), so this
+/// returns the raw proto.
+pub fn WorkflowExecutionDescription.memo(d: WorkflowExecutionDescription) -> std.Option<temporal.api.common.v1.Memo> {
+    match WorkflowExecutionDescription.workflow_info(d) {
+        .None => .None,
+        .Some(info) => info.memo,
+    }
+}
+
+/// Parent workflow ID, if this is a child workflow (their
+/// `WorkflowExecutionDescription::parent_id`).
+pub fn WorkflowExecutionDescription.parent_id(d: WorkflowExecutionDescription) -> std.Option<str> {
+    match WorkflowExecutionDescription.workflow_info(d) {
+        .None => .None,
+        .Some(info) => match info.parent_execution {
+            .None => .None,
+            .Some(parent) => .Some(parent.workflow_id.clone()),
+        },
+    }
+}
+
+/// Parent run ID, if this is a child workflow (their
+/// `WorkflowExecutionDescription::parent_run_id`).
+pub fn WorkflowExecutionDescription.parent_run_id(d: WorkflowExecutionDescription) -> std.Option<str> {
+    match WorkflowExecutionDescription.workflow_info(d) {
+        .None => .None,
+        .Some(info) => match info.parent_execution {
+            .None => .None,
+            .Some(parent) => .Some(parent.run_id.clone()),
+        },
+    }
+}
+
+/// Search attributes on the workflow (their `WorkflowExecutionDescription::search_attributes`).
+///
+/// Divergence from sdk-rust: theirs returns a `SearchAttributes` wrapper (defaulting to empty);
+/// `search_attributes` is deferred (docs/CLONE-MAP.md), so this returns the raw proto.
+pub fn WorkflowExecutionDescription.search_attributes(
+    d: WorkflowExecutionDescription,
+) -> std.Option<temporal.api.common.v1.SearchAttributes> {
+    match WorkflowExecutionDescription.workflow_info(d) {
+        .None => .None,
+        .Some(info) => info.search_attributes,
+    }
+}
+
+/// Static summary configured on the workflow, if present (their
+/// `WorkflowExecutionDescription::static_summary`).
+pub fn WorkflowExecutionDescription.static_summary(d: WorkflowExecutionDescription) -> std.Option<str> {
+    d.static_summary.clone()
+}
+
+/// Static details configured on the workflow, if present (their
+/// `WorkflowExecutionDescription::static_details`).
+pub fn WorkflowExecutionDescription.static_details(d: WorkflowExecutionDescription) -> std.Option<str> {
+    d.static_details.clone()
 }
 
 /// Access the raw proto for additional fields not exposed via accessors.

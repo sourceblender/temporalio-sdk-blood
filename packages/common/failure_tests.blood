@@ -170,16 +170,38 @@ test "the remaining failure_info variants map to their own IncomingError variant
                 endpoint: "ep",
                 r#service: "svc",
                 operation: "op",
-                operation_id: "oid",
+                operation_token: "tok",
                 scheduled_event_id: 9,
             },
         )),
     })
     if nexus is .NexusOperationExecution(v) {
-        assert v.endpoint == "ep"
-        assert v.r#service == "svc"
-        assert v.operation == "op"
-        assert v.operation_id == "oid"
+        // Their accessors read the retained operation wrapper back out of the proto.
+        if NexusOperationFailureError.endpoint(v) is .Some(endpoint) {
+            assert endpoint == "ep"
+        } else {
+            assert false
+        }
+        if NexusOperationFailureError.service(v) is .Some(service) {
+            assert service == "svc"
+        } else {
+            assert false
+        }
+        if NexusOperationFailureError.operation(v) is .Some(operation) {
+            assert operation == "op"
+        } else {
+            assert false
+        }
+        if NexusOperationFailureError.operation_token(v) is .Some(token) {
+            assert token == "tok"
+        } else {
+            assert false
+        }
+        if NexusOperationFailureError.scheduled_event_id(v) is .Some(event_id) {
+            assert event_id == 9
+        } else {
+            assert false
+        }
     } else {
         assert false
     }
@@ -203,4 +225,114 @@ test "the remaining failure_info variants map to their own IncomingError variant
     } else {
         assert false
     }
+}
+
+test "IncomingError.cause hands back the normalized cause" {
+    let err = to_incoming_error(temporal.api.failure.v1.Failure {
+        message: "outer",
+        failure_info: .Some(.ActivityFailureInfo(temporal.api.failure.v1.ActivityFailureInfo {
+            activity_id: "act-1",
+            scheduled_event_id: 5,
+            started_event_id: 6,
+        })),
+        cause: .Some(std.Box.new(temporal.api.failure.v1.Failure {
+            message: "inner",
+            failure_info: .Some(.TimeoutFailureInfo(temporal.api.failure.v1.TimeoutFailureInfo {
+                timeout_type: .StartToClose,
+            })),
+        })),
+    })
+
+    if IncomingError.cause(err) is .Some(cause) {
+        assert IncomingError.message(cause) == "inner"
+        if IncomingError.as_timeout(cause) is .Some(timeout) {
+            assert timeout.timeout_type == .StartToClose
+        } else {
+            assert false
+        }
+        if IncomingError.as_cancelled(cause) is .None {
+            assert true
+        } else {
+            assert false
+        }
+    } else {
+        assert false
+    }
+
+    // The wrapper's own `as_timeout` / `as_cancelled` follow the cause.
+    if err is .Activity(v) {
+        if ActivityFailureError.as_timeout(v) is .Some(timeout) {
+            assert timeout.timeout_type == .StartToClose
+        } else {
+            assert false
+        }
+        if ActivityFailureError.as_cancelled(v) is .None {
+            assert true
+        } else {
+            assert false
+        }
+    } else {
+        assert false
+    }
+}
+
+test "into_failure and into_parts return the retained proto and cause" {
+    let server_failure = temporal.api.failure.v1.Failure {
+        message: "outer",
+        failure_info: .Some(.ServerFailureInfo(temporal.api.failure.v1.ServerFailureInfo {
+            non_retryable: true,
+        })),
+        cause: .Some(std.Box.new(temporal.api.failure.v1.Failure { message: "inner" })),
+    }
+
+    let err = to_incoming_error(server_failure)
+    let parts: (temporal.api.failure.v1.Failure, std.Option<IncomingError>) = match move err {
+        .Server(v) => ServerError.into_parts(move v),
+        _ => (temporal.api.failure.v1.Failure {}, .None),
+    }
+    assert parts.0.message == "outer"
+    if parts.1 is .Some(cause) {
+        assert IncomingError.message(cause) == "inner"
+    } else {
+        assert false
+    }
+
+    let raw = IncomingError.into_failure(move to_incoming_error(server_failure))
+    assert raw.message == "outer"
+}
+
+test "the failure texts match their Display impls" {
+    // `Display for Failure` (`crates/protos/src/protos/mod.rs`).
+    assert failure_to_str(temporal.api.failure.v1.Failure { message: "boom" }) == "Failure(boom, missing info)"
+    assert failure_to_str(temporal.api.failure.v1.Failure {
+        message: "timed out",
+        failure_info: .Some(.TimeoutFailureInfo(temporal.api.failure.v1.TimeoutFailureInfo {
+            timeout_type: .StartToClose,
+        })),
+    }) == "Failure(timed out, Timeout: StartToClose)"
+
+    // An application failure's `Display` writes its source error, which for a decoded failure is
+    // the proto message.
+    let app = to_incoming_error(app_failure("InvalidInput", true, "bad input"))
+    assert std.text.show(app) == "bad input"
+
+    // Every other wrapper's `Display` is the retained proto's.
+    let activity = to_incoming_error(temporal.api.failure.v1.Failure {
+        message: "activity failed",
+        failure_info: .Some(.ActivityFailureInfo(temporal.api.failure.v1.ActivityFailureInfo {
+            activity_id: "act-1",
+            scheduled_event_id: 5,
+            started_event_id: 6,
+        })),
+    })
+    assert std.text.show(activity) == "Failure(activity failed, Activity Failure: scheduled_event_id: 5)"
+
+    // `NexusOperationFailureError` is `#[error("{}", .failure.message)]`.
+    let nexus = to_incoming_error(temporal.api.failure.v1.Failure {
+        message: "nexus failed",
+        failure_info: .Some(.NexusOperationExecutionFailureInfo(
+            temporal.api.failure.v1.NexusOperationFailureInfo { operation_token: "tok" },
+        )),
+    })
+    assert std.text.show(nexus) == "nexus failed"
 }
