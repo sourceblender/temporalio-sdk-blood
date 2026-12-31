@@ -1,0 +1,153 @@
+namespace temporalio.core
+
+// Scratch probe (deleted after M5a-1 design): what does a restarted worker's first poll look
+// like against the real dev server? Does the history span multiple WFT sequences?
+
+test "probe: restarted worker first poll shape" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, tls.Disabled } {
+        if !live_enabled() {
+            std.test.skip("set TEMPORAL_LIVE=1")
+        }
+        let options = temporalio.client.ConnectionOptions.new(live_address())
+        let pool_config: temporalio.client.Connection = temporalio.client.Connection.from_options(options.clone())
+        provide {
+            temporalio.client.ChannelPool.Live(pool_config),
+            temporalio.client.GrpcCaller.Network,
+            std.sys.Clock.Live,
+            std.sys.Random.Live,
+            Shutdown.Source(new_shutdown_state(), new_shutdown_wake()),
+        } {
+            let conn: temporalio.client.Connection = temporalio.client.Connection.connect(move options)?
+            let client = temporalio.client.Client.new(conn.clone(), temporalio.client.ClientOptions.new("default"))
+            let task_queue: str = "probe-mq-${temporalio.client.new_uuid_v4()}"
+            let workflow_id: str = "probe-mq-${temporalio.client.new_uuid_v4()}"
+            let handle = temporalio.client.Client.start_workflow(
+                client,
+                temporalio.client.UntypedWorkflow.new("HelloWorldWorkflow"),
+                temporalio.common.RawValue.from_json("Temporal"),
+                temporalio.client.WorkflowStartOptions.new(task_queue.clone(), workflow_id.clone()),
+            )?
+
+            // Worker A: poll WFT #1, complete with ScheduleActivity.
+            let client_a = WorkerClient.new(conn.clone(), "default", "probe-a")
+            let resp1: temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse =
+                WorkerClient.poll_workflow_task(client_a, PollOptions.new(task_queue.clone()), PollWorkflowOptions {})?
+            let hist1_len: u64 = match resp1.history {
+                .Some(h) => h.events.len(),
+                .None => 0u64,
+            }
+            let _ = dbg("probe: WFT#1 previous=${resp1.previous_started_event_id} started=${resp1.started_event_id} events=${hist1_len}")
+            let token1 = temporalio.common.TaskToken.new(resp1.task_token.clone())
+            let schedule = temporal.api.command.v1.Command {
+                command_type: .ScheduleActivityTask,
+                attributes: .Some(.ScheduleActivityTaskCommandAttributes(
+                    temporal.api.command.v1.ScheduleActivityTaskCommandAttributes {
+                        activity_id: "1",
+                        activity_type: .Some(temporal.api.common.v1.ActivityType { name: "GreetingActivities::greet" }),
+                        task_queue: .Some(temporal.api.taskqueue.v1.TaskQueue { name: task_queue.clone() }),
+                        start_to_close_timeout: .Some(google.protobuf.Duration { seconds: 10, nanos: 0 }),
+                    },
+                )),
+            }
+            let c1 = WorkflowTaskCompletion {
+                task_token: token1,
+                commands: [schedule],
+                messages: [],
+                sticky_attributes: .None,
+                query_responses: [],
+                return_new_workflow_task: false,
+                force_create_new_workflow_task: false,
+                sdk_metadata: temporal.api.sdk.v1.WorkflowTaskCompletedMetadata {},
+                metering_metadata: temporal.api.common.v1.MeteringMetadata {},
+                versioning_behavior: .Unspecified,
+                pagination_enabled: false,
+                wft_completion_size_limit: .None,
+                resource_id: "workflow:${workflow_id}",
+            }
+            let _ = WorkerClient.complete_workflow_task(client_a, move c1)?
+
+            // The activity: poll + complete.
+            let act_resp: temporal.api.workflowservice.v1.PollActivityTaskQueueResponse =
+                WorkerClient.poll_activity_task(client_a, PollOptions.new(task_queue.clone()), PollActivityOptions {})?
+            let act_info = TaskInfo {
+                task_token: temporalio.common.TaskToken.new(act_resp.task_token.clone()),
+                resource_id: "activity:${workflow_id}",
+            }
+            let _ = WorkerClient.complete_activity_task(
+                client_a,
+                move act_info,
+                .Some(temporal.api.common.v1.Payloads { payloads: [temporalio.common.to_json_payload("Hello, Temporal!")] }),
+            )?
+            let _ = dbg("probe: activity done")
+
+            // Worker B (fresh client — a restarted worker): poll WFT #2.
+            let client_b = WorkerClient.new(conn.clone(), "default", "probe-b")
+            let resp2: temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse =
+                WorkerClient.poll_workflow_task(client_b, PollOptions.new(task_queue.clone()), PollWorkflowOptions {})?
+            let hist2 = match resp2.history {
+                .Some(h) => h.events,
+                .None => [],
+            }
+            let first_id: i64 = if hist2.len() > 0u64 { hist2[0].event_id } else { 0 }
+            let last_id: i64 = if hist2.len() > 0u64 { hist2[hist2.len() - 1u64].event_id } else { 0 }
+            let _ = dbg("probe: WFT#2 (restarted) previous=${resp2.previous_started_event_id} started=${resp2.started_event_id} events=${hist2.len()} first=${first_id} last=${last_id} token_bytes=${resp2.next_page_token.len()}")
+
+            // How many chunked sequences does the extracted update carry?
+            let resp2_token = temporalio.common.TaskToken.new(resp2.task_token.clone())
+            let validated: std.Result<ValidPollWFTQResponse, WftValidationError> = try { validate_wft(move resp2)? }
+            let .Ok(wft) = validated else { assert false; return }
+            let extracted: std.Result<(HistoryPaginator, PreparedWFT), WorkerRpcError> = try {
+                HistoryPaginator.from_poll(move wft, WorkerClient.duplicate(client_b))?
+            }
+            let .Ok(pair) = extracted else { assert false; return }
+            let (paginator, prepared) = pair
+            let pre_wft_count: u64 = prepared.update.wft_count
+            let update = prepared.update
+            let from_id: i64 = 0
+            let sequences: u64 = 0u64
+            let tiling: bool = true
+            while tiling {
+                let next = HistoryUpdate.take_next_wft_sequence(mut update, from_id)
+                match move next {
+                    .WFT { events: seq, last } => {
+                        sequences = sequences + 1u64
+                        from_id = from_id + seq.len().to_i64()
+                        if last { tiling = false }
+                    },
+                    .ReplayOver => tiling = false,
+                    .NeedFetch => tiling = false,
+                }
+            }
+            let _ = dbg("probe: ${sequences} chunked sequence(s) in the restarted worker's first update; wft_count=${pre_wft_count}")
+
+            // Finish: complete WFT #2 and read the result.
+            let complete = temporal.api.command.v1.Command {
+                command_type: .CompleteWorkflowExecution,
+                attributes: .Some(.CompleteWorkflowExecutionCommandAttributes(
+                    temporal.api.command.v1.CompleteWorkflowExecutionCommandAttributes {
+                        result: .Some(temporal.api.common.v1.Payloads { payloads: [temporalio.common.to_json_payload("Hello, Temporal!")] }),
+                    },
+                )),
+            }
+            let c2 = WorkflowTaskCompletion {
+                task_token: resp2_token,
+                commands: [complete],
+                messages: [],
+                sticky_attributes: .None,
+                query_responses: [],
+                return_new_workflow_task: false,
+                force_create_new_workflow_task: false,
+                sdk_metadata: temporal.api.sdk.v1.WorkflowTaskCompletedMetadata {},
+                metering_metadata: temporal.api.common.v1.MeteringMetadata {},
+                versioning_behavior: .Unspecified,
+                pagination_enabled: false,
+                wft_completion_size_limit: .None,
+                resource_id: "workflow:${workflow_id}",
+            }
+            let _ = WorkerClient.complete_workflow_task(client_b, move c2)?
+            let result = temporalio.client.WorkflowHandle.get_result(handle, temporalio.client.WorkflowGetResultOptions.default())?
+            let greeting: str = temporalio.common.RawValue.to_json<str>(move result)?
+            let _ = dbg("probe: result=${greeting}")
+        }
+    }
+}

@@ -590,6 +590,40 @@ pub fn wm_apply_next_wft_from_history(
     .Ok(num_events_to_process)
 }
 
+/// Their `WorkflowManager::apply_next_task_if_ready` (managed_run.rs) — apply the next unapplied
+/// WFT sequence from the run's buffered history, looping while replay continues. A chunked poll
+/// response can carry more than one WFT sequence in one `HistoryUpdate`; each sequence's
+/// activation ships, and the WFT is completed, only when the machines are caught up.
+///
+/// Their completion path calls it right after `iterate_machines` (inside `_process_completion`);
+/// the harness's `Workflows.activation_completed` does the same.
+pub fn wm_apply_next_task_if_ready(
+    mut wfm: WorkflowMachines,
+) -> std.Result<(), WFMachinesError> {
+    // Their early return: jobs are still queued for the current activation.
+    if wm_activation_needed(wfm) {
+        return .Ok(())
+    }
+    // Keep applying tasks while there are events, we are still replaying, and no activation is
+    // needed.
+    let keep_going: bool = true
+    while keep_going {
+        if !wm_ready_to_apply_next_wft(wfm) { break }
+        let consumed: u64 = wm_apply_next_wft_from_history(mut wfm)?
+        if consumed == 0u64 || !wfm.replaying || wm_activation_needed(wfm) { break }
+    }
+    .Ok(())
+}
+
+/// Their `add_history_page` — continue the run's history with the next page fetched by this run's
+/// paginator. Unlike a new task's history, the page does not replace events that have not been
+/// applied yet (their `feed_history_from_new_page` is the `ManagedRun` wrapper).
+pub fn wm_add_history_page(mut wfm: WorkflowMachines, move update: HistoryUpdate) -> () {
+    let evts: std.Vec<temporal.api.history.v1.HistoryEvent> = HistoryUpdate.get_events(update)
+    wm_note_wft_events(mut wfm, evts)
+    HistoryUpdate.extend_with_next_page(mut wfm.last_history_from_server, update)
+}
+
 /// Their `handle_event` — apply one history event to the machines.
 pub fn wm_handle_event(
     mut wfm: WorkflowMachines,

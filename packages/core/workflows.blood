@@ -20,9 +20,21 @@ namespace temporalio.core
 //   with the workflow unfinished keeps its machines (`WorkflowsState.retained`), and the next WFT
 //   for that run reuses them instead of bootstrapping fresh. Retained entries hold no permit;
 //   `shutdown` drains them. There is no cache eviction, no local activities, no sticky queues, no
-//   queries (a legacy-query task is dropped unanswered — their `WftFailureKind::RetryableLegacyQuery`),
-//   and a `Failed` activation completion sends no commands (their `failed_completion` reports a WFT
-//   failure; the worker-level failure wiring is deferred).
+//   queries (a legacy-query task is dropped unanswered — their `WftFailureKind::RetryableLegacyQuery`).
+// * **M5a-1 — the multi-sequence activation loop.** A chunked poll response can carry more than
+//   one WFT sequence in one `HistoryUpdate`; a completion runs their
+//   `ManagedRun::apply_next_task_if_ready` (`wm_apply_next_task_if_ready`) — applying the next
+//   unapplied sequence from the same buffered history without a new fetch — and when the machines
+//   need another activation, the run's task stays outstanding and the new activation ships on the
+//   next `next_workflow_activation` before any new poll (`WorkflowsState.pending`, their WFStream
+//   "completions can return more than one activation"). The `Autocomplete` arm (replay exhausted
+//   the buffered history) fetches the next page inline via the task's paginator
+//   (`wm_add_history_page`), and the WFT is completed only when caught up (their
+//   `should_respond`: no pending activation, replay finished, no terminal event seen).
+// * **M5a-2 — WFT-failure reporting on failed completion.** A failed completion (lang `Failed`
+//   status or a machine error) reports the WFT failure through `report_wft_failure` (first attempt
+//   only) and evicts the run — their `failed_completion` → `handle_activation_failed` →
+//   `ReportWFTFail` — so the server retries the task instead of the workflow being dropped.
 //
 // **A blood 0.0.28 constraint worth knowing before step 4.** The native test engine refuses a child
 // process whose reachable code is over its window with `File too large (EFBIG, errno 27)` — measured
@@ -108,6 +120,12 @@ pub struct WorkflowsState {
     /// for that run reuses them instead of bootstrapping fresh. Retained entries hold no permit;
     /// `shutdown` drains them.
     pub retained: std.Map<str, WorkflowMachines> = std.Map.new<str, WorkflowMachines>(),
+    /// Activations a completion produced for the run it completed (their WFStream: "completions
+    /// can return more than one activation" — the multi-sequence replay loop queues the next
+    /// sequence's activation). They ship on the next `next_workflow_activation` *before* any new
+    /// poll, and the run's task stays outstanding with the same token meanwhile. `shutdown`
+    /// drains them.
+    pub pending: std.Map<str, coresdk.workflow_activation.WorkflowActivation> = std.Map.new<str, coresdk.workflow_activation.WorkflowActivation>(),
 }
 
 /// The workflow subsystem (their `Workflows`).
@@ -150,6 +168,37 @@ priv fn free_workflows(move state: std.sync.Shared<std.sync.Mutex<WorkflowsState
     std.sync.Shared.release_mutex(move state)
 }
 
+/// Their `failed_completion` → `handle_activation_failed` → `report_wft_failure`: the single
+/// point through which every workflow task failure passes on its way to the server. The run is
+/// evicted (their `request_eviction`): nothing is retained, the task's permit is released, and
+/// the server retries the task — the first-attempt-only rule lives in `report_wft_failure`.
+/// Their `kind` is always `.Task` here: legacy queries are deferred with the query machinery.
+priv fn complete_failed_activation(
+    move task: OutstandingWft,
+    move cause: temporal.api.enums.v1.WorkflowTaskFailedCause,
+    move failure: temporal.api.failure.v1.Failure,
+    move client: WorkerClient,
+    state: std.sync.Shared<std.sync.Mutex<WorkflowsState>>,
+) -> WFTReportStatus
+    needs { SlotDealer, temporalio.client.GrpcCaller, std.sys.Clock, std.sys.Random } {
+    let report = FailedActivationWFTReport {
+        task_token: task.task_token,
+        workflow_id: task.workflow_id,
+        attempt: task.attempt,
+        cause: cause,
+        failure: failure,
+        kind: .Task,
+    }
+    UsedMeteredSemPermit.release(move task.permit)
+    let status = report_wft_failure(WorkerClient.duplicate(client), move report)
+    if status is .Reported {
+        let _ = std.sync.Shared.with_mutex(state, { mut s => {
+            s.reported_failures = s.reported_failures + 1u64
+        } })
+    }
+    status
+}
+
 /// The live `Workflows` — real polling, extraction, chunking and activation building; stubbed
 /// command translation (see the module docs).
 pub layer Workflows.Stub(
@@ -169,6 +218,26 @@ pub layer Workflows.Stub(
     defer free_workflows(move state)
 
     fn next_workflow_activation() -> coresdk.workflow_activation.WorkflowActivation fails { PollError } {
+        // Their WFStream ships a completion-produced activation before the next poll (the
+        // stream is single-threaded and processes completions as they arrive). The harness's
+        // stand-in: any activation the multi-sequence replay loop queued ships first.
+        let pending_run: std.Option<str> = std.sync.Shared.with_mutex(state, { s => {
+            let keys: std.Vec<str> = []
+            for k in s.pending.keys_view() {
+                keys.push(k.clone())
+            }
+            if keys.len() > 0u64 { .Some(keys[0].clone()) } else { .None }
+        } })
+        if pending_run is .Some(pid) {
+            let act: std.Option<coresdk.workflow_activation.WorkflowActivation> =
+                std.sync.Shared.with_mutex(state, { mut s => { s.pending.remove(pid) } })
+            if act is .Some(a) {
+                let _ = std.sync.Shared.with_mutex(state, { mut s => {
+                    s.activations_returned = s.activations_returned + 1u64
+                } })
+                return a
+            }
+        }
         let keep_going: bool = true
         while keep_going {
             let got = WorkflowTaskPollBuffer.poll()
@@ -210,8 +279,23 @@ pub layer Workflows.Stub(
                     // comes straight out of them (their `get_next_activation`). Run retention (the
                     // harness's stand-in for their run cache): a run that completed a previous WFT
                     // with the workflow unfinished kept its machines in `retained` — reuse them
-                    // for this sequence instead.
-                    let cached: std.Option<WorkflowMachines> = std.sync.Shared.with_mutex(state, { mut s => { s.retained.remove(run_id.clone()) } })
+                    // for this sequence instead. A run whose previous WFT is still *outstanding*
+                    // (a `DoNothing` completion left it there) keeps its machines too — their
+                    // `buffer_wft_if_outstanding_work` reuses the run's cache entry; the stale
+                    // task's permit is released here (their old WFT's permit is dropped when the
+                    // new one supersedes it).
+                    let reuse: std.Option<(WorkflowMachines, std.Option<UsedMeteredSemPermit>)> =
+                        std.sync.Shared.with_mutex(state, { mut s => {
+                            let r: std.Option<WorkflowMachines> = s.retained.remove(run_id.clone())
+                            if r is .Some(m) { .Some((m, .None)) }
+                            else {
+                                let t: std.Option<OutstandingWft> = s.outstanding.remove(run_id.clone())
+                                match t {
+                                    .Some(x) => .Some((x.machines, .Some(x.permit))),
+                                    .None => .None,
+                                }
+                            }
+                        } })
                     let (sdk_name, sdk_version) = WorkerClient.sdk_name_and_version(client)
                     let basics = RunBasics {
                         workflow_id: workflow_id.clone(),
@@ -223,8 +307,15 @@ pub layer Workflows.Stub(
                         sdk_version: sdk_version,
                         task_queue: task_queue,
                     }
-                    let wfm = match move cached {
-                        .Some(m) => m,
+                    let wfm = match move reuse {
+                        .Some(pair) => {
+                            let (m, stale) = pair
+                            match stale {
+                                .Some(p) => UsedMeteredSemPermit.release(move p),
+                                .None => (),
+                            }
+                            m
+                        },
                         .None => wm_new(basics),
                     }
                     let applied = wm_new_work_from_server(mut wfm, permitted.work.update.clone(), false)
@@ -302,11 +393,39 @@ pub layer Workflows.Stub(
         }
         let .Some(task) = outstanding else { return }
 
-        // Their `_process_completion` → `push_commands_and_iterate`: lang's used flags join the
-        // run's observed set, its commands go through the machines, and the machines' queued
-        // commands (plus the gathered `sdk_metadata`) ride the completion. A `Failed` status
-        // contributes no commands — their `failed_completion` reports a WFT failure instead,
-        // which arrives with the worker-level failure wiring.
+        // Their `validate_completion`: an empty status is a malformed completion.
+        if completion.status is .None {
+            UsedMeteredSemPermit.release(move task.permit)
+            fail .MalformedWorkflowCompletion {
+                reason: "Workflow completion had empty status field",
+                run_id: run_id,
+            }
+        }
+        let _ = std.sync.Shared.with_mutex(state, { mut s => {
+            s.completions_accepted = s.completions_accepted + 1u64
+        } })
+
+        // ---- The failed leg (their `failed_completion`): lang's `Failed` status reports the
+        // WFT failure and evicts the run — no machines are iterated and nothing is retained.
+        if completion.status is .Some(.Failed(_)) {
+            let lang_cause: temporal.api.enums.v1.WorkflowTaskFailedCause = match completion.status {
+                .Some(.Failed(f)) => if f.force_cause is .Unspecified { .WorkflowWorkerUnhandledFailure } else { f.force_cause },
+                _ => .WorkflowWorkerUnhandledFailure,
+            }
+            let lang_failure: temporal.api.failure.v1.Failure = match completion.status {
+                .Some(.Failed(f)) => f.failure ?? temporal.api.failure.v1.Failure {},
+                _ => temporal.api.failure.v1.Failure {},
+            }
+            let _ = complete_failed_activation(move task, lang_cause, lang_failure, WorkerClient.duplicate(client), state)
+            return
+        }
+
+        // ---- The success leg. Their `_process_completion` → `push_commands_and_iterate`:
+        // lang's used flags join the run's observed set, its commands go through the machines,
+        // and then — M5a-1 — `apply_next_task_if_ready` applies the next unapplied WFT sequence
+        // from the run's buffered history, looping while replay continues (a chunked poll
+        // response can carry more than one sequence; each ships its own activation and the WFT
+        // is completed only when the machines are caught up).
         let wfm = task.machines
         let used_flags: std.Vec<u32> = match completion.status {
             .Some(.Successful(success)) => success.used_internal_flags.clone(),
@@ -328,12 +447,100 @@ pub layer Workflows.Stub(
             _ => (),
         }
         let iterated = wm_iterate_machines(mut wfm, results)
-        if iterated is .Err(e) {
+        let applied: std.Result<(), WFMachinesError> = match iterated {
+            .Err(e) => .Err(e),
+            .Ok(()) => wm_apply_next_task_if_ready(mut wfm),
+        }
+        if applied is .Err(e) {
+            // Their `update_to_acts(Err(fail))` → `failed_completion`: a machine error (bad
+            // command, nondeterminism, replay failure) reports the WFT failure — first attempt
+            // only — and the server retries the task. The workflow is NOT silently dropped.
+            let cause: temporal.api.enums.v1.WorkflowTaskFailedCause = match e {
+                .Nondeterminism { .. } => .NonDeterministicError,
+                .Fatal { .. } => .WorkflowWorkerUnhandledFailure,
+            }
             let msg = wm_error_message(e)
             let _ = dbg("blood-core: machines failed on completion: ${msg}")
-            UsedMeteredSemPermit.release(move task.permit)
-            fail .MalformedWorkflowCompletion { reason: msg, run_id: run_id }
+            let failure = application_failure(move msg, false)
+            task.machines = wfm
+            let _ = complete_failed_activation(move task, cause, failure, WorkerClient.duplicate(client), state)
+            return
         }
+
+        // ---- Their `update_to_acts` → `_check_more_activations`: after the completion the run
+        // may need another activation (the multi-sequence replay loop) or another history page
+        // (the `Autocomplete` arm — replay can exhaust a page without producing jobs).
+        let page_needed: bool = true
+        while page_needed {
+            if wm_activation_needed(wfm) {
+                // Their `LangActivation`: the same WFT continues — the task stays outstanding
+                // (their `ManagedRun.wft`) and the new activation ships on the next poll, before
+                // any new one (the harness's `WorkflowsState.pending`).
+                let act = wm_get_wf_activation(mut wfm)
+                // Their Workflows stream sorts the jobs before shipping.
+                wf_prepare_to_ship_activation(mut act)
+                task.machines = wfm
+                let _ = std.sync.Shared.with_mutex(state, { mut s => {
+                    s.outstanding.insert(run_id.clone(), task)
+                    s.pending.insert(run_id.clone(), act)
+                } })
+                return
+            }
+            if wfm.replaying && !wm_ready_to_apply_next_wft(wfm) {
+                // Their `Autocomplete` → `NextPageReq` → `fetched_page_completion` →
+                // `feed_history_from_new_page` → reprocess. The harness fetches inline: the
+                // task's paginator is right here (their stream fetches it out of band).
+                let req = NextPageReq { paginator: task.paginator }
+                let next = extract_next_page(move req)
+                match move next {
+                    .NextPage { paginator: p2, update } => {
+                        task.paginator = p2
+                        wm_add_history_page(mut wfm, update)
+                        let after: std.Result<(), WFMachinesError> = wm_apply_next_task_if_ready(mut wfm)
+                        if after is .Err(e2) {
+                            let cause: temporal.api.enums.v1.WorkflowTaskFailedCause = match e2 {
+                                .Nondeterminism { .. } => .NonDeterministicError,
+                                .Fatal { .. } => .WorkflowWorkerUnhandledFailure,
+                            }
+                            let failure = application_failure(wm_error_message(e2), false)
+                            task.machines = wfm
+                            let _ = complete_failed_activation(move task, cause, failure, WorkerClient.duplicate(client), state)
+                            return
+                        }
+                    },
+                    .FailedFetch { .. } => {
+                        // Their `FailedFetch` arm: the run is evicted with the completion; a
+                        // NextPage fetch carries no auto-reply info, so nothing is reported.
+                        UsedMeteredSemPermit.release(move task.permit)
+                        let _ = std.sync.Shared.with_mutex(state, { mut s => {
+                            s.dropped_tasks = s.dropped_tasks + 1u64
+                        } })
+                        return
+                    },
+                    _ => {
+                        // The extractor's NextPage arm only yields `NextPage` / `FailedFetch`.
+                        UsedMeteredSemPermit.release(move task.permit)
+                        return
+                    },
+                }
+            } else {
+                page_needed = false
+            }
+        }
+
+        // ---- Their `prepare_complete_resp` → `should_respond`: respond only when caught up —
+        // no pending activation, replay finished, and no terminal event seen (a replayed final
+        // WFT reports nothing; their `DoNothing`).
+        let should_respond: bool =
+            !wm_activation_needed(wfm) && !wfm.replaying && !wfm.have_seen_terminal_event
+        if !should_respond {
+            // Their `DoNothing`: the activation is removed, but the run keeps its outstanding
+            // WFT — the harness keeps the task outstanding with the updated machines.
+            task.machines = wfm
+            let _ = std.sync.Shared.with_mutex(state, { mut s => { s.outstanding.insert(run_id, task) } })
+            return
+        }
+
         let commands = wm_get_commands(mut wfm)
         // Run retention (the harness's stand-in for their `RunCache`): a run whose workflow is
         // unfinished keeps its machines for the next WFT sequence. The clone happens before
@@ -371,9 +578,6 @@ pub layer Workflows.Stub(
         // dropped when the `ManagedRun` entry is removed. The extracted history update and paginator
         // go with it — step 4 consumes them before this point.
         UsedMeteredSemPermit.release(move task.permit)
-        let _ = std.sync.Shared.with_mutex(state, { mut s => {
-            s.completions_accepted = s.completions_accepted + 1u64
-        } })
         // Retention lands here — outside the outstanding map, so no permit rides with it.
         match move retained_machines {
             .Some(m) => {
@@ -416,7 +620,8 @@ pub layer Workflows.Stub(
             UsedMeteredSemPermit.release(move task.permit)
             i += 1
         }
-        // Retained runs (the run-cache stand-in) are dropped with the worker.
+        // Retained runs (the run-cache stand-in) are dropped with the worker, and so are any
+        // activations the multi-sequence replay loop queued (their runs are torn down too).
         let _ = std.sync.Shared.with_mutex(state, { mut s => {
             let retained_keys: std.Vec<str> = []
             for k in s.retained.keys_view() {
@@ -424,6 +629,13 @@ pub layer Workflows.Stub(
             }
             for k in retained_keys {
                 let _ = s.retained.remove(k)
+            }
+            let pending_keys: std.Vec<str> = []
+            for k in s.pending.keys_view() {
+                pending_keys.push(k.clone())
+            }
+            for k in pending_keys {
+                let _ = s.pending.remove(k)
             }
         } })
     }
