@@ -1,13 +1,29 @@
 # Temporal SDK for Blood
 
-A [Blood](https://github.com/anomalyco/blood) SDK for [Temporal](https://temporal.io), ported
-from [temporalio/sdk-rust](https://github.com/temporalio/sdk-rust). Same package boundaries,
-same public naming, same wire behavior. This is a faithful port intended for submission to
-the Temporal org as the Blood SDK.
+[![CI](https://github.com/sourceblender/temporalio-sdk-blood/actions/workflows/ci.yml/badge.svg)](https://github.com/sourceblender/temporalio-sdk-blood/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE.txt)
 
-**Status: pre-alpha.** APIs and package layout will change until the first hello-world
-interop slice is green. See [docs/CLONE-MAP.md](docs/CLONE-MAP.md) for the port plan,
-phase order, and divergence log.
+A [Blood](https://github.com/anomalyco/blood) SDK for [Temporal](https://temporal.io).
+It is a faithful port of [temporalio/sdk-rust](https://github.com/temporalio/sdk-rust):
+same package boundaries, same public naming, same wire behavior.
+
+Blood has no crates.io or npm equivalent. This Git repository is the distribution
+point: clone it, depend on the workspace packages, and follow `main`.
+
+**Status: pre-alpha.** APIs will change. The Phase 1 client slice is in place:
+a Blood starter can start a workflow, signal it, and read `get_result` from a
+real Rust `hello-world-worker` on `temporal server start-dev`. The worker engine
+(`packages/core`) is the current work. See [docs/CLONE-MAP.md](docs/CLONE-MAP.md)
+for the port plan, phase order, and divergence log.
+
+## What you can do today
+
+- Connect to a Temporal server over gRPC
+- Start, signal, query, describe, and wait on a workflow
+- Exchange JSON payloads with other Temporal SDKs
+- Run the unit suite, and the live suite against a local dev server
+
+A Blood worker that executes workflow and activity code is not ready yet.
 
 ## Packages
 
@@ -21,14 +37,11 @@ phase order, and divergence log.
 | [`packages/sdk`](packages/sdk) | User-facing SDK layer |
 | [`packages/streams`](packages/streams) | Experimental Temporal Streams protocol (deferred) |
 
-Phase 1 is a Blood starter talking to a Rust hello-world worker against the same Temporal
-server. Codegen and the gRPC spike are in place; the client slice is the current work.
-
 ## Requirements
 
 - Blood **0.0.28** (pinned in [`workspace.blood`](workspace.blood))
 - macOS 15+ on Apple Silicon, or a [Blood-supported Linux host](https://github.com/anomalyco/blood#get-started)
-- [Temporal CLI](https://docs.temporal.io/cli) for live interop tests (`temporal server start-dev`)
+- [Temporal CLI](https://docs.temporal.io/cli) for live tests (`temporal server start-dev`)
 
 Install Blood:
 
@@ -52,7 +65,13 @@ Live interop tests need a local Temporal server:
 
 ```sh
 temporal server start-dev
+TEMPORAL_LIVE=1 blood test -k live
 ```
+
+The hello-world acceptance check also needs the Rust worker from
+[temporalio/sdk-rust](https://github.com/temporalio/sdk-rust). Build that worker
+from a copy of the checkout, not in a tree you treat as read-only. The recorded
+run is in [parity/interop/2026-12-31-rust-worker.md](parity/interop/2026-12-31-rust-worker.md).
 
 ## Development
 
@@ -62,11 +81,20 @@ blood check    # type and capability check
 blood lint     # lint
 ```
 
-The behavioral reference is [temporalio/sdk-rust](https://github.com/temporalio/sdk-rust).
-Keep a read-only checkout of that repo when porting a slice. Agent and porting rules live in
-[AGENTS.md](AGENTS.md). Blood-first reuse notes live in [docs/BLOOD-FIRST.md](docs/BLOOD-FIRST.md).
+The behavioral reference is [temporalio/sdk-rust](https://github.com/temporalio/sdk-rust)
+at `5aee6c9`. Contributor workflow lives in [CONTRIBUTING.md](CONTRIBUTING.md).
+Agent and porting rules live in [AGENTS.md](AGENTS.md). Blood-first reuse notes
+live in [docs/BLOOD-FIRST.md](docs/BLOOD-FIRST.md). The docs index is
+[docs/README.md](docs/README.md).
+
+## Security
+
+This SDK talks to a Temporal server and runs with the permissions of the user
+who starts it. Read [SECURITY.md](SECURITY.md) before reporting a vulnerability,
+and do not open a public issue for security reports.
 
 ## License
 
-[MIT](LICENSE.txt), matching temporalio/sdk-rust. Vendored `.proto` trees keep their own
-upstream licenses; see the `LICENSE` files under [`packages/protos/protos`](packages/protos/protos).
+[MIT](LICENSE.txt), matching temporalio/sdk-rust. Vendored `.proto` trees keep
+their own upstream licenses. See [NOTICE](NOTICE) and the `LICENSE` files under
+[`packages/protos/protos`](packages/protos/protos).
