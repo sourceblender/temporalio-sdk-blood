@@ -167,11 +167,21 @@ start → `WorkflowExecutionStarted` → signal → `WorkflowExecutionSignaled` 
   `Grant { via: ["grpc","http","schedule"] }` entries were removed because `temporalio.client`
   declares `http` and `schedule` as direct dependencies — a direct dependency's authority stays on
   its `Dep` edge, not a grant. `package.lock` was re-locked accordingly.
-- 2026-12-31 — `get_result` live interop is **Phase-2-pending**: no `cargo`/`rustc` is available on
-  this machine, so their `hello-world-worker` cannot run. `get_result` is proven against the
-  call-layer fake (`workflow_handle_tests.blood`): completed / failed / cancelled / terminated /
-  timed-out / continued-as-new close events, `follow_runs`, empty long polls, page following and the
-  non-close-event rejection.
+- 2026-12-31 — `get_result` live interop: **GREEN** (supersedes the same-day "Phase-2-pending"
+  note). Blood starter → real Rust `hello-world-worker` (built from a temp copy of sdk-rust
+  @ `5aee6c9`, rustc 1.100.1) → `Hello, Temporal!` returned in 36 ms; close-event matching on
+  real history is identical to the call-layer fake's arms; payloads round-trip through their
+  converter both directions. Evidence + commands: `parity/interop/2026-12-31-rust-worker.md`.
+  Gated tests: `TEMPORAL_LIVE=1` + `TEMPORAL_RUST_WORKER=1` in `packages/client/live_tests.blood`.
+- 2026-12-31 — **Inherited server behavior (not a port bug):** a parked
+  `GetWorkflowExecutionHistory` on an OPEN run returns 0 events **with** a non-empty position
+  token (130 B, server 1.33.0), so `fetch_history(wait_new_event: true)` never terminates while
+  the run is open — identical in both SDKs; our `events.len() == 0 → continue` branch is
+  unreachable against this server. `get_result` unaffected.
+- 2026-12-31 — **Long-poll parking measurement:** the dev server holds parked polls until ~1 s
+  before the CLIENT deadline (2 s→1001 ms, 4 s→3000 ms). With `LONG_POLL_TIMEOUT_MS = 70_000`
+  each parked poll pins a pooled channel ~69 s — the channel pool must size for parked lanes
+  (measured: 8 concurrent get_result polls → 9 connections, real overlap, pool returns clean).
 - 2026-12-31 — Envelope blocker test marked: `packages/client/envelope_tests.blood` asserts what is
   configured (`with_envelope_limits` at the connection's 128 MiB caps, queue limits) and skips the
   >4 MiB end-to-end case with a reason pointing at this log.
