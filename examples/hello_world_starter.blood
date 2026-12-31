@@ -1,0 +1,129 @@
+namespace temporalio.examples
+
+// `hello-world-starter` — start `HelloWorldWorkflow` on the `hello-world` task queue with the
+// argument `"Temporal"` and print its result.
+//
+// Ported from temporalio/sdk-rust `crates/sdk/examples/hello_world/starter.rs` @ 5aee6c9
+// (MIT, © Temporal Technologies). Their `workflows.rs` registers the workflow under its impl type
+// name (`HelloWorldWorkflow`, `crates/macros/src/workflow_definitions.rs:644`) and its `run`
+// returns `format!("Hello, {}!", name)` after one `GreetingActivities::greet` activity, so the
+// expected output is `Workflow result: Hello, Temporal!`.
+//
+// Divergences from their starter, all forced by what this port has today (docs/CLONE-MAP.md):
+//   * `HelloWorldWorkflow::run` (a typed workflow fn) is `UntypedWorkflow.new("HelloWorldWorkflow")`
+//     — typed handles arrive with `temporalio.workflow`.
+//   * `ClientOptions::load_from_config` (envconfig) is deferred; the two environment variables it
+//     reads are read here instead: `TEMPORAL_ADDRESS` / `TEMPORAL_NAMESPACE`.
+//   * `main` provides the call layer (`ChannelPool.Live` + `GrpcCaller.Network`) and `tls.Disabled`
+//     explicitly — Blood has no ambient async runtime to hide them in.
+
+/// The task queue their worker polls.
+pub const TASK_QUEUE: str = "hello-world"
+/// The workflow type their worker registers.
+pub const WORKFLOW_TYPE: str = "HelloWorldWorkflow"
+/// The workflow id their starter uses.
+pub const WORKFLOW_ID: str = "hello-world-workflow-id"
+/// The single workflow argument.
+pub const WORKFLOW_ARG: str = "Temporal"
+/// `envconfig`'s default when `TEMPORAL_ADDRESS` is unset (`crates/client/src/envconfig.rs:45`).
+pub const DEFAULT_ADDRESS: str = "http://localhost:7233"
+/// `envconfig`'s default when `TEMPORAL_NAMESPACE` is unset.
+pub const DEFAULT_NAMESPACE: str = "default"
+
+/// Their `ClientOptions::load_from_config` → `ConnectionOptions`, from `TEMPORAL_ADDRESS`.
+pub fn starter_connection_options() -> temporalio.client.ConnectionOptions needs { std.sys.Env } {
+    let target: str = std.sys.Env.var("TEMPORAL_ADDRESS") ?? DEFAULT_ADDRESS
+    temporalio.client.ConnectionOptions.new(move target)
+}
+
+/// Their `ClientOptions::load_from_config` → `ClientOptions`, from `TEMPORAL_NAMESPACE`.
+pub fn starter_client_options() -> temporalio.client.ClientOptions needs { std.sys.Env } {
+    let r#namespace: str = std.sys.Env.var("TEMPORAL_NAMESPACE") ?? DEFAULT_NAMESPACE
+    temporalio.client.ClientOptions.new(move r#namespace)
+}
+
+/// Their `println!("Started workflow, run_id: {:?}", handle.run_id())` — `Option`'s `Debug`.
+fn run_id_debug(run_id: std.Option<str>) -> str {
+    match run_id {
+        .Some(id) => "Some(\"${id}\")",
+        .None => "None",
+    }
+}
+
+fn print_line(line: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("${line}\n")?
+}
+
+/// Their `main` body: connect, start the workflow, await its result, print both lines.
+///
+/// Returns the workflow result so a caller (or a test) can assert on it; the printed transcript is
+/// what their starter prints.
+pub fn run_hello_world_starter(
+    move connection_options: temporalio.client.ConnectionOptions,
+    move client_options: temporalio.client.ClientOptions,
+) -> str
+    needs { temporalio.client.GrpcCaller, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+    fails {
+        temporalio.client.ClientConnectError,
+        temporalio.client.WorkflowStartError,
+        temporalio.client.WorkflowGetResultError,
+        temporalio.common.PayloadConversionError,
+        std.sys.IoError,
+    } {
+    // let connection = Connection::connect(conn_opts).await?;
+    let connection = temporalio.client.Connection.connect(move connection_options)?
+    // let client = Client::new(connection, client_opts)?;
+    let client = temporalio.client.Client.new(move connection, move client_options)
+
+    // let handle = client.start_workflow(HelloWorldWorkflow::run, "Temporal".to_string(),
+    //     WorkflowStartOptions::new("hello-world", "hello-world-workflow-id").build()).await?;
+    let handle = temporalio.client.Client.start_workflow(
+        move client,
+        temporalio.client.UntypedWorkflow.new(move WORKFLOW_TYPE),
+        temporalio.common.RawValue.from_json(WORKFLOW_ARG),
+        temporalio.client.WorkflowStartOptions.new(move TASK_QUEUE, move WORKFLOW_ID),
+    )?
+
+    // println!("Started workflow, run_id: {:?}", handle.run_id());
+    print_line("Started workflow, run_id: ${run_id_debug(temporalio.client.WorkflowHandle.run_id(handle))}")?
+
+    // let result = handle.get_result(WorkflowGetResultOptions::default()).await?;
+    let raw = temporalio.client.WorkflowHandle.get_result(
+        handle,
+        temporalio.client.WorkflowGetResultOptions.default(),
+    )?
+    let result: str = temporalio.common.RawValue.to_json<str>(move raw)?
+
+    // println!("Workflow result: {result}");
+    print_line("Workflow result: ${result}")?
+    result
+}
+
+/// The program entry: wire the host, the transport and the call layer, then run the starter.
+///
+/// An uncaught failure prints `blood failure: ...` and exits 1, which is what their
+/// `fn main() -> Result<(), Box<dyn Error>>` does with `Error: ...`.
+pub fn main() -> u8
+    fails {
+        temporalio.client.ClientConnectError,
+        temporalio.client.WorkflowStartError,
+        temporalio.client.WorkflowGetResultError,
+        temporalio.common.PayloadConversionError,
+        std.sys.IoError,
+    } {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, tls.Disabled } {
+        let connection_options = starter_connection_options()
+        let client_options = starter_client_options()
+        // `Connection` is configuration only, so the pool can be built before `connect` makes its
+        // `get_system_info` call — the pool is keyed by this connection's channel config.
+        let pool_config = temporalio.client.Connection.from_options(connection_options.clone())
+
+        provide {
+            temporalio.client.ChannelPool.Live(pool_config),
+            temporalio.client.GrpcCaller.Network,
+        } {
+            run_hello_world_starter(move connection_options, move client_options)?
+        }
+    }
+    0
+}

@@ -262,3 +262,30 @@ history → clean shutdown (all slots returned, both pollers joined).
   `shareable service` (a fork can only reach shareable services), so `GrpcCaller.Scripted` takes an
   owned `std.sync.Shared<std.sync.Mutex<Script>>` instead of a `view`; its 28 call sites pass
   `state.share()`. All client tests still pass.
+
+## Undocumented drift, documented (2026-12-31, from docs/API-AUDIT.md)
+
+Found in the public-surface audit as divergences with no prior entry — recorded here so the
+log is complete; fixes marked → are being landed by the surface-hardening pass.
+
+- 2026-12-31 — module tree flattened: `errors`/`grpc`/`interceptors`/`request_extensions`/
+  `schedules`/`worker`/`callback_based` modules collapsed into package-level namespaces
+  (Blood nests — restoration is a polish item, not forced by the language).
+- 2026-12-31 — `DataConverter`/`PayloadConverter`/`PayloadCodec`/`SerializationContext` seam
+  replaced by JSON-only free functions on `std.json`; makes `ClientOptions.data_converter` and
+  memo-codec paths structurally unreachable until a converter value type lands.
+- 2026-12-31 — failure structs expose public fields instead of ~50 accessor fns (shape
+  divergence; accessors being added).
+- 2026-12-31 — `WorkflowExecutionDescription` shipped 4/17 accessors + an invented
+  `history_length < 0` validation (being restored/removed).
+- 2026-12-31 — `UntypedWorkflow`/`UntypedSignal`/`UntypedQuery` placed in `temporalio.client`
+  (upstream: `temporalio_common`).
+- 2026-12-31 — `MemoField`, `MetadataEntry`/`BinaryMetadataEntry` and `RpcMetadata` public
+  fields: our shapes, not theirs.
+- 2026-12-31 — `ConnectionOptions` gained five fields not upstream (incl.
+  `allow_private_ips = true` DEFAULT — security-relevant deviation, deliberate for dev-server
+  h2c, must be called out in submission docs).
+- 2026-12-31 — `RetryOptions`: three items widened `pub(crate)`→`pub`;
+  `Connection::set_retry_options` renamed; `VERSION`/`client_name` header values hardcoded.
+- 2026-12-31 — `NexusOperationFailureError.operation_id` vs upstream `operation_token()`
+  (renaming).
