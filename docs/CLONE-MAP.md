@@ -185,3 +185,80 @@ start → `WorkflowExecutionStarted` → signal → `WorkflowExecutionSignaled` 
 - 2026-12-31 — Envelope blocker test marked: `packages/client/envelope_tests.blood` asserts what is
   configured (`with_envelope_limits` at the connection's 128 MiB caps, queue limits) and skips the
   >4 MiB end-to-end case with a reason pointing at this log.
+
+## Phase-2 step 1 — core skeleton, no machines (2026-12-31, `packages/core`)
+
+Shipped 6,473 LOC (4,172 src + 26 `package.blood` / 2,275 test) across `abstractions`,
+`worker_client`, `pollers`, `workflows`, `activities`, `worker` + 5 test files. `blood check` clean, `blood lint
+packages/core` exits 0 (1 advice note), 146 workspace tests pass (7 gated skips). **Live
+acceptance GREEN** against `temporal server start-dev` (h2c 127.0.0.1:7233): the first Blood worker
+on a real task queue — start a workflow with the Phase-1 client → the Blood worker polls and
+receives the real WFT → activation shape asserted → stub completion → `WorkflowTaskCompleted` in
+history → clean shutdown (all slots returned, both pollers joined).
+
+- 2026-12-31 — **Services, not `Arc<dyn Trait>`.** Their `Arc<dyn WorkerClient>`,
+  `Box<dyn Poller<T>>`, `Arc<dyn SlotSupplier>` and `Arc<ClosableMeteredPermitDealer>` all become
+  `shareable service`s: `SlotDealer`, `Shutdown`, `PollerCountObserver`, `ActiveCounter`,
+  `PollScaler`, `WorkflowTaskPollSource` / `ActivityTaskPollSource` (their `Poller<T>`:
+  `.Network` / `.Manual`), `WorkflowTaskPollBuffer` / `ActivityTaskPollBuffer` (their
+  `Poller<(T, permit)>`: `.Live` = `LongPollBuffer`, `.Permitted` = `MockPermittedPollBuffer`),
+  `Workflows`, `ActivityTaskManager`. Two Blood facts force this: no trait objects, and **any struct
+  holding a `Shared`/`Channel`/`Mutex`/`Sink` is linear**, so a value cannot be copied into a permit
+  or borrowed into a fork the way an `Arc` is cloned.
+- 2026-12-31 — **No `Drop`, so permits are plain data + an idempotent release.** Their
+  `OwnedMeteredSemPermit` returns its slot in `Drop`; a Blood permit is `{ kind, slot, info }` and
+  `SlotDealer.release(kind, slot)` frees the slot only if it is still held. `Worker.shutdown` waits
+  for every permit, so a leak surfaces as a shutdown timeout rather than a stuck worker.
+- 2026-12-31 — **`Worker` is configuration; the runtime is `provide` + `fork`.** Blood's concurrency
+  is structured (a `fork` lives in a `scope` and is joined on exit) and there is no detached spawn,
+  so a `Worker` cannot own a background poller. The subsystems are `provide`d layers and the pollers
+  are forked by the caller (`run_pollers`); `Worker.shutdown` is a plain function.
+- 2026-12-31 — **Measured: blood 0.0.28 cannot cancel an in-flight gRPC long poll.** Neither a
+  `race` sibling nor `with_timeout` interrupts the transport wait (the sibling's join hangs) — this
+  contradicts the `blood guide concurrency` claim that "`std.sys.Net`/`Unix` peer waits normally
+  stop too". Two consequences: (a) the shutdown signal is a `std.sync.Channel` rather than
+  `std.tasks.CancelToken` (`CancelToken.wait` is also not interrupted by a winning `race` arm, while
+  `Channel.recv` and `WaitFlag.wait_cancel` are); (b) **`ShutdownWorker` was added beyond §3's nine
+  RPCs**, because it is the only thing that makes shutdown prompt — the server completes in-flight
+  polls and the poller treats "empty response after shutdown" as their graceful-shutdown signal.
+  `RespondActivityTaskCanceled` was added for the same reason (`complete`'s `Cancelled` branch).
+- 2026-12-31 — **Sequential completion pages.** Their intermediate pages go out through
+  `buffer_unordered(MAX_CONCURRENT_WFT_COMPLETION_PAGES = 3)`; `std.tasks.all_n`'s callback takes no
+  captures, so pages are sent in order. Ordering is what the server requires (final page last);
+  only the burst width differs. Their `failed_page_cancels_other_inflight_pages` and
+  `cancelled_shutdown_does_not_interrupt_successful_completion` are therefore not ported.
+- 2026-12-31 — **One poller loop per task kind.** Their buffer spawns up to `target` concurrent poll
+  tasks and replenishes them; a dynamic poller count cannot be forked (no captures). `PollerBehavior`
+  and `PollScaler` are ported in full — including the autoscaling target arithmetic and both
+  `scaling_decision_updates_target` / `autoscale_down_on_timeout_respects_server_capability` tables —
+  so widening is a fork-count change at the call site.
+- 2026-12-31 — **Poll backoff deferred.** `TASK_POLL_BACKOFF`, `THROTTLE_POLL_BACKOFF` and
+  `PersistentPollErrorWarningState` are not ported; step 1 reports `(forward = true, backoff =
+  .None)` for every error, which is what their `PollerBehavior::SimpleMaximum` path already does.
+  The client's `CallControls.task_long_poll()` still applies the retry policy underneath. Deferred
+  tests: `autoscaler_applies_backoff_on_errors`, `transient_error_keeps_target`,
+  `persistent_poll_error_warning_uses_exponential_backoff_and_resets`.
+- 2026-12-31 — **Polling, not edge-triggered.** `SlotDealer.acquire` and `PollScaler.wait_until_allowed`
+  re-check every 10 ms through a cancellable `std.tasks.sleep` instead of awaiting a
+  `tokio::sync::watch` receiver; `SlotDealer` keeps their `unused_claimants` /
+  `extant_permits` / `max_permits` / `close_complete` accounting exactly (including the
+  `into_used` double-decrement trap their `Option<Arc<AtomicUsize>>` prevents).
+- 2026-12-31 — **`QueryResult::into_components` lives in `temporalio.core`** (their
+  `crates/protos/src/protos/mod.rs`); it moves to `temporalio.protos` when that package's
+  `sdk_helpers` glue lands.
+- 2026-12-31 — **No-op `MetricsContext`** (docs/core-evaluation.md §3 item 9): the dealer exposes
+  `extant` / `unused_claimants` / `used_slots` / `released_total` / `used_total`, which is what
+  `poll_reservation_cannot_overwrite_a_newer_activity_slot_sample` and
+  `poll_reservation_during_release_sees_the_returned_slot` assert on instead of in-memory gauges.
+- 2026-12-31 — **Deferred with their subsystems:** sticky queues (`pollers/sticky.rs`,
+  `StickyPollerShared`, `StickyTaskPoller`), Nexus, local activities, eager activities,
+  `ActivityHeartbeatManager` throttling, activity cancel delivery + local timeouts, worker
+  heartbeating / `record_worker_heartbeat`, `respond_legacy_query`, the tuner
+  (`tuner.rs`/`resource_based`/`fixed_size`/`slot_provider`), `PollRateLimiter`, `ManagedRun` / run
+  cache / eviction, replay, and the `WorkerConfig` fields that belong to them
+  (`nonsticky_to_sticky_poll_ratio`, heartbeat intervals, `max_worker_activities_per_second`,
+  `fetching_concurrency`, `plugins`, `storage_drivers`, `stream_runtimes`, …).
+- 2026-12-31 — **Phase-1 seam change required by step 1:** `temporalio.client.GrpcCaller` is now
+  `shareable service` (a fork can only reach shareable services), so `GrpcCaller.Scripted` takes an
+  owned `std.sync.Shared<std.sync.Mutex<Script>>` instead of a `view`; its 28 call sites pass
+  `state.share()`. All client tests still pass.

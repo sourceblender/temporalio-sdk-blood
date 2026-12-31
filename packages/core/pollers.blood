@@ -1,0 +1,1166 @@
+namespace temporalio.core
+
+// Pollers: the long-poll buffer, the poll scaler, and the activity task poller stream.
+//
+// Ported from temporalio/sdk-rust `crates/sdk-core/src/pollers/mod.rs` (`Poller`,
+// `TaskPollerStream`, `PermittedTqResp`, `ValidatableTask`, `new_activity_task_poller`) and
+// `crates/sdk-core/src/pollers/poll_buffer.rs` (`LongPollBuffer`, `PollScaler`,
+// `PollScalerReportHandle`, `PollerHeartbeatState`, `TaskPollerResult`,
+// `MockPermittedPollBuffer`, `WorkflowTaskOptions`, `ActivityTaskOptions`) @ 5aee6c9.
+//
+// Divergences (docs/CLONE-MAP.md, 2026-12-31):
+//
+// * **Services, not `Box<dyn Poller<T>>`.** Their `Poller<PollResult>` trait is boxed and
+//   `LongPollBuffer` / `MockPermittedPollBuffer` are two implementations of it. Blood has no trait
+//   objects, so each task type gets a *source* service (the raw poll: `.Network` or `.Manual`, their
+//   `mock_poller()`) and a *buffer* service (their `Poller<(T, permit)>`: `.Live` =
+//   `LongPollBuffer`, `.Permitted` = `MockPermittedPollBuffer`). The buffer layers' ops are the
+//   trait's `poll` / `notify_shutdown`.
+// * **`futures::Stream` → a struct with `next`.** Their `TaskPollerStream::into_stream` is an
+//   `stream::unfold`; the same state machine is `ActPollStream.next`, with `poller_was_shutdown`
+//   in a `std.sync.Shared<std.sync.Mutex<bool>>`.
+// * **`tokio::select! { biased; … }` → `race`.** The shutdown arm is first, matching `biased`. A
+//   `std.sync.Channel`-backed `Shutdown` is used rather than `std.tasks.CancelToken` because
+//   `CancelToken.wait` is not interrupted when a sibling `race` arm wins.
+// * **One poller loop per task kind.** Their buffer spawns up to `target` concurrent poll tasks and
+//   replenishes them; `std.tasks` fork callbacks take no captures, so a dynamic poller count cannot
+//   be forked. `PollerBehavior` and `PollScaler` are ported in full (including the autoscaling
+//   target arithmetic), so widening is a fork-count change at the call site — `Worker` runs one
+//   poller per kind in this slice.
+// * **Poll backoff deferred.** Their `PollScalerReportHandle` keeps two `backon` exponential
+//   backoffs (`TASK_POLL_BACKOFF`, `THROTTLE_POLL_BACKOFF`) plus
+//   `PersistentPollErrorWarningState`; step 1 reports `(forward = true, backoff = .None)` for every
+//   error, which is what their `PollerBehavior::SimpleMaximum` path already does. The client's
+//   `CallControls.task_long_poll()` still applies the retry policy underneath.
+// * **No sticky queue** (`max_cached_workflows = 0`), so `pollers/sticky.rs`,
+//   `StickyPollerShared`, `StickyTaskPoller` and `sticky_poller_behavior` are absent
+//   (docs/core-evaluation.md §3 item 3), and `WorkflowTaskOptions.wft_poller_shared` is `.None`.
+// * **`PollRateLimiter`** (`max_worker_acts_per_second`) is deferred with the tuner; `max_tps`
+//   (`TaskQueueMetadata`) is still sent on the activity poll request.
+
+/// How often a blocked `PollScaler.wait_until_allowed` re-checks the target.
+pub const SCALER_POLL_MS: u64 = 10u64
+
+/// How often the driver waits for lang's first `poll()` before re-checking (their `starter`
+/// broadcast).
+pub const STARTER_POLL_MS: u64 = 10u64
+
+/// Different strategies for task polling (their `PollerBehavior`).
+@derive(std.Eq, std.Show, Copy)
+pub enum PollerBehavior {
+    /// Will attempt to poll as long as a slot is available, up to the provided maximum. Cannot be
+    /// less than two for workflow tasks, or one for other tasks.
+    SimpleMaximum { maximum: u64 },
+    /// Will automatically scale the number of pollers based on feedback from the server. Still
+    /// requires a slot to be available before beginning polling.
+    Autoscaling {
+        /// At least this many poll calls will always be attempted (assuming slots are available).
+        /// Cannot be zero.
+        minimum: u64,
+        /// At most this many poll calls will ever be open at once. Must be >= `minimum`.
+        maximum: u64,
+        /// This many polls will be attempted initially before scaling kicks in. Must be between
+        /// `minimum` and `maximum`.
+        initial: u64,
+    },
+}
+
+/// Returns true if the behavior is using autoscaling (their `is_autoscaling`).
+pub fn PollerBehavior.is_autoscaling(b: PollerBehavior) -> bool {
+    match b {
+        .SimpleMaximum { .. } => false,
+        .Autoscaling { .. } => true,
+    }
+}
+
+/// The behavior's `(minimum, maximum, target)` (their `PollScaler::new`'s match).
+pub fn PollerBehavior.bounds(b: PollerBehavior) -> (u64, u64, u64) {
+    match b {
+        .SimpleMaximum { maximum } => (1u64, maximum, maximum),
+        .Autoscaling { minimum, maximum, initial } => (minimum, maximum, initial),
+    }
+}
+
+/// Validates the behavior (their `PollerBehavior::validate`).
+pub fn PollerBehavior.validate(b: PollerBehavior) -> () fails { PollerBehaviorError } {
+    match b {
+        .SimpleMaximum { maximum } => {
+            if maximum < 1u64 { fail .TooSmall { message: "SimpleMaximum poller behavior must be at least 1" } }
+        },
+        .Autoscaling { minimum, maximum, initial } => {
+            if minimum < 1u64 {
+                fail .TooSmall { message: "Autoscaling minimum poller behavior must be at least 1" }
+            }
+            if maximum < minimum {
+                fail .TooSmall { message: "Autoscaling maximum must be greater than or equal to minimum" }
+            }
+            if initial < minimum || initial > maximum {
+                fail .TooSmall { message: "Autoscaling initial must be between minimum and maximum" }
+            }
+        },
+    }
+}
+
+/// Why a `PollerBehavior` is invalid.
+pub enum PollerBehaviorError {
+    TooSmall { message: str },
+}
+
+/// Their `resolve_effective_behavior`: a configured behavior is used as-is; otherwise pollers
+/// enroll into autoscaling when the namespace advertises `poller_autoscaling_auto_enroll`, else
+/// `SimpleMaximum(5)`.
+pub fn resolve_effective_behavior(
+    configured: std.Option<PollerBehavior>,
+    capabilities: NamespaceCapabilities,
+) -> PollerBehavior {
+    match configured {
+        .Some(b) => b,
+        .None => {
+            if capabilities.poller_autoscaling_auto_enroll {
+                .Autoscaling { minimum: 1u64, maximum: 100u64, initial: 5u64 }
+            } else {
+                .SimpleMaximum { maximum: 5u64 }
+            }
+        },
+    }
+}
+
+/// The namespace capabilities a worker discovers at startup (their `NamespaceCapabilities`).
+///
+/// Their version resolves lazily from a `NamespaceDescriptionSource`; step 1 resolves it once from
+/// `describe_namespace` and holds the flags.
+@derive(Copy)
+pub struct NamespaceCapabilities {
+    /// True once a namespace description has been read (their `resolved`).
+    pub resolved: bool = false,
+    pub graceful_poll_shutdown: bool = false,
+    pub poller_autoscaling: bool = false,
+    pub poller_autoscaling_auto_enroll: bool = false,
+    pub worker_commands: bool = false,
+    pub workflow_task_completion_pagination: bool = false,
+    /// Their `workflow_task_completion_size_limit`.
+    pub workflow_task_completion_size_limit: std.Option<u64> = .None,
+}
+
+impl std.Default for NamespaceCapabilities {
+    fn default() -> Self {
+        NamespaceCapabilities {}
+    }
+}
+
+/// Their `NamespaceCapabilities::resolved`.
+pub fn NamespaceCapabilities.from_namespace_info(
+    info: temporal.api.r#namespace.v1.NamespaceInfo,
+) -> NamespaceCapabilities {
+    let caps: std.Option<temporal.api.r#namespace.v1.NamespaceInfo_Capabilities> = info.capabilities
+    let limits: std.Option<temporal.api.r#namespace.v1.NamespaceInfo_Limits> = info.limits
+    NamespaceCapabilities {
+        resolved: true,
+        graceful_poll_shutdown: match caps {
+            .Some(c) => c.worker_poll_complete_on_shutdown,
+            .None => false,
+        },
+        poller_autoscaling: match caps {
+            .Some(c) => c.poller_autoscaling,
+            .None => false,
+        },
+        poller_autoscaling_auto_enroll: match caps {
+            .Some(c) => c.poller_autoscaling_auto_enroll,
+            .None => false,
+        },
+        worker_commands: match caps {
+            .Some(c) => c.worker_commands,
+            .None => false,
+        },
+        workflow_task_completion_pagination: match caps {
+            .Some(c) => c.workflow_task_completion_pagination,
+            .None => false,
+        },
+        workflow_task_completion_size_limit: match limits {
+            .Some(l) => {
+                if l.workflow_task_completion_size_limit_error > 0i64 {
+                    .Some(l.workflow_task_completion_size_limit_error.to_u64())
+                } else {
+                    .None
+                }
+            },
+            .None => .None,
+        },
+    }
+}
+
+/// A poll response paired with the slot permit it was polled for (their `PermittedTqResp<T>`).
+pub struct PermittedWft {
+    pub resp: temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse,
+    pub permit: OwnedMeteredSemPermit,
+}
+
+/// The activity-task form of `PermittedTqResp`.
+pub struct PermittedAct {
+    pub resp: temporal.api.workflowservice.v1.PollActivityTaskQueueResponse,
+    pub permit: OwnedMeteredSemPermit,
+}
+
+/// Returns true if this is an empty poll response, i.e. a poll timeout (their
+/// `TaskPollerResult::is_empty` for a workflow task).
+pub fn is_empty_wft(resp: temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse) -> bool {
+    resp.task_token.len() == 0u64
+}
+
+/// Returns true if this is an empty poll response (their `TaskPollerResult::is_empty` for an
+/// activity task).
+pub fn is_empty_act(resp: temporal.api.workflowservice.v1.PollActivityTaskQueueResponse) -> bool {
+    resp.task_token.len() == 0u64
+}
+
+/// Validate an activity poll response (their `ValidatableTask for PollActivityTaskQueueResponse`).
+pub fn validate_act(resp: temporal.api.workflowservice.v1.PollActivityTaskQueueResponse) -> std.Option<str> {
+    if resp.task_token.len() == 0u64 { .Some("missing task token") } else { .None }
+}
+
+/// Validate a workflow-task poll response.
+///
+/// Their `ValidatableTask` is not implemented for `PollWorkflowTaskQueueResponse`: the workflow
+/// path validates through `protosext::ValidPollWFTQResponse::try_from`, which requires the task
+/// token, the execution, the workflow type, the task queue and a history. Those are the same field
+/// checks; step 3's `wft_extraction` builds `ValidPollWFTQResponse` from the validated response.
+pub fn validate_wft(resp: temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse) -> std.Option<str> {
+    if resp.task_token.len() == 0u64 { return .Some("missing task token") }
+    if resp.workflow_execution is .None { return .Some("missing workflow execution") }
+    if resp.workflow_type is .None { return .Some("missing workflow type") }
+    if resp.workflow_execution_task_queue is .None { return .Some("missing workflow execution task queue") }
+    if resp.history is .None { return .Some("missing history") }
+    .None
+}
+
+// ---------------------------------------------------------------------------------------------
+// The poll scaler (their `PollScaler` + `PollScalerReportHandle` + `PollerHeartbeatState`).
+// ---------------------------------------------------------------------------------------------
+
+/// The scaler's mutable state (their `PollScalerReportHandle`).
+pub struct PollScalerState {
+    pub behavior: PollerBehavior,
+    pub min: u64 = 1,
+    pub max: u64 = 1,
+    pub target: u64 = 1,
+    /// Polls currently in flight (their `active_tx` / `ActiveCounter`).
+    pub active: u64 = 0,
+    pub ever_saw_scaling_decision: bool = false,
+    pub ingested_this_period: u64 = 0,
+    pub ingested_last_period: u64 = 0,
+    pub scale_up_allowed: bool = true,
+    /// Their `capabilities.poller_autoscaling()`.
+    pub poller_autoscaling: bool = false,
+    /// Their `PollerHeartbeatStateInner::target`.
+    pub heartbeat_target: std.Option<i32> = .None,
+    /// Their `PollerHeartbeatStateInner::last_successful_poll_time`, as wall-clock nanoseconds.
+    pub last_successful_poll_ns: i64 = 0,
+}
+
+/// The poll scaler: manages the number of pollers based on the current load (their `PollScaler`).
+///
+/// It receives suggestions from the server about whether to scale up or down. It always respects
+/// scale-down decisions (until the number of pollers reaches the minimum), but may choose to ignore
+/// scale-up decisions if adding more pollers is not contributing to increased task throughput.
+pub shareable service PollScaler {
+    /// Their `wait_until_allowed` + `ActiveCounter::new`. Returns false when shutdown fired.
+    fn wait_until_allowed() -> bool;
+    /// Their `Drop for ActiveCounter`.
+    fn release_active();
+    /// Their `poll_result`, minus the deferred backoff: should this response be forwarded?
+    fn poll_result(empty: bool, delta: std.Option<i32>) -> bool;
+    /// Their `target_pollers`.
+    fn target_pollers() -> i32;
+    /// Their `ActiveCounter` reading.
+    fn active_pollers() -> u64;
+    /// The pool's maximum poller count.
+    fn max_pollers() -> u64;
+    /// Their 100 ms ingestor tick: decide whether scaling up is allowed for the next period.
+    fn ingestor_tick();
+    /// Their `PollerHeartbeatState::target`.
+    fn heartbeat_target() -> std.Option<i32>;
+    /// Their `PollerHeartbeatState::last_successful_poll_time`.
+    fn last_successful_poll_ns() -> i64;
+}
+
+priv fn free_scaler(move state: std.sync.Shared<std.sync.Mutex<PollScalerState>>) -> () {
+    std.sync.Shared.release_mutex(move state)
+}
+
+/// Apply one scaling decision to the target (their `change_target`).
+priv fn change_target(mut s: PollScalerState, add: bool, by: u64, divide: bool) -> bool {
+    let raw: u64 = if divide {
+        if by == 0u64 { s.target } else { s.target / by }
+    } else if add {
+        s.target + by
+    } else if s.target > by {
+        s.target - by
+    } else {
+        0u64
+    }
+    let clamped: u64 = if raw < s.min { s.min } else if raw > s.max { s.max } else { raw }
+    if clamped == s.target { return false }
+    s.target = clamped
+    true
+}
+
+/// The live scaler over one shared state cell.
+pub layer PollScaler.Fixed(move state: std.sync.Shared<std.sync.Mutex<PollScalerState>>): PollScaler
+    needs { Shutdown, PollerCountObserver, std.sys.Clock, std.tasks.Tasks } {
+    defer free_scaler(move state)
+
+    fn wait_until_allowed() -> bool {
+        loop {
+            if Shutdown.is_triggered() { return false }
+            let allowed: bool = std.sync.Shared.with_mutex(state, { mut s => {
+                if s.active < s.max && s.active < s.target {
+                    s.active = s.active + 1u64
+                    true
+                } else {
+                    false
+                }
+            } })
+            if allowed {
+                let now: u64 = std.sync.Shared.with_mutex(state, { s => { s.active } })
+                PollerCountObserver.on_active_pollers(now)
+                return true
+            }
+            let _slept: bool = try {
+                std.tasks.sleep(std.time.millis(SCALER_POLL_MS.to_i64()))?
+                true
+            } catch {
+                std.tasks.Cancelled { .. } => false,
+            }
+        }
+    }
+
+    fn release_active() -> () {
+        let now: u64 = std.sync.Shared.with_mutex(state, { mut s => {
+            if s.active > 0u64 { s.active = s.active - 1u64 }
+            s.active
+        } })
+        PollerCountObserver.on_active_pollers(now)
+    }
+
+    fn poll_result(empty: bool, delta: std.Option<i32>) -> bool {
+        std.sync.Shared.with_mutex(state, { mut s => {
+            s.last_successful_poll_ns = std.time.wall_ns()
+            // Their `PollerBehavior::SimpleMaximum(_)` short-circuit: no autoscaling.
+            if !PollerBehavior.is_autoscaling(s.behavior) { return true }
+            if !empty { s.ingested_this_period = s.ingested_this_period + 1u64 }
+            if delta is .Some(d) {
+                if d < 0i32 {
+                    let by: u64 = (0i32 - d).to_u64()
+                    let _ = change_target(mut s, false, by, false)
+                } else if d > 0i32 {
+                    // Only allow scale up if the last period increased the ingestion rate.
+                    if s.scale_up_allowed {
+                        let _ = change_target(mut s, true, d.to_u64(), false)
+                    }
+                }
+                s.ever_saw_scaling_decision = true
+            } else if (s.ever_saw_scaling_decision || s.poller_autoscaling) && empty {
+                let _ = change_target(mut s, false, 1u64, false)
+            }
+            s.heartbeat_target = .Some(s.target.to_i32())
+            true
+        } })
+    }
+
+    fn target_pollers() -> i32 {
+        std.sync.Shared.with_mutex(state, { s => { s.target.to_i32() } })
+    }
+
+    fn active_pollers() -> u64 {
+        std.sync.Shared.with_mutex(state, { s => { s.active } })
+    }
+
+    fn max_pollers() -> u64 {
+        std.sync.Shared.with_mutex(state, { s => { s.max } })
+    }
+
+    fn ingestor_tick() -> () {
+        let _ = std.sync.Shared.with_mutex(state, { mut s => {
+            let ingested = s.ingested_this_period
+            s.ingested_this_period = 0u64
+            let last = s.ingested_last_period
+            s.ingested_last_period = ingested
+            // Their `ingested >= (ingested_last as f64 * 1.1) as usize`.
+            s.scale_up_allowed = ingested.to_f64() >= last.to_f64() * 1.1
+        } })
+    }
+
+    fn heartbeat_target() -> std.Option<i32> {
+        std.sync.Shared.with_mutex(state, { s => { s.heartbeat_target } })
+    }
+
+    fn last_successful_poll_ns() -> i64 {
+        std.sync.Shared.with_mutex(state, { s => { s.last_successful_poll_ns } })
+    }
+}
+
+/// A scaler state for `behavior` (their `PollScaler::new`, which also seeds the heartbeat cell).
+pub fn new_poll_scaler_state(behavior: PollerBehavior, poller_autoscaling: bool) -> PollScalerState {
+    let (min, max, target) = PollerBehavior.bounds(behavior)
+    PollScalerState {
+        behavior: behavior,
+        min: min,
+        max: max,
+        target: target,
+        poller_autoscaling: poller_autoscaling,
+        // "Seed the cell so a pool that never changes target still reports one."
+        heartbeat_target: .Some(target.to_i32()),
+    }
+}
+
+/// Their 100 ms `ingestor_task`: run until shutdown, deciding each period whether scaling up is
+/// allowed. Fork this only for an autoscaling pool.
+pub fn run_poll_scaler_ingestor() -> () needs { PollScaler, Shutdown, std.tasks.Tasks } {
+    loop {
+        if Shutdown.is_triggered() { return }
+        let _slept: bool = try {
+            std.tasks.sleep(std.time.millis(100))?
+            true
+        } catch {
+            std.tasks.Cancelled { .. } => false,
+        }
+        PollScaler.ingestor_tick()
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Poll sources (their `Poller<T>` implementations that issue the RPC).
+// ---------------------------------------------------------------------------------------------
+
+/// What a scripted poll source answers with (their `mock_poller()` / `expect_poll().returning(…)`).
+pub enum ManualResp {
+    Workflow(temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse),
+    Activity(temporal.api.workflowservice.v1.PollActivityTaskQueueResponse),
+}
+
+/// One scripted answer.
+pub enum ManualStep {
+    /// `Some(Ok(task))`.
+    Ok { resp: ManualResp },
+    /// `Some(Err(status))`.
+    Err { status: grpc.Status },
+    /// `None` — the poller is dead, which terminates the stream.
+    Dead,
+}
+
+/// A scripted poll source's state: the steps, consumed in order with the last repeating, and how
+/// many polls it has seen.
+pub struct ManualPoller {
+    pub steps: std.Vec<ManualStep> = [],
+    pub calls: u64 = 0,
+    /// How long each scripted poll takes before answering, standing in for a long poll that has to
+    /// wait on the server.
+    pub delay_ms: u64 = 0,
+}
+
+/// How many times the scripted poller was polled (their `poll_count` / `call_count`).
+pub fn ManualPoller.calls(m: ManualPoller) -> u64 {
+    m.calls
+}
+
+/// The next scripted answer, consuming one step (the last step repeats once exhausted).
+pub fn ManualPoller.next(mut m: ManualPoller) -> std.Option<std.Result<ManualResp, grpc.Status>> {
+    m.calls = m.calls + 1u64
+    if m.steps.len() == 0u64 { return .None }
+    let last: u64 = m.steps.len() - 1u64
+    let idx: u64 = if m.calls - 1u64 > last { last } else { m.calls - 1u64 }
+    let step = m.steps[idx].clone()
+    match move step {
+        .Ok { resp } => .Some(.Ok(resp)),
+        .Err { status } => .Some(.Err(status)),
+        .Dead => .None,
+    }
+}
+
+priv fn free_manual(move state: std.sync.Shared<std.sync.Mutex<ManualPoller>>) -> () {
+    std.sync.Shared.release_mutex(move state)
+}
+
+/// The raw workflow-task poll (their `Poller<PollWorkflowTaskQueueResponse>`).
+pub shareable service WorkflowTaskPollSource {
+    /// Their `Poller::poll`. `.None` means the poller is dead.
+    fn poll() -> std.Option<std.Result<temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse, grpc.Status>>;
+    /// Their `Poller::notify_shutdown`.
+    fn notify_shutdown();
+}
+
+/// The raw activity-task poll (their `Poller<PollActivityTaskQueueResponse>`).
+pub shareable service ActivityTaskPollSource {
+    fn poll() -> std.Option<std.Result<temporal.api.workflowservice.v1.PollActivityTaskQueueResponse, grpc.Status>>;
+    fn notify_shutdown();
+}
+
+/// A poll source's configuration.
+///
+/// Their `PollOptions` carries a `no_retry: Option<NoRetryOnMatching>`, whose predicate is a
+/// function pointer — not `Shareable`, so a `shareable service` layer cannot hold it. Step 1
+/// defers `no_retry` with the autoscaling backoff it belongs to (it is only set for an autoscaling
+/// pool), so the source configuration is this plain struct and `PollOptions` is built per poll.
+pub struct PollSourceConfig {
+    pub task_queue: str,
+    pub timeout_override: std.Option<std.time.Duration> = .None,
+    pub target_pollers: std.Option<i32> = .None,
+    pub sticky_queue_name: std.Option<str> = .None,
+    /// Their `PollActivityOptions::max_tasks_per_sec`.
+    pub max_tasks_per_sec: std.Option<f64> = .None,
+}
+
+/// A poll source configuration for `task_queue`.
+pub fn PollSourceConfig.new(move task_queue: str) -> PollSourceConfig {
+    PollSourceConfig { task_queue: task_queue }
+}
+
+/// The live workflow-task poll source: one long-poll RPC through the worker's client.
+pub layer WorkflowTaskPollSource.Network(
+    move client: WorkerClient,
+    move config: PollSourceConfig,
+): WorkflowTaskPollSource
+    needs { temporalio.client.GrpcCaller, std.sys.Clock, std.sys.Random, Shutdown, PollScaler } {
+    fn poll() -> std.Option<std.Result<temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse, grpc.Status>> {
+        let poll_options = PollOptions {
+            task_queue: config.task_queue.clone(),
+            no_retry: .None,
+            timeout_override: config.timeout_override,
+            // Their `let target_pollers = Some(report_handle.target_pollers())`.
+            target_pollers: .Some(PollScaler.target_pollers()),
+        }
+        let wf_options = PollWorkflowOptions { sticky_queue_name: config.sticky_queue_name.clone() }
+        let out: std.Result<temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse, WorkerRpcError> = try {
+            WorkerClient.poll_workflow_task(client, move poll_options, move wf_options)?
+        }
+        match move out {
+            .Ok(resp) => .Some(.Ok(resp)),
+            .Err(e) => .Some(.Err(e.status)),
+        }
+    }
+
+    fn notify_shutdown() -> () {
+        Shutdown.trigger()
+    }
+}
+
+/// The live activity-task poll source: one long-poll RPC through the worker's client.
+pub layer ActivityTaskPollSource.Network(
+    move client: WorkerClient,
+    move config: PollSourceConfig,
+): ActivityTaskPollSource
+    needs { temporalio.client.GrpcCaller, std.sys.Clock, std.sys.Random, Shutdown, PollScaler } {
+    fn poll() -> std.Option<std.Result<temporal.api.workflowservice.v1.PollActivityTaskQueueResponse, grpc.Status>> {
+        let poll_options = PollOptions {
+            task_queue: config.task_queue.clone(),
+            no_retry: .None,
+            timeout_override: config.timeout_override,
+            target_pollers: .Some(PollScaler.target_pollers()),
+        }
+        let act_options = PollActivityOptions { max_tasks_per_sec: config.max_tasks_per_sec }
+        let out: std.Result<temporal.api.workflowservice.v1.PollActivityTaskQueueResponse, WorkerRpcError> = try {
+            WorkerClient.poll_activity_task(client, move poll_options, move act_options)?
+        }
+        match move out {
+            .Ok(resp) => .Some(.Ok(resp)),
+            .Err(e) => .Some(.Err(e.status)),
+        }
+    }
+
+    fn notify_shutdown() -> () {
+        Shutdown.trigger()
+    }
+}
+
+/// A scripted workflow-task poll source, for tests (their `mock_poller()`).
+pub layer WorkflowTaskPollSource.Manual(move state: std.sync.Shared<std.sync.Mutex<ManualPoller>>): WorkflowTaskPollSource
+    needs { std.tasks.Tasks } {
+    defer free_manual(move state)
+
+    fn poll() -> std.Option<std.Result<temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse, grpc.Status>> {
+        let got: std.Option<std.Result<ManualResp, grpc.Status>> =
+            std.sync.Shared.with_mutex(state, { mut m => { ManualPoller.next(mut m) } })
+        let delay: u64 = std.sync.Shared.with_mutex(state, { m => { m.delay_ms } })
+        if delay > 0u64 {
+            let _slept: bool = try {
+                std.tasks.sleep(std.time.millis(delay.to_i64()))?
+                true
+            } catch {
+                std.tasks.Cancelled { .. } => false,
+            }
+        }
+        match move got {
+            .None => .None,
+            .Some(.Err(status)) => .Some(.Err(status)),
+            .Some(.Ok(resp)) => match move resp {
+                .Workflow(r) => .Some(.Ok(r)),
+                .Activity(_) => .Some(.Err(grpc.Status.internal("scripted activity response on a workflow poller"))),
+            },
+        }
+    }
+
+    fn notify_shutdown() -> () {
+        let _ = state
+    }
+}
+
+/// A scripted activity-task poll source, for tests (their `mock_poller()`).
+pub layer ActivityTaskPollSource.Manual(move state: std.sync.Shared<std.sync.Mutex<ManualPoller>>): ActivityTaskPollSource
+    needs { std.tasks.Tasks } {
+    defer free_manual(move state)
+
+    fn poll() -> std.Option<std.Result<temporal.api.workflowservice.v1.PollActivityTaskQueueResponse, grpc.Status>> {
+        let got: std.Option<std.Result<ManualResp, grpc.Status>> =
+            std.sync.Shared.with_mutex(state, { mut m => { ManualPoller.next(mut m) } })
+        let delay: u64 = std.sync.Shared.with_mutex(state, { m => { m.delay_ms } })
+        if delay > 0u64 {
+            let _slept: bool = try {
+                std.tasks.sleep(std.time.millis(delay.to_i64()))?
+                true
+            } catch {
+                std.tasks.Cancelled { .. } => false,
+            }
+        }
+        match move got {
+            .None => .None,
+            .Some(.Err(status)) => .Some(.Err(status)),
+            .Some(.Ok(resp)) => match move resp {
+                .Activity(r) => .Some(.Ok(r)),
+                .Workflow(_) => .Some(.Err(grpc.Status.internal("scripted workflow response on an activity poller"))),
+            },
+        }
+    }
+
+    fn notify_shutdown() -> () {
+        let _ = state
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Poll buffers (their `Poller<(T, OwnedMeteredSemPermit<SK>)>`).
+// ---------------------------------------------------------------------------------------------
+
+/// The buffered workflow-task poll (their `LongPollBuffer<PollWorkflowTaskQueueResponse,
+/// WorkflowSlotKind>` as a `Poller`).
+pub shareable service WorkflowTaskPollBuffer {
+    /// Their `Poller::poll`: `.None` once the buffer is shut down and drained.
+    fn poll() -> std.Option<std.Result<PermittedWft, grpc.Status>>;
+    /// Their `Poller::notify_shutdown`.
+    fn notify_shutdown();
+    /// Their `did_start`: pollers do not poll until lang first asks for work.
+    fn started() -> bool;
+}
+
+/// The buffered activity-task poll.
+pub shareable service ActivityTaskPollBuffer {
+    fn poll() -> std.Option<std.Result<PermittedAct, grpc.Status>>;
+    fn notify_shutdown();
+    fn started() -> bool;
+}
+
+/// One buffer's shared state: the buffered polls (their `Mutex<UnboundedReceiver>`).
+pub struct WftBufferState {
+    pub channel: std.sync.Channel<std.Result<PermittedWft, grpc.Status>>,
+}
+
+/// The activity-task form of `WftBufferState`.
+pub struct ActBufferState {
+    pub channel: std.sync.Channel<std.Result<PermittedAct, grpc.Status>>,
+}
+
+/// The buffer's `did_start` cell.
+///
+/// Kept **outside** the channel's mutex on purpose: their `did_start` is an `AtomicBool`, and a
+/// `poll()` that blocks in `recv` holds the channel's lock — if `started()` had to take the same
+/// lock, the poller driver would deadlock against the very `poll()` that is waiting for it.
+pub struct StartedCell {
+    pub cell: std.sync.Shared<std.sync.Mutex<bool>>,
+}
+
+/// A cleared `did_start` cell.
+pub fn new_started_cell() -> StartedCell {
+    StartedCell { cell: std.sync.Shared.new_mutex(false) }
+}
+
+/// Has lang asked for work yet (their `did_start`)?
+pub fn StartedCell.get(c: StartedCell) -> bool {
+    std.sync.Shared.with_mutex(c.cell, { v => { v } })
+}
+
+/// Mark the buffer started (their `did_start.fetch_or(true)` + `starter.send(())`).
+pub fn StartedCell.set(c: StartedCell) -> () {
+    let _ = std.sync.Shared.with_mutex(c.cell, { mut v => { v = true } })
+}
+
+/// Free the cell.
+pub fn StartedCell.close(move c: StartedCell) -> () {
+    std.sync.Shared.release_mutex(move c.cell)
+}
+
+priv fn free_wft_buffer(move state: std.sync.Shared<std.sync.Mutex<WftBufferState>>) -> () {
+    std.sync.Shared.release_mutex_with(move state) { move s => std.sync.Channel.release(move s.channel) }
+}
+
+priv fn free_act_buffer(move state: std.sync.Shared<std.sync.Mutex<ActBufferState>>) -> () {
+    std.sync.Shared.release_mutex_with(move state) { move s => std.sync.Channel.release(move s.channel) }
+}
+
+/// The live workflow-task buffer: reads what `run_workflow_task_poller` buffered (their
+/// `LongPollBuffer::poll`, including the `Mutex<UnboundedReceiver>` that makes concurrent polls
+/// safe and the `did_start` / `starter` handshake).
+pub layer WorkflowTaskPollBuffer.Live(
+    move state: std.sync.Shared<std.sync.Mutex<WftBufferState>>,
+    move started: StartedCell,
+): WorkflowTaskPollBuffer
+    needs { Shutdown } {
+    defer free_wft_buffer(move state)
+    defer StartedCell.close(move started)
+
+    fn poll() -> std.Option<std.Result<PermittedWft, grpc.Status>> {
+        StartedCell.set(started)
+        std.sync.Shared.with_mutex(state, { s => {
+            let got: std.Result<std.Result<PermittedWft, grpc.Status>, std.sync.ChannelClosed> = try {
+                std.sync.Channel.recv(s.channel)?
+            }
+            match move got {
+                .Ok(item) => std.Option<std.Result<PermittedWft, grpc.Status>>.Some(item),
+                .Err(_) => std.Option<std.Result<PermittedWft, grpc.Status>>.None,
+            }
+        } })
+    }
+
+    fn notify_shutdown() -> () {
+        Shutdown.trigger()
+    }
+
+    fn started() -> bool {
+        StartedCell.get(started)
+    }
+}
+
+/// The live activity-task buffer.
+pub layer ActivityTaskPollBuffer.Live(
+    move state: std.sync.Shared<std.sync.Mutex<ActBufferState>>,
+    move started: StartedCell,
+): ActivityTaskPollBuffer
+    needs { Shutdown } {
+    defer free_act_buffer(move state)
+    defer StartedCell.close(move started)
+
+    fn poll() -> std.Option<std.Result<PermittedAct, grpc.Status>> {
+        StartedCell.set(started)
+        std.sync.Shared.with_mutex(state, { s => {
+            let got: std.Result<std.Result<PermittedAct, grpc.Status>, std.sync.ChannelClosed> = try {
+                std.sync.Channel.recv(s.channel)?
+            }
+            match move got {
+                .Ok(item) => std.Option<std.Result<PermittedAct, grpc.Status>>.Some(item),
+                .Err(_) => std.Option<std.Result<PermittedAct, grpc.Status>>.None,
+            }
+        } })
+    }
+
+    fn notify_shutdown() -> () {
+        Shutdown.trigger()
+    }
+
+    fn started() -> bool {
+        StartedCell.get(started)
+    }
+}
+
+/// Their `MockPermittedPollBuffer`: acquire a slot, then delegate to the inner poller.
+pub layer WorkflowTaskPollBuffer.Permitted: WorkflowTaskPollBuffer
+    needs { WorkflowTaskPollSource, SlotDealer, Shutdown, std.tasks.Tasks } {
+    fn poll() -> std.Option<std.Result<PermittedWft, grpc.Status>> {
+        let .Some(slot) = SlotDealer.acquire(.Workflow) else { return .None }
+        let permit = OwnedMeteredSemPermit { kind: .Workflow, slot: slot }
+        let inner = WorkflowTaskPollSource.poll()
+        match move inner {
+            .None => {
+                OwnedMeteredSemPermit.release(move permit)
+                .None
+            },
+            .Some(.Err(status)) => {
+                OwnedMeteredSemPermit.release(move permit)
+                .Some(.Err(status))
+            },
+            .Some(.Ok(resp)) => .Some(.Ok(PermittedWft { resp: resp, permit: permit })),
+        }
+    }
+
+    fn notify_shutdown() -> () {
+        WorkflowTaskPollSource.notify_shutdown()
+    }
+
+    fn started() -> bool {
+        true
+    }
+}
+
+/// The activity-task form of `MockPermittedPollBuffer`.
+pub layer ActivityTaskPollBuffer.Permitted: ActivityTaskPollBuffer
+    needs { ActivityTaskPollSource, SlotDealer, Shutdown, std.tasks.Tasks } {
+    fn poll() -> std.Option<std.Result<PermittedAct, grpc.Status>> {
+        let .Some(slot) = SlotDealer.acquire(.Activity) else { return .None }
+        let permit = OwnedMeteredSemPermit { kind: .Activity, slot: slot }
+        let inner = ActivityTaskPollSource.poll()
+        match move inner {
+            .None => {
+                OwnedMeteredSemPermit.release(move permit)
+                .None
+            },
+            .Some(.Err(status)) => {
+                OwnedMeteredSemPermit.release(move permit)
+                .Some(.Err(status))
+            },
+            .Some(.Ok(resp)) => .Some(.Ok(PermittedAct { resp: resp, permit: permit })),
+        }
+    }
+
+    fn notify_shutdown() -> () {
+        ActivityTaskPollSource.notify_shutdown()
+    }
+
+    fn started() -> bool {
+        true
+    }
+}
+
+/// The two ways a poll can end when it is raced against shutdown.
+pub enum PollRace<T> {
+    Polled { result: T },
+    Shutdown,
+}
+
+/// One iteration of the workflow-task poller loop. Returns false when the loop must stop (their
+/// `poller_task`'s `break` / `return`).
+fn wft_poll_step(
+    sink: std.sync.Sink<std.Result<PermittedWft, grpc.Status>>,
+    graceful: bool,
+) -> bool
+    needs {
+        WorkflowTaskPollSource,
+        SlotDealer,
+        Shutdown,
+        PollScaler,
+        std.tasks.Tasks,
+    } {
+    if Shutdown.is_triggered() { return false }
+    let .Some(slot) = SlotDealer.acquire(.Workflow) else { return false }
+    let permit = OwnedMeteredSemPermit { kind: .Workflow, slot: slot }
+    if !PollScaler.wait_until_allowed() {
+        OwnedMeteredSemPermit.release(move permit)
+        return false
+    }
+    if Shutdown.is_triggered() {
+        OwnedMeteredSemPermit.release(move permit)
+        PollScaler.release_active()
+        return false
+    }
+
+    let result: std.Option<std.Result<temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse, grpc.Status>> =
+        if graceful {
+            WorkflowTaskPollSource.poll()
+        } else {
+            let outcome: PollRace<std.Option<std.Result<temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse, grpc.Status>>> = race {
+                { PollRace.Polled { result: WorkflowTaskPollSource.poll() } },
+                { Shutdown.wait(); PollRace.Shutdown },
+            }
+            match move outcome {
+                .Shutdown => {
+                    OwnedMeteredSemPermit.release(move permit)
+                    PollScaler.release_active()
+                    return false
+                },
+                .Polled { result } => result,
+            }
+        }
+
+    // Their `TaskPollerStream`: an empty response *after* shutdown is the graceful shutdown
+    // signal, not a poll timeout — the server completed the poll because of `ShutdownWorker`.
+    let empty_after_shutdown: bool = match result {
+        .Some(.Ok(resp)) => is_empty_wft(resp) && Shutdown.is_triggered(),
+        _ => false,
+    }
+    let forward: bool = match result {
+        .None => false,
+        .Some(.Err(_)) => true,
+        .Some(.Ok(resp)) => !empty_after_shutdown && PollScaler.poll_result(
+            is_empty_wft(resp),
+            match resp.poller_scaling_decision {
+                .None => .None,
+                .Some(d) => .Some(d.poll_request_delta_suggestion),
+            },
+        ),
+    }
+    PollScaler.release_active()
+
+    match move result {
+        .None => {
+            OwnedMeteredSemPermit.release(move permit)
+            false
+        },
+        .Some(.Err(status)) => {
+            OwnedMeteredSemPermit.release(move permit)
+            if forward { let _ = std.sync.Sink.send(sink, .Err(status)) }
+            true
+        },
+        .Some(.Ok(resp)) => {
+            if forward {
+                let _ = std.sync.Sink.send(sink, .Ok(PermittedWft { resp: resp, permit: permit }))
+                true
+            } else {
+                OwnedMeteredSemPermit.release(move permit)
+                // A poll timeout before shutdown just loops; after shutdown it ends the poller.
+                !empty_after_shutdown
+            }
+        },
+    }
+}
+
+/// Run one workflow-task poller loop until shutdown (their `LongPollBuffer::new`'s `poller_task`,
+/// with one poll in flight at a time).
+///
+/// `graceful` is their `capabilities.graceful_poll_shutdown()`: when true an in-flight poll
+/// survives shutdown so the server can complete it; when false shutdown interrupts it. The sink is
+/// closed on exit, which is their `drop(tx)` — that is what makes a drained buffer answer `.None`.
+pub fn run_workflow_task_poller(
+    sink: std.sync.Sink<std.Result<PermittedWft, grpc.Status>>,
+    graceful: bool,
+) -> ()
+    needs {
+        WorkflowTaskPollSource,
+        WorkflowTaskPollBuffer,
+        SlotDealer,
+        Shutdown,
+        PollScaler,
+        std.tasks.Tasks,
+    } {
+    // Their `starter` broadcast: pollers do not start until lang first asks for work.
+    while !WorkflowTaskPollBuffer.started() {
+        if Shutdown.is_triggered() {
+            std.sync.Sink.close(sink)
+            return
+        }
+        let _slept: bool = try {
+            std.tasks.sleep(std.time.millis(STARTER_POLL_MS.to_i64()))?
+            true
+        } catch {
+            std.tasks.Cancelled { .. } => false,
+        }
+    }
+    let keep: bool = true
+    while keep {
+        keep = wft_poll_step(sink, graceful)
+    }
+    std.sync.Sink.close(sink)
+}
+
+/// One iteration of the activity-task poller loop. Returns false when the loop must stop.
+fn act_poll_step(
+    sink: std.sync.Sink<std.Result<PermittedAct, grpc.Status>>,
+    graceful: bool,
+) -> bool
+    needs {
+        ActivityTaskPollSource,
+        SlotDealer,
+        Shutdown,
+        PollScaler,
+        std.tasks.Tasks,
+    } {
+    if Shutdown.is_triggered() { return false }
+    let .Some(slot) = SlotDealer.acquire(.Activity) else { return false }
+    let permit = OwnedMeteredSemPermit { kind: .Activity, slot: slot }
+    if !PollScaler.wait_until_allowed() {
+        OwnedMeteredSemPermit.release(move permit)
+        return false
+    }
+    if Shutdown.is_triggered() {
+        OwnedMeteredSemPermit.release(move permit)
+        PollScaler.release_active()
+        return false
+    }
+
+    let result: std.Option<std.Result<temporal.api.workflowservice.v1.PollActivityTaskQueueResponse, grpc.Status>> =
+        if graceful {
+            ActivityTaskPollSource.poll()
+        } else {
+            let outcome: PollRace<std.Option<std.Result<temporal.api.workflowservice.v1.PollActivityTaskQueueResponse, grpc.Status>>> = race {
+                { PollRace.Polled { result: ActivityTaskPollSource.poll() } },
+                { Shutdown.wait(); PollRace.Shutdown },
+            }
+            match move outcome {
+                .Shutdown => {
+                    OwnedMeteredSemPermit.release(move permit)
+                    PollScaler.release_active()
+                    return false
+                },
+                .Polled { result } => result,
+            }
+        }
+
+    let empty_after_shutdown: bool = match result {
+        .Some(.Ok(resp)) => is_empty_act(resp) && Shutdown.is_triggered(),
+        _ => false,
+    }
+    let forward: bool = match result {
+        .None => false,
+        .Some(.Err(_)) => true,
+        .Some(.Ok(resp)) => !empty_after_shutdown && PollScaler.poll_result(
+            is_empty_act(resp),
+            match resp.poller_scaling_decision {
+                .None => .None,
+                .Some(d) => .Some(d.poll_request_delta_suggestion),
+            },
+        ),
+    }
+    PollScaler.release_active()
+
+    match move result {
+        .None => {
+            OwnedMeteredSemPermit.release(move permit)
+            false
+        },
+        .Some(.Err(status)) => {
+            OwnedMeteredSemPermit.release(move permit)
+            if forward { let _ = std.sync.Sink.send(sink, .Err(status)) }
+            true
+        },
+        .Some(.Ok(resp)) => {
+            if forward {
+                let _ = std.sync.Sink.send(sink, .Ok(PermittedAct { resp: resp, permit: permit }))
+                true
+            } else {
+                OwnedMeteredSemPermit.release(move permit)
+                !empty_after_shutdown
+            }
+        },
+    }
+}
+
+/// Run one activity-task poller loop until shutdown.
+pub fn run_activity_task_poller(
+    sink: std.sync.Sink<std.Result<PermittedAct, grpc.Status>>,
+    graceful: bool,
+) -> ()
+    needs {
+        ActivityTaskPollSource,
+        ActivityTaskPollBuffer,
+        SlotDealer,
+        Shutdown,
+        PollScaler,
+        std.tasks.Tasks,
+    } {
+    while !ActivityTaskPollBuffer.started() {
+        if Shutdown.is_triggered() {
+            std.sync.Sink.close(sink)
+            return
+        }
+        let _slept: bool = try {
+            std.tasks.sleep(std.time.millis(STARTER_POLL_MS.to_i64()))?
+            true
+        } catch {
+            std.tasks.Cancelled { .. } => false,
+        }
+    }
+    let keep: bool = true
+    while keep {
+        keep = act_poll_step(sink, graceful)
+    }
+    std.sync.Sink.close(sink)
+}
+
+// ---------------------------------------------------------------------------------------------
+// The activity task poller stream (their `TaskPollerStream` + `new_activity_task_poller`).
+// ---------------------------------------------------------------------------------------------
+
+/// The activity task poller stream (their `TaskPollerStream<P, PollActivityTaskQueueResponse>`).
+pub struct ActPollStream {
+    /// Their `poller_was_shutdown`.
+    pub was_shutdown: std.sync.Shared<std.sync.Mutex<bool>>,
+}
+
+priv fn free_stream(move state: std.sync.Shared<std.sync.Mutex<bool>>) -> () {
+    std.sync.Shared.release_mutex(move state)
+}
+
+/// Build an activity task poller stream (their `new_activity_task_poller`).
+pub fn new_activity_task_poller() -> ActPollStream {
+    ActPollStream { was_shutdown: std.sync.Shared.new_mutex(false) }
+}
+
+/// Release a stream's state.
+pub fn ActPollStream.close(move s: ActPollStream) -> () {
+    free_stream(move s.was_shutdown)
+}
+
+/// Has this stream already told its poller to shut down?
+pub fn ActPollStream.was_shutdown(s: ActPollStream) -> bool {
+    std.sync.Shared.with_mutex(s.was_shutdown, { v => { v } })
+}
+
+/// One poll, skipping empty responses until a real task arrives (their inner `loop`).
+fn ActPollStream.poll_once(s: ActPollStream) -> std.Option<std.Result<PermittedAct, grpc.Status>>
+    needs { ActivityTaskPollBuffer, SlotDealer } {
+    loop {
+        let got = ActivityTaskPollBuffer.poll()
+        match move got {
+            // If the poller returns `None`, it's dead, thus we also return `None` to terminate
+            // this stream.
+            .None => return .None,
+            .Some(.Err(status)) => return .Some(.Err(status)),
+            .Some(.Ok(item)) => {
+                if is_empty_act(item.resp) {
+                    if ActPollStream.was_shutdown(s) {
+                        // Server sent an empty response after we initiated shutdown — this is the
+                        // graceful shutdown signal. Their `permit` is dropped here, which releases
+                        // the slot; Blood has no `Drop`, so it is explicit.
+                        OwnedMeteredSemPermit.release(move item.permit)
+                        return .None
+                    }
+                    // We get the default proto in the event that the long poll times out.
+                    // Their `(state.metrics_no_task)(&state.metrics)` is a no-op in step 1.
+                    continue
+                }
+                if validate_act(item.resp) is .Some(message) {
+                    // Their `warn!("Received invalid {} task …")` then
+                    // `tonic::Status::invalid_argument`; the permit is dropped on that path too.
+                    OwnedMeteredSemPermit.release(move item.permit)
+                    return .Some(.Err(grpc.Status.invalid_argument(message)))
+                }
+                return .Some(.Ok(item))
+            },
+        }
+    }
+}
+
+/// The next item from the stream, or `.None` once it has terminated (their
+/// `TaskPollerStream::into_stream`'s `stream::unfold` step).
+pub fn ActPollStream.next(s: ActPollStream) -> std.Option<std.Result<PermittedAct, grpc.Status>>
+    needs { ActivityTaskPollBuffer, Shutdown, SlotDealer, std.tasks.Tasks } {
+    loop {
+        // Their `if state.poller_was_shutdown { return poll.await.map(|res| (res, state)) }`.
+        if ActPollStream.was_shutdown(s) {
+            return ActPollStream.poll_once(s)
+        }
+        // Their `select! { biased; _ = shutdown_token.cancelled() => { notify_shutdown; … } }`.
+        if Shutdown.is_triggered() {
+            ActivityTaskPollBuffer.notify_shutdown()
+            let _ = std.sync.Shared.with_mutex(s.was_shutdown, { mut v => { v = true } })
+            continue
+        }
+        let outcome: PollRace<std.Option<std.Result<PermittedAct, grpc.Status>>> = race {
+            { PollRace.Polled { result: ActPollStream.poll_once(s) } },
+            { Shutdown.wait(); PollRace.Shutdown },
+        }
+        match move outcome {
+            .Polled { result } => return result,
+            .Shutdown => {
+                ActivityTaskPollBuffer.notify_shutdown()
+                let _ = std.sync.Shared.with_mutex(s.was_shutdown, { mut v => { v = true } })
+                continue
+            },
+        }
+    }
+}

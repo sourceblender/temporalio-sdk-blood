@@ -1,0 +1,263 @@
+namespace temporalio.core
+
+// Slot-accounting tests.
+//
+// Parity oracle: temporalio/sdk-rust `crates/sdk-core/src/abstractions.rs` tests @ 5aee6c9 —
+// `captures_slot_supplier_kind`, `closable_semaphore_permit_drop_returns_permit`,
+// `closable_semaphore_permit_drop_after_close_resolves_close_complete`,
+// `closable_semaphore_close_complete_ready_if_unused`,
+// `closable_semaphore_does_not_hand_out_permits_after_closed`, `respects_max_extant_permits`,
+// `poll_reservation_cannot_overwrite_a_newer_activity_slot_sample` and
+// `poll_reservation_during_release_sees_the_returned_slot`.
+//
+// Their `advance_fut!` (poll a future once to prove it is pending) becomes a fork under
+// `std.tasks.PoolTasks` that must still be unfinished when the assertion runs; their in-memory
+// `TemporalMeter` gauges become the dealer's counters, because step 1 ships a no-op
+// `MetricsContext` (docs/core-evaluation.md §3 item 9).
+
+fn ad_sleep_ms(ms: u64) -> () needs { std.tasks.Tasks } {
+    let _slept: bool = try {
+        std.tasks.sleep(std.time.millis(ms.to_i64()))?
+        true
+    } catch {
+        std.tasks.Cancelled { .. } => false,
+    }
+}
+
+fn ad_counters(wft: u64, act: u64) -> std.sync.Shared<std.sync.Mutex<DealerCounters>> {
+    std.sync.Shared.new_mutex(dealer_counters(wft, act))
+}
+
+fn ad_permit(kind: SlotKind) -> OwnedMeteredSemPermit needs { SlotDealer } {
+    let slot = SlotDealer.try_acquire(kind)
+    let .Some(s) = slot else {
+        // Only reached when a test miscounts; `assert false` keeps the signature total.
+        assert false
+        return OwnedMeteredSemPermit { kind: kind, slot: 0u64 }
+    }
+    OwnedMeteredSemPermit { kind: kind, slot: s }
+}
+
+test "captures_slot_supplier_kind" {
+    provide { std.tasks.PoolTasks } {
+        let counters = ad_counters(1u64, 1u64)
+        defer std.sync.Shared.release_mutex(move counters)
+        provide {
+            Shutdown.Source(new_shutdown_state(), new_shutdown_wake()),
+            SlotDealer.Fixed(counters.share()),
+            PollerCountObserver.None,
+        } {
+            assert SlotDealer.supplier_kind() == .Fixed
+            assert SlotSupplierKind.label(SlotDealer.supplier_kind()) == "Fixed"
+        }
+    }
+}
+
+test "closable_semaphore_permit_drop_returns_permit" {
+    provide { std.tasks.PoolTasks } {
+        let counters = ad_counters(2u64, 2u64)
+        defer std.sync.Shared.release_mutex(move counters)
+        provide {
+            Shutdown.Source(new_shutdown_state(), new_shutdown_wake()),
+            SlotDealer.Fixed(counters.share()),
+            PollerCountObserver.None,
+        } {
+            // Their `WorkflowSlotKind` dealer with 2 slots.
+            assert SlotDealer.extant(.Workflow) == 0u64
+            let perm = ad_permit(.Workflow)
+            assert SlotDealer.extant(.Workflow) == 1u64
+            assert SlotDealer.outstanding(.Workflow) == 1u64
+            OwnedMeteredSemPermit.release(move perm)
+            assert SlotDealer.extant(.Workflow) == 0u64
+            assert SlotDealer.outstanding(.Workflow) == 0u64
+            assert SlotDealer.available(.Workflow) == 2u64
+        }
+    }
+}
+
+test "closable_semaphore_permit_drop_after_close_resolves_close_complete" {
+    provide { std.tasks.PoolTasks } {
+        let counters = ad_counters(2u64, 2u64)
+        defer std.sync.Shared.release_mutex(move counters)
+        provide {
+            Shutdown.Source(new_shutdown_state(), new_shutdown_wake()),
+            SlotDealer.Fixed(counters.share()),
+            PollerCountObserver.None,
+        } {
+            let perm = ad_permit(.Workflow)
+            SlotDealer.close(.Workflow)
+            assert !SlotDealer.close_complete(.Workflow)
+            OwnedMeteredSemPermit.release(move perm)
+            // Their `sem.close_complete().await` returns once the last permit is back.
+            assert SlotDealer.close_complete(.Workflow)
+        }
+    }
+}
+
+test "closable_semaphore_close_complete_ready_if_unused" {
+    provide { std.tasks.PoolTasks } {
+        let counters = ad_counters(2u64, 2u64)
+        defer std.sync.Shared.release_mutex(move counters)
+        provide {
+            Shutdown.Source(new_shutdown_state(), new_shutdown_wake()),
+            SlotDealer.Fixed(counters.share()),
+            PollerCountObserver.None,
+        } {
+            SlotDealer.close(.Workflow)
+            assert SlotDealer.close_complete(.Workflow)
+        }
+    }
+}
+
+test "closable_semaphore_does_not_hand_out_permits_after_closed" {
+    provide { std.tasks.PoolTasks } {
+        let counters = ad_counters(2u64, 2u64)
+        defer std.sync.Shared.release_mutex(move counters)
+        provide {
+            Shutdown.Source(new_shutdown_state(), new_shutdown_wake()),
+            SlotDealer.Fixed(counters.share()),
+            PollerCountObserver.None,
+        } {
+            SlotDealer.close(.Workflow)
+            assert SlotDealer.try_acquire(.Workflow) is .None
+        }
+    }
+}
+
+test "respects_max_extant_permits" {
+    provide { std.tasks.PoolTasks } {
+        let counters = ad_counters(2u64, 2u64)
+        defer std.sync.Shared.release_mutex(move counters)
+        provide {
+            Shutdown.Source(new_shutdown_state(), new_shutdown_wake()),
+            SlotDealer.Fixed(counters.share()),
+            PollerCountObserver.None,
+        } {
+            SlotDealer.set_max_permits(.Workflow, .Some(1u64))
+            let perm = ad_permit(.Workflow)
+            // At the cap: `try_acquire_owned` fails even though a slot is free.
+            assert SlotDealer.try_acquire(.Workflow) is .None
+            assert SlotDealer.available(.Workflow) == 1u64
+
+            // Their `advance_fut!(acquire_fut)` proves the acquire is pending.
+            scope {
+                let acquired = fork { SlotDealer.acquire(.Workflow) }
+                ad_sleep_ms(50u64)
+                assert !std.tasks.Task.is_finished(acquired)
+                OwnedMeteredSemPermit.release(move perm)
+                let got = std.tasks.Task.join_ok(move acquired)
+                assert got is .Some(_)
+            }
+            assert SlotDealer.extant(.Workflow) == 1u64
+        }
+    }
+}
+
+test "poll_reservation_cannot_overwrite_a_newer_activity_slot_sample" {
+    provide { std.tasks.PoolTasks } {
+        let counters = ad_counters(2u64, 2u64)
+        defer std.sync.Shared.release_mutex(move counters)
+        provide {
+            Shutdown.Source(new_shutdown_state(), new_shutdown_wake()),
+            SlotDealer.Fixed(counters.share()),
+            PollerCountObserver.None,
+        } {
+            // Their `ReentrantSlotSupplier` makes a poll reservation land *while* the activity
+            // claims its slot, so an older sample must not overwrite the newer one. Without
+            // gauges the observable invariant is the counter pair: the reservation is an unused
+            // claimant, the claimed slot is used, and neither hides the other.
+            let activity = ad_permit(.Activity)
+            let idle_poll = ad_permit(.Activity)
+            let used = OwnedMeteredSemPermit.into_used(
+                move activity,
+                .Activity(ActivitySlotInfo { activity_type: "act" }),
+            )
+            assert SlotDealer.extant(.Activity) == 2u64
+            assert SlotDealer.unused_claimants(.Activity) == 1u64
+            // Their `assert_eq!(activity_slots(&gauges), (1, 1))`: one used, one still available
+            // to the user (the idle poll's slot is reserved but not used).
+            assert SlotDealer.used_slots(.Activity) == 1u64
+            assert SlotDealer.unused(.Activity) == 1u64
+            UsedMeteredSemPermit.release(move used)
+            OwnedMeteredSemPermit.release(move idle_poll)
+            assert SlotDealer.used_slots(.Activity) == 0u64
+            assert SlotDealer.available(.Activity) == 2u64
+        }
+    }
+}
+
+test "poll_reservation_during_release_sees_the_returned_slot" {
+    provide { std.tasks.PoolTasks } {
+        let counters = ad_counters(2u64, 2u64)
+        defer std.sync.Shared.release_mutex(move counters)
+        provide {
+            Shutdown.Source(new_shutdown_state(), new_shutdown_wake()),
+            SlotDealer.Fixed(counters.share()),
+            PollerCountObserver.None,
+        } {
+            // Their `ReserveBeforeReturn` reserves a poll slot from inside the release path, and
+            // the assertion is that the reservation sees the slot the release just returned
+            // (`assert_eq!(activity_slots(&gauges), (0, 2))`). Here the equivalent is that a
+            // release frees capacity before the next acquisition looks at it.
+            let activity = ad_permit(.Activity)
+            let used = OwnedMeteredSemPermit.into_used(
+                move activity,
+                .Activity(ActivitySlotInfo { activity_type: "act" }),
+            )
+            assert SlotDealer.available(.Activity) == 1u64
+            UsedMeteredSemPermit.release(move used)
+            assert SlotDealer.available(.Activity) == 2u64
+            let idle_poll = ad_permit(.Activity)
+            assert SlotDealer.used_slots(.Activity) == 0u64
+            assert SlotDealer.available(.Activity) == 1u64
+            OwnedMeteredSemPermit.release(move idle_poll)
+        }
+    }
+}
+
+test "release is idempotent, so a double free cannot inflate capacity" {
+    provide { std.tasks.PoolTasks } {
+        let counters = ad_counters(1u64, 1u64)
+        defer std.sync.Shared.release_mutex(move counters)
+        provide {
+            Shutdown.Source(new_shutdown_state(), new_shutdown_wake()),
+            SlotDealer.Fixed(counters.share()),
+            PollerCountObserver.None,
+        } {
+            let perm = ad_permit(.Workflow)
+            assert SlotDealer.is_held(.Workflow, perm.slot)
+            OwnedMeteredSemPermit.release(move perm)
+            assert SlotDealer.available(.Workflow) == 1u64
+            assert SlotDealer.released_total(.Workflow) == 1u64
+            // A second release of the same slot is a no-op: their `Drop` cannot run twice, so
+            // the only way to get here is a Blood caller that releases explicitly.
+            let again = SlotDealer.release(.Workflow, 0u64)
+            assert !again
+            assert SlotDealer.available(.Workflow) == 1u64
+            assert SlotDealer.released_total(.Workflow) == 1u64
+        }
+    }
+}
+
+test "acquire unblocks when the shutdown signal fires" {
+    provide { std.tasks.PoolTasks } {
+        let counters = ad_counters(1u64, 1u64)
+        defer std.sync.Shared.release_mutex(move counters)
+        provide {
+            Shutdown.Source(new_shutdown_state(), new_shutdown_wake()),
+            SlotDealer.Fixed(counters.share()),
+            PollerCountObserver.None,
+        } {
+            let held = ad_permit(.Workflow)
+            scope {
+                let waiting = fork { SlotDealer.acquire(.Workflow) }
+                ad_sleep_ms(30u64)
+                assert !std.tasks.Task.is_finished(waiting)
+                Shutdown.trigger()
+                let got = std.tasks.Task.join_ok(move waiting)
+                assert got is .None
+            }
+            OwnedMeteredSemPermit.release(move held)
+        }
+    }
+}

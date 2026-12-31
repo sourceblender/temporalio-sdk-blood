@@ -1,0 +1,1028 @@
+namespace temporalio.core
+
+// The worker's view of the Temporal service: the nine worker RPCs, and the paginated workflow-task
+// completion.
+//
+// Ported from temporalio/sdk-rust `crates/sdk-core/src/worker/client.rs` @ 5aee6c9 —
+// `WorkerClient` (the trait), `WorkerClientBag` (its live implementation), `PollOptions`,
+// `PollWorkflowOptions`, `PollActivityOptions`, `TaskInfo`, `WorkflowTaskCompletion`,
+// `paginate_wft_completion`, `WftCompletionPages`, `is_workflow_task_completion_buffer_lost`,
+// `wft_completion_page_request`, `MAX_WFT_COMPLETION_PAGE_SIZE`,
+// `MAX_CONCURRENT_WFT_COMPLETION_PAGES`, `WFT_COMPLETION_PAGE_RESEND_BACKOFF`,
+// `REQUEST_TOO_LARGE_KEY` — plus `QueryResult::into_components` from
+// `crates/protos/src/protos/mod.rs`.
+//
+// Divergences (docs/CLONE-MAP.md, 2026-12-31):
+//
+// * **A value, not a trait.** Their `WorkerClient` is a 16-method trait behind `Arc<dyn …>`, with
+//   a `mockall` mock as the test seam. Blood has no trait objects; the live bag is a plain struct
+//   and the test seam is the client's `GrpcCaller` service (`GrpcCaller.Scripted`), which is
+//   exactly what their `CallbackBasedGrpcService` override already was for the client slice.
+// * **Nine RPCs, not sixteen.** docs/core-evaluation.md §3 item 2. Deferred with their subsystems:
+//   `poll_nexus_task`, `complete_nexus_task`, `fail_nexus_task`, `respond_legacy_query`,
+//   `cancel_activity_task`, `shutdown_worker` and `record_worker_heartbeat`.
+// * **No worker versioning.** `WorkerVersioningStrategy` is fixed at their
+//   `WorkerVersioningStrategy::None { build_id: "" }` default, so `binary_checksum`,
+//   `worker_version_capabilities`, `deployment_options` and `worker_version_stamp` are empty /
+//   absent, and `worker_control_task_queue` is `""` (the shared-namespace worker is deferred).
+// * **Sequential completion pages.** Their intermediate pages go out through
+//   `buffer_unordered(MAX_CONCURRENT_WFT_COMPLETION_PAGES)`; `std.tasks.all_n`'s callback takes no
+//   captures, so the pages are sent in order instead. Ordering is what the server requires
+//   (the final page must come last); only the burst width differs.
+// * **`REQUEST_TOO_LARGE_KEY` rides on `CallFailure`.** Their marker is status metadata; blood's
+//   `grpc.Status` has no mutable metadata, so it is a field on `WorkerRpcError` — the same
+//   treatment the client slice gave `ERROR_RETURNED_DUE_TO_SHORT_CIRCUIT`.
+
+/// Maximum encoded size of a single completion page, kept below the ~4 MiB gRPC frame limit.
+///
+/// This per-page cap is distinct from the server's namespace-wide limit on the recombined
+/// completion size. Pages are packed by summing command body sizes only; the 512 KiB of headroom
+/// below 4 MiB absorbs everything that sum omits: the per-request overhead (task token, identity,
+/// namespace) and the per-command wire framing (a field tag plus a length varint, up to 6 bytes
+/// each). At the server's default per-workflow history-count limit (~51,200 events), worst-case
+/// framing is ~300 KiB, so this headroom covers even a page of many tiny commands and lets us skip
+/// per-command accounting.
+pub const MAX_WFT_COMPLETION_PAGE_SIZE: u64 = 3_670_016u64
+
+/// Conservative heuristic, not a tuned value: caps the client-side burst (concurrent request bodies
+/// and streams); the cost is only extra serial rounds for completions over this many pages.
+///
+/// Step 1 sends pages sequentially (see the module docs), so this is the documented target rather
+/// than an enforced limit.
+pub const MAX_CONCURRENT_WFT_COMPLETION_PAGES: u64 = 3u64
+
+/// Marker set on the error returned when a completion is failed proactively for exceeding the
+/// namespace's recombined completion-size limit, so the workflow layer reports it as
+/// `REQUEST_TOO_LARGE`.
+pub const REQUEST_TOO_LARGE_KEY: str = "request-too-large"
+
+/// The `google.protobuf.Any` type URL of the server's buffer-loss detail.
+pub const BUFFER_LOST_TYPE_URL: str = "temporal.api.errordetails.v1.WorkflowTaskCompletionBufferLostFailure"
+
+/// The fully qualified WorkflowService name.
+const WORKFLOW_SERVICE: str = temporalio.client.WORKFLOW_SERVICE
+
+/// A failed worker RPC (their `tonic::Status`, plus the two out-of-band markers blood's
+/// `grpc.Status` cannot carry).
+pub struct WorkerRpcError {
+    pub status: grpc.Status,
+    /// Their `REQUEST_TOO_LARGE_KEY` status-metadata marker.
+    pub request_too_large: bool = false,
+}
+
+/// Wrap a client `CallFailure` as a worker RPC error.
+pub fn WorkerRpcError.from_call(move f: temporalio.client.CallFailure) -> WorkerRpcError {
+    WorkerRpcError { status: f.status, request_too_large: false }
+}
+
+/// Everything a worker needs to interact with the server (their `WorkerClientBag`).
+pub struct WorkerClient {
+    pub connection: temporalio.client.Connection,
+    pub r#namespace: str,
+    /// Unique per worker instance (their `worker_instance_key: Uuid`).
+    pub worker_instance_key: str,
+    /// Their `WorkerVersioningStrategy::None { build_id }`; empty in this slice.
+    pub build_id: str = "",
+}
+
+/// Build a worker client bag (their `WorkerClientBag::new`).
+pub fn WorkerClient.new(
+    move connection: temporalio.client.Connection,
+    move r#namespace: str,
+    move worker_instance_key: str,
+) -> WorkerClient {
+    WorkerClient {
+        connection: connection,
+        r#namespace: r#namespace,
+        worker_instance_key: worker_instance_key,
+    }
+}
+
+/// The worker identity (their `WorkerClient::identity`).
+pub fn WorkerClient.identity(c: WorkerClient) -> str {
+    c.connection.identity.clone()
+}
+
+/// Server capabilities, if the connection read them (their `WorkerClient::capabilities`).
+pub fn WorkerClient.capabilities(
+    c: WorkerClient,
+) -> std.Option<temporal.api.workflowservice.v1.GetSystemInfoResponse_Capabilities> {
+    c.connection.capabilities.clone()
+}
+
+/// The SDK name and version (their `WorkerClient::sdk_name_and_version`).
+pub fn WorkerClient.sdk_name_and_version(c: WorkerClient) -> (str, str) {
+    (c.connection.client_name.clone(), c.connection.client_version.clone())
+}
+
+/// The worker's instance key (their `WorkerClient::worker_instance_key`).
+pub fn WorkerClient.worker_instance_key(c: WorkerClient) -> str {
+    c.worker_instance_key.clone()
+}
+
+/// Their `binary_checksum`: empty when the namespace does build-id-based versioning, else the
+/// strategy's build id.
+pub fn WorkerClient.binary_checksum(c: WorkerClient) -> str {
+    if WorkerClient.supports_build_id_versioning(c) { "" } else { c.build_id.clone() }
+}
+
+/// True when the namespace advertises build-id-based versioning (their
+/// `default_capabilities().build_id_based_versioning`).
+pub fn WorkerClient.supports_build_id_versioning(c: WorkerClient) -> bool {
+    if WorkerClient.capabilities(c) is .Some(caps) { caps.build_id_based_versioning } else { false }
+}
+
+/// Identifies the task being responded to (their `TaskInfo`).
+pub struct TaskInfo {
+    pub task_token: temporalio.common.TaskToken,
+    /// Lets proxies identify the task without decoding the task token: `workflow:<workflow_id>`,
+    /// or `activity:<activity_id>` for a standalone activity.
+    pub resource_id: str = "",
+}
+
+/// Configuration options shared by workflow and activity polling calls (their `PollOptions`).
+pub struct PollOptions {
+    /// The name of the task queue to poll.
+    pub task_queue: str,
+    /// Prevents retrying on specific gRPC statuses.
+    pub no_retry: std.Option<temporalio.client.NoRetryOnMatching> = .None,
+    /// Overrides the default RPC timeout for the poll request.
+    pub timeout_override: std.Option<std.time.Duration> = .None,
+    /// The pool's poller target. `.None` omits it from the request.
+    pub target_pollers: std.Option<i32> = .None,
+}
+
+/// Poll options for one task queue (their `PollOptions::new`-equivalent).
+pub fn PollOptions.new(move task_queue: str) -> PollOptions {
+    PollOptions { task_queue: task_queue }
+}
+
+/// Additional options specific to workflow task polling (their `PollWorkflowOptions`).
+pub struct PollWorkflowOptions {
+    /// Optional sticky queue name for session-based workflow polling.
+    ///
+    /// Always `.None` in this slice: `max_cached_workflows = 0` drops `pollers/sticky.rs`
+    /// (docs/core-evaluation.md §3 item 3).
+    pub sticky_queue_name: std.Option<str> = .None,
+}
+
+/// Additional options specific to activity task polling (their `PollActivityOptions`).
+@derive(Copy)
+pub struct PollActivityOptions {
+    /// Optional rate limit (tasks per second) for activity polling.
+    pub max_tasks_per_sec: std.Option<f64> = .None,
+}
+
+/// A version of `RespondWorkflowTaskCompletedRequest` that the worker client finishes filling in
+/// (their `WorkflowTaskCompletion`).
+pub struct WorkflowTaskCompletion {
+    /// The task token that would've been received from polling for a workflow activation.
+    pub task_token: temporalio.common.TaskToken,
+    /// A list of new commands to send to the server, such as starting a timer.
+    pub commands: std.Vec<temporal.api.command.v1.Command> = [],
+    /// A list of protocol messages to send to the server.
+    pub messages: std.Vec<temporal.api.protocol.v1.Message> = [],
+    /// If set, indicate that next task should be queued on sticky queue with given attributes.
+    pub sticky_attributes: std.Option<temporal.api.taskqueue.v1.StickyExecutionAttributes> = .None,
+    /// Responses to queries in the `queries` field of the workflow task.
+    pub query_responses: std.Vec<coresdk.workflow_commands.QueryResult> = [],
+    /// Indicate that the task completion should return a new WFT if one is available.
+    pub return_new_workflow_task: bool = false,
+    /// Force a new WFT to be created after this completion.
+    pub force_create_new_workflow_task: bool = false,
+    /// SDK-specific metadata to send.
+    pub sdk_metadata: temporal.api.sdk.v1.WorkflowTaskCompletedMetadata = temporal.api.sdk.v1.WorkflowTaskCompletedMetadata {},
+    /// Metering info.
+    pub metering_metadata: temporal.api.common.v1.MeteringMetadata = temporal.api.common.v1.MeteringMetadata {},
+    /// Versioning behavior of the workflow, if any.
+    pub versioning_behavior: temporal.api.enums.v1.VersioningBehavior = .Unspecified,
+    /// Whether the namespace permits paginating this completion across multiple page requests when
+    /// it would otherwise exceed the server's gRPC request size limit.
+    pub pagination_enabled: bool = false,
+    /// The namespace's limit on the recombined size of a paginated completion, if the server
+    /// advertises one. A paginated completion larger than this is rejected server-side with
+    /// `REQUEST_TOO_LARGE`, so the worker fails it proactively instead of sending doomed pages.
+    pub wft_completion_size_limit: std.Option<u64> = .None,
+    /// The workflow this task belongs to, as `workflow:<workflow_id>`. Sent on every page of a
+    /// paginated completion so proxies can route or authorize by workflow without decoding the
+    /// opaque task token.
+    pub resource_id: str = "",
+}
+
+/// How a workflow task completion should be delivered (their `WftCompletionPages`).
+pub enum WftCompletionPages {
+    /// Send as a single request: it fits within a page, or it cannot be split.
+    Single { request: temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedRequest },
+    /// The server buffers only the commands of intermediate pages, so all messages and metadata
+    /// ride on the final page.
+    Paginated {
+        intermediate_pages: std.Vec<temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedRequest>,
+        final_page: temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedRequest,
+    },
+}
+
+/// Split a completion that may exceed `max_page_bytes` into pages that each stay under it, by
+/// distributing its commands across intermediate pages in order (their `paginate_wft_completion`).
+///
+/// Falls back to `Single` when the request already fits, has no commands to distribute, or has a
+/// single command that alone exceeds a page (which the server then rejects).
+pub fn paginate_wft_completion(
+    move request: temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedRequest,
+    max_page_bytes: u64,
+) -> WftCompletionPages {
+    if temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedRequest.encoded_len(request) <= max_page_bytes {
+        return .Single { request: request }
+    }
+
+    // Pages are packed purely by command body size; MAX_WFT_COMPLETION_PAGE_SIZE reserves headroom
+    // for the per-request and per-command overhead this ignores. Only commands can be split across
+    // pages, so pagination cannot help when there are none, or when a single command alone exceeds
+    // a page.
+    if request.commands.len() == 0u64 {
+        return .Single { request: request }
+    }
+    let i: u64 = 0
+    while i < request.commands.len() {
+        if temporal.api.command.v1.Command.encoded_len(request.commands[i].clone()) > max_page_bytes {
+            return .Single { request: request }
+        }
+        i += 1
+    }
+
+    let template = temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedRequest {
+        task_token: request.task_token.clone(),
+        identity: request.identity.clone(),
+        r#namespace: request.r#namespace.clone(),
+        resource_id: request.resource_id.clone(),
+        intermediate_page: true,
+    }
+
+    let commands = request.commands
+    request.commands = []
+    let intermediate: std.Vec<temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedRequest> = []
+    let current: std.Vec<temporal.api.command.v1.Command> = []
+    let current_len: u64 = 0u64
+    let j: u64 = 0
+    while j < commands.len() {
+        let command = commands[j].clone()
+        let command_len: u64 = temporal.api.command.v1.Command.encoded_len(command)
+        if current.len() != 0u64 && current_len + command_len > max_page_bytes {
+            let page = template.clone()
+            page.commands = current
+            page.page_number = intermediate.len().to_i32()
+            intermediate.push(page)
+            current = []
+            current_len = 0u64
+        }
+        current_len = current_len + command_len
+        current.push(command)
+        j += 1
+    }
+    if current.len() != 0u64 {
+        let page = template.clone()
+        page.commands = current
+        page.page_number = intermediate.len().to_i32()
+        intermediate.push(page)
+    }
+
+    request.page_number = intermediate.len().to_i32()
+    request.intermediate_page = false
+    .Paginated { intermediate_pages: intermediate, final_page: request }
+}
+
+/// Returns true if `status` carries a `WorkflowTaskCompletionBufferLostFailure` detail, the
+/// server's signal that it dropped the buffered pages and they must be resent from page 0 (their
+/// `is_workflow_task_completion_buffer_lost`).
+///
+/// Their version decodes `google.rpc.Status` out of the status details and tries
+/// `detail.to_msg::<WorkflowTaskCompletionBufferLostFailure>()` on each `Any`. `grpc.Status.details`
+/// already decodes `google.rpc.Status`, and the detail message is empty, so matching the `Any`
+/// type URL is equivalent to their decode succeeding.
+pub fn is_workflow_task_completion_buffer_lost(status: grpc.Status) -> bool {
+    let .Some(details) = grpc.Status.details(status) else { return false }
+    let i: u64 = 0
+    while i < details.details.len() {
+        if details.details[i].type_url.ends_with(BUFFER_LOST_TYPE_URL) { return true }
+        i += 1
+    }
+    false
+}
+
+/// Wrap a completion page in call controls that opt out of the client-layer retry for buffer loss,
+/// which `complete_workflow_task` recovers itself by resending every page (their
+/// `wft_completion_page_request`).
+fn wft_completion_page_controls() -> temporalio.client.CallControls {
+    temporalio.client.CallControls {
+        call_type: .Normal,
+        rpc_options: temporalio.client.RpcOptions.default(),
+        retry_short_circuit: .Some(temporalio.client.NoRetryOnMatching {
+            predicate: is_workflow_task_completion_buffer_lost,
+        }),
+    }
+}
+
+/// Run one unary worker RPC and decode its response.
+priv fn rpc(
+    c: WorkerClient,
+    r#namespace: str,
+    call_name: str,
+    move rpc_name: str,
+    move body: std.Vec<u8>,
+    move controls: temporalio.client.CallControls,
+) -> std.Vec<u8>
+    needs { temporalio.client.GrpcCaller, std.sys.Clock, std.sys.Random }
+    fails { WorkerRpcError } {
+    let reply = try {
+        temporalio.client.call_bytes(
+            c.connection,
+            r#namespace,
+            call_name,
+            temporalio.client.RpcTarget { service: WORKFLOW_SERVICE, rpc: rpc_name },
+            move body,
+            move controls,
+        )?
+    } catch {
+        f => fail WorkerRpcError.from_call(move f),
+    }
+    reply
+}
+
+priv fn decode_options(c: WorkerClient) -> proto.Options {
+    temporalio.client.response_decode_options(c.connection)
+}
+
+/// Their `QueryResult::into_components`: `(query_id, completed_type, answer, error_message)`.
+///
+/// Lives here rather than in `temporalio.protos` because that package's `sdk_helpers` glue has not
+/// landed (packages/protos/README.md, "Not here yet"); it moves there when it does.
+pub fn query_result_components(
+    move qr: coresdk.workflow_commands.QueryResult,
+) -> (str, temporal.api.enums.v1.QueryResultType, std.Option<temporal.api.common.v1.Payloads>, str) {
+    let query_id = qr.query_id
+    match move qr.variant {
+        .Some(.Succeeded(qs)) => {
+            let answer: std.Option<temporal.api.common.v1.Payloads> = match move qs.response {
+                .Some(payload) => .Some(temporal.api.common.v1.Payloads { payloads: [payload] }),
+                .None => .None,
+            }
+            (query_id, .Answered, answer, "")
+        },
+        .Some(.Failed(err)) => (query_id, .Failed, .None, err.message),
+        .None => (query_id, .Failed, .None, "Query response was empty"),
+    }
+}
+
+/// Build the `RespondWorkflowTaskCompletedRequest` for one completion (their
+/// `complete_workflow_task`'s request assembly).
+pub fn build_wft_completed_request(
+    c: WorkerClient,
+    move request: WorkflowTaskCompletion,
+) -> temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedRequest {
+    let query_results: std.Vec<temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedRequest_QueryResultsEntry> = []
+    let qi: u64 = 0
+    while qi < request.query_responses.len() {
+        let qr = request.query_responses[qi].clone()
+        qi += 1
+        let (id, completed_type, answer, error_message) = query_result_components(move qr)
+        query_results.push(
+            temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedRequest_QueryResultsEntry {
+                key: id,
+                value: .Some(temporal.api.query.v1.WorkflowQueryResult {
+                    result_type: completed_type,
+                    answer: answer,
+                    error_message: error_message,
+                    // Their `TODO(https://github.com/temporalio/sdk-core/issues/867)`.
+                    failure: .None,
+                }),
+            },
+        )
+    }
+
+    temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedRequest {
+        task_token: temporalio.common.TaskToken.into_inner(move request.task_token),
+        commands: request.commands,
+        messages: request.messages,
+        identity: WorkerClient.identity(c),
+        sticky_attributes: request.sticky_attributes,
+        return_new_workflow_task: request.return_new_workflow_task,
+        force_create_new_workflow_task: request.force_create_new_workflow_task,
+        notification_triggered_heartbeat: false,
+        worker_version_stamp: .None,
+        binary_checksum: WorkerClient.binary_checksum(c),
+        query_results: query_results,
+        r#namespace: c.r#namespace.clone(),
+        sdk_metadata: .Some(request.sdk_metadata),
+        metering_metadata: .Some(request.metering_metadata),
+        capabilities: .Some(temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedRequest_Capabilities {
+            discard_speculative_workflow_task_with_events: true,
+        }),
+        // Will never be set, deprecated.
+        deployment: .None,
+        versioning_behavior: request.versioning_behavior,
+        deployment_options: .None,
+        worker_instance_key: c.worker_instance_key.clone(),
+        worker_control_task_queue: "",
+        resource_id: request.resource_id,
+        page_number: 0,
+        intermediate_page: false,
+    }
+}
+
+/// Complete a workflow task, paginating the completion when the namespace allows it (their
+/// `WorkerClient::complete_workflow_task`).
+pub fn WorkerClient.complete_workflow_task(
+    c: WorkerClient,
+    move request: WorkflowTaskCompletion,
+) -> temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedResponse
+    needs { temporalio.client.GrpcCaller, std.sys.Clock, std.sys.Random, Shutdown, std.tasks.Tasks }
+    fails { WorkerRpcError } {
+    let pagination_enabled = request.pagination_enabled
+    let size_limit = request.wft_completion_size_limit
+    let completion = build_wft_completed_request(c, move request)
+
+    let pages = if pagination_enabled {
+        paginate_wft_completion(move completion, MAX_WFT_COMPLETION_PAGE_SIZE)
+    } else {
+        WftCompletionPages.Single { request: completion }
+    }
+
+    let (intermediate_pages, final_page) = match move pages {
+        .Single { request: single_page } => {
+            let body = temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedRequest.encode(single_page)
+            let reply = rpc(
+                c,
+                c.r#namespace,
+                "respond_workflow_task_completed",
+                "RespondWorkflowTaskCompleted",
+                move body,
+                temporalio.client.CallControls.normal(),
+            )?
+            return decode_wft_completed(c, reply.view_of())?
+        },
+        .Paginated { intermediate_pages, final_page } => (intermediate_pages, final_page),
+    }
+
+    // The server rejects the completion with REQUEST_TOO_LARGE and terminates the workflow once the
+    // buffered command bytes exceed the namespace limit, so fail here instead of sending doomed
+    // pages. Only buffered command bytes count toward that limit, not messages or metadata, which
+    // aren't buffered.
+    if size_limit is .Some(limit) {
+        let buffered_command_bytes: u64 = 0u64
+        let i: u64 = 0
+        while i < intermediate_pages.len() {
+            let j: u64 = 0
+            while j < intermediate_pages[i].commands.len() {
+                buffered_command_bytes = buffered_command_bytes
+                    + temporal.api.command.v1.Command.encoded_len(intermediate_pages[i].commands[j].clone())
+                j += 1
+            }
+            i += 1
+        }
+        if buffered_command_bytes > limit {
+            fail WorkerRpcError {
+                status: grpc.Status.resource_exhausted(
+                    "workflow task completion exceeds the namespace's recombined size limit",
+                ),
+                request_too_large: true,
+            }
+        }
+    }
+
+    // Buffer loss is transient, so resend the whole set from page 0 with exponential backoff. The
+    // server bounds the loop: once the task times out it starts a new attempt, and the next resend
+    // fails the token check with a non-buffer-lost error. Worker shutdown ends the loop sooner, so
+    // a stream of buffer losses can't hold shutdown's drain open until the task times out (a
+    // completion that is not resending still drains normally). Recovery has to live here because
+    // the client's retry layer would resend only the single failed page, which cannot rebuild the
+    // buffer the server dropped; it is told to pass buffer loss straight through (see
+    // `wft_completion_page_controls`).
+    // Their `WFT_COMPLETION_PAGE_RESEND_BACKOFF`: min 100 ms, factor 2, max 5 s, unbounded times.
+    //
+    // Spelled out rather than reusing `temporalio.client.JitteredBackoff`: that type's
+    // `next_backoff(mut b)` mutates its own copy, so it cannot carry the growth across a loop.
+    let delay_ns: u64 = 100_000_000u64
+    loop {
+        let sent: std.Result<temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedResponse, WorkerRpcError> = try {
+            send_wft_pages(c, intermediate_pages, final_page)?
+        }
+        match move sent {
+            .Ok(response) => return response,
+            .Err(e) => {
+                if !is_workflow_task_completion_buffer_lost(e.status) {
+                    fail e
+                }
+                // Their `tokio::select! { _ = shutdown_token.cancelled() => return Err(e), _ = sleep(delay) => {} }`.
+                let _ = race {
+                    { Shutdown.wait(); 0u64 },
+                    {
+                        let _slept: bool = try {
+                            std.tasks.sleep(std.time.nanos(delay_ns))?
+                            true
+                        } catch {
+                            std.tasks.Cancelled { .. } => false,
+                        }
+                        1u64
+                    },
+                }
+                if Shutdown.is_triggered() { fail e }
+                let grown: u64 = delay_ns * 2u64
+                delay_ns = if grown > 5_000_000_000u64 { 5_000_000_000u64 } else { grown }
+            },
+        }
+    }
+}
+
+/// Send every intermediate page, then the final page (their `send_all`).
+///
+/// The final page must be sent only after every intermediate page has been buffered: it triggers
+/// the server-side merge, which requires pages 0..N-1 to all be present and otherwise returns a
+/// buffer-lost error.
+priv fn send_wft_pages(
+    c: WorkerClient,
+    intermediate_pages: std.Vec<temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedRequest>,
+    final_page: temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedRequest,
+) -> temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedResponse
+    needs { temporalio.client.GrpcCaller, std.sys.Clock, std.sys.Random }
+    fails { WorkerRpcError } {
+    let ns: str = c.r#namespace
+    let i: u64 = 0
+    while i < intermediate_pages.len() {
+        let body = temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedRequest.encode(
+            intermediate_pages[i].clone(),
+        )
+        let _ = rpc(
+            c,
+            ns,
+            "respond_workflow_task_completed",
+            "RespondWorkflowTaskCompleted",
+            move body,
+            wft_completion_page_controls(),
+        )?
+        i += 1
+    }
+    let final_body = temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedRequest.encode(final_page)
+    let final_reply = rpc(
+        c,
+        ns,
+        "respond_workflow_task_completed",
+        "RespondWorkflowTaskCompleted",
+        move final_body,
+        wft_completion_page_controls(),
+    )?
+    decode_wft_completed(c, final_reply.view_of())?
+}
+
+priv fn decode_wft_completed(
+    c: WorkerClient,
+    data: [u8],
+) -> temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedResponse fails { WorkerRpcError } {
+    let out: std.Result<temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedResponse, proto.Error> = try {
+        temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedResponse.decode(data, decode_options(c))?
+    }
+    match out {
+        .Ok(v) => v,
+        .Err(_) => fail WorkerRpcError { status: grpc.Status.internal("invalid response message") },
+    }
+}
+
+/// The `CallControls` one poll uses (their `IsWorkerTaskLongPoll` extension + `set_timeout`).
+fn poll_controls(move options: PollOptions) -> temporalio.client.CallControls {
+    let base = temporalio.client.CallControls.task_long_poll()
+    let with_timeout = if options.timeout_override is .Some(t) {
+        temporalio.client.CallControls.with_rpc_options(
+            move base,
+            temporalio.client.RpcOptions {
+                metadata: temporalio.client.RpcMetadata.new(),
+                timeout: .Some(t),
+                retry_options: .None,
+            },
+        )
+    } else {
+        base
+    }
+    temporalio.client.CallControls {
+        call_type: with_timeout.call_type,
+        rpc_options: with_timeout.rpc_options,
+        retry_short_circuit: options.no_retry,
+    }
+}
+
+/// Poll workflow tasks (their `WorkerClient::poll_workflow_task`).
+pub fn WorkerClient.poll_workflow_task(
+    c: WorkerClient,
+    move poll_options: PollOptions,
+    move wf_options: PollWorkflowOptions,
+) -> temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse
+    needs { temporalio.client.GrpcCaller, std.sys.Clock, std.sys.Random }
+    fails { WorkerRpcError } {
+    let task_queue: temporal.api.taskqueue.v1.TaskQueue = if wf_options.sticky_queue_name is .Some(sticky) {
+        temporal.api.taskqueue.v1.TaskQueue {
+            name: sticky,
+            kind: .Sticky,
+            normal_name: poll_options.task_queue.clone(),
+        }
+    } else {
+        temporal.api.taskqueue.v1.TaskQueue {
+            name: poll_options.task_queue.clone(),
+            kind: .Normal,
+            normal_name: "",
+        }
+    }
+    let request = temporal.api.workflowservice.v1.PollWorkflowTaskQueueRequest {
+        r#namespace: c.r#namespace.clone(),
+        task_queue: .Some(task_queue),
+        identity: WorkerClient.identity(c),
+        binary_checksum: WorkerClient.binary_checksum(c),
+        worker_version_capabilities: .None,
+        deployment_options: .None,
+        worker_instance_key: c.worker_instance_key.clone(),
+        worker_control_task_queue: "",
+        poller_group_id: "",
+        poller_pool_info: match poll_options.target_pollers {
+            .None => .None,
+            .Some(target) => .Some(temporal.api.taskqueue.v1.PollerPoolInfo { target_pollers: target }),
+        },
+        // Core does not support workflow heartbeat notifications.
+        capabilities: .None,
+        session_options: .None,
+    }
+    let body = temporal.api.workflowservice.v1.PollWorkflowTaskQueueRequest.encode(request)
+    let reply = rpc(
+        c,
+        c.r#namespace,
+        "poll_workflow_task_queue",
+        "PollWorkflowTaskQueue",
+        move body,
+        poll_controls(move poll_options),
+    )?
+    let out: std.Result<temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse, proto.Error> = try {
+        temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse.decode(reply.view_of(), decode_options(c))?
+    }
+    match out {
+        .Ok(v) => v,
+        .Err(_) => fail WorkerRpcError { status: grpc.Status.internal("invalid response message") },
+    }
+}
+
+/// Poll activity tasks (their `WorkerClient::poll_activity_task`).
+pub fn WorkerClient.poll_activity_task(
+    c: WorkerClient,
+    move poll_options: PollOptions,
+    move act_options: PollActivityOptions,
+) -> temporal.api.workflowservice.v1.PollActivityTaskQueueResponse
+    needs { temporalio.client.GrpcCaller, std.sys.Clock, std.sys.Random }
+    fails { WorkerRpcError } {
+    let request = temporal.api.workflowservice.v1.PollActivityTaskQueueRequest {
+        r#namespace: c.r#namespace.clone(),
+        task_queue: .Some(temporal.api.taskqueue.v1.TaskQueue {
+            name: poll_options.task_queue.clone(),
+            kind: .Normal,
+            normal_name: "",
+        }),
+        identity: WorkerClient.identity(c),
+        task_queue_metadata: match act_options.max_tasks_per_sec {
+            .None => .None,
+            .Some(tps) => .Some(temporal.api.taskqueue.v1.TaskQueueMetadata {
+                max_tasks_per_second: .Some(google.protobuf.DoubleValue { value: tps }),
+            }),
+        },
+        worker_version_capabilities: .None,
+        deployment_options: .None,
+        worker_instance_key: c.worker_instance_key.clone(),
+        worker_control_task_queue: "",
+        poller_group_id: "",
+        poller_pool_info: match poll_options.target_pollers {
+            .None => .None,
+            .Some(target) => .Some(temporal.api.taskqueue.v1.PollerPoolInfo { target_pollers: target }),
+        },
+        session_options: .None,
+    }
+    let body = temporal.api.workflowservice.v1.PollActivityTaskQueueRequest.encode(request)
+    let reply = rpc(
+        c,
+        c.r#namespace,
+        "poll_activity_task_queue",
+        "PollActivityTaskQueue",
+        move body,
+        poll_controls(move poll_options),
+    )?
+    let out: std.Result<temporal.api.workflowservice.v1.PollActivityTaskQueueResponse, proto.Error> = try {
+        temporal.api.workflowservice.v1.PollActivityTaskQueueResponse.decode(reply.view_of(), decode_options(c))?
+    }
+    match out {
+        .Ok(v) => v,
+        .Err(_) => fail WorkerRpcError { status: grpc.Status.internal("invalid response message") },
+    }
+}
+
+/// Complete an activity task (their `WorkerClient::complete_activity_task`).
+pub fn WorkerClient.complete_activity_task(
+    c: WorkerClient,
+    move task: TaskInfo,
+    move result: std.Option<temporal.api.common.v1.Payloads>,
+) -> temporal.api.workflowservice.v1.RespondActivityTaskCompletedResponse
+    needs { temporalio.client.GrpcCaller, std.sys.Clock, std.sys.Random }
+    fails { WorkerRpcError } {
+    let request = temporal.api.workflowservice.v1.RespondActivityTaskCompletedRequest {
+        task_token: temporalio.common.TaskToken.into_inner(move task.task_token),
+        result: result,
+        identity: WorkerClient.identity(c),
+        r#namespace: c.r#namespace.clone(),
+        worker_version: .None,
+        // Will never be set, deprecated.
+        deployment: .None,
+        deployment_options: .None,
+        resource_id: task.resource_id,
+    }
+    let body = temporal.api.workflowservice.v1.RespondActivityTaskCompletedRequest.encode(request)
+    let reply = rpc(
+        c,
+        c.r#namespace,
+        "respond_activity_task_completed",
+        "RespondActivityTaskCompleted",
+        move body,
+        temporalio.client.CallControls.normal(),
+    )?
+    let out: std.Result<temporal.api.workflowservice.v1.RespondActivityTaskCompletedResponse, proto.Error> = try {
+        temporal.api.workflowservice.v1.RespondActivityTaskCompletedResponse.decode(reply.view_of(), decode_options(c))?
+    }
+    match out {
+        .Ok(v) => v,
+        .Err(_) => fail WorkerRpcError { status: grpc.Status.internal("invalid response message") },
+    }
+}
+
+/// Fail an activity task (their `WorkerClient::fail_activity_task`).
+pub fn WorkerClient.fail_activity_task(
+    c: WorkerClient,
+    move task: TaskInfo,
+    cause: temporal.api.enums.v1.ActivityTaskFailedCause,
+    move failure: std.Option<temporal.api.failure.v1.Failure>,
+    move last_heartbeat_details: std.Option<temporal.api.common.v1.Payloads>,
+) -> temporal.api.workflowservice.v1.RespondActivityTaskFailedResponse
+    needs { temporalio.client.GrpcCaller, std.sys.Clock, std.sys.Random }
+    fails { WorkerRpcError } {
+    let request = temporal.api.workflowservice.v1.RespondActivityTaskFailedRequest {
+        task_token: temporalio.common.TaskToken.into_inner(move task.task_token),
+        failure: failure,
+        identity: WorkerClient.identity(c),
+        r#namespace: c.r#namespace.clone(),
+        last_heartbeat_details: last_heartbeat_details,
+        worker_version: .None,
+        // Will never be set, deprecated.
+        deployment: .None,
+        deployment_options: .None,
+        resource_id: task.resource_id,
+        cause: cause,
+    }
+    let body = temporal.api.workflowservice.v1.RespondActivityTaskFailedRequest.encode(request)
+    let reply = rpc(
+        c,
+        c.r#namespace,
+        "respond_activity_task_failed",
+        "RespondActivityTaskFailed",
+        move body,
+        temporalio.client.CallControls.normal(),
+    )?
+    let out: std.Result<temporal.api.workflowservice.v1.RespondActivityTaskFailedResponse, proto.Error> = try {
+        temporal.api.workflowservice.v1.RespondActivityTaskFailedResponse.decode(reply.view_of(), decode_options(c))?
+    }
+    match out {
+        .Ok(v) => v,
+        .Err(_) => fail WorkerRpcError { status: grpc.Status.internal("invalid response message") },
+    }
+}
+
+/// Fail a workflow task (their `WorkerClient::fail_workflow_task`).
+pub fn WorkerClient.fail_workflow_task(
+    c: WorkerClient,
+    move task: TaskInfo,
+    cause: temporal.api.enums.v1.WorkflowTaskFailedCause,
+    move failure: std.Option<temporal.api.failure.v1.Failure>,
+) -> temporal.api.workflowservice.v1.RespondWorkflowTaskFailedResponse
+    needs { temporalio.client.GrpcCaller, std.sys.Clock, std.sys.Random }
+    fails { WorkerRpcError } {
+    let request = temporal.api.workflowservice.v1.RespondWorkflowTaskFailedRequest {
+        task_token: temporalio.common.TaskToken.into_inner(move task.task_token),
+        cause: cause,
+        failure: failure,
+        identity: WorkerClient.identity(c),
+        binary_checksum: WorkerClient.binary_checksum(c),
+        r#namespace: c.r#namespace.clone(),
+        messages: [],
+        worker_version: .None,
+        // Will never be set, deprecated.
+        deployment: .None,
+        deployment_options: .None,
+        resource_id: task.resource_id,
+    }
+    let body = temporal.api.workflowservice.v1.RespondWorkflowTaskFailedRequest.encode(request)
+    let reply = rpc(
+        c,
+        c.r#namespace,
+        "respond_workflow_task_failed",
+        "RespondWorkflowTaskFailed",
+        move body,
+        temporalio.client.CallControls.normal(),
+    )?
+    let out: std.Result<temporal.api.workflowservice.v1.RespondWorkflowTaskFailedResponse, proto.Error> = try {
+        temporal.api.workflowservice.v1.RespondWorkflowTaskFailedResponse.decode(reply.view_of(), decode_options(c))?
+    }
+    match out {
+        .Ok(v) => v,
+        .Err(_) => fail WorkerRpcError { status: grpc.Status.internal("invalid response message") },
+    }
+}
+
+/// Record an activity heartbeat (their `WorkerClient::record_activity_heartbeat`).
+pub fn WorkerClient.record_activity_heartbeat(
+    c: WorkerClient,
+    move task: TaskInfo,
+    move details: std.Option<temporal.api.common.v1.Payloads>,
+) -> temporal.api.workflowservice.v1.RecordActivityTaskHeartbeatResponse
+    needs { temporalio.client.GrpcCaller, std.sys.Clock, std.sys.Random }
+    fails { WorkerRpcError } {
+    let request = temporal.api.workflowservice.v1.RecordActivityTaskHeartbeatRequest {
+        task_token: temporalio.common.TaskToken.into_inner(move task.task_token),
+        details: details,
+        identity: WorkerClient.identity(c),
+        r#namespace: c.r#namespace.clone(),
+        resource_id: task.resource_id,
+    }
+    let body = temporal.api.workflowservice.v1.RecordActivityTaskHeartbeatRequest.encode(request)
+    let reply = rpc(
+        c,
+        c.r#namespace,
+        "record_activity_task_heartbeat",
+        "RecordActivityTaskHeartbeat",
+        move body,
+        temporalio.client.CallControls.normal(),
+    )?
+    let out: std.Result<temporal.api.workflowservice.v1.RecordActivityTaskHeartbeatResponse, proto.Error> = try {
+        temporal.api.workflowservice.v1.RecordActivityTaskHeartbeatResponse.decode(reply.view_of(), decode_options(c))?
+    }
+    match out {
+        .Ok(v) => v,
+        .Err(_) => fail WorkerRpcError { status: grpc.Status.internal("invalid response message") },
+    }
+}
+
+/// Get the workflow execution history (their `WorkerClient::get_workflow_execution_history`).
+pub fn WorkerClient.get_workflow_execution_history(
+    c: WorkerClient,
+    move workflow_id: str,
+    move run_id: std.Option<str>,
+    move page_token: std.Vec<u8>,
+) -> temporal.api.workflowservice.v1.GetWorkflowExecutionHistoryResponse
+    needs { temporalio.client.GrpcCaller, std.sys.Clock, std.sys.Random }
+    fails { WorkerRpcError } {
+    let request = temporal.api.workflowservice.v1.GetWorkflowExecutionHistoryRequest {
+        r#namespace: c.r#namespace.clone(),
+        execution: .Some(temporal.api.common.v1.WorkflowExecution {
+            workflow_id: workflow_id,
+            run_id: run_id ?? "",
+        }),
+        next_page_token: page_token,
+    }
+    let body = temporal.api.workflowservice.v1.GetWorkflowExecutionHistoryRequest.encode(request)
+    let reply = rpc(
+        c,
+        c.r#namespace,
+        "get_workflow_execution_history",
+        "GetWorkflowExecutionHistory",
+        move body,
+        temporalio.client.CallControls.normal(),
+    )?
+    let out: std.Result<temporal.api.workflowservice.v1.GetWorkflowExecutionHistoryResponse, proto.Error> = try {
+        temporal.api.workflowservice.v1.GetWorkflowExecutionHistoryResponse.decode(reply.view_of(), decode_options(c))?
+    }
+    match out {
+        .Ok(v) => v,
+        .Err(_) => fail WorkerRpcError { status: grpc.Status.internal("invalid response message") },
+    }
+}
+
+/// Describe the namespace (their `WorkerClient::describe_namespace`).
+pub fn WorkerClient.describe_namespace(
+    c: WorkerClient,
+) -> temporal.api.workflowservice.v1.DescribeNamespaceResponse
+    needs { temporalio.client.GrpcCaller, std.sys.Clock, std.sys.Random }
+    fails { WorkerRpcError } {
+    let request = temporal.api.workflowservice.v1.DescribeNamespaceRequest {
+        r#namespace: c.r#namespace.clone(),
+    }
+    let body = temporal.api.workflowservice.v1.DescribeNamespaceRequest.encode(request)
+    let reply = rpc(
+        c,
+        c.r#namespace,
+        "describe_namespace",
+        "DescribeNamespace",
+        move body,
+        temporalio.client.CallControls.normal(),
+    )?
+    let out: std.Result<temporal.api.workflowservice.v1.DescribeNamespaceResponse, proto.Error> = try {
+        temporal.api.workflowservice.v1.DescribeNamespaceResponse.decode(reply.view_of(), decode_options(c))?
+    }
+    match out {
+        .Ok(v) => v,
+        .Err(_) => fail WorkerRpcError { status: grpc.Status.internal("invalid response message") },
+    }
+}
+
+/// Cancel an activity task (their `WorkerClient::cancel_activity_task`).
+///
+/// Not in docs/core-evaluation.md §3's nine-RPC list, but `WorkerActivityTasks::complete`'s
+/// `Cancelled` branch needs it: without it a cancelled activity has nowhere to go. It is their
+/// `RespondActivityTaskCanceled`.
+pub fn WorkerClient.cancel_activity_task(
+    c: WorkerClient,
+    move task: TaskInfo,
+    move details: std.Option<temporal.api.common.v1.Payloads>,
+) -> temporal.api.workflowservice.v1.RespondActivityTaskCanceledResponse
+    needs { temporalio.client.GrpcCaller, std.sys.Clock, std.sys.Random }
+    fails { WorkerRpcError } {
+    let request = temporal.api.workflowservice.v1.RespondActivityTaskCanceledRequest {
+        task_token: temporalio.common.TaskToken.into_inner(move task.task_token),
+        details: details,
+        identity: WorkerClient.identity(c),
+        r#namespace: c.r#namespace.clone(),
+        worker_version: .None,
+        // Will never be set, deprecated.
+        deployment: .None,
+        deployment_options: .None,
+        resource_id: task.resource_id,
+    }
+    let body = temporal.api.workflowservice.v1.RespondActivityTaskCanceledRequest.encode(request)
+    let reply = rpc(
+        c,
+        c.r#namespace,
+        "respond_activity_task_canceled",
+        "RespondActivityTaskCanceled",
+        move body,
+        temporalio.client.CallControls.normal(),
+    )?
+    let out: std.Result<temporal.api.workflowservice.v1.RespondActivityTaskCanceledResponse, proto.Error> = try {
+        temporal.api.workflowservice.v1.RespondActivityTaskCanceledResponse.decode(reply.view_of(), decode_options(c))?
+    }
+    match out {
+        .Ok(v) => v,
+        .Err(_) => fail WorkerRpcError { status: grpc.Status.internal("invalid response message") },
+    }
+}
+
+/// Shut the worker down on the server, so it can complete in-flight polls (their
+/// `WorkerClient::shutdown_worker`).
+///
+/// Not in docs/core-evaluation.md §3's nine-RPC list, but it is what makes graceful poll shutdown
+/// work: blood 0.0.28 cannot cancel an in-flight gRPC long poll (a `race` sibling and `with_timeout`
+/// both fail to interrupt the transport wait — measured), so without this RPC a shutdown would wait
+/// out the server's 60 s poll timeout. Their `initiate_shutdown` spawns it in a background task and
+/// `shutdown` awaits it before draining; here it is a plain call, which is the ordering their
+/// comment requires ("Ensure the ShutdownWorker RPC completes before waiting for polls to drain,
+/// otherwise graceful poll shutdown deadlocks").
+///
+/// Their request carries `RetryConfigForCall(RetryOptions::no_retries())`; `Unimplemented` and
+/// `Unavailable` are tolerated (a server that does not know the method still shuts down locally).
+pub fn WorkerClient.shutdown_worker(
+    c: WorkerClient,
+    move task_queue: str,
+    move task_queue_types: std.Vec<temporal.api.enums.v1.TaskQueueType>,
+) -> temporal.api.workflowservice.v1.ShutdownWorkerResponse
+    needs { temporalio.client.GrpcCaller, std.sys.Clock, std.sys.Random }
+    fails { WorkerRpcError } {
+    let request = temporal.api.workflowservice.v1.ShutdownWorkerRequest {
+        r#namespace: c.r#namespace.clone(),
+        // No sticky queue: `max_cached_workflows = 0`.
+        sticky_task_queue: "",
+        identity: WorkerClient.identity(c),
+        reason: "graceful shutdown",
+        worker_heartbeat: .None,
+        worker_instance_key: c.worker_instance_key.clone(),
+        task_queue: task_queue,
+        task_queue_types: task_queue_types,
+    }
+    let body = temporal.api.workflowservice.v1.ShutdownWorkerRequest.encode(request)
+    let controls = temporalio.client.CallControls.with_rpc_options(
+        temporalio.client.CallControls.normal(),
+        temporalio.client.RpcOptions {
+            metadata: temporalio.client.RpcMetadata.new(),
+            timeout: .None,
+            retry_options: .Some(temporalio.client.RetryOptions.no_retries()),
+        },
+    )
+    let reply = rpc(
+        c,
+        c.r#namespace,
+        "shutdown_worker",
+        "ShutdownWorker",
+        move body,
+        move controls,
+    )?
+    let out: std.Result<temporal.api.workflowservice.v1.ShutdownWorkerResponse, proto.Error> = try {
+        temporal.api.workflowservice.v1.ShutdownWorkerResponse.decode(reply.view_of(), decode_options(c))?
+    }
+    match out {
+        .Ok(v) => v,
+        .Err(_) => fail WorkerRpcError { status: grpc.Status.internal("invalid response message") },
+    }
+}

@@ -1,0 +1,511 @@
+namespace temporalio.core
+
+// The worker: configuration, the four lang APIs, and shutdown.
+//
+// Ported from temporalio/sdk-rust `crates/sdk-core/src/worker/mod.rs` @ 5aee6c9 — `WorkerConfig`,
+// `WorkerConfigBuilder::build`, `Worker`, `WorkerTaskTypes`, `WorkerValidationError`,
+// `WorkerVersioningStrategy`, `poll_workflow_activation`, `complete_workflow_activation`,
+// `poll_activity_task`, `complete_activity_task`, `record_activity_heartbeat`,
+// `initiate_shutdown`, `shutdown`, `finalize_shutdown`, `validate`, `get_config`,
+// `worker_instance_key`, `get_namespace_capabilities`, `cached_workflows`,
+// `outstanding_workflow_tasks`, `available_wft_permits`, `mark_started`.
+//
+// Divergences (docs/CLONE-MAP.md, 2026-12-31):
+//
+// * **The worker is configuration; the runtime is `provide` + `fork`.** Their `Worker` owns
+//   `Arc`-shared subsystems and spawns its own tasks. Blood's concurrency is structured — a
+//   `fork` lives in a `scope` and is joined on exit — and a value holding shared state is linear,
+//   so a `Worker` cannot own a background poller. `Worker` therefore holds configuration only, the
+//   subsystems are `shareable service`s the caller `provide`s, and the pollers are forked by the
+//   caller inside a `scope` (`run_pollers`). `Worker.shutdown` is a plain function that triggers
+//   the shutdown signal and waits for the subsystems and permits.
+// * **Fixed slots, no tuner** (docs/core-evaluation.md §3 item 4): `max_outstanding_*` feed a
+//   fixed-size `SlotDealer`; `tuner`, `resource_based`, `fixed_size` and `slot_provider` are not
+//   ported. `max_cached_workflows` must stay 0 (no sticky queues).
+// * **Deferred config**: `nonsticky_to_sticky_poll_ratio`, `sticky_queue_schedule_to_start_timeout`,
+//   `max_heartbeat_throttle_interval`, `default_heartbeat_throttle_interval`,
+//   `max_worker_activities_per_second`, `max_eager_activity_reservations_per_workflow_task`,
+//   `fetching_concurrency`, `local_timeout_buffer_for_activities`, `workflow_failure_errors`,
+//   `workflow_types_to_failure_errors`, `plugins`, `storage_drivers`, `stream_runtimes`,
+//   `replay_only`, `disable_payload_error_limit`, `evict_cached_workflows_on_shutdown`,
+//   `skip_client_worker_set_check` and `nexus_task_poller_behavior` are absent with their subsystems.
+// * **No `ShutdownWorker` RPC and no worker heartbeat.** Neither is in docs/core-evaluation.md §3's
+//   nine RPCs; shutdown is local (the pollers' long polls are cancelled), which is their
+//   non-graceful path.
+// * **`poll_activity_task` has no local-activity branch**, so it is their `activity_poll` without
+//   the `tokio::select!` over the local-activity manager.
+
+/// Which task types a worker polls for (their `WorkerTaskTypes`).
+@derive(Copy)
+pub struct WorkerTaskTypes {
+    pub enable_workflows: bool = true,
+    pub enable_remote_activities: bool = true,
+    pub enable_local_activities: bool = false,
+    pub enable_nexus: bool = false,
+}
+
+/// Every task type (their `WorkerTaskTypes::all()`).
+pub fn WorkerTaskTypes.all() -> WorkerTaskTypes {
+    WorkerTaskTypes {
+        enable_workflows: true,
+        enable_remote_activities: true,
+        enable_local_activities: true,
+        enable_nexus: true,
+    }
+}
+
+/// Workflows only (their `WorkerTaskTypes::workflow_only()`).
+pub fn WorkerTaskTypes.workflow_only() -> WorkerTaskTypes {
+    WorkerTaskTypes { enable_workflows: true, enable_remote_activities: false }
+}
+
+/// Activities only (their `WorkerTaskTypes::activity_only()`).
+pub fn WorkerTaskTypes.activity_only() -> WorkerTaskTypes {
+    WorkerTaskTypes { enable_workflows: false, enable_remote_activities: true }
+}
+
+/// No task types at all (their `WorkerTaskTypes::is_empty()`).
+pub fn WorkerTaskTypes.is_empty(t: WorkerTaskTypes) -> bool {
+    !t.enable_workflows && !t.enable_remote_activities && !t.enable_local_activities && !t.enable_nexus
+}
+
+/// A versioning strategy for this worker (their `WorkerVersioningStrategy`).
+///
+/// Step 1 fixes this at their `None { build_id: "" }` default; the other two variants arrive with
+/// worker versioning.
+pub enum WorkerVersioningStrategy {
+    /// Don't enable any versioning. The build ID may still be passed as a way to identify the
+    /// worker, or may be left empty.
+    None { build_id: str },
+}
+
+/// The strategy's build ID (their `build_id`).
+pub fn WorkerVersioningStrategy.build_id(move s: WorkerVersioningStrategy) -> str {
+    match move s {
+        .None { build_id } => build_id,
+    }
+}
+
+/// Defines per-worker configuration options (their `WorkerConfig`).
+pub struct WorkerConfig {
+    /// The Temporal service namespace this worker is bound to.
+    pub r#namespace: str,
+    /// What task queue will this worker poll from? This task queue name will be used for both
+    /// workflow and activity polling.
+    pub task_queue: str,
+    /// A human-readable string that can identify this worker. Using something like sdk version and
+    /// host name is a good default. If set, overrides the identity set (if any) on the client used
+    /// by this worker.
+    pub client_identity_override: std.Option<str> = .None,
+    /// If set nonzero, workflows will be cached and sticky task queues will be used. **Must stay 0
+    /// in this slice** — there is no sticky poller (docs/core-evaluation.md §3 item 3).
+    pub max_cached_workflows: u64 = 0u64,
+    /// Maximum number of concurrent poll workflow task requests. When left unset (`.None`), the
+    /// effective behavior is resolved at worker start: pollers enroll into autoscaling when the
+    /// namespace advertises `poller_autoscaling_auto_enroll`, otherwise
+    /// `PollerBehavior::SimpleMaximum(5)` is used.
+    pub workflow_task_poller_behavior: std.Option<PollerBehavior> = .None,
+    /// The same for activity task polls.
+    pub activity_task_poller_behavior: std.Option<PollerBehavior> = .None,
+    /// Specifies which task types this worker will poll for.
+    ///
+    /// Note: at least one task type must be specified or the worker will fail validation.
+    pub task_types: WorkerTaskTypes = WorkerTaskTypes {},
+    /// Sets the maximum number of activities per second the task queue will dispatch, controlled
+    /// server-side. Note that this only takes effect upon an activity poll request.
+    pub max_task_queue_activities_per_second: std.Option<f64> = .None,
+    /// If set, core will issue cancels for all outstanding activities after shutdown has been
+    /// initiated and this amount of time has elapsed. Deferred with the activity cancel delivery.
+    pub graceful_shutdown_period: std.Option<std.time.Duration> = .None,
+    /// The maximum allowed number of workflow tasks that will ever be given to this worker at one
+    /// time. Must be at least 2 if `max_cached_workflows` is > 0, or is an error.
+    pub max_outstanding_workflow_tasks: std.Option<u64> = .None,
+    /// The maximum number of activity tasks that will ever be given to this worker concurrently.
+    pub max_outstanding_activities: std.Option<u64> = .None,
+    /// A versioning strategy for this worker.
+    pub versioning_strategy: WorkerVersioningStrategy = .None { build_id: "" },
+}
+
+/// Their `WorkerConfigBuilder::new(namespace, task_queue)` with every other field defaulted.
+pub fn WorkerConfig.new(move r#namespace: str, move task_queue: str) -> WorkerConfig {
+    WorkerConfig { r#namespace: r#namespace, task_queue: task_queue }
+}
+
+/// Why a `WorkerConfig` is invalid (their `build()`'s `Err(String)`).
+pub enum WorkerConfigError {
+    Invalid { message: str },
+}
+
+/// Validate a worker configuration (their `WorkerConfigBuilder::build`).
+pub fn WorkerConfig.validate(c: WorkerConfig) -> () fails { WorkerConfigError } {
+    if WorkerTaskTypes.is_empty(c.task_types) {
+        fail .Invalid { message: "At least one task type must be enabled in `task_types`" }
+    }
+    if !c.task_types.enable_workflows && c.task_types.enable_local_activities {
+        fail .Invalid { message: "`task_types` cannot enable local activities without workflows" }
+    }
+    if c.task_types.enable_local_activities {
+        fail .Invalid { message: "local activities are not implemented in this slice" }
+    }
+    if c.task_types.enable_nexus {
+        fail .Invalid { message: "Nexus is not implemented in this slice" }
+    }
+    if c.workflow_task_poller_behavior is .Some(b) {
+        let out: std.Result<(), PollerBehaviorError> = try {
+            PollerBehavior.validate(b)?
+        }
+        if out is .Err(e) {
+            match move e {
+                .TooSmall { message } => fail .Invalid { message: message },
+            }
+        }
+    }
+    if c.activity_task_poller_behavior is .Some(b) {
+        let out: std.Result<(), PollerBehaviorError> = try {
+            PollerBehavior.validate(b)?
+        }
+        if out is .Err(e) {
+            match move e {
+                .TooSmall { message } => fail .Invalid { message: message },
+            }
+        }
+    }
+    if c.max_outstanding_workflow_tasks is .Some(v) {
+        if v == 0u64 { fail .Invalid { message: "`max_outstanding_workflow_tasks` must be > 0" } }
+    }
+    if c.max_outstanding_activities is .Some(v) {
+        if v == 0u64 { fail .Invalid { message: "`max_outstanding_activities` must be > 0" } }
+    }
+    if c.max_cached_workflows > 0u64 {
+        if c.max_outstanding_workflow_tasks is .Some(max_wft) {
+            if max_wft < 2u64 {
+                fail .Invalid { message: "`max_cached_workflows` > 0 requires `max_outstanding_workflow_tasks` >= 2" }
+            }
+        }
+        fail .Invalid { message: "sticky queues are not implemented in this slice (`max_cached_workflows` must be 0)" }
+    }
+}
+
+/// How long `Worker.shutdown` waits for every permit to come back before giving up (their
+/// `tokio::time::timeout(Duration::from_secs(5), all_done)`).
+pub const SHUTDOWN_PERMIT_WAIT_MS: u64 = 5_000u64
+
+/// Errors thrown by `Worker.validate` (their `WorkerValidationError`).
+pub enum WorkerValidationError {
+    /// The namespace provided to the worker does not exist on the server.
+    NamespaceDescribeError { status: grpc.Status, r#namespace: str },
+    /// The configuration is invalid.
+    InvalidConfig { message: str },
+}
+
+/// A worker polls on a certain task queue (their `Worker`).
+///
+/// Holds configuration only — see the module docs for why the runtime is `provide` + `fork`.
+pub struct Worker {
+    pub config: WorkerConfig,
+    pub client: WorkerClient,
+    /// Unique identifier for this worker instance (their `worker_instance_key: Uuid`).
+    pub worker_instance_key: str,
+    /// The namespace capabilities discovered during worker initialization.
+    pub capabilities: NamespaceCapabilities,
+    pub tracker: AllPermitsTracker,
+}
+
+/// Create a worker (their `Worker::new`).
+pub fn Worker.new(
+    move config: WorkerConfig,
+    move connection: temporalio.client.Connection,
+) -> Worker needs { std.sys.Random } {
+    let identity_override = config.client_identity_override.clone()
+    let mut_connection = connection
+    if identity_override is .Some(identity) {
+        mut_connection.identity = identity
+    }
+    let ns: str = config.r#namespace.clone()
+    Worker {
+        client: WorkerClient.new(mut_connection, ns, temporalio.client.new_uuid_v4()),
+        config: config,
+        worker_instance_key: "",
+        capabilities: NamespaceCapabilities {},
+        tracker: AllPermitsTracker {},
+    }
+}
+
+/// Copy `worker` with the namespace capabilities read from `describe_namespace`
+/// (their `task_subsystems` lazy build, which resolves effective poller behavior).
+pub fn Worker.with_capabilities(move w: Worker, move capabilities: NamespaceCapabilities) -> Worker {
+    w.capabilities = capabilities
+    w
+}
+
+/// Return this worker's config (their `get_config`).
+pub fn Worker.get_config(w: Worker) -> WorkerConfig {
+    w.config.clone()
+}
+
+/// Unique identifier for this worker instance (their `worker_instance_key`).
+pub fn Worker.worker_instance_key(w: Worker) -> str {
+    w.client.worker_instance_key.clone()
+}
+
+/// Returns the namespace capabilities discovered during worker initialization (their
+/// `get_namespace_capabilities`).
+pub fn Worker.get_namespace_capabilities(w: Worker) -> NamespaceCapabilities {
+    w.capabilities
+}
+
+/// The effective workflow-task poller behavior (their `resolve_effective_behavior` applied to
+/// `workflow_task_poller_behavior`).
+pub fn Worker.workflow_poller_behavior(w: Worker) -> PollerBehavior {
+    resolve_effective_behavior(w.config.workflow_task_poller_behavior, w.capabilities)
+}
+
+/// The effective activity-task poller behavior.
+pub fn Worker.activity_poller_behavior(w: Worker) -> PollerBehavior {
+    resolve_effective_behavior(w.config.activity_task_poller_behavior, w.capabilities)
+}
+
+/// Validate the worker against the server (their `Worker::validate`).
+pub fn Worker.validate(w: Worker) -> temporal.api.r#namespace.v1.NamespaceInfo
+    needs { temporalio.client.GrpcCaller, std.sys.Clock, std.sys.Random }
+    fails { WorkerValidationError } {
+    let cfg: std.Result<(), WorkerConfigError> = try {
+        WorkerConfig.validate(w.config)?
+    }
+    if cfg is .Err(e) {
+        match move e {
+            .Invalid { message } => fail .InvalidConfig { message: message },
+        }
+    }
+    let out: std.Result<temporal.api.workflowservice.v1.DescribeNamespaceResponse, WorkerRpcError> = try {
+        WorkerClient.describe_namespace(w.client)?
+    }
+    match move out {
+        .Err(e) => fail .NamespaceDescribeError { status: e.status, r#namespace: w.config.r#namespace.clone() },
+        .Ok(response) => {
+            let .Some(info) = response.namespace_info else {
+                fail .NamespaceDescribeError {
+                    status: grpc.Status.not_found("namespace description had no namespace_info"),
+                    r#namespace: w.config.r#namespace.clone(),
+                }
+            }
+            info
+        },
+    }
+}
+
+/// Ask the worker for some work, returning a `WorkflowActivation`. It is then the language SDK's
+/// responsibility to call the appropriate workflow code with the provided inputs. Blocks
+/// indefinitely until such work is available or `Worker.shutdown` is called.
+///
+/// It is important to understand that all activations must be responded to. There can only be one
+/// outstanding activation for a particular run of a workflow at any time. If an activation is not
+/// responded to, it will cause that workflow to become stuck forever.
+///
+/// Do not call poll concurrently. It handles polling the server concurrently internally.
+pub fn Worker.poll_workflow_activation(w: Worker) -> coresdk.workflow_activation.WorkflowActivation
+    needs { Workflows }
+    fails { PollError } {
+    if !w.config.task_types.enable_workflows { fail .ShutDown }
+    Workflows.next_workflow_activation()?
+}
+
+/// Tell the worker that a workflow activation has completed. May (and should) be freely called
+/// concurrently. The call may take some time to resolve, as fetching more events might be necessary
+/// for completion to... complete — thus SDK implementers should make sure they do not serialize
+/// completions.
+pub fn Worker.complete_workflow_activation(
+    w: Worker,
+    move completion: coresdk.workflow_completion.WorkflowActivationCompletion,
+) -> ()
+    needs { Workflows }
+    fails { CompleteWfError } {
+    if !w.config.task_types.enable_workflows { fail .WorkflowNotEnabled }
+    Workflows.activation_completed(move completion)?
+}
+
+/// Ask the worker for some work, returning an `ActivityTask`. It is then the language SDK's
+/// responsibility to call the appropriate activity code with the provided inputs. Blocks
+/// indefinitely until such work is available or `Worker.shutdown` is called.
+///
+/// Do not call poll concurrently. It handles polling the server concurrently internally.
+pub fn Worker.poll_activity_task(w: Worker) -> coresdk.activity_task.ActivityTask
+    needs { ActivityTaskManager }
+    fails { PollError } {
+    if !w.config.task_types.enable_remote_activities { fail .ShutDown }
+    ActivityTaskManager.poll()?
+}
+
+/// Tell the worker that an activity has finished executing. May (and should) be freely called
+/// concurrently.
+pub fn Worker.complete_activity_task(
+    w: Worker,
+    move task_token: temporalio.common.TaskToken,
+    move status: coresdk.activity_result.ActivityExecutionResult_Status,
+) -> ()
+    needs { ActivityTaskManager }
+    fails { CompleteActivityError } {
+    if !w.config.task_types.enable_remote_activities { fail .ActivityNotEnabled }
+    ActivityTaskManager.complete(move task_token, move status)?
+}
+
+/// Notify the Temporal service that an activity is still alive (their
+/// `record_activity_heartbeat`, without the heartbeat manager's aggregation).
+pub fn Worker.record_activity_heartbeat(
+    w: Worker,
+    move task_token: temporalio.common.TaskToken,
+    move details: std.Option<temporal.api.common.v1.Payloads>,
+) -> ()
+    needs { ActivityTaskManager }
+    fails { CompleteActivityError } {
+    if !w.config.task_types.enable_remote_activities { fail .ActivityNotEnabled }
+    ActivityTaskManager.record_heartbeat(move task_token, move details)?
+}
+
+/// Returns number of currently cached workflows (their `cached_workflows`), always 0 with
+/// `max_cached_workflows = 0`.
+pub fn Worker.cached_workflows(w: Worker) -> u64 needs { Workflows } {
+    if !w.config.task_types.enable_workflows { return 0u64 }
+    Workflows.cached_workflows()
+}
+
+/// Returns number of currently outstanding workflow tasks (their `outstanding_workflow_tasks`).
+pub fn Worker.outstanding_workflow_tasks(w: Worker) -> u64 needs { Workflows } {
+    if !w.config.task_types.enable_workflows { return 0u64 }
+    Workflows.outstanding_workflow_tasks()
+}
+
+/// Slots this worker can still hand out for workflow tasks (their `available_wft_permits`).
+pub fn Worker.available_wft_permits(w: Worker) -> u64 needs { Workflows } {
+    if !w.config.task_types.enable_workflows { return 0u64 }
+    Workflows.available_wft_permits()
+}
+
+/// Initiate shutdown: cease polling and stop handing out slots (their `initiate_shutdown`).
+///
+/// Their version spawns the `ShutdownWorker` RPC in a background task so the server can complete
+/// in-flight polls, and `shutdown` awaits that handle *before* draining — "otherwise graceful poll
+/// shutdown deadlocks". Here the RPC is a plain call, which is the same ordering. It is what makes
+/// shutdown prompt at all: blood 0.0.28 cannot cancel an in-flight gRPC long poll (neither a `race`
+/// sibling nor `with_timeout` interrupts the transport wait — measured), so without it a shutdown
+/// would wait out the server's 60 s poll timeout.
+pub fn Worker.initiate_shutdown(w: Worker)
+    needs {
+        Shutdown,
+        SlotDealer,
+        Workflows,
+        ActivityTaskManager,
+        temporalio.client.GrpcCaller,
+        std.sys.Clock,
+        std.sys.Random,
+    } {
+    // Their `already_initiated_shutdown` guard: the RPC is sent once.
+    let already: bool = Shutdown.is_triggered()
+    Shutdown.trigger()
+    SlotDealer.close(.Workflow)
+    SlotDealer.close(.Activity)
+    if w.config.task_types.enable_workflows { Workflows.bump_stream() }
+    if w.config.task_types.enable_remote_activities { ActivityTaskManager.initiate_shutdown() }
+    if already { return }
+
+    let task_queue_types: std.Vec<temporal.api.enums.v1.TaskQueueType> = []
+    if w.config.task_types.enable_workflows { task_queue_types.push(.Workflow) }
+    if w.config.task_types.enable_remote_activities { task_queue_types.push(.Activity) }
+
+    // Their spawned task swallows `Unimplemented` / `Unavailable` and warns otherwise; a server
+    // that does not know the method still shuts down locally.
+    let out: std.Result<temporal.api.workflowservice.v1.ShutdownWorkerResponse, WorkerRpcError> = try {
+        WorkerClient.shutdown_worker(w.client, w.config.task_queue.clone(), move task_queue_types)?
+    }
+    if out is .Err(e) {
+        if !(e.status.code is .Unimplemented || e.status.code is .Unavailable) {
+            let _ = dbg("blood-core: shutdown_worker rpc errored during worker shutdown: ${e.status.message}")
+        }
+    }
+}
+
+/// Initiates async shutdown procedure, eventually ceases all polling of the server and shuts down
+/// this worker. `poll_workflow_activation` and `poll_activity_task` should be called until both
+/// return a `ShutDown` error to ensure that all outstanding work is complete. This means that the
+/// lang sdk will need to call `complete_workflow_activation` and `complete_activity_task` for those
+/// workflows & activities until they are done.
+pub fn Worker.shutdown(w: Worker)
+    needs {
+        Shutdown,
+        SlotDealer,
+        Workflows,
+        ActivityTaskManager,
+        temporalio.client.GrpcCaller,
+        std.sys.Clock,
+        std.sys.Random,
+        std.tasks.Tasks,
+    } {
+    Worker.initiate_shutdown(w)
+    if w.config.task_types.enable_workflows { Workflows.shutdown() }
+    if w.config.task_types.enable_remote_activities { ActivityTaskManager.shutdown() }
+
+    // "Wait for all permits to be released, but don't totally hang real-world shutdown."
+    let spins: u64 = 0
+    while spins < (SHUTDOWN_PERMIT_WAIT_MS / 10u64) {
+        if AllPermitsTracker.all_done(w.tracker) { return }
+        let _slept: bool = try {
+            std.tasks.sleep(std.time.millis(10))?
+            true
+        } catch {
+            std.tasks.Cancelled { .. } => false,
+        }
+    }
+}
+
+/// Completes shutdown and frees all resources (their `finalize_shutdown`).
+///
+/// Their version also unregisters the worker from the shared-namespace worker set; worker
+/// heartbeating is deferred, so this is `shutdown`.
+pub fn Worker.finalize_shutdown(w: Worker)
+    needs {
+        Shutdown,
+        SlotDealer,
+        Workflows,
+        ActivityTaskManager,
+        temporalio.client.GrpcCaller,
+        std.sys.Clock,
+        std.sys.Random,
+        std.tasks.Tasks,
+    } {
+    Worker.shutdown(w)
+}
+
+/// Run one workflow-task poller and one activity-task poller until shutdown (their
+/// `LongPollBuffer` poller tasks).
+///
+/// **Fork this inside a `scope`** — Blood's concurrency is structured, so the caller owns the
+/// task's lifetime:
+///
+/// ```blood
+/// scope {
+///     let pollers = fork { run_pollers(wft_sink, act_sink, graceful) }
+///     // … the lang loop …
+///     Worker.initiate_shutdown(worker)
+///     std.tasks.Task.join_ok(move pollers)
+/// }
+/// ```
+pub fn run_pollers(
+    wft_sink: std.sync.Sink<std.Result<PermittedWft, grpc.Status>>,
+    act_sink: std.sync.Sink<std.Result<PermittedAct, grpc.Status>>,
+    graceful: bool,
+) -> ()
+    needs {
+        WorkflowTaskPollSource,
+        WorkflowTaskPollBuffer,
+        ActivityTaskPollSource,
+        ActivityTaskPollBuffer,
+        SlotDealer,
+        Shutdown,
+        PollScaler,
+        std.tasks.Tasks,
+    } {
+    let _ = all {
+        run_workflow_task_poller(wft_sink, graceful),
+        run_activity_task_poller(act_sink, graceful),
+    }
+}

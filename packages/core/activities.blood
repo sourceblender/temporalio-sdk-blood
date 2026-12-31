@@ -1,0 +1,408 @@
+namespace temporalio.core
+
+// The activity side of a worker: poll for activity tasks, hand them to lang, and report results.
+//
+// Ported from temporalio/sdk-rust `crates/sdk-core/src/worker/activities.rs` (`WorkerActivityTasks`:
+// `new`, `poll`, `complete`, `record_heartbeat`, `initiate_shutdown`, `shutdown`,
+// `RemoteInFlightActInfo::new`) @ 5aee6c9.
+//
+// This is the step-1 skeleton: the poll/complete plumbing is real (a real activity task comes off
+// the wire, its slot permit is held while it is outstanding and returned on completion, and the
+// result goes back through the worker's client), while everything around it is deferred:
+//
+// * no eager activities (`eager_activities_tx`), no local activities, no `ActivityHeartbeatManager`
+//   throttling (a heartbeat goes straight to `RecordActivityTaskHeartbeat`),
+// * no cancellation delivery to lang (`PendingActivityCancel` / `ActivityTaskStream`'s cancel
+//   source), no local timeout tasks, no `known_not_found` bookkeeping, no payload-limit
+//   pre-checks, no metrics,
+// * no graceful-shutdown cancellation of outstanding activities (`graceful_shutdown_period`).
+//
+// `complete` mirrors their status mapping: `WillCompleteAsync` sends nothing, `Completed` responds
+// completed, `Failed` responds failed (normalizing an unspecified cause to
+// `ActivityWorkerUnhandledFailure`), and `Cancelled` responds canceled.
+
+/// One outstanding activity task (their `RemoteInFlightActInfo`, minus the deferred machinery).
+pub struct OutstandingActivity {
+    pub task_token: temporalio.common.TaskToken,
+    pub permit: UsedMeteredSemPermit,
+    /// `workflow:<workflow_id>`, or `activity:<activity_id>` for a standalone activity.
+    pub resource_id: str,
+    pub activity_type: str,
+    pub workflow_type: str,
+    pub workflow_id: str,
+    pub workflow_run_id: str,
+    /// The most recent heartbeat details lang reported, sent with a failure.
+    pub last_heartbeat_details: std.Option<temporal.api.common.v1.Payloads> = .None,
+}
+
+/// `WorkerActivityTasks`' mutable state.
+pub struct ActivityTaskManagerState {
+    /// Outstanding activity tasks by their base64 task token.
+    pub outstanding: std.Map<str, OutstandingActivity> = std.Map.new<str, OutstandingActivity>(),
+    pub shutdown_initiated: bool = false,
+    pub tasks_polled: u64 = 0,
+    pub tasks_completed: u64 = 0,
+    /// Completions for a token this worker was not tracking (their "we were not tracking it" warning).
+    pub unknown_completions: u64 = 0,
+}
+
+/// The activity subsystem (their `WorkerActivityTasks`).
+pub shareable service ActivityTaskManager {
+    /// Their `poll`.
+    fn poll() -> coresdk.activity_task.ActivityTask fails { PollError };
+    /// Their `complete`.
+    fn complete(
+        move task_token: temporalio.common.TaskToken,
+        move status: coresdk.activity_result.ActivityExecutionResult_Status,
+    ) -> () fails { CompleteActivityError };
+    /// Their `record_heartbeat`, without the heartbeat manager's throttling.
+    fn record_heartbeat(
+        move task_token: temporalio.common.TaskToken,
+        move details: std.Option<temporal.api.common.v1.Payloads>,
+    ) -> () fails { CompleteActivityError };
+    /// Their `initiate_shutdown`.
+    fn initiate_shutdown();
+    /// Their `shutdown`.
+    fn shutdown();
+    /// How many activity tasks are outstanding.
+    fn outstanding_tasks() -> u64;
+    /// How many activity tasks have been handed to lang.
+    fn tasks_polled() -> u64;
+    /// How many completions have been reported.
+    fn tasks_completed() -> u64;
+    /// Their `unused_permits`.
+    fn unused_permits() -> u64;
+}
+
+/// The `resource_id` a task's RPCs carry (their `RemoteInFlightActInfo::new`).
+pub fn activity_resource_id(resp: temporal.api.workflowservice.v1.PollActivityTaskQueueResponse) -> str {
+    let workflow_id: str = match resp.workflow_execution {
+        .Some(execution) => execution.workflow_id.clone(),
+        .None => "",
+    }
+    if workflow_id.len() != 0u64 { return "workflow:${workflow_id}" }
+    if resp.activity_id.len() != 0u64 { return "activity:${resp.activity_id}" }
+    ""
+}
+
+/// Turn a polled activity task into the coresdk task lang sees (their `RemoteInFlightActInfo::new`
+/// plus the `ActivityTask` construction in `ActivityTaskStream`).
+pub fn build_activity_task(
+    move resp: temporal.api.workflowservice.v1.PollActivityTaskQueueResponse,
+) -> coresdk.activity_task.ActivityTask {
+    let workflow_type: str = match resp.workflow_type {
+        .Some(wt) => wt.name.clone(),
+        .None => "",
+    }
+    let activity_type: str = match resp.activity_type {
+        .Some(at) => at.name.clone(),
+        .None => "",
+    }
+    let run_id: str = match resp.workflow_execution {
+        .Some(execution) => execution.run_id.clone(),
+        .None => "",
+    }
+    let header_fields: std.Vec<coresdk.activity_task.Start_HeaderFieldsEntry> = []
+    if resp.header is .Some(header) {
+        let i: u64 = 0
+        while i < header.fields.len() {
+            let entry = header.fields[i].clone()
+            header_fields.push(coresdk.activity_task.Start_HeaderFieldsEntry {
+                key: entry.key,
+                value: entry.value,
+            })
+            i += 1
+        }
+    }
+    let input: std.Vec<temporal.api.common.v1.Payload> = match resp.input {
+        .Some(payloads) => payloads.payloads,
+        .None => [],
+    }
+    let heartbeat_details: std.Vec<temporal.api.common.v1.Payload> = match resp.heartbeat_details {
+        .Some(payloads) => payloads.payloads,
+        .None => [],
+    }
+    // Their `TODO(moe)`: the poll response has no scheduling event ID in older servers, so core
+    // reads the server's private token format. `temporalio.common.scheduled_event_id` is that read.
+    let scheduled_event_id: i64 = if resp.scheduled_event_id != 0i64 {
+        resp.scheduled_event_id
+    } else {
+        temporalio.common.scheduled_event_id(resp.task_token.view_of())
+    }
+
+    coresdk.activity_task.ActivityTask {
+        task_token: resp.task_token,
+        variant: .Some(.Start(coresdk.activity_task.Start {
+            workflow_namespace: resp.workflow_namespace,
+            workflow_type: workflow_type,
+            workflow_execution: resp.workflow_execution,
+            activity_id: resp.activity_id,
+            activity_type: activity_type,
+            header_fields: header_fields,
+            input: input,
+            heartbeat_details: heartbeat_details,
+            scheduled_time: resp.scheduled_time,
+            current_attempt_scheduled_time: resp.current_attempt_scheduled_time,
+            started_time: resp.started_time,
+            attempt: if resp.attempt > 0 { resp.attempt.to_u32() } else { 0u32 },
+            schedule_to_close_timeout: resp.schedule_to_close_timeout,
+            start_to_close_timeout: resp.start_to_close_timeout,
+            heartbeat_timeout: resp.heartbeat_timeout,
+            retry_policy: resp.retry_policy,
+            priority: resp.priority,
+            is_local: false,
+            run_id: run_id,
+            propagated_nexus_serialization_context: resp.propagated_nexus_serialization_context,
+            workflow_task: .None,
+            scheduled_event_id: scheduled_event_id,
+            local_activity_origin: .None,
+        })),
+    }
+}
+
+priv fn free_activities(move state: std.sync.Shared<std.sync.Mutex<ActivityTaskManagerState>>) -> () {
+    std.sync.Shared.release_mutex(move state)
+}
+
+/// The live activity task manager.
+pub layer ActivityTaskManager.Live(
+    move state: std.sync.Shared<std.sync.Mutex<ActivityTaskManagerState>>,
+    move stream: ActPollStream,
+    move client: WorkerClient,
+): ActivityTaskManager
+    needs {
+        ActivityTaskPollBuffer,
+        SlotDealer,
+        Shutdown,
+        temporalio.client.GrpcCaller,
+        std.sys.Clock,
+        std.sys.Random,
+        std.tasks.Tasks,
+    } {
+    defer free_activities(move state)
+    defer ActPollStream.close(move stream)
+
+    fn poll() -> coresdk.activity_task.ActivityTask fails { PollError } {
+        let got = ActPollStream.next(stream)
+        let item = match move got {
+            .None => fail .ShutDown,
+            .Some(.Err(status)) => fail .TonicError { status: status },
+            .Some(.Ok(item)) => item,
+        }
+        let task = build_activity_task(item.resp.clone())
+        let activity_type: str = match item.resp.activity_type {
+            .Some(at) => at.name.clone(),
+            .None => "",
+        }
+        let workflow_type: str = match item.resp.workflow_type {
+            .Some(wt) => wt.name.clone(),
+            .None => "",
+        }
+        let workflow_id: str = match item.resp.workflow_execution {
+            .Some(execution) => execution.workflow_id.clone(),
+            .None => "",
+        }
+        let run_id: str = match item.resp.workflow_execution {
+            .Some(execution) => execution.run_id.clone(),
+            .None => "",
+        }
+        let resource_id = activity_resource_id(item.resp)
+        // Their `into_used(ActivitySlotInfo { … })`.
+        let permit = OwnedMeteredSemPermit.into_used(
+            move item.permit,
+            .Activity(ActivitySlotInfo { activity_type: activity_type.clone() }),
+        )
+        let key = temporalio.common.format_task_token(item.resp.task_token.view_of())
+        let _ = std.sync.Shared.with_mutex(state, { mut s => {
+            s.tasks_polled = s.tasks_polled + 1u64
+            s.outstanding.insert(
+                key,
+                OutstandingActivity {
+                    task_token: temporalio.common.TaskToken.new(item.resp.task_token.clone()),
+                    permit: permit,
+                    resource_id: resource_id,
+                    activity_type: activity_type,
+                    workflow_type: workflow_type,
+                    workflow_id: workflow_id,
+                    workflow_run_id: run_id,
+                },
+            )
+        } })
+        task
+    }
+
+    fn complete(
+        move task_token: temporalio.common.TaskToken,
+        move status: coresdk.activity_result.ActivityExecutionResult_Status,
+    ) -> () fails { CompleteActivityError } {
+        let key = temporalio.common.format_task_token(temporalio.common.TaskToken.bytes(task_token))
+        let outstanding: std.Option<OutstandingActivity> =
+            std.sync.Shared.with_mutex(state, { mut s => { s.outstanding.remove(key) } })
+        if outstanding is .None {
+            // Their `warn!("Attempted to complete activity task {} but we were not tracking it")`.
+            let _ = std.sync.Shared.with_mutex(state, { mut s => {
+                s.unknown_completions = s.unknown_completions + 1u64
+            } })
+            fail .MalformedActivityCompletion { reason: "activity task was not being tracked" }
+        }
+        let .Some(info) = outstanding else { return }
+        let task_info = TaskInfo { task_token: task_token, resource_id: info.resource_id.clone() }
+
+        let sent: std.Option<WorkerRpcError> = match move status {
+            // Their `aer::Status::WillCompleteAsync(_) => None`.
+            .WillCompleteAsync(_) => .None,
+            .Completed(success) => {
+                let result: std.Option<temporal.api.common.v1.Payloads> = match move success.result {
+                    .Some(payload) => .Some(temporal.api.common.v1.Payloads { payloads: [payload] }),
+                    .None => .None,
+                }
+                let out: std.Result<temporal.api.workflowservice.v1.RespondActivityTaskCompletedResponse, WorkerRpcError> = try {
+                    WorkerClient.complete_activity_task(client, move task_info, move result)?
+                }
+                match move out {
+                    .Ok(_) => .None,
+                    .Err(e) => .Some(e),
+                }
+            },
+            .Failed(failure) => {
+                // Their normalization: an SDK that reports no cause gets
+                // `ActivityWorkerUnhandledFailure`.
+                let cause: temporal.api.enums.v1.ActivityTaskFailedCause = match failure.cause {
+                    .Unspecified => .ActivityWorkerUnhandledFailure,
+                    c => c,
+                }
+                let out: std.Result<temporal.api.workflowservice.v1.RespondActivityTaskFailedResponse, WorkerRpcError> = try {
+                    WorkerClient.fail_activity_task(
+                        client,
+                        move task_info,
+                        cause,
+                        move failure.failure,
+                        move info.last_heartbeat_details,
+                    )?
+                }
+                match move out {
+                    .Ok(_) => .None,
+                    .Err(e) => .Some(e),
+                }
+            },
+            .Cancelled(cancellation) => {
+                // Their details come from the cancellation failure's `CanceledFailureInfo`; step 1
+                // does not decode failure info, so no details ride along.
+                let _ = cancellation
+                let out: std.Result<temporal.api.workflowservice.v1.RespondActivityTaskCanceledResponse, WorkerRpcError> = try {
+                    WorkerClient.cancel_activity_task(client, move task_info, .None)?
+                }
+                match move out {
+                    .Ok(_) => .None,
+                    .Err(e) => .Some(e),
+                }
+            },
+        }
+
+        // Their permit drops when the task leaves the outstanding map.
+        UsedMeteredSemPermit.release(move info.permit)
+        let _ = std.sync.Shared.with_mutex(state, { mut s => {
+            s.tasks_completed = s.tasks_completed + 1u64
+        } })
+        if sent is .Some(e) {
+            fail .MalformedActivityCompletion { reason: e.status.message }
+        }
+    }
+
+    fn record_heartbeat(
+        move task_token: temporalio.common.TaskToken,
+        move details: std.Option<temporal.api.common.v1.Payloads>,
+    ) -> () fails { CompleteActivityError } {
+        let key = temporalio.common.format_task_token(temporalio.common.TaskToken.bytes(task_token))
+        let resource_id: str = std.sync.Shared.with_mutex(state, { s => {
+            if s.outstanding.get_view(key) is .Some(info) {
+                info.resource_id.clone()
+            } else {
+                ""
+            }
+        } })
+        // Their heartbeat manager records the latest details for a later failure report.
+        let _ = std.sync.Shared.with_mutex(state, { mut s => {
+            let keys: std.Vec<str> = []
+            for k in s.outstanding.keys_view() { keys.push(k.clone()) }
+            for k in keys {
+                if k == key {
+                    if s.outstanding.remove(k.clone()) is .Some(info) {
+                        s.outstanding.insert(
+                            k.clone(),
+                            OutstandingActivity {
+                                task_token: info.task_token,
+                                permit: info.permit,
+                                resource_id: info.resource_id,
+                                activity_type: info.activity_type,
+                                workflow_type: info.workflow_type,
+                                workflow_id: info.workflow_id,
+                                workflow_run_id: info.workflow_run_id,
+                                last_heartbeat_details: details.clone(),
+                            },
+                        )
+                    }
+                }
+            }
+        } })
+        let out: std.Result<temporal.api.workflowservice.v1.RecordActivityTaskHeartbeatResponse, WorkerRpcError> = try {
+            WorkerClient.record_activity_heartbeat(
+                client,
+                TaskInfo { task_token: task_token, resource_id: resource_id },
+                move details,
+            )?
+        }
+        if out is .Err(e) {
+            fail .MalformedActivityCompletion { reason: e.status.message }
+        }
+    }
+
+    fn initiate_shutdown() -> () {
+        let _ = std.sync.Shared.with_mutex(state, { mut s => { s.shutdown_initiated = true } })
+        SlotDealer.close(.Activity)
+    }
+
+    fn shutdown() -> () {
+        // Their `initiate_shutdown` (inlined: a layer cannot call its own service).
+        let _ = std.sync.Shared.with_mutex(state, { mut s => { s.shutdown_initiated = true } })
+        SlotDealer.close(.Activity)
+        // Their `shutdown` also drains outstanding tasks; here every permit is returned so the
+        // worker's `all_done` wait can finish.
+        let drained: std.Vec<OutstandingActivity> = std.sync.Shared.with_mutex(state, { mut s => {
+            let out: std.Vec<OutstandingActivity> = []
+            let keys: std.Vec<str> = []
+            for k in s.outstanding.keys_view() { keys.push(k.clone()) }
+            for k in keys {
+                if s.outstanding.remove(k) is .Some(task) { out.push(task) }
+            }
+            out
+        } })
+        let i: u64 = 0
+        while i < drained.len() {
+            let task = drained[i].clone()
+            UsedMeteredSemPermit.release(move task.permit)
+            i += 1
+        }
+    }
+
+    fn outstanding_tasks() -> u64 {
+        std.sync.Shared.with_mutex(state, { s => { s.outstanding.len() } })
+    }
+
+    fn tasks_polled() -> u64 {
+        std.sync.Shared.with_mutex(state, { s => { s.tasks_polled } })
+    }
+
+    fn tasks_completed() -> u64 {
+        std.sync.Shared.with_mutex(state, { s => { s.tasks_completed } })
+    }
+
+    fn unused_permits() -> u64 {
+        SlotDealer.unused(.Activity)
+    }
+}
+
+/// A fresh activity manager state.
+pub fn new_activity_task_manager_state() -> std.sync.Shared<std.sync.Mutex<ActivityTaskManagerState>> {
+    std.sync.Shared.new_mutex(ActivityTaskManagerState {})
+}

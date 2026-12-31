@@ -1,0 +1,549 @@
+namespace temporalio.core
+
+// Worker-client tests: the nine worker RPCs' request shapes, and the paginated workflow-task
+// completion.
+//
+// Parity oracle: temporalio/sdk-rust `crates/sdk-core/src/worker/client.rs` tests @ 5aee6c9 —
+// `activity_failure_request_includes_last_heartbeat_details`, and the `pagination` module's
+// `completion_within_limit_is_a_single_final_page`,
+// `large_completion_splits_commands_across_pages`,
+// `single_command_larger_than_a_page_is_not_split`, `detects_buffer_lost_failure_detail`,
+// `buffer_lost_detection_ignores_unrelated_detail`,
+// `paginated_completion_sends_ordered_pages_sharing_a_token`,
+// `completion_over_namespace_limit_fails_proactively_without_sending`,
+// `buffer_loss_resends_all_pages_until_it_succeeds`, `shutdown_stops_buffer_loss_resends`.
+//
+// Their `CallbackBasedGrpcService` closure becomes a `GrpcCaller` layer in this file. Deferred with
+// the sequential-page divergence: `failed_page_cancels_other_inflight_pages` and
+// `cancelled_shutdown_does_not_interrupt_successful_completion`, which are about cancelling
+// *concurrent* pages.
+
+// ---------------------------------------------------------------------------------------------
+// Test doubles
+// ---------------------------------------------------------------------------------------------
+
+/// What a capturing call layer saw.
+pub struct PageCapture {
+    pub pages: std.Vec<temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedRequest> = [],
+    /// How many times the final (non-intermediate) page was sent.
+    pub final_attempts: u64 = 0,
+    /// Answer the final page with a buffer-lost status while `final_attempts <= fail_final_until`.
+    pub fail_final_until: u64 = 0,
+    /// Answer *every* completion page with a buffer-lost status.
+    pub fail_all: bool = false,
+    /// Total completion requests seen.
+    pub sent: u64 = 0,
+    /// Every request that went through the layer, in order.
+    pub seen: std.Vec<temporalio.client.GrpcRequest> = [],
+}
+
+priv fn free_capture(move state: std.sync.Shared<std.sync.Mutex<PageCapture>>) -> () {
+    std.sync.Shared.release_mutex(move state)
+}
+
+/// A `grpc.Status` carrying a `google.protobuf.Any` detail, the way the server sets it (their
+/// `status_with_detail`).
+fn status_with_detail(move type_url: str) -> grpc.Status {
+    let details = grpc.Status.Details {
+        code: grpc.Code.Aborted.to_u8().to_i32(),
+        message: "",
+        details: [grpc.Status.Detail { type_url: type_url, value: [] }],
+    }
+    let out: std.Result<grpc.Status, grpc.Status> = try {
+        grpc.Status.with_details(grpc.Status.aborted(""), details)?
+    }
+    match move out {
+        .Ok(status) => status,
+        .Err(status) => status,
+    }
+}
+
+/// The buffer-lost status the server sends when it dropped the buffered pages.
+fn buffer_lost_status() -> grpc.Status {
+    status_with_detail("type.googleapis.com/${BUFFER_LOST_TYPE_URL}")
+}
+
+/// A call layer that captures workflow-task completion pages and can answer them with buffer loss.
+pub layer WctPages(move state: std.sync.Shared<std.sync.Mutex<PageCapture>>): temporalio.client.GrpcCaller {
+    defer free_capture(move state)
+
+    fn call(req: temporalio.client.GrpcRequest) -> temporalio.client.GrpcSuccessResponse
+        fails { temporalio.client.CallFailure } {
+        if req.rpc != "RespondWorkflowTaskCompleted" {
+            fail temporalio.client.CallFailure.plain(grpc.Status.unimplemented("no scripted reply for ${req.rpc}"))
+        }
+        let decoded: std.Result<temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedRequest, proto.Error> = try {
+            temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedRequest.decode(
+                req.proto.view_of(),
+                proto.Options.standard(),
+            )?
+        }
+        let page = match move decoded {
+            .Ok(page) => page,
+            .Err(_) => fail temporalio.client.CallFailure.plain(grpc.Status.internal("undecodable completion page")),
+        }
+
+        let is_final: bool = false
+        let fail_now: bool = false
+        let _ = std.sync.Shared.with_mutex(state, { mut c => {
+            c.sent = c.sent + 1u64
+            c.seen.push(req.clone())
+            c.pages.push(page.clone())
+            is_final = !page.intermediate_page
+            if is_final { c.final_attempts = c.final_attempts + 1u64 }
+            if c.fail_all {
+                fail_now = true
+            } else if is_final && c.final_attempts <= c.fail_final_until {
+                fail_now = true
+            }
+        } })
+        if fail_now {
+            fail temporalio.client.CallFailure.plain(buffer_lost_status())
+        }
+        temporalio.client.GrpcSuccessResponse {
+            headers: grpc.Metadata.new(),
+            proto: temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedResponse.encode(
+                temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedResponse {},
+            ),
+        }
+    }
+}
+
+fn wct_connection() -> temporalio.client.Connection {
+    temporalio.client.Connection {
+        target: "http://127.0.0.1:7233",
+        identity: "identity",
+        api_key: .None,
+        connect_timeout: .None,
+        retry_options: temporalio.client.RetryOptions.default(),
+        headers: [],
+        binary_headers: [],
+        client_name: "temporal-blood",
+        client_version: "0.1.0",
+        grpc_compression: .None,
+        max_incoming_grpc_bytes: 4_194_304u64,
+        max_outgoing_grpc_bytes: 4_194_304u64,
+        queue_max_messages: 64u64,
+        queue_max_bytes: 8_388_608u64,
+        allow_private_ips: true,
+        capabilities: .None,
+    }
+}
+
+fn wct_client() -> WorkerClient {
+    WorkerClient.new(wct_connection(), "namespace", "worker-key")
+}
+
+/// Their `command_with_payload`: a `CompleteWorkflowExecution` command carrying one payload of
+/// `data_size` bytes.
+fn command_with_payload(data_size: u64) -> temporal.api.command.v1.Command {
+    temporal.api.command.v1.Command {
+        command_type: .CompleteWorkflowExecution,
+        attributes: .Some(.CompleteWorkflowExecutionCommandAttributes(
+            temporal.api.command.v1.CompleteWorkflowExecutionCommandAttributes {
+                result: .Some(temporal.api.common.v1.Payloads {
+                    payloads: [temporal.api.common.v1.Payload { data: std.Vec.filled<u8>(data_size, 0u8) }],
+                }),
+            },
+        )),
+    }
+}
+
+/// Their `request_with`.
+fn request_with(
+    move commands: std.Vec<temporal.api.command.v1.Command>,
+) -> temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedRequest {
+    temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedRequest {
+        task_token: std.bytes.of_str("task-token"),
+        identity: "identity",
+        r#namespace: "namespace",
+        resource_id: "workflow:wf-id",
+        commands: commands,
+    }
+}
+
+/// `count` commands of `size` bytes each, as a `WorkflowTaskCompletion`.
+fn completion_with(
+    count: u64,
+    size: u64,
+    move resource_id: str,
+    pagination_enabled: bool,
+    move size_limit: std.Option<u64>,
+) -> WorkflowTaskCompletion {
+    let commands: std.Vec<temporal.api.command.v1.Command> = []
+    let i: u64 = 0
+    while i < count {
+        commands.push(command_with_payload(size))
+        i += 1
+    }
+    WorkflowTaskCompletion {
+        task_token: temporalio.common.TaskToken.new(std.bytes.of_str("shared-token")),
+        commands: commands,
+        resource_id: resource_id,
+        pagination_enabled: pagination_enabled,
+        wft_completion_size_limit: size_limit,
+    }
+}
+
+fn wct_capture() -> std.sync.Shared<std.sync.Mutex<PageCapture>> {
+    std.sync.Shared.new_mutex(PageCapture {})
+}
+
+// ---------------------------------------------------------------------------------------------
+// `paginate_wft_completion`
+// ---------------------------------------------------------------------------------------------
+
+test "completion_within_limit_is_a_single_final_page" {
+    let request = request_with([command_with_payload(16u64)])
+    let pages = paginate_wft_completion(move request, 4096u64)
+    let .Single { request } = pages else {
+        assert false
+        return
+    }
+    assert request.page_number == 0
+    assert !request.intermediate_page
+    assert request.commands.len() == 1u64
+}
+
+test "large_completion_splits_commands_across_pages" {
+    let max: u64 = 1024u64
+    let command_count: u64 = 6u64
+    let commands: std.Vec<temporal.api.command.v1.Command> = []
+    let i: u64 = 0
+    while i < command_count {
+        commands.push(command_with_payload(400u64))
+        i += 1
+    }
+    let request = request_with(move commands)
+    assert temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedRequest.encoded_len(request) > max
+
+    let pages = paginate_wft_completion(move request, max)
+    let .Paginated { intermediate_pages, final_page } = pages else {
+        assert false
+        return
+    }
+
+    assert !final_page.intermediate_page
+    assert final_page.commands.len() == 0u64
+    assert final_page.page_number.to_u64() == intermediate_pages.len()
+    assert temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedRequest.encoded_len(final_page) <= max
+    assert final_page.task_token == std.bytes.of_str("task-token")
+    assert final_page.resource_id == "workflow:wf-id"
+
+    let total_commands: u64 = 0
+    let idx: u64 = 0
+    while idx < intermediate_pages.len() {
+        let page = intermediate_pages[idx].clone()
+        assert page.intermediate_page
+        assert page.page_number.to_u64() == idx
+        assert page.task_token == std.bytes.of_str("task-token")
+        assert page.resource_id == "workflow:wf-id"
+        assert temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedRequest.encoded_len(page) <= max
+        total_commands = total_commands + page.commands.len()
+        idx += 1
+    }
+    // "Every command is preserved exactly once across the intermediate pages."
+    assert total_commands == command_count
+}
+
+test "single_command_larger_than_a_page_is_not_split" {
+    let max: u64 = 1024u64
+    let request = request_with([command_with_payload(4096u64)])
+    // Cannot be split, so it is left as one (oversized) request for the server to reject.
+    let pages = paginate_wft_completion(move request, max)
+    let .Single { request } = pages else {
+        assert false
+        return
+    }
+    assert request.commands.len() == 1u64
+    assert !request.intermediate_page
+}
+
+test "a_completion_with_no_commands_cannot_be_paginated" {
+    let max: u64 = 8u64
+    // A token long enough to exceed the page on its own, with nothing to distribute.
+    let request = request_with([])
+    let pages = paginate_wft_completion(move request, max)
+    let .Single { request } = pages else {
+        assert false
+        return
+    }
+    assert request.commands.len() == 0u64
+}
+
+// ---------------------------------------------------------------------------------------------
+// `is_workflow_task_completion_buffer_lost`
+// ---------------------------------------------------------------------------------------------
+
+test "detects_buffer_lost_failure_detail" {
+    let status = buffer_lost_status()
+    assert is_workflow_task_completion_buffer_lost(status)
+
+    let unrelated = grpc.Status.internal("boom")
+    assert !is_workflow_task_completion_buffer_lost(unrelated)
+}
+
+test "buffer_lost_detection_ignores_unrelated_detail" {
+    // A different error detail carried on the same gRPC code must not be mistaken for a
+    // buffer-lost failure.
+    let status = status_with_detail(
+        "type.googleapis.com/temporal.api.errordetails.v1.WorkflowExecutionAlreadyStartedFailure",
+    )
+    assert !is_workflow_task_completion_buffer_lost(status)
+}
+
+// ---------------------------------------------------------------------------------------------
+// `complete_workflow_task` end to end
+// ---------------------------------------------------------------------------------------------
+
+test "paginated_completion_sends_ordered_pages_sharing_a_token" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let capture = wct_capture()
+        defer std.sync.Shared.release_mutex(move capture)
+        provide {
+            Shutdown.Source(new_shutdown_state(), new_shutdown_wake()),
+            WctPages(capture.share()),
+        } {
+            // Roughly 4 MiB of commands forces splitting under the ~3 MiB page target.
+            let completion = completion_with(8u64, 524_288u64, "workflow:shared-wf", true, .None)
+            let out: std.Result<temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedResponse, WorkerRpcError> = try {
+                WorkerClient.complete_workflow_task(wct_client(), move completion)?
+            }
+            assert out is .Ok(_)
+
+            let pages = std.sync.Shared.with_mutex(capture, { c => { c.pages.clone() } })
+            assert pages.len() >= 2u64
+            // Every page shares the one task token and resource ID.
+            let i: u64 = 0
+            while i < pages.len() {
+                assert pages[i].task_token == std.bytes.of_str("shared-token")
+                assert pages[i].resource_id == "workflow:shared-wf"
+                i += 1
+            }
+            // Exactly one final page, numbered after all the intermediate ones.
+            let finals: u64 = 0
+            let final_number: i32 = 0
+            let intermediate_numbers: std.Vec<i32> = []
+            let j: u64 = 0
+            while j < pages.len() {
+                if !pages[j].intermediate_page {
+                    finals = finals + 1u64
+                    final_number = pages[j].page_number
+                    assert pages[j].commands.len() == 0u64
+                } else {
+                    intermediate_numbers.push(pages[j].page_number)
+                }
+                j += 1
+            }
+            assert finals == 1u64
+            assert final_number.to_u64() == pages.len() - 1u64
+            // Intermediate pages carry sequential page numbers 0..N-1.
+            intermediate_numbers.sort()
+            let k: u64 = 0
+            while k < intermediate_numbers.len() {
+                assert intermediate_numbers[k].to_u64() == k
+                k += 1
+            }
+        }
+    }
+}
+
+test "completion_over_namespace_limit_fails_proactively_without_sending" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let capture = wct_capture()
+        defer std.sync.Shared.release_mutex(move capture)
+        provide {
+            Shutdown.Source(new_shutdown_state(), new_shutdown_wake()),
+            WctPages(capture.share()),
+        } {
+            // ~4 MiB total (so it would be paginated) but the namespace caps the recombined size at
+            // 1 MiB, so the server would reject it, and the worker must fail it without sending.
+            let completion = completion_with(8u64, 524_288u64, "", true, .Some(1_048_576u64))
+            let out: std.Result<temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedResponse, WorkerRpcError> = try {
+                WorkerClient.complete_workflow_task(wct_client(), move completion)?
+            }
+            if out is .Err(e) {
+                // Their `assert!(err.metadata().contains_key(REQUEST_TOO_LARGE_KEY))`.
+                assert e.request_too_large
+                assert e.status.code is .ResourceExhausted
+            } else {
+                assert false
+            }
+            // "no pages should have been sent"
+            assert std.sync.Shared.with_mutex(capture, { c => { c.sent } }) == 0u64
+        }
+    }
+}
+
+test "buffer_loss_resends_all_pages_until_it_succeeds" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        // The server reports buffer loss on the final page of the first two attempts, then accepts
+        // the third. The whole set must be resent from page 0 each time.
+        let capture = std.sync.Shared.new_mutex(PageCapture { fail_final_until: 2u64 })
+        defer std.sync.Shared.release_mutex(move capture)
+        provide {
+            Shutdown.Source(new_shutdown_state(), new_shutdown_wake()),
+            WctPages(capture.share()),
+        } {
+            let completion = completion_with(8u64, 524_288u64, "", true, .None)
+            let out: std.Result<temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedResponse, WorkerRpcError> = try {
+                WorkerClient.complete_workflow_task(wct_client(), move completion)?
+            }
+            // "completion eventually succeeds after the buffer is re-established"
+            assert out is .Ok(_)
+            // "the final page is sent once per resend, with no client-layer retry"
+            assert std.sync.Shared.with_mutex(capture, { c => { c.final_attempts } }) == 3u64
+        }
+    }
+}
+
+test "shutdown_stops_buffer_loss_resends" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        // The server never re-establishes the buffer, so without shutdown handling the resend loop
+        // would run until the task times out on the server. A triggered shutdown signal must end
+        // it promptly: the first attempt still sends fully, then the loop bails.
+        let capture = std.sync.Shared.new_mutex(PageCapture { fail_final_until: 1_000_000u64 })
+        defer std.sync.Shared.release_mutex(move capture)
+        provide {
+            Shutdown.Source(new_shutdown_state(), new_shutdown_wake()),
+            WctPages(capture.share()),
+        } {
+            Shutdown.trigger()
+            let completion = completion_with(8u64, 524_288u64, "", true, .None)
+            let out: std.Result<temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedResponse, WorkerRpcError> = try {
+                WorkerClient.complete_workflow_task(wct_client(), move completion)?
+            }
+            if out is .Err(e) {
+                // "the last buffer-loss error is surfaced"
+                assert is_workflow_task_completion_buffer_lost(e.status)
+            } else {
+                assert false
+            }
+            // "the first attempt still sends; shutdown prevents any resend"
+            assert std.sync.Shared.with_mutex(capture, { c => { c.final_attempts } }) == 1u64
+        }
+    }
+}
+
+test "a_single_page_completion_is_sent_as_one_request" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let capture = wct_capture()
+        defer std.sync.Shared.release_mutex(move capture)
+        provide {
+            Shutdown.Source(new_shutdown_state(), new_shutdown_wake()),
+            WctPages(capture.share()),
+        } {
+            let completion = completion_with(1u64, 16u64, "workflow:wf", true, .None)
+            let out: std.Result<temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedResponse, WorkerRpcError> = try {
+                WorkerClient.complete_workflow_task(wct_client(), move completion)?
+            }
+            assert out is .Ok(_)
+            let pages = std.sync.Shared.with_mutex(capture, { c => { c.pages.clone() } })
+            assert pages.len() == 1u64
+            assert !pages[0].intermediate_page
+            assert pages[0].page_number == 0
+            assert pages[0].commands.len() == 1u64
+            assert pages[0].identity == "identity"
+            assert pages[0].r#namespace == "namespace"
+            assert pages[0].worker_instance_key == "worker-key"
+            assert pages[0].worker_control_task_queue == ""
+            // Their `capabilities` on the completion request.
+            if pages[0].capabilities is .Some(caps) {
+                assert caps.discard_speculative_workflow_task_with_events
+            } else {
+                assert false
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// `activity_failure_request_includes_last_heartbeat_details`
+// ---------------------------------------------------------------------------------------------
+
+test "activity_failure_request_includes_last_heartbeat_details" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let reply = temporal.api.workflowservice.v1.RespondActivityTaskFailedResponse.encode(
+            temporal.api.workflowservice.v1.RespondActivityTaskFailedResponse {},
+        )
+        let script = std.sync.Shared.new_mutex(
+            temporalio.client.Script.empty().with("RespondActivityTaskFailed", [.Reply { proto: reply }]),
+        )
+        defer std.sync.Shared.release_mutex(move script)
+        provide { temporalio.client.GrpcCaller.Scripted(script.share()) } {
+            let last_heartbeat_details = temporal.api.common.v1.Payloads {
+                payloads: [temporal.api.common.v1.Payload { data: [1u8, 2u8, 3u8] }],
+            }
+            let out: std.Result<temporal.api.workflowservice.v1.RespondActivityTaskFailedResponse, WorkerRpcError> = try {
+                WorkerClient.fail_activity_task(
+                    wct_client(),
+                    TaskInfo {
+                        task_token: temporalio.common.TaskToken.new([1u8]),
+                        resource_id: "",
+                    },
+                    .ActivityWorkerUnhandledFailure,
+                    .None,
+                    .Some(last_heartbeat_details.clone()),
+                )?
+            }
+            assert out is .Ok(_)
+
+            let requests = std.sync.Shared.with_mutex(script, { s => { temporalio.client.Script.requests(s) } })
+            assert requests.len() == 1u64
+            let decoded: std.Result<temporal.api.workflowservice.v1.RespondActivityTaskFailedRequest, proto.Error> = try {
+                temporal.api.workflowservice.v1.RespondActivityTaskFailedRequest.decode(
+                    requests[0].proto.view_of(),
+                    proto.Options.standard(),
+                )?
+            }
+            if decoded is .Ok(req) {
+                // Their `assert_eq!(requests[0].last_heartbeat_details, Some(last_heartbeat_details))`.
+                assert req.last_heartbeat_details == .Some(last_heartbeat_details)
+                assert req.cause == .ActivityWorkerUnhandledFailure
+                assert req.identity == "identity"
+                assert req.r#namespace == "namespace"
+            } else {
+                assert false
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// `QueryResult::into_components`
+// ---------------------------------------------------------------------------------------------
+
+test "query result into_components" {
+    let answered = coresdk.workflow_commands.QueryResult {
+        query_id: "q1",
+        variant: .Some(.Succeeded(coresdk.workflow_commands.QuerySuccess {
+            response: .Some(temporal.api.common.v1.Payload { data: [7u8] }),
+        })),
+    }
+    let (id, kind, answer, message) = query_result_components(move answered)
+    assert id == "q1"
+    assert kind == .Answered
+    assert message == ""
+    if answer is .Some(payloads) {
+        assert payloads.payloads.len() == 1u64
+    } else {
+        assert false
+    }
+
+    let failed = coresdk.workflow_commands.QueryResult {
+        query_id: "q2",
+        variant: .Some(.Failed(temporal.api.failure.v1.Failure { message: "nope" })),
+    }
+    let (id2, kind2, answer2, message2) = query_result_components(move failed)
+    assert id2 == "q2"
+    assert kind2 == .Failed
+    assert answer2 is .None
+    assert message2 == "nope"
+
+    let empty = coresdk.workflow_commands.QueryResult { query_id: "q3" }
+    let (id3, kind3, answer3, message3) = query_result_components(move empty)
+    assert id3 == "q3"
+    assert kind3 == .Failed
+    assert answer3 is .None
+    assert message3 == "Query response was empty"
+}

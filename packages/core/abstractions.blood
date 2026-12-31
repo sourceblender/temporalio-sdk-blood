@@ -1,0 +1,684 @@
+namespace temporalio.core
+
+// Slot accounting: the metered permit dealer, the permits it hands out, and the shutdown signal.
+//
+// Ported from temporalio/sdk-rust `crates/sdk-core/src/abstractions.rs` (`MeteredPermitDealer`,
+// `ClosableMeteredPermitDealer`, `OwnedMeteredSemPermit`, `UsedMeteredSemPermit`,
+// `TrackedOwnedMeteredSemPermit`, `ActiveCounter`, `PermitDealerContextData`,
+// `SlotSupplierKind`) and `crates/sdk-core/src/worker/tuner/fixed_size.rs`
+// (`FixedSizeSlotSupplier`) @ 5aee6c9.
+//
+// Divergences (docs/CLONE-MAP.md, 2026-12-31):
+//
+// * **Services, not values.** Their `MeteredPermitDealer<SK>` is a cloneable value wrapping
+//   `Arc<dyn SlotSupplier<SlotKind = SK>>`; permits hold an `Arc` back to it and release in `Drop`.
+//   Blood has no trait objects and no `Drop`, and every struct holding a `std.sync.Shared`,
+//   `Channel`, `Mutex` or `Sink` is *linear* — it cannot be copied into a permit or borrowed into
+//   a fork. So the dealer is a `shareable service` (the effect mechanism the eval recommends in
+//   place of `dyn`), and a permit is plain data (`kind` + `slot` id) that names the slot it holds.
+//   `SlotDealer.release` is therefore **idempotent**: it frees the slot only if it is still held.
+// * **Fixed-size only.** `SlotSupplierKind` keeps all three of their variants so the
+//   resource-based / custom suppliers drop in later, but step 1 implements `Fixed` alone
+//   (docs/core-evaluation.md §3 item 4).
+// * **Polling, not edge-triggered.** Their `acquire_owned` awaits a `tokio::sync::watch` receiver
+//   and is raced against the shutdown token by the caller. Here `SlotDealer.acquire` re-checks the
+//   counters every `ACQUIRE_POLL_MS` through a cancellable `std.tasks.sleep`; the shutdown signal
+//   is checked on every turn, so a blocked acquire still unblocks promptly.
+// * Their metrics hooks (`MetricsContext`, `TemporalMeter`, the slot-metric version counter) are
+//   absent: step 1 ships a no-op `MetricsContext` (docs/core-evaluation.md §3 item 9), so
+//   `used_total` / `released_total` / `extant` stand in for the gauges their tests assert on.
+
+/// How often a blocked `SlotDealer.acquire` re-checks the counters.
+pub const ACQUIRE_POLL_MS: u64 = 10u64
+
+/// Which kind of task a slot is for (their `SlotKindType`).
+@derive(std.Eq, std.Hash, std.Show, Copy)
+pub enum SlotKindType {
+    Workflow,
+    Activity,
+    LocalActivity,
+    Nexus,
+}
+
+/// The slot kinds this slice deals permits for (their `WorkflowSlotKind` / `ActivitySlotKind`).
+///
+/// Local-activity and Nexus slots are deferred with their subsystems.
+@derive(std.Eq, std.Hash, std.Show, Copy)
+pub enum SlotKind {
+    Workflow,
+    Activity,
+}
+
+/// The slot kind's type tag (their `SlotKind::kind`).
+pub fn SlotKind.kind(k: SlotKind) -> SlotKindType {
+    match k {
+        .Workflow => .Workflow,
+        .Activity => .Activity,
+    }
+}
+
+/// The task name their `ValidatableTask::task_name` and log lines use for a slot kind.
+pub fn SlotKind.task_name(k: SlotKind) -> str {
+    match k {
+        .Workflow => "workflow",
+        .Activity => "activity",
+    }
+}
+
+/// What a workflow slot is being used for (their `WorkflowSlotInfo`).
+pub struct WorkflowSlotInfo {
+    pub workflow_type: str = "",
+    pub is_sticky: bool = false,
+}
+
+/// What an activity slot is being used for (their `ActivitySlotInfo`).
+pub struct ActivitySlotInfo {
+    pub activity_type: str = "",
+}
+
+/// The `SlotKind::Info` associated type, as a value (their `SlotInfo<'_>`).
+pub enum SlotInfo {
+    Workflow(WorkflowSlotInfo),
+    Activity(ActivitySlotInfo),
+}
+
+/// Which supplier produced a permit (their `SlotSupplierKind`).
+@derive(std.Eq, std.Show)
+pub enum SlotSupplierKind {
+    Fixed,
+    ResourceBased,
+    Custom(str),
+}
+
+/// Their `SlotSupplierKind::from_label`.
+pub fn SlotSupplierKind.from_label(move label: str) -> SlotSupplierKind {
+    if label == "Fixed" {
+        .Fixed
+    } else if label == "ResourceBased" {
+        .ResourceBased
+    } else {
+        .Custom(label)
+    }
+}
+
+/// Their `SlotSupplierKind`'s `Display`.
+pub fn SlotSupplierKind.label(move k: SlotSupplierKind) -> str {
+    match move k {
+        .Fixed => "Fixed",
+        .ResourceBased => "ResourceBased",
+        .Custom(name) => name,
+    }
+}
+
+/// The reservation context a supplier is handed (their `PermitDealerContextData`).
+pub struct PermitDealerContextData {
+    pub task_queue: str = "",
+    pub worker_identity: str = "",
+}
+
+/// One slot kind's counters — their `MeteredPermitDealer` state plus the fixed-size supplier's.
+pub struct KindCounters {
+    /// The configured number of slots (their `FixedSizeSlotSupplier::size`).
+    pub size: u64 = 0,
+    /// Permits handed out and not yet released (their `extant_permits`).
+    pub extant: u64 = 0,
+    /// Permit owners that hold a permit but have not marked it used (their `unused_claimants`): a
+    /// slot is reserved before polling, but is only "used" once the matching task arrives.
+    pub unused_claimants: u64 = 0,
+    /// Hard cap on extant permits — the workflow cache size (their `max_permits`).
+    pub max_permits: std.Option<u64> = .None,
+    /// Permits still outstanding, for `close_complete` (their
+    /// `ClosableMeteredPermitDealer::outstanding_permits`).
+    pub outstanding: u64 = 0,
+    /// Close has been requested; no new permits are handed out (their `close_requested`).
+    pub close_requested: bool = false,
+    /// Slot ids currently held, which is what makes `release` idempotent.
+    pub held: std.Set<u64> = std.Set.new<u64>(),
+    /// Held slot ids that have been marked used. Their `unused_claimants` share was already given
+    /// back by `into_used`, so releasing them must not give it back a second time — which is what
+    /// their `unused_claimants: Option<Arc<AtomicUsize>>` (taken by `into_used`) prevents.
+    pub marked_used: std.Set<u64> = std.Set.new<u64>(),
+    /// The next slot id to hand out.
+    pub next_slot: u64 = 0,
+    /// Permits released over this dealer's lifetime (their heartbeat's `total_processed_tasks`
+    /// analogue).
+    pub released_total: u64 = 0,
+    /// Permits marked used over this dealer's lifetime.
+    pub used_total: u64 = 0,
+}
+
+/// Every slot kind's counters for one worker.
+pub struct DealerCounters {
+    pub wft: KindCounters = KindCounters {},
+    pub act: KindCounters = KindCounters {},
+    pub context: PermitDealerContextData = PermitDealerContextData {},
+    pub supplier_kind: SlotSupplierKind = .Fixed,
+}
+
+priv fn k_size(c: DealerCounters, kind: SlotKind) -> u64 {
+    match kind {
+        .Workflow => c.wft.size,
+        .Activity => c.act.size,
+    }
+}
+
+priv fn k_extant(c: DealerCounters, kind: SlotKind) -> u64 {
+    match kind {
+        .Workflow => c.wft.extant,
+        .Activity => c.act.extant,
+    }
+}
+
+priv fn k_unused(c: DealerCounters, kind: SlotKind) -> u64 {
+    match kind {
+        .Workflow => c.wft.unused_claimants,
+        .Activity => c.act.unused_claimants,
+    }
+}
+
+priv fn k_max(c: DealerCounters, kind: SlotKind) -> std.Option<u64> {
+    match kind {
+        .Workflow => c.wft.max_permits,
+        .Activity => c.act.max_permits,
+    }
+}
+
+priv fn k_outstanding(c: DealerCounters, kind: SlotKind) -> u64 {
+    match kind {
+        .Workflow => c.wft.outstanding,
+        .Activity => c.act.outstanding,
+    }
+}
+
+priv fn k_close_requested(c: DealerCounters, kind: SlotKind) -> bool {
+    match kind {
+        .Workflow => c.wft.close_requested,
+        .Activity => c.act.close_requested,
+    }
+}
+
+priv fn k_held(c: DealerCounters, kind: SlotKind, slot: u64) -> bool {
+    match kind {
+        .Workflow => c.wft.held.contains(slot),
+        .Activity => c.act.held.contains(slot),
+    }
+}
+
+priv fn k_released_total(c: DealerCounters, kind: SlotKind) -> u64 {
+    match kind {
+        .Workflow => c.wft.released_total,
+        .Activity => c.act.released_total,
+    }
+}
+
+priv fn k_used_total(c: DealerCounters, kind: SlotKind) -> u64 {
+    match kind {
+        .Workflow => c.wft.used_total,
+        .Activity => c.act.used_total,
+    }
+}
+
+priv fn k_cap(c: DealerCounters, kind: SlotKind) -> u64 {
+    let size = k_size(c, kind)
+    let extant = k_extant(c, kind)
+    if size > extant { size - extant } else { 0u64 }
+}
+
+priv fn k_used(c: DealerCounters, kind: SlotKind) -> u64 {
+    let extant = k_extant(c, kind)
+    let unused = k_unused(c, kind)
+    if extant > unused { extant - unused } else { 0u64 }
+}
+
+/// Take a slot if one is free; `.None` when at capacity, at the `max_permits` cap, or closed.
+priv fn k_take(mut c: DealerCounters, kind: SlotKind) -> std.Option<u64> {
+    if k_close_requested(c, kind) { return .None }
+    if k_max(c, kind) is .Some(max) {
+        if k_extant(c, kind) >= max { return .None }
+    }
+    if k_extant(c, kind) >= k_size(c, kind) { return .None }
+    let slot: u64 = match kind {
+        .Workflow => {
+            let s = c.wft.next_slot
+            c.wft.next_slot = s + 1u64
+            c.wft.extant = c.wft.extant + 1u64
+            c.wft.outstanding = c.wft.outstanding + 1u64
+            c.wft.unused_claimants = c.wft.unused_claimants + 1u64
+            c.wft.held.insert(s)
+            s
+        },
+        .Activity => {
+            let s = c.act.next_slot
+            c.act.next_slot = s + 1u64
+            c.act.extant = c.act.extant + 1u64
+            c.act.outstanding = c.act.outstanding + 1u64
+            c.act.unused_claimants = c.act.unused_claimants + 1u64
+            c.act.held.insert(s)
+            s
+        },
+    }
+    .Some(slot)
+}
+
+/// Mark a held slot as actually in use (their `OwnedMeteredSemPermit::into_used`).
+priv fn k_mark_used(mut c: DealerCounters, kind: SlotKind, slot: u64) -> () {
+    if !k_held(c, kind, slot) { return }
+    match kind {
+        .Workflow => {
+            if c.wft.marked_used.contains(slot) { return }
+            c.wft.marked_used.insert(slot)
+            if c.wft.unused_claimants > 0u64 { c.wft.unused_claimants = c.wft.unused_claimants - 1u64 }
+            c.wft.used_total = c.wft.used_total + 1u64
+        },
+        .Activity => {
+            if c.act.marked_used.contains(slot) { return }
+            c.act.marked_used.insert(slot)
+            if c.act.unused_claimants > 0u64 { c.act.unused_claimants = c.act.unused_claimants - 1u64 }
+            c.act.used_total = c.act.used_total + 1u64
+        },
+    }
+}
+
+/// Free a held slot. Returns false when the slot was not held (a second `release`).
+priv fn k_free(mut c: DealerCounters, kind: SlotKind, slot: u64) -> bool {
+    if !k_held(c, kind, slot) { return false }
+    match kind {
+        .Workflow => {
+            c.wft.held.remove(slot)
+            // Only an unused claimant still owns a share of `unused_claimants`.
+            let was_used: bool = c.wft.marked_used.contains(slot)
+            if was_used { c.wft.marked_used.remove(slot) }
+            if !was_used && c.wft.unused_claimants > 0u64 {
+                c.wft.unused_claimants = c.wft.unused_claimants - 1u64
+            }
+            if c.wft.extant > 0u64 { c.wft.extant = c.wft.extant - 1u64 }
+            if c.wft.outstanding > 0u64 { c.wft.outstanding = c.wft.outstanding - 1u64 }
+            c.wft.released_total = c.wft.released_total + 1u64
+        },
+        .Activity => {
+            c.act.held.remove(slot)
+            let was_used: bool = c.act.marked_used.contains(slot)
+            if was_used { c.act.marked_used.remove(slot) }
+            if !was_used && c.act.unused_claimants > 0u64 {
+                c.act.unused_claimants = c.act.unused_claimants - 1u64
+            }
+            if c.act.extant > 0u64 { c.act.extant = c.act.extant - 1u64 }
+            if c.act.outstanding > 0u64 { c.act.outstanding = c.act.outstanding - 1u64 }
+            c.act.released_total = c.act.released_total + 1u64
+        },
+    }
+    true
+}
+
+priv fn k_close(mut c: DealerCounters, kind: SlotKind) -> () {
+    match kind {
+        .Workflow => { c.wft.close_requested = true },
+        .Activity => { c.act.close_requested = true },
+    }
+}
+
+priv fn k_set_max(mut c: DealerCounters, kind: SlotKind, max: std.Option<u64>) -> () {
+    match kind {
+        .Workflow => { c.wft.max_permits = max },
+        .Activity => { c.act.max_permits = max },
+    }
+}
+
+/// The slot dealer: their `MeteredPermitDealer` + `ClosableMeteredPermitDealer`, as an effect.
+///
+/// A `shareable service` because pollers run in forked tasks and a value holding shared state is
+/// linear in Blood. Every op names the `SlotKind` it acts on, which is what their `SK` type
+/// parameter selected.
+pub shareable service SlotDealer {
+    /// Their `try_acquire_owned`: `.None` when at capacity, at the cap, or closed.
+    fn try_acquire(kind: SlotKind) -> std.Option<u64>;
+    /// Their `acquire_owned`, racing the shutdown signal the caller used to race it against.
+    fn acquire(kind: SlotKind) -> std.Option<u64>;
+    /// Their `OwnedMeteredSemPermit::into_used`.
+    fn mark_used(kind: SlotKind, slot: u64);
+    /// Their `Drop for OwnedMeteredSemPermit`. Idempotent.
+    fn release(kind: SlotKind, slot: u64) -> bool;
+    /// Is this slot still held?
+    fn is_held(kind: SlotKind, slot: u64) -> bool;
+    /// Their `available_permits` / `available_slots`.
+    fn available(kind: SlotKind) -> u64;
+    /// Their `num_issued_slots` / `extant_permits`.
+    fn extant(kind: SlotKind) -> u64;
+    /// Their `ClosableMeteredPermitDealer::outstanding_permits`.
+    fn outstanding(kind: SlotKind) -> u64;
+    /// Their test-only `unused_permits`.
+    fn unused(kind: SlotKind) -> u64;
+    /// Their `unused_claimants`.
+    fn unused_claimants(kind: SlotKind) -> u64;
+    /// Their `task_slots_used` gauge.
+    fn used_slots(kind: SlotKind) -> u64;
+    /// Their `max_permits`.
+    fn max_permits(kind: SlotKind) -> std.Option<u64>;
+    /// Their `set_max_permits` (test-only there).
+    fn set_max_permits(kind: SlotKind, max: std.Option<u64>);
+    /// Their `ClosableMeteredPermitDealer::close`.
+    fn close(kind: SlotKind);
+    /// Their `close_complete_token.is_cancelled()`.
+    fn close_complete(kind: SlotKind) -> bool;
+    /// Permits released over this dealer's lifetime.
+    fn released_total(kind: SlotKind) -> u64;
+    /// Permits marked used over this dealer's lifetime.
+    fn used_total(kind: SlotKind) -> u64;
+    /// Their `slot_supplier_kind`.
+    fn supplier_kind() -> SlotSupplierKind;
+    /// Their `PermitDealerContextData`.
+    fn context() -> PermitDealerContextData;
+}
+
+/// Release a dealer's counters (a layer must end its own linear state through a local call).
+priv fn free_dealer(move counters: std.sync.Shared<std.sync.Mutex<DealerCounters>>) -> () {
+    std.sync.Shared.release_mutex(move counters)
+}
+
+/// The live dealer over one set of counters (their `MeteredPermitDealer::new` with a
+/// `FixedSizeSlotSupplier`).
+pub layer SlotDealer.Fixed(move counters: std.sync.Shared<std.sync.Mutex<DealerCounters>>): SlotDealer
+    needs { Shutdown, std.tasks.Tasks } {
+    defer free_dealer(move counters)
+
+    fn try_acquire(kind: SlotKind) -> std.Option<u64> {
+        std.sync.Shared.with_mutex(counters, { mut c => { k_take(mut c, kind) } })
+    }
+
+    fn acquire(kind: SlotKind) -> std.Option<u64> {
+        loop {
+            if Shutdown.is_triggered() { return .None }
+            let got: std.Option<u64> = std.sync.Shared.with_mutex(counters, { mut c => { k_take(mut c, kind) } })
+            if got is .Some(slot) { return .Some(slot) }
+            // Cancellable, so a shutdown that fires mid-wait still unblocks this task.
+            let _slept: bool = try {
+                std.tasks.sleep(std.time.millis(ACQUIRE_POLL_MS.to_i64()))?
+                true
+            } catch {
+                std.tasks.Cancelled { .. } => false,
+            }
+        }
+    }
+
+    fn mark_used(kind: SlotKind, slot: u64) -> () {
+        let _ = std.sync.Shared.with_mutex(counters, { mut c => { k_mark_used(mut c, kind, slot) } })
+    }
+
+    fn release(kind: SlotKind, slot: u64) -> bool {
+        std.sync.Shared.with_mutex(counters, { mut c => { k_free(mut c, kind, slot) } })
+    }
+
+    fn is_held(kind: SlotKind, slot: u64) -> bool {
+        std.sync.Shared.with_mutex(counters, { c => { k_held(c, kind, slot) } })
+    }
+
+    fn available(kind: SlotKind) -> u64 {
+        std.sync.Shared.with_mutex(counters, { c => { k_cap(c, kind) } })
+    }
+
+    fn extant(kind: SlotKind) -> u64 {
+        std.sync.Shared.with_mutex(counters, { c => { k_extant(c, kind) } })
+    }
+
+    fn outstanding(kind: SlotKind) -> u64 {
+        std.sync.Shared.with_mutex(counters, { c => { k_outstanding(c, kind) } })
+    }
+
+    fn unused(kind: SlotKind) -> u64 {
+        std.sync.Shared.with_mutex(counters, { c => { k_cap(c, kind) + k_unused(c, kind) } })
+    }
+
+    fn unused_claimants(kind: SlotKind) -> u64 {
+        std.sync.Shared.with_mutex(counters, { c => { k_unused(c, kind) } })
+    }
+
+    fn used_slots(kind: SlotKind) -> u64 {
+        std.sync.Shared.with_mutex(counters, { c => { k_used(c, kind) } })
+    }
+
+    fn max_permits(kind: SlotKind) -> std.Option<u64> {
+        std.sync.Shared.with_mutex(counters, { c => { k_max(c, kind) } })
+    }
+
+    fn set_max_permits(kind: SlotKind, max: std.Option<u64>) -> () {
+        let _ = std.sync.Shared.with_mutex(counters, { mut c => { k_set_max(mut c, kind, max) } })
+    }
+
+    fn close(kind: SlotKind) -> () {
+        let _ = std.sync.Shared.with_mutex(counters, { mut c => { k_close(mut c, kind) } })
+    }
+
+    fn close_complete(kind: SlotKind) -> bool {
+        std.sync.Shared.with_mutex(counters, { c => { k_close_requested(c, kind) && k_outstanding(c, kind) == 0u64 } })
+    }
+
+    fn released_total(kind: SlotKind) -> u64 {
+        std.sync.Shared.with_mutex(counters, { c => { k_released_total(c, kind) } })
+    }
+
+    fn used_total(kind: SlotKind) -> u64 {
+        std.sync.Shared.with_mutex(counters, { c => { k_used_total(c, kind) } })
+    }
+
+    fn supplier_kind() -> SlotSupplierKind {
+        std.sync.Shared.with_mutex(counters, { c => { c.supplier_kind.clone() } })
+    }
+
+    fn context() -> PermitDealerContextData {
+        std.sync.Shared.with_mutex(counters, { c => { c.context.clone() } })
+    }
+}
+
+/// Counters for a worker with `wft` workflow slots and `act` activity slots (their
+/// `fixed_size_permit_dealer` for both kinds).
+pub fn dealer_counters(wft: u64, act: u64) -> DealerCounters {
+    DealerCounters {
+        wft: KindCounters { size: wft },
+        act: KindCounters { size: act },
+    }
+}
+
+/// A permit for one slot (their `OwnedMeteredSemPermit<SK>`).
+///
+/// Plain data — the slot it holds is named by `kind` + `slot`, and `release` asks the
+/// `SlotDealer` service to free it, which is what their `Drop` did through the `Arc`.
+pub struct OwnedMeteredSemPermit {
+    pub kind: SlotKind,
+    pub slot: u64,
+    /// The `SlotKind::Info` recorded by `into_used`, if any (their `release_ctx.stored_info`).
+    pub info: std.Option<SlotInfo> = .None,
+}
+
+/// Mark the permit as actually being used for the work it was reserved for (their `into_used`).
+///
+/// Until this is called the permit counts as an *unused claimant*: the slot is reserved but not
+/// reported as used, because a poll may still time out with nothing to run.
+pub fn OwnedMeteredSemPermit.into_used(move p: OwnedMeteredSemPermit, move info: SlotInfo) -> UsedMeteredSemPermit
+    needs { SlotDealer } {
+    SlotDealer.mark_used(p.kind, p.slot)
+    UsedMeteredSemPermit { kind: p.kind, slot: p.slot, info: .Some(info) }
+}
+
+/// Return the slot (their `Drop for OwnedMeteredSemPermit`). Idempotent.
+pub fn OwnedMeteredSemPermit.release(move p: OwnedMeteredSemPermit) -> () needs { SlotDealer } {
+    let _ = SlotDealer.release(p.kind, p.slot)
+}
+
+/// A permit that has been marked used (their `UsedMeteredSemPermit`).
+pub struct UsedMeteredSemPermit {
+    pub kind: SlotKind,
+    pub slot: u64,
+    pub info: std.Option<SlotInfo> = .None,
+}
+
+/// Return the slot. Idempotent, exactly like `OwnedMeteredSemPermit.release`.
+pub fn UsedMeteredSemPermit.release(move p: UsedMeteredSemPermit) -> () needs { SlotDealer } {
+    let _ = SlotDealer.release(p.kind, p.slot)
+}
+
+/// The `SlotInfo` this permit was marked used with.
+pub fn UsedMeteredSemPermit.slot_info(move p: UsedMeteredSemPermit) -> std.Option<SlotInfo> {
+    p.info
+}
+
+/// Tracks every slot kind so a shutdown can wait for all of them (their `AllPermitsTracker`).
+pub struct AllPermitsTracker {
+    pub kinds: std.Vec<SlotKind> = [.Workflow, .Activity],
+}
+
+/// Permits still held per kind (their `*_permits.borrow()`).
+pub fn AllPermitsTracker.still_held(t: AllPermitsTracker) -> std.Vec<u64> needs { SlotDealer } {
+    let out: std.Vec<u64> = []
+    for kind in t.kinds {
+        out.push(SlotDealer.extant(kind))
+    }
+    out
+}
+
+/// True once every tracked slot kind has had every permit returned (their `all_done`).
+pub fn AllPermitsTracker.all_done(t: AllPermitsTracker) -> bool needs { SlotDealer } {
+    let held = AllPermitsTracker.still_held(t)
+    let i: u64 = 0
+    while i < held.len() {
+        if held[i] != 0u64 { return false }
+        i += 1
+    }
+    true
+}
+
+/// The shutdown signal: a sticky flag plus a wakeable, cancellable wait.
+///
+/// `std.tasks.CancelToken` is the closest analogue of their `tokio_util::sync::CancellationToken`,
+/// but `CancelToken.wait` is **not** interrupted when a sibling `race` arm wins, so a long poll
+/// raced against it could not be cancelled (measured on blood 0.0.28). A `std.sync.Channel` is both
+/// wakeable (`close`) and cancellable, so `is_triggered` mirrors their `is_cancelled()` and `wait`
+/// mirrors `cancelled().await`.
+pub shareable service Shutdown {
+    /// Their `CancellationToken::cancel`. Idempotent.
+    fn trigger();
+    /// Their `CancellationToken::is_cancelled`.
+    fn is_triggered() -> bool;
+    /// Their `cancelled().await`. Cancellable by a `race` sibling.
+    fn wait();
+}
+
+priv fn free_flag(move flag: std.sync.Shared<std.sync.Mutex<bool>>) -> () {
+    std.sync.Shared.release_mutex(move flag)
+}
+
+priv fn free_wake(move wake: std.sync.Channel<u8>) -> () {
+    std.sync.Channel.release(move wake)
+}
+
+/// The live shutdown signal.
+pub layer Shutdown.Source(
+    move flag: std.sync.Shared<std.sync.Mutex<bool>>,
+    move wake: std.sync.Channel<u8>,
+): Shutdown {
+    defer free_flag(move flag)
+    defer free_wake(move wake)
+
+    fn trigger() -> () {
+        let first: bool = std.sync.Shared.with_mutex(flag, { mut f => {
+            if f { return false }
+            f = true
+            true
+        } })
+        if first {
+            // Closing wakes every waiter and makes later `recv`s fail immediately.
+            std.sync.Channel.close(wake)
+        }
+    }
+
+    fn is_triggered() -> bool {
+        std.sync.Shared.with_mutex(flag, { f => { f } })
+    }
+
+    fn wait() -> () {
+        // Read the flag directly: a layer cannot call its own service.
+        if std.sync.Shared.with_mutex(flag, { f => { f } }) { return }
+        let _ = try {
+            std.sync.Channel.recv(wake)?
+            0u8
+        } catch {
+            std.sync.ChannelClosed { .. } => 0u8,
+        }
+    }
+}
+
+/// A fresh shutdown signal's state, for `Shutdown.Source`.
+pub fn new_shutdown_state() -> std.sync.Shared<std.sync.Mutex<bool>> {
+    std.sync.Shared.new_mutex(false)
+}
+
+/// A fresh shutdown signal's wake channel, for `Shutdown.Source`.
+pub fn new_shutdown_wake() -> std.sync.Channel<u8> {
+    std.sync.Channel.unbounded<u8>()
+}
+
+/// Reports how many pollers are active (their `num_pollers_handler: Option<impl Fn(usize)>`).
+///
+/// A service because Blood cannot store a capturing closure.
+pub shareable service PollerCountObserver {
+    fn on_active_pollers(n: u64);
+}
+
+/// The default observer: does nothing (their `None::<fn(usize)>`).
+pub layer PollerCountObserver.None: PollerCountObserver {
+    fn on_active_pollers(n: u64) -> () {
+        let _ = n
+    }
+}
+
+priv fn free_sink(move sink: std.sync.Sink<u64>) -> () {
+    std.sync.Sink.release(move sink)
+}
+
+/// An observer that forwards counts into a channel, for tests and the worker heartbeat.
+pub layer PollerCountObserver.Channel(move sink: std.sync.Sink<u64>): PollerCountObserver {
+    defer free_sink(move sink)
+
+    fn on_active_pollers(n: u64) -> () {
+        let _ = std.sync.Sink.try_send(sink, n)
+    }
+}
+
+/// A live counter that reports every change (their `ActiveCounter<F>`).
+pub shareable service ActiveCounter {
+    /// Their `ActiveCounter::new`: increment and report.
+    fn increment();
+    /// Their `Drop for ActiveCounter`: decrement and report.
+    fn decrement();
+    /// The current count.
+    fn get() -> u64;
+}
+
+priv fn free_count(move count: std.sync.Shared<std.sync.Mutex<u64>>) -> () {
+    std.sync.Shared.release_mutex(move count)
+}
+
+/// The live counter over one shared cell.
+pub layer ActiveCounter.Shared(move count: std.sync.Shared<std.sync.Mutex<u64>>): ActiveCounter
+    needs { PollerCountObserver } {
+    defer free_count(move count)
+
+    fn increment() -> () {
+        let next: u64 = std.sync.Shared.with_mutex(count, { mut v => {
+            v = v + 1u64
+            v
+        } })
+        PollerCountObserver.on_active_pollers(next)
+    }
+
+    fn decrement() -> () {
+        let next: u64 = std.sync.Shared.with_mutex(count, { mut v => {
+            if v > 0u64 { v = v - 1u64 }
+            v
+        } })
+        PollerCountObserver.on_active_pollers(next)
+    }
+
+    fn get() -> u64 {
+        std.sync.Shared.with_mutex(count, { v => { v } })
+    }
+}

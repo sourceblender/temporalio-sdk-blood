@@ -1,0 +1,260 @@
+namespace temporalio.core
+
+// Live acceptance against a running `temporal server start-dev` (h2c, `127.0.0.1:7233`).
+//
+// Enabled with `TEMPORAL_LIVE=1`; skipped otherwise so `blood test` stays green without a server.
+//
+// This is the first Blood worker on a real task queue (AGENTS.md DoD #2). The bar:
+//   1. start a workflow with the Phase-1 client,
+//   2. the Blood worker skeleton polls and RECEIVES the real workflow task,
+//   3. the activation's shape is asserted (run id, workflow id, workflow type, history length),
+//   4. the stub completes the task,
+//   5. the server recorded `WorkflowTaskCompleted`,
+//   6. shutdown is clean — every slot comes back and both pollers join.
+//
+// The stub sends no commands, so the workflow stays `Running` with no new task; that is what
+// makes the transcript unambiguous: exactly one WFT was delivered and exactly one completion
+// landed.
+
+fn live_enabled() -> bool needs { std.sys.Env } {
+    if std.sys.Env.var("TEMPORAL_LIVE") is .Some(v) {
+        v == "1"
+    } else {
+        false
+    }
+}
+
+fn live_has_event(
+    events: std.Vec<temporal.api.history.v1.HistoryEvent>,
+    want: temporal.api.enums.v1.EventType,
+) -> bool {
+    let i: u64 = 0
+    while i < events.len() {
+        if events[i].event_type == want { return true }
+        i += 1
+    }
+    false
+}
+
+fn live_event_summary(events: std.Vec<temporal.api.history.v1.HistoryEvent>) -> str {
+    let out: str = ""
+    let i: u64 = 0
+    while i < events.len() {
+        if i > 0u64 { out.push(", ") }
+        out.push(std.text.show(events[i].event_type))
+        i += 1
+    }
+    out
+}
+
+/// Stop and join the forked pollers on every exit path (their `Worker::shutdown` drain). If a
+/// poller failed to terminate, this hangs and the test times out — which is the assertion.
+priv fn live_stop_pollers(move pollers: std.tasks.Task<(), std.tasks.NoError>) -> ()
+    needs { Shutdown, std.tasks.Tasks } {
+    Shutdown.trigger()
+    std.tasks.Task.join_ok(move pollers)
+    let _ = dbg("blood-worker: both pollers joined")
+}
+
+priv fn live_free_wft_buffer(move state: std.sync.Shared<std.sync.Mutex<WftBufferState>>) -> () {
+    std.sync.Shared.release_mutex_with(move state) { move s => std.sync.Channel.release(move s.channel) }
+}
+
+priv fn live_free_act_buffer(move state: std.sync.Shared<std.sync.Mutex<ActBufferState>>) -> () {
+    std.sync.Shared.release_mutex_with(move state) { move s => std.sync.Channel.release(move s.channel) }
+}
+
+fn live_count(
+    events: std.Vec<temporal.api.history.v1.HistoryEvent>,
+    want: temporal.api.enums.v1.EventType,
+) -> u64 {
+    let n: u64 = 0
+    let i: u64 = 0
+    while i < events.len() {
+        if events[i].event_type == want { n = n + 1u64 }
+        i += 1
+    }
+    n
+}
+
+test "live: a Blood worker receives a real workflow task, completes it, and shuts down cleanly" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, tls.Disabled } {
+        if !live_enabled() {
+            std.test.skip("set TEMPORAL_LIVE=1 with `temporal server start-dev` running on 127.0.0.1:7233")
+        }
+
+        let options = temporalio.client.ConnectionOptions.new("http://127.0.0.1:7233")
+        let options = temporalio.client.ConnectionOptions.set_client_name(move options, "temporal-blood-worker")
+        let options = temporalio.client.ConnectionOptions.with_compression(move options, .None)
+        let options = temporalio.client.ConnectionOptions.set_identity(move options, "blood-worker-live")
+        let pool_config: temporalio.client.Connection = temporalio.client.Connection.from_options(options.clone())
+
+        provide {
+            temporalio.client.ChannelPool.Live(pool_config),
+            temporalio.client.GrpcCaller.Network,
+            std.sys.Clock.Live,
+            std.sys.Random.Live,
+        } {
+            // 1. Connect and start a workflow with no worker on the queue yet.
+            let conn: temporalio.client.Connection = temporalio.client.Connection.connect(move options)?
+            let client = temporalio.client.Client.new(
+                conn.clone(),
+                temporalio.client.ClientOptions.new("default"),
+            )
+            // A fresh task queue per run: a previous run that failed before completing leaves a
+            // pending workflow task behind, and a worker on a shared queue would pick that up
+            // instead of this run's.
+            let task_queue: str = "blood-core-live-tq-${temporalio.client.new_uuid_v4()}"
+            let workflow_id: str = "blood-core-live-${temporalio.client.new_uuid_v4()}"
+            let handle = temporalio.client.Client.start_workflow(
+                client,
+                temporalio.client.UntypedWorkflow.new("BloodStubWorkflow"),
+                temporalio.common.RawValue.from_json("Temporal"),
+                temporalio.client.WorkflowStartOptions.new(task_queue.clone(), workflow_id.clone()),
+            )?
+            let run_id: str = temporalio.client.WorkflowHandle.run_id(handle) ?? ""
+            assert run_id != ""
+            let _ = dbg("blood-worker: started workflow_id=${workflow_id} run_id=${run_id}")
+
+            // 2. Read the namespace description so the worker's capabilities are real.
+            let worker_config = WorkerConfig.new("default", task_queue.clone())
+            let worker = Worker.new(worker_config, conn.clone())
+            let ns_info = Worker.validate(worker)?
+            let capabilities = NamespaceCapabilities.from_namespace_info(ns_info)
+            let _ = dbg(
+                "blood-worker: namespace capabilities graceful_poll_shutdown=${capabilities.graceful_poll_shutdown} poller_autoscaling=${capabilities.poller_autoscaling} wft_pagination=${capabilities.workflow_task_completion_pagination}",
+            )
+            let poller_behavior = Worker.workflow_poller_behavior(worker)
+            let worker = Worker.with_capabilities(move worker, capabilities)
+            let instance_key: str = Worker.worker_instance_key(worker)
+            // One `WorkerClient` value per layer: it is plain data, and a layer parameter is moved.
+            let wft_client = WorkerClient.new(conn.clone(), "default", instance_key.clone())
+            let act_client = WorkerClient.new(conn.clone(), "default", instance_key.clone())
+            let wf_client = WorkerClient.new(conn.clone(), "default", instance_key.clone())
+            let mgr_client = WorkerClient.new(conn.clone(), "default", instance_key.clone())
+
+            // 3. Wire the runtime: the subsystems are `shareable service`s, the pollers are forked.
+            let counters = std.sync.Shared.new_mutex(dealer_counters(2u64, 2u64))
+            defer std.sync.Shared.release_mutex(move counters)
+            let scaler = std.sync.Shared.new_mutex(
+                new_poll_scaler_state(poller_behavior, capabilities.poller_autoscaling),
+            )
+            defer std.sync.Shared.release_mutex(move scaler)
+            let workflows = new_workflows_state()
+            defer std.sync.Shared.release_mutex(move workflows)
+            let activities = new_activity_task_manager_state()
+            defer std.sync.Shared.release_mutex(move activities)
+            let act_stream = new_activity_task_poller()
+
+            let wft_ch = std.sync.Channel.unbounded<std.Result<PermittedWft, grpc.Status>>()
+            let wft_sink = std.sync.Channel.sink(wft_ch)
+            defer std.sync.Sink.release(move wft_sink)
+            let wft_buffer = std.sync.Shared.new_mutex(WftBufferState { channel: wft_ch })
+            defer live_free_wft_buffer(move wft_buffer)
+            let wft_started = new_started_cell()
+            let act_ch = std.sync.Channel.unbounded<std.Result<PermittedAct, grpc.Status>>()
+            let act_sink = std.sync.Channel.sink(act_ch)
+            defer std.sync.Sink.release(move act_sink)
+            let act_buffer = std.sync.Shared.new_mutex(ActBufferState { channel: act_ch })
+            defer live_free_act_buffer(move act_buffer)
+            let act_started = new_started_cell()
+
+            provide {
+                Shutdown.Source(new_shutdown_state(), new_shutdown_wake()),
+                SlotDealer.Fixed(counters.share()),
+                PollerCountObserver.None,
+                PollScaler.Fixed(scaler.share()),
+                WorkflowTaskPollSource.Network(wft_client, PollSourceConfig.new(task_queue.clone())),
+                WorkflowTaskPollBuffer.Live(wft_buffer.share(), wft_started),
+                ActivityTaskPollSource.Network(act_client, PollSourceConfig.new(task_queue.clone())),
+                ActivityTaskPollBuffer.Live(act_buffer.share(), act_started),
+                Workflows.Stub(workflows.share(), wf_client, capabilities),
+                ActivityTaskManager.Live(activities.share(), act_stream, mgr_client),
+            } {
+                scope {
+                    // The namespace advertises `worker_poll_complete_on_shutdown`, so the pollers
+                    // take their graceful path: `Worker.initiate_shutdown` sends `ShutdownWorker`
+                    // and the server completes the in-flight long polls with an empty response.
+                    // (blood 0.0.28 cannot cancel an in-flight gRPC long poll — see
+                    // `Worker.initiate_shutdown` — so this is what keeps shutdown prompt.)
+                    let pollers = fork { run_pollers(wft_sink, act_sink, capabilities.graceful_poll_shutdown) }
+                    defer live_stop_pollers(move pollers)
+
+                    // 4. The worker receives the real workflow task.
+                    let activation = Worker.poll_workflow_activation(worker)?
+                    let _ = dbg(
+                        "blood-worker: activation run_id=${activation.run_id} history_length=${activation.history_length} jobs=${activation.jobs.len()} is_replaying=${activation.is_replaying}",
+                    )
+                    assert activation.run_id == run_id
+                    assert !activation.is_replaying
+                    assert activation.history_length > 0u32
+                    assert activation.jobs.len() == 1u64
+                    if activation.jobs[0].variant is .Some(.InitializeWorkflow(job)) {
+                        let _ = dbg(
+                            "blood-worker: InitializeWorkflow workflow_id=${job.workflow_id} workflow_type=${job.workflow_type} attempt=${job.attempt}",
+                        )
+                        assert job.workflow_id == workflow_id
+                        assert job.workflow_type == "BloodStubWorkflow"
+                        assert job.identity == "blood-worker-live"
+                    } else {
+                        assert false
+                    }
+                    assert activation.timestamp is .Some(_)
+
+                    // Slot accounting: the outstanding task is genuinely *used*, and the poller's
+                    // next long poll holds a second slot as an unused claimant (their
+                    // `unused_claimants` — a slot is reserved before polling, but only "used" once
+                    // the task arrives).
+                    let _ = dbg(
+                        "blood-worker: slots extant=${SlotDealer.extant(.Workflow)} unused_claimants=${SlotDealer.unused_claimants(.Workflow)} used=${SlotDealer.used_slots(.Workflow)} available=${SlotDealer.available(.Workflow)} outstanding_wft=${Workflows.outstanding_workflow_tasks()}",
+                    )
+                    assert Workflows.outstanding_workflow_tasks() == 1u64
+                    assert SlotDealer.used_slots(.Workflow) == 1u64
+                    assert SlotDealer.extant(.Workflow) >= 1u64
+                    assert SlotDealer.unused_claimants(.Workflow) <= 1u64
+
+                    // 5. Complete it with the stub (no commands — the machines are step 4).
+                    let completion = coresdk.workflow_completion.WorkflowActivationCompletion {
+                        run_id: run_id.clone(),
+                        status: .Some(.Successful(coresdk.workflow_completion.Success {
+                            commands: [],
+                            used_internal_flags: [],
+                            versioning_behavior: .Unspecified,
+                        })),
+                    }
+                    Worker.complete_workflow_activation(worker, move completion)?
+                    assert Workflows.outstanding_workflow_tasks() == 0u64
+                    assert SlotDealer.used_slots(.Workflow) == 0u64
+                    assert SlotDealer.released_total(.Workflow) >= 1u64
+                    assert Workflows.completions_accepted() == 1u64
+                    let _ = dbg("blood-worker: completed the workflow task; slot returned")
+
+                    // 6. Clean shutdown: no more polling, every permit back. The pollers are
+                    // joined by the `defer` above, on this path and on any early exit.
+                    Worker.shutdown(worker)
+                    assert Shutdown.is_triggered()
+                    assert AllPermitsTracker.all_done(worker.tracker)
+                    assert SlotDealer.available(.Workflow) == 2u64
+                    assert SlotDealer.available(.Activity) == 2u64
+                    let _ = dbg("blood-worker: shutdown complete; all slots returned")
+                }
+
+                // 7. The server recorded the completion.
+                let events = temporalio.client.WorkflowHandle.fetch_history_for_run(
+                    handle,
+                    run_id,
+                    temporalio.client.WorkflowFetchHistoryOptions.default(),
+                )?
+                let _ = dbg("blood-worker: history = ${live_event_summary(events)}")
+                assert live_has_event(events, .WorkflowExecutionStarted)
+                assert live_has_event(events, .WorkflowTaskScheduled)
+                assert live_has_event(events, .WorkflowTaskStarted)
+                assert live_has_event(events, .WorkflowTaskCompleted)
+                assert live_count(events, .WorkflowTaskCompleted) == 1u64
+                // The stub sent no commands, so no `CompleteWorkflowExecution` and no second task.
+                assert !live_has_event(events, .WorkflowExecutionCompleted)
+                assert live_count(events, .WorkflowTaskScheduled) == 1u64
+            }
+        }
+    }
+}

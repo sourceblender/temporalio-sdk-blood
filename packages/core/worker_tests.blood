@@ -1,0 +1,603 @@
+namespace temporalio.core
+
+// Worker tests: configuration validation, the `Workflows` stub's machinery, the activity task
+// manager's plumbing, and clean shutdown.
+//
+// Parity oracle: temporalio/sdk-rust `crates/sdk-core/src/worker/mod.rs` tests @ 5aee6c9 —
+// `max_polls_zero_is_err`, `default_versioning_strategy`, `test_default_configuration_polls_all_types`,
+// `test_invalid_task_types_fails_validation`, `test_all_combinations` — plus the behaviour their
+// `core_tests` assert for a worker's poll → complete → shutdown round trip, which here runs against
+// `GrpcCaller.Scripted` instead of a live server (the live run is `live_tests.blood`).
+
+fn wt_connection() -> temporalio.client.Connection {
+    temporalio.client.Connection {
+        target: "http://127.0.0.1:7233",
+        identity: "blood-test-identity",
+        api_key: .None,
+        connect_timeout: .None,
+        retry_options: temporalio.client.RetryOptions.default(),
+        headers: [],
+        binary_headers: [],
+        client_name: "temporal-blood",
+        client_version: "0.1.0",
+        grpc_compression: .None,
+        max_incoming_grpc_bytes: 4_194_304u64,
+        max_outgoing_grpc_bytes: 4_194_304u64,
+        queue_max_messages: 64u64,
+        queue_max_bytes: 8_388_608u64,
+        allow_private_ips: true,
+        capabilities: .None,
+    }
+}
+
+fn wt_wft_response() -> temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse {
+    temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse {
+        task_token: std.bytes.of_str("wft-token"),
+        workflow_execution: .Some(temporal.api.common.v1.WorkflowExecution {
+            workflow_id: "wf-id",
+            run_id: "run-id",
+        }),
+        workflow_type: .Some(temporal.api.common.v1.WorkflowType { name: "StubWorkflow" }),
+        workflow_execution_task_queue: .Some(temporal.api.taskqueue.v1.TaskQueue { name: "tq" }),
+        history: .Some(temporal.api.history.v1.History {
+            events: [
+                temporal.api.history.v1.HistoryEvent { event_id: 1 },
+                temporal.api.history.v1.HistoryEvent { event_id: 2 },
+            ],
+        }),
+        attempt: 1,
+        started_event_id: 2,
+        previous_started_event_id: 0,
+    }
+}
+
+fn wt_act_response() -> temporal.api.workflowservice.v1.PollActivityTaskQueueResponse {
+    temporal.api.workflowservice.v1.PollActivityTaskQueueResponse {
+        task_token: std.bytes.of_str("act-token"),
+        workflow_namespace: "default",
+        workflow_type: .Some(temporal.api.common.v1.WorkflowType { name: "StubWorkflow" }),
+        workflow_execution: .Some(temporal.api.common.v1.WorkflowExecution {
+            workflow_id: "wf-id",
+            run_id: "run-id",
+        }),
+        activity_type: .Some(temporal.api.common.v1.ActivityType { name: "StubActivity" }),
+        activity_id: "1",
+        input: .Some(temporal.api.common.v1.Payloads {
+            payloads: [temporal.api.common.v1.Payload { data: [9u8] }],
+        }),
+        attempt: 2,
+        scheduled_event_id: 7,
+    }
+}
+
+fn wt_completion() -> coresdk.workflow_completion.WorkflowActivationCompletion {
+    coresdk.workflow_completion.WorkflowActivationCompletion {
+        run_id: "run-id",
+        status: .Some(.Successful(coresdk.workflow_completion.Success {
+            commands: [],
+            used_internal_flags: [3u32],
+            versioning_behavior: .Unspecified,
+        })),
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// `WorkerConfig`
+// ---------------------------------------------------------------------------------------------
+
+test "default_versioning_strategy" {
+    // Their `WorkerVersioningStrategy::None { build_id: "" }` default.
+    let config = WorkerConfig.new("default", "tq")
+    assert WorkerVersioningStrategy.build_id(config.versioning_strategy.clone()) == ""
+    // Their `test_default_configuration_polls_all_types`: workflows and remote activities on,
+    // local activities and Nexus off in this slice.
+    assert config.task_types.enable_workflows
+    assert config.task_types.enable_remote_activities
+    assert !config.task_types.enable_local_activities
+    assert !config.task_types.enable_nexus
+    assert !WorkerTaskTypes.is_empty(config.task_types)
+    let out: std.Result<(), WorkerConfigError> = try {
+        WorkerConfig.validate(config)?
+    }
+    assert out is .Ok(_)
+}
+
+test "invalid_task_types_fail_validation" {
+    let empty = WorkerConfig {
+        r#namespace: "default",
+        task_queue: "tq",
+        task_types: WorkerTaskTypes {
+        enable_workflows: false,
+        enable_remote_activities: false,
+        enable_local_activities: false,
+            enable_nexus: false,
+        },
+    }
+    let out: std.Result<(), WorkerConfigError> = try {
+        WorkerConfig.validate(empty)?
+    }
+    if out is .Err(e) {
+        match move e {
+            .Invalid { message } => assert message.contains("At least one task type"),
+        }
+    } else {
+        assert false
+    }
+
+    // Their "cannot enable local activities without workflows".
+    let la_only = WorkerConfig {
+        r#namespace: "default",
+        task_queue: "tq",
+        task_types: WorkerTaskTypes {
+            enable_workflows: false,
+            enable_remote_activities: false,
+            enable_local_activities: true,
+            enable_nexus: false,
+        },
+    }
+    let out2: std.Result<(), WorkerConfigError> = try {
+        WorkerConfig.validate(la_only)?
+    }
+    assert out2 is .Err(_)
+}
+
+test "max_polls_zero_is_err" {
+    // Their `workflow_task_poller_behavior(PollerBehavior::SimpleMaximum(0_usize))`.
+    let config = WorkerConfig {
+        r#namespace: "default",
+        task_queue: "tq",
+        workflow_task_poller_behavior: .Some(.SimpleMaximum { maximum: 0u64 }),
+    }
+    let out: std.Result<(), WorkerConfigError> = try {
+        WorkerConfig.validate(config)?
+    }
+    if out is .Err(e) {
+        match move e {
+            .Invalid { message } => assert message.contains("SimpleMaximum"),
+        }
+    } else {
+        assert false
+    }
+}
+
+test "sticky_queues_and_zero_slots_are_rejected" {
+    let sticky = WorkerConfig { r#namespace: "default", task_queue: "tq", max_cached_workflows: 1u64 }
+    let out: std.Result<(), WorkerConfigError> = try {
+        WorkerConfig.validate(sticky)?
+    }
+    assert out is .Err(_)
+
+    let zero = WorkerConfig {
+        r#namespace: "default",
+        task_queue: "tq",
+        max_outstanding_workflow_tasks: .Some(0u64),
+    }
+    let out2: std.Result<(), WorkerConfigError> = try {
+        WorkerConfig.validate(zero)?
+    }
+    assert out2 is .Err(_)
+}
+
+// ---------------------------------------------------------------------------------------------
+// The `Workflows` stub: poll → activation → completion → slot returned
+// ---------------------------------------------------------------------------------------------
+
+test "workflows_stub_polls_activates_and_completes" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let counters = std.sync.Shared.new_mutex(dealer_counters(2u64, 2u64))
+        defer std.sync.Shared.release_mutex(move counters)
+        let manual = std.sync.Shared.new_mutex(ManualPoller {
+            steps: [.Ok { resp: .Workflow(wt_wft_response()) }],
+        })
+        defer std.sync.Shared.release_mutex(move manual)
+        let reply = temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedResponse.encode(
+            temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedResponse {},
+        )
+        let script = std.sync.Shared.new_mutex(
+            temporalio.client.Script.empty().with("RespondWorkflowTaskCompleted", [.Reply { proto: reply }]),
+        )
+        defer std.sync.Shared.release_mutex(move script)
+        let workflows = new_workflows_state()
+        defer std.sync.Shared.release_mutex(move workflows)
+
+        let worker = Worker.new(WorkerConfig.new("default", "tq"), wt_connection())
+        let client = WorkerClient.new(wt_connection(), "default", "worker-key")
+
+        provide {
+            Shutdown.Source(new_shutdown_state(), new_shutdown_wake()),
+            SlotDealer.Fixed(counters.share()),
+            PollerCountObserver.None,
+            WorkflowTaskPollSource.Manual(manual.share()),
+            WorkflowTaskPollBuffer.Permitted,
+            Workflows.Stub(workflows.share(), client, NamespaceCapabilities {}),
+            temporalio.client.GrpcCaller.Scripted(script.share()),
+        } {
+            // 1. Poll: a real workflow task comes off the (scripted) wire.
+            let activation = Worker.poll_workflow_activation(worker)?
+            assert activation.run_id == "run-id"
+            assert activation.history_length == 2u32
+            assert !activation.is_replaying
+            assert activation.jobs.len() == 1u64
+            if activation.jobs[0].variant is .Some(.InitializeWorkflow(job)) {
+                assert job.workflow_id == "wf-id"
+                assert job.workflow_type == "StubWorkflow"
+                assert job.identity == "blood-test-identity"
+                assert job.attempt == 1
+                // Step 3 fills these from the history.
+                assert job.arguments.len() == 0u64
+                assert job.randomness_seed == 0u64
+            } else {
+                assert false
+            }
+
+            // 2. The task is outstanding and holds exactly one slot, marked used.
+            assert Workflows.outstanding_workflow_tasks() == 1u64
+            assert SlotDealer.extant(.Workflow) == 1u64
+            assert SlotDealer.used_slots(.Workflow) == 1u64
+            assert SlotDealer.unused_claimants(.Workflow) == 0u64
+            assert Workflows.ever_polled()
+            assert Workflows.activations_returned() == 1u64
+
+            // 3. Complete it: the slot comes back and one completion RPC went out.
+            Worker.complete_workflow_activation(worker, wt_completion())?
+            assert Workflows.outstanding_workflow_tasks() == 0u64
+            assert SlotDealer.extant(.Workflow) == 0u64
+            assert SlotDealer.available(.Workflow) == 2u64
+            assert SlotDealer.released_total(.Workflow) == 1u64
+            assert Workflows.completions_accepted() == 1u64
+
+            // 4. The completion request carried the task token, identity and SDK metadata.
+            let requests = std.sync.Shared.with_mutex(script, { s => { temporalio.client.Script.requests(s) } })
+            assert requests.len() == 1u64
+            let decoded: std.Result<temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedRequest, proto.Error> = try {
+                temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedRequest.decode(
+                    requests[0].proto.view_of(),
+                    proto.Options.standard(),
+                )?
+            }
+            if decoded is .Ok(req) {
+                assert req.task_token == std.bytes.of_str("wft-token")
+                assert req.identity == "blood-test-identity"
+                assert req.r#namespace == "default"
+                assert req.resource_id == "workflow:wf-id"
+                // The stub sends no commands: that is the machines' job (step 4).
+                assert req.commands.len() == 0u64
+                if req.sdk_metadata is .Some(meta) {
+                    assert meta.lang_used_flags == [3u32]
+                    assert meta.sdk_name == "temporal-blood"
+                    assert meta.sdk_version == "0.1.0"
+                } else {
+                    assert false
+                }
+            } else {
+                assert false
+            }
+        }
+    }
+}
+
+test "workflows_stub_rejects_a_completion_for_an_unknown_run" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let counters = std.sync.Shared.new_mutex(dealer_counters(2u64, 2u64))
+        defer std.sync.Shared.release_mutex(move counters)
+        let manual = std.sync.Shared.new_mutex(ManualPoller { steps: [.Dead {}] })
+        defer std.sync.Shared.release_mutex(move manual)
+        let workflows = new_workflows_state()
+        defer std.sync.Shared.release_mutex(move workflows)
+        let client = WorkerClient.new(wt_connection(), "default", "worker-key")
+
+        provide {
+            Shutdown.Source(new_shutdown_state(), new_shutdown_wake()),
+            SlotDealer.Fixed(counters.share()),
+            PollerCountObserver.None,
+            WorkflowTaskPollSource.Manual(manual.share()),
+            WorkflowTaskPollBuffer.Permitted,
+            Workflows.Stub(workflows.share(), client, NamespaceCapabilities {}),
+            temporalio.client.GrpcCaller.Scripted(std.sync.Shared.new_mutex(temporalio.client.Script.empty())),
+        } {
+            // A dead poller means the buffer drains: their `PollError::ShutDown`.
+            let out: std.Result<coresdk.workflow_activation.WorkflowActivation, PollError> = try {
+                Workflows.next_workflow_activation()?
+            }
+            if out is .Err(e) {
+                match move e {
+                    .ShutDown => (),
+                    .TonicError { status } => {
+                        let _ = status
+                        assert false
+                    },
+                }
+            } else {
+                assert false
+            }
+
+            let completion = coresdk.workflow_completion.WorkflowActivationCompletion { run_id: "nope" }
+            let done: std.Result<(), CompleteWfError> = try {
+                Workflows.activation_completed(move completion)?
+            }
+            if done is .Err(e) {
+                match move e {
+                    .MalformedWorkflowCompletion { reason, run_id } => {
+                        assert run_id == "nope"
+                        assert reason.contains("no outstanding workflow task")
+                    },
+                    .WorkflowNotEnabled => assert false,
+                }
+            } else {
+                assert false
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// The activity task manager: poll → task → complete
+// ---------------------------------------------------------------------------------------------
+
+test "activity_manager_polls_and_completes" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let counters = std.sync.Shared.new_mutex(dealer_counters(2u64, 2u64))
+        defer std.sync.Shared.release_mutex(move counters)
+        let manual = std.sync.Shared.new_mutex(ManualPoller {
+            steps: [.Ok { resp: .Activity(wt_act_response()) }],
+        })
+        defer std.sync.Shared.release_mutex(move manual)
+        let reply = temporal.api.workflowservice.v1.RespondActivityTaskCompletedResponse.encode(
+            temporal.api.workflowservice.v1.RespondActivityTaskCompletedResponse {},
+        )
+        let script = std.sync.Shared.new_mutex(
+            temporalio.client.Script.empty().with("RespondActivityTaskCompleted", [.Reply { proto: reply }]),
+        )
+        defer std.sync.Shared.release_mutex(move script)
+        let activities = new_activity_task_manager_state()
+        defer std.sync.Shared.release_mutex(move activities)
+        let stream = new_activity_task_poller()
+        let client = WorkerClient.new(wt_connection(), "default", "worker-key")
+
+        provide {
+            Shutdown.Source(new_shutdown_state(), new_shutdown_wake()),
+            SlotDealer.Fixed(counters.share()),
+            PollerCountObserver.None,
+            ActivityTaskPollSource.Manual(manual.share()),
+            ActivityTaskPollBuffer.Permitted,
+            ActivityTaskManager.Live(activities.share(), stream, client),
+            temporalio.client.GrpcCaller.Scripted(script.share()),
+        } {
+            let task = ActivityTaskManager.poll()?
+            assert task.task_token == std.bytes.of_str("act-token")
+            if task.variant is .Some(.Start(start)) {
+                assert start.workflow_namespace == "default"
+                assert start.workflow_type == "StubWorkflow"
+                assert start.activity_type == "StubActivity"
+                assert start.activity_id == "1"
+                assert start.run_id == "run-id"
+                assert start.attempt == 2u32
+                assert start.scheduled_event_id == 7
+                assert start.input.len() == 1u64
+                assert !start.is_local
+            } else {
+                assert false
+            }
+
+            assert ActivityTaskManager.outstanding_tasks() == 1u64
+            assert SlotDealer.extant(.Activity) == 1u64
+            assert ActivityTaskManager.tasks_polled() == 1u64
+
+            ActivityTaskManager.complete(
+                temporalio.common.TaskToken.new(std.bytes.of_str("act-token")),
+                .Completed(coresdk.activity_result.Success {
+                    result: .Some(temporal.api.common.v1.Payload { data: [1u8] }),
+                }),
+            )?
+            assert ActivityTaskManager.outstanding_tasks() == 0u64
+            assert SlotDealer.extant(.Activity) == 0u64
+            assert ActivityTaskManager.tasks_completed() == 1u64
+
+            let requests = std.sync.Shared.with_mutex(script, { s => { temporalio.client.Script.requests(s) } })
+            assert requests.len() == 1u64
+            let decoded: std.Result<temporal.api.workflowservice.v1.RespondActivityTaskCompletedRequest, proto.Error> = try {
+                temporal.api.workflowservice.v1.RespondActivityTaskCompletedRequest.decode(
+                    requests[0].proto.view_of(),
+                    proto.Options.standard(),
+                )?
+            }
+            if decoded is .Ok(req) {
+                assert req.task_token == std.bytes.of_str("act-token")
+                assert req.resource_id == "workflow:wf-id"
+                if req.result is .Some(payloads) {
+                    assert payloads.payloads.len() == 1u64
+                } else {
+                    assert false
+                }
+            } else {
+                assert false
+            }
+        }
+    }
+}
+
+test "activity_manager_reports_a_failure_with_a_normalized_cause" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let counters = std.sync.Shared.new_mutex(dealer_counters(2u64, 2u64))
+        defer std.sync.Shared.release_mutex(move counters)
+        let manual = std.sync.Shared.new_mutex(ManualPoller {
+            steps: [.Ok { resp: .Activity(wt_act_response()) }],
+        })
+        defer std.sync.Shared.release_mutex(move manual)
+        let reply = temporal.api.workflowservice.v1.RespondActivityTaskFailedResponse.encode(
+            temporal.api.workflowservice.v1.RespondActivityTaskFailedResponse {},
+        )
+        let script = std.sync.Shared.new_mutex(
+            temporalio.client.Script.empty().with("RespondActivityTaskFailed", [.Reply { proto: reply }]),
+        )
+        defer std.sync.Shared.release_mutex(move script)
+        let activities = new_activity_task_manager_state()
+        defer std.sync.Shared.release_mutex(move activities)
+        let stream = new_activity_task_poller()
+        let client = WorkerClient.new(wt_connection(), "default", "worker-key")
+
+        provide {
+            Shutdown.Source(new_shutdown_state(), new_shutdown_wake()),
+            SlotDealer.Fixed(counters.share()),
+            PollerCountObserver.None,
+            ActivityTaskPollSource.Manual(manual.share()),
+            ActivityTaskPollBuffer.Permitted,
+            ActivityTaskManager.Live(activities.share(), stream, client),
+            temporalio.client.GrpcCaller.Scripted(script.share()),
+        } {
+            let _ = ActivityTaskManager.poll()?
+            ActivityTaskManager.complete(
+                temporalio.common.TaskToken.new(std.bytes.of_str("act-token")),
+                .Failed(coresdk.activity_result.Failure {
+                    failure: .Some(temporal.api.failure.v1.Failure { message: "boom" }),
+                    // Their normalization: an unspecified cause becomes
+                    // `ActivityWorkerUnhandledFailure`.
+                    cause: .Unspecified,
+                }),
+            )?
+            let requests = std.sync.Shared.with_mutex(script, { s => { temporalio.client.Script.requests(s) } })
+            let decoded: std.Result<temporal.api.workflowservice.v1.RespondActivityTaskFailedRequest, proto.Error> = try {
+                temporal.api.workflowservice.v1.RespondActivityTaskFailedRequest.decode(
+                    requests[0].proto.view_of(),
+                    proto.Options.standard(),
+                )?
+            }
+            if decoded is .Ok(req) {
+                assert req.cause == .ActivityWorkerUnhandledFailure
+                if req.failure is .Some(failure) {
+                    assert failure.message == "boom"
+                } else {
+                    assert false
+                }
+            } else {
+                assert false
+            }
+        }
+    }
+}
+
+test "activity_manager_ignores_a_completion_for_an_untracked_token" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let counters = std.sync.Shared.new_mutex(dealer_counters(2u64, 2u64))
+        defer std.sync.Shared.release_mutex(move counters)
+        let manual = std.sync.Shared.new_mutex(ManualPoller { steps: [.Dead {}] })
+        defer std.sync.Shared.release_mutex(move manual)
+        let activities = new_activity_task_manager_state()
+        defer std.sync.Shared.release_mutex(move activities)
+        let stream = new_activity_task_poller()
+        let client = WorkerClient.new(wt_connection(), "default", "worker-key")
+
+        provide {
+            Shutdown.Source(new_shutdown_state(), new_shutdown_wake()),
+            SlotDealer.Fixed(counters.share()),
+            PollerCountObserver.None,
+            ActivityTaskPollSource.Manual(manual.share()),
+            ActivityTaskPollBuffer.Permitted,
+            ActivityTaskManager.Live(activities.share(), stream, client),
+            temporalio.client.GrpcCaller.Scripted(std.sync.Shared.new_mutex(temporalio.client.Script.empty())),
+        } {
+            let out: std.Result<(), CompleteActivityError> = try {
+                ActivityTaskManager.complete(
+                    temporalio.common.TaskToken.new(std.bytes.of_str("nope")),
+                    .Completed(coresdk.activity_result.Success {}),
+                )?
+            }
+            if out is .Err(e) {
+                match move e {
+                    .MalformedActivityCompletion { reason } => assert reason.contains("not being tracked"),
+                    .ActivityNotEnabled => assert false,
+                }
+            } else {
+                assert false
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Shutdown
+// ---------------------------------------------------------------------------------------------
+
+test "shutdown_returns_every_outstanding_slot" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let counters = std.sync.Shared.new_mutex(dealer_counters(2u64, 2u64))
+        defer std.sync.Shared.release_mutex(move counters)
+        let manual = std.sync.Shared.new_mutex(ManualPoller {
+            steps: [.Ok { resp: .Workflow(wt_wft_response()) }],
+        })
+        defer std.sync.Shared.release_mutex(move manual)
+        let workflows = new_workflows_state()
+        defer std.sync.Shared.release_mutex(move workflows)
+        let worker = Worker.new(WorkerConfig.new("default", "tq"), wt_connection())
+        let client = WorkerClient.new(wt_connection(), "default", "worker-key")
+        let act_client = WorkerClient.new(wt_connection(), "default", "worker-key")
+        let activities = new_activity_task_manager_state()
+        defer std.sync.Shared.release_mutex(move activities)
+        let act_stream = new_activity_task_poller()
+
+        provide {
+            Shutdown.Source(new_shutdown_state(), new_shutdown_wake()),
+            SlotDealer.Fixed(counters.share()),
+            PollerCountObserver.None,
+            WorkflowTaskPollSource.Manual(manual.share()),
+            WorkflowTaskPollBuffer.Permitted,
+            Workflows.Stub(workflows.share(), client, NamespaceCapabilities {}),
+            ActivityTaskPollSource.Manual(std.sync.Shared.new_mutex(ManualPoller { steps: [.Dead {}] })),
+            ActivityTaskPollBuffer.Permitted,
+            ActivityTaskManager.Live(activities.share(), act_stream, act_client),
+            temporalio.client.GrpcCaller.Scripted(std.sync.Shared.new_mutex(temporalio.client.Script.empty())),
+        } {
+            let _ = Worker.poll_workflow_activation(worker)?
+            assert SlotDealer.extant(.Workflow) == 1u64
+
+            // Shutdown with an activation still outstanding: their `Workflows::shutdown` tears the
+            // run down and the permit comes back, so `all_done` can finish.
+            Worker.shutdown(worker)
+            assert Shutdown.is_triggered()
+            assert Workflows.outstanding_workflow_tasks() == 0u64
+            assert SlotDealer.extant(.Workflow) == 0u64
+            assert AllPermitsTracker.all_done(worker.tracker)
+        }
+    }
+}
+
+test "a_disabled_task_type_answers_shut_down" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let activities = new_activity_task_manager_state()
+        defer std.sync.Shared.release_mutex(move activities)
+        let stream = new_activity_task_poller()
+        let client = WorkerClient.new(wt_connection(), "default", "worker-key")
+        let worker = Worker.new(
+            WorkerConfig {
+                r#namespace: "default",
+                task_queue: "tq",
+                task_types: WorkerTaskTypes.workflow_only(),
+            },
+            wt_connection(),
+        )
+        provide {
+            Shutdown.Source(new_shutdown_state(), new_shutdown_wake()),
+            SlotDealer.Fixed(std.sync.Shared.new_mutex(dealer_counters(2u64, 2u64))),
+            PollerCountObserver.None,
+            ActivityTaskPollSource.Manual(std.sync.Shared.new_mutex(ManualPoller { steps: [.Dead {}] })),
+            ActivityTaskPollBuffer.Permitted,
+            ActivityTaskManager.Live(activities.share(), stream, client),
+            temporalio.client.GrpcCaller.Scripted(std.sync.Shared.new_mutex(temporalio.client.Script.empty())),
+        } {
+            let out: std.Result<coresdk.activity_task.ActivityTask, PollError> = try {
+                Worker.poll_activity_task(worker)?
+            }
+            if out is .Err(e) {
+                match move e {
+                    .ShutDown => (),
+                    .TonicError { status } => {
+                        let _ = status
+                        assert false
+                    },
+                }
+            } else {
+                assert false
+            }
+        }
+    }
+}
