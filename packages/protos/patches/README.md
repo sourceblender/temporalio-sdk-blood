@@ -32,6 +32,19 @@ the generated service surface cannot drift because of an edit to a generated inp
 
 Each file carries a provenance header naming its source and the exact change.
 
+## What needed **no** patch
+
+* **`local/temporal/sdk/core/*` (the Phase-2 `coresdk` closure)** — all eight schemas are plain
+  `proto3` with no `extend` and no `descriptor.proto` import, so they go through `proto.gen`
+  untouched. Only `google/protobuf/{timestamp,duration,empty}.proto` and already-closed
+  `temporal/api/**` schemas are imported.
+* **`grpc/health/v1/health.proto`** — clean `proto3`, **zero imports**, no `extend`. It needs no
+  shadow at all; what it does need is a *Blood-side* namespace rename
+  (`grpc.health.v1` → `grpc_health.v1`) applied to bproto's output by `tools/generate.sh`, because
+  Blood refuses a namespace whose root segment collides with an external package name and this
+  package depends on `grpc`. Wire-facing strings are untouched — see the package
+  [README](../README.md) § "Naming deviations" #6.
+
 ## Consequences
 
 * `google/protobuf/descriptor.proto` and `google/api/http.proto` drop out of the closure

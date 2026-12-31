@@ -94,3 +94,11 @@ follow theirs; see AGENTS.md.
   or payload chunking/external storage. Tests >4 MiB must be marked until fixed.
 - **Lint noise upstream:** 124 `unmarked_copy` advisories on generated decoders — belongs to
   `proto.gen`, not our tree; don't hand-edit `gen/`.
+- 2026-12-31 — codegen: `grpc.health.v1` namespace collides with Blood's `grpc` package →
+  post-generation rewrite to `grpc_health.v1` for Blood namespaces ONLY; wire paths
+  (`/grpc.health.v1.Health/Check`) and proto package names unchanged. `--check` = generate →
+  rewrite → diff (superset of `bproto check`).
+- 2026-12-31 — codegen: coresdk `child_workflow` + `nexus` schemas CANNOT be skipped —
+  `workflow_activation`/`workflow_commands` reference 6 of their types; fully-qualified
+  generated refs would dangle. `external_data` + `core_interface` are skipped (unused; the
+  latter is the C-bridge service).

@@ -2,9 +2,9 @@ namespace temporalio.protos
 
 // Smoke tests for the checked-in `bproto` output under `gen/` (see tools/generate.sh).
 //
-// They prove the codegen pipeline end to end for the Phase-1 closure: generated message
-// types encode and decode real wire bytes, and the WorkflowService descriptor carries the
-// qualified method paths the `grpc` client needs.
+// They prove the codegen pipeline end to end for the Phase-1 WorkflowService closure and the
+// Phase-2 `coresdk` closure: generated message types encode and decode real wire bytes, and the
+// service descriptors carry the qualified method paths the `grpc` client needs.
 
 test "StartWorkflowExecutionRequest round-trips through the generated codec" {
     let meta: Vec<temporal.api.common.v1.Payload_MetadataEntry> = []
@@ -79,4 +79,249 @@ test "GetSystemInfo request/response and the WorkflowService descriptor are gene
     assert temporal.api.workflowservice.v1.WORKFLOW_SERVICE_METHODS[0].name == "RegisterNamespace"
     assert temporal.api.workflowservice.v1.WORKFLOW_SERVICE_START_WORKFLOW_EXECUTION.path
         == "/temporal.api.workflowservice.v1.WorkflowService/StartWorkflowExecution"
+}
+
+test "coresdk WorkflowActivation round-trips through the generated codec" {
+    let jobs: Vec<coresdk.workflow_activation.WorkflowActivationJob> = []
+    jobs.push(coresdk.workflow_activation.WorkflowActivationJob {
+        variant: .Some(.InitializeWorkflow(coresdk.workflow_activation.InitializeWorkflow {
+            workflow_type: "greet",
+            workflow_id: "wf-1",
+            randomness_seed: 42,
+            identity: "blood",
+            parent_workflow_info: .Some(coresdk.common.NamespacedWorkflowExecution {
+                r#namespace: "default",
+                workflow_id: "parent-1",
+                run_id: "parent-run-1",
+            }),
+            workflow_task_timeout: .Some(google.protobuf.Duration { seconds: 10, nanos: 0 }),
+            attempt: 1,
+        })),
+    })
+    jobs.push(coresdk.workflow_activation.WorkflowActivationJob {
+        variant: .Some(.FireTimer(coresdk.workflow_activation.FireTimer { seq: 7 })),
+    })
+
+    let act = coresdk.workflow_activation.WorkflowActivation {
+        run_id: "run-1",
+        timestamp: .Some(google.protobuf.Timestamp { seconds: 1700000000, nanos: 500 }),
+        is_replaying: true,
+        history_length: 12,
+        jobs: jobs,
+        available_internal_flags: [1u32, 3u32],
+        history_size_bytes: 4096,
+        deployment_version_for_current_task: .Some(coresdk.common.WorkerDeploymentVersion {
+            deployment_name: "dep",
+            build_id: "build-1",
+        }),
+        last_sdk_version: "blood-0.1.0",
+    }
+
+    let wire = coresdk.workflow_activation.WorkflowActivation.encode(act)
+    assert wire.len() > 0
+
+    let back = coresdk.workflow_activation.WorkflowActivation.decode(wire.view_of(), proto.Options.standard())?
+    assert back.run_id == "run-1"
+    assert back.is_replaying
+    assert back.history_length == 12
+    assert back.history_size_bytes == 4096
+    assert back.last_sdk_version == "blood-0.1.0"
+    assert back.available_internal_flags.len() == 2
+    assert back.available_internal_flags[1] == 3
+    assert back.jobs.len() == 2
+
+    if back.timestamp is .Some(ts) {
+        assert ts.seconds == 1700000000
+        assert ts.nanos == 500
+    } else {
+        assert false
+    }
+    if back.deployment_version_for_current_task is .Some(dv) {
+        assert dv.deployment_name == "dep"
+        assert dv.build_id == "build-1"
+    } else {
+        assert false
+    }
+
+    // The activation job oneof survives the round trip with its payload intact.
+    match back.jobs[0].variant {
+        .Some(.InitializeWorkflow(init)) => {
+            assert init.workflow_type == "greet"
+            assert init.workflow_id == "wf-1"
+            assert init.randomness_seed == 42
+            assert init.attempt == 1
+            if init.parent_workflow_info is .Some(parent) {
+                assert parent.r#namespace == "default"
+                assert parent.workflow_id == "parent-1"
+            } else {
+                assert false
+            }
+        },
+        _ => assert false,
+    }
+    match back.jobs[1].variant {
+        .Some(.FireTimer(timer)) => assert timer.seq == 7,
+        _ => assert false,
+    }
+}
+
+test "coresdk WorkflowCommand round-trips and completes an activation" {
+    let commands: Vec<coresdk.workflow_commands.WorkflowCommand> = []
+    commands.push(coresdk.workflow_commands.WorkflowCommand {
+        variant: .Some(.StartTimer(coresdk.workflow_commands.StartTimer {
+            seq: 3,
+            start_to_fire_timeout: .Some(google.protobuf.Duration { seconds: 5, nanos: 0 }),
+        })),
+    })
+    commands.push(coresdk.workflow_commands.WorkflowCommand {
+        variant: .Some(.ScheduleActivity(coresdk.workflow_commands.ScheduleActivity {
+            seq: 4,
+            activity_id: "act-1",
+            activity_type: "greet",
+            task_queue: "tq",
+            start_to_close_timeout: .Some(google.protobuf.Duration { seconds: 30, nanos: 0 }),
+            cancellation_type: .WaitCancellationCompleted,
+            versioning_intent: .Compatible,
+        })),
+    })
+    commands.push(coresdk.workflow_commands.WorkflowCommand {
+        variant: .Some(.CompleteWorkflowExecution(coresdk.workflow_commands.CompleteWorkflowExecution {
+            result: .Some(temporal.api.common.v1.Payload {
+                metadata: [],
+                data: [0x7bu8, 0x22u8, 0x6fu8, 0x6bu8, 0x22u8, 0x3au8, 0x7du8],
+            }),
+        })),
+    })
+
+    let cmd = commands[1]
+    let wire = coresdk.workflow_commands.WorkflowCommand.encode(cmd)
+    assert wire.len() > 0
+
+    let back = coresdk.workflow_commands.WorkflowCommand.decode(wire.view_of(), proto.Options.standard())?
+    match back.variant {
+        .Some(.ScheduleActivity(sa)) => {
+            assert sa.seq == 4
+            assert sa.activity_id == "act-1"
+            assert sa.activity_type == "greet"
+            assert sa.task_queue == "tq"
+            assert sa.cancellation_type == .WaitCancellationCompleted
+            assert sa.versioning_intent == .Compatible
+            if sa.start_to_close_timeout is .Some(d) {
+                assert d.seconds == 30
+            } else {
+                assert false
+            }
+        },
+        _ => assert false,
+    }
+
+    // The lang -> core direction: one completion carrying all three commands.
+    let completion = coresdk.workflow_completion.WorkflowActivationCompletion {
+        run_id: "run-1",
+        status: .Some(.Successful(coresdk.workflow_completion.Success {
+            commands: commands,
+            used_internal_flags: [1u32],
+        })),
+    }
+    let cwire = coresdk.workflow_completion.WorkflowActivationCompletion.encode(completion)
+    let cback = coresdk.workflow_completion.WorkflowActivationCompletion.decode(cwire.view_of(), proto.Options.standard())?
+    assert cback.run_id == "run-1"
+    match cback.status {
+        .Some(.Successful(ok)) => {
+            assert ok.commands.len() == 3
+            assert ok.used_internal_flags.len() == 1
+            match ok.commands[2].variant {
+                .Some(.CompleteWorkflowExecution(done)) => {
+                    if done.result is .Some(payload) {
+                        assert payload.data.len() == 7
+                    } else {
+                        assert false
+                    }
+                },
+                _ => assert false,
+            }
+        },
+        _ => assert false,
+    }
+}
+
+test "PollWorkflowTaskQueue-adjacent types still round-trip" {
+    let poll: proto.MethodDesc = temporal.api.workflowservice.v1.WORKFLOW_SERVICE_POLL_WORKFLOW_TASK_QUEUE
+    assert poll.path == "/temporal.api.workflowservice.v1.WorkflowService/PollWorkflowTaskQueue"
+    assert poll.input_proto == "temporal.api.workflowservice.v1.PollWorkflowTaskQueueRequest"
+    assert poll.output_proto == "temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse"
+    assert !poll.server_streaming
+
+    let resp = temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse {
+        task_token: [0x01u8, 0x02u8, 0x03u8],
+        workflow_execution: .Some(temporal.api.common.v1.WorkflowExecution { workflow_id: "wf-1", run_id: "run-1" }),
+        workflow_type: .Some(temporal.api.common.v1.WorkflowType { name: "greet" }),
+        previous_started_event_id: 3,
+        started_event_id: 5,
+        attempt: 1,
+    }
+    let wire = temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse.encode(resp)
+    let back = temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse.decode(wire.view_of(), proto.Options.standard())?
+    assert back.task_token.len() == 3
+    assert back.previous_started_event_id == 3
+    assert back.started_event_id == 5
+    assert back.attempt == 1
+    if back.workflow_execution is .Some(exec) {
+        assert exec.workflow_id == "wf-1"
+        assert exec.run_id == "run-1"
+    } else {
+        assert false
+    }
+
+    // The completion direction of the same task, with one server-side command in it.
+    let server_commands: Vec<temporal.api.command.v1.Command> = []
+    server_commands.push(temporal.api.command.v1.Command {
+        command_type: .StartTimer,
+        attributes: .Some(.StartTimerCommandAttributes(temporal.api.command.v1.StartTimerCommandAttributes {
+            timer_id: "t1",
+            start_to_fire_timeout: .Some(google.protobuf.Duration { seconds: 5, nanos: 0 }),
+        })),
+    })
+    let completed = temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedRequest {
+        task_token: [0x01u8, 0x02u8, 0x03u8],
+        commands: server_commands,
+        identity: "blood",
+        r#namespace: "default",
+    }
+    let cwire = temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedRequest.encode(completed)
+    let cback = temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedRequest.decode(cwire.view_of(), proto.Options.standard())?
+    assert cback.identity == "blood"
+    assert cback.r#namespace == "default"
+    assert cback.commands.len() == 1
+    assert cback.commands[0].command_type == .StartTimer
+}
+
+test "grpc health service is generated with its wire paths intact" {
+    let desc: proto.MethodDesc = grpc_health.v1.HEALTH_CHECK
+    assert desc.name == "Check"
+    assert desc.path == "/grpc.health.v1.Health/Check"
+    assert desc.input_proto == "grpc.health.v1.HealthCheckRequest"
+    assert desc.output_proto == "grpc.health.v1.HealthCheckResponse"
+    assert desc.input_blood == "grpc_health.v1.HealthCheckRequest"
+    assert desc.output_blood == "grpc_health.v1.HealthCheckResponse"
+    assert !desc.client_streaming && !desc.server_streaming
+
+    let watch: proto.MethodDesc = grpc_health.v1.HEALTH_WATCH
+    assert watch.name == "Watch"
+    assert watch.path == "/grpc.health.v1.Health/Watch"
+    assert watch.server_streaming
+
+    assert grpc_health.v1.HEALTH_SERVICE == "grpc.health.v1.Health"
+    assert grpc_health.v1.HEALTH_METHODS[0].name == "Check"
+    assert grpc_health.v1.HEALTH_METHODS[1].name == "Watch"
+
+    let req = grpc_health.v1.HealthCheckRequest { r#service: "temporal.api.workflowservice.v1.WorkflowService" }
+    let wire = grpc_health.v1.HealthCheckRequest.encode(req)
+    let back = grpc_health.v1.HealthCheckRequest.decode(wire.view_of(), proto.Options.standard())?
+    assert back.r#service == "temporal.api.workflowservice.v1.WorkflowService"
+
+    let resp = grpc_health.v1.HealthCheckResponse { status: .Serving }
+    let rwire = grpc_health.v1.HealthCheckResponse.encode(resp)
+    let rback = grpc_health.v1.HealthCheckResponse.decode(rwire.view_of(), proto.Options.standard())?
+    assert rback.status == .Serving
 }
