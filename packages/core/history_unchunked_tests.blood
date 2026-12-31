@@ -1,0 +1,336 @@
+namespace temporalio.core
+
+// Unchunked-replay tests: core SDK flag 5 (`DisableWorkflowTaskChunking`) recorded on the first
+// successful `WorkflowTaskCompleted` selects `find_end_index_of_next_wft_seq_unchunked`, which keeps
+// every successful task as its own sequence and skips failed/timed-out attempts.
+//
+// Parity oracle: temporalio/sdk-rust `crates/sdk-core/src/worker/workflow/history_update.rs` tests
+// @ 5aee6c9 — `unchunked_history_preserves_boundaries_and_skips_failed_attempts`,
+// `skipping_processed_events_preserves_unchunked_boundaries`,
+// `unchunked_boundary_requires_successful_or_final_task`, `unchunked_history_survives_pagination`.
+
+fn hu_connection() -> temporalio.client.Connection {
+    temporalio.client.Connection {
+        target: "http://127.0.0.1:7233",
+        identity: "hu-identity",
+        api_key: .None,
+        connect_timeout: .None,
+        retry_options: temporalio.client.RetryOptions.default(),
+        headers: [],
+        binary_headers: [],
+        client_name: "temporal-blood",
+        client_version: "0.1.0",
+        grpc_compression: .None,
+        max_incoming_grpc_bytes: 4_194_304u64,
+        max_outgoing_grpc_bytes: 4_194_304u64,
+        queue_max_messages: 64u64,
+        queue_max_bytes: 8_388_608u64,
+        allow_private_ips: true,
+        capabilities: .None,
+    }
+}
+
+fn hu_client() -> WorkerClient {
+    WorkerClient.new(hu_connection(), "default", "hu-worker-key")
+}
+
+fn hu_update_from(t: TestHistoryBuilder) -> HistoryUpdate {
+    let info = TestHistoryBuilder.full_history_info(t)
+    HistoryUpdate.new_from_events(
+        info.events.clone(),
+        info.previous_started_event_id,
+        info.workflow_task_started_event_id,
+    )
+}
+
+fn hu_take_next(mut update: HistoryUpdate, from_id: i64) -> std.Vec<temporal.api.history.v1.HistoryEvent> {
+    let next = HistoryUpdate.take_next_wft_sequence(mut update, from_id)
+    match move next {
+        .WFT { events, last } => {
+            let _ = last
+            events
+        },
+        .ReplayOver => {
+            let _ = dbg("hu_take_next: expected a WFT sequence, got ReplayOver")
+            assert false
+            []
+        },
+        .NeedFetch => {
+            let _ = dbg("hu_take_next: expected a WFT sequence, got NeedFetch")
+            assert false
+            []
+        },
+    }
+}
+
+fn hu_next_check_peek(
+    mut update: HistoryUpdate,
+    from_id: i64,
+) -> std.Vec<temporal.api.history.v1.HistoryEvent> {
+    let peeked = HistoryUpdate.peek_next_wft_sequence(update, from_id)
+    let taken = hu_take_next(mut update, from_id)
+    assert peeked.len() == taken.len()
+    let i: u64 = 0
+    while i < peeked.len() {
+        assert peeked[i].event_id == taken[i].event_id
+        i += 1
+    }
+    taken
+}
+
+fn hu_last_event_id(events: std.Vec<temporal.api.history.v1.HistoryEvent>) -> i64 {
+    if events.len() == 0u64 { return 0 }
+    events[events.len() - 1u64].event_id
+}
+
+fn hu_chunking_flags() -> std.Vec<u32> {
+    [DISABLE_WORKFLOW_TASK_CHUNKING_FLAG]
+}
+
+test "unchunked_history_preserves_boundaries_and_skips_failed_attempts" {
+    let t = TestHistoryBuilder {}
+    let builder = t
+    let _ = TestHistoryBuilder.add_by_type(mut builder, .WorkflowExecutionStarted)
+    TestHistoryBuilder.add_full_wf_task(mut builder)
+    TestHistoryBuilder.set_flags_first_wft(mut builder, hu_chunking_flags(), [])
+    let _ = TestHistoryBuilder.add_by_type(mut builder, .TimerStarted)
+    TestHistoryBuilder.add_full_wf_task(mut builder)
+    TestHistoryBuilder.add_full_wf_task(mut builder)
+    TestHistoryBuilder.add_full_wf_task(mut builder)
+    TestHistoryBuilder.add_full_wf_task(mut builder)
+    TestHistoryBuilder.add_workflow_task_scheduled_and_started(mut builder)
+    let _ = TestHistoryBuilder.add_workflow_task_timed_out(mut builder)
+    TestHistoryBuilder.add_workflow_task_scheduled_and_started(mut builder)
+
+    let update = hu_update_from(builder)
+    // Flag 5 was recorded on the first completion, so the update is unchunked.
+    assert update.chunking_disabled
+    let expected: std.Vec<i64> = [3, 7, 10, 13, 16, 22]
+    let from_id: i64 = 0
+    let i: u64 = 0
+    while i < expected.len() {
+        let events = hu_next_check_peek(mut update, from_id)
+        assert hu_last_event_id(events) == expected[i]
+        from_id = expected[i]
+        i += 1
+    }
+    let over = HistoryUpdate.take_next_wft_sequence(mut update, from_id)
+    assert over is .ReplayOver
+}
+
+test "skipping_processed_events_preserves_unchunked_boundaries" {
+    let t = TestHistoryBuilder {}
+    let builder = t
+    let _ = TestHistoryBuilder.add_by_type(mut builder, .WorkflowExecutionStarted)
+    TestHistoryBuilder.add_full_wf_task(mut builder)
+    // Only one completion exists at this point, so "last" and "first" are the same event.
+    TestHistoryBuilder.set_flags_last_wft(mut builder, hu_chunking_flags(), [])
+    TestHistoryBuilder.add_full_wf_task(mut builder)
+    TestHistoryBuilder.add_full_wf_task(mut builder)
+    TestHistoryBuilder.add_workflow_task_scheduled_and_started(mut builder)
+
+    let update = hu_update_from(builder)
+    assert update.chunking_disabled
+    let from_ids: std.Vec<i64> = [3, 6, 9]
+    let i: u64 = 0
+    while i < from_ids.len() {
+        let from_id: i64 = from_ids[i]
+        let sequence = hu_next_check_peek(mut update, from_id)
+        assert hu_last_event_id(sequence) == from_id + 3
+        i += 1
+    }
+}
+
+test "unchunked_boundary_requires_successful_or_final_task" {
+    // (outcome, has_last_wft, expected boundary index or none)
+    let outcomes: std.Vec<temporal.api.enums.v1.EventType> = [
+        .WorkflowTaskFailed,
+        .WorkflowTaskTimedOut,
+        .WorkflowExecutionTimedOut,
+        .WorkflowExecutionTerminated,
+        .WorkflowExecutionCanceled,
+        .WorkflowTaskCompleted,
+        .Unspecified,
+        .Unspecified,
+    ]
+    let has_last: std.Vec<bool> = [false, false, false, false, false, false, false, true]
+    let expected: std.Vec<i64> = [-1, -1, 1, 1, 1, 0, -1, 0]
+
+    let k: u64 = 0
+    while k < outcomes.len() {
+        let outcome = outcomes[k]
+        let has_last_wft: bool = has_last[k]
+        let events: std.Vec<temporal.api.history.v1.HistoryEvent> = [
+            temporal.api.history.v1.HistoryEvent { event_id: 1, event_type: .WorkflowTaskStarted },
+        ]
+        if !(outcome is .Unspecified) {
+            events.push(temporal.api.history.v1.HistoryEvent { event_id: 2, event_type: outcome })
+        }
+        let boundary = find_end_index_of_next_wft_seq_unchunked(events, 0u64, 0, has_last_wft)
+        if expected[k] < 0 {
+            assert boundary is .Incomplete { .. }
+        } else {
+            if boundary is .Complete { index } {
+                assert index == expected[k].to_u64()
+            } else {
+                let _ = dbg("unchunked_boundary: expected a complete boundary for case ${k}")
+                assert false
+            }
+        }
+        k += 1
+    }
+    assert k == outcomes.len()
+}
+
+test "unchunked_history_survives_pagination" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let command_free_values: std.Vec<bool> = [false, true]
+        let signals_values: std.Vec<bool> = [false, true]
+        let a: u64 = 0
+        while a < command_free_values.len() {
+            let command_free_initialization: bool = command_free_values[a]
+            let b: u64 = 0
+            while b < signals_values.len() {
+                let signals_in_scheduled_tasks: bool = signals_values[b]
+
+                let t = TestHistoryBuilder {}
+                let builder = t
+                let _ = TestHistoryBuilder.add_by_type(mut builder, .WorkflowExecutionStarted)
+                TestHistoryBuilder.add_full_wf_task(mut builder)
+                TestHistoryBuilder.set_flags_first_wft(mut builder, hu_chunking_flags(), [])
+                if !command_free_initialization {
+                    let _ = TestHistoryBuilder.add_by_type(mut builder, .TimerStarted)
+                    TestHistoryBuilder.add_full_wf_task(mut builder)
+                }
+                let index: u64 = 0
+                while index < 8u64 {
+                    if signals_in_scheduled_tasks && index % 2u64 == 0u64 {
+                        let _ = TestHistoryBuilder.add_workflow_task_scheduled(mut builder)
+                        let _ = TestHistoryBuilder.add_we_signaled(mut builder, "tick", [])
+                        let _ = TestHistoryBuilder.add_workflow_task_started(mut builder)
+                        let _ = TestHistoryBuilder.add_workflow_task_completed(mut builder)
+                    } else {
+                        TestHistoryBuilder.add_full_wf_task(mut builder)
+                    }
+                    index += 1
+                }
+                TestHistoryBuilder.add_workflow_task_scheduled_and_started(mut builder)
+
+                let events = TestHistoryBuilder.into_events(builder)
+                let expected: std.Vec<i64> = []
+                let i: u64 = 0
+                while i < events.len() {
+                    if events[i].event_type is .WorkflowTaskStarted { expected.push(events[i].event_id) }
+                    i += 1
+                }
+                let last_started_id: i64 = expected[expected.len() - 1u64]
+
+                let page_size: u64 = 1u64
+                while page_size <= events.len() {
+                    // Their per-iteration mock: the first chunk is the initial history, the rest are
+                    // served one per call with `vec![1]` while more remain.
+                    let steps: std.Vec<temporalio.client.ScriptStep> = []
+                    let from: u64 = page_size
+                    while from < events.len() {
+                        let to: u64 = if from + page_size > events.len() { events.len() } else { from + page_size }
+                        let has_more: bool = to < events.len()
+                        let token: std.Vec<u8> = if has_more {
+                            let bytes: std.Vec<u8> = []
+                            bytes.push_byte(1u8)
+                            bytes
+                        } else {
+                            []
+                        }
+                        let page = temporal.api.workflowservice.v1.GetWorkflowExecutionHistoryResponse {
+                            history: .Some(temporal.api.history.v1.History { events: events.slice(from, to) }),
+                            next_page_token: token,
+                        }
+                        steps.push(
+                            .Reply {
+                                proto: temporal.api.workflowservice.v1.GetWorkflowExecutionHistoryResponse.encode(page),
+                            },
+                        )
+                        from = to
+                    }
+
+                    let script = std.sync.Shared.new_mutex(
+                        temporalio.client.Script.empty().with("GetWorkflowExecutionHistory", move steps),
+                    )
+                    defer std.sync.Shared.release_mutex(move script)
+
+                    provide { temporalio.client.GrpcCaller.Scripted(script.share()) } {
+                        let first_page = events.slice(0u64, page_size)
+                        let has_more: bool = page_size < events.len()
+                        let initial_token: temporalio.core.NextPageToken = if has_more {
+                            let bytes: std.Vec<u8> = []
+                            bytes.push_byte(1u8)
+                            .Next { token: bytes }
+                        } else {
+                            .Done
+                        }
+                        let paginator = HistoryPaginator.new(
+                            temporal.api.history.v1.History { events: first_page },
+                            0,
+                            last_started_id,
+                            "wf",
+                            "run",
+                            move initial_token,
+                            hu_client(),
+                        )
+                        let from_id: i64 = 0
+                        let boundaries: std.Vec<i64> = []
+                        let extracted: std.Result<HistoryUpdate, WorkerRpcError> = try {
+                            HistoryPaginator.extract_next_update(mut paginator)?
+                        }
+                        if extracted is .Err(_) {
+                            let _ = dbg("unchunked_history_survives_pagination: extraction failed at page size ${page_size}")
+                            assert false
+                        }
+                        let .Ok(update) = extracted else { return }
+
+                        let outer: bool = true
+                        while outer {
+                            let inner: bool = true
+                            while inner {
+                                let next = HistoryUpdate.take_next_wft_sequence(mut update, from_id)
+                                match move next {
+                                    .WFT { events: seq, last } => {
+                                        let _ = last
+                                        from_id = hu_last_event_id(seq)
+                                        boundaries.push(from_id)
+                                    },
+                                    .NeedFetch => break,
+                                    .ReplayOver => break,
+                                }
+                            }
+                            if from_id == last_started_id { break }
+                            let page: std.Result<HistoryUpdate, WorkerRpcError> = try {
+                                HistoryPaginator.extract_next_update(mut paginator)?
+                            }
+                            if page is .Err(_) {
+                                let _ = dbg("unchunked_history_survives_pagination: page fetch failed at page size ${page_size}")
+                                assert false
+                            }
+                            let .Ok(next_update) = page else { return }
+                            HistoryUpdate.extend_with_next_page(mut update, move next_update)
+                        }
+
+                        assert boundaries.len() == expected.len()
+                        let j: u64 = 0
+                        while j < boundaries.len() {
+                            if boundaries[j] != expected[j] {
+                                let _ = dbg("unchunked_history_survives_pagination: boundary ${boundaries[j]} != ${expected[j]} at page size ${page_size}")
+                            }
+                            assert boundaries[j] == expected[j]
+                            j += 1
+                        }
+                    }
+                    page_size += 1
+                }
+                b += 1
+            }
+            a += 1
+        }
+        assert a == command_free_values.len()
+    }
+}

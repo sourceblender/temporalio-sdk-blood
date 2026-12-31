@@ -1,0 +1,764 @@
+namespace temporalio.core
+
+// Paginator tests: page fetching, the read-ahead/lookahead rule, the page-token dedup rules, and
+// the cache-miss reload.
+//
+// Parity oracle: temporalio/sdk-rust `crates/sdk-core/src/worker/workflow/history_update.rs` tests
+// @ 5aee6c9 — `paginator_extracts_updates`, `paginator_streams`,
+// `paginator_works_with_wft_over_multiple_pages`, `handles_cache_misses`,
+// `handles_blank_fetch_response`, `handles_empty_page_with_next_token`,
+// `handles_fetching_page_with_complete_wft_and_page_token_to_empty_page`,
+// `extreme_pagination_doesnt_drop_wft_events_paginator`,
+// `finding_end_index_with_started_as_last_event`, `just_signal_is_complete_wft`,
+// `heartbeats_then_signal`, `cache_miss_with_only_one_wft_available_orders_properly`.
+//
+// Their `mock_worker_client()` becomes `temporalio.client.GrpcCaller.Scripted` over a canned reply
+// table: `hp_pages` precomputes the pages their closure would have served (chunk `k` for page token
+// `[k]`, with `[k+1]` while more chunks remain), and a trailing empty page for an out-of-range
+// token. One test decodes the recorded requests to assert the token sequence their mock asserted
+// inline.
+
+fn hp_connection() -> temporalio.client.Connection {
+    temporalio.client.Connection {
+        target: "http://127.0.0.1:7233",
+        identity: "hp-identity",
+        api_key: .None,
+        connect_timeout: .None,
+        retry_options: temporalio.client.RetryOptions.default(),
+        headers: [],
+        binary_headers: [],
+        client_name: "temporal-blood",
+        client_version: "0.1.0",
+        grpc_compression: .None,
+        max_incoming_grpc_bytes: 4_194_304u64,
+        max_outgoing_grpc_bytes: 4_194_304u64,
+        queue_max_messages: 64u64,
+        queue_max_bytes: 8_388_608u64,
+        allow_private_ips: true,
+        capabilities: .None,
+    }
+}
+
+fn hp_client() -> WorkerClient {
+    WorkerClient.new(hp_connection(), "default", "hp-worker-key")
+}
+
+/// A one-byte page token (their `vec![npt]`).
+fn hp_token(n: u64) -> std.Vec<u8> {
+    let out: std.Vec<u8> = []
+    out.push_byte(n.to_u8())
+    out
+}
+
+/// One scripted `GetWorkflowExecutionHistory` reply.
+fn hp_page_reply(
+    move events: std.Vec<temporal.api.history.v1.HistoryEvent>,
+    move next_page_token: std.Vec<u8>,
+) -> temporalio.client.ScriptStep {
+    let resp = temporal.api.workflowservice.v1.GetWorkflowExecutionHistoryResponse {
+        history: .Some(temporal.api.history.v1.History { events: events }),
+        next_page_token: next_page_token,
+    }
+    .Reply { proto: temporal.api.workflowservice.v1.GetWorkflowExecutionHistoryResponse.encode(resp) }
+}
+
+/// Their `paginator_setup`'s mock: chunk `k` of the full history for page token `[k]`, `[k+1]` while
+/// more chunks remain, and an empty final page for an out-of-range token.
+fn hp_pages(
+    move full: std.Vec<temporal.api.history.v1.HistoryEvent>,
+    chunk_size: u64,
+) -> std.Vec<temporalio.client.ScriptStep> {
+    let steps: std.Vec<temporalio.client.ScriptStep> = []
+    let total_chunks: u64 = if full.len() == 0u64 {
+        0u64
+    } else {
+        (full.len() + chunk_size - 1u64) / chunk_size
+    }
+    let k: u64 = 1u64
+    while k < total_chunks {
+        let from: u64 = k * chunk_size
+        let to: u64 = if from + chunk_size > full.len() { full.len() } else { from + chunk_size }
+        let has_more: bool = (k + 1u64) < total_chunks
+        let token: std.Vec<u8> = if has_more { hp_token(k + 1u64) } else { [] }
+        steps.push(hp_page_reply(full.slice(from, to), move token))
+        k += 1
+    }
+    steps.push(hp_page_reply([], []))
+    steps
+}
+
+fn hp_extract(mut paginator: HistoryPaginator) -> HistoryUpdate
+    needs { temporalio.client.GrpcCaller, std.sys.Clock, std.sys.Random } {
+    let out: std.Result<HistoryUpdate, WorkerRpcError> = try {
+        HistoryPaginator.extract_next_update(mut paginator)?
+    }
+    match move out {
+        .Ok(update) => update,
+        .Err(e) => {
+            let _ = dbg("hp_extract: unexpected fetch failure: ${e.status.message}")
+            assert false
+            HistoryUpdate.dummy()
+        },
+    }
+}
+
+fn hp_take_next(mut update: HistoryUpdate, from_id: i64) -> std.Vec<temporal.api.history.v1.HistoryEvent> {
+    let next = HistoryUpdate.take_next_wft_sequence(mut update, from_id)
+    match move next {
+        .WFT { events, last } => {
+            let _ = last
+            events
+        },
+        .ReplayOver => {
+            let _ = dbg("hp_take_next: expected a WFT sequence, got ReplayOver")
+            assert false
+            []
+        },
+        .NeedFetch => {
+            let _ = dbg("hp_take_next: expected a WFT sequence, got NeedFetch")
+            assert false
+            []
+        },
+    }
+}
+
+fn hp_next_check_peek(
+    mut update: HistoryUpdate,
+    from_id: i64,
+) -> std.Vec<temporal.api.history.v1.HistoryEvent> {
+    let peeked = HistoryUpdate.peek_next_wft_sequence(update, from_id)
+    let taken = hp_take_next(mut update, from_id)
+    assert peeked.len() == taken.len()
+    let i: u64 = 0
+    while i < peeked.len() {
+        assert peeked[i].event_id == taken[i].event_id
+        i += 1
+    }
+    taken
+}
+
+fn hp_last_event_id(events: std.Vec<temporal.api.history.v1.HistoryEvent>) -> i64 {
+    if events.len() == 0u64 { return 0 }
+    events[events.len() - 1u64].event_id
+}
+
+test "paginator_extracts_updates" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let chunk_sizes: std.Vec<u64> = [10u64, 11u64, 12u64, 13u64, 14u64]
+        let k: u64 = 0
+        while k < chunk_sizes.len() {
+            let chunk_size: u64 = chunk_sizes[k]
+            let wft_count: u64 = 100u64
+            let t = canned_long_sequential_timers(wft_count)
+            let info = TestHistoryBuilder.full_history_info(t)
+            let full = info.events.clone()
+            let wft_started = info.workflow_task_started_event_id
+            let script = std.sync.Shared.new_mutex(
+                temporalio.client.Script.empty().with("GetWorkflowExecutionHistory", hp_pages(full.clone(), chunk_size)),
+            )
+            defer std.sync.Shared.release_mutex(move script)
+
+            provide { temporalio.client.GrpcCaller.Scripted(script.share()) } {
+                let paginator = HistoryPaginator.new(
+                    temporal.api.history.v1.History { events: full.slice(0u64, chunk_size) },
+                    0,
+                    wft_started,
+                    "wfid",
+                    "runid",
+                    .Next { token: hp_token(1u64) },
+                    hp_client(),
+                )
+                let update = hp_extract(mut paginator)
+                let seq = hp_take_next(mut update, 0)
+                assert seq.len() == 3u64
+
+                let last_event_id: i64 = 3
+                let last_started_id: i64 = 3
+                let i: u64 = 1u64
+                while i < wft_count {
+                    let next = HistoryUpdate.take_next_wft_sequence(mut update, last_started_id)
+                    let seq = match move next {
+                        .WFT { events, last } => {
+                            let _ = last
+                            events
+                        },
+                        .NeedFetch => {
+                            let page = hp_extract(mut paginator)
+                            HistoryUpdate.extend_with_next_page(mut update, move page)
+                            hp_take_next(mut update, last_started_id)
+                        },
+                        .ReplayOver => {
+                            assert i == wft_count - 1u64
+                            break
+                        },
+                    }
+                    let j: u64 = 0
+                    while j < seq.len() {
+                        last_event_id = last_event_id + 1
+                        assert seq[j].event_id == last_event_id
+                        j += 1
+                    }
+                    assert seq.len() == 5u64
+                    last_started_id = last_started_id + 5
+                    i += 1
+                }
+            }
+            k += 1
+        }
+        assert k == chunk_sizes.len()
+    }
+}
+
+test "paginator_streams" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let wft_count: u64 = 10u64
+        let t = canned_long_sequential_timers(wft_count)
+        let info = TestHistoryBuilder.full_history_info(t)
+        let full = info.events.clone()
+        let script = std.sync.Shared.new_mutex(
+            temporalio.client.Script.empty().with("GetWorkflowExecutionHistory", hp_pages(full.clone(), 10u64)),
+        )
+        defer std.sync.Shared.release_mutex(move script)
+
+        provide { temporalio.client.GrpcCaller.Scripted(script.share()) } {
+            let paginator = HistoryPaginator.new(
+                temporal.api.history.v1.History { events: full.slice(0u64, 10u64) },
+                0,
+                info.workflow_task_started_event_id,
+                "wfid",
+                "runid",
+                .Next { token: hp_token(1u64) },
+                hp_client(),
+            )
+            let everything: std.Result<std.Vec<temporal.api.history.v1.HistoryEvent>, WorkerRpcError> = try {
+                HistoryPaginator.drain_events(mut paginator)?
+            }
+            match move everything {
+                .Ok(events) => {
+                    assert events.len() == (wft_count + 1u64) * 5u64
+                    let expected: i64 = 1
+                    let i: u64 = 0
+                    while i < events.len() {
+                        assert events[i].event_id == expected + i.to_i64()
+                        i += 1
+                    }
+                },
+                .Err(_) => assert false,
+            }
+        }
+    }
+}
+
+test "paginator_works_with_wft_over_multiple_pages" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let chunk_sizes: std.Vec<u64> = [10u64, 11u64, 12u64, 13u64, 14u64]
+        let k: u64 = 0
+        while k < chunk_sizes.len() {
+            let chunk_size: u64 = chunk_sizes[k]
+            let t = canned_three_wfts_then_heartbeats()
+            let info = TestHistoryBuilder.full_history_info(t)
+            let full = info.events.clone()
+            let script = std.sync.Shared.new_mutex(
+                temporalio.client.Script.empty().with("GetWorkflowExecutionHistory", hp_pages(full.clone(), chunk_size)),
+            )
+            defer std.sync.Shared.release_mutex(move script)
+
+            provide { temporalio.client.GrpcCaller.Scripted(script.share()) } {
+                let paginator = HistoryPaginator.new(
+                    temporal.api.history.v1.History { events: full.slice(0u64, chunk_size) },
+                    0,
+                    info.workflow_task_started_event_id,
+                    "wfid",
+                    "runid",
+                    .Next { token: hp_token(1u64) },
+                    hp_client(),
+                )
+                let update = hp_extract(mut paginator)
+                let last_id: i64 = 0
+                let keep_going: bool = true
+                while keep_going {
+                    let next = HistoryUpdate.take_next_wft_sequence(mut update, last_id)
+                    match move next {
+                        .WFT { events, last } => {
+                            let _ = last
+                            let i: u64 = 0
+                            while i < events.len() {
+                                assert events[i].event_id == last_id + 1
+                                last_id = events[i].event_id
+                                i += 1
+                            }
+                        },
+                        .NeedFetch => {
+                            let page = hp_extract(mut paginator)
+                            HistoryUpdate.extend_with_next_page(mut update, move page)
+                        },
+                        .ReplayOver => break,
+                    }
+                }
+                assert last_id == 160
+            }
+            k += 1
+        }
+        assert k == chunk_sizes.len()
+    }
+}
+
+test "handles_cache_misses" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let t = canned_single_timer("t")
+        let partial_task = TestHistoryBuilder.one_wft(t, 2u64)
+        let prev_started_wft_id = partial_task.previous_started_event_id
+        let wft_started_id = partial_task.workflow_task_started_event_id
+
+        // Chop off the last event, which is WFT started, which server doesn't return in get history.
+        let full_info = TestHistoryBuilder.history_info(t, 2u64)
+        let from_get = full_info.events.slice(0u64, full_info.events.len() - 1u64)
+        let script = std.sync.Shared.new_mutex(
+            temporalio.client.Script.empty().with(
+                "GetWorkflowExecutionHistory",
+                [hp_page_reply(move from_get, [])],
+            ),
+        )
+        defer std.sync.Shared.release_mutex(move script)
+
+        provide { temporalio.client.GrpcCaller.Scripted(script.share()) } {
+            let paginator = HistoryPaginator.new(
+                temporal.api.history.v1.History { events: partial_task.events.clone() },
+                prev_started_wft_id,
+                wft_started_id,
+                "wfid",
+                "runid",
+                // A cache miss means we'll try to fetch from start.
+                .FetchFromStart,
+                hp_client(),
+            )
+            let update = hp_extract(mut paginator)
+            // We expect if we try to take the first task sequence that the first event is the first
+            // event in the sequence.
+            let seq = hp_take_next(mut update, 0)
+            assert seq[0].event_id == 1
+            let seq = hp_take_next(mut update, 3)
+            // Verify anything extra (which should only ever be WFT started) was re-appended to the
+            // end of the event iteration after fetching the old history.
+            assert hp_last_event_id(seq) == 8
+        }
+    }
+}
+
+test "handles_blank_fetch_response" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let t = canned_single_timer("t")
+        let partial_task = TestHistoryBuilder.one_wft(t, 2u64)
+        let script = std.sync.Shared.new_mutex(
+            temporalio.client.Script.empty().with(
+                "GetWorkflowExecutionHistory",
+                [
+                    .Reply {
+                        proto: temporal.api.workflowservice.v1.GetWorkflowExecutionHistoryResponse.encode(
+                            temporal.api.workflowservice.v1.GetWorkflowExecutionHistoryResponse {},
+                        ),
+                    },
+                ],
+            ),
+        )
+        defer std.sync.Shared.release_mutex(move script)
+
+        provide { temporalio.client.GrpcCaller.Scripted(script.share()) } {
+            let paginator = HistoryPaginator.new(
+                temporal.api.history.v1.History { events: partial_task.events.clone() },
+                partial_task.previous_started_event_id,
+                partial_task.workflow_task_started_event_id,
+                "wfid",
+                "runid",
+                .FetchFromStart,
+                hp_client(),
+            )
+            let out: std.Result<HistoryUpdate, WorkerRpcError> = try {
+                HistoryPaginator.extract_next_update(mut paginator)?
+            }
+            match move out {
+                .Ok(_) => assert false,
+                .Err(e) => assert e.status.code is .Unknown,
+            }
+        }
+    }
+}
+
+test "handles_empty_page_with_next_token" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let t = canned_single_timer("t")
+        let partial_task = TestHistoryBuilder.one_wft(t, 2u64)
+        let full_resp = TestHistoryBuilder.full_history_info(t)
+        let script = std.sync.Shared.new_mutex(
+            temporalio.client.Script.empty().with(
+                "GetWorkflowExecutionHistory",
+                [
+                    hp_page_reply([], hp_token(2u64)),
+                    hp_page_reply(full_resp.events.clone(), []),
+                ],
+            ),
+        )
+        defer std.sync.Shared.release_mutex(move script)
+
+        provide { temporalio.client.GrpcCaller.Scripted(script.share()) } {
+            let paginator = HistoryPaginator.new(
+                temporal.api.history.v1.History { events: partial_task.events.clone() },
+                partial_task.previous_started_event_id,
+                partial_task.workflow_task_started_event_id,
+                "wfid",
+                "runid",
+                .FetchFromStart,
+                hp_client(),
+            )
+            let update = hp_extract(mut paginator)
+            let seq = hp_take_next(mut update, 0)
+            assert hp_last_event_id(seq) == 3
+            let seq = hp_take_next(mut update, 3)
+            assert hp_last_event_id(seq) == 8
+            let over = HistoryUpdate.take_next_wft_sequence(mut update, 8)
+            assert over is .ReplayOver
+        }
+    }
+}
+
+test "handles_fetching_page_with_complete_wft_and_page_token_to_empty_page" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let t = canned_single_timer("t")
+        let workflow_task = TestHistoryBuilder.full_history_info(t)
+        let script = std.sync.Shared.new_mutex(
+            temporalio.client.Script.empty().with(
+                "GetWorkflowExecutionHistory",
+                [
+                    hp_page_reply(workflow_task.events.clone(), hp_token(1u64)),
+                    hp_page_reply([], []),
+                ],
+            ),
+        )
+        defer std.sync.Shared.release_mutex(move script)
+
+        provide { temporalio.client.GrpcCaller.Scripted(script.share()) } {
+            let paginator = HistoryPaginator.new(
+                temporal.api.history.v1.History { events: workflow_task.events.clone() },
+                workflow_task.previous_started_event_id,
+                workflow_task.workflow_task_started_event_id,
+                "wfid",
+                "runid",
+                .FetchFromStart,
+                hp_client(),
+            )
+            let update = hp_extract(mut paginator)
+            let seq = hp_take_next(mut update, 0)
+            assert hp_last_event_id(seq) == 3
+            let seq = hp_take_next(mut update, 3)
+            assert hp_last_event_id(seq) == 8
+            let over = HistoryUpdate.take_next_wft_sequence(mut update, 8)
+            assert over is .ReplayOver
+        }
+    }
+}
+
+test "extreme_pagination_doesnt_drop_wft_events_paginator" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        // 1: EVENT_TYPE_WORKFLOW_EXECUTION_STARTED
+        // 2: EVENT_TYPE_WORKFLOW_TASK_SCHEDULED
+        // 3: EVENT_TYPE_WORKFLOW_TASK_STARTED // <- previous_started_event_id
+        // 4: EVENT_TYPE_WORKFLOW_TASK_COMPLETED
+        // 5: EVENT_TYPE_WORKFLOW_EXECUTION_SIGNALED
+        // 6: EVENT_TYPE_WORKFLOW_TASK_SCHEDULED
+        // 7: EVENT_TYPE_WORKFLOW_TASK_STARTED
+        // 8: EVENT_TYPE_WORKFLOW_TASK_FAILED
+        // 9..13: EVENT_TYPE_WORKFLOW_EXECUTION_SIGNALED
+        // 14: EVENT_TYPE_WORKFLOW_TASK_SCHEDULED
+        // 15: EVENT_TYPE_WORKFLOW_TASK_STARTED // <- started_event_id
+        let t = TestHistoryBuilder {}
+        let builder = t
+        let _ = TestHistoryBuilder.add_by_type(mut builder, .WorkflowExecutionStarted)
+        TestHistoryBuilder.add_full_wf_task(mut builder)
+        let _ = TestHistoryBuilder.add_we_signaled(mut builder, "hi", [])
+        TestHistoryBuilder.add_workflow_task_scheduled_and_started(mut builder)
+        let _ = TestHistoryBuilder.add_workflow_task_failed_with_failure(
+            mut builder,
+            .UnhandledCommand,
+            temporal.api.failure.v1.Failure {},
+        )
+        let s: u64 = 0
+        while s < 5u64 {
+            let _ = TestHistoryBuilder.add_we_signaled(mut builder, "hi", [])
+            s += 1
+        }
+        TestHistoryBuilder.add_workflow_task_scheduled_and_started(mut builder)
+
+        let events = TestHistoryBuilder.into_events(builder)
+        let first_event = events.get_cloned(0u64) ?? temporal.api.history.v1.HistoryEvent {}
+
+        // An empty page with a token, then a page with only event `i`, for every event; then one
+        // final empty page with no token.
+        let steps: std.Vec<temporalio.client.ScriptStep> = []
+        let i: u64 = 0
+        while i < events.len() {
+            steps.push(hp_page_reply([], hp_token(i * 10u64)))
+            steps.push(hp_page_reply([events.get_cloned(i) ?? temporal.api.history.v1.HistoryEvent {}], hp_token(i * 10u64 + 1u64)))
+            i += 1
+        }
+        steps.push(hp_page_reply([], []))
+
+        let script = std.sync.Shared.new_mutex(
+            temporalio.client.Script.empty().with("GetWorkflowExecutionHistory", move steps),
+        )
+        defer std.sync.Shared.release_mutex(move script)
+
+        provide { temporalio.client.GrpcCaller.Scripted(script.share()) } {
+            let paginator = HistoryPaginator.new(
+                temporal.api.history.v1.History { events: [first_event] },
+                3,
+                15,
+                "wfid",
+                "runid",
+                .Next { token: hp_token(1u64) },
+                hp_client(),
+            )
+            let update = hp_extract(mut paginator)
+            let seq = hp_take_next(mut update, 0)
+            assert seq[0].event_id == 1
+            assert hp_last_event_id(seq) == 3
+            let seq = hp_take_next(mut update, 3)
+            assert seq[0].event_id == 4
+            assert hp_last_event_id(seq) == 15
+        }
+    }
+}
+
+test "finding_end_index_with_started_as_last_event" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let t = TestHistoryBuilder {}
+        let builder = t
+        let _ = TestHistoryBuilder.add_by_type(mut builder, .WorkflowExecutionStarted)
+        TestHistoryBuilder.add_full_wf_task(mut builder)
+        let _ = TestHistoryBuilder.add_we_signaled(mut builder, "hi", [])
+        TestHistoryBuilder.add_workflow_task_scheduled_and_started(mut builder)
+        // We need to see more after this - it's not sufficient to end on a started event when we
+        // know there might be more.
+
+        let workflow_task = TestHistoryBuilder.history_info(builder, 1u64)
+        let full_info = TestHistoryBuilder.full_history_info(builder)
+        let script = std.sync.Shared.new_mutex(
+            temporalio.client.Script.empty().with(
+                "GetWorkflowExecutionHistory",
+                [
+                    hp_page_reply(full_info.events.clone(), hp_token(2u64)),
+                    .Reply {
+                        proto: temporal.api.workflowservice.v1.GetWorkflowExecutionHistoryResponse.encode(
+                            temporal.api.workflowservice.v1.GetWorkflowExecutionHistoryResponse {},
+                        ),
+                    },
+                ],
+            ),
+        )
+        defer std.sync.Shared.release_mutex(move script)
+
+        provide { temporalio.client.GrpcCaller.Scripted(script.share()) } {
+            let paginator = HistoryPaginator.new(
+                temporal.api.history.v1.History { events: workflow_task.events.clone() },
+                workflow_task.previous_started_event_id,
+                workflow_task.workflow_task_started_event_id,
+                "wfid",
+                "runid",
+                .FetchFromStart,
+                hp_client(),
+            )
+            let update = hp_extract(mut paginator)
+            let seq = hp_take_next(mut update, 0)
+            assert hp_last_event_id(seq) == 3
+            let seq = hp_take_next(mut update, 3)
+            // We're done since the last fetch revealed nothing.
+            assert hp_last_event_id(seq) == 7
+        }
+    }
+}
+
+test "just_signal_is_complete_wft" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let t = TestHistoryBuilder {}
+        let builder = t
+        let _ = TestHistoryBuilder.add_by_type(mut builder, .WorkflowExecutionStarted)
+        TestHistoryBuilder.add_full_wf_task(mut builder)
+        let _ = TestHistoryBuilder.add_we_signaled(mut builder, "whatever", [])
+        TestHistoryBuilder.add_full_wf_task(mut builder)
+        let _ = TestHistoryBuilder.add_we_signaled(mut builder, "whatever", [])
+        TestHistoryBuilder.add_full_wf_task(mut builder)
+        let _ = TestHistoryBuilder.add_workflow_execution_completed(mut builder)
+
+        let workflow_task = TestHistoryBuilder.full_history_info(builder)
+        let script = std.sync.Shared.new_mutex(temporalio.client.Script.empty())
+        defer std.sync.Shared.release_mutex(move script)
+
+        provide { temporalio.client.GrpcCaller.Scripted(script.share()) } {
+            let paginator = HistoryPaginator.new(
+                temporal.api.history.v1.History { events: workflow_task.events.clone() },
+                workflow_task.previous_started_event_id,
+                workflow_task.workflow_task_started_event_id,
+                "wfid",
+                "runid",
+                .Done,
+                hp_client(),
+            )
+            let update = hp_extract(mut paginator)
+            let seq = hp_next_check_peek(mut update, 0)
+            assert seq.len() == 3u64
+            let seq = hp_next_check_peek(mut update, 3)
+            assert seq.len() == 4u64
+            let seq = hp_next_check_peek(mut update, 7)
+            assert seq.len() == 4u64
+            let seq = hp_next_check_peek(mut update, 11)
+            assert seq.len() == 2u64
+        }
+    }
+}
+
+test "heartbeats_then_signal" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let t = TestHistoryBuilder {}
+        let builder = t
+        let _ = TestHistoryBuilder.add_by_type(mut builder, .WorkflowExecutionStarted)
+        TestHistoryBuilder.add_full_wf_task(mut builder)
+        TestHistoryBuilder.add_full_wf_task(mut builder)
+        let need_fetch_events = TestHistoryBuilder.full_history_info(builder).events
+        TestHistoryBuilder.add_full_wf_task(mut builder)
+        let _ = TestHistoryBuilder.add_we_signaled(mut builder, "whatever", [])
+        TestHistoryBuilder.add_workflow_task_scheduled_and_started(mut builder)
+
+        let full_resp = TestHistoryBuilder.full_history_info(builder)
+        let script = std.sync.Shared.new_mutex(
+            temporalio.client.Script.empty().with(
+                "GetWorkflowExecutionHistory",
+                [hp_page_reply(full_resp.events.clone(), [])],
+            ),
+        )
+        defer std.sync.Shared.release_mutex(move script)
+
+        provide { temporalio.client.GrpcCaller.Scripted(script.share()) } {
+            let paginator = HistoryPaginator.new(
+                temporal.api.history.v1.History { events: need_fetch_events.clone() },
+                // Pretend we have already processed first WFT
+                3,
+                6,
+                "wfid",
+                "runid",
+                .Next { token: hp_token(1u64) },
+                hp_client(),
+            )
+            let update = hp_extract(mut paginator)
+            // Starting past first wft
+            let seq = hp_next_check_peek(mut update, 3)
+            assert seq.len() == 6u64
+            let seq = hp_next_check_peek(mut update, 9)
+            assert seq.len() == 4u64
+        }
+    }
+}
+
+test "cache_miss_with_only_one_wft_available_orders_properly" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let t = TestHistoryBuilder {}
+        let builder = t
+        let _ = TestHistoryBuilder.add_by_type(mut builder, .WorkflowExecutionStarted)
+        TestHistoryBuilder.add_full_wf_task(mut builder)
+        let _ = TestHistoryBuilder.add_by_type(mut builder, .TimerStarted)
+        TestHistoryBuilder.add_full_wf_task(mut builder)
+        let _ = TestHistoryBuilder.add_by_type(mut builder, .TimerStarted)
+        TestHistoryBuilder.add_workflow_task_scheduled_and_started(mut builder)
+
+        // Their `ResponseType::OneTask(3)`: the incremental history for just task 3.
+        let incremental_task = TestHistoryBuilder.one_wft(builder, 3u64)
+        let one_task = TestHistoryBuilder.history_info(builder, 1u64)
+        let up_to_sched_start = TestHistoryBuilder.full_history_info(builder)
+        let truncated = up_to_sched_start.events.slice(0u64, 9u64)
+
+        let script = std.sync.Shared.new_mutex(
+            temporalio.client.Script.empty().with(
+                "GetWorkflowExecutionHistory",
+                [
+                    hp_page_reply(one_task.events.clone(), hp_token(1u64)),
+                    hp_page_reply(move truncated, []),
+                ],
+            ),
+        )
+        defer std.sync.Shared.release_mutex(move script)
+
+        provide { temporalio.client.GrpcCaller.Scripted(script.share()) } {
+            let paginator = HistoryPaginator.new(
+                temporal.api.history.v1.History { events: incremental_task.events.clone() },
+                6,
+                9,
+                "wfid",
+                "runid",
+                .FetchFromStart,
+                hp_client(),
+            )
+            let update = hp_extract(mut paginator)
+            let seq = hp_next_check_peek(mut update, 0)
+            assert hp_last_event_id(seq) == 3
+            let seq = hp_next_check_peek(mut update, 3)
+            assert hp_last_event_id(seq) == 7
+            let seq = hp_next_check_peek(mut update, 7)
+            assert hp_last_event_id(seq) == 11
+        }
+    }
+}
+
+test "the paginator asks for pages by token, in order" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        // Their mock asserts `passed_npt == vec![npt]` inside the closure; the scripted layer records
+        // the requests instead, so the same invariant is asserted after the run.
+        let t = canned_long_sequential_timers(10u64)
+        let info = TestHistoryBuilder.full_history_info(t)
+        let full = info.events.clone()
+        let script = std.sync.Shared.new_mutex(
+            temporalio.client.Script.empty().with("GetWorkflowExecutionHistory", hp_pages(full.clone(), 10u64)),
+        )
+        defer std.sync.Shared.release_mutex(move script)
+
+        provide { temporalio.client.GrpcCaller.Scripted(script.share()) } {
+            let paginator = HistoryPaginator.new(
+                temporal.api.history.v1.History { events: full.slice(0u64, 10u64) },
+                0,
+                info.workflow_task_started_event_id,
+                "wfid",
+                "runid",
+                .Next { token: hp_token(1u64) },
+                hp_client(),
+            )
+            let everything: std.Result<std.Vec<temporal.api.history.v1.HistoryEvent>, WorkerRpcError> = try {
+                HistoryPaginator.drain_events(mut paginator)?
+            }
+            match move everything {
+                .Ok(events) => assert events.len() == 55u64,
+                .Err(_) => assert false,
+            }
+
+            let requests = std.sync.Shared.with_mutex(script, { s => { temporalio.client.Script.requests(s) } })
+            assert requests.len() > 0u64
+            let i: u64 = 0
+            while i < requests.len() {
+                let decoded: std.Result<temporal.api.workflowservice.v1.GetWorkflowExecutionHistoryRequest, proto.Error> = try {
+                    temporal.api.workflowservice.v1.GetWorkflowExecutionHistoryRequest.decode(
+                        requests[i].proto.view_of(),
+                        proto.Options.standard(),
+                    )?
+                }
+                if decoded is .Ok(req) {
+                    // Page `k` is served for token `[k]`, and the paginator walks them in order.
+                    assert req.next_page_token == hp_token(i + 1u64)
+                    assert req.execution is .Some(_)
+                    if req.execution is .Some(execution) {
+                        assert execution.workflow_id == "wfid"
+                        assert execution.run_id == "runid"
+                    }
+                } else {
+                    assert false
+                }
+                i += 1
+            }
+        }
+    }
+}

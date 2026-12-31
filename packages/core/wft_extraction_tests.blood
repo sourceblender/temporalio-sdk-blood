@@ -1,0 +1,533 @@
+namespace temporalio.core
+
+// Workflow-task extraction tests: poll-response validation, the `from_poll` extraction contract, the
+// extractor outputs, and the single point every workflow-task failure passes through.
+//
+// Parity oracle: temporalio/sdk-rust @ 5aee6c9
+//   * `crates/sdk-core/src/protosext/mod.rs` — `TryFrom<PollWorkflowTaskQueueResponse> for
+//     ValidPollWFTQResponse` ("missing task token", "Unable to interpret poll response: …").
+//   * `crates/sdk-core/src/worker/workflow/history_update.rs` — `HistoryPaginator::from_poll`'s
+//     `EMPTY_TASK_ERR` ("Received an empty workflow task with no queries or history").
+//   * `crates/sdk-core/src/worker/workflow/wft_extraction.rs` — `WFTExtractorOutput`,
+//     `UnstoredWftFailInfo`, `WftFailureKind::for_history_fetch`.
+//   * `crates/sdk-core/src/worker/workflow/mod.rs` — `Workflows::handle_activation_failed` (a task
+//     failure is only sent for the first attempt; a retryable legacy query is dropped).
+//
+// Their `mock_worker_client()` becomes `temporalio.client.GrpcCaller.Scripted`.
+
+fn we_connection() -> temporalio.client.Connection {
+    temporalio.client.Connection {
+        target: "http://127.0.0.1:7233",
+        identity: "we-identity",
+        api_key: .None,
+        connect_timeout: .None,
+        retry_options: temporalio.client.RetryOptions.default(),
+        headers: [],
+        binary_headers: [],
+        client_name: "temporal-blood",
+        client_version: "0.1.0",
+        grpc_compression: .None,
+        max_incoming_grpc_bytes: 4_194_304u64,
+        max_outgoing_grpc_bytes: 4_194_304u64,
+        queue_max_messages: 64u64,
+        queue_max_bytes: 8_388_608u64,
+        allow_private_ips: true,
+        capabilities: .None,
+    }
+}
+
+fn we_client() -> WorkerClient {
+    WorkerClient.new(we_connection(), "default", "we-worker-key")
+}
+
+/// A valid poll response for a one-task history (their `as_poll_wft_response`).
+fn we_poll_response() -> temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse {
+    let t = canned_single_timer("t")
+    let info = TestHistoryBuilder.full_history_info(t)
+    HistoryInfo.as_poll_wft_response(info)
+}
+
+fn we_message() -> WftValidationError {
+    .MissingTaskToken
+}
+
+test "validate_wft maps a complete poll response" {
+    let resp = we_poll_response()
+    resp.attempt = 2
+    resp.next_page_token = [7u8]
+    resp.query = .Some(temporal.api.query.v1.WorkflowQuery { query_type: "legacy-q" })
+    resp.queries = [
+        temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse_QueriesEntry {
+            key: "q-1",
+            value: .Some(temporal.api.query.v1.WorkflowQuery {
+                query_type: "typed-q",
+                query_args: .Some(temporal.api.common.v1.Payloads {
+                    payloads: [temporal.api.common.v1.Payload { data: [1u8] }],
+                }),
+            }),
+        },
+    ]
+
+    let validated: std.Result<ValidPollWFTQResponse, WftValidationError> = try {
+        validate_wft(move resp)?
+    }
+    match move validated {
+        .Ok(wft) => {
+            assert wft.workflow_execution.workflow_id == "wfid"
+            assert wft.workflow_execution.run_id == "runid"
+            assert wft.workflow_type == DEFAULT_WORKFLOW_TYPE
+            assert wft.task_queue == "q"
+            assert wft.attempt == 2u32
+            assert wft.next_page_token == [7u8]
+            assert wft.history.events.len() == 8u64
+            assert wft.previous_started_event_id == 3
+            assert wft.started_event_id == 8
+            assert wft.started_time is .Some(_)
+            if wft.legacy_query is .Some(q) {
+                assert q.query_type == "legacy-q"
+            } else {
+                assert false
+            }
+            // Their `queries` map becomes `QueryWorkflow` jobs (their `query_to_job`).
+            assert wft.query_requests.len() == 1u64
+            assert wft.query_requests[0].query_id == "q-1"
+            assert wft.query_requests[0].query_type == "typed-q"
+            assert wft.query_requests[0].arguments.len() == 1u64
+        },
+        .Err(_) => assert false,
+    }
+}
+
+test "validate_wft rejects the responses their TryFrom rejects" {
+    // Each case drops one field their destructuring pattern requires.
+    let missing_token = we_poll_response()
+    missing_token.task_token = []
+    let missing_execution = we_poll_response()
+    missing_execution.workflow_execution = .None
+    let missing_type = we_poll_response()
+    missing_type.workflow_type = .None
+    let missing_queue = we_poll_response()
+    missing_queue.workflow_execution_task_queue = .None
+    let missing_history = we_poll_response()
+    missing_history.history = .None
+
+    let cases: std.Vec<temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse> = [
+        move missing_token,
+        move missing_execution,
+        move missing_type,
+        move missing_queue,
+        move missing_history,
+    ]
+    let expected: std.Vec<WftValidationError> = [
+        .MissingTaskToken,
+        .MissingWorkflowExecution,
+        .MissingWorkflowType,
+        .MissingTaskQueue,
+        .MissingHistory,
+    ]
+    let i: u64 = 0
+    while i < cases.len() {
+        let validated: std.Result<ValidPollWFTQResponse, WftValidationError> = try {
+            validate_wft(cases[i].clone())?
+        }
+        match move validated {
+            .Ok(_) => {
+                let _ = dbg("validate_wft: case ${i} should have been rejected")
+                assert false
+            },
+            .Err(e) => {
+                // Their messages, one per rejected shape.
+                assert WftValidationError.message(e) == WftValidationError.message(expected[i])
+            },
+        }
+        i += 1
+    }
+    // The empty-token message is theirs verbatim.
+    assert WftValidationError.message(we_message()) == "missing task token"
+}
+
+test "from_poll rejects an empty task with no queries" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let resp = we_poll_response()
+        resp.history = .Some(temporal.api.history.v1.History { events: [] })
+        let validated: std.Result<ValidPollWFTQResponse, WftValidationError> = try {
+            validate_wft(move resp)?
+        }
+        let .Ok(wft) = validated else {
+            assert false
+            return
+        }
+
+        let script = std.sync.Shared.new_mutex(temporalio.client.Script.empty())
+        defer std.sync.Shared.release_mutex(move script)
+        provide { temporalio.client.GrpcCaller.Scripted(script.share()) } {
+            let out: std.Result<(HistoryPaginator, PreparedWFT), WorkerRpcError> = try {
+                HistoryPaginator.from_poll(move wft, we_client())?
+            }
+            match move out {
+                .Ok(_) => assert false,
+                .Err(e) => {
+                    // Their `EMPTY_TASK_ERR`.
+                    assert e.status.code is .Unknown
+                    assert e.status.message == "Received an empty workflow task with no queries or history"
+                },
+            }
+        }
+    }
+}
+
+test "from_poll accepts an empty task that carries a legacy query" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let resp = we_poll_response()
+        resp.history = .Some(temporal.api.history.v1.History { events: [] })
+        resp.query = .Some(temporal.api.query.v1.WorkflowQuery { query_type: "legacy-q" })
+        // A legacy query task has no started event of its own.
+        resp.started_event_id = 0
+        resp.previous_started_event_id = 0
+        let validated: std.Result<ValidPollWFTQResponse, WftValidationError> = try {
+            validate_wft(move resp)?
+        }
+        let .Ok(wft) = validated else {
+            assert false
+            return
+        }
+
+        let script = std.sync.Shared.new_mutex(temporalio.client.Script.empty())
+        defer std.sync.Shared.release_mutex(move script)
+        provide { temporalio.client.GrpcCaller.Scripted(script.share()) } {
+            let out: std.Result<(HistoryPaginator, PreparedWFT), WorkerRpcError> = try {
+                HistoryPaginator.from_poll(move wft, we_client())?
+            }
+            match move out {
+                .Ok(pair) => {
+                    let (paginator, prepared) = pair
+                    // An empty update which says it holds the final WFT, and a paginator that will
+                    // fetch from the start of history.
+                    assert prepared.update.has_last_wft
+                    assert HistoryUpdate.remaining(prepared.update) == 0u64
+                    assert paginator.next_page_token is .FetchFromStart
+                    assert PreparedWFT.is_query_only(prepared)
+                    // An empty update is "incremental" (their `is_incremental`).
+                    assert PreparedWFT.is_incremental(prepared)
+                },
+                .Err(_) => assert false,
+            }
+        }
+    }
+}
+
+test "extract_new_wft marks the permit used and reports a failed fetch" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let counters = std.sync.Shared.new_mutex(dealer_counters(2u64, 2u64))
+        defer std.sync.Shared.release_mutex(move counters)
+        let script = std.sync.Shared.new_mutex(temporalio.client.Script.empty())
+        defer std.sync.Shared.release_mutex(move script)
+
+        provide {
+            Shutdown.Source(new_shutdown_state(), new_shutdown_wake()),
+            SlotDealer.Fixed(counters.share()),
+            temporalio.client.GrpcCaller.Scripted(script.share()),
+        } {
+            // 1. A real task: `NewWFT`, and the slot is now genuinely used.
+            let validated: std.Result<ValidPollWFTQResponse, WftValidationError> = try {
+                validate_wft(move we_poll_response())?
+            }
+            let .Ok(wft) = validated else {
+                assert false
+                return
+            }
+            let .Some(slot) = SlotDealer.try_acquire(.Workflow) else {
+                assert false
+                return
+            }
+            let permit = OwnedMeteredSemPermit { kind: .Workflow, slot: slot }
+            assert SlotDealer.unused_claimants(.Workflow) == 1u64
+            let output = extract_new_wft(move wft, move permit, we_client())
+            match move output {
+                .NewWFT { wft: permitted } => {
+                    assert SlotDealer.used_slots(.Workflow) == 1u64
+                    assert SlotDealer.unused_claimants(.Workflow) == 0u64
+                    // Their `into_used(WorkflowSlotInfo { workflow_type, is_sticky: prep.is_incremental() })`:
+                    // a history that starts at event 1 is not incremental, so `is_sticky` is false.
+                    assert !PreparedWFT.is_incremental(permitted.work)
+                    assert permitted.work.workflow_type == DEFAULT_WORKFLOW_TYPE
+                    assert permitted.work.update.wft_count >= 1u64
+                    UsedMeteredSemPermit.release(move permitted.permit)
+                    assert SlotDealer.used_slots(.Workflow) == 0u64
+                },
+                _ => assert false,
+            }
+
+            // 2. An empty task: `FailedFetch` with the auto-reply info, and the slot comes back.
+            let empty = we_poll_response()
+            empty.history = .Some(temporal.api.history.v1.History { events: [] })
+            let validated2: std.Result<ValidPollWFTQResponse, WftValidationError> = try {
+                validate_wft(move empty)?
+            }
+            let .Ok(wft2) = validated2 else {
+                assert false
+                return
+            }
+            let .Some(slot2) = SlotDealer.try_acquire(.Workflow) else {
+                assert false
+                return
+            }
+            let permit2 = OwnedMeteredSemPermit { kind: .Workflow, slot: slot2 }
+            let output2 = extract_new_wft(move wft2, move permit2, we_client())
+            match move output2 {
+                .FailedFetch { run_id, err, auto_reply_fail } => {
+                    assert run_id == "runid"
+                    assert err.status.code is .Unknown
+                    assert SlotDealer.extant(.Workflow) == 0u64
+                    if auto_reply_fail is .Some(info) {
+                        assert info.workflow_id == "wfid"
+                        assert info.attempt == 0u32
+                        assert info.workflow_type == DEFAULT_WORKFLOW_TYPE
+                        // Not a legacy query, so a plain task failure (their `for_history_fetch`).
+                        if info.kind is .Task { () } else { assert false }
+                        assert info.full_reload_started_event_id is .None
+                    } else {
+                        assert false
+                    }
+                },
+                _ => assert false,
+            }
+        }
+    }
+}
+
+test "a full reload carries the started event id and a legacy query is retryable" {
+    let t = canned_single_timer("t")
+    let info = TestHistoryBuilder.full_history_info(t)
+    let work = PreparedWFT {
+        task_token: temporalio.common.TaskToken.new(std.bytes.of_str("token")),
+        attempt: 1u32,
+        started_time: .None,
+        execution: temporal.api.common.v1.WorkflowExecution { workflow_id: "wfid", run_id: "runid" },
+        workflow_type: DEFAULT_WORKFLOW_TYPE,
+        legacy_query: .None,
+        query_requests: [],
+        update: HistoryUpdate.new_from_events(info.events.clone(), info.previous_started_event_id, info.workflow_task_started_event_id),
+        messages: [],
+    }
+    let permitted = PermittedWFT {
+        work: work,
+        permit: UsedMeteredSemPermit { kind: .Workflow, slot: 0u64 },
+        paginator: HistoryPaginator.new(
+            temporal.api.history.v1.History { events: [] },
+            0,
+            8,
+            "wfid",
+            "runid",
+            .Done,
+            we_client(),
+        ),
+    }
+    let req = CacheMissFetchReq { original_wft: permitted }
+    let info_plain = fail_info_for_reload(req)
+    assert info_plain.full_reload_started_event_id is .Some(8)
+    if info_plain.kind is .Task { () } else { assert false }
+
+    // A legacy query has no reload started id, and its failure kind is retryable.
+    assert WftFailureKind.for_history_fetch(true) is .RetryableLegacyQuery
+    assert WftFailureKind.for_history_fetch(false) is .Task
+}
+
+test "report_wft_failure only reports a first-attempt task" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let reply = temporal.api.workflowservice.v1.RespondWorkflowTaskFailedResponse.encode(
+            temporal.api.workflowservice.v1.RespondWorkflowTaskFailedResponse {},
+        )
+        let script = std.sync.Shared.new_mutex(
+            temporalio.client.Script.empty().with("RespondWorkflowTaskFailed", [.Reply { proto: reply }]),
+        )
+        defer std.sync.Shared.release_mutex(move script)
+
+        provide { temporalio.client.GrpcCaller.Scripted(script.share()) } {
+            // 1. A first-attempt task failure is reported through `RespondWorkflowTaskFailed`.
+            let report = FailedActivationWFTReport {
+                task_token: temporalio.common.TaskToken.new(std.bytes.of_str("token")),
+                workflow_id: "wfid",
+                attempt: 1u32,
+                cause: .WorkflowWorkerUnhandledFailure,
+                failure: application_failure("boom", true),
+                kind: .Task,
+            }
+            let status = report_wft_failure(we_client(), move report)
+            if status is .Reported { () } else { assert false }
+
+            let requests = std.sync.Shared.with_mutex(script, { s => { temporalio.client.Script.requests(s) } })
+            assert requests.len() == 1u64
+            assert requests[0].rpc == "RespondWorkflowTaskFailed"
+            let decoded: std.Result<temporal.api.workflowservice.v1.RespondWorkflowTaskFailedRequest, proto.Error> = try {
+                temporal.api.workflowservice.v1.RespondWorkflowTaskFailedRequest.decode(
+                    requests[0].proto.view_of(),
+                    proto.Options.standard(),
+                )?
+            }
+            if decoded is .Ok(req) {
+                assert req.task_token == std.bytes.of_str("token")
+                assert req.cause is .WorkflowWorkerUnhandledFailure
+                assert req.resource_id == "workflow:wfid"
+                if req.failure is .Some(failure) {
+                    assert failure.message == "boom"
+                    match failure.failure_info {
+                        .Some(.ApplicationFailureInfo(a)) => assert a.non_retryable,
+                        _ => assert false,
+                    }
+                } else {
+                    assert false
+                }
+            } else {
+                assert false
+            }
+
+            // 2. A later attempt is left to time out (their "Not reporting workflow task failure on
+            //    non-first attempt").
+            let later = FailedActivationWFTReport {
+                task_token: temporalio.common.TaskToken.new(std.bytes.of_str("token")),
+                workflow_id: "wfid",
+                attempt: 2u32,
+                cause: .WorkflowWorkerUnhandledFailure,
+                failure: application_failure("boom", true),
+                kind: .Task,
+            }
+            let status2 = report_wft_failure(we_client(), move later)
+            if status2 is .DropWft { () } else { assert false }
+
+            // 3. A retryable legacy query is dropped unanswered.
+            let retryable = FailedActivationWFTReport {
+                task_token: temporalio.common.TaskToken.new(std.bytes.of_str("token")),
+                workflow_id: "wfid",
+                attempt: 1u32,
+                cause: .WorkflowWorkerUnhandledFailure,
+                failure: application_failure("boom", true),
+                kind: .RetryableLegacyQuery,
+            }
+            let status3 = report_wft_failure(we_client(), move retryable)
+            if status3 is .DropWft { () } else { assert false }
+
+            // 4. A legacy query needs the legacy-query response RPC, which is deferred.
+            let legacy = FailedActivationWFTReport {
+                task_token: temporalio.common.TaskToken.new(std.bytes.of_str("token")),
+                workflow_id: "wfid",
+                attempt: 1u32,
+                cause: .WorkflowWorkerUnhandledFailure,
+                failure: application_failure("boom", true),
+                kind: .LegacyQuery,
+            }
+            let status4 = report_wft_failure(we_client(), move legacy)
+            if status4 is .NotReported { () } else { assert false }
+
+            // Only the first report went out.
+            let calls = std.sync.Shared.with_mutex(script, { s => { temporalio.client.Script.calls(s, "RespondWorkflowTaskFailed") } })
+            assert calls == 1u64
+        }
+    }
+}
+
+test "a failed fetch report carries an unhandled-failure application failure" {
+    let info = UnstoredWftFailInfo {
+        task_token: temporalio.common.TaskToken.new(std.bytes.of_str("token")),
+        workflow_id: "wfid",
+        attempt: 1u32,
+        workflow_type: DEFAULT_WORKFLOW_TYPE,
+        kind: .Task,
+        full_reload_started_event_id: .None,
+    }
+    let report = failed_fetch_report(move info, "Fetching history failed: nope")
+    assert report.cause is .WorkflowWorkerUnhandledFailure
+    assert report.failure.message == "Fetching history failed: nope"
+    match report.failure.failure_info {
+        .Some(.ApplicationFailureInfo(a)) => assert a.non_retryable,
+        _ => assert false,
+    }
+    assert report.attempt == 1u32
+}
+
+test "the randomness seed is SipHash-1-3 over the run id" {
+    // Their `str_to_randomness_seed`: `SipHasher13::new()` (zero key) over `bytes ++ 0xff`.
+    // Cross-checked against an independent SipHash-1-3 implementation.
+    // `bytes ++ [0xff]` — so the empty run id hashes exactly one byte.
+    assert str_to_randomness_seed("run-id") == 13183365550469184546u64
+    assert str_to_randomness_seed("") == 3476900567878811119u64
+    // It must be stable, and different for different runs.
+    assert str_to_randomness_seed("run-id") == str_to_randomness_seed("run-id")
+    assert str_to_randomness_seed("run-id") != str_to_randomness_seed("run-ie")
+}
+
+test "start_workflow_from_attribs fills the initialize job from the started event" {
+    let attrs = temporal.api.history.v1.WorkflowExecutionStartedEventAttributes {
+        workflow_type: .Some(temporal.api.common.v1.WorkflowType { name: "MyWorkflow" }),
+        input: .Some(temporal.api.common.v1.Payloads {
+            payloads: [temporal.api.common.v1.Payload { data: [1u8, 2u8] }],
+        }),
+        original_execution_run_id: "orig-run",
+        identity: "starter-identity",
+        attempt: 3,
+        cron_schedule: "* * * * *",
+        workflow_execution_timeout: .Some(google.protobuf.Duration { seconds: 60, nanos: 0 }),
+        workflow_run_timeout: .Some(google.protobuf.Duration { seconds: 30, nanos: 0 }),
+        workflow_task_timeout: .Some(google.protobuf.Duration { seconds: 10, nanos: 0 }),
+        continued_execution_run_id: "prev-run",
+        initiator: .CronSchedule,
+        first_execution_run_id: "first-run",
+        header: .Some(temporal.api.common.v1.Header {
+            fields: [temporal.api.common.v1.Header_FieldsEntry {
+                key: "h1",
+                value: .Some(temporal.api.common.v1.Payload { data: [9u8] }),
+            }],
+        }),
+        memo: .Some(temporal.api.common.v1.Memo {}),
+        search_attributes: .Some(temporal.api.common.v1.SearchAttributes {}),
+        parent_workflow_namespace: "parent-ns",
+        parent_workflow_execution: .Some(temporal.api.common.v1.WorkflowExecution {
+            workflow_id: "parent-wf",
+            run_id: "parent-run",
+        }),
+        first_workflow_task_backoff: .Some(google.protobuf.Duration { seconds: 5, nanos: 0 }),
+        retry_policy: .Some(temporal.api.common.v1.RetryPolicy { maximum_attempts: 4 }),
+    }
+    let init = start_workflow_from_attribs(
+        move attrs,
+        "wf-id",
+        42u64,
+        .Some(google.protobuf.Timestamp { seconds: 7, nanos: 0 }),
+    )
+    assert init.workflow_type == "MyWorkflow"
+    assert init.workflow_id == "wf-id"
+    assert init.arguments.len() == 1u64
+    assert init.arguments[0].data == [1u8, 2u8]
+    assert init.randomness_seed == 42u64
+    assert init.identity == "starter-identity"
+    assert init.attempt == 3
+    assert init.cron_schedule == "* * * * *"
+    assert init.workflow_execution_timeout is .Some(_)
+    assert init.workflow_run_timeout is .Some(_)
+    assert init.workflow_task_timeout is .Some(_)
+    assert init.continued_from_execution_run_id == "prev-run"
+    assert init.continued_initiator is .CronSchedule
+    assert init.first_execution_run_id == "first-run"
+    assert init.original_execution_run_id == "orig-run"
+    assert init.memo is .Some(_)
+    assert init.search_attributes is .Some(_)
+    assert init.start_time is .Some(_)
+    // Their `fix_retry_policy`: an absent initial interval becomes the default one.
+    if init.retry_policy is .Some(policy) {
+        assert policy.maximum_attempts == 4
+        assert policy.initial_interval is .Some(_)
+    } else {
+        assert false
+    }
+    // Headers and parent info are carried across.
+    assert init.headers.len() == 1u64
+    assert init.headers[0].key == "h1"
+    if init.parent_workflow_info is .Some(parent) {
+        assert parent.r#namespace == "parent-ns"
+        assert parent.workflow_id == "parent-wf"
+        assert parent.run_id == "parent-run"
+    } else {
+        assert false
+    }
+    assert init.cron_schedule_to_schedule_interval is .Some(_)
+}

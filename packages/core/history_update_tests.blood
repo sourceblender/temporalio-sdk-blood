@@ -1,0 +1,424 @@
+namespace temporalio.core
+
+// History-chunking tests: `HistoryUpdate`'s sequence boundaries, the truncation a query-only update
+// applies, and the consumed/peeked/can-take contract the machines rely on.
+//
+// Parity oracle: temporalio/sdk-rust `crates/sdk-core/src/worker/workflow/history_update.rs` tests
+// @ 5aee6c9 — `consumes_standard_wft_sequence`, `skips_wft_failed`, `skips_wft_timeout`,
+// `skips_events_before_desired_wft`, `history_ends_abruptly`, `heartbeats_skipped`,
+// `heartbeat_marker_end`, `la_marker_chunking`, `task_just_before_heartbeat_chain_is_taken`,
+// `needs_fetch_if_ending_in_middle_of_wft_seq`,
+// `legacy_query_does_not_deliver_inputs_before_workflow_task_started`,
+// `legacy_query_preserves_initialization_without_a_successful_task`,
+// `wft_fail_on_first_task_with_update`, `update_accepted_after_empty_wft`.
+//
+// Their `TestHistoryBuilder` / `HistoryInfo` / `canned_histories` come from `history_builder.blood`;
+// `next_check_peek` (peek, take, assert they agree) is theirs, with event equality asserted on the
+// event id and type rather than on the whole proto.
+
+/// Their `NextWFT::unwrap_events`.
+fn hc_take_next(mut update: HistoryUpdate, from_id: i64) -> std.Vec<temporal.api.history.v1.HistoryEvent> {
+    let next = HistoryUpdate.take_next_wft_sequence(mut update, from_id)
+    match move next {
+        .WFT { events, last } => {
+            let _ = last
+            events
+        },
+        .ReplayOver => {
+            let _ = dbg("hc_take_next: expected a WFT sequence, got ReplayOver")
+            assert false
+            []
+        },
+        .NeedFetch => {
+            let _ = dbg("hc_take_next: expected a WFT sequence, got NeedFetch")
+            assert false
+            []
+        },
+    }
+}
+
+/// Their `next_check_peek`: the peeked sequence and the taken one must agree.
+fn hc_next_check_peek(
+    mut update: HistoryUpdate,
+    from_id: i64,
+) -> std.Vec<temporal.api.history.v1.HistoryEvent> {
+    let peeked = HistoryUpdate.peek_next_wft_sequence(update, from_id)
+    let taken = hc_take_next(mut update, from_id)
+    assert peeked.len() == taken.len()
+    let i: u64 = 0
+    while i < peeked.len() {
+        assert peeked[i].event_id == taken[i].event_id
+        assert peeked[i].event_type == taken[i].event_type
+        i += 1
+    }
+    taken
+}
+
+/// Their `impl From<HistoryInfo> for HistoryUpdate`.
+fn hc_update_from(t: TestHistoryBuilder) -> HistoryUpdate {
+    let info = TestHistoryBuilder.full_history_info(t)
+    HistoryUpdate.new_from_events(
+        info.events.clone(),
+        info.previous_started_event_id,
+        info.workflow_task_started_event_id,
+    )
+}
+
+fn hc_last_event_id(events: std.Vec<temporal.api.history.v1.HistoryEvent>) -> i64 {
+    if events.len() == 0u64 { return 0 }
+    events[events.len() - 1u64].event_id
+}
+
+fn hc_has_event_type(
+    events: std.Vec<temporal.api.history.v1.HistoryEvent>,
+    want: temporal.api.enums.v1.EventType,
+) -> bool {
+    let i: u64 = 0
+    while i < events.len() {
+        if events[i].event_type == want { return true }
+        i += 1
+    }
+    false
+}
+
+test "consumes_standard_wft_sequence" {
+    let update = hc_update_from(canned_single_timer("t"))
+    let seq_1 = hc_next_check_peek(mut update, 0)
+    assert seq_1.len() == 3u64
+    assert hc_last_event_id(seq_1) == 3
+
+    let seq_2_peeked = HistoryUpdate.peek_next_wft_sequence(update, 0)
+    let seq_2 = hc_next_check_peek(mut update, 3)
+    assert seq_2_peeked.len() == seq_2.len()
+    assert seq_2.len() == 5u64
+    assert hc_last_event_id(seq_2) == 8
+}
+
+test "skips_wft_failed" {
+    let update = hc_update_from(canned_workflow_fails_with_reset_after_timer("t", "runid"))
+    let seq_1 = hc_next_check_peek(mut update, 0)
+    assert seq_1.len() == 3u64
+    assert hc_last_event_id(seq_1) == 3
+    let seq_2 = hc_next_check_peek(mut update, 3)
+    assert seq_2.len() == 8u64
+    assert hc_last_event_id(seq_2) == 11
+}
+
+test "skips_wft_timeout" {
+    let update = hc_update_from(canned_wft_timeout_repro())
+    let seq_1 = hc_next_check_peek(mut update, 0)
+    assert seq_1.len() == 3u64
+    assert hc_last_event_id(seq_1) == 3
+    let seq_2 = hc_next_check_peek(mut update, 3)
+    assert seq_2.len() == 11u64
+    assert hc_last_event_id(seq_2) == 14
+}
+
+test "skips_events_before_desired_wft" {
+    let update = hc_update_from(canned_single_timer("t"))
+    // We haven't processed the first 3 events, but we should still only get the second sequence.
+    let seq_2 = hc_take_next(mut update, 3)
+    assert seq_2.len() == 5u64
+    assert hc_last_event_id(seq_2) == 8
+}
+
+test "history_ends_abruptly" {
+    let t = canned_single_timer("t")
+    let t2 = t
+    let _ = TestHistoryBuilder.add_workflow_execution_terminated(mut t2)
+    let update = hc_update_from(t2)
+    let seq_2 = hc_take_next(mut update, 3)
+    assert seq_2.len() == 6u64
+    assert hc_last_event_id(seq_2) == 9
+}
+
+test "heartbeats_skipped" {
+    let t = TestHistoryBuilder {}
+    let t2 = t
+    let _ = TestHistoryBuilder.add_by_type(mut t2, .WorkflowExecutionStarted)
+    TestHistoryBuilder.add_full_wf_task(mut t2)
+    TestHistoryBuilder.add_full_wf_task(mut t2) // wft started 6
+    let _ = TestHistoryBuilder.add_by_type(mut t2, .TimerStarted)
+    TestHistoryBuilder.add_full_wf_task(mut t2) // wft started 10
+    TestHistoryBuilder.add_full_wf_task(mut t2)
+    TestHistoryBuilder.add_full_wf_task(mut t2)
+    TestHistoryBuilder.add_full_wf_task(mut t2) // wft started 19
+    let _ = TestHistoryBuilder.add_by_type(mut t2, .TimerStarted)
+    TestHistoryBuilder.add_full_wf_task(mut t2) // wft started 23
+    let _ = TestHistoryBuilder.add_we_signaled(mut t2, "whee", [])
+    TestHistoryBuilder.add_full_wf_task(mut t2)
+    let _ = TestHistoryBuilder.add_workflow_execution_completed(mut t2)
+
+    let update = hc_update_from(t2)
+    let seq = hc_next_check_peek(mut update, 0)
+    assert seq.len() == 6u64
+    let seq = hc_next_check_peek(mut update, 6)
+    assert seq.len() == 4u64
+    let seq = hc_next_check_peek(mut update, 10)
+    assert seq.len() == 9u64
+    let seq = hc_next_check_peek(mut update, 19)
+    assert seq.len() == 4u64
+    let seq = hc_next_check_peek(mut update, 23)
+    assert seq.len() == 4u64
+    let seq = hc_next_check_peek(mut update, 27)
+    assert seq.len() == 2u64
+}
+
+test "heartbeat_marker_end" {
+    let t = TestHistoryBuilder {}
+    let t2 = t
+    let _ = TestHistoryBuilder.add_by_type(mut t2, .WorkflowExecutionStarted)
+    TestHistoryBuilder.add_full_wf_task(mut t2)
+    TestHistoryBuilder.add_full_wf_task(mut t2)
+    let _ = TestHistoryBuilder.add_local_activity_result_marker(mut t2, 1u32, "1")
+    let _ = TestHistoryBuilder.add_workflow_execution_completed(mut t2)
+
+    let update = hc_update_from(t2)
+    // completed, sched, started
+    let seq = hc_next_check_peek(mut update, 3)
+    assert seq.len() == 3u64
+    let seq = hc_next_check_peek(mut update, 6)
+    assert seq.len() == 3u64
+}
+
+test "la_marker_chunking" {
+    let t = TestHistoryBuilder {}
+    let t2 = t
+    let _ = TestHistoryBuilder.add_by_type(mut t2, .WorkflowExecutionStarted)
+    TestHistoryBuilder.add_full_wf_task(mut t2)
+    let _ = TestHistoryBuilder.add_we_signaled(mut t2, "whatever", [])
+    TestHistoryBuilder.add_full_wf_task(mut t2) // started - 7
+    let _ = TestHistoryBuilder.add_local_activity_result_marker(mut t2, 1u32, "hi")
+    let act_s = TestHistoryBuilder.add_activity_task_scheduled(mut t2, "1")
+    let act_st = TestHistoryBuilder.add_activity_task_started(mut t2, act_s)
+    let _ = TestHistoryBuilder.add_activity_task_completed(mut t2, act_s, act_st)
+    TestHistoryBuilder.add_workflow_task_scheduled_and_started(mut t2)
+    let _ = TestHistoryBuilder.add_workflow_task_timed_out(mut t2)
+    TestHistoryBuilder.add_workflow_task_scheduled_and_started(mut t2)
+    let _ = TestHistoryBuilder.add_workflow_task_timed_out(mut t2)
+    TestHistoryBuilder.add_workflow_task_scheduled_and_started(mut t2)
+
+    let update = hc_update_from(t2)
+    let seq = hc_next_check_peek(mut update, 0)
+    assert seq.len() == 3u64
+    let seq = hc_next_check_peek(mut update, 3)
+    assert seq.len() == 4u64
+    let seq = hc_next_check_peek(mut update, 7)
+    assert seq.len() == 13u64
+}
+
+test "task_just_before_heartbeat_chain_is_taken" {
+    let update = hc_update_from(canned_three_wfts_then_heartbeats())
+    let seq = hc_take_next(mut update, 0)
+    assert hc_last_event_id(seq) == 3
+    let seq = hc_take_next(mut update, 3)
+    assert hc_last_event_id(seq) == 7
+    let seq = hc_take_next(mut update, 7)
+    assert hc_last_event_id(seq) == 11
+    let seq = hc_take_next(mut update, 11)
+    assert hc_last_event_id(seq) == 158
+    let seq = hc_take_next(mut update, 158)
+    assert hc_last_event_id(seq) == 160
+    assert seq[seq.len() - 1u64].event_type is .WorkflowExecutionCompleted
+}
+
+test "needs_fetch_if_ending_in_middle_of_wft_seq" {
+    // These values test points truncation could've occurred in the middle of the heartbeat chain.
+    let truncate_points: std.Vec<u64> = [18u64, 19u64, 20u64, 21u64]
+    let i: u64 = 0
+    while i < truncate_points.len() {
+        let truncate_at: u64 = truncate_points[i]
+        let t = canned_three_wfts_then_heartbeats()
+        let info = TestHistoryBuilder.full_history_info(t)
+        let ends_in_middle_of_seq = info.events.slice(0u64, truncate_at)
+        // The update should contain the first three complete WFTs, ending on the 11th event which is
+        // WFT started. The remaining events should be returned. `false` means the creator knows
+        // there are more events, so we should return need fetch.
+        let (update, remaining) = HistoryUpdate.from_events(
+            move ends_in_middle_of_seq,
+            0,
+            info.workflow_task_started_event_id,
+            false,
+            false,
+        )
+        assert remaining.len() > 0u64
+        assert remaining[0].event_id == 12
+        assert hc_last_event_id(remaining) == truncate_at.to_i64()
+
+        let seq = hc_take_next(mut update, 0)
+        assert hc_last_event_id(seq) == 3
+        let seq = hc_take_next(mut update, 3)
+        assert hc_last_event_id(seq) == 7
+        assert !HistoryUpdate.can_take_next_wft_sequence(update, 7)
+        let next = HistoryUpdate.take_next_wft_sequence(mut update, 7)
+        assert next is .NeedFetch
+        let left = HistoryUpdate.get_events(update)
+        assert left[0].event_id == 8
+        assert hc_last_event_id(left) == 11
+        i += 1
+    }
+    assert i == truncate_points.len()
+}
+
+test "legacy_query_does_not_deliver_inputs_before_workflow_task_started" {
+    let inputs: std.Vec<temporal.api.enums.v1.EventType> = [
+        .ActivityTaskCompleted,
+        .TimerFired,
+        .WorkflowExecutionSignaled,
+    ]
+    let k: u64 = 0
+    while k < inputs.len() {
+        let input = inputs[k]
+        let t = TestHistoryBuilder {}
+        let t2 = t
+        let _ = TestHistoryBuilder.add_by_type(mut t2, .WorkflowExecutionStarted)
+        TestHistoryBuilder.add_full_wf_task(mut t2)
+        let base = TestHistoryBuilder.full_history_info(t2).events
+
+        let events = base.clone()
+        events.push(temporal.api.history.v1.HistoryEvent { event_id: 5, event_type: input })
+        events.push(temporal.api.history.v1.HistoryEvent { event_id: 6, event_type: .WorkflowTaskScheduled })
+        let (query, remaining) = HistoryUpdate.from_events(move events, 3, 0, true, false)
+        assert remaining.len() == 0u64
+        let first = hc_take_next(mut query, 0)
+        assert hc_last_event_id(first) == 3
+        let second = hc_take_next(mut query, 3)
+        assert hc_last_event_id(second) == 4
+        let over = HistoryUpdate.take_next_wft_sequence(mut query, 3)
+        assert over is .ReplayOver
+
+        let events2 = base.clone()
+        events2.push(temporal.api.history.v1.HistoryEvent { event_id: 5, event_type: input })
+        events2.push(temporal.api.history.v1.HistoryEvent { event_id: 6, event_type: .WorkflowTaskScheduled })
+        events2.push(temporal.api.history.v1.HistoryEvent { event_id: 7, event_type: .WorkflowTaskStarted })
+        let (query2, _left) = HistoryUpdate.from_events(move events2, 3, 0, true, false)
+        let _ = hc_take_next(mut query2, 0)
+        let next = hc_take_next(mut query2, 3)
+        assert hc_last_event_id(next) == 7
+        assert hc_has_event_type(next, input)
+        k += 1
+    }
+    assert k == inputs.len()
+}
+
+test "legacy_query_preserves_initialization_without_a_successful_task" {
+    let timed_out_values: std.Vec<bool> = [false, true]
+    let k: u64 = 0
+    while k < timed_out_values.len() {
+        let timed_out: bool = timed_out_values[k]
+        let t = TestHistoryBuilder {}
+        let t2 = t
+        let _ = TestHistoryBuilder.add_by_type(mut t2, .WorkflowExecutionStarted)
+        if timed_out {
+            TestHistoryBuilder.add_workflow_task_scheduled_and_started(mut t2)
+            let _ = TestHistoryBuilder.add_workflow_task_timed_out(mut t2)
+        }
+        let _ = TestHistoryBuilder.add_we_signaled(mut t2, "pending", [])
+        let _ = TestHistoryBuilder.add_by_type(mut t2, .WorkflowTaskScheduled)
+        let events = TestHistoryBuilder.into_events(t2)
+
+        let (query, _remaining) = HistoryUpdate.from_events(move events, 0, 0, true, false)
+        let init = hc_next_check_peek(mut query, 0)
+        assert init.len() == 1u64
+        assert init[0].event_type is .WorkflowExecutionStarted
+        let over = HistoryUpdate.take_next_wft_sequence(mut query, 0)
+        assert over is .ReplayOver
+        k += 1
+    }
+    assert k == timed_out_values.len()
+}
+
+test "wft_fail_on_first_task_with_update" {
+    let t = TestHistoryBuilder {}
+    let t2 = t
+    let _ = TestHistoryBuilder.add_by_type(mut t2, .WorkflowExecutionStarted)
+    TestHistoryBuilder.add_workflow_task_scheduled_and_started(mut t2)
+    let _ = TestHistoryBuilder.add_workflow_task_failed_with_failure(
+        mut t2,
+        .Unspecified,
+        temporal.api.failure.v1.Failure {},
+    )
+    TestHistoryBuilder.add_full_wf_task(mut t2)
+    let accept_id = TestHistoryBuilder.add_update_accepted(mut t2, "1", "upd")
+    let timer_id = TestHistoryBuilder.add_timer_started(mut t2, "1")
+    let _ = TestHistoryBuilder.add_update_completed(mut t2, accept_id)
+    let _ = TestHistoryBuilder.add_timer_fired(mut t2, timer_id, "1")
+    TestHistoryBuilder.add_full_wf_task(mut t2)
+
+    let update = hc_update_from(t2)
+    // In this case, we expect to see up to the task with update, since the task failure should be
+    // skipped. This means that the peek of the _next_ task will include the update and thus properly
+    // synthesize the update request with the first activation.
+    let seq = hc_next_check_peek(mut update, 0)
+    assert seq.len() == 6u64
+    let seq = hc_next_check_peek(mut update, 6)
+    assert seq.len() == 7u64
+}
+
+test "update_accepted_after_empty_wft" {
+    let t = TestHistoryBuilder {}
+    let t2 = t
+    let _ = TestHistoryBuilder.add_by_type(mut t2, .WorkflowExecutionStarted)
+    TestHistoryBuilder.add_full_wf_task(mut t2)
+    TestHistoryBuilder.add_full_wf_task(mut t2)
+    let accept_id = TestHistoryBuilder.add_update_accepted(mut t2, "1", "upd")
+    let timer_id = TestHistoryBuilder.add_timer_started(mut t2, "1")
+    let _ = TestHistoryBuilder.add_update_completed(mut t2, accept_id)
+    let _ = TestHistoryBuilder.add_timer_fired(mut t2, timer_id, "1")
+    TestHistoryBuilder.add_full_wf_task(mut t2)
+
+    let update = hc_update_from(t2)
+    // unlike the case with a wft failure, here the first task should not extend through to the
+    // update, because here the first empty WFT happened with _just_ the workflow init, not also with
+    // the update.
+    let seq = hc_next_check_peek(mut update, 0)
+    assert seq.len() == 3u64
+    let seq = hc_next_check_peek(mut update, 3)
+    assert seq.len() == 3u64
+}
+
+test "an update is contiguous and reports its own shape" {
+    let t = canned_single_timer("t")
+    let info = TestHistoryBuilder.full_history_info(t)
+    let (update, remaining) = HistoryUpdate.from_events(
+        info.events.clone(),
+        info.previous_started_event_id,
+        info.workflow_task_started_event_id,
+        true,
+        false,
+    )
+    assert remaining.len() == 0u64
+    assert HistoryUpdate.is_contiguous(update)
+    assert HistoryUpdate.is_real(update)
+    assert HistoryUpdate.first_event_id(update) is .Some(1)
+    assert HistoryUpdate.last_event_id(update) is .Some(8)
+    // Their `from_events` counts the sequences it can *complete* by looking past each boundary: the
+    // second search starts at the last started event with that event's own id, so the final
+    // sequence of a complete history is not counted again here (the machines still take it via
+    // `take_next_wft_sequence`).
+    assert update.wft_count == 1u64
+
+    // Their debug-only `assert_contiguous` — an update built from a gap must not claim contiguity.
+    let gapped: std.Vec<temporal.api.history.v1.HistoryEvent> = [
+        temporal.api.history.v1.HistoryEvent { event_id: 1, event_type: .WorkflowExecutionStarted },
+        temporal.api.history.v1.HistoryEvent { event_id: 3, event_type: .WorkflowTaskScheduled },
+    ]
+    let (broken, _extra) = HistoryUpdate.from_events(move gapped, 0, 3, true, false)
+    assert !HistoryUpdate.is_contiguous(broken)
+
+    // `dummy` is not a real update (their `is_real`).
+    assert !HistoryUpdate.is_real(HistoryUpdate.dummy())
+}
+
+test "the next wft completed attributes are peekable" {
+    let update = hc_update_from(canned_single_timer("t"))
+    let completed = HistoryUpdate.peek_next_wft_completed(update, 1)
+    if completed is .Some(attrs) {
+        // Their builder records the scheduled event id of the completed task.
+        assert attrs.scheduled_event_id == 2
+    } else {
+        assert false
+    }
+    let none = HistoryUpdate.peek_next_wft_completed(update, 100)
+    assert none is .None
+}

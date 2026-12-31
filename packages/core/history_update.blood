@@ -1,0 +1,1029 @@
+namespace temporalio.core
+
+// History chunking and pagination: `HistoryUpdate` (one or more complete workflow-task sequences)
+// and `HistoryPaginator` (the read-ahead page fetcher that produces them).
+//
+// Ported from temporalio/sdk-rust `crates/sdk-core/src/worker/workflow/history_update.rs` @
+// 5aee6c9 — `HistoryUpdate`, `NextWFT`, `HistoryPaginator`, `NextPageToken`,
+// `StreamingHistoryPaginator`, `NextWFTSeqEndIndex`, `find_end_index_of_next_wft_seq`,
+// `find_end_index_of_next_wft_seq_chunked`, `find_end_index_of_next_wft_seq_unchunked`,
+// `disables_chunking`.
+//
+// For more on workflow task chunking, see their `arch_docs/workflow_task_chunking.md`: a "logical"
+// WFT is everything from the last WFT that had real work in it through the next `WorkflowTaskStarted`
+// event, so commandless heartbeats and failed/timed-out attempts are absorbed into the sequence
+// before them.
+//
+// Divergences (docs/CLONE-MAP.md, 2026-12-31):
+//
+// * **A cursor, not an owning iterator.** Their `events: vec::IntoIter<HistoryEvent>` is consumed by
+//   `take_next_wft_sequence`. Blood has no borrowing iterator a struct can hand out and later
+//   consume, so `HistoryUpdate` keeps `events` plus a `consumed` cursor: `get_events` /
+//   `peek_next_wft_sequence` return copies of the not-yet-taken window and `take_next_wft_sequence`
+//   advances the cursor. Every index the port computes is absolute, which keeps the arithmetic
+//   identical to theirs (`ix + 1 < get_events().len()` becomes `ix + 1 < events.len()`).
+// * **`tonic::Status` → `WorkerRpcError`.** Their two static errors (`EMPTY_FETCH_ERR`,
+//   `EMPTY_TASK_ERR`) and every page-fetch failure are `tonic::Status`; the worker's RPC error type
+//   is the same thing plus the two markers blood's `grpc.Status` cannot carry.
+// * **`StreamingHistoryPaginator` is a drain, not a `Stream`.** Their `Stream` impl (which exists for
+//   history downloading and is only constructed in tests) becomes
+//   `HistoryPaginator.drain_events`, which pops the queue and fetches until a fetch leaves it empty
+//   — the same termination condition.
+// * **`dbg_panic!` → an assertion-free branch.** Their `#[cfg(debug_assertions)]`
+//   `assert_contiguous` and the `dbg_panic!` in `take_next_wft_sequence` become
+//   `HistoryUpdate.is_contiguous` (asserted by the tests) and a plain `NeedFetch`; blood has no
+//   debug-assertion build mode.
+
+// A page fetch (and the two static errors below) fails with `WorkerRpcError`, which is this
+// package's `tonic::Status` — their `HistoryUpdate`/`HistoryPaginator` methods all return
+// `Result<_, tonic::Status>`.
+
+/// `EMPTY_FETCH_ERR`: "Fetched empty history page".
+pub fn empty_fetch_err() -> WorkerRpcError {
+    WorkerRpcError { status: grpc.Status.unknown("Fetched empty history page"), request_too_large: false }
+}
+
+/// `EMPTY_TASK_ERR`: "Received an empty workflow task with no queries or history".
+pub fn empty_task_err() -> WorkerRpcError {
+    WorkerRpcError {
+        status: grpc.Status.unknown("Received an empty workflow task with no queries or history"),
+        request_too_large: false,
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// HistoryUpdate
+// ---------------------------------------------------------------------------------------------
+
+/// Represents one or more complete WFT sequences. History events are expected to be consumed from it
+/// and applied to the state machines via `take_next_wft_sequence` (their `HistoryUpdate`).
+pub struct HistoryUpdate {
+    /// Every event this update carries; `consumed` counts the ones already taken from the front.
+    pub events: std.Vec<temporal.api.history.v1.HistoryEvent> = [],
+    pub consumed: u64 = 0,
+    /// The event ID of the last started WFT, as according to the WFT which this update was extracted
+    /// from. Hence, while processing multiple logical WFTs during replay which were part of one
+    /// large history fetched from server, multiple updates may have the same value here.
+    pub previous_wft_started_id: i64 = -1,
+    /// The `started_event_id` field from the WFT which this update is tied to. Multiple updates may
+    /// have the same value if they're associated with the same WFT.
+    pub wft_started_id: i64 = -1,
+    /// True if this update contains the final WFT in history, and no more attempts to extract
+    /// additional updates should be made.
+    pub has_last_wft: bool = false,
+    pub wft_count: u64 = 0,
+    pub chunking_disabled: bool = false,
+}
+
+/// How many events this update has not yet handed out.
+pub fn HistoryUpdate.remaining(u: HistoryUpdate) -> u64 {
+    if u.events.len() > u.consumed { u.events.len() - u.consumed } else { 0u64 }
+}
+
+/// Sometimes it's useful to take an update out of something without needing to use an option field.
+/// Use this to replace the field with an empty update (their `HistoryUpdate::dummy`).
+pub fn HistoryUpdate.dummy() -> HistoryUpdate {
+    HistoryUpdate {}
+}
+
+/// A dummy update is not a real one (their `is_real`).
+pub fn HistoryUpdate.is_real(u: HistoryUpdate) -> bool {
+    u.previous_wft_started_id >= 0
+}
+
+/// The events this update has not yet handed out (their `get_events`, as a copy).
+pub fn HistoryUpdate.get_events(u: HistoryUpdate) -> std.Vec<temporal.api.history.v1.HistoryEvent> {
+    u.events.slice(u.consumed, u.events.len())
+}
+
+/// The id of the first event not yet taken (their `first_event_id`).
+pub fn HistoryUpdate.first_event_id(u: HistoryUpdate) -> std.Option<i64> {
+    if u.remaining() == 0u64 { return .None }
+    let e = u.events.get_view(u.consumed)
+    if e is .Some(event) { .Some(event.event_id) } else { .None }
+}
+
+/// The id of the last event not yet taken.
+pub fn HistoryUpdate.last_event_id(u: HistoryUpdate) -> std.Option<i64> {
+    if u.remaining() == 0u64 { return .None }
+    let e = u.events.get_view(u.events.len() - 1u64)
+    if e is .Some(event) { .Some(event.event_id) } else { .None }
+}
+
+/// True when every adjacent pair of events is consecutive (their debug-only `assert_contiguous`).
+pub fn HistoryUpdate.is_contiguous(u: HistoryUpdate) -> bool {
+    let i: u64 = u.consumed + 1u64
+    while i < u.events.len() {
+        let prev = u.events.get_view(i - 1u64)
+        let next = u.events.get_view(i)
+        if prev is .Some(p) {
+            if next is .Some(n) {
+                if n.event_id != p.event_id + 1 { return false }
+            }
+        }
+        i += 1
+    }
+    true
+}
+
+/// Continues this update with the next update extracted by the same paginator. Events not yet
+/// taken, such as a final sequence held back as lookahead, stay ahead of the new events (their
+/// `extend_with_next_page`).
+pub fn HistoryUpdate.extend_with_next_page(mut u: HistoryUpdate, move next: HistoryUpdate) -> () {
+    let kept: std.Vec<temporal.api.history.v1.HistoryEvent> = u.events.slice(u.consumed, u.events.len())
+    std.Vec.append_cloned(mut kept, next.events)
+    u.events = kept
+    u.consumed = 0u64
+    u.previous_wft_started_id = next.previous_wft_started_id
+    u.wft_started_id = next.wft_started_id
+    u.has_last_wft = next.has_last_wft
+    u.wft_count = next.wft_count
+    u.chunking_disabled = u.chunking_disabled || next.chunking_disabled
+}
+
+/// Create an instance of an update directly from events. If the passed-in events have a partial WFT
+/// sequence at the end, all events after the last complete WFT sequence (ending with WFT started)
+/// are returned back to the caller, since the history update only works in terms of complete WFT
+/// sequences (their `HistoryUpdate::from_events`).
+pub fn HistoryUpdate.from_events(
+    move events: std.Vec<temporal.api.history.v1.HistoryEvent>,
+    previous_wft_started_id: i64,
+    wft_started_id: i64,
+    has_last_wft: bool,
+    chunking_disabled: bool,
+) -> (HistoryUpdate, std.Vec<temporal.api.history.v1.HistoryEvent>) {
+    let all_events = events
+
+    if has_last_wft && wft_started_id == 0 && !last_event_is_final(all_events) {
+        // If the next task hasn't started, processing its inputs would use the previous task's
+        // timestamp. We still need to initialize the Workflow and validate commands already
+        // recorded in history.
+        let boundary: u64 = truncate_boundary(all_events)
+        if boundary < all_events.len() {
+            all_events = all_events.slice(0u64, boundary)
+        }
+    }
+
+    let disabled = chunking_disabled
+    let first_completed_ix: std.Option<u64> = find_first_wft_completed(all_events)
+    if first_completed_ix is .Some(at) {
+        let maybe = all_events.get_view(at)
+        if maybe is .Some(event) {
+            if disables_chunking(event) { disabled = true }
+        }
+    }
+
+    let last_end = find_end_index_of_next_wft_seq(all_events, 0u64, previous_wft_started_id, has_last_wft, disabled)
+    if last_end is .Incomplete { .. } {
+        if has_last_wft {
+            let update = HistoryUpdate {
+                events: all_events,
+                previous_wft_started_id: previous_wft_started_id,
+                wft_started_id: wft_started_id,
+                has_last_wft: has_last_wft,
+                wft_count: 1u64,
+                chunking_disabled: disabled,
+            }
+            return (update, [])
+        }
+        let update = HistoryUpdate {
+            events: [],
+            previous_wft_started_id: previous_wft_started_id,
+            wft_started_id: wft_started_id,
+            has_last_wft: has_last_wft,
+            wft_count: 0u64,
+            chunking_disabled: disabled,
+        }
+        return (update, all_events)
+    }
+
+    let wft_count: u64 = 0u64
+    let keep_going: bool = true
+    while keep_going {
+        if last_end is .Complete { index: end_ix } {
+            wft_count = wft_count + 1u64
+            let next_end_eid: i64 = event_id_at(all_events, end_ix)
+            let next_end = find_end_index_of_next_wft_seq(all_events, end_ix, next_end_eid, has_last_wft, disabled)
+            if next_end is .Incomplete { .. } { break }
+            last_end = next_end
+        } else {
+            break
+        }
+    }
+
+    // If we have the last WFT, there's no point in there being "remaining" events, because they
+    // must be considered part of the last sequence.
+    if all_events.len() == 0u64 || has_last_wft {
+        let update = HistoryUpdate {
+            events: all_events,
+            previous_wft_started_id: previous_wft_started_id,
+            wft_started_id: wft_started_id,
+            has_last_wft: has_last_wft,
+            wft_count: wft_count,
+            chunking_disabled: disabled,
+        }
+        return (update, [])
+    }
+    let split_at: u64 = last_end.index() + 1u64
+    let remaining = all_events.slice(split_at, all_events.len())
+    let kept = all_events.slice(0u64, split_at)
+    let update = HistoryUpdate {
+        events: kept,
+        previous_wft_started_id: previous_wft_started_id,
+        wft_started_id: wft_started_id,
+        has_last_wft: has_last_wft,
+        wft_count: wft_count,
+        chunking_disabled: disabled,
+    }
+    (update, remaining)
+}
+
+/// Create an instance of an update directly from events. The passed-in events *must* consist of one
+/// or more complete WFT sequences (their test-only `new_from_events`).
+pub fn HistoryUpdate.new_from_events(
+    move events: std.Vec<temporal.api.history.v1.HistoryEvent>,
+    previous_wft_started_id: i64,
+    wft_started_id: i64,
+) -> HistoryUpdate {
+    let (update, _remaining) =
+        HistoryUpdate.from_events(move events, previous_wft_started_id, wft_started_id, true, false)
+    update
+}
+
+/// What `take_next_wft_sequence` produced (their `NextWFT`).
+pub enum NextWFT {
+    ReplayOver,
+    /// The next sequence, and whether it was the last one this update (and history) holds.
+    WFT { events: std.Vec<temporal.api.history.v1.HistoryEvent>, last: bool },
+    NeedFetch,
+}
+
+/// Given a workflow task started id, return all events starting at that number (exclusive) to the
+/// next WFT started event (inclusive).
+///
+/// Events are *consumed* by this process, to keep things efficient in workflow machines.
+///
+/// If we are out of WFT sequences that can be yielded by this update, it will return `NeedFetch`,
+/// indicating more pages will need to be fetched (their `take_next_wft_sequence`).
+pub fn HistoryUpdate.take_next_wft_sequence(mut u: HistoryUpdate, from_wft_started_id: i64) -> NextWFT {
+    // First, drop any events from the queue which are earlier than the passed-in id.
+    u.consumed = u.consumed + HistoryUpdate.starting_index_after_skipping(u, from_wft_started_id)
+
+    let remaining: u64 = u.remaining()
+    let next_wft_ix = find_end_index_of_next_wft_seq(
+        u.events,
+        u.consumed,
+        from_wft_started_id,
+        u.has_last_wft || HistoryUpdate.ends_at_known_boundary(u),
+        u.chunking_disabled,
+    )
+    match next_wft_ix {
+        .Incomplete { index: siz } => {
+            if u.has_last_wft {
+                if remaining == 0u64 { return .ReplayOver }
+                return HistoryUpdate.build_next_wft(mut u, siz)
+            }
+            if remaining != 0u64 {
+                // Their `dbg_panic!("HistoryUpdate was created with an incomplete WFT. This is an
+                // SDK bug.")`. Paginated updates always end on a task boundary; if one doesn't,
+                // fetching still recovers, because the next page extends these events instead of
+                // replacing them.
+                return .NeedFetch
+            }
+            .NeedFetch
+        },
+        .Complete { index: ix } => {
+            if u.has_last_wft || ix + 1u64 < u.events.len() {
+                return HistoryUpdate.build_next_wft(mut u, ix)
+            }
+            .NeedFetch
+        },
+    }
+}
+
+/// Take every event up to and including `end_index_inclusive` (an absolute index into `events`) —
+/// their `build_next_wft`, which drains `drain_this_much + 1` events from the post-skip window.
+fn HistoryUpdate.build_next_wft(
+    mut u: HistoryUpdate,
+    end_index_inclusive: u64,
+) -> NextWFT {
+    let want: u64 = end_index_inclusive + 1u64
+    let end: u64 = if want > u.events.len() { u.events.len() } else { want }
+    let taken = u.events.slice(u.consumed, end)
+    u.consumed = end
+    let empty_after: bool = u.remaining() == 0u64
+    .WFT { events: taken, last: empty_after && u.has_last_wft }
+}
+
+/// Lets the caller peek ahead at the next WFT sequence that will be returned by
+/// `take_next_wft_sequence`. Will always return the first available WFT sequence if that has not
+/// been called first. May also return an empty or incomplete sequence if we are at the end of
+/// history (their `peek_next_wft_sequence`).
+pub fn HistoryUpdate.peek_next_wft_sequence(
+    u: HistoryUpdate,
+    from_wft_started_id: i64,
+) -> std.Vec<temporal.api.history.v1.HistoryEvent> {
+    let start: u64 = u.consumed + HistoryUpdate.starting_index_after_skipping(u, from_wft_started_id)
+    if start >= u.events.len() { return [] }
+    let ix_end = find_end_index_of_next_wft_seq(
+        u.events,
+        start,
+        from_wft_started_id,
+        u.has_last_wft || HistoryUpdate.ends_at_known_boundary(u),
+        u.chunking_disabled,
+    )
+    let end: u64 = if ix_end.index() + 1u64 > u.events.len() { u.events.len() } else { ix_end.index() + 1u64 }
+    u.events.slice(start, end)
+}
+
+/// Returns true if this update has the next needed WFT sequence, false if events will need to be
+/// fetched in order to create a complete update with the entire next WFT sequence (their
+/// `can_take_next_wft_sequence`).
+pub fn HistoryUpdate.can_take_next_wft_sequence(u: HistoryUpdate, from_wft_started_id: i64) -> bool {
+    let next_wft_ix = find_end_index_of_next_wft_seq(
+        u.events,
+        u.consumed,
+        from_wft_started_id,
+        u.has_last_wft || HistoryUpdate.ends_at_known_boundary(u),
+        u.chunking_disabled,
+    )
+    // The last buffered task supplies lookahead for its predecessor. Its own markers may still be in
+    // the paginator, so it cannot run until more history arrives.
+    match next_wft_ix {
+        .Complete { index: ix } => u.has_last_wft || ix + 1u64 < u.events.len(),
+        .Incomplete { .. } => u.has_last_wft,
+    }
+}
+
+/// Returns the next WFT completed event attributes, if any, starting at (inclusive) the `from_id`
+/// (their `peek_next_wft_completed`).
+pub fn HistoryUpdate.peek_next_wft_completed(
+    u: HistoryUpdate,
+    from_id: i64,
+) -> std.Option<temporal.api.history.v1.WorkflowTaskCompletedEventAttributes> {
+    let i: u64 = u.consumed
+    while i < u.events.len() {
+        let maybe = u.events.get_view(i)
+        if maybe is .Some(e) {
+            if e.event_id >= from_id {
+                match e.attributes {
+                    .Some(.WorkflowTaskCompletedEventAttributes(a)) => {
+                        let owned = u.events.get_cloned(i)
+                        if owned is .Some(event) {
+                            match event.attributes {
+                                .Some(.WorkflowTaskCompletedEventAttributes(attrs)) => return .Some(attrs),
+                                _ => (),
+                            }
+                        }
+                        let _ = a
+                    },
+                    _ => (),
+                }
+            }
+        }
+        i += 1
+    }
+    .None
+}
+
+/// `from_events` already checked the outcome of the last started task before splitting off its
+/// lookahead, so the boundary remains valid as earlier tasks are consumed (their
+/// `ends_at_known_boundary`).
+pub fn HistoryUpdate.ends_at_known_boundary(u: HistoryUpdate) -> bool {
+    if u.remaining() == 0u64 { return false }
+    let last = u.events.get_view(u.events.len() - 1u64)
+    if last is .Some(e) { e.event_type is .WorkflowTaskStarted } else { false }
+}
+
+/// How many events at the front of the not-yet-taken window have an id at or before
+/// `from_wft_started_id` (their `starting_index_after_skipping`).
+pub fn HistoryUpdate.starting_index_after_skipping(u: HistoryUpdate, from_wft_started_id: i64) -> u64 {
+    let i: u64 = u.consumed
+    while i < u.events.len() {
+        let maybe = u.events.get_view(i)
+        if maybe is .Some(e) {
+            if e.event_id > from_wft_started_id { return i - u.consumed }
+        }
+        i += 1
+    }
+    0u64
+}
+
+priv fn event_id_at(events: std.Vec<temporal.api.history.v1.HistoryEvent>, ix: u64) -> i64 {
+    let maybe = events.get_view(ix)
+    if maybe is .Some(e) { e.event_id } else { 0 }
+}
+
+priv fn last_event_is_final(events: std.Vec<temporal.api.history.v1.HistoryEvent>) -> bool {
+    if events.len() == 0u64 { return false }
+    let maybe = events.get_view(events.len() - 1u64)
+    if maybe is .Some(e) { is_final_wf_execution_event(e) } else { false }
+}
+
+priv fn find_first_wft_completed(
+    events: std.Vec<temporal.api.history.v1.HistoryEvent>,
+) -> std.Option<u64> {
+    let i: u64 = 0
+    while i < events.len() {
+        let maybe = events.get_view(i)
+        if maybe is .Some(e) {
+            if e.event_type is .WorkflowTaskCompleted { return .Some(i) }
+        }
+        i += 1
+    }
+    .None
+}
+
+/// The truncation boundary for a query-only update (the index one past the last event that
+/// initializes the workflow or records a command).
+priv fn truncate_boundary(events: std.Vec<temporal.api.history.v1.HistoryEvent>) -> u64 {
+    let ix: u64 = events.len()
+    while ix > 0u64 {
+        let at: u64 = ix - 1u64
+        let maybe = events.get_view(at)
+        if maybe is .Some(event) {
+            let keep: bool = match event.event_type {
+                .WorkflowExecutionStarted => true,
+                .WorkflowTaskCompleted => true,
+                .WorkflowTaskStarted => {
+                    let next = events.get_view(at + 1u64)
+                    if next is .Some(n) {
+                        !(n.event_type is .WorkflowTaskFailed || n.event_type is .WorkflowTaskTimedOut)
+                    } else {
+                        true
+                    }
+                },
+                _ => is_command_event(event),
+            }
+            if keep { return at + 1u64 }
+        }
+        ix = at
+    }
+    0u64
+}
+
+// ---------------------------------------------------------------------------------------------
+// Sequence boundaries
+// ---------------------------------------------------------------------------------------------
+
+/// Where the next WFT sequence ends within the events (their `NextWFTSeqEndIndex`).
+@derive(Copy, std.Show)
+pub enum NextWFTSeqEndIndex {
+    /// The next WFT sequence is completely contained within the passed-in events.
+    Complete { index: u64 },
+    /// The next WFT sequence is not found within the passed-in events, and the contained value is
+    /// the last index of the window.
+    Incomplete { index: u64 },
+}
+
+/// The index either variant carries (their `NextWFTSeqEndIndex::index`).
+pub fn NextWFTSeqEndIndex.index(e: NextWFTSeqEndIndex) -> u64 {
+    match e {
+        .Complete { index } => index,
+        .Incomplete { index } => index,
+    }
+}
+
+/// Discovers the (absolute) index of the last event in the next WFT sequence within `events`
+/// starting at `offset` (their `find_end_index_of_next_wft_seq`).
+///
+/// For more on workflow task chunking, see their `arch_docs/workflow_task_chunking.md`.
+pub fn find_end_index_of_next_wft_seq(
+    events: std.Vec<temporal.api.history.v1.HistoryEvent>,
+    offset: u64,
+    from_event_id: i64,
+    has_last_wft: bool,
+    chunking_disabled: bool,
+) -> NextWFTSeqEndIndex {
+    if chunking_disabled {
+        find_end_index_of_next_wft_seq_unchunked(events, offset, from_event_id, has_last_wft)
+    } else {
+        find_end_index_of_next_wft_seq_chunked(events, offset, from_event_id, has_last_wft)
+    }
+}
+
+/// Their `find_end_index_of_next_wft_seq_unchunked`: every successful task is its own sequence;
+/// failed and timed-out attempts are skipped.
+pub fn find_end_index_of_next_wft_seq_unchunked(
+    events: std.Vec<temporal.api.history.v1.HistoryEvent>,
+    offset: u64,
+    from_event_id: i64,
+    has_last_wft: bool,
+) -> NextWFTSeqEndIndex {
+    let len: u64 = if events.len() > offset { events.len() - offset } else { 0u64 }
+    let ix: u64 = 0
+    while ix < len {
+        let maybe = events.get_view(offset + ix)
+        if maybe is .Some(event) {
+            if event.event_id > from_event_id {
+                if is_final_wf_execution_event(event) { return .Complete { index: offset + ix } }
+                if event.event_type is .WorkflowTaskStarted {
+                    let next = events.get_view(offset + ix + 1u64)
+                    if next is .Some(n) {
+                        let skips: bool = n.event_type is .WorkflowTaskFailed
+                            || n.event_type is .WorkflowTaskTimedOut
+                            || n.event_type is .WorkflowExecutionTimedOut
+                            || n.event_type is .WorkflowExecutionTerminated
+                            || n.event_type is .WorkflowExecutionCanceled
+                        if !skips { return .Complete { index: offset + ix } }
+                    } else {
+                        if has_last_wft { return .Complete { index: offset + ix } }
+                    }
+                }
+            }
+        }
+        ix += 1
+    }
+    let last: u64 = if len > 0u64 { len - 1u64 } else { 0u64 }
+    .Incomplete { index: offset + last }
+}
+
+/// Their `find_end_index_of_next_wft_seq_chunked`: a sequence ends at the WFT started event that
+/// follows real work — a command, or the workflow's own start — with heartbeats and failed attempts
+/// folded into the sequence before them.
+pub fn find_end_index_of_next_wft_seq_chunked(
+    events: std.Vec<temporal.api.history.v1.HistoryEvent>,
+    offset: u64,
+    from_event_id: i64,
+    has_last_wft: bool,
+) -> NextWFTSeqEndIndex {
+    let len: u64 = if events.len() > offset { events.len() - offset } else { 0u64 }
+    if len == 0u64 { return .Incomplete { index: offset } }
+
+    let last_index: u64 = 0u64
+    let saw_command_or_started: bool = false
+    let saw_command: bool = false
+    let started_ids: std.Vec<i64> = []
+    let started_indexes: std.Vec<u64> = []
+
+    let ix: u64 = 0
+    while ix < len {
+        last_index = ix
+        let at: u64 = offset + ix
+        let maybe = events.get_view(at)
+        let .Some(event) = maybe else {
+            ix += 1
+            continue
+        }
+
+        // It's possible to have gotten a new history update without eviction (ex: unhandled command
+        // on completion), where we may need to skip events we already handled.
+        if event.event_id <= from_event_id {
+            ix += 1
+            continue
+        }
+
+        if is_command_event(event) {
+            saw_command = true
+            saw_command_or_started = true
+        }
+        if event.event_type is .WorkflowExecutionStarted { saw_command_or_started = true }
+        if is_final_wf_execution_event(event) { return .Complete { index: at } }
+
+        if event.event_type is .WorkflowTaskStarted {
+            let next = events.get_view(at + 1u64)
+            // Their `wft_started_event_id_to_index` gets the entry pushed here and popped again when
+            // the task turns out to be skipped, so a skipped task never lands in it.
+            let skip_this_wft: bool = false
+            let need_more: bool = false
+            let conclude: bool = false
+            if next is .Some(next_event) {
+                let next_type = next_event.event_type
+                // If the next event is WFT timeout or fail, or abrupt WF execution end, that doesn't
+                // conclude a WFT sequence.
+                if next_type is .WorkflowTaskFailed
+                    || next_type is .WorkflowTaskTimedOut
+                    || next_type is .WorkflowExecutionTimedOut
+                    || next_type is .WorkflowExecutionTerminated
+                    || next_type is .WorkflowExecutionCanceled
+                {
+                    skip_this_wft = true
+                } else {
+                    started_ids.push(event.event_id)
+                    started_indexes.push(at)
+                    if next_type is .WorkflowTaskCompleted {
+                        let next_next = events.get_view(at + 2u64)
+                        if next_next is .Some(next_next_event) {
+                            if !saw_command && next_next_event.event_type is .WorkflowTaskScheduled {
+                                // If we've never seen an interesting event and the next two events
+                                // are a completion followed immediately again by scheduled, then this
+                                // is a WFT heartbeat and also doesn't conclude the sequence.
+                                need_more = true
+                            } else {
+                                // If we see an update accepted command after WFT completed, we want to
+                                // conclude the WFT sequence where that update should have been
+                                // processed. We don't need to check for any other command types,
+                                // because the only thing that can run before an update validator is a
+                                // signal handler - but if a signal handler ran then there would have
+                                // been a previous signal event, and we would've already concluded the
+                                // previous WFT sequence.
+                                let sequencing: std.Option<i64> =
+                                    update_accepted_sequencing_event_id(next_next_event)
+                                if sequencing is .Some(accepted_sequencing_event_id) {
+                                    // Find index of closest unskipped WFT started before sequencing
+                                    // id. The fact that the WFT wasn't skipped is important. If it
+                                    // was, we need to avoid stopping at that point even though that's
+                                    // where the update was sequenced. If we did, we'll fail to
+                                    // actually include the update accepted event and therefore fail to
+                                    // generate the request to run the update handler on replay.
+                                    let j: u64 = started_ids.len()
+                                    while j > 0u64 {
+                                        let at_j: u64 = j - 1u64
+                                        if started_ids[at_j] < accepted_sequencing_event_id {
+                                            return .Complete { index: started_indexes[at_j] }
+                                        }
+                                        j = at_j
+                                    }
+                                }
+                                conclude = true
+                            }
+                        } else if !has_last_wft && !saw_command_or_started {
+                            // Don't have enough events to look ahead of the WorkflowTaskCompleted.
+                            // Need to fetch more.
+                            need_more = true
+                        }
+                    }
+                }
+            } else {
+                started_ids.push(event.event_id)
+                started_indexes.push(at)
+                if !has_last_wft && !saw_command_or_started {
+                    // Don't have enough events to look ahead of the WorkflowTaskStarted. Need to
+                    // fetch more.
+                    need_more = true
+                }
+            }
+            if !skip_this_wft && !need_more && (conclude || saw_command_or_started) {
+                return .Complete { index: at }
+            }
+        }
+        ix += 1
+    }
+
+    .Incomplete { index: offset + last_index }
+}
+
+// ---------------------------------------------------------------------------------------------
+// HistoryPaginator
+// ---------------------------------------------------------------------------------------------
+
+/// The page token state (their `NextPageToken`).
+pub enum NextPageToken {
+    /// There is no page token, we need to fetch history from the beginning.
+    FetchFromStart,
+    /// There is a page token.
+    Next { token: std.Vec<u8> },
+    /// There is no page token, we are done fetching history.
+    Done,
+}
+
+/// If we're converting from a page token from the server, if it's empty, then we're done (their
+/// `impl From<Vec<u8>> for NextPageToken`).
+pub fn next_page_token_from_bytes(move page_token: std.Vec<u8>) -> NextPageToken {
+    if page_token.len() == 0u64 { .Done } else { .Next { token: page_token } }
+}
+
+impl std.Default for NextPageToken {
+    fn default() -> Self {
+        .Done
+    }
+}
+
+/// Fetches history pages and extracts `HistoryUpdate`s from them (their `HistoryPaginator`).
+pub struct HistoryPaginator {
+    pub wf_id: str,
+    pub run_id: str,
+    pub previous_wft_started_id: i64 = 0,
+    pub wft_started_event_id: i64 = 0,
+    pub id_of_last_event_in_last_extracted_update: std.Option<i64> = .None,
+    pub client: WorkerClient,
+    pub event_queue: std.Vec<temporal.api.history.v1.HistoryEvent> = [],
+    pub next_page_token: NextPageToken = .Done,
+    /// These are events that should be returned once pagination has finished. This only happens
+    /// during cache misses, where we got a partial task but need to fetch history from the start.
+    pub final_events: std.Vec<temporal.api.history.v1.HistoryEvent> = [],
+    pub chunking_disabled: bool = false,
+}
+
+/// A paginator over an initial history (their `HistoryPaginator::new`).
+pub fn HistoryPaginator.new(
+    move initial_history: temporal.api.history.v1.History,
+    previous_wft_started_id: i64,
+    wft_started_event_id: i64,
+    move wf_id: str,
+    move run_id: str,
+    move next_page_token: NextPageToken,
+    move client: WorkerClient,
+) -> HistoryPaginator {
+    let from_start: bool = next_page_token is .FetchFromStart
+    let events = initial_history.events
+    if from_start {
+        HistoryPaginator {
+            wf_id: wf_id,
+            run_id: run_id,
+            previous_wft_started_id: previous_wft_started_id,
+            wft_started_event_id: wft_started_event_id,
+            client: client,
+            event_queue: [],
+            next_page_token: next_page_token,
+            final_events: events,
+        }
+    } else {
+        HistoryPaginator {
+            wf_id: wf_id,
+            run_id: run_id,
+            previous_wft_started_id: previous_wft_started_id,
+            wft_started_event_id: wft_started_event_id,
+            client: client,
+            event_queue: events,
+            next_page_token: next_page_token,
+        }
+    }
+}
+
+/// Use a new poll response to create a new paginator, returning it and the `PreparedWFT` extracted
+/// from it that can be fed into workflow state (their `HistoryPaginator::from_poll`).
+pub fn HistoryPaginator.from_poll(
+    move wft: ValidPollWFTQResponse,
+    move client: WorkerClient,
+) -> (HistoryPaginator, PreparedWFT)
+    needs { temporalio.client.GrpcCaller, std.sys.Clock, std.sys.Random }
+    fails { WorkerRpcError } {
+    let empty_hist: bool = wft.history.events.len() == 0u64
+    let npt: NextPageToken = if empty_hist {
+        .FetchFromStart
+    } else {
+        next_page_token_from_bytes(wft.next_page_token)
+    }
+    let paginator = HistoryPaginator.new(
+        move wft.history,
+        wft.previous_started_event_id,
+        wft.started_event_id,
+        wft.workflow_execution.workflow_id.clone(),
+        wft.workflow_execution.run_id.clone(),
+        move npt,
+        move client,
+    )
+    if empty_hist && wft.legacy_query is .None && wft.query_requests.len() == 0u64 {
+        return fail empty_task_err()
+    }
+    let update: HistoryUpdate = if empty_hist {
+        let (empty_update, _remaining) = HistoryUpdate.from_events(
+            [],
+            wft.previous_started_event_id,
+            wft.started_event_id,
+            true,
+            false,
+        )
+        empty_update
+    } else {
+        HistoryPaginator.extract_next_update(mut paginator)?
+    }
+    let prepared = PreparedWFT {
+        task_token: wft.task_token,
+        attempt: wft.attempt,
+        started_time: wft.started_time,
+        execution: wft.workflow_execution,
+        workflow_type: wft.workflow_type,
+        legacy_query: wft.legacy_query,
+        query_requests: wft.query_requests,
+        update: update,
+        messages: wft.messages,
+    }
+    (paginator, prepared)
+}
+
+/// A cache miss means the run's history must be re-fetched from the start, with whatever the poll
+/// response carried kept as the final events (their `HistoryPaginator::from_fetchreq`).
+pub fn HistoryPaginator.from_fetchreq(
+    move req: CacheMissFetchReq,
+    move client: WorkerClient,
+) -> PermittedWFT
+    needs { temporalio.client.GrpcCaller, std.sys.Clock, std.sys.Random }
+    fails { WorkerRpcError } {
+    let original = req.original_wft
+    let final_events = original.work.update.events
+    let paginator = HistoryPaginator {
+        wf_id: original.work.execution.workflow_id.clone(),
+        run_id: original.work.execution.run_id.clone(),
+        previous_wft_started_id: original.work.update.previous_wft_started_id,
+        wft_started_event_id: original.work.update.wft_started_id,
+        id_of_last_event_in_last_extracted_update: original.paginator.id_of_last_event_in_last_extracted_update,
+        client: client,
+        event_queue: [],
+        next_page_token: .FetchFromStart,
+        final_events: final_events,
+        chunking_disabled: false,
+    }
+    let first_update = HistoryPaginator.extract_next_update(mut paginator)?
+    original.work.update = first_update
+    original.paginator = paginator
+    original
+}
+
+/// Return at least the next two WFT sequences (as determined by the passed-in ID) as a
+/// `HistoryUpdate`. Two sequences supports the required peek-ahead during replay without
+/// unnecessary back-and-forth.
+///
+/// If there are already enough events buffered in memory, they will all be returned. Including
+/// possibly (likely, during replay) more than just the next two WFTs.
+///
+/// If there are insufficient events to constitute two WFTs, then we will fetch pages until we have
+/// two, or until we are at the end of history (their `extract_next_update`).
+pub fn HistoryPaginator.extract_next_update(mut p: HistoryPaginator) -> HistoryUpdate
+    needs { temporalio.client.GrpcCaller, std.sys.Clock, std.sys.Random }
+    fails { WorkerRpcError } {
+    let keep_going: bool = true
+    while keep_going {
+        let has_next_page: bool = HistoryPaginator.get_next_page(mut p)?
+        let no_next_page: bool = !has_next_page
+
+        let current_events = std.mem.take(mut p.event_queue)
+
+        let back_id: i64 = if current_events.len() > 0u64 {
+            event_id_at(current_events, current_events.len() - 1u64)
+        } else {
+            0
+        }
+        let seen_enough_events: bool = back_id >= p.wft_started_event_id
+
+        // This handles a special case where the server might send us a page token along with a real
+        // page which ends at the current end of history. The page token then points to an empty
+        // page. We need to detect this, and consider it the end of history.
+        //
+        // This case unfortunately cannot be handled earlier, because we might fetch a page from the
+        // server which contains two complete WFTs, and thus we are happy to return an update at that
+        // time. But, if the page has a next page token, we *cannot* conclude we are done with replay
+        // until we fetch that page. So, we have to wait until the next extraction to determine
+        // (after fetching the next page and finding it to be empty) that we are done. Fetching the
+        // page eagerly is another option, but would be wasteful the overwhelming majority of the
+        // time.
+        let already_sent_update_with_enough_events: bool =
+            (p.id_of_last_event_in_last_extracted_update ?? 0) >= p.wft_started_event_id
+        if current_events.len() == 0u64 && no_next_page && already_sent_update_with_enough_events {
+            // We must return an empty update which also says it contains the final WFT so we know
+            // we're done with replay.
+            let (empty_update, _remaining) = HistoryUpdate.from_events(
+                [],
+                p.previous_wft_started_id,
+                p.wft_started_event_id,
+                true,
+                p.chunking_disabled,
+            )
+            return empty_update
+        }
+
+        if current_events.len() == 0u64 || (no_next_page && !seen_enough_events) {
+            // If next page fetching happened, and we still ended up with no or insufficient events,
+            // something is wrong. We're expecting there to be more events to be able to extract this
+            // update, but server isn't giving us any. We have no choice except to give up and evict.
+            return fail empty_fetch_err()
+        }
+
+        let first_event_id: i64 = event_id_at(current_events, 0u64)
+        // We only *really* have the last WFT if the events go all the way up to at least the WFT
+        // started event id. Otherwise we somehow still have partial history.
+        let no_more: bool = (p.next_page_token is .Done) && seen_enough_events
+        let (update, extra) = HistoryUpdate.from_events(
+            move current_events,
+            p.previous_wft_started_id,
+            p.wft_started_event_id,
+            no_more,
+            p.chunking_disabled,
+        )
+
+        // If there are potentially more events and we haven't extracted two WFTs yet, keep trying.
+        if !(p.next_page_token is .Done) && update.wft_count < 2u64 {
+            // Unwrap the update and stuff it all back in the queue.
+            let back = update.events
+            std.Vec.append_cloned(mut back, extra)
+            p.event_queue = back
+            continue
+        }
+
+        let extra_eid_same: bool = if extra.len() > 0u64 { event_id_at(extra, 0u64) == first_event_id } else { false }
+        // If there are some events at the end of the fetched events which represent only a portion of
+        // a complete WFT, retain them to be used in the next extraction.
+        p.event_queue = extra
+        if !no_more && extra_eid_same {
+            // There was not a meaningful WFT in the whole page. We must fetch more.
+            continue
+        }
+        p.chunking_disabled = update.chunking_disabled
+        p.id_of_last_event_in_last_extracted_update = update.last_event_id()
+        return update
+    }
+    // Unreachable: the loop only exits through `return`.
+    HistoryUpdate.dummy()
+}
+
+/// Fetches the next page and adds it to the internal queue. Returns true if we still have a next
+/// page token after fetching (their `get_next_page`).
+pub fn HistoryPaginator.get_next_page(mut p: HistoryPaginator) -> bool
+    needs { temporalio.client.GrpcCaller, std.sys.Clock, std.sys.Random }
+    fails { WorkerRpcError } {
+    let fetched: std.Option<temporal.api.history.v1.History> = .None
+    let fetching: bool = true
+    while fetching {
+        // `mem::replace(&mut self.next_page_token, NextPageToken::Done)`: the token is consumed
+        // before the fetch, so a failed fetch leaves the paginator done.
+        let token_state = std.mem.take(mut p.next_page_token)
+        let npt: std.Vec<u8> = match move token_state {
+            // If the last page token we got was empty, we're done.
+            .Done => {
+                fetched = .None
+                break
+            },
+            .FetchFromStart => [],
+            .Next { token } => token,
+        }
+
+        let fetch_res: temporal.api.workflowservice.v1.GetWorkflowExecutionHistoryResponse =
+            WorkerClient.get_workflow_execution_history(
+                p.client,
+                p.wf_id.clone(),
+                .Some(p.run_id.clone()),
+                move npt,
+            )?
+        p.next_page_token = next_page_token_from_bytes(fetch_res.next_page_token)
+
+        let history_is_empty: bool = match fetch_res.history {
+            .Some(h) => h.events.len() == 0u64,
+            .None => true,
+        }
+        if history_is_empty && (p.next_page_token is .Next { .. }) {
+            // If the fetch returned an empty history, but there *was* a next page token, immediately
+            // try to get that.
+            continue
+        }
+        fetched = fetch_res.history
+        break
+    }
+
+    // The queue is moved out and handed back at the end: appending to it while a view of another
+    // field of `p` is live is a borrow blood 0.0.28 rejects.
+    let queue = std.mem.take(mut p.event_queue)
+
+    let queue_back_id: i64 = if queue.len() > 0u64 {
+        event_id_at(queue, queue.len() - 1u64)
+    } else {
+        0
+    }
+    if fetched is .Some(history) {
+        let i: u64 = 0
+        while i < history.events.len() {
+            let maybe = history.events.get_view(i)
+            if maybe is .Some(e) {
+                // `skip_while(|e| e.event_id <= queue_back_id)`: drop the events already queued.
+                if e.event_id > queue_back_id {
+                    let owned = history.events.get_cloned(i) ?? temporal.api.history.v1.HistoryEvent {}
+                    queue.push(owned)
+                }
+            }
+            i += 1
+        }
+    }
+
+    if p.next_page_token is .Done {
+        // If finished, we need to extend the queue with the final events, skipping any which are
+        // already present.
+        if queue.len() > 0u64 {
+            let last_event_id: i64 = event_id_at(queue, queue.len() - 1u64)
+            let final_events: std.Vec<temporal.api.history.v1.HistoryEvent> =
+                p.final_events.slice(0u64, p.final_events.len())
+            p.final_events = []
+            let i: u64 = 0
+            while i < final_events.len() {
+                let maybe = final_events.get_view(i)
+                if maybe is .Some(e) {
+                    if e.event_id > last_event_id {
+                        let owned = final_events.get_cloned(i) ?? temporal.api.history.v1.HistoryEvent {}
+                        queue.push(owned)
+                    }
+                }
+                i += 1
+            }
+        }
+    }
+    p.event_queue = queue
+    !(p.next_page_token is .Done)
+}
+
+/// Drain every remaining event, fetching pages as the queue empties (their
+/// `StreamingHistoryPaginator`, which exists for history downloading and is only built in tests).
+pub fn HistoryPaginator.drain_events(mut p: HistoryPaginator) -> std.Vec<temporal.api.history.v1.HistoryEvent>
+    needs { temporalio.client.GrpcCaller, std.sys.Clock, std.sys.Random }
+    fails { WorkerRpcError } {
+    let out: std.Vec<temporal.api.history.v1.HistoryEvent> = []
+    let keep_going: bool = true
+    while keep_going {
+        if p.event_queue.len() > 0u64 {
+            std.Vec.append_cloned(mut out, p.event_queue)
+            p.event_queue = []
+            continue
+        }
+        let _ = HistoryPaginator.get_next_page(mut p)?
+        if p.event_queue.len() == 0u64 { break }
+    }
+    out
+}

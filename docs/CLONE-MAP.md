@@ -314,3 +314,87 @@ New divergences (dated 2026-12-31):
 - File placement: `call_bytes`/`call_timeout_ms` + retry tests live in `retry.blood` (upstream
   splits them across `retry.rs`/`grpc.rs`); names/signatures unchanged, core's call site
   unaffected. Driven by Blood's file-scoped `priv`.
+
+## Phase-2 step 3 — history plumbing (2026-12-31, `packages/core`)
+
+Shipped (`blood check` clean, `blood lint packages/core` exits 0, **200 workspace tests pass** —
+up from 146 — with 8 gated skips; live acceptance GREEN against `temporal server start-dev`,
+h2c 127.0.0.1:7233):
+
+| file | their source |
+|---|---|
+| `protosext.blood` (334) | `src/protosext/mod.rs` (`ValidPollWFTQResponse`, `TryFrom`, `HistoryEventExt`) + `crates/protos/src/protos/mod.rs` `sdk_helpers` (`is_command_event`, `is_final_wf_execution_event`, `is_wft_closed_event`, `query_to_job`, `start_workflow_from_attribs`, `fix_retry_policy`, `ApiFailure::application_failure`) + `internal_flags.rs` (flag 5) + `workflow_machines.rs` (`str_to_randomness_seed`) |
+| `history_update.blood` (1,029) | `src/worker/workflow/history_update.rs` — `HistoryUpdate`, `NextWFT`, `HistoryPaginator`, `NextPageToken`, `NextWFTSeqEndIndex`, `find_end_index_of_next_wft_seq{,_chunked,_unchunked}`, `StreamingHistoryPaginator` |
+| `wft_extraction.blood` (303) | `src/worker/workflow/wft_extraction.rs` + the types it carries from `workflow/mod.rs` (`PreparedWFT`, `PermittedWFT`, `CacheMissFetchReq`, `NextPageReq`, `WftFailureKind`, `UnstoredWftFailInfo`, `FailedActivationWFTReport`, `WFTReportStatus`, `handle_activation_failed`) |
+| `history_builder.blood` (787) | test support: `replay/history_builder.rs` + `replay/history_info.rs` + 4 `replay/canned_histories.rs` fixtures (the subset the ported assertions need) |
+| `workflows.blood` (rewritten poll path) | `src/worker/workflow/mod.rs` `next_workflow_activation` with real extraction → activation |
+| tests | `history_update_tests.blood` (424), `history_paginator_tests.blood` (764), `history_unchunked_tests.blood` (336), `wft_extraction_tests.blood` (533), `worker_tests.blood` (+2), `live_tests.blood` (+1) |
+
+- 2026-12-31 — **`HistoryUpdate` uses a cursor, not an owning iterator.** Their
+  `events: vec::IntoIter<HistoryEvent>` is consumed by `take_next_wft_sequence`; blood cannot hand
+  a borrowed iterator out of a struct and later consume it, so `HistoryUpdate` keeps `events` plus a
+  `consumed` cursor (`get_events` / `peek_next_wft_sequence` return copies of the untaken window).
+  Every index is absolute, which keeps the arithmetic identical (`ix + 1 < get_events().len()`
+  becomes `ix + 1 < events.len()`).
+- 2026-12-31 — **`StreamingHistoryPaginator` is `HistoryPaginator.drain_events`.** Their `Stream`
+  impl exists for history downloading and is only constructed in tests; the drain pops the queue and
+  fetches until a fetch leaves it empty — the same termination condition.
+- 2026-12-31 — **`tonic::Status` → `WorkerRpcError`** for `EMPTY_FETCH_ERR` / `EMPTY_TASK_ERR` and
+  every page fetch; `dbg_panic!`/`#[cfg(debug_assertions)] assert_contiguous` become a plain
+  `NeedFetch` branch and `HistoryUpdate.is_contiguous` (asserted by the tests).
+- 2026-12-31 — **The extractor is functions, not a stream.** `extract_new_wft`,
+  `extract_full_history` and `extract_next_page` each return one `WFTExtractorOutput`; their
+  `stream::select_with_strategy` + `buffer_unordered(max_fetch_concurrency)` (fetch-priority
+  ordering) and `HistfetchRC` (which keeps shutdown open while fetches are outstanding — blood's
+  structured concurrency already does) are not expressed. `NextPageReq.span` (tracing) is dropped.
+- 2026-12-31 — **Protocol messages are carried raw.** Their `TryFrom` runs
+  `messages.try_collect()?` (decoding them into `IncomingProtocolMessage`), so an undecodable
+  message fails the poll response; decoding needs the update protocol, deferred with updates, so
+  `ValidPollWFTQResponse.messages` keeps the wire messages and validation does not reject them.
+- 2026-12-31 — **`started_time` stays a `google.protobuf.Timestamp`** (theirs converts to
+  `SystemTime` and drops out-of-range values); the activation's `timestamp` is a proto timestamp
+  anyway.
+- 2026-12-31 — **`validate_wft` moved out of `pollers.blood` into `protosext.blood`** (it is their
+  `wft_poller::validate_wft`, i.e. `ValidPollWFTQResponse::try_from`) and returns the validated
+  response, failing with a `WftValidationError` whose `message` is their string.
+- 2026-12-31 — **Step-1 bug fixed by the port:** an empty poll response (a long-poll timeout) used
+  to surface as `PollError::TonicError`; their `new_wft_poller` skips it and keeps polling, which
+  is what the poll loop now does.
+- 2026-12-31 — **`WorkerClient.duplicate`** (plain-data copy) exists because a `HistoryPaginator`
+  owns the client it fetches with and `WorkerClient` is not `Clone`; the `Workflows` layer hands a
+  copy to each paginator.
+- 2026-12-31 — **`TaskToken` is not `Clone`** and `packages/common` is outside this slice, so
+  `wft_extraction.copy_task_token` copies through the public byte view.
+- 2026-12-31 — **`str_to_randomness_seed` is `std.crypto.siphash13(0, 0, bytes ++ [0xff])`** —
+  exactly their `SipHasher13::new()` + `str::hash`; cross-checked against an independent SipHash-1-3
+  implementation (`"run-id"` → `13183365550469184546`) and pinned by a test.
+- 2026-12-31 — **The step-3 activation is machines-free.** `build_activation` produces the
+  `InitializeWorkflow` job from `WorkflowExecutionStarted` and fills `history_length`,
+  `history_size_bytes`, `continue_as_new_suggested`, `suggest_continue_as_new_reasons`,
+  `target_worker_deployment_version_changed` and `timestamp` the way the machines would have after
+  applying the update; the *other* jobs their machines queue from the rest of the first sequence
+  (signals, timers, activities, updates) arrive with step 4, and `is_replaying` is always false
+  (no replay machinery). A history with no `WorkflowExecutionStarted` is dropped rather than
+  `fatal!`-ed through the machines; a legacy-query task is dropped unanswered (their
+  `WftFailureKind::RetryableLegacyQuery`).
+- 2026-12-31 — **Measured blood 0.0.28 constraint (native test engine).** A child whose reachable
+  code crosses the engine's window fails with `File too large (EFBIG, errno 27)`. Bisected on
+  `Workflows.Stub`'s poll loop: (1) moving several fields of a value straight into a closure body,
+  (2) binding a `fail`s payload in an arm of the loop and using it after a permit has been moved,
+  (3) moving a matched enum payload's fields into a module-level helper *and* building the
+  outstanding entry inside a closure. Splitting the loop into module-level helpers made it worse;
+  the inline body (their shape) works. Documented in `workflows.blood`'s module docs for step 4.
+- 2026-12-31 — **Live multi-page evidence.** The stock dev server serves a 253-event poll response
+  inline (no `next_page_token`) and `history.defaultPageSize` / `history.maxPageSize` dynamic-config
+  overrides did not change that, so the live test obtains a *real* server page token by asking the
+  **client** (not the worker client, which — like theirs — never sends `maximum_page_size`) for a
+  20-event first page, then hands that page + token to a `HistoryPaginator` and asserts it walks the
+  server's tokens to all 253 events, contiguously. Transcript:
+  `poll response inline_history=253 next_page_token_bytes=0` ·
+  `server page 1 events=21 next_page_token_bytes=308` ·
+  `the paginator walked server tokens to 253 events`.
+- 2026-12-31 — `history_builder.blood` is the *smallest* fixture builder that lets their assertions
+  port unchanged (docs/core-evaluation.md §2 classifies `replay/` as **D** and `core_tests` as
+  "port the assertions, not the harness"): no structural `bail!`s, no local-activity marker details,
+  no `accepted_request` payload on update-accepted events, and a fixed original run id so the
+  randomness seed a test asserts on is deterministic.
