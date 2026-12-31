@@ -1,0 +1,350 @@
+namespace temporalio.core
+
+// The workflow side of a worker: `Workflows` owns the workflow-task poller, hands lang
+// activations, and turns completions back into workflow-task completions.
+//
+// Ported from temporalio/sdk-rust `crates/sdk-core/src/worker/workflow/mod.rs` (`Workflows`:
+// `next_workflow_activation`, `activation_completed`, `bump_stream`, `shutdown`, `ever_polled`,
+// `get_state_info`, `available_wft_permits`) @ 5aee6c9.
+//
+// **This is the Phase-2 step-1 stub.** The machinery is real — a real workflow task is polled off
+// the wire, its slot permit is held for as long as the task is outstanding and returned on
+// completion, and the completion goes back through the worker's client (including pagination) —
+// but the *semantics* are stubbed:
+//
+// * no machines (step 4), so a completion's `coresdk` commands are **not** translated into
+//   `temporal.api.command.v1.Command`s and no commands are sent;
+// * no history extraction (step 3), so the activation carries only what the poll response itself
+//   has (`run_id`, `workflow_id`, `workflow_type`, `history_length`, `started_time`) and its
+//   single `InitializeWorkflow` job leaves `arguments`, `randomness_seed`, `headers`, the timeouts
+//   and the retry policy empty — those live in the history's `WorkflowExecutionStarted` event;
+// * no run cache / `ManagedRun`, no eviction, no local activities, no WFT-failure reporting.
+//
+// What step 3 plugs in: `history_update` + `wft_extraction` replace `build_stub_activation` with a
+// real `ValidPollWFTQResponse` → activation extraction, and `wft_poller` replaces the direct
+// buffer read. What step 4 plugs in: `workflow_machines` replaces `stub_commands` with the
+// command translation, and `activation_completed` starts reporting WFT failures.
+
+/// Errors thrown by the worker's polling methods (their `PollError`).
+pub enum PollError {
+    /// [Worker::shutdown] was called, and there are no more tasks to be handled from this poll
+    /// function. Lang must call `complete_workflow_activation` / `complete_activity_task` for any
+    /// remaining tasks, and then may exit.
+    ShutDown,
+    /// Unhandled error when calling the temporal server. Core will attempt to retry any non-fatal
+    /// errors, so lang should consider this fatal.
+    TonicError { status: grpc.Status },
+}
+
+/// Errors thrown by `complete_workflow_activation` (their `CompleteWfError`).
+pub enum CompleteWfError {
+    /// Lang SDK sent us a malformed workflow completion. This likely means a bug in the lang sdk.
+    MalformedWorkflowCompletion { reason: str, run_id: str },
+    /// Workflows have not been enabled on this worker.
+    WorkflowNotEnabled,
+}
+
+/// Errors thrown by `complete_activity_task` (their `CompleteActivityError`).
+pub enum CompleteActivityError {
+    /// Lang SDK sent us a malformed activity completion. This likely means a bug in the lang sdk.
+    MalformedActivityCompletion { reason: str },
+    /// Activities have not been enabled on this worker.
+    ActivityNotEnabled,
+}
+
+/// One outstanding workflow task (a stand-in for their `ManagedRun`'s outstanding-WFT slot).
+pub struct OutstandingWft {
+    pub task_token: temporalio.common.TaskToken,
+    pub permit: UsedMeteredSemPermit,
+    pub workflow_id: str,
+    pub run_id: str,
+}
+
+/// `Workflows`' mutable state.
+pub struct WorkflowsState {
+    /// Outstanding workflow tasks by run id.
+    pub outstanding: std.Map<str, OutstandingWft> = std.Map.new<str, OutstandingWft>(),
+    pub ever_polled: bool = false,
+    pub activations_returned: u64 = 0,
+    pub completions_accepted: u64 = 0,
+    /// Completions that arrived for a run with no outstanding task (their "log a warning" path).
+    pub unknown_completions: u64 = 0,
+    pub shutdown: bool = false,
+}
+
+/// The workflow subsystem (their `Workflows`).
+pub shareable service Workflows {
+    /// Their `next_workflow_activation`.
+    fn next_workflow_activation() -> coresdk.workflow_activation.WorkflowActivation fails { PollError };
+    /// Their `activation_completed`.
+    fn activation_completed(
+        move completion: coresdk.workflow_completion.WorkflowActivationCompletion,
+    ) -> () fails { CompleteWfError };
+    /// Their `bump_stream`.
+    fn bump_stream();
+    /// Their `shutdown`.
+    fn shutdown();
+    /// Their `ever_polled`.
+    fn ever_polled() -> bool;
+    /// Their `get_state_info().outstanding_wft`.
+    fn outstanding_workflow_tasks() -> u64;
+    /// Their `get_state_info().cached_workflows`, always 0 with `max_cached_workflows = 0`.
+    fn cached_workflows() -> u64;
+    /// Their `available_wft_permits`.
+    fn available_wft_permits() -> u64;
+    /// How many activations this stub has handed to lang.
+    fn activations_returned() -> u64;
+    /// How many completions it has accepted.
+    fn completions_accepted() -> u64;
+}
+
+priv fn free_workflows(move state: std.sync.Shared<std.sync.Mutex<WorkflowsState>>) -> () {
+    std.sync.Shared.release_mutex(move state)
+}
+
+/// Build the step-1 stub activation for a polled workflow task.
+///
+/// Everything here comes off the poll response; the fields that need the history
+/// (`arguments`, `randomness_seed`, `headers`, the timeouts, `retry_policy`, `attempt`,
+/// `cron_schedule`, `memo`, `search_attributes`, `first_execution_run_id`, …) stay at their
+/// defaults until step 3's `wft_extraction` fills them from `WorkflowExecutionStarted`.
+pub fn build_stub_activation(
+    move resp: temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse,
+    move identity: str,
+) -> coresdk.workflow_activation.WorkflowActivation {
+    let run_id: str = match resp.workflow_execution {
+        .Some(execution) => execution.run_id.clone(),
+        .None => "",
+    }
+    let workflow_id: str = match resp.workflow_execution {
+        .Some(execution) => execution.workflow_id.clone(),
+        .None => "",
+    }
+    let workflow_type: str = match resp.workflow_type {
+        .Some(wt) => wt.name.clone(),
+        .None => "",
+    }
+    let history_length: u32 = match resp.history {
+        .Some(history) => history.events.len().to_u32(),
+        .None => 0u32,
+    }
+    coresdk.workflow_activation.WorkflowActivation {
+        run_id: run_id,
+        timestamp: resp.started_time,
+        is_replaying: false,
+        history_length: history_length,
+        jobs: [
+            coresdk.workflow_activation.WorkflowActivationJob {
+                variant: .Some(.InitializeWorkflow(coresdk.workflow_activation.InitializeWorkflow {
+                    workflow_type: workflow_type,
+                    workflow_id: workflow_id,
+                    identity: identity,
+                    attempt: resp.attempt,
+                    // Step 3 fills the rest from `WorkflowExecutionStarted`.
+                })),
+            },
+        ],
+        available_internal_flags: [],
+        history_size_bytes: 0u64,
+        continue_as_new_suggested: false,
+        deployment_version_for_current_task: .None,
+        last_sdk_version: "",
+        suggest_continue_as_new_reasons: [],
+        target_worker_deployment_version_changed: false,
+    }
+}
+
+/// The commands a step-1 completion contributes to the workflow-task completion.
+///
+/// Always empty: translating `coresdk.workflow_commands.WorkflowCommand` into
+/// `temporal.api.command.v1.Command` is the machines' job (step 4).
+pub fn stub_commands(
+    completion: coresdk.workflow_completion.WorkflowActivationCompletion,
+) -> std.Vec<temporal.api.command.v1.Command> {
+    let _ = completion
+    []
+}
+
+/// The live, stubbed `Workflows`.
+pub layer Workflows.Stub(
+    move state: std.sync.Shared<std.sync.Mutex<WorkflowsState>>,
+    move client: WorkerClient,
+    move capabilities: NamespaceCapabilities,
+): Workflows
+    needs {
+        WorkflowTaskPollBuffer,
+        SlotDealer,
+        Shutdown,
+        temporalio.client.GrpcCaller,
+        std.sys.Clock,
+        std.sys.Random,
+        std.tasks.Tasks,
+    } {
+    defer free_workflows(move state)
+
+    fn next_workflow_activation() -> coresdk.workflow_activation.WorkflowActivation fails { PollError } {
+        let got = WorkflowTaskPollBuffer.poll()
+        let item = match move got {
+            // Their `PollError::ShutDown` once the buffer is drained.
+            .None => fail .ShutDown,
+            .Some(.Err(status)) => fail .TonicError { status: status },
+            .Some(.Ok(item)) => item,
+        }
+        if validate_wft(item.resp) is .Some(message) {
+            OwnedMeteredSemPermit.release(move item.permit)
+            fail .TonicError { status: grpc.Status.invalid_argument(message) }
+        }
+        let activation = build_stub_activation(item.resp.clone(), WorkerClient.identity(client))
+        let run_id: str = activation.run_id.clone()
+        let workflow_id: str = match item.resp.workflow_execution {
+            .Some(execution) => execution.workflow_id.clone(),
+            .None => "",
+        }
+        // Their `into_used`: the slot is now genuinely in use for this task.
+        let permit = OwnedMeteredSemPermit.into_used(
+            move item.permit,
+            .Workflow(WorkflowSlotInfo { workflow_type: workflow_type_of(item.resp), is_sticky: false }),
+        )
+        let _ = std.sync.Shared.with_mutex(state, { mut s => {
+            s.ever_polled = true
+            s.activations_returned = s.activations_returned + 1u64
+            s.outstanding.insert(
+                run_id.clone(),
+                OutstandingWft {
+                    task_token: temporalio.common.TaskToken.new(item.resp.task_token.clone()),
+                    permit: permit,
+                    workflow_id: workflow_id,
+                    run_id: run_id,
+                },
+            )
+        } })
+        activation
+    }
+
+    fn activation_completed(
+        move completion: coresdk.workflow_completion.WorkflowActivationCompletion,
+    ) -> () fails { CompleteWfError } {
+        let run_id: str = completion.run_id.clone()
+        let outstanding: std.Option<OutstandingWft> =
+            std.sync.Shared.with_mutex(state, { mut s => { s.outstanding.remove(run_id.clone()) } })
+        if outstanding is .None {
+            // Their `warn!("Tried to complete a workflow activation for a run we don't know")`.
+            let _ = std.sync.Shared.with_mutex(state, { mut s => {
+                s.unknown_completions = s.unknown_completions + 1u64
+            } })
+            fail .MalformedWorkflowCompletion {
+                reason: "no outstanding workflow task for this run",
+                run_id: run_id,
+            }
+        }
+        let .Some(task) = outstanding else { return }
+
+        let used_flags: std.Vec<u32> = match completion.status {
+            .Some(.Successful(success)) => success.used_internal_flags,
+            _ => [],
+        }
+        let versioning_behavior: temporal.api.enums.v1.VersioningBehavior = match completion.status {
+            .Some(.Successful(success)) => success.versioning_behavior,
+            _ => .Unspecified,
+        }
+        let (sdk_name, sdk_version) = WorkerClient.sdk_name_and_version(client)
+
+        let request = WorkflowTaskCompletion {
+            task_token: task.task_token,
+            commands: stub_commands(completion),
+            messages: [],
+            sticky_attributes: .None,
+            query_responses: [],
+            return_new_workflow_task: false,
+            force_create_new_workflow_task: false,
+            sdk_metadata: temporal.api.sdk.v1.WorkflowTaskCompletedMetadata {
+                core_used_flags: [],
+                lang_used_flags: used_flags,
+                sdk_name: sdk_name,
+                sdk_version: sdk_version,
+            },
+            metering_metadata: temporal.api.common.v1.MeteringMetadata {},
+            versioning_behavior: versioning_behavior,
+            pagination_enabled: capabilities.workflow_task_completion_pagination,
+            wft_completion_size_limit: capabilities.workflow_task_completion_size_limit,
+            resource_id: "workflow:${task.workflow_id}",
+        }
+
+        let sent: std.Result<temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedResponse, WorkerRpcError> = try {
+            WorkerClient.complete_workflow_task(client, move request)?
+        }
+        // The slot comes back whether or not the server accepted the completion; their permit is
+        // dropped when the `ManagedRun` entry is removed.
+        UsedMeteredSemPermit.release(move task.permit)
+        let _ = std.sync.Shared.with_mutex(state, { mut s => {
+            s.completions_accepted = s.completions_accepted + 1u64
+        } })
+        if sent is .Err(e) {
+            fail .MalformedWorkflowCompletion { reason: e.status.message, run_id: run_id }
+        }
+    }
+
+    fn bump_stream() -> () {
+        // Their `bump_stream` pushes a message so a pending activation poll resolves. Here the
+        // buffer's channel is closed by the poller driver when shutdown fires, which unblocks a
+        // pending `poll()` with `.None` — the same effect, so there is nothing to push.
+    }
+
+    fn shutdown() -> () {
+        // Release every outstanding task's slot; their `ManagedRun`s are torn down here.
+        let drained: std.Vec<OutstandingWft> = std.sync.Shared.with_mutex(state, { mut s => {
+            s.shutdown = true
+            let out: std.Vec<OutstandingWft> = []
+            let keys: std.Vec<str> = []
+            for k in s.outstanding.keys_view() {
+                keys.push(k.clone())
+            }
+            for k in keys {
+                if s.outstanding.remove(k) is .Some(task) { out.push(task) }
+            }
+            out
+        } })
+        let i: u64 = 0
+        while i < drained.len() {
+            let task = drained[i].clone()
+            UsedMeteredSemPermit.release(move task.permit)
+            i += 1
+        }
+    }
+
+    fn ever_polled() -> bool {
+        std.sync.Shared.with_mutex(state, { s => { s.ever_polled } })
+    }
+
+    fn outstanding_workflow_tasks() -> u64 {
+        std.sync.Shared.with_mutex(state, { s => { s.outstanding.len() } })
+    }
+
+    fn cached_workflows() -> u64 {
+        0u64
+    }
+
+    fn available_wft_permits() -> u64 {
+        SlotDealer.available(.Workflow)
+    }
+
+    fn activations_returned() -> u64 {
+        std.sync.Shared.with_mutex(state, { s => { s.activations_returned } })
+    }
+
+    fn completions_accepted() -> u64 {
+        std.sync.Shared.with_mutex(state, { s => { s.completions_accepted } })
+    }
+}
+
+priv fn workflow_type_of(resp: temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse) -> str {
+    match resp.workflow_type {
+        .Some(wt) => wt.name.clone(),
+        .None => "",
+    }
+}
+
+/// A fresh `Workflows` state.
+pub fn new_workflows_state() -> std.sync.Shared<std.sync.Mutex<WorkflowsState>> {
+    std.sync.Shared.new_mutex(WorkflowsState {})
+}
