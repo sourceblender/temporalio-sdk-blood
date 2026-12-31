@@ -78,3 +78,19 @@ follow theirs; see AGENTS.md.
 - 2026-12-31 — codegen blocker solved via **shadowed annotation stubs** (`packages/protos/patches/`)
   + added `field_mask.proto`; `service.proto` stays byte-identical in the staging root. Vendored
   trees remain verbatim copies of sdk-rust's.
+
+## Spike results (2026-12-31)
+
+- **Unary/metadata/deadline/reconnect/long-poll: PASS** against live dev server (h2c,
+  `cleartext_url + with_private_ips`). Details + winning patterns: docs/grpc-spike.md.
+- **Connection model (decided):** config-only `Connection` + **channel pool keyed by call lane**
+  (one `grpc.Channel` per concurrent call/poller; `Shared<Mutex<Vec<Channel>>>` free-list;
+  discard on sticky `failure()`; classify transport death on `failure().is_some()`, not status
+  code). `Shared<Mutex<Channel>>` behind forks = zero speedup. One in-flight long poll per
+  channel per thread → workflow + activity pollers get separate channels.
+- **ENVELOPE BLOCKER (open):** `grpc.Channel.open` hardcodes `http.H2Config.streaming()`
+  (`max_send_body = 4_259_840`); `ChannelConfig` has no h2 setter → Temporal's 128 MiB cap
+  unreachable. Mitigations to pick: upstream Blood issue (preferred — note for submission),
+  or payload chunking/external storage. Tests >4 MiB must be marked until fixed.
+- **Lint noise upstream:** 124 `unmarked_copy` advisories on generated decoders — belongs to
+  `proto.gen`, not our tree; don't hand-edit `gen/`.
