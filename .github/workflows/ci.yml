@@ -1,0 +1,240 @@
+name: CI
+
+# Every PR, docs too: `main` requires these checks, and a PR where they never run could never
+# merge. `main` as well, because a PR doesn't have to be up to date with it before merging.
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  # Cheap gate for the live job: a full dev-server run is only worth its minutes when the PR
+  # touches the wire-facing packages. Kept as a job (not a workflow-level `paths:` filter) so
+  # `live-client` still reports a result on every PR instead of hanging as a required check that
+  # never runs.
+  changes:
+    name: changes
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      live: ${{ steps.filter.outputs.live }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Decide whether the live job must run
+        id: filter
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT_NAME" != "pull_request" ]; then
+            echo "not a pull request ($EVENT_NAME): running the live job"
+            echo "live=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if changed=$(git diff --name-only "$BASE_SHA" "$HEAD_SHA" -- \
+                packages/client packages/common packages/protos); then
+            if [ -n "$changed" ]; then
+              echo "live=true" >> "$GITHUB_OUTPUT"
+            else
+              echo "live=false" >> "$GITHUB_OUTPUT"
+            fi
+          else
+            # Never silently skip live coverage because the diff could not be computed.
+            echo "::warning title=Could not diff the pull request::defaulting to running the live job"
+            echo "live=true" >> "$GITHUB_OUTPUT"
+          fi
+          echo "files under packages/{client,common,protos} in this PR:"
+          printf '%s\n' "$changed"
+
+  test:
+    name: test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        # ubuntu-latest = linux-x86_64, macos-15 = macOS arm64: the two hosts Blood ships
+        # prebuilt toolchains for, and the two the port has actually been exercised on.
+        os: [ubuntu-latest, macos-15]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+
+      - name: Install the pinned Blood toolchain
+        run: tools/ci-setup.sh blood
+
+      - name: Fetch locked dependencies
+        run: blood pkg fetch
+
+      - name: blood check
+        run: blood check --frozen
+
+      - name: blood test
+        shell: bash
+        run: |
+          blood_status=0
+          blood test --frozen --format=json > "$RUNNER_TEMP/blood-test.json" || blood_status=$?
+          echo "blood test exited $blood_status"
+          exit "$blood_status"
+
+      # `if: always()` so skips and failures are still reported when the step above is red.
+      - name: Report test results
+        if: always()
+        run: python3 .github/scripts/report-tests.py "$RUNNER_TEMP/blood-test.json" --annotate
+
+      - name: blood lint
+        run: blood lint --frozen
+
+      - name: package.lock must not drift
+        run: git diff --exit-code -- package.lock workspace.blood
+
+  codegen-reproducible:
+    name: codegen-reproducible
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+
+      - name: Install the pinned Blood toolchain
+        run: tools/ci-setup.sh blood
+
+      - name: Build bproto from the pinned Blood tag
+        env:
+          BPROTO: ${{ runner.temp }}/bproto
+        run: tools/ci-setup.sh bproto
+
+      # `packages/protos/gen` is checked in and DO-NOT-EDIT. `--check` re-stages the vendored
+      # protos + patches, regenerates into a throwaway work root, applies the grpc_health
+      # namespace rewrite and byte-compares with gen/ — so a hand edit to gen/ *and* a drift in
+      # the pipeline (closure.txt, patches/, a toolchain bump) both fail here.
+      - name: Verify packages/protos/gen is reproducible
+        shell: bash
+        env:
+          BPROTO: ${{ runner.temp }}/bproto
+        run: |
+          set -uo pipefail
+          # No tee here on purpose: the check's own output is the step log, and a redirect that
+          # cannot be opened must never be mistaken for "gen/ drifted".
+          if sh packages/protos/tools/generate.sh --check; then
+            echo "packages/protos/gen matches a fresh bproto run byte for byte"
+            exit 0
+          fi
+          echo "::error title=Generated protos drifted::packages/protos/gen is not what tools/generate.sh produces from the staged protos. Regenerate with 'BPROTO=<bproto> packages/protos/tools/generate.sh' and commit gen/."
+          echo "--- what regenerating would change (repo-relative) ---"
+          sh packages/protos/tools/generate.sh
+          git --no-pager diff --stat -- packages/protos/gen
+          git --no-pager diff -- packages/protos/gen | head -n 400 || true
+          exit 1
+
+  live-client:
+    name: live-client (dev server)
+    needs: changes
+    if: needs.changes.outputs.live == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      # The live suite skips itself unless this is exactly "1"; the guard step below turns "no
+      # test actually passed" into a red job, so this cannot silently become a no-op.
+      TEMPORAL_LIVE: "1"
+      TEMPORAL_CLI_VERSION: "1.11.0"
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+
+      - name: Install the pinned Blood toolchain
+        run: tools/ci-setup.sh blood
+
+      - name: Install the Temporal CLI
+        run: tools/ci-setup.sh temporal
+
+      # packages/client/live_tests.blood pins http://127.0.0.1:7233 (the dev-server default) and
+      # the `default` namespace, so the server must come up exactly there.
+      - name: Start the Temporal dev server
+        shell: bash
+        run: |
+          set -euo pipefail
+          nohup temporal server start-dev --headless --ip 127.0.0.1 --port 7233 \
+            > "$RUNNER_TEMP/temporal-dev.log" 2>&1 &
+          echo $! > "$RUNNER_TEMP/temporal-dev.pid"
+          echo "dev server pid $(cat "$RUNNER_TEMP/temporal-dev.pid")"
+
+      - name: Wait for the dev server
+        shell: bash
+        run: |
+          set -uo pipefail
+          for attempt in $(seq 1 60); do
+            if temporal operator namespace describe --namespace default \
+                 --address 127.0.0.1:7233 >/dev/null 2>&1; then
+              echo "dev server ready after $attempt attempt(s)"
+              exit 0
+            fi
+            sleep 2
+          done
+          echo "::error title=Temporal dev server never became ready::see the server log below"
+          tail -n 80 "$RUNNER_TEMP/temporal-dev.log" || true
+          exit 1
+
+      - name: blood test packages/client -k live
+        shell: bash
+        run: |
+          set -o pipefail
+          # --show-output: the dbg() transcript (workflow ids, history event summary) is the
+          # interop evidence, and the JSON format drops passing tests' output.
+          blood test packages/client -k live --show-output 2>&1 | tee "$RUNNER_TEMP/live.log"
+
+      # A live suite that skips itself is the failure mode this job exists to prevent: with
+      # TEMPORAL_LIVE unset the two dev-server tests skip and the job would be green without ever
+      # talking to a server. The Rust-worker interop tests are gated on TEMPORAL_RUST_WORKER=1
+      # and legitimately skip here, so "some test skipped" is a warning and "nothing passed" is
+      # an error.
+      - name: The live tests must actually have run
+        shell: bash
+        run: |
+          set -euo pipefail
+          log="$RUNNER_TEMP/live.log"
+          if ! grep -q '^ok ' "$log"; then
+            echo "::error title=Live run did not finish clean::see the transcript above"
+            exit 1
+          fi
+          passed=$(grep -o 'passed=[0-9][0-9]*' "$log" | tail -n 1 | cut -d= -f2)
+          if [ "${passed:-0}" -lt 1 ]; then
+            echo "::error title=No live test passed::TEMPORAL_LIVE=1 did not reach the test process (or every live test bailed out), so this job would be green without talking to the server."
+            exit 1
+          fi
+          skips=$(grep -c 'skip cases=' "$log" || true)
+          if [ "${skips:-0}" -gt 0 ]; then
+            echo "::warning title=Some live tests were skipped::${skips} live test(s) skipped — reasons are in the transcript above (the sdk-rust interop ones need TEMPORAL_RUST_WORKER=1)."
+          fi
+          echo "live: ${passed} test(s) passed, ${skips:-0} skipped"
+
+      - name: Dump the dev server log
+        if: failure()
+        run: tail -n 200 "$RUNNER_TEMP/temporal-dev.log" || true
+
+      - name: Stop the dev server
+        if: always()
+        run: |
+          if [ -f "$RUNNER_TEMP/temporal-dev.pid" ]; then
+            kill "$(cat "$RUNNER_TEMP/temporal-dev.pid")" 2>/dev/null || true
+          fi
