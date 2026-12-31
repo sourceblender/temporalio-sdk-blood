@@ -1,0 +1,1096 @@
+namespace temporalio.core
+
+// Machine tests: the workflow-task / complete-workflow / fail-workflow / timer / activity
+// machines' transition tables exercised row by row, plus the workflow-task machine's reset-seed
+// behaviour (the machine-level counterpart of their
+// `core_tests/workflow_tasks.rs::workflow_update_random_seed_on_workflow_reset`) and the timer /
+// activity machines' unit tests (`cancels_ignored_terminal`,
+// `cancel_in_schedule_command_created_for_abandon`, `late_events_after_cancellation`, ported by
+// name).
+//
+// Parity oracle: temporalio/sdk-rust
+//  * `crates/sdk-core/src/worker/workflow/machines/transition_coverage.rs` — the coverage harness
+//    (their `add_coverage` + the ignored `reporter`). Here the coverage is test-local: a driver
+//    sequence collects `(from, to, event)` triples and asserts they equal the declarative table.
+//  * `crates/sdk-core/src/worker/workflow/machines/workflow_task_state_machine.rs` — the wft machine
+//    has no unit `mod test`; its transitions are asserted here and, at worker level, by
+//    `workflow_update_random_seed_on_workflow_reset`.
+//  * `complete_workflow_state_machine.rs` / `fail_workflow_state_machine.rs` — likewise no unit
+//    tests; `complete_activation_with_failure` / `simple_timer_fail_wf_execution` cover them at
+//    worker level (with the timer machine, M4b).
+
+/// True if `observed` holds a `(from, to, event)` triple.
+fn ct_has(observed: std.Vec<CoveredTransition>, from: str, to: str, event: str) -> bool {
+    let i: u64 = 0
+    while i < observed.len() {
+        if observed[i].from_state == from && observed[i].to_state == to && observed[i].event == event {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+/// Apply `ev` to `machine` in place, recording the `(from, to, event)` triple. Mirrors their
+/// `OnEventWrapper::on_event_mut` (which records coverage on every successful transition).
+fn wft_apply(
+    mut machine: WorkflowTaskMachine,
+    ev: WorkflowTaskEvent,
+    mut observed: std.Vec<CoveredTransition>,
+) -> () {
+    let from_name = workflow_task_state_name(machine.state)
+    let event_name = workflow_task_event_name(ev)
+    let tr = workflow_task_on_event(machine, ev)
+    if tr is .Ok(t) {
+        let to_name = workflow_task_state_name(t.next)
+        machine.state = t.next
+        observed.push(covered_transition(from_name, to_name, event_name))
+    }
+}
+
+fn complete_apply(
+    mut machine: CompleteWorkflowMachine,
+    ev: CompleteWorkflowEvent,
+    mut observed: std.Vec<CoveredTransition>,
+) -> () {
+    let from_name = complete_workflow_state_name(machine.state)
+    let event_name = complete_workflow_event_name(ev)
+    let tr = complete_workflow_on_event(machine, ev)
+    if tr is .Ok(t) {
+        let to_name = complete_workflow_state_name(t.next)
+        machine.state = t.next
+        observed.push(covered_transition(from_name, to_name, event_name))
+    }
+}
+
+fn fail_apply(
+    mut machine: FailWorkflowMachine,
+    ev: FailWorkflowEvent,
+    mut observed: std.Vec<CoveredTransition>,
+) -> () {
+    let from_name = fail_workflow_state_name(machine.state)
+    let event_name = fail_workflow_event_name(ev)
+    let tr = fail_workflow_on_event(machine, ev)
+    if tr is .Ok(t) {
+        let to_name = fail_workflow_state_name(t.next)
+        machine.state = t.next
+        observed.push(covered_transition(from_name, to_name, event_name))
+    }
+}
+
+fn wft_started_dat(id: i64, secs: i64) -> WFTStartedDat {
+    WFTStartedDat {
+        current_time_millis: google.protobuf.Timestamp { seconds: secs, nanos: 0 },
+        started_event_id: id,
+    }
+}
+
+fn wft_pause_failed() -> WFTFailedDat {
+    WFTFailedDat {
+        new_run_id: .None,
+        cause: .Some(.WorkflowPauseRequestedBeforeTaskStarted),
+    }
+}
+
+fn wft_reset_failed(move run_id: str) -> WFTFailedDat {
+    WFTFailedDat { new_run_id: .Some(run_id), cause: .Some(.ResetWorkflow) }
+}
+
+// ---------------------------------------------------------------------------------------------
+// WorkflowTaskMachine — 6 states / 5 events / 7 transitions
+// ---------------------------------------------------------------------------------------------
+
+test "workflow_task_machine_transition_coverage" {
+    let observed: std.Vec<CoveredTransition> = []
+
+    // A: happy path Created → Scheduled → Started → Completed.
+    let m = workflow_task_machine_new(100i64)
+    wft_apply(mut m, .WorkflowTaskScheduled, mut observed)
+    wft_apply(mut m, .WorkflowTaskStarted(wft_started_dat(101i64, 5i64)), mut observed)
+    wft_apply(mut m, .WorkflowTaskCompleted, mut observed)
+    assert m.state is .Completed
+
+    // B: fail before started (pause cause) Created → Scheduled → Failed.
+    let m2 = workflow_task_machine_new(200i64)
+    wft_apply(mut m2, .WorkflowTaskScheduled, mut observed)
+    wft_apply(mut m2, .WorkflowTaskFailed(wft_pause_failed()), mut observed)
+    assert m2.state is .Failed
+
+    // C: timeout from scheduled Created → Scheduled → TimedOut.
+    let m3 = workflow_task_machine_new(300i64)
+    wft_apply(mut m3, .WorkflowTaskScheduled, mut observed)
+    wft_apply(mut m3, .WorkflowTaskTimedOut, mut observed)
+    assert m3.state is .TimedOut
+
+    // D: reset from started (emits RunIdOnWorkflowResetUpdate) → … → Started → Failed.
+    let m4 = workflow_task_machine_new(400i64)
+    wft_apply(mut m4, .WorkflowTaskScheduled, mut observed)
+    wft_apply(mut m4, .WorkflowTaskStarted(wft_started_dat(401i64, 9i64)), mut observed)
+    wft_apply(mut m4, .WorkflowTaskFailed(wft_reset_failed("new-run")), mut observed)
+    assert m4.state is .Failed
+
+    // E: timeout from started → Started → TimedOut.
+    let m5 = workflow_task_machine_new(500i64)
+    wft_apply(mut m5, .WorkflowTaskScheduled, mut observed)
+    wft_apply(mut m5, .WorkflowTaskStarted(wft_started_dat(501i64, 11i64)), mut observed)
+    wft_apply(mut m5, .WorkflowTaskTimedOut, mut observed)
+    assert m5.state is .TimedOut
+
+    // Every table row was exercised, and nothing extra was observed.
+    let i: u64 = 0
+    while i < WF_TASK_TRANSITIONS.len() {
+        let row = WF_TASK_TRANSITIONS[i]
+        assert ct_has(observed, row.from_state, row.to_state, row.event)
+        i += 1
+    }
+    let j: u64 = 0
+    while j < observed.len() {
+        let o = observed[j]
+        assert ct_has(WF_TASK_TRANSITIONS, o.from_state, o.to_state, o.event)
+        j += 1
+    }
+}
+
+test "workflow_task_machine_reset_emits_run_id_update" {
+    // Their `workflow_update_random_seed_on_workflow_reset`: a `WorkflowTaskFailed(ResetWorkflow)`
+    // on a Started machine emits `RunIdOnWorkflowResetUpdate { run_id }`.
+    let m = workflow_task_machine_new(400i64)
+    m.state = .Scheduled
+    let tr = workflow_task_on_event(m, .WorkflowTaskStarted(wft_started_dat(401i64, 9i64)))
+    let .Ok(started) = tr else { assert false }
+    m.state = started.next
+    // The started transition triggers the workflow-task started event.
+    assert started.commands.len() == 1u64
+    assert started.commands[0] is .WFTaskStartedTrigger { .. }
+    let tr2 = workflow_task_on_event(m, .WorkflowTaskFailed(wft_reset_failed("new-run")))
+    let .Ok(failed) = tr2 else { assert false }
+    assert failed.next is .Failed
+    assert failed.commands.len() == 1u64
+    if failed.commands[0] is .RunIdOnWorkflowResetUpdate { run_id } {
+        assert run_id == "new-run"
+    } else {
+        assert false
+    }
+}
+
+test "workflow_task_machine_fail_before_started_needs_pause_cause" {
+    // Their `Scheduled::on_workflow_task_failed` fatals unless the cause is
+    // `WorkflowPauseRequestedBeforeTaskStarted`.
+    let m = workflow_task_machine_new(1i64)
+    m.state = .Scheduled
+    let other = WFTFailedDat { new_run_id: .None, cause: .Some(.UnhandledCommand) }
+    let out = workflow_task_on_event(m, .WorkflowTaskFailed(other))
+    assert out is .Err(_)
+    // The pause cause is accepted.
+    let pause = workflow_task_on_event(m, .WorkflowTaskFailed(wft_pause_failed()))
+    assert pause is .Ok(_)
+}
+
+// ---------------------------------------------------------------------------------------------
+// CompleteWorkflowMachine / FailWorkflowMachine — 3 / 3 / 3 each
+// ---------------------------------------------------------------------------------------------
+
+test "complete_workflow_machine_transition_coverage" {
+    let observed: std.Vec<CoveredTransition> = []
+    let m = CompleteWorkflowMachine {
+        state: .Created { attribs: coresdk.workflow_commands.CompleteWorkflowExecution {} },
+    }
+    complete_apply(mut m, .Schedule, mut observed)
+    assert m.state is .CompleteWorkflowCommandCreated
+    complete_apply(mut m, .CommandCompleteWorkflowExecution, mut observed)
+    assert m.state is .CompleteWorkflowCommandCreated
+    complete_apply(mut m, .WorkflowExecutionCompleted, mut observed)
+    assert m.state is .CompleteWorkflowCommandRecorded
+    assert complete_workflow_machine_is_final_state(m)
+
+    let i: u64 = 0
+    while i < COMPLETE_WF_TRANSITIONS.len() {
+        let row = COMPLETE_WF_TRANSITIONS[i]
+        assert ct_has(observed, row.from_state, row.to_state, row.event)
+        i += 1
+    }
+    let j: u64 = 0
+    while j < observed.len() {
+        let o = observed[j]
+        assert ct_has(COMPLETE_WF_TRANSITIONS, o.from_state, o.to_state, o.event)
+        j += 1
+    }
+}
+
+test "fail_workflow_machine_transition_coverage" {
+    let observed: std.Vec<CoveredTransition> = []
+    let m = FailWorkflowMachine {
+        state: .Created { attribs: coresdk.workflow_commands.FailWorkflowExecution {} },
+    }
+    fail_apply(mut m, .Schedule, mut observed)
+    assert m.state is .FailWorkflowCommandCreated
+    fail_apply(mut m, .CommandFailWorkflowExecution, mut observed)
+    assert m.state is .FailWorkflowCommandCreated
+    fail_apply(mut m, .WorkflowExecutionFailed, mut observed)
+    assert m.state is .FailWorkflowCommandRecorded
+    assert fail_workflow_machine_is_final_state(m)
+
+    let i: u64 = 0
+    while i < FAIL_WF_TRANSITIONS.len() {
+        let row = FAIL_WF_TRANSITIONS[i]
+        assert ct_has(observed, row.from_state, row.to_state, row.event)
+        i += 1
+    }
+    let j: u64 = 0
+    while j < observed.len() {
+        let o = observed[j]
+        assert ct_has(FAIL_WF_TRANSITIONS, o.from_state, o.to_state, o.event)
+        j += 1
+    }
+}
+
+test "complete_workflow_constructor_extracts_the_command" {
+    // Their `complete_workflow(attribs)` fires `Schedule` once and returns the machine with its
+    // first command's attributes — `CompleteWorkflowExecutionCommandAttributes { result }`.
+    let payload = temporal.api.common.v1.Payload { data: std.bytes.of_str("\"done\"") }
+    let nmc = complete_workflow(
+        coresdk.workflow_commands.CompleteWorkflowExecution { result: .Some(payload) },
+    )
+    assert nmc.machine is .CompleteWorkflow { .. }
+    if nmc.command is .CompleteWorkflowExecutionCommandAttributes(attrs) {
+        if attrs.result is .Some(p) {
+            assert p.payloads.len() == 1u64
+        } else {
+            assert false
+        }
+    } else {
+        assert false
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// TimerMachine — 7 states / 7 events / 11 transitions
+// ---------------------------------------------------------------------------------------------
+
+fn start_timer_dat(seq: u32) -> coresdk.workflow_commands.StartTimer {
+    coresdk.workflow_commands.StartTimer {
+        seq: seq,
+        start_to_fire_timeout: .Some(google.protobuf.Duration { seconds: 1, nanos: 0 }),
+    }
+}
+
+fn timer_fired_dat(started_event_id: i64, move timer_id: str) -> temporal.api.history.v1.TimerFiredEventAttributes {
+    temporal.api.history.v1.TimerFiredEventAttributes {
+        started_event_id: started_event_id,
+        timer_id: timer_id,
+    }
+}
+
+fn timer_apply(
+    mut machine: TimerMachine,
+    ev: TimerEvent,
+    mut observed: std.Vec<CoveredTransition>,
+) -> () {
+    let from_name = timer_state_name(machine.state)
+    let event_name = timer_event_name(ev)
+    let tr = timer_on_event(mut machine, ev)
+    if tr is .Ok(t) {
+        let to_name = timer_state_name(t.next)
+        machine.state = t.next
+        observed.push(covered_transition(from_name, to_name, event_name))
+    }
+}
+
+test "timer_machine_transition_coverage" {
+    let observed: std.Vec<CoveredTransition> = []
+
+    // A: schedule → start command → recorded → cancel command → sent → canceled → ignored cancel.
+    let m = timer_new(start_timer_dat(1u32), empty_annotations())
+    timer_apply(mut m, .Schedule, mut observed)
+    assert m.state is .StartCommandCreated
+    timer_apply(mut m, .CommandStartTimer, mut observed)
+    assert m.state is .StartCommandCreated
+    timer_apply(mut m, .TimerStarted(7i64), mut observed)
+    assert m.state is .StartCommandRecorded
+    timer_apply(mut m, .Cancel, mut observed)
+    assert m.state is .CancelTimerCommandCreated
+    timer_apply(mut m, .Cancel, mut observed)
+    assert m.state is .CancelTimerCommandCreated
+    timer_apply(mut m, .CommandCancelTimer, mut observed)
+    assert m.state is .CancelTimerCommandSent
+    timer_apply(mut m, .TimerCanceled, mut observed)
+    assert m.state is .Canceled
+    timer_apply(mut m, .Cancel, mut observed)
+    assert m.state is .Canceled
+
+    // B: the fired leg — a matching `TimerFired` fires (a `Complete` command) and `Cancel` is
+    // ignored afterwards.
+    let m2 = timer_new(start_timer_dat(2u32), empty_annotations())
+    timer_apply(mut m2, .Schedule, mut observed)
+    timer_apply(mut m2, .TimerStarted(8i64), mut observed)
+    assert m2.state is .StartCommandRecorded
+    let fired = timer_on_event(mut m2, .TimerFired(timer_fired_dat(8i64, "2")))
+    let .Ok(ft) = fired else { assert false }
+    assert ft.commands.len() == 1u64
+    assert ft.commands[0] is .Complete
+    assert ft.next is .Fired
+    timer_apply(mut m2, .TimerFired(timer_fired_dat(8i64, "2")), mut observed)
+    assert m2.state is .Fired
+    timer_apply(mut m2, .Cancel, mut observed)
+    assert m2.state is .Fired
+
+    // A mismatched timer id is a nondeterminism and leaves the state alone (their
+    // `on_timer_fired`'s `Err`).
+    let m3 = timer_new(start_timer_dat(3u32), empty_annotations())
+    timer_apply(mut m3, .Schedule, mut observed)
+    timer_apply(mut m3, .TimerStarted(9i64), mut observed)
+    let bad = timer_on_event(mut m3, .TimerFired(timer_fired_dat(9i64, "99")))
+    assert bad is .Err(_)
+    assert m3.state is .StartCommandRecorded
+
+    // C: cancel before sent — SCC → Canceled, and the flag the orchestrator's queues drop on.
+    let m4 = timer_new(start_timer_dat(4u32), empty_annotations())
+    timer_apply(mut m4, .Schedule, mut observed)
+    timer_apply(mut m4, .Cancel, mut observed)
+    assert m4.state is .Canceled
+    assert m4.shared.cancelled_before_sent == true
+    assert timer_was_cancelled_before_sent(m4)
+
+    // Every table row was exercised, and nothing extra was observed.
+    let i: u64 = 0
+    while i < TIMER_TRANSITIONS.len() {
+        let row = TIMER_TRANSITIONS[i]
+        assert ct_has(observed, row.from_state, row.to_state, row.event)
+        i += 1
+    }
+    let j: u64 = 0
+    while j < observed.len() {
+        let o = observed[j]
+        assert ct_has(TIMER_TRANSITIONS, o.from_state, o.to_state, o.event)
+        j += 1
+    }
+}
+
+test "cancels_ignored_terminal" {
+    // Their `TimerMachine::cancel`'s unit test: in `Canceled` / `Fired`, a cancel produces no
+    // commands and leaves the state alone.
+    let m = timer_new(start_timer_dat(1u32), empty_annotations())
+    m.state = .Canceled
+    let .Ok(cs) = timer_machine_cancel(mut m, empty_annotations()) else { assert false }
+    assert cs.len() == 0u64
+    assert m.state is .Canceled
+
+    let m2 = timer_new(start_timer_dat(2u32), empty_annotations())
+    m2.state = .Fired
+    let .Ok(cs2) = timer_machine_cancel(mut m2, empty_annotations()) else { assert false }
+    assert cs2.len() == 0u64
+    assert m2.state is .Fired
+}
+
+test "timer_new_scheduled_extracts_the_command" {
+    // Their `new_timer(attribs, annotations)`: build in `Created`, fire `Schedule`, and return
+    // the machine (now in `StartCommandCreated`) with its first command's attributes —
+    // `StartTimerCommandAttributes { timer_id: seq.to_string(), start_to_fire_timeout }`.
+    let nmc = timer_new_scheduled(start_timer_dat(7u32), empty_annotations())
+    assert nmc.machine is .Timer { .. }
+    if nmc.command is .StartTimerCommandAttributes(attrs) {
+        assert attrs.timer_id == "7"
+        assert attrs.start_to_fire_timeout is .Some(_)
+    } else {
+        assert false
+    }
+    if nmc.machine is .Timer { machine: tm } {
+        assert tm.state is .StartCommandCreated
+        assert tm.shared.cancelled_before_sent == false
+        assert timer_machine_is_final_state(tm) == false
+    } else {
+        assert false
+    }
+}
+
+test "timer_cancel_issues_the_cancel_command" {
+    // Their `TimerMachine::cancel` from `StartCommandRecorded`: an `IssueCancelCmd` response
+    // becomes an `IssueNewCommand` server command, and the machine moves to
+    // `CancelTimerCommandCreated` (the cancel did *not* beat the send).
+    let m = timer_new(start_timer_dat(6u32), empty_annotations())
+    m.state = .StartCommandRecorded
+    let .Ok(resps) = timer_machine_cancel(mut m, empty_annotations()) else { assert false }
+    assert resps.len() == 1u64
+    assert m.state is .CancelTimerCommandCreated
+    assert m.shared.cancelled_before_sent == false
+    if resps[0] is .IssueNewCommand { command } {
+        assert command.command_type is .CancelTimer
+        if command.attributes is .Some(.CancelTimerCommandAttributes(attrs)) {
+            assert attrs.timer_id == "6"
+        } else {
+            assert false
+        }
+    } else {
+        assert false
+    }
+}
+
+test "timer_adapt_complete_fires_the_job" {
+    // Their `adapt_response`: `Complete` → a `FireTimer` lang job seeded with the machine's seq;
+    // `IssueCancelCmd` → an `IssueNewCommand` with the machine's annotations.
+    let m = timer_new(start_timer_dat(5u32), empty_annotations())
+    m.state = .StartCommandRecorded
+    let .Ok(resps) = adapt_timer_command(.Complete, m) else { assert false }
+    assert resps.len() == 1u64
+    if resps[0] is .PushWFJob { job } {
+        // `OutgoingJob.variant` is the bare job variant (the orchestrator adds the `Option`).
+        if job.variant is .FireTimer(ft) {
+            assert ft.seq == 5u32
+        } else {
+            assert false
+        }
+    } else {
+        assert false
+    }
+    let .Ok(resps2) = adapt_timer_command(
+        .IssueCancelCmd { attrs: timer_cancel_command_attributes(coresdk.workflow_commands.CancelTimer { seq: 5u32 }) },
+        m,
+    ) else { assert false }
+    assert resps2.len() == 1u64
+    if resps2[0] is .IssueNewCommand { command } {
+        assert command.command_type is .CancelTimer
+    } else {
+        assert false
+    }
+}
+
+test "timer_event_conversions" {
+    // Their `TryFrom<HistEventData>` / `TryFrom<CommandType>`.
+    let started = timer_event_from_history(HistEventData {
+        event: temporal.api.history.v1.HistoryEvent { event_id: 4i64, event_type: .TimerStarted },
+        replaying: false,
+        current_task_is_last_in_history: false,
+    })
+    let .Ok(.TimerStarted(id)) = started else { assert false }
+    assert id == 4i64
+
+    // A `TimerFired` without its attributes is fatal; any other event is a nondeterminism.
+    let bare = timer_event_from_history(HistEventData {
+        event: temporal.api.history.v1.HistoryEvent { event_id: 5i64, event_type: .TimerFired },
+        replaying: false,
+        current_task_is_last_in_history: false,
+    })
+    assert bare is .Err(_)
+    let other = timer_event_from_history(HistEventData {
+        event: temporal.api.history.v1.HistoryEvent { event_id: 6i64, event_type: .MarkerRecorded },
+        replaying: false,
+        current_task_is_last_in_history: false,
+    })
+    assert other is .Err(_)
+
+    let st = timer_event_from_command(.StartTimer)
+    let .Ok(ev) = st else { assert false }
+    assert ev is .CommandStartTimer
+    let ct = timer_event_from_command(.CancelTimer)
+    let .Ok(ev2) = ct else { assert false }
+    assert ev2 is .CommandCancelTimer
+    let bad = timer_event_from_command(.CompleteWorkflowExecution)
+    assert bad is .Err(())
+}
+
+test "annotations_override_with_inherits_unset_fields" {
+    // Their `CommandAnnotations::override_with`: anything the cancellation set explicitly wins;
+    // anything it left out is inherited from the command being cancelled.
+    let s1 = temporal.api.common.v1.Payload { data: std.bytes.of_str("\"s1\"") }
+    let d2 = temporal.api.common.v1.Payload { data: std.bytes.of_str("\"d2\"") }
+    let a = CommandAnnotations {
+        metadata: .Some(temporal.api.sdk.v1.UserMetadata { summary: .Some(s1), details: .None }),
+        event_group_markers: [],
+    }
+    let override = CommandAnnotations {
+        metadata: .Some(temporal.api.sdk.v1.UserMetadata { summary: .None, details: .Some(d2) }),
+        event_group_markers: [],
+    }
+    annotations_override_with(mut a, override)
+    if a.metadata is .Some(meta) {
+        // The summary is inherited (the override left it out); the details are the override's.
+        if meta.summary is .Some(s) {
+            assert s.data == std.bytes.of_str("\"s1\"")
+        } else {
+            assert false
+        }
+        if meta.details is .Some(d) {
+            assert d.data == std.bytes.of_str("\"d2\"")
+        } else {
+            assert false
+        }
+    } else {
+        assert false
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// ActivityMachine — 12 states / 12 events / 29 transitions
+// ---------------------------------------------------------------------------------------------
+
+fn schedule_activity_dat(seq: u32) -> coresdk.workflow_commands.ScheduleActivity {
+    coresdk.workflow_commands.ScheduleActivity {
+        seq: seq,
+        activity_id: "fake_activity",
+        activity_type: DEFAULT_ACTIVITY_TYPE,
+        start_to_close_timeout: .Some(google.protobuf.Duration { seconds: 10, nanos: 0 }),
+    }
+}
+
+fn act_scheduled_dat(
+    event_id: i64,
+    move act_id: str,
+    move act_type: str,
+    last_task_in_history: bool,
+) -> ActTaskScheduledData {
+    ActTaskScheduledData {
+        event_id: event_id,
+        act_type: act_type,
+        act_id: act_id,
+        last_task_in_history: last_task_in_history,
+    }
+}
+
+fn act_completed_dat() -> temporal.api.history.v1.ActivityTaskCompletedEventAttributes {
+    temporal.api.history.v1.ActivityTaskCompletedEventAttributes {
+        result: .Some(temporal.api.common.v1.Payloads { payloads: [temporal.api.common.v1.Payload {}] }),
+    }
+}
+
+fn act_failed_dat(
+    scheduled_event_id: i64,
+    started_event_id: i64,
+) -> temporal.api.history.v1.ActivityTaskFailedEventAttributes {
+    temporal.api.history.v1.ActivityTaskFailedEventAttributes {
+        scheduled_event_id: scheduled_event_id,
+        started_event_id: started_event_id,
+    }
+}
+
+fn act_timed_out_dat(
+    scheduled_event_id: i64,
+    started_event_id: i64,
+) -> temporal.api.history.v1.ActivityTaskTimedOutEventAttributes {
+    temporal.api.history.v1.ActivityTaskTimedOutEventAttributes {
+        scheduled_event_id: scheduled_event_id,
+        started_event_id: started_event_id,
+    }
+}
+
+fn act_canceled_dat(
+    scheduled_event_id: i64,
+    started_event_id: i64,
+) -> temporal.api.history.v1.ActivityTaskCanceledEventAttributes {
+    temporal.api.history.v1.ActivityTaskCanceledEventAttributes {
+        scheduled_event_id: scheduled_event_id,
+        started_event_id: started_event_id,
+    }
+}
+
+/// A default (TryCancel) activity machine — their unit tests' `InternalFlags::default()`.
+fn activity_test_machine(seq: u32) -> ActivityMachine {
+    activity_new(schedule_activity_dat(seq), InternalFlags.new(.None, "blood", "0.0.0"), empty_annotations())
+}
+
+/// An Abandon-type activity machine.
+fn activity_abandon_machine(seq: u32) -> ActivityMachine {
+    let attrs = schedule_activity_dat(seq)
+    attrs.cancellation_type = .Abandon
+    activity_new(attrs, InternalFlags.new(.None, "blood", "0.0.0"), empty_annotations())
+}
+
+/// A WaitCancellationCompleted-type activity machine.
+fn activity_wait_cc_machine(seq: u32) -> ActivityMachine {
+    let attrs = schedule_activity_dat(seq)
+    attrs.cancellation_type = .WaitCancellationCompleted
+    activity_new(attrs, InternalFlags.new(.None, "blood", "0.0.0"), empty_annotations())
+}
+
+/// An activity machine whose id/type determinism check is on: a server that supports SDK metadata
+/// adopts `IdAndTypeDeterminismChecks` when the scheduled event is the last in history (their
+/// `try_use(..., last_task_in_history)`), so the check runs.
+fn activity_checked_machine(seq: u32) -> ActivityMachine {
+    let caps = temporal.api.workflowservice.v1.GetSystemInfoResponse_Capabilities { sdk_metadata: true }
+    activity_new(
+        schedule_activity_dat(seq),
+        InternalFlags.new(.Some(caps), "blood", "0.0.0"),
+        empty_annotations(),
+    )
+}
+
+fn activity_apply(
+    mut machine: ActivityMachine,
+    ev: ActivityEvent,
+    mut observed: std.Vec<CoveredTransition>,
+) -> () {
+    let from_name = activity_state_name(machine.state)
+    let event_name = activity_event_name(ev)
+    let tr = activity_on_event(mut machine, ev)
+    if tr is .Ok(t) {
+        let to_name = activity_state_name(t.next)
+        machine.state = t.next
+        observed.push(covered_transition(from_name, to_name, event_name))
+    }
+}
+
+test "activity_machine_transition_coverage" {
+    let observed: std.Vec<CoveredTransition> = []
+
+    // A: schedule → command → scheduled event → cancel command → cancel requested → canceled.
+    let m = activity_test_machine(1u32)
+    activity_apply(mut m, .Schedule, mut observed)
+    assert m.state is .ScheduleCommandCreated
+    activity_apply(mut m, .CommandScheduleActivityTask, mut observed)
+    assert m.state is .ScheduleCommandCreated
+    activity_apply(mut m, .ActivityTaskScheduled(act_scheduled_dat(5i64, "fake_activity", DEFAULT_ACTIVITY_TYPE.clone(), false)), mut observed)
+    assert m.state is .ScheduledEventRecorded
+    assert m.shared.scheduled_event_id == 5i64
+    activity_apply(mut m, .Cancel, mut observed)
+    assert m.state is .ScheduledActivityCancelCommandCreated
+    activity_apply(mut m, .CommandRequestCancelActivityTask, mut observed)
+    assert m.state is .ScheduledActivityCancelCommandCreated
+    activity_apply(mut m, .ActivityTaskCancelRequested, mut observed)
+    assert m.state is .ScheduledActivityCancelEventRecorded
+    activity_apply(mut m, .ActivityTaskCanceled(act_canceled_dat(5i64, 6i64)), mut observed)
+    assert m.state is .Canceled
+
+    // B: the happy leg — started → completed.
+    let m2 = activity_test_machine(2u32)
+    activity_apply(mut m2, .Schedule, mut observed)
+    activity_apply(mut m2, .ActivityTaskScheduled(act_scheduled_dat(5i64, "fake_activity", DEFAULT_ACTIVITY_TYPE.clone(), false)), mut observed)
+    activity_apply(mut m2, .ActivityTaskStarted(6i64), mut observed)
+    assert m2.state is .Started
+    assert m2.shared.started_event_id == 6i64
+    activity_apply(mut m2, .ActivityTaskCompleted(act_completed_dat()), mut observed)
+    assert m2.state is .Completed
+
+    // C: started → failed.
+    let m3 = activity_test_machine(3u32)
+    activity_apply(mut m3, .Schedule, mut observed)
+    activity_apply(mut m3, .ActivityTaskScheduled(act_scheduled_dat(5i64, "fake_activity", DEFAULT_ACTIVITY_TYPE.clone(), false)), mut observed)
+    activity_apply(mut m3, .ActivityTaskStarted(6i64), mut observed)
+    activity_apply(mut m3, .ActivityTaskFailed(act_failed_dat(5i64, 6i64)), mut observed)
+    assert m3.state is .Failed
+
+    // D: the started-cancel ladder → completed.
+    let m4 = activity_test_machine(4u32)
+    activity_apply(mut m4, .Schedule, mut observed)
+    activity_apply(mut m4, .ActivityTaskScheduled(act_scheduled_dat(5i64, "fake_activity", DEFAULT_ACTIVITY_TYPE.clone(), false)), mut observed)
+    activity_apply(mut m4, .ActivityTaskStarted(6i64), mut observed)
+    activity_apply(mut m4, .Cancel, mut observed)
+    assert m4.state is .StartedActivityCancelCommandCreated
+    activity_apply(mut m4, .CommandRequestCancelActivityTask, mut observed)
+    assert m4.state is .StartedActivityCancelCommandCreated
+    activity_apply(mut m4, .ActivityTaskCancelRequested, mut observed)
+    assert m4.state is .StartedActivityCancelEventRecorded
+    activity_apply(mut m4, .ActivityTaskCompleted(act_completed_dat()), mut observed)
+    assert m4.state is .Completed
+
+    // E: the same ladder → failed; E2: → canceled (the task canceled after the cancel landed).
+    let m5 = activity_test_machine(5u32)
+    activity_apply(mut m5, .Schedule, mut observed)
+    activity_apply(mut m5, .ActivityTaskScheduled(act_scheduled_dat(5i64, "fake_activity", DEFAULT_ACTIVITY_TYPE.clone(), false)), mut observed)
+    activity_apply(mut m5, .ActivityTaskStarted(6i64), mut observed)
+    activity_apply(mut m5, .Cancel, mut observed)
+    activity_apply(mut m5, .CommandRequestCancelActivityTask, mut observed)
+    activity_apply(mut m5, .ActivityTaskCancelRequested, mut observed)
+    activity_apply(mut m5, .ActivityTaskFailed(act_failed_dat(5i64, 6i64)), mut observed)
+    assert m5.state is .Failed
+
+    let m5b = activity_test_machine(15u32)
+    activity_apply(mut m5b, .Schedule, mut observed)
+    activity_apply(mut m5b, .ActivityTaskScheduled(act_scheduled_dat(5i64, "fake_activity", DEFAULT_ACTIVITY_TYPE.clone(), false)), mut observed)
+    activity_apply(mut m5b, .ActivityTaskStarted(6i64), mut observed)
+    activity_apply(mut m5b, .Cancel, mut observed)
+    activity_apply(mut m5b, .CommandRequestCancelActivityTask, mut observed)
+    activity_apply(mut m5b, .ActivityTaskCancelRequested, mut observed)
+    activity_apply(mut m5b, .ActivityTaskCanceled(act_canceled_dat(5i64, 6i64)), mut observed)
+    assert m5b.state is .Canceled
+
+    // F: a scheduled activity that starts *after* the cancel was requested (SACER → SACEr), then
+    // times out; F2: the direct SACER → TimedOut timeout leg (no start in between).
+    let m6 = activity_test_machine(6u32)
+    activity_apply(mut m6, .Schedule, mut observed)
+    activity_apply(mut m6, .ActivityTaskScheduled(act_scheduled_dat(5i64, "fake_activity", DEFAULT_ACTIVITY_TYPE.clone(), false)), mut observed)
+    activity_apply(mut m6, .Cancel, mut observed)
+    assert m6.state is .ScheduledActivityCancelCommandCreated
+    activity_apply(mut m6, .ActivityTaskCancelRequested, mut observed)
+    assert m6.state is .ScheduledActivityCancelEventRecorded
+    activity_apply(mut m6, .ActivityTaskStarted(7i64), mut observed)
+    assert m6.state is .StartedActivityCancelEventRecorded
+    activity_apply(mut m6, .ActivityTaskTimedOut(act_timed_out_dat(5i64, 7i64)), mut observed)
+    assert m6.state is .TimedOut
+
+    let m6b = activity_test_machine(21u32)
+    activity_apply(mut m6b, .Schedule, mut observed)
+    activity_apply(mut m6b, .ActivityTaskScheduled(act_scheduled_dat(5i64, "fake_activity", DEFAULT_ACTIVITY_TYPE.clone(), false)), mut observed)
+    activity_apply(mut m6b, .Cancel, mut observed)
+    activity_apply(mut m6b, .ActivityTaskCancelRequested, mut observed)
+    assert m6b.state is .ScheduledActivityCancelEventRecorded
+    activity_apply(mut m6b, .ActivityTaskTimedOut(act_timed_out_dat(5i64, 0i64)), mut observed)
+    assert m6b.state is .TimedOut
+
+    // G: timeouts from every reachable state.
+    let m7 = activity_test_machine(7u32)
+    activity_apply(mut m7, .Schedule, mut observed)
+    activity_apply(mut m7, .ActivityTaskScheduled(act_scheduled_dat(5i64, "fake_activity", DEFAULT_ACTIVITY_TYPE.clone(), false)), mut observed)
+    activity_apply(mut m7, .ActivityTaskTimedOut(act_timed_out_dat(5i64, 0i64)), mut observed)
+    assert m7.state is .TimedOut
+
+    let m8 = activity_test_machine(8u32)
+    activity_apply(mut m8, .Schedule, mut observed)
+    activity_apply(mut m8, .ActivityTaskScheduled(act_scheduled_dat(5i64, "fake_activity", DEFAULT_ACTIVITY_TYPE.clone(), false)), mut observed)
+    activity_apply(mut m8, .ActivityTaskStarted(6i64), mut observed)
+    activity_apply(mut m8, .ActivityTaskTimedOut(act_timed_out_dat(5i64, 6i64)), mut observed)
+    assert m8.state is .TimedOut
+
+    let m9 = activity_test_machine(9u32)
+    activity_apply(mut m9, .Schedule, mut observed)
+    activity_apply(mut m9, .ActivityTaskScheduled(act_scheduled_dat(5i64, "fake_activity", DEFAULT_ACTIVITY_TYPE.clone(), false)), mut observed)
+    activity_apply(mut m9, .ActivityTaskStarted(6i64), mut observed)
+    activity_apply(mut m9, .Cancel, mut observed)
+    activity_apply(mut m9, .CommandRequestCancelActivityTask, mut observed)
+    activity_apply(mut m9, .ActivityTaskCancelRequested, mut observed)
+    activity_apply(mut m9, .ActivityTaskTimedOut(act_timed_out_dat(5i64, 6i64)), mut observed)
+    assert m9.state is .TimedOut
+
+    // H: cancels that beat the send — SCC → Canceled, and the flag the orchestrator's queues
+    // drop on (Cancel and Abandon alike).
+    let m10 = activity_test_machine(10u32)
+    activity_apply(mut m10, .Schedule, mut observed)
+    activity_apply(mut m10, .Cancel, mut observed)
+    assert m10.state is .Canceled
+    assert m10.shared.cancelled_before_sent == true
+    assert activity_was_cancelled_before_sent(m10)
+
+    let m11 = activity_test_machine(11u32)
+    activity_apply(mut m11, .Schedule, mut observed)
+    activity_apply(mut m11, .Abandon, mut observed)
+    assert m11.state is .Canceled
+    assert m11.shared.cancelled_before_sent == true
+
+    // I: abandons after the send — SER / Started → Canceled (no before-sent flag: the command
+    // was already sent).
+    let m12 = activity_test_machine(12u32)
+    activity_apply(mut m12, .Schedule, mut observed)
+    activity_apply(mut m12, .ActivityTaskScheduled(act_scheduled_dat(5i64, "fake_activity", DEFAULT_ACTIVITY_TYPE.clone(), false)), mut observed)
+    activity_apply(mut m12, .Abandon, mut observed)
+    assert m12.state is .Canceled
+    assert m12.shared.cancelled_before_sent == false
+
+    let m13 = activity_test_machine(13u32)
+    activity_apply(mut m13, .Schedule, mut observed)
+    activity_apply(mut m13, .ActivityTaskScheduled(act_scheduled_dat(5i64, "fake_activity", DEFAULT_ACTIVITY_TYPE.clone(), false)), mut observed)
+    activity_apply(mut m13, .ActivityTaskStarted(6i64), mut observed)
+    activity_apply(mut m13, .Abandon, mut observed)
+    assert m13.state is .Canceled
+
+    // J: late events on an Abandon machine in `Canceled` — ignored (the server keeps running
+    // abandoned activities).
+    let m14 = activity_abandon_machine(14u32)
+    activity_apply(mut m14, .Schedule, mut observed)
+    activity_apply(mut m14, .Abandon, mut observed)
+    assert m14.state is .Canceled
+    activity_apply(mut m14, .ActivityTaskStarted(6i64), mut observed)
+    assert m14.state is .Canceled
+    activity_apply(mut m14, .ActivityTaskCompleted(act_completed_dat()), mut observed)
+    assert m14.state is .Canceled
+    activity_apply(mut m14, .ActivityTaskFailed(act_failed_dat(5i64, 6i64)), mut observed)
+    assert m14.state is .Canceled
+    activity_apply(mut m14, .ActivityTaskTimedOut(act_timed_out_dat(5i64, 6i64)), mut observed)
+    assert m14.state is .Canceled
+
+    // The id/type determinism check (their `on_activity_task_scheduled`'s gated Err legs): with
+    // the flag on, a mismatched id or type is a nondeterminism and leaves the state alone; a
+    // matching pair records the scheduled event id.
+    let m15 = activity_checked_machine(16u32)
+    activity_apply(mut m15, .Schedule, mut observed)
+    let bad_id = activity_on_event(mut m15, .ActivityTaskScheduled(act_scheduled_dat(5i64, "other_id", DEFAULT_ACTIVITY_TYPE.clone(), true)))
+    assert bad_id is .Err(_)
+    assert m15.state is .ScheduleCommandCreated
+    let bad_type = activity_on_event(mut m15, .ActivityTaskScheduled(act_scheduled_dat(5i64, "fake_activity", "other_type", true)))
+    assert bad_type is .Err(_)
+    assert m15.state is .ScheduleCommandCreated
+    let ok = activity_on_event(mut m15, .ActivityTaskScheduled(act_scheduled_dat(5i64, "fake_activity", DEFAULT_ACTIVITY_TYPE.clone(), true)))
+    assert ok is .Ok(_)
+    m15.state = .ScheduledEventRecorded
+
+    // Every table row was exercised, and nothing extra was observed.
+    let i: u64 = 0
+    while i < ACTIVITY_TRANSITIONS.len() {
+        let row = ACTIVITY_TRANSITIONS[i]
+        assert ct_has(observed, row.from_state, row.to_state, row.event)
+        i += 1
+    }
+    let j: u64 = 0
+    while j < observed.len() {
+        let o = observed[j]
+        assert ct_has(ACTIVITY_TRANSITIONS, o.from_state, o.to_state, o.event)
+        j += 1
+    }
+}
+
+test "activity_cancels_ignored_terminal" {
+    // Their `ActivityMachine::cancel`'s unit test `cancels_ignored_terminal` (the timer's ports
+    // under that name above): in the resolved states a cancel produces no commands and leaves the
+    // state alone. (Theirs loops the four states; Blood's arena-less machine makes one per state
+    // the plain way.)
+    let m = activity_test_machine(1u32)
+    m.state = .Canceled
+    let .Ok(cs) = activity_machine_cancel(mut m, empty_annotations()) else { assert false }
+    assert cs.len() == 0u64
+    assert m.state is .Canceled
+
+    let m2 = activity_test_machine(2u32)
+    m2.state = .Failed
+    let .Ok(cs2) = activity_machine_cancel(mut m2, empty_annotations()) else { assert false }
+    assert cs2.len() == 0u64
+    assert m2.state is .Failed
+
+    let m3 = activity_test_machine(3u32)
+    m3.state = .TimedOut
+    let .Ok(cs3) = activity_machine_cancel(mut m3, empty_annotations()) else { assert false }
+    assert cs3.len() == 0u64
+    assert m3.state is .TimedOut
+
+    let m4 = activity_test_machine(4u32)
+    m4.state = .Completed
+    let .Ok(cs4) = activity_machine_cancel(mut m4, empty_annotations()) else { assert false }
+    assert cs4.len() == 0u64
+    assert m4.state is .Completed
+}
+
+test "cancel_in_schedule_command_created_for_abandon" {
+    // Their unit test: an Abandon machine cancelled before the send still notifies lang (the
+    // cancellation `ResolveActivity` job) even though the server is never told.
+    let attrs = schedule_activity_dat(1u32)
+    attrs.cancellation_type = .Abandon
+    let nmc = activity_new_scheduled(
+        attrs,
+        InternalFlags.new(.None, "blood", "0.0.0"),
+        true,
+        empty_annotations(),
+    )
+    assert nmc.machine is .Activity { .. }
+    if nmc.command is .ScheduleActivityTaskCommandAttributes(attrs) {
+        assert attrs.activity_id == "fake_activity"
+        if attrs.activity_type is .Some(at) {
+            assert at.name == DEFAULT_ACTIVITY_TYPE
+        } else {
+            assert false
+        }
+    } else {
+        assert false
+    }
+    let .Activity { machine: am } = nmc.machine else { assert false }
+    let .Ok(cmds) = activity_machine_cancel(mut am, empty_annotations()) else { assert false }
+    // We should always be notifying lang that the activity got cancelled, even if it's abandoned
+    // and we aren't telling the server.
+    assert cmds.len() == 1u64
+    if cmds[0] is .PushWFJob { job } {
+        if job.variant is .ResolveActivity(ra) {
+            assert ra.seq == 1u32
+            if ra.result is .Some(res) {
+                if res.status is .Some(st) {
+                    assert st is .Cancelled(_)
+                } else {
+                    assert false
+                }
+            } else {
+                assert false
+            }
+        } else {
+            assert false
+        }
+    } else {
+        assert false
+    }
+    assert am.state is .Canceled
+    assert am.shared.cancelled_before_sent == true
+}
+
+test "late_events_after_cancellation" {
+    // Their rstest `late_events_after_cancellation`: abandoned activities keep running on the
+    // server, so any outcome may still be recorded after cancellation (ignored); other
+    // cancellation types only reach `Canceled` once the server has nothing more to report, so a
+    // late outcome means history doesn't match the workflow.
+    let events: std.Vec<ActivityEvent> = [
+        .ActivityTaskStarted(6i64),
+        .ActivityTaskCompleted(act_completed_dat()),
+        .ActivityTaskFailed(act_failed_dat(5i64, 6i64)),
+        .ActivityTaskTimedOut(act_timed_out_dat(5i64, 6i64)),
+    ]
+    let types: std.Vec<coresdk.workflow_commands.ActivityCancellationType> = [
+        .Abandon,
+        .TryCancel,
+        .WaitCancellationCompleted,
+    ]
+    // Their rstest's case enumeration: 3 cancellation types × 4 late events.
+    assert types.len() == 3u64
+    assert events.len() == 4u64
+    let ti: u64 = 0
+    while ti < types.len() {
+        let ct = types[ti]
+        let attrs = schedule_activity_dat(20u32)
+        attrs.cancellation_type = ct
+        let m = activity_new(attrs, InternalFlags.new(.None, "blood", "0.0.0"), empty_annotations())
+        m.state = .Canceled
+        m.shared.scheduled_event_id = 5i64
+        let ei: u64 = 0
+        while ei < events.len() {
+            let ev = events[ei].clone()
+            let res = activity_on_event(mut m, ev)
+            if ct is .Abandon {
+                // Ignored: no commands, state stays `Canceled`.
+                if res is .Ok(t) {
+                    assert t.commands.len() == 0u64
+                    assert t.next is .Canceled
+                    m.state = t.next
+                } else {
+                    assert false
+                }
+            } else {
+                // A late outcome for a non-Abandon machine is a nondeterminism.
+                assert res is .Err(_)
+            }
+            assert m.state is .Canceled
+            ei += 1
+        }
+        ti += 1
+    }
+}
+
+test "activity_new_scheduled_extracts_the_command" {
+    // Their `new_scheduled`: build in `Created`, fire `Schedule`, and return the machine (now in
+    // `ScheduleCommandCreated`) with its first command's attributes — the
+    // `ScheduleActivityTaskCommandAttributes` from `schedule_activity_cmd_to_api`.
+    let nmc = activity_new_scheduled(
+        schedule_activity_dat(7u32),
+        InternalFlags.new(.None, "blood", "0.0.0"),
+        true,
+        empty_annotations(),
+    )
+    assert nmc.machine is .Activity { .. }
+    if nmc.command is .ScheduleActivityTaskCommandAttributes(attrs) {
+        assert attrs.activity_id == "fake_activity"
+        assert attrs.use_workflow_build_id == true
+        assert attrs.request_eager_execution == true
+        if attrs.task_queue is .Some(tq) {
+            assert tq.name == ""
+        } else {
+            assert false
+        }
+    } else {
+        assert false
+    }
+    if nmc.machine is .Activity { machine: am } {
+        assert am.state is .ScheduleCommandCreated
+        assert am.shared.cancelled_before_sent == false
+        assert activity_machine_is_final_state(am) == false
+    } else {
+        assert false
+    }
+}
+
+test "activity_cancel_issues_the_cancel_command" {
+    // Their `ActivityMachine::cancel` from `ScheduledEventRecorded` (a TryCancel machine): a
+    // `RequestCancellation` response becomes an `IssueNewCommand` server command AND an immediate
+    // cancellation `ResolveActivity` job; the machine moves to
+    // `ScheduledActivityCancelCommandCreated` (the cancel did *not* beat the send).
+    let m = activity_test_machine(6u32)
+    let .Ok(tr) = activity_on_event(mut m, .Schedule) else { assert false }
+    m.state = tr.next
+    let .Ok(tr2) = activity_on_event(
+        mut m,
+        .ActivityTaskScheduled(act_scheduled_dat(5i64, "fake_activity", DEFAULT_ACTIVITY_TYPE.clone(), false)),
+    ) else { assert false }
+    m.state = tr2.next
+    let .Ok(resps) = activity_machine_cancel(mut m, empty_annotations()) else { assert false }
+    assert resps.len() == 2u64
+    assert m.state is .ScheduledActivityCancelCommandCreated
+    assert m.shared.cancelled_before_sent == false
+    if resps[0] is .IssueNewCommand { command } {
+        assert command.command_type is .RequestCancelActivityTask
+        if command.attributes is .Some(.RequestCancelActivityTaskCommandAttributes(attrs)) {
+            assert attrs.scheduled_event_id == 5i64
+        } else {
+            assert false
+        }
+    } else {
+        assert false
+    }
+    if resps[1] is .PushWFJob { job } {
+        if job.variant is .ResolveActivity(ra) {
+            assert ra.seq == 6u32
+            assert ra.is_local == false
+        } else {
+            assert false
+        }
+    } else {
+        assert false
+    }
+
+    // A WaitCancellationCompleted machine: the server command only — lang waits for the
+    // `ActivityTaskCanceled` event (their `machine_responses_from_cancel_request`).
+    let m2 = activity_wait_cc_machine(7u32)
+    let .Ok(tr3) = activity_on_event(mut m2, .Schedule) else { assert false }
+    m2.state = tr3.next
+    let .Ok(tr4) = activity_on_event(
+        mut m2,
+        .ActivityTaskScheduled(act_scheduled_dat(5i64, "fake_activity", DEFAULT_ACTIVITY_TYPE.clone(), false)),
+    ) else { assert false }
+    m2.state = tr4.next
+    let .Ok(resps2) = activity_machine_cancel(mut m2, empty_annotations()) else { assert false }
+    assert resps2.len() == 1u64
+    assert m2.state is .ScheduledActivityCancelCommandCreated
+}
+
+test "activity_adapt_complete_fires_the_resolve_job" {
+    // Their `adapt_response`: `Complete(result)` → a `ResolveActivity` job carrying the single
+    // result payload; more than one payload is a fatal (their `TryFrom<Payloads> for Payload`).
+    let m = activity_test_machine(5u32)
+    m.state = .Started
+    let result_payload = temporal.api.common.v1.Payload { data: std.bytes.of_str("\"done\"") }
+    let .Ok(resps) = adapt_activity_command(
+        .Complete(.Some(temporal.api.common.v1.Payloads { payloads: [result_payload] })),
+        m,
+        .None,
+    ) else { assert false }
+    assert resps.len() == 1u64
+    if resps[0] is .PushWFJob { job } {
+        if job.variant is .ResolveActivity(ra) {
+            assert ra.seq == 5u32
+            if ra.result is .Some(res) {
+                if res.status is .Some(.Completed(success)) {
+                    if success.result is .Some(p) {
+                        assert p.data == std.bytes.of_str("\"done\"")
+                    } else {
+                        assert false
+                    }
+                } else {
+                    assert false
+                }
+            } else {
+                assert false
+            }
+        } else {
+            assert false
+        }
+    } else {
+        assert false
+    }
+    // Zero payloads is a `NoPayload` fatal; two are a `MoreThanOnePayload` fatal.
+    // `.None` stays `None` (their `result.map(...)`); zero payloads is a `NoPayload` fatal and
+    // two are a `MoreThanOnePayload` fatal (their `TryFrom<Payloads> for Payload` pops the last).
+    let .Ok(resps2) = adapt_activity_command(.Complete(.None), m, .None) else { assert false }
+    assert resps2.len() == 1u64
+    let .Err(e2) = adapt_activity_command(
+        .Complete(.Some(temporal.api.common.v1.Payloads { payloads: [] })),
+        m,
+        .None,
+    ) else { assert false }
+    assert e2 is .Fatal { .. }
+    let .Err(e3) = adapt_activity_command(
+        .Complete(.Some(temporal.api.common.v1.Payloads {
+            payloads: [temporal.api.common.v1.Payload {}, temporal.api.common.v1.Payload {}],
+        })),
+        m,
+        .None,
+    ) else { assert false }
+    assert e3 is .Fatal { .. }
+}

@@ -1,0 +1,288 @@
+namespace temporalio.core
+
+// The workflow-task state machine: tracks one `WorkflowTask` through scheduled → started →
+// (completed | failed | timed out), and turns the two machine commands into the orchestrator's
+// `TriggerWFTaskStarted` / `UpdateRunIdOnWorkflowReset` responses.
+//
+// Ported from temporalio/sdk-rust
+// `crates/sdk-core/src/worker/workflow/machines/workflow_task_state_machine.rs` @ 5aee6c9 —
+// the `fsm!` block (6 states / 5 events / 7 transitions), `WFTaskMachineCommand`,
+// `SharedState { wf_task_started_event_id }`, the `TryFrom<HistEventData>` /
+// `TryFrom<CommandType>` event conversions, `WFMachinesAdapter::adapt_response`, and the
+// `Scheduled`/`Started` transition helpers (`on_workflow_task_started`,
+// `on_workflow_task_failed`, `on_workflow_task_completed`).
+//
+// Divergences (docs/CLONE-MAP.md, 2026-12-31):
+//
+// * **The `fsm!` block is hand-rolled** (CLONE-MAP §5): a `WorkflowTaskState`/`WorkflowTaskEvent`
+//   enum, one `match (state, event)` in `workflow_task_on_event`, a non-generic
+//   `WFTMachineTransition { commands, next }`, and the `WF_TASK_TRANSITIONS` const table. The
+//   generated `StateMachine`/`OnEventWrapper` impls and the PlantUML visualizer are replaced by the
+//   coverage test in `machines_tests.blood`.
+// * **`SharedState` is a struct field.** Their `shared on_workflow_task_started` reads
+//   `SharedState.wf_task_started_event_id`; here `WorkflowTaskMachine.wf_task_started_event_id` is
+//   a plain field the machine owns.
+// * **`current_time_millis: SystemTime` stays `google.protobuf.Timestamp`** (step-3 divergence), so
+//   their `time.try_into()` fatal ("timestamp was inconvertible") has no counterpart — a proto
+//   timestamp is always usable.
+// * **`WFTFailedDat.cause` is `Option<WorkflowTaskFailedCause>`** as theirs, but the generated proto
+//   already decodes `cause` to the enum, so the `try_from(i32).ok()` collapse is `.Some(a.cause)`
+//   (an `.Unknown(_)` stays `Some`, which the guards treat exactly as their `None`).
+
+/// Their `WorkflowTaskMachine` states. `Started` carries the started event's timestamp + id (their
+/// `Started { current_time_millis, started_event_id }`); the rest are unit states.
+@derive(std.Show)
+pub enum WorkflowTaskState {
+    Created,
+    Scheduled,
+    Started { current_time_millis: google.protobuf.Timestamp, started_event_id: i64 },
+    Completed,
+    Failed,
+    TimedOut,
+}
+
+/// Their `WFTStartedDat` — the `WorkflowTaskStarted` event's payload.
+pub struct WFTStartedDat {
+    pub current_time_millis: google.protobuf.Timestamp,
+    pub started_event_id: i64,
+}
+
+/// Their `WFTFailedDat` — the `WorkflowTaskFailed` event's payload. `new_run_id` is set only when
+/// the cause is a reset; `cause` is `None` for an unrecognised cause.
+pub struct WFTFailedDat {
+    pub new_run_id: std.Option<str>,
+    pub cause: std.Option<temporal.api.enums.v1.WorkflowTaskFailedCause>,
+}
+
+/// Their `WorkflowTaskMachine` events.
+pub enum WorkflowTaskEvent {
+    WorkflowTaskScheduled,
+    WorkflowTaskStarted(WFTStartedDat),
+    WorkflowTaskFailed(WFTFailedDat),
+    WorkflowTaskTimedOut,
+    WorkflowTaskCompleted,
+}
+
+/// Their `WFTaskMachineCommand`.
+pub enum WFTaskMachineCommand {
+    /// Issued to (possibly) trigger the event loop.
+    WFTaskStartedTrigger { task_started_event_id: i64, time: google.protobuf.Timestamp },
+    RunIdOnWorkflowResetUpdate { run_id: str },
+}
+
+/// The non-generic transition a workflow-task event produces (their `TransitionResult`).
+pub struct WFTMachineTransition {
+    pub commands: std.Vec<WFTaskMachineCommand>,
+    pub next: WorkflowTaskState,
+}
+
+/// Their `WorkflowTaskMachine` — state + the shared `wf_task_started_event_id`.
+pub struct WorkflowTaskMachine {
+    pub state: WorkflowTaskState,
+    pub wf_task_started_event_id: i64,
+}
+
+/// Their `WorkflowTaskMachine::new(wf_task_started_event_id)`.
+pub fn workflow_task_machine_new(wf_task_started_event_id: i64) -> WorkflowTaskMachine {
+    WorkflowTaskMachine { state: .Created, wf_task_started_event_id: wf_task_started_event_id }
+}
+
+/// Their `WorkflowTaskMachine`'s name (the visualizer / coverage key).
+pub fn workflow_task_machine_name() -> str {
+    "WorkflowTaskMachine"
+}
+
+pub fn workflow_task_state_name(s: view WorkflowTaskState) -> str {
+    match s {
+        .Created => "Created",
+        .Scheduled => "Scheduled",
+        .Started { .. } => "Started",
+        .Completed => "Completed",
+        .Failed => "Failed",
+        .TimedOut => "TimedOut",
+    }
+}
+
+pub fn workflow_task_event_name(ev: view WorkflowTaskEvent) -> str {
+    match ev {
+        .WorkflowTaskScheduled => "WorkflowTaskScheduled",
+        .WorkflowTaskStarted(_) => "WorkflowTaskStarted",
+        .WorkflowTaskFailed(_) => "WorkflowTaskFailed",
+        .WorkflowTaskTimedOut => "WorkflowTaskTimedOut",
+        .WorkflowTaskCompleted => "WorkflowTaskCompleted",
+    }
+}
+
+/// Their `has_reached_final_state` — a state with no outgoing transitions. `Completed`, `Failed`
+/// and `TimedOut` are terminal for the workflow-task machine.
+pub fn workflow_task_machine_is_final_state(m: view WorkflowTaskMachine) -> bool {
+    match m.state {
+        .Completed => true,
+        .Failed => true,
+        .TimedOut => true,
+        _ => false,
+    }
+}
+
+/// Their `TryFrom<HistEventData> for WorkflowTaskMachineEvents`.
+pub fn workflow_task_event_from_history(
+    ev: HistEventData,
+) -> std.Result<WorkflowTaskEvent, WFMachinesError> {
+    let e = ev.event
+    match e.event_type {
+        .WorkflowTaskScheduled => .Ok(.WorkflowTaskScheduled),
+        .WorkflowTaskStarted => {
+            let time = match e.event_time {
+                .Some(t) => t.clone(),
+                .None => return .Err(fatal("Workflow task started event must contain timestamp")),
+            }
+            .Ok(.WorkflowTaskStarted(WFTStartedDat {
+                started_event_id: e.event_id,
+                current_time_millis: time,
+            }))
+        },
+        .WorkflowTaskTimedOut => .Ok(.WorkflowTaskTimedOut),
+        .WorkflowTaskCompleted => .Ok(.WorkflowTaskCompleted),
+        .WorkflowTaskFailed => {
+            match e.attributes {
+                .Some(.WorkflowTaskFailedEventAttributes(a)) => {
+                    let new_run_id: std.Option<str> = if a.cause is .ResetWorkflow {
+                        .Some(a.new_run_id.clone())
+                    } else {
+                        .None
+                    }
+                    .Ok(.WorkflowTaskFailed(WFTFailedDat { new_run_id: new_run_id, cause: .Some(a.cause) }))
+                },
+                _ => .Err(fatal("Workflow task failed is missing attributes")),
+            }
+        },
+        _ => .Err(nondeterminism("Event does not apply to a wf task machine")),
+    }
+}
+
+/// The single `match (state, event)` — their generated `on_event`. Returns the commands + next
+/// state; the caller applies `next` and adapts the commands.
+pub fn workflow_task_on_event(
+    m: view WorkflowTaskMachine,
+    ev: WorkflowTaskEvent,
+) -> std.Result<WFTMachineTransition, WFMachinesError> {
+    match (m.state, ev) {
+        // Created --(WorkflowTaskScheduled)--> Scheduled
+        (.Created, .WorkflowTaskScheduled) => {
+            .Ok(WFTMachineTransition { commands: [], next: .Scheduled })
+        },
+        // Scheduled --(WorkflowTaskStarted, shared on_workflow_task_started)--> Started
+        (.Scheduled, .WorkflowTaskStarted(dat)) => {
+            .Ok(WFTMachineTransition {
+                commands: [
+                    .WFTaskStartedTrigger {
+                        task_started_event_id: m.wf_task_started_event_id,
+                        time: dat.current_time_millis.clone(),
+                    },
+                ],
+                next: .Started {
+                    current_time_millis: dat.current_time_millis.clone(),
+                    started_event_id: dat.started_event_id,
+                },
+            })
+        },
+        // Scheduled --(WorkflowTaskFailed, on_workflow_task_failed)--> Failed
+        (.Scheduled, .WorkflowTaskFailed(dat)) => {
+            if !(dat.cause is .Some(.WorkflowPauseRequestedBeforeTaskStarted)) {
+                .Err(fatal("Workflow task failed before it started"))
+            } else {
+                .Ok(WFTMachineTransition { commands: [], next: .Failed })
+            }
+        },
+        // Scheduled --(WorkflowTaskTimedOut)--> TimedOut
+        (.Scheduled, .WorkflowTaskTimedOut) => {
+            .Ok(WFTMachineTransition { commands: [], next: .TimedOut })
+        },
+        // Started --(WorkflowTaskCompleted, on_workflow_task_completed)--> Completed
+        (.Started { current_time_millis, started_event_id }, .WorkflowTaskCompleted) => {
+            .Ok(WFTMachineTransition {
+                commands: [
+                    .WFTaskStartedTrigger {
+                        task_started_event_id: started_event_id,
+                        time: current_time_millis.clone(),
+                    },
+                ],
+                next: .Completed,
+            })
+        },
+        // Started --(WorkflowTaskFailed, on_workflow_task_failed)--> Failed
+        (.Started { .. }, .WorkflowTaskFailed(dat)) => {
+            let commands: std.Vec<WFTaskMachineCommand> = match dat.new_run_id {
+                .Some(run_id) => [.RunIdOnWorkflowResetUpdate { run_id: run_id.clone() }],
+                .None => [],
+            }
+            .Ok(WFTMachineTransition { commands: commands, next: .Failed })
+        },
+        // Started --(WorkflowTaskTimedOut)--> TimedOut
+        (.Started { .. }, .WorkflowTaskTimedOut) => {
+            .Ok(WFTMachineTransition { commands: [], next: .TimedOut })
+        },
+        _ => .Err(nondeterminism("Event does not apply to a wf task machine")),
+    }
+}
+
+/// Their `WFMachinesAdapter::adapt_response` for the workflow-task machine.
+pub fn adapt_wft_command(
+    move cmd: WFTaskMachineCommand,
+    event_info: std.Option<EventInfo>,
+) -> std.Result<std.Vec<MachineResponse>, WFMachinesError> {
+    match move cmd {
+        .WFTaskStartedTrigger { task_started_event_id, time } => {
+            let ei = match event_info {
+                .Some(ei) => ei,
+                .None => return .Err(fatal("WF Task machine should never issue a task started trigger command in response to non-history events")),
+            }
+            let cur_event_past_or_at_start = ei.event_id >= task_started_event_id
+            if ei.event_type is .WorkflowTaskStarted && !cur_event_past_or_at_start {
+                // The started event we are reacting to is itself *before* the trigger's id: a
+                // spurious earlier start, so suppress.
+                .Ok([])
+            } else {
+                .Ok([.TriggerWFTaskStarted { task_started_event_id: task_started_event_id, time: time }])
+            }
+        },
+        .RunIdOnWorkflowResetUpdate { run_id } => {
+            .Ok([.UpdateRunIdOnWorkflowReset { run_id: run_id }])
+        },
+    }
+}
+
+/// Their `TemporalStateMachine::handle_event` for the workflow-task machine: convert the history
+/// event, run the `match`, apply the next state, adapt the commands.
+pub fn workflow_task_machine_handle_event(
+    mut m: WorkflowTaskMachine,
+    event_dat: HistEventData,
+) -> std.Result<std.Vec<MachineResponse>, WFMachinesError> {
+    let event_info = EventInfo {
+        event_id: event_dat.event.event_id,
+        event_type: event_dat.event.event_type,
+    }
+    let ev = workflow_task_event_from_history(event_dat)?
+    let tr = workflow_task_on_event(m, ev)?
+    m.state = tr.next
+    let responses: std.Vec<MachineResponse> = []
+    let i: u64 = 0
+    while i < tr.commands.len() {
+        let cmd = tr.commands[i].clone()
+        let adapted = adapt_wft_command(cmd, .Some(event_info))?
+        std.Vec.append_cloned(mut responses, adapted)
+        i += 1
+    }
+    .Ok(responses)
+}
+
+/// Their `TemporalStateMachine::handle_command` for the workflow-task machine. The wft machine has
+/// no command events (`TryFrom<CommandType>` always errs), so this is always a nondeterminism.
+pub fn workflow_task_machine_handle_command(
+    mut m: WorkflowTaskMachine,
+    command_type: temporal.api.enums.v1.CommandType,
+) -> std.Result<std.Vec<MachineResponse>, WFMachinesError> {
+    let _ = m
+    let _ = command_type
+    .Err(nondeterminism("Unexpected command produced an invalid transition in WorkflowTaskMachine"))
+}

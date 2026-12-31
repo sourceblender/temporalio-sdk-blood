@@ -1,0 +1,463 @@
+namespace temporalio.core
+
+// The shared vocabulary of the workflow-task state machines: the error type every machine throws,
+// the `MachineResponse`s a machine hands back to the orchestrator, the history-event wrapper, the
+// `Machines` enum the orchestrator's arena stores, and the dispatch (`match`) that replaces their
+// `enum_dispatch` + two blanket `TemporalStateMachine` impls (Blood forbids blanket impls, so each
+// method is one explicit `match` over the enum — CLONE-MAP §5).
+//
+// Ported from temporalio/sdk-rust:
+//  * `crates/sdk-core/src/worker/workflow/machines/mod.rs` (`Machines`, `TemporalStateMachine`,
+//    `WFMachinesAdapter`, `HistEventData`, `EventInfo`, `NewMachineWithCommand`) @ 5aee6c9
+//  * `crates/sdk-core/src/worker/workflow/machines/workflow_machines.rs` (`MachineResponse`,
+//    `WFMachinesError`, `CommandAnnotations`, `CommandID`, `WftAttempt`, `CommandAndMachine`)
+//  * `crates/sdk-core/src/worker/workflow/driven_workflow.rs` (`DrivenWorkflow`,
+//    `WorkflowStartedInfo`)
+//  * `crates/sdk-core/src/worker/workflow/mod.rs` (`RunBasics`, `OutgoingJob`)
+//
+// Divergences (docs/CLONE-MAP.md, 2026-12-31):
+//
+// * **The `fsm!` proc-macro is hand-rolled.** Their macro generates ~3.4k LOC (states, events,
+//   transitions, `StateMachine`/`TemporalStateMachine`/`OnEventWrapper` impls, a PlantUML
+//   visualizer). Each machine here is a `{Name}State`/`{Name}Event` enum, one `match (state, event)`
+//   in `{name}_on_event`, a non-generic `Transition { commands, next }`, and a declarative
+//   `(from, event, to)` const table a coverage test exercises row by row (their `transition_coverage`
+//   reporter is test-only and driven by string `Display`, so our tables are strings too).
+// * **`enum_dispatch` + blanket impls become explicit `match`.** `machines_handle_event`,
+//   `machines_handle_command`, `machines_is_final_state`, `machines_name` and
+//   `machines_was_cancelled_before_sent` each `match` over `Machines`.
+// * **The machine arena is `std.Map<i64, Machines>` + monotonic ids.** Their
+//   `SlotMap<MachineKey, Machines>` / `SparseSecondaryMap` / `HashMap`s collapse to one map; a
+//   `MachineKey` is an `i64` arena id.
+// * **`&mut` mutation is a `mut` parameter.** Blood's `mut` params propagate back to the caller
+//   (verified), so `machines_handle_event(mut m, ev)` mutates the arena entry in place after the
+//   caller reads it back.
+// * **`SystemTime` stays `google.protobuf.Timestamp`** (the step-3 divergence): `WftAttempt` and
+//   `MachineResponse::TriggerWFTaskStarted` carry proto timestamps.
+
+/// Their `WFMachinesError` — a machine's two failure modes. `Nondeterminism` is replay-vs-history
+/// disagreement (retryable / workflow-failing); `Fatal` is a core bug.
+pub enum WFMachinesError {
+    Nondeterminism { message: str },
+    Fatal { message: str },
+}
+
+pub fn nondeterminism(move message: str) -> WFMachinesError {
+    .Nondeterminism { message: message }
+}
+
+pub fn fatal(move message: str) -> WFMachinesError {
+    .Fatal { message: message }
+}
+
+/// Their `MachineResponse` — what a machine returns after handling an event or command, which the
+/// orchestrator turns into lang jobs, server commands, or bookkeeping. (The local-activity and
+/// message variants arrive with M4c / the update machinery.)
+pub enum MachineResponse {
+    /// Push a job into the pending activation for lang.
+    PushWFJob { job: OutgoingJob },
+    /// Push a new command into the list sent with the workflow-task completion.
+    IssueNewCommand { command: temporal.api.command.v1.Command },
+    /// The workflow-task machine triggered a `WorkflowTaskStarted`: track the started id + time.
+    TriggerWFTaskStarted { task_started_event_id: i64, time: google.protobuf.Timestamp },
+    /// A workflow reset changed the run id: re-seed lang.
+    UpdateRunIdOnWorkflowReset { run_id: str },
+    /// Set the workflow time (local activities may advance the clock).
+    UpdateWFTime { time: std.Option<google.protobuf.Timestamp> },
+}
+
+/// Their `HistEventData` — a history event wrapped with the replay context a machine may care about.
+pub struct HistEventData {
+    pub event: temporal.api.history.v1.HistoryEvent,
+    /// Is the current workflow task under replay when this event is applied?
+    pub replaying: bool,
+    /// Is the current workflow task the last in history?
+    pub current_task_is_last_in_history: bool,
+}
+
+/// Their `EventInfo` — the slice of the event a machine's `adapt_response` sees.
+@derive(Copy)
+pub struct EventInfo {
+    pub event_id: i64,
+    pub event_type: temporal.api.enums.v1.EventType,
+}
+
+/// Their `CommandID` — the lang-assigned ids that map a command to its machine. Only the variants
+/// this slice uses are listed; the rest arrive with their machines.
+@derive(Copy, std.Eq, std.Hash, std.Show)
+pub enum CommandID {
+    Timer { seq: u32 },
+    Activity { seq: u32 },
+    LocalActivity { seq: u32 },
+    ChildWorkflowStart { seq: u32 },
+    SignalExternal { seq: u32 },
+    CancelExternal { seq: u32 },
+    NexusOperation { seq: u32 },
+}
+
+/// Their `CommandAnnotations` — per-command SDK metadata, carried from lang's `WorkflowCommand`.
+pub struct CommandAnnotations {
+    pub metadata: std.Option<temporal.api.sdk.v1.UserMetadata>,
+    pub event_group_markers: std.Vec<temporal.api.sdk.v1.EventGroupMarker>,
+}
+
+pub fn empty_annotations() -> CommandAnnotations {
+    CommandAnnotations { metadata: .None, event_group_markers: [] }
+}
+
+/// Annotations from a lang `WorkflowCommand` (their `WFCommand.annotations`).
+pub fn annotations_from_command(move cmd: coresdk.workflow_commands.WorkflowCommand) -> CommandAnnotations {
+    CommandAnnotations {
+        metadata: cmd.user_metadata,
+        event_group_markers: cmd.event_group_markers,
+    }
+}
+
+/// Their `CommandAnnotations::override_with` — "anything lang set explicitly wins; anything it
+/// left out is inherited, which is what makes a cancellation land in the same event group as the
+/// command it cancels even when it is issued from somewhere no group is active."
+pub fn annotations_override_with(
+    mut a: CommandAnnotations,
+    move other: CommandAnnotations,
+) -> () {
+    match other.metadata {
+        .Some(other_metadata) => {
+            // Their `get_or_insert_with(UserMetadata::default)` — an owned copy, mutated and
+            // written back (a field read is a view).
+            let metadata = match a.metadata {
+                .Some(m) => m.clone(),
+                .None => temporal.api.sdk.v1.UserMetadata {},
+            }
+            match other_metadata.summary {
+                .Some(s) => metadata.summary = .Some(s),
+                .None => (),
+            }
+            match other_metadata.details {
+                .Some(d) => metadata.details = .Some(d),
+                .None => (),
+            }
+            a.metadata = .Some(metadata)
+        },
+        .None => (),
+    }
+    if other.event_group_markers.len() > 0u64 {
+        a.event_group_markers = other.event_group_markers
+    }
+}
+
+/// Their `OutgoingJob` — an activation job proto. `WorkflowActivationJob.variant` is an `Option`,
+/// so this holds the bare variant and the orchestrator wraps it with `.Some(..)`.
+pub struct OutgoingJob {
+    pub variant: coresdk.workflow_activation.WorkflowActivationJob_Variant,
+}
+
+pub fn outgoing_job(move variant: coresdk.workflow_activation.WorkflowActivationJob_Variant) -> OutgoingJob {
+    OutgoingJob { variant: variant }
+}
+
+/// Their `WftAttempt` — a workflow-task attempt's ids and start time.
+pub struct WftAttempt {
+    pub scheduled_event_id: i64,
+    pub started_event_id: i64,
+    pub attempt: i64,
+    pub started_time: std.Option<google.protobuf.Timestamp>,
+}
+
+pub fn wft_attempt_default() -> WftAttempt {
+    WftAttempt { scheduled_event_id: 0, started_event_id: 0, attempt: 0, started_time: .None }
+}
+
+/// Their `WorkflowStartedInfo` (driven_workflow.rs) — what `DrivenWorkflow::start` remembers.
+pub struct WorkflowStartedInfo {
+    pub workflow_task_timeout: std.Option<google.protobuf.Duration>,
+    pub memo: std.Option<temporal.api.common.v1.Memo>,
+    pub search_attrs: std.Option<temporal.api.common.v1.SearchAttributes>,
+    pub retry_policy: std.Option<temporal.api.common.v1.RetryPolicy>,
+}
+
+/// Their `DrivenWorkflow` — tracks the run and queues jobs for the next lang activation.
+pub struct DrivenWorkflow {
+    pub started_attrs: std.Option<WorkflowStartedInfo>,
+    pub search_attribute_modifications: std.Map<str, temporal.api.common.v1.Payload> =
+        std.Map.new<str, temporal.api.common.v1.Payload>(),
+    pub outgoing_wf_activation_jobs: std.Vec<OutgoingJob> = [],
+}
+
+pub fn driven_workflow_default() -> DrivenWorkflow {
+    DrivenWorkflow {
+        started_attrs: .None,
+        search_attribute_modifications: std.Map.new<str, temporal.api.common.v1.Payload>(),
+        outgoing_wf_activation_jobs: [],
+    }
+}
+
+/// Their `DrivenWorkflow::start` — queue the `InitializeWorkflow` job and remember started info.
+pub fn driven_workflow_start(
+    mut dw: DrivenWorkflow,
+    move workflow_id: str,
+    randomness_seed: u64,
+    move start_time: std.Option<google.protobuf.Timestamp>,
+    move attribs: temporal.api.history.v1.WorkflowExecutionStartedEventAttributes,
+) -> () {
+    let started_info = WorkflowStartedInfo {
+        workflow_task_timeout: attribs.workflow_task_timeout.clone(),
+        memo: attribs.memo.clone(),
+        search_attrs: attribs.search_attributes.clone(),
+        retry_policy: attribs.retry_policy.clone(),
+    };
+    let init = start_workflow_from_attribs(attribs, workflow_id, randomness_seed, start_time)
+    dw.outgoing_wf_activation_jobs.push(
+        outgoing_job(.InitializeWorkflow(init)),
+    )
+    dw.started_attrs = .Some(started_info)
+}
+
+pub fn driven_workflow_send_job(mut dw: DrivenWorkflow, move job: OutgoingJob) -> () {
+    dw.outgoing_wf_activation_jobs.push(job)
+}
+
+pub fn driven_workflow_peek_pending_jobs(dw: view DrivenWorkflow) -> u64 {
+    dw.outgoing_wf_activation_jobs.len()
+}
+
+pub fn driven_workflow_drain_jobs(mut dw: DrivenWorkflow) -> std.Vec<OutgoingJob> {
+    std.mem.take(mut dw.outgoing_wf_activation_jobs)
+}
+
+/// Their `RunBasics` — everything `WorkflowMachines::new` needs to bootstrap a run. Reduced to the
+/// fields this slice uses (their `worker_config`/`metrics` collapse to `task_queue`; no metrics).
+pub struct RunBasics {
+    pub workflow_id: str,
+    pub workflow_type: str,
+    pub run_id: str,
+    pub history: HistoryUpdate,
+    pub capabilities: std.Option<temporal.api.workflowservice.v1.GetSystemInfoResponse_Capabilities>,
+    pub sdk_name: str,
+    pub sdk_version: str,
+    pub task_queue: str,
+}
+
+/// Their `CommandAndMachine` — a queued server command and the machine that produced it.
+pub struct CommandAndMachine {
+    pub command: temporal.api.command.v1.Command,
+    pub machine: i64,
+}
+
+/// Their `NewMachineWithCommand` — a machine plus its first command, as produced by
+/// `complete_workflow` / `fail_workflow` / `new_timer` / `ActivityMachine::new_scheduled`.
+pub struct NewMachineWithCommand {
+    pub command: temporal.api.command.v1.Command_Attributes,
+    pub machine: Machines,
+}
+
+// ---------------------------------------------------------------------------------------------
+// The `Machines` enum + dispatch
+// ---------------------------------------------------------------------------------------------
+
+/// Their `Machines` enum. Grows one variant per machine (workflow_task in M4a, complete/fail in
+/// M4a, timer in M4b, activity in M4c).
+pub enum Machines {
+    WorkflowTask { machine: WorkflowTaskMachine },
+    CompleteWorkflow { machine: CompleteWorkflowMachine },
+    FailWorkflow { machine: FailWorkflowMachine },
+    Timer { machine: TimerMachine },
+    Activity { machine: ActivityMachine },
+}
+
+/// Their `TemporalStateMachine::handle_event` — one explicit `match` over the enum (their
+/// `enum_dispatch` + blanket impl). Mutates the machine in place (the `mut` param propagates back).
+pub fn machines_handle_event(
+    mut m: Machines,
+    event_dat: HistEventData,
+) -> std.Result<std.Vec<MachineResponse>, WFMachinesError> {
+    match move m {
+        .WorkflowTask { machine: wm } => {
+            let res = workflow_task_machine_handle_event(mut wm, event_dat)
+            m = .WorkflowTask { machine: wm }
+            res
+        },
+        .CompleteWorkflow { machine: cm } => {
+            let res = complete_workflow_machine_handle_event(mut cm, event_dat)
+            m = .CompleteWorkflow { machine: cm }
+            res
+        },
+        .FailWorkflow { machine: fm } => {
+            let res = fail_workflow_machine_handle_event(mut fm, event_dat)
+            m = .FailWorkflow { machine: fm }
+            res
+        },
+        .Timer { machine: tm } => {
+            let res = timer_machine_handle_event(mut tm, event_dat)
+            m = .Timer { machine: tm }
+            res
+        },
+        .Activity { machine: am } => {
+            let res = activity_machine_handle_event(mut am, event_dat)
+            m = .Activity { machine: am }
+            res
+        },
+    }
+}
+
+/// Their `TemporalStateMachine::handle_command` — converts a `CommandType` into the machine's
+/// command event and applies it.
+pub fn machines_handle_command(
+    mut m: Machines,
+    command_type: temporal.api.enums.v1.CommandType,
+) -> std.Result<std.Vec<MachineResponse>, WFMachinesError> {
+    match move m {
+        .WorkflowTask { machine: wm } => {
+            let res = workflow_task_machine_handle_command(mut wm, command_type)
+            m = .WorkflowTask { machine: wm }
+            res
+        },
+        .CompleteWorkflow { machine: cm } => {
+            let res = complete_workflow_machine_handle_command(mut cm, command_type)
+            m = .CompleteWorkflow { machine: cm }
+            res
+        },
+        .FailWorkflow { machine: fm } => {
+            let res = fail_workflow_machine_handle_command(mut fm, command_type)
+            m = .FailWorkflow { machine: fm }
+            res
+        },
+        .Timer { machine: tm } => {
+            let res = timer_machine_handle_command(mut tm, command_type)
+            m = .Timer { machine: tm }
+            res
+        },
+        .Activity { machine: am } => {
+            let res = activity_machine_handle_command(mut am, command_type)
+            m = .Activity { machine: am }
+            res
+        },
+    }
+}
+
+/// Their `TemporalStateMachine::is_final_state`.
+pub fn machines_is_final_state(m: view Machines) -> bool {
+    match m {
+        .WorkflowTask { machine: wm } => workflow_task_machine_is_final_state(wm),
+        .CompleteWorkflow { machine: cm } => complete_workflow_machine_is_final_state(cm),
+        .FailWorkflow { machine: fm } => fail_workflow_machine_is_final_state(fm),
+        .Timer { machine: tm } => timer_machine_is_final_state(tm),
+        .Activity { machine: am } => activity_machine_is_final_state(am),
+    }
+}
+
+/// Their `TemporalStateMachine::name` — a friendly machine name (the visualizer's key).
+pub fn machines_name(m: view Machines) -> str {
+    match m {
+        .WorkflowTask { .. } => "WorkflowTaskMachine",
+        .CompleteWorkflow { .. } => "CompleteWorkflowMachine",
+        .FailWorkflow { .. } => "FailWorkflowMachine",
+        .Timer { .. } => "TimerMachine",
+        .Activity { .. } => "ActivityMachine",
+    }
+}
+
+/// Their `Machines::was_cancelled_before_sent_to_server` — true for cancellable machines whose
+/// cancel beat the send. The timer and activity machines report it; complete/fail and the
+/// workflow-task machine always report false.
+pub fn machines_was_cancelled_before_sent(m: view Machines) -> bool {
+    match m {
+        .WorkflowTask { .. } => false,
+        .CompleteWorkflow { .. } => false,
+        .FailWorkflow { .. } => false,
+        .Timer { machine: tm } => timer_was_cancelled_before_sent(tm),
+        .Activity { machine: am } => activity_was_cancelled_before_sent(am),
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Transition coverage (their `transition_coverage.rs`)
+// ---------------------------------------------------------------------------------------------
+
+/// A covered transition, as their reporter keys it: `(from_state, to_state, event)` strings.
+pub struct CoveredTransition {
+    pub from_state: str,
+    pub to_state: str,
+    pub event: str,
+}
+
+pub fn covered_transition(move from: str, move to: str, move event: str) -> CoveredTransition {
+    CoveredTransition { from_state: from, to_state: to, event: event }
+}
+
+// WorkflowTaskMachine: 6 states / 5 events / 7 transitions (core-eval §1.4).
+pub const WF_TASK_TRANSITIONS: std.Vec<CoveredTransition> = [
+    covered_transition("Created", "Scheduled", "WorkflowTaskScheduled"),
+    covered_transition("Scheduled", "Started", "WorkflowTaskStarted"),
+    covered_transition("Scheduled", "Failed", "WorkflowTaskFailed"),
+    covered_transition("Scheduled", "TimedOut", "WorkflowTaskTimedOut"),
+    covered_transition("Started", "Completed", "WorkflowTaskCompleted"),
+    covered_transition("Started", "Failed", "WorkflowTaskFailed"),
+    covered_transition("Started", "TimedOut", "WorkflowTaskTimedOut"),
+]
+
+// CompleteWorkflowMachine: 3 / 3 / 3.
+pub const COMPLETE_WF_TRANSITIONS: std.Vec<CoveredTransition> = [
+    covered_transition("Created", "CompleteWorkflowCommandCreated", "Schedule"),
+    covered_transition("CompleteWorkflowCommandCreated", "CompleteWorkflowCommandCreated", "CommandCompleteWorkflowExecution"),
+    covered_transition("CompleteWorkflowCommandCreated", "CompleteWorkflowCommandRecorded", "WorkflowExecutionCompleted"),
+]
+
+// FailWorkflowMachine: 3 / 3 / 3.
+pub const FAIL_WF_TRANSITIONS: std.Vec<CoveredTransition> = [
+    covered_transition("Created", "FailWorkflowCommandCreated", "Schedule"),
+    covered_transition("FailWorkflowCommandCreated", "FailWorkflowCommandCreated", "CommandFailWorkflowExecution"),
+    covered_transition("FailWorkflowCommandCreated", "FailWorkflowCommandRecorded", "WorkflowExecutionFailed"),
+]
+
+// TimerMachine: 7 states / 7 events / 11 transitions. Note `Canceled`/`Fired` self-loop on
+// `Cancel` ("ignore any spurious cancellations after resolution") — under their macro's
+// "no outgoing transitions" rule that makes *no* timer state final.
+pub const TIMER_TRANSITIONS: std.Vec<CoveredTransition> = [
+    covered_transition("Created", "StartCommandCreated", "Schedule"),
+    covered_transition("StartCommandCreated", "StartCommandCreated", "CommandStartTimer"),
+    covered_transition("StartCommandCreated", "StartCommandRecorded", "TimerStarted"),
+    covered_transition("StartCommandCreated", "Canceled", "Cancel"),
+    covered_transition("StartCommandRecorded", "Fired", "TimerFired"),
+    covered_transition("StartCommandRecorded", "CancelTimerCommandCreated", "Cancel"),
+    covered_transition("CancelTimerCommandCreated", "CancelTimerCommandCreated", "Cancel"),
+    covered_transition("CancelTimerCommandCreated", "CancelTimerCommandSent", "CommandCancelTimer"),
+    covered_transition("CancelTimerCommandSent", "Canceled", "TimerCanceled"),
+    covered_transition("Canceled", "Canceled", "Cancel"),
+    covered_transition("Fired", "Fired", "Cancel"),
+]
+
+// ActivityMachine: 12 states / 12 events / 29 transitions. The four `Canceled` self-loops are
+// the "abandoned activities might still record an outcome" legs — they ignore the result for
+// Abandon machines and are a nondeterminism for every other mode (see
+// `late_events_after_cancellation` in the machine's tests).
+pub const ACTIVITY_TRANSITIONS: std.Vec<CoveredTransition> = [
+    covered_transition("Created", "ScheduleCommandCreated", "Schedule"),
+    covered_transition("ScheduleCommandCreated", "ScheduleCommandCreated", "CommandScheduleActivityTask"),
+    covered_transition("ScheduleCommandCreated", "ScheduledEventRecorded", "ActivityTaskScheduled"),
+    covered_transition("ScheduleCommandCreated", "Canceled", "Cancel"),
+    covered_transition("ScheduleCommandCreated", "Canceled", "Abandon"),
+    covered_transition("ScheduledEventRecorded", "Started", "ActivityTaskStarted"),
+    covered_transition("ScheduledEventRecorded", "TimedOut", "ActivityTaskTimedOut"),
+    covered_transition("ScheduledEventRecorded", "ScheduledActivityCancelCommandCreated", "Cancel"),
+    covered_transition("ScheduledEventRecorded", "Canceled", "Abandon"),
+    covered_transition("Started", "Completed", "ActivityTaskCompleted"),
+    covered_transition("Started", "Failed", "ActivityTaskFailed"),
+    covered_transition("Started", "TimedOut", "ActivityTaskTimedOut"),
+    covered_transition("Started", "StartedActivityCancelCommandCreated", "Cancel"),
+    covered_transition("Started", "Canceled", "Abandon"),
+    covered_transition("ScheduledActivityCancelCommandCreated", "ScheduledActivityCancelCommandCreated", "CommandRequestCancelActivityTask"),
+    covered_transition("ScheduledActivityCancelCommandCreated", "ScheduledActivityCancelEventRecorded", "ActivityTaskCancelRequested"),
+    covered_transition("ScheduledActivityCancelEventRecorded", "Canceled", "ActivityTaskCanceled"),
+    covered_transition("ScheduledActivityCancelEventRecorded", "StartedActivityCancelEventRecorded", "ActivityTaskStarted"),
+    covered_transition("ScheduledActivityCancelEventRecorded", "TimedOut", "ActivityTaskTimedOut"),
+    covered_transition("StartedActivityCancelCommandCreated", "StartedActivityCancelCommandCreated", "CommandRequestCancelActivityTask"),
+    covered_transition("StartedActivityCancelCommandCreated", "StartedActivityCancelEventRecorded", "ActivityTaskCancelRequested"),
+    covered_transition("StartedActivityCancelEventRecorded", "Failed", "ActivityTaskFailed"),
+    covered_transition("StartedActivityCancelEventRecorded", "Completed", "ActivityTaskCompleted"),
+    covered_transition("StartedActivityCancelEventRecorded", "TimedOut", "ActivityTaskTimedOut"),
+    covered_transition("StartedActivityCancelEventRecorded", "Canceled", "ActivityTaskCanceled"),
+    covered_transition("Canceled", "Canceled", "ActivityTaskStarted"),
+    covered_transition("Canceled", "Canceled", "ActivityTaskCompleted"),
+    covered_transition("Canceled", "Canceled", "ActivityTaskFailed"),
+    covered_transition("Canceled", "Canceled", "ActivityTaskTimedOut"),
+]

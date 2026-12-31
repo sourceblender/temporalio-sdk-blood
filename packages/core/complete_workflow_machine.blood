@@ -1,0 +1,192 @@
+namespace temporalio.core
+
+// The complete-workflow state machine: a workflow that ended with `CompleteWorkflowExecution`.
+// Trivial — three states, one command — but it is the machine the orchestrator's terminal-command
+// path (`add_terminal_command`) creates, and the hello-world happy path completes through it.
+//
+// Ported from temporalio/sdk-rust
+// `crates/sdk-core/src/worker/workflow/machines/complete_workflow_state_machine.rs` @ 5aee6c9 —
+// the `fsm!` block, `CompleteWFCommand::AddCommand`, `complete_workflow(attribs)`, the
+// `TryFrom<HistEventData>` / `TryFrom<CommandType>` conversions, and the empty
+// `WFMachinesAdapter::adapt_response`.
+//
+// Divergence (docs/CLONE-MAP.md, 2026-12-31): the `fsm!` block is hand-rolled (CLONE-MAP §5) —
+// `CompleteWorkflowState`/`CompleteWorkflowEvent` enums, one `match (state, event)` in
+// `complete_workflow_on_event`, a non-generic `CompleteWFTransition`, and the
+// `COMPLETE_WF_TRANSITIONS` const table. The `Created { attribs }` shared payload is a state
+// variant; `complete_workflow` fires `Schedule` once at construction to extract the command,
+// exactly as theirs does.
+
+/// Their `CompleteWorkflowMachine` states. `Created` carries the lang `CompleteWorkflowExecution`.
+pub enum CompleteWorkflowState {
+    Created { attribs: coresdk.workflow_commands.CompleteWorkflowExecution },
+    CompleteWorkflowCommandCreated,
+    CompleteWorkflowCommandRecorded,
+}
+
+/// Their `CompleteWorkflowMachine` events.
+@derive(Copy)
+pub enum CompleteWorkflowEvent {
+    Schedule,
+    CommandCompleteWorkflowExecution,
+    WorkflowExecutionCompleted,
+}
+
+/// Their `CompleteWFCommand` — the machine's only command, an already-built server command
+/// attributes. Extracted once at construction; never re-adapted during normal operation.
+pub enum CompleteWFCommand {
+    AddCommand { attrs: temporal.api.command.v1.Command_Attributes },
+}
+
+pub struct CompleteWFTransition {
+    pub commands: std.Vec<CompleteWFCommand>,
+    pub next: CompleteWorkflowState,
+}
+
+pub struct CompleteWorkflowMachine {
+    pub state: CompleteWorkflowState,
+}
+
+pub fn complete_workflow_machine_name() -> str {
+    "CompleteWorkflowMachine"
+}
+
+pub fn complete_workflow_state_name(s: view CompleteWorkflowState) -> str {
+    match s {
+        .Created { .. } => "Created",
+        .CompleteWorkflowCommandCreated => "CompleteWorkflowCommandCreated",
+        .CompleteWorkflowCommandRecorded => "CompleteWorkflowCommandRecorded",
+    }
+}
+
+pub fn complete_workflow_event_name(ev: view CompleteWorkflowEvent) -> str {
+    match ev {
+        .Schedule => "Schedule",
+        .CommandCompleteWorkflowExecution => "CommandCompleteWorkflowExecution",
+        .WorkflowExecutionCompleted => "WorkflowExecutionCompleted",
+    }
+}
+
+/// Their `has_reached_final_state` — `CompleteWorkflowCommandRecorded` has no outgoing transitions.
+pub fn complete_workflow_machine_is_final_state(m: view CompleteWorkflowMachine) -> bool {
+    match m.state {
+        .CompleteWorkflowCommandRecorded => true,
+        _ => false,
+    }
+}
+
+/// Their `From<CompleteWorkflowExecution> for command::Attributes`.
+pub fn complete_wf_command_attributes(
+    attribs: coresdk.workflow_commands.CompleteWorkflowExecution,
+) -> temporal.api.command.v1.Command_Attributes {
+    let result: std.Option<temporal.api.common.v1.Payloads> = match attribs.result {
+        .Some(p) => .Some(temporal.api.common.v1.Payloads { payloads: [p.clone()] }),
+        .None => .None,
+    }
+    .CompleteWorkflowExecutionCommandAttributes(
+        temporal.api.command.v1.CompleteWorkflowExecutionCommandAttributes { result: result },
+    )
+}
+
+/// The single `match (state, event)`.
+pub fn complete_workflow_on_event(
+    m: view CompleteWorkflowMachine,
+    ev: CompleteWorkflowEvent,
+) -> std.Result<CompleteWFTransition, WFMachinesError> {
+    match (m.state, ev) {
+        // Created --(Schedule, on_schedule)--> CompleteWorkflowCommandCreated
+        (.Created { attribs }, .Schedule) => {
+            .Ok(CompleteWFTransition {
+                commands: [.AddCommand { attrs: complete_wf_command_attributes(attribs) }],
+                next: .CompleteWorkflowCommandCreated,
+            })
+        },
+        // CompleteWorkflowCommandCreated --(CommandCompleteWorkflowExecution)--> (self)
+        (.CompleteWorkflowCommandCreated, .CommandCompleteWorkflowExecution) => {
+            .Ok(CompleteWFTransition {
+                commands: [],
+                next: .CompleteWorkflowCommandCreated,
+            })
+        },
+        // CompleteWorkflowCommandCreated --(WorkflowExecutionCompleted)--> ...Recorded
+        (.CompleteWorkflowCommandCreated, .WorkflowExecutionCompleted) => {
+            .Ok(CompleteWFTransition {
+                commands: [],
+                next: .CompleteWorkflowCommandRecorded,
+            })
+        },
+        _ => .Err(nondeterminism("Complete workflow machine does not handle this event")),
+    }
+}
+
+/// Their `TryFrom<HistEventData>` — only `WorkflowExecutionCompleted` applies.
+pub fn complete_workflow_event_from_history(
+    ev: HistEventData,
+) -> std.Result<CompleteWorkflowEvent, WFMachinesError> {
+    match ev.event.event_type {
+        .WorkflowExecutionCompleted => .Ok(.WorkflowExecutionCompleted),
+        _ => .Err(nondeterminism("Complete workflow machine does not handle this event")),
+    }
+}
+
+/// Their `TryFrom<CommandType>` — only `CompleteWorkflowExecution` maps.
+pub fn complete_workflow_event_from_command(
+    ct: temporal.api.enums.v1.CommandType,
+) -> std.Result<CompleteWorkflowEvent, ()> {
+    match ct {
+        .CompleteWorkflowExecution => .Ok(.CommandCompleteWorkflowExecution),
+        _ => .Err(()),
+    }
+}
+
+/// Their `TemporalStateMachine::handle_event` — adapt returns no responses (the command was built at
+/// construction), so this only advances the state.
+pub fn complete_workflow_machine_handle_event(
+    mut m: CompleteWorkflowMachine,
+    event_dat: HistEventData,
+) -> std.Result<std.Vec<MachineResponse>, WFMachinesError> {
+    let ev = complete_workflow_event_from_history(event_dat)?
+    let tr = complete_workflow_on_event(m, ev)?
+    m.state = tr.next
+    .Ok([])
+}
+
+/// Their `TemporalStateMachine::handle_command`.
+pub fn complete_workflow_machine_handle_command(
+    mut m: CompleteWorkflowMachine,
+    command_type: temporal.api.enums.v1.CommandType,
+) -> std.Result<std.Vec<MachineResponse>, WFMachinesError> {
+    let ev = match complete_workflow_event_from_command(command_type) {
+        .Ok(ev) => ev,
+        .Err(()) => {
+            return .Err(nondeterminism("Unexpected command produced an invalid transition in CompleteWorkflowMachine"))
+        },
+    }
+    let tr = complete_workflow_on_event(m, ev)?
+    m.state = tr.next
+    .Ok([])
+}
+
+/// Their `complete_workflow(attribs)` — build the machine in `Created`, fire `Schedule` to extract
+/// the command, and return the machine (now in `CompleteWorkflowCommandCreated`) with its first
+/// command's attributes.
+pub fn complete_workflow(
+    move attribs: coresdk.workflow_commands.CompleteWorkflowExecution,
+) -> NewMachineWithCommand {
+    let machine = CompleteWorkflowMachine { state: .Created { attribs: attribs } }
+    let tr = complete_workflow_on_event(machine, .Schedule)
+    // The `Schedule` transition never fails.
+    let t = match tr {
+        .Ok(t) => t,
+        .Err(_) => CompleteWFTransition { commands: [], next: .CompleteWorkflowCommandCreated },
+    }
+    let command_attrs = match t.commands[0] {
+        .AddCommand { attrs } => attrs.clone(),
+    }
+    let next_state = t.next
+    machine.state = next_state
+    NewMachineWithCommand {
+        command: command_attrs,
+        machine: .CompleteWorkflow { machine: machine },
+    }
+}

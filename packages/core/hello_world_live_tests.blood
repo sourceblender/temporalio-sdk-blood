@@ -1,0 +1,268 @@
+namespace temporalio.core
+
+// The M4c acceptance test: a hello-world mini-runner — a pure-Blood worker plus the pure-Blood
+// starter drive the full `hello-world` flow end to end against the real dev server, with no Rust
+// anywhere:
+//
+//   1. the starter side starts `HelloWorldWorkflow` with the argument `"Temporal"`
+//      (examples/hello_world_starter.blood),
+//   2. the worker's first WFT activation is `InitializeWorkflow`; the test plays lang and
+//      completes it with `ScheduleActivity("GreetingActivities::greet", "Temporal")` — their
+//      `HelloWorldWorkflow::run`'s single activity call,
+//   3. the worker polls the activity task; the test decodes `"Temporal"` and completes it with
+//      `"Hello, Temporal!"` — their `GreetingActivities::greet`,
+//   4. the worker's second WFT activation reuses the run's RETAINED machines (the harness's
+//      stand-in for their `RunCache`) and hands lang `[ResolveActivity]`,
+//   5. the test completes the workflow with the result; `get_result` returns `"Hello, Temporal!"`.
+//
+// Parity oracle: temporalio/sdk-rust `crates/sdk/examples/hello_world/` @ 5aee6c9 — the starter's
+// request (`HelloWorldWorkflow` / `hello-world` / `"Temporal"`), the worker side's
+// `GreetingActivities::greet` (returns `format!("Hello, {}!", name)`), and
+// `core_tests/workflow_tasks.rs::single_activity_completion` for the two-WFT-sequence shape
+// (WES/WTFS/WFTS, then WFTC/ATS/ATStarted/ATCompleted/WTFS/WFTS).
+//
+// Enabled with `TEMPORAL_LIVE=1`, like `live_tests.blood`.
+
+test "live: hello-world mini-runner — Blood worker and Blood starter, one activity, end to end" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, tls.Disabled } {
+        if !live_enabled() {
+            std.test.skip("set TEMPORAL_LIVE=1 with `temporal server start-dev` running on 127.0.0.1:7233")
+        }
+
+        let options = temporalio.client.ConnectionOptions.new(live_address())
+        let options = temporalio.client.ConnectionOptions.set_client_name(move options, "temporal-blood-hello-world")
+        let options = temporalio.client.ConnectionOptions.with_compression(move options, .None)
+        let options = temporalio.client.ConnectionOptions.set_identity(move options, "blood-hello-world")
+        let pool_config: temporalio.client.Connection = temporalio.client.Connection.from_options(options.clone())
+
+        provide {
+            temporalio.client.ChannelPool.Live(pool_config),
+            temporalio.client.GrpcCaller.Network,
+            std.sys.Clock.Live,
+            std.sys.Random.Live,
+        } {
+            // 1. The starter side: start `HelloWorldWorkflow` with `"Temporal"`.
+            let conn: temporalio.client.Connection = temporalio.client.Connection.connect(move options)?
+            let client = temporalio.client.Client.new(
+                conn.clone(),
+                temporalio.client.ClientOptions.new("default"),
+            )
+            // A fresh task queue per run (the first live test's reasoning).
+            let task_queue: str = "hello-world-blood-${temporalio.client.new_uuid_v4()}"
+            let workflow_id: str = "hello-world-blood-${temporalio.client.new_uuid_v4()}"
+            let handle = temporalio.client.Client.start_workflow(
+                client,
+                temporalio.client.UntypedWorkflow.new("HelloWorldWorkflow"),
+                temporalio.common.RawValue.from_json("Temporal"),
+                temporalio.client.WorkflowStartOptions.new(task_queue.clone(), workflow_id.clone()),
+            )?
+            let run_id: str = temporalio.client.WorkflowHandle.run_id(handle) ?? ""
+            assert run_id != ""
+            let _ = dbg("hello-world: started workflow_id=${workflow_id} run_id=${run_id}")
+
+            // 2. The worker wiring — identical to the first live test.
+            let worker_config = WorkerConfig.new("default", task_queue.clone())
+            let worker = Worker.new(worker_config, conn.clone())
+            let ns_info = Worker.validate(worker)?
+            let capabilities = NamespaceCapabilities.from_namespace_info(ns_info)
+            let poller_behavior = Worker.workflow_poller_behavior(worker)
+            let worker = Worker.with_capabilities(move worker, capabilities)
+            let instance_key: str = Worker.worker_instance_key(worker)
+            // One `WorkerClient` value per layer: it is plain data, and a layer parameter is moved.
+            let wft_client = WorkerClient.new(conn.clone(), "default", instance_key.clone())
+            let act_client = WorkerClient.new(conn.clone(), "default", instance_key.clone())
+            let wf_client = WorkerClient.new(conn.clone(), "default", instance_key.clone())
+            let mgr_client = WorkerClient.new(conn.clone(), "default", instance_key.clone())
+
+            let counters = std.sync.Shared.new_mutex(dealer_counters(2u64, 2u64))
+            defer std.sync.Shared.release_mutex(move counters)
+            let scaler = std.sync.Shared.new_mutex(
+                new_poll_scaler_state(poller_behavior, capabilities.poller_autoscaling),
+            )
+            defer std.sync.Shared.release_mutex(move scaler)
+            let workflows = new_workflows_state()
+            defer std.sync.Shared.release_mutex(move workflows)
+            let activities = new_activity_task_manager_state()
+            defer std.sync.Shared.release_mutex(move activities)
+            let act_stream = new_activity_task_poller()
+
+            let wft_ch = std.sync.Channel.unbounded<std.Result<PermittedWft, grpc.Status>>()
+            let wft_sink = std.sync.Channel.sink(wft_ch)
+            defer std.sync.Sink.release(move wft_sink)
+            let wft_buffer = std.sync.Shared.new_mutex(WftBufferState { channel: wft_ch })
+            defer live_free_wft_buffer(move wft_buffer)
+            let wft_started = new_started_cell()
+            let act_ch = std.sync.Channel.unbounded<std.Result<PermittedAct, grpc.Status>>()
+            let act_sink = std.sync.Channel.sink(act_ch)
+            defer std.sync.Sink.release(move act_sink)
+            let act_buffer = std.sync.Shared.new_mutex(ActBufferState { channel: act_ch })
+            defer live_free_act_buffer(move act_buffer)
+            let act_started = new_started_cell()
+
+            provide {
+                Shutdown.Source(new_shutdown_state(), new_shutdown_wake()),
+                SlotDealer.Fixed(counters.share()),
+                PollerCountObserver.None,
+                PollScaler.Fixed(scaler.share()),
+                WorkflowTaskPollSource.Network(wft_client, PollSourceConfig.new(task_queue.clone())),
+                WorkflowTaskPollBuffer.Live(wft_buffer.share(), wft_started),
+                ActivityTaskPollSource.Network(act_client, PollSourceConfig.new(task_queue.clone())),
+                ActivityTaskPollBuffer.Live(act_buffer.share(), act_started),
+                Workflows.Stub(workflows.share(), wf_client, capabilities),
+                ActivityTaskManager.Live(activities.share(), act_stream, mgr_client),
+            } {
+                scope {
+                    // The pollers fork exactly as in the first live test.
+                    let pollers = fork { run_pollers(wft_sink, act_sink, capabilities.graceful_poll_shutdown) }
+                    defer live_stop_pollers(move pollers)
+
+                    // 3. WFT #1 → `InitializeWorkflow`.
+                    let activation = Worker.poll_workflow_activation(worker)?
+                    assert activation.jobs.len() == 1u64
+                    if activation.jobs[0].variant is .Some(.InitializeWorkflow(job)) {
+                        assert job.workflow_id == workflow_id
+                        assert job.workflow_type == "HelloWorldWorkflow"
+                        assert job.arguments.len() == 1u64
+                        let name = temporalio.common.from_json_payload<str>(job.arguments[0])?
+                        assert name == "Temporal"
+                        let _ = dbg("hello-world: WFT #1 delivered InitializeWorkflow(${job.workflow_type})")
+                    } else {
+                        assert false
+                    }
+
+                    // 4. Complete WFT #1 with lang's `ScheduleActivity` — their
+                    //    `HelloWorldWorkflow::run`'s single activity call. The lang side fills
+                    //    `activity_id` with the seq (`seq.to_string()`) and the task queue from
+                    //    the worker (`execute_activity`: `if opts.task_queue.is_none() { … }`),
+                    //    which is why the server accepts the attributes.
+                    let schedule = coresdk.workflow_commands.WorkflowCommand {
+                        variant: .Some(.ScheduleActivity(coresdk.workflow_commands.ScheduleActivity {
+                            seq: 1u32,
+                            activity_id: "1",
+                            activity_type: "GreetingActivities::greet",
+                            task_queue: task_queue.clone(),
+                            arguments: [temporalio.common.to_json_payload("Temporal")],
+                            start_to_close_timeout: .Some(google.protobuf.Duration { seconds: 10, nanos: 0 }),
+                        })),
+                    }
+                    let completion = coresdk.workflow_completion.WorkflowActivationCompletion {
+                        run_id: run_id.clone(),
+                        status: .Some(.Successful(coresdk.workflow_completion.Success {
+                            commands: [schedule],
+                            used_internal_flags: [],
+                            versioning_behavior: .Unspecified,
+                        })),
+                    }
+                    Worker.complete_workflow_activation(worker, move completion)?
+                    assert Workflows.outstanding_workflow_tasks() == 0u64
+                    // Run retention: the unfinished run's machines wait for WFT #2 — and hold no
+                    // slot (their `RunCache` entry outlives the outstanding task, permit included).
+                    assert Workflows.retained_workflows() == 1u64
+                    assert SlotDealer.used_slots(.Workflow) == 0u64
+                    let _ = dbg("hello-world: WFT #1 completed with ScheduleActivity; machines retained")
+
+                    // 5. The activity task: decode `"Temporal"`, greet, complete.
+                    let act = Worker.poll_activity_task(worker)?
+                    let act_token = temporalio.common.TaskToken.new(act.task_token.clone())
+                    if act.variant is .Some(.Start(start)) {
+                        assert start.activity_type == "GreetingActivities::greet"
+                        assert start.input.len() == 1u64
+                        let name = temporalio.common.from_json_payload<str>(start.input[0])?
+                        assert name == "Temporal"
+                    } else {
+                        assert false
+                    }
+                    Worker.complete_activity_task(
+                        worker,
+                        move act_token,
+                        .Completed(coresdk.activity_result.Success {
+                            result: .Some(temporalio.common.to_json_payload("Hello, Temporal!")),
+                        }),
+                    )?
+                    assert ActivityTaskManager.tasks_completed() == 1u64
+                    let _ = dbg("hello-world: activity completed with \"Hello, Temporal!\"")
+
+                    // 6. WFT #2 → the retained machines resolve the activity for lang. This is the
+                    //    run-retention proof: the machines survived completion #1 (no outstanding
+                    //    task holds them) and the second sequence applied onto them.
+                    let activation2 = Worker.poll_workflow_activation(worker)?
+                    assert activation2.jobs.len() == 1u64
+                    if activation2.jobs[0].variant is .Some(.ResolveActivity(ra)) {
+                        assert ra.seq == 1u32
+                        if ra.result is .Some(res) {
+                            if res.status is .Some(.Completed(success)) {
+                                if success.result is .Some(p) {
+                                    let greeting = temporalio.common.from_json_payload<str>(p)?
+                                    assert greeting == "Hello, Temporal!"
+                                } else {
+                                    assert false
+                                }
+                            } else {
+                                assert false
+                            }
+                        } else {
+                            assert false
+                        }
+                    } else {
+                        assert false
+                    }
+                    // The replay-end rule (their `apply_next_wft_from_history`): replaying starts
+                    // `true` (the server's `previous_started_event_id = 3`), but the sequence's
+                    // `ActivityTaskStarted` is a fresh non-command event on the final WFT — so
+                    // replaying is `false` by the time the activation ships.
+                    assert !activation2.is_replaying
+                    let _ = dbg("hello-world: WFT #2 delivered ResolveActivity from the retained machines")
+
+                    // 7. Complete the workflow with the result.
+                    let complete = coresdk.workflow_commands.WorkflowCommand {
+                        variant: .Some(.CompleteWorkflowExecution(
+                            coresdk.workflow_commands.CompleteWorkflowExecution {
+                                result: .Some(temporalio.common.to_json_payload("Hello, Temporal!")),
+                            },
+                        )),
+                    }
+                    let completion2 = coresdk.workflow_completion.WorkflowActivationCompletion {
+                        run_id: run_id.clone(),
+                        status: .Some(.Successful(coresdk.workflow_completion.Success {
+                            commands: [complete],
+                            used_internal_flags: [],
+                            versioning_behavior: .Unspecified,
+                        })),
+                    }
+                    Worker.complete_workflow_activation(worker, move completion2)?
+                    // The workflow finished — nothing retained.
+                    assert Workflows.retained_workflows() == 0u64
+
+                    // 8. Clean shutdown: no more polling, every permit back.
+                    Worker.shutdown(worker)
+                    assert Shutdown.is_triggered()
+                    assert AllPermitsTracker.all_done(worker.tracker)
+                    assert SlotDealer.available(.Workflow) == 2u64
+                    assert SlotDealer.available(.Activity) == 2u64
+                    let _ = dbg("hello-world: shutdown complete; all slots returned")
+                }
+
+                // 9. The result: `get_result` (their starter's second line) + the recorded history.
+                let result = temporalio.client.WorkflowHandle.get_result(
+                    handle,
+                    temporalio.client.WorkflowGetResultOptions.default(),
+                )?
+                let greeting: str = temporalio.common.RawValue.to_json<str>(move result)?
+                assert greeting == "Hello, Temporal!"
+                let _ = dbg("hello-world: workflow result = ${greeting}")
+
+                let events = temporalio.client.WorkflowHandle.fetch_history_for_run(
+                    handle,
+                    run_id,
+                    temporalio.client.WorkflowFetchHistoryOptions.default(),
+                )?
+                let _ = dbg("hello-world: history = ${live_event_summary(events)}")
+                assert live_count(events, .WorkflowTaskScheduled) == 2u64
+                assert live_count(events, .WorkflowTaskCompleted) == 2u64
+                assert live_count(events, .ActivityTaskScheduled) == 1u64
+                assert live_count(events, .ActivityTaskCompleted) == 1u64
+                assert live_has_event(events, .WorkflowExecutionCompleted)
+            }
+        }
+    }
+}
