@@ -93,6 +93,9 @@ follow theirs; see AGENTS.md.
   (`max_send_body = 4_259_840`); `ChannelConfig` has no h2 setter → Temporal's 128 MiB cap
   unreachable. Mitigations to pick: upstream Blood issue (preferred — note for submission),
   or payload chunking/external storage. Tests >4 MiB must be marked until fixed.
+  **Plan (2026-12-31, owner decision): finish the SDK first; the upstream Blood PR (expose h2
+  `max_send_body` via `ChannelConfig`) cites this repo — working gRPC client + worker against a
+  real Temporal server — as its evidence. Do not block any phase on it.**
 - **Lint noise upstream:** 124 `unmarked_copy` advisories on generated decoders — belongs to
   `proto.gen`, not our tree; don't hand-edit `gen/`.
 - 2026-12-31 — codegen: `grpc.health.v1` namespace collides with Blood's `grpc` package →

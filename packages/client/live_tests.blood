@@ -6,9 +6,10 @@ namespace temporalio.client
 //
 // The acceptance bar (AGENTS.md DoD #2) for this slice is: start a workflow with no worker,
 // assert `WorkflowExecutionStarted` in its history, signal it, assert `WorkflowExecutionSignaled`.
-// `get_result` needs a worker, and the Rust worker cannot be built here (no `cargo`/`rustc` on
-// this machine), so the `get_result` live interop is **Phase-2-pending** and `get_result` is
-// proven against the call-layer fake in `workflow_handle_tests.blood`.
+// `get_result` needs a worker, so the second test drives the **real Rust `hello-world-worker`**
+// and is additionally gated on `TEMPORAL_RUST_WORKER=1` (CI without a worker still passes).
+// `get_result`'s close-event matching itself is proven against the call-layer fake in
+// `workflow_handle_tests.blood`.
 
 fn live_enabled() -> bool needs { std.sys.Env } {
     if std.sys.Env.var("TEMPORAL_LIVE") is .Some(v) {
@@ -53,6 +54,36 @@ fn live_event_count(
         i += 1
     }
     n
+}
+
+/// The first event of type `want`, if the history has one.
+fn live_find_event(
+    events: std.Vec<temporal.api.history.v1.HistoryEvent>,
+    want: temporal.api.enums.v1.EventType,
+) -> std.Option<temporal.api.history.v1.HistoryEvent> {
+    let i: u64 = 0
+    while i < events.len() {
+        if events[i].event_type == want { return .Some(events[i].clone()) }
+        i += 1
+    }
+    .None
+}
+
+/// Whether the real sdk-rust `hello-world-worker` is expected to be polling `hello-world`.
+///
+/// Set `TEMPORAL_RUST_WORKER=1` next to `TEMPORAL_LIVE=1`. Build the worker from a copy of the
+/// read-only reference checkout (never build in `~/Projects/sdk-rust`, `cargo` writes `target/`):
+///
+/// ```text
+/// rsync -a --exclude target ~/Projects/sdk-rust/ "$TMP/sdk-rust-build/"
+/// cd "$TMP/sdk-rust-build" && cargo run --features examples --example hello-world-worker
+/// ```
+fn rust_worker_enabled() -> bool needs { std.sys.Env } {
+    if std.sys.Env.var("TEMPORAL_RUST_WORKER") is .Some(v) {
+        v == "1"
+    } else {
+        false
+    }
 }
 
 test "live: start a workflow, signal it, and assert both history events" {
@@ -186,6 +217,362 @@ test "live: connect reads the dev server's capabilities" {
             } else {
                 assert false
             }
+        }
+    }
+}
+
+// Interop acceptance (AGENTS.md DoD #2): a Blood starter against the **real** sdk-rust worker.
+//
+// `crates/sdk/examples/hello_world/` @ 5aee6c9 registers `HelloWorldWorkflow` (the workflow name is
+// the impl type name — `crates/macros/src/workflow_definitions.rs:644`) on the `hello-world` task
+// queue; its `run` executes one activity (`GreetingActivities::greet`) and returns
+// `format!("Hello, {}!", name)`. Their starter sends `"Temporal".to_string()`, so the wire input is
+// one `json/plain` payload whose data is `"Temporal"` — exactly what `RawValue.from_json("Temporal")`
+// encodes — and the expected result is `"Hello, Temporal!"`.
+test "live: get_result against the real Rust hello-world worker" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, tls.Disabled } {
+        if !live_enabled() {
+            std.test.skip("set TEMPORAL_LIVE=1 with `temporal server start-dev` running on 127.0.0.1:7233")
+        }
+        if !rust_worker_enabled() {
+            std.test.skip("set TEMPORAL_RUST_WORKER=1 with the sdk-rust `hello-world-worker` polling `hello-world`")
+        }
+
+        let options = ConnectionOptions.new("http://127.0.0.1:7233")
+        let options = ConnectionOptions.set_client_name(move options, "temporal-blood-interop")
+        let options = ConnectionOptions.with_compression(move options, .None)
+        let pool_config: Connection = Connection.from_options(options.clone())
+
+        provide { ChannelPool.Live(pool_config), GrpcCaller.Network } {
+            let conn: Connection = Connection.connect(move options)?
+            let client = Client.new(conn, ClientOptions.new("default"))
+            let workflow_id: str = "blood-rust-interop-${new_uuid_v4()}"
+
+            // 1. Start the workflow their worker registers.
+            let handle = Client.start_workflow(
+                client,
+                UntypedWorkflow.new("HelloWorldWorkflow"),
+                temporalio.common.RawValue.from_json("Temporal"),
+                WorkflowStartOptions.new("hello-world", workflow_id.clone()),
+            )?
+            let run_id: str = WorkflowHandle.run_id(handle) ?? ""
+            assert run_id != ""
+            let _ = dbg("blood-client: started workflow_id=${workflow_id} run_id=${run_id}")
+
+            // 2. `get_result`: the history long poll (`wait_new_event` + `CloseEvent` filter) until
+            //    the Rust worker closes the run.
+            let started_ns: i64 = std.time.wall_ns()
+            let result = WorkflowHandle.get_result(handle, WorkflowGetResultOptions.default())?
+            let elapsed_ms: i64 = (std.time.wall_ns() - started_ns) / 1_000_000i64
+            let value = temporalio.common.RawValue.to_json<str>(move result)?
+            let _ = dbg("blood-client: get_result=${value} after ${elapsed_ms} ms")
+            assert value == "Hello, Temporal!"
+
+            // 3. What `get_result`'s close-event matching sees on real history: the `CloseEvent`
+            //    filter hands back exactly one event.
+            let close_events = WorkflowHandle.fetch_history_for_run(
+                handle,
+                run_id,
+                WorkflowFetchHistoryOptions {
+                    skip_archival: true,
+                    wait_new_event: false,
+                    event_filter_type: .CloseEvent,
+                    rpc_options: RpcOptions.default(),
+                },
+            )?
+            let _ = dbg("blood-client: CloseEvent filter returned ${close_events.len()} event(s): ${live_event_summary(close_events)}")
+            assert close_events.len() == 1u64
+
+            let completed = live_find_event(close_events, .WorkflowExecutionCompleted)
+            if completed is .Some(close_event) {
+                if close_event.attributes is .Some(.WorkflowExecutionCompletedEventAttributes(attrs)) {
+                    // No continue-as-new run, so `follow_runs` stops on this event.
+                    assert attrs.new_execution_run_id == ""
+                    if attrs.result is .Some(result_payloads) {
+                        assert result_payloads.payloads.len() == 1
+                        assert temporalio.common.is_json_payload(result_payloads.payloads[0])
+                        let decoded = temporalio.common.from_json_payload<str>(result_payloads.payloads[0].clone())?
+                        assert decoded == "Hello, Temporal!"
+                        let _ = dbg("blood-client: close event result payload decoded=${decoded}")
+                    } else {
+                        assert false
+                    }
+                } else {
+                    assert false
+                }
+            } else {
+                assert false
+            }
+
+            // 4. The full history the Rust worker produced: one workflow task, one activity.
+            let events = WorkflowHandle.fetch_history_for_run(
+                handle,
+                run_id,
+                WorkflowFetchHistoryOptions.default(),
+            )?
+            let _ = dbg("blood-client: full history=${live_event_summary(events)}")
+            assert live_has_event(events, .WorkflowExecutionStarted)
+            assert live_has_event(events, .WorkflowTaskScheduled)
+            assert live_has_event(events, .WorkflowTaskStarted)
+            assert live_has_event(events, .WorkflowTaskCompleted)
+            assert live_has_event(events, .ActivityTaskScheduled)
+            assert live_has_event(events, .ActivityTaskStarted)
+            assert live_has_event(events, .ActivityTaskCompleted)
+            assert live_event_count(events, .WorkflowExecutionCompleted) == 1u64
+
+            // 5. The Rust worker's data converter decoded our start payload.
+            let started = live_find_event(events, .WorkflowExecutionStarted)
+            if started is .Some(start_event) {
+                if start_event.attributes is .Some(.WorkflowExecutionStartedEventAttributes(attrs)) {
+                    if attrs.workflow_type is .Some(wf_type) {
+                        assert wf_type.name == "HelloWorldWorkflow"
+                        let _ = dbg("blood-client: workflow_type=${wf_type.name}")
+                    } else {
+                        assert false
+                    }
+                    if attrs.task_queue is .Some(tq) {
+                        assert tq.name == "hello-world"
+                        let _ = dbg("blood-client: task_queue=${tq.name}")
+                    } else {
+                        assert false
+                    }
+                    if attrs.input is .Some(input) {
+                        assert input.payloads.len() == 1
+                        assert temporalio.common.is_json_payload(input.payloads[0])
+                        let arg = temporalio.common.from_json_payload<str>(input.payloads[0].clone())?
+                        assert arg == "Temporal"
+                        let _ = dbg("blood-client: start input decoded=${arg}")
+                    } else {
+                        assert false
+                    }
+                } else {
+                    assert false
+                }
+            } else {
+                assert false
+            }
+
+            // 6. The server agrees the run is closed.
+            let description = WorkflowHandle.describe(handle, WorkflowDescribeOptions.default())?
+            let raw = WorkflowExecutionDescription.into_raw(move description)
+            if raw.workflow_execution_info is .Some(info) {
+                assert info.status == .Completed
+                let _ = dbg("blood-client: describe status=Completed history_length=${info.history_length}")
+            } else {
+                assert false
+            }
+        }
+    }
+}
+
+// The channel pool under the long-poll + concurrent pattern (docs/grpc-spike.md §3): every
+// in-flight long poll checks its own `grpc.Channel` out of the one `ChannelPool`, and the free
+// list is empty while they run, so the burst opens one channel per lane.
+test "live: concurrent get_result long polls on one channel pool" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, tls.Disabled } {
+        if !live_enabled() {
+            std.test.skip("set TEMPORAL_LIVE=1 with `temporal server start-dev` running on 127.0.0.1:7233")
+        }
+        if !rust_worker_enabled() {
+            std.test.skip("set TEMPORAL_RUST_WORKER=1 with the sdk-rust `hello-world-worker` polling `hello-world`")
+        }
+
+        let options = ConnectionOptions.new("http://127.0.0.1:7233")
+        let options = ConnectionOptions.set_client_name(move options, "temporal-blood-interop")
+        let options = ConnectionOptions.with_compression(move options, .None)
+        let pool_config: Connection = Connection.from_options(options.clone())
+
+        provide { ChannelPool.Live(pool_config), GrpcCaller.Network } {
+            let conn: Connection = Connection.connect(move options)?
+            let client = Client.new(conn, ClientOptions.new("default"))
+
+            // 1. Start every run first, so all the long polls are in flight together.
+            let handles: std.Vec<WorkflowHandle> = []
+            let i: u64 = 0
+            while i < 8u64 {
+                let handle = Client.start_workflow(
+                    client.clone(),
+                    UntypedWorkflow.new("HelloWorldWorkflow"),
+                    temporalio.common.RawValue.from_json("Temporal"),
+                    WorkflowStartOptions.new("hello-world", "blood-rust-par-${new_uuid_v4()}"),
+                )?
+                handles.push(move handle)
+                i += 1
+            }
+            let _ = dbg("blood-client: started ${handles.len()} runs, awaiting all results at once")
+
+            // 2. One `get_result` long poll per task, all on the same pool.
+            let started_ns: i64 = std.time.wall_ns()
+            let outcomes = std.tasks.par_map(handles.view_of(), { h => {
+                let outcome: std.Result<temporalio.common.RawValue, WorkflowGetResultError> = try {
+                    WorkflowHandle.get_result(h, WorkflowGetResultOptions.default())?
+                }
+                outcome
+            } })
+            let elapsed_ms: i64 = (std.time.wall_ns() - started_ns) / 1_000_000i64
+            assert outcomes.len() == 8u64
+
+            let j: u64 = 0
+            while j < outcomes.len() {
+                let outcome: std.Result<temporalio.common.RawValue, WorkflowGetResultError> = outcomes[j].clone()
+                if outcome is .Ok(raw) {
+                    let value = temporalio.common.RawValue.to_json<str>(move raw)?
+                    assert value == "Hello, Temporal!"
+                } else {
+                    assert false
+                }
+                j += 1
+            }
+            let _ = dbg("blood-client: 8 concurrent get_result long polls took ${elapsed_ms} ms, all results correct")
+
+            // 3. The pool keeps working after the burst: a sequential long poll reuses a channel.
+            let handle = Client.start_workflow(
+                client.clone(),
+                UntypedWorkflow.new("HelloWorldWorkflow"),
+                temporalio.common.RawValue.from_json("Temporal"),
+                WorkflowStartOptions.new("hello-world", "blood-rust-par-after-${new_uuid_v4()}"),
+            )?
+            let after_ns: i64 = std.time.wall_ns()
+            let result = WorkflowHandle.get_result(handle, WorkflowGetResultOptions.default())?
+            let after_ms: i64 = (std.time.wall_ns() - after_ns) / 1_000_000i64
+            let value = temporalio.common.RawValue.to_json<str>(move result)?
+            assert value == "Hello, Temporal!"
+            let _ = dbg("blood-client: sequential get_result after the burst took ${after_ms} ms")
+        }
+    }
+}
+
+
+/// One parked long poll's target: the open run to wait on.
+struct ParkedPollTarget {
+    client: Client,
+    workflow_id: str,
+    run_id: str,
+}
+
+/// One `GetWorkflowExecutionHistory` long poll that really parks.
+///
+/// The run is open and nothing polls its task queue, so the server has no close event to hand
+/// back: it parks until just before this call's own deadline and answers with no events and a
+/// non-empty position token (measured against the dev server: a 4 s deadline parks 3 s).
+fn live_parked_poll(p: ParkedPollTarget)
+    -> std.Result<temporal.api.workflowservice.v1.GetWorkflowExecutionHistoryResponse, CallFailure>
+    needs { GrpcCaller, std.sys.Clock, std.sys.Random } {
+    let request = temporal.api.workflowservice.v1.GetWorkflowExecutionHistoryRequest {
+        r#namespace: p.client.options.r#namespace.clone(),
+        execution: .Some(temporal.api.common.v1.WorkflowExecution {
+            workflow_id: p.workflow_id.clone(),
+            run_id: p.run_id.clone(),
+        }),
+        next_page_token: [],
+        wait_new_event: true,
+        history_event_filter_type: .CloseEvent,
+        skip_archival: true,
+    }
+    let controls = CallControls {
+        call_type: .UserLongPoll,
+        rpc_options: RpcOptions {
+            metadata: RpcMetadata.new(),
+            timeout: .Some(std.time.seconds(4)),
+            // One attempt, so a failure surfaces here instead of being retried.
+            retry_options: .Some(RetryOptions {
+                initial_interval: std.time.millis(50),
+                randomization_factor: 0.0,
+                multiplier: 1.0,
+                max_interval: std.time.millis(50),
+                max_elapsed_time: .None,
+                max_retries: 1u64,
+            }),
+        },
+        retry_short_circuit: .None,
+    }
+    try {
+        Client.get_workflow_execution_history(p.client, request, controls)?
+    }
+}
+
+// Two long polls that really park, on one pool. `grpc`'s `recv` blocks per call, so two parked
+// polls on one channel would serialize (docs/grpc-spike.md §3); the pool must hand each one its
+// own channel, which shows up as the concurrent pair finishing in about the time of one poll.
+test "live: two parked long polls overlap on one channel pool" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, tls.Disabled } {
+        if !live_enabled() {
+            std.test.skip("set TEMPORAL_LIVE=1 with `temporal server start-dev` running on 127.0.0.1:7233")
+        }
+
+        let options = ConnectionOptions.new("http://127.0.0.1:7233")
+        let options = ConnectionOptions.set_client_name(move options, "temporal-blood-interop")
+        let options = ConnectionOptions.with_compression(move options, .None)
+        let pool_config: Connection = Connection.from_options(options.clone())
+
+        provide { ChannelPool.Live(pool_config), GrpcCaller.Network } {
+            let conn: Connection = Connection.connect(move options)?
+            let client = Client.new(conn, ClientOptions.new("default"))
+            let workflow_id: str = "blood-parked-${new_uuid_v4()}"
+
+            // Nothing polls `blood-live-tq`, so this run never closes.
+            let handle = Client.start_workflow(
+                client.clone(),
+                UntypedWorkflow.new("LiveAcceptanceWorkflow"),
+                temporalio.common.RawValue.from_json("Temporal"),
+                WorkflowStartOptions.new("blood-live-tq", workflow_id.clone()),
+            )?
+            let run_id: str = WorkflowHandle.run_id(handle) ?? ""
+            assert run_id != ""
+            let _ = dbg("blood-client: started unpolled workflow_id=${workflow_id} run_id=${run_id}")
+
+            let targets: std.Vec<ParkedPollTarget> = [
+                ParkedPollTarget {
+                    client: client.clone(),
+                    workflow_id: workflow_id.clone(),
+                    run_id: run_id.clone(),
+                },
+                ParkedPollTarget {
+                    client: client.clone(),
+                    workflow_id: workflow_id.clone(),
+                    run_id: run_id.clone(),
+                },
+            ]
+
+            // 1. Sequential baseline: two parked polls, one after the other.
+            let seq_ns: i64 = std.time.wall_ns()
+            let seq_a = live_parked_poll(targets[0].clone())
+            let seq_b = live_parked_poll(targets[1].clone())
+            let seq_ms: i64 = (std.time.wall_ns() - seq_ns) / 1_000_000i64
+            if seq_a is .Ok(response_a) {
+                let events_a: u64 = if response_a.history is .Some(h) { h.events.len() } else { 0u64 }
+                assert events_a == 0u64
+            } else {
+                assert false
+            }
+            if seq_b is .Ok(response_b) {
+                let events_b: u64 = if response_b.history is .Some(h) { h.events.len() } else { 0u64 }
+                assert events_b == 0u64
+            } else {
+                assert false
+            }
+            let _ = dbg("blood-client: two sequential parked long polls took ${seq_ms} ms")
+
+            // 2. The same two polls through `par_map`, so both are in flight at once.
+            let par_ns: i64 = std.time.wall_ns()
+            let outcomes = std.tasks.par_map(targets.view_of(), { t => live_parked_poll(t) })
+            let par_ms: i64 = (std.time.wall_ns() - par_ns) / 1_000_000i64
+            assert outcomes.len() == 2u64
+            let j: u64 = 0
+            while j < outcomes.len() {
+                let outcome = outcomes[j].clone()
+                if outcome is .Ok(response) {
+                    let events: u64 = if response.history is .Some(h) { h.events.len() } else { 0u64 }
+                    assert events == 0u64
+                } else {
+                    assert false
+                }
+                j += 1
+            }
+            let _ = dbg("blood-client: two concurrent parked long polls took ${par_ms} ms")
+
+            // The concurrent pair must overlap: serialized, it would cost the sequential time.
+            assert par_ms < seq_ms
         }
     }
 }

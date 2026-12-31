@@ -41,7 +41,7 @@ blood --version   # should print 0.0.28
 ## Quick start
 
 ```sh
-git clone https://github.com/ericmey/temporalio-sdk-blood.git
+git clone https://github.com/sourceblender/temporalio-sdk-blood.git
 cd temporalio-sdk-blood
 blood test
 blood check
