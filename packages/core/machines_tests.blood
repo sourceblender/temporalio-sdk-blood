@@ -1,8 +1,9 @@
 namespace temporalio.core
 
-// Machine tests: the workflow-task / complete-workflow / fail-workflow machines' transition tables
-// exercised row by row, plus the workflow-task machine's reset-seed behaviour (the machine-level
-// counterpart of their `core_tests/workflow_tasks.rs::workflow_update_random_seed_on_workflow_reset`).
+// Machine tests: the workflow-task / complete-workflow / fail-workflow / timer machines'
+// transition tables exercised row by row, plus the workflow-task machine's reset-seed behaviour
+// (the machine-level counterpart of their `core_tests/workflow_tasks.rs::workflow_update_random_seed_on_workflow_reset`)
+// and the timer machine's unit test (`cancels_ignored_terminal`, ported by name).
 //
 // Parity oracle: temporalio/sdk-rust
 //  * `crates/sdk-core/src/worker/workflow/machines/transition_coverage.rs` — the coverage harness
@@ -251,6 +252,262 @@ test "complete_workflow_constructor_extracts_the_command" {
     if nmc.command is .CompleteWorkflowExecutionCommandAttributes(attrs) {
         if attrs.result is .Some(p) {
             assert p.payloads.len() == 1u64
+        } else {
+            assert false
+        }
+    } else {
+        assert false
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// TimerMachine — 7 states / 7 events / 11 transitions
+// ---------------------------------------------------------------------------------------------
+
+fn start_timer_dat(seq: u32) -> coresdk.workflow_commands.StartTimer {
+    coresdk.workflow_commands.StartTimer {
+        seq: seq,
+        start_to_fire_timeout: .Some(google.protobuf.Duration { seconds: 1, nanos: 0 }),
+    }
+}
+
+fn timer_fired_dat(started_event_id: i64, move timer_id: str) -> temporal.api.history.v1.TimerFiredEventAttributes {
+    temporal.api.history.v1.TimerFiredEventAttributes {
+        started_event_id: started_event_id,
+        timer_id: timer_id,
+    }
+}
+
+fn timer_apply(
+    mut machine: TimerMachine,
+    ev: TimerEvent,
+    mut observed: std.Vec<CoveredTransition>,
+) -> () {
+    let from_name = timer_state_name(machine.state)
+    let event_name = timer_event_name(ev)
+    let tr = timer_on_event(mut machine, ev)
+    if tr is .Ok(t) {
+        let to_name = timer_state_name(t.next)
+        machine.state = t.next
+        observed.push(covered_transition(from_name, to_name, event_name))
+    }
+}
+
+test "timer_machine_transition_coverage" {
+    let observed: std.Vec<CoveredTransition> = []
+
+    // A: schedule → start command → recorded → cancel command → sent → canceled → ignored cancel.
+    let m = timer_new(start_timer_dat(1u32), empty_annotations())
+    timer_apply(mut m, .Schedule, mut observed)
+    assert m.state is .StartCommandCreated
+    timer_apply(mut m, .CommandStartTimer, mut observed)
+    assert m.state is .StartCommandCreated
+    timer_apply(mut m, .TimerStarted(7i64), mut observed)
+    assert m.state is .StartCommandRecorded
+    timer_apply(mut m, .Cancel, mut observed)
+    assert m.state is .CancelTimerCommandCreated
+    timer_apply(mut m, .Cancel, mut observed)
+    assert m.state is .CancelTimerCommandCreated
+    timer_apply(mut m, .CommandCancelTimer, mut observed)
+    assert m.state is .CancelTimerCommandSent
+    timer_apply(mut m, .TimerCanceled, mut observed)
+    assert m.state is .Canceled
+    timer_apply(mut m, .Cancel, mut observed)
+    assert m.state is .Canceled
+
+    // B: the fired leg — a matching `TimerFired` fires (a `Complete` command) and `Cancel` is
+    // ignored afterwards.
+    let m2 = timer_new(start_timer_dat(2u32), empty_annotations())
+    timer_apply(mut m2, .Schedule, mut observed)
+    timer_apply(mut m2, .TimerStarted(8i64), mut observed)
+    assert m2.state is .StartCommandRecorded
+    let fired = timer_on_event(mut m2, .TimerFired(timer_fired_dat(8i64, "2")))
+    let .Ok(ft) = fired else { assert false }
+    assert ft.commands.len() == 1u64
+    assert ft.commands[0] is .Complete
+    assert ft.next is .Fired
+    timer_apply(mut m2, .TimerFired(timer_fired_dat(8i64, "2")), mut observed)
+    assert m2.state is .Fired
+    timer_apply(mut m2, .Cancel, mut observed)
+    assert m2.state is .Fired
+
+    // A mismatched timer id is a nondeterminism and leaves the state alone (their
+    // `on_timer_fired`'s `Err`).
+    let m3 = timer_new(start_timer_dat(3u32), empty_annotations())
+    timer_apply(mut m3, .Schedule, mut observed)
+    timer_apply(mut m3, .TimerStarted(9i64), mut observed)
+    let bad = timer_on_event(mut m3, .TimerFired(timer_fired_dat(9i64, "99")))
+    assert bad is .Err(_)
+    assert m3.state is .StartCommandRecorded
+
+    // C: cancel before sent — SCC → Canceled, and the flag the orchestrator's queues drop on.
+    let m4 = timer_new(start_timer_dat(4u32), empty_annotations())
+    timer_apply(mut m4, .Schedule, mut observed)
+    timer_apply(mut m4, .Cancel, mut observed)
+    assert m4.state is .Canceled
+    assert m4.shared.cancelled_before_sent == true
+    assert timer_was_cancelled_before_sent(m4)
+
+    // Every table row was exercised, and nothing extra was observed.
+    let i: u64 = 0
+    while i < TIMER_TRANSITIONS.len() {
+        let row = TIMER_TRANSITIONS[i]
+        assert ct_has(observed, row.from_state, row.to_state, row.event)
+        i += 1
+    }
+    let j: u64 = 0
+    while j < observed.len() {
+        let o = observed[j]
+        assert ct_has(TIMER_TRANSITIONS, o.from_state, o.to_state, o.event)
+        j += 1
+    }
+}
+
+test "cancels_ignored_terminal" {
+    // Their `TimerMachine::cancel`'s unit test: in `Canceled` / `Fired`, a cancel produces no
+    // commands and leaves the state alone.
+    let m = timer_new(start_timer_dat(1u32), empty_annotations())
+    m.state = .Canceled
+    let .Ok(cs) = timer_machine_cancel(mut m, empty_annotations()) else { assert false }
+    assert cs.len() == 0u64
+    assert m.state is .Canceled
+
+    let m2 = timer_new(start_timer_dat(2u32), empty_annotations())
+    m2.state = .Fired
+    let .Ok(cs2) = timer_machine_cancel(mut m2, empty_annotations()) else { assert false }
+    assert cs2.len() == 0u64
+    assert m2.state is .Fired
+}
+
+test "timer_new_scheduled_extracts_the_command" {
+    // Their `new_timer(attribs, annotations)`: build in `Created`, fire `Schedule`, and return
+    // the machine (now in `StartCommandCreated`) with its first command's attributes —
+    // `StartTimerCommandAttributes { timer_id: seq.to_string(), start_to_fire_timeout }`.
+    let nmc = timer_new_scheduled(start_timer_dat(7u32), empty_annotations())
+    assert nmc.machine is .Timer { .. }
+    if nmc.command is .StartTimerCommandAttributes(attrs) {
+        assert attrs.timer_id == "7"
+        assert attrs.start_to_fire_timeout is .Some(_)
+    } else {
+        assert false
+    }
+    if nmc.machine is .Timer { machine: tm } {
+        assert tm.state is .StartCommandCreated
+        assert tm.shared.cancelled_before_sent == false
+        assert timer_machine_is_final_state(tm) == false
+    } else {
+        assert false
+    }
+}
+
+test "timer_cancel_issues_the_cancel_command" {
+    // Their `TimerMachine::cancel` from `StartCommandRecorded`: an `IssueCancelCmd` response
+    // becomes an `IssueNewCommand` server command, and the machine moves to
+    // `CancelTimerCommandCreated` (the cancel did *not* beat the send).
+    let m = timer_new(start_timer_dat(6u32), empty_annotations())
+    m.state = .StartCommandRecorded
+    let .Ok(resps) = timer_machine_cancel(mut m, empty_annotations()) else { assert false }
+    assert resps.len() == 1u64
+    assert m.state is .CancelTimerCommandCreated
+    assert m.shared.cancelled_before_sent == false
+    if resps[0] is .IssueNewCommand { command } {
+        assert command.command_type is .CancelTimer
+        if command.attributes is .Some(.CancelTimerCommandAttributes(attrs)) {
+            assert attrs.timer_id == "6"
+        } else {
+            assert false
+        }
+    } else {
+        assert false
+    }
+}
+
+test "timer_adapt_complete_fires_the_job" {
+    // Their `adapt_response`: `Complete` → a `FireTimer` lang job seeded with the machine's seq;
+    // `IssueCancelCmd` → an `IssueNewCommand` with the machine's annotations.
+    let m = timer_new(start_timer_dat(5u32), empty_annotations())
+    m.state = .StartCommandRecorded
+    let .Ok(resps) = adapt_timer_command(.Complete, m) else { assert false }
+    assert resps.len() == 1u64
+    if resps[0] is .PushWFJob { job } {
+        // `OutgoingJob.variant` is the bare job variant (the orchestrator adds the `Option`).
+        if job.variant is .FireTimer(ft) {
+            assert ft.seq == 5u32
+        } else {
+            assert false
+        }
+    } else {
+        assert false
+    }
+    let .Ok(resps2) = adapt_timer_command(
+        .IssueCancelCmd { attrs: timer_cancel_command_attributes(coresdk.workflow_commands.CancelTimer { seq: 5u32 }) },
+        m,
+    ) else { assert false }
+    assert resps2.len() == 1u64
+    if resps2[0] is .IssueNewCommand { command } {
+        assert command.command_type is .CancelTimer
+    } else {
+        assert false
+    }
+}
+
+test "timer_event_conversions" {
+    // Their `TryFrom<HistEventData>` / `TryFrom<CommandType>`.
+    let started = timer_event_from_history(HistEventData {
+        event: temporal.api.history.v1.HistoryEvent { event_id: 4i64, event_type: .TimerStarted },
+        replaying: false,
+        current_task_is_last_in_history: false,
+    })
+    let .Ok(.TimerStarted(id)) = started else { assert false }
+    assert id == 4i64
+
+    // A `TimerFired` without its attributes is fatal; any other event is a nondeterminism.
+    let bare = timer_event_from_history(HistEventData {
+        event: temporal.api.history.v1.HistoryEvent { event_id: 5i64, event_type: .TimerFired },
+        replaying: false,
+        current_task_is_last_in_history: false,
+    })
+    assert bare is .Err(_)
+    let other = timer_event_from_history(HistEventData {
+        event: temporal.api.history.v1.HistoryEvent { event_id: 6i64, event_type: .MarkerRecorded },
+        replaying: false,
+        current_task_is_last_in_history: false,
+    })
+    assert other is .Err(_)
+
+    let st = timer_event_from_command(.StartTimer)
+    let .Ok(ev) = st else { assert false }
+    assert ev is .CommandStartTimer
+    let ct = timer_event_from_command(.CancelTimer)
+    let .Ok(ev2) = ct else { assert false }
+    assert ev2 is .CommandCancelTimer
+    let bad = timer_event_from_command(.CompleteWorkflowExecution)
+    assert bad is .Err(())
+}
+
+test "annotations_override_with_inherits_unset_fields" {
+    // Their `CommandAnnotations::override_with`: anything the cancellation set explicitly wins;
+    // anything it left out is inherited from the command being cancelled.
+    let s1 = temporal.api.common.v1.Payload { data: std.bytes.of_str("\"s1\"") }
+    let d2 = temporal.api.common.v1.Payload { data: std.bytes.of_str("\"d2\"") }
+    let a = CommandAnnotations {
+        metadata: .Some(temporal.api.sdk.v1.UserMetadata { summary: .Some(s1), details: .None }),
+        event_group_markers: [],
+    }
+    let override = CommandAnnotations {
+        metadata: .Some(temporal.api.sdk.v1.UserMetadata { summary: .None, details: .Some(d2) }),
+        event_group_markers: [],
+    }
+    annotations_override_with(mut a, override)
+    if a.metadata is .Some(meta) {
+        // The summary is inherited (the override left it out); the details are the override's.
+        if meta.summary is .Some(s) {
+            assert s.data == std.bytes.of_str("\"s1\"")
+        } else {
+            assert false
+        }
+        if meta.details is .Some(d) {
+            assert d.data == std.bytes.of_str("\"d2\"")
         } else {
             assert false
         }

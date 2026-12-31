@@ -653,10 +653,9 @@ pub fn wm_handle_event(
 /// Their `handle_command_event` — a command event mirrors a command we emitted; find the machine
 /// from the commands queue and apply the event to it.
 ///
-/// **M4a scope.** No patch markers and no local-activity markers, and `was_cancelled_before_sent`
-/// is false for the workflow-task / complete / fail machines, so their `loop` + `patch_marker_handling`
-/// collapses to: pop the front command, apply the event, register the event id. The loop returns to
-/// the next command when one was cancelled before sent (M4b/M4c).
+/// **M4b scope.** The loop drops commands whose machine was cancelled before sent and feeds the
+/// first one that wasn't (their `loop` + `break command`); the patch-marker handling before the
+/// pop and the local-activity marker are M4c.
 pub fn wm_handle_command_event(
     mut wfm: WorkflowMachines,
     event_dat: HistEventData,
@@ -664,23 +663,28 @@ pub fn wm_handle_command_event(
 ) -> std.Result<EventHandlingOutcome, WFMachinesError> {
     let event_id = event_dat.event.event_id
     let _ = next_event
-    if wfm.commands.len() == 0u64 {
-        return .Err(nondeterminism("No command scheduled for event"))
-    }
-    let maybe_command = wfm.commands.try_remove(0u64)
-    let command = match maybe_command {
-        .Some(c) => c,
-        .None => return .Err(nondeterminism("No command scheduled for event")),
-    }
-    let machine_key = command.machine
-    let machine = wm_machine(wfm, machine_key)?
-    let canceled_before_sent = machines_was_cancelled_before_sent(machine)
-    if !canceled_before_sent {
+    let fed = false
+    while !fed {
+        if wfm.commands.len() == 0u64 {
+            return .Err(nondeterminism("No command scheduled for event"))
+        }
+        let maybe_command = wfm.commands.try_remove(0u64)
+        let command = match maybe_command {
+            .Some(c) => c,
+            .None => return .Err(nondeterminism("No command scheduled for event")),
+        }
+        let machine_key = command.machine
+        let machine = wm_machine(wfm, machine_key)?
+        if machines_was_cancelled_before_sent(machine) {
+            // Cancelled before sent — their loop drops it and pops the next command.
+            continue
+        }
         wm_submachine_handle_event(mut wfm, machine_key, event_dat)?
-    }
-    let after = wm_machine(wfm, machine_key)?
-    if !machines_is_final_state(after) {
-        let _ = wfm.machines_by_event_id.insert(event_id, machine_key)
+        let after = wm_machine(wfm, machine_key)?
+        if !machines_is_final_state(after) {
+            let _ = wfm.machines_by_event_id.insert(event_id, machine_key)
+        }
+        fed = true
     }
     .Ok(.Normal)
 }
@@ -887,11 +891,35 @@ pub fn wm_get_machine_key(wfm: view WorkflowMachines, id: CommandID) -> std.Resu
     }
 }
 
+/// Their `cancel_machine!` macro for the timer — `TimerMachine::cancel` on the machine the
+/// command id maps to, then `process_machine_responses` with its responses. Their macro
+/// `machine_mut`s the entry in place; Blood reads it (clone), cancels, and writes it back.
+pub fn wm_cancel_timer(
+    mut wfm: WorkflowMachines,
+    seq: u32,
+    move annotations: CommandAnnotations,
+) -> std.Result<(), WFMachinesError> {
+    let mkey = wm_get_machine_key(wfm, .Timer { seq: seq })?
+    let machine = wm_machine(wfm, mkey)?
+    let tm = match machine {
+        .Timer { machine: t } => t,
+        _ => {
+            return .Err(nondeterminism(
+                "Machine was not a TimerMachine when it should have been during cancellation",
+            ))
+        },
+    }
+    let responses = timer_machine_cancel(mut tm, annotations)?
+    let _ = wfm.all_machines.insert(mkey, .Timer { machine: tm })
+    wm_process_machine_responses(mut wfm, mkey, responses)
+}
+
 /// Their `handle_driven_results` — apply lang's workflow commands to the machines.
 ///
-/// **M4a scope.** Only the complete/fail terminal commands map to machines that exist. The timer
-/// (M4b) and activity (M4c) arms, plus local activities, child workflows, signals, patches, updates
-/// and Nexus, are their lines 1556–1800 and return a nondeterminism error until their machines land.
+/// **M4b scope.** The timer (AddTimer/CancelTimer) and the complete/fail terminal commands map to
+/// machines that exist. The activity (M4c) arms, plus local activities, child workflows, signals,
+/// patches, updates and Nexus, are their lines 1556–1800 and return a nondeterminism error until
+/// their machines land.
 pub fn wm_handle_driven_results(
     mut wfm: WorkflowMachines,
     results: std.Vec<WFCommand>,
@@ -908,11 +936,22 @@ pub fn wm_handle_driven_results(
                 let nmc = fail_workflow(attrs.clone())
                 wm_add_terminal_command(mut wfm, nmc, cmd.annotations.clone())
             },
-            .StartTimer(_) => {
-                return .Err(nondeterminism("StartTimer requires the timer machine (M4b)"))
+            .StartTimer(attrs) => {
+                // Their `WFCommandVariant::AddTimer(attrs)`: `new_timer` +
+                // `add_cmd_to_wf_task(..., CommandID::Timer(seq))`.
+                let seq = attrs.seq
+                let annotations = cmd.annotations.clone()
+                let nmc = timer_new_scheduled(attrs.clone(), annotations.clone())
+                let _ = wm_add_cmd_to_wf_task(
+                    mut wfm,
+                    nmc,
+                    annotations,
+                    .LangIssued { id: .Timer { seq: seq } },
+                )
             },
-            .CancelTimer(_) => {
-                return .Err(nondeterminism("CancelTimer requires the timer machine (M4b)"))
+            .CancelTimer(attrs) => {
+                // Their `cancel_machine!(self, CommandID::Timer(attrs.seq), TimerMachine, cancel, annotations)`.
+                wm_cancel_timer(mut wfm, attrs.seq, cmd.annotations.clone())?
             },
             .ScheduleActivity(_) => {
                 return .Err(nondeterminism("ScheduleActivity requires the activity machine (M4c)"))
@@ -934,6 +973,20 @@ pub fn wm_handle_driven_results(
 pub fn wm_prepare_commands(
     mut wfm: WorkflowMachines,
 ) -> std.Result<(), WFMachinesError> {
+    // Their `commands.retain(...)`: "it's possible we might prepare commands more than once
+    // before completing a WFT … some commands might have since been cancelled that we already
+    // prepared. Rip them out of the outgoing command list if so."
+    let kept: std.Vec<CommandAndMachine> = []
+    let ci: u64 = 0
+    while ci < wfm.commands.len() {
+        let c = wfm.commands[ci].clone()
+        let machine = wm_machine(wfm, c.machine)?
+        if !machines_was_cancelled_before_sent(machine) {
+            kept.push(c)
+        }
+        ci += 1
+    }
+    wfm.commands = kept
     while wfm.current_wf_task_commands.len() > 0u64 {
         let maybe_c = wfm.current_wf_task_commands.try_remove(0u64)
         match maybe_c {
@@ -1032,4 +1085,67 @@ pub fn wm_get_wf_activation(
         suggest_continue_as_new_reasons: wfm.suggest_continue_as_new_reasons.clone(),
         target_worker_deployment_version_changed: wfm.target_worker_deployment_version_changed,
     }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Activation job ordering (their `prepare_to_ship_activation`)
+// ---------------------------------------------------------------------------------------------
+
+/// Their `variant_ordinal` — the order lang expects:
+/// 1. init workflow, 2. patches, 3. random-seed-updates, 4. signals/updates, 5. all others,
+/// 6. local activity resolutions, 7. queries, 8. evictions. Their `unwrap` on the variant is
+/// safe by construction (we never issue empty variants); a `.None` stands in for their
+/// `_ => 4`.
+pub fn wf_job_variant_ordinal(
+    v: view coresdk.workflow_activation.WorkflowActivationJob_Variant,
+) -> u8 {
+    match v {
+        .InitializeWorkflow(_) => 0u8,
+        .NotifyHasPatch(_) => 1u8,
+        .UpdateRandomSeed(_) => 2u8,
+        .SignalWorkflow(_) => 3u8,
+        .DoUpdate(_) => 3u8,
+        .ResolveActivity(ra) => {
+            if ra.is_local { 5u8 } else { 4u8 }
+        },
+        .QueryWorkflow(_) => 6u8,
+        .RemoveFromCache(_) => 7u8,
+        _ => 4u8,
+    }
+}
+
+pub fn wf_job_ordinal(j: view coresdk.workflow_activation.WorkflowActivationJob) -> u8 {
+    match j.variant {
+        .Some(v) => wf_job_variant_ordinal(v),
+        .None => 4u8,
+    }
+}
+
+/// Their `prepare_to_ship_activation` (worker/workflow/mod.rs) — sorts an activation's jobs into
+/// the order lang expects, and confirms the query invariant ("queries always go in their own
+/// activation"; theirs is a `dbg_panic!`, here a `dbg`). Their call site is the Workflows stream,
+/// right before the activation ships — `Workflows.Stub`'s poll loop calls this. `sort_by` is
+/// stable, as their `sort_by` is: equal ordinals (two `FireTimer`s, say) keep queue order.
+pub fn wf_prepare_to_ship_activation(
+    mut act: coresdk.workflow_activation.WorkflowActivation,
+) -> () {
+    let any_job_is_query = false
+    let all_jobs_are_query = true
+    let qi: u64 = 0
+    while qi < act.jobs.len() {
+        let is_query = match act.jobs[qi].variant {
+            .Some(.QueryWorkflow(_)) => true,
+            _ => false,
+        }
+        if is_query {
+            any_job_is_query = true
+        } else {
+            all_jobs_are_query = false
+        }
+        qi += 1
+    }
+    if any_job_is_query && !all_jobs_are_query {
+        let _ = dbg("blood-core: about to issue an activation that contains query jobs with non-query jobs")
+    }
+    act.jobs.sort_by { j1, j2 => wf_job_ordinal(j1).cmp(wf_job_ordinal(j2)) }
 }

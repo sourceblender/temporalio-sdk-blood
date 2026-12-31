@@ -479,3 +479,52 @@ green in pure Blood** — Blood worker + Blood starter, no Rust worker):
   scripted worker fixture sets `sdk_metadata: true` to stand in for a server that supports
   `sdk_metadata`; the `RunBasics.history` dummy matches their `RunCache` → `ManagedRun::new`
   bootstrap (the real polled history arrives via `new_work_from_server`).
+
+## Phase-2 step 4, M4b — the timer machine (2026-12-31, `packages/core`)
+
+Shipped (`blood check` clean, `blood lint packages/core` exits 0 — the same 3 pre-existing
+advisories, **227 workspace tests pass**, up from 216 — with 8 gated skips; live acceptance GREEN
+against `temporal server start-dev`, h2c 127.0.0.1:7233):
+
+| file | their source |
+|---|---|
+| `timer_machine.blood` (388, new) | `machines/timer_state_machine.rs` — the `fsm!` block (7 states / 7 events / 11 transitions), `TimerMachineCommand`, `SharedState`, `new_timer` / `new_scheduled` / `cancel` / `was_cancelled_before_sent_to_server`, both `TryFrom` conversions, `adapt_response`, and the `cancels_ignored_terminal` unit test |
+| `machines.blood` | the `Machines::Timer` variant + its five dispatch arms; `TIMER_TRANSITIONS`; `annotations_override_with` (their `CommandAnnotations::override_with`, worker/workflow/mod.rs) |
+| `workflow_machines.blood` | the `AddTimer`/`CancelTimer` arms of `handle_driven_results` (+ the `cancel_machine!` port, `wm_cancel_timer`); the `canceled_before_sent` loop in `handle_command_event`; the `commands.retain` in `prepare_commands`; `wf_prepare_to_ship_activation` + `wf_job_variant_ordinal` (their `prepare_to_ship_activation`, worker/workflow/mod.rs) |
+| `history_builder.blood` | `add_timer_canceled`, `canned_cancel_timer`, `canned_parallel_timer` (their inline `TimerCanceledEventAttributes` + `canned_histories::cancel_timer` / `parallel_timer`) |
+| `workflows.blood` | the Stub's poll loop ships sorted activations (their Workflows-stream call site) |
+| tests | `machines_tests.blood` (+7: timer coverage, `cancels_ignored_terminal`, the constructor / cancel / adapt / conversion / override ports), `workflow_machines_tests.blood` (+4: `single_timer`, `timer_cancel`, `cancel_timer_before_sent_wf_bridge`, `parallel_timer_test_across_wf_bridge`; the reset + fail tests upgraded to their full histories) |
+
+- 2026-12-31 — **`prepare_to_ship_activation` lives with the orchestrator, not the Stub.** Their
+  job sort (`UpdateRandomSeed` before `FireTimer`, queries last, evictions last; *stable*, so equal
+  ordinals keep queue order — the parallel-timer test depends on it) is called by the Workflows
+  stream right before shipping. The port is `wf_prepare_to_ship_activation` in
+  `workflow_machines.blood` (next to `wm_get_wf_activation`, whose jobs it orders) and
+  `Workflows.Stub`'s poll loop calls it; the orchestrator tests call it explicitly after
+  `wm_get_wf_activation` because they play both roles. Their `dbg_panic!` on a query mixed with
+  non-query jobs is a `dbg`.
+- 2026-12-31 — **The timer machine's `is_final_state` is always false.** Their macro's rule is "a
+  state with no outgoing transitions"; every timer state has one (`Canceled`/`Fired` self-loop on
+  `Cancel` — "ignore any spurious cancellations after resolution"), so no timer state is final and
+  the machine never leaves the arena.
+- 2026-12-31 — **`u32::to_string` is string interpolation** (`timer_id_of_seq`): their
+  `From<StartTimer> for command::Attributes` and `on_timer_fired` compare `seq.to_string()`
+  against the event's `timer_id`.
+- 2026-12-31 — **Their `panic!("Invalid cancel event response …")` in `TimerMachine::cancel` is a
+  `fatal`** (unreachable: only `IssueCancelCmd` or no response can come out of a `Cancel`), and the
+  function is named `timer_machine_cancel` so the parity test name `timer_cancel` stays free
+  (test names collide with same-namespace functions).
+- 2026-12-31 — **`timer_on_event` takes a `mut` machine** because their shared `on_cancel` writes
+  `SharedState.cancelled_before_sent` (their `dat: &mut SharedState`).
+- 2026-12-31 — **The cancelled-before-sent machinery is now live** (it was dead code in M4a — no
+  machine reported the flag): the timer is the first cancellable machine. `prepare_commands`
+  retains it (ripping prepared commands out when their machine was cancelled since) and
+  `handle_command_event` loops past it (dropping the command and feeding the next one), exactly as
+  their `retain` + `loop`/`break command` do. `cancel_timer_before_sent_wf_bridge` is the leg that
+  exercises the drop.
+- 2026-12-31 — **The M4a reset/fail tests are upgraded to their full histories.**
+  `workflow_update_random_seed_on_workflow_reset` now runs on
+  `workflow_fails_with_reset_after_timer` (a timer fires, then the task resets) and asserts the
+  shipped order `[UpdateRandomSeed, FireTimer]` — which only the job sort explains; the
+  chunking-disable flag trick it needed in M4a is gone. `workflow_machines_fail_emits_the_fail_command`
+  becomes the full `simple_timer_fail_wf_execution`.

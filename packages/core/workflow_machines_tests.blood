@@ -5,13 +5,17 @@ namespace temporalio.core
 //
 // Parity oracle: temporalio/sdk-rust `crates/sdk-core/src/core_tests/workflow_tasks.rs`:
 //  * `signal_activation_has_originating_event_id` — the signal leg is ported by name.
-//  * `workflow_update_random_seed_on_workflow_reset` — the reset leg is ported by name (minus
-//    the timer, which is M4b; the reference's history fires a timer between the two WFTs).
-//  * `complete_activation_with_failure` / `simple_timer_fail_wf_execution` — the complete /
-//    fail legs minus the timer.
+//  * `workflow_update_random_seed_on_workflow_reset` — ported by name, on the reference's
+//    `workflow_fails_with_reset_after_timer` history (timer fires, then the task resets).
+//  * `simple_timer_fail_wf_execution` — ported by name.
+//  * `single_timer` / `timer_cancel` / `cancel_timer_before_sent_wf_bridge` /
+//    `parallel_timer_test_across_wf_bridge` — the timer legs, ported by name.
+//  * `complete_activation_with_failure` — the complete leg (its init leg is the hello-world
+//    test below).
 // The worker-level histories here are single `HistoryUpdate`s applied in WFT sequences (the
 // reference delivers them in response batches), which is exactly what `new_work_from_server`
-// does per poll.
+// does per poll. Their `poll_and_reply` asserts the *shipped* activation, so these tests run
+// `wf_prepare_to_ship_activation` (their Workflows-stream job sort) after `wm_get_wf_activation`.
 
 fn wm_test_basics(move history: HistoryUpdate) -> RunBasics {
     RunBasics {
@@ -34,6 +38,44 @@ fn wm_test_update(t: TestHistoryBuilder) -> HistoryUpdate {
         info.previous_started_event_id,
         info.workflow_task_started_event_id,
     )
+}
+
+/// Their `start_timer_cmd(seq, Duration::from_secs(1))`.
+fn start_timer_cmd(seq: u32) -> WFCommand {
+    WFCommand {
+        variant: .StartTimer(coresdk.workflow_commands.StartTimer {
+            seq: seq,
+            start_to_fire_timeout: .Some(google.protobuf.Duration { seconds: 1, nanos: 0 }),
+        }),
+        annotations: empty_annotations(),
+    }
+}
+
+/// Their `CancelTimer { seq }.into()`.
+fn cancel_timer_cmd(seq: u32) -> WFCommand {
+    WFCommand {
+        variant: .CancelTimer(coresdk.workflow_commands.CancelTimer { seq: seq }),
+        annotations: empty_annotations(),
+    }
+}
+
+/// Their `CompleteWorkflowExecution { result: None }.into()`.
+fn complete_workflow_cmd() -> WFCommand {
+    WFCommand {
+        variant: .CompleteWorkflowExecution(coresdk.workflow_commands.CompleteWorkflowExecution {}),
+        annotations: empty_annotations(),
+    }
+}
+
+/// The first activation's job is an `InitializeWorkflow` (their
+/// `job_assert!(workflow_activation_job::Variant::InitializeWorkflow(_))`).
+fn assert_init_job(act: view coresdk.workflow_activation.WorkflowActivation) -> () {
+    assert act.jobs.len() == 1u64
+    if act.jobs[0].variant is .Some(.InitializeWorkflow(_)) {
+        assert true
+    } else {
+        assert false
+    }
 }
 
 test "workflow_machines_hello_world_completes" {
@@ -171,45 +213,47 @@ test "signal_activation_has_originating_event_id" {
 }
 
 test "workflow_update_random_seed_on_workflow_reset" {
-    // Their `workflow_update_random_seed_on_workflow_reset` at the orchestrator level: a
-    // `WorkflowTaskFailed(ResetWorkflow)` on the started WFT machine emits an `UpdateRandomSeed`
-    // job seeded from the new run id (the reference's history fires a timer in between; the timer
-    // machine is M4b). The chunking-disable flag on the WFTC keeps the failed attempt in the
-    // second WFT sequence, as the reference's timer-command history does.
-    let t = TestHistoryBuilder {}
-    let _ = TestHistoryBuilder.add_by_type(mut t, .WorkflowExecutionStarted)
-    TestHistoryBuilder.add_full_wf_task(mut t)
-    let _ = TestHistoryBuilder.add_workflow_task_scheduled(mut t)
-    let _ = TestHistoryBuilder.add_workflow_task_started(mut t)
-    let _ =
-        TestHistoryBuilder.add_workflow_task_failed_new_id(mut t, .ResetWorkflow, "new-run")
-    TestHistoryBuilder.set_flags_first_wft(mut t, [DISABLE_WORKFLOW_TASK_CHUNKING_FLAG], [])
+    // Their `workflow_update_random_seed_on_workflow_reset`, on the reference's
+    // `workflow_fails_with_reset_after_timer` history: a timer fires, then the second workflow
+    // task fails with a reset. The shipped activation's seed update is always the first job
+    // (their `prepare_to_ship_activation` sort puts `UpdateRandomSeed` ahead of `FireTimer`),
+    // seeded from the new run id.
+    let t = canned_workflow_fails_with_reset_after_timer("1", "new-run")
     let hist = wm_test_update(t)
     let wfm = wm_new(wm_test_basics(hist.clone()))
 
-    // First WFT: init only.
+    // First WFT: init only; lang starts the timer the history will fire.
     let _ = wm_new_work_from_server(mut wfm, hist.clone(), false)
     let act1 = wm_get_wf_activation(mut wfm)
-    assert act1.jobs.len() == 1u64
+    wf_prepare_to_ship_activation(mut act1)
+    assert_init_job(act1)
     let initial_seed = match act1.jobs[0].variant {
         .Some(.InitializeWorkflow(init)) => init.randomness_seed,
         _ => 0u64,
     }
     assert initial_seed == str_to_randomness_seed(TEST_ORIGINAL_RUN_ID)
+    let _ = wm_iterate_machines(mut wfm, [start_timer_cmd(1u32)])
 
-    // Second WFT: WFTC completes the first machine; the new WFT schedules, starts, and then the
-    // reset failure — the seed job is seeded from the new run id.
+    // The second WFT sequence carries WFTC + the timer + the second task + the reset failure:
+    // the timer fires and the reset re-seeds lang.
     let _ = wm_new_work_from_server(mut wfm, hist.clone(), false)
     let act2 = wm_get_wf_activation(mut wfm)
-    assert act2.jobs.len() == 1u64
-    if act2.jobs[0].variant is .Some(.UpdateRandomSeed(job)) {
-        assert job.randomness_seed == str_to_randomness_seed("new-run")
-        assert job.randomness_seed != initial_seed
+    wf_prepare_to_ship_activation(mut act2)
+    assert act2.jobs.len() == 2u64
+    if act2.jobs[0].variant is .Some(.UpdateRandomSeed(seed_job)) {
+        assert seed_job.randomness_seed == str_to_randomness_seed("new-run")
+        assert seed_job.randomness_seed != initial_seed
     } else {
         assert false
     }
-    // The failed WFT machine is `Failed`.
-    let wft_key = wfm.machines_by_event_id.lookup(5i64)
+    if act2.jobs[1].variant is .Some(.FireTimer(_)) {
+        assert true
+    } else {
+        assert false
+    }
+    // The failed WFT machine (created at the second task's `WorkflowTaskScheduled`, event 7)
+    // is `Failed`.
+    let wft_key = wfm.machines_by_event_id.lookup(7i64)
     assert wft_key is .Some(_)
     if wft_key is .Some(k) {
         let m = wm_machine(wfm, k)
@@ -221,18 +265,30 @@ test "workflow_update_random_seed_on_workflow_reset" {
     }
 }
 
-test "workflow_machines_fail_emits_the_fail_command" {
-    // Their `simple_timer_fail_wf_execution`'s fail leg: lang's `FailWorkflowExecution` becomes
-    // the `FailWorkflowExecution` server command (the timer that precedes it is M4b).
-    let t = TestHistoryBuilder {}
-    let _ = TestHistoryBuilder.add_by_type(mut t, .WorkflowExecutionStarted)
-    let _ = TestHistoryBuilder.add_workflow_task_scheduled(mut t)
-    let _ = TestHistoryBuilder.add_workflow_task_started(mut t)
+test "simple_timer_fail_wf_execution" {
+    // Their `simple_timer_fail_wf_execution`: a timer fires, lang fails the workflow — the
+    // `FailWorkflowExecution` command (with the failure) reaches the server.
+    let t = canned_single_timer("1")
     let hist = wm_test_update(t)
     let wfm = wm_new(wm_test_basics(hist.clone()))
-    let _ = wm_new_work_from_server(mut wfm, hist, false)
-    let _ = wm_get_wf_activation(mut wfm)
+    let _ = wm_new_work_from_server(mut wfm, hist.clone(), false)
+    let act1 = wm_get_wf_activation(mut wfm)
+    wf_prepare_to_ship_activation(mut act1)
+    assert_init_job(act1)
+    let _ = wm_iterate_machines(mut wfm, [start_timer_cmd(1u32)])
 
+    // The next WFT sequence fires the timer.
+    let _ = wm_new_work_from_server(mut wfm, hist.clone(), false)
+    let act2 = wm_get_wf_activation(mut wfm)
+    wf_prepare_to_ship_activation(mut act2)
+    assert act2.jobs.len() == 1u64
+    if act2.jobs[0].variant is .Some(.FireTimer(ft)) {
+        assert ft.seq == 1u32
+    } else {
+        assert false
+    }
+
+    // Lang fails the workflow: the command rides the completion.
     let failed = WFCommand {
         variant: .FailWorkflowExecution(coresdk.workflow_commands.FailWorkflowExecution {
             failure: .Some(temporal.api.failure.v1.Failure { message: "I'm ded" }),
@@ -252,4 +308,162 @@ test "workflow_machines_fail_emits_the_fail_command" {
     } else {
         assert false
     }
+}
+
+// ---------------------------------------------------------------------------------------------
+// The timer legs (their `core_tests/workflow_tasks.rs` timer tests, by name)
+// ---------------------------------------------------------------------------------------------
+
+test "single_timer" {
+    // Their `single_timer` (the replay case — the full history in one update): WES + full WFT +
+    // TimerStarted + TimerFired + WFT + WFTS. The first activation initializes; lang's
+    // StartTimer becomes the StartTimer server command; the fired timer produces a FireTimer job.
+    let t = canned_single_timer("1")
+    let hist = wm_test_update(t)
+    let wfm = wm_new(wm_test_basics(hist.clone()))
+    let _ = wm_new_work_from_server(mut wfm, hist.clone(), false)
+    let act1 = wm_get_wf_activation(mut wfm)
+    wf_prepare_to_ship_activation(mut act1)
+    assert_init_job(act1)
+
+    let _ = wm_iterate_machines(mut wfm, [start_timer_cmd(1u32)])
+    let cmds = wm_get_commands(mut wfm)
+    assert cmds.len() == 1u64
+    assert cmds[0].command_type is .StartTimer
+    if cmds[0].attributes is .Some(.StartTimerCommandAttributes(attrs)) {
+        // Their `From<StartTimer> for command::Attributes`: the seq is the timer id.
+        assert attrs.timer_id == "1"
+    } else {
+        assert false
+    }
+
+    // The next WFT sequence carries WFTC + TimerStarted + TimerFired + WFT + WFTS.
+    let _ = wm_new_work_from_server(mut wfm, hist.clone(), false)
+    let act2 = wm_get_wf_activation(mut wfm)
+    wf_prepare_to_ship_activation(mut act2)
+    assert act2.jobs.len() == 1u64
+    if act2.jobs[0].variant is .Some(.FireTimer(ft)) {
+        assert ft.seq == 1u32
+    } else {
+        assert false
+    }
+}
+
+test "timer_cancel" {
+    // Their `timer_cancel`: two timers start (the cancel timer's `TimerStarted` comes first in
+    // history), the wait timer fires, lang cancels the still-unfired cancel timer and completes —
+    // the `CancelTimer` + `CompleteWorkflowExecution` commands ride the completion.
+    let t = canned_cancel_timer("1", "2")
+    let hist = wm_test_update(t)
+    let wfm = wm_new(wm_test_basics(hist.clone()))
+    let _ = wm_new_work_from_server(mut wfm, hist.clone(), false)
+    let act1 = wm_get_wf_activation(mut wfm)
+    wf_prepare_to_ship_activation(mut act1)
+    assert_init_job(act1)
+
+    // The command order must match the history's `TimerStarted` order: cancel timer (seq 2)
+    // first, wait timer (seq 1) second.
+    let _ = wm_iterate_machines(mut wfm, [start_timer_cmd(2u32), start_timer_cmd(1u32)])
+    let cmds = wm_get_commands(mut wfm)
+    assert cmds.len() == 2u64
+    assert cmds[0].command_type is .StartTimer
+    assert cmds[1].command_type is .StartTimer
+
+    // The next WFT sequence: WFTC + both TimerStarteds + the wait timer's TimerFired + WFT +
+    // WFTS — the wait timer (seq 1) fires.
+    let _ = wm_new_work_from_server(mut wfm, hist.clone(), false)
+    let act2 = wm_get_wf_activation(mut wfm)
+    wf_prepare_to_ship_activation(mut act2)
+    assert act2.jobs.len() == 1u64
+    if act2.jobs[0].variant is .Some(.FireTimer(ft)) {
+        assert ft.seq == 1u32
+    } else {
+        assert false
+    }
+
+    // Lang cancels the still-unfired cancel timer and completes the workflow.
+    let _ = wm_iterate_machines(mut wfm, [cancel_timer_cmd(2u32), complete_workflow_cmd()])
+    let cmds2 = wm_get_commands(mut wfm)
+    assert cmds2.len() == 2u64
+    assert cmds2[0].command_type is .CancelTimer
+    assert cmds2[1].command_type is .CompleteWorkflowExecution
+}
+
+test "cancel_timer_before_sent_wf_bridge" {
+    // Their `cancel_timer_before_sent_wf_bridge`: one activation starts a timer, cancels it
+    // before the `StartTimer` command is ever sent, and completes — the timer's command is
+    // dropped by `prepare_commands`, leaving only the completion.
+    let t = TestHistoryBuilder {}
+    let _ = TestHistoryBuilder.add_by_type(mut t, .WorkflowExecutionStarted)
+    TestHistoryBuilder.add_full_wf_task(mut t)
+    let _ = TestHistoryBuilder.add_workflow_execution_completed(mut t)
+    let hist = wm_test_update(t)
+    let wfm = wm_new(wm_test_basics(hist.clone()))
+    let _ = wm_new_work_from_server(mut wfm, hist.clone(), false)
+    let act1 = wm_get_wf_activation(mut wfm)
+    wf_prepare_to_ship_activation(mut act1)
+    assert_init_job(act1)
+
+    let _ = wm_iterate_machines(
+        mut wfm,
+        [start_timer_cmd(1u32), cancel_timer_cmd(1u32), complete_workflow_cmd()],
+    )
+    let cmds = wm_get_commands(mut wfm)
+    assert cmds.len() == 1u64
+    assert cmds[0].command_type is .CompleteWorkflowExecution
+
+    // The timer machine is `Canceled` with the before-sent flag set — and no `CancelTimer`
+    // command was ever issued (the cancel beat the send).
+    let tkey = wm_get_machine_key(wfm, .Timer { seq: 1u32 })
+    assert tkey is .Ok(_)
+    if tkey is .Ok(k) {
+        let m = wm_machine(wfm, k)
+        if m is .Ok(.Timer { machine: tm }) {
+            assert tm.state is .Canceled
+            assert tm.shared.cancelled_before_sent == true
+        } else {
+            assert false
+        }
+    } else {
+        assert false
+    }
+}
+
+test "parallel_timer_test_across_wf_bridge" {
+    // Their `parallel_timer_test_across_wf_bridge`: two timers start in one activation and fire
+    // in the next — the shipped activation carries both `FireTimer` jobs in seq order (the job
+    // sort is stable: equal ordinals keep queue order).
+    let t = canned_parallel_timer("1", "2")
+    let hist = wm_test_update(t)
+    let wfm = wm_new(wm_test_basics(hist.clone()))
+    let _ = wm_new_work_from_server(mut wfm, hist.clone(), false)
+    let act1 = wm_get_wf_activation(mut wfm)
+    wf_prepare_to_ship_activation(mut act1)
+    assert_init_job(act1)
+
+    let _ = wm_iterate_machines(mut wfm, [start_timer_cmd(1u32), start_timer_cmd(2u32)])
+    let cmds = wm_get_commands(mut wfm)
+    assert cmds.len() == 2u64
+
+    // The next WFT sequence: WFTC + both TimerStarteds + both TimerFireds + WFT + WFTS.
+    let _ = wm_new_work_from_server(mut wfm, hist.clone(), false)
+    let act2 = wm_get_wf_activation(mut wfm)
+    wf_prepare_to_ship_activation(mut act2)
+    assert act2.jobs.len() == 2u64
+    if act2.jobs[0].variant is .Some(.FireTimer(f1)) {
+        if act2.jobs[1].variant is .Some(.FireTimer(f2)) {
+            assert f1.seq == 1u32
+            assert f2.seq == 2u32
+        } else {
+            assert false
+        }
+    } else {
+        assert false
+    }
+
+    // Lang completes the workflow.
+    let _ = wm_iterate_machines(mut wfm, [complete_workflow_cmd()])
+    let cmds2 = wm_get_commands(mut wfm)
+    assert cmds2.len() == 1u64
+    assert cmds2[0].command_type is .CompleteWorkflowExecution
 }

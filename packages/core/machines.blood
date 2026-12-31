@@ -113,6 +113,38 @@ pub fn annotations_from_command(move cmd: coresdk.workflow_commands.WorkflowComm
     }
 }
 
+/// Their `CommandAnnotations::override_with` — "anything lang set explicitly wins; anything it
+/// left out is inherited, which is what makes a cancellation land in the same event group as the
+/// command it cancels even when it is issued from somewhere no group is active."
+pub fn annotations_override_with(
+    mut a: CommandAnnotations,
+    move other: CommandAnnotations,
+) -> () {
+    match other.metadata {
+        .Some(other_metadata) => {
+            // Their `get_or_insert_with(UserMetadata::default)` — an owned copy, mutated and
+            // written back (a field read is a view).
+            let metadata = match a.metadata {
+                .Some(m) => m.clone(),
+                .None => temporal.api.sdk.v1.UserMetadata {},
+            }
+            match other_metadata.summary {
+                .Some(s) => metadata.summary = .Some(s),
+                .None => (),
+            }
+            match other_metadata.details {
+                .Some(d) => metadata.details = .Some(d),
+                .None => (),
+            }
+            a.metadata = .Some(metadata)
+        },
+        .None => (),
+    }
+    if other.event_group_markers.len() > 0u64 {
+        a.event_group_markers = other.event_group_markers
+    }
+}
+
 /// Their `OutgoingJob` — an activation job proto. `WorkflowActivationJob.variant` is an `Option`,
 /// so this holds the bare variant and the orchestrator wraps it with `.Some(..)`.
 pub struct OutgoingJob {
@@ -228,6 +260,7 @@ pub enum Machines {
     WorkflowTask { machine: WorkflowTaskMachine },
     CompleteWorkflow { machine: CompleteWorkflowMachine },
     FailWorkflow { machine: FailWorkflowMachine },
+    Timer { machine: TimerMachine },
 }
 
 /// Their `TemporalStateMachine::handle_event` — one explicit `match` over the enum (their
@@ -250,6 +283,11 @@ pub fn machines_handle_event(
         .FailWorkflow { machine: fm } => {
             let res = fail_workflow_machine_handle_event(mut fm, event_dat)
             m = .FailWorkflow { machine: fm }
+            res
+        },
+        .Timer { machine: tm } => {
+            let res = timer_machine_handle_event(mut tm, event_dat)
+            m = .Timer { machine: tm }
             res
         },
     }
@@ -277,6 +315,11 @@ pub fn machines_handle_command(
             m = .FailWorkflow { machine: fm }
             res
         },
+        .Timer { machine: tm } => {
+            let res = timer_machine_handle_command(mut tm, command_type)
+            m = .Timer { machine: tm }
+            res
+        },
     }
 }
 
@@ -286,6 +329,7 @@ pub fn machines_is_final_state(m: view Machines) -> bool {
         .WorkflowTask { machine: wm } => workflow_task_machine_is_final_state(wm),
         .CompleteWorkflow { machine: cm } => complete_workflow_machine_is_final_state(cm),
         .FailWorkflow { machine: fm } => fail_workflow_machine_is_final_state(fm),
+        .Timer { machine: tm } => timer_machine_is_final_state(tm),
     }
 }
 
@@ -295,6 +339,7 @@ pub fn machines_name(m: view Machines) -> str {
         .WorkflowTask { .. } => "WorkflowTaskMachine",
         .CompleteWorkflow { .. } => "CompleteWorkflowMachine",
         .FailWorkflow { .. } => "FailWorkflowMachine",
+        .Timer { .. } => "TimerMachine",
     }
 }
 
@@ -306,6 +351,7 @@ pub fn machines_was_cancelled_before_sent(m: view Machines) -> bool {
         .WorkflowTask { .. } => false,
         .CompleteWorkflow { .. } => false,
         .FailWorkflow { .. } => false,
+        .Timer { machine: tm } => timer_was_cancelled_before_sent(tm),
     }
 }
 
@@ -347,4 +393,21 @@ pub const FAIL_WF_TRANSITIONS: std.Vec<CoveredTransition> = [
     covered_transition("Created", "FailWorkflowCommandCreated", "Schedule"),
     covered_transition("FailWorkflowCommandCreated", "FailWorkflowCommandCreated", "CommandFailWorkflowExecution"),
     covered_transition("FailWorkflowCommandCreated", "FailWorkflowCommandRecorded", "WorkflowExecutionFailed"),
+]
+
+// TimerMachine: 7 states / 7 events / 11 transitions. Note `Canceled`/`Fired` self-loop on
+// `Cancel` ("ignore any spurious cancellations after resolution") — under their macro's
+// "no outgoing transitions" rule that makes *no* timer state final.
+pub const TIMER_TRANSITIONS: std.Vec<CoveredTransition> = [
+    covered_transition("Created", "StartCommandCreated", "Schedule"),
+    covered_transition("StartCommandCreated", "StartCommandCreated", "CommandStartTimer"),
+    covered_transition("StartCommandCreated", "StartCommandRecorded", "TimerStarted"),
+    covered_transition("StartCommandCreated", "Canceled", "Cancel"),
+    covered_transition("StartCommandRecorded", "Fired", "TimerFired"),
+    covered_transition("StartCommandRecorded", "CancelTimerCommandCreated", "Cancel"),
+    covered_transition("CancelTimerCommandCreated", "CancelTimerCommandCreated", "Cancel"),
+    covered_transition("CancelTimerCommandCreated", "CancelTimerCommandSent", "CommandCancelTimer"),
+    covered_transition("CancelTimerCommandSent", "Canceled", "TimerCanceled"),
+    covered_transition("Canceled", "Canceled", "Cancel"),
+    covered_transition("Fired", "Fired", "Cancel"),
 ]
