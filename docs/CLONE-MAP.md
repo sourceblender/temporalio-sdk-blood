@@ -589,3 +589,66 @@ start-dev`, h2c 127.0.0.1:7233):
   replaying rule ends it on the sequence's `ActivityTaskStarted` — a fresh non-command event on the
   final WFT (`has_final_event`, `eid > previous_wft_started_id`). The mini-runner asserts the
   polarity; the orchestrator's `single_activity_completion` exercises the same shape offline.
+
+### M5a — core gaps (commits dd9836c, 1ac0a72, and the acceptance commit)
+
+- 2026-12-31 — **The multi-sequence replay loop lands** (supersedes the "deferred" entry above).
+  `wm_apply_next_task_if_ready` / `wm_add_history_page` port their `apply_next_task_if_ready` /
+  `add_history_page` (managed_run.rs): a completion applies the next unapplied WFT sequence from
+  the run's SAME buffered history, looping while replay continues. `WorkflowsState.pending` queues
+  the activations a completion produces (their WFStream: "completions can return more than one
+  activation"); `next_workflow_activation` ships them before any new poll, the run's task stays
+  outstanding with the same token, and `shutdown` drains them. The `should_respond` gate
+  (`!activation_needed && !replaying && !have_seen_terminal_event`) completes the WFT exactly once,
+  when caught up. The `Autocomplete` arm fetches the next page **inline** via the task's paginator
+  — their `fetched_page_completion` fetches it out of band on the stream; here the completion call
+  IS the stream, so the paginator is right there.
+- 2026-12-31 — **The NDE→fail-workflow shortcut is deferred.** Their `should_fail_workflow`
+  (managed_run.rs:712): when `workflow_failure_errors` / `workflow_types_to_failure_errors`
+  contains `Nondeterminism`, a first-attempt `.NonDeterministicError` completion becomes a
+  `FailWorkflow` command instead of a WFT failure report. Both config keys are absent (deferred
+  with the config surface), so the harness always takes the report path — their
+  `fail_wft_then_recover` shape. The machine error still maps `Nondeterminism →
+  WorkflowTaskFailedCause::NonDeterministicError`.
+- 2026-12-31 — **`failed_wft_started_ids` eviction drops an arbitrary id.** Their BTreeSet
+  `pop_first` removes the SMALLEST id when the set exceeds `MAX_FAILED_WFTS`; blood's `std.Set`
+  has no ordered pop, so `wm_note_failed_wft` drops `items[0]` — the first item the set hands
+  out. (Noted in the code at `workflow_machines.blood`.)
+- 2026-12-31 — **`FailedActivationWFTReport.kind` is always `.Task`.** Their
+  `WftFailureKind::RetryableLegacyQuery` leg rides with the deferred query machinery.
+- 2026-12-31 — **`PollOutcome` is a named struct; their `poll_result` returns the tuple
+  `(bool, Option<Duration>)`.** A named pair reads better in a service signature. Their
+  `poll_result(&TaskPollerResult<T>)` takes ONE Result argument; the harness splits the legs at
+  the call site (`poll_result(empty, delta, err)`) because blood's error leg is not the success
+  type — their `TaskPollerResult` wraps both.
+- 2026-12-31 — **The short-circuit marker rides out of band.** Their `tonic::Status` carries the
+  `ERROR_RETURNED_DUE_TO_SHORT_CIRCUIT` metadata marker; blood's `grpc.Status`
+  (`{code, message, details_bin}`) has no mutable metadata. So `WorkerRpcError.short_circuited`
+  (set from `CallFailure.short_circuited` in `from_call`) rides into `PollFailure.short_circuited`,
+  and the poll steps hand the scaler a `PollErrInfo {code, short_circuited}` — the status itself
+  rides the sink path, the scaler only sees the two markers it needs.
+- 2026-12-31 — **`PollBackoff` replaces backon's `ExponentialBuilder`.** A plain copyable struct
+  whose `next()` replicates the growth arithmetic (returns the current delay, then multiplies by
+  the factor, capped at `max_delay_ns` — the same as backon's `without_max_times` schedule and
+  the client's `JitteredBackoff.next_backoff`). Constants are identical: TASK 200ms/2.0/10s,
+  THROTTLE 1s/2.0/10s, PERSISTENT-WARN 60s/2.0/15min; jitter goes through the same shared
+  `temporalio.client.jittered(d, 0.2)` helper their poll_buffer imports (not backon's
+  `with_jitter` — same reason: the symmetric +/- factor behavior). Backoff consumption is a
+  faithful port: raced against `Shutdown.wait()` BEFORE `release_active` (their
+  "apply backoff BEFORE dropping active_guard") — sleep wins → the response is dropped (their
+  spawned task's `return`; the harness's loop keeps spawning); shutdown wins → fall through to
+  the drop + send.
+- 2026-12-31 — **`transient_error_keeps_target` adapts their concurrent pool to the harness's
+  sequential poller.** Their test runs four concurrent polls against a paused clock (the fourth
+  errors, then a replacement starts within the backoff settle window); the harness's one
+  sequential loop asserts the two properties that survive: the target stays (only
+  `ResourceExhausted` scales down, never `Cancelled` / `DeadlineExceeded`) and the errored poll
+  is replaced (under the backoff, not hot).
+- 2026-12-31 — **The acceptance test's predecessor is a raw sequential client** (their mock
+  worker's shape). A full-stack predecessor would fork a background WFT poller that dispatches the
+  next WFT into a buffer nothing drains — the server times that WFT out and reschedules, so the
+  restarted worker's history would carry a stale `WorkflowTaskTimedOut` (observed: a third
+  `WorkflowTaskScheduled`). The sequential predecessor keeps the history pristine; the hello-world
+  mini-runner covers the full-stack WFT #1. The scratch probe (`scratch_probe_tests.blood`) is
+  deleted with this commit — the acceptance test proves the restarted-worker shape through the
+  full stack.
