@@ -1,0 +1,161 @@
+namespace temporalio.examples
+
+// Tests for `hello_world_starter.blood`: the starter's request shapes and printed transcript,
+// driven through the client package's scripted call layer (`temporalio.client.GrpcCaller.Scripted`)
+// instead of a server.
+//
+// Parity oracle: temporalio/sdk-rust `crates/sdk/examples/hello_world/starter.rs` @ 5aee6c9 — the
+// start request it builds (`HelloWorldWorkflow` / `hello-world` / `"Temporal"`) and the line it
+// prints (`Workflow result: Hello, Temporal!`).
+
+/// The scripted server: capabilities, a start reply carrying a run id, and the closed history
+/// `get_result` long-polls for.
+fn starter_script() -> std.sync.Shared<std.sync.Mutex<temporalio.client.Script>> {
+    let system_info: std.Vec<temporalio.client.ScriptStep> = [
+        temporalio.client.ScriptStep.Reply {
+            proto: temporal.api.workflowservice.v1.GetSystemInfoResponse.encode(
+                temporal.api.workflowservice.v1.GetSystemInfoResponse {},
+            ),
+        },
+    ]
+    let start: std.Vec<temporalio.client.ScriptStep> = [
+        temporalio.client.ScriptStep.Reply {
+            proto: temporal.api.workflowservice.v1.StartWorkflowExecutionResponse.encode(
+                temporal.api.workflowservice.v1.StartWorkflowExecutionResponse { run_id: "run-1" },
+            ),
+        },
+    ]
+    let result = temporal.api.common.v1.Payloads {
+        payloads: [temporalio.common.to_json_payload("Hello, Temporal!")],
+    }
+    let closed: std.Vec<temporal.api.history.v1.HistoryEvent> = [
+        temporal.api.history.v1.HistoryEvent {
+            event_id: 11,
+            event_type: .WorkflowExecutionCompleted,
+            attributes: .Some(.WorkflowExecutionCompletedEventAttributes(
+                temporal.api.history.v1.WorkflowExecutionCompletedEventAttributes {
+                    result: .Some(result),
+                    new_execution_run_id: "",
+                },
+            )),
+        },
+    ]
+    let history: std.Vec<temporalio.client.ScriptStep> = [
+        temporalio.client.ScriptStep.Reply {
+            proto: temporal.api.workflowservice.v1.GetWorkflowExecutionHistoryResponse.encode(
+                temporal.api.workflowservice.v1.GetWorkflowExecutionHistoryResponse {
+                    history: .Some(temporal.api.history.v1.History { events: closed }),
+                    next_page_token: [],
+                },
+            ),
+        },
+    ]
+    std.sync.Shared.new_mutex(
+        temporalio.client.Script.empty()
+            .with("GetSystemInfo", move system_info)
+            .with("StartWorkflowExecution", move start)
+            .with("GetWorkflowExecutionHistory", move history),
+    )
+}
+
+fn starter_requests(
+    state: std.sync.Shared<std.sync.Mutex<temporalio.client.Script>>,
+) -> std.Vec<temporalio.client.GrpcRequest> {
+    std.sync.Shared.with_mutex(state, { mut s => { temporalio.client.Script.requests(s) } })
+}
+
+fn starter_calls(
+    state: std.sync.Shared<std.sync.Mutex<temporalio.client.Script>>,
+    rpc: str,
+) -> u64 {
+    std.sync.Shared.with_mutex(state, { mut s => { temporalio.client.Script.calls(s, rpc) } })
+}
+
+/// The first request the scripted layer saw for `rpc`.
+fn starter_request(
+    state: std.sync.Shared<std.sync.Mutex<temporalio.client.Script>>,
+    rpc: str,
+) -> temporalio.client.GrpcRequest {
+    let seen = starter_requests(state)
+    let i: u64 = 0
+    while i < seen.len() {
+        if seen[i].rpc == rpc { return seen[i].clone() }
+        i += 1
+    }
+    temporalio.client.GrpcRequest {
+        service: "",
+        rpc: "",
+        metadata: grpc.Metadata.new(),
+        timeout_ms: 0u64,
+        compression: .Identity,
+        proto: [],
+    }
+}
+
+test "hello-world starter: start request, result, and printed transcript" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Env.Empty, std.sys.Stdio.Capture } {
+        let state = starter_script()
+        defer std.sync.Shared.release_mutex(move state)
+
+        provide { temporalio.client.GrpcCaller.Scripted(state.share()) } {
+            let result = run_hello_world_starter(
+                temporalio.client.ConnectionOptions.new("http://127.0.0.1:7233"),
+                temporalio.client.ClientOptions.new("default"),
+            )?
+            assert result == "Hello, Temporal!"
+
+            // Their starter's transcript, byte for byte.
+            assert std.sys.Stdio.Capture.stdout_text()?
+                == "Started workflow, run_id: Some(\"run-1\")\nWorkflow result: Hello, Temporal!\n"
+        }
+
+        // One connect, one start, one long poll — `get_result` stops on the first close event.
+        assert starter_calls(state, "GetSystemInfo") == 1u64
+        assert starter_calls(state, "StartWorkflowExecution") == 1u64
+        assert starter_calls(state, "GetWorkflowExecutionHistory") == 1u64
+
+        // `client.start_workflow(HelloWorldWorkflow::run, "Temporal".to_string(),
+        //  WorkflowStartOptions::new("hello-world", "hello-world-workflow-id").build())`.
+        let start = temporal.api.workflowservice.v1.StartWorkflowExecutionRequest.decode(
+            starter_request(state, "StartWorkflowExecution").proto.view_of(),
+            proto.Options.standard(),
+        )?
+        assert start.r#namespace == "default"
+        assert start.workflow_id == "hello-world-workflow-id"
+        assert start.identity == ""
+        if start.workflow_type is .Some(workflow_type) {
+            assert workflow_type.name == "HelloWorldWorkflow"
+        } else {
+            assert false
+        }
+        if start.task_queue is .Some(task_queue) {
+            assert task_queue.name == "hello-world"
+        } else {
+            assert false
+        }
+        if start.input is .Some(input) {
+            assert input.payloads.len() == 1
+            assert temporalio.common.is_json_payload(input.payloads[0])
+            let arg = temporalio.common.from_json_payload<str>(input.payloads[0].clone())?
+            assert arg == "Temporal"
+        } else {
+            assert false
+        }
+
+        // `handle.get_result(WorkflowGetResultOptions::default())`: one history long poll for the
+        // close event.
+        let history = temporal.api.workflowservice.v1.GetWorkflowExecutionHistoryRequest.decode(
+            starter_request(state, "GetWorkflowExecutionHistory").proto.view_of(),
+            proto.Options.standard(),
+        )?
+        assert history.wait_new_event
+        assert history.skip_archival
+        assert history.history_event_filter_type == .CloseEvent
+        if history.execution is .Some(execution) {
+            assert execution.workflow_id == "hello-world-workflow-id"
+            assert execution.run_id == "run-1"
+        } else {
+            assert false
+        }
+    }
+}
