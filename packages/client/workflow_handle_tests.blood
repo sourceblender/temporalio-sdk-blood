@@ -617,3 +617,140 @@ test "start_workflow_builds_the_start_request" {
         }
     }
 }
+
+test "describe_accessors_expose_the_decoded_fields" {
+    // Their `workflow_description_accessors_expose_decoded_fields`.
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let reply = temporal.api.workflowservice.v1.DescribeWorkflowExecutionResponse.encode(
+            temporal.api.workflowservice.v1.DescribeWorkflowExecutionResponse {
+                workflow_execution_info: .Some(temporal.api.workflow.v1.WorkflowExecutionInfo {
+                    execution: .Some(temporal.api.common.v1.WorkflowExecution { workflow_id: "wf-id", run_id: "run-id" }),
+                    r#type: .Some(temporal.api.common.v1.WorkflowType { name: "wf-type" }),
+                    status: .Completed,
+                    start_time: .Some(google.protobuf.Timestamp { seconds: 1_700_000_000, nanos: 0 }),
+                    execution_time: .Some(google.protobuf.Timestamp { seconds: 1_700_000_001, nanos: 0 }),
+                    close_time: .Some(google.protobuf.Timestamp { seconds: 1_700_000_002, nanos: 0 }),
+                    task_queue: "task-queue",
+                    history_length: 42,
+                    memo: .Some(temporal.api.common.v1.Memo {
+                        fields: [temporal.api.common.v1.Memo_FieldsEntry {
+                            key: "memo-key",
+                            value: .Some(temporalio.common.to_json_payload("memo-value")),
+                        }],
+                    }),
+                    parent_execution: .Some(temporal.api.common.v1.WorkflowExecution {
+                        workflow_id: "parent-id",
+                        run_id: "parent-run-id",
+                    }),
+                    search_attributes: .Some(temporal.api.common.v1.SearchAttributes {
+                        indexed_fields: [temporal.api.common.v1.SearchAttributes_IndexedFieldsEntry {
+                            key: "CustomKeywordField",
+                            value: .Some(temporalio.common.to_json_payload("search-value")),
+                        }],
+                    }),
+                }),
+                execution_config: .Some(temporal.api.workflow.v1.WorkflowExecutionConfig {
+                    user_metadata: .Some(temporal.api.sdk.v1.UserMetadata {
+                        summary: .Some(temporalio.common.to_json_payload("workflow summary")),
+                        details: .Some(temporalio.common.to_json_payload("workflow details")),
+                    }),
+                }),
+            },
+        )
+        let steps: std.Vec<ScriptStep> = [ScriptStep.Reply { proto: reply }]
+        let state = std.sync.Shared.new_mutex(Script.empty().with("DescribeWorkflowExecution", steps))
+        defer std.sync.Shared.release_mutex(move state)
+
+        provide { GrpcCaller.Scripted(state.share()) } {
+            let d = WorkflowHandle.describe(wh_handle("run-1"), WorkflowDescribeOptions.default())?
+            assert WorkflowExecutionDescription.id(d) == "wf-id"
+            assert WorkflowExecutionDescription.run_id(d) == "run-id"
+            assert WorkflowExecutionDescription.workflow_type(d) == "wf-type"
+            assert WorkflowExecutionDescription.status(d) == .Completed
+            assert WorkflowExecutionDescription.task_queue(d) == "task-queue"
+            assert WorkflowExecutionDescription.history_length(d) == 42u64
+
+            if WorkflowExecutionDescription.parent_id(d) is .Some(parent_id) {
+                assert parent_id == "parent-id"
+            } else {
+                assert false
+            }
+            if WorkflowExecutionDescription.parent_run_id(d) is .Some(parent_run_id) {
+                assert parent_run_id == "parent-run-id"
+            } else {
+                assert false
+            }
+
+            // `memo` / `search_attributes` hand back the raw protos: the `Memo` and
+            // `SearchAttributes` wrappers need the deferred payload converter.
+            if WorkflowExecutionDescription.memo(d) is .Some(memo) {
+                assert memo.fields.len() == 1
+                assert memo.fields[0].key == "memo-key"
+            } else {
+                assert false
+            }
+            if WorkflowExecutionDescription.search_attributes(d) is .Some(search_attributes) {
+                assert search_attributes.indexed_fields.len() == 1
+                assert search_attributes.indexed_fields[0].key == "CustomKeywordField"
+            } else {
+                assert false
+            }
+
+            // Their `decode_user_metadata`, through the JSON-only payload converter.
+            if WorkflowExecutionDescription.static_summary(d) is .Some(summary) {
+                assert summary == "workflow summary"
+            } else {
+                assert false
+            }
+            if WorkflowExecutionDescription.static_details(d) is .Some(details) {
+                assert details == "workflow details"
+            } else {
+                assert false
+            }
+
+            // The WKT bridges (`proto_ts_to_system_time`).
+            if WorkflowExecutionDescription.start_time(d) is .Some(start_time) {
+                assert (temporalio.common.timestamp_nanos(start_time) ?? 0i64) == 1_700_000_000_000_000_000
+            } else {
+                assert false
+            }
+            if WorkflowExecutionDescription.execution_time(d) is .Some(execution_time) {
+                assert (temporalio.common.timestamp_nanos(execution_time) ?? 0i64) == 1_700_000_001_000_000_000
+            } else {
+                assert false
+            }
+            if WorkflowExecutionDescription.close_time(d) is .Some(close_time) {
+                assert (temporalio.common.timestamp_nanos(close_time) ?? 0i64) == 1_700_000_002_000_000_000
+            } else {
+                assert false
+            }
+        }
+    }
+}
+
+test "describe_rejects_a_negative_history_length" {
+    // Their `workflow_description_rejects_negative_history_length`.
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let reply = temporal.api.workflowservice.v1.DescribeWorkflowExecutionResponse.encode(
+            temporal.api.workflowservice.v1.DescribeWorkflowExecutionResponse {
+                workflow_execution_info: .Some(temporal.api.workflow.v1.WorkflowExecutionInfo {
+                    history_length: -1,
+                }),
+            },
+        )
+        let steps: std.Vec<ScriptStep> = [ScriptStep.Reply { proto: reply }]
+        let state = std.sync.Shared.new_mutex(Script.empty().with("DescribeWorkflowExecution", steps))
+        defer std.sync.Shared.release_mutex(move state)
+
+        provide { GrpcCaller.Scripted(state.share()) } {
+            let outcome: std.Result<WorkflowExecutionDescription, WorkflowInteractionError> = try {
+                WorkflowHandle.describe(wh_handle("run-1"), WorkflowDescribeOptions.default())?
+            }
+            if outcome is .Err(.PayloadConversion { error }) {
+                assert std.text.show(error) == "Encoding error: workflow history_length must be non-negative, got -1"
+            } else {
+                assert false
+            }
+        }
+    }
+}

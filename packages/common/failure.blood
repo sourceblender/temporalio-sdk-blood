@@ -12,10 +12,16 @@ namespace temporalio.common
 //   * the ten `IncomingError` variants and the `failure_info` -> variant mapping (including
 //     `Some(ApplicationFailureInfo(_)) | None => Application`);
 //   * each per-kind struct keeps the original proto plus its normalized cause and the scalar
-//     fields its `*FailureInfo` carries.
+//     fields its `*FailureInfo` carries;
+//   * the wrapper accessors (`failure` / `cause` / `into_failure` / `into_parts`, plus
+//     `as_timeout` / `as_cancelled` / `reason`) and the `Display` texts, which are `std.Show`
+//     impls here.
 // Deferred (Phase 2, see docs/CLONE-MAP.md): their `Box<dyn Error>` source on every variant
 // (Blood has no erased error trait), `FailureDecodeHint`/`FailureConverter` traits,
-// `encode_common_attributes` / `encoded_attributes` round-tripping, and the `Display` impls.
+// `encode_common_attributes` / `encoded_attributes` round-tripping, `ApplicationFailure`'s
+// outgoing constructors (`new` / `non_retryable` / `source_error`) and its `details<T>` /
+// `raw_details` / `type_name` / `category` / `next_retry_delay` accessors, and
+// `ChildWorkflowFailureError::workflow_execution`.
 
 /// The part every decoded failure carries: the original proto and its normalized cause.
 pub struct FailureDetail {
@@ -91,14 +97,15 @@ pub struct ChildWorkflowFailureError {
     pub retry_state: temporal.api.enums.v1.RetryState,
 }
 
-/// A decoded nexus operation failure wrapper.
+/// A Nexus operation failure retaining its original proto and normalized reason (their
+/// `NexusOperationFailureError`).
+///
+/// Divergence from sdk-rust: theirs keeps `failure` and `cause` as private fields; this slice
+/// keeps the shared `FailureDetail` (the original proto plus its normalized cause) that every
+/// wrapper here uses, and reads the operation wrapper back out of the retained proto the way their
+/// private `operation_info` does.
 pub struct NexusOperationFailureError {
     pub detail: FailureDetail,
-    pub endpoint: str,
-    pub r#service: str,
-    pub operation: str,
-    pub operation_id: str,
-    pub scheduled_event_id: i64,
 }
 
 /// A decoded nexus handler failure.
@@ -290,17 +297,548 @@ pub fn to_incoming_error(failure: temporal.api.failure.v1.Failure) -> IncomingEr
             started_event_id: c.started_event_id,
             retry_state: c.retry_state,
         }),
-        .Some(.NexusOperationExecutionFailureInfo(n)) => .NexusOperationExecution(NexusOperationFailureError {
+        .Some(.NexusOperationExecutionFailureInfo(_)) => .NexusOperationExecution(NexusOperationFailureError {
             detail: detail,
-            endpoint: n.endpoint.clone(),
-            r#service: n.r#service.clone(),
-            operation: n.operation.clone(),
-            operation_id: n.operation_id.clone(),
-            scheduled_event_id: n.scheduled_event_id,
         }),
         .Some(.NexusHandlerFailureInfo(h)) => .NexusHandler(IncomingNexusHandlerError {
             detail: detail,
             r#type: h.r#type.clone(),
         }),
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Wrapper accessors — their `impl_incoming_failure_wrapper!` (`failure` / `cause` /
+// `into_failure` / `into_parts`) plus the `as_timeout` / `as_cancelled` / `reason` accessors the
+// hand-written wrappers add — and the `Display` texts (`std.Show` here).
+// ---------------------------------------------------------------------------------------------
+
+/// Their `TimeoutType`'s `Debug` spelling, which `Display for Failure` prints.
+priv fn timeout_type_name(t: temporal.api.enums.v1.TimeoutType) -> str {
+    match t {
+        .Unspecified => "Unspecified",
+        .StartToClose => "StartToClose",
+        .ScheduleToStart => "ScheduleToStart",
+        .ScheduleToClose => "ScheduleToClose",
+        .Heartbeat => "Heartbeat",
+        .Unknown(_) => "Unknown",
+    }
+}
+
+/// The text of a protobuf `Failure` (their `impl Display for Failure` in
+/// `crates/protos/src/protos/mod.rs`): `Failure(<message>, <failure info>)`.
+pub fn failure_to_str(f: temporal.api.failure.v1.Failure) -> str {
+    let s: str = "Failure(${f.message}, "
+    match f.failure_info {
+        .None => s.push("missing info"),
+        .Some(.TimeoutFailureInfo(v)) => s.push("Timeout: ${timeout_type_name(v.timeout_type)}"),
+        .Some(.ApplicationFailureInfo(v)) => s.push("Application Failure: ${v.r#type}"),
+        .Some(.CanceledFailureInfo(_)) => s.push("Cancelled"),
+        .Some(.TerminatedFailureInfo(_)) => s.push("Terminated"),
+        .Some(.ServerFailureInfo(_)) => s.push("Server Failure"),
+        .Some(.ResetWorkflowFailureInfo(_)) => s.push("Reset Workflow"),
+        .Some(.ActivityFailureInfo(v)) => s.push("Activity Failure: scheduled_event_id: ${v.scheduled_event_id}"),
+        .Some(.ChildWorkflowExecutionFailureInfo(v)) => s.push("Child Workflow: started_event_id: ${v.started_event_id}"),
+        .Some(.NexusOperationExecutionFailureInfo(v)) => s.push("Nexus Operation Failure: scheduled_event_id: ${v.scheduled_event_id}"),
+        .Some(.NexusHandlerFailureInfo(v)) => s.push("Nexus Handler Failure: ${v.r#type}"),
+    }
+    s.push(")")
+    s
+}
+
+/// Returns the normalized cause of `e`, if any (their `<Wrapper>::cause`).
+///
+/// Divergence from sdk-rust: theirs hands back `Option<&IncomingError>`; a Blood view cannot
+/// escape the local that holds the box, so this returns an owned copy of the cause.
+priv fn wrapper_cause(e: FailureDetail) -> std.Option<IncomingError> {
+    match e.cause {
+        .None => .None,
+        .Some(inner) => .Some(std.Box.get(inner)),
+    }
+}
+
+/// The retained proto failure and normalized cause of `e` (their `<Wrapper>::into_parts`).
+priv fn wrapper_into_parts(move e: FailureDetail) -> (temporal.api.failure.v1.Failure, std.Option<IncomingError>) {
+    let cause: std.Option<IncomingError> = match e.cause {
+        .None => .None,
+        .Some(inner) => .Some(std.Box.into_inner(inner)),
+    }
+    (e.raw, cause)
+}
+
+/// Returns the original failure proto (their `ApplicationFailure::failure`).
+///
+/// Theirs is `Option`-shaped because an application failure can also be built from a source error
+/// with no proto; this slice only decodes failures (outgoing construction is deferred), so it is
+/// always `.Some`.
+pub fn ApplicationFailure.failure(e: ApplicationFailure) -> std.Option<view temporal.api.failure.v1.Failure> from { e } {
+    .Some(e.detail.raw)
+}
+
+/// Returns the normalized cause, if any (their `ApplicationFailure::cause`).
+pub fn ApplicationFailure.cause(e: ApplicationFailure) -> std.Option<IncomingError> {
+    wrapper_cause(e.detail)
+}
+
+/// Consumes this application failure and returns the retained proto failure, if one exists (their
+/// `ApplicationFailure::into_failure`).
+pub fn ApplicationFailure.into_failure(move e: ApplicationFailure) -> std.Option<temporal.api.failure.v1.Failure> {
+    .Some(e.detail.raw)
+}
+
+/// If this `ApplicationFailure` was caused by a timeout, returns the associated `TimeoutError`.
+pub fn ApplicationFailure.as_timeout(e: ApplicationFailure) -> std.Option<TimeoutError> {
+    match ApplicationFailure.cause(e) {
+        .None => .None,
+        .Some(cause) => IncomingError.as_timeout(cause),
+    }
+}
+
+/// If this `ApplicationFailure` was caused by a cancellation, returns the associated
+/// `CancelledError`.
+pub fn ApplicationFailure.as_cancelled(e: ApplicationFailure) -> std.Option<CancelledError> {
+    match ApplicationFailure.cause(e) {
+        .None => .None,
+        .Some(cause) => IncomingError.as_cancelled(cause),
+    }
+}
+
+/// Returns the original failure proto (their `TimeoutError::failure`).
+pub fn TimeoutError.failure(e: TimeoutError) -> view temporal.api.failure.v1.Failure from { e } {
+    e.detail.raw
+}
+
+/// Returns the normalized cause, if any (their `TimeoutError::cause`).
+pub fn TimeoutError.cause(e: TimeoutError) -> std.Option<IncomingError> {
+    wrapper_cause(e.detail)
+}
+
+/// Consumes this wrapper and returns the retained proto failure (their
+/// `TimeoutError::into_failure`).
+pub fn TimeoutError.into_failure(move e: TimeoutError) -> temporal.api.failure.v1.Failure {
+    e.detail.raw
+}
+
+/// Consumes this wrapper and returns the retained proto failure and normalized cause (their
+/// `TimeoutError::into_parts`).
+pub fn TimeoutError.into_parts(move e: TimeoutError) -> (temporal.api.failure.v1.Failure, std.Option<IncomingError>) {
+    wrapper_into_parts(e.detail)
+}
+
+/// Returns the original failure proto (their `CancelledError::failure`).
+pub fn CancelledError.failure(e: CancelledError) -> view temporal.api.failure.v1.Failure from { e } {
+    e.detail.raw
+}
+
+/// Returns the normalized cause, if any (their `CancelledError::cause`).
+pub fn CancelledError.cause(e: CancelledError) -> std.Option<IncomingError> {
+    wrapper_cause(e.detail)
+}
+
+/// Consumes this wrapper and returns the retained proto failure (their
+/// `CancelledError::into_failure`).
+pub fn CancelledError.into_failure(move e: CancelledError) -> temporal.api.failure.v1.Failure {
+    e.detail.raw
+}
+
+/// Consumes this wrapper and returns the retained proto failure and normalized cause (their
+/// `CancelledError::into_parts`).
+pub fn CancelledError.into_parts(move e: CancelledError) -> (temporal.api.failure.v1.Failure, std.Option<IncomingError>) {
+    wrapper_into_parts(e.detail)
+}
+
+/// Returns the original failure proto (their `TerminatedError::failure`).
+pub fn TerminatedError.failure(e: TerminatedError) -> view temporal.api.failure.v1.Failure from { e } {
+    e.detail.raw
+}
+
+/// Returns the normalized cause, if any (their `TerminatedError::cause`).
+pub fn TerminatedError.cause(e: TerminatedError) -> std.Option<IncomingError> {
+    wrapper_cause(e.detail)
+}
+
+/// Consumes this wrapper and returns the retained proto failure (their
+/// `TerminatedError::into_failure`).
+pub fn TerminatedError.into_failure(move e: TerminatedError) -> temporal.api.failure.v1.Failure {
+    e.detail.raw
+}
+
+/// Consumes this wrapper and returns the retained proto failure and normalized cause (their
+/// `TerminatedError::into_parts`).
+pub fn TerminatedError.into_parts(move e: TerminatedError) -> (temporal.api.failure.v1.Failure, std.Option<IncomingError>) {
+    wrapper_into_parts(e.detail)
+}
+
+/// Returns the original failure proto (their `ServerError::failure`).
+pub fn ServerError.failure(e: ServerError) -> view temporal.api.failure.v1.Failure from { e } {
+    e.detail.raw
+}
+
+/// Returns the normalized cause, if any (their `ServerError::cause`).
+pub fn ServerError.cause(e: ServerError) -> std.Option<IncomingError> {
+    wrapper_cause(e.detail)
+}
+
+/// Consumes this wrapper and returns the retained proto failure (their `ServerError::into_failure`).
+pub fn ServerError.into_failure(move e: ServerError) -> temporal.api.failure.v1.Failure {
+    e.detail.raw
+}
+
+/// Consumes this wrapper and returns the retained proto failure and normalized cause (their
+/// `ServerError::into_parts`).
+pub fn ServerError.into_parts(move e: ServerError) -> (temporal.api.failure.v1.Failure, std.Option<IncomingError>) {
+    wrapper_into_parts(e.detail)
+}
+
+/// Returns the original failure proto (their `ResetWorkflowError::failure`).
+pub fn ResetWorkflowError.failure(e: ResetWorkflowError) -> view temporal.api.failure.v1.Failure from { e } {
+    e.detail.raw
+}
+
+/// Returns the normalized cause, if any (their `ResetWorkflowError::cause`).
+pub fn ResetWorkflowError.cause(e: ResetWorkflowError) -> std.Option<IncomingError> {
+    wrapper_cause(e.detail)
+}
+
+/// Consumes this wrapper and returns the retained proto failure (their
+/// `ResetWorkflowError::into_failure`).
+pub fn ResetWorkflowError.into_failure(move e: ResetWorkflowError) -> temporal.api.failure.v1.Failure {
+    e.detail.raw
+}
+
+/// Consumes this wrapper and returns the retained proto failure and normalized cause (their
+/// `ResetWorkflowError::into_parts`).
+pub fn ResetWorkflowError.into_parts(move e: ResetWorkflowError) -> (temporal.api.failure.v1.Failure, std.Option<IncomingError>) {
+    wrapper_into_parts(e.detail)
+}
+
+/// Returns the original failure proto (their `ActivityFailureError::failure`).
+pub fn ActivityFailureError.failure(e: ActivityFailureError) -> view temporal.api.failure.v1.Failure from { e } {
+    e.detail.raw
+}
+
+/// Returns the normalized cause, if any (their `ActivityFailureError::cause`).
+pub fn ActivityFailureError.cause(e: ActivityFailureError) -> std.Option<IncomingError> {
+    wrapper_cause(e.detail)
+}
+
+/// Consumes this wrapper and returns the retained proto failure (their
+/// `ActivityFailureError::into_failure`).
+pub fn ActivityFailureError.into_failure(move e: ActivityFailureError) -> temporal.api.failure.v1.Failure {
+    e.detail.raw
+}
+
+/// Consumes this wrapper and returns the retained proto failure and normalized cause (their
+/// `ActivityFailureError::into_parts`).
+pub fn ActivityFailureError.into_parts(move e: ActivityFailureError) -> (temporal.api.failure.v1.Failure, std.Option<IncomingError>) {
+    wrapper_into_parts(e.detail)
+}
+
+/// If this `ActivityFailureError` was caused by a timeout, returns the associated `TimeoutError`.
+pub fn ActivityFailureError.as_timeout(e: ActivityFailureError) -> std.Option<TimeoutError> {
+    match ActivityFailureError.cause(e) {
+        .None => .None,
+        .Some(cause) => IncomingError.as_timeout(cause),
+    }
+}
+
+/// If this `ActivityFailureError` was caused by a cancellation, returns the associated
+/// `CancelledError`.
+pub fn ActivityFailureError.as_cancelled(e: ActivityFailureError) -> std.Option<CancelledError> {
+    match ActivityFailureError.cause(e) {
+        .None => .None,
+        .Some(cause) => IncomingError.as_cancelled(cause),
+    }
+}
+
+/// Returns the original failure proto (their `ChildWorkflowFailureError::failure`).
+pub fn ChildWorkflowFailureError.failure(e: ChildWorkflowFailureError) -> view temporal.api.failure.v1.Failure from { e } {
+    e.detail.raw
+}
+
+/// Returns the normalized cause, if any (their `ChildWorkflowFailureError::cause`).
+pub fn ChildWorkflowFailureError.cause(e: ChildWorkflowFailureError) -> std.Option<IncomingError> {
+    wrapper_cause(e.detail)
+}
+
+/// Consumes this wrapper and returns the retained proto failure (their
+/// `ChildWorkflowFailureError::into_failure`).
+pub fn ChildWorkflowFailureError.into_failure(move e: ChildWorkflowFailureError) -> temporal.api.failure.v1.Failure {
+    e.detail.raw
+}
+
+/// Consumes this wrapper and returns the retained proto failure and normalized cause (their
+/// `ChildWorkflowFailureError::into_parts`).
+pub fn ChildWorkflowFailureError.into_parts(move e: ChildWorkflowFailureError) -> (temporal.api.failure.v1.Failure, std.Option<IncomingError>) {
+    wrapper_into_parts(e.detail)
+}
+
+/// If this `ChildWorkflowFailureError` was caused by a timeout, returns the associated
+/// `TimeoutError`.
+pub fn ChildWorkflowFailureError.as_timeout(e: ChildWorkflowFailureError) -> std.Option<TimeoutError> {
+    match ChildWorkflowFailureError.cause(e) {
+        .None => .None,
+        .Some(cause) => IncomingError.as_timeout(cause),
+    }
+}
+
+/// If this `ChildWorkflowFailureError` was caused by a cancellation, returns the associated
+/// `CancelledError`.
+pub fn ChildWorkflowFailureError.as_cancelled(e: ChildWorkflowFailureError) -> std.Option<CancelledError> {
+    match ChildWorkflowFailureError.cause(e) {
+        .None => .None,
+        .Some(cause) => IncomingError.as_cancelled(cause),
+    }
+}
+
+/// Returns the original failure proto, which may omit the Nexus wrapper (their
+/// `NexusOperationFailureError::failure`).
+pub fn NexusOperationFailureError.failure(e: NexusOperationFailureError) -> view temporal.api.failure.v1.Failure from { e } {
+    e.detail.raw
+}
+
+/// Returns the normalized operation failure reason, if any (their
+/// `NexusOperationFailureError::cause`).
+pub fn NexusOperationFailureError.cause(e: NexusOperationFailureError) -> std.Option<IncomingError> {
+    wrapper_cause(e.detail)
+}
+
+/// Returns the normalized operation failure reason, if any (their
+/// `NexusOperationFailureError::reason`, an alias of `cause`).
+pub fn NexusOperationFailureError.reason(e: NexusOperationFailureError) -> std.Option<IncomingError> {
+    NexusOperationFailureError.cause(e)
+}
+
+/// Consumes this error and returns the original failure proto (their
+/// `NexusOperationFailureError::into_failure`).
+pub fn NexusOperationFailureError.into_failure(move e: NexusOperationFailureError) -> temporal.api.failure.v1.Failure {
+    e.detail.raw
+}
+
+/// Consumes this wrapper and returns the retained proto failure and normalized reason (their
+/// `NexusOperationFailureError::into_parts`).
+pub fn NexusOperationFailureError.into_parts(move e: NexusOperationFailureError) -> (temporal.api.failure.v1.Failure, std.Option<IncomingError>) {
+    wrapper_into_parts(e.detail)
+}
+
+/// Returns the immediate cancellation cause, if present (their
+/// `NexusOperationFailureError::as_cancelled`).
+pub fn NexusOperationFailureError.as_cancelled(e: NexusOperationFailureError) -> std.Option<CancelledError> {
+    match NexusOperationFailureError.cause(e) {
+        .None => .None,
+        .Some(cause) => IncomingError.as_cancelled(cause),
+    }
+}
+
+/// Returns the immediate timeout cause, if present (their
+/// `NexusOperationFailureError::as_timeout`).
+pub fn NexusOperationFailureError.as_timeout(e: NexusOperationFailureError) -> std.Option<TimeoutError> {
+    match NexusOperationFailureError.cause(e) {
+        .None => .None,
+        .Some(cause) => IncomingError.as_timeout(cause),
+    }
+}
+
+/// The retained Nexus operation wrapper, if present (their private `operation_info`).
+priv fn NexusOperationFailureError.operation_info(
+    e: NexusOperationFailureError,
+) -> std.Option<temporal.api.failure.v1.NexusOperationFailureInfo> {
+    match e.detail.raw.failure_info {
+        .None => .None,
+        .Some(.NexusOperationExecutionFailureInfo(info)) => .Some(info.clone()),
+        _ => .None,
+    }
+}
+
+/// Returns the Nexus endpoint from the retained operation wrapper, if present (their `endpoint`).
+pub fn NexusOperationFailureError.endpoint(e: NexusOperationFailureError) -> std.Option<str> {
+    match NexusOperationFailureError.operation_info(e) {
+        .None => .None,
+        .Some(info) => .Some(info.endpoint.clone()),
+    }
+}
+
+/// Returns the Nexus service from the retained operation wrapper, if present (their `service`).
+pub fn NexusOperationFailureError.service(e: NexusOperationFailureError) -> std.Option<str> {
+    match NexusOperationFailureError.operation_info(e) {
+        .None => .None,
+        .Some(info) => .Some(info.r#service.clone()),
+    }
+}
+
+/// Returns the operation name from the retained operation wrapper, if present (their
+/// `operation`).
+pub fn NexusOperationFailureError.operation(e: NexusOperationFailureError) -> std.Option<str> {
+    match NexusOperationFailureError.operation_info(e) {
+        .None => .None,
+        .Some(info) => .Some(info.operation.clone()),
+    }
+}
+
+/// Returns the operation token from the retained operation wrapper, if present (their
+/// `operation_token`).
+pub fn NexusOperationFailureError.operation_token(e: NexusOperationFailureError) -> std.Option<str> {
+    match NexusOperationFailureError.operation_info(e) {
+        .None => .None,
+        .Some(info) => .Some(info.operation_token.clone()),
+    }
+}
+
+/// Returns the scheduled event ID from the retained operation wrapper, if present (their
+/// `scheduled_event_id`).
+pub fn NexusOperationFailureError.scheduled_event_id(e: NexusOperationFailureError) -> std.Option<i64> {
+    match NexusOperationFailureError.operation_info(e) {
+        .None => .None,
+        .Some(info) => .Some(info.scheduled_event_id),
+    }
+}
+
+/// Returns the original failure proto (their `IncomingNexusHandlerError::failure`).
+pub fn IncomingNexusHandlerError.failure(e: IncomingNexusHandlerError) -> view temporal.api.failure.v1.Failure from { e } {
+    e.detail.raw
+}
+
+/// Returns the normalized cause, if any (their `IncomingNexusHandlerError::cause`).
+pub fn IncomingNexusHandlerError.cause(e: IncomingNexusHandlerError) -> std.Option<IncomingError> {
+    wrapper_cause(e.detail)
+}
+
+/// Consumes this wrapper and returns the retained proto failure (their
+/// `IncomingNexusHandlerError::into_failure`).
+pub fn IncomingNexusHandlerError.into_failure(move e: IncomingNexusHandlerError) -> temporal.api.failure.v1.Failure {
+    e.detail.raw
+}
+
+/// Consumes this wrapper and returns the retained proto failure and normalized cause (their
+/// `IncomingNexusHandlerError::into_parts`).
+pub fn IncomingNexusHandlerError.into_parts(move e: IncomingNexusHandlerError) -> (temporal.api.failure.v1.Failure, std.Option<IncomingError>) {
+    wrapper_into_parts(e.detail)
+}
+
+/// Returns the normalized cause, if any (their `IncomingError::cause`).
+pub fn IncomingError.cause(e: IncomingError) -> std.Option<IncomingError> {
+    match e {
+        .Application(v) => wrapper_cause(v.detail),
+        .Timeout(v) => wrapper_cause(v.detail),
+        .Cancelled(v) => wrapper_cause(v.detail),
+        .Terminated(v) => wrapper_cause(v.detail),
+        .Server(v) => wrapper_cause(v.detail),
+        .ResetWorkflow(v) => wrapper_cause(v.detail),
+        .Activity(v) => wrapper_cause(v.detail),
+        .ChildWorkflowExecution(v) => wrapper_cause(v.detail),
+        .NexusOperationExecution(v) => wrapper_cause(v.detail),
+        .NexusHandler(v) => wrapper_cause(v.detail),
+    }
+}
+
+/// Consumes this normalized error and returns the retained proto failure (their
+/// `IncomingError::into_failure`).
+pub fn IncomingError.into_failure(move e: IncomingError) -> temporal.api.failure.v1.Failure {
+    match move e {
+        .Application(v) => v.detail.raw,
+        .Timeout(v) => v.detail.raw,
+        .Cancelled(v) => v.detail.raw,
+        .Terminated(v) => v.detail.raw,
+        .Server(v) => v.detail.raw,
+        .ResetWorkflow(v) => v.detail.raw,
+        .Activity(v) => v.detail.raw,
+        .ChildWorkflowExecution(v) => v.detail.raw,
+        .NexusOperationExecution(v) => v.detail.raw,
+        .NexusHandler(v) => v.detail.raw,
+    }
+}
+
+/// If the `IncomingError` is a timeout, returns the associated `TimeoutError` (their
+/// `IncomingError::as_timeout`).
+pub fn IncomingError.as_timeout(e: IncomingError) -> std.Option<TimeoutError> {
+    match e {
+        .Timeout(v) => .Some(v.clone()),
+        _ => .None,
+    }
+}
+
+/// If the `IncomingError` is a cancellation, returns the associated `CancelledError` (their
+/// `IncomingError::as_cancelled`).
+pub fn IncomingError.as_cancelled(e: IncomingError) -> std.Option<CancelledError> {
+    match e {
+        .Cancelled(v) => .Some(v.clone()),
+        _ => .None,
+    }
+}
+
+impl std.Show for ApplicationFailure {
+    fn show(e: ApplicationFailure, mut s: str) {
+        s.push(e.detail.raw.message)
+    }
+}
+
+impl std.Show for TimeoutError {
+    fn show(e: TimeoutError, mut s: str) {
+        s.push(failure_to_str(e.detail.raw))
+    }
+}
+
+impl std.Show for CancelledError {
+    fn show(e: CancelledError, mut s: str) {
+        s.push(failure_to_str(e.detail.raw))
+    }
+}
+
+impl std.Show for TerminatedError {
+    fn show(e: TerminatedError, mut s: str) {
+        s.push(failure_to_str(e.detail.raw))
+    }
+}
+
+impl std.Show for ServerError {
+    fn show(e: ServerError, mut s: str) {
+        s.push(failure_to_str(e.detail.raw))
+    }
+}
+
+impl std.Show for ResetWorkflowError {
+    fn show(e: ResetWorkflowError, mut s: str) {
+        s.push(failure_to_str(e.detail.raw))
+    }
+}
+
+impl std.Show for ActivityFailureError {
+    fn show(e: ActivityFailureError, mut s: str) {
+        s.push(failure_to_str(e.detail.raw))
+    }
+}
+
+impl std.Show for ChildWorkflowFailureError {
+    fn show(e: ChildWorkflowFailureError, mut s: str) {
+        s.push(failure_to_str(e.detail.raw))
+    }
+}
+
+impl std.Show for NexusOperationFailureError {
+    fn show(e: NexusOperationFailureError, mut s: str) {
+        s.push(e.detail.raw.message)
+    }
+}
+
+impl std.Show for IncomingNexusHandlerError {
+    fn show(e: IncomingNexusHandlerError, mut s: str) {
+        s.push(failure_to_str(e.detail.raw))
+    }
+}
+
+impl std.Show for IncomingError {
+    fn show(e: IncomingError, mut s: str) {
+        match e {
+            .Application(v) => s.push(std.text.show(v)),
+            .Timeout(v) => s.push(std.text.show(v)),
+            .Cancelled(v) => s.push(std.text.show(v)),
+            .Terminated(v) => s.push(std.text.show(v)),
+            .Server(v) => s.push(std.text.show(v)),
+            .ResetWorkflow(v) => s.push(std.text.show(v)),
+            .Activity(v) => s.push(std.text.show(v)),
+            .ChildWorkflowExecution(v) => s.push(std.text.show(v)),
+            .NexusOperationExecution(v) => s.push(std.text.show(v)),
+            .NexusHandler(v) => s.push(std.text.show(v)),
+        }
     }
 }
