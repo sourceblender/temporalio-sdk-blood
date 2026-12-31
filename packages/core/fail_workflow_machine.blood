@@ -1,0 +1,159 @@
+namespace temporalio.core
+
+// The fail-workflow state machine: a workflow that ended with `FailWorkflowExecution`. The mirror
+// of `complete_workflow_machine.blood` (see its header for the port notes and divergences).
+//
+// Ported from temporalio/sdk-rust
+// `crates/sdk-core/src/worker/workflow/machines/fail_workflow_state_machine.rs` @ 5aee6c9 —
+// the `fsm!` block, `FailWFCommand::AddCommand`, `fail_workflow(attribs)` /
+// `FailWorkflowMachine::new_scheduled`, the event conversions, and the empty
+// `WFMachinesAdapter::adapt_response`. Hand-rolled per CLONE-MAP §5.
+
+pub enum FailWorkflowState {
+    Created { attribs: coresdk.workflow_commands.FailWorkflowExecution },
+    FailWorkflowCommandCreated,
+    FailWorkflowCommandRecorded,
+}
+
+@derive(Copy)
+pub enum FailWorkflowEvent {
+    Schedule,
+    CommandFailWorkflowExecution,
+    WorkflowExecutionFailed,
+}
+
+pub enum FailWFCommand {
+    AddCommand { attrs: temporal.api.command.v1.Command_Attributes },
+}
+
+pub struct FailWFTransition {
+    pub commands: std.Vec<FailWFCommand>,
+    pub next: FailWorkflowState,
+}
+
+pub struct FailWorkflowMachine {
+    pub state: FailWorkflowState,
+}
+
+pub fn fail_workflow_machine_name() -> str {
+    "FailWorkflowMachine"
+}
+
+pub fn fail_workflow_state_name(s: view FailWorkflowState) -> str {
+    match s {
+        .Created { .. } => "Created",
+        .FailWorkflowCommandCreated => "FailWorkflowCommandCreated",
+        .FailWorkflowCommandRecorded => "FailWorkflowCommandRecorded",
+    }
+}
+
+pub fn fail_workflow_event_name(ev: view FailWorkflowEvent) -> str {
+    match ev {
+        .Schedule => "Schedule",
+        .CommandFailWorkflowExecution => "CommandFailWorkflowExecution",
+        .WorkflowExecutionFailed => "WorkflowExecutionFailed",
+    }
+}
+
+pub fn fail_workflow_machine_is_final_state(m: view FailWorkflowMachine) -> bool {
+    match m.state {
+        .FailWorkflowCommandRecorded => true,
+        _ => false,
+    }
+}
+
+/// Their `From<FailWorkflowExecution> for command::Attributes`.
+pub fn fail_wf_command_attributes(
+    attribs: coresdk.workflow_commands.FailWorkflowExecution,
+) -> temporal.api.command.v1.Command_Attributes {
+    .FailWorkflowExecutionCommandAttributes(
+        temporal.api.command.v1.FailWorkflowExecutionCommandAttributes {
+            failure: attribs.failure.clone(),
+        },
+    )
+}
+
+pub fn fail_workflow_on_event(
+    m: view FailWorkflowMachine,
+    ev: FailWorkflowEvent,
+) -> std.Result<FailWFTransition, WFMachinesError> {
+    match (m.state, ev) {
+        (.Created { attribs }, .Schedule) => {
+            .Ok(FailWFTransition {
+                commands: [.AddCommand { attrs: fail_wf_command_attributes(attribs) }],
+                next: .FailWorkflowCommandCreated,
+            })
+        },
+        (.FailWorkflowCommandCreated, .CommandFailWorkflowExecution) => {
+            .Ok(FailWFTransition { commands: [], next: .FailWorkflowCommandCreated })
+        },
+        (.FailWorkflowCommandCreated, .WorkflowExecutionFailed) => {
+            .Ok(FailWFTransition { commands: [], next: .FailWorkflowCommandRecorded })
+        },
+        _ => .Err(nondeterminism("Fail workflow machine does not handle this event")),
+    }
+}
+
+pub fn fail_workflow_event_from_history(
+    ev: HistEventData,
+) -> std.Result<FailWorkflowEvent, WFMachinesError> {
+    match ev.event.event_type {
+        .WorkflowExecutionFailed => .Ok(.WorkflowExecutionFailed),
+        _ => .Err(nondeterminism("Fail workflow machine does not handle this event")),
+    }
+}
+
+pub fn fail_workflow_event_from_command(
+    ct: temporal.api.enums.v1.CommandType,
+) -> std.Result<FailWorkflowEvent, ()> {
+    match ct {
+        .FailWorkflowExecution => .Ok(.CommandFailWorkflowExecution),
+        _ => .Err(()),
+    }
+}
+
+pub fn fail_workflow_machine_handle_event(
+    mut m: FailWorkflowMachine,
+    event_dat: HistEventData,
+) -> std.Result<std.Vec<MachineResponse>, WFMachinesError> {
+    let ev = fail_workflow_event_from_history(event_dat)?
+    let tr = fail_workflow_on_event(m, ev)?
+    m.state = tr.next
+    .Ok([])
+}
+
+pub fn fail_workflow_machine_handle_command(
+    mut m: FailWorkflowMachine,
+    command_type: temporal.api.enums.v1.CommandType,
+) -> std.Result<std.Vec<MachineResponse>, WFMachinesError> {
+    let ev = match fail_workflow_event_from_command(command_type) {
+        .Ok(ev) => ev,
+        .Err(()) => {
+            return .Err(nondeterminism("Unexpected command produced an invalid transition in FailWorkflowMachine"))
+        },
+    }
+    let tr = fail_workflow_on_event(m, ev)?
+    m.state = tr.next
+    .Ok([])
+}
+
+/// Their `fail_workflow(attribs)` / `FailWorkflowMachine::new_scheduled`.
+pub fn fail_workflow(
+    move attribs: coresdk.workflow_commands.FailWorkflowExecution,
+) -> NewMachineWithCommand {
+    let machine = FailWorkflowMachine { state: .Created { attribs: attribs } }
+    let tr = fail_workflow_on_event(machine, .Schedule)
+    let t = match tr {
+        .Ok(t) => t,
+        .Err(_) => FailWFTransition { commands: [], next: .FailWorkflowCommandCreated },
+    }
+    let command_attrs = match t.commands[0] {
+        .AddCommand { attrs } => attrs.clone(),
+    }
+    let next_state = t.next
+    machine.state = next_state
+    NewMachineWithCommand {
+        command: command_attrs,
+        machine: .FailWorkflow { machine: machine },
+    }
+}

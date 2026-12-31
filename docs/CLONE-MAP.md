@@ -398,3 +398,84 @@ h2c 127.0.0.1:7233):
   "port the assertions, not the harness"): no structural `bail!`s, no local-activity marker details,
   no `accepted_request` payload on update-accepted events, and a fixed original run id so the
   randomness seed a test asserts on is deterministic.
+
+## Phase-2 step 4 — workflow machines (2026-12-31, `packages/core`)
+
+Shipped (`blood check` clean, `blood lint packages/core` exits 0 — 3 pre-existing advisories,
+**216 workspace tests pass**, up from 200 — with 8 gated skips; live acceptance GREEN against
+`temporal server start-dev`, h2c 127.0.0.1:7233: the worker live test now drives a real task
+through the machines and the server records `WorkflowTaskCompleted`; **a hello-world worker is
+green in pure Blood** — Blood worker + Blood starter, no Rust worker):
+
+| file | their source |
+|---|---|
+| `internal_flags.blood` (256) | `src/internal_flags.rs` — `CoreInternalFlags` (`from_u32`/`allows_new_adoption`), `InternalFlags` (`new`, `add_from_complete`, `add_lang_used`, `try_use`, `write_legacy_flags`, `gather_for_wft_complete`, `all_lang`, `all_lang_for_activation`, `last_sdk_version`) + `mod tests` |
+| `machines.blood` (350) | `src/worker/workflow/machines/mod.rs` (`Machines`, `TemporalStateMachine`/`WFMachinesAdapter` → explicit dispatch, `HistEventData`, `EventInfo`, `NewMachineWithCommand`) + `machines/workflow_machines.rs` (`MachineResponse`, `WFMachinesError`, `CommandAnnotations`, `CommandID`, `WftAttempt`, `CommandAndMachine`) + `driven_workflow.rs` (`DrivenWorkflow`, `WorkflowStartedInfo`) + `workflow/mod.rs` (`RunBasics`, `OutgoingJob`) |
+| `workflow_task_machine.blood` (288) | `machines/workflow_task_machine.rs` (6 states / 5 events / 7 transitions) |
+| `complete_workflow_machine.blood` (192) | `machines/complete_workflow_machine.rs` (3/3/3) |
+| `fail_workflow_machine.blood` (159) | `machines/fail_workflow_machine.rs` (3/3/3) |
+| `workflow_machines.blood` (1,035) | `machines/workflow_machines.rs` — their 2,105-LOC orchestrator (`WorkflowMachines` + the `wm_*` functions) |
+| tests | `internal_flags_tests.blood` (133, mirrors their `mod tests` by name), `machines_tests.blood` (260, incl. the `(from,event,to)` coverage drivers), `workflow_machines_tests.blood` (255, mirrors `core_tests/workflow_tasks.rs` by name) |
+| wiring | `workflows.blood` (`stub_commands`/`build_activation` removed; `OutstandingWft` carries the run's `WorkflowMachines`; completions run `wm_add_lang_used_flags` → `wm_iterate_machines` → `wm_get_commands` + `wm_metadata_for_wft_complete`), `wft_extraction.blood` + `history_update.blood` (`PreparedWFT.task_queue`), `worker_tests.blood` (capabilities fixture + stale comments), `live_tests.blood` (comment) |
+
+- 2026-12-31 — **The FSMs are hand-rolled** (core-evaluation §5): their `fsm!` proc-macro's
+  estimated generated output is ~3.4k LOC for the 16-machine set (≈44 boilerplate + 9/state +
+  1/event + 8/transition per machine); each machine here is a `{Name}State`/`{Name}Event` enum, one
+  `match (state, event)` in `{name}_on_event`, and a non-generic `Transition { commands, next }`.
+  The `(from, event, to)` tables are `pub const` string triples (`CoveredTransition`) exercised
+  row by row — both directions (table→machine and machine→table) — by the per-machine
+  `*_apply` coverage tests; their `transition_coverage` reporter is test-only and driven by
+  string `Display`, so our tables are strings too.
+- 2026-12-31 — **`enum_dispatch` + blanket impls become explicit `match`.** Blood forbids blanket
+  impls, so `machines_handle_event`, `machines_handle_command`, `machines_is_final_state`,
+  `machines_name` and `machines_was_cancelled_before_sent` are each one explicit `match` over the
+  `Machines` enum.
+- 2026-12-31 — **The arena is `std.Map<i64, Machines>` + a monotonic `next_machine_id`.** Their
+  `SlotMap<MachineKey, Machines>` / `SparseSecondaryMap` / `HashMap`s collapse to one map; a
+  `MachineKey` is an `i64`. `machine`/`machine_mut` (their `&Machines`/`&mut Machines`, with
+  `.expect("Machine must exist")`) become `wm_machine` (a clone) + read-back-and-`insert`, because
+  Blood mutates through `mut` params and a `Map` hands out clones. A missing key is treated as
+  non-final in `wm_get_commands` (the command rides) rather than panicking.
+- 2026-12-31 — **`&mut self` methods are `mut`-param functions.** `wm_foo(mut wfm, ..)` mutates
+  `wfm` in place (verified to propagate to the caller), so the orchestrator is threaded through
+  call sites rather than borrowed; same for the machines (`workflow_task_on_event(mut m, ev)`).
+- 2026-12-31 — **`SystemTime` stays `google.protobuf.Timestamp`** (the step-3 divergence,
+  extended): `WftAttempt` and `MachineResponse::TriggerWFTaskStarted` carry proto timestamps;
+  `add_terminal_command` has no clock, so `workflow_end_time` is set from `current_wf_time` (it is
+  only `is_some`-checked by `workflow_is_finished`, whose consumer is the deferred metrics).
+- 2026-12-31 — **`CORE_RELEASE_LINE` is pinned, not read from the package version.** Theirs is
+  `env!("CARGO_PKG_VERSION_*")` (sdk-core 0.13.0 → `(0, 13)`); Blood has no package-version macro,
+  so the same pair is a `pub const` with a test pinning it.
+- 2026-12-31 — **`InternalFlagsRef` (`Rc<RefCell<InternalFlags>>`) is a plain field.** The
+  orchestrator holds `observed_internal_flags` as a field; the activity machine's flag-ref sharing
+  (their `InternalFlagsRef` handed to the local-activity machinery) is an M4c concern.
+- 2026-12-31 — **The complete/fail machines are up-shifted into M4a.** The phase brief had
+  `complete_workflow` + `fail_workflow` in M4b, but the hello-world completion path
+  (`InitializeWorkflow` → lang emits `CompleteWorkflowExecution` → server command) needs them from
+  day one, and the orchestrator's `handle_driven_results` Complete/Fail arms are live in the first
+  wiring. M4b is now timer-only.
+- 2026-12-31 — **Deferred orchestrator arms fall through to a nondeterminism error.** Local
+  activities (`LocalActivityData`), patch markers (`encountered_patch_markers`), update/protocol
+  messages (`message_outbox`), sticky/deployment and metrics (`ActivationOrder`/`MetricsContext`),
+  and the matching arms of `apply_next_wft_from_history` / `handle_driven_results` /
+  `process_machine_responses`: each is marked in the source and returns `nondeterminism(...)`
+  rather than being silently dropped. The timer machine (M4b) and the activity machine + worker
+  wiring (M4c) complete the set; until then their `WFCommand`s fail with a nondeterminism error.
+- 2026-12-31 — **A `Failed` activation completion sends no commands.** Their `failed_completion`
+  reports a WFT failure (`WftFailureKind` → `RespondWorkflowTaskFailed`); here `Failed`/`.None`
+  status → `[]` commands and WFT-failure reporting rides with the M4c worker-level failure wiring.
+  Successful completions mirror their `_process_completion` order exactly: `add_lang_used_flags` →
+  commands through `wf_command` → `iterate_machines` → `get_commands` (which writes legacy flags
+  first, then filters out final-state machines — a parity port of their `get_commands`).
+- 2026-12-31 — **`wm_get_wf_activation`'s all-query simplification.** Their `get_wf_activation`
+  computes `all_query` = every job is a `QueryWorkflow`; no M4a machine emits a query job, so
+  `jobs.len() == 0` is exactly right for this slice (an empty list is vacuously all-query, a
+  non-empty one never is). Query jobs arrive with the update machinery.
+- 2026-12-31 — **`RunBasics.capabilities` is `std.Option<GetSystemInfoResponse_Capabilities>`.**
+  Theirs is a non-optional `Capabilities` defaulted at the worker wiring
+  (`client.capabilities().unwrap_or_default()`); our `Connection.capabilities` is optional until a
+  `get_system_info` has run, so the field stays optional and is *stored but unconsumed* in M4a
+  (their `server_capabilities` feeds the deferred sticky/deployment + server-info machinery). The
+  scripted worker fixture sets `sdk_metadata: true` to stand in for a server that supports
+  `sdk_metadata`; the `RunBasics.history` dummy matches their `RunCache` → `ManagedRun::new`
+  bootstrap (the real polled history arrives via `new_work_from_server`).

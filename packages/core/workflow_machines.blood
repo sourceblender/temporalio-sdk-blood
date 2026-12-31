@@ -1,0 +1,1035 @@
+namespace temporalio.core
+
+// The workflow-machines orchestrator: owns the machine arena, applies history to the machines,
+// drives lang activations, and turns lang completions back into server commands.
+//
+// Ported from temporalio/sdk-rust
+// `crates/sdk-core/src/worker/workflow/machines/workflow_machines.rs` (2105 LOC) @ 5aee6c9 —
+// `WorkflowMachines` (`new`, `new_work_from_server`, `new_history_from_server`,
+// `apply_next_wft_from_history`, `handle_event`, `handle_command_event`,
+// `handle_non_stateful_event`, `submachine_handle_event`, `process_machine_responses`,
+// `task_started`, `set_current_time`, `prepare_commands`, `iterate_machines`,
+// `handle_driven_results`, `add_cmd_to_wf_task`, `add_terminal_command`, `add_new_command_machine`,
+// `get_machine_key`, `machine`/`machine_mut`, `get_wf_activation`, `get_commands`,
+// `activation_needed`, `note_wft_events`), plus `MachineResponse`/`WFMachinesError` (in
+// `machines.blood`), `WFCommand`, `CommandIdKind`, and `ProtoCommand::new`.
+//
+// **M4a scope.** This is the orchestrator's structure with the machines that exist: the
+// workflow-task machine (M4a) and the complete/fail workflow machines. The local-activity,
+// patch-marker, update/protocol-message, sticky/deployment and metrics machinery is their
+// `LocalActivityData` / `ActivationOrder` / `encountered_patch_markers` / `message_outbox` /
+// `MetricsContext` fields and the matching arms of `apply_next_wft_from_history` /
+// `handle_driven_results` / `process_machine_responses` — those arrive with M4b (timer) and M4c
+// (activity + the hello-world wiring). The deferred arms are marked and fall through to a
+// nondeterminism error rather than being silently dropped.
+//
+// Divergences (docs/CLONE-MAP.md, 2026-12-31):
+//
+// * **The arena is `std.Map<i64, Machines>` + a monotonic `next_machine_id`.** Their
+//   `SlotMap<MachineKey, Machines>` / `SparseSecondaryMap` / `HashMap`s collapse to one map; a
+//   `MachineKey` is an `i64`. `machine`/`machine_mut` (their `&Machines`/`&mut Machines`) become
+//   `wm_machine` (a clone) + read-back-and-`insert`, because Blood mutates through `mut` params and
+//   a `Map` hands out clones.
+// * **`&mut self` methods are `mut self`-style functions.** `wm_foo(mut wfm, ..)` mutates `wfm` in
+//   place (verified to propagate to the caller), so the orchestrator is threaded through call sites
+//   rather than borrowed.
+// * **`SystemTime` stays `google.protobuf.Timestamp`** (step-3 divergence); `add_terminal_command`
+//   has no clock, so `workflow_end_time` is set from `current_wf_time` (it is only `is_some`-checked
+//   by `workflow_is_finished`, whose consumer is the deferred metrics).
+// * **`Rc<RefCell<InternalFlags>>` is a plain field** (`observed_internal_flags`); the activity
+//   machine's flag-ref sharing (their `InternalFlagsRef`) is an M4c concern.
+// * **Signal/cancel-workflow job headers** reuse the `Header.fields → *_HeadersEntry` shape; the
+//   `Vec::from_payloads` helper is inlined as `payloads_to_vec`.
+
+/// Their `WFCommand` — a lang command variant plus its annotations.
+pub struct WFCommand {
+    pub variant: coresdk.workflow_commands.WorkflowCommand_Variant,
+    pub annotations: CommandAnnotations,
+}
+
+/// Their `TryFrom<WorkflowCommand> for WFCommand` — a command with no variant is an error there
+/// (`EmptyWorkflowCommandErr`); here it is `Option`.
+pub fn wf_command(move cmd: coresdk.workflow_commands.WorkflowCommand) -> std.Option<WFCommand> {
+    let variant = match cmd.variant {
+        .Some(v) => v.clone(),
+        .None => return .None,
+    }
+    let annotations = annotations_from_command(cmd)
+    .Some(WFCommand { variant: variant, annotations: annotations })
+}
+
+/// Their `CommandIdKind` — how a command's id maps to its machine.
+@derive(Copy)
+pub enum CommandIdKind {
+    /// A normal command, requested by lang.
+    LangIssued { id: CommandID },
+    /// A command created internally by core.
+    CoreInternal,
+    /// A fire-and-forget command (ex: upsert search attributes).
+    NeverResolves,
+}
+
+/// Their `EventHandlingOutcome`.
+@derive(Copy)
+pub enum EventHandlingOutcome {
+    SkipEvent { skip_next_event: bool },
+    SkipCommand,
+    Normal,
+}
+
+// ---------------------------------------------------------------------------------------------
+// History-event helpers (their `HistoryEvent` impl)
+// ---------------------------------------------------------------------------------------------
+
+/// Their `HistoryEvent::is_ignorable` — a `worker_may_ignore` event whose attributes are one of the
+/// few ignorable kinds (or has no attributes at all).
+pub fn is_ignorable_event(e: view temporal.api.history.v1.HistoryEvent) -> bool {
+    if !e.worker_may_ignore { return false }
+    match e.attributes {
+        .Some(.WorkflowExecutionOptionsUpdatedEventAttributes(_)) => true,
+        .Some(.WorkflowExecutionPausedEventAttributes(_)) => true,
+        .Some(.WorkflowExecutionUnpausedEventAttributes(_)) => true,
+        .Some(.WorkflowExecutionTimeSkippingTransitionedEventAttributes(_)) => true,
+        .None => true,
+        _ => false,
+    }
+}
+
+/// Their `HistoryEvent::get_initial_command_event_id` — the id of the event that "started" this
+/// command event (usually its scheduled/started id), used to find the machine to apply it to.
+pub fn get_initial_command_event_id(
+    e: view temporal.api.history.v1.HistoryEvent,
+) -> std.Option<i64> {
+    match e.attributes {
+        .Some(.ActivityTaskStartedEventAttributes(a)) => .Some(a.scheduled_event_id),
+        .Some(.ActivityTaskCompletedEventAttributes(a)) => .Some(a.scheduled_event_id),
+        .Some(.ActivityTaskFailedEventAttributes(a)) => .Some(a.scheduled_event_id),
+        .Some(.ActivityTaskTimedOutEventAttributes(a)) => .Some(a.scheduled_event_id),
+        .Some(.ActivityTaskCancelRequestedEventAttributes(a)) => .Some(a.scheduled_event_id),
+        .Some(.ActivityTaskCanceledEventAttributes(a)) => .Some(a.scheduled_event_id),
+        .Some(.TimerFiredEventAttributes(a)) => .Some(a.started_event_id),
+        .Some(.TimerCanceledEventAttributes(a)) => .Some(a.started_event_id),
+        .Some(.WorkflowTaskStartedEventAttributes(a)) => .Some(a.scheduled_event_id),
+        .Some(.WorkflowTaskCompletedEventAttributes(a)) => .Some(a.scheduled_event_id),
+        .Some(.WorkflowTaskTimedOutEventAttributes(a)) => .Some(a.scheduled_event_id),
+        .Some(.WorkflowTaskFailedEventAttributes(a)) => .Some(a.scheduled_event_id),
+        _ => .None,
+    }
+}
+
+/// `Vec::from_payloads` — an `Option<Payloads>` as a flat `Vec<Payload>`.
+pub fn payloads_to_vec(p: std.Option<temporal.api.common.v1.Payloads>) -> std.Vec<temporal.api.common.v1.Payload> {
+    let out: std.Vec<temporal.api.common.v1.Payload> = []
+    match p {
+        .Some(plys) => {
+            let i: u64 = 0
+            while i < plys.payloads.len() {
+                out.push(plys.payloads[i].clone())
+                i += 1
+            }
+        },
+        .None => (),
+    }
+    out
+}
+
+/// `Header.fields` as `SignalWorkflow_HeadersEntry` (the two entry shapes are identical).
+pub fn header_to_signal_headers(
+    h: std.Option<temporal.api.common.v1.Header>,
+) -> std.Vec<coresdk.workflow_activation.SignalWorkflow_HeadersEntry> {
+    let out: std.Vec<coresdk.workflow_activation.SignalWorkflow_HeadersEntry> = []
+    match h {
+        .Some(header) => {
+            let i: u64 = 0
+            while i < header.fields.len() {
+                out.push(coresdk.workflow_activation.SignalWorkflow_HeadersEntry {
+                    key: header.fields[i].key.clone(),
+                    value: header.fields[i].value.clone(),
+                })
+                i += 1
+            }
+        },
+        .None => (),
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------------------------
+// Command building (their `ProtoCommand::new` / `CommandAttributesExt::as_type`)
+// ---------------------------------------------------------------------------------------------
+
+/// Their `CommandAttributesExt::as_type` — the `CommandType` a command's attributes imply.
+pub fn command_attributes_as_type(a: view temporal.api.command.v1.Command_Attributes) -> temporal.api.enums.v1.CommandType {
+    match a {
+        .ScheduleActivityTaskCommandAttributes(_) => .ScheduleActivityTask,
+        .StartTimerCommandAttributes(_) => .StartTimer,
+        .CompleteWorkflowExecutionCommandAttributes(_) => .CompleteWorkflowExecution,
+        .FailWorkflowExecutionCommandAttributes(_) => .FailWorkflowExecution,
+        .RequestCancelActivityTaskCommandAttributes(_) => .RequestCancelActivityTask,
+        .CancelTimerCommandAttributes(_) => .CancelTimer,
+        .CancelWorkflowExecutionCommandAttributes(_) => .CancelWorkflowExecution,
+        .RequestCancelExternalWorkflowExecutionCommandAttributes(_) => .RequestCancelExternalWorkflowExecution,
+        .RecordMarkerCommandAttributes(_) => .RecordMarker,
+        .ContinueAsNewWorkflowExecutionCommandAttributes(_) => .ContinueAsNewWorkflowExecution,
+        .StartChildWorkflowExecutionCommandAttributes(_) => .StartChildWorkflowExecution,
+        .SignalExternalWorkflowExecutionCommandAttributes(_) => .SignalExternalWorkflowExecution,
+        .UpsertWorkflowSearchAttributesCommandAttributes(_) => .UpsertWorkflowSearchAttributes,
+        .ProtocolMessageCommandAttributes(_) => .ProtocolMessage,
+        .ModifyWorkflowPropertiesCommandAttributes(_) => .ModifyWorkflowProperties,
+        .ScheduleNexusOperationCommandAttributes(_) => .ScheduleNexusOperation,
+        .RequestCancelNexusOperationCommandAttributes(_) => .RequestCancelNexusOperation,
+    }
+}
+
+/// Their `ProtoCommand::new(attributes, annotations)`.
+pub fn proto_command(
+    move attributes: temporal.api.command.v1.Command_Attributes,
+    move annotations: CommandAnnotations,
+) -> temporal.api.command.v1.Command {
+    let command_type = command_attributes_as_type(attributes)
+    temporal.api.command.v1.Command {
+        command_type: command_type,
+        user_metadata: annotations.metadata,
+        event_group_markers: annotations.event_group_markers,
+        attributes: .Some(attributes),
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// The orchestrator
+// ---------------------------------------------------------------------------------------------
+
+pub const MAX_FAILED_WFTS: u64 = 10u64
+
+/// Their `WorkflowMachines`.
+pub struct WorkflowMachines {
+    // Run identity.
+    pub workflow_id: str,
+    pub workflow_type: str,
+    pub run_id: str,
+    pub task_queue: str,
+    // History / replay.
+    pub last_history_from_server: HistoryUpdate,
+    pub replaying: bool,
+    pub preparing_legacy_query: bool,
+    pub have_seen_terminal_event: bool,
+    // Event tracking.
+    pub current_started_event_id: i64,
+    pub next_started_event_id: i64,
+    pub last_processed_event: i64,
+    // Timing.
+    pub workflow_start_time: std.Option<google.protobuf.Timestamp>,
+    pub workflow_end_time: std.Option<google.protobuf.Timestamp>,
+    pub wft_start_time: std.Option<google.protobuf.Timestamp>,
+    pub current_wf_time: std.Option<google.protobuf.Timestamp>,
+    // WFT-started attrs (from the last `WorkflowTaskStarted`).
+    pub history_size_bytes: u64,
+    pub continue_as_new_suggested: bool,
+    pub suggest_continue_as_new_reasons: std.Vec<temporal.api.enums.v1.SuggestContinueAsNewReason>,
+    pub target_worker_deployment_version_changed: bool,
+    // Internal flags.
+    pub observed_internal_flags: InternalFlags,
+    // WFT attempts (`note_wft_events`).
+    pub last_wft: WftAttempt,
+    pub completed_wft: std.Option<WftAttempt>,
+    pub failed_wft_started_ids: std.Set<i64>,
+    // The machine arena.
+    pub all_machines: std.Map<i64, Machines>,
+    pub next_machine_id: i64,
+    pub machine_is_core_created: std.Set<i64>,
+    pub machines_by_event_id: std.Map<i64, i64>,
+    pub id_to_machine: std.Map<CommandID, i64>,
+    // Command queues.
+    pub commands: std.Vec<CommandAndMachine>,
+    pub current_wf_task_commands: std.Vec<CommandAndMachine>,
+    // The driven workflow (lang job queue).
+    pub drive_me: DrivenWorkflow,
+}
+
+/// Their `WorkflowMachines::new(basics)`.
+pub fn wm_new(move basics: RunBasics) -> WorkflowMachines {
+    let replaying = basics.history.previous_wft_started_id > 0i64
+    let flags = InternalFlags.new(
+        basics.capabilities,
+        basics.sdk_name.clone(),
+        basics.sdk_version.clone(),
+    )
+    // Peek ahead to determine used flags in the first WFT.
+    match HistoryUpdate.peek_next_wft_completed(basics.history, 0i64) {
+        .Some(attrs) => InternalFlags.add_from_complete(mut flags, attrs),
+        .None => (),
+    }
+    WorkflowMachines {
+        workflow_id: basics.workflow_id,
+        workflow_type: basics.workflow_type,
+        run_id: basics.run_id,
+        task_queue: basics.task_queue,
+        last_history_from_server: basics.history,
+        replaying: replaying,
+        preparing_legacy_query: false,
+        have_seen_terminal_event: false,
+        current_started_event_id: 0i64,
+        next_started_event_id: 0i64,
+        last_processed_event: 0i64,
+        workflow_start_time: .None,
+        workflow_end_time: .None,
+        wft_start_time: .None,
+        current_wf_time: .None,
+        history_size_bytes: 0u64,
+        continue_as_new_suggested: false,
+        suggest_continue_as_new_reasons: [],
+        target_worker_deployment_version_changed: false,
+        observed_internal_flags: flags,
+        last_wft: wft_attempt_default(),
+        completed_wft: .None,
+        failed_wft_started_ids: std.Set.new<i64>(),
+        all_machines: std.Map.new<i64, Machines>(),
+        next_machine_id: 1i64,
+        machine_is_core_created: std.Set.new<i64>(),
+        machines_by_event_id: std.Map.new<i64, i64>(),
+        id_to_machine: std.Map.new<CommandID, i64>(),
+        commands: [],
+        current_wf_task_commands: [],
+        drive_me: driven_workflow_default(),
+    }
+}
+
+/// Returns true if workflow has seen a terminal command (their `workflow_is_finished`).
+pub fn wm_workflow_is_finished(wfm: view WorkflowMachines) -> bool {
+    wfm.workflow_end_time is .Some(_)
+}
+
+/// Their `machine`/`machine_mut` — a clone of the machine at `key` (the arena hands out clones).
+pub fn wm_machine(wfm: view WorkflowMachines, key: i64) -> std.Result<Machines, WFMachinesError> {
+    match wfm.all_machines.lookup(key) {
+        .Some(m) => .Ok(m),
+        .None => .Err(fatal("Machine must exist")),
+    }
+}
+
+/// Their `set_current_time` — keep the maximum event time seen.
+pub fn wm_set_current_time(mut wfm: WorkflowMachines, move time: google.protobuf.Timestamp) -> () {
+    let should_set: bool = match wfm.current_wf_time {
+        .None => true,
+        .Some(current) => ts_is_before(current, time),
+    }
+    if should_set { wfm.current_wf_time = .Some(time) }
+}
+
+/// `current < other` on proto timestamps (seconds then nanos).
+pub fn ts_is_before(a: google.protobuf.Timestamp, b: google.protobuf.Timestamp) -> bool {
+    if a.seconds != b.seconds { a.seconds < b.seconds } else { a.nanos < b.nanos }
+}
+
+/// Their `task_started` — a `WorkflowTaskStarted` triggered: track the started id + workflow time.
+pub fn wm_task_started(mut wfm: WorkflowMachines, task_started_event_id: i64, time: google.protobuf.Timestamp) -> () {
+    wfm.current_started_event_id = task_started_event_id
+    wfm.wft_start_time = .Some(time.clone())
+    wm_set_current_time(mut wfm, time.clone())
+}
+
+/// Their `note_wft_events` — track the last/completed/failed WFT attempts.
+pub fn wm_note_wft_events(mut wfm: WorkflowMachines, events: std.Vec<temporal.api.history.v1.HistoryEvent>) -> () {
+    let i: u64 = 0
+    while i < events.len() {
+        let event = events[i]
+        match event.attributes {
+            .Some(.WorkflowTaskScheduledEventAttributes(a)) => {
+                wfm.last_wft = WftAttempt {
+                    scheduled_event_id: event.event_id,
+                    started_event_id: 0i64,
+                    attempt: if a.attempt > 0 { a.attempt.to_i64() } else { 0i64 },
+                    started_time: .None,
+                }
+            },
+            .Some(.WorkflowTaskStartedEventAttributes(sa)) => {
+                if event.event_id > 0i64 && sa.scheduled_event_id == wfm.last_wft.scheduled_event_id {
+                    wfm.last_wft.started_event_id = event.event_id
+                    wfm.last_wft.started_time = event.event_time.clone()
+                }
+            },
+            .Some(.WorkflowTaskCompletedEventAttributes(a)) => {
+                let wft = wfm.last_wft.clone()
+                let newer: bool = match wfm.completed_wft {
+                    .None => true,
+                    .Some(c) => c.started_event_id < wft.started_event_id,
+                }
+                if a.scheduled_event_id == wft.scheduled_event_id && wft.started_event_id > 0i64 && newer {
+                    wfm.completed_wft = .Some(wft)
+                }
+            },
+            .Some(.WorkflowTaskFailedEventAttributes(a)) => {
+                wm_note_failed_wft(mut wfm, a.scheduled_event_id)
+            },
+            .Some(.WorkflowTaskTimedOutEventAttributes(a)) => {
+                wm_note_failed_wft(mut wfm, a.scheduled_event_id)
+            },
+            _ => (),
+        }
+        i += 1
+    }
+}
+
+pub fn wm_note_failed_wft(mut wfm: WorkflowMachines, scheduled_event_id: i64) -> () {
+    let wft = wfm.last_wft.clone()
+    if wft.scheduled_event_id != scheduled_event_id || wft.started_event_id == 0i64 { return }
+    let _ = wfm.failed_wft_started_ids.insert(wft.started_event_id)
+    if wfm.failed_wft_started_ids.len() > MAX_FAILED_WFTS {
+        // Their `pop_first` on a BTreeSet; the smallest id goes. `std.Set` has no ordered pop, so
+        // drop the first item the set hands out (divergence noted in CLONE-MAP).
+        let first = {
+            let items = wfm.failed_wft_started_ids.items_view()
+            items[0]
+        }
+        let _ = wfm.failed_wft_started_ids.remove(first)
+    }
+}
+
+/// Their `new_work_from_server`.
+pub fn wm_new_work_from_server(
+    mut wfm: WorkflowMachines,
+    move update: HistoryUpdate,
+    preparing_legacy_query: bool,
+) -> std.Result<(), WFMachinesError> {
+    wfm.preparing_legacy_query = preparing_legacy_query
+    wm_new_history_from_server(mut wfm, update)
+}
+
+/// Their `new_history_from_server`.
+pub fn wm_new_history_from_server(
+    mut wfm: WorkflowMachines,
+    update: HistoryUpdate,
+) -> std.Result<(), WFMachinesError> {
+    wm_note_wft_events(mut wfm, HistoryUpdate.get_events(update))
+    let upd = update.clone()
+    upd.chunking_disabled = upd.chunking_disabled || wfm.last_history_from_server.chunking_disabled
+    wfm.last_history_from_server = upd
+    wfm.replaying = wfm.preparing_legacy_query || wfm.last_history_from_server.previous_wft_started_id > 0i64
+    wm_apply_next_wft_from_history(mut wfm)?
+    .Ok(())
+}
+
+/// Their `ready_to_apply_next_wft`.
+pub fn wm_ready_to_apply_next_wft(wfm: view WorkflowMachines) -> bool {
+    HistoryUpdate.can_take_next_wft_sequence(wfm.last_history_from_server, wfm.current_started_event_id)
+}
+
+/// Their `activation_needed` — there is a pending lang job.
+pub fn wm_activation_needed(wfm: view WorkflowMachines) -> bool {
+    driven_workflow_peek_pending_jobs(wfm.drive_me) > 0u64
+}
+
+/// Their `get_last_wft_started_id`.
+pub fn wm_get_last_wft_started_id(wfm: view WorkflowMachines) -> i64 {
+    wfm.current_started_event_id
+}
+
+/// Their `has_failed_wft`.
+pub fn wm_has_failed_wft(wfm: view WorkflowMachines, started_event_id: i64) -> bool {
+    wfm.failed_wft_started_ids.contains(started_event_id)
+}
+
+/// Their `completed_wft`.
+pub fn wm_completed_wft(wfm: view WorkflowMachines) -> std.Option<WftAttempt> {
+    wfm.completed_wft.clone()
+}
+
+/// Their `history_size_bytes`.
+pub fn wm_history_size_bytes(wfm: view WorkflowMachines) -> u64 {
+    wfm.history_size_bytes
+}
+
+/// Their `get_started_info`.
+pub fn wm_get_started_info(wfm: view WorkflowMachines) -> std.Option<WorkflowStartedInfo> {
+    wfm.drive_me.started_attrs.clone()
+}
+
+/// Their `add_lang_used_flags` — lang's reported flags join the run's observed set.
+pub fn wm_add_lang_used_flags(mut wfm: WorkflowMachines, flags: std.Vec<u32>) -> () {
+    InternalFlags.add_lang_used(mut wfm.observed_internal_flags, flags)
+}
+
+/// Their `get_metadata_for_wft_complete` (minus the deferred chunking-feature `try_use`): the
+/// completion's `sdk_metadata`.
+pub fn wm_metadata_for_wft_complete(
+    move wfm: WorkflowMachines,
+) -> temporal.api.sdk.v1.WorkflowTaskCompletedMetadata {
+    InternalFlags.gather_for_wft_complete(mut wfm.observed_internal_flags)
+}
+
+/// A `WFMachinesError`'s message (their `{err}`).
+pub fn wm_error_message(move e: WFMachinesError) -> str {
+    match e {
+        .Nondeterminism { message } => message,
+        .Fatal { message } => message,
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Applying history to the machines
+// ---------------------------------------------------------------------------------------------
+
+/// Their `apply_next_wft_from_history` — apply the next (unapplied) WFT sequence to the machines.
+///
+/// **M4a scope.** The WFT-completed flag peek, the replaying transition, the ordering check and the
+/// per-event `handle_event` dispatch are here. The deferred lookahead (patch / local-activity
+/// markers in `peek_next_wft_sequence`), the protocol-message / update-admitted handling, the
+/// `update_only_task` computation, the local-activity `encountered_non_replay_wft` pass and the
+/// replay-latency metric are their lines 960–1070 and arrive with M4b/M4c.
+pub fn wm_apply_next_wft_from_history(
+    mut wfm: WorkflowMachines,
+) -> std.Result<u64, WFMachinesError> {
+    // If we have already seen the terminal event, avoid re-applying the final WFT.
+    if wfm.have_seen_terminal_event {
+        wfm.replaying = wfm.preparing_legacy_query
+        return .Ok(0u64)
+    }
+    let last_handled_wft_started_id = wfm.current_started_event_id
+    let (events, has_final_event): (std.Vec<temporal.api.history.v1.HistoryEvent>, bool) =
+        match HistoryUpdate.take_next_wft_sequence(
+            mut wfm.last_history_from_server,
+            last_handled_wft_started_id,
+        ) {
+            .ReplayOver => { ([], true) }
+        .WFT { events: evts, last } => {
+            // Do not re-process events we have already processed.
+            let filtered: std.Vec<temporal.api.history.v1.HistoryEvent> = []
+            let i: u64 = 0
+            while i < evts.len() {
+                if evts[i].event_id > wfm.last_processed_event {
+                    filtered.push(evts[i].clone())
+                }
+                i += 1
+            }
+            (filtered, last)
+        },
+        .NeedFetch => {
+            return .Err(fatal("Need to fetch history events to continue applying workflow task, but this should be prevented ahead of time! This is a Core SDK bug."))
+        },
+    }
+    let num_events_to_process = events.len()
+
+    // Process any WFT completed events in the next sequence, and peek ahead to the subsequent one
+    // to apply flags (their `apply_wft_complete_data!`; the deployment-version bookkeeping is
+    // deferred with the deployment machinery).
+    let ei: u64 = 0
+    while ei < events.len() {
+        let event = events[ei]
+        match event.attributes {
+            .Some(.WorkflowTaskCompletedEventAttributes(wtc)) => {
+                InternalFlags.add_from_complete(mut wfm.observed_internal_flags, wtc)
+            },
+            _ => (),
+        }
+        if ei + 1u64 == events.len() {
+            match HistoryUpdate.peek_next_wft_completed(wfm.last_history_from_server, event.event_id) {
+                .Some(wtc2) => InternalFlags.add_from_complete(mut wfm.observed_internal_flags, wtc2),
+                .None => (),
+            }
+        }
+        ei += 1
+    }
+
+    // Caught up on replay if there are no new events to process.
+    if events.len() == 0u64 {
+        wfm.replaying = wfm.preparing_legacy_query
+    }
+    // A trailing `WorkflowTaskStarted` becomes the next started id.
+    if events.len() > 0u64 {
+        let last_event = events[events.len() - 1u64]
+        if last_event.event_type is .WorkflowTaskStarted {
+            wfm.next_started_event_id = last_event.event_id
+        }
+    }
+
+    let do_handle_event = true
+    let i: u64 = 0
+    while i < events.len() {
+        let event = events[i].clone()
+        let eid = event.event_id
+        if eid != wfm.last_processed_event + 1i64 {
+            return .Err(fatal("History is out of order."))
+        }
+        let next_event: std.Option<temporal.api.history.v1.HistoryEvent> =
+            if i + 1u64 < events.len() { .Some(events[i + 1u64].clone()) } else { .None }
+
+        // Replay ends once we see a non-command event on the final WFT (their replaying rule).
+        if wfm.replaying
+            && !wfm.preparing_legacy_query
+            && has_final_event
+            && eid > wfm.last_history_from_server.previous_wft_started_id
+            && event.event_type != .WorkflowTaskCompleted
+            && !is_command_event(event)
+        {
+            wfm.replaying = false
+        }
+
+        if do_handle_event {
+            let eho = wm_handle_event(
+                mut wfm,
+                HistEventData {
+                    event: event.clone(),
+                    replaying: wfm.replaying,
+                    current_task_is_last_in_history: has_final_event,
+                },
+                next_event,
+            )?
+            let skip_next: bool = match eho {
+                .SkipEvent { skip_next_event: s } => s,
+                _ => false,
+            }
+            do_handle_event = !skip_next
+        } else {
+            do_handle_event = true
+        }
+        wfm.last_processed_event = eid
+        i += 1
+    }
+    .Ok(num_events_to_process)
+}
+
+/// Their `handle_event` — apply one history event to the machines.
+pub fn wm_handle_event(
+    mut wfm: WorkflowMachines,
+    event_dat: HistEventData,
+    next_event: std.Option<temporal.api.history.v1.HistoryEvent>,
+) -> std.Result<EventHandlingOutcome, WFMachinesError> {
+    let event_type = event_dat.event.event_type
+    let worker_may_ignore = event_dat.event.worker_may_ignore
+
+    if is_final_wf_execution_event(event_dat.event) {
+        wfm.have_seen_terminal_event = true
+    }
+    if is_ignorable_event(event_dat.event) {
+        return .Ok(.Normal)
+    }
+    if event_type is .WorkflowExecutionTerminated || event_type is .WorkflowExecutionTimedOut {
+        let are_more_events = next_event is .Some(_) || !event_dat.current_task_is_last_in_history
+        return if are_more_events {
+            .Err(fatal("Machines were fed a history which has an event after workflow execution was terminated!"))
+        } else {
+            .Ok(.Normal)
+        }
+    }
+    if event_type is .Unspecified || event_dat.event.attributes is .None {
+        return if !worker_may_ignore {
+            .Err(fatal("Event type is unspecified! This history is invalid."))
+        } else {
+            .Ok(.SkipEvent { skip_next_event: false })
+        }
+    }
+    if is_command_event(event_dat.event) {
+        return wm_handle_command_event(mut wfm, event_dat, next_event)
+    }
+    // Capture the WFT-started attrs the activation reports.
+    if event_type is .WorkflowTaskStarted {
+        match event_dat.event.attributes {
+            .Some(.WorkflowTaskStartedEventAttributes(attrs)) => {
+                wfm.history_size_bytes =
+                    if attrs.history_size_bytes > 0i64 { attrs.history_size_bytes.to_u64() } else { 0u64 }
+                wfm.continue_as_new_suggested = attrs.suggest_continue_as_new
+                wfm.suggest_continue_as_new_reasons = attrs.suggest_continue_as_new_reasons.clone()
+                wfm.target_worker_deployment_version_changed = attrs.target_worker_deployment_version_changed
+            },
+            _ => (),
+        }
+    }
+    // Dispatch to the machine that owns this event, or to a non-stateful handler.
+    match get_initial_command_event_id(event_dat.event) {
+        .Some(initial_cmd_id) => {
+            let mkey = match wfm.machines_by_event_id.lookup(initial_cmd_id) {
+                .Some(k) => k,
+                .None => {
+                    return .Err(nondeterminism("During event handling, this event had an initial command ID but we could not find a matching command for it"))
+                },
+            }
+            wm_submachine_handle_event(mut wfm, mkey, event_dat)?
+        },
+        .None => wm_handle_non_stateful_event(mut wfm, event_dat)?,
+    }
+    .Ok(.Normal)
+}
+
+/// Their `handle_command_event` — a command event mirrors a command we emitted; find the machine
+/// from the commands queue and apply the event to it.
+///
+/// **M4a scope.** No patch markers and no local-activity markers, and `was_cancelled_before_sent`
+/// is false for the workflow-task / complete / fail machines, so their `loop` + `patch_marker_handling`
+/// collapses to: pop the front command, apply the event, register the event id. The loop returns to
+/// the next command when one was cancelled before sent (M4b/M4c).
+pub fn wm_handle_command_event(
+    mut wfm: WorkflowMachines,
+    event_dat: HistEventData,
+    next_event: std.Option<temporal.api.history.v1.HistoryEvent>,
+) -> std.Result<EventHandlingOutcome, WFMachinesError> {
+    let event_id = event_dat.event.event_id
+    let _ = next_event
+    if wfm.commands.len() == 0u64 {
+        return .Err(nondeterminism("No command scheduled for event"))
+    }
+    let maybe_command = wfm.commands.try_remove(0u64)
+    let command = match maybe_command {
+        .Some(c) => c,
+        .None => return .Err(nondeterminism("No command scheduled for event")),
+    }
+    let machine_key = command.machine
+    let machine = wm_machine(wfm, machine_key)?
+    let canceled_before_sent = machines_was_cancelled_before_sent(machine)
+    if !canceled_before_sent {
+        wm_submachine_handle_event(mut wfm, machine_key, event_dat)?
+    }
+    let after = wm_machine(wfm, machine_key)?
+    if !machines_is_final_state(after) {
+        let _ = wfm.machines_by_event_id.insert(event_id, machine_key)
+    }
+    .Ok(.Normal)
+}
+
+/// Their `handle_non_stateful_event` — events with no owning machine: start the workflow, create the
+/// workflow-task machine, or queue a signal / cancel job.
+pub fn wm_handle_non_stateful_event(
+    mut wfm: WorkflowMachines,
+    event_dat: HistEventData,
+) -> std.Result<(), WFMachinesError> {
+    let event_type = event_dat.event.event_type
+    let event_id = event_dat.event.event_id
+    match event_type {
+        .WorkflowExecutionStarted => {
+            match event_dat.event.attributes {
+                .Some(.WorkflowExecutionStartedEventAttributes(attrs)) => {
+                    match event_dat.event.event_time {
+                        .Some(st) => {
+                            wfm.workflow_start_time = .Some(st.clone())
+                            wm_set_current_time(mut wfm, st.clone())
+                        },
+                        .None => (),
+                    }
+                    let seed = str_to_randomness_seed(attrs.original_execution_run_id)
+                    driven_workflow_start(
+                        mut wfm.drive_me,
+                        wfm.workflow_id.clone(),
+                        seed,
+                        event_dat.event.event_time.clone(),
+                        attrs.clone(),
+                    )
+                },
+                .None => {
+                    return .Err(fatal("WorkflowExecutionStarted event did not have appropriate attributes"))
+                },
+                _ => {
+                    return .Err(fatal("WorkflowExecutionStarted event did not have appropriate attributes"))
+                },
+            }
+        },
+        .WorkflowTaskScheduled => {
+            let sm = workflow_task_machine_new(wfm.next_started_event_id)
+            let key = wfm.next_machine_id
+            wfm.next_machine_id += 1i64
+            let _ = wfm.all_machines.insert(key, .WorkflowTask { machine: sm })
+            wm_submachine_handle_event(mut wfm, key, event_dat)?
+            let _ = wfm.machines_by_event_id.insert(event_id, key)
+        },
+        .WorkflowExecutionSignaled => {
+            match event_dat.event.attributes {
+                .Some(.WorkflowExecutionSignaledEventAttributes(attrs)) => {
+                    let job = outgoing_job(.SignalWorkflow(coresdk.workflow_activation.SignalWorkflow {
+                        signal_name: attrs.signal_name.clone(),
+                        input: payloads_to_vec(attrs.input),
+                        identity: attrs.identity.clone(),
+                        headers: header_to_signal_headers(attrs.header),
+                        originating_event_id: event_id,
+                    }))
+                    driven_workflow_send_job(mut wfm.drive_me, job)
+                },
+                _ => (),
+            }
+        },
+        .WorkflowExecutionCancelRequested => {
+            match event_dat.event.attributes {
+                .Some(.WorkflowExecutionCancelRequestedEventAttributes(attrs)) => {
+                    let job = outgoing_job(.CancelWorkflow(coresdk.workflow_activation.CancelWorkflow {
+                        reason: attrs.cause.clone(),
+                    }))
+                    driven_workflow_send_job(mut wfm.drive_me, job)
+                },
+                _ => (),
+            }
+        },
+        _ => {
+            return .Err(fatal("The event is not a non-stateful event, but we tried to handle it as one"))
+        },
+    }
+    .Ok(())
+}
+
+/// Their `submachine_handle_event` — handle an event on one machine and process its responses.
+pub fn wm_submachine_handle_event(
+    mut wfm: WorkflowMachines,
+    sm: i64,
+    event: HistEventData,
+) -> std.Result<(), WFMachinesError> {
+    let machine = wm_machine(wfm, sm)?
+    let responses = machines_handle_event(mut machine, event)?
+    let _ = wfm.all_machines.insert(sm, machine)
+    wm_process_machine_responses(mut wfm, sm, responses)
+}
+
+/// Their `process_machine_responses` — turn a machine's responses into lang jobs, server commands,
+/// or bookkeeping.
+pub fn wm_process_machine_responses(
+    mut wfm: WorkflowMachines,
+    smk: i64,
+    responses: std.Vec<MachineResponse>,
+) -> std.Result<(), WFMachinesError> {
+    let i: u64 = 0
+    while i < responses.len() {
+        let response = responses[i]
+        match response {
+            .PushWFJob { job } => {
+                // Core-created machines don't notify lang about their jobs.
+                if !wfm.machine_is_core_created.contains(smk) {
+                    driven_workflow_send_job(mut wfm.drive_me, job.clone())
+                }
+            },
+            .TriggerWFTaskStarted { task_started_event_id, time } => {
+                wm_task_started(mut wfm, task_started_event_id, time)
+            },
+            .UpdateRunIdOnWorkflowReset { run_id } => {
+                let seed = str_to_randomness_seed(run_id)
+                driven_workflow_send_job(
+                    mut wfm.drive_me,
+                    outgoing_job(.UpdateRandomSeed(
+                        coresdk.workflow_activation.UpdateRandomSeed { randomness_seed: seed },
+                    )),
+                )
+            },
+            .IssueNewCommand { command } => {
+                wfm.current_wf_task_commands.push(CommandAndMachine {
+                    command: command.clone(),
+                    machine: smk,
+                })
+            },
+            .UpdateWFTime { time } => {
+                match time {
+                    .Some(t) => wm_set_current_time(mut wfm, t.clone()),
+                    .None => (),
+                }
+            },
+        }
+        i += 1
+    }
+    .Ok(())
+}
+
+// ---------------------------------------------------------------------------------------------
+// Commands: lang results → server commands
+// ---------------------------------------------------------------------------------------------
+
+/// Their `add_new_command_machine` — insert a machine and pair it with its first command.
+pub fn wm_add_new_command_machine(
+    mut wfm: WorkflowMachines,
+    move nmc: NewMachineWithCommand,
+    move annotations: CommandAnnotations,
+) -> CommandAndMachine {
+    let key = wfm.next_machine_id
+    wfm.next_machine_id += 1i64
+    let command = proto_command(nmc.command, annotations)
+    let _ = wfm.all_machines.insert(key, nmc.machine)
+    CommandAndMachine { command: command, machine: key }
+}
+
+/// Their `add_cmd_to_wf_task` — a lang-requested (or core-internal) command machine.
+pub fn wm_add_cmd_to_wf_task(
+    mut wfm: WorkflowMachines,
+    move nmc: NewMachineWithCommand,
+    move annotations: CommandAnnotations,
+    id: CommandIdKind,
+) -> i64 {
+    let key = wfm.next_machine_id
+    wfm.next_machine_id += 1i64
+    let command = proto_command(nmc.command, annotations)
+    let _ = wfm.all_machines.insert(key, nmc.machine)
+    match id {
+        .LangIssued { id: cid } => { let _ = wfm.id_to_machine.insert(cid, key) },
+        .CoreInternal => { let _ = wfm.machine_is_core_created.insert(key) },
+        .NeverResolves => (),
+    }
+    wfm.current_wf_task_commands.push(CommandAndMachine { command: command, machine: key })
+    key
+}
+
+/// Their `add_terminal_command` — a command that ends the workflow.
+pub fn wm_add_terminal_command(
+    mut wfm: WorkflowMachines,
+    move nmc: NewMachineWithCommand,
+    move annotations: CommandAnnotations,
+) -> () {
+    let key = wfm.next_machine_id
+    wfm.next_machine_id += 1i64
+    let command = proto_command(nmc.command, annotations)
+    let _ = wfm.all_machines.insert(key, nmc.machine)
+    wfm.current_wf_task_commands.push(CommandAndMachine { command: command, machine: key })
+    // Their `workflow_end_time = SystemTime::now()`; the orchestrator has no clock, so record the
+    // current workflow time (only `is_some` is checked by `workflow_is_finished`, whose consumer is
+    // the deferred metrics).
+    let end_time = match wfm.current_wf_time {
+        .Some(t) => t.clone(),
+        .None => google.protobuf.Timestamp {},
+    }
+    wfm.workflow_end_time = .Some(end_time)
+}
+
+/// Their `get_machine_key`.
+pub fn wm_get_machine_key(wfm: view WorkflowMachines, id: CommandID) -> std.Result<i64, WFMachinesError> {
+    match wfm.id_to_machine.lookup(id) {
+        .Some(k) => .Ok(k),
+        .None => .Err(nondeterminism("Missing associated machine")),
+    }
+}
+
+/// Their `handle_driven_results` — apply lang's workflow commands to the machines.
+///
+/// **M4a scope.** Only the complete/fail terminal commands map to machines that exist. The timer
+/// (M4b) and activity (M4c) arms, plus local activities, child workflows, signals, patches, updates
+/// and Nexus, are their lines 1556–1800 and return a nondeterminism error until their machines land.
+pub fn wm_handle_driven_results(
+    mut wfm: WorkflowMachines,
+    results: std.Vec<WFCommand>,
+) -> std.Result<(), WFMachinesError> {
+    let i: u64 = 0
+    while i < results.len() {
+        let cmd = results[i]
+        match cmd.variant {
+            .CompleteWorkflowExecution(attrs) => {
+                let nmc = complete_workflow(attrs.clone())
+                wm_add_terminal_command(mut wfm, nmc, cmd.annotations.clone())
+            },
+            .FailWorkflowExecution(attrs) => {
+                let nmc = fail_workflow(attrs.clone())
+                wm_add_terminal_command(mut wfm, nmc, cmd.annotations.clone())
+            },
+            .StartTimer(_) => {
+                return .Err(nondeterminism("StartTimer requires the timer machine (M4b)"))
+            },
+            .CancelTimer(_) => {
+                return .Err(nondeterminism("CancelTimer requires the timer machine (M4b)"))
+            },
+            .ScheduleActivity(_) => {
+                return .Err(nondeterminism("ScheduleActivity requires the activity machine (M4c)"))
+            },
+            .RequestCancelActivity(_) => {
+                return .Err(nondeterminism("RequestCancelActivity requires the activity machine (M4c)"))
+            },
+            _ => {
+                return .Err(nondeterminism("Workflow command not yet supported by the M4a machines"))
+            },
+        }
+        i += 1
+    }
+    .Ok(())
+}
+
+/// Their `prepare_commands` — transfer `current_wf_task_commands` to `commands`, calling
+/// `handle_command` on each machine.
+pub fn wm_prepare_commands(
+    mut wfm: WorkflowMachines,
+) -> std.Result<(), WFMachinesError> {
+    while wfm.current_wf_task_commands.len() > 0u64 {
+        let maybe_c = wfm.current_wf_task_commands.try_remove(0u64)
+        match maybe_c {
+            .Some(c) => {
+                let machine_key = c.machine
+                let command_type = c.command.command_type
+                let machine = wm_machine(wfm, machine_key)?
+                if !machines_was_cancelled_before_sent(machine) {
+                    let responses = machines_handle_command(mut machine, command_type)?
+                    let _ = wfm.all_machines.insert(machine_key, machine)
+                    wm_process_machine_responses(mut wfm, machine_key, responses)?
+                    wfm.commands.push(c)
+                }
+                // else: cancelled before sent — dropped (their loop skips it).
+            },
+            .None => (),
+        }
+    }
+    .Ok(())
+}
+
+/// Their `iterate_machines` — apply lang's activation results, then prepare the server commands.
+///
+/// **M4a scope.** The local-activity peeked resolutions, `update_only_task` and the e2e-latency
+/// metric are deferred.
+pub fn wm_iterate_machines(
+    mut wfm: WorkflowMachines,
+    results: std.Vec<WFCommand>,
+) -> std.Result<(), WFMachinesError> {
+    wm_handle_driven_results(mut wfm, results)?
+    wm_prepare_commands(mut wfm)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Activation + commands out
+// ---------------------------------------------------------------------------------------------
+
+/// Their `get_commands` — the commands ready to send (machines not yet in a final state), after
+/// queueing the legacy internal flags.
+pub fn wm_get_commands(mut wfm: WorkflowMachines) -> std.Vec<temporal.api.command.v1.Command> {
+    InternalFlags.write_legacy_flags(mut wfm.observed_internal_flags)
+    let out: std.Vec<temporal.api.command.v1.Command> = []
+    let i: u64 = 0
+    while i < wfm.commands.len() {
+        let c = wfm.commands[i]
+        let is_final: bool = match wm_machine(wfm, c.machine) {
+            .Ok(m) => machines_is_final_state(m),
+            .Err(_) => false,
+        }
+        if !is_final {
+            out.push(c.command.clone())
+        }
+        i += 1
+    }
+    out
+}
+
+/// Their `get_wf_activation` — the next activation for lang, draining the queued jobs.
+pub fn wm_get_wf_activation(
+    mut wfm: WorkflowMachines,
+) -> coresdk.workflow_activation.WorkflowActivation {
+    let jobs: std.Vec<OutgoingJob> =
+        if wm_activation_needed(wfm) { driven_workflow_drain_jobs(mut wfm.drive_me) } else { [] }
+    // Their `all_query` (every job is a `QueryWorkflow`); no M4a machine emits a query job, so a
+    // non-empty list is never all-query and an empty one is vacuously so.
+    let all_query: bool = jobs.len() == 0u64
+    let is_replaying = wfm.replaying || all_query
+    let available_internal_flags = if wfm.replaying && !all_query {
+        InternalFlags.all_lang(wfm.observed_internal_flags)
+    } else {
+        InternalFlags.all_lang_for_activation(wfm.observed_internal_flags)
+    }
+    let last_sdk_version: str = match InternalFlags.last_sdk_version(wfm.observed_internal_flags) {
+        .Some(s) => s,
+        .None => "",
+    }
+    let wf_jobs: std.Vec<coresdk.workflow_activation.WorkflowActivationJob> = []
+    let i: u64 = 0
+    while i < jobs.len() {
+        wf_jobs.push(coresdk.workflow_activation.WorkflowActivationJob {
+            variant: .Some(jobs[i].variant.clone()),
+        })
+        i += 1
+    }
+    coresdk.workflow_activation.WorkflowActivation {
+        run_id: wfm.run_id.clone(),
+        timestamp: wfm.current_wf_time.clone(),
+        is_replaying: is_replaying,
+        history_length: wfm.last_processed_event.to_u32(),
+        jobs: wf_jobs,
+        available_internal_flags: available_internal_flags,
+        history_size_bytes: wfm.history_size_bytes,
+        continue_as_new_suggested: wfm.continue_as_new_suggested,
+        deployment_version_for_current_task: .None,
+        last_sdk_version: last_sdk_version,
+        suggest_continue_as_new_reasons: wfm.suggest_continue_as_new_reasons.clone(),
+        target_worker_deployment_version_changed: wfm.target_worker_deployment_version_changed,
+    }
+}

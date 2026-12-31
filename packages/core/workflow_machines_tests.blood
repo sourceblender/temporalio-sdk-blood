@@ -1,0 +1,255 @@
+namespace temporalio.core
+
+// Orchestrator tests: `WorkflowMachines` end to end — history in, activations and server
+// commands out.
+//
+// Parity oracle: temporalio/sdk-rust `crates/sdk-core/src/core_tests/workflow_tasks.rs`:
+//  * `signal_activation_has_originating_event_id` — the signal leg is ported by name.
+//  * `workflow_update_random_seed_on_workflow_reset` — the reset leg is ported by name (minus
+//    the timer, which is M4b; the reference's history fires a timer between the two WFTs).
+//  * `complete_activation_with_failure` / `simple_timer_fail_wf_execution` — the complete /
+//    fail legs minus the timer.
+// The worker-level histories here are single `HistoryUpdate`s applied in WFT sequences (the
+// reference delivers them in response batches), which is exactly what `new_work_from_server`
+// does per poll.
+
+fn wm_test_basics(move history: HistoryUpdate) -> RunBasics {
+    RunBasics {
+        workflow_id: "wf-1",
+        workflow_type: DEFAULT_WORKFLOW_TYPE,
+        run_id: "run-1",
+        history: history,
+        capabilities: .None,
+        sdk_name: "blood",
+        sdk_version: "0.0.0",
+        task_queue: "tq",
+    }
+}
+
+/// A `HistoryUpdate` over a builder's full history (their `impl From<HistoryInfo>`).
+fn wm_test_update(t: TestHistoryBuilder) -> HistoryUpdate {
+    let info = TestHistoryBuilder.full_history_info(t)
+    HistoryUpdate.new_from_events(
+        info.events.clone(),
+        info.previous_started_event_id,
+        info.workflow_task_started_event_id,
+    )
+}
+
+test "workflow_machines_hello_world_completes" {
+    // The hello-world flow (their `complete_activation_with_failure`'s init + complete legs):
+    // WES + WTFS + WFTS produce an `InitializeWorkflow` activation, and lang's
+    // `CompleteWorkflowExecution` becomes the `CompleteWorkflowExecution` server command.
+    let t = TestHistoryBuilder {}
+    let _ = TestHistoryBuilder.add_by_type(mut t, .WorkflowExecutionStarted)
+    let _ = TestHistoryBuilder.add_workflow_task_scheduled(mut t)
+    let _ = TestHistoryBuilder.add_workflow_task_started(mut t)
+    let hist = wm_test_update(t)
+    let wfm = wm_new(wm_test_basics(hist.clone()))
+    let applied = wm_new_work_from_server(mut wfm, hist, false)
+    assert applied is .Ok(_)
+
+    let activation = wm_get_wf_activation(mut wfm)
+    assert activation.run_id == "run-1"
+    assert activation.history_length == 3u32
+    assert activation.is_replaying == false
+    assert activation.jobs.len() == 1u64
+    if activation.jobs[0].variant is .Some(.InitializeWorkflow(init)) {
+        assert init.workflow_id == "wf-1"
+        assert init.randomness_seed == str_to_randomness_seed(TEST_ORIGINAL_RUN_ID)
+    } else {
+        assert false
+    }
+
+    // The WFT machine tracked the task: the scheduled event's id maps to it, it is `Started`,
+    // and the orchestrator's current started id points at the started event.
+    assert wfm.current_started_event_id == 3i64
+    let wft_key = wfm.machines_by_event_id.lookup(2i64)
+    assert wft_key is .Some(_)
+    if wft_key is .Some(k) {
+        let m = wm_machine(wfm, k)
+        assert m is .Ok(_)
+        if m is .Ok(.WorkflowTask { machine: wm }) {
+            assert wm.state is .Started { .. }
+        } else {
+            assert false
+        }
+    }
+
+    // Lang completes the workflow: the command reaches the server queue.
+    let done = WFCommand {
+        variant: .CompleteWorkflowExecution(coresdk.workflow_commands.CompleteWorkflowExecution {}),
+        annotations: empty_annotations(),
+    }
+    let iterated = wm_iterate_machines(mut wfm, [done])
+    assert iterated is .Ok(_)
+    let cmds = wm_get_commands(mut wfm)
+    assert cmds.len() == 1u64
+    assert cmds[0].command_type is .CompleteWorkflowExecution
+}
+
+test "workflow_machines_complete_round_trip" {
+    // WES+WTFS+WFTS+WFTC+WEC: after lang completes, the server's `WorkflowTaskCompleted` and
+    // `WorkflowExecutionCompleted` events drive the WFT machine to `Completed` and the complete
+    // machine to its recorded (final) state — and no further commands are emitted.
+    let t = TestHistoryBuilder {}
+    let _ = TestHistoryBuilder.add_by_type(mut t, .WorkflowExecutionStarted)
+    TestHistoryBuilder.add_full_wf_task(mut t)
+    let _ = TestHistoryBuilder.add_workflow_execution_completed(mut t)
+    let hist = wm_test_update(t)
+    let wfm = wm_new(wm_test_basics(hist.clone()))
+    let _ = wm_new_work_from_server(mut wfm, hist.clone(), false)
+    let _ = wm_get_wf_activation(mut wfm)
+
+    let done = WFCommand {
+        variant: .CompleteWorkflowExecution(coresdk.workflow_commands.CompleteWorkflowExecution {}),
+        annotations: empty_annotations(),
+    }
+    let _ = wm_iterate_machines(mut wfm, [done])
+    let complete_key: i64 = wfm.commands[0].machine
+
+    // The next WFT sequence carries WFTC + WEC.
+    let _ = wm_new_work_from_server(mut wfm, hist.clone(), false)
+    assert wfm.have_seen_terminal_event == true
+
+    // The WFT machine reached `Completed` ...
+    let wft_key = wfm.machines_by_event_id.lookup(2i64)
+    assert wft_key is .Some(_)
+    if wft_key is .Some(k) {
+        let m = wm_machine(wfm, k)
+        if m is .Ok(.WorkflowTask { machine: wm }) {
+            assert wm.state is .Completed
+        } else {
+            assert false
+        }
+    }
+    // ... and the complete machine is in its recorded (final) state.
+    let cm = wm_machine(wfm, complete_key)
+    assert cm is .Ok(_)
+    if cm is .Ok(.CompleteWorkflow { machine: cmach }) {
+        assert complete_workflow_machine_is_final_state(cmach)
+    } else {
+        assert false
+    }
+    // Final machines emit no more commands.
+    let cmds = wm_get_commands(mut wfm)
+    assert cmds.len() == 0u64
+}
+
+test "signal_activation_has_originating_event_id" {
+    // Their `signal_activation_has_originating_event_id`: WES + WFT + signal + WFT + WEC. The
+    // second activation carries exactly the `SignalWorkflow` job with the signal event's id.
+    let t = TestHistoryBuilder {}
+    let _ = TestHistoryBuilder.add_by_type(mut t, .WorkflowExecutionStarted)
+    TestHistoryBuilder.add_full_wf_task(mut t)
+    let no_payloads: std.Vec<temporal.api.common.v1.Payload> = []
+    let _ = TestHistoryBuilder.add_we_signaled(mut t, "signal", no_payloads)
+    let signal_event_id = t.current_event_id
+    TestHistoryBuilder.add_full_wf_task(mut t)
+    let _ = TestHistoryBuilder.add_workflow_execution_completed(mut t)
+    let hist = wm_test_update(t)
+    let wfm = wm_new(wm_test_basics(hist.clone()))
+    let _ = wm_new_work_from_server(mut wfm, hist.clone(), false)
+    let act1 = wm_get_wf_activation(mut wfm)
+    assert act1.jobs.len() == 1u64
+    if act1.jobs[0].variant is .Some(.InitializeWorkflow(_)) {
+        assert true
+    } else {
+        assert false
+    }
+
+    // The second WFT sequence is WFTC + Signaled + WTFS + WFTS.
+    let _ = wm_new_work_from_server(mut wfm, hist.clone(), false)
+    let act2 = wm_get_wf_activation(mut wfm)
+    assert act2.jobs.len() == 1u64
+    if act2.jobs[0].variant is .Some(.SignalWorkflow(sig)) {
+        assert sig.originating_event_id == signal_event_id
+        assert sig.signal_name == "signal"
+    } else {
+        assert false
+    }
+}
+
+test "workflow_update_random_seed_on_workflow_reset" {
+    // Their `workflow_update_random_seed_on_workflow_reset` at the orchestrator level: a
+    // `WorkflowTaskFailed(ResetWorkflow)` on the started WFT machine emits an `UpdateRandomSeed`
+    // job seeded from the new run id (the reference's history fires a timer in between; the timer
+    // machine is M4b). The chunking-disable flag on the WFTC keeps the failed attempt in the
+    // second WFT sequence, as the reference's timer-command history does.
+    let t = TestHistoryBuilder {}
+    let _ = TestHistoryBuilder.add_by_type(mut t, .WorkflowExecutionStarted)
+    TestHistoryBuilder.add_full_wf_task(mut t)
+    let _ = TestHistoryBuilder.add_workflow_task_scheduled(mut t)
+    let _ = TestHistoryBuilder.add_workflow_task_started(mut t)
+    let _ =
+        TestHistoryBuilder.add_workflow_task_failed_new_id(mut t, .ResetWorkflow, "new-run")
+    TestHistoryBuilder.set_flags_first_wft(mut t, [DISABLE_WORKFLOW_TASK_CHUNKING_FLAG], [])
+    let hist = wm_test_update(t)
+    let wfm = wm_new(wm_test_basics(hist.clone()))
+
+    // First WFT: init only.
+    let _ = wm_new_work_from_server(mut wfm, hist.clone(), false)
+    let act1 = wm_get_wf_activation(mut wfm)
+    assert act1.jobs.len() == 1u64
+    let initial_seed = match act1.jobs[0].variant {
+        .Some(.InitializeWorkflow(init)) => init.randomness_seed,
+        _ => 0u64,
+    }
+    assert initial_seed == str_to_randomness_seed(TEST_ORIGINAL_RUN_ID)
+
+    // Second WFT: WFTC completes the first machine; the new WFT schedules, starts, and then the
+    // reset failure — the seed job is seeded from the new run id.
+    let _ = wm_new_work_from_server(mut wfm, hist.clone(), false)
+    let act2 = wm_get_wf_activation(mut wfm)
+    assert act2.jobs.len() == 1u64
+    if act2.jobs[0].variant is .Some(.UpdateRandomSeed(job)) {
+        assert job.randomness_seed == str_to_randomness_seed("new-run")
+        assert job.randomness_seed != initial_seed
+    } else {
+        assert false
+    }
+    // The failed WFT machine is `Failed`.
+    let wft_key = wfm.machines_by_event_id.lookup(5i64)
+    assert wft_key is .Some(_)
+    if wft_key is .Some(k) {
+        let m = wm_machine(wfm, k)
+        if m is .Ok(.WorkflowTask { machine: wm }) {
+            assert wm.state is .Failed
+        } else {
+            assert false
+        }
+    }
+}
+
+test "workflow_machines_fail_emits_the_fail_command" {
+    // Their `simple_timer_fail_wf_execution`'s fail leg: lang's `FailWorkflowExecution` becomes
+    // the `FailWorkflowExecution` server command (the timer that precedes it is M4b).
+    let t = TestHistoryBuilder {}
+    let _ = TestHistoryBuilder.add_by_type(mut t, .WorkflowExecutionStarted)
+    let _ = TestHistoryBuilder.add_workflow_task_scheduled(mut t)
+    let _ = TestHistoryBuilder.add_workflow_task_started(mut t)
+    let hist = wm_test_update(t)
+    let wfm = wm_new(wm_test_basics(hist.clone()))
+    let _ = wm_new_work_from_server(mut wfm, hist, false)
+    let _ = wm_get_wf_activation(mut wfm)
+
+    let failed = WFCommand {
+        variant: .FailWorkflowExecution(coresdk.workflow_commands.FailWorkflowExecution {
+            failure: .Some(temporal.api.failure.v1.Failure { message: "I'm ded" }),
+        }),
+        annotations: empty_annotations(),
+    }
+    let _ = wm_iterate_machines(mut wfm, [failed])
+    let cmds = wm_get_commands(mut wfm)
+    assert cmds.len() == 1u64
+    assert cmds[0].command_type is .FailWorkflowExecution
+    if cmds[0].attributes is .Some(.FailWorkflowExecutionCommandAttributes(attrs)) {
+        if attrs.failure is .Some(f) {
+            assert f.message == "I'm ded"
+        } else {
+            assert false
+        }
+    } else {
+        assert false
+    }
+}

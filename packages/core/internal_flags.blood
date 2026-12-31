@@ -1,0 +1,256 @@
+namespace temporalio.core
+
+// Internal flags: the server-driven gates that alter history in incompatible ways, and the
+// per-run record of which flags a run has observed / may adopt.
+//
+// Ported from temporalio/sdk-rust `crates/sdk-core/src/internal_flags.rs` @ 5aee6c9 —
+// `CoreInternalFlags` (with `from_u32` / `allows_new_adoption`), `InternalFlags` (`new`,
+// `add_from_complete`, `add_lang_used`, `try_use`, `write_legacy_flags`,
+// `gather_for_wft_complete`, `all_lang`, `all_lang_for_activation`, `last_sdk_version`) + its
+// `mod tests`. Step 3 deferred this module; step 4 lands it because the activity machine's
+// id/type determinism check gates on `IdAndTypeDeterminismChecks` and the orchestrator records
+// flags on every WFT completion.
+//
+// Divergences (docs/CLONE-MAP.md, 2026-12-31):
+//
+// * **`CORE_RELEASE_LINE` is pinned, not read from the package version.** Theirs is
+//   `env!("CARGO_PKG_VERSION_*")` (sdk-core 0.13.0 → `(0, 13)`); Blood has no package-version
+//   macro, so the same pair is a `pub const` with a test pinning it.
+// * **`InternalFlagsRef` (`Rc<RefCell<InternalFlags>>`) is a plain field.** Theirs is shared
+//   because machines hand flag refs to the local-activity machinery (deferred); here the
+//   orchestrator and each machine own their copy, and `try_use` is a `mut` method call.
+// * **`std.Set` replaces `BTreeSet`/`HashSet`.** `all_lang_for_activation` sorts its union to
+//   match their `BTreeSet` iteration order.
+
+/// Their `CoreInternalFlags`' `(major, minor)` — sdk-core's `CARGO_PKG_VERSION` (0.13.0).
+pub const CORE_RELEASE_LINE_MAJOR: u64 = 0u64
+pub const CORE_RELEASE_LINE_MINOR: u64 = 13u64
+
+@derive(Copy, std.Eq, std.Hash, std.Show)
+/// Their `CoreInternalFlags` — "In this flag additional checks were added…" doc comments kept.
+pub enum CoreInternalFlags {
+    /// In this flag additional checks were added to a number of state machines to ensure that
+    /// the ID and type of activities, local activities, and child workflows match during replay.
+    IdAndTypeDeterminismChecks,
+    /// Introduced automatically upserting search attributes for each patched call, and
+    /// nondeterminism checks for upserts.
+    UpsertSearchAttributeOnPatch,
+    /// Prior to this flag, we truncated commands received from lang at the first terminal
+    /// (i.e. workflow-terminating) command. With this flag, we reorder commands such that all
+    /// non-terminal commands come first, followed by the first terminal command, if any.
+    MoveTerminalCommands,
+    /// Detects service and operation changes when replaying Nexus operation schedules.
+    NexusOperationDeterminismChecks,
+    /// Recorded on the first successful workflow task completion to preserve task boundaries on
+    /// replay, without activating lang for tasks that have no jobs.
+    DisableWorkflowTaskChunking,
+    /// Resolves child workflows using WaitCancellationRequested on the server acknowledgment.
+    ChildWorkflowCancelOnRequest,
+    /// We received a value higher than this code can understand.
+    TooHigh,
+}
+
+pub fn CoreInternalFlags.to_u32(f: CoreInternalFlags) -> u32 {
+    match f {
+        .IdAndTypeDeterminismChecks => 1u32,
+        .UpsertSearchAttributeOnPatch => 2u32,
+        .MoveTerminalCommands => 3u32,
+        .NexusOperationDeterminismChecks => 4u32,
+        .DisableWorkflowTaskChunking => 5u32,
+        .ChildWorkflowCancelOnRequest => 6u32,
+        .TooHigh => std.u32.MAX,
+    }
+}
+
+pub fn CoreInternalFlags.from_u32(v: u32) -> CoreInternalFlags {
+    match v {
+        1u32 => .IdAndTypeDeterminismChecks,
+        2u32 => .UpsertSearchAttributeOnPatch,
+        3u32 => .MoveTerminalCommands,
+        4u32 => .NexusOperationDeterminismChecks,
+        5u32 => .DisableWorkflowTaskChunking,
+        6u32 => .ChildWorkflowCancelOnRequest,
+        _ => .TooHigh,
+    }
+}
+
+/// For new flags, specify the `(major, minor)` of the first Core release that should adopt the
+/// flag. `None` leaves adoption ungated by version. (Theirs: `adoption_target`.)
+fn CoreInternalFlags.adoption_target(f: CoreInternalFlags) -> std.Option<(u64, u64)> {
+    match f {
+        .DisableWorkflowTaskChunking => .Some((0u64, 13u64)),
+        .ChildWorkflowCancelOnRequest => .Some((0u64, 15u64)),
+        _ => .None,
+    }
+}
+
+pub fn CoreInternalFlags.allows_new_adoption(f: CoreInternalFlags) -> bool {
+    CoreInternalFlags.allows_new_adoption_at(f, CORE_RELEASE_LINE_MAJOR, CORE_RELEASE_LINE_MINOR)
+}
+
+pub fn CoreInternalFlags.allows_new_adoption_at(f: CoreInternalFlags, major: u64, minor: u64) -> bool {
+    if f is .TooHigh { return false }
+    if f.adoption_target() is .Some(target) {
+        let (t_major, t_minor) = target
+        // `current >= target` on the (major, minor) pair.
+        if major < t_major { return false }
+        if major == t_major && minor < t_minor { return false }
+    }
+    true
+}
+
+/// Their `InternalFlags`.
+pub struct InternalFlags {
+    pub can_write_sdk_metadata: bool,
+    pub core: std.Set<CoreInternalFlags> = std.Set.new<CoreInternalFlags>(),
+    pub lang: std.Set<u32> = std.Set.new<u32>(),
+    pub core_since_last_complete: std.Set<CoreInternalFlags> = std.Set.new<CoreInternalFlags>(),
+    pub lang_since_last_complete: std.Set<u32> = std.Set.new<u32>(),
+    pub last_sdk_name: str = "",
+    pub last_sdk_version: str = "",
+    pub sdk_name: str = "",
+    pub sdk_version: str = "",
+}
+
+pub fn InternalFlags.new(
+    capabilities: std.Option<temporal.api.workflowservice.v1.GetSystemInfoResponse_Capabilities>,
+    move sdk_name: str,
+    move sdk_version: str,
+) -> InternalFlags {
+    // Their `Capabilities::default()` has `sdk_metadata: false`; `.None` behaves the same.
+    let can_write: bool = match capabilities {
+        .Some(caps) => caps.sdk_metadata,
+        .None => false,
+    }
+    InternalFlags {
+        can_write_sdk_metadata: can_write,
+        sdk_name: sdk_name,
+        sdk_version: sdk_version,
+    }
+}
+
+pub fn InternalFlags.add_from_complete(
+    mut f: InternalFlags,
+    e: temporal.api.history.v1.WorkflowTaskCompletedEventAttributes,
+) -> () {
+    if e.sdk_metadata is .Some(metadata) {
+        let i: u64 = 0
+        while i < metadata.core_used_flags.len() {
+            let _ = f.core.insert(CoreInternalFlags.from_u32(metadata.core_used_flags[i]))
+            i += 1
+        }
+        let j: u64 = 0
+        while j < metadata.lang_used_flags.len() {
+            let _ = f.lang.insert(metadata.lang_used_flags[j])
+            j += 1
+        }
+        if metadata.sdk_name.len() != 0u64 { f.last_sdk_name = metadata.sdk_name.clone() }
+        if metadata.sdk_version.len() != 0u64 { f.last_sdk_version = metadata.sdk_version.clone() }
+    }
+}
+
+pub fn InternalFlags.add_lang_used(mut f: InternalFlags, flags: std.Vec<u32>) -> () {
+    if f.can_write_sdk_metadata {
+        let i: u64 = 0
+        while i < flags.len() {
+            let _ = f.lang_since_last_complete.insert(flags[i])
+            i += 1
+        }
+    }
+}
+
+/// Returns true if the workflow may use the flag.
+///
+/// During replay, pass `should_record = false`: only flags already recorded in history may be
+/// used. On a live task that will use the flagged behavior, pass `true` to allow adopting an
+/// eligible flag and queuing it for recording if the server supports SDK metadata.
+pub fn InternalFlags.try_use(mut f: InternalFlags, flag: CoreInternalFlags, should_record: bool) -> bool {
+    if f.core.contains(flag) {
+        true
+    } else if should_record && f.can_write_sdk_metadata && CoreInternalFlags.allows_new_adoption(flag) {
+        let _ = f.core_since_last_complete.insert(flag)
+        true
+    } else {
+        false
+    }
+}
+
+/// Queues legacy flags for eager recording on a live task (theirs: `write_legacy_flags`).
+pub fn InternalFlags.write_legacy_flags(mut f: InternalFlags) -> () {
+    if f.can_write_sdk_metadata {
+        let _ = f.core_since_last_complete.insert(.IdAndTypeDeterminismChecks)
+        let _ = f.core_since_last_complete.insert(.UpsertSearchAttributeOnPatch)
+        let _ = f.core_since_last_complete.insert(.MoveTerminalCommands)
+        let _ = f.core_since_last_complete.insert(.NexusOperationDeterminismChecks)
+    }
+}
+
+/// Their `gather_for_wft_complete`.
+pub fn InternalFlags.gather_for_wft_complete(
+    mut f: InternalFlags,
+) -> temporal.api.sdk.v1.WorkflowTaskCompletedMetadata {
+    if !f.can_write_sdk_metadata {
+        return temporal.api.sdk.v1.WorkflowTaskCompletedMetadata {}
+    }
+    // Flags only count as recorded once seen in history, since the server may discard this
+    // completion (ex: a rejected update on a speculative task) without persisting it.
+    let core_newly_used: std.Vec<u32> = []
+    let core_items = f.core_since_last_complete.items_view()
+    let i: u64 = 0
+    while i < core_items.len() {
+        if !f.core.contains(core_items[i]) {
+            core_newly_used.push(CoreInternalFlags.to_u32(core_items[i]))
+        }
+        i += 1
+    }
+    core_newly_used.sort()
+    let lang_newly_used: std.Vec<u32> = []
+    let lang_items = f.lang_since_last_complete.items_view()
+    let j: u64 = 0
+    while j < lang_items.len() {
+        if !f.lang.contains(lang_items[j]) {
+            lang_newly_used.push(lang_items[j])
+        }
+        j += 1
+    }
+    lang_newly_used.sort()
+    let sdk_name = if f.last_sdk_name != f.sdk_name { f.sdk_name.clone() } else { "" }
+    let sdk_version = if f.last_sdk_version != f.sdk_version { f.sdk_version.clone() } else { "" }
+    temporal.api.sdk.v1.WorkflowTaskCompletedMetadata {
+        core_used_flags: core_newly_used,
+        lang_used_flags: lang_newly_used,
+        sdk_name: sdk_name,
+        sdk_version: sdk_version,
+    }
+}
+
+/// Lang flags recorded in history (theirs: `all_lang`).
+pub fn InternalFlags.all_lang(f: InternalFlags) -> std.Vec<u32> {
+    let out: std.Vec<u32> = []
+    let items = f.lang.items_view()
+    let i: u64 = 0
+    while i < items.len() {
+        out.push(items[i])
+        i += 1
+    }
+    out.sort()
+    out
+}
+
+/// Lang flags live and query activations may rely on (theirs: `all_lang_for_activation`) — the
+/// recorded set plus anything lang already reported for this run.
+pub fn InternalFlags.all_lang_for_activation(f: InternalFlags) -> std.Vec<u32> {
+    let out: std.Vec<u32> = InternalFlags.all_lang(f)
+    let items = f.lang_since_last_complete.items_view()
+    let i: u64 = 0
+    while i < items.len() {
+        if !out.contains(items[i]) { out.push(items[i]) }
+        i += 1
+    }
+    out.sort()
+    out
+}
+
+pub fn InternalFlags.last_sdk_version(f: InternalFlags) -> std.Option<str> {
+    if f.last_sdk_version.len() != 0u64 { .Some(f.last_sdk_version.clone()) } else { .None }
+}

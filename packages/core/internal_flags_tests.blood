@@ -1,0 +1,133 @@
+namespace temporalio.core
+
+// Internal-flags tests: parity with temporalio/sdk-rust
+// `crates/sdk-core/src/internal_flags.rs` `mod tests` @ 5aee6c9 — `chunking_flag_becomes_eligible_at_its_target_release`,
+// `metadata_disabled_honors_flags_from_history`, `metadata_disabled_does_not_record_new_flags`,
+// `all_have_u32_from_impl`, `only_writes_new_flags_and_sdk_info`.
+//
+// Their `assert_matches!(gathered.core_used_flags.as_slice(), &[1])` becomes a Vec length + element
+// assert; their `.any(|flag| flag == 2)` becomes `.contains(2)`; their `BTreeSet` iteration order is
+// our sorted `Vec`.
+
+fn if_caps(sdk_metadata: bool) -> std.Option<temporal.api.workflowservice.v1.GetSystemInfoResponse_Capabilities> {
+    .Some(temporal.api.workflowservice.v1.GetSystemInfoResponse_Capabilities { sdk_metadata: sdk_metadata })
+}
+
+fn if_wtc(
+    move core_used_flags: std.Vec<u32>,
+    move lang_used_flags: std.Vec<u32>,
+    move sdk_name: str,
+    move sdk_version: str,
+) -> temporal.api.history.v1.WorkflowTaskCompletedEventAttributes {
+    temporal.api.history.v1.WorkflowTaskCompletedEventAttributes {
+        sdk_metadata: .Some(temporal.api.sdk.v1.WorkflowTaskCompletedMetadata {
+            core_used_flags: core_used_flags,
+            lang_used_flags: lang_used_flags,
+            sdk_name: sdk_name,
+            sdk_version: sdk_version,
+        }),
+    }
+}
+
+test "chunking_flag_becomes_eligible_at_its_target_release" {
+    let flag = CoreInternalFlags.DisableWorkflowTaskChunking
+    assert !(CoreInternalFlags.allows_new_adoption_at(flag, 0u64, 12u64))
+    assert CoreInternalFlags.allows_new_adoption_at(flag, 0u64, 13u64)
+    assert CoreInternalFlags.allows_new_adoption_at(flag, 0u64, 14u64)
+    assert CoreInternalFlags.allows_new_adoption_at(flag, 1u64, 0u64)
+}
+
+test "metadata_disabled_honors_flags_from_history" {
+    let f = InternalFlags.new(if_caps(false), "name", "ver")
+    InternalFlags.add_from_complete(mut f, if_wtc([1u32], [2u32], "", ""))
+    assert InternalFlags.try_use(mut f, .IdAndTypeDeterminismChecks, false)
+    assert InternalFlags.try_use(mut f, .IdAndTypeDeterminismChecks, true)
+    assert InternalFlags.all_lang(f).contains(2u32)
+}
+
+test "metadata_disabled_does_not_record_new_flags" {
+    let f = InternalFlags.new(if_caps(false), "name", "ver")
+    InternalFlags.add_lang_used(mut f, [1u32])
+    assert !(InternalFlags.try_use(mut f, .IdAndTypeDeterminismChecks, true))
+    InternalFlags.write_legacy_flags(mut f)
+    let gathered = InternalFlags.gather_for_wft_complete(mut f)
+    assert gathered.core_used_flags.len() == 0u64
+    assert gathered.lang_used_flags.len() == 0u64
+    assert InternalFlags.all_lang_for_activation(f).len() == 0u64
+}
+
+test "all_have_u32_from_impl" {
+    let flags: std.Vec<CoreInternalFlags> = [
+        .IdAndTypeDeterminismChecks,
+        .UpsertSearchAttributeOnPatch,
+        .MoveTerminalCommands,
+        .NexusOperationDeterminismChecks,
+        .DisableWorkflowTaskChunking,
+        .ChildWorkflowCancelOnRequest,
+    ]
+    assert flags.len() == 6u64
+    let i: u64 = 0
+    while i < flags.len() {
+        let flag = flags[i]
+        let as_u32 = CoreInternalFlags.to_u32(flag)
+        assert CoreInternalFlags.from_u32(as_u32) == flag
+        i += 1
+    }
+}
+
+test "only_writes_new_flags_and_sdk_info" {
+    let f = InternalFlags.new(if_caps(true), "name", "ver")
+    InternalFlags.add_lang_used(mut f, [1u32])
+    assert InternalFlags.try_use(mut f, .IdAndTypeDeterminismChecks, true)
+    let gathered = InternalFlags.gather_for_wft_complete(mut f)
+    assert gathered.core_used_flags == [1u32]
+    assert gathered.lang_used_flags == [1u32]
+    assert gathered.sdk_name == "name"
+    assert gathered.sdk_version == "ver"
+
+    // The previous completion may have been discarded, so its flags are still owed and must not
+    // look established to replay.
+    let gathered2 = InternalFlags.gather_for_wft_complete(mut f)
+    assert gathered2.core_used_flags == [1u32]
+    assert gathered2.lang_used_flags == [1u32]
+    assert !(InternalFlags.try_use(mut f, .IdAndTypeDeterminismChecks, false))
+    assert InternalFlags.all_lang(f).len() == 0u64
+    assert InternalFlags.all_lang_for_activation(f) == [1u32]
+
+    // History recorded flag 2 but not the flag 1 that was sent.
+    InternalFlags.add_from_complete(mut f, if_wtc([2u32], [2u32], "name", "ver"))
+    InternalFlags.add_lang_used(mut f, [2u32])
+    assert InternalFlags.try_use(mut f, .UpsertSearchAttributeOnPatch, true)
+    let gathered3 = InternalFlags.gather_for_wft_complete(mut f)
+    assert gathered3.core_used_flags == [1u32]
+    assert gathered3.lang_used_flags == [1u32]
+    assert gathered3.sdk_name == ""
+    assert gathered3.sdk_version == ""
+    assert InternalFlags.try_use(mut f, .UpsertSearchAttributeOnPatch, false)
+    assert InternalFlags.all_lang(f) == [2u32]
+    assert InternalFlags.all_lang_for_activation(f) == [1u32, 2u32]
+
+    InternalFlags.add_from_complete(mut f, if_wtc([1u32], [1u32], "", ""))
+    let gathered4 = InternalFlags.gather_for_wft_complete(mut f)
+    assert gathered4.core_used_flags.len() == 0u64
+    assert gathered4.lang_used_flags.len() == 0u64
+    assert InternalFlags.try_use(mut f, .IdAndTypeDeterminismChecks, false)
+    assert InternalFlags.all_lang(f) == [1u32, 2u32]
+
+    InternalFlags.add_from_complete(mut f, if_wtc([], [], "", ""))
+    let gathered5 = InternalFlags.gather_for_wft_complete(mut f)
+    assert gathered5.core_used_flags.len() == 0u64
+    assert gathered5.lang_used_flags.len() == 0u64
+    assert gathered5.sdk_name == ""
+    assert gathered5.sdk_version == ""
+
+    InternalFlags.add_from_complete(mut f, if_wtc([], [], "other sdk", "other ver"))
+    let gathered6 = InternalFlags.gather_for_wft_complete(mut f)
+    assert gathered6.sdk_name == "name"
+    assert gathered6.sdk_version == "ver"
+
+    InternalFlags.add_from_complete(mut f, if_wtc([], [], "name", "ver2"))
+    let gathered7 = InternalFlags.gather_for_wft_complete(mut f)
+    assert gathered7.sdk_name == ""
+    assert gathered7.sdk_version == "ver"
+}
