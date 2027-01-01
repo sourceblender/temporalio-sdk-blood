@@ -1002,6 +1002,15 @@ priv fn rc_set_la(move h: MocksHolder) -> MocksHolder {
     h
 }
 
+/// The `max_outstanding_local_activities` slot count — the LA manager's dispatch gate.
+/// M6 L0-b.
+priv fn rc_set_la_slots(move h: MocksHolder, la: u64) -> MocksHolder {
+    let _ = std.sync.Shared.with_mutex(h.workflows, { mut s => {
+        s.la.la_slot_size = la
+    } })
+    h
+}
+
 test "la_cancel_delivered_before_eviction_activation" {
     // Their `la_cancel_delivered_before_eviction_activation`: an eviction requested while an LA
     // is in flight must not reach lang until the LA's cancel has been polled — the cancel
@@ -1246,6 +1255,929 @@ test "eviction_requested_during_activation_cancels_la_before_evicting" {
             )?
             assert Workflows.cached_workflows() == 0u64
             assert Workflows.outstanding_workflow_tasks() == 0u64
+            let done = MocksHolder.finish(holder)
+            assert done.message == ""
+            assert done.ok
+        }
+    }
+}
+
+/// The retry-policy LA command — their `la_results_during_withheld_eviction_do_not_surface`'s
+/// ScheduleLocalActivity with a retryable failure policy. M6 L0-b.
+priv fn rc_la_retry_cmd(seq: u32) -> coresdk.workflow_commands.WorkflowCommand {
+    coresdk.workflow_commands.WorkflowCommand {
+        variant: .Some(.ScheduleLocalActivity(coresdk.workflow_commands.ScheduleLocalActivity {
+            seq: seq,
+            activity_id: "${seq}",
+            activity_type: "test_act",
+            start_to_close_timeout: .Some(google.protobuf.Duration { seconds: 60, nanos: 0 }),
+            // A retryable failure would start another attempt without eviction cancellation.
+            retry_policy: .Some(temporal.api.common.v1.RetryPolicy {
+                initial_interval: .Some(google.protobuf.Duration { seconds: 0, nanos: 1000000 }),
+                backoff_coefficient: 1.0,
+                maximum_attempts: 5,
+            }),
+            cancellation_type: .WaitCancellationCompleted,
+        })),
+    }
+}
+
+priv fn rc_la_two_retry_cmd_completion(
+    move run_id: str,
+) -> coresdk.workflow_completion.WorkflowActivationCompletion {
+    coresdk.workflow_completion.WorkflowActivationCompletion {
+        run_id: run_id,
+        status: .Some(.Successful(coresdk.workflow_completion.Success {
+            commands: [rc_la_retry_cmd(1u32), rc_la_retry_cmd(2u32)],
+            used_internal_flags: [],
+            versioning_behavior: .Unspecified,
+        })),
+    }
+}
+
+/// One case of their rstest `la_results_during_withheld_eviction_do_not_surface`
+/// (`cancelled` / `success` / `retryable_failure`): a result from an attempt the eviction
+/// cancelled arrives while the other LA's cancel is still queued — the eviction stays
+/// withheld, and the result must not reach workflow code. M6 L0-b.
+priv fn rc_la_withheld_case(result_kind: u8) -> ()
+    needs { std.tasks.Tasks, std.sys.Clock, std.sys.Random }
+    fails { PollError, CompleteWfError, CompleteActivityError } {
+    let cfg = MockPollCfg.from_resp_batches(
+        "fake_wf_id",
+        rc_la_cancel_history(),
+        [.ToTaskNum { n: 1u64 }],
+    )
+    cfg.num_expected_completions = .Some(0u64)
+    let holder = build_mock_pollers(move cfg)
+    let holder = rc_set_cache(move holder, 1u64)
+    let holder = rc_set_la(move holder)
+    defer MocksHolder.release(move holder)
+    let activities = new_activity_task_manager_state()
+    defer std.sync.Shared.release_mutex(move activities)
+    let act_stream = new_activity_task_poller()
+    provide {
+        Shutdown.Source(new_shutdown_state(), new_shutdown_wake()),
+        SlotDealer.Fixed(holder.counters.share()),
+        PollerCountObserver.None,
+        WorkflowTaskPollSource.MockPoll(holder.poll.share()),
+        WorkflowTaskPollBuffer.Permitted,
+        Workflows.Stub(holder.workflows.share(), WorkerClient.duplicate(holder.client), NamespaceCapabilities {}),
+        ActivityTaskPollSource.Manual(std.sync.Shared.new_mutex(ManualPoller { steps: [.Dead {}] })),
+        ActivityTaskPollBuffer.Permitted,
+        ActivityTaskManager.Live(activities.share(), act_stream, WorkerClient.duplicate(holder.client)),
+        temporalio.client.GrpcCaller.Scripted(holder.script.share()),
+    } {
+        let activation = Worker.poll_workflow_activation(holder.worker)?
+        let run_id = activation.run_id.clone()
+        Worker.complete_workflow_activation(
+            holder.worker,
+            rc_la_two_retry_cmd_completion(run_id.clone()),
+        )?
+        let start1 = Worker.poll_activity_task(holder.worker)?
+        let start2 = Worker.poll_activity_task(holder.worker)?
+        match start1.variant {
+            .Some(.Start(s)) => assert s.is_local,
+            _ => assert false,
+        }
+        match start2.variant {
+            .Some(.Start(s)) => assert s.is_local,
+            _ => assert false,
+        }
+        let raw1 = start1.task_token.clone()
+        let raw2 = start2.task_token.clone()
+        let _ = rc_la_start_token(move start1, "1")
+        let _ = rc_la_start_token(move start2, "2")
+
+        let req = Worker.request_workflow_eviction(holder.worker, run_id)
+        assert req is .Requested
+        assert Workflows.cached_workflows() == 1u64
+
+        // Their request-time issuance (the async stream enqueues the cancels at
+        // `request_workflow_eviction`) — the pull harness's stand-in: a workflow poll's
+        // top runs the issuance; both cancels queue, the eviction withholds (the first
+        // cancel is undelivered), and the dry queue ends the poll in ShutDown.
+        let withheld1: std.Result<coresdk.workflow_activation.WorkflowActivation, PollError> = try {
+            Worker.poll_workflow_activation(holder.worker)?
+        }
+        if withheld1 is .Err(.ShutDown) {
+            assert true
+        } else {
+            assert false
+        }
+
+        // Lang reacts to the first cancel while the other LA's cancel is still queued, so
+        // the eviction is still withheld when the result arrives.
+        let first_cancel = Worker.poll_activity_task(holder.worker)?
+        match first_cancel.variant {
+            .Some(.Cancel(_)) => assert true,
+            _ => assert false,
+        }
+        let first_token = temporalio.common.TaskToken.new(first_cancel.task_token.clone())
+        let second_raw: std.Vec<u8> = if first_cancel.task_token == raw1 {
+            raw2
+        } else {
+            raw1
+        }
+
+        let result: coresdk.activity_result.ActivityExecutionResult_Status =
+            match result_kind {
+                0u8 => .Cancelled(coresdk.activity_result.Cancellation {}),
+                1u8 => .Completed(coresdk.activity_result.Success {
+                    result: .Some(temporal.api.common.v1.Payload { data: [1u8] }),
+                }),
+                _ => .Failed(coresdk.activity_result.Failure {
+                    failure: .Some(temporal.api.failure.v1.Failure { message: "retry me" }),
+                    cause: .Unspecified,
+                }),
+            }
+        Worker.complete_activity_task(holder.worker, first_token.clone(), result)?
+        // The resolution was discarded — the run keeps its cache entry, and the eviction
+        // is still withheld (the second cancel is queued but undelivered).
+        assert Workflows.cached_workflows() == 1u64
+
+        let second_cancel = Worker.poll_activity_task(holder.worker)?
+        assert second_cancel.task_token == second_raw
+        match second_cancel.variant {
+            .Some(.Cancel(_)) => assert true,
+            _ => assert false,
+        }
+        // Their retry-deadline advance (10ms past the failed attempt's backoff): the
+        // fixed clock never fires the lazy retry — CLONE-MAP note.
+
+        let eviction = Worker.poll_workflow_activation(holder.worker)?
+        assert activation_is_only_eviction(eviction)
+        match eviction.jobs[0].variant {
+            .Some(.RemoveFromCache(r)) => assert r.reason is .LangRequested,
+            _ => assert false,
+        }
+        Worker.complete_workflow_activation(
+            holder.worker,
+            rc_empty_completion(eviction.run_id.clone()),
+        )?
+        // Lang reporting the second cancel after the run is gone — untracked, silent.
+        Worker.complete_activity_task(
+            holder.worker,
+            temporalio.common.TaskToken.new(second_cancel.task_token.clone()),
+            .Cancelled(coresdk.activity_result.Cancellation {}),
+        )?
+        assert Workflows.cached_workflows() == 0u64
+        let done = MocksHolder.finish(holder)
+        assert done.message == ""
+        assert done.ok
+    }
+}
+
+test "la_results_during_withheld_eviction_do_not_surface" {
+    // Their rstest `la_results_during_withheld_eviction_do_not_surface`
+    // (`cancelled` / `success` / `retryable_failure`). M6 L0-b.
+    provide { std.tasks.PoolTasks, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        rc_la_withheld_case(0u8)?
+        rc_la_withheld_case(1u8)?
+        rc_la_withheld_case(2u8)?
+    }
+}
+
+test "queued_la_cancelled_by_eviction_does_not_surface" {
+    // Their `queued_la_cancelled_by_eviction_does_not_surface`: a single LA slot keeps the
+    // second LA waiting for dispatch behind the first. The eviction's cancel resolves the
+    // never-dispatched LA on the spot — that cancellation must not become an activation
+    // while the dispatched LA's cancel is still waiting to be polled. M6 L0-b.
+    provide { std.tasks.PoolTasks, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let cfg = MockPollCfg.from_resp_batches(
+            "fake_wf_id",
+            rc_la_cancel_history(),
+            [.ToTaskNum { n: 1u64 }],
+        )
+        cfg.num_expected_completions = .Some(0u64)
+        let holder = build_mock_pollers(move cfg)
+        let holder = rc_set_cache(move holder, 1u64)
+        let holder = rc_set_la(move holder)
+        // Their `max_outstanding_local_activities = Some(1)` — the LA dispatch gate. M6 L0-b.
+        let holder = rc_set_la_slots(move holder, 1u64)
+        defer MocksHolder.release(move holder)
+        let activities = new_activity_task_manager_state()
+        defer std.sync.Shared.release_mutex(move activities)
+        let act_stream = new_activity_task_poller()
+        provide {
+            Shutdown.Source(new_shutdown_state(), new_shutdown_wake()),
+            SlotDealer.Fixed(holder.counters.share()),
+            PollerCountObserver.None,
+            WorkflowTaskPollSource.MockPoll(holder.poll.share()),
+            WorkflowTaskPollBuffer.Permitted,
+            Workflows.Stub(holder.workflows.share(), WorkerClient.duplicate(holder.client), NamespaceCapabilities {}),
+            ActivityTaskPollSource.Manual(std.sync.Shared.new_mutex(ManualPoller { steps: [.Dead {}] })),
+            ActivityTaskPollBuffer.Permitted,
+            ActivityTaskManager.Live(activities.share(), act_stream, WorkerClient.duplicate(holder.client)),
+            temporalio.client.GrpcCaller.Scripted(holder.script.share()),
+        } {
+            let activation = Worker.poll_workflow_activation(holder.worker)?
+            let run_id = activation.run_id.clone()
+            Worker.complete_workflow_activation(
+                holder.worker,
+                rc_la_two_cmd_completion(run_id.clone()),
+            )?
+            // One slot: only the first LA dispatches; the second waits.
+            let la_start = Worker.poll_activity_task(holder.worker)?
+            let start_raw = la_start.task_token.clone()
+            match la_start.variant {
+                .Some(.Start(s)) => assert s.is_local,
+                _ => assert false,
+            }
+
+            let req = Worker.request_workflow_eviction(holder.worker, run_id)
+            assert req is .Requested
+            assert Workflows.cached_workflows() == 1u64
+
+            // Their pending `wf_poll` — the pull harness's stand-in: the dispatched LA's
+            // cancel is queued but undelivered, the eviction withholds, the dry queue ends
+            // the poll in ShutDown. The never-dispatched LA's on-the-spot cancellation
+            // produced no activation.
+            let withheld: std.Result<coresdk.workflow_activation.WorkflowActivation, PollError> = try {
+                Worker.poll_workflow_activation(holder.worker)?
+            }
+            if withheld is .Err(.ShutDown) {
+                assert true
+            } else {
+                assert false
+            }
+
+            let cancel = Worker.poll_activity_task(holder.worker)?
+            assert cancel.task_token == start_raw
+            match cancel.variant {
+                .Some(.Cancel(_)) => assert true,
+                _ => assert false,
+            }
+
+            let eviction = Worker.poll_workflow_activation(holder.worker)?
+            assert activation_is_only_eviction(eviction)
+            match eviction.jobs[0].variant {
+                .Some(.RemoveFromCache(r)) => assert r.reason is .LangRequested,
+                _ => assert false,
+            }
+            Worker.complete_workflow_activation(
+                holder.worker,
+                rc_empty_completion(eviction.run_id.clone()),
+            )?
+            Worker.complete_activity_task(
+                holder.worker,
+                temporalio.common.TaskToken.new(cancel.task_token.clone()),
+                .Cancelled(coresdk.activity_result.Cancellation {}),
+            )?
+            assert Workflows.cached_workflows() == 0u64
+            assert Workflows.outstanding_workflow_tasks() == 0u64
+            let done = MocksHolder.finish(holder)
+            assert done.message == ""
+            assert done.ok
+        }
+    }
+}
+
+test "la_result_before_its_cancel_is_polled_releases_withheld_eviction" {
+    // Their `la_result_before_its_cancel_is_polled_releases_withheld_eviction`: lang finishes the
+    // LA before its activity poll reaches the cancel. The evicting run cannot use the result, and
+    // with the attempt gone there is nothing left to deliver a cancel to, so the eviction goes
+    // out instead — the stale cancellation is discarded without reaching lang. M6 L0-b.
+    provide { std.tasks.PoolTasks, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let cfg = MockPollCfg.from_resp_batches(
+            "fake_wf_id",
+            rc_la_cancel_history(),
+            [.ToTaskNum { n: 1u64 }],
+        )
+        cfg.num_expected_completions = .Some(0u64)
+        let holder = build_mock_pollers(move cfg)
+        let holder = rc_set_cache(move holder, 1u64)
+        let holder = rc_set_la(move holder)
+        defer MocksHolder.release(move holder)
+        let activities = new_activity_task_manager_state()
+        defer std.sync.Shared.release_mutex(move activities)
+        let act_stream = new_activity_task_poller()
+        provide {
+            Shutdown.Source(new_shutdown_state(), new_shutdown_wake()),
+            SlotDealer.Fixed(holder.counters.share()),
+            PollerCountObserver.None,
+            WorkflowTaskPollSource.MockPoll(holder.poll.share()),
+            WorkflowTaskPollBuffer.Permitted,
+            Workflows.Stub(holder.workflows.share(), WorkerClient.duplicate(holder.client), NamespaceCapabilities {}),
+            ActivityTaskPollSource.Manual(std.sync.Shared.new_mutex(ManualPoller { steps: [.Dead {}] })),
+            ActivityTaskPollBuffer.Permitted,
+            ActivityTaskManager.Live(activities.share(), act_stream, WorkerClient.duplicate(holder.client)),
+            temporalio.client.GrpcCaller.Scripted(holder.script.share()),
+        } {
+            let activation = Worker.poll_workflow_activation(holder.worker)?
+            let run_id = activation.run_id.clone()
+            Worker.complete_workflow_activation(
+                holder.worker,
+                rc_la_schedule_completion(run_id.clone(), 1u32),
+            )?
+            let la_start = Worker.poll_activity_task(holder.worker)?
+            let start_raw = la_start.task_token.clone()
+            match la_start.variant {
+                .Some(.Start(s)) => assert s.is_local,
+                _ => assert false,
+            }
+
+            let req = Worker.request_workflow_eviction(holder.worker, run_id)
+            assert req is .Requested
+            assert Workflows.cached_workflows() == 1u64
+
+            // Lang finishes the LA before any cancel is polled. The resolution is discarded
+            // (the eviction is trying), and the attempt leaves the manager.
+            Worker.complete_activity_task(
+                holder.worker,
+                temporalio.common.TaskToken.new(start_raw.clone()),
+                .Completed(coresdk.activity_result.Success {
+                    result: .Some(temporal.api.common.v1.Payload { data: [1u8] }),
+                }),
+            )?
+
+            // The issuance at the poll's top finds the resolved attempt — no cancel to queue —
+            // and the eviction goes out immediately (no withheld poll).
+            let eviction = Worker.poll_workflow_activation(holder.worker)?
+            assert activation_is_only_eviction(eviction)
+            match eviction.jobs[0].variant {
+                .Some(.RemoveFromCache(r)) => assert r.reason is .LangRequested,
+                _ => assert false,
+            }
+            Worker.complete_workflow_activation(
+                holder.worker,
+                rc_empty_completion(eviction.run_id.clone()),
+            )?
+            assert Workflows.cached_workflows() == 0u64
+
+            // The stale cancellation is discarded without reaching lang — the next activity
+            // poll is a shutdown (their drain helper's check).
+            let drained: std.Result<coresdk.activity_task.ActivityTask, PollError> = try {
+                Worker.poll_activity_task(holder.worker)?
+            }
+            if drained is .Err(.ShutDown) {
+                assert true
+            } else {
+                assert false
+            }
+            let done = MocksHolder.finish(holder)
+            assert done.message == ""
+            assert done.ok
+        }
+    }
+}
+
+/// One case of their rstest `la_success_after_its_cancel_is_polled_does_not_surface`
+/// (`before_eviction_ack` / `after_eviction_ack`): a polled cancel can race with successful
+/// completion, even while lang still holds the eviction — the success must not surface after
+/// either message. M6 L0-b.
+priv fn rc_la_success_after_cancel_case(complete_after_ack: bool) -> ()
+    needs { std.tasks.Tasks, std.sys.Clock, std.sys.Random }
+    fails { PollError, CompleteWfError, CompleteActivityError } {
+    let cfg = MockPollCfg.from_resp_batches(
+        "fake_wf_id",
+        rc_la_cancel_history(),
+        [.ToTaskNum { n: 1u64 }],
+    )
+    cfg.num_expected_completions = .Some(0u64)
+    let holder = build_mock_pollers(move cfg)
+    let holder = rc_set_cache(move holder, 1u64)
+    let holder = rc_set_la(move holder)
+    defer MocksHolder.release(move holder)
+    let activities = new_activity_task_manager_state()
+    defer std.sync.Shared.release_mutex(move activities)
+    let act_stream = new_activity_task_poller()
+    provide {
+        Shutdown.Source(new_shutdown_state(), new_shutdown_wake()),
+        SlotDealer.Fixed(holder.counters.share()),
+        PollerCountObserver.None,
+        WorkflowTaskPollSource.MockPoll(holder.poll.share()),
+        WorkflowTaskPollBuffer.Permitted,
+        Workflows.Stub(holder.workflows.share(), WorkerClient.duplicate(holder.client), NamespaceCapabilities {}),
+        ActivityTaskPollSource.Manual(std.sync.Shared.new_mutex(ManualPoller { steps: [.Dead {}] })),
+        ActivityTaskPollBuffer.Permitted,
+        ActivityTaskManager.Live(activities.share(), act_stream, WorkerClient.duplicate(holder.client)),
+        temporalio.client.GrpcCaller.Scripted(holder.script.share()),
+    } {
+        let activation = Worker.poll_workflow_activation(holder.worker)?
+        let run_id = activation.run_id.clone()
+        Worker.complete_workflow_activation(
+            holder.worker,
+            rc_la_schedule_completion(run_id.clone(), 1u32),
+        )?
+        let la_start = Worker.poll_activity_task(holder.worker)?
+        let start_raw = la_start.task_token.clone()
+        match la_start.variant {
+            .Some(.Start(s)) => assert s.is_local,
+            _ => assert false,
+        }
+
+        let req = Worker.request_workflow_eviction(holder.worker, run_id)
+        assert req is .Requested
+        assert Workflows.cached_workflows() == 1u64
+
+        // Their pending `wf_poll` — the pull harness's stand-in: issuance runs at the poll's
+        // top, the cancel queues, the eviction withholds, the dry queue ends the poll in
+        // ShutDown.
+        let withheld: std.Result<coresdk.workflow_activation.WorkflowActivation, PollError> = try {
+            Worker.poll_workflow_activation(holder.worker)?
+        }
+        if withheld is .Err(.ShutDown) {
+            assert true
+        } else {
+            assert false
+        }
+
+        let cancel = Worker.poll_activity_task(holder.worker)?
+        assert cancel.task_token == start_raw
+        match cancel.variant {
+            .Some(.Cancel(c)) => assert c.reason is .Cancelled,
+            _ => assert false,
+        }
+
+        // The delivery of the cancel releases the hold — the eviction ships even though the
+        // LA has not completed.
+        let eviction = Worker.poll_workflow_activation(holder.worker)?
+        assert activation_is_only_eviction(eviction)
+        match eviction.jobs[0].variant {
+            .Some(.RemoveFromCache(r)) => assert r.reason is .LangRequested,
+            _ => assert false,
+        }
+
+        let ok_result: coresdk.activity_result.ActivityExecutionResult_Status =
+            .Completed(coresdk.activity_result.Success {
+                result: .Some(temporal.api.common.v1.Payload { data: [1u8] }),
+            })
+        let cancel_token = temporalio.common.TaskToken.new(cancel.task_token.clone())
+        if complete_after_ack {
+            Worker.complete_workflow_activation(
+                holder.worker,
+                rc_empty_completion(eviction.run_id.clone()),
+            )?
+            assert Workflows.cached_workflows() == 0u64
+            // The success after the run is gone — untracked and silent.
+            Worker.complete_activity_task(holder.worker, cancel_token.clone(), ok_result)?
+        } else {
+            // A polled cancel can race with successful completion, even while lang still
+            // holds the eviction.
+            Worker.complete_activity_task(holder.worker, cancel_token.clone(), ok_result)?
+            Worker.complete_workflow_activation(
+                holder.worker,
+                rc_empty_completion(eviction.run_id.clone()),
+            )?
+        }
+        assert Workflows.cached_workflows() == 0u64
+        assert Workflows.outstanding_workflow_tasks() == 0u64
+
+        // The absence of a resolution is observable: nothing more surfaces.
+        let drained: std.Result<coresdk.workflow_activation.WorkflowActivation, PollError> = try {
+            Worker.poll_workflow_activation(holder.worker)?
+        }
+        if drained is .Err(.ShutDown) {
+            assert true
+        } else {
+            assert false
+        }
+        let done = MocksHolder.finish(holder)
+        assert done.message == ""
+        assert done.ok
+    }
+}
+
+test "la_success_after_its_cancel_is_polled_does_not_surface" {
+    // Their rstest `la_success_after_its_cancel_is_polled_does_not_surface`
+    // (`before_eviction_ack` / `after_eviction_ack`). M6 L0-b.
+    provide { std.tasks.PoolTasks, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        rc_la_success_after_cancel_case(false)?
+        rc_la_success_after_cancel_case(true)?
+    }
+}
+
+/// The `backing_off_la_cancelled_by_eviction_does_not_surface` ScheduleLocalActivity: a retry
+/// policy with a 30s initial interval — below the default local retry threshold (60s), so the
+/// retry waits inside the worker (the lazy backoff). M6 L0-b.
+priv fn rc_la_backoff_cmd_completion(move run_id: str) -> coresdk.workflow_completion.WorkflowActivationCompletion {
+    coresdk.workflow_completion.WorkflowActivationCompletion {
+        run_id: run_id,
+        status: .Some(.Successful(coresdk.workflow_completion.Success {
+            commands: [
+                coresdk.workflow_commands.WorkflowCommand {
+                    variant: .Some(.ScheduleLocalActivity(coresdk.workflow_commands.ScheduleLocalActivity {
+                        seq: 1u32,
+                        activity_id: "1",
+                        activity_type: "test_act",
+                        start_to_close_timeout: .Some(google.protobuf.Duration { seconds: 60, nanos: 0 }),
+                        retry_policy: .Some(temporal.api.common.v1.RetryPolicy {
+                            initial_interval: .Some(google.protobuf.Duration { seconds: 30, nanos: 0 }),
+                            backoff_coefficient: 1.0,
+                            maximum_attempts: 5,
+                        }),
+                        cancellation_type: .WaitCancellationCompleted,
+                    })),
+                },
+            ],
+            used_internal_flags: [],
+            versioning_behavior: .Unspecified,
+        })),
+    }
+}
+
+test "backing_off_la_cancelled_by_eviction_does_not_surface" {
+    // Their `backing_off_la_cancelled_by_eviction_does_not_surface`: the attempt fails
+    // retryably below the local retry threshold, so the retry waits inside the worker. The
+    // eviction's cancel resolves the backing-off attempt on the spot — nothing is left in
+    // flight, the eviction goes out at once, and the cancellation must not precede it. M6 L0-b.
+    provide { std.tasks.PoolTasks, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let cfg = MockPollCfg.from_resp_batches(
+            "fake_wf_id",
+            rc_la_cancel_history(),
+            [.ToTaskNum { n: 1u64 }],
+        )
+        cfg.num_expected_completions = .Some(0u64)
+        let holder = build_mock_pollers(move cfg)
+        let holder = rc_set_cache(move holder, 1u64)
+        let holder = rc_set_la(move holder)
+        defer MocksHolder.release(move holder)
+        let activities = new_activity_task_manager_state()
+        defer std.sync.Shared.release_mutex(move activities)
+        let act_stream = new_activity_task_poller()
+        provide {
+            Shutdown.Source(new_shutdown_state(), new_shutdown_wake()),
+            SlotDealer.Fixed(holder.counters.share()),
+            PollerCountObserver.None,
+            WorkflowTaskPollSource.MockPoll(holder.poll.share()),
+            WorkflowTaskPollBuffer.Permitted,
+            Workflows.Stub(holder.workflows.share(), WorkerClient.duplicate(holder.client), NamespaceCapabilities {}),
+            ActivityTaskPollSource.Manual(std.sync.Shared.new_mutex(ManualPoller { steps: [.Dead {}] })),
+            ActivityTaskPollBuffer.Permitted,
+            ActivityTaskManager.Live(activities.share(), act_stream, WorkerClient.duplicate(holder.client)),
+            temporalio.client.GrpcCaller.Scripted(holder.script.share()),
+        } {
+            let activation = Worker.poll_workflow_activation(holder.worker)?
+            let run_id = activation.run_id.clone()
+            Worker.complete_workflow_activation(
+                holder.worker,
+                rc_la_backoff_cmd_completion(run_id.clone()),
+            )?
+            let la_start = Worker.poll_activity_task(holder.worker)?
+            let start_raw = la_start.task_token.clone()
+            match la_start.variant {
+                .Some(.Start(s)) => assert s.is_local,
+                _ => assert false,
+            }
+
+            // The attempt fails retryably; the retry waits inside the worker (the lazy backoff
+            // — the fixed clock never fires it, CLONE-MAP note). No resolution reaches the run.
+            Worker.complete_activity_task(
+                holder.worker,
+                temporalio.common.TaskToken.new(start_raw.clone()),
+                .Failed(coresdk.activity_result.Failure {
+                    failure: .Some(temporal.api.failure.v1.Failure { message: "retry me" }),
+                    cause: .Unspecified,
+                }),
+            )?
+
+            let req = Worker.request_workflow_eviction(holder.worker, run_id)
+            assert req is .Requested
+            assert Workflows.cached_workflows() == 1u64
+
+            // Cancelling the backing-off attempt resolved it on the spot and nothing is left in
+            // flight, so the eviction goes out at once — no Cancel task precedes it.
+            let eviction = Worker.poll_workflow_activation(holder.worker)?
+            assert activation_is_only_eviction(eviction)
+            match eviction.jobs[0].variant {
+                .Some(.RemoveFromCache(r)) => assert r.reason is .LangRequested,
+                _ => assert false,
+            }
+            Worker.complete_workflow_activation(
+                holder.worker,
+                rc_empty_completion(eviction.run_id.clone()),
+            )?
+            assert Workflows.cached_workflows() == 0u64
+
+            // The on-the-spot cancellation produced nothing for lang.
+            let drained: std.Result<coresdk.activity_task.ActivityTask, PollError> = try {
+                Worker.poll_activity_task(holder.worker)?
+            }
+            if drained is .Err(.ShutDown) {
+                assert true
+            } else {
+                assert false
+            }
+            let done = MocksHolder.finish(holder)
+            assert done.message == ""
+            assert done.ok
+        }
+    }
+}
+
+test "queued_la_cancelled_by_workflow_completion_does_not_surface" {
+    // Their `queued_la_cancelled_by_workflow_completion_does_not_surface`: a single LA slot
+    // keeps the second LA waiting for dispatch behind the first. The workflow completes while it
+    // waits — that cancellation has nothing to be delivered to, and only the completed LA gets a
+    // marker. M6 L0-b.
+    provide { std.tasks.PoolTasks, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let cfg = MockPollCfg.from_resp_batches(
+            "fake_wf_id",
+            rc_la_cancel_history(),
+            [.ToTaskNum { n: 1u64 }],
+        )
+        // Their `completion_mock_fn`: the one completion carries the completed LA's marker +
+        // the workflow completion — the cancelled one is not recorded. The harness checks the
+        // command types (the marker's details assert needs the completion's payload, see the
+        // CLONE-MAP gap note).
+        cfg.num_expected_completions = .Some(1u64)
+        cfg.expects = [
+            CompletionExpect {
+                command_types: [
+                    temporal.api.enums.v1.CommandType.RecordMarker,
+                    temporal.api.enums.v1.CommandType.CompleteWorkflowExecution,
+                ],
+                check_commands: true,
+            },
+        ]
+        let holder = build_mock_pollers(move cfg)
+        let holder = rc_set_cache(move holder, 1u64)
+        let holder = rc_set_la(move holder)
+        // Their `max_outstanding_local_activities = Some(1)` — the LA dispatch gate. M6 L0-b.
+        let holder = rc_set_la_slots(move holder, 1u64)
+        defer MocksHolder.release(move holder)
+        let activities = new_activity_task_manager_state()
+        defer std.sync.Shared.release_mutex(move activities)
+        let act_stream = new_activity_task_poller()
+        provide {
+            Shutdown.Source(new_shutdown_state(), new_shutdown_wake()),
+            SlotDealer.Fixed(holder.counters.share()),
+            PollerCountObserver.None,
+            WorkflowTaskPollSource.MockPoll(holder.poll.share()),
+            WorkflowTaskPollBuffer.Permitted,
+            Workflows.Stub(holder.workflows.share(), WorkerClient.duplicate(holder.client), NamespaceCapabilities {}),
+            ActivityTaskPollSource.Manual(std.sync.Shared.new_mutex(ManualPoller { steps: [.Dead {}] })),
+            ActivityTaskPollBuffer.Permitted,
+            ActivityTaskManager.Live(activities.share(), act_stream, WorkerClient.duplicate(holder.client)),
+            temporalio.client.GrpcCaller.Scripted(holder.script.share()),
+        } {
+            let activation = Worker.poll_workflow_activation(holder.worker)?
+            let run_id = activation.run_id.clone()
+            Worker.complete_workflow_activation(
+                holder.worker,
+                rc_la_two_cmd_completion(run_id.clone()),
+            )?
+            // One slot: only the first LA dispatches; the second waits.
+            let la_start = Worker.poll_activity_task(holder.worker)?
+            let start_raw = la_start.task_token.clone()
+            match la_start.variant {
+                .Some(.Start(s)) => assert s.is_local,
+                _ => assert false,
+            }
+            Worker.complete_activity_task(
+                holder.worker,
+                temporalio.common.TaskToken.new(start_raw.clone()),
+                .Completed(coresdk.activity_result.Success {
+                    result: .Some(temporal.api.common.v1.Payload { data: [1u8] }),
+                }),
+            )?
+            let resolution = Worker.poll_workflow_activation(holder.worker)?
+            match resolution.jobs[0].variant {
+                .Some(.ResolveActivity(ra)) => assert ra.seq == 1u32,
+                _ => assert false,
+            }
+
+            // Completing with the other LA still waiting for a slot cancels it; the workflow is
+            // done, so that cancellation has nothing to be delivered to.
+            Worker.complete_workflow_activation(
+                holder.worker,
+                complete_workflow_completion(run_id.clone()),
+            )?
+
+            // The run stays cached until its WorkflowExecutionEnding eviction — which ships
+            // immediately (the never-dispatched LA resolves on the spot, nothing to deliver).
+            let eviction = Worker.poll_workflow_activation(holder.worker)?
+            assert activation_is_only_eviction(eviction)
+            match eviction.jobs[0].variant {
+                .Some(.RemoveFromCache(r)) => assert r.reason is .WorkflowExecutionEnding,
+                _ => assert false,
+            }
+            Worker.complete_workflow_activation(
+                holder.worker,
+                rc_empty_completion(eviction.run_id.clone()),
+            )?
+            assert Workflows.cached_workflows() == 0u64
+
+            // The queued LA's cancellation surfaced nowhere.
+            let drained_act: std.Result<coresdk.activity_task.ActivityTask, PollError> = try {
+                Worker.poll_activity_task(holder.worker)?
+            }
+            if drained_act is .Err(.ShutDown) {
+                assert true
+            } else {
+                assert false
+            }
+            let drained_wf: std.Result<coresdk.workflow_activation.WorkflowActivation, PollError> = try {
+                Worker.poll_workflow_activation(holder.worker)?
+            }
+            if drained_wf is .Err(.ShutDown) {
+                assert true
+            } else {
+                assert false
+            }
+            let done = MocksHolder.finish(holder)
+            assert done.message == ""
+            assert done.ok
+        }
+    }
+}
+
+/// The `from_cmd` reply requesting the LA's cancellation (their
+/// `RequestCancelLocalActivity { seq: 1 }`). M6 L0-b.
+priv fn rc_la_request_cancel_completion(
+    move run_id: str,
+    seq: u32,
+) -> coresdk.workflow_completion.WorkflowActivationCompletion {
+    coresdk.workflow_completion.WorkflowActivationCompletion {
+        run_id: run_id,
+        status: .Some(.Successful(coresdk.workflow_completion.Success {
+            commands: [
+                coresdk.workflow_commands.WorkflowCommand {
+                    variant: .Some(.RequestCancelLocalActivity(coresdk.workflow_commands.RequestCancelLocalActivity { seq: seq })),
+                },
+            ],
+            used_internal_flags: [],
+            versioning_behavior: .Unspecified,
+        })),
+    }
+}
+
+test "abandoned_la_cancel_delivered_before_workflow_completion_eviction" {
+    // Their `abandoned_la_cancel_delivered_before_workflow_completion_eviction`: Abandon lets
+    // workflow code finish without waiting for cancellation, so lang can still be running the LA
+    // when workflow completion needs to evict the run — the eviction must wait for the
+    // abandoned LA's cancel to be polled, and must not add another marker. M6 L0-b.
+    provide { std.tasks.PoolTasks, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let cfg = MockPollCfg.from_resp_batches(
+            "fake_wf_id",
+            rc_la_cancel_history(),
+            [.ToTaskNum { n: 1u64 }],
+        )
+        // Their `completion_mock_fn`: the workflow completion carries the completed LA's marker
+        // + the abandoned LA's cancellation marker + CompleteWorkflowExecution. The harness
+        // checks the command types (CLONE-MAP gap note).
+        cfg.num_expected_completions = .Some(1u64)
+        cfg.expects = [
+            CompletionExpect {
+                command_types: [
+                    temporal.api.enums.v1.CommandType.RecordMarker,
+                    temporal.api.enums.v1.CommandType.RecordMarker,
+                    temporal.api.enums.v1.CommandType.CompleteWorkflowExecution,
+                ],
+                check_commands: true,
+            },
+        ]
+        let holder = build_mock_pollers(move cfg)
+        let holder = rc_set_cache(move holder, 1u64)
+        let holder = rc_set_la(move holder)
+        defer MocksHolder.release(move holder)
+        let activities = new_activity_task_manager_state()
+        defer std.sync.Shared.release_mutex(move activities)
+        let act_stream = new_activity_task_poller()
+        provide {
+            Shutdown.Source(new_shutdown_state(), new_shutdown_wake()),
+            SlotDealer.Fixed(holder.counters.share()),
+            PollerCountObserver.None,
+            WorkflowTaskPollSource.MockPoll(holder.poll.share()),
+            WorkflowTaskPollBuffer.Permitted,
+            Workflows.Stub(holder.workflows.share(), WorkerClient.duplicate(holder.client), NamespaceCapabilities {}),
+            ActivityTaskPollSource.Manual(std.sync.Shared.new_mutex(ManualPoller { steps: [.Dead {}] })),
+            ActivityTaskPollBuffer.Permitted,
+            ActivityTaskManager.Live(activities.share(), act_stream, WorkerClient.duplicate(holder.client)),
+            temporalio.client.GrpcCaller.Scripted(holder.script.share()),
+        } {
+            let activation = Worker.poll_workflow_activation(holder.worker)?
+            let run_id = activation.run_id.clone()
+            Worker.complete_workflow_activation(
+                holder.worker,
+                coresdk.workflow_completion.WorkflowActivationCompletion {
+                    run_id: run_id.clone(),
+                    status: .Some(.Successful(coresdk.workflow_completion.Success {
+                        commands: [
+                            // LA "1" carries Abandon; LA "2" waits for the cancel.
+                            coresdk.workflow_commands.WorkflowCommand {
+                                variant: .Some(.ScheduleLocalActivity(
+                                    coresdk.workflow_commands.ScheduleLocalActivity {
+                                        seq: 1u32,
+                                        activity_id: "1",
+                                        activity_type: "test_act",
+                                        start_to_close_timeout: .Some(google.protobuf.Duration { seconds: 60, nanos: 0 }),
+                                        cancellation_type: .Abandon,
+                                    },
+                                )),
+                            },
+                            coresdk.workflow_commands.WorkflowCommand {
+                                variant: .Some(.ScheduleLocalActivity(
+                                    coresdk.workflow_commands.ScheduleLocalActivity {
+                                        seq: 2u32,
+                                        activity_id: "2",
+                                        activity_type: "test_act",
+                                        start_to_close_timeout: .Some(google.protobuf.Duration { seconds: 60, nanos: 0 }),
+                                        cancellation_type: .WaitCancellationCompleted,
+                                    },
+                                )),
+                            },
+                        ],
+                        used_internal_flags: [],
+                        versioning_behavior: .Unspecified,
+                    })),
+                },
+            )?
+            let start1 = Worker.poll_activity_task(holder.worker)?
+            let start2 = Worker.poll_activity_task(holder.worker)?
+            let la1_token = rc_la_start_token(move start1, "1")
+            let la2_token = rc_la_start_token(move start2, "2")
+
+            // LA "2" completes — its resolution surfaces.
+            Worker.complete_activity_task(
+                holder.worker,
+                la2_token.clone(),
+                .Completed(coresdk.activity_result.Success {
+                    result: .Some(temporal.api.common.v1.Payload { data: [1u8] }),
+                }),
+            )?
+            let resolution = Worker.poll_workflow_activation(holder.worker)?
+            match resolution.jobs[0].variant {
+                .Some(.ResolveActivity(ra)) => assert ra.seq == 2u32,
+                _ => assert false,
+            }
+
+            // Lang cancels the Abandon LA — the resolution surfaces without waiting, but lang
+            // is still "running" it in the manager.
+            Worker.complete_workflow_activation(
+                holder.worker,
+                rc_la_request_cancel_completion(run_id.clone(), 1u32),
+            )?
+            let cancel_res = Worker.poll_workflow_activation(holder.worker)?
+            match cancel_res.jobs[0].variant {
+                .Some(.ResolveActivity(ra)) => {
+                    assert ra.seq == 1u32
+                    let is_cancelled: bool = match ra.result {
+                        .Some(r) => match r.status {
+                            .Some(coresdk.activity_result.ActivityResolution_Status.Cancelled(_)) =>
+                                true,
+                            _ => false,
+                        },
+                        .None => false,
+                    }
+                    assert is_cancelled
+                },
+                _ => assert false,
+            }
+            // Nothing is queued for the activity poller yet — the abandoned LA's cancel is
+            // delivered only when the eviction needs it.
+            let idle: std.Result<coresdk.activity_task.ActivityTask, PollError> = try {
+                Worker.poll_activity_task(holder.worker)?
+            }
+            if idle is .Err(.ShutDown) {
+                assert true
+            } else {
+                assert false
+            }
+
+            // Workflow completion — the run stays cached until its WorkflowExecutionEnding
+            // eviction (the completion carries both markers).
+            Worker.complete_workflow_activation(
+                holder.worker,
+                complete_workflow_completion(run_id.clone()),
+            )?
+            assert Workflows.cached_workflows() == 1u64
+
+            // The eviction must wait for the abandoned LA's cancel to be polled: issuance runs
+            // at the poll's top, the cancel queues, the eviction withholds, the dry queue ends
+            // the poll in ShutDown.
+            let withheld: std.Result<coresdk.workflow_activation.WorkflowActivation, PollError> = try {
+                Worker.poll_workflow_activation(holder.worker)?
+            }
+            if withheld is .Err(.ShutDown) {
+                assert true
+            } else {
+                assert false
+            }
+
+            let cancel = Worker.poll_activity_task(holder.worker)?
+            assert cancel.task_token == la1_token.into_inner()
+            match cancel.variant {
+                .Some(.Cancel(c)) => assert c.reason is .Cancelled,
+                _ => assert false,
+            }
+
+            let eviction = Worker.poll_workflow_activation(holder.worker)?
+            assert activation_is_only_eviction(eviction)
+            match eviction.jobs[0].variant {
+                .Some(.RemoveFromCache(r)) => assert r.reason is .WorkflowExecutionEnding,
+                _ => assert false,
+            }
+            Worker.complete_workflow_activation(
+                holder.worker,
+                rc_empty_completion(eviction.run_id.clone()),
+            )?
+            Worker.complete_activity_task(
+                holder.worker,
+                temporalio.common.TaskToken.new(cancel.task_token.clone()),
+                .Cancelled(coresdk.activity_result.Cancellation {}),
+            )?
+            assert Workflows.cached_workflows() == 0u64
             let done = MocksHolder.finish(holder)
             assert done.message == ""
             assert done.ok
