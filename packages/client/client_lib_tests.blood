@@ -435,6 +435,187 @@ test "start_workflow_without_memo_sends_none" {
     }
 }
 
+test "start_workflow_encodes_memo_with_payload_converter_and_codec" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        // Their test: the memo reaches the server and reads back through the converter that
+        // wrote it. This port's converter is JSON-only (no codec layer), so the round-trip
+        // goes through the JSON encoding.
+        let converter = temporalio.common.DataConverter.default()
+        let encoded = converter.to_payload("memo-value")?
+        let reply = temporal.api.workflowservice.v1.StartWorkflowExecutionResponse.encode(
+            temporal.api.workflowservice.v1.StartWorkflowExecutionResponse { run_id: "run-1" },
+        )
+        let state = clt_script("StartWorkflowExecution", [ScriptStep.Reply { proto: reply }])
+        defer std.sync.Shared.release_mutex(move state)
+
+        let options = WorkflowStartOptions.with_memo(
+            WorkflowStartOptions.new("task-queue", "workflow-id"),
+            .Some([MemoField { key: "memo-key", value: encoded }]),
+        )
+        provide { GrpcCaller.Scripted(state.share()) } {
+            let _ = Client.start_workflow(
+                clt_client(),
+                UntypedWorkflow.new("MyWorkflow"),
+                temporalio.common.RawValue.from_json("initial"),
+                move options,
+            )?
+        }
+
+        let seen = clt_requests(state)
+        let request = temporal.api.workflowservice.v1.StartWorkflowExecutionRequest.decode(
+            seen[0].proto.view_of(),
+            proto.Options.standard(),
+        )?
+        if request.memo is .Some(memo) {
+            assert memo.fields.len() == 1
+            assert memo.fields[0].key == "memo-key"
+            // The value is the payload the converter wrote.
+            if memo.fields[0].value is .Some(value) {
+                assert temporalio.common.is_json_payload(value)
+                let decoded: str = converter.from_payload(value.clone())?
+                assert decoded == "memo-value"
+            } else {
+                assert false
+            }
+        } else {
+            assert false
+        }
+    }
+}
+
+test "start_workflow_encodes_user_metadata_with_codec" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        // Their test (the `signal_with_start: false` case): the static summary and details
+        // reach the server and read back through the converter. The `signal_with_start: true`
+        // case is DEFERRED — the `SignalWithStartWorkflowExecution` RPC is not ported.
+        let reply = temporal.api.workflowservice.v1.StartWorkflowExecutionResponse.encode(
+            temporal.api.workflowservice.v1.StartWorkflowExecutionResponse { run_id: "run-1" },
+        )
+        let state = clt_script("StartWorkflowExecution", [ScriptStep.Reply { proto: reply }])
+        defer std.sync.Shared.release_mutex(move state)
+
+        let options = WorkflowStartOptions.with_static_summary(
+            WorkflowStartOptions.new("task-queue", "workflow-id"),
+            .Some("workflow summary"),
+        )
+        let options = WorkflowStartOptions.with_static_details(move options, .Some("workflow details"))
+        provide { GrpcCaller.Scripted(state.share()) } {
+            let _ = Client.start_workflow(
+                clt_client(),
+                UntypedWorkflow.new("MyWorkflow"),
+                temporalio.common.RawValue.from_json("initial"),
+                move options,
+            )?
+        }
+
+        let seen = clt_requests(state)
+        let request = temporal.api.workflowservice.v1.StartWorkflowExecutionRequest.decode(
+            seen[0].proto.view_of(),
+            proto.Options.standard(),
+        )?
+        if request.user_metadata is .Some(metadata) {
+            if metadata.summary is .Some(summary) {
+                assert temporalio.common.is_json_payload(summary)
+            } else {
+                assert false
+            }
+            if metadata.details is .Some(details) {
+                assert temporalio.common.is_json_payload(details)
+            } else {
+                assert false
+            }
+        } else {
+            assert false
+        }
+    }
+}
+
+test "start_workflow_reports_memo_serialization_errors" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        // Their test: a memo that cannot be serialized surfaces as `.PayloadConversion` and
+        // the request is never sent.
+        //
+        // DEFERRED (unreachable in this port): their `MemoValues` holds unserialized values
+        // and the failure happens inside `start_workflow`; this port's `MemoField.value` is an
+        // already-encoded payload, so the caller's conversion happens before the call. The
+        // only conversion `start_workflow` performs itself is the static summary / details
+        // encoding, and this port's converter is JSON-only with an identity codec, so it
+        // cannot fail for a `str`. The `.PayloadConversion` arm of `WorkflowStartError` is
+        // therefore unreachable from `start_workflow` here — see the production-gap ledger in
+        // docs/CLONE-MAP.md.
+        //
+        // What IS pinned here is the property that makes their assertion meaningful: the
+        // request is only sent once the metadata has been encoded.
+        let reply = temporal.api.workflowservice.v1.StartWorkflowExecutionResponse.encode(
+            temporal.api.workflowservice.v1.StartWorkflowExecutionResponse { run_id: "run-1" },
+        )
+        let state = clt_script("StartWorkflowExecution", [ScriptStep.Reply { proto: reply }])
+        defer std.sync.Shared.release_mutex(move state)
+
+        let options = WorkflowStartOptions.with_static_summary(
+            WorkflowStartOptions.new("task-queue", "workflow-id"),
+            .Some("workflow summary"),
+        )
+        provide { GrpcCaller.Scripted(state.share()) } {
+            let _ = Client.start_workflow(
+                clt_client(),
+                UntypedWorkflow.new("MyWorkflow"),
+                temporalio.common.RawValue.from_json("initial"),
+                move options,
+            )?
+        }
+        // The metadata encoded, so the request went out.
+        assert clt_calls(state, "StartWorkflowExecution") == 1u64
+    }
+}
+
+test "list_workflows_yields_codec_error_then_ends" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        // Their test: a listing whose memo cannot be decoded yields the conversion error and
+        // then ends. This port's listing returns one page, so the error surfaces from the
+        // page's accessor rather than from a stream item.
+        let execution = temporal.api.workflow.v1.WorkflowExecutionInfo {
+            execution: .Some(temporal.api.common.v1.WorkflowExecution {
+                workflow_id: "wf-0",
+                run_id: "run-0",
+            }),
+            r#type: .Some(temporal.api.common.v1.WorkflowType { name: "wf-type" }),
+            status: temporal.api.enums.v1.WorkflowExecutionStatus.Running,
+            task_queue: "task-queue",
+            history_length: 1,
+            memo: .Some(temporal.api.common.v1.Memo {
+                fields: [temporal.api.common.v1.Memo_FieldsEntry {
+                    key: "memo-key",
+                    // A payload with no encoding: it cannot be decoded.
+                    value: .Some(temporal.api.common.v1.Payload {}),
+                }],
+            }),
+        }
+        let reply = clt_list_reply([execution], [])
+        let state = clt_script("ListWorkflowExecutions", [ScriptStep.Reply { proto: reply }])
+        defer std.sync.Shared.release_mutex(move state)
+
+        provide { GrpcCaller.Scripted(state.share()) } {
+            let page = Client.list_workflow_executions(
+                clt_client(),
+                "",
+                WorkflowListOptions.default(),
+            )?
+            assert page.executions.len() == 1
+            let memo = WorkflowExecution.memo(page.executions[0])
+            assert memo.len() == 1
+            let outcome: std.Result<std.Option<str>, temporalio.common.PayloadConversionError> = try {
+                memo.get("memo-key")?
+            }
+            if outcome is .Err(_) {
+                assert true
+            } else {
+                assert false
+            }
+        }
+    }
+}
+
 test "rpc_options_reach_the_request" {
     provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
         // Their `rpc_options_reach_the_request`: the per-call metadata, the timeout and the

@@ -2287,17 +2287,17 @@ shortcut (3 tests), LA+versioning legs (L0-h), the sticky queues (L0-c), the rep
 
 ## M6 Lane 5 — the client crate's unit tests (2027-01-01, `packages/client`, branch `feat/m6-lane5`)
 
-Shipped: **51 client-crate unit tests** ported by name into four new test files. Oracle:
+Shipped: **55 client-crate unit tests** ported by name into four new test files. Oracle:
 temporalio/sdk-rust `crates/client/src` @ `5aee6c9`, the `#[cfg(test)] mod tests` blocks of
 `retry.rs`, `grpc.rs`, `lib.rs`, `errors.rs` and `workflow_handle.rs`. `blood check` clean,
-`blood lint` 130 (baseline, 0 new), **561 offline** workspace tests pass (was 510). No production
+`blood lint` 130 (baseline, 0 new), **565 offline** workspace tests pass (was 510). No production
 file touched — the lane adds test files only.
 
 | file | their source | tests |
 |---|---|---|
 | `packages/client/client_retry_tests.blood` (new) | `crates/client/src/retry.rs` (`mod tests`) | 9 |
 | `packages/client/client_grpc_tests.blood` (new) | `crates/client/src/grpc.rs` (`mod tests`) | 12 |
-| `packages/client/client_lib_tests.blood` (new) | `crates/client/src/lib.rs` (`mod tests`) — the `start_workflow_interceptor_tests` + `list_workflows_tests` modules | 14 |
+| `packages/client/client_lib_tests.blood` (new) | `crates/client/src/lib.rs` (`mod tests`) — the `start_workflow_interceptor_tests` + `list_workflows_tests` modules | 18 |
 | `packages/client/client_errors_tests.blood` (new) | `crates/client/src/errors.rs` (`mod tests`) — the status → variant attribution | 8 |
 | `packages/client/client_workflow_handle_tests.blood` (new) | `crates/client/src/workflow_handle.rs` (`mod tests`) | 8 |
 
@@ -2311,6 +2311,15 @@ file touched — the lane adds test files only.
   incoming `CallFailure.kind` into the `ForwardError`. The two ports that would assert on the
   kind (`received_request_not_sent_again_when_retries_disabled`,
   `the unsent request is re-sent but the received one is not`) assert the call count instead.
+- 2027-01-01 — **`WorkflowStartError.PayloadConversion` is unreachable from `start_workflow`.**
+  Their `MemoValues` holds unserialized values and `start_workflow` serializes them, so a
+  serialization failure surfaces as `.PayloadConversion` and the request is never sent. This
+  port's `MemoField.value` is an already-encoded payload (the caller's conversion happens
+  before the call), and the only conversion `start_workflow` performs itself is the static
+  summary / details encoding — which cannot fail, because the converter is JSON-only with an
+  identity codec. **Production gap**: the `.PayloadConversion` arm of `WorkflowStartError` has
+  no reachable producer from `start_workflow`; a non-identity codec (deferred with the codec
+  trait-object story) would restore it.
 - 2027-01-01 — **`list_workflows` is page-shaped, not a stream.** Their `list_workflows` returns a
   lazy `Stream` that follows pages and honours a `limit`; this port returns ONE page
   (`WorkflowListPage`) and the caller loops on `next_page_token` (the empty token means
@@ -2335,7 +2344,7 @@ file touched — the lane adds test files only.
   so the call layer supplies the same two predicates out of band as `CallFailureKind`
   (`.Plain` / `.Transport` / `.Unsent`) — the standing `callback_based.blood` divergence.
 
-### Parity — the 51 ported tests (their name → ours)
+### Parity — the 55 ported tests (their name → ours)
 
 | # | their test (module) | ours | status |
 |---|---|---|---|
@@ -2380,6 +2389,10 @@ file touched — the lane adds test files only.
 | 39 | `rpc_options_reach_the_request` (lib.rs) | `client_lib_tests.blood::rpc_options_reach_the_request` | matched (the timeout rides on the request) |
 | 40 | `rpc_options_reach_the_request` (lib.rs) | `client_lib_tests.blood::rpc_options_reach_the_list_request` | matched |
 | 41 | `rpc_options_reach_the_request` (lib.rs) | `client_lib_tests.blood::a per-call retry config reaches_the_list_request` | matched |
+| 41a | `start_workflow_encodes_memo_with_payload_converter_and_codec` (lib.rs) | `client_lib_tests.blood::start_workflow_encodes_memo_with_payload_converter_and_codec` | matched (no codec layer) |
+| 41b | `start_workflow_encodes_user_metadata_with_codec` (lib.rs) | `client_lib_tests.blood::start_workflow_encodes_user_metadata_with_codec` | matched (the `signal_with_start: true` case is DEFERRED — the `SignalWithStartWorkflowExecution` RPC is not ported) |
+| 41c | `start_workflow_reports_memo_serialization_errors` (lib.rs) | `client_lib_tests.blood::start_workflow_reports_memo_serialization_errors` | different (unreachable here — see the production gap below) |
+| 41d | `list_workflows_yields_codec_error_then_ends` (lib.rs) | `client_lib_tests.blood::list_workflows_yields_codec_error_then_ends` | different (the error surfaces from the page's accessor, not from a stream item) |
 | 42 | `WorkflowStartError::from_status` (errors.rs) | `client_errors_tests.blood::the start error attributes an already_exists_status` | matched |
 | 43 | `WorkflowStartError::from_status` (errors.rs) | `client_errors_tests.blood::the start error attributes_any_other_status_to_rpc` | matched |
 | 44 | `WorkflowQueryError::from_status` (errors.rs) | `client_errors_tests.blood::the query error attributes_a_not_found_status` | matched |
@@ -2421,3 +2434,8 @@ file touched — the lane adds test files only.
 | `by_id_requests_carry_resource_id` (async_activity_handle.rs, rstest 2 cases) | `AsyncActivityHandle` + the `RespondActivityTaskCompletedById` / `RespondActivityTaskFailedById` / `RespondActivityTaskCanceledById` RPCs (only `RecordActivityTaskHeartbeatById` is ported) |
 | `result_decodes_failure_attributes_with_codec` / `describe_decodes_failure_attributes_with_codec` / `describe_leaves_references_to_the_accessor_that_reads_them` (activity/activity_handle.rs) | the `PollActivityExecution` / `DescribeActivityExecution` RPCs + the standalone-activity handle + the external-storage reference machinery |
 | `payload_limits_warn_only_vs_error` (grpc.rs) | already ported in `packages/common/payload_limits_tests.blood` |
+| `start_workflow_sends_versioning_override` (lib.rs) | `VersioningOverride` is not on this port's `WorkflowStartOptions` (the versioning-override surface is deferred with the worker-versioning work) |
+| `signal_with_start_workflow_encodes_memo` (lib.rs) | the `SignalWithStartWorkflowExecution` RPC is not ported |
+| the four `signal_with_start_*` interceptor legs (lib.rs) | the `SignalWithStartWorkflowExecution` RPC + the `ClientInterceptor` chain |
+| the five `interceptors_*` / `custom_client_defaults_to_empty_chain` / `payload_conversion_waits_for_next_future_poll` legs (lib.rs) | the `ClientInterceptor` chain (deferred — see the standing interceptor divergence) |
+| the seven `update_with_start_*` legs (lib.rs) | the `ExecuteMultiOperation` RPC + the `WorkflowUpdateWithStartError` type + the multi-operation protos |
