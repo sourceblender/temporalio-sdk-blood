@@ -161,6 +161,70 @@ jobs:
             exit 1
           fi
 
+  # The README drift gate. The README's Status table carries five numbers that
+  # every landing invalidates: the offline/live test counts, the WorkflowService
+  # RPC count, and the state-machine table + coverage-row counts. Three lanes
+  # hand-refreshed it and the gatekeeper corrected it twice — once for an
+  # off-by-one from a loose `rg` pattern, once for a half-updated block. Every
+  # refresh was a human diffing numbers against a tool they had to remember to
+  # run with the right flags; the drift was a CLASS, and the class was
+  # unguarded.
+  #
+  # `tools/status.sh --check` measures the tree and fails when README.md's
+  # Status block disagrees. Its own numbers come from commands that cannot
+  # over- or under-count (the test runner's own JSON tally; RPC DECLARATIONS;
+  # the coverage-row pattern ANCHORED to a call site so it cannot match the
+  # `pub fn covered_transition` definition).
+  #
+  # A separate job, not a step in `test`: the `test` matrix is [ubuntu, macos],
+  # so the gate would measure the tree twice, and this job needs its OWN
+  # required check name so a README that drifted reports as `status` failing
+  # rather than as a confusing `test` failure.
+  #
+  # The live row: this job has NO dev server, so the live numbers are DERIVED
+  # (see tools/status.sh) and the block says so. The derivation is exact — the
+  # skip set is measured against a dead address, and passed = declared - skipped
+  # — and the `live-client` job re-measures the same row against a real server.
+  # The gate compares the TABLE, so a README whose live row was measured on a
+  # laptop with a dev server still passes here.
+  #
+  # Cost: ~40s for the offline run plus ~40s for the dead-address skip-set run.
+  # It is deliberately NOT part of the `test` matrix, so it costs one job, not
+  # two.
+  status:
+    name: status (README Status block)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+
+      - name: Install the pinned Blood toolchain
+        run: tools/ci-setup.sh blood
+
+      - name: Fetch locked dependencies
+        run: blood pkg fetch
+
+      # The gate measures the tree and compares it against README.md's block.
+      # `tools/status.sh` uses ripgrep when it is present and falls back to
+      # grep's BRE otherwise, with the same patterns and the same counts, so
+      # this step needs no extra toolchain.
+      - name: The Status block must match the measurement
+        shell: bash
+        run: |
+          set -euo pipefail
+          sh tools/status.sh --check
+
+      # A gate that has never been seen red is not a gate. The self-test breaks
+      # ONE number at a time in a scratch copy of the README and asserts that
+      # the check rejects each of them — the same standard the build gate held
+      # itself to. It reuses the measurement above, so it costs no extra runs.
+      - name: The Status check must reject a wrong number
+        shell: bash
+        run: sh tools/status.sh --self-test
+
   codegen-reproducible:
     name: codegen-reproducible
     runs-on: ubuntu-latest
@@ -284,6 +348,20 @@ jobs:
             echo "::warning title=Some live tests were skipped::${skips} live test(s) skipped — reasons are in the transcript above (the sdk-rust interop ones need TEMPORAL_RUST_WORKER=1)."
           fi
           echo "live: ${passed} test(s) passed, ${skips:-0} skipped"
+
+      # The live row of README.md's Status table, MEASURED rather than derived.
+      # The `status` job has no dev server, so it derives the live numbers from
+      # the skip set; this job has one, so it measures them. Running
+      # `tools/status.sh --check` here proves the derivation is exact: the
+      # README's live row must agree with the live suite that just ran.
+      #
+      # It also re-marks the block as `measured`, so a README whose live row
+      # was measured is distinguishable from one that was derived.
+      - name: The README's live row must match the live suite that just ran
+        shell: bash
+        run: |
+          set -euo pipefail
+          sh tools/status.sh --check --live
 
       - name: Dump the dev server log
         if: failure()
