@@ -4595,19 +4595,37 @@ memo + retry policy + search attributes inherit).
 
 ### The options.rs legs (10 of 11 by name)
 
-| # | their test (`workflow_context/options.rs`) | ours | notes |
-|---|---|---|---|
-| 1 | `activity_cancellation_default_preserves_sdk_behavior` | same name | — |
-| 2 | `child_workflow_cancellation_defaults_to_wait_for_completion` | same name | + the seq/id/type command assertions |
-| 3 | `other_policy_defaults_preserve_sdk_behavior` | same name | — |
-| 4 | `continue_as_new_options_maps_backoff_start_interval_to_request` | same name | + the versioning-intent mapping |
-| 5 | `activity_options_with_start_to_close_timeout_wrapper_supports_builder_chaining` | same name | the builder's chaining is the struct spread (`..base`) |
-| 6 | `activity_options_with_schedule_to_close_timeout_wrapper_supports_builder_chaining` | same name | — |
-| 7 | `activity_options_both_close_timeouts_map_to_command` | same name | — |
-| 8 | `local_activity_arguments_marker_option_maps_to_command` | same name | + the 100s `schedule_to_close` normalization their `into_command` runs |
-| 9 | `child_workflow_run_timeout_uses_run_timeout_field` | same name | — |
-| 10 | `child_workflow_run_timeout_none_when_unset` | same name | + the `Unspecified` → `AllowDuplicate` mapping (their match INSIDE `into_command`) |
-| 11 | `child_versioning_overrides_map_to_command` | **DEFERRED** | experimental — no `WorkerDeploymentVersion` analogue (the standing deferral) |
+| # | their test (`workflow_context/options.rs`) | ours | notes | status |
+|---|---|---|---|---|
+| 1 | `activity_cancellation_default_preserves_sdk_behavior` | same name | — | matched |
+| 2 | `child_workflow_cancellation_defaults_to_wait_for_completion` | same name | + the seq/id/type command assertions | matched |
+| 3 | `other_policy_defaults_preserve_sdk_behavior` | same name | — | matched |
+| 4 | `continue_as_new_options_maps_backoff_start_interval_to_request` | same name | + the versioning-intent mapping | matched |
+| 5 | `activity_options_with_start_to_close_timeout_wrapper_supports_builder_chaining` | same name | the builder's chaining is the struct spread (`..base`) | matched |
+| 6 | `activity_options_with_schedule_to_close_timeout_wrapper_supports_builder_chaining` | same name | — | matched |
+| 7 | `activity_options_both_close_timeouts_map_to_command` | same name | — | matched |
+| 8 | `local_activity_arguments_marker_option_maps_to_command` | same name | + the 100s `schedule_to_close` normalization their `into_command` runs | matched |
+| 9 | `child_workflow_run_timeout_uses_run_timeout_field` | same name | — | matched |
+| 10 | `child_workflow_run_timeout_none_when_unset` | same name | + the `Unspecified` → `AllowDuplicate` mapping (their match INSIDE `into_command`) | matched |
+| 11 | `child_versioning_overrides_map_to_command` | **DEFERRED** | experimental — no `WorkerDeploymentVersion` analogue (the standing deferral) | deferred |
+
+> **2027-01-02 (the M3 marking lane) — the status column, and why these verdicts.**
+> The 11 rows of this table were UNMARKED: the last cell was prose (the `notes` column), not a
+> verdict. The verdicts above rest on the TREE, not on inference:
+>
+> - **rows 1–10 — `matched`.** Each is a port **BY NAME**: `packages/sdk/command_surface_tests.blood`
+>   declares `test "<their name>"` for all ten (lines 43, 48, 63, 70, 89, 112, 134, 164, 188, 219),
+>   and each declaration's doc comment names the upstream leg it ports. The upstream names are
+>   `crates/workflow/src/workflow_context/options.rs` @ 5aee6c9 — the same names, so the
+>   "same name" cell is literally true for these ten.
+> - **row 11 — `deferred`.** The tree has NO declaration for `child_versioning_overrides_map_to_command`
+>   (the file's own header says so: "10 legs ported BY NAME; `child_versioning_overrides_map_to_command`
+>   is deferred"), and this section's "Deferred-with-reason" list names it explicitly
+>   ("experimental — the `WorkerDeploymentVersion` type has no analogue (the standing deferral)").
+>   The row's own cell already said **DEFERRED**; the column now says it in the parser's vocabulary.
+>
+> The table's heading ("10 of 11 by name") agrees with the tree: ten `same name` rows, one
+> deferred row. Nothing here is inferred.
 
 ### The child-workflow legs
 
