@@ -7,7 +7,7 @@ follow theirs; see AGENTS.md.
 | Crate (rust) | LOC | Blood crate | Plan |
 |---|---|---|---|
 | `temporalio-protos` | 103 .proto (25.1k) + 3.5k hand glue | `packages/protos` | **Decided 2026-12-31: codegen via `proto.gen`/`bproto --grpc`, not a port.** Generated code checked in. ~1.2k LOC hand glue (`sdk_helpers`, proto-JSON). Phase 1 moved WKT bridges, `TaskToken`, and payload-key constants into `packages/common`. Blockers + workarounds in docs/protos-grpc-evaluation.md. |
-| `temporalio-common` | 10,975 | `packages/common` | Mostly re-exports from `common-wasm` (below). Telemetry → `std.Log`+`metrics` (~80 shim). envconfig/external_storage/payload_limits deferred. |
+| `temporalio-common` | 10,975 | `packages/common` | Mostly re-exports from `common-wasm` (below). Telemetry → `std.Log`+`metrics` (~80 shim). external_storage/payload_limits deferred. envconfig landed 2027-01-01 in `packages/client` (this lane owns client only). |
 | `temporalio-common-wasm` | 9,006 | → `packages/common` | **Promoted 2026-12-31 from "deferred" — Phase 1 dependency**: `RetryPolicy` (wire type, ~120 LOC — `schedule` does NOT replace it), `data_converters` (JSON-only converter ~250), `error`/failure decode (~200). |
 | `temporalio-client` | 26,561 | `packages/client` | **Port first (Phase 1, ~3.1k LOC + ~900 tests).** `grpc.rs` (2.5k of proxied RPCs) replaced by `grpc`+codegen; port Connection/retry-on-`schedule`/WorkflowHandle subset. Full classification in docs/client-evaluation.md. |
 | `temporalio-sdk-core` | 110k raw / **~33.6k prod** | `packages/core` | The engine; ~14k LOC to write fully, ~5.5k for hello-world slice. Sequencing per docs/core-evaluation.md §4. |
@@ -82,6 +82,9 @@ follow theirs; see AGENTS.md.
   erasure story; header injection maps to plain `grpc.CallOptions.with_metadata`.
 - 2026-12-31 — `envconfig` deferred; Phase 1 reads `TEMPORAL_ADDRESS`/`TEMPORAL_NAMESPACE` via
   `std.sys.Env`.
+- 2027-01-01 — `envconfig` landed (`packages/client/envconfig.blood`). The Phase-1 example still
+  hand-rolls those two variables; `ClientOptions.load_from_config` is the replacement. See
+  §"envconfig".
 - 2026-12-31 — gRPC retry/interceptor/reconnect/envelope-limit policy lives in `temporalio.client`
   (on `schedule`), not in the `grpc` package — `grpc` has no retry/reconnect (sticky
   `Channel.failure()` → retry loop must open a new Channel).
@@ -2835,7 +2838,7 @@ file touched — the lane adds test files only.
 | the three `proxy.rs` tests | `HttpConnectProxyOptions` + the CONNECT proxy transport — the HTTP-connect-proxy subsystem is not ported |
 | the three `replaceable.rs` tests | `SharedReplaceableClient` (their `Cow`-returning, generation-counting client wrapper) — not ported |
 | `plugins_follow_target_lifecycles` (plugins.rs) | the `ClientPlugin` trait + `apply_connection_plugins` / `apply_client_plugins` — not ported |
-| the ~19 `envconfig.rs` tests | the `envconfig` subsystem (config-file / TOML profile loading) — deferred since Phase 1 |
+| the ~19 `envconfig.rs` tests | **closed 2027-01-01** — see §"envconfig" |
 | the ~21 `worker.rs` tests | `ClientWorkerSet` / `NamespaceDescriptionSource` / the slot-reservation registry — the client-side worker registry is not ported |
 | the ~43 `schedules.rs` tests | the `DescribeSchedule` / `UpdateSchedule` / `DeleteSchedule` / `PatchSchedule` / `ListSchedules` RPCs + the schedule handle — none of the five schedule RPCs is ported |
 | `by_id_requests_carry_resource_id` (async_activity_handle.rs, rstest 2 cases) | `AsyncActivityHandle` + the `RespondActivityTaskCompletedById` / `RespondActivityTaskFailedById` / `RespondActivityTaskCanceledById` RPCs (only `RecordActivityTaskHeartbeatById` is ported) |
@@ -2964,7 +2967,7 @@ lane adds test files only.
 | the three `proxy.rs` tests | the HTTP-connect-proxy subsystem — unchanged from Lane 5's ledger |
 | the three `replaceable.rs` tests | `SharedReplaceableClient` — unchanged from Lane 5's ledger |
 | `plugins_follow_target_lifecycles` (plugins.rs) | the `ClientPlugin` trait — unchanged from Lane 5's ledger |
-| the ~19 `envconfig.rs` tests | the `envconfig` subsystem — unchanged from Lane 5's ledger |
+| the ~19 `envconfig.rs` tests | **closed 2027-01-01** — see §"envconfig" |
 | the ~21 `worker.rs` tests | `ClientWorkerSet` / `NamespaceDescriptionSource` / the slot-reservation registry — unchanged from Lane 5's ledger |
 | the ~43 `schedules.rs` tests | the schedule handle + the `ScheduleDescription` / `ScheduleSummary` types (24 schedule types are absent; the five schedule RPCs have no client wrapper) — unchanged from Lane 5's ledger |
 | `result_decodes_failure_attributes_with_codec` / `describe_decodes_failure_attributes_with_codec` / `describe_leaves_references_to_the_accessor_that_reads_them` (activity/activity_handle.rs) | the `PollActivityExecution` / `DescribeActivityExecution` RPCs + the standalone-activity handle — unchanged from Lane 5's ledger |
@@ -4512,6 +4515,193 @@ memo → replay/notified rule → callback → `SetPatchMarker` order) + the `No
   are the child-workflow cancellation path's ingredients (the parent cancellation cascades).
 - **The completion-arm ordering** — the child-workflow completion commands follow the same
   ride-then-recorded-then-completion shape.
+
+## M6 Lane 8 stage 3 — the command surface: child workflows, signal/cancel-external, continue-as-new (2027-01-01, branch `feat/m6-lane8-command-surface`)
+
+The lang command surface lands: child workflows (start + the two resolve jobs → outcome to the
+waiting fn, child signal/cancel handles), outbound `signal_workflow` + `cancel_external`, and the
+core ContinueAsNew machine. Core side: `continue_as_new_machine.blood` is NEW (270 lines) +
+`machines.blood` (+29/-4: the `Machines::ContinueAsNew` variant, its 5 dispatch arms,
+`CONTINUE_AS_NEW_TRANSITIONS`) + `workflow_machines.blood` (+119/-2: the `handle_driven_results`
+arm, `wm_augment_continue_as_new`, `wm_current_search_attributes`, `memo_to_lang_entries`).
+SDK side: `workflows.blood` (+1326/-3), `error.blood` (+5: the `WorkflowYield.ContinueAsNew`
+variant), `worker.blood` (+3: the namespace stamp), `command_surface_tests.blood` is NEW (1105
+lines — 26 legs: 25 offline + 1 live). Suite: **879 passed / 0 failed / 43 skipped** offline
+(849 baseline + 30 new; the 43rd skip is the live leg, green under `TEMPORAL_LIVE=1`); lint holds
+the **130** baseline (0 NEW).
+
+Grok's `feat/worker-heartbeat` worktree stayed clean vs main through the run — the only
+`packages/core` production edits are the ContinueAsNew machine file + the five dispatch-arm
+sites in `machines.blood` / `workflow_machines.blood` (the standing rule's exception).
+
+| file | their source |
+|---|---|
+| `packages/core/continue_as_new_machine.blood` | `crates/sdk-core/src/worker/workflow/machines/continue_as_new_workflow_state_machine.rs` + `crates/protos/src/protos/mod.rs`'s `continue_as_new_cmd_to_api` @ 5aee6c9 |
+| `packages/core/machines.blood`, `workflow_machines.blood` | the `Machines` enum arm, `was_cancelled_before_sent_to_server` (their `_ => false`), the `handle_driven_results` ContinueAsNew arm (~1646), `augment_continue_as_new_with_current_values` (~1884), `DrivenWorkflow::get_current_search_attributes` |
+| `packages/sdk/workflows.blood` | `crates/workflow/src/workflow_context.rs` (the child + external + continue-as-new paths, `StartedChildWorkflow`, the resolve-job unblockers) + `crates/workflow/src/workflow_context/options.rs` |
+| `packages/sdk/command_surface_tests.blood` | the legs below |
+
+### The ContinueAsNew decision — the core machine LANDS
+
+Their `continue_as_new_workflow_state_machine.rs` ports whole: `Created` is a UNIT (no attribs
+payload — the lang attributes ride the CONSTRUCTOR's command, not the machine's state), `Schedule`
+produces NO command (their `on_schedule` returns `TransitionResult::default()`), the server command
+comes from `continue_as_new_cmd_to_api(attribs, use_compat)`; 3 states / 3 events / 3 transitions
+(`Schedule` → self-loop on the command echo → `WorkflowExecutionContinuedAsNew` → Recorded);
+`adapt_response` → `[]`; final = Recorded. The hand-rolled `fsm!` divergence follows
+`cancel_workflow_machine.blood`'s shape (CLONE-MAP §5) with `()` as the empty command slot.
+
+Their arm in `handle_driven_results` ports in order: **augment FIRST**
+(`wm_augment_continue_as_new` — the memo + retry policy from the started info, the search
+attributes from the CURRENT view), then `determine_use_compatible_flag`, then `continue_as_new` +
+`add_terminal_command`.
+
+Proof (3 core legs, `machines_tests.blood` + `workflow_machines_tests.blood`):
+`continue_as_new_workflow_machine_transition_coverage` (the 3/3/3 table — mirroring
+`complete_workflow_machine_transition_coverage` + the `can_apply` helper),
+`continue_as_new_constructor_builds_the_machine_and_command` (the constructor's machine state +
+the command attributes), `continue_as_new_machine_handle_command_and_event` (the `TryFrom`
+conversions), `workflow_machines_continue_as_new_terminal_command` (the terminal command ships +
+the run finishes), `workflow_machines_continue_as_new_augments_from_started_info` (the augment —
+memo + retry policy + search attributes inherit).
+
+### The options.rs legs (10 of 11 by name)
+
+| # | their test (`workflow_context/options.rs`) | ours | notes |
+|---|---|---|---|
+| 1 | `activity_cancellation_default_preserves_sdk_behavior` | same name | — |
+| 2 | `child_workflow_cancellation_defaults_to_wait_for_completion` | same name | + the seq/id/type command assertions |
+| 3 | `other_policy_defaults_preserve_sdk_behavior` | same name | — |
+| 4 | `continue_as_new_options_maps_backoff_start_interval_to_request` | same name | + the versioning-intent mapping |
+| 5 | `activity_options_with_start_to_close_timeout_wrapper_supports_builder_chaining` | same name | the builder's chaining is the struct spread (`..base`) |
+| 6 | `activity_options_with_schedule_to_close_timeout_wrapper_supports_builder_chaining` | same name | — |
+| 7 | `activity_options_both_close_timeouts_map_to_command` | same name | — |
+| 8 | `local_activity_arguments_marker_option_maps_to_command` | same name | + the 100s `schedule_to_close` normalization their `into_command` runs |
+| 9 | `child_workflow_run_timeout_uses_run_timeout_field` | same name | — |
+| 10 | `child_workflow_run_timeout_none_when_unset` | same name | + the `Unspecified` → `AllowDuplicate` mapping (their match INSIDE `into_command`) |
+| 11 | `child_versioning_overrides_map_to_command` | **DEFERRED** | experimental — no `WorkerDeploymentVersion` analogue (the standing deferral) |
+
+### The child-workflow legs
+
+| # | their test | ours | notes |
+|---|---|---|---|
+| 12 | `workflow_context.rs::child_start_failure_preserves_server_cause` | same name | the 4-cause loop (999 → `Unknown` passthrough); the api-i32 → lang mapping is core's `child_start_fail_cause_to_lang` (M5b-1), so the ctx-level leg loops the LANG causes |
+| 13 | the unblocked start future (`start_child_workflow` + `unblock(WorkflowStart(Succeeded))`) | `a recorded child start resolution hands the started handle back` | no command on the resolution path; `Cancelled` start → `a cancelled child start resolution fails the call` |
+| 14 | `StartedChildWorkflow::result()` | `await_child_result decodes the child's result` | completed / failed / cancelled / unresolved — 4 legs in one test |
+| 15 | `StartedChildWorkflow::cancel` (first-reason-wins — their `custom_token_cancels_command_backed_operations` asserts exactly one cancel with the first reason) | `cancel_child keeps the first reason` | the dedupe list seeds from the run state, rides back through `WorkflowFinish.cancelled_children` |
+| 16 | `child_workflows.rs::cancel_child_after_cancel_external_uses_correct_seq` | same name | the seq counters are INDEPENDENT per family (cancel-external seq 1 → child seq stays 1) |
+| 17 | `random_is_deterministic_for_supported_numeric_types`'s `uuid4` assertion | `a default child workflow id is deterministic per seed` | two runs, same seed → same v4-shaped id (8-4-4-4-12); the draw precedes the resolution check (replay re-derives) |
+| 18 | `custom_token_cancels_command_backed_operations` (the child + signal legs — the timer/activity/local-activity legs are stages 1-2) | `an already-cancelled token cancels the child and signal commands at once` | the dated PULL divergence below; the cancel rides the same completion WITH the token's reason |
+
+### The signal / cancel-external legs
+
+| # | their test | ours | notes |
+|---|---|---|---|
+| 19 | `signal_workflow`'s target mapping (`SignalWorkflowTarget`) | `signal_workflow maps child and external targets to commands` | `Child` → `ChildWorkflowId`; `External` → `WorkflowExecution(NamespacedWorkflowExecution)`; `run_id.unwrap_or_default()` |
+| 20 | `ExternalWorkflowHandle` (`external_workflow` + `signal` / `cancel`) | `an external workflow handle signals and cancels its target` | the handle carries the worker's namespace; the cancel counter is independent of the signal counter |
+| 21 | the `register_unblocker(SignalExternal / RequestCancelExternal)` replay re-execution | `recorded signal and cancel-external resolutions answer the calls` | ok + failed legs for both families |
+| 22 | `cancelled_operations`' `CancellableID::SignalExternalWorkflow` idempotency | `cancel_signal_workflow is idempotent` | the second call is a no-op |
+
+### The continue-as-new legs (sdk side)
+
+| # | their test | ours | notes |
+|---|---|---|---|
+| 23 | `WorkflowContext::continue_as_new` (the `WorkflowTermination::continue_as_new` leg) | `continue_as_new builds the continuation attributes` | the default inherits the run's type; the overrides win |
+| 24 | the runner's terminal-command arm | `the runner emits a terminal continue-as-new command` | `drive_activation_for`'s `.Err(.ContinueAsNew)` leg — finished + the command rides the completion |
+
+### Fake-sdk + live
+
+| # | their test | ours | notes |
+|---|---|---|---|
+| 25 | `child_workflows.rs::single_child_workflow` (the canned core leg) | `fake-sdk: a parent starts a child and gets its result` | the child lifecycle INLINE in the parent's history (their canned shape — including the preamble's second full task; without it both resolves bundle into one activation); the start command must carry the started event's wf id + type (the child machine's determinism check); the completion's RESULT payload is built inline (their `add_child_wf_completed` carries none). 3 activations, all replaying; the run finishing at (3) ends the drive |
+| 26 | the stage-3 live requirement | `live: a parent workflow starts a child and proves the chain` | `ParentWf` starts `ChildWf` + awaits the result; `run_until_completions(2)`; `get_result(parent)` == `"parent saw child says hi"` — the chain proven end-to-end on the dev server |
+
+### Divergences
+
+- 2027-01-01 — **continue-as-new is a YIELD.** Their `continue_as_new` always returns
+  `Err(WorkflowTermination::continue_as_new)`; the port folds the termination into
+  `WorkflowYield.ContinueAsNew { attributes }` and `drive_activation_for`'s arm emits the terminal
+  `ContinueAsNewWorkflowExecution` command + `finished: true`. The handler surfaces
+  (signals/queries/updates validators) carry the exhaustiveness arm.
+- 2027-01-01 — **an ALREADY-CANCELLED token reads as an immediate cancel (the stage-2c PULL
+  divergence's child/signal legs).** Their token PUSHES the cancel through the registered
+  unblocker when it fires; the port reads the token at start/signal time — a cancelled token emits
+  the `CancelChildWorkflowExecution` / `CancelSignalWorkflow` command on the SAME completion,
+  carrying the token's reason (`custom_token_cancels_command_backed_operations`'
+  `child_cancellations[0].reason == "group cancelled"` — the pull chain's first cancelled cell's
+  reason; the root-cancellation leg reads `ctx.cancel_reason`). The start-failure error shape
+  follows: `ChildWorkflowStartError { Pending, StartFailed, Cancelled }` — `Pending` folds their
+  unresolved future into the house yield convention.
+- 2027-01-01 — **the child result with no payload records an empty payload**
+  (`Completed { encoding: "", data: [] }`) — the decode then fails like any type mismatch. Their
+  `Completed(Success { result: None })` has the same shape.
+- 2027-01-01 — **the uuid4 draw is two `u64`s** (`std.rand` — the stage-1 algorithm divergence's
+  seed is the run's `randomness_seed`, so the id is replay-deterministic). The hyphenated
+  8-4-4-4-12 shape is asserted by the determinism leg.
+- 2027-01-01 — **`ActivityOptions.into_command` leaves an EMPTY task queue** (their
+  `unwrap_or_default`); the port's `execute_activity` fills the parent's task queue instead (the
+  server rejects an empty queue name), so the options leg asserts the timeout + cancellation
+  mapping only.
+- 2027-01-01 — **the cancel dedupe lists are full write-backs** (mirroring stage 2d's
+  `cancelled_timers`): the ctx lists seed from the run state, the execution appends,
+  `WorkflowFinish.cancelled_children` / `.cancelled_signals` carry back, and
+  `drive_activation_for` merges with dedupe. `cancel_child` is first-reason-wins;
+  `cancel_signal_workflow(seq)` is idempotent.
+- 2027-01-01 — **the namespace stamps at the worker boundary.** The activation carries no
+  namespace: `handle_workflow` stamps `WorkflowRunState.r#namespace` from
+  `core.config.r#namespace`; `workflow_context_from` copies it to `ctx.r#namespace`; the
+  `ExternalWorkflowHandle` carries it.
+- 2027-01-01 — **`default()` companion fns instead of `Default`.** Blood has no trait `Default`
+  for user enums; each defaulted enum carries `X.default()` (ActivityCancellationType →
+  TryCancel, ChildWorkflowCancellationType → WaitCancellationCompleted, ParentClosePolicy →
+  Unspecified, WorkflowIdReusePolicy → Unspecified, VersioningIntent → Unspecified) plus
+  `ChildWorkflowOptions.default()` / `ContinueAsNewOptions.default()` / `LocalActivityOptions.default()`.
+
+### Deferred-with-reason
+
+- **`child_versioning_overrides_map_to_command`** (options.rs leg 11): experimental — the
+  `WorkerDeploymentVersion` type has no analogue (the standing deferral).
+- **`ChildWorkflowOptions.search_attributes` / `priority` / `versioning_override` /
+  `event_groups`**: no oracle leg reads them; the versioning override rides the standing
+  deferral.
+- **`ContinueAsNewOptions.memo` / `search_attributes` / `initial_versioning_behavior` /
+  `event_groups`**: the core's augment covers the memo + retry policy + search-attribute
+  inheritance from the started info; the options legs don't.
+- **`SignalWorkflowOptions.summary`** + the `event_groups` fields everywhere: no oracle leg reads
+  them.
+- **`LocalActivityOptions` beyond the marker option** (`attempt`, `original_schedule_time`,
+  `timer_backoff_threshold`, `summary`, the timeouts beyond `schedule_to_close_timeout`): the lang
+  `execute_local_activity` surface is a later stage; the OPTIONS mapping lands now so the command
+  mapping is honest.
+- **`ActivityOptions.cancellation_token` / `summary` / `priority` / `event_groups`**: no oracle
+  leg reads them (the token's timer/activity legs are stages 1-2).
+- **`child_and_nexus_tokens_remain_active_after_start`** (their experimental mod): rides stage 6's
+  nexus surface.
+- **The outbound workflow interceptors** (stage 5's handoff): the command surface is the surface
+  they wrap — still stage 5.
+
+### The apply_jobs skip list after this stage
+
+`ResolveChildWorkflowExecutionStart`, `ResolveChildWorkflowExecution`,
+`ResolveSignalExternalWorkflow`, `ResolveRequestCancelExternalWorkflow` are all dispatched. The
+remaining skipped job kinds: **the NEXUS resolves (`ResolveNexusOperationStart` /
+`ResolveNexusOperation`) — they stay until stage 6** (the nexus context side).
+
+### Stage 6/7 handoff notes
+
+- **Stage 6 (nexus + event groups)** inherits: the external-handle pattern for nexus operations
+  (the handle carries the namespace — `nexus_operation` targets follow the same shape); the
+  resolve-job → named-handler → outcome pattern (`apply_jobs`' four stage-3 arms are the
+  templates for the two nexus resolves); the PULL token model (a nexus operation's
+  `cancellation_token` reads the same chain); the deferred options surface (`versioning_override`
+  + `WorkerDeploymentVersion` — the nexus options ride together).
+- **Stage 7 (the `packages/workflow` migration)** moves: the whole `WorkflowContext` + the
+  stage-3 records (`ChildWorkflowRef`, `StartedChildWorkflow`, `ResolvedChildStart`,
+  `ChildStartStatus`, `ResolvedChild`, `ChildResultOutcome`, `ResolvedSignalExternal`,
+  `ResolvedCancelExternal`, `SignalWorkflowTarget`, `ExternalWorkflowHandle`) + the three error
+  enums + the options types — all in `packages/sdk/workflows.blood` (+ the new
+  `command_surface_tests.blood` follows the types). The `WorkflowYield.ContinueAsNew` variant
+  (`error.blood`) rides the executor side, not the context.
 ## Proto status-details closure (2027-01-01, `packages/protos` + `packages/client`, branch `feat/proto-status-details`)
 
 `google/rpc/status.proto` and `temporal/api/errordetails/v1/message.proto` were already vendored
@@ -4656,6 +4846,91 @@ core `Worker` is configuration. There is no multi-worker-per-client map.
 Deferred with the multi-worker set: the ~21 `worker.rs` tests that need a second worker,
 heartbeat callbacks, or `NamespaceDescriptionSource`; shuffle order; SDK auto-registration.
 
+## envconfig (2027-01-01, `packages/client`, branch `feat/envconfig`)
+
+Shipped: the profile loader and the `ClientOptions::load_from_config` conversion.
+Oracle: temporalio/sdk-rust `crates/common/src/envconfig.rs` + `crates/client/src/envconfig.rs`
+@ `5aee6c9`. `blood check` clean, `blood lint` 3 (baseline, 0 new), **910 passed / 44 skipped /
+0 failed** (was 873 passed on `b6bb293`; +37). Examples were not switched.
+
+| file | their source |
+|---|---|
+| `packages/client/envconfig.blood` | `crates/common/src/envconfig.rs` (loader) + `crates/client/src/envconfig.rs` (conversion) |
+| `packages/client/envconfig_tests.blood` | their client `mod tests` (13 names; rstest cases unrolled) + their common `mod tests` (24 names) |
+| `packages/client/connection.blood` | additive `TlsOptions` / `ClientTlsOptions` / `ConnectionOptions.tls_options` (carried, not applied) |
+
+### Substrate mapping
+
+| theirs | ours |
+|---|---|
+| `temporalio_common::envconfig` + client re-exports | `temporalio.client` (this lane owns `packages/client` only; a later split can move the loader) |
+| `std::env` / `HashMap` override | `std.sys.Env` when the override map is `.None`; the map otherwise. Tests use `Env.Fixed` or the map |
+| `std::fs` | `std.sys.Fs` |
+| `dirs::config_dir()` | macOS: `$HOME/Library/Application Support` (their `dirs` path). Linux/Windows: `std.sys.config_dir` (XDG / APPDATA), which is what `dirs` uses there |
+| `toml` crate + serde deny-unknown | `toml.parse` + a key walk. Strict errors include the unknown key name |
+| `ClientConfigExtension` (`experimental`, trait object → `ErasedClientPlugin`) | not ported. `ext` tables are carried as `Map<str, toml.Value>`. Plugin registration stays deferred with `ClientPlugin` |
+| `ClientOptions::load_from_config` → `Client::connect` | returns `(ConnectionOptions, ClientOptions)`. Caller passes the first to `Transport.Live` and the second to `Client.connect_live`. `connect_live`'s signature is unchanged |
+
+### Inert fields (POLISH #8 — parsed and carried, not read by `connect` / `Transport.Live` / channel open)
+
+- `ConnectionOptions.tls_options.server_root_ca_cert`
+- `ConnectionOptions.tls_options.domain` (SNI / `server_name`)
+- `ConnectionOptions.tls_options.client_tls_options.client_cert`
+- `ConnectionOptions.tls_options.client_tls_options.client_private_key`
+- `ClientConfigTLS.disable_host_verification` — not copied onto `TlsOptions`. Their `build_tls_options` drops it too
+- `ClientConfigCodec.endpoint` / `.auth` — on the profile only. Their `TryFrom` ignores `codec` the same way
+
+Live: the target string (a missing scheme becomes `https` when TLS will be enabled, else `http`),
+`api_key` (already the authorization header), `grpc_meta` → `headers`, and the namespace.
+
+### Env race
+
+`blood test` workers are parallel (`BLOOD_JOBS`, default from RAM). Process-global set/unset
+would race. This slice never mutates the process env: overrides are a `Map`, and the
+system-env leg provides `std.sys.Env.Fixed`. No race observed.
+
+### File fixtures
+
+Their tests write `temporal.toml` / certs with `tempfile::TempDir`. Ours use
+`std.test.TempDir` (real `std.sys.Fs` under `Host`), not the walk-up reader — these tests
+create files, they do not search for a vendored one.
+
+### Parity — client `mod tests` (the ~19 block; 13 names, rstest cases inside the name)
+
+| their test | ours | status |
+|---|---|---|
+| `address_parsing` (5 cases) | `address_parsing` | matched |
+| `invalid_address_errors` | same | matched |
+| `empty_profile_defaults` | same | different (their `headers: Option` is our empty `Vec`; tls/api_key `None` matched) |
+| `namespace_override` | same | matched |
+| `grpc_metadata_passthrough` | same | matched |
+| `api_key_populates_field` | same | matched |
+| `tls_enablement` (7 cases) | same | matched (on the carried field; connect does not apply it) |
+| `data_source_certs` | same | matched (carried bytes) |
+| `path_source_certs` | same | matched |
+| `server_ca_cert` | same | matched (carried) |
+| `server_name_sni` | same | matched (carried `domain`) |
+| `partial_tls_errors` (2 cases) | same | matched |
+| `load_from_config_from_toml` | same | matched |
+
+The common `mod tests` (24, including `test_load_client_config_profile_with_env_overrides`,
+the path/data conflict texts, strict unknown keys, and `test_profile_not_found`) are ported
+under the same names. `test_load_client_config_profile_from_system_env` is the `Env.Fixed`
+leg, not their cargo subprocess. The experimental `extensions` submodule (plugin trait
+objects) is not ported.
+
+### Divergences
+
+- 2027-01-01 — **loader lives in `temporalio.client`, not `temporalio.common`.** Ownership of
+  this lane is `packages/client`. Upstream's client module already re-exports the types callers
+  use. A later common split can move the file without changing names.
+- 2027-01-01 — **`namespace` field is `r#namespace`.** `namespace` is a keyword (same escape as
+  `ClientOptions` and the protos). TOML key stays `namespace`.
+- 2027-01-01 — **`load_from_config_with_env` is public.** Theirs is a private test seam. Sibling
+  test files cannot see a file-private item, and callers need the map injection.
+- 2027-01-01 — **no `ClientConfigExtension`.** Experimental, and it returns `ErasedClientPlugin`,
+  which this port does not have. `ext` tables are still parsed and left untouched by env overrides.
+- 2027-01-01 — **TLS material is inert** (list above). The scheme written into `target` is not.
 ## The deferred-ledger harvest — the module-level stragglers (2027-01-01, `packages/core`, branch `feat/m3-hard-harvest`)
 
 The ledgers name the legs a lane had a USE for. The module-level stragglers — the legs in the

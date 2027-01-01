@@ -532,6 +532,109 @@ pub fn wm_get_started_info(wfm: view WorkflowMachines) -> std.Option<WorkflowSta
     wfm.drive_me.started_attrs.clone()
 }
 
+/// Their `augment_continue_as_new_with_current_values` — a lang `ContinueAsNewWorkflowExecution`
+/// with the memo + retry policy inherited from the run's started info (when the command left
+/// them unset) and the search attributes from the run's CURRENT view (their
+/// `get_current_search_attributes`: the started attrs extended by the upsert modifications).
+/// M6 Lane 8 stage 3.
+pub fn wm_augment_continue_as_new(
+    wfm: view WorkflowMachines,
+    move in_attrs: coresdk.workflow_commands.ContinueAsNewWorkflowExecution,
+) -> coresdk.workflow_commands.ContinueAsNewWorkflowExecution {
+    let attrs = move in_attrs
+    let started = wm_get_started_info(wfm)
+    if started is .Some(si) {
+        // Their `if attrs.memo.is_empty() { attrs.memo = started_info.memo... }`.
+        if attrs.memo.len() == 0u64 {
+            attrs.memo = match si.memo {
+                .Some(memo) => memo_to_lang_entries(memo),
+                .None => [],
+            }
+        }
+        // Their `if attrs.retry_policy.is_none() { attrs.retry_policy.clone_from(...) }`.
+        if attrs.retry_policy.is_none() {
+            attrs.retry_policy = match si.retry_policy {
+                .Some(rp) => .Some(rp.clone()),
+                .None => .None,
+            }
+        }
+    }
+    // Their `if attrs.search_attributes.is_none() { ... get_current_search_attributes ... }`.
+    if attrs.search_attributes.is_none() {
+        let current = wm_current_search_attributes(wfm)
+        if current.len() > 0u64 {
+            attrs.search_attributes = .Some(temporal.api.common.v1.SearchAttributes {
+                indexed_fields: current,
+            })
+        }
+    }
+    attrs
+}
+
+/// Their `DrivenWorkflow::get_current_search_attributes` — the started attrs' indexed fields
+/// extended by the upsert modifications (a modification key REPLACES the started entry; their
+/// `HashMap::extend` overwrites). M6 Lane 8 stage 3.
+pub fn wm_current_search_attributes(
+    wfm: view WorkflowMachines,
+) -> std.Vec<temporal.api.common.v1.SearchAttributes_IndexedFieldsEntry> {
+    let out: std.Vec<temporal.api.common.v1.SearchAttributes_IndexedFieldsEntry> = []
+    let started = wm_get_started_info(wfm)
+    if started is .Some(si) {
+        if si.search_attrs is .Some(sa) {
+            let j: u64 = 0
+            while j < sa.indexed_fields.len() {
+                let key: str = sa.indexed_fields[j].key.clone()
+                // A key the modifications carry is skipped here (the modifications append it).
+                let overridden: bool = wfm.drive_me.search_attribute_modifications.contains(key)
+                if !overridden {
+                    out.push(temporal.api.common.v1.SearchAttributes_IndexedFieldsEntry {
+                        key: key,
+                        value: match sa.indexed_fields[j].value {
+                            .Some(v) => .Some(v.clone()),
+                            .None => .None,
+                        },
+                    })
+                }
+                j += 1
+            }
+        }
+    }
+    let keys = wfm.drive_me.search_attribute_modifications.keys_view()
+    let ki: u64 = 0
+    while ki < keys.len() {
+        let key: str = keys[ki].clone()
+        match wfm.drive_me.search_attribute_modifications.lookup(key) {
+            .Some(v) => out.push(temporal.api.common.v1.SearchAttributes_IndexedFieldsEntry {
+                key: key,
+                value: .Some(v.clone()),
+            }),
+            .None => (),
+        }
+        ki += 1
+    }
+    out
+}
+
+/// The api `Memo`'s fields → the lang command's `MemoEntry` list (their `HashMap` →
+/// `HashMap` `.into()` conversion, entry-for-entry). M6 Lane 8 stage 3.
+priv fn memo_to_lang_entries(
+    memo: view temporal.api.common.v1.Memo,
+) -> std.Vec<coresdk.workflow_commands.ContinueAsNewWorkflowExecution_MemoEntry> {
+    let out: std.Vec<coresdk.workflow_commands.ContinueAsNewWorkflowExecution_MemoEntry> = []
+    let i: u64 = 0
+    while i < memo.fields.len() {
+        out.push(coresdk.workflow_commands.ContinueAsNewWorkflowExecution_MemoEntry {
+            key: memo.fields[i].key.clone(),
+            value: match memo.fields[i].value {
+                .Some(v) => .Some(v.clone()),
+                .None => .None,
+            },
+        })
+        i += 1
+    }
+    out
+}
+
 /// Their `add_lang_used_flags` — lang's reported flags join the run's observed set.
 pub fn wm_add_lang_used_flags(mut wfm: WorkflowMachines, flags: std.Vec<u32>) -> () {
     InternalFlags.add_lang_used(mut wfm.observed_internal_flags, flags)
@@ -2044,8 +2147,9 @@ pub fn wf_determine_use_compatible_flag(
 /// cancel-external (RequestCancelExternalWorkflow), child workflow, patch-marker, upsert-search
 /// and local-activity (AddLocalActivity/RequestCancelLocalActivity) commands map to machines that
 /// exist. CancelWorkflow is a terminal command (the cancel-workflow machine, same shape as
-/// complete/fail). Updates, ContinueAsNew, queries and Nexus are their lines 1588–1800 and
-/// return a nondeterminism error until their machines land. The local-activity arm creates its
+/// complete/fail). ContinueAsNew is a terminal command too (the continue-as-new machine, M6
+/// Lane 8 stage 3). Updates, queries and Nexus are their lines 1588–1800 and return a
+/// nondeterminism error until their machines land. The local-activity arm creates its
 /// machine via `la_new_local_activity`, which reads the wall clock for the original schedule
 /// time — hence the `std.sys.Clock` need (their `SystemTime::now()`).
 pub fn wm_handle_driven_results(
@@ -2069,6 +2173,19 @@ pub fn wm_handle_driven_results(
                 // `add_terminal_command`. The command attributes are `details` copied straight
                 // through (their `From<CancelWorkflowExecution>`).
                 let nmc = cancel_workflow(attrs.clone())
+                wm_add_terminal_command(mut wfm, nmc, cmd.annotations.clone())
+            },
+            .ContinueAsNewWorkflowExecution(attrs) => {
+                // Their `WFCommandVariant::ContinueAsNew(attrs)`: augment with the current
+                // values, `determine_use_compatible_flag`, `continue_as_new` +
+                // `add_terminal_command`. M6 Lane 8 stage 3.
+                let augmented = wm_augment_continue_as_new(wfm, attrs.clone())
+                let use_compat = wf_determine_use_compatible_flag(
+                    augmented.versioning_intent,
+                    augmented.task_queue.clone(),
+                    wfm.task_queue.clone(),
+                )
+                let nmc = continue_as_new(augmented, use_compat)
                 wm_add_terminal_command(mut wfm, nmc, cmd.annotations.clone())
             },
             .StartTimer(attrs) => {
