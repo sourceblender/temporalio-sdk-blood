@@ -24,12 +24,21 @@ pub const DEFAULT_WORKFLOW_SLOTS: u64 = 2u64
 /// `DEFAULT_WORKFLOW_SLOTS`.
 pub const DEFAULT_ACTIVITY_SLOTS: u64 = 2u64
 
-/// Options for configuring a worker (their `WorkerOptions`, subset).
+/// Options for configuring a worker (their `WorkerOptions` / `WorkerOptionsBuilder`, subset).
 ///
 /// The worker polls task types according to its registered workflows and activities. At least one
-/// task handler must be registered. Deferred: deployment options, the tuner, sticky-queue fields,
-/// heartbeat throttle, eager-activity reservations, workflow-failure-error sets, Nexus poller
-/// behavior, interceptors, plugins and WASM components.
+/// task handler must be registered. Forwarded onto core when that field has a consumer:
+/// `max_worker_activities_per_second` (the activity poll rate limiter), `tuner` (the slot dealer,
+/// mutually exclusive with `max_outstanding_*`), `max_outstanding_local_activities` (the local
+/// activity manager's slot count), `evict_cached_workflows_on_shutdown` (copied onto the workflow
+/// stream at run), and `versioning_build_id` (core's `WorkerVersioningStrategy::None { build_id }`
+/// — the only variant core represents).
+///
+/// Deferred (2027-01-01): plugins (proc-macro surface, no oracle), the full
+/// `WorkerDeploymentOptions` (core has no `WorkerDeploymentBased` variant), heartbeat throttle,
+/// eager-activity reservations, workflow-failure-error sets, Nexus poller behavior, WASM, and
+/// `enable_local_activities` auto-on (the activity poller has no local-activity branch).
+/// Interceptors are data on the fake-sdk drive (`interceptors.blood`), not a builder trait object.
 pub struct WorkerOptions {
     /// What task queue will this worker poll from? This task queue name will be used for both
     /// workflow and activity polling.
@@ -64,6 +73,25 @@ pub struct WorkerOptions {
     /// initiated and this long has elapsed. The cancel delivery itself is deferred; the field is
     /// forwarded to core's config.
     pub graceful_shutdown_period: std.Option<std.time.Duration> = .None,
+    /// Local cap on activities this worker will process per second (their
+    /// `max_worker_activities_per_second`). `.None` does not pace. Zero, negative, and NaN fail
+    /// `WorkerConfig.validate`. The activity poller reads this off the forwarded config.
+    pub max_worker_activities_per_second: std.Option<f64> = .None,
+    /// Fixed local-activity slots (their `max_outstanding_local_activities`). `.None` keeps the
+    /// manager's 100-slot default. Mutually exclusive with `tuner`.
+    pub max_outstanding_local_activities: std.Option<u64> = .None,
+    /// Fixed-size tuner (their `WorkerTuner` / `TunerHolder`). When set, the dealer uses these
+    /// slot counts instead of `max_outstanding_*` / `DEFAULT_*_SLOTS`. Mutually exclusive with
+    /// the `max_outstanding_*` fields. Resource-based suppliers stay deferred (core).
+    pub tuner: std.Option<temporalio.core.TunerHolder> = .None,
+    /// After shutdown starts, evict idle cached runs with `WorkerShutdown` (their
+    /// `WorkerConfig.evict_cached_workflows_on_shutdown`). `Worker.run` copies this onto the
+    /// workflow stream, which is the consumer.
+    pub evict_cached_workflows_on_shutdown: bool = false,
+    /// Build id stored as `WorkerVersioningStrategy::None { build_id }` (their deployment
+    /// options' build id, without opting into worker versioning). `""` is core's default.
+    /// The `WorkerDeploymentBased` variant is not representable in core.
+    pub versioning_build_id: str = "",
 }
 
 /// Start a worker-options builder (their `WorkerOptions::new`).
@@ -140,6 +168,13 @@ pub fn Worker.new(
     config.max_outstanding_workflow_tasks = options.max_outstanding_workflow_tasks
     config.max_outstanding_activities = options.max_outstanding_activities
     config.max_task_queue_activities_per_second = options.max_task_queue_activities_per_second
+    config.max_worker_activities_per_second = options.max_worker_activities_per_second
+    config.max_outstanding_local_activities = options.max_outstanding_local_activities
+    config.tuner = options.tuner
+    config.evict_cached_workflows_on_shutdown = options.evict_cached_workflows_on_shutdown
+    if options.versioning_build_id != "" {
+        config.versioning_strategy = .None { build_id: options.versioning_build_id.clone() }
+    }
     config.graceful_shutdown_period = options.graceful_shutdown_period
     config.task_types = temporalio.core.WorkerTaskTypes {
         enable_workflows: enable_workflows,
@@ -147,8 +182,16 @@ pub fn Worker.new(
         enable_local_activities: false,
         enable_nexus: false,
     }
-    let max_wft: u64 = options.max_outstanding_workflow_tasks ?? DEFAULT_WORKFLOW_SLOTS
-    let max_act: u64 = options.max_outstanding_activities ?? DEFAULT_ACTIVITY_SLOTS
+    let max_wft: u64 = if options.tuner is .Some(t) {
+        t.workflow_slots
+    } else {
+        options.max_outstanding_workflow_tasks ?? DEFAULT_WORKFLOW_SLOTS
+    }
+    let max_act: u64 = if options.tuner is .Some(t) {
+        t.activity_slots
+    } else {
+        options.max_outstanding_activities ?? DEFAULT_ACTIVITY_SLOTS
+    }
     // Their `WorkerConfigBuilder::build` runs the config rules at BUILD time, before
     // `Worker::new` — not inside `Worker::validate` (which is async describe only). Their build
     // error is an anyhow string; ours is the typed variant below (dated divergence). M6 L0-i.
@@ -253,11 +296,15 @@ fn Worker.run_for(move w: Worker, stop: std.sync.Channel<u8>, completions: u64) 
     let wf_client = temporalio.core.WorkerClient.new(conn.clone(), r#namespace.clone(), instance_key.clone())
     let mgr_client = temporalio.core.WorkerClient.new(conn.clone(), r#namespace.clone(), instance_key.clone())
 
-    let counters = std.sync.Shared.new_mutex(temporalio.core.dealer_counters(w.max_wft, w.max_act))
+    let counters = std.sync.Shared.new_mutex(dealer_for_run(core.config, w.max_wft, w.max_act))
     defer std.sync.Shared.release_mutex(move counters)
     let scaler = std.sync.Shared.new_mutex(temporalio.core.new_poll_scaler_state(poller_behavior, capabilities.poller_autoscaling))
     defer std.sync.Shared.release_mutex(move scaler)
-    let workflows_state = temporalio.core.new_workflows_state(r#namespace.clone(), 100u64)
+    let workflows_state = temporalio.core.new_workflows_state(r#namespace.clone(), la_slots_for_run(core.config))
+    let evict_on_shutdown: bool = core.config.evict_cached_workflows_on_shutdown
+    let _ = std.sync.Shared.with_mutex(workflows_state, { mut s => {
+        s.evict_cached_workflows_on_shutdown = evict_on_shutdown
+    } })
     let sticky_name: std.Option<str> = clone_opt_string(core.sticky_queue_name)
     let sticky_for_state: std.Option<str> = clone_opt_string(sticky_name)
     if sticky_for_state is .Some(name) {
@@ -675,8 +722,32 @@ fn clone_core_config(c: temporalio.core.WorkerConfig) -> temporalio.core.WorkerC
         graceful_shutdown_period: c.graceful_shutdown_period,
         max_outstanding_workflow_tasks: c.max_outstanding_workflow_tasks,
         max_outstanding_activities: c.max_outstanding_activities,
+        max_worker_activities_per_second: c.max_worker_activities_per_second,
+        max_outstanding_local_activities: c.max_outstanding_local_activities,
+        max_outstanding_nexus_tasks: c.max_outstanding_nexus_tasks,
+        tuner: c.tuner,
+        evict_cached_workflows_on_shutdown: c.evict_cached_workflows_on_shutdown,
+        replay_only: c.replay_only,
         versioning_strategy: .None { build_id: build_id },
     }
+}
+
+/// Slot dealer for `Worker.run`. A set tuner wins (their `Worker::new` installs the tuner).
+/// Unset keeps the 2-slot hello-world default — not their tuner's 100 — so an options value that
+/// does not name a tuner does not change the live slot count.
+fn dealer_for_run(c: temporalio.core.WorkerConfig, max_wft: u64, max_act: u64) -> temporalio.core.DealerCounters {
+    if c.tuner is .Some(t) {
+        return temporalio.core.dealer_counters_with_la(t.workflow_slots, t.activity_slots, t.local_activity_slots)
+    }
+    temporalio.core.dealer_counters(max_wft, max_act)
+}
+
+/// Local-activity manager slot count. Tuner, then `max_outstanding_local_activities`, then their
+/// unset default of 100 (what `new_workflows_state` was hard-coded to).
+fn la_slots_for_run(c: temporalio.core.WorkerConfig) -> u64 {
+    if c.tuner is .Some(t) { return t.local_activity_slots }
+    if c.max_outstanding_local_activities is .Some(n) { return n }
+    100u64
 }
 
 fn clone_opt_string(o: std.Option<str>) -> std.Option<str> {
@@ -692,4 +763,79 @@ fn free_wft_buffer(move state: std.sync.Shared<std.sync.Mutex<temporalio.core.Wf
 
 fn free_act_buffer(move state: std.sync.Shared<std.sync.Mutex<temporalio.core.ActBufferState>>) -> () {
     std.sync.Shared.release_mutex_with(move state) { move s => std.sync.Channel.release(move s.channel) }
+}
+
+fn worker_create_message(move e: WorkerCreateError) -> str {
+    match move e {
+        .InvalidConfig { message } => message,
+        .Initialization { message } => message,
+        .NoHandlers => "no handlers",
+        .StickyQueuesUnsupported => "sticky",
+    }
+}
+
+fn offline_client() -> temporalio.client.Client needs { std.sys.Env } {
+    let options = temporalio.client.ConnectionOptions.new("http://127.0.0.1:7233")
+    let conn = temporalio.client.Connection.from_options(move options)
+    temporalio.client.Client.new(move conn, temporalio.client.ClientOptions.new("default"))
+}
+
+test "worker options forward the builder fields core consumes" {
+    provide { std.sys.Env.Empty, std.sys.Random.Fixed } {
+        let opts = WorkerOptions.register_activity(WorkerOptions.new("tq"), greet_activity())
+        opts.max_worker_activities_per_second = .Some(3.0)
+        opts.max_outstanding_local_activities = .Some(4u64)
+        opts.evict_cached_workflows_on_shutdown = true
+        opts.versioning_build_id = "build-5"
+        let worker = Worker.new(Runtime.from_current(), offline_client(), move opts)?
+        let paced: f64 = match worker.core.config.max_worker_activities_per_second {
+            .Some(rate) => rate,
+            .None => 0.0,
+        }
+        assert paced == 3.0
+        assert worker.core.config.max_outstanding_local_activities is .Some(4u64)
+        assert worker.core.config.evict_cached_workflows_on_shutdown
+        assert temporalio.core.WorkerVersioningStrategy.build_id(worker.core.config.versioning_strategy.clone()) == "build-5"
+        assert worker.max_wft == DEFAULT_WORKFLOW_SLOTS
+        assert !worker.core.config.task_types.enable_local_activities
+    }
+}
+
+test "a tuner replaces the default slot counts and rejects max_outstanding" {
+    provide { std.sys.Env.Empty, std.sys.Random.Fixed } {
+        let tuned = WorkerOptions.register_activity(WorkerOptions.new("tq"), greet_activity())
+        tuned.tuner = .Some(temporalio.core.TunerHolder.fixed_size(7u64, 8u64, 9u64, 1u64))
+        let worker = Worker.new(Runtime.from_current(), offline_client(), move tuned)?
+        assert worker.max_wft == 7u64
+        assert worker.max_act == 8u64
+        let tuner_slots: u64 = match worker.core.config.tuner {
+            .Some(held) => held.local_activity_slots,
+            .None => 0u64,
+        }
+        assert tuner_slots == 9u64
+        let both = WorkerOptions.register_activity(WorkerOptions.new("tq"), greet_activity())
+        both.tuner = .Some(temporalio.core.TunerHolder.fixed_size(7u64, 8u64, 9u64, 1u64))
+        both.max_outstanding_activities = .Some(2u64)
+        let created: std.Result<Worker, WorkerCreateError> = try {
+            Worker.new(Runtime.from_current(), offline_client(), move both)?
+        }
+        match move created {
+            .Ok(_) => assert false,
+            .Err(e) => assert worker_create_message(move e).contains("mutually exclusive"),
+        }
+    }
+}
+
+test "a non-positive max_worker_activities_per_second fails at build" {
+    provide { std.sys.Env.Empty, std.sys.Random.Fixed } {
+        let opts = WorkerOptions.register_activity(WorkerOptions.new("tq"), greet_activity())
+        opts.max_worker_activities_per_second = .Some(0.0)
+        let created: std.Result<Worker, WorkerCreateError> = try {
+            Worker.new(Runtime.from_current(), offline_client(), move opts)?
+        }
+        match move created {
+            .Ok(_) => assert false,
+            .Err(e) => assert worker_create_message(move e).contains("max_worker_activities_per_second"),
+        }
+    }
 }

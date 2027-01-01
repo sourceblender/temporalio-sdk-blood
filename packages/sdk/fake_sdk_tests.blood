@@ -333,6 +333,64 @@ test "replay_ok_ending_with_timed_out" {
     }
 }
 
+test "worker_interceptors_observe_activations_in_registration_order" {
+    // Their `for i in &worker_interceptors { i.on_workflow_activation }` — registration
+    // order, not reverse. Completions and shutdown use the same order.
+    provide { std.tasks.PoolTasks, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let icept = FakeSdkInterceptors { chain: ["outer", "inner"] }
+        let done = fake_sdk_run(fs_happy_cfg(1u32), fs_timers_defs()?, move icept)?
+        assert done.replay_lifecycle.run_calls == 1u64
+        assert done.replay_lifecycle.replay_calls == 0u64
+        let activations: u64 = 0
+        let completions: u64 = 0
+        let shutdowns: u64 = 0
+        let i: u64 = 0
+        while i < done.hook_log.len() {
+            if done.hook_log.get_view(i) is .Some(event) {
+                let slot: u64 = if event.kind is .Activation {
+                    activations
+                } else if event.kind is .Completion {
+                    completions
+                } else {
+                    shutdowns
+                }
+                if slot % 2u64 == 0u64 {
+                    assert event.name == "outer"
+                } else {
+                    assert event.name == "inner"
+                }
+                if event.kind is .Activation { activations += 1 }
+                if event.kind is .Completion { completions += 1 }
+                if event.kind is .Shutdown { shutdowns += 1 }
+            }
+            i += 1
+        }
+        assert activations >= 2u64
+        assert activations % 2u64 == 0u64
+        assert completions == activations
+        assert shutdowns == 2u64
+    }
+}
+
+test "workflow_replayer_interceptor_bumps_per_replay_run" {
+    // Their `with_workflow_replay_worker` bumps once per replay-worker run. Two histories
+    // in one run stay at 1 (the `applies_plugins` assertion). A second run is 2 — the
+    // sibling the registration-time bump cannot see. `run_calls` stays 0 on the replay path.
+    provide { std.tasks.PoolTasks, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let one = replay_sdk_run(
+            [fs_one_timer_hist(""), fs_one_timer_hist("")],
+            fs_timers_defs()?,
+            FakeSdkInterceptors {},
+        )?
+        assert one.replay_lifecycle.replay_calls == 1u64
+        assert one.replay_lifecycle.run_calls == 0u64
+        let first = replay_sdk_run([fs_one_timer_hist("")], fs_timers_defs()?, FakeSdkInterceptors {})?
+        let second = replay_sdk_run([fs_one_timer_hist("")], fs_timers_defs()?, move first)?
+        assert second.replay_lifecycle.replay_calls == 2u64
+        assert second.replay_lifecycle.run_calls == 0u64
+    }
+}
+
 test "replay_shutdown_worker" {
     // Their `UniqueShutdownWorker`: one task queue recorded at shutdown.
     provide { std.tasks.PoolTasks, std.sys.Clock.Fixed, std.sys.Random.Fixed } {

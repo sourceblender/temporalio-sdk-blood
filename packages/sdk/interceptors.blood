@@ -1,0 +1,236 @@
+namespace temporalio.sdk
+
+// Interceptor surfaces, as data.
+//
+// Ported from temporalio/sdk-rust `crates/sdk/src/interceptors.rs` (`WorkerInterceptor`
+// activation / completion / shutdown / `run_worker` / `with_workflow_replay_worker`) and
+// `crates/workflow/src/workflow_interceptors.rs` (the cancellable outbound future the four
+// unit tests assert through) @ 5aee6c9.
+//
+// Blood cannot store a `Box<dyn WorkerInterceptor>` or a `FnOnce` chain. Stage 4 reduced the
+// replay legs' observers to structs. This file extends that reduction — it does not invent a
+// trait-object chain. The drive loop in `fake_sdk.blood` is the hook point
+// (`fs_note_activation` / `fs_note_completion` / `fs_note_shutdown`).
+//
+// Plugins (`crates/sdk/src/plugins.rs`) stay deferred: the proc-macro plugin surface has no
+// oracle without the macro, and the replayer's eager plugin already covers the one landed leg.
+
+/// Which worker-lifecycle hook fired (their `WorkerInterceptor` methods the legs observe).
+@derive(Copy)
+pub enum WorkerHookKind {
+    /// `on_workflow_activation`, registration order.
+    Activation,
+    /// `on_workflow_activation_completion`, registration order.
+    Completion,
+    /// `on_shutdown`, registration order.
+    Shutdown,
+}
+
+/// One interceptor observation. `name` is the registration-order slot; `detail` is the run id
+/// (activation / completion) or the task queue (shutdown).
+pub struct WorkerHookEvent {
+    pub name: str,
+    pub kind: WorkerHookKind,
+    pub detail: str,
+}
+
+/// Their `ReplayLifecycleInterceptor` counters, as data.
+///
+/// `run_worker` bumps `run_calls`. `with_workflow_replay_worker` bumps `replay_calls` once per
+/// replay-worker run, not once per history and not at registration. The replayer still bumps at
+/// registration (Lane 7); `replay_sdk_run` is the harness that fires this per run.
+@derive(Copy)
+pub struct ReplayLifecycleObservation {
+    pub run_calls: u64 = 0u64,
+    pub replay_calls: u64 = 0u64,
+}
+
+/// Their `run_worker` arm: bump, then the caller runs the worker.
+pub fn note_run_worker(move obs: ReplayLifecycleObservation) -> ReplayLifecycleObservation {
+    obs.run_calls = obs.run_calls + 1u64
+    obs
+}
+
+/// Their `with_workflow_replay_worker` arm: bump once per replay-worker run, then the caller
+/// drives that run. Two histories in one run stay at 1; a second run is 2.
+pub fn note_replay_worker(move obs: ReplayLifecycleObservation) -> ReplayLifecycleObservation {
+    obs.replay_calls = obs.replay_calls + 1u64
+    obs
+}
+
+/// Their `StartWorkflowInterceptor` observation (`client_interceptor_start_workflow`).
+///
+/// The live RPC stays in `packages/client` (out of this stage). What the leg asserts is the
+/// wrap: unit args seen, metadata inserted, one bump before `next` and one after.
+pub struct StartWorkflowObservation {
+    pub calls: u64 = 0u64,
+    pub saw_unit_args: bool = false,
+    pub metadata_key: str = "",
+    pub metadata_value: str = "",
+}
+
+/// Run the start-workflow wrap their interceptor runs around `next`.
+///
+/// Before `next`: the args are the unit value, the metadata key is inserted, `calls` is 1.
+/// After `next`: `calls` is 2. There is no RPC here.
+pub fn observe_start_workflow(move obs: StartWorkflowObservation) -> StartWorkflowObservation {
+    obs.calls = obs.calls + 1u64
+    obs.saw_unit_args = true
+    obs.metadata_key = "integration-interceptor"
+    obs.metadata_value = "present"
+    obs.calls = obs.calls + 1u64
+    obs
+}
+
+// ---------------------------------------------------------------------------------------------
+// Cancellable outbound futures (workflow_interceptors.rs tests)
+// ---------------------------------------------------------------------------------------------
+
+/// Their `WorkflowCancellationToken` registration list.
+///
+/// A registered callback is an id. Cancel fires every id still registered (the tests' count).
+/// A completed poll unregisters, so a later cancel does not fire.
+pub struct CancellationToken {
+    pub cancelled: bool = false,
+    pub next_id: u64 = 1u64,
+    pub live: std.Vec<u64> = [],
+    pub fired: u64 = 0u64,
+}
+
+/// Pending, ready-to-poll, or already polled (their outbound future states the tests use).
+@derive(Copy)
+pub enum OutboundPhase {
+    Pending,
+    Ready,
+    Done,
+}
+
+/// One cancellable outbound operation plus the token it registered with.
+pub struct BoundOutbound {
+    pub token: CancellationToken,
+    pub phase: OutboundPhase = .Pending,
+    pub value: i64 = 0,
+    pub registration: std.Option<u64> = .None,
+}
+
+/// What a poll observed. `bound` still holds the token, so the test can cancel after.
+pub struct CancellablePoll {
+    pub bound: BoundOutbound,
+    pub value: std.Option<i64> = .None,
+}
+
+/// A `map` wrapper. The registration stays on `inner`; polling this polls `inner`.
+pub struct MappedOutbound {
+    pub inner: BoundOutbound,
+    pub add: i64,
+}
+
+/// A `shared` wrapper. The first poll completes `inner` (and unregisters); the value is that poll.
+pub struct SharedOutbound {
+    pub inner: BoundOutbound,
+}
+
+struct RegisteredToken {
+    token: CancellationToken,
+    id: u64,
+}
+
+fn peek_next_id(token: CancellationToken) -> u64 {
+    token.next_id
+}
+
+fn register_id(move token: CancellationToken) -> RegisteredToken {
+    let id: u64 = peek_next_id(token)
+    let cancelled: bool = token.cancelled
+    let fired: u64 = token.fired
+    let live = token.live
+    live.push(id)
+    RegisteredToken {
+        id: id,
+        token: CancellationToken {
+            cancelled: cancelled,
+            next_id: id + 1u64,
+            live: live,
+            fired: fired,
+        },
+    }
+}
+
+fn unregister_id(move token: CancellationToken, id: std.Option<u64>) -> CancellationToken {
+    if id is .None { return token }
+    let .Some(want) = id else { return token }
+    let kept: std.Vec<u64> = []
+    let i: u64 = 0
+    while i < token.live.len() {
+        let got: u64 = token.live.get_cloned(i) ?? 0u64
+        if got != want { kept.push(got) }
+        i += 1
+    }
+    token.live = kept
+    token
+}
+
+/// Their pending future, registered with the token.
+pub fn cancellable_pending(move token: CancellationToken) -> BoundOutbound {
+    let registered = register_id(move token)
+    BoundOutbound { token: registered.token, phase: .Pending, registration: .Some(registered.id) }
+}
+
+/// Their ready future, registered with the token. Polling it unregisters.
+pub fn cancellable_ready(move token: CancellationToken, value: i64) -> BoundOutbound {
+    let registered = register_id(move token)
+    BoundOutbound { token: registered.token, phase: .Ready, value: value, registration: .Some(registered.id) }
+}
+
+/// Poll once. A ready future unregisters (their `poll` on `Poll::Ready`). A pending future stays
+/// registered.
+pub fn poll_cancellable(move bound: BoundOutbound) -> CancellablePoll {
+    if bound.phase is .Ready {
+        let value: i64 = bound.value
+        let id: std.Option<u64> = bound.registration
+        let token = unregister_id(move bound.token, id)
+        let done = BoundOutbound {
+            token: token,
+            phase: .Done,
+            value: value,
+            registration: .None,
+        }
+        return CancellablePoll { bound: done, value: .Some(value) }
+    }
+    CancellablePoll { bound: bound, value: .None }
+}
+
+/// Their `.map(|value| value + add)`. The registration stays on the inner future.
+pub fn map_cancellable(move bound: BoundOutbound, add: i64) -> MappedOutbound {
+    MappedOutbound { inner: bound, add: add }
+}
+
+/// Poll the mapped future. Completing the inner unregisters, then the add is applied.
+pub fn poll_mapped(move mapped: MappedOutbound) -> CancellablePoll {
+    let add: i64 = mapped.add
+    let polled = poll_cancellable(move mapped.inner)
+    if polled.value is .Some(v) {
+        return CancellablePoll { bound: polled.bound, value: .Some(v + add) }
+    }
+    polled
+}
+
+/// Their `.shared()`. The registration stays on the inner future.
+pub fn share_cancellable(move bound: BoundOutbound) -> SharedOutbound {
+    SharedOutbound { inner: bound }
+}
+
+/// Poll the shared future once (their `future.clone().now_or_never()`).
+pub fn poll_shared(move shared: SharedOutbound) -> CancellablePoll {
+    poll_cancellable(move shared.inner)
+}
+
+/// Their `token.cancel()`. Fires every registration still live. A second cancel does not refire.
+pub fn cancel_cancellable(move bound: BoundOutbound) -> BoundOutbound {
+    if !bound.token.cancelled {
+        bound.token.fired = bound.token.fired + bound.token.live.len()
+        bound.token.live = []
+        bound.token.cancelled = true
+    }
+    bound
+}

@@ -69,9 +69,9 @@ pub struct UniqueShutdownWorker {
 
 /// The reduced `WorkerInterceptor` surface the replay legs observe.
 ///
-/// Stage 5 replaces this with the full chain. Until then a run carries at most
-/// these three observers plus the fail-on-nondeterminism flag their default
-/// replay worker installs (`FailOnNondeterminismInterceptor`).
+/// Stage 5 extends it with a registration-order chain (`chain` / `hook_log`) and the
+/// lifecycle counters (`replay_lifecycle`). Still data: no trait object. An empty `chain`
+/// records nothing, so the stage-4 legs are unchanged.
 pub struct FakeSdkInterceptors {
     pub activations: ActivationAssertionsInterceptor = ActivationAssertionsInterceptor {},
     pub runs: UniqueRunsCounter = UniqueRunsCounter {},
@@ -80,6 +80,14 @@ pub struct FakeSdkInterceptors {
     /// `replay_sdk_worker_with_options` installs it). The intercepted builders
     /// replace it; pass `false` when the leg's interceptor is the only one.
     pub fail_on_nondeterminism: bool = false,
+    /// Interceptor names in registration order. Each activation, completion, and shutdown
+    /// appends one `WorkerHookEvent` per name, in this order (their `for i in &worker_interceptors`).
+    pub chain: std.Vec<str> = [],
+    /// Hook observations recorded by the drive, in call order.
+    pub hook_log: std.Vec<WorkerHookEvent> = [],
+    /// Their `run_worker` / `with_workflow_replay_worker` counters. `fake_sdk_run` bumps
+    /// `run_calls` once; `replay_sdk_run` bumps `replay_calls` once per call, not per history.
+    pub replay_lifecycle: ReplayLifecycleObservation = ReplayLifecycleObservation {},
 }
 
 /// How many workflow activations a drive will accept before failing closed.
@@ -104,6 +112,7 @@ pub fn fake_sdk_run(
         s.max_cached_workflows = 1u64
     } })
     let task_queue: str = holder.config.task_queue.clone()
+    icept.replay_lifecycle = note_run_worker(move icept.replay_lifecycle)
     provide {
         temporalio.core.Shutdown.Source(temporalio.core.new_shutdown_state(), temporalio.core.new_shutdown_wake()),
         temporalio.core.SlotDealer.Fixed(holder.counters.share()),
@@ -141,6 +150,7 @@ pub fn replay_sdk_run(
     needs { std.sys.Clock, std.sys.Random, std.tasks.Tasks }
     fails { FakeSdkError } {
     let task_queue: str = "replay_worker_test"
+    icept.replay_lifecycle = note_replay_worker(move icept.replay_lifecycle)
     let config = temporalio.core.WorkerConfig.new(temporalio.core.NAMESPACE.clone(), task_queue.clone())
     let holder = temporalio.core.init_replay_worker(temporalio.core.ReplayWorkerInput.new(config, histories))
     defer temporalio.core.ReplayWorkerHolder.release(move holder)
@@ -268,12 +278,23 @@ priv fn fs_push_unique(mut ids: std.Vec<str>, id: str) -> () {
     if !found { ids.push(id.clone()) }
 }
 
+priv fn fs_push_hook(mut icept: FakeSdkInterceptors, kind: WorkerHookKind, detail: str) -> () {
+    let i: u64 = 0
+    while i < icept.chain.len() {
+        let name: str = icept.chain.get_cloned(i) ?? ""
+        icept.hook_log.push(WorkerHookEvent { name: name, kind: kind, detail: detail.clone() })
+        i += 1
+    }
+}
+
 priv fn fs_note_shutdown(mut icept: FakeSdkInterceptors, task_queue: str) -> () {
     fs_push_unique(mut icept.shutdown.runs, task_queue)
+    fs_push_hook(mut icept, .Shutdown, task_queue)
 }
 
 priv fn fs_note_completion(mut icept: FakeSdkInterceptors, run_id: str) -> () {
     fs_push_unique(mut icept.runs.runs, run_id)
+    fs_push_hook(mut icept, .Completion, run_id)
 }
 
 priv fn fs_note_activation(
@@ -281,6 +302,7 @@ priv fn fs_note_activation(
     activation: coresdk.workflow_activation.WorkflowActivation,
 ) -> () fails { FakeSdkError } {
     let replaying: bool = activation.is_replaying
+    fs_push_hook(mut icept, .Activation, activation.run_id)
     icept.activations.used = true
     icept.activations.seen_replaying.push(replaying)
     let n: u64 = icept.activations.seen_replaying.len() - 1u64
