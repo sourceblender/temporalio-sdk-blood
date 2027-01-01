@@ -13,14 +13,14 @@ and depend on the workspace packages.
 
 ## Status
 
-Verified 2027-01-01 on `main` (`afb98c4`), Blood 0.0.28:
+Verified 2027-01-01 on `main` (`9ad41b7`), Blood 0.0.28:
 
 | | count | how |
 |---|---|---|
-| Offline tests | **968 passed**, 45 skipped, 0 failed (1013 declared) | `blood test` |
-| Live tests | **1008 passed**, 5 skipped, 0 failed | `TEMPORAL_LIVE=1 blood test` (needs `temporal server start-dev`) |
+| Offline tests | **971 passed**, 45 skipped, 0 failed (1016 declared) | `blood test` |
+| Live tests | **1011 passed**, 5 skipped, 0 failed | `TEMPORAL_LIVE=1 blood test` (needs `temporal server start-dev`) |
 | WorkflowService RPCs | **28** of 123 | `git grep -h -o 'rpc: "[A-Za-z0-9]\+"' -- 'packages/client/*.blood' ':!*_tests.blood' \| sort -u`; proto `rpc ` lines in `service.proto` |
-| State machines | **14** (`*_TRANSITIONS` tables, 167 rows) | `rg '_TRANSITIONS' packages/core/machines.blood` |
+| State machines | **14** (`*_TRANSITIONS` tables, 168 rows) | `rg '_TRANSITIONS' packages/core/machines.blood` |
 
 The 45 offline skips are live-gated; the 5 live skips are the sdk-rust
 `hello-world-worker` interop legs (they need `TEMPORAL_RUST_WORKER=1`). The parity
@@ -109,6 +109,16 @@ blood check
 blood lint    # 3 intentional advice findings; generated unmarked_copy is excluded
 ```
 
+CI also **builds** every entry point — `blood check`, `blood test` and `blood lint`
+all pass on a tree whose `blood build` is broken, because Blood excludes a
+`*_tests.blood` file from a build but includes it in `check`. The gate is
+[`tools/build-examples.sh`](tools/build-examples.sh):
+
+```sh
+tools/build-examples.sh          # builds all six example programs
+tools/build-examples.sh --list-targets
+```
+
 ## Divergence ledger
 
 Every intentional difference from sdk-rust is a dated entry in
@@ -122,15 +132,31 @@ The lane parity roll-up is [docs/COUNTS.md](docs/COUNTS.md). Contributor workflo
 - No Nexus: no Nexus machine, no Nexus client, worker-command polling stays off ([CLONE-MAP](docs/CLONE-MAP.md) worker-heartbeat divergences; Lane 5 deferred ledger).
 - Resource-based slot supplier is not implemented (`blood pkg search sysinfo` is empty); `SlotSupplierOptions.ResourceBased` fails `ResourceBasedNotImplemented` ([CLONE-MAP](docs/CLONE-MAP.md) M6 L0-d).
 - Lang polls are sequential: `fn` is not `Portable` in Blood 0.0.28, measured ([CLONE-MAP](docs/CLONE-MAP.md) poll-shutdown section).
-- `envconfig` is deferred; only `TEMPORAL_ADDRESS` and `TEMPORAL_NAMESPACE` are read ([CLONE-MAP](docs/CLONE-MAP.md) divergence log, 2026-12-31).
+- `envconfig` is ported: `ClientOptions.load_from_config` reads `TEMPORAL_CONFIG_FILE` / `TEMPORAL_PROFILE` and a TOML profile, plus `TEMPORAL_ADDRESS`, `TEMPORAL_NAMESPACE`, `TEMPORAL_API_KEY` and the `TEMPORAL_TLS_*` family from the environment. The TLS material it parses is carried on `ConnectionOptions.tls_options` but is **not yet used at connect** (see "Known limitations"). The examples still read `TEMPORAL_ADDRESS` / `TEMPORAL_NAMESPACE` directly, so a stray `temporal.toml` cannot change the hello-world ([CLONE-MAP](docs/CLONE-MAP.md) divergence log, 2026-12-31; PR #72).
 - Plugins are deferred (`ClientPlugin`, `worker_plugin`); the replayer's eager plugin is the only seed ([CLONE-MAP](docs/CLONE-MAP.md) Lane 5 deferred ledger; Lane 8 stage 5 builder table).
 - Deployment versioning is the build-id arm only (`WorkerVersioningStrategy::None { build_id }`); `WorkerDeploymentBased` is absent ([CLONE-MAP](docs/CLONE-MAP.md) worker-heartbeat divergences; Lane 8 stage 5 builder table).
+- TLS is not wired at connect: `Connection.channel_config` only ever builds `grpc.ChannelConfig.cleartext_url(...)`, so the `tls_options` that `envconfig` parses (cert, key, CA, SNI) are carried but inert, and a Temporal Cloud target cannot be reached yet. The transport still takes a `tls.Tls` service, so the seam is where the fix goes ([CLONE-MAP](docs/CLONE-MAP.md) `ConnectionOptions` divergence; POLISH #8).
 
 ## Security
 
 This SDK talks to a Temporal server and runs with the permissions of the user who
 starts it. Read [SECURITY.md](SECURITY.md) before reporting a vulnerability. Do not
 open a public issue for security reports.
+
+### `allow_private_ips` defaults to `true`
+
+`ConnectionOptions.allow_private_ips` defaults to `true`. It has **no upstream
+counterpart** (sdk-rust reaches the same behavior through `ChannelConfig`, not through
+an option), and it is deliberate here: the dev server listens on loopback and the
+`grpc` stack refuses loopback/private-IP targets unless they are opted in, so a
+plain `http://localhost:7233` would otherwise be rejected.
+
+The consequence is that by default this SDK will open a channel to a private or
+loopback address. Set `allow_private_ips: false` for a target that is a public
+address, and treat a target URL as untrusted input if it comes from configuration
+you did not write. The divergence is logged in
+[docs/CLONE-MAP.md](docs/CLONE-MAP.md) (divergence log, 2026-12-31) and is tracked as
+POLISH #9.
 
 ## License
 

@@ -22,9 +22,13 @@ Install Blood 0.0.28 as described in the README, then:
 blood test
 blood check
 blood lint
+tools/build-examples.sh
 ```
 
-All three must pass before review. Add or update tests for changed behavior.
+All four must pass before review. `blood check`, `blood test` and `blood lint` all
+pass on a tree whose `blood build` is broken — Blood excludes a `*_tests.blood`
+file from a build but includes it in `check` — so the build gate is not redundant.
+Add or update tests for changed behavior.
 Ported slices should mirror the corresponding temporalio/sdk-rust tests where
 those tests still describe the intended behavior.
 
