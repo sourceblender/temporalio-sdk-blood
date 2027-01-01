@@ -4878,7 +4878,7 @@ was missing when the ledger was written.
 | `core_tests/workflow_tasks.rs::payloads_too_large_doesnt_spam_task_fails`, `grpc_message_too_large_doesnt_spam_task_fails` | ✓ **LANDED** (`feat/gap-fixes-4`) — `gap_wft_limits_tests.blood`. The completion path reports the size rejection once (`report_wft_failure`'s attempt > 1 drop) then evicts. Their status-source downcast is the `[TMPRL1103]` message (`WorkerRpcError.from_call`); the meter count of 5 is deferred with workflow-task metrics |
 | `core_tests/workflow_tasks.rs::buffered_work_drained_on_shutdown` | the 50-task streaming poll (`stream::iter`) — the mock poller hands out a bounded list, and their claim needs the poll loop to spin and buffer |
 | `core_tests/workflow_tasks.rs::no_race_acquiring_permits`, `reserve_slot` | **dissolved** (`feat/gap-fixes-4`). A counter barrier needs no racing `Channel.recv` (measured: a losing recv drops the loser's pending task). It still cannot reproduce the race: the pull buffer acquires the permit before the poll RPC returns, so two polls cannot observe "two tasks, one permit". `reserve_slot` is not a separate test — the harvest paired the `SlotSupplier` method with this barrier. No trait object, so a custom supplier cannot park inside `reserve_slot` either |
-| `core_tests/workflow_tasks.rs::ignores_reload_for_timed_out_task_after_retry_advances_cache` | the WFT-timeout RETRY path (the port's WFT timeout reporting is one-shot) |
+| `core_tests/workflow_tasks.rs::ignores_reload_for_timed_out_task_after_retry_advances_cache` | **dissolved** (`feat/gap-fixes-4`). `reload_is_superseded` drops a *failed* fetch the run has moved past; a *successful* stale page is still applied. The leg parks that page until the retry advances the cache. The park seam exists (`GrpcCaller.Parked`); the discard of a late successful reload does not |
 | `core_tests/workflow_tasks.rs::replay_persisted_update_completion` | the persisted-update completion's replay shape (their `managed_run.rs` unit harness) |
 | `core_tests/workflow_tasks.rs::slot_provider_cant_hand_out_more_permits_than_cache_size` | ✓ **LANDED** (`feat/gap-fixes-4`) — `gap_cache_cap_tests.blood`. No trait object, so EndlessSupplier is a fixed supplier of 50; `dealer_counters_for_config` still caps at `max(2, cache)` and the 11th poll does not take a task |
 | `core_tests/queries.rs::legacy_query_after_complete`, `queries_arent_lost_in_buffer_void`, `query_replay_with_continue_as_new_doesnt_reply_empty_command`, `legacy_query_combined_with_timer_fire_repro` | the query legs' step order depends on the STREAMING mock (their `stream::iter` + `join!`): the pull harness cannot produce the "query task arrives while the run is being torn down" interleaving. Attempted and abandoned — the port's pull harness hands out the next task only when the run has no outstanding task, so the query task is never delivered while the eviction is outstanding |
@@ -4959,3 +4959,15 @@ port's `WorkflowTaskPollBuffer.Permitted` acquires the permit before the poll RP
 task, so two polls cannot observe "two tasks, one permit". `reserve_slot` is not a test name
 in `workflow_tasks.rs`; the harvest paired the `SlotSupplier` method with this barrier. No
 trait object, so a custom supplier cannot park inside `reserve_slot` either.
+
+## Gap sprint 4 — stale WFT reload (2027-01-01, dissolved)
+
+`ignores_reload_for_timed_out_task_after_retry_advances_cache` stays deferred.
+
+`wf_handle_failed_fetch` drops a failed reload whose started id the run has already passed
+(`reload_is_superseded`). A successful page that arrives after the retry has advanced the
+cache is still applied. Their three cases park that page (`oneshot`) until the retry
+completes, then assert the page produces no activation and requests no further page. The
+park seam (`GrpcCaller.Parked`) can hold `GetWorkflowExecutionHistory`; the discard of a late
+successful reload is the missing production path, and it is not a one-line check on the
+failed-fetch arm.
