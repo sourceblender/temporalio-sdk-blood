@@ -246,30 +246,14 @@ test "wev_poll_response_triggers_wf_error" {
     // (its `initiated_event_id` points at an event that is not in the history), so applying the
     // poll response fails.
     //
-    // **DIFFERENT — the port drops the task instead of failing the workflow task.**
-    //
-    // Upstream's path (their `ManagedRun::_incoming_wft` → `update_to_acts(Err)` → the
-    // `AutoFail` arm of `worker/workflow/mod.rs`): the machine error becomes an
-    // `AutoFail`, which the stream turns into a *failed* activation completion. That lands in
-    // `ManagedRun::failed_completion`, which (a) reports the workflow-task failure to the server
-    // — their `expect_fail_wft_matcher` expects `WorkflowTaskFailedCause::NonDeterministicError`,
-    // hence `num_expected_fails = 1` — and (b) requests the run's eviction, whose
-    // `RemoveFromCache` activation is what their first poll returns.
-    //
-    // The port's path (`workflows.blood`'s first-history apply, the `applied is .Err(e)` arm):
-    // the run's machines never materialize, the task is dropped (`dropped_tasks`), and **no**
-    // workflow-task failure is reported. The eviction activation never ships — the poll finds no
-    // activation to return.
-    //
-    // This is a real gap (a task whose history cannot be applied is swallowed instead of being
-    // failed, so the server never learns the task failed), not a deliberate divergence. It is
-    // filed as a REPORT item; this leg pins the port's current behaviour so the fix has a
-    // red test to turn green.
+    // Their path (`ManagedRun::_incoming_wft` → `update_to_acts(Err)` → the `AutoFail` arm):
+    // the machine error becomes an `AutoFail`, which the stream turns into a failed activation
+    // completion. That lands in `failed_completion`, which reports the workflow-task failure
+    // (`WorkflowTaskFailedCause::NonDeterministicError`, `num_expected_fails = 1`) and requests
+    // the run's eviction. The first poll returns that `RemoveFromCache` activation.
     provide { std.tasks.PoolTasks, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
         let cfg = MockPollCfg.from_resp_batches("fake_wf_id", wev_nonsense_signal_history(), [.AllHistory])
-        // Upstream expects the workflow task to be failed exactly once. The port does not report
-        // it (see above), so the expected tally is 0 — the port's half of the divergence.
-        cfg.num_expected_fails = 0u64
+        cfg.num_expected_fails = 1u64
         cfg.make_poll_stream_interminable = true
         let holder = build_mock_pollers(move cfg)
         defer MocksHolder.release(move holder)
@@ -282,25 +266,23 @@ test "wev_poll_response_triggers_wf_error" {
             Workflows.Stub(holder.workflows.share(), WorkerClient.duplicate(holder.client), NamespaceCapabilities {}),
             temporalio.client.GrpcCaller.Scripted(holder.script.share()),
         } {
-            // Upstream's first poll returns the eviction activation. The port returns no
-            // activation at all: the task was dropped, so the poll runs out of work and reports
-            // the stream's end.
-            let polled: std.Result<coresdk.workflow_activation.WorkflowActivation, PollError> = try {
-                Worker.poll_workflow_activation(holder.worker)?
+            let act = Worker.poll_workflow_activation(holder.worker)?
+            let names = wt_activation_job_names(act)
+            assert names.len() == 1u64
+            assert names[0] == "RemoveFromCache"
+            if act.jobs[0].variant is .Some(.RemoveFromCache(r)) {
+                assert r.reason is .Nondeterminism
+            } else {
+                assert false
             }
-            assert polled is .Err(.ShutDown)
             MocksHolder.sync(holder)
-            // The port dropped the task whose history would not apply.
             let dropped = std.sync.Shared.with_mutex(holder.workflows, { st => { st.dropped_tasks } })
-            assert dropped == 1u64
-            // ... and reported no workflow-task failure for it (upstream reports one, with the
-            // `NonDeterministicError` cause).
+            assert dropped == 0u64
             let reported = std.sync.Shared.with_mutex(holder.workflows, { st => { st.reported_failures } })
-            assert reported == 0u64
-            let fails = std.sync.Shared.with_mutex(holder.poll, { st => { st.fails.len() } })
-            assert fails == 0u64
-            // No eviction activation was issued for the dropped run.
-            assert Worker.cached_workflows(holder.worker) == 0u64
+            assert reported == 1u64
+            let fails = std.sync.Shared.with_mutex(holder.poll, { st => { st.fails.clone() } })
+            assert fails.len() == 1u64
+            assert fails[0].cause is .NonDeterministicError
         }
     }
 }
@@ -342,23 +324,9 @@ test "wev_lang_slower_than_wft_timeouts" {
     // row if lang is being very slow in responding".
     //
     // The choreography: lang's first completion hits a "Workflow task not found." error from the
-    // server (the task timed out while lang was thinking), the run is evicted, the buffered
-    // workflow task is then applied and the workflow completes.
-    //
-    // **DIFFERENT — the port does not evict a run whose completion the server rejected.**
-    //
-    // Upstream's `handle_wft_reporting_errs` (worker/workflow/mod.rs) maps the server's answer
-    // to an eviction reason and evicts the run:
-    //
-    // * `tonic::Code::NotFound` → `EvictionReason::TaskNotFound`;
-    // * `InvalidArgument` + "UnhandledCommand" → `EvictionReason::UnhandledCommand`;
-    // * anything else → `EvictionReason::Fatal`.
-    //
-    // The port has no such mapping: the rejected completion fails with
-    // `CompleteWfError.MalformedWorkflowCompletion` and the run stays cached, so the eviction
-    // activation never ships and the buffered workflow task never re-instantiates. This is a gap,
-    // not a chosen difference — it is filed as a REPORT item, and this leg pins the port's
-    // current behaviour so the fix has a red test to turn green.
+    // server (the task timed out while lang was thinking), the run is evicted
+    // (`EvictionReason::TaskNotFound` — their `handle_wft_reporting_errs`), the buffered workflow
+    // task is then applied and the workflow completes. The completion itself returns `Ok`.
     provide { std.tasks.PoolTasks, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
         let holder = single_hist_mock_sg(
             "fake_wf_id",
@@ -396,27 +364,32 @@ test "wev_lang_slower_than_wft_timeouts" {
             let names = wt_activation_job_names(act)
             assert names.len() == 1u64
             assert names[0] == "InitializeWorkflow"
-            // Lang's completion runs into the workflow-task-not-found error. Upstream swallows it
-            // and evicts the run; the port reports it to lang as a malformed completion.
-            let completed: std.Result<(), CompleteWfError> = try {
-                Worker.complete_workflow_activation(holder.worker, wt_completion_with(act.run_id.clone(), []))?
-            }
-            assert completed is .Err(.MalformedWorkflowCompletion { .. })
+            // Lang's completion runs into the workflow-task-not-found error. Their
+            // `handle_wft_reporting_errs` swallows it and evicts the run; the completion is `Ok`.
+            Worker.complete_workflow_activation(holder.worker, wt_completion_with(act.run_id.clone(), []))?
             MocksHolder.sync(holder)
-            // Upstream's run is evicted here (`EvictionReason::TaskNotFound`), so the next poll
-            // returns the `RemoveFromCache` activation. The port requests no eviction at all.
-            let evictions = std.sync.Shared.with_mutex(holder.workflows, { st => { st.evictions.len() } })
-            assert evictions == 0u64
-            // The run is still cached (upstream: evicted).
-            assert Worker.cached_workflows(holder.worker) == 1u64
-            assert Worker.outstanding_workflow_tasks(holder.worker) == 0u64
-            // ... and the next poll finds no activation to ship: upstream's would be the
-            // eviction, and the workflow task after it would be re-instantiated from the
-            // buffered history.
-            let polled: std.Result<coresdk.workflow_activation.WorkflowActivation, PollError> = try {
-                Worker.poll_workflow_activation(holder.worker)?
+            let eviction = Worker.poll_workflow_activation(holder.worker)?
+            let names = wt_activation_job_names(eviction)
+            assert names.len() == 1u64
+            assert names[0] == "RemoveFromCache"
+            if eviction.jobs[0].variant is .Some(.RemoveFromCache(r)) {
+                assert r.reason is .TaskNotFound
+            } else {
+                assert false
             }
-            assert polled is .Err(.ShutDown)
+            // Their `tasksmap.release_run` unlocks the next task so it buffers during the
+            // eviction completion, then the buffered WFT re-instantiates.
+            MocksHolder.release_run(holder, eviction.run_id.clone())
+            Worker.complete_workflow_activation(holder.worker, wt_completion_with(eviction.run_id.clone(), []))?
+            MocksHolder.sync(holder)
+            let start_again = Worker.poll_workflow_activation(holder.worker)?
+            let again = wt_activation_job_names(start_again)
+            assert again.len() >= 1u64
+            assert again[0] == "InitializeWorkflow"
+            Worker.complete_workflow_activation(
+                holder.worker,
+                wt_completion_with(start_again.run_id.clone(), wt_cmds_build([WtCmd.CompleteWorkflow])),
+            )?
         }
     }
 }
@@ -505,16 +478,8 @@ test "wev_complete_with_task_not_found_during_shutdown" {
     // Their `complete_with_task_not_found_during_shutdown`: lang completes an activation while
     // the worker is shutting down, and the server answers "Workflow task not found." The
     // completion must still succeed (their `handle_wft_reporting_errs` swallows the error and
-    // evicts the run), and the shutdown must finish *after* the completion.
-    //
-    // **DIFFERENT — the port reports the rejected completion to lang as an error.**
-    //
-    // Upstream's `handle_wft_reporting_errs` maps the server's answer to an eviction reason
-    // (`tonic::Code::NotFound` → `EvictionReason::TaskNotFound`) and evicts the run; the
-    // completion itself returns `Ok(())`. The port has no such mapping: the rejected completion
-    // fails with `CompleteWfError.MalformedWorkflowCompletion` and no eviction is requested.
-    //
-    // The same gap as the `lang_slower_than_wft_timeouts` leg — filed as one REPORT item.
+    // evicts the run with `EvictionReason::TaskNotFound`), and the shutdown must finish *after*
+    // the completion.
     //
     // Adaptation: their `tokio::join!(shutdown_fut, poll_fut, complete_fut)` runs the three
     // futures concurrently and asserts the completion landed before the shutdown finished
@@ -548,19 +513,22 @@ test "wev_complete_with_task_not_found_during_shutdown" {
             assert res.jobs.len() == 1u64
             // The shutdown is initiated before the activation is completed.
             Worker.initiate_shutdown(holder.worker)
-            // The completion lands first (their `complete_order` 1). Upstream: `Ok(())`.
-            // The port: the server's rejection is reported to lang as a malformed completion.
-            let completed: std.Result<(), CompleteWfError> = try {
-                Worker.complete_workflow_activation(
-                    holder.worker,
-                    wt_completion_with(res.run_id.clone(), wt_cmds_build([WtCmd.StartTimer { seq: 1u32 }])),
-                )?
-            }
-            assert completed is .Err(.MalformedWorkflowCompletion { .. })
+            // The completion lands first (their `complete_order` 1). Their
+            // `handle_wft_reporting_errs` swallows the NotFound and evicts; lang sees `Ok`.
+            Worker.complete_workflow_activation(
+                holder.worker,
+                wt_completion_with(res.run_id.clone(), wt_cmds_build([WtCmd.StartTimer { seq: 1u32 }])),
+            )?
             MocksHolder.sync(holder)
-            // Upstream evicted the run here (`EvictionReason::TaskNotFound`); the port did not.
             let evictions = std.sync.Shared.with_mutex(holder.workflows, { st => { st.evictions.len() } })
-            assert evictions == 0u64
+            assert evictions == 1u64
+            let reason_ok: bool = std.sync.Shared.with_mutex(holder.workflows, { st => {
+                match st.evictions.lookup(res.run_id.clone()) {
+                    .Some(m) => m.reason is .TaskNotFound,
+                    .None => false,
+                }
+            } })
+            assert reason_ok
             // The shutdown still finishes (their `complete_order` 2).
             Worker.shutdown(holder.worker)
             Worker.finalize_shutdown(holder.worker)
@@ -863,27 +831,75 @@ test "wev_history_byte_size_and_can_suggestion_in_activation" {
 // Deferred legs
 // ---------------------------------------------------------------------------------------------
 
-// Their `core_tests/workers.rs` `shutdown_evicts_cached_runs_only_when_enabled` — DEFERRED.
-//
-// The leg needs their `WorkerConfig.evict_cached_workflows_on_shutdown` (the bool that switches
-// the shutdown's eviction of the cached runs). The port's `WorkerConfig` has no such field: the
-// M6 L0-b run cache landed the eviction *machinery* (a run's `RemoveFromCache` activation, the
-// LRU, the eviction request) but not the shutdown-time switch, so there is nothing to set.
-//
-// Upstream's leg (their `core_tests/workers.rs`):
-//
-// ```ignore
-// mh.worker_cfg(|w| {
-//     w.max_cached_workflows = 1;
-//     w.evict_cached_workflows_on_shutdown = enabled;
-// });
-// ```
-//
-// The port needs (a) the `evict_cached_workflows_on_shutdown: bool` field on `WorkerConfig`, and
-// (b) the shutdown path that requests every cached run's eviction with the
-// `RemoveFromCache_EvictionReason.WorkerShutdown` reason. Until (a) exists the leg cannot even
-// be written, so it is deferred rather than half-ported.
-//
-// The nearest ported legs are `shutdown_waits_for_eviction_completion` and
-// `complete_eviction_after_shutdown_doesnt_panic` (in `core_tests_workers.blood`), which cover
-// the eviction's lifetime around a shutdown.
+test "shutdown_evicts_cached_runs_only_when_enabled" {
+    // Their `shutdown_evicts_cached_runs_only_when_enabled` — the four `rstest` cases
+    // (`enabled` × `activation_outstanding`). Their `tokio::join!(shutdown, poll)` is
+    // pull-driven: shutdown is initiated, a still-busy run completes its task, then the poll
+    // either returns the `WorkerShutdown` eviction (flag on) or `ShutDown` (flag off).
+    provide { std.tasks.PoolTasks, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let enabled_cases: std.Vec<bool> = [true, true, false, false]
+        let outstanding_cases: std.Vec<bool> = [false, true, false, true]
+        assert enabled_cases.len() == 4u64
+        assert outstanding_cases.len() == 4u64
+        let ci: u64 = 0
+        while ci < enabled_cases.len() {
+            let enabled = enabled_cases[ci]
+            let activation_outstanding = outstanding_cases[ci]
+            let holder = build_fake_worker("fakeid", canned_single_timer("1"), [.ToTaskNum { n: 1u64 }])
+            defer MocksHolder.release(move holder)
+            let _ = std.sync.Shared.with_mutex(holder.workflows, { mut s => {
+                s.max_cached_workflows = 1u64
+                s.evict_cached_workflows_on_shutdown = enabled
+            } })
+            holder.worker.config.evict_cached_workflows_on_shutdown = enabled
+            provide {
+                Shutdown.Source(new_shutdown_state(), new_shutdown_wake()),
+                SlotDealer.Fixed(holder.counters.share()),
+                PollerCountObserver.None,
+                WorkflowTaskPollSource.MockPoll(holder.poll.share()),
+                WorkflowTaskPollBuffer.Permitted,
+                Workflows.Stub(holder.workflows.share(), WorkerClient.duplicate(holder.client), NamespaceCapabilities {}),
+                ActivityTaskPollSource.Manual(std.sync.Shared.new_mutex(ManualPoller { steps: [.Dead {}] })),
+                ActivityTaskPollBuffer.Permitted,
+                ActivityTaskManager.Live(new_activity_task_manager_state(), new_activity_task_poller(), WorkerClient.duplicate(holder.client)),
+                temporalio.client.GrpcCaller.Scripted(holder.script.share()),
+            } {
+                let res = Worker.poll_workflow_activation(holder.worker)?
+                if !activation_outstanding {
+                    Worker.complete_workflow_activation(
+                        holder.worker,
+                        wt_completion_with(res.run_id.clone(), wt_cmds_build([WtCmd.StartTimer { seq: 1u32 }])),
+                    )?
+                    MocksHolder.sync(holder)
+                }
+                Worker.initiate_shutdown(holder.worker)
+                if activation_outstanding {
+                    Worker.complete_workflow_activation(
+                        holder.worker,
+                        wt_completion_with(res.run_id.clone(), wt_cmds_build([WtCmd.StartTimer { seq: 1u32 }])),
+                    )?
+                    MocksHolder.sync(holder)
+                }
+                if enabled {
+                    let eviction = Worker.poll_workflow_activation(holder.worker)?
+                    assert eviction.run_id == res.run_id
+                    assert eviction.jobs.len() == 1u64
+                    if eviction.jobs[0].variant is .Some(.RemoveFromCache(r)) {
+                        assert r.reason is .WorkerShutdown
+                    } else {
+                        assert false
+                    }
+                    Worker.complete_workflow_activation(holder.worker, wt_completion_with(eviction.run_id.clone(), []))?
+                }
+                let done: std.Result<coresdk.workflow_activation.WorkflowActivation, PollError> = try {
+                    Worker.poll_workflow_activation(holder.worker)?
+                }
+                assert done is .Err(.ShutDown)
+                Worker.shutdown(holder.worker)
+                Worker.finalize_shutdown(holder.worker)
+            }
+            ci += 1
+        }
+        assert ci == 4u64
+    }
+}

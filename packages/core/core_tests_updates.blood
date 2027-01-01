@@ -957,10 +957,7 @@ test "ux_persisted_update_completion_replays_deterministically" {
     // the accepted update exactly once, while replaying, and finishes with only the replay
     // worker's routine `LangRequested` eviction.
     //
-    // **Deferred: their live half.** The live leg's `evicted_then_reinitialized` needs the
-    // eviction after a rejection-only first-task completion (their `evict_after_report`), which
-    // the port does not wire (production gap — see docs/CLONE-MAP.md). The replay half needs
-    // none of it.
+    // The live half (`evicted_then_reinitialized`) is `ux_first_task_rejection_only_evicts`.
     //
     // **Deferred: their patch half.** The reference's persisted history also carries the patch
     // marker and its search-attribute upsert (the `SetPatchMarker` command's two events). The
@@ -1050,14 +1047,10 @@ test "ux_persisted_update_completion_replays_deterministically" {
             assert update_activations == 1u64
             // "The accepted update must be delivered while replaying."
             assert saw_replaying_update
-            // **Deferred: the `LangRequested` eviction.** Their `assert_replayed_update` also
-            // asserts the replay worker ends with only its routine eviction. The port requests it
-            // (`wf_replay_post_activate`) while the run is out of the outstanding map — the
-            // completion path removes it before the retention insert — so the request finds no
-            // run and is dropped ("eviction requested for unknown run"). Production gap — see
-            // docs/CLONE-MAP.md.
-            assert evictions == 0u64
-            assert !lang_eviction
+            // Their `assert_replayed_update`: the replay worker ends with only its routine
+            // `LangRequested` eviction, after the update.
+            assert evictions == 1u64
+            assert lang_eviction
             assert !other_eviction
         }
     }
@@ -1726,6 +1719,149 @@ test "ux_update_activation_has_propagated_nexus_serialization_context" {
                     [ux_update_response_cmd("upd-1", .Accepted(google.protobuf.Empty {}))],
                 ),
             )?
+        }
+    }
+}
+
+test "ux_replayed_update_patch_marker_matches_the_change_command" {
+    // Their `patch_after_discarded_first_task_rejection_replays` marker shape, with the
+    // completion's sdk_metadata copied onto the WorkflowTaskCompleted event the way their
+    // `replay_persisted_update_completion` does. The RecordMarker command matches the marker;
+    // the upsert command (emitted because flag 2 is recorded) matches the upsert event; the
+    // two ProtocolMessage commands match accept and complete. Without the flag, `has_change`
+    // suppresses the upsert command and the upsert event is fed to the update machine.
+    provide { std.tasks.PoolTasks, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let persisted = ux_persisted_after_discarded_task()
+        let _ = TestHistoryBuilder.add_workflow_task_completed(mut persisted)
+        // Their replay copies the completion's sdk_metadata onto this event. The upsert flag
+        // (UpsertSearchAttributeOnPatch = 2) is what lets the replayed `patched` call emit the
+        // upsert command the marker's following event expects.
+        TestHistoryBuilder.set_flags_last_wft(mut persisted, [2u32], [])
+        let accept_id = TestHistoryBuilder.add_update_accepted(mut persisted, "upd-accept", "update")
+        let _ = TestHistoryBuilder.add_has_change_marker(mut persisted, "my-patch", false)
+        let _ = TestHistoryBuilder.add_upsert_search_attrs_for_patch(mut persisted, ["my-patch"])
+        let _ = TestHistoryBuilder.add_update_completed(mut persisted, accept_id)
+        let events = TestHistoryBuilder.into_events(persisted)
+        let holder = init_replay_worker(ReplayWorkerInput.new(test_worker_cfg(), [
+            HistoryForReplay {
+                history: temporal.api.history.v1.History { events: events },
+                workflow_id: "fakeid",
+            },
+        ]))
+        defer ReplayWorkerHolder.release(move holder)
+        provide {
+            Shutdown.Source(new_shutdown_state(), new_shutdown_wake()),
+            SlotDealer.Fixed(holder.counters.share()),
+            PollerCountObserver.None,
+            WorkflowTaskPollSource.Replay(
+                holder.historator.share(),
+                holder.workflows.share(),
+                holder.script.share(),
+            ),
+            WorkflowTaskPollBuffer.Permitted,
+            Workflows.Stub(holder.workflows.share(), WorkerClient.duplicate(holder.client), NamespaceCapabilities {}),
+            temporalio.client.GrpcCaller.Scripted(holder.script.share()),
+        } {
+            let saw_patch = false
+            loop {
+                let got: std.Result<coresdk.workflow_activation.WorkflowActivation, PollError> = try {
+                    Worker.poll_workflow_activation(holder.worker)?
+                }
+                match move got {
+                    .Err(.ShutDown) => break,
+                    .Err(_) => assert false,
+                    .Ok(act) => {
+                        let commands: std.Vec<coresdk.workflow_commands.WorkflowCommand> = []
+                        let ji: u64 = 0
+                        while ji < act.jobs.len() {
+                            match act.jobs[ji].variant {
+                                .Some(.DoUpdate(du)) => {
+                                    if du.protocol_instance_id == "upd-accept" {
+                                        commands.push(ux_update_response_cmd(
+                                            "upd-accept",
+                                            .Accepted(google.protobuf.Empty {}),
+                                        ))
+                                        commands.push(coresdk.workflow_commands.WorkflowCommand {
+                                            variant: .Some(.SetPatchMarker(coresdk.workflow_commands.SetPatchMarker {
+                                                patch_id: "my-patch",
+                                                deprecated: false,
+                                            })),
+                                            event_group_markers: [],
+                                        })
+                                        commands.push(ux_update_response_cmd(
+                                            "upd-accept",
+                                            .Completed(temporal.api.common.v1.Payload {}),
+                                        ))
+                                    }
+                                },
+                                .Some(.NotifyHasPatch(p)) => {
+                                    if p.patch_id == "my-patch" { saw_patch = true }
+                                },
+                                .Some(.RemoveFromCache(_)) => (),
+                                _ => (),
+                            }
+                            ji += 1
+                        }
+                        Worker.complete_workflow_activation(
+                            holder.worker,
+                            ux_completion_with(act.run_id.clone(), commands),
+                        )?
+                    },
+                }
+            }
+            assert saw_patch
+        }
+    }
+}
+
+test "ux_first_task_rejection_only_evicts" {
+    // Their `evicted_then_reinitialized` (the live half shared by
+    // `patch_after_discarded_first_task_rejection_replays`,
+    // `lang_flag_selection_after_discarded_first_task_rejection_matches_replay`, and
+    // `cached_replay_of_other_workers_task_ignores_discarded_lang_flags`): a first task whose
+    // completion only rejects an update is evicted (`EvictionReason::Unspecified`), because the
+    // server may discard it. The next poll is that `RemoveFromCache`. The three full legs also
+    // need the dropped-completion metadata capture and, for the patch leg, the replayed marker.
+    provide { std.tasks.PoolTasks, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let resp = hist_to_poll_resp(ux_update_history(), "fakeid", .AllHistory).resp
+        let _ = ux_add_update_request(mut resp, "upd-reject", 1i64)
+        let holder = ux_holder("fakeid", ux_update_history(), resp)
+        defer MocksHolder.release(move holder)
+        let _ = std.sync.Shared.with_mutex(holder.workflows, { mut s => {
+            s.max_cached_workflows = 1u64
+        } })
+        provide {
+            Shutdown.Source(new_shutdown_state(), new_shutdown_wake()),
+            SlotDealer.Fixed(holder.counters.share()),
+            PollerCountObserver.None,
+            WorkflowTaskPollSource.MockPoll(holder.poll.share()),
+            WorkflowTaskPollBuffer.Permitted,
+            Workflows.Stub(holder.workflows.share(), WorkerClient.duplicate(holder.client), NamespaceCapabilities {}),
+            ActivityTaskPollSource.Manual(std.sync.Shared.new_mutex(ManualPoller { steps: [.Dead {}] })),
+            ActivityTaskPollBuffer.Permitted,
+            ActivityTaskManager.Live(new_activity_task_manager_state(), new_activity_task_poller(), WorkerClient.duplicate(holder.client)),
+            temporalio.client.GrpcCaller.Scripted(holder.script.share()),
+        } {
+            let act = Worker.poll_workflow_activation(holder.worker)?
+            let ids = ux_update_job_ids(act)
+            assert ids.len() == 1u64
+            assert ids[0] == "upd-reject"
+            Worker.complete_workflow_activation(
+                holder.worker,
+                ux_completion_with(
+                    act.run_id.clone(),
+                    [ux_update_response_cmd("upd-reject", .Rejected(temporal.api.failure.v1.Failure {}))],
+                ),
+            )?
+            MocksHolder.sync(holder)
+            let eviction = Worker.poll_workflow_activation(holder.worker)?
+            assert eviction.run_id == act.run_id
+            assert eviction.jobs.len() == 1u64
+            if eviction.jobs[0].variant is .Some(.RemoveFromCache(r)) {
+                assert r.reason is .Unspecified
+            } else {
+                assert false
+            }
         }
     }
 }
