@@ -1,0 +1,63 @@
+namespace temporalio.client
+
+// One live schedule leg against `temporal server start-dev` at 127.0.0.1:7233.
+//
+// Enabled with `TEMPORAL_LIVE=1`. No worker and no sleeps: a paused schedule does not fire on its
+// own, and trigger only asks the server to start a workflow. Unique ids so a rerun does not collide.
+
+fn sch_live_enabled() -> bool needs { std.sys.Env } {
+    if std.sys.Env.var("TEMPORAL_LIVE") is .Some(v) {
+        v == "1"
+    } else {
+        false
+    }
+}
+
+test "live: create a paused schedule, describe, trigger, list, and delete" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, tls.Disabled } {
+        if !sch_live_enabled() {
+            std.test.skip("set TEMPORAL_LIVE=1 with `temporal server start-dev` running on 127.0.0.1:7233")
+        }
+        let options = ConnectionOptions.new("http://127.0.0.1:7233")
+        let options = ConnectionOptions.set_client_name(move options, "temporal-blood-live")
+        let options = ConnectionOptions.with_compression(move options, .None)
+        let pool_config: Connection = Connection.from_options(options.clone())
+        provide { ChannelPool.Live(pool_config), GrpcCaller.Network } {
+            let conn: Connection = Connection.connect(move options)?
+            let client = Client.new(conn, ClientOptions.new("default"))
+            let schedule_id: str = "blood-sched-${new_uuid_v4()}"
+            let workflow_id: str = "blood-sched-wf-${new_uuid_v4()}"
+            let opts = CreateScheduleOptions.new(
+                ScheduleAction.start_workflow(
+                    UntypedWorkflow.new("ScheduleLiveWorkflow"),
+                    temporalio.common.RawValue.from_json("live"),
+                    "blood-sched-tq",
+                    workflow_id,
+                ),
+                ScheduleSpec.from_interval(std.time.seconds(3600)),
+            )
+            opts.paused = true
+            opts.note = "blood-live-paused"
+            let handle = Client.create_schedule_handle(client, schedule_id.clone(), move opts)?
+            let desc = ScheduleHandle.describe(handle, RpcOptions.default())?
+            assert ScheduleHandle.schedule_id(handle) == schedule_id
+            assert ScheduleDescription.paused(desc)
+            assert ScheduleDescription.note(desc) == .Some("blood-live-paused")
+            let action = match ScheduleDescription.action(desc) {
+                .StartWorkflow(action) => action,
+            }
+            assert ScheduleDescriptionStartWorkflowAction.workflow_type(action) == "ScheduleLiveWorkflow"
+            ScheduleHandle.trigger(handle, .AllowAll, TriggerScheduleOptions.default())?
+            let listed = Client.list_schedule_summaries(client, ListSchedulesOptions.default())?
+            let found: bool = false
+            let i: u64 = 0
+            while i < listed.len() {
+                if ScheduleSummary.schedule_id(listed[i]) == schedule_id { found = true }
+                i += 1
+            }
+            assert found
+            ScheduleHandle.delete(handle, DeleteScheduleOptions.default())?
+            let _ = dbg("blood-sched: created paused ${schedule_id}, described, triggered, listed, deleted")
+        }
+    }
+}
