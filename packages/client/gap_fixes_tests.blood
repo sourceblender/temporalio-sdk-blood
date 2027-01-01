@@ -110,3 +110,58 @@ test "forwarded_unsent_failure_keeps_its_kind" {
         assert gf_calls(state, "GetSystemInfo") == 4u64
     }
 }
+
+test "gf_start_workflow_reports_memo_serialization_errors" {
+    // Their `start_workflow_reports_memo_serialization_errors`: a memo the converter cannot encode
+    // surfaces as `WorkflowStartError.PayloadConversion` and the request is never sent.
+    //
+    // Their failure is a user type whose `to_payload` returns `EncodingError`. This port's memo
+    // fields are already payloads, so the reachable producer is the codec pass `encoded_memo`
+    // runs (`PayloadCodec.failing` — a Copy stand-in for a codec whose `encode` returns `Err`).
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let reply = temporal.api.workflowservice.v1.StartWorkflowExecutionResponse.encode(
+            temporal.api.workflowservice.v1.StartWorkflowExecutionResponse { run_id: "run-1" },
+        )
+        let state = gf_script("StartWorkflowExecution", [ScriptStep.Reply { proto: reply }])
+        defer std.sync.Shared.release_mutex(move state)
+
+        let dc = temporalio.common.DataConverter.new(
+            temporalio.common.PayloadConverter.default(),
+            temporalio.common.FailureConverter.default(),
+            temporalio.common.PayloadCodec.failing(),
+        )
+        let client = Client.new(
+            gf_connection(),
+            ClientOptions.set_data_converter(ClientOptions.new("ns"), .Some(dc)),
+        )
+        let options = WorkflowStartOptions.with_memo(
+            WorkflowStartOptions.new("task-queue", "workflow-id"),
+            .Some([MemoField { key: "invalid", value: temporal.api.common.v1.Payload { data: [1u8] } }]),
+        )
+        provide { GrpcCaller.Scripted(state.share()) } {
+            let outcome: std.Result<WorkflowHandle, WorkflowStartError> = try {
+                Client.start_workflow(
+                    client,
+                    UntypedWorkflow.new("MyWorkflow"),
+                    temporalio.common.RawValue.from_json("initial"),
+                    move options,
+                )?
+            }
+            if outcome is .Err(err) {
+                if err is .PayloadConversion { error } {
+                    if error is .EncodingError { message } {
+                        assert message == temporalio.common.CODEC_ENCODE_ERROR
+                    } else {
+                        assert false
+                    }
+                    assert std.text.show(err).contains("memo serialization failure")
+                } else {
+                    assert false
+                }
+            } else {
+                assert false
+            }
+        }
+        assert gf_calls(state, "StartWorkflowExecution") == 0u64
+    }
+}

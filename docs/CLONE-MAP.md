@@ -2535,3 +2535,18 @@ file touched — the lane adds test files only.
   `the unsent request is re-sent but the received one is not`). The kind itself is pinned by
   `gap_fixes_tests.blood::forwarded_transport_failure_keeps_its_kind` and
   `forwarded_unsent_failure_keeps_its_kind` (Lane 5b owns the existing `*_tests.blood` files).
+
+## Gap fixes — start_workflow surfaces a codec rejection (2027-01-01, `feat/gap-fixes`)
+
+- 2027-01-01 — **`WorkflowStartError.PayloadConversion` is reachable from `start_workflow`.** Their
+  `encoded_memo` serializes memo values and then runs `encode_payloads` through the codec; a
+  failure is `PayloadConversion` and the request is not sent. This port's `MemoField.value` is
+  already a payload, so the producer is the codec pass: `encode_memo` now calls
+  `PayloadCodec.try_encode`, and `DataConverter.to_payload` does too (static summary / details).
+  A user codec is still not a trait object (`DataConverter` is `Copy`); `PayloadCodec.failing`
+  is the value that makes `encode` return `Err`, reporting the fixed `CODEC_ENCODE_ERROR`
+  (`"memo serialization failure"`). Pinned by
+  `gap_fixes_tests.blood::gf_start_workflow_reports_memo_serialization_errors` (the Lane 5 name
+  is already taken by the weaker port in `client_lib_tests.blood`, which this session does not
+  edit). Status: **matched** for the failure path; the pre-encoded memo field remains the
+  standing reduction.
