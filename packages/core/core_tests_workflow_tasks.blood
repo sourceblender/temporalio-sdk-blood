@@ -2351,3 +2351,177 @@ test "wt_post_terminal_commands_are_retained_when_replaying_and_flag_set" {
         }
     }
 }
+
+test "wt_workflow_update_random_seed_on_workflow_reset" {
+    // Their `workflow_update_random_seed_on_workflow_reset`: the workflow's task failed with a
+    // reset (a new run id), so the second activation carries an `UpdateRandomSeed` job — always
+    // the first job — whose seed is the NEW run id's seed (and differs from the seed the
+    // workflow started with).
+    provide { std.tasks.PoolTasks, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let new_run_id = "86E39A5F-AE31-4626-BDFE-398EE072D156"
+        let holder = wt_fake_worker(
+            "fake_wf_id",
+            canned_workflow_fails_with_reset_after_timer("1", new_run_id.clone()),
+            [.ToTaskNum { n: 2u64 }],
+        )
+        defer MocksHolder.release(move holder)
+        provide {
+            Shutdown.Source(new_shutdown_state(), new_shutdown_wake()),
+            SlotDealer.Fixed(holder.counters.share()),
+            PollerCountObserver.None,
+            WorkflowTaskPollSource.MockPoll(holder.poll.share()),
+            WorkflowTaskPollBuffer.Permitted,
+            Workflows.Stub(holder.workflows.share(), WorkerClient.duplicate(holder.client), NamespaceCapabilities {}),
+            temporalio.client.GrpcCaller.Scripted(holder.script.share()),
+        } {
+            let act1 = Worker.poll_workflow_activation(holder.worker)?
+            let names1 = wt_activation_job_names(act1)
+            assert names1.len() == 1u64
+            assert names1[0] == "InitializeWorkflow"
+            let seed_from_start: u64 = if act1.jobs[0].variant is .Some(.InitializeWorkflow(init)) {
+                init.randomness_seed
+            } else {
+                assert false
+                0u64
+            }
+            Worker.complete_workflow_activation(
+                holder.worker,
+                wt_completion_with(act1.run_id.clone(), [wt_cmd_build(WtCmd.StartTimer { seq: 1u32 })]),
+            )?
+            MocksHolder.sync(holder)
+
+            let act2 = Worker.poll_workflow_activation(holder.worker)?
+            let names2 = wt_activation_job_names(act2)
+            // The random seed update should always be the first job.
+            assert names2.len() == 2u64
+            assert names2[0] == "UpdateRandomSeed"
+            assert names2[1] == "FireTimer"
+            if act2.jobs[0].variant is .Some(.UpdateRandomSeed(urs)) {
+                assert urs.randomness_seed != seed_from_start
+                assert urs.randomness_seed == str_to_randomness_seed(new_run_id)
+            } else {
+                assert false
+            }
+            Worker.complete_workflow_activation(
+                holder.worker,
+                wt_completion_with(act2.run_id.clone(), [wt_cmd_build(WtCmd.CompleteWorkflow)]),
+            )?
+        }
+    }
+}
+
+test "wt_wft_timeout_repro" {
+    // Their `wft_timeout_repro`: a workflow task timed out, so the history has an activity that
+    // ran and signals that arrived around the timed-out task. The second activation carries the
+    // two `SignalWorkflow` jobs and the `ResolveActivity` (the activity completed).
+    provide { std.tasks.PoolTasks, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let holder = wt_fake_worker(
+            "fake_wf_id",
+            canned_wft_timeout_repro(),
+            [.ToTaskNum { n: 1u64 }, .ToTaskNum { n: 2u64 }],
+        )
+        defer MocksHolder.release(move holder)
+        provide {
+            Shutdown.Source(new_shutdown_state(), new_shutdown_wake()),
+            SlotDealer.Fixed(holder.counters.share()),
+            PollerCountObserver.None,
+            WorkflowTaskPollSource.MockPoll(holder.poll.share()),
+            WorkflowTaskPollBuffer.Permitted,
+            Workflows.Stub(holder.workflows.share(), WorkerClient.duplicate(holder.client), NamespaceCapabilities {}),
+            temporalio.client.GrpcCaller.Scripted(holder.script.share()),
+        } {
+            let run = wt_drive_opts(holder, [
+                wt_step(
+                    ["InitializeWorkflow"],
+                    [WtCmd.ScheduleActivityWithCancelType {
+                        seq: 1u32,
+                        activity_id: "1",
+                        cancel_type: .TryCancel,
+                    }],
+                ),
+                wt_step(
+                    ["SignalWorkflow", "SignalWorkflow", "ResolveActivity"],
+                    [WtCmd.CompleteWorkflow],
+                ),
+            ], .SkipOutstanding)?
+            assert run.jobs.len() == 2u64
+            assert run.jobs[1].len() == 3u64
+            let done = MocksHolder.finish(holder)
+            assert done.message == ""
+            assert done.ok
+        }
+    }
+}
+
+test "wt_default_wft_fail_cause_is_worker_unhandled" {
+    // Their `default_wft_fail_cause_is_worker_unhandled`: lang's failed completion reports the
+    // workflow-task failure with the default cause — `WorkflowWorkerUnhandledFailure`.
+    provide { std.tasks.PoolTasks, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let cfg = MockPollCfg.from_resp_batches("fake_wf_id", canned_single_timer("1"), [.AllHistory])
+        cfg.num_expected_fails = 1u64
+        let holder = build_mock_pollers(move cfg)
+        defer MocksHolder.release(move holder)
+        provide {
+            Shutdown.Source(new_shutdown_state(), new_shutdown_wake()),
+            SlotDealer.Fixed(holder.counters.share()),
+            PollerCountObserver.None,
+            WorkflowTaskPollSource.MockPoll(holder.poll.share()),
+            WorkflowTaskPollBuffer.Permitted,
+            Workflows.Stub(holder.workflows.share(), WorkerClient.duplicate(holder.client), NamespaceCapabilities {}),
+            temporalio.client.GrpcCaller.Scripted(holder.script.share()),
+        } {
+            let act = Worker.poll_workflow_activation(holder.worker)?
+            Worker.complete_workflow_activation(
+                holder.worker,
+                wt_completion_fail(act.run_id.clone(), "Simulated workflow failure"),
+            )?
+            MocksHolder.sync(holder)
+
+            let fail_count: u64 = std.sync.Shared.with_mutex(holder.poll, { st => { st.fails.len() } })
+            assert fail_count == 1u64
+            let cause: temporal.api.enums.v1.WorkflowTaskFailedCause =
+                std.sync.Shared.with_mutex(holder.poll, { st => { st.fails[0].cause } })
+            assert cause is .WorkflowWorkerUnhandledFailure
+            let done = MocksHolder.finish(holder)
+            assert done.message == ""
+            assert done.ok
+        }
+    }
+}
+
+test "wt_completions_carry_workflow_resource_id" {
+    // Their `completions_carry_workflow_resource_id`: both completions the worker sends carry the
+    // resource id `workflow:<workflow id>`.
+    provide { std.tasks.PoolTasks, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let b = CompletionAssertsBuilder {}
+        let b = CompletionAssertsBuilder.then_resource_id(move b, "workflow:resource-wf")
+        let b = CompletionAssertsBuilder.then_resource_id(move b, "workflow:resource-wf")
+        let cfg = MockPollCfg.from_resp_batches(
+            "resource-wf",
+            canned_single_timer("1"),
+            [.ToTaskNum { n: 1u64 }, .ToTaskNum { n: 2u64 }],
+        )
+        cfg.num_expected_completions = .Some(2u64)
+        MockPollCfg.completion_asserts(mut cfg, move b)
+        let holder = build_mock_pollers(move cfg)
+        defer MocksHolder.release(move holder)
+        provide {
+            Shutdown.Source(new_shutdown_state(), new_shutdown_wake()),
+            SlotDealer.Fixed(holder.counters.share()),
+            PollerCountObserver.None,
+            WorkflowTaskPollSource.MockPoll(holder.poll.share()),
+            WorkflowTaskPollBuffer.Permitted,
+            Workflows.Stub(holder.workflows.share(), WorkerClient.duplicate(holder.client), NamespaceCapabilities {}),
+            temporalio.client.GrpcCaller.Scripted(holder.script.share()),
+        } {
+            let run = wt_drive_opts(holder, [
+                wt_step(["InitializeWorkflow"], [WtCmd.StartTimer { seq: 1u32 }]),
+                wt_step(["FireTimer"], [WtCmd.CompleteWorkflow]),
+            ], .SkipOutstanding)?
+            assert run.jobs.len() == 2u64
+            let done = MocksHolder.finish(holder)
+            assert done.message == ""
+            assert done.ok
+        }
+    }
+}
