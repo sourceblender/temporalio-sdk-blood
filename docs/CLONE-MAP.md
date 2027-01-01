@@ -5888,3 +5888,64 @@ legs + the 10 existing lane-5c client legs, unchanged). Offline the 13 legs skip
   `handle.update(|u| u.set_note(...))` takes `&mut ScheduleUpdate`; the port's
   `ScheduleHandle.update` takes `(move ScheduleUpdate) -> ScheduleUpdate` (the value-type
   divergence the handle's doc comment already names). Same wire, same assertion.
+
+## Live-integration sweep — the workflow integ legs (2027-01-02, branch `feat/live-integ-sweep`)
+
+The sweep's second file. `packages/core/live_workflow_integ_tests.blood` (NEW, 9 legs) ports the
+server-driven workflow legs of temporalio/sdk-rust `crates/sdk-core/tests/integ_tests/` @ 5aee6c9
+that the mini-runner pattern can express TODAY — by name. The mini-runner shape is the established
+one (the feature matrix): the test plays lang, a real worker polls the dev server's task queue,
+and every claim goes through the recorded HISTORY or a describe/result answer. Unique ids per leg,
+NO sleeps: every wait is a job-scanning loop bounded by a poll budget (`live_job_helpers.blood`);
+the 25-run and 5-run multiplexed legs carry a 200-poll budget (4x the 50/10 minimum polls) and say
+so in their headers.
+
+`blood check` clean; `TEMPORAL_LIVE=1 blood test -k "live integ:"` — **32/32 green** (the 9 new
+legs + the 13 schedule legs + the 10 lane-5c client legs). Offline the 9 legs skip.
+
+### Parity — the 9 ported legs (their name → ours)
+
+| their leg | ours | status |
+|---|---|---|
+| `workflow_tests.rs::signal_workflow` | `live integ: signal_workflow — two self-signals ride their own workflow tasks, then the run completes` | matched |
+| `workflow_tests.rs::fail_workflow_execution` | `live integ: fail_workflow_execution — a timer-driven workflow fails with an application failure` | matched |
+| `workflow_tests.rs::parallel_workflows_same_queue` | `live integ: parallel_workflows_same_queue — 25 timer workflows share one queue and all complete` | matched |
+| `cancel_wf.rs::workflow_cancellation_records_details` | `live integ: workflow_cancellation_records_details — a cancelled run carries the cancellation details` | matched |
+| `cancel_wf.rs::cancel_during_timer` | `live integ: cancel_during_timer — an external cancel closes the run as Canceled` | matched |
+| `continue_as_new.rs::continue_as_new_happy_path` | `live integ: continue_as_new_happy_path — five continued runs chain to a final completion` | matched |
+| `modify_wf_properties.rs::sends_modify_wf_props` | `live integ: sends_modify_wf_props — the memo upserts land in describe and history` | matched |
+| `queries_tests.rs::simple_query_legacy` | `live integ: simple_query_legacy — a legacy query is answered while the run is open` | matched |
+| `queries_tests.rs::multiple_concurrent_queries_no_new_history` | `live integ: multiple_concurrent_queries_no_new_history — three concurrent queries are buffered without advancing the run` | different |
+
+### Divergences
+
+- 2027-01-02 — **the query answer is a json/plain payload, not raw bytes.** Their
+  `simple_query_legacy` asserts `q_resp.payloads[0].data == b"response"` (their converter writes
+  raw); the port's JSON-only converter encodes the string, so the leg asserts the DECODED value.
+  The standing converter divergence; the round trip is the same.
+- 2027-01-02 — **the cancellation details are a bare JSON string, not a typed struct.** Their
+  `cancelled_with_details(CancellationDetails { reason })` serializes a struct; the port's lang
+  command carries the bare string. The machinery under test — `CancelWorkflowExecution.details`
+  → the `WorkflowExecutionCanceled` event → `get_result`'s `Cancelled { details }` →
+  `WorkflowResultDetails.deserialize` — is fully exercised either way.
+- 2027-01-02 — **`multiple_concurrent_queries_no_new_history` runs THREE queries, not ten, and
+  asserts the event SHAPE, not the clock.** Their ten concurrent queries + `elapsed < 9s` guard
+  against task redelivery; the port's three (nested in a flat four-branch `all`) prove the same
+  buffering, and the "no new history" claim becomes: zero `WorkflowExecutionSignaled` /
+  `TimerStarted` / child events after the queries, then a terminate still closes the run.
+- 2027-01-02 — **the signal leg records signal NAMES until both arrive.** Their test accepts one
+  or two signals per activation (server ordering); the port's scan loop records each name it sees
+  and completes the run once BOTH have arrived — the same acceptance, robust to either ordering.
+- 2027-01-02 — **`cancel_during_timer` holds a 60s timer instead of a bare condition wait.**
+  Their `CancelledWf` waits on a condition; the port's run holds an outstanding 60s timer so the
+  external cancel truly lands "during" outstanding work (the leg's name). The assertions — the
+  cancel reason on the `CancelWorkflow` job, `WorkflowExecutionCancelRequested` +
+  `WorkflowExecutionCanceled` in history, describe status `Canceled` — are theirs.
+- 2027-01-02 — **the fail leg asserts more than their test.** Their
+  `fail_workflow_execution` issues `FailWorkflowExecution` and stops; the port additionally
+  asserts `get_result` fails with `Failed` and the history carries `TimerStarted` +
+  `WorkflowExecutionFailed` with the `"I'm ded"` message.
+- 2027-01-02 — **the continue-as-new leg walks the chain through the histories.** Their test runs
+  the worker to done and stops; the port additionally asserts `get_result` (follow_runs, the
+  default) returns the FINAL run's result and walks the four `WorkflowExecutionContinuedAsNew`
+  links (`new_execution_run_id`) to the final `WorkflowExecutionCompleted`.

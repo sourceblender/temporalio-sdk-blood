@@ -1,0 +1,1699 @@
+namespace temporalio.core
+
+// The WORKFLOW integ legs — the server-driven legs of temporalio/sdk-rust
+// `crates/sdk-core/tests/integ_tests/` that the mini-runner pattern can express TODAY, ported
+// by name (the live-integration sweep's second file; the schedule legs are
+// `live_schedule_integ_tests.blood`).
+//
+// Oracles (all @ 5aee6c9):
+//   - `integ_tests/workflow_tests.rs::signal_workflow`
+//   - `integ_tests/workflow_tests.rs::fail_workflow_execution`
+//   - `integ_tests/workflow_tests.rs::parallel_workflows_same_queue`
+//   - `integ_tests/workflow_tests/cancel_wf.rs::workflow_cancellation_records_details`
+//   - `integ_tests/workflow_tests/cancel_wf.rs::cancel_during_timer`
+//   - `integ_tests/workflow_tests/continue_as_new.rs::continue_as_new_happy_path`
+//   - `integ_tests/workflow_tests/modify_wf_properties.rs::sends_modify_wf_props`
+//   - `integ_tests/queries_tests.rs::simple_query_legacy`
+//   - `integ_tests/queries_tests.rs::multiple_concurrent_queries_no_new_history`
+//
+// The shape is the established mini-runner (the feature matrix): the test plays lang, a worker
+// polls the dev server's real task queue, and every claim is asserted through the recorded
+// HISTORY or a describe/result answer — never through a status enum alone. Unique task-queue and
+// workflow ids per leg, NO sleeps: every wait is a job-scanning loop bounded by a poll budget
+// (the `live_job_helpers.blood` convention), so an activation that carries something else is
+// completed with zero commands and the loop continues.
+//
+// Enabled with `TEMPORAL_LIVE=1`; skipped otherwise so `blood test` stays green without a server.
+
+// ---------------------------------------------------------------------------------------------
+// Leg 1 — `signal_workflow`: two SELF-signals (a running run signals ITSELF — the transfer
+// queue's self-signal refusal is about `SignalExternalWorkflowExecution`, not this) ride one or
+// two workflow tasks (their test accepts both), then the run completes. Their oracle:
+// `workflow_tests.rs::signal_workflow`.
+// ---------------------------------------------------------------------------------------------
+
+test "live integ: signal_workflow — two self-signals ride their own workflow tasks, then the run completes" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, tls.Disabled } {
+        if !live_enabled() {
+            std.test.skip("set TEMPORAL_LIVE=1 with `temporal server start-dev` running on 127.0.0.1:7233")
+        }
+        let options = temporalio.client.ConnectionOptions.new(live_address())
+        let options = temporalio.client.ConnectionOptions.set_client_name(move options, "temporal-blood-integ-signal")
+        let options = temporalio.client.ConnectionOptions.with_compression(move options, .None)
+        let options = temporalio.client.ConnectionOptions.set_identity(move options, "blood-integ-signal")
+        let pool_config: temporalio.client.Connection = temporalio.client.Connection.from_options(options.clone())
+        provide {
+            temporalio.client.ChannelPool.Live(pool_config),
+            temporalio.client.GrpcCaller.Network,
+            std.sys.Clock.Live,
+            std.sys.Random.Live,
+        } {
+            let conn: temporalio.client.Connection = temporalio.client.Connection.connect(move options)?
+            let client = temporalio.client.Client.new(conn.clone(), temporalio.client.ClientOptions.new("default"))
+            let task_queue: str = "integ-signal-mq-${temporalio.client.new_uuid_v4()}"
+            let workflow_id: str = "integ-signal-wf-${temporalio.client.new_uuid_v4()}"
+            let handle = temporalio.client.Client.start_workflow(
+                client.clone(),
+                temporalio.client.UntypedWorkflow.new("SignalWorkflowLive"),
+                temporalio.common.RawValue.from_json("Temporal"),
+                temporalio.client.WorkflowStartOptions.new(task_queue.clone(), workflow_id.clone()),
+            )?
+            let run_id: str = temporalio.client.WorkflowHandle.run_id(handle) ?? ""
+            assert run_id != ""
+            let _ = dbg("integ-signal: started workflow_id=${workflow_id} run_id=${run_id}")
+
+            let worker_config = WorkerConfig.new("default", task_queue.clone())
+            let worker = Worker.new(worker_config, conn.clone())
+            let ns_info = Worker.validate(worker)?
+            let capabilities = NamespaceCapabilities.from_namespace_info(ns_info)
+            let poller_behavior = Worker.workflow_poller_behavior(worker)
+            let worker = Worker.with_capabilities(move worker, capabilities)
+            let instance_key: str = Worker.worker_instance_key(worker)
+            let wft_client = WorkerClient.new(conn.clone(), "default", instance_key.clone())
+            let act_client = WorkerClient.new(conn.clone(), "default", instance_key.clone())
+            let wf_client = WorkerClient.new(conn.clone(), "default", instance_key.clone())
+            let mgr_client = WorkerClient.new(conn.clone(), "default", instance_key.clone())
+            let counters = std.sync.Shared.new_mutex(dealer_counters(2u64, 2u64))
+            defer std.sync.Shared.release_mutex(move counters)
+            let scaler = std.sync.Shared.new_mutex(new_poll_scaler_state(poller_behavior, capabilities.poller_autoscaling))
+            defer std.sync.Shared.release_mutex(move scaler)
+            let workflows = new_workflows_state("default", 100u64)
+            defer std.sync.Shared.release_mutex(move workflows)
+            let activities = new_activity_task_manager_state()
+            defer std.sync.Shared.release_mutex(move activities)
+            let act_stream = new_activity_task_poller()
+            let wft_ch = std.sync.Channel.unbounded<std.Result<PermittedWft, grpc.Status>>()
+            let wft_sink = std.sync.Channel.sink(wft_ch)
+            defer std.sync.Sink.release(move wft_sink)
+            let wft_buffer = std.sync.Shared.new_mutex(WftBufferState { channel: wft_ch })
+            defer live_free_wft_buffer(move wft_buffer)
+            let wft_started = new_started_cell()
+            let act_ch = std.sync.Channel.unbounded<std.Result<PermittedAct, grpc.Status>>()
+            let act_sink = std.sync.Channel.sink(act_ch)
+            defer std.sync.Sink.release(move act_sink)
+            let act_buffer = std.sync.Shared.new_mutex(ActBufferState { channel: act_ch })
+            defer live_free_act_buffer(move act_buffer)
+            let act_started = new_started_cell()
+
+            provide {
+                Shutdown.Source(new_shutdown_state(), new_shutdown_wake()),
+                SlotDealer.Fixed(counters.share()),
+                PollerCountObserver.None,
+                PollScaler.Fixed(scaler.share()),
+                WorkflowTaskPollSource.Network(wft_client, PollSourceConfig.new(task_queue.clone())),
+                WorkflowTaskPollBuffer.Live(wft_buffer.share(), wft_started),
+                ActivityTaskPollSource.Network(act_client, PollSourceConfig.new(task_queue.clone())),
+                ActivityTaskPollBuffer.Live(act_buffer.share(), act_started),
+                Workflows.Stub(workflows.share(), wf_client, capabilities),
+                ActivityTaskManager.Live(activities.share(), act_stream, mgr_client),
+            } {
+                scope {
+                    let pollers = fork { run_pollers(wft_sink, act_sink, capabilities.graceful_poll_shutdown) }
+                    defer live_stop_pollers(move pollers)
+
+                    // WFT #1 → `InitializeWorkflow`; the run waits — zero commands.
+                    let activation = Worker.poll_workflow_activation(worker)?
+                    assert activation.run_id == run_id
+                    assert activation.jobs.len() == 1u64
+                    if activation.jobs[0].variant is .Some(.InitializeWorkflow(job)) {
+                        assert job.workflow_type == "SignalWorkflowLive"
+                        let _ = dbg("integ-signal: WFT #1 delivered InitializeWorkflow; the run waits")
+                    } else {
+                        assert false
+                    }
+                    Worker.complete_workflow_activation(worker, live_wf_completion(run_id.clone(), []))?
+
+                    // The two signals go to the SERVER; each lands in its own task (or both in
+                    // one — their test accepts both). The loop waits for the observable: it
+                    // records each signal name it sees and completes the run once BOTH have
+                    // arrived.
+                    temporalio.client.WorkflowHandle.signal(
+                        handle,
+                        temporalio.client.UntypedSignal.new("signal1"),
+                        temporalio.common.RawValue.empty(),
+                        temporalio.client.WorkflowSignalOptions.default(),
+                    )?
+                    temporalio.client.WorkflowHandle.signal(
+                        handle,
+                        temporalio.client.UntypedSignal.new("signal2"),
+                        temporalio.common.RawValue.empty(),
+                        temporalio.client.WorkflowSignalOptions.default(),
+                    )?
+                    let _ = dbg("integ-signal: signal1 + signal2 sent")
+
+                    let saw_signal1: bool = false
+                    let saw_signal2: bool = false
+                    let done: bool = false
+                    let polls: u64 = 0
+                    while !(done) {
+                        polls = polls + 1u64
+                        if polls > LIVE_JOB_POLL_BUDGET {
+                            assert false
+                        }
+                        let act = Worker.poll_workflow_activation(worker)?
+                        assert act.run_id == run_id
+                        let ji: u64 = 0
+                        while ji < act.jobs.len() {
+                            if act.jobs[ji].variant is .Some(.SignalWorkflow(sig)) {
+                                if sig.signal_name == "signal1" { saw_signal1 = true }
+                                if sig.signal_name == "signal2" { saw_signal2 = true }
+                            }
+                            ji = ji + 1u64
+                        }
+                        if saw_signal1 && saw_signal2 {
+                            Worker.complete_workflow_activation(
+                                worker,
+                                live_wf_completion(run_id.clone(), [live_complete_cmd("signaled")]),
+                            )?
+                            done = true
+                        } else {
+                            // An intermediate task (the server may schedule one signal per
+                            // task): the run waits — zero commands.
+                            Worker.complete_workflow_activation(
+                                worker,
+                                live_wf_completion(run_id.clone(), []),
+                            )?
+                        }
+                    }
+                    assert saw_signal1
+                    assert saw_signal2
+                    let _ = dbg("integ-signal: both signals delivered; the run completed")
+                    assert Workflows.retained_workflows() == 0u64
+                    Worker.shutdown(worker)
+                    assert Shutdown.is_triggered()
+                    assert AllPermitsTracker.all_done(worker.tracker)
+                }
+
+                // The result + the recorded history: BOTH signal events, then the completion.
+                let result = temporalio.client.WorkflowHandle.get_result(
+                    handle,
+                    temporalio.client.WorkflowGetResultOptions.default(),
+                )?
+                let out: str = temporalio.common.RawValue.to_json<str>(move result)?
+                assert out == "signaled"
+                let events = temporalio.client.WorkflowHandle.fetch_history_for_run(
+                    handle,
+                    run_id,
+                    temporalio.client.WorkflowFetchHistoryOptions.default(),
+                )?
+                let _ = dbg("integ-signal: history = ${live_event_summary(events)}")
+                assert live_count(events, .WorkflowExecutionSignaled) == 2u64
+                assert live_has_event(events, .WorkflowExecutionCompleted)
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Leg 2 — `fail_workflow_execution`: a timer-driven workflow FAILS with an application failure;
+// the history carries `TimerStarted` and `WorkflowExecutionFailed` with the failure message.
+// Their oracle: `workflow_tests.rs::fail_workflow_execution` (complete a timer, then fail).
+// ---------------------------------------------------------------------------------------------
+
+test "live integ: fail_workflow_execution — a timer-driven workflow fails with an application failure" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, tls.Disabled } {
+        if !live_enabled() {
+            std.test.skip("set TEMPORAL_LIVE=1 with `temporal server start-dev` running on 127.0.0.1:7233")
+        }
+        let options = temporalio.client.ConnectionOptions.new(live_address())
+        let options = temporalio.client.ConnectionOptions.set_client_name(move options, "temporal-blood-integ-fail")
+        let options = temporalio.client.ConnectionOptions.with_compression(move options, .None)
+        let options = temporalio.client.ConnectionOptions.set_identity(move options, "blood-integ-fail")
+        let pool_config: temporalio.client.Connection = temporalio.client.Connection.from_options(options.clone())
+        provide {
+            temporalio.client.ChannelPool.Live(pool_config),
+            temporalio.client.GrpcCaller.Network,
+            std.sys.Clock.Live,
+            std.sys.Random.Live,
+        } {
+            let conn: temporalio.client.Connection = temporalio.client.Connection.connect(move options)?
+            let client = temporalio.client.Client.new(conn.clone(), temporalio.client.ClientOptions.new("default"))
+            let task_queue: str = "integ-fail-mq-${temporalio.client.new_uuid_v4()}"
+            let workflow_id: str = "integ-fail-wf-${temporalio.client.new_uuid_v4()}"
+            let handle = temporalio.client.Client.start_workflow(
+                client.clone(),
+                temporalio.client.UntypedWorkflow.new("FailExecutionLive"),
+                temporalio.common.RawValue.from_json("Temporal"),
+                temporalio.client.WorkflowStartOptions.new(task_queue.clone(), workflow_id.clone()),
+            )?
+            let run_id: str = temporalio.client.WorkflowHandle.run_id(handle) ?? ""
+            assert run_id != ""
+
+            let worker_config = WorkerConfig.new("default", task_queue.clone())
+            let worker = Worker.new(worker_config, conn.clone())
+            let ns_info = Worker.validate(worker)?
+            let capabilities = NamespaceCapabilities.from_namespace_info(ns_info)
+            let poller_behavior = Worker.workflow_poller_behavior(worker)
+            let worker = Worker.with_capabilities(move worker, capabilities)
+            let instance_key: str = Worker.worker_instance_key(worker)
+            let wft_client = WorkerClient.new(conn.clone(), "default", instance_key.clone())
+            let act_client = WorkerClient.new(conn.clone(), "default", instance_key.clone())
+            let wf_client = WorkerClient.new(conn.clone(), "default", instance_key.clone())
+            let mgr_client = WorkerClient.new(conn.clone(), "default", instance_key.clone())
+            let counters = std.sync.Shared.new_mutex(dealer_counters(2u64, 2u64))
+            defer std.sync.Shared.release_mutex(move counters)
+            let scaler = std.sync.Shared.new_mutex(new_poll_scaler_state(poller_behavior, capabilities.poller_autoscaling))
+            defer std.sync.Shared.release_mutex(move scaler)
+            let workflows = new_workflows_state("default", 100u64)
+            defer std.sync.Shared.release_mutex(move workflows)
+            let activities = new_activity_task_manager_state()
+            defer std.sync.Shared.release_mutex(move activities)
+            let act_stream = new_activity_task_poller()
+            let wft_ch = std.sync.Channel.unbounded<std.Result<PermittedWft, grpc.Status>>()
+            let wft_sink = std.sync.Channel.sink(wft_ch)
+            defer std.sync.Sink.release(move wft_sink)
+            let wft_buffer = std.sync.Shared.new_mutex(WftBufferState { channel: wft_ch })
+            defer live_free_wft_buffer(move wft_buffer)
+            let wft_started = new_started_cell()
+            let act_ch = std.sync.Channel.unbounded<std.Result<PermittedAct, grpc.Status>>()
+            let act_sink = std.sync.Channel.sink(act_ch)
+            defer std.sync.Sink.release(move act_sink)
+            let act_buffer = std.sync.Shared.new_mutex(ActBufferState { channel: act_ch })
+            defer live_free_act_buffer(move act_buffer)
+            let act_started = new_started_cell()
+
+            provide {
+                Shutdown.Source(new_shutdown_state(), new_shutdown_wake()),
+                SlotDealer.Fixed(counters.share()),
+                PollerCountObserver.None,
+                PollScaler.Fixed(scaler.share()),
+                WorkflowTaskPollSource.Network(wft_client, PollSourceConfig.new(task_queue.clone())),
+                WorkflowTaskPollBuffer.Live(wft_buffer.share(), wft_started),
+                ActivityTaskPollSource.Network(act_client, PollSourceConfig.new(task_queue.clone())),
+                ActivityTaskPollBuffer.Live(act_buffer.share(), act_started),
+                Workflows.Stub(workflows.share(), wf_client, capabilities),
+                ActivityTaskManager.Live(activities.share(), act_stream, mgr_client),
+            } {
+                scope {
+                    let pollers = fork { run_pollers(wft_sink, act_sink, capabilities.graceful_poll_shutdown) }
+                    defer live_stop_pollers(move pollers)
+
+                    // WFT #1 → `InitializeWorkflow`; lang starts the timer.
+                    let activation = Worker.poll_workflow_activation(worker)?
+                    assert activation.run_id == run_id
+                    if activation.jobs[0].variant is .Some(.InitializeWorkflow(_)) {
+                        let _ = dbg("integ-fail: WFT #1 delivered InitializeWorkflow; lang starts the timer")
+                    } else {
+                        assert false
+                    }
+                    let timer = coresdk.workflow_commands.WorkflowCommand {
+                        variant: .Some(.StartTimer(coresdk.workflow_commands.StartTimer {
+                            seq: 1u32,
+                            start_to_fire_timeout: .Some(google.protobuf.Duration { seconds: 1, nanos: 0 }),
+                        })),
+                    }
+                    Worker.complete_workflow_activation(worker, live_wf_completion(run_id.clone(), [timer]))?
+
+                    // WFT #2: the timer fires — lang FAILS the workflow with "I'm ded".
+                    let activation2 = Worker.poll_workflow_activation(worker)?
+                    assert activation2.run_id == run_id
+                    if live_find_fire_timer_job(activation2, 1u32) is .Some(_) {
+                        let _ = dbg("integ-fail: the timer fired; lang fails the workflow")
+                    } else {
+                        assert false
+                    }
+                    let failed = coresdk.workflow_commands.WorkflowCommand {
+                        variant: .Some(.FailWorkflowExecution(coresdk.workflow_commands.FailWorkflowExecution {
+                            failure: .Some(temporal.api.failure.v1.Failure { message: "I'm ded" }),
+                        })),
+                    }
+                    Worker.complete_workflow_activation(
+                        worker,
+                        live_wf_completion(run_id.clone(), [failed]),
+                    )?
+                    assert Workflows.retained_workflows() == 0u64
+                    Worker.shutdown(worker)
+                    assert Shutdown.is_triggered()
+                    assert AllPermitsTracker.all_done(worker.tracker)
+                }
+
+                // The result is a FAILURE — `get_result` fails with `Failed`, and the history
+                // carries the timer + the failed event with the message.
+                let outcome: std.Result<temporalio.common.RawValue, temporalio.client.WorkflowGetResultError> = try {
+                    temporalio.client.WorkflowHandle.get_result(
+                        handle,
+                        temporalio.client.WorkflowGetResultOptions.default(),
+                    )?
+                }
+                if outcome is .Err(.Failed { .. }) {
+                    let _ = dbg("integ-fail: get_result is Failed")
+                } else {
+                    assert false
+                }
+                let events = temporalio.client.WorkflowHandle.fetch_history_for_run(
+                    handle,
+                    run_id,
+                    temporalio.client.WorkflowFetchHistoryOptions.default(),
+                )?
+                let _ = dbg("integ-fail: history = ${live_event_summary(events)}")
+                assert live_has_event(events, .TimerStarted)
+                assert live_has_event(events, .WorkflowExecutionFailed)
+                let i: u64 = 0
+                while i < events.len() {
+                    if events[i].event_type == .WorkflowExecutionFailed {
+                        if events[i].attributes is .Some(.WorkflowExecutionFailedEventAttributes(attrs)) {
+                            if attrs.failure is .Some(failure) {
+                                assert failure.message == "I'm ded"
+                            } else {
+                                assert false
+                            }
+                        } else {
+                            assert false
+                        }
+                    }
+                    i = i + 1u64
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Leg 3 — `parallel_workflows_same_queue`: TWENTY-FIVE timer workflows on ONE task queue all
+// complete (their oracle starts 25 and runs the worker to done). The mini-runner multiplexes:
+// every `InitializeWorkflow` starts the run's timer, every `FireTimer` completes the run; the
+// loop ends when the 25th completion ships. The budget is 4x the 50 minimum polls.
+// ---------------------------------------------------------------------------------------------
+
+test "live integ: parallel_workflows_same_queue — 25 timer workflows share one queue and all complete" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, tls.Disabled } {
+        if !live_enabled() {
+            std.test.skip("set TEMPORAL_LIVE=1 with `temporal server start-dev` running on 127.0.0.1:7233")
+        }
+        let options = temporalio.client.ConnectionOptions.new(live_address())
+        let options = temporalio.client.ConnectionOptions.set_client_name(move options, "temporal-blood-integ-parallel")
+        let options = temporalio.client.ConnectionOptions.with_compression(move options, .None)
+        let options = temporalio.client.ConnectionOptions.set_identity(move options, "blood-integ-parallel")
+        let pool_config: temporalio.client.Connection = temporalio.client.Connection.from_options(options.clone())
+        provide {
+            temporalio.client.ChannelPool.Live(pool_config),
+            temporalio.client.GrpcCaller.Network,
+            std.sys.Clock.Live,
+            std.sys.Random.Live,
+        } {
+            let conn: temporalio.client.Connection = temporalio.client.Connection.connect(move options)?
+            let client = temporalio.client.Client.new(conn.clone(), temporalio.client.ClientOptions.new("default"))
+            let task_queue: str = "integ-parallel-mq-${temporalio.client.new_uuid_v4()}"
+
+            let handles: std.Vec<temporalio.client.WorkflowHandle> = []
+            let start_index: u64 = 0
+            while start_index < 25u64 {
+                let workflow_id: str = "integ-parallel-wf-${start_index}-${temporalio.client.new_uuid_v4()}"
+                let h = temporalio.client.Client.start_workflow(
+                    client.clone(),
+                    temporalio.client.UntypedWorkflow.new("ParallelWorkflowLive"),
+                    temporalio.common.RawValue.from_json("Temporal"),
+                    temporalio.client.WorkflowStartOptions.new(task_queue.clone(), workflow_id),
+                )?
+                handles.push(h)
+                start_index = start_index + 1u64
+            }
+            let _ = dbg("integ-parallel: started 25 workflows on ${task_queue}")
+
+            let worker_config = WorkerConfig.new("default", task_queue.clone())
+            let worker = Worker.new(worker_config, conn.clone())
+            let ns_info = Worker.validate(worker)?
+            let capabilities = NamespaceCapabilities.from_namespace_info(ns_info)
+            let poller_behavior = Worker.workflow_poller_behavior(worker)
+            let worker = Worker.with_capabilities(move worker, capabilities)
+            let instance_key: str = Worker.worker_instance_key(worker)
+            let wft_client = WorkerClient.new(conn.clone(), "default", instance_key.clone())
+            let act_client = WorkerClient.new(conn.clone(), "default", instance_key.clone())
+            let wf_client = WorkerClient.new(conn.clone(), "default", instance_key.clone())
+            let mgr_client = WorkerClient.new(conn.clone(), "default", instance_key.clone())
+            let counters = std.sync.Shared.new_mutex(dealer_counters(2u64, 2u64))
+            defer std.sync.Shared.release_mutex(move counters)
+            let scaler = std.sync.Shared.new_mutex(new_poll_scaler_state(poller_behavior, capabilities.poller_autoscaling))
+            defer std.sync.Shared.release_mutex(move scaler)
+            let workflows = new_workflows_state("default", 100u64)
+            defer std.sync.Shared.release_mutex(move workflows)
+            let activities = new_activity_task_manager_state()
+            defer std.sync.Shared.release_mutex(move activities)
+            let act_stream = new_activity_task_poller()
+            let wft_ch = std.sync.Channel.unbounded<std.Result<PermittedWft, grpc.Status>>()
+            let wft_sink = std.sync.Channel.sink(wft_ch)
+            defer std.sync.Sink.release(move wft_sink)
+            let wft_buffer = std.sync.Shared.new_mutex(WftBufferState { channel: wft_ch })
+            defer live_free_wft_buffer(move wft_buffer)
+            let wft_started = new_started_cell()
+            let act_ch = std.sync.Channel.unbounded<std.Result<PermittedAct, grpc.Status>>()
+            let act_sink = std.sync.Channel.sink(act_ch)
+            defer std.sync.Sink.release(move act_sink)
+            let act_buffer = std.sync.Shared.new_mutex(ActBufferState { channel: act_ch })
+            defer live_free_act_buffer(move act_buffer)
+            let act_started = new_started_cell()
+
+            provide {
+                Shutdown.Source(new_shutdown_state(), new_shutdown_wake()),
+                SlotDealer.Fixed(counters.share()),
+                PollerCountObserver.None,
+                PollScaler.Fixed(scaler.share()),
+                WorkflowTaskPollSource.Network(wft_client, PollSourceConfig.new(task_queue.clone())),
+                WorkflowTaskPollBuffer.Live(wft_buffer.share(), wft_started),
+                ActivityTaskPollSource.Network(act_client, PollSourceConfig.new(task_queue.clone())),
+                ActivityTaskPollBuffer.Live(act_buffer.share(), act_started),
+                Workflows.Stub(workflows.share(), wf_client, capabilities),
+                ActivityTaskManager.Live(activities.share(), act_stream, mgr_client),
+            } {
+                scope {
+                    let pollers = fork { run_pollers(wft_sink, act_sink, capabilities.graceful_poll_shutdown) }
+                    defer live_stop_pollers(move pollers)
+
+                    let completions: u64 = 0
+                    let polls: u64 = 0
+                    while completions < 25u64 {
+                        polls = polls + 1u64
+                        if polls > 200u64 {
+                            assert false
+                        }
+                        let act = Worker.poll_workflow_activation(worker)?
+                        let ji: u64 = 0
+                        while ji < act.jobs.len() {
+                            if act.jobs[ji].variant is .Some(.InitializeWorkflow(_)) {
+                                // A run's first task: start its timer (1s, as their workflow).
+                                let timer = coresdk.workflow_commands.WorkflowCommand {
+                                    variant: .Some(.StartTimer(coresdk.workflow_commands.StartTimer {
+                                        seq: 1u32,
+                                        start_to_fire_timeout: .Some(google.protobuf.Duration { seconds: 1, nanos: 0 }),
+                                    })),
+                                }
+                                Worker.complete_workflow_activation(
+                                    worker,
+                                    live_wf_completion(act.run_id.clone(), [timer]),
+                                )?
+                            } else if act.jobs[ji].variant is .Some(.FireTimer(_)) {
+                                // A run's timer fired: complete the run.
+                                Worker.complete_workflow_activation(
+                                    worker,
+                                    live_wf_completion(act.run_id.clone(), [live_complete_cmd("parallel done")]),
+                                )?
+                                completions = completions + 1u64
+                            }
+                            ji = ji + 1u64
+                        }
+                    }
+                    let _ = dbg("integ-parallel: 25 runs completed in ${polls} polls")
+                    assert Workflows.retained_workflows() == 0u64
+                    Worker.shutdown(worker)
+                    assert Shutdown.is_triggered()
+                    assert AllPermitsTracker.all_done(worker.tracker)
+                }
+
+                // Every one of the 25 results is "parallel done".
+                let k: u64 = 0
+                while k < handles.len() {
+                    let result = temporalio.client.WorkflowHandle.get_result(
+                        handles[k],
+                        temporalio.client.WorkflowGetResultOptions.default(),
+                    )?
+                    let out: str = temporalio.common.RawValue.to_json<str>(move result)?
+                    assert out == "parallel done"
+                    k = k + 1u64
+                }
+                let _ = dbg("integ-parallel: all 25 results read back")
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Leg 4 — `workflow_cancellation_records_details`: the run is cancelled, lang answers with the
+// `CancelWorkflowExecution` command CARRYING DETAILS, and `get_result` fails with `Cancelled`
+// whose details decode back. Their oracle: `cancel_wf.rs::workflow_cancellation_records_details`
+// (their details are a `CancellationDetails { reason }` struct; the port's details are the bare
+// JSON string — the divergence is the typed-details surface, not the round trip).
+// ---------------------------------------------------------------------------------------------
+
+test "live integ: workflow_cancellation_records_details — a cancelled run carries the cancellation details" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, tls.Disabled } {
+        if !live_enabled() {
+            std.test.skip("set TEMPORAL_LIVE=1 with `temporal server start-dev` running on 127.0.0.1:7233")
+        }
+        let options = temporalio.client.ConnectionOptions.new(live_address())
+        let options = temporalio.client.ConnectionOptions.set_client_name(move options, "temporal-blood-integ-cancel-details")
+        let options = temporalio.client.ConnectionOptions.with_compression(move options, .None)
+        let options = temporalio.client.ConnectionOptions.set_identity(move options, "blood-integ-cancel-details")
+        let pool_config: temporalio.client.Connection = temporalio.client.Connection.from_options(options.clone())
+        provide {
+            temporalio.client.ChannelPool.Live(pool_config),
+            temporalio.client.GrpcCaller.Network,
+            std.sys.Clock.Live,
+            std.sys.Random.Live,
+        } {
+            let conn: temporalio.client.Connection = temporalio.client.Connection.connect(move options)?
+            let client = temporalio.client.Client.new(conn.clone(), temporalio.client.ClientOptions.new("default"))
+            let task_queue: str = "integ-cancel-det-mq-${temporalio.client.new_uuid_v4()}"
+            let workflow_id: str = "integ-cancel-det-wf-${temporalio.client.new_uuid_v4()}"
+            let handle = temporalio.client.Client.start_workflow(
+                client.clone(),
+                temporalio.client.UntypedWorkflow.new("CancelledWithDetailsLive"),
+                temporalio.common.RawValue.from_json("Temporal"),
+                temporalio.client.WorkflowStartOptions.new(task_queue.clone(), workflow_id.clone()),
+            )?
+            let run_id: str = temporalio.client.WorkflowHandle.run_id(handle) ?? ""
+            assert run_id != ""
+
+            let worker_config = WorkerConfig.new("default", task_queue.clone())
+            let worker = Worker.new(worker_config, conn.clone())
+            let ns_info = Worker.validate(worker)?
+            let capabilities = NamespaceCapabilities.from_namespace_info(ns_info)
+            let poller_behavior = Worker.workflow_poller_behavior(worker)
+            let worker = Worker.with_capabilities(move worker, capabilities)
+            let instance_key: str = Worker.worker_instance_key(worker)
+            let wft_client = WorkerClient.new(conn.clone(), "default", instance_key.clone())
+            let act_client = WorkerClient.new(conn.clone(), "default", instance_key.clone())
+            let wf_client = WorkerClient.new(conn.clone(), "default", instance_key.clone())
+            let mgr_client = WorkerClient.new(conn.clone(), "default", instance_key.clone())
+            let counters = std.sync.Shared.new_mutex(dealer_counters(2u64, 2u64))
+            defer std.sync.Shared.release_mutex(move counters)
+            let scaler = std.sync.Shared.new_mutex(new_poll_scaler_state(poller_behavior, capabilities.poller_autoscaling))
+            defer std.sync.Shared.release_mutex(move scaler)
+            let workflows = new_workflows_state("default", 100u64)
+            defer std.sync.Shared.release_mutex(move workflows)
+            let activities = new_activity_task_manager_state()
+            defer std.sync.Shared.release_mutex(move activities)
+            let act_stream = new_activity_task_poller()
+            let wft_ch = std.sync.Channel.unbounded<std.Result<PermittedWft, grpc.Status>>()
+            let wft_sink = std.sync.Channel.sink(wft_ch)
+            defer std.sync.Sink.release(move wft_sink)
+            let wft_buffer = std.sync.Shared.new_mutex(WftBufferState { channel: wft_ch })
+            defer live_free_wft_buffer(move wft_buffer)
+            let wft_started = new_started_cell()
+            let act_ch = std.sync.Channel.unbounded<std.Result<PermittedAct, grpc.Status>>()
+            let act_sink = std.sync.Channel.sink(act_ch)
+            defer std.sync.Sink.release(move act_sink)
+            let act_buffer = std.sync.Shared.new_mutex(ActBufferState { channel: act_ch })
+            defer live_free_act_buffer(move act_buffer)
+            let act_started = new_started_cell()
+
+            provide {
+                Shutdown.Source(new_shutdown_state(), new_shutdown_wake()),
+                SlotDealer.Fixed(counters.share()),
+                PollerCountObserver.None,
+                PollScaler.Fixed(scaler.share()),
+                WorkflowTaskPollSource.Network(wft_client, PollSourceConfig.new(task_queue.clone())),
+                WorkflowTaskPollBuffer.Live(wft_buffer.share(), wft_started),
+                ActivityTaskPollSource.Network(act_client, PollSourceConfig.new(task_queue.clone())),
+                ActivityTaskPollBuffer.Live(act_buffer.share(), act_started),
+                Workflows.Stub(workflows.share(), wf_client, capabilities),
+                ActivityTaskManager.Live(activities.share(), act_stream, mgr_client),
+            } {
+                scope {
+                    let pollers = fork { run_pollers(wft_sink, act_sink, capabilities.graceful_poll_shutdown) }
+                    defer live_stop_pollers(move pollers)
+
+                    // WFT #1 → `InitializeWorkflow`; the run waits for the cancellation —
+                    // zero commands.
+                    let activation = Worker.poll_workflow_activation(worker)?
+                    assert activation.run_id == run_id
+                    if activation.jobs[0].variant is .Some(.InitializeWorkflow(_)) {
+                        let _ = dbg("integ-cancel-det: WFT #1 delivered InitializeWorkflow; the run waits")
+                    } else {
+                        assert false
+                    }
+                    Worker.complete_workflow_activation(worker, live_wf_completion(run_id.clone(), []))?
+
+                    // The cancel lands on the NEXT task as a `CancelWorkflow` job; lang answers
+                    // with `CancelWorkflowExecution` CARRYING the details (their
+                    // `cancelled_with_details`).
+                    temporalio.client.WorkflowHandle.cancel(
+                        handle,
+                        temporalio.client.WorkflowCancelOptions.default(),
+                    )?
+                    let cancelled: bool = false
+                    let polls: u64 = 0
+                    while !(cancelled) {
+                        polls = polls + 1u64
+                        if polls > LIVE_JOB_POLL_BUDGET {
+                            assert false
+                        }
+                        let act = Worker.poll_workflow_activation(worker)?
+                        assert act.run_id == run_id
+                        if live_find_cancel_job(act) is .Some(_) {
+                            let cancel_cmd = coresdk.workflow_commands.WorkflowCommand {
+                                variant: .Some(.CancelWorkflowExecution(
+                                    coresdk.workflow_commands.CancelWorkflowExecution {
+                                        details: .Some(temporal.api.common.v1.Payloads {
+                                            payloads: [temporalio.common.to_json_payload("contract expired")],
+                                        }),
+                                    },
+                                )),
+                            }
+                            Worker.complete_workflow_activation(
+                                worker,
+                                live_wf_completion(run_id.clone(), [cancel_cmd]),
+                            )?
+                            cancelled = true
+                        } else {
+                            Worker.complete_workflow_activation(
+                                worker,
+                                live_wf_completion(run_id.clone(), []),
+                            )?
+                        }
+                    }
+                    let _ = dbg("integ-cancel-det: the CancelWorkflow job answered with CancelWorkflowExecution(details)")
+                    assert Workflows.retained_workflows() == 0u64
+                    Worker.shutdown(worker)
+                    assert Shutdown.is_triggered()
+                    assert AllPermitsTracker.all_done(worker.tracker)
+                }
+
+                // The result fails with `Cancelled` and the details decode back.
+                let outcome: std.Result<temporalio.common.RawValue, temporalio.client.WorkflowGetResultError> = try {
+                    temporalio.client.WorkflowHandle.get_result(
+                        handle,
+                        temporalio.client.WorkflowGetResultOptions.default(),
+                    )?
+                }
+                if outcome is .Err(.Cancelled { details }) {
+                    let reason: str = temporalio.client.WorkflowResultDetails.deserialize<str>(details)?
+                    assert reason == "contract expired"
+                    let _ = dbg("integ-cancel-det: get_result is Cancelled; details decode to ${reason}")
+                } else {
+                    assert false
+                }
+                let events = temporalio.client.WorkflowHandle.fetch_history_for_run(
+                    handle,
+                    run_id,
+                    temporalio.client.WorkflowFetchHistoryOptions.default(),
+                )?
+                let _ = dbg("integ-cancel-det: history = ${live_event_summary(events)}")
+                assert live_has_event(events, .WorkflowExecutionCancelRequested)
+                assert live_has_event(events, .WorkflowExecutionCanceled)
+                let desc = temporalio.client.WorkflowHandle.describe(
+                    handle,
+                    temporalio.client.WorkflowDescribeOptions.default(),
+                )?
+                assert temporalio.client.WorkflowExecutionDescription.status(desc) == .Canceled
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Leg 5 — `cancel_during_timer`: an EXTERNAL cancel (with a reason) closes the run as Canceled;
+// the `CancelWorkflow` job carries the reason and the history shows the cancellation. Their
+// oracle: `cancel_wf.rs::cancel_during_timer` (their workflow waits on a condition; the port's
+// run holds a 60s timer so the cancel truly lands "during" outstanding work).
+// ---------------------------------------------------------------------------------------------
+
+test "live integ: cancel_during_timer — an external cancel closes the run as Canceled" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, tls.Disabled } {
+        if !live_enabled() {
+            std.test.skip("set TEMPORAL_LIVE=1 with `temporal server start-dev` running on 127.0.0.1:7233")
+        }
+        let options = temporalio.client.ConnectionOptions.new(live_address())
+        let options = temporalio.client.ConnectionOptions.set_client_name(move options, "temporal-blood-integ-cancel-timer")
+        let options = temporalio.client.ConnectionOptions.with_compression(move options, .None)
+        let options = temporalio.client.ConnectionOptions.set_identity(move options, "blood-integ-cancel-timer")
+        let pool_config: temporalio.client.Connection = temporalio.client.Connection.from_options(options.clone())
+        provide {
+            temporalio.client.ChannelPool.Live(pool_config),
+            temporalio.client.GrpcCaller.Network,
+            std.sys.Clock.Live,
+            std.sys.Random.Live,
+        } {
+            let conn: temporalio.client.Connection = temporalio.client.Connection.connect(move options)?
+            let client = temporalio.client.Client.new(conn.clone(), temporalio.client.ClientOptions.new("default"))
+            let task_queue: str = "integ-cancel-tmr-mq-${temporalio.client.new_uuid_v4()}"
+            let workflow_id: str = "integ-cancel-tmr-wf-${temporalio.client.new_uuid_v4()}"
+            let handle = temporalio.client.Client.start_workflow(
+                client.clone(),
+                temporalio.client.UntypedWorkflow.new("CancelDuringTimerLive"),
+                temporalio.common.RawValue.from_json("Temporal"),
+                temporalio.client.WorkflowStartOptions.new(task_queue.clone(), workflow_id.clone()),
+            )?
+            let run_id: str = temporalio.client.WorkflowHandle.run_id(handle) ?? ""
+            assert run_id != ""
+
+            let worker_config = WorkerConfig.new("default", task_queue.clone())
+            let worker = Worker.new(worker_config, conn.clone())
+            let ns_info = Worker.validate(worker)?
+            let capabilities = NamespaceCapabilities.from_namespace_info(ns_info)
+            let poller_behavior = Worker.workflow_poller_behavior(worker)
+            let worker = Worker.with_capabilities(move worker, capabilities)
+            let instance_key: str = Worker.worker_instance_key(worker)
+            let wft_client = WorkerClient.new(conn.clone(), "default", instance_key.clone())
+            let act_client = WorkerClient.new(conn.clone(), "default", instance_key.clone())
+            let wf_client = WorkerClient.new(conn.clone(), "default", instance_key.clone())
+            let mgr_client = WorkerClient.new(conn.clone(), "default", instance_key.clone())
+            let counters = std.sync.Shared.new_mutex(dealer_counters(2u64, 2u64))
+            defer std.sync.Shared.release_mutex(move counters)
+            let scaler = std.sync.Shared.new_mutex(new_poll_scaler_state(poller_behavior, capabilities.poller_autoscaling))
+            defer std.sync.Shared.release_mutex(move scaler)
+            let workflows = new_workflows_state("default", 100u64)
+            defer std.sync.Shared.release_mutex(move workflows)
+            let activities = new_activity_task_manager_state()
+            defer std.sync.Shared.release_mutex(move activities)
+            let act_stream = new_activity_task_poller()
+            let wft_ch = std.sync.Channel.unbounded<std.Result<PermittedWft, grpc.Status>>()
+            let wft_sink = std.sync.Channel.sink(wft_ch)
+            defer std.sync.Sink.release(move wft_sink)
+            let wft_buffer = std.sync.Shared.new_mutex(WftBufferState { channel: wft_ch })
+            defer live_free_wft_buffer(move wft_buffer)
+            let wft_started = new_started_cell()
+            let act_ch = std.sync.Channel.unbounded<std.Result<PermittedAct, grpc.Status>>()
+            let act_sink = std.sync.Channel.sink(act_ch)
+            defer std.sync.Sink.release(move act_sink)
+            let act_buffer = std.sync.Shared.new_mutex(ActBufferState { channel: act_ch })
+            defer live_free_act_buffer(move act_buffer)
+            let act_started = new_started_cell()
+
+            provide {
+                Shutdown.Source(new_shutdown_state(), new_shutdown_wake()),
+                SlotDealer.Fixed(counters.share()),
+                PollerCountObserver.None,
+                PollScaler.Fixed(scaler.share()),
+                WorkflowTaskPollSource.Network(wft_client, PollSourceConfig.new(task_queue.clone())),
+                WorkflowTaskPollBuffer.Live(wft_buffer.share(), wft_started),
+                ActivityTaskPollSource.Network(act_client, PollSourceConfig.new(task_queue.clone())),
+                ActivityTaskPollBuffer.Live(act_buffer.share(), act_started),
+                Workflows.Stub(workflows.share(), wf_client, capabilities),
+                ActivityTaskManager.Live(activities.share(), act_stream, mgr_client),
+            } {
+                scope {
+                    let pollers = fork { run_pollers(wft_sink, act_sink, capabilities.graceful_poll_shutdown) }
+                    defer live_stop_pollers(move pollers)
+
+                    // WFT #1 → `InitializeWorkflow`; lang starts a 60s timer (it will NOT fire
+                    // during the leg — the cancel lands first).
+                    let activation = Worker.poll_workflow_activation(worker)?
+                    assert activation.run_id == run_id
+                    if activation.jobs[0].variant is .Some(.InitializeWorkflow(_)) {
+                        let _ = dbg("integ-cancel-tmr: WFT #1 delivered InitializeWorkflow; lang starts a 60s timer")
+                    } else {
+                        assert false
+                    }
+                    let timer = coresdk.workflow_commands.WorkflowCommand {
+                        variant: .Some(.StartTimer(coresdk.workflow_commands.StartTimer {
+                            seq: 1u32,
+                            start_to_fire_timeout: .Some(google.protobuf.Duration { seconds: 60, nanos: 0 }),
+                        })),
+                    }
+                    Worker.complete_workflow_activation(worker, live_wf_completion(run_id.clone(), [timer]))?
+
+                    // The external cancel with the reason "Dieee".
+                    temporalio.client.WorkflowHandle.cancel(
+                        handle,
+                        temporalio.client.WorkflowCancelOptions.with_reason(
+                            temporalio.client.WorkflowCancelOptions.default(),
+                            "Dieee",
+                        ),
+                    )?
+                    let cancelled: bool = false
+                    let polls: u64 = 0
+                    while !(cancelled) {
+                        polls = polls + 1u64
+                        if polls > LIVE_JOB_POLL_BUDGET {
+                            assert false
+                        }
+                        let act = Worker.poll_workflow_activation(worker)?
+                        assert act.run_id == run_id
+                        if live_find_cancel_job(act) is .Some(_) {
+                            // The reason the server composed for the cancellation.
+                            match live_cancel_reason(act) {
+                                .Some(reason) => assert reason == "Dieee",
+                                .None => assert false,
+                            }
+                            let cancel_cmd = coresdk.workflow_commands.WorkflowCommand {
+                                variant: .Some(.CancelWorkflowExecution(
+                                    coresdk.workflow_commands.CancelWorkflowExecution {},
+                                )),
+                            }
+                            Worker.complete_workflow_activation(
+                                worker,
+                                live_wf_completion(run_id.clone(), [cancel_cmd]),
+                            )?
+                            cancelled = true
+                        } else {
+                            Worker.complete_workflow_activation(
+                                worker,
+                                live_wf_completion(run_id.clone(), []),
+                            )?
+                        }
+                    }
+                    let _ = dbg("integ-cancel-tmr: the cancel reason 'Dieee' arrived; the run closed as Canceled")
+                    assert Workflows.retained_workflows() == 0u64
+                    Worker.shutdown(worker)
+                    assert Shutdown.is_triggered()
+                    assert AllPermitsTracker.all_done(worker.tracker)
+                }
+
+                let events = temporalio.client.WorkflowHandle.fetch_history_for_run(
+                    handle,
+                    run_id,
+                    temporalio.client.WorkflowFetchHistoryOptions.default(),
+                )?
+                let _ = dbg("integ-cancel-tmr: history = ${live_event_summary(events)}")
+                assert live_has_event(events, .WorkflowExecutionCancelRequested)
+                assert live_has_event(events, .WorkflowExecutionCanceled)
+                let desc = temporalio.client.WorkflowHandle.describe(
+                    handle,
+                    temporalio.client.WorkflowDescribeOptions.default(),
+                )?
+                assert temporalio.client.WorkflowExecutionDescription.status(desc) == .Canceled
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Leg 6 — `continue_as_new_happy_path`: FIVE chained runs (their `run_ct` 1..5) — each run
+// starts a 500ms timer, then CONTINUE-AS-NEWs with `run_ct + 1` until the fifth run completes.
+// The mini-runner multiplexes the chain (the run's `run_ct` is learned from its `InitializeWorkflow`
+// input) and then walks the chain through the histories: runs 1-4 end with
+// `WorkflowExecutionContinuedAsNew`, run 5 with `WorkflowExecutionCompleted`, and `get_result`
+// (follow_runs, the default) returns the FINAL run's result.
+// ---------------------------------------------------------------------------------------------
+
+test "live integ: continue_as_new_happy_path — five continued runs chain to a final completion" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, tls.Disabled } {
+        if !live_enabled() {
+            std.test.skip("set TEMPORAL_LIVE=1 with `temporal server start-dev` running on 127.0.0.1:7233")
+        }
+        let options = temporalio.client.ConnectionOptions.new(live_address())
+        let options = temporalio.client.ConnectionOptions.set_client_name(move options, "temporal-blood-integ-can")
+        let options = temporalio.client.ConnectionOptions.with_compression(move options, .None)
+        let options = temporalio.client.ConnectionOptions.set_identity(move options, "blood-integ-can")
+        let pool_config: temporalio.client.Connection = temporalio.client.Connection.from_options(options.clone())
+        provide {
+            temporalio.client.ChannelPool.Live(pool_config),
+            temporalio.client.GrpcCaller.Network,
+            std.sys.Clock.Live,
+            std.sys.Random.Live,
+        } {
+            let conn: temporalio.client.Connection = temporalio.client.Connection.connect(move options)?
+            let client = temporalio.client.Client.new(conn.clone(), temporalio.client.ClientOptions.new("default"))
+            let task_queue: str = "integ-can-mq-${temporalio.client.new_uuid_v4()}"
+            let workflow_id: str = "integ-can-wf-${temporalio.client.new_uuid_v4()}"
+            let handle = temporalio.client.Client.start_workflow(
+                client.clone(),
+                temporalio.client.UntypedWorkflow.new("ContinueAsNewLive"),
+                temporalio.common.RawValue.from_json(1i64),
+                temporalio.client.WorkflowStartOptions.new(task_queue.clone(), workflow_id.clone()),
+            )?
+            let first_run_id: str = temporalio.client.WorkflowHandle.run_id(handle) ?? ""
+            assert first_run_id != ""
+            let _ = dbg("integ-can: started run 1 (${first_run_id}) with run_ct=1")
+
+            let worker_config = WorkerConfig.new("default", task_queue.clone())
+            let worker = Worker.new(worker_config, conn.clone())
+            let ns_info = Worker.validate(worker)?
+            let capabilities = NamespaceCapabilities.from_namespace_info(ns_info)
+            let poller_behavior = Worker.workflow_poller_behavior(worker)
+            let worker = Worker.with_capabilities(move worker, capabilities)
+            let instance_key: str = Worker.worker_instance_key(worker)
+            let wft_client = WorkerClient.new(conn.clone(), "default", instance_key.clone())
+            let act_client = WorkerClient.new(conn.clone(), "default", instance_key.clone())
+            let wf_client = WorkerClient.new(conn.clone(), "default", instance_key.clone())
+            let mgr_client = WorkerClient.new(conn.clone(), "default", instance_key.clone())
+            let counters = std.sync.Shared.new_mutex(dealer_counters(2u64, 2u64))
+            defer std.sync.Shared.release_mutex(move counters)
+            let scaler = std.sync.Shared.new_mutex(new_poll_scaler_state(poller_behavior, capabilities.poller_autoscaling))
+            defer std.sync.Shared.release_mutex(move scaler)
+            let workflows = new_workflows_state("default", 100u64)
+            defer std.sync.Shared.release_mutex(move workflows)
+            let activities = new_activity_task_manager_state()
+            defer std.sync.Shared.release_mutex(move activities)
+            let act_stream = new_activity_task_poller()
+            let wft_ch = std.sync.Channel.unbounded<std.Result<PermittedWft, grpc.Status>>()
+            let wft_sink = std.sync.Channel.sink(wft_ch)
+            defer std.sync.Sink.release(move wft_sink)
+            let wft_buffer = std.sync.Shared.new_mutex(WftBufferState { channel: wft_ch })
+            defer live_free_wft_buffer(move wft_buffer)
+            let wft_started = new_started_cell()
+            let act_ch = std.sync.Channel.unbounded<std.Result<PermittedAct, grpc.Status>>()
+            let act_sink = std.sync.Channel.sink(act_ch)
+            defer std.sync.Sink.release(move act_sink)
+            let act_buffer = std.sync.Shared.new_mutex(ActBufferState { channel: act_ch })
+            defer live_free_act_buffer(move act_buffer)
+            let act_started = new_started_cell()
+
+            provide {
+                Shutdown.Source(new_shutdown_state(), new_shutdown_wake()),
+                SlotDealer.Fixed(counters.share()),
+                PollerCountObserver.None,
+                PollScaler.Fixed(scaler.share()),
+                WorkflowTaskPollSource.Network(wft_client, PollSourceConfig.new(task_queue.clone())),
+                WorkflowTaskPollBuffer.Live(wft_buffer.share(), wft_started),
+                ActivityTaskPollSource.Network(act_client, PollSourceConfig.new(task_queue.clone())),
+                ActivityTaskPollBuffer.Live(act_buffer.share(), act_started),
+                Workflows.Stub(workflows.share(), wf_client, capabilities),
+                ActivityTaskManager.Live(activities.share(), act_stream, mgr_client),
+            } {
+                scope {
+                    let pollers = fork { run_pollers(wft_sink, act_sink, capabilities.graceful_poll_shutdown) }
+                    defer live_stop_pollers(move pollers)
+
+                    // The chain state: the run ids seen and their `run_ct` (parallel vecs — the
+                    // driver is a single branch, no sharing needed).
+                    let chain_run_ids: std.Vec<str> = [first_run_id.clone()]
+                    let chain_run_cts: std.Vec<i64> = [1i64]
+                    let final_done: bool = false
+                    let polls: u64 = 0
+                    while !(final_done) {
+                        polls = polls + 1u64
+                        if polls > 200u64 {
+                            assert false
+                        }
+                        let act = Worker.poll_workflow_activation(worker)?
+
+                        // Learn the run's `run_ct` from its init input (a NEW run id).
+                        let ji: u64 = 0
+                        while ji < act.jobs.len() {
+                            if act.jobs[ji].variant is .Some(.InitializeWorkflow(job)) {
+                                assert job.workflow_type == "ContinueAsNewLive"
+                                let known_index: i64 = -1i64
+                                let ci: u64 = 0
+                                while ci < chain_run_ids.len() {
+                                    if chain_run_ids[ci] == act.run_id { known_index = ci.to_i64() }
+                                    ci = ci + 1u64
+                                }
+                                if known_index < 0i64 {
+                                    // A new continued run: decode its `run_ct` input.
+                                    if job.arguments.len() > 0u64 {
+                                        let ct: i64 = temporalio.common.from_json_payload<i64>(job.arguments[0])?
+                                        chain_run_ids.push(act.run_id.clone())
+                                        chain_run_cts.push(ct)
+                                    } else {
+                                        assert false
+                                    }
+                                }
+                            }
+                            ji = ji + 1u64
+                        }
+
+                        // Find this run's `run_ct`.
+                        let run_ct: i64 = 0
+                        let ci: u64 = 0
+                        while ci < chain_run_ids.len() {
+                            if chain_run_ids[ci] == act.run_id { run_ct = chain_run_cts[ci] }
+                            ci = ci + 1u64
+                        }
+                        assert run_ct > 0i64
+
+                        if live_find_fire_timer_job(act, 1u32) is .Some(_) {
+                            // The timer fired: continue-as-new with `run_ct + 1`, or complete.
+                            if run_ct < 5i64 {
+                                let can_cmd = coresdk.workflow_commands.WorkflowCommand {
+                                    variant: .Some(.ContinueAsNewWorkflowExecution(
+                                        coresdk.workflow_commands.ContinueAsNewWorkflowExecution {
+                                            workflow_type: "ContinueAsNewLive",
+                                            task_queue: task_queue.clone(),
+                                            arguments: [temporalio.common.to_json_payload(run_ct + 1i64)],
+                                        },
+                                    )),
+                                }
+                                Worker.complete_workflow_activation(
+                                    worker,
+                                    live_wf_completion(act.run_id.clone(), [can_cmd]),
+                                )?
+                                let _ = dbg("integ-can: run ${act.run_id} (ct=${run_ct}) continued as new")
+                            } else {
+                                Worker.complete_workflow_activation(
+                                    worker,
+                                    live_wf_completion(act.run_id.clone(), [live_complete_cmd("can done")]),
+                                )?
+                                final_done = true
+                                let _ = dbg("integ-can: the fifth run (ct=${run_ct}) completed")
+                            }
+                        } else if act.jobs.len() == 1u64 {
+                            if act.jobs[0].variant is .Some(.InitializeWorkflow(_)) {
+                                // A run's first task: start its 500ms timer.
+                                let timer = coresdk.workflow_commands.WorkflowCommand {
+                                    variant: .Some(.StartTimer(coresdk.workflow_commands.StartTimer {
+                                        seq: 1u32,
+                                        start_to_fire_timeout: .Some(google.protobuf.Duration { seconds: 0, nanos: 500_000_000 }),
+                                    })),
+                                }
+                                Worker.complete_workflow_activation(
+                                    worker,
+                                    live_wf_completion(act.run_id.clone(), [timer]),
+                                )?
+                            } else {
+                                Worker.complete_workflow_activation(
+                                    worker,
+                                    live_wf_completion(act.run_id.clone(), []),
+                                )?
+                            }
+                        } else {
+                            // An unexpected mix — the run waits.
+                            Worker.complete_workflow_activation(
+                                worker,
+                                live_wf_completion(act.run_id.clone(), []),
+                            )?
+                        }
+                    }
+                    assert Workflows.retained_workflows() == 0u64
+                    Worker.shutdown(worker)
+                    assert Shutdown.is_triggered()
+                    assert AllPermitsTracker.all_done(worker.tracker)
+                }
+
+                // `get_result` with follow_runs (the default) walks the chain to the FINAL run.
+                let result = temporalio.client.WorkflowHandle.get_result(
+                    handle,
+                    temporalio.client.WorkflowGetResultOptions.default(),
+                )?
+                let out: str = temporalio.common.RawValue.to_json<str>(move result)?
+                assert out == "can done"
+                let _ = dbg("integ-can: get_result followed the chain to ${out}")
+
+                // The chain: run 1's history ends with `WorkflowExecutionContinuedAsNew`; walk
+                // the `new_execution_run_id` links and count them — FOUR continued runs, and the
+                // last run's history carries the completion.
+                let current_run_id: str = first_run_id.clone()
+                let hops: u64 = 0
+                let walking: bool = true
+                while walking {
+                    let events = temporalio.client.WorkflowHandle.fetch_history_for_run(
+                        handle,
+                        current_run_id.clone(),
+                        temporalio.client.WorkflowFetchHistoryOptions.default(),
+                    )?
+                    let next_run_id: str = ""
+                    let is_final: bool = false
+                    let ei: u64 = 0
+                    while ei < events.len() {
+                        if events[ei].event_type == .WorkflowExecutionContinuedAsNew {
+                            if events[ei].attributes is .Some(.WorkflowExecutionContinuedAsNewEventAttributes(attrs)) {
+                                next_run_id = attrs.new_execution_run_id.clone()
+                            } else {
+                                assert false
+                            }
+                        }
+                        if events[ei].event_type == .WorkflowExecutionCompleted { is_final = true }
+                        ei = ei + 1u64
+                    }
+                    if next_run_id != "" {
+                        assert !is_final
+                        current_run_id = next_run_id
+                        hops = hops + 1u64
+                        if hops > 10u64 { assert false }
+                    } else {
+                        assert is_final
+                        walking = false
+                    }
+                }
+                assert hops == 4u64
+                let _ = dbg("integ-can: walked ${hops} continued runs to the final completion")
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Leg 7 — `sends_modify_wf_props`: lang upserts THREE memo fields, removes one, and completes —
+// all in ONE workflow task (their `MemoUpserter` has no awaits between the upserts). The final
+// describe shows the surviving fields; the history carries the `WorkflowPropertiesModified`
+// events. Their oracle: `modify_wf_properties.rs::sends_modify_wf_props` (the ledger's
+// "the live describe-API memo. Needs the server and a lang worker" row).
+// ---------------------------------------------------------------------------------------------
+
+test "live integ: sends_modify_wf_props — the memo upserts land in describe and history" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, tls.Disabled } {
+        if !live_enabled() {
+            std.test.skip("set TEMPORAL_LIVE=1 with `temporal server start-dev` running on 127.0.0.1:7233")
+        }
+        let options = temporalio.client.ConnectionOptions.new(live_address())
+        let options = temporalio.client.ConnectionOptions.set_client_name(move options, "temporal-blood-integ-memo-upsert")
+        let options = temporalio.client.ConnectionOptions.with_compression(move options, .None)
+        let options = temporalio.client.ConnectionOptions.set_identity(move options, "blood-integ-memo-upsert")
+        let pool_config: temporalio.client.Connection = temporalio.client.Connection.from_options(options.clone())
+        provide {
+            temporalio.client.ChannelPool.Live(pool_config),
+            temporalio.client.GrpcCaller.Network,
+            std.sys.Clock.Live,
+            std.sys.Random.Live,
+        } {
+            let conn: temporalio.client.Connection = temporalio.client.Connection.connect(move options)?
+            let client = temporalio.client.Client.new(conn.clone(), temporalio.client.ClientOptions.new("default"))
+            let task_queue: str = "integ-memo-mq-${temporalio.client.new_uuid_v4()}"
+            let workflow_id: str = "integ-memo-wf-${temporalio.client.new_uuid_v4()}"
+            let handle = temporalio.client.Client.start_workflow(
+                client.clone(),
+                temporalio.client.UntypedWorkflow.new("MemoUpserterLive"),
+                temporalio.common.RawValue.from_json("Temporal"),
+                temporalio.client.WorkflowStartOptions.new(task_queue.clone(), workflow_id.clone()),
+            )?
+            let run_id: str = temporalio.client.WorkflowHandle.run_id(handle) ?? ""
+            assert run_id != ""
+
+            let worker_config = WorkerConfig.new("default", task_queue.clone())
+            let worker = Worker.new(worker_config, conn.clone())
+            let ns_info = Worker.validate(worker)?
+            let capabilities = NamespaceCapabilities.from_namespace_info(ns_info)
+            let poller_behavior = Worker.workflow_poller_behavior(worker)
+            let worker = Worker.with_capabilities(move worker, capabilities)
+            let instance_key: str = Worker.worker_instance_key(worker)
+            let wft_client = WorkerClient.new(conn.clone(), "default", instance_key.clone())
+            let act_client = WorkerClient.new(conn.clone(), "default", instance_key.clone())
+            let wf_client = WorkerClient.new(conn.clone(), "default", instance_key.clone())
+            let mgr_client = WorkerClient.new(conn.clone(), "default", instance_key.clone())
+            let counters = std.sync.Shared.new_mutex(dealer_counters(2u64, 2u64))
+            defer std.sync.Shared.release_mutex(move counters)
+            let scaler = std.sync.Shared.new_mutex(new_poll_scaler_state(poller_behavior, capabilities.poller_autoscaling))
+            defer std.sync.Shared.release_mutex(move scaler)
+            let workflows = new_workflows_state("default", 100u64)
+            defer std.sync.Shared.release_mutex(move workflows)
+            let activities = new_activity_task_manager_state()
+            defer std.sync.Shared.release_mutex(move activities)
+            let act_stream = new_activity_task_poller()
+            let wft_ch = std.sync.Channel.unbounded<std.Result<PermittedWft, grpc.Status>>()
+            let wft_sink = std.sync.Channel.sink(wft_ch)
+            defer std.sync.Sink.release(move wft_sink)
+            let wft_buffer = std.sync.Shared.new_mutex(WftBufferState { channel: wft_ch })
+            defer live_free_wft_buffer(move wft_buffer)
+            let wft_started = new_started_cell()
+            let act_ch = std.sync.Channel.unbounded<std.Result<PermittedAct, grpc.Status>>()
+            let act_sink = std.sync.Channel.sink(act_ch)
+            defer std.sync.Sink.release(move act_sink)
+            let act_buffer = std.sync.Shared.new_mutex(ActBufferState { channel: act_ch })
+            defer live_free_act_buffer(move act_buffer)
+            let act_started = new_started_cell()
+
+            provide {
+                Shutdown.Source(new_shutdown_state(), new_shutdown_wake()),
+                SlotDealer.Fixed(counters.share()),
+                PollerCountObserver.None,
+                PollScaler.Fixed(scaler.share()),
+                WorkflowTaskPollSource.Network(wft_client, PollSourceConfig.new(task_queue.clone())),
+                WorkflowTaskPollBuffer.Live(wft_buffer.share(), wft_started),
+                ActivityTaskPollSource.Network(act_client, PollSourceConfig.new(task_queue.clone())),
+                ActivityTaskPollBuffer.Live(act_buffer.share(), act_started),
+                Workflows.Stub(workflows.share(), wf_client, capabilities),
+                ActivityTaskManager.Live(activities.share(), act_stream, mgr_client),
+            } {
+                scope {
+                    let pollers = fork { run_pollers(wft_sink, act_sink, capabilities.graceful_poll_shutdown) }
+                    defer live_stop_pollers(move pollers)
+
+                    // WFT #1 → `InitializeWorkflow`; lang ships BOTH memo upserts (the second
+                    // removes `temporary`) and the completion in ONE task.
+                    let activation = Worker.poll_workflow_activation(worker)?
+                    assert activation.run_id == run_id
+                    if activation.jobs[0].variant is .Some(.InitializeWorkflow(_)) {
+                        let _ = dbg("integ-memo: WFT #1 delivered InitializeWorkflow; lang upserts the memo")
+                    } else {
+                        assert false
+                    }
+                    let upsert1 = coresdk.workflow_commands.WorkflowCommand {
+                        variant: .Some(.ModifyWorkflowProperties(
+                            coresdk.workflow_commands.ModifyWorkflowProperties {
+                                upserted_memo: .Some(temporal.api.common.v1.Memo {
+                                    fields: [
+                                        temporal.api.common.v1.Memo_FieldsEntry {
+                                            key: "cat_name",
+                                            value: .Some(temporalio.common.to_json_payload("enchi")),
+                                        },
+                                        temporal.api.common.v1.Memo_FieldsEntry {
+                                            key: "cute_level",
+                                            value: .Some(temporalio.common.to_json_payload(9001u32)),
+                                        },
+                                        temporal.api.common.v1.Memo_FieldsEntry {
+                                            key: "temporary",
+                                            value: .Some(temporalio.common.to_json_payload(true)),
+                                        },
+                                    ],
+                                }),
+                            },
+                        )),
+                    }
+                    let upsert2 = coresdk.workflow_commands.WorkflowCommand {
+                        variant: .Some(.ModifyWorkflowProperties(
+                            coresdk.workflow_commands.ModifyWorkflowProperties {
+                                upserted_memo: .Some(temporal.api.common.v1.Memo {
+                                    fields: [
+                                        temporal.api.common.v1.Memo_FieldsEntry {
+                                            key: "temporary",
+                                            value: .None,
+                                        },
+                                    ],
+                                }),
+                            },
+                        )),
+                    }
+                    Worker.complete_workflow_activation(
+                        worker,
+                        live_wf_completion(
+                            run_id.clone(),
+                            [upsert1, upsert2, live_complete_cmd("memo done")],
+                        ),
+                    )?
+                    assert Workflows.retained_workflows() == 0u64
+                    Worker.shutdown(worker)
+                    assert Shutdown.is_triggered()
+                    assert AllPermitsTracker.all_done(worker.tracker)
+                }
+
+                let result = temporalio.client.WorkflowHandle.get_result(
+                    handle,
+                    temporalio.client.WorkflowGetResultOptions.default(),
+                )?
+                let out: str = temporalio.common.RawValue.to_json<str>(move result)?
+                assert out == "memo done"
+
+                // The describe API carries the FINAL memo: the two surviving fields, the removed
+                // one gone.
+                let desc = temporalio.client.WorkflowHandle.describe(
+                    handle,
+                    temporalio.client.WorkflowDescribeOptions.default(),
+                )?
+                let memo_view = temporalio.client.WorkflowExecutionDescription.memo_view(desc)
+                assert memo_view.contains_key("cat_name")
+                assert memo_view.contains_key("cute_level")
+                assert !memo_view.contains_key("temporary")
+                let cat_name: std.Option<str> = temporalio.common.Memo.get<str>(memo_view.clone(), "cat_name")?
+                assert cat_name == .Some("enchi")
+                let cute_level: std.Option<u32> = temporalio.common.Memo.get<u32>(memo_view.clone(), "cute_level")?
+                assert cute_level == .Some(9001u32)
+                let _ = dbg("integ-memo: describe shows cat_name=enchi cute_level=9001, temporary removed")
+
+                // The history records the upserts.
+                let events = temporalio.client.WorkflowHandle.fetch_history_for_run(
+                    handle,
+                    run_id,
+                    temporalio.client.WorkflowFetchHistoryOptions.default(),
+                )?
+                let _ = dbg("integ-memo: history = ${live_event_summary(events)}")
+                assert live_count(events, .WorkflowPropertiesModified) >= 1u64
+                assert live_has_event(events, .WorkflowExecutionCompleted)
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Leg 8 — `simple_query_legacy`: a LEGACY query while the run is OPEN — the timers fire first
+// (their shape), the query rides its own task, and the answer round-trips through
+// `RespondToQuery`. Their oracle: `queries_tests.rs::simple_query_legacy`.
+//
+// Divergence: their query answer is raw BYTES (`b"response"`); the port's converter encodes it
+// as a json/plain payload, so the leg asserts the DECODED value.
+// ---------------------------------------------------------------------------------------------
+
+test "live integ: simple_query_legacy — a legacy query is answered while the run is open" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, tls.Disabled } {
+        if !live_enabled() {
+            std.test.skip("set TEMPORAL_LIVE=1 with `temporal server start-dev` running on 127.0.0.1:7233")
+        }
+        let options = temporalio.client.ConnectionOptions.new(live_address())
+        let options = temporalio.client.ConnectionOptions.set_client_name(move options, "temporal-blood-integ-query")
+        let options = temporalio.client.ConnectionOptions.with_compression(move options, .None)
+        let options = temporalio.client.ConnectionOptions.set_identity(move options, "blood-integ-query")
+        let pool_config: temporalio.client.Connection = temporalio.client.Connection.from_options(options.clone())
+        provide {
+            temporalio.client.ChannelPool.Live(pool_config),
+            temporalio.client.GrpcCaller.Network,
+            std.sys.Clock.Live,
+            std.sys.Random.Live,
+        } {
+            let conn: temporalio.client.Connection = temporalio.client.Connection.connect(move options)?
+            let client = temporalio.client.Client.new(conn.clone(), temporalio.client.ClientOptions.new("default"))
+            let task_queue: str = "integ-query-mq-${temporalio.client.new_uuid_v4()}"
+            let workflow_id: str = "integ-query-wf-${temporalio.client.new_uuid_v4()}"
+            let handle = temporalio.client.Client.start_workflow(
+                client.clone(),
+                temporalio.client.UntypedWorkflow.new("SimpleQueryLive"),
+                temporalio.common.RawValue.from_json("Temporal"),
+                temporalio.client.WorkflowStartOptions.new(task_queue.clone(), workflow_id.clone()),
+            )?
+            let run_id: str = temporalio.client.WorkflowHandle.run_id(handle) ?? ""
+            assert run_id != ""
+
+            let worker_config = WorkerConfig.new("default", task_queue.clone())
+            let worker = Worker.new(worker_config, conn.clone())
+            let ns_info = Worker.validate(worker)?
+            let capabilities = NamespaceCapabilities.from_namespace_info(ns_info)
+            let poller_behavior = Worker.workflow_poller_behavior(worker)
+            let worker = Worker.with_capabilities(move worker, capabilities)
+            let instance_key: str = Worker.worker_instance_key(worker)
+            let wft_client = WorkerClient.new(conn.clone(), "default", instance_key.clone())
+            let act_client = WorkerClient.new(conn.clone(), "default", instance_key.clone())
+            let wf_client = WorkerClient.new(conn.clone(), "default", instance_key.clone())
+            let mgr_client = WorkerClient.new(conn.clone(), "default", instance_key.clone())
+            let counters = std.sync.Shared.new_mutex(dealer_counters(2u64, 2u64))
+            defer std.sync.Shared.release_mutex(move counters)
+            let scaler = std.sync.Shared.new_mutex(new_poll_scaler_state(poller_behavior, capabilities.poller_autoscaling))
+            defer std.sync.Shared.release_mutex(move scaler)
+            let workflows = new_workflows_state("default", 100u64)
+            defer std.sync.Shared.release_mutex(move workflows)
+            let activities = new_activity_task_manager_state()
+            defer std.sync.Shared.release_mutex(move activities)
+            let act_stream = new_activity_task_poller()
+            let wft_ch = std.sync.Channel.unbounded<std.Result<PermittedWft, grpc.Status>>()
+            let wft_sink = std.sync.Channel.sink(wft_ch)
+            defer std.sync.Sink.release(move wft_sink)
+            let wft_buffer = std.sync.Shared.new_mutex(WftBufferState { channel: wft_ch })
+            defer live_free_wft_buffer(move wft_buffer)
+            let wft_started = new_started_cell()
+            let act_ch = std.sync.Channel.unbounded<std.Result<PermittedAct, grpc.Status>>()
+            let act_sink = std.sync.Channel.sink(act_ch)
+            defer std.sync.Sink.release(move act_sink)
+            let act_buffer = std.sync.Shared.new_mutex(ActBufferState { channel: act_ch })
+            defer live_free_act_buffer(move act_buffer)
+            let act_started = new_started_cell()
+
+            provide {
+                Shutdown.Source(new_shutdown_state(), new_shutdown_wake()),
+                SlotDealer.Fixed(counters.share()),
+                PollerCountObserver.None,
+                PollScaler.Fixed(scaler.share()),
+                WorkflowTaskPollSource.Network(wft_client, PollSourceConfig.new(task_queue.clone())),
+                WorkflowTaskPollBuffer.Live(wft_buffer.share(), wft_started),
+                ActivityTaskPollSource.Network(act_client, PollSourceConfig.new(task_queue.clone())),
+                ActivityTaskPollBuffer.Live(act_buffer.share(), act_started),
+                Workflows.Stub(workflows.share(), wf_client, capabilities),
+                ActivityTaskManager.Live(activities.share(), act_stream, mgr_client),
+            } {
+                scope {
+                    let pollers = fork { run_pollers(wft_sink, act_sink, capabilities.graceful_poll_shutdown) }
+                    defer live_stop_pollers(move pollers)
+
+                    // WFT #1 → `InitializeWorkflow`; lang starts BOTH timers (their shape).
+                    let activation = Worker.poll_workflow_activation(worker)?
+                    assert activation.run_id == run_id
+                    if activation.jobs[0].variant is .Some(.InitializeWorkflow(_)) {
+                        let _ = dbg("integ-query: WFT #1 delivered InitializeWorkflow; lang starts two timers")
+                    } else {
+                        assert false
+                    }
+                    let timer0 = coresdk.workflow_commands.WorkflowCommand {
+                        variant: .Some(.StartTimer(coresdk.workflow_commands.StartTimer {
+                            seq: 1u32,
+                            start_to_fire_timeout: .Some(google.protobuf.Duration { seconds: 0, nanos: 500_000_000 }),
+                        })),
+                    }
+                    let timer1 = coresdk.workflow_commands.WorkflowCommand {
+                        variant: .Some(.StartTimer(coresdk.workflow_commands.StartTimer {
+                            seq: 2u32,
+                            start_to_fire_timeout: .Some(google.protobuf.Duration { seconds: 3, nanos: 0 }),
+                        })),
+                    }
+                    Worker.complete_workflow_activation(worker, live_wf_completion(run_id.clone(), [timer0, timer1]))?
+
+                    // The QUERY RPC blocks until the query is answered; the driver branch
+                    // completes the timer task and answers the query task. ONE `all` joins both
+                    // (the uq leg's shape): the query's task can land at ANY poll — the driver
+                    // scans for the `QueryWorkflow` job instead of assuming a poll index.
+                    let (query_answer, _drive_leg) = all {
+                        {
+                            temporalio.client.WorkflowHandle.query(
+                                handle,
+                                temporalio.client.UntypedQuery.new("myquery"),
+                                temporalio.common.RawValue.empty(),
+                                temporalio.client.WorkflowQueryOptions.default(),
+                            )?
+                        },
+                        {
+                            let answered: bool = false
+                            let completed: bool = false
+                            let polls: u64 = 0
+                            while !(completed) {
+                                polls = polls + 1u64
+                                if polls > LIVE_JOB_POLL_BUDGET {
+                                    assert false
+                                }
+                                let act = Worker.poll_workflow_activation(worker)?
+                                assert act.run_id == run_id
+                                if !(answered) {
+                                    // Find the `QueryWorkflow` job.
+                                    let ji: u64 = 0
+                                    let query_id: str = ""
+                                    while ji < act.jobs.len() {
+                                        if act.jobs[ji].variant is .Some(.QueryWorkflow(q)) {
+                                            query_id = q.query_id.clone()
+                                        }
+                                        ji = ji + 1u64
+                                    }
+                                    if query_id != "" {
+                                        let query_answer_cmd = coresdk.workflow_commands.WorkflowCommand {
+                                            variant: .Some(.RespondToQuery(
+                                                coresdk.workflow_commands.QueryResult {
+                                                    query_id: query_id.clone(),
+                                                    variant: .Some(.Succeeded(
+                                                        coresdk.workflow_commands.QuerySuccess {
+                                                            response: .Some(temporalio.common.to_json_payload("query-answered")),
+                                                        },
+                                                    )),
+                                                },
+                                            )),
+                                        }
+                                        Worker.complete_workflow_activation(
+                                            worker,
+                                            live_wf_completion(run_id.clone(), [query_answer_cmd]),
+                                        )?
+                                        answered = true
+                                        let _ = dbg("integ-query: the query task answered ${query_id}")
+                                    } else {
+                                        // The timer fire's task (or any other): the run waits —
+                                        // zero commands (their test completes the timer task
+                                        // with no commands too).
+                                        Worker.complete_workflow_activation(
+                                            worker,
+                                            live_wf_completion(run_id.clone(), []),
+                                        )?
+                                    }
+                                } else {
+                                    // The run completes.
+                                    Worker.complete_workflow_activation(
+                                        worker,
+                                        live_wf_completion(run_id.clone(), [live_complete_cmd("query done")]),
+                                    )?
+                                    completed = true
+                                }
+                            }
+                            0u64
+                        },
+                    }
+                    let q_out: str = temporalio.common.RawValue.to_json<str>(move query_answer)?
+                    assert q_out == "query-answered"
+                    let _ = dbg("integ-query: the query RPC returned ${q_out}")
+                    assert Workflows.retained_workflows() == 0u64
+                    Worker.shutdown(worker)
+                    assert Shutdown.is_triggered()
+                    assert AllPermitsTracker.all_done(worker.tracker)
+                }
+
+                let result = temporalio.client.WorkflowHandle.get_result(
+                    handle,
+                    temporalio.client.WorkflowGetResultOptions.default(),
+                )?
+                let out: str = temporalio.common.RawValue.to_json<str>(move result)?
+                assert out == "query done"
+                let events = temporalio.client.WorkflowHandle.fetch_history_for_run(
+                    handle,
+                    run_id,
+                    temporalio.client.WorkflowFetchHistoryOptions.default(),
+                )?
+                let _ = dbg("integ-query: history = ${live_event_summary(events)}")
+                assert live_has_event(events, .TimerStarted)
+                assert live_has_event(events, .WorkflowExecutionCompleted)
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Leg 9 — `multiple_concurrent_queries_no_new_history`: THREE concurrent queries are buffered
+// and answered WITHOUT the run advancing — no signal/timer/child events, the run still open,
+// and a terminate still closes it (their oracle: `queries_tests.rs::
+// multiple_concurrent_queries_no_new_history`, TEN queries + a wall-clock assertion; the port
+// runs THREE and asserts the event SHAPE instead of the clock — the divergence is dated below).
+// ---------------------------------------------------------------------------------------------
+
+test "live integ: multiple_concurrent_queries_no_new_history — three concurrent queries are buffered without advancing the run" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, tls.Disabled } {
+        if !live_enabled() {
+            std.test.skip("set TEMPORAL_LIVE=1 with `temporal server start-dev` running on 127.0.0.1:7233")
+        }
+        let options = temporalio.client.ConnectionOptions.new(live_address())
+        let options = temporalio.client.ConnectionOptions.set_client_name(move options, "temporal-blood-integ-concurrent-queries")
+        let options = temporalio.client.ConnectionOptions.with_compression(move options, .None)
+        let options = temporalio.client.ConnectionOptions.set_identity(move options, "blood-integ-concurrent-queries")
+        let pool_config: temporalio.client.Connection = temporalio.client.Connection.from_options(options.clone())
+        provide {
+            temporalio.client.ChannelPool.Live(pool_config),
+            temporalio.client.GrpcCaller.Network,
+            std.sys.Clock.Live,
+            std.sys.Random.Live,
+        } {
+            let conn: temporalio.client.Connection = temporalio.client.Connection.connect(move options)?
+            let client = temporalio.client.Client.new(conn.clone(), temporalio.client.ClientOptions.new("default"))
+            let task_queue: str = "integ-cq-mq-${temporalio.client.new_uuid_v4()}"
+            let workflow_id: str = "integ-cq-wf-${temporalio.client.new_uuid_v4()}"
+            let handle = temporalio.client.Client.start_workflow(
+                client.clone(),
+                temporalio.client.UntypedWorkflow.new("ConcurrentQueriesLive"),
+                temporalio.common.RawValue.from_json("Temporal"),
+                temporalio.client.WorkflowStartOptions.new(task_queue.clone(), workflow_id.clone()),
+            )?
+            let run_id: str = temporalio.client.WorkflowHandle.run_id(handle) ?? ""
+            assert run_id != ""
+
+            let worker_config = WorkerConfig.new("default", task_queue.clone())
+            let worker = Worker.new(worker_config, conn.clone())
+            let ns_info = Worker.validate(worker)?
+            let capabilities = NamespaceCapabilities.from_namespace_info(ns_info)
+            let poller_behavior = Worker.workflow_poller_behavior(worker)
+            let worker = Worker.with_capabilities(move worker, capabilities)
+            let instance_key: str = Worker.worker_instance_key(worker)
+            let wft_client = WorkerClient.new(conn.clone(), "default", instance_key.clone())
+            let act_client = WorkerClient.new(conn.clone(), "default", instance_key.clone())
+            let wf_client = WorkerClient.new(conn.clone(), "default", instance_key.clone())
+            let mgr_client = WorkerClient.new(conn.clone(), "default", instance_key.clone())
+            let counters = std.sync.Shared.new_mutex(dealer_counters(2u64, 2u64))
+            defer std.sync.Shared.release_mutex(move counters)
+            let scaler = std.sync.Shared.new_mutex(new_poll_scaler_state(poller_behavior, capabilities.poller_autoscaling))
+            defer std.sync.Shared.release_mutex(move scaler)
+            let workflows = new_workflows_state("default", 100u64)
+            defer std.sync.Shared.release_mutex(move workflows)
+            let activities = new_activity_task_manager_state()
+            defer std.sync.Shared.release_mutex(move activities)
+            let act_stream = new_activity_task_poller()
+            let wft_ch = std.sync.Channel.unbounded<std.Result<PermittedWft, grpc.Status>>()
+            let wft_sink = std.sync.Channel.sink(wft_ch)
+            defer std.sync.Sink.release(move wft_sink)
+            let wft_buffer = std.sync.Shared.new_mutex(WftBufferState { channel: wft_ch })
+            defer live_free_wft_buffer(move wft_buffer)
+            let wft_started = new_started_cell()
+            let act_ch = std.sync.Channel.unbounded<std.Result<PermittedAct, grpc.Status>>()
+            let act_sink = std.sync.Channel.sink(act_ch)
+            defer std.sync.Sink.release(move act_sink)
+            let act_buffer = std.sync.Shared.new_mutex(ActBufferState { channel: act_ch })
+            defer live_free_act_buffer(move act_buffer)
+            let act_started = new_started_cell()
+
+            provide {
+                Shutdown.Source(new_shutdown_state(), new_shutdown_wake()),
+                SlotDealer.Fixed(counters.share()),
+                PollerCountObserver.None,
+                PollScaler.Fixed(scaler.share()),
+                WorkflowTaskPollSource.Network(wft_client, PollSourceConfig.new(task_queue.clone())),
+                WorkflowTaskPollBuffer.Live(wft_buffer.share(), wft_started),
+                ActivityTaskPollSource.Network(act_client, PollSourceConfig.new(task_queue.clone())),
+                ActivityTaskPollBuffer.Live(act_buffer.share(), act_started),
+                Workflows.Stub(workflows.share(), wf_client, capabilities),
+                ActivityTaskManager.Live(activities.share(), act_stream, mgr_client),
+            } {
+                scope {
+                    let pollers = fork { run_pollers(wft_sink, act_sink, capabilities.graceful_poll_shutdown) }
+                    defer live_stop_pollers(move pollers)
+
+                    // WFT #1 → `InitializeWorkflow`; complete with NO commands (their shape —
+                    // "no new history" starts here).
+                    let activation = Worker.poll_workflow_activation(worker)?
+                    assert activation.run_id == run_id
+                    if activation.jobs[0].variant is .Some(.InitializeWorkflow(_)) {
+                        let _ = dbg("integ-cq: WFT #1 delivered InitializeWorkflow; completed with zero commands")
+                    } else {
+                        assert false
+                    }
+                    Worker.complete_workflow_activation(worker, live_wf_completion(run_id.clone(), []))?
+
+                    // The THREE query RPCs run concurrently with the driver branch (a flat
+                    // `all` of four branches); the driver answers each `QueryWorkflow` job it
+                    // sees — the server may batch queries into one task, so the driver answers
+                    // EVERY query job on every activation and stops when all three are answered.
+                    let (q1, q2, q3, _drive_leg) = all {
+                        {
+                            temporalio.client.WorkflowHandle.query(
+                                handle,
+                                temporalio.client.UntypedQuery.new("myquery"),
+                                temporalio.common.RawValue.empty(),
+                                temporalio.client.WorkflowQueryOptions.default(),
+                            )?
+                        },
+                        {
+                            temporalio.client.WorkflowHandle.query(
+                                handle,
+                                temporalio.client.UntypedQuery.new("myquery"),
+                                temporalio.common.RawValue.empty(),
+                                temporalio.client.WorkflowQueryOptions.default(),
+                            )?
+                        },
+                        {
+                            temporalio.client.WorkflowHandle.query(
+                                handle,
+                                temporalio.client.UntypedQuery.new("myquery"),
+                                temporalio.common.RawValue.empty(),
+                                temporalio.client.WorkflowQueryOptions.default(),
+                            )?
+                        },
+                        {
+                            let answered: u64 = 0
+                            let polls: u64 = 0
+                            while answered < 3u64 {
+                                polls = polls + 1u64
+                                if polls > LIVE_JOB_POLL_BUDGET {
+                                    assert false
+                                }
+                                let act = Worker.poll_workflow_activation(worker)?
+                                assert act.run_id == run_id
+                                let responses: std.Vec<coresdk.workflow_commands.WorkflowCommand> = []
+                                let ji: u64 = 0
+                                while ji < act.jobs.len() {
+                                    if act.jobs[ji].variant is .Some(.QueryWorkflow(q)) {
+                                        responses.push(coresdk.workflow_commands.WorkflowCommand {
+                                            variant: .Some(.RespondToQuery(
+                                                coresdk.workflow_commands.QueryResult {
+                                                    query_id: q.query_id.clone(),
+                                                    variant: .Some(.Succeeded(
+                                                        coresdk.workflow_commands.QuerySuccess {
+                                                            response: .Some(temporalio.common.to_json_payload("done")),
+                                                        },
+                                                    )),
+                                                },
+                                            )),
+                                        })
+                                        answered = answered + 1u64
+                                    }
+                                    ji = ji + 1u64
+                                }
+                                Worker.complete_workflow_activation(
+                                    worker,
+                                    live_wf_completion(run_id.clone(), responses),
+                                )?
+                            }
+                            0u64
+                        },
+                    }
+                    let q1_out: str = temporalio.common.RawValue.to_json<str>(move q1)?
+                    let q2_out: str = temporalio.common.RawValue.to_json<str>(move q2)?
+                    let q3_out: str = temporalio.common.RawValue.to_json<str>(move q3)?
+                    assert q1_out == "done"
+                    assert q2_out == "done"
+                    assert q3_out == "done"
+                    let _ = dbg("integ-cq: all 3 concurrent queries answered 'done'")
+
+                    // The run did NOT advance: no signal/timer/child events — only the WFT
+                    // machinery the queries themselves rode. Then the terminate still closes it.
+                    let events = temporalio.client.WorkflowHandle.fetch_history_for_run(
+                        handle,
+                        run_id,
+                        temporalio.client.WorkflowFetchHistoryOptions.default(),
+                    )?
+                    let _ = dbg("integ-cq: history = ${live_event_summary(events)}")
+                    assert live_count(events, .WorkflowExecutionSignaled) == 0u64
+                    assert live_count(events, .TimerStarted) == 0u64
+                    assert live_count(events, .StartChildWorkflowExecutionInitiated) == 0u64
+
+                    temporalio.client.WorkflowHandle.terminate(
+                        handle,
+                        temporalio.client.WorkflowTerminateOptions.default(),
+                    )?
+                    Worker.shutdown(worker)
+                    assert Shutdown.is_triggered()
+                    assert AllPermitsTracker.all_done(worker.tracker)
+                }
+
+                let desc = temporalio.client.WorkflowHandle.describe(
+                    handle,
+                    temporalio.client.WorkflowDescribeOptions.default(),
+                )?
+                assert temporalio.client.WorkflowExecutionDescription.status(desc) == .Terminated
+                let _ = dbg("integ-cq: the terminated run describes Terminated")
+            }
+        }
+    }
+}
