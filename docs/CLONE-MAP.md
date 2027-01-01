@@ -3756,3 +3756,30 @@ A first-task rejection-only completion still writes the legacy core flags (`wm_g
 - 2027-01-01 — **No `workflows.blood` / `workflow_machines.blood` / `run_cache.blood` edit.** Lane 7's
   fail-path hook and `wm_metadata_for_wft_complete` chunking `try_use` are untouched. The proof is
   the three legs, in `core_tests_updates.blood`.
+
+## Gap fixes 3 — failing-completion seam (2027-01-01, `packages/core`, branch `feat/gap-fixes-3`)
+
+L0-b deferred `la_resolution_after_wft_not_found_during_eviction` on the failing-completion seam.
+Two additive pieces:
+
+1. **`CompletionFail` on `MockPollCfg`** (`test_help.blood`). A row `{ nth, status }` makes that
+   completion return the status; a trailing success is appended so the script's last-step repeat
+   does not keep failing. Flagged for the harness owner — expectations-as-data, same precedent as
+   `CompletionExpect`. Empty list keeps the open-ended success.
+2. **The WFT-timeout heartbeat reports a held completion.** Their first `complete` with an
+   outstanding LA is `DoNothing`; the completion RPC is the heartbeat at 80% of the WFT timeout
+   (`due_to_heartbeat_timeout`), which is what returns NotFound. The port arms
+   `la_heartbeat_deadline_ns` on that hold and `wf_fire_due_la_heartbeats` reports it on the next
+   poll once `Clock` has passed the deadline. `force_create_new_workflow_task` is set, matching
+   their heartbeat report. Eviction stays withheld until the LA cancel is delivered.
+
+| their test | ours | status |
+|---|---|---|
+| `la_resolution_after_wft_not_found_during_eviction` | same name | matched (pull: `Clock.Test` advance stands in for their spawned sleep + `Notify`; a withheld poll is `ShutDown`) |
+
+- 2027-01-01 — **`workflows.blood` hunks, disjoint from lane 7's fail-path hook.** (1) two defaulted
+  fields on `OutstandingWft` (`la_heartbeat_deadline_ns`, `heartbeat_autocomplete`); (2) the
+  DoNothing tail arms the deadline; (3) `should_respond`'s gate gains `&& !heartbeat_autocomplete`
+  and `force_new_wft` ors the heartbeat; (4) `next_workflow_activation` calls
+  `wf_fire_due_la_heartbeats` before eviction issuance; (5) the two new `priv` helpers. Lane 7's
+  edit is the lang-Failed exit around `complete_failed_activation` — not these lines.

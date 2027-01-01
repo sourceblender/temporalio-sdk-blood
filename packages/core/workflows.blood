@@ -139,6 +139,12 @@ pub struct OutstandingWft {
     /// `DoNothing` state (the task stays, no activation). An eviction activation only issues
     /// while this is false — their `update_to_acts`'s `activation.is_none()` guard. M6 L0-b.
     pub activation_outstanding: bool = true,
+    /// Their `WaitingOnLAs` heartbeat deadline (80% of the WFT timeout), armed when a completion
+    /// is held because local activities are still outstanding. `.None` means no heartbeat is armed.
+    pub la_heartbeat_deadline_ns: std.Option<u64> = .None,
+    /// Their `completing_la_heartbeat`: this entry is the heartbeat autocomplete, so the completion
+    /// reports even though local activities are still outstanding (`due_to_heartbeat_timeout`).
+    pub heartbeat_autocomplete: bool = false,
 }
 
 /// `Workflows`' mutable state.
@@ -656,6 +662,11 @@ pub layer Workflows.Stub(
         // `WorkerShutdown` before the poll looks for new work. A run still holding a task
         // finishes that task first — the next poll, after the completion retains it, evicts it.
         wf_evict_idle_on_shutdown(state)
+        // Their WFT-timeout heartbeat: a completion held for outstanding local activities
+        // reports at 80% of the WFT timeout, even though the LA has not resolved. The report
+        // can fail (NotFound) and request eviction; issuance below then withholds it until the
+        // LA cancel is delivered. Gap-fixes-3.
+        wf_fire_due_la_heartbeats(state, WorkerClient.duplicate(client), capabilities)
         // ---- M6 L0-b: eviction issuance (their `update_to_acts`'s None branch + the
         // `LocalActivityCancelProcessed` wake), pulled to the top of the poll. It runs after
         // the pending drain — their comment: "Drain normal activations before cancellation so
@@ -1702,7 +1713,10 @@ priv fn wf_activation_completed(
         && !is_query_playback
         && !wfm.have_seen_terminal_event
         && wm_outstanding_local_activity_count(wfm) == 0u64
-    if !should_respond && !has_query_responses {
+    // Their `completing_la_heartbeat`: the WFT-timeout heartbeat reports the held completion
+    // even though local activities are still outstanding (`due_to_heartbeat_timeout`).
+    let heartbeat_autocomplete: bool = task.heartbeat_autocomplete
+    if !should_respond && !has_query_responses && !heartbeat_autocomplete {
         // Their `DoNothing`: the activation is removed, but the run keeps its outstanding
         // WFT — the harness keeps the task outstanding with the updated machines.
         task.machines = wfm
@@ -1761,6 +1775,14 @@ priv fn wf_activation_completed(
         // No activation is outstanding to lang — the run waits (local activities, a query
         // playback). An eviction activation may issue from this state. M6 L0-b.
         task.activation_outstanding = false
+        // Their `sink_heartbeat_timeout_start`: a completion held for outstanding local
+        // activities arms a heartbeat at 80% of the WFT timeout. The next poll fires it
+        // (their spawned sleep) and reports the completion. Gap-fixes-3.
+        if wm_outstanding_local_activity_count(task.machines) > 0u64
+            && task.la_heartbeat_deadline_ns is .None
+        {
+            task.la_heartbeat_deadline_ns = wf_la_heartbeat_deadline(task.machines)
+        }
         let _ = std.sync.Shared.with_mutex(state, { mut s => { s.outstanding.insert(run_id.clone(), task) } })
         wf_replay_evict_if_finished(state, run_id, replay_finished)
         return
@@ -1777,7 +1799,9 @@ priv fn wf_activation_completed(
     // `outstanding_las && has_query_responses`. Their `can_report_eviction` leg lives in
     // `wf_eviction_report_buffered`. M6 L0-i.
     let outstanding_las_report: bool = wm_outstanding_local_activity_count(wfm) > 0u64
-    let force_new_wft: bool = outstanding_las_report && has_query_responses
+    // Their `due_to_heartbeat_timeout` also forces a replacement task (the heartbeat report
+    // while an LA is still outstanding). Gap-fixes-3.
+    let force_new_wft: bool = heartbeat_autocomplete || (outstanding_las_report && has_query_responses)
     let commands = wm_get_commands(mut wfm)
     // Their `prepare_complete_resp`: the server already has the replayed task lang's queued
     // commands came from, so a forced failure sends only its `FailWorkflowExecution` — not the
@@ -2044,6 +2068,84 @@ priv fn complete_la_drain_stamp_sink(
         ii += 1u64
     }
     .Ok(())
+}
+
+/// Their `WFT_HEARTBEAT_TIMEOUT_FRACTION` (0.8): the heartbeat fires at 80% of the WFT timeout.
+priv fn wf_la_heartbeat_deadline(wfm: view WorkflowMachines) -> std.Option<u64> needs { std.sys.Clock } {
+    let info = wm_get_started_info(wfm)
+    if info is .None { return .None }
+    let .Some(started) = info else { return .None }
+    if started.workflow_task_timeout is .None { return .None }
+    let .Some(timeout) = started.workflow_task_timeout else { return .None }
+    let secs = timeout.seconds
+    if secs < 0i64 { return .None }
+    let total_ns: u64 = secs.to_u64() * 1_000_000_000u64
+    if timeout.nanos > 0 {
+        total_ns = total_ns + timeout.nanos.to_u64()
+    }
+    // 80% , truncating. Their `mul_f32(0.8)`.
+    let delay = total_ns * 4u64 / 5u64
+    .Some(std.sys.Clock.now() + delay)
+}
+
+/// Their spawned WFT-timeout heartbeat, pulled to the poll: a held completion whose deadline
+/// has elapsed is reported (`due_to_heartbeat_timeout`), even though local activities are still
+/// outstanding. The report can fail at the server; `handle_wft_reporting_errs` then evicts.
+priv fn wf_fire_due_la_heartbeats(
+    state: std.sync.Shared<std.sync.Mutex<WorkflowsState>>,
+    move client: WorkerClient,
+    capabilities: NamespaceCapabilities,
+) -> () needs { Shutdown, SlotDealer, temporalio.client.GrpcCaller, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    let now = std.sys.Clock.now()
+    let due: std.Vec<str> = []
+    let _ = std.sync.Shared.with_mutex(state, { mut s => {
+        let keys: std.Vec<str> = []
+        for k in s.outstanding.keys_view() { keys.push(k.clone()) }
+        let i: u64 = 0
+        while i < keys.len() {
+            let rid = keys[i].clone()
+            let task_opt = s.outstanding.remove(rid.clone())
+            match task_opt {
+                .Some(task) => {
+                    let elapsed: bool = match task.la_heartbeat_deadline_ns {
+                        .Some(at) => now >= at && !task.activation_outstanding,
+                        .None => false,
+                    }
+                    if elapsed {
+                        task.heartbeat_autocomplete = true
+                        task.la_heartbeat_deadline_ns = .None
+                        due.push(rid.clone())
+                    }
+                    let _ = s.outstanding.insert(rid, task)
+                },
+                .None => (),
+            }
+            i += 1
+        }
+    } })
+    let i: u64 = 0
+    while i < due.len() {
+        let fired = try wf_activation_completed(
+            state,
+            WorkerClient.duplicate(client),
+            capabilities,
+            coresdk.workflow_completion.WorkflowActivationCompletion {
+                run_id: due[i].clone(),
+                status: .Some(.Successful(coresdk.workflow_completion.Success {
+                    commands: [],
+                    used_internal_flags: [],
+                    versioning_behavior: .Unspecified,
+                })),
+            },
+        )
+        match fired {
+            .Ok(_) => (),
+            .Err(_) => {
+                let _ = dbg("blood-core: LA heartbeat completion failed")
+            },
+        }
+        i += 1
+    }
 }
 
 /// Their `WFStream::request_eviction` + `ManagedRun::request_eviction`: queue a run's eviction.
