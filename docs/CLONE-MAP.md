@@ -5260,21 +5260,111 @@ onto every level).
 
 `packages/sdk/event_groups_tests.blood` (12 offline + 1 live):
 
-| # | their test | ours | notes |
-|---|---|---|---|
-| 1 | `event_groups.rs::pass_event_group_markers_on_schedule_activity` | same name | the `ScheduleActivity` markers (+ the label payload); the completion carries NONE |
-| 2 | `event_groups.rs::pass_event_group_markers_on_start_child_workflow` | same name | the `StartChildWorkflowExecution` markers; the start resolution completes |
-| 3 | `event_groups.rs::pass_event_group_markers_on_start_timer` | same name | the `StartTimer` markers; the fire completes |
-| 4 | `event_groups.rs::pass_event_group_markers_on_schedule_local_activity` | same name | the `ScheduleLocalActivity` markers; their `[RecordMarker, Complete]` completion's RecordMarker is the CORE machine's — matched by `la_resolution_records_a_local_activity_marker_command` (core_tests_local_activity) |
-| 5 | `event_groups.rs::event_groups_labels_scopes_and_aggregation`'s scoped/explicit family (command level) | `event_group_scope_merges_with_direct_command_groups` | the scope + direct merge (scope first, then direct); the scope-only command. Their HISTORY-level label/aggregation/codec legs stay matched at the CORE (`event_groups_tests.blood`, Lane 3) |
-| 6 | `workflow_context.rs::invalid_inbound_event_id_isolates_from_enclosing_explicit` | same name | inbound id 0/-1 → NO markers (the enclosing scope does not leak); the plain scoped timer keeps its marker |
-| 7 | `workflow_context.rs::continue_as_new`'s merge (@2008) | `continue_as_new_merges_scope_and_direct_event_groups` | the CAN command carries `merge(scope, direct)`; TERMINAL |
-| 8 | `instance.rs::cancelled_timer_can_fire_in_same_activation` | same name | `[CancelWorkflow, FireTimer]` in ONE activation → the fire is pre-mark-swallowed; the run COMPLETES with the `.Cancelled` resolution + the one `CancelTimer` |
-| 9 | `instance.rs::forced_failure_set_during_ready_poll_wins_over_completion` | same name | the forced WFT failure WINS over the `.Ok` completion (`failed_task`, no completion command) |
-| 10 | `workflow_context.rs`'s `LATimerBackoffFut` chain (@3184-3340) + `local_activity_no_timer_retry` | `local_activity_backoff_uses_timer_and_retry_chain` | four drives: issue → `.Backoff` → timer at the reserved seq → fire → retry at the reserved seq (attempt 2 + original schedule time + origin) → the retry's resolution values the call site |
-| 11 | `workflow_context.rs::local_activity_token_cancels_retry_backoff_timer` (@4581) | `local_activity_token_cancels_the_backoff_timer` | the root-cancel variant (a detached per-call token does not survive activations — divergence below); the chain's timer resolves CANCELLED → "Activity cancelled" |
-| 12 | `event_groups.rs::event_groups_implicit_signal_and_update_handlers`'s signal half | `implicit_signal_handler_commands_carry_the_inbound_event_marker` | the handler's activity command rides the IMPLICIT inbound-event scope (`e:5`) + its direct group; the handler-space seq (≥ the base) |
-| 13 | `event_groups.rs::event_group_markers_persist_to_history_events`'s activity half | `live: event-group markers ride a live activity schedule into history` | the markers survive the round trip through the dev server into the history's `ActivityTaskScheduled` event. Their LA half needs the live LA machinery (the core-level persistence is already matched) |
+| # | their test | ours | notes | status |
+|---|---|---|---|---|
+| 1 | `event_groups.rs::pass_event_group_markers_on_schedule_activity` | `event_groups_markers_on_schedule_activity` | the `ScheduleActivity` markers (+ the label payload); the completion carries NONE | different (name) |
+| 2 | `event_groups.rs::pass_event_group_markers_on_start_child_workflow` | `event_groups_markers_on_start_child_workflow` | the `StartChildWorkflowExecution` markers; the start resolution completes | different (name) |
+| 3 | `event_groups.rs::pass_event_group_markers_on_start_timer` | `event_groups_markers_on_start_timer` | the `StartTimer` markers; the fire completes | different (name) |
+| 4 | `event_groups.rs::pass_event_group_markers_on_schedule_local_activity` | `event_groups_markers_on_schedule_local_activity` | the `ScheduleLocalActivity` markers; their `[RecordMarker, Complete]` completion's RecordMarker is the CORE machine's — matched by `la_resolution_records_a_local_activity_marker_command` (core_tests_local_activity) | different (name) |
+| 5 | `event_groups.rs::event_groups_labels_scopes_and_aggregation`'s scoped/explicit family (command level) | `event_group_scope_merges_with_direct_command_groups` | the scope + direct merge (scope first, then direct); the scope-only command. Their HISTORY-level label/aggregation/codec legs stay matched at the CORE (`event_groups_tests.blood`, Lane 3) | different |
+| 6 | `workflow_context.rs::invalid_inbound_event_id_isolates_from_enclosing_explicit` | same name | inbound id 0/-1 → NO markers (the enclosing scope does not leak); the plain scoped timer keeps its marker | matched |
+| 7 | `workflow_context.rs::continue_as_new`'s merge (@2008) | `continue_as_new_merges_scope_and_direct_event_groups` | the CAN command carries `merge(scope, direct)`; TERMINAL | matched |
+| 8 | `instance.rs::cancelled_timer_can_fire_in_same_activation` | same name | `[CancelWorkflow, FireTimer]` in ONE activation → the fire is pre-mark-swallowed; the run COMPLETES with the `.Cancelled` resolution + the one `CancelTimer` | matched |
+| 9 | `instance.rs::forced_failure_set_during_ready_poll_wins_over_completion` | same name | the forced WFT failure WINS over the `.Ok` completion (`failed_task`, no completion command) | matched |
+| 10 | `workflow_context.rs`'s `LATimerBackoffFut` chain (@3184-3340) + `local_activity_no_timer_retry` | `local_activity_backoff_uses_timer_and_retry_chain` | four drives: issue → `.Backoff` → timer at the reserved seq → fire → retry at the reserved seq (attempt 2 + original schedule time + origin) → the retry's resolution values the call site | matched |
+| 11 | `workflow_context.rs::local_activity_token_cancels_retry_backoff_timer` (@4581) | `local_activity_token_cancels_the_backoff_timer` | the root-cancel variant (a detached per-call token does not survive activations — divergence below); the chain's timer resolves CANCELLED → "Activity cancelled" | different |
+| 12 | `event_groups.rs::event_groups_implicit_signal_and_update_handlers`'s signal half | `implicit_signal_handler_commands_carry_the_inbound_event_marker` | the handler's activity command rides the IMPLICIT inbound-event scope (`e:5`) + its direct group; the handler-space seq (≥ the base) | different |
+| 13 | `event_groups.rs::event_group_markers_persist_to_history_events`'s activity half | `live: event-group markers ride a live activity schedule into history` | the markers survive the round trip through the dev server into the history's `ActivityTaskScheduled` event. Their LA half needs the live LA machinery (the core-level persistence is already matched) | different |
+
+> **2027-01-02 (the M3 marking lane) — the status column, and why these verdicts.**
+> The 13 rows of this table were UNMARKED (the last cell was prose). 5 matched / 8 different,
+> and every verdict rests on the TREE or on a dated divergence this section already records.
+>
+> **Rows 1–4 — `different (name)`.** The table's "same name" cell was WRONG, and the tree says
+> so. Upstream's legs are `pass_event_group_markers_on_schedule_activity`,
+> `…_on_start_child_workflow`, `…_on_start_timer`, `…_on_schedule_local_activity`
+> (`crates/sdk-core/tests/integ_tests/workflow_tests/event_groups.rs` @76 and the three siblings);
+> ours are `event_groups_markers_on_schedule_activity` etc.
+> (`packages/sdk/event_groups_tests.blood` @205, @287, @357, @430) — the `pass_` prefix is
+> dropped. The file's own section header says so ("The four oracle mock legs — their
+> `pass_event_group_markers_on_*` family"), so the rename is deliberate, not a slip. The
+> observable is the same leg; the NAME differs, which the Lane 1 table already records as
+> `different (name)` (its row 9: "ours spells *origining*; upstream spells *originating*").
+>
+> **Row 5 — `different`.** The assertion LEVEL differs, and the table's own note about the
+> CORE is not tree-proven. Upstream's `event_groups_labels_scopes_and_aggregation`
+> (@507) asserts on HISTORY: the scheduled activity's LABEL IDS and the label payload BYTES
+> (`c_label.metadata.get("encoding") == Some(b"json/plain")`, `c_label.data == b"\"ccc\""`).
+> Our leg (`event_group_scope_merges_with_direct_command_groups`) asserts MARKER IDS on the
+> COMMAND — the tree's own section comment says so ("their
+> `event_groups_labels_scopes_and_aggregation`'s scoped/explicit family, COMMAND-LEVEL"), and
+> the tree's helper comment says "the label payload gets its own assertion where it matters".
+> The note's claim that the HISTORY-level label/aggregation/codec legs "stay matched at the
+> CORE (`event_groups_tests.blood`, Lane 3)" does NOT hold in the tree: the core's file
+> (`packages/core/event_groups_tests.blood`) covers `crates/workflow/src/event_groups.rs`'s
+> UNIT tests plus the `crates/sdk-core/src/core_tests/event_groups.rs` worker-driven legs
+> (the cancel/annotate family) — five declarations, none of them the SDK integ
+> labels/scopes/aggregation/codec legs. Those history-level legs are not ported by name
+> anywhere in `packages/`.
+>
+> **Rows 6, 7, 8, 9 — `matched`.** All four are ported BY NAME, and the observables are the
+> ones upstream asserts:
+> - row 6 — `event_groups_tests.blood:562` declares
+>   `test "invalid_inbound_event_id_isolates_from_enclosing_explicit"` (upstream
+>   `workflow_context.rs` @4646). Upstream asserts three timers — the first two with EMPTY
+>   markers, the third carrying "outside"; ours asserts exactly that.
+> - row 7 — `event_groups_tests.blood:620` declares
+>   `test "continue_as_new_merges_scope_and_direct_event_groups"`, which is ALSO upstream's
+>   test name (`workflow_context.rs` @5350). Upstream collects the CAN command's marker ids
+>   into a set and asserts `{direct-id, scope-id}`; ours asserts the same two ids (scope
+>   first, then direct).
+> - row 8 — `event_groups_tests.blood:679` declares
+>   `test "cancelled_timer_can_fire_in_same_activation"` (upstream `runtime/instance.rs`
+>   @1268): the routine blocks, then `[CancelWorkflow, FireTimer]` in ONE activation, and the
+>   timer resolves `.Cancelled`.
+> - row 9 — `event_groups_tests.blood:760` declares
+>   `test "forced_failure_set_during_ready_poll_wins_over_completion"` (upstream
+>   `runtime/instance.rs` @1666): upstream asserts `TaskFailed(failure)` with the message
+>   "forced failure"; ours asserts `failed_task` + `task_failure_message == "forced failure"`
+>   + no completion command.
+>
+> **Row 10 — `matched`.** `event_groups_tests.blood:819` declares the leg, and the chain's
+> mechanics are upstream's: the `.Backoff` resolution schedules the backoff timer at the
+> link's fixed seq, the fired timer records the retry LA at the reserved seq carrying the
+> attempt / original schedule time / origin, and the retry's resolution values the call site
+> (upstream `LATimerBackoffFut` @3184-3340, `local_activity_no_timer_retry` @1583 — the same
+> four steps our leg drives). No dated divergence changes this observable.
+>
+> **Row 11 — `different`.** TWO dated divergences name this leg:
+> - "**the LA backoff timer's command shape.** Their timer COMMAND FUT pushes `StartTimer`
+>   at creation and the cancellation adds a `CancelTimer` after it (**their leg asserts
+>   BOTH**). The port's `timer` method observes the cancellation BEFORE issuing — it records
+>   the ONE `CancelTimer`" (2027-01-01). Upstream asserts two commands; ours records one.
+> - "**the per-call LA token does not survive activations.** Their `LATimerBackoffFut` holds
+>   the LA's resolved token across the chain; the port's per-call token cell dies with the
+>   execution … so the token-cancellation leg cancels via the `CancelWorkflow` job" (2027-01-01)
+>   — the tree's doc comment repeats it.
+>
+> **Row 12 — `different`.** The assertion LEVEL differs. Upstream's
+> `event_groups_implicit_signal_and_update_handlers` (@1023) asserts on HISTORY — the
+> scheduled activity's `inbound_event_id` and the scoped activity's label set
+> (`label_ids(scheduled["from-static-signal-scoped"]) == set(["aaa"])`). Our leg
+> (`implicit_signal_handler_commands_carry_the_inbound_event_marker`) asserts the marker ids
+> on the COMMAND ("e:5" + the handler's direct group) and the handler-space seq. The scope is
+> the command level, not the history level. The dated "the synchronous handlers" divergence
+> (upstream's handlers are async routines; the port's return `WorkflowFinish`) is the
+> mechanism behind it.
+>
+> **Row 13 — `different`.** Two dated divergences bear on it:
+> - "**the label codec.** Their label legs run a DATA CONVERTER codec (`json/plain` metadata +
+>   codec-encoded ids); the port's convention is one-JSON payloads — the marker's label payload
+>   is the JSON of the label string" (2027-01-01). Upstream's leg asserts the FULL marker
+>   equality (`scheduled_events[0].event_group_markers == vec![label_marker(id, label)])`,
+>   the label bytes `b"\"ccc\""`); ours decodes the label as one-JSON.
+> - the leg's own scope: the table names the ACTIVITY half only, and the LA half "needs the
+>   live LA machinery" — this section's "submission boundary" item 2 says so: "the live LA half
+>   of `event_group_markers_persist_to_history_events` — the live worker's LA machinery … is
+>   not wired for a lang-driven LA on the dev server yet".
 
 The remaining `event_groups.rs` legs (labels/scopes/aggregation/codec/persist-LA/implicit-update/
 cancel-external-upsert-patch/timer-commands/LA-cancel-backoff) assert on HISTORY — the CORE
