@@ -119,3 +119,117 @@ test "wt_autocompletes_wft_no_work" {
         }
     }
 }
+
+// ---------------------------------------------------------------------------------------------
+// Leg 2 — `a_nondeterminism_failure_in_a_later_activation_of_a_live_task_keeps_its_commands`
+// (their `core_tests/workflow_tasks.rs`).
+//
+// The LIVE sibling of the replayed-task leg: lang's failure comes in a LATER activation of a
+// LIVE task, and the conversion (their `fail_workflow_on_nondeterminism`) must still drive the
+// failure through the machines — so the completion carries the live task's `StartTimer` AND the
+// `FailWorkflowExecution` with lang's error. The live task's commands are KEPT: the workflow is
+// failed, not silently replaced.
+//
+// The port's `a_nondeterminism_failure_in_a_later_activation_of_a_replayed_task_sends_one_command`
+// covers the REPLAYED sibling; this leg is the live one.
+// ---------------------------------------------------------------------------------------------
+
+test "wt_a_nondeterminism_failure_in_a_later_activation_of_a_live_task_keeps_its_commands" {
+    // Their `a_nondeterminism_failure_in_a_later_activation_of_a_live_task_keeps_its_commands`:
+    // "Expected exactly one completion, containing the live task's StartTimer followed by a
+    // FailWorkflowExecution with lang's error".
+    provide { std.tasks.PoolTasks, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        // Their history: started + a scheduled-and-started workflow task — the live task.
+        let t = TestHistoryBuilder {}
+        let _ = TestHistoryBuilder.add_by_type(mut t, .WorkflowExecutionStarted)
+        TestHistoryBuilder.add_workflow_task_scheduled_and_started(mut t)
+
+        let resp = wt_nondeterminism_response(t)
+        let counters = std.sync.Shared.new_mutex(dealer_counters(2u64, 2u64))
+        defer std.sync.Shared.release_mutex(move counters)
+        let manual = std.sync.Shared.new_mutex(ManualPoller {
+            steps: [.Ok { resp: .Workflow(resp) }],
+        })
+        defer std.sync.Shared.release_mutex(move manual)
+        let complete_reply = temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedResponse.encode(
+            temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedResponse {},
+        )
+        let script = std.sync.Shared.new_mutex(
+            temporalio.client.Script.empty()
+                .with("RespondWorkflowTaskCompleted", [.Reply { proto: complete_reply }]),
+        )
+        defer std.sync.Shared.release_mutex(move script)
+        let workflows = new_workflows_state("default", 100u64)
+        defer std.sync.Shared.release_mutex(move workflows)
+        std.sync.Shared.with_mutex(workflows, { mut s => { s.fail_workflow_on_nondeterminism = true } })
+
+        let worker = Worker.new(WorkerConfig.new("default", "tq"), wt_connection())
+        let client = WorkerClient.new(wt_connection(), "default", "worker-key")
+
+        provide {
+            Shutdown.Source(new_shutdown_state(), new_shutdown_wake()),
+            SlotDealer.Fixed(counters.share()),
+            PollerCountObserver.None,
+            WorkflowTaskPollSource.Manual(manual.share()),
+            WorkflowTaskPollBuffer.Permitted,
+            Workflows.Stub(workflows.share(), client, NamespaceCapabilities {}),
+            temporalio.client.GrpcCaller.Scripted(script.share()),
+        } {
+            // 1. The first activation: the live task starts. Lang schedules an activity with
+            //    the `TryCancel` type and immediately cancels it — the cancel of an activity
+            //    Core never sent resolves at once, in a SECOND activation.
+            let act1 = Worker.poll_workflow_activation(worker)?
+            assert act1.jobs.len() == 1u64
+            if act1.jobs[0].variant is .Some(.InitializeWorkflow(_)) { () } else { assert false }
+            Worker.complete_workflow_activation(
+                worker,
+                wt_completion_with(
+                    act1.run_id.clone(),
+                    [
+                        wt_cmd_build(WtCmd.StartTimer { seq: 1u32 }),
+                        wt_cmd_build(WtCmd.ScheduleActivityWithCancelType {
+                            seq: 2u32,
+                            activity_id: "2",
+                            cancel_type: .TryCancel,
+                        }),
+                        wt_cmd_build(WtCmd.RequestCancelActivity { seq: 2u32 }),
+                    ],
+                ),
+            )?
+
+            // 2. The second activation: the activity's cancellation resolved. Lang fails it
+            //    with the nondeterminism error.
+            let act2 = Worker.poll_workflow_activation(worker)?
+            assert act2.run_id == "run-id"
+            Worker.complete_workflow_activation(worker, wt_nondeterminism_failure())?
+
+            // 3. EXACTLY ONE completion reached the server — and it carries the live task's
+            //    `StartTimer` FOLLOWED BY the `FailWorkflowExecution` with lang's error.
+            assert Workflows.reported_failures() == 0u64
+            let requests = std.sync.Shared.with_mutex(script, { s => { temporalio.client.Script.requests(s) } })
+            assert requests.len() == 1u64
+            let decoded: std.Result<temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedRequest, proto.Error> = try {
+                temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedRequest.decode(
+                    requests[0].proto.view_of(),
+                    proto.Options.standard(),
+                )?
+            }
+            if decoded is .Ok(req) {
+                assert req.commands.len() == 2u64
+                assert req.commands[0].command_type == .StartTimer
+                assert req.commands[1].command_type == .FailWorkflowExecution
+                if req.commands[1].attributes is .Some(.FailWorkflowExecutionCommandAttributes(a)) {
+                    if a.failure is .Some(f) {
+                        assert f.message == "changed"
+                    } else {
+                        assert false
+                    }
+                } else {
+                    assert false
+                }
+            } else {
+                assert false
+            }
+        }
+    }
+}

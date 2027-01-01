@@ -4572,7 +4572,7 @@ New files:
 | file | legs | oracle |
 |---|---|---|
 | `packages/core/core_tests_module_legs.blood` (new) | 3 | their `crates/sdk-core/src/core_tests/mod.rs` — the module-level worker tests that are NOT in any per-feature file |
-| `packages/core/core_tests_workflow_tasks_ledger.blood` (new) | 1 | their `crates/sdk-core/src/core_tests/workflow_tasks.rs` — the straggler the lanes never named |
+| `packages/core/core_tests_workflow_tasks_ledger.blood` (new) | 2 | their `crates/sdk-core/src/core_tests/workflow_tasks.rs` — the stragglers the lanes never named |
 
 | leg | their oracle | status |
 |---|---|---|
@@ -4580,6 +4580,7 @@ New files:
 | `after_shutdown_server_is_not_polled` | `core_tests/mod.rs` | matched — after the shutdown the workflow poll answers `PollError.ShutDown` rather than asking the server again |
 | `shutdown_interrupts_both_polls` | `core_tests/mod.rs` | matched — the shutdown interrupts the workflow poll AND the activity poll (both answer `ShutDown`) |
 | `autocompletes_wft_no_work` | `core_tests/workflow_tasks.rs` | matched — a workflow task with nothing to do is AUTOCOMPLETED by the worker; no activation reaches lang and the poll ends in `ShutDown` |
+| `a_nondeterminism_failure_in_a_later_activation_of_a_live_task_keeps_its_commands` | `core_tests/workflow_tasks.rs` | matched — the LIVE sibling of the port's replayed-task leg: exactly ONE completion reaches the server, carrying the live task's `StartTimer` FOLLOWED BY the `FailWorkflowExecution` with lang's error ("changed") — the live task's commands are KEPT |
 
 **Pull-harness adaptations.** Their tests drive a tokio stream and interleave a poll with a
 completion via `tokio::join!`; the port's mock poller hands out the next task whose run has no
@@ -4601,7 +4602,6 @@ was missing when the ledger was written.
 | `core_tests/workflow_tasks.rs::buffered_work_drained_on_shutdown` | the 50-task streaming poll (`stream::iter`) — the mock poller hands out a bounded list, and their claim needs the poll loop to spin and buffer |
 | `core_tests/workflow_tasks.rs::no_race_acquiring_permits`, `reserve_slot` | a `tokio::sync::Barrier` seam for two concurrent polls — the port's poll source is a single-threaded scripted list |
 | `core_tests/workflow_tasks.rs::ignores_reload_for_timed_out_task_after_retry_advances_cache` | the WFT-timeout RETRY path (the port's WFT timeout reporting is one-shot) |
-| `core_tests/workflow_tasks.rs::a_nondeterminism_failure_in_a_later_activation_of_a_live_task_keeps_its_commands` | the live (non-replay) nondeterminism leg — the port's live path evicts on the FIRST failure only |
 | `core_tests/workflow_tasks.rs::replay_persisted_update_completion` | the persisted-update completion's replay shape (their `managed_run.rs` unit harness) |
 | `core_tests/workflow_tasks.rs::slot_provider_cant_hand_out_more_permits_than_cache_size` | the tuner's cache-size cap (the tuner landed, but not this cap) |
 | `core_tests/queries.rs::legacy_query_after_complete`, `queries_arent_lost_in_buffer_void`, `query_replay_with_continue_as_new_doesnt_reply_empty_command`, `legacy_query_combined_with_timer_fire_repro` | the query legs' step order depends on the STREAMING mock (their `stream::iter` + `join!`): the pull harness cannot produce the "query task arrives while the run is being torn down" interleaving. Attempted and abandoned — the port's pull harness hands out the next task only when the run has no outstanding task, so the query task is never delivered while the eviction is outstanding |
@@ -4611,7 +4611,7 @@ was missing when the ledger was written.
 | `core_tests/activity_tasks.rs::worker_shutdown_awaits_activity_completion_flushing_result`, `activities_must_be_flushed_to_server_on_shutdown` | the hung in-flight RPC seam — `GrpcCaller.Scripted` answers synchronously; there is no way to park a call and release it after the shutdown starts |
 | `core_tests/activity_tasks.rs::graceful_shutdown` | `graceful_shutdown_period` is on `WorkerConfig` but the outstanding activities are NOT cancelled on shutdown (`activities.blood` lists it) |
 | `core_tests/activity_tasks.rs::retryable_net_error_exhaustion_is_nonfatal` | the port's retryable `Internal` on an activity completion is retried by the CLIENT's retry layer; the leg needs the exhaustion (no retries left) to be non-fatal |
-| `core_tests/activity_tasks.rs::no_eager_activities_requested_when_worker_options_disable_it`, `activity_tasks_from_completion_are_delivered` | eager activities (not ported in `origin/main`; PR #70's worker registry is a different subsystem) |
+| `core_tests/activity_tasks.rs::no_eager_activities_requested_when_worker_options_disable_it`, `activity_tasks_from_completion_are_delivered` | ✓ **LANDED (PR #70, `d15798b`)** — `packages/core/eager_activities_tests.blood` (the eager-activity delivery + the client worker registry) |
 | `core_tests/queries.rs::legacy_query_combined_with_timer_fire_repro` | the cache-hit + attached-query + activity-cancel interleaving — the same streaming-mock gap |
 | `core_tests/nexus_operations.rs` (4 legs) + `core_tests/workers.rs`'s 13 Nexus legs | the Nexus machinery (not ported) |
 | `core_tests/workers.rs::test_task_type_combinations_unified` | the four task types' combinations (Nexus + local activities) |
@@ -4621,6 +4621,6 @@ was missing when the ledger was written.
 | `core_tests/local_activity_workflow_task.rs::failed_tasks_from_every_history_page_are_named` | the paged mock client (the `Script` returns the LAST entry per RPC name, so a second + a last page cannot be scripted) |
 | the `StartHeartbeatTimeout` (LA heartbeat) legs | the LA heartbeat timeout (`LocalActivityNotification::HeartbeatTimeout` is deferred — `local_activities.blood` accepts the request and ignores it) |
 
-`blood check` clean; `blood lint` 3 (baseline, 0 new); **862 workspace tests pass offline**
-(was 858; +4). The three `core_tests/mod.rs` legs and the `autocompletes_wft_no_work` leg are
-offline — they need no server.
+`blood check` clean; `blood lint` 3 (baseline, 0 new). The five legs are offline — they need no
+server. (The workspace's offline count after this branch also includes PR #70's eager-activity
+legs: 878 pass offline, up from 858 at `c77fd7b`.)
