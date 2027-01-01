@@ -2521,3 +2521,17 @@ file touched — the lane adds test files only.
 | the four `signal_with_start_*` interceptor legs (lib.rs) | the `SignalWithStartWorkflowExecution` RPC + the `ClientInterceptor` chain |
 | the five `interceptors_*` / `custom_client_defaults_to_empty_chain` / `payload_conversion_waits_for_next_future_poll` legs (lib.rs) | the `ClientInterceptor` chain (deferred — see the standing interceptor divergence) |
 | the seven `update_with_start_*` legs (lib.rs) | the `ExecuteMultiOperation` RPC + the `WorkflowUpdateWithStartError` type + the multi-operation protos |
+
+## Gap fixes — call_bytes keeps CallFailureKind (2027-01-01, `feat/gap-fixes`)
+
+- 2027-01-01 — **`call_bytes` forwards the incoming `CallFailure.kind`.** Their
+  `RetryPolicy::ForwardError(e)` returns the original `tonic::Status`, so the source chain still
+  answers `is_transport_cancelled` / `is_unsent_request` after the budget runs out. The port had
+  rebuilt the failure with `kind: .Plain`. `RetryDecision.ForwardError` now carries `kind`, and
+  `call_bytes` fails with that kind. The two Lane 5 rows that were `different` only because the
+  kind was dropped are now **matched**:
+  `received_request_not_sent_again_when_retries_disabled` and
+  `unsent_request_retried_when_retries_disabled` (ported as
+  `the unsent request is re-sent but the received one is not`). The kind itself is pinned by
+  `gap_fixes_tests.blood::forwarded_transport_failure_keeps_its_kind` and
+  `forwarded_unsent_failure_keeps_its_kind` (Lane 5b owns the existing `*_tests.blood` files).
