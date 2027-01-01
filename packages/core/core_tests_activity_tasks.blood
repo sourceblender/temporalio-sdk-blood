@@ -1,0 +1,421 @@
+namespace temporalio.core
+
+// Activity-worker ports of their `crates/sdk-core/src/core_tests/activity_tasks.rs`.
+//
+// Parity oracle: temporalio/sdk-rust @ 5aee6c9. The heartbeat legs drive the L0-g manager
+// through `ActivityTaskManager` with `Clock.Test` + `activity_heartbeat_pump` standing in for
+// their spawned heartbeat task (docs/CLONE-MAP.md §L0-g). Oversized-payload legs already live
+// in `activity_heartbeat_tests.blood` and are not repeated here.
+
+/// A heartbeat RPC reply with the three server flags their mocks return.
+fn at_hb_flags(cancel: bool, paused: bool, reset: bool) -> std.Vec<u8> {
+    temporal.api.workflowservice.v1.RecordActivityTaskHeartbeatResponse.encode(
+        temporal.api.workflowservice.v1.RecordActivityTaskHeartbeatResponse {
+            cancel_requested: cancel,
+            activity_paused: paused,
+            activity_reset: reset,
+        },
+    )
+}
+
+/// Their `vec![vec![1, 2, 3].into()]` heartbeat details.
+fn at_details_123() -> std.Option<temporal.api.common.v1.Payloads> {
+    .Some(temporal.api.common.v1.Payloads {
+        payloads: [temporal.api.common.v1.Payload { data: [1u8, 2u8, 3u8] }],
+    })
+}
+
+fn at_details_byte(b: u8) -> std.Option<temporal.api.common.v1.Payloads> {
+    .Some(temporal.api.common.v1.Payloads {
+        payloads: [temporal.api.common.v1.Payload { data: [b] }],
+    })
+}
+
+fn at_ok_status() -> coresdk.activity_result.ActivityExecutionResult_Status {
+    .Completed(coresdk.activity_result.Success {
+        result: .Some(temporal.api.common.v1.Payload { data: [1u8] }),
+    })
+}
+
+fn at_fail_status(move message: str) -> coresdk.activity_result.ActivityExecutionResult_Status {
+    .Failed(coresdk.activity_result.Failure {
+        failure: .Some(temporal.api.failure.v1.Failure { message: message }),
+        cause: .Unspecified,
+    })
+}
+
+fn at_cancel_status() -> coresdk.activity_result.ActivityExecutionResult_Status {
+    .Cancelled(coresdk.activity_result.Cancellation {})
+}
+
+fn at_token(task: coresdk.activity_task.ActivityTask) -> temporalio.common.TaskToken {
+    temporalio.common.TaskToken.new(task.task_token.clone())
+}
+
+/// Their cancel-task match: token, reason, and the three detail flags they assert.
+fn at_assert_cancel(
+    task: coresdk.activity_task.ActivityTask,
+    token: [u8],
+    reason: coresdk.activity_task.ActivityCancelReason,
+    cancelled: bool,
+    paused: bool,
+    reset: bool,
+) {
+    assert task.task_token == token
+    if task.variant is .Some(.Cancel(c)) {
+        assert c.reason == reason
+        if c.details is .Some(d) {
+            assert d.is_cancelled == cancelled
+            assert d.is_paused == paused
+            assert d.is_reset == reset
+        } else {
+            assert false
+        }
+    } else {
+        assert false
+    }
+}
+
+fn at_decode_hb(
+    req: temporalio.client.GrpcRequest,
+) -> temporal.api.workflowservice.v1.RecordActivityTaskHeartbeatRequest {
+    let decoded: std.Result<temporal.api.workflowservice.v1.RecordActivityTaskHeartbeatRequest, proto.Error> = try {
+        temporal.api.workflowservice.v1.RecordActivityTaskHeartbeatRequest.decode(
+            req.proto.view_of(),
+            proto.Options.standard(),
+        )?
+    }
+    if decoded is .Ok(out) { return out }
+    assert false
+    temporal.api.workflowservice.v1.RecordActivityTaskHeartbeatRequest {}
+}
+
+/// Scripted replies for the activity RPCs these legs issue. Heartbeat steps are consumed in
+/// order; the last step repeats, matching their mockall `times` + a fixed return.
+fn at_script(
+    move hb: std.Vec<temporalio.client.ScriptStep>,
+) -> std.sync.Shared<std.sync.Mutex<temporalio.client.Script>> {
+    std.sync.Shared.new_mutex(
+        temporalio.client.Script.empty()
+            .with("RecordActivityTaskHeartbeat", hb)
+            .with("RespondActivityTaskCanceled", [.Reply { proto: hb_canceled_reply() }])
+            .with("RespondActivityTaskCompleted", [.Reply { proto: hb_completed_reply() }])
+            .with("RespondActivityTaskFailed", [.Reply { proto: hb_fail_reply() }]),
+    )
+}
+
+// ---------------------------------------------------------------------------------------------
+// activity_tasks.rs — the heartbeat legs, by name
+// ---------------------------------------------------------------------------------------------
+
+test "heartbeats_report_cancels_only_once" {
+    // Their `heartbeats_report_cancels_only_once`: two heartbeat RPCs both report cancel, but
+    // lang is told once. The next poll is the second activity's start, not another cancel.
+    //
+    // Their `sleep(10ms)` waits for the spawned heartbeat task. The first report is immediate,
+    // so the cancel is queued before `record_heartbeat` returns; the advances let the 0.8ms
+    // throttle forget the token so the second record sends again (their `times(2)`).
+    provide { std.tasks.PoolTasks, std.sys.Clock.Test, std.sys.Random.Fixed } {
+        let counters = std.sync.Shared.new_mutex(dealer_counters(2u64, 2u64))
+        defer std.sync.Shared.release_mutex(move counters)
+        let manual = std.sync.Shared.new_mutex(ManualPoller {
+            steps: [
+                .Ok { resp: .Activity(act_response([1u8], "act1", .Some(std.time.millis(1)), .None)) },
+                .Ok { resp: .Activity(act_response([2u8], "act2", .Some(std.time.millis(1)), .None)) },
+                .Dead {},
+            ],
+        })
+        defer std.sync.Shared.release_mutex(move manual)
+        let activities = new_activity_task_manager_state()
+        defer std.sync.Shared.release_mutex(move activities)
+        let stream = new_activity_task_poller()
+        let client = hb_client()
+        let pump_client = WorkerClient.duplicate(client)
+        let script = at_script([.Reply { proto: at_hb_flags(true, false, false) }])
+        defer std.sync.Shared.release_mutex(move script)
+        provide {
+            Shutdown.Source(new_shutdown_state(), new_shutdown_wake()),
+            SlotDealer.Fixed(counters.share()),
+            PollerCountObserver.None,
+            ActivityTaskPollSource.Manual(manual.share()),
+            ActivityTaskPollBuffer.Permitted,
+            ActivityTaskManager.Live(activities.share(), stream, client),
+            temporalio.client.GrpcCaller.Scripted(script.share()),
+        } {
+            let act = ActivityTaskManager.poll()?
+            ActivityTaskManager.record_heartbeat(at_token(act), at_details_123())?
+            hb_advance(10)
+            activity_heartbeat_pump(activities, pump_client)
+            let cancel = ActivityTaskManager.poll()?
+            at_assert_cancel(cancel, [1u8], .Cancelled, true, false, false)
+            // Second report, after the throttle has forgotten the token, must not issue again.
+            hb_advance(10)
+            activity_heartbeat_pump(activities, pump_client)
+            ActivityTaskManager.record_heartbeat(
+                temporalio.common.TaskToken.new(cancel.task_token.clone()),
+                at_details_123(),
+            )?
+            hb_advance(10)
+            activity_heartbeat_pump(activities, pump_client)
+            ActivityTaskManager.complete(
+                temporalio.common.TaskToken.new(cancel.task_token.clone()),
+                at_cancel_status(),
+            )?
+            let next = ActivityTaskManager.poll()?
+            assert next.task_token == [2u8]
+            assert next.variant is .Some(.Start(_))
+            ActivityTaskManager.complete(at_token(next), at_ok_status())?
+            assert hb_rpc_count(script, "RecordActivityTaskHeartbeat") == 2u64
+            assert hb_rpc_count(script, "RespondActivityTaskCanceled") == 1u64
+            assert hb_rpc_count(script, "RespondActivityTaskCompleted") == 1u64
+        }
+    }
+}
+
+test "can_heartbeat_acts_during_shutdown" {
+    // Their `can_heartbeat_acts_during_shutdown`: shutdown has started (`advance_fut` on the
+    // shutdown future — our `initiate_shutdown`) and a heartbeat plus a completion still report.
+    provide { std.tasks.PoolTasks, std.sys.Clock.Test, std.sys.Random.Fixed } {
+        let counters = std.sync.Shared.new_mutex(dealer_counters(2u64, 2u64))
+        defer std.sync.Shared.release_mutex(move counters)
+        let manual = std.sync.Shared.new_mutex(ManualPoller {
+            steps: [
+                .Ok { resp: .Activity(act_response([1u8], "act1", .Some(std.time.millis(1)), .None)) },
+                .Dead {},
+            ],
+        })
+        defer std.sync.Shared.release_mutex(move manual)
+        let activities = new_activity_task_manager_state()
+        defer std.sync.Shared.release_mutex(move activities)
+        let stream = new_activity_task_poller()
+        let client = hb_client()
+        let script = at_script([.Reply { proto: at_hb_flags(false, false, false) }])
+        defer std.sync.Shared.release_mutex(move script)
+        provide {
+            Shutdown.Source(new_shutdown_state(), new_shutdown_wake()),
+            SlotDealer.Fixed(counters.share()),
+            PollerCountObserver.None,
+            ActivityTaskPollSource.Manual(manual.share()),
+            ActivityTaskPollBuffer.Permitted,
+            ActivityTaskManager.Live(activities.share(), stream, client),
+            temporalio.client.GrpcCaller.Scripted(script.share()),
+        } {
+            let act = ActivityTaskManager.poll()?
+            ActivityTaskManager.initiate_shutdown()
+            ActivityTaskManager.record_heartbeat(at_token(act), at_details_123())?
+            ActivityTaskManager.complete(
+                temporalio.common.TaskToken.new(act.task_token.clone()),
+                at_ok_status(),
+            )?
+            ActivityTaskManager.shutdown()
+            assert hb_rpc_count(script, "RecordActivityTaskHeartbeat") == 1u64
+            assert hb_rpc_count(script, "RespondActivityTaskCompleted") == 1u64
+        }
+    }
+}
+
+test "activity_cancellation_still_flushes_latest_heartbeat" {
+    // Their `activity_cancellation_still_flushes_latest_heartbeat`: a cancellation cannot carry
+    // heartbeat details, so the completion flushes the throttled latest report first. Two
+    // heartbeat RPCs (immediate `[1]`, flushed `[2]`) and one cancel RPC.
+    provide { std.tasks.PoolTasks, std.sys.Clock.Test, std.sys.Random.Fixed } {
+        let counters = std.sync.Shared.new_mutex(dealer_counters(2u64, 2u64))
+        defer std.sync.Shared.release_mutex(move counters)
+        let manual = std.sync.Shared.new_mutex(ManualPoller {
+            steps: [
+                .Ok { resp: .Activity(act_response([1u8], "act1", .Some(std.time.seconds(10)), .None)) },
+                .Dead {},
+            ],
+        })
+        defer std.sync.Shared.release_mutex(move manual)
+        let activities = new_activity_task_manager_state()
+        defer std.sync.Shared.release_mutex(move activities)
+        let stream = new_activity_task_poller()
+        let client = hb_client()
+        let script = at_script([.Reply { proto: hb_reply() }])
+        defer std.sync.Shared.release_mutex(move script)
+        provide {
+            Shutdown.Source(new_shutdown_state(), new_shutdown_wake()),
+            SlotDealer.Fixed(counters.share()),
+            PollerCountObserver.None,
+            ActivityTaskPollSource.Manual(manual.share()),
+            ActivityTaskPollBuffer.Permitted,
+            ActivityTaskManager.Live(activities.share(), stream, client),
+            temporalio.client.GrpcCaller.Scripted(script.share()),
+        } {
+            let act = ActivityTaskManager.poll()?
+            let token = act.task_token.clone()
+            ActivityTaskManager.record_heartbeat(
+                temporalio.common.TaskToken.new(token.clone()),
+                at_details_byte(1u8),
+            )?
+            ActivityTaskManager.record_heartbeat(
+                temporalio.common.TaskToken.new(token.clone()),
+                at_details_byte(2u8),
+            )?
+            ActivityTaskManager.complete(temporalio.common.TaskToken.new(token), at_cancel_status())?
+            let requests = hb_requests(script)
+            let heartbeats: u64 = 0
+            let cancels: u64 = 0
+            let i: u64 = 0
+            while i < requests.len() {
+                if requests[i].rpc == "RecordActivityTaskHeartbeat" {
+                    let req = at_decode_hb(requests[i].clone())
+                    if req.details is .Some(payloads) {
+                        assert payloads.payloads.len() == 1u64
+                        if heartbeats == 0u64 {
+                            assert payloads.payloads[0].data == [1u8]
+                        } else {
+                            assert payloads.payloads[0].data == [2u8]
+                        }
+                    } else {
+                        assert false
+                    }
+                    heartbeats += 1
+                }
+                if requests[i].rpc == "RespondActivityTaskCanceled" { cancels += 1 }
+                i += 1
+            }
+            assert heartbeats == 2u64
+            assert cancels == 1u64
+        }
+    }
+}
+
+test "heartbeat_response_can_be_paused" {
+    // Their `heartbeat_response_can_be_paused`: pause only, cancel only, then all three flags.
+    // Cancel wins over pause and reset. Each case is poll, heartbeat, poll-the-cancel, complete.
+    provide { std.tasks.PoolTasks, std.sys.Clock.Test, std.sys.Random.Fixed } {
+        let counters = std.sync.Shared.new_mutex(dealer_counters(2u64, 4u64))
+        defer std.sync.Shared.release_mutex(move counters)
+        let manual = std.sync.Shared.new_mutex(ManualPoller {
+            steps: [
+                .Ok { resp: .Activity(act_response([1u8], "act1", .Some(std.time.millis(1)), .None)) },
+                .Ok { resp: .Activity(act_response([2u8], "act2", .Some(std.time.millis(1)), .None)) },
+                .Ok { resp: .Activity(act_response([3u8], "act3", .Some(std.time.millis(1)), .None)) },
+                .Dead {},
+            ],
+        })
+        defer std.sync.Shared.release_mutex(move manual)
+        let activities = new_activity_task_manager_state()
+        defer std.sync.Shared.release_mutex(move activities)
+        let stream = new_activity_task_poller()
+        let client = hb_client()
+        let pump_client = WorkerClient.duplicate(client)
+        let script = at_script([
+            .Reply { proto: at_hb_flags(false, true, false) },
+            .Reply { proto: at_hb_flags(true, false, false) },
+            .Reply { proto: at_hb_flags(true, true, true) },
+        ])
+        defer std.sync.Shared.release_mutex(move script)
+        provide {
+            Shutdown.Source(new_shutdown_state(), new_shutdown_wake()),
+            SlotDealer.Fixed(counters.share()),
+            PollerCountObserver.None,
+            ActivityTaskPollSource.Manual(manual.share()),
+            ActivityTaskPollBuffer.Permitted,
+            ActivityTaskManager.Live(activities.share(), stream, client),
+            temporalio.client.GrpcCaller.Scripted(script.share()),
+        } {
+            let act = ActivityTaskManager.poll()?
+            ActivityTaskManager.record_heartbeat(at_token(act), at_details_123())?
+            hb_advance(10)
+            activity_heartbeat_pump(activities, pump_client)
+            let paused = ActivityTaskManager.poll()?
+            at_assert_cancel(paused, [1u8], .Paused, false, true, false)
+            ActivityTaskManager.complete(at_token(paused), at_cancel_status())?
+
+            let act = ActivityTaskManager.poll()?
+            ActivityTaskManager.record_heartbeat(at_token(act), at_details_123())?
+            hb_advance(10)
+            activity_heartbeat_pump(activities, pump_client)
+            let cancelled = ActivityTaskManager.poll()?
+            at_assert_cancel(cancelled, [2u8], .Cancelled, true, false, false)
+            ActivityTaskManager.complete(at_token(cancelled), at_cancel_status())?
+
+            let act = ActivityTaskManager.poll()?
+            ActivityTaskManager.record_heartbeat(at_token(act), at_details_123())?
+            hb_advance(10)
+            activity_heartbeat_pump(activities, pump_client)
+            let both = ActivityTaskManager.poll()?
+            at_assert_cancel(both, [3u8], .Cancelled, true, true, true)
+            ActivityTaskManager.complete(at_token(both), at_cancel_status())?
+
+            assert hb_rpc_count(script, "RecordActivityTaskHeartbeat") == 3u64
+            assert hb_rpc_count(script, "RespondActivityTaskCanceled") == 3u64
+        }
+    }
+}
+
+test "activity_failure_distinguishes_no_heartbeat_from_empty_heartbeat" {
+    // Their loop over `[false, true]`: no heartbeat leaves `last_heartbeat_details` unset; an
+    // explicit empty heartbeat is `Some` with an empty payload list, and the heartbeat RPC
+    // itself carries no details (their `IntoPayloadsExt`).
+    let arm: u64 = 0
+    while arm < 2u64 {
+        let explicit_empty: bool = arm == 1u64
+        provide { std.tasks.PoolTasks, std.sys.Clock.Test, std.sys.Random.Fixed } {
+            let counters = std.sync.Shared.new_mutex(dealer_counters(2u64, 2u64))
+            defer std.sync.Shared.release_mutex(move counters)
+            let manual = std.sync.Shared.new_mutex(ManualPoller {
+                steps: [
+                    .Ok { resp: .Activity(act_response([1u8], "act1", .Some(std.time.seconds(10)), .None)) },
+                    .Dead {},
+                ],
+            })
+            defer std.sync.Shared.release_mutex(move manual)
+            let activities = new_activity_task_manager_state()
+            defer std.sync.Shared.release_mutex(move activities)
+            let stream = new_activity_task_poller()
+            let client = hb_client()
+            let script = at_script([.Reply { proto: hb_reply() }])
+            defer std.sync.Shared.release_mutex(move script)
+            provide {
+                Shutdown.Source(new_shutdown_state(), new_shutdown_wake()),
+                SlotDealer.Fixed(counters.share()),
+                PollerCountObserver.None,
+                ActivityTaskPollSource.Manual(manual.share()),
+                ActivityTaskPollBuffer.Permitted,
+                ActivityTaskManager.Live(activities.share(), stream, client),
+                temporalio.client.GrpcCaller.Scripted(script.share()),
+            } {
+                let act = ActivityTaskManager.poll()?
+                if explicit_empty {
+                    ActivityTaskManager.record_heartbeat(
+                        at_token(act),
+                        .Some(temporal.api.common.v1.Payloads {}),
+                    )?
+                }
+                ActivityTaskManager.complete(
+                    temporalio.common.TaskToken.new(act.task_token.clone()),
+                    at_fail_status("Ahh"),
+                )?
+                let expected_hb: u64 = if explicit_empty { 1u64 } else { 0u64 }
+                assert hb_rpc_count(script, "RecordActivityTaskHeartbeat") == expected_hb
+                assert hb_rpc_count(script, "RespondActivityTaskFailed") == 1u64
+                if explicit_empty {
+                    let requests = hb_requests(script)
+                    let i: u64 = 0
+                    while i < requests.len() {
+                        if requests[i].rpc == "RecordActivityTaskHeartbeat" {
+                            let req = at_decode_hb(requests[i].clone())
+                            assert req.details is .None
+                        }
+                        i += 1
+                    }
+                }
+                let failed = hb_first_fail(script)
+                if explicit_empty {
+                    if failed.last_heartbeat_details is .Some(payloads) {
+                        assert payloads.payloads.len() == 0u64
+                    } else {
+                        assert false
+                    }
+                } else {
+                    assert failed.last_heartbeat_details is .None
+                }
+            }
+        }
+        arm += 1
+    }
+}
