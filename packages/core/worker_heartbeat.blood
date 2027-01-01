@@ -16,9 +16,12 @@ namespace temporalio.core
 //
 // The nexus worker-command poller their spawn starts when `worker_commands` is set is not
 // ported (no nexus worker). `worker_control_task_queue_enabled` stays false. Slot and poller
-// readings are copied only when the caller attaches a `HeartbeatSlotSnapshot` — the in-memory
-// meter (`WorkerHeartbeatMetrics`) is still absent, so sticky-cache counters stay unset. See
-// docs/CLONE-MAP.md.
+// readings are copied only when the caller attaches a `HeartbeatSlotSnapshot`. Sticky-cache
+// hit/miss and the slot processed/failed totals are the in-memory meter their
+// `WorkerHeartbeatMetrics` atomics are: the workflow and activity subsystems increment them
+// at the same call sites, and `capture_heartbeat_snapshot` reads them. `last_interval_*` is
+// the delta their client computes in `update_slots`. PluginInfo, StorageDriverInfo, and the
+// docker OTEL exporter are still absent. See docs/CLONE-MAP.md.
 
 /// Their `RuntimeOptions` default heartbeat interval (60s).
 pub const DEFAULT_WORKER_HEARTBEAT_INTERVAL_NS: u64 = 60_000_000_000u64
@@ -94,17 +97,28 @@ pub struct WorkerHeartbeatSlot {
     /// presence flag stays an empty `EnvironmentInfo`.
     pub detect_environment: bool = false,
     /// Slot and poller readings copied onto the payload. Unset fields stay off the wire.
-    /// Sticky-cache counters are not here: nothing increments them (CLONE-MAP).
     pub has_snapshot: bool = false,
     pub snapshot: HeartbeatSlotSnapshot = HeartbeatSlotSnapshot {},
+    /// Their `ClientHeartbeatData` slot baselines. `update_slots` subtracts these to fill
+    /// `last_interval_*`, then stores the totals just sent. Advanced before the RPC, matching
+    /// their client (a failed send still moves the baseline).
+    pub prev_wf_processed: i32 = 0,
+    pub prev_wf_failed: i32 = 0,
+    pub prev_act_processed: i32 = 0,
+    pub prev_act_failed: i32 = 0,
+    pub prev_local_processed: i32 = 0,
+    pub prev_local_failed: i32 = 0,
+    pub prev_nexus_processed: i32 = 0,
+    pub prev_nexus_failed: i32 = 0,
 }
 
 /// Slot counts and poller readings a heartbeat can report.
 ///
 /// Their `WorkerHeartbeatManager` reads these from the in-memory meter and the four
 /// `PollerHeartbeatState`s. This port has one `SlotDealer` and one `PollScaler` per provide,
-/// so the caller fills the readings it actually holds. Sticky-cache hit/miss/size are absent
-/// on purpose — `WorkerHeartbeatMetrics` is not ported.
+/// so the caller fills the readings it actually holds. Sticky-cache hit/miss/size and the
+/// slot processed/failed totals are filled by `capture_heartbeat_snapshot` from the subsystems
+/// that record them (their in-memory `WorkerHeartbeatMetrics`).
 pub struct HeartbeatSlotSnapshot {
     pub report_slots: bool = false,
     pub workflow_available: i32 = 0,
@@ -129,6 +143,18 @@ pub struct HeartbeatSlotSnapshot {
     pub activity_poller_autoscaling: bool = false,
     pub activity_poller_last_ns: i64 = 0,
     pub activity_poller_target: i32 = 0,
+    /// Their sticky-cache atomics. Unset (report_cache false) leaves the proto fields at 0.
+    pub report_cache: bool = false,
+    pub sticky_cache_hit: i32 = 0,
+    pub sticky_cache_miss: i32 = 0,
+    pub sticky_cache_size: i32 = 0,
+    /// Cumulative slot totals. `last_interval_*` is not stored here — the pump computes it.
+    pub workflow_processed: i32 = 0,
+    pub workflow_failed: i32 = 0,
+    pub activity_processed: i32 = 0,
+    pub activity_failed: i32 = 0,
+    pub local_processed: i32 = 0,
+    pub local_failed: i32 = 0,
 }
 
 /// Build a not-yet-started slot (their `WorkerCallbacks::new` before `mark_started`).
@@ -372,7 +398,7 @@ priv fn tick_heartbeat(mut w: SharedNamespaceWorker) -> bool
         if w.slots[i].live {
             w.slots[i].invocations = w.slots[i].invocations + 1u64
             if w.slots[i].started {
-                heartbeats.push(build_worker_heartbeat(w, i))
+                heartbeats.push(build_worker_heartbeat(mut w, i))
                 sent.push(i)
             }
         }
@@ -410,7 +436,7 @@ priv fn tick_heartbeat(mut w: SharedNamespaceWorker) -> bool
 }
 
 priv fn build_worker_heartbeat(
-    w: SharedNamespaceWorker,
+    mut w: SharedNamespaceWorker,
     at: u64,
 ) -> temporal.api.worker.v1.WorkerHeartbeat needs { std.sys.Clock } {
     let now = worker_heartbeat_wall_ns()
@@ -438,30 +464,55 @@ priv fn build_worker_heartbeat(
     } else {
         .None
     }
+    let report_slots = w.slots[at].has_snapshot && w.slots[at].snapshot.report_slots
     let workflow_slots = snapshot_slots(
-        w.slots[at].has_snapshot && w.slots[at].snapshot.report_slots,
+        report_slots,
         w.slots[at].snapshot.workflow_available,
         w.slots[at].snapshot.workflow_used,
         w.slots[at].snapshot.workflow_kind.clone(),
+        w.slots[at].snapshot.workflow_processed,
+        w.slots[at].snapshot.workflow_failed,
     )
     let activity_slots = snapshot_slots(
-        w.slots[at].has_snapshot && w.slots[at].snapshot.report_slots,
+        report_slots,
         w.slots[at].snapshot.activity_available,
         w.slots[at].snapshot.activity_used,
         w.slots[at].snapshot.activity_kind.clone(),
+        w.slots[at].snapshot.activity_processed,
+        w.slots[at].snapshot.activity_failed,
     )
     let local_slots = snapshot_slots(
-        w.slots[at].has_snapshot && w.slots[at].snapshot.report_slots,
+        report_slots,
         w.slots[at].snapshot.local_available,
         w.slots[at].snapshot.local_used,
         w.slots[at].snapshot.local_kind.clone(),
+        w.slots[at].snapshot.local_processed,
+        w.slots[at].snapshot.local_failed,
     )
     let nexus_slots = snapshot_slots(
-        w.slots[at].has_snapshot && w.slots[at].snapshot.report_slots,
+        report_slots,
         w.slots[at].snapshot.nexus_available,
         w.slots[at].snapshot.nexus_used,
         w.slots[at].snapshot.nexus_kind.clone(),
+        0,
+        0,
     )
+    let wf_interval = apply_slot_interval(workflow_slots, w.slots[at].prev_wf_processed, w.slots[at].prev_wf_failed)
+    let act_interval = apply_slot_interval(activity_slots, w.slots[at].prev_act_processed, w.slots[at].prev_act_failed)
+    let local_interval = apply_slot_interval(local_slots, w.slots[at].prev_local_processed, w.slots[at].prev_local_failed)
+    let nexus_interval = apply_slot_interval(nexus_slots, w.slots[at].prev_nexus_processed, w.slots[at].prev_nexus_failed)
+    w.slots[at].prev_wf_processed = wf_interval.1
+    w.slots[at].prev_wf_failed = wf_interval.2
+    w.slots[at].prev_act_processed = act_interval.1
+    w.slots[at].prev_act_failed = act_interval.2
+    w.slots[at].prev_local_processed = local_interval.1
+    w.slots[at].prev_local_failed = local_interval.2
+    w.slots[at].prev_nexus_processed = nexus_interval.1
+    w.slots[at].prev_nexus_failed = nexus_interval.2
+    let report_cache = w.slots[at].has_snapshot && w.slots[at].snapshot.report_cache
+    let sticky_hit: i32 = if report_cache { w.slots[at].snapshot.sticky_cache_hit } else { 0 }
+    let sticky_miss: i32 = if report_cache { w.slots[at].snapshot.sticky_cache_miss } else { 0 }
+    let sticky_size: i32 = if report_cache { w.slots[at].snapshot.sticky_cache_size } else { 0 }
     let workflow_poller = snapshot_poller(
         w.slots[at].has_snapshot && w.slots[at].snapshot.report_workflow_poller,
         w.slots[at].snapshot.workflow_pollers,
@@ -500,13 +551,16 @@ priv fn build_worker_heartbeat(
         start_time: start_time,
         heartbeat_time: .Some(worker_heartbeat_now()),
         elapsed_since_last_heartbeat: elapsed,
-        workflow_task_slots_info: workflow_slots,
-        activity_task_slots_info: activity_slots,
-        nexus_task_slots_info: nexus_slots,
-        local_activity_slots_info: local_slots,
+        workflow_task_slots_info: wf_interval.0,
+        activity_task_slots_info: act_interval.0,
+        nexus_task_slots_info: nexus_interval.0,
+        local_activity_slots_info: local_interval.0,
         workflow_poller_info: workflow_poller,
         activity_poller_info: activity_poller,
         environment: environment,
+        total_sticky_cache_hit: sticky_hit,
+        total_sticky_cache_miss: sticky_miss,
+        current_sticky_cache_size: sticky_size,
     }
 }
 
@@ -515,6 +569,8 @@ priv fn snapshot_slots(
     available: i32,
     used: i32,
     move kind: str,
+    processed: i32,
+    failed: i32,
 ) -> std.Option<temporal.api.worker.v1.WorkerSlotsInfo> {
     if !report {
         .None
@@ -523,7 +579,38 @@ priv fn snapshot_slots(
             current_available_slots: available,
             current_used_slots: used,
             slot_supplier_kind: kind,
+            total_processed_tasks: processed,
+            total_failed_tasks: failed,
         })
+    }
+}
+
+/// Their `update_slots`: last-interval is the delta of the cumulative totals since the previous
+/// send. Returns the info with the delta filled, and the new baselines.
+priv fn apply_slot_interval(
+    info: std.Option<temporal.api.worker.v1.WorkerSlotsInfo>,
+    prev_processed: i32,
+    prev_failed: i32,
+) -> (std.Option<temporal.api.worker.v1.WorkerSlotsInfo>, i32, i32) {
+    match info {
+        .None => (.None, prev_processed, prev_failed),
+        .Some(slots) => {
+            let next_processed = slots.total_processed_tasks
+            let next_failed = slots.total_failed_tasks
+            (
+                .Some(temporal.api.worker.v1.WorkerSlotsInfo {
+                    current_available_slots: slots.current_available_slots,
+                    current_used_slots: slots.current_used_slots,
+                    slot_supplier_kind: slots.slot_supplier_kind.clone(),
+                    total_processed_tasks: next_processed,
+                    total_failed_tasks: next_failed,
+                    last_interval_processed_tasks: next_processed - prev_processed,
+                    last_interval_failure_tasks: next_failed - prev_failed,
+                }),
+                next_processed,
+                next_failed,
+            )
+        },
     }
 }
 
@@ -588,9 +675,11 @@ pub fn detect_worker_environment() -> temporal.api.worker.v1.EnvironmentInfo {
 /// Their callback closes over four `PollerHeartbeatState`s. Blood's live wiring has one
 /// `PollScaler` for the workflow and activity pollers together, so only the workflow poller
 /// info is filled. Nexus is not a `SlotKind`; `nexus_slots` is the tuner capacity the caller
-/// passes (used stays 0). Sticky-cache counters are not read — they do not exist.
+/// passes (used stays 0). Sticky-cache size is `Workflows.cached_workflows` (their gauge of
+/// `RunCache.len`). Hit/miss and the processed/failed totals are the counters those subsystems
+/// increment at the Rust call sites.
 pub fn capture_heartbeat_snapshot(local_slots: u64, nexus_slots: u64) -> HeartbeatSlotSnapshot
-    needs { SlotDealer, PollScaler } {
+    needs { SlotDealer, PollScaler, Workflows, ActivityTaskManager } {
     let kind = SlotSupplierKind.label(SlotDealer.supplier_kind())
     let target: i32 = match PollScaler.heartbeat_target() {
         .Some(t) => t,
@@ -615,6 +704,14 @@ pub fn capture_heartbeat_snapshot(local_slots: u64, nexus_slots: u64) -> Heartbe
         workflow_poller_autoscaling: PollScaler.is_autoscaling(),
         workflow_poller_last_ns: PollScaler.last_successful_poll_ns(),
         workflow_poller_target: target,
+        report_cache: true,
+        sticky_cache_hit: Workflows.heartbeat_sticky_hit().to_i32(),
+        sticky_cache_miss: Workflows.heartbeat_sticky_miss().to_i32(),
+        sticky_cache_size: Workflows.cached_workflows().to_i32(),
+        workflow_processed: Workflows.heartbeat_wft_processed().to_i32(),
+        workflow_failed: Workflows.heartbeat_wft_failed().to_i32(),
+        activity_processed: ActivityTaskManager.heartbeat_processed().to_i32(),
+        activity_failed: ActivityTaskManager.heartbeat_failed().to_i32(),
     }
 }
 

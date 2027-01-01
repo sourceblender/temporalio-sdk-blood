@@ -434,3 +434,92 @@ test "heartbeat_snapshot_is_copied_onto_the_payload" {
         }
     }
 }
+
+/// Their `update_slots`: the first send's interval equals the cumulative totals (baseline 0);
+/// the next send's interval is the delta. Sticky-cache atomics ride the same payload.
+test "heartbeat_interval_is_delta_of_sticky_and_slot_totals" {
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed } {
+        let state = std.sync.Shared.new_mutex(
+            temporalio.client.Script.empty()
+                .with("DescribeNamespace", [.Reply { proto: wh_describe(true, false) }])
+                .with("RecordWorkerHeartbeat", [
+                    .Reply { proto: wh_hb_reply() },
+                    .Reply { proto: wh_hb_reply() },
+                ]),
+        )
+        defer std.sync.Shared.release_mutex(move state)
+        provide { temporalio.client.GrpcCaller.Scripted(state.share()) } {
+            let client = WorkerClient.new(wh_connection(), "test-namespace", "wk")
+            let loop_ = SharedNamespaceWorker.new(client, "test-namespace", 100_000_000u64, "group-1")
+            SharedNamespaceWorker.register(mut loop_, WorkerHeartbeatSlot.new("wk", "tq-delta"))
+            SharedNamespaceWorker.mark_started(mut loop_, "wk")
+            SharedNamespaceWorker.attach_snapshot(mut loop_, "wk", HeartbeatSlotSnapshot {
+                report_slots: true,
+                report_cache: true,
+                workflow_kind: "Fixed",
+                activity_kind: "Fixed",
+                sticky_cache_hit: 2,
+                sticky_cache_miss: 1,
+                sticky_cache_size: 1,
+                workflow_processed: 3,
+                workflow_failed: 1,
+                activity_processed: 4,
+                activity_failed: 2,
+            })
+            assert !SharedNamespaceWorker.pump(mut loop_)
+            wh_advance(100)
+            SharedNamespaceWorker.attach_snapshot(mut loop_, "wk", HeartbeatSlotSnapshot {
+                report_slots: true,
+                report_cache: true,
+                workflow_kind: "Fixed",
+                activity_kind: "Fixed",
+                sticky_cache_hit: 3,
+                sticky_cache_miss: 1,
+                sticky_cache_size: 1,
+                workflow_processed: 5,
+                workflow_failed: 2,
+                activity_processed: 7,
+                activity_failed: 5,
+            })
+            assert !SharedNamespaceWorker.pump(mut loop_)
+        }
+        let sent = wh_hb_calls(wh_requests(state))
+        assert sent.len() == 2u64
+        let first = wh_decode(sent[0]).worker_heartbeat[0]
+        assert first.total_sticky_cache_hit == 2
+        assert first.total_sticky_cache_miss == 1
+        assert first.current_sticky_cache_size == 1
+        if first.workflow_task_slots_info is .Some(slots) {
+            assert slots.total_processed_tasks == 3
+            assert slots.total_failed_tasks == 1
+            assert slots.last_interval_processed_tasks == 3
+            assert slots.last_interval_failure_tasks == 1
+        } else {
+            assert false
+        }
+        if first.activity_task_slots_info is .Some(slots) {
+            assert slots.total_failed_tasks == 2
+            assert slots.last_interval_failure_tasks == 2
+        } else {
+            assert false
+        }
+        let second = wh_decode(sent[1]).worker_heartbeat[0]
+        assert second.total_sticky_cache_hit == 3
+        if second.workflow_task_slots_info is .Some(slots) {
+            assert slots.total_processed_tasks == 5
+            assert slots.total_failed_tasks == 2
+            assert slots.last_interval_processed_tasks == 2
+            assert slots.last_interval_failure_tasks == 1
+        } else {
+            assert false
+        }
+        if second.activity_task_slots_info is .Some(slots) {
+            assert slots.total_processed_tasks == 7
+            assert slots.total_failed_tasks == 5
+            assert slots.last_interval_processed_tasks == 3
+            assert slots.last_interval_failure_tasks == 3
+        } else {
+            assert false
+        }
+    }
+}

@@ -760,13 +760,13 @@ delta than a dozen new lanes would suggest.
 
 ### The headline
 
-> **555 parity rows across 54 parity tables: 446 matched · 87 different · 21
-> deferred · 1 unclassified.** The **contemporaneous** scope — the 53 tables
-> that are not the reconstructed Lane 1 table — is **515 rows: 408 matched ·
-> 85 different · 21 deferred · 1 unclassified**; the **inclusive** scope adds
-> the reconstructed table's 40 rows (38 matched · 2 different). 94 PRs merged
-> (95 opened, #16 closed-unmerged). The suite is **1008 offline passed / 79
-> skipped** and **1076 live passed / 11 skipped**, 0 failed in both. The port
+> **558 parity rows across 55 parity tables: 452 matched · 87 different · 18
+> deferred · 1 unclassified.** The **contemporaneous** scope — the 54 tables
+> that are not the reconstructed Lane 1 table — is **518 rows: 414 matched ·
+> 85 different · 18 deferred · 1 unclassified**; the **inclusive** scope adds
+> the reconstructed table's 40 rows (38 matched · 2 different). 97 PRs merged
+> (98 opened, #16 closed-unmerged). The suite is **1010 offline passed / 82
+> skipped** and **1083 live passed / 9 skipped**, 0 failed in both. The port
 > has **15 of upstream's 16 live state machines** (169 coverage rows); the 16th
 > is the Nexus machine, which is **phased** for the submission
 > ([docs/NEXUS-SCOPE.md](NEXUS-SCOPE.md), and the scope decision in
@@ -912,10 +912,10 @@ the original rows were counted — so it gets its own line and its own total.
 
 | scope | tables | rows | matched | different | deferred | unclassified |
 |---|---:|---:|---:|---:|---:|---:|
-| **contemporaneous** — every status table except the reconstructed Lane 1 one | 53 | **515** | **408** | **85** | **21** | **1** |
-| **inclusive** — contemporaneous + the reconstructed Lane 1 table | 54 | **555** | **446** | **87** | **21** | **1** |
+| **contemporaneous** — every status table except the reconstructed Lane 1 one | 54 | **518** | **414** | **85** | **18** | **1** |
+| **inclusive** — contemporaneous + the reconstructed Lane 1 table | 55 | **558** | **452** | **87** | **18** | **1** |
 
-515 = 408 + 85 + 21 + 1. 555 = 446 + 87 + 21 + 1. Both are sums of rows, not
+518 = 414 + 85 + 18 + 1. 558 = 452 + 87 + 18 + 1. Both are sums of rows, not
 of unique upstream tests: the same name appears in more than one table (live
 legs re-cite machine-level ports; stage 4's `replay_using_wf_function` row is
 `already matched` from stage 1 and is inside the 12, not a new port).
@@ -1243,8 +1243,8 @@ they disagree with the script, the script is right and this document is stale.
 <!-- The two lines below are the MACHINE-CHECKED totals. `tools/count-parity.py
      --check` requires them to match the CLONE-MAP exactly, verbatim. Edit them
      by hand only together with the CLONE-MAP, and re-run the script. -->
-contemporaneous: 53 tables, 515 rows, 408 matched, 85 different, 21 deferred, 1 unclassified
-inclusive: 54 tables, 555 rows, 446 matched, 87 different, 21 deferred, 1 unclassified
+contemporaneous: 54 tables, 518 rows, 414 matched, 85 different, 18 deferred, 1 unclassified
+inclusive: 55 tables, 558 rows, 452 matched, 87 different, 18 deferred, 1 unclassified
 
 ```sh
 # the whole roll-up, as a markdown table (this is what COUNTS.md quotes)
@@ -1427,3 +1427,18 @@ internal contradiction was found while doing it:
    snapshots of different commits. The canonical `tools/count-parity.py
    --totals` line binds, as PR #92's note already said; the prose and the table
    now agree with it at `ccc8550` + this lane.
+
+### Refresh 2027-01-02 (gatekeeper, at the merge of `feat/gap-fixes-8`)
+
+Re-measured at the merged state, because two lanes moved the same rows and the
+second one's numbers were its own pre-merge view: sprint #8 landed 5 heartbeat/
+sticky legs (3 of them flipping from `deferred` to `matched`, which is why
+deferred is 21 → 18 while rows only grew +3) and PR #98's salvaged
+legacy-query LA leg added the 55th table row. Canonical lines, the headline and
+the summary table now all agree with `tools/count-parity.py --totals` at
+`b63b409` + this lane.
+
+The merge also produced the first **conflict inside the generated Status block**
+— both lanes ran `tools/status.sh --write`, so both rewrote the same lines. The
+resolution is mechanical: take either side and re-run `--write` at the merged
+state. Never hand-merge a generated block.
