@@ -761,3 +761,288 @@ test "cw_cancel_child_workflow_command_is_annotated" {
         }
     }
 }
+
+/// Their `canned_histories::single_child_workflow_fail(child_wf_id)`: the
+/// `start_child_wf_preamble` (WES + WFT + child initiated + child started + WFT) plus a
+/// `ChildWorkflowExecutionFailed` event, a WFT, and the workflow execution completed.
+///
+/// `history_builder.blood` has no `add_child_wf_failed` fixture (L0-k's list), so the lane's
+/// own test file carries it — noted for L0-k.
+priv fn cw_single_child_workflow_fail(move child_wf_id: str) -> TestHistoryBuilder {
+    let t = TestHistoryBuilder {}
+    let t2 = t
+    let _ = TestHistoryBuilder.add_by_type(mut t2, .WorkflowExecutionStarted)
+    TestHistoryBuilder.add_full_wf_task(mut t2)
+    let initiated_event_id = TestHistoryBuilder.add_start_child_wf_initiated(mut t2, child_wf_id.clone(), "child")
+    let started_event_id = TestHistoryBuilder.add_child_wf_started(mut t2, initiated_event_id, child_wf_id, "child-run")
+    TestHistoryBuilder.add_full_wf_task(mut t2)
+    let attrs = temporal.api.history.v1.ChildWorkflowExecutionFailedEventAttributes {
+        failure: .Some(temporal.api.failure.v1.Failure { message: "child failed" }),
+        initiated_event_id: initiated_event_id,
+        started_event_id: started_event_id,
+        retry_state: .Unspecified,
+    }
+    let _ = TestHistoryBuilder.push_event(
+        mut t2,
+        .ChildWorkflowExecutionFailed,
+        .ChildWorkflowExecutionFailedEventAttributes(attrs),
+    )
+    TestHistoryBuilder.add_full_wf_task(mut t2)
+    let _ = TestHistoryBuilder.add_workflow_execution_completed(mut t2)
+    t2
+}
+
+test "cw_child_workflow_fail_resolves_the_child" {
+    // Their `canned_histories::single_child_workflow_fail` history: the child fails, and the
+    // parent's lang is told — the child's *result* resolves with the failure.
+    provide { std.tasks.PoolTasks, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let t = cw_single_child_workflow_fail("child-1")
+        let holder = wt_fake_worker("parent", t, [.AllHistory])
+        defer MocksHolder.release(move holder)
+        provide {
+            Shutdown.Source(new_shutdown_state(), new_shutdown_wake()),
+            SlotDealer.Fixed(holder.counters.share()),
+            PollerCountObserver.None,
+            WorkflowTaskPollSource.MockPoll(holder.poll.share()),
+            WorkflowTaskPollBuffer.Permitted,
+            Workflows.Stub(holder.workflows.share(), WorkerClient.duplicate(holder.client), NamespaceCapabilities {}),
+            temporalio.client.GrpcCaller.Scripted(holder.script.share()),
+        } {
+            // 1. The workflow starts the child.
+            let act1 = Worker.poll_workflow_activation(holder.worker)?
+            assert act1.jobs.len() == 1u64
+            if act1.jobs[0].variant is .Some(.InitializeWorkflow(_)) { () } else { assert false }
+            Worker.complete_workflow_activation(
+                holder.worker,
+                wt_completion_with(act1.run_id.clone(), [cw_start_child_cmd(1u32)]),
+            )?
+            MocksHolder.sync(holder)
+
+            // 2. The child's start resolves.
+            let act2 = Worker.poll_workflow_activation(holder.worker)?
+            assert act2.jobs.len() == 1u64
+            if act2.jobs[0].variant is .Some(.ResolveChildWorkflowExecutionStart(start)) {
+                assert start.seq == 1u32
+                if start.status is .Some(.Succeeded(s)) {
+                    assert s.run_id == "child-run"
+                } else {
+                    assert false
+                }
+            } else {
+                assert false
+            }
+            Worker.complete_workflow_activation(holder.worker, wt_completion_with(act2.run_id.clone(), []))?
+            MocksHolder.sync(holder)
+
+            // 3. The child's failure resolves the child's *result*.
+            let act3 = Worker.poll_workflow_activation(holder.worker)?
+            assert act3.jobs.len() == 1u64
+            if act3.jobs[0].variant is .Some(.ResolveChildWorkflowExecution(result)) {
+                assert result.seq == 1u32
+                if result.result is .Some(r) {
+                    if r.status is .Some(.Failed(_)) {
+                        assert true
+                    } else {
+                        assert false
+                    }
+                } else {
+                    assert false
+                }
+            } else {
+                assert false
+            }
+            Worker.complete_workflow_activation(holder.worker, cw_completion_with(act3.run_id.clone(), [cw_complete_workflow_cmd()]))?
+            MocksHolder.sync(holder)
+            let done = MocksHolder.finish(holder)
+            assert done.ok
+        }
+    }
+}
+
+/// Their `canned_histories::single_child_workflow_cancelled(child_wf_id)`: the
+/// `start_child_wf_preamble` plus a cancel-external + its acknowledgment + a
+/// `ChildWorkflowExecutionCanceled` event, a WFT, and the workflow execution completed.
+priv fn cw_single_child_workflow_cancelled(move child_wf_id: str) -> TestHistoryBuilder {
+    let t = TestHistoryBuilder {}
+    let t2 = t
+    let _ = TestHistoryBuilder.add_by_type(mut t2, .WorkflowExecutionStarted)
+    TestHistoryBuilder.add_full_wf_task(mut t2)
+    let initiated_event_id = TestHistoryBuilder.add_start_child_wf_initiated(mut t2, child_wf_id.clone(), "child")
+    let started_event_id = TestHistoryBuilder.add_child_wf_started(mut t2, initiated_event_id, child_wf_id.clone(), "child-run")
+    TestHistoryBuilder.add_full_wf_task(mut t2)
+    let cancel_id = TestHistoryBuilder.add_cancel_external_wf(
+        mut t2,
+        coresdk.common.NamespacedWorkflowExecution {
+            r#namespace: "",
+            workflow_id: child_wf_id,
+            run_id: "",
+        },
+    )
+    let _ = TestHistoryBuilder.add_cancel_external_wf_completed(mut t2, cancel_id)
+    let attrs = temporal.api.history.v1.ChildWorkflowExecutionCanceledEventAttributes {
+        initiated_event_id: initiated_event_id,
+        started_event_id: started_event_id,
+    }
+    let _ = TestHistoryBuilder.push_event(
+        mut t2,
+        .ChildWorkflowExecutionCanceled,
+        .ChildWorkflowExecutionCanceledEventAttributes(attrs),
+    )
+    TestHistoryBuilder.add_full_wf_task(mut t2)
+    let _ = TestHistoryBuilder.add_workflow_execution_completed(mut t2)
+    t2
+}
+
+test "cw_child_workflow_cancelled_resolves_the_child" {
+    // Their `canned_histories::single_child_workflow_cancelled` history: the child is
+    // cancelled, and the parent's lang is told — the child's *result* resolves with the
+    // cancellation.
+    provide { std.tasks.PoolTasks, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let t = cw_single_child_workflow_cancelled("child-1")
+        let holder = wt_fake_worker("parent", t, [.AllHistory])
+        defer MocksHolder.release(move holder)
+        provide {
+            Shutdown.Source(new_shutdown_state(), new_shutdown_wake()),
+            SlotDealer.Fixed(holder.counters.share()),
+            PollerCountObserver.None,
+            WorkflowTaskPollSource.MockPoll(holder.poll.share()),
+            WorkflowTaskPollBuffer.Permitted,
+            Workflows.Stub(holder.workflows.share(), WorkerClient.duplicate(holder.client), NamespaceCapabilities {}),
+            temporalio.client.GrpcCaller.Scripted(holder.script.share()),
+        } {
+            // 1. The workflow starts the child. The cancel type is
+            //    `WaitCancellationCompleted` (their `ParentCancelsChildWf`), so the cancel waits
+            //    for the server's acknowledgment.
+            let act1 = Worker.poll_workflow_activation(holder.worker)?
+            assert act1.jobs.len() == 1u64
+            if act1.jobs[0].variant is .Some(.InitializeWorkflow(_)) { () } else { assert false }
+            let start_cmd = coresdk.workflow_commands.WorkflowCommand {
+                variant: .Some(.StartChildWorkflowExecution(coresdk.workflow_commands.StartChildWorkflowExecution {
+                    seq: 1u32,
+                    workflow_id: "child-1",
+                    workflow_type: "child",
+                    cancellation_type: coresdk.child_workflow.ChildWorkflowCancellationType.WaitCancellationCompleted,
+                })),
+            }
+            Worker.complete_workflow_activation(
+                holder.worker,
+                wt_completion_with(act1.run_id.clone(), [start_cmd]),
+            )?
+            MocksHolder.sync(holder)
+
+            // 2. The child's start resolves; lang cancels the child.
+            let act2 = Worker.poll_workflow_activation(holder.worker)?
+            assert act2.jobs.len() == 1u64
+            if act2.jobs[0].variant is .Some(.ResolveChildWorkflowExecutionStart(start)) {
+                assert start.seq == 1u32
+            } else {
+                assert false
+            }
+            Worker.complete_workflow_activation(
+                holder.worker,
+                wt_completion_with(act2.run_id.clone(), [cw_cancel_child_cmd(1u32)]),
+            )?
+            MocksHolder.sync(holder)
+
+            // 3. The child's cancellation resolves the child's *result*.
+            let act3 = Worker.poll_workflow_activation(holder.worker)?
+            assert act3.jobs.len() == 1u64
+            if act3.jobs[0].variant is .Some(.ResolveChildWorkflowExecution(result)) {
+                assert result.seq == 1u32
+                if result.result is .Some(r) {
+                    if r.status is .Some(.Cancelled(_)) {
+                        assert true
+                    } else {
+                        assert false
+                    }
+                } else {
+                    assert false
+                }
+            } else {
+                assert false
+            }
+            Worker.complete_workflow_activation(holder.worker, cw_completion_with(act3.run_id.clone(), [cw_complete_workflow_cmd()]))?
+            MocksHolder.sync(holder)
+            let done = MocksHolder.finish(holder)
+            assert done.ok
+        }
+    }
+}
+
+/// Their `canned_histories::single_child_workflow(child_wf_id)`: the `start_child_wf_preamble`
+/// plus a `ChildWorkflowExecutionCompleted` event, a WFT, and the workflow execution completed.
+priv fn cw_single_child_workflow(move child_wf_id: str) -> TestHistoryBuilder {
+    let t = TestHistoryBuilder {}
+    let t2 = t
+    let _ = TestHistoryBuilder.add_by_type(mut t2, .WorkflowExecutionStarted)
+    TestHistoryBuilder.add_full_wf_task(mut t2)
+    let initiated_event_id = TestHistoryBuilder.add_start_child_wf_initiated(mut t2, child_wf_id.clone(), "child")
+    let started_event_id = TestHistoryBuilder.add_child_wf_started(mut t2, initiated_event_id, child_wf_id, "child-run")
+    TestHistoryBuilder.add_full_wf_task(mut t2)
+    let _ = TestHistoryBuilder.add_child_wf_completed(mut t2, initiated_event_id, started_event_id)
+    TestHistoryBuilder.add_full_wf_task(mut t2)
+    let _ = TestHistoryBuilder.add_workflow_execution_completed(mut t2)
+    t2
+}
+
+test "cw_child_workflow_completed_resolves_the_child" {
+    // Their `canned_histories::single_child_workflow` history: the child completes, and the
+    // parent's lang is told — the child's *result* resolves with the completion.
+    provide { std.tasks.PoolTasks, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let t = cw_single_child_workflow("child-1")
+        let holder = wt_fake_worker("parent", t, [.AllHistory])
+        defer MocksHolder.release(move holder)
+        provide {
+            Shutdown.Source(new_shutdown_state(), new_shutdown_wake()),
+            SlotDealer.Fixed(holder.counters.share()),
+            PollerCountObserver.None,
+            WorkflowTaskPollSource.MockPoll(holder.poll.share()),
+            WorkflowTaskPollBuffer.Permitted,
+            Workflows.Stub(holder.workflows.share(), WorkerClient.duplicate(holder.client), NamespaceCapabilities {}),
+            temporalio.client.GrpcCaller.Scripted(holder.script.share()),
+        } {
+            // 1. The workflow starts the child.
+            let act1 = Worker.poll_workflow_activation(holder.worker)?
+            assert act1.jobs.len() == 1u64
+            if act1.jobs[0].variant is .Some(.InitializeWorkflow(_)) { () } else { assert false }
+            Worker.complete_workflow_activation(
+                holder.worker,
+                wt_completion_with(act1.run_id.clone(), [cw_start_child_cmd(1u32)]),
+            )?
+            MocksHolder.sync(holder)
+
+            // 2. The child's start resolves.
+            let act2 = Worker.poll_workflow_activation(holder.worker)?
+            assert act2.jobs.len() == 1u64
+            if act2.jobs[0].variant is .Some(.ResolveChildWorkflowExecutionStart(start)) {
+                assert start.seq == 1u32
+            } else {
+                assert false
+            }
+            Worker.complete_workflow_activation(holder.worker, wt_completion_with(act2.run_id.clone(), []))?
+            MocksHolder.sync(holder)
+
+            // 3. The child's completion resolves the child's *result*.
+            let act3 = Worker.poll_workflow_activation(holder.worker)?
+            assert act3.jobs.len() == 1u64
+            if act3.jobs[0].variant is .Some(.ResolveChildWorkflowExecution(result)) {
+                assert result.seq == 1u32
+                if result.result is .Some(r) {
+                    if r.status is .Some(.Completed(_)) {
+                        assert true
+                    } else {
+                        assert false
+                    }
+                } else {
+                    assert false
+                }
+            } else {
+                assert false
+            }
+            Worker.complete_workflow_activation(holder.worker, cw_completion_with(act3.run_id.clone(), [cw_complete_workflow_cmd()]))?
+            MocksHolder.sync(holder)
+            let done = MocksHolder.finish(holder)
+            assert done.ok
+        }
+    }
+}
