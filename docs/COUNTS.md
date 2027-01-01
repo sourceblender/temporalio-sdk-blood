@@ -95,6 +95,31 @@ Neither is added on top of the status-table total.
 table above with a `RECONSTRUCTED` marker so it can never be read as contemporaneous;
 this total is the only place the two are added together.
 
+### The 9 formerly-unmarked tables (marked 2027-01-01, M7 bookkeeping)
+
+These 9 tables were **not** in the 30. On 2027-01-01 each was given a `status`
+column in the CLONE-MAP and folded in. They are listed separately so the
+contemporaneous total above is never disturbed.
+
+| lane (CLONE-MAP heading) | matched | different | deferred | unclassified |
+|---|---:|---:|---:|---:|
+| M6 L0-b run cache | 20 | 1 | 0 | 0 |
+| M6 L0-i replay worker | 6 | 2 | 0 | 0 |
+| M6 Lane 7 WorkflowReplayer | 7 | 1 | 0 | 0 |
+| Lane 8 stage 1 timer lang | 4 | 2 | 0 | 0 |
+| Lane 8 stage 2a+2b signals + queries | 7 | 1 | 1 | 0 |
+| Lane 8 stage 2c updates | 5 | 0 | 0 | 0 |
+| Lane 8 stage 2d cancellation | 3 | 6 | 0 | 0 |
+| Lane 8 stage 2e patches | 5 | 0 | 0 | 0 |
+| Lane 8 stage 2c replay + live | 2 | 0 | 0 | 0 |
+| **Total (9 tables, 73 rows)** | **59** | **13** | **1** | **0** |
+
+**Everything the roll-up knows, at `51d0245`: 40 tables, 452 rows — 367 matched ·
+69 different · 14 deferred · 2 unclassified.** 367 + 69 + 14 + 2 = 452. This is
+still a sum of rows, not of unique upstream tests (the same caveat as the
+339-row total), and it now includes the 40 reconstruction rows, which are marked
+as such in the table above.
+
 270 + 54 + 13 + 2 = 339. This is a sum of rows, not of unique upstream tests.
 The same name appears in more than one table (live legs re-cite machine-level
 ports; stage 4's `replay_using_wf_function` row is `already matched` from
@@ -107,23 +132,95 @@ with no port name.
 Lane 4's heading says "the 11 ported legs". The table has 11 rows (10 matched
 + 1 different). "Ported" there includes the different row.
 
-## Unmarked parity tables
+## Unmarked parity tables — RESOLVED 2027-01-01 (M7 bookkeeping)
 
-These sections call the table parity and port by name, but the last cell is
-not a verdict. Not added to the 270.
+These sections call the table parity and port by name, but the last cell was not
+a verdict. **All 9 tables now carry a `status` column** (added 2027-01-01 in the
+CLONE-MAP). **73 rows: 59 matched · 13 different · 1 deferred · 0 unmarked.**
 
-| section | rows | what the heading claims |
-|---|---:|---|
-| M6 L0-b run cache | 21 | "all by name" |
-| M6 L0-i replay worker | 8 | "all by name" |
-| M6 Lane 7 WorkflowReplayer | 8 | "all by name" |
-| Lane 8 stage 1 timer lang | 6 | notes; only row 1 says "matched shape" |
-| Lane 8 stage 2a+2b signals + queries | 9 | notes; row 7 says the core query injection is deferred-with-name |
-| Lane 8 stage 2c updates | 5 | notes, no verdict word |
-| Lane 8 stage 2d cancellation | 9 | notes; row 13 is labeled a divergence |
-| Lane 8 stage 2e patches | 5 | notes, no verdict word |
-| Lane 8 stage 2c replay + live | 2 | notes, no verdict word |
-| **Total** | **73** | |
+**Why they were unmarked — two distinct causes, and they need different fixes:**
+
+| cause | tables | rows | the fix |
+|---|---:|---:|---|
+| **No status column at all** — the table's last column is metadata (`rstest cases` / `cases`) | 2 | 29 | a `status` column was added; the verdict came from the section's own heading ("the N ported legs … all by name") plus the section's divergence entries |
+| **A status column, but the last cell is prose** — the table has a `notes` column whose cell describes the leg instead of naming a verdict | 7 | 44 | a `status` column was added; the verdict came from the row's own note (a note that says *matched shape*, *the divergence*, *deferred-with-name* …) or from a dated divergence entry that names that exact leg |
+
+| section | rows | unmarked because | marked |
+|---|---:|---|---|
+| M6 L0-b run cache | 21 | no status column (last col = `rstest cases`) | 20 matched, 1 different |
+| M6 L0-i replay worker | 8 | no status column (last col = `cases`) | 6 matched, 2 different |
+| M6 Lane 7 WorkflowReplayer | 8 | prose `notes` column | 7 matched, 1 different |
+| Lane 8 stage 1 timer lang | 6 | prose `notes` column | 4 matched, 2 different |
+| Lane 8 stage 2a+2b signals + queries | 9 | prose `notes` column | 7 matched, 1 different, 1 deferred |
+| Lane 8 stage 2c updates | 5 | prose `notes` column | 5 matched |
+| Lane 8 stage 2d cancellation | 9 | prose `notes` column | 3 matched, 6 different |
+| Lane 8 stage 2e patches | 5 | prose `notes` column | 5 matched |
+| Lane 8 stage 2c replay + live | 2 | prose `notes` column | 2 matched |
+| **Total** | **73** | | **59 matched · 13 different · 1 deferred** |
+
+**The 13 `different` rows and why** — each one is a divergence the CLONE-MAP
+already records; none is a gap:
+
+| row | the divergence the CLONE-MAP records |
+|---|---|
+| L0-b row 7 `lots_of_workflows` | "runs at `max_cached_workflows = 10` (not their 0) with one sequential loop replacing their five fan-out pollers — the 0-mode auto-eviction (first divergence) makes their exact shape unrepresentable; the churn it proves is the same" |
+| L0-i row 5 `replay_matches_live_activations` | "compares job names + resolution identity, not full proto equality — the proto structs carry no `Eq`" |
+| L0-i row 8 `local_activity_queued_before_eviction_runs_only_for_rebuilt_run` | the `force_new_wft` divergence — the port's normal report path reduces their `due_to_heartbeat_timeout \|\| (can_report_eviction && outstanding_las)` rule |
+| Lane 7 row 2 `workflow_replayer_replays_incomplete_workflow` | "their `waiting` query → the history-polling sync stand-in" |
+| stage 1 row 2 `core_tests/workflow_tasks.rs::single_timer` | "their core leg HAND-PLAYS the commands; ours drives the real fn through `drive_activation_for`" — a different assertion strategy, the same observable |
+| stage 1 row 4 `workflow_context.rs`'s `random()` | "the random stream is `std.rand`, not their PCG … their `random<T>` is generic over the sealed `WorkflowRandomValue` trait; this slice reduces it to `u64` draws" |
+| stage 2a+2b row 6 `non_legacy_query_should_see_state_after_workflow_advances` | "the persisted state is the SIGNAL DELIVERY RECORD … the counter DERIVED from the delivery record" |
+| stage 2d rows 1, 5, 6, 7, 8, 9 | the cancellation divergences: "the token propagates by PULL, not PUSH"; "the cancellation termination is a workflow FAILURE" (a `WorkflowYield.Failed` carries the reason message); "the weak-upgrade / dropped-child callback has no analogue"; "the parent's cancellation reaches the child on read, not by callback"; "the explicit `TimerOptions.cancellation_token` REPLACES the root inheritance" |
+
+**The 1 `deferred` row**: stage 2a+2b row 7 — the replayer legs' `waiting`
+query. Its own note says "the core replay historator injects no queries into its
+poll responses (a CORE gap — deferred-with-name), so the leg rides
+`drive_activation_for` directly". The CLONE-MAP's own divergence entry repeats it:
+"the `waiting`-query leg rides the executor, not the replay worker".
+
+**Rows whose status was NOT guessed.** Every row in these 9 tables carries a
+verdict, but the verdict for the `matched` rows is *inherited from the section's
+own text* (the heading's "all by name" / "the N ported legs", or the row's own
+note), not re-derived from a fresh upstream diff — the same discipline the
+reconstructed Lane 1 table follows. The rows where the section text is
+**thinner** — where no heading claim and no divergence entry speaks to the row
+directly — are the ones to read with care:
+
+- **stage 2c (5 rows) and stage 2e (5 rows)** — the headings are "the update
+  dispatch" / "the patch dispatch", with no "all by name" claim and no per-row
+  divergence. Their rows are marked `matched` because each row's note describes
+  the leg's observable being ported and the section's "Deferred-with-reason"
+  list names **none** of them. That is an absence-of-deferral argument, not a
+  positive claim. **Needs the lane owner to confirm.**
+- **stage 2d rows 2, 3, 4** — their notes describe the observable but no
+  divergence entry names them; marked `matched` on the same absence-of-deferral
+  argument. **Needs the lane owner to confirm.**
+- **stage 1 row 3** (`workflow_context.rs`'s `workflow_time()` API) — the row
+  says "(no dedicated test)", so there is no upstream test to be matched to. It
+  is marked `matched` as a port-only surface row. **Needs the lane owner to
+  confirm** whether port-only surface rows should carry a verdict at all
+  (API-AUDIT §7.6 item 3 already flags the same question for L0-j's
+  `local_activity_marker_records_activation_index`).
+
+### Appendix — unmarked rows needing lane-owner confirmation
+
+**Nothing in the 73 is left without a status cell.** The 73 were marked; this
+appendix lists the rows whose marking rests on an inference rather than on the
+CLONE-MAP's own explicit statement, so a lane owner can confirm or correct them
+without re-reading the whole table.
+
+| table | rows to confirm | why it needs confirmation |
+|---|---|---|
+| Lane 8 stage 2c — the update dispatch | 1–5 (all) | no "all by name" heading claim; the verdict rests on the absence of a deferral in the section's own "Deferred-with-reason" list |
+| Lane 8 stage 2e — the patch dispatch | 1–5 (all) | same |
+| Lane 8 stage 2d — the cancellation machinery | 2, 3, 4 | same |
+| Lane 8 stage 1 — the lang SDK: timer lang support | 3 | a port-only surface row ("no dedicated test" upstream) — it may not belong in a parity count at all |
+| M6 Lane 1 — the reconstructed table | the GAP-9 seven-name list | the "7 tests" is the CLONE-MAP's own number; only 3 of the 7 are individually annotated in the tree. The same gap API-AUDIT §7.6 item 1 flags for the 20 `SkipOutstanding` legs |
+
+**None of these are counted as anything.** The roll-up's totals are the 30
+contemporaneous tables plus the reconstructed Lane 1 table; the 73 are a
+**separate** population that the roll-up reports as its own line, exactly as the
+original COUNTS.md did.
 
 ### M6 Lane 1 (PR #31) — RECONSTRUCTED 2027-01-01
 
