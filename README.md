@@ -13,12 +13,12 @@ and depend on the workspace packages.
 
 ## Status
 
-Verified 2027-01-01 on `main` (`791a27f`), Blood 0.0.28:
+Verified 2027-01-01 on `main` (`afb98c4`), Blood 0.0.28:
 
 | | count | how |
 |---|---|---|
-| Offline tests | **962 passed**, 45 skipped, 0 failed (1007 declared) | `blood test` |
-| Live tests | **1002 passed**, 5 skipped, 0 failed | `TEMPORAL_LIVE=1 blood test` (needs `temporal server start-dev`) |
+| Offline tests | **968 passed**, 45 skipped, 0 failed (1013 declared) | `blood test` |
+| Live tests | **1008 passed**, 5 skipped, 0 failed | `TEMPORAL_LIVE=1 blood test` (needs `temporal server start-dev`) |
 | WorkflowService RPCs | **28** of 123 | `git grep -h -o 'rpc: "[A-Za-z0-9]\+"' -- 'packages/client/*.blood' ':!*_tests.blood' \| sort -u`; proto `rpc ` lines in `service.proto` |
 | State machines | **14** (`*_TRANSITIONS` tables, 167 rows) | `rg '_TRANSITIONS' packages/core/machines.blood` |
 
