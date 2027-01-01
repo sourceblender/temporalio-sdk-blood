@@ -1,0 +1,1023 @@
+namespace temporalio.client
+
+// Client-side legs of temporalio/sdk-rust `crates/client/src/schedules.rs` `mod tests` @ 5aee6c9,
+// by name, against the scripted caller.
+//
+// Not in this file (docs/CLONE-MAP.md): the two `#[cfg(feature = "experimental")]` external-storage
+// legs, and the interceptor hook counts inside `schedule_update_does_not_nest_...` (the service
+// call counts of that test are here). Worker execution of a fired schedule is the live follow-up,
+// not these tests.
+
+fn sch_connection() -> Connection {
+    Connection {
+        target: "http://127.0.0.1:7233",
+        identity: "test-identity",
+        api_key: .None,
+        connect_timeout: .None,
+        retry_options: RetryOptions.default(),
+        headers: [],
+        binary_headers: [],
+        client_name: "temporal-blood",
+        client_version: "0.1.0",
+        grpc_compression: .None,
+        max_incoming_grpc_bytes: 4_194_304u64,
+        max_outgoing_grpc_bytes: 4_194_304u64,
+        queue_max_messages: 64u64,
+        queue_max_bytes: 8_388_608u64,
+        allow_private_ips: true,
+        capabilities: .None,
+    }
+}
+
+fn sch_client() -> Client {
+    Client.new(sch_connection(), ClientOptions.new("test-namespace"))
+}
+
+fn sch_client_with(move dc: temporalio.common.DataConverter) -> Client {
+    Client.new(
+        sch_connection(),
+        ClientOptions.set_data_converter(ClientOptions.new("test-namespace"), .Some(dc)),
+    )
+}
+
+fn sch_handle() -> ScheduleHandle {
+    Client.get_schedule_handle(sch_client(), "test-schedule-id")
+}
+
+fn sch_script(move rpc: str, move steps: std.Vec<ScriptStep>) -> std.sync.Shared<std.sync.Mutex<Script>> {
+    std.sync.Shared.new_mutex(Script.empty().with(move rpc, move steps))
+}
+
+fn sch_script2(
+    move rpc_a: str,
+    move steps_a: std.Vec<ScriptStep>,
+    move rpc_b: str,
+    move steps_b: std.Vec<ScriptStep>,
+) -> std.sync.Shared<std.sync.Mutex<Script>> {
+    std.sync.Shared.new_mutex(Script.empty().with(move rpc_a, move steps_a).with(move rpc_b, move steps_b))
+}
+
+fn sch_requests(state: std.sync.Shared<std.sync.Mutex<Script>>) -> std.Vec<GrpcRequest> {
+    std.sync.Shared.with_mutex(state, { mut s => { Script.requests(s) } })
+}
+
+fn sch_calls(state: std.sync.Shared<std.sync.Mutex<Script>>, rpc: str) -> u64 {
+    std.sync.Shared.with_mutex(state, { mut s => { Script.calls(s, rpc) } })
+}
+
+fn sch_bytes(s: str) -> std.Vec<u8> {
+    std.bytes.of_str(s)
+}
+
+fn sch_start_info(move input: std.Option<temporal.api.common.v1.Payloads>) -> temporal.api.workflow.v1.NewWorkflowExecutionInfo {
+    temporal.api.workflow.v1.NewWorkflowExecutionInfo {
+        workflow_id: "wf-id",
+        workflow_type: .Some(temporal.api.common.v1.WorkflowType { name: "MyWorkflow" }),
+        task_queue: .Some(temporal.api.taskqueue.v1.TaskQueue { name: "task-queue" }),
+        input: input,
+    }
+}
+
+fn sch_describe_with(move input: std.Option<temporal.api.common.v1.Payloads>) -> temporal.api.workflowservice.v1.DescribeScheduleResponse {
+    temporal.api.workflowservice.v1.DescribeScheduleResponse {
+        schedule: .Some(temporal.api.schedule.v1.Schedule {
+            action: .Some(temporal.api.schedule.v1.ScheduleAction {
+                action: .Some(.StartWorkflow(sch_start_info(move input))),
+            }),
+        }),
+    }
+}
+
+fn sch_encode_describe(response: temporal.api.workflowservice.v1.DescribeScheduleResponse) -> std.Vec<u8> {
+    temporal.api.workflowservice.v1.DescribeScheduleResponse.encode(response)
+}
+
+fn sch_empty_update() -> std.Vec<u8> {
+    temporal.api.workflowservice.v1.UpdateScheduleResponse.encode(temporal.api.workflowservice.v1.UpdateScheduleResponse {})
+}
+
+fn sch_empty_patch() -> std.Vec<u8> {
+    temporal.api.workflowservice.v1.PatchScheduleResponse.encode(temporal.api.workflowservice.v1.PatchScheduleResponse {})
+}
+
+fn sch_empty_delete() -> std.Vec<u8> {
+    temporal.api.workflowservice.v1.DeleteScheduleResponse.encode(temporal.api.workflowservice.v1.DeleteScheduleResponse {})
+}
+
+fn sch_memo(move key: str, move payload: temporal.api.common.v1.Payload) -> temporal.api.common.v1.Memo {
+    temporal.api.common.v1.Memo {
+        fields: [temporal.api.common.v1.Memo_FieldsEntry { key: key, value: .Some(payload) }],
+    }
+}
+
+fn sch_storage_reference() -> temporal.api.common.v1.Payload {
+    temporal.api.common.v1.Payload {
+        metadata: [
+            temporal.api.common.v1.Payload_MetadataEntry { key: "encoding", value: sch_bytes("json/protobuf") },
+            temporal.api.common.v1.Payload_MetadataEntry {
+                key: "messageType",
+                value: sch_bytes("temporal.api.sdk.v1.ExternalStorageReference"),
+            },
+        ],
+        data: sch_bytes("{}"),
+    }
+}
+
+fn sch_patch_of(req: GrpcRequest) -> temporal.api.schedule.v1.SchedulePatch fails { proto.Error } {
+    let decoded = temporal.api.workflowservice.v1.PatchScheduleRequest.decode(req.proto.view_of(), proto.Options.standard())?
+    decoded.patch ?? temporal.api.schedule.v1.SchedulePatch {}
+}
+
+fn sch_update_of(req: GrpcRequest) -> temporal.api.workflowservice.v1.UpdateScheduleRequest fails { proto.Error } {
+    temporal.api.workflowservice.v1.UpdateScheduleRequest.decode(req.proto.view_of(), proto.Options.standard())?
+}
+
+test "schedule_handle_exposes_namespace_and_id" {
+    let handle = sch_handle()
+    assert ScheduleHandle.namespace(handle) == "test-namespace"
+    assert ScheduleHandle.schedule_id(handle) == "test-schedule-id"
+}
+
+test "schedule_describe_returns_response_fields" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let response = sch_describe_with(.None)
+        response.info = .Some(temporal.api.schedule.v1.ScheduleInfo {})
+        response.memo = .Some(temporal.api.common.v1.Memo {})
+        response.search_attributes = .Some(temporal.api.common.v1.SearchAttributes {})
+        response.conflict_token = sch_bytes("token-123")
+        let state = sch_script("DescribeSchedule", [ScriptStep.Reply { proto: sch_encode_describe(response) }])
+        defer std.sync.Shared.release_mutex(move state)
+        provide { GrpcCaller.Scripted(state.share()) } {
+            let desc = ScheduleHandle.describe(sch_handle(), RpcOptions.default())?
+            assert ScheduleDescription.raw(desc).schedule is .Some(_)
+            assert ScheduleDescription.raw(desc).info is .Some(_)
+            assert ScheduleDescription.raw(desc).memo is .Some(_)
+            assert ScheduleDescription.raw(desc).search_attributes is .Some(_)
+            assert ScheduleSearchAttributes.is_empty(ScheduleDescription.search_attributes(desc))
+            assert ScheduleDescription.conflict_token(desc) == sch_bytes("token-123")
+        }
+        assert sch_calls(state, "DescribeSchedule") == 1u64
+        let seen = sch_requests(state)
+        assert seen[0].rpc == "DescribeSchedule"
+        assert seen[0].timeout_ms == OTHER_CALL_TIMEOUT_MS
+        let request = temporal.api.workflowservice.v1.DescribeScheduleRequest.decode(seen[0].proto.view_of(), proto.Options.standard())?
+        assert request.r#namespace == "test-namespace"
+        assert request.schedule_id == "test-schedule-id"
+    }
+}
+
+test "schedule_description_exposes_typed_memo" {
+    // Their leg uses XorCodec. This port's codec is identity or failing, so the default converter
+    // still proves the memo is decoded through `DataConverter` (docs/CLONE-MAP.md).
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let dc = temporalio.common.DataConverter.default()
+        let payload = dc.to_payload("memo-value")?
+        let response = sch_describe_with(.None)
+        response.memo = .Some(sch_memo("memo-key", payload))
+        let state = sch_script("DescribeSchedule", [ScriptStep.Reply { proto: sch_encode_describe(response) }])
+        defer std.sync.Shared.release_mutex(move state)
+        provide { GrpcCaller.Scripted(state.share()) } {
+            let desc = ScheduleHandle.describe(sch_handle(), RpcOptions.default())?
+            let got = temporalio.common.Memo.get<str>(ScheduleDescription.memo(desc), "memo-key")?
+            assert got == .Some("memo-value")
+        }
+    }
+}
+
+test "schedule_summary_exposes_typed_memo" {
+    let dc = temporalio.common.DataConverter.default()
+    let payload = dc.to_payload("memo-value")?
+    let summary = ScheduleSummary.new(
+        temporal.api.schedule.v1.ScheduleListEntry {
+            schedule_id: "schedule-id",
+            memo: .Some(sch_memo("memo-key", payload)),
+        },
+        dc,
+    )
+    let got = temporalio.common.Memo.get<str>(ScheduleSummary.memo(summary), "memo-key")?
+    assert got == .Some("memo-value")
+}
+
+test "list_schedules_continues_after_empty_page" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let empty_page = temporal.api.workflowservice.v1.ListSchedulesResponse.encode(
+            temporal.api.workflowservice.v1.ListSchedulesResponse {
+                schedules: [],
+                next_page_token: sch_bytes("next-page"),
+            },
+        )
+        let second = temporal.api.workflowservice.v1.ListSchedulesResponse.encode(
+            temporal.api.workflowservice.v1.ListSchedulesResponse {
+                schedules: [temporal.api.schedule.v1.ScheduleListEntry { schedule_id: "schedule-2" }],
+                next_page_token: [],
+            },
+        )
+        let state = sch_script("ListSchedules", [
+            ScriptStep.Reply { proto: empty_page },
+            ScriptStep.Reply { proto: second },
+        ])
+        defer std.sync.Shared.release_mutex(move state)
+        provide { GrpcCaller.Scripted(state.share()) } {
+            let listed = Client.list_schedule_summaries(sch_client(), ListSchedulesOptions.default())?
+            assert listed.len() == 1
+            assert ScheduleSummary.schedule_id(listed[0]) == "schedule-2"
+        }
+        assert sch_calls(state, "ListSchedules") == 2u64
+        let seen = sch_requests(state)
+        let first = temporal.api.workflowservice.v1.ListSchedulesRequest.decode(seen[0].proto.view_of(), proto.Options.standard())?
+        assert first.maximum_page_size == 0
+        assert first.query == ""
+        assert first.next_page_token.len() == 0
+        let second_req = temporal.api.workflowservice.v1.ListSchedulesRequest.decode(seen[1].proto.view_of(), proto.Options.standard())?
+        assert second_req.next_page_token == sch_bytes("next-page")
+    }
+}
+
+test "list_schedules_yields_codec_error_then_ends" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let page = temporal.api.workflowservice.v1.ListSchedulesResponse.encode(
+            temporal.api.workflowservice.v1.ListSchedulesResponse {
+                schedules: [temporal.api.schedule.v1.ScheduleListEntry {
+                    memo: .Some(sch_memo("memo-key", temporal.api.common.v1.Payload {})),
+                }],
+                next_page_token: sch_bytes("next-page"),
+            },
+        )
+        let state = sch_script("ListSchedules", [ScriptStep.Reply { proto: page }])
+        defer std.sync.Shared.release_mutex(move state)
+        let dc = temporalio.common.DataConverter.new(
+            temporalio.common.PayloadConverter.default(),
+            temporalio.common.FailureConverter.default(),
+            temporalio.common.PayloadCodec.failing(),
+        )
+        provide { GrpcCaller.Scripted(state.share()) } {
+            let outcome: std.Result<std.Vec<ScheduleSummary>, ScheduleError> = try {
+                Client.list_schedule_summaries(sch_client_with(dc), ListSchedulesOptions.default())?
+            }
+            if outcome is .Err(.PayloadConversion { error }) {
+                assert error is .EncodingError { .. }
+            } else {
+                assert false
+            }
+        }
+        assert sch_calls(state, "ListSchedules") == 1u64
+    }
+}
+
+test "schedule_update_preserves_encoded_action" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let kept = temporal.api.common.v1.Payload {
+            metadata: [
+                temporal.api.common.v1.Payload_MetadataEntry { key: "encoding", value: sch_bytes("json/plain") },
+                temporal.api.common.v1.Payload_MetadataEntry { key: "kept", value: sch_bytes("yes") },
+            ],
+            data: sch_bytes("\"retained\""),
+        }
+        let response = sch_describe_with(.Some(temporal.api.common.v1.Payloads { payloads: [kept.clone()] }))
+        let info = sch_start_info(.Some(temporal.api.common.v1.Payloads { payloads: [kept.clone()] }))
+        info.header = .Some(temporal.api.common.v1.Header {
+            fields: [temporal.api.common.v1.Header_FieldsEntry { key: "_tracer-data", value: .Some(kept.clone()) }],
+        })
+        info.memo = .Some(sch_memo("action", kept.clone()))
+        let expected = temporal.api.schedule.v1.ScheduleAction {
+            action: .Some(.StartWorkflow(info)),
+        }
+        let schedule = response.schedule.clone() ?? temporal.api.schedule.v1.Schedule {}
+        schedule.action = .Some(expected.clone())
+        response.schedule = .Some(schedule)
+        let memo_payload = temporalio.common.DataConverter.default().to_payload("retained")?
+        response.memo = .Some(sch_memo("response", memo_payload))
+        let state = sch_script2(
+            "DescribeSchedule",
+            [ScriptStep.Reply { proto: sch_encode_describe(response) }],
+            "UpdateSchedule",
+            [ScriptStep.Reply { proto: sch_empty_update() }],
+        )
+        defer std.sync.Shared.release_mutex(move state)
+        provide { GrpcCaller.Scripted(state.share()) } {
+            let handle = sch_handle()
+            let description = ScheduleHandle.describe(handle, RpcOptions.default())?
+            let got = temporalio.common.Memo.get<str>(ScheduleDescription.memo(description), "response")?
+            assert got == .Some("retained")
+            let raw_action = (ScheduleDescription.raw(description).schedule ?? temporal.api.schedule.v1.Schedule {}).action
+            assert raw_action == .Some(expected.clone())
+            ScheduleHandle.send_update(handle, ScheduleDescription.into_update(move description), RpcOptions.default())?
+            ScheduleHandle.update(handle, RpcOptions.default()) { move u =>
+                ScheduleUpdate.set_note(move u, "changed")
+            }?
+        }
+        let seen = sch_requests(state)
+        let updates: std.Vec<GrpcRequest> = []
+        for req in seen {
+            if req.rpc == "UpdateSchedule" { updates.push(req.clone()) }
+        }
+        assert updates.len() == 2
+        let first = sch_update_of(updates[0])?
+        let second = sch_update_of(updates[1])?
+        assert (first.schedule ?? temporal.api.schedule.v1.Schedule {}).action == .Some(expected.clone())
+        assert (second.schedule ?? temporal.api.schedule.v1.Schedule {}).action == .Some(expected)
+        let noted = (second.schedule ?? temporal.api.schedule.v1.Schedule {}).state ?? temporal.api.schedule.v1.ScheduleState {}
+        assert noted.notes == "changed"
+        assert first.conflict_token.len() == 0
+        assert first.identity == "test-identity"
+        assert first.request_id.len() == 36
+    }
+}
+
+test "schedule_update_describes_then_sends" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let state = sch_script2(
+            "DescribeSchedule",
+            [ScriptStep.Reply { proto: sch_encode_describe(sch_describe_with(.None)) }],
+            "UpdateSchedule",
+            [ScriptStep.Reply { proto: sch_empty_update() }],
+        )
+        defer std.sync.Shared.release_mutex(move state)
+        provide { GrpcCaller.Scripted(state.share()) } {
+            ScheduleHandle.update(sch_handle(), RpcOptions.default()) { move u =>
+                ScheduleUpdate.set_note(move u, "hi")
+            }?
+        }
+        assert sch_calls(state, "DescribeSchedule") == 1u64
+        assert sch_calls(state, "UpdateSchedule") == 1u64
+    }
+}
+
+test "schedule_update_does_not_nest_describe_or_send_update_hooks" {
+    // Their hook counts need the interceptor chain, which is deferred. The client-side leg is
+    // that update performs one describe and one update, not a nested send_update RPC.
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let state = sch_script2(
+            "DescribeSchedule",
+            [ScriptStep.Reply { proto: sch_encode_describe(sch_describe_with(.None)) }],
+            "UpdateSchedule",
+            [ScriptStep.Reply { proto: sch_empty_update() }],
+        )
+        defer std.sync.Shared.release_mutex(move state)
+        provide { GrpcCaller.Scripted(state.share()) } {
+            ScheduleHandle.update(sch_handle(), RpcOptions.default()) { move u =>
+                ScheduleUpdate.set_note(move u, "updated")
+            }?
+        }
+        assert sch_calls(state, "DescribeSchedule") == 1u64
+        assert sch_calls(state, "UpdateSchedule") == 1u64
+    }
+}
+
+test "schedule_multiple_updates_each_call_service" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let state = sch_script2(
+            "DescribeSchedule",
+            [ScriptStep.Reply { proto: sch_encode_describe(sch_describe_with(.None)) }],
+            "UpdateSchedule",
+            [ScriptStep.Reply { proto: sch_empty_update() }],
+        )
+        defer std.sync.Shared.release_mutex(move state)
+        provide { GrpcCaller.Scripted(state.share()) } {
+            let handle = sch_handle()
+            ScheduleHandle.update(handle, RpcOptions.default()) { move u => u }?
+            ScheduleHandle.update(handle, RpcOptions.default()) { move u => u }?
+        }
+        assert sch_calls(state, "UpdateSchedule") == 2u64
+    }
+}
+
+test "schedule_delete_calls_service" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let state = sch_script("DeleteSchedule", [ScriptStep.Reply { proto: sch_empty_delete() }])
+        defer std.sync.Shared.release_mutex(move state)
+        provide { GrpcCaller.Scripted(state.share()) } {
+            ScheduleHandle.delete(sch_handle(), DeleteScheduleOptions.default())?
+        }
+        assert sch_calls(state, "DeleteSchedule") == 1u64
+        let seen = sch_requests(state)
+        let request = temporal.api.workflowservice.v1.DeleteScheduleRequest.decode(seen[0].proto.view_of(), proto.Options.standard())?
+        assert request.r#namespace == "test-namespace"
+        assert request.schedule_id == "test-schedule-id"
+        assert request.identity == "test-identity"
+        assert seen[0].timeout_ms == OTHER_CALL_TIMEOUT_MS
+    }
+}
+
+test "schedule_pause_calls_patch" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let state = sch_script("PatchSchedule", [ScriptStep.Reply { proto: sch_empty_patch() }])
+        defer std.sync.Shared.release_mutex(move state)
+        provide { GrpcCaller.Scripted(state.share()) } {
+            ScheduleHandle.pause(sch_handle(), .Some("taking a break"), PauseScheduleOptions.default())?
+        }
+        assert sch_calls(state, "PatchSchedule") == 1u64
+        let patch = sch_patch_of(sch_requests(state)[0])?
+        assert patch.pause == "taking a break"
+        assert patch.unpause == ""
+        assert patch.trigger_immediately is .None
+    }
+}
+
+test "schedule_pause_with_none_uses_default" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let state = sch_script("PatchSchedule", [ScriptStep.Reply { proto: sch_empty_patch() }])
+        defer std.sync.Shared.release_mutex(move state)
+        provide { GrpcCaller.Scripted(state.share()) } {
+            ScheduleHandle.pause(sch_handle(), .None, PauseScheduleOptions.default())?
+        }
+        assert sch_calls(state, "PatchSchedule") == 1u64
+        let patch = sch_patch_of(sch_requests(state)[0])?
+        assert patch.pause == SCHEDULE_PAUSE_NOTE
+    }
+}
+
+test "schedule_unpause_calls_patch" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let state = sch_script("PatchSchedule", [ScriptStep.Reply { proto: sch_empty_patch() }])
+        defer std.sync.Shared.release_mutex(move state)
+        provide { GrpcCaller.Scripted(state.share()) } {
+            ScheduleHandle.unpause(sch_handle(), .Some("resuming work"), UnpauseScheduleOptions.default())?
+        }
+        assert sch_calls(state, "PatchSchedule") == 1u64
+        let patch = sch_patch_of(sch_requests(state)[0])?
+        assert patch.unpause == "resuming work"
+    }
+}
+
+test "schedule_trigger_calls_patch" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let state = sch_script("PatchSchedule", [ScriptStep.Reply { proto: sch_empty_patch() }])
+        defer std.sync.Shared.release_mutex(move state)
+        provide { GrpcCaller.Scripted(state.share()) } {
+            ScheduleHandle.trigger(sch_handle(), .Unspecified, TriggerScheduleOptions.default())?
+        }
+        assert sch_calls(state, "PatchSchedule") == 1u64
+        let patch = sch_patch_of(sch_requests(state)[0])?
+        let trigger = patch.trigger_immediately ?? temporal.api.schedule.v1.TriggerImmediatelyRequest {}
+        assert trigger.overlap_policy == .Unspecified
+        assert trigger.scheduled_time is .None
+    }
+}
+
+test "schedule_backfill_calls_patch" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let state = sch_script("PatchSchedule", [ScriptStep.Reply { proto: sch_empty_patch() }])
+        defer std.sync.Shared.release_mutex(move state)
+        let now = std.sys.Clock.wall()
+        provide { GrpcCaller.Scripted(state.share()) } {
+            ScheduleHandle.backfill(
+                sch_handle(),
+                [
+                    ScheduleBackfill.with_overlap_policy(ScheduleBackfill.new(now, now), .Skip),
+                    ScheduleBackfill.with_overlap_policy(ScheduleBackfill.new(now, now), .BufferOne),
+                ],
+                BackfillScheduleOptions.default(),
+            )?
+        }
+        assert sch_calls(state, "PatchSchedule") == 1u64
+        let patch = sch_patch_of(sch_requests(state)[0])?
+        assert patch.backfill_request.len() == 2
+        assert patch.backfill_request[0].overlap_policy == .Skip
+        assert patch.backfill_request[1].overlap_policy == .BufferOne
+        assert patch.backfill_request[0].start_time is .Some(_)
+        assert patch.backfill_request[0].end_time is .Some(_)
+    }
+}
+
+test "schedule_describe_propagates_rpc_errors" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let state = sch_script("DescribeSchedule", [
+            ScriptStep.Fail { status: grpc.Status.not_found("schedule not found"), kind: .Plain },
+        ])
+        defer std.sync.Shared.release_mutex(move state)
+        provide { GrpcCaller.Scripted(state.share()) } {
+            let outcome: std.Result<ScheduleDescription, ScheduleError> = try {
+                ScheduleHandle.describe(sch_handle(), RpcOptions.default())?
+            }
+            if outcome is .Err(.Rpc { status }) {
+                assert std.text.show(status).contains("schedule not found")
+            } else {
+                assert false
+            }
+        }
+    }
+}
+
+test "schedule_update_propagates_rpc_errors" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let state = sch_script("DescribeSchedule", [
+            ScriptStep.Fail { status: grpc.Status.internal("update failed"), kind: .Plain },
+        ])
+        defer std.sync.Shared.release_mutex(move state)
+        provide { GrpcCaller.Scripted(state.share()) } {
+            let outcome: std.Result<(), ScheduleError> = try {
+                ScheduleHandle.update(sch_handle(), RpcOptions.default()) { move u => u }?
+            }
+            if outcome is .Err(.Rpc { .. }) {
+                assert true
+            } else {
+                assert false
+            }
+        }
+    }
+}
+
+test "schedule_delete_propagates_rpc_errors" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let state = sch_script("DeleteSchedule", [
+            ScriptStep.Fail { status: grpc.Status.internal("delete failed"), kind: .Plain },
+        ])
+        defer std.sync.Shared.release_mutex(move state)
+        provide { GrpcCaller.Scripted(state.share()) } {
+            let outcome: std.Result<(), ScheduleError> = try {
+                ScheduleHandle.delete(sch_handle(), DeleteScheduleOptions.default())?
+            }
+            if outcome is .Err(.Rpc { .. }) {
+                assert true
+            } else {
+                assert false
+            }
+        }
+    }
+}
+
+test "schedule_patch_operations_propagate_rpc_errors" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let state = sch_script("PatchSchedule", [
+            ScriptStep.Fail { status: grpc.Status.internal("patch failed"), kind: .Plain },
+        ])
+        defer std.sync.Shared.release_mutex(move state)
+        provide { GrpcCaller.Scripted(state.share()) } {
+            let handle = sch_handle()
+            let paused: std.Result<(), ScheduleError> = try {
+                ScheduleHandle.pause(handle, .Some(""), PauseScheduleOptions.default())?
+            }
+            let unpaused: std.Result<(), ScheduleError> = try {
+                ScheduleHandle.unpause(handle, .Some(""), UnpauseScheduleOptions.default())?
+            }
+            let triggered: std.Result<(), ScheduleError> = try {
+                ScheduleHandle.trigger(handle, ScheduleOverlapPolicy.default(), TriggerScheduleOptions.default())?
+            }
+            let filled: std.Result<(), ScheduleError> = try {
+                ScheduleHandle.backfill(handle, [], BackfillScheduleOptions.default())?
+            }
+            assert paused is .Err(.Rpc { .. })
+            assert unpaused is .Err(.Rpc { .. })
+            assert triggered is .Err(.Rpc { .. })
+            assert filled is .Err(.Rpc { .. })
+        }
+    }
+}
+
+test "schedule_all_patch_operations_call_service" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let state = sch_script("PatchSchedule", [ScriptStep.Reply { proto: sch_empty_patch() }])
+        defer std.sync.Shared.release_mutex(move state)
+        provide { GrpcCaller.Scripted(state.share()) } {
+            let handle = sch_handle()
+            ScheduleHandle.pause(handle, .Some("p"), PauseScheduleOptions.default())?
+            ScheduleHandle.unpause(handle, .Some("u"), UnpauseScheduleOptions.default())?
+            ScheduleHandle.trigger(handle, ScheduleOverlapPolicy.default(), TriggerScheduleOptions.default())?
+            ScheduleHandle.backfill(handle, [], BackfillScheduleOptions.default())?
+        }
+        assert sch_calls(state, "PatchSchedule") == 4u64
+    }
+}
+
+test "schedule_describe_accessors_with_populated_fields" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let response = sch_describe_with(.None)
+        let schedule = response.schedule ?? temporal.api.schedule.v1.Schedule {}
+        schedule.spec = .Some(temporal.api.schedule.v1.ScheduleSpec { timezone_name: "US/Eastern" })
+        schedule.state = .Some(temporal.api.schedule.v1.ScheduleState {
+            paused: true,
+            notes: "maintenance window",
+        })
+        response.schedule = .Some(schedule)
+        response.info = .Some(temporal.api.schedule.v1.ScheduleInfo {
+            action_count: 42,
+            missed_catchup_window: 3,
+            overlap_skipped: 5,
+            recent_actions: [temporal.api.schedule.v1.ScheduleActionResult {
+                start_workflow_result: .Some(temporal.api.common.v1.WorkflowExecution {
+                    workflow_id: "ra-wf",
+                    run_id: "ra-run",
+                }),
+            }],
+            running_workflows: [temporal.api.common.v1.WorkflowExecution { workflow_id: "wf-1", run_id: "run-1" }],
+            create_time: .Some(google.protobuf.Timestamp { seconds: 1_700_000_000, nanos: 0 }),
+            update_time: .Some(google.protobuf.Timestamp { seconds: 1_700_001_000, nanos: 0 }),
+            future_action_times: [google.protobuf.Timestamp { seconds: 1_700_002_000, nanos: 0 }],
+        })
+        response.conflict_token = sch_bytes("tok")
+        let state = sch_script("DescribeSchedule", [ScriptStep.Reply { proto: sch_encode_describe(response) }])
+        defer std.sync.Shared.release_mutex(move state)
+        provide { GrpcCaller.Scripted(state.share()) } {
+            let desc = ScheduleHandle.describe(sch_handle(), RpcOptions.default())?
+            assert ScheduleDescription.paused(desc)
+            assert ScheduleDescription.note(desc) == .Some("maintenance window")
+            assert ScheduleDescription.action_count(desc) == 42
+            assert ScheduleDescription.missed_catchup_window(desc) == 3
+            assert ScheduleDescription.overlap_skipped(desc) == 5
+            assert ScheduleDescription.recent_actions(desc)?.len() == 1
+            let running = ScheduleDescription.running_actions(desc)
+            assert running.len() == 1
+            assert running[0].workflow_id == "wf-1"
+            assert running[0].run_id == "run-1"
+            assert ScheduleDescription.future_action_times(desc).len() == 1
+            assert ScheduleDescription.create_time(desc) is .Some(_)
+            assert ScheduleDescription.update_time(desc) is .Some(_)
+        }
+    }
+}
+
+test "schedule_describe_defaults_when_nested_fields_are_none" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let state = sch_script("DescribeSchedule", [ScriptStep.Reply { proto: sch_encode_describe(sch_describe_with(.None)) }])
+        defer std.sync.Shared.release_mutex(move state)
+        provide { GrpcCaller.Scripted(state.share()) } {
+            let desc = ScheduleHandle.describe(sch_handle(), RpcOptions.default())?
+            assert ScheduleDescription.paused(desc) == false
+            assert ScheduleDescription.note(desc) is .None
+            assert ScheduleDescription.action_count(desc) == 0
+            assert ScheduleDescription.missed_catchup_window(desc) == 0
+            assert ScheduleDescription.overlap_skipped(desc) == 0
+            assert ScheduleDescription.recent_actions(desc)?.len() == 0
+            assert ScheduleDescription.running_actions(desc).len() == 0
+            assert ScheduleDescription.future_action_times(desc).len() == 0
+            assert ScheduleDescription.create_time(desc) is .None
+            assert ScheduleDescription.update_time(desc) is .None
+            assert ScheduleDescription.conflict_token(desc).len() == 0
+        }
+    }
+}
+
+test "schedule_note_returns_none_for_empty_string" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let response = sch_describe_with(.None)
+        let schedule = response.schedule ?? temporal.api.schedule.v1.Schedule {}
+        schedule.state = .Some(temporal.api.schedule.v1.ScheduleState { notes: "" })
+        response.schedule = .Some(schedule)
+        let state = sch_script("DescribeSchedule", [ScriptStep.Reply { proto: sch_encode_describe(response) }])
+        defer std.sync.Shared.release_mutex(move state)
+        provide { GrpcCaller.Scripted(state.share()) } {
+            let desc = ScheduleHandle.describe(sch_handle(), RpcOptions.default())?
+            assert ScheduleDescription.note(desc) is .None
+        }
+    }
+}
+
+test "schedule_summary_note_returns_none_for_empty_string" {
+    let summary = ScheduleSummary.from_entry(temporal.api.schedule.v1.ScheduleListEntry {
+        schedule_id: "s",
+        info: .Some(temporal.api.schedule.v1.ScheduleListInfo { notes: "" }),
+    })
+    assert ScheduleSummary.note(summary) is .None
+}
+
+test "schedule_summary_accessors" {
+    let summary = ScheduleSummary.from_entry(temporal.api.schedule.v1.ScheduleListEntry {
+        schedule_id: "sched-1",
+        memo: .Some(temporal.api.common.v1.Memo {}),
+        search_attributes: .Some(temporal.api.common.v1.SearchAttributes {}),
+        info: .Some(temporal.api.schedule.v1.ScheduleListInfo {
+            spec: .Some(temporal.api.schedule.v1.ScheduleSpec {}),
+            workflow_type: .Some(temporal.api.common.v1.WorkflowType { name: "MyWorkflow" }),
+            notes: "some note",
+            paused: true,
+            recent_actions: [temporal.api.schedule.v1.ScheduleActionResult {
+                start_workflow_result: .Some(temporal.api.common.v1.WorkflowExecution {
+                    workflow_id: "ra-wf",
+                    run_id: "ra-run",
+                }),
+            }],
+            future_action_times: [google.protobuf.Timestamp { seconds: 1_700_000_000, nanos: 0 }],
+        }),
+    })
+    assert ScheduleSummary.schedule_id(summary) == "sched-1"
+    assert ScheduleSummary.raw(summary).memo is .Some(_)
+    assert ScheduleSummary.raw(summary).search_attributes is .Some(_)
+    assert ScheduleSearchAttributes.is_empty(ScheduleSummary.search_attributes(summary))
+    assert ScheduleSummary.workflow_type(summary) == .Some("MyWorkflow")
+    assert ScheduleSummary.note(summary) == .Some("some note")
+    assert ScheduleSummary.paused(summary)
+    assert ScheduleSummary.recent_actions(summary)?.len() == 1
+    assert ScheduleSummary.future_action_times(summary).len() == 1
+}
+
+test "schedule_summary_defaults_when_info_is_none" {
+    let summary = ScheduleSummary.from_entry(temporal.api.schedule.v1.ScheduleListEntry { schedule_id: "sched-2" })
+    assert ScheduleSummary.schedule_id(summary) == "sched-2"
+    assert ScheduleSummary.raw(summary).memo is .None
+    assert ScheduleSummary.raw(summary).search_attributes is .None
+    assert ScheduleSearchAttributes.is_empty(ScheduleSummary.search_attributes(summary))
+    assert ScheduleSummary.workflow_type(summary) is .None
+    assert ScheduleSummary.note(summary) is .None
+    assert ScheduleSummary.paused(summary) == false
+    assert ScheduleSummary.recent_actions(summary)?.len() == 0
+    assert ScheduleSummary.future_action_times(summary).len() == 0
+}
+
+test "schedule_description_raw_round_trip" {
+    let response = sch_describe_with(.None)
+    response.conflict_token = sch_bytes("ct")
+    let desc = ScheduleDescription.new(response.clone(), temporalio.common.DataConverter.default(), "test-schedule-id")?
+    assert ScheduleDescription.raw(desc).conflict_token == sch_bytes("ct")
+    let recovered = ScheduleDescription.into_raw(move desc)
+    assert recovered.conflict_token == response.conflict_token
+    assert recovered.schedule is .Some(_)
+}
+
+test "schedule_description_action_decodes_start_workflow_args" {
+    // Their leg decodes `MultiArgs2<String, i32>`. Tuple decoding is deferred with the converter
+    // trait; a single JSON value is the ported `args` leg.
+    let dc = temporalio.common.DataConverter.default()
+    let payloads = dc.to_payloads("hello")
+    let desc = ScheduleDescription.new(
+        sch_describe_with(.Some(temporal.api.common.v1.Payloads { payloads: payloads })),
+        dc,
+        "test-schedule-id",
+    )?
+    let action = match ScheduleDescription.action(desc) {
+        .StartWorkflow(action) => action,
+    }
+    assert ScheduleDescriptionStartWorkflowAction.workflow_type(action) == "MyWorkflow"
+    assert ScheduleDescriptionStartWorkflowAction.task_queue(action) == "task-queue"
+    assert ScheduleDescriptionStartWorkflowAction.workflow_id(action) == "wf-id"
+    assert ScheduleDescriptionStartWorkflowAction.args<str>(action)? == .Some("hello")
+}
+
+test "schedule_description_start_workflow_args_returns_none_without_input" {
+    let desc = ScheduleDescription.new(sch_describe_with(.None), temporalio.common.DataConverter.default(), "test-schedule-id")?
+    let action = match ScheduleDescription.action(desc) {
+        .StartWorkflow(action) => action,
+    }
+    assert ScheduleDescriptionStartWorkflowAction.args<str>(action)? is .None
+}
+
+test "schedule_description_start_workflow_args_propagates_decode_errors" {
+    let dc = temporalio.common.DataConverter.default()
+    let payloads = dc.to_payloads("not-an-int")
+    let desc = ScheduleDescription.new(
+        sch_describe_with(.Some(temporal.api.common.v1.Payloads { payloads: payloads })),
+        dc,
+        "test-schedule-id",
+    )?
+    let action = match ScheduleDescription.action(desc) {
+        .StartWorkflow(action) => action,
+    }
+    let outcome: std.Result<std.Option<i32>, temporalio.common.PayloadConversionError> = try {
+        ScheduleDescriptionStartWorkflowAction.args<i32>(action)?
+    }
+    if outcome is .Err(.EncodingError { .. }) {
+        assert true
+    } else {
+        assert false
+    }
+}
+
+test "schedule_describe_leaves_argument_references_to_args" {
+    // Their `args()` error is `ExternalStorage(NotConfigured)`. External storage is not ported, so
+    // a reference left untouched fails as a payload conversion instead (docs/CLONE-MAP.md).
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let reference = sch_storage_reference()
+        let response = sch_describe_with(.Some(temporal.api.common.v1.Payloads { payloads: [reference.clone()] }))
+        let state = sch_script("DescribeSchedule", [ScriptStep.Reply { proto: sch_encode_describe(response) }])
+        defer std.sync.Shared.release_mutex(move state)
+        provide { GrpcCaller.Scripted(state.share()) } {
+            let desc = ScheduleHandle.describe(sch_handle(), RpcOptions.default())?
+            let action = match ScheduleDescription.action(desc) {
+                .StartWorkflow(action) => action,
+            }
+            let raw = ScheduleDescriptionStartWorkflowAction.raw_args(action) ?? []
+            assert raw.len() == 1
+            assert raw[0].data == reference.data
+            assert raw[0].metadata.len() == reference.metadata.len()
+            let outcome: std.Result<std.Option<str>, temporalio.common.PayloadConversionError> = try {
+                ScheduleDescriptionStartWorkflowAction.args<str>(action)?
+            }
+            assert outcome is .Err(_)
+        }
+    }
+}
+
+test "schedule_updates_send_argument_references_back_untouched" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let response = sch_describe_with(.Some(temporal.api.common.v1.Payloads { payloads: [sch_storage_reference()] }))
+        let expected = (response.schedule.clone() ?? temporal.api.schedule.v1.Schedule {}).action
+        let state = sch_script2(
+            "DescribeSchedule",
+            [ScriptStep.Reply { proto: sch_encode_describe(response) }],
+            "UpdateSchedule",
+            [ScriptStep.Reply { proto: sch_empty_update() }],
+        )
+        defer std.sync.Shared.release_mutex(move state)
+        provide { GrpcCaller.Scripted(state.share()) } {
+            let handle = sch_handle()
+            ScheduleHandle.update(handle, RpcOptions.default()) { move u =>
+                ScheduleUpdate.set_note(move u, "changed")
+            }?
+            let description = ScheduleHandle.describe(handle, RpcOptions.default())?
+            ScheduleHandle.send_update(handle, ScheduleDescription.into_update(move description), RpcOptions.default())?
+        }
+        let seen = sch_requests(state)
+        let updates: std.Vec<GrpcRequest> = []
+        for req in seen {
+            if req.rpc == "UpdateSchedule" { updates.push(req.clone()) }
+        }
+        assert updates.len() == 2
+        let first = sch_update_of(updates[0])?
+        let second = sch_update_of(updates[1])?
+        assert (first.schedule ?? temporal.api.schedule.v1.Schedule {}).action == expected
+        assert (second.schedule ?? temporal.api.schedule.v1.Schedule {}).action == expected
+    }
+}
+
+test "schedule_describe_errors_when_required_field_is_missing" {
+    // Their rstest has three cases. One test covers all three reasons.
+    let missing_schedule: std.Result<ScheduleDescription, ScheduleError> = try {
+        ScheduleDescription.new(
+            temporal.api.workflowservice.v1.DescribeScheduleResponse {},
+            temporalio.common.DataConverter.default(),
+            "test-schedule-id",
+        )?
+    }
+    let missing_action: std.Result<ScheduleDescription, ScheduleError> = try {
+        ScheduleDescription.new(
+            temporal.api.workflowservice.v1.DescribeScheduleResponse {
+                schedule: .Some(temporal.api.schedule.v1.Schedule {}),
+            },
+            temporalio.common.DataConverter.default(),
+            "test-schedule-id",
+        )?
+    }
+    let missing_variant: std.Result<ScheduleDescription, ScheduleError> = try {
+        ScheduleDescription.new(
+            temporal.api.workflowservice.v1.DescribeScheduleResponse {
+                schedule: .Some(temporal.api.schedule.v1.Schedule {
+                    action: .Some(temporal.api.schedule.v1.ScheduleAction {}),
+                }),
+            },
+            temporalio.common.DataConverter.default(),
+            "test-schedule-id",
+        )?
+    }
+    let schedule_text = match missing_schedule {
+        .Err(e) => std.text.show(e),
+        .Ok(_) => "",
+    }
+    let action_text = match missing_action {
+        .Err(e) => std.text.show(e),
+        .Ok(_) => "",
+    }
+    let variant_text = match missing_variant {
+        .Err(e) => std.text.show(e),
+        .Ok(_) => "",
+    }
+    assert schedule_text == "Malformed schedule description for schedule ID 'test-schedule-id': missing schedule"
+    assert action_text == "Malformed schedule description for schedule ID 'test-schedule-id': missing schedule action"
+    assert variant_text == "Malformed schedule description for schedule ID 'test-schedule-id': missing schedule action variant"
+}
+
+test "schedule_summary_raw_round_trip" {
+    let entry = temporal.api.schedule.v1.ScheduleListEntry { schedule_id: "rt-1" }
+    let summary = ScheduleSummary.from_entry(entry.clone())
+    assert ScheduleSummary.raw(summary).schedule_id == "rt-1"
+    let recovered = ScheduleSummary.into_raw(move summary)
+    assert recovered.schedule_id == entry.schedule_id
+}
+
+test "schedule_into_update_preserves_schedule" {
+    let response = sch_describe_with(.None)
+    let schedule = response.schedule ?? temporal.api.schedule.v1.Schedule {}
+    schedule.state = .Some(temporal.api.schedule.v1.ScheduleState { notes: "my notes" })
+    response.schedule = .Some(schedule)
+    let desc = ScheduleDescription.new(move response, temporalio.common.DataConverter.default(), "test-schedule-id")?
+    let update = ScheduleDescription.into_update(move desc)
+    let state = ScheduleUpdate.raw(update).state ?? temporal.api.schedule.v1.ScheduleState {}
+    assert state.notes == "my notes"
+}
+
+test "schedule_update_setters_are_chainable" {
+    let desc = ScheduleDescription.new(sch_describe_with(.None), temporalio.common.DataConverter.default(), "test-schedule-id")?
+    let update = ScheduleDescription.into_update(move desc)
+    let update = ScheduleUpdate.set_note(move update, "chained")
+    let update = ScheduleUpdate.set_paused(move update, true)
+    let state = ScheduleUpdate.raw(update).state ?? temporal.api.schedule.v1.ScheduleState {}
+    assert state.notes == "chained"
+    assert state.paused
+}
+
+test "schedule_recent_action_from_proto_with_timestamps" {
+    let ts = google.protobuf.Timestamp { seconds: 1_700_000_000, nanos: 0 }
+    let action = ScheduleRecentAction.from_proto(temporal.api.schedule.v1.ScheduleActionResult {
+        schedule_time: .Some(ts.clone()),
+        actual_time: .Some(ts),
+        start_workflow_result: .Some(temporal.api.common.v1.WorkflowExecution {
+            workflow_id: "wf-abc",
+            run_id: "run-xyz",
+        }),
+    })?
+    assert action.schedule_time is .Some(_)
+    assert action.actual_time is .Some(_)
+    assert action.workflow_id == "wf-abc"
+    assert action.run_id == "run-xyz"
+}
+
+test "schedule_recent_action_panics_without_workflow_result" {
+    // Their `From` impl panics. Blood fails with the same message (docs/CLONE-MAP.md).
+    let outcome: std.Result<ScheduleRecentAction, ScheduleError> = try {
+        ScheduleRecentAction.from_proto(temporal.api.schedule.v1.ScheduleActionResult {})?
+    }
+    if outcome is .Err(e) {
+        assert std.text.show(e).contains("unsupported schedule action")
+    } else {
+        assert false
+    }
+}
+
+test "schedule_overlap_policy_default_is_unspecified" {
+    assert ScheduleOverlapPolicy.default() == .Unspecified
+}
+
+test "schedule_action_start_workflow_with_input_into_proto" {
+    let payload = temporalio.common.to_json_payload(42i32)
+    let action = ScheduleAction.start_workflow(
+        UntypedWorkflow.new("MyWorkflow"),
+        temporalio.common.RawValue.new([payload.clone()]),
+        "my-queue",
+        "my-wf-id",
+    )
+    let proto_action = ScheduleAction.into_proto(move action, temporalio.common.DataConverter.default())?
+    let info = match proto_action.action {
+        .Some(.StartWorkflow(info)) => info,
+        .None => temporal.api.workflow.v1.NewWorkflowExecutionInfo {},
+    }
+    let input = info.input ?? temporal.api.common.v1.Payloads {}
+    assert input.payloads.len() == 1
+    assert input.payloads[0].data == payload.data
+    assert info.workflow_id == "my-wf-id"
+    assert (info.workflow_type ?? temporal.api.common.v1.WorkflowType {}).name == "MyWorkflow"
+    assert (info.task_queue ?? temporal.api.taskqueue.v1.TaskQueue {}).name == "my-queue"
+}
+
+test "create_schedule_sends_the_definition_and_defaults" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let reply = temporal.api.workflowservice.v1.CreateScheduleResponse.encode(
+            temporal.api.workflowservice.v1.CreateScheduleResponse {},
+        )
+        let state = sch_script("CreateSchedule", [ScriptStep.Reply { proto: reply }])
+        defer std.sync.Shared.release_mutex(move state)
+        let metadata = RpcMetadata.new()
+        let _ = RpcMetadata.insert(mut metadata, "call-meta", "call-value")?
+        let opts = CreateScheduleOptions.new(
+            ScheduleAction.start_workflow(
+                UntypedWorkflow.new("Hourly"),
+                temporalio.common.RawValue.from_json("hi"),
+                "schedules",
+                "hourly-wf",
+            ),
+            ScheduleSpec.from_interval(std.time.seconds(3600)),
+        )
+        opts.paused = true
+        opts.note = "hold"
+        opts.overlap_policy = .Skip
+        opts.trigger_immediately = true
+        opts.rpc_options = RpcOptions {
+            metadata: metadata,
+            timeout: .Some(std.time.millis(250)),
+            retry_options: .None,
+        }
+        provide { GrpcCaller.Scripted(state.share()) } {
+            let handle = Client.create_schedule_handle(sch_client(), "hourly", move opts)?
+            assert ScheduleHandle.schedule_id(handle) == "hourly"
+            assert ScheduleHandle.namespace(handle) == "test-namespace"
+        }
+        let seen = sch_requests(state)
+        assert seen.len() == 1
+        assert seen[0].rpc == "CreateSchedule"
+        assert seen[0].timeout_ms == 250u64
+        assert (seen[0].metadata.get("call-meta") ?? "") == "call-value"
+        let request = temporal.api.workflowservice.v1.CreateScheduleRequest.decode(seen[0].proto.view_of(), proto.Options.standard())?
+        assert request.r#namespace == "test-namespace"
+        assert request.schedule_id == "hourly"
+        assert request.identity == "test-identity"
+        assert request.request_id.len() == 36
+        assert request.memo is .None
+        assert request.search_attributes is .None
+        let schedule = request.schedule ?? temporal.api.schedule.v1.Schedule {}
+        let state_proto = schedule.state ?? temporal.api.schedule.v1.ScheduleState {}
+        assert state_proto.paused
+        assert state_proto.notes == "hold"
+        let policies = schedule.policies ?? temporal.api.schedule.v1.SchedulePolicies {}
+        assert policies.overlap_policy == .Skip
+        let spec = schedule.spec ?? temporal.api.schedule.v1.ScheduleSpec {}
+        assert spec.interval.len() == 1
+        let patch = request.initial_patch ?? temporal.api.schedule.v1.SchedulePatch {}
+        let trigger = patch.trigger_immediately ?? temporal.api.schedule.v1.TriggerImmediatelyRequest {}
+        assert trigger.overlap_policy == .AllowAll
+        let action = schedule.action ?? temporal.api.schedule.v1.ScheduleAction {}
+        let info = match action.action {
+            .Some(.StartWorkflow(info)) => info,
+            .None => temporal.api.workflow.v1.NewWorkflowExecutionInfo {},
+        }
+        assert info.workflow_id == "hourly-wf"
+        assert info.input is .Some(_)
+    }
+}
