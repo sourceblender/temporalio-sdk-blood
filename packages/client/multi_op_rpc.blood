@@ -8,9 +8,9 @@ namespace temporalio.client
 // assembly) @ 5aee6c9.
 //
 // Their `proxier!` always inserts `IsUserLongPoll` ("Update-with-start blocks until the update
-// reaches the requested wait stage"). The wrapper applies that tag. The acceptance loop and
-// `WorkflowUpdateWithStartError` stay deferred — `google.rpc.Status` and
-// `temporal.api.errordetails.v1` are not in the generated proto closure.
+// reaches the requested wait stage"). The wrapper applies that tag. The acceptance loop lives
+// on `Client.start_update_with_start_workflow` and attributes RPC failures through
+// `WorkflowUpdateWithStartError.from_status`.
 
 /// The update half of an update-with-start, passed as one value so the composer does not take
 /// four consecutive `str` parameters (lint's `swappable_str_params`). Their call site inlines
@@ -84,6 +84,166 @@ pub fn Client.execute_multi_operation(
     let body = temporal.api.workflowservice.v1.ExecuteMultiOperationRequest.encode(request)
     let reply = call_bytes(c.connection, ns, "execute_multi_operation", RpcTarget { service: WORKFLOW_SERVICE, rpc: "ExecuteMultiOperation" }, move body, tag_user_long_poll(move controls))?
     decode_execute_multi_operation_response(reply.view_of(), response_decode_options(c.connection))?
+}
+
+/// Inputs to [`Client.start_update_with_start_workflow`]. Grouped so the entry does not take a
+/// run of swappable `str`s. Their method takes the workflow, its input, the update, its input,
+/// `WorkflowUpdateWithStartOptions`, and a wait stage.
+pub struct UpdateWithStartCall {
+    pub workflow: UntypedWorkflow,
+    pub workflow_input: temporalio.common.RawValue,
+    pub update: UntypedUpdate,
+    pub update_input: temporalio.common.RawValue,
+    pub start: WorkflowStartOptions,
+    /// Their options' update id. `.None` generates one, and every resubmit reuses it.
+    pub update_id: std.Option<str>,
+    pub update_header: std.Option<temporal.api.common.v1.Header>,
+}
+
+priv struct MultiOpPair {
+    start: temporal.api.workflowservice.v1.StartWorkflowExecutionResponse,
+    update: temporal.api.workflowservice.v1.UpdateWorkflowExecutionResponse,
+}
+
+priv fn non_empty_run_id(id: str) -> std.Option<str> {
+    if id == "" { .None } else { .Some(id.clone()) }
+}
+
+/// Their run-id extraction: the update ref's run id when non-empty, else the start response's.
+priv fn update_with_start_run_id(pair: MultiOpPair) -> std.Option<str> {
+    let from_update: std.Option<str> = match pair.update.update_ref {
+        .None => .None,
+        .Some(reference) => match reference.workflow_execution {
+            .None => .None,
+            .Some(execution) => non_empty_run_id(execution.run_id),
+        },
+    }
+    match from_update {
+        .Some(id) => .Some(id),
+        .None => non_empty_run_id(pair.start.run_id),
+    }
+}
+
+/// Their two-slot check. Wrong length and wrong order are different `Other` messages.
+priv fn split_multi_op_response(
+    move response: temporal.api.workflowservice.v1.ExecuteMultiOperationResponse,
+) -> std.Result<MultiOpPair, str> {
+    if response.responses.len() != 2 {
+        return .Err("Server response did not include exactly two operation responses")
+    }
+    let .Some(start_slot) = response.responses.get_cloned(0) else {
+        return .Err("Server response did not include exactly two operation responses")
+    }
+    let .Some(update_slot) = response.responses.get_cloned(1) else {
+        return .Err("Server response did not include exactly two operation responses")
+    }
+    let start = match start_slot.response {
+        .Some(.StartWorkflow(s)) => s,
+        _ => return .Err("Server response did not include start and update operation responses in request order"),
+    }
+    let update = match update_slot.response {
+        .Some(.UpdateWorkflow(u)) => u,
+        _ => return .Err("Server response did not include start and update operation responses in request order"),
+    }
+    .Ok(MultiOpPair { start: start, update: update })
+}
+
+/// Start a workflow and an update in one `ExecuteMultiOperation` (their
+/// `WorkflowClientTrait::start_update_with_start_workflow`).
+///
+/// Resubmits until the update stage is at least `Accepted`. An RPC failure is attributed via
+/// `WorkflowUpdateWithStartError.from_status`. A response that is not start-then-update is
+/// `.Other`.
+///
+/// Divergence: no interceptor chain, and `WorkflowStartOptions` has no `versioning_override`
+/// (both already deferred). The wait stage is what the server is asked to wait for; the loop
+/// itself stops at `Accepted`, matching their client.
+pub fn Client.start_update_with_start_workflow(
+    move c: Client,
+    move call: UpdateWithStartCall,
+    wait_stage: temporal.api.enums.v1.UpdateWorkflowExecutionLifecycleStage,
+) -> WorkflowUpdateHandle
+    needs { GrpcCaller, std.sys.Clock, std.sys.Random }
+    fails { WorkflowUpdateWithStartError } {
+    let ns: str = c.options.r#namespace.clone()
+    let identity: str = c.connection.identity.clone()
+    let workflow_id: str = call.start.workflow_id.clone()
+    let rpc_options: RpcOptions = call.start.rpc_options.clone()
+    let data_converter = Client.data_converter(c)
+    let memo = try {
+        encode_memo(call.start.memo, data_converter)?
+    } catch {
+        e => fail .PayloadConversion { error: e },
+    }
+    let user_metadata = try {
+        encode_user_metadata_with(call.start.static_summary, call.start.static_details, data_converter)?
+    } catch {
+        e => fail .PayloadConversion { error: e },
+    }
+    let update_id: str = match call.update_id {
+        .Some(id) => id,
+        .None => new_uuid_v4(),
+    }
+    let start_request = build_start_workflow_request(
+        ns,
+        identity,
+        call.workflow.name.clone(),
+        temporalio.common.into_payloads(temporalio.common.RawValue.to_payloads(move call.workflow_input)),
+        memo,
+        user_metadata,
+        move call.start,
+    )
+    let request = build_update_with_start_request(
+        ns,
+        workflow_id.clone(),
+        start_request,
+        UpdateWithStartParts {
+            identity: identity,
+            update_id: update_id.clone(),
+            update_name: call.update.name,
+            header: call.update_header,
+            payloads: temporalio.common.RawValue.to_payloads(move call.update_input),
+            wait_stage: wait_stage,
+        },
+    )
+    let pair = loop {
+        let controls = CallControls.with_rpc_options(CallControls.normal(), rpc_options.clone())
+        let response = try {
+            Client.execute_multi_operation(c, request, controls)?
+        } catch {
+            CallFailure { status, .. } => fail WorkflowUpdateWithStartError.from_status(status),
+        }
+        match split_multi_op_response(move response) {
+            .Err(message) => fail .Other { message: message },
+            .Ok(split) => {
+                let stage: i32 = temporal.api.enums.v1.UpdateWorkflowExecutionLifecycleStage.to_i32(split.update.stage)
+                let accepted: i32 = temporal.api.enums.v1.UpdateWorkflowExecutionLifecycleStage.to_i32(.Accepted)
+                if stage >= accepted {
+                    break(split)
+                }
+            },
+        }
+    }
+    let outcome = pair.update.outcome.clone()
+    let run_id = update_with_start_run_id(pair)
+    WorkflowUpdateHandle.new(move c, update_id, workflow_id, run_id, outcome)
+}
+
+/// Their `execute_update_with_start_workflow`: start at `Completed`, then `get_result`.
+pub fn Client.execute_update_with_start_workflow(
+    move c: Client,
+    move call: UpdateWithStartCall,
+) -> temporalio.common.RawValue
+    needs { GrpcCaller, std.sys.Clock, std.sys.Random }
+    fails { WorkflowUpdateWithStartError } {
+    let rpc_options: RpcOptions = call.start.rpc_options.clone()
+    let handle = Client.start_update_with_start_workflow(move c, move call, .Completed)?
+    let result = try {
+        WorkflowUpdateHandle.get_result(handle, rpc_options)?
+    } catch {
+        e => fail .Update { error: e },
+    }
+    result
 }
 
 priv fn decode_execute_multi_operation_response(

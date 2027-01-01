@@ -6,24 +6,7 @@ namespace temporalio.client
 //
 // Their `WorkflowUpdateWithStartError::from_status` reads the multi-operation failure out of
 // the status's `google.rpc.Status` detail and attributes it to the start operation (index 0) or
-// the update operation (index 1). Their four tests are:
-//
-//   * `update_with_start_error_attributes_start_already_started`
-//   * `update_with_start_error_attributes_update_failure`
-//   * `update_with_start_error_skips_successful_start`
-//   * `update_with_start_error_without_details_is_rpc`
-//
-// DEFERRED — all four need the `google.rpc.Status` proto and the
-// `temporal.api.errordetails.v1` protos (`MultiOperationExecutionFailure`,
-// `WorkflowExecutionAlreadyStartedFailure`, `NotFoundFailure`,
-// `MultiOperationExecutionAborted`) plus the `Any` packing helpers. None of those schemas are
-// in this port's generated proto closure (`packages/protos/tools/closure.txt` pins the
-// WorkflowService + coresdk + grpc-health closure); adding them is a `bproto` regeneration, not
-// a test-only change. Their `WorkflowUpdateWithStartError` type is not ported either.
-//
-// What IS ported below is the observable half of the same attribution rule — the per-error-type
-// `from_status` mapping this port does have — so the port's own status → variant mapping is
-// pinned even while the multi-operation reconstruction waits on the protos.
+// the update operation (index 1). The four tests below are theirs, by name.
 
 test "the start error attributes an already_exists_status" {
     // Their `WorkflowStartError::from_status`: `AlreadyExists` → `.AlreadyStarted`.
@@ -31,6 +14,7 @@ test "the start error attributes an already_exists_status" {
     let err = WorkflowStartError.from_status(status)
     if err is .AlreadyStarted { run_id, .. } {
         // The run id comes from the status details, which are not decoded in this slice.
+        // No details on this status, so the run id stays unset.
         if run_id is .None {
             assert true
         } else {
@@ -108,15 +92,173 @@ test "the interaction error attributes_a_not_found_status" {
 }
 
 test "a_status_without_details_is_an_rpc_error" {
-    // Their `update_with_start_error_without_details_is_rpc`: a plain status carries no
-    // multi-operation failure, so the error cannot be attributed to either operation and stays
-    // an RPC error. The per-type `from_status` mapping this port has is the same rule, one
-    // type at a time.
+    // A plain start status carries no already-started detail, so it stays an RPC error when
+    // the code is not `AlreadyExists`. The update-with-start twin is
+    // `update_with_start_error_without_details_is_rpc` below.
     let status = grpc.Status.new(.Internal, "boom")
     let err = WorkflowStartError.from_status(status)
     if err is .Rpc { status } {
         assert status.code is .Internal
         assert status.message == "boom"
+    } else {
+        assert false
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Their `errors.rs` `mod tests` — multi-operation attribution.
+// ---------------------------------------------------------------------------------------------
+
+const MULTI_OP_TYPE_URL: str = "type.googleapis.com/temporal.api.errordetails.v1.MultiOperationExecutionFailure"
+const ALREADY_STARTED_TYPE_URL: str = "type.googleapis.com/temporal.api.errordetails.v1.WorkflowExecutionAlreadyStartedFailure"
+const NOT_FOUND_TYPE_URL: str = "type.googleapis.com/temporal.api.errordetails.v1.NotFoundFailure"
+const ABORTED_TYPE_URL: str = "type.googleapis.com/temporal.api.failure.v1.MultiOperationExecutionAborted"
+
+fn code_i32(code: grpc.Code) -> i32 {
+    grpc.Code.to_u8(code).to_i32()
+}
+
+fn pack_detail(type_url: str, move value: std.Vec<u8>) -> google.protobuf.Any {
+    google.protobuf.Any { type_url: type_url.clone(), value: value }
+}
+
+fn aborted_operation() -> temporal.api.errordetails.v1.MultiOperationExecutionFailure_OperationStatus {
+    temporal.api.errordetails.v1.MultiOperationExecutionFailure_OperationStatus {
+        code: code_i32(.Aborted),
+        message: "aborted",
+        details: [
+            pack_detail(
+                ABORTED_TYPE_URL,
+                temporal.api.failure.v1.MultiOperationExecutionAborted.encode(
+                    temporal.api.failure.v1.MultiOperationExecutionAborted {},
+                ),
+            ),
+        ],
+    }
+}
+
+fn multi_op_status(
+    code: grpc.Code,
+    move statuses: std.Vec<temporal.api.errordetails.v1.MultiOperationExecutionFailure_OperationStatus>,
+) -> grpc.Status fails { grpc.Status } {
+    let failure = temporal.api.errordetails.v1.MultiOperationExecutionFailure { statuses: statuses }
+    let rpc = google.rpc.Status {
+        code: code_i32(code),
+        message: "multi-op failure",
+        details: [
+            pack_detail(
+                MULTI_OP_TYPE_URL,
+                temporal.api.errordetails.v1.MultiOperationExecutionFailure.encode(failure),
+            ),
+        ],
+    }
+    grpc.Status.with_details_bin(grpc.Status.new(code, "multi-op failure"), google.rpc.Status.encode(rpc).view_of())?
+}
+
+fn decode_not_found_detail(status: grpc.Status) -> std.Option<temporal.api.errordetails.v1.NotFoundFailure> {
+    let .Some(raw) = grpc.Status.details_wire(status) else { return .None }
+    let rpc = google.rpc.Status.decode(raw.view_of(), proto.Options.standard()) catch {
+        proto.Error { .. } => return .None,
+    }
+    let .Some(detail) = rpc.details.get_cloned(0) else { return .None }
+    let decoded = temporal.api.errordetails.v1.NotFoundFailure.decode(detail.value.view_of(), proto.Options.standard()) catch {
+        proto.Error { .. } => return .None,
+    }
+    .Some(decoded)
+}
+
+test "update_with_start_error_attributes_start_already_started" {
+    let started = temporal.api.errordetails.v1.WorkflowExecutionAlreadyStartedFailure { run_id: "existing-run" }
+    let status = multi_op_status(.AlreadyExists, [
+        temporal.api.errordetails.v1.MultiOperationExecutionFailure_OperationStatus {
+            code: code_i32(.AlreadyExists),
+            message: "already started",
+            details: [
+                pack_detail(
+                    ALREADY_STARTED_TYPE_URL,
+                    temporal.api.errordetails.v1.WorkflowExecutionAlreadyStartedFailure.encode(started),
+                ),
+            ],
+        },
+        aborted_operation(),
+    ])?
+    let err = WorkflowUpdateWithStartError.from_status(status)
+    if err is .Start { error } {
+        if error is .AlreadyStarted { run_id, .. } {
+            if run_id is .Some(id) {
+                assert id == "existing-run"
+            } else {
+                assert false
+            }
+        } else {
+            assert false
+        }
+    } else {
+        assert false
+    }
+}
+
+test "update_with_start_error_attributes_update_failure" {
+    let missing = temporal.api.errordetails.v1.NotFoundFailure { current_cluster: "here" }
+    let status = multi_op_status(.NotFound, [
+        aborted_operation(),
+        temporal.api.errordetails.v1.MultiOperationExecutionFailure_OperationStatus {
+            code: code_i32(.NotFound),
+            message: "no such workflow",
+            details: [
+                pack_detail(
+                    NOT_FOUND_TYPE_URL,
+                    temporal.api.errordetails.v1.NotFoundFailure.encode(missing),
+                ),
+            ],
+        },
+    ])?
+    let err = WorkflowUpdateWithStartError.from_status(status)
+    if err is .Update { error } {
+        if error is .NotFound { status } {
+            assert status.message == "no such workflow"
+            let .Some(detail) = decode_not_found_detail(status) else {
+                assert false
+                return
+            }
+            assert detail.current_cluster == "here"
+        } else {
+            assert false
+        }
+    } else {
+        assert false
+    }
+}
+
+test "update_with_start_error_skips_successful_start" {
+    let status = multi_op_status(.NotFound, [
+        temporal.api.errordetails.v1.MultiOperationExecutionFailure_OperationStatus {
+            code: code_i32(.Ok),
+            message: "",
+            details: [],
+        },
+        temporal.api.errordetails.v1.MultiOperationExecutionFailure_OperationStatus {
+            code: code_i32(.NotFound),
+            message: "update failed",
+            details: [],
+        },
+    ])?
+    let err = WorkflowUpdateWithStartError.from_status(status)
+    if err is .Update { error } {
+        if error is .NotFound { status } {
+            assert status.message == "update failed"
+        } else {
+            assert false
+        }
+    } else {
+        assert false
+    }
+}
+
+test "update_with_start_error_without_details_is_rpc" {
+    let err = WorkflowUpdateWithStartError.from_status(grpc.Status.new(.Internal, "boom"))
+    if err is .Rpc { status } {
+        assert status.code is .Internal
     } else {
         assert false
     }

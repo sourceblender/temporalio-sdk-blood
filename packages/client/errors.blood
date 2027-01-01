@@ -7,9 +7,8 @@ namespace temporalio.client
 // Phase-1 subset: the connect / start / interaction / query / get-result error enums, plus the
 // update error the handle-level update API needs, plus `ScheduleError` for the schedule handle.
 // Deferred (docs/CLONE-MAP.md): the
-// update-with-start, activity and async-activity errors, and `decode_status_detail` —
-// `google.rpc.Status` and `temporal.api.errordetails.v1` are not in the generated proto closure,
-// so `WorkflowStartError.AlreadyStarted.run_id` is always `.None`.
+// activity and async-activity errors. `decode_status_detail` reads `google.rpc.Status` and
+// `temporal.api.errordetails.v1`, both now in the generated closure.
 
 /// Errors thrown while attempting to establish a connection to the server.
 pub enum ClientConnectError {
@@ -40,8 +39,8 @@ pub enum InvalidHeaderError {
 pub enum WorkflowStartError {
     /// The workflow already exists.
     AlreadyStarted {
-        /// Run ID of the already-started workflow if this was raised by the client. Always
-        /// `.None` in this slice — status details are not decoded yet.
+        /// Run ID of the already-started workflow if this was raised by the client. `.None`
+        /// when the status carries no decodable `WorkflowExecutionAlreadyStartedFailure`.
         run_id: std.Option<str>,
         /// The original gRPC status from the server.
         status: grpc.Status,
@@ -52,10 +51,43 @@ pub enum WorkflowStartError {
     Rpc { status: grpc.Status },
 }
 
+/// Type-URL suffix their `from_status` matches with `ends_with`, not an exact URL.
+priv const MULTI_OPERATION_ABORTED_NAME: str = "temporal.api.failure.v1.MultiOperationExecutionAborted"
+
+/// Their `decode_status_detail`: decode `google.rpc.Status` from the raw details bytes and
+/// return the first `Any`'s value. The type URL is not checked — prost decodes the value as `T`
+/// and returns `None` on failure.
+priv fn first_status_detail_value(status: grpc.Status) -> std.Option<std.Vec<u8>> {
+    let .Some(raw) = grpc.Status.details_wire(status) else { return .None }
+    let decoded: std.Result<google.rpc.Status, proto.Error> = try {
+        google.rpc.Status.decode(raw.view_of(), proto.Options.standard())?
+    }
+    let rpc = match decoded {
+        .Ok(v) => v,
+        .Err(_) => return .None,
+    }
+    let .Some(detail) = rpc.details.get_cloned(0) else { return .None }
+    .Some(detail.value)
+}
+
+/// Their `WorkflowExecutionAlreadyStartedFailure` extraction. A successful decode is always
+/// `Some`, even when `run_id` is empty — their `.map(|failure| failure.run_id)`.
+priv fn already_started_run_id(status: grpc.Status) -> std.Option<str> {
+    let .Some(bytes) = first_status_detail_value(status) else { return .None }
+    let decoded: std.Result<temporal.api.errordetails.v1.WorkflowExecutionAlreadyStartedFailure, proto.Error> = try {
+        temporal.api.errordetails.v1.WorkflowExecutionAlreadyStartedFailure.decode(bytes.view_of(), proto.Options.standard())?
+    }
+    match decoded {
+        .Ok(failure) => .Some(failure.run_id),
+        .Err(_) => .None,
+    }
+}
+
 /// Their `WorkflowStartError::from_status`.
 pub fn WorkflowStartError.from_status(move status: grpc.Status) -> WorkflowStartError {
     if status.code is .AlreadyExists {
-        .AlreadyStarted { run_id: .None, status: status }
+        let run_id = already_started_run_id(status)
+        .AlreadyStarted { run_id: run_id, status: status }
     } else {
         .Rpc { status: status }
     }
@@ -107,6 +139,109 @@ pub fn WorkflowUpdateError.from_status(move status: grpc.Status) -> WorkflowUpda
         .NotFound { status: status }
     } else {
         .Rpc { status: status }
+    }
+}
+
+/// Errors returned by update-with-start operations (their `WorkflowUpdateWithStartError`).
+pub enum WorkflowUpdateWithStartError {
+    /// The start operation failed.
+    Start { error: WorkflowStartError },
+    /// The update operation failed, or waiting for the update result failed.
+    Update { error: WorkflowUpdateError },
+    /// Error serializing the workflow input or update arguments.
+    PayloadConversion { error: temporalio.common.PayloadConversionError },
+    /// An RPC error from the server that could not be attributed to either operation.
+    Rpc { status: grpc.Status },
+    /// Other errors.
+    Other { message: str },
+}
+
+/// One non-aborted operation inside a multi-operation failure. Index 0 is the start.
+priv struct MultiOpCulprit {
+    index: u64,
+    op: temporal.api.errordetails.v1.MultiOperationExecutionFailure_OperationStatus,
+}
+
+priv fn grpc_code_from_i32(n: i32) -> grpc.Code {
+    if n < 0 || n > 16 { return .Unknown }
+    grpc.Code.from_u8(n.to_u8()) ?? .Unknown
+}
+
+priv fn detail_is_multi_op_aborted(op: temporal.api.errordetails.v1.MultiOperationExecutionFailure_OperationStatus) -> bool {
+    let i: u64 = 0
+    while i < op.details.len() {
+        let .Some(detail) = op.details.get_view(i) else { return false }
+        if detail.type_url.ends_with(MULTI_OPERATION_ABORTED_NAME) { return true }
+        i += 1
+    }
+    false
+}
+
+/// Their `decode_status_detail::<MultiOperationExecutionFailure>`.
+priv fn decode_multi_op_failure(status: grpc.Status) -> std.Option<temporal.api.errordetails.v1.MultiOperationExecutionFailure> {
+    let .Some(bytes) = first_status_detail_value(status) else { return .None }
+    let decoded: std.Result<temporal.api.errordetails.v1.MultiOperationExecutionFailure, proto.Error> = try {
+        temporal.api.errordetails.v1.MultiOperationExecutionFailure.decode(bytes.view_of(), proto.Options.standard())?
+    }
+    match decoded {
+        .Ok(failure) => .Some(failure),
+        .Err(_) => .None,
+    }
+}
+
+/// Their culprit scan: skip `Ok` and operations whose details end with the aborted type URL.
+priv fn find_multi_op_culprit(failure: temporal.api.errordetails.v1.MultiOperationExecutionFailure) -> std.Option<MultiOpCulprit> {
+    let i: u64 = 0
+    while i < failure.statuses.len() {
+        let .Some(op) = failure.statuses.get_cloned(i) else { return .None }
+        let code = op.code
+        let aborted = detail_is_multi_op_aborted(op)
+        if code != 0 && !aborted {
+            return .Some(MultiOpCulprit { index: i, op: op })
+        }
+        i += 1
+    }
+    .None
+}
+
+/// Their `operation_status_to_tonic`: re-encode the operation as a `google.rpc.Status` so the
+/// inner `from_status` can still read its details.
+priv fn operation_status_to_grpc(
+    move op: temporal.api.errordetails.v1.MultiOperationExecutionFailure_OperationStatus,
+) -> grpc.Status {
+    let code = grpc_code_from_i32(op.code)
+    let message = op.message.clone()
+    let rpc = google.rpc.Status {
+        code: op.code,
+        message: op.message,
+        details: op.details,
+    }
+    let raw = google.rpc.Status.encode(rpc)
+    let base = grpc.Status.new(code, message)
+    let attached: std.Result<grpc.Status, grpc.Status> = try {
+        grpc.Status.with_details_bin(move base, raw.view_of())?
+    }
+    match attached {
+        .Ok(st) => st,
+        .Err(_) => grpc.Status.new(code, message),
+    }
+}
+
+/// Their `WorkflowUpdateWithStartError::from_status`. Index 0 is the start operation; any other
+/// non-aborted failure is the update. No attributable operation stays `.Rpc` on the original status.
+pub fn WorkflowUpdateWithStartError.from_status(move status: grpc.Status) -> WorkflowUpdateWithStartError {
+    let .Some(failure) = decode_multi_op_failure(status) else {
+        return .Rpc { status: status }
+    }
+    let .Some(culprit) = find_multi_op_culprit(failure) else {
+        return .Rpc { status: status }
+    }
+    let index = culprit.index
+    let inner = operation_status_to_grpc(move culprit.op)
+    if index == 0 {
+        .Start { error: WorkflowStartError.from_status(move inner) }
+    } else {
+        .Update { error: WorkflowUpdateError.from_status(move inner) }
     }
 }
 
@@ -280,6 +415,18 @@ impl std.Show for WorkflowQueryError {
         match e {
             .NotFound { status } => s.push("Workflow not found"),
             .Rejected { status } => s.push("Query rejected: workflow status ${debug_option_status(status)}"),
+            .PayloadConversion { error } => s.push("Payload conversion error: ${std.text.show(error)}"),
+            .Rpc { status } => s.push("Server error: ${std.text.show(status)}"),
+            .Other { message } => s.push(message),
+        }
+    }
+}
+
+impl std.Show for WorkflowUpdateWithStartError {
+    fn show(e: WorkflowUpdateWithStartError, mut s: str) {
+        match e {
+            .Start { error } => s.push("Workflow start failed: ${std.text.show(error)}"),
+            .Update { error } => s.push("Workflow update failed: ${std.text.show(error)}"),
             .PayloadConversion { error } => s.push("Payload conversion error: ${std.text.show(error)}"),
             .Rpc { status } => s.push("Server error: ${std.text.show(status)}"),
             .Other { message } => s.push(message),
