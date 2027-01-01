@@ -179,119 +179,121 @@ fn qs_query_type_is(job: coresdk.workflow_activation.WorkflowActivationJob, move
 
 test "preserves_queries_buffered_during_same_run_eviction" {
     // Their `preserves_queries_buffered_during_same_run_eviction`, the nonzero-cache half:
-    // counts 1..3 × cache 1 and 10 × both fetch flags (12 of 36). Cache 0 does not ship a
-    // `RemoveFromCache` (the finished run is dropped). Shutdown-during-eviction needs an
-    // `ActivityTaskManager` in the provide and was not wired. Their channel sends the queries
-    // after the eviction is in lang's hands; the pump runs after the completion and before the
+    // counts 1..3 × cache 1 and 10 × both fetch flags (12 of 36). Re-checked 2027-01-01:
+    // cache 0 still drops a finished run (`max_cached > 0` is what retains it for the
+    // ending eviction), so those 6 cases stay unwired. Shutdown-during-eviction is also
+    // unwired: `Worker.initiate_shutdown` closes the slot dealer, and that is not proven
+    // to leave buffered queries deliverable. Their channel sends the queries after the
+    // eviction is in lang's hands; the pump runs after the completion and before the
     // eviction is acknowledged, while the mock still holds the run.
     provide { std.tasks.PoolTasks, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
-    let counts: [u64] = [1u64, 2u64, 3u64]
-    let caches: [u64] = [1u64, 10u64]
-    let fetches: [bool] = [false, true]
-    let ci: u64 = 0
-    while ci < counts.len() {
-    let query_count: u64 = counts[ci]
-    let ki: u64 = 0
-    while ki < caches.len() {
-    let cache_capacity: u64 = caches[ki]
-    let fi: u64 = 0
-    while fi < fetches.len() {
-    let first_needs_fetch: bool = fetches[fi]
-    let t = qs_completed_history()
-    let first = hist_to_poll_resp(t, "evicted", .ToTaskNum { n: 1u64 }).resp
-    let batches: std.Vec<ResponseType> = [.Raw { resp: first }]
-    let n: u64 = 0
-    while n < query_count {
-        let q = hist_to_poll_resp(t, "evicted", .AllHistory).resp
-        q.started_event_id = 0
-        q.query = .Some(qs_query("${n}"))
-        if first_needs_fetch && n == 0u64 {
-            q.history = .Some(temporal.api.history.v1.History { events: [] })
-        }
-        batches.push(.Raw { resp: q })
-        n += 1
-    }
-    let fetch_info = TestHistoryBuilder.full_history_info(t)
-    let fetch_reply = HistoryInfo.into_get_history_response(fetch_info)
-    let fetch_bytes = temporal.api.workflowservice.v1.GetWorkflowExecutionHistoryResponse.encode(fetch_reply)
-    let cfg = MockPollCfg.from_resp_batches("evicted", t, move batches)
-    cfg.num_expected_legacy_query_resps = query_count
-    cfg.enforce_correct_number_of_polls = true
-    let holder = build_mock_pollers(move cfg)
-    defer MocksHolder.release(move holder)
-    qs_set_cache(holder, cache_capacity)
-    if first_needs_fetch {
-        let _ = std.sync.Shared.with_mutex(holder.script, { mut s => {
-            temporalio.client.Script.override(mut s, "GetWorkflowExecutionHistory", [.Reply { proto: fetch_bytes }])
-        } })
-    }
-    provide {
-        Shutdown.Source(new_shutdown_state(), new_shutdown_wake()),
-        SlotDealer.Fixed(holder.counters.share()),
-        PollerCountObserver.None,
-        WorkflowTaskPollSource.MockPoll(holder.poll.share()),
-        WorkflowTaskPollBuffer.Permitted,
-        Workflows.Stub(holder.workflows.share(), WorkerClient.duplicate(holder.client), NamespaceCapabilities {}),
-        temporalio.client.GrpcCaller.Scripted(holder.script.share()),
-    } {
-        let task = Worker.poll_workflow_activation(holder.worker)?
-        let run_id = task.run_id.clone()
-        Worker.complete_workflow_activation(holder.worker, complete_workflow_completion(run_id.clone()))?
-        // Queries arrive while the completion's eviction is still outstanding.
-        let pumped = MocksHolder.pump_query_alongside(holder)
-        assert pumped == query_count
-        let eviction = Worker.poll_workflow_activation(holder.worker)?
-        if eviction.jobs[0].variant is .Some(.RemoveFromCache(_)) { () } else { assert false }
-        Worker.complete_workflow_activation(holder.worker, qs_empty(eviction.run_id.clone()))?
-        MocksHolder.release_run(holder, run_id.clone())
-        MocksHolder.sync(holder)
-
-        let replay = Worker.poll_workflow_activation(holder.worker)?
-        if replay.jobs[0].variant is .Some(.InitializeWorkflow(_)) { () } else { assert false }
-        Worker.complete_workflow_activation(holder.worker, complete_workflow_completion(replay.run_id.clone()))?
-        MocksHolder.sync(holder)
-
-        let seen: std.Vec<str> = []
-        let qi: u64 = 0
-        while qi < query_count {
-            let found: bool = false
-            let spins: u64 = 0
-            while spins < 3u64 && !found {
-                let next = Worker.poll_workflow_activation(holder.worker)?
-                assert next.run_id == run_id
-                if next.jobs[0].variant is .Some(.RemoveFromCache(_)) {
-                    Worker.complete_workflow_activation(holder.worker, qs_empty(next.run_id.clone()))?
-                    MocksHolder.release_run(holder, next.run_id.clone())
-                } else if next.jobs[0].variant is .Some(.InitializeWorkflow(_)) {
-                    Worker.complete_workflow_activation(holder.worker, complete_workflow_completion(next.run_id.clone()))?
-                } else if next.jobs[0].variant is .Some(.QueryWorkflow(q)) {
-                    let ty = q.query_type.clone()
-                    assert !seen.contains(ty)
-                    seen.push(ty.clone())
-                    if !first_needs_fetch {
-                        assert ty == "${qi}"
+        let counts: [u64] = [1u64, 2u64, 3u64]
+        let caches: [u64] = [1u64, 10u64]
+        let fetches: [bool] = [false, true]
+        let ci: u64 = 0
+        while ci < counts.len() {
+            let query_count: u64 = counts[ci]
+            let ki: u64 = 0
+            while ki < caches.len() {
+                let cache_capacity: u64 = caches[ki]
+                let fi: u64 = 0
+                while fi < fetches.len() {
+                    let first_needs_fetch: bool = fetches[fi]
+                    let t = qs_completed_history()
+                    let first = hist_to_poll_resp(t, "evicted", .ToTaskNum { n: 1u64 }).resp
+                    let batches: std.Vec<ResponseType> = [.Raw { resp: first }]
+                    let n: u64 = 0
+                    while n < query_count {
+                        let q = hist_to_poll_resp(t, "evicted", .AllHistory).resp
+                        q.started_event_id = 0
+                        q.query = .Some(qs_query("${n}"))
+                        if first_needs_fetch && n == 0u64 {
+                            q.history = .Some(temporal.api.history.v1.History { events: [] })
+                        }
+                        batches.push(.Raw { resp: q })
+                        n += 1
                     }
-                    Worker.complete_workflow_activation(holder.worker, qs_query_ok(next.run_id.clone(), LEGACY_QUERY_ID.clone()))?
-                    found = true
-                } else {
-                    assert false
+                    let fetch_info = TestHistoryBuilder.full_history_info(t)
+                    let fetch_reply = HistoryInfo.into_get_history_response(fetch_info)
+                    let fetch_bytes = temporal.api.workflowservice.v1.GetWorkflowExecutionHistoryResponse.encode(fetch_reply)
+                    let cfg = MockPollCfg.from_resp_batches("evicted", t, move batches)
+                    cfg.num_expected_legacy_query_resps = query_count
+                    cfg.enforce_correct_number_of_polls = true
+                    let holder = build_mock_pollers(move cfg)
+                    defer MocksHolder.release(move holder)
+                    qs_set_cache(holder, cache_capacity)
+                    if first_needs_fetch {
+                        let _ = std.sync.Shared.with_mutex(holder.script, { mut s => {
+                            temporalio.client.Script.override(mut s, "GetWorkflowExecutionHistory", [.Reply { proto: fetch_bytes }])
+                        } })
+                    }
+                    provide {
+                        Shutdown.Source(new_shutdown_state(), new_shutdown_wake()),
+                        SlotDealer.Fixed(holder.counters.share()),
+                        PollerCountObserver.None,
+                        WorkflowTaskPollSource.MockPoll(holder.poll.share()),
+                        WorkflowTaskPollBuffer.Permitted,
+                        Workflows.Stub(holder.workflows.share(), WorkerClient.duplicate(holder.client), NamespaceCapabilities {}),
+                        temporalio.client.GrpcCaller.Scripted(holder.script.share()),
+                    } {
+                        let task = Worker.poll_workflow_activation(holder.worker)?
+                        let run_id = task.run_id.clone()
+                        Worker.complete_workflow_activation(holder.worker, complete_workflow_completion(run_id.clone()))?
+                        // Queries arrive while the completion's eviction is still outstanding.
+                        let pumped = MocksHolder.pump_query_alongside(holder)
+                        assert pumped == query_count
+                        let eviction = Worker.poll_workflow_activation(holder.worker)?
+                        if eviction.jobs[0].variant is .Some(.RemoveFromCache(_)) { () } else { assert false }
+                        Worker.complete_workflow_activation(holder.worker, qs_empty(eviction.run_id.clone()))?
+                        MocksHolder.release_run(holder, run_id.clone())
+                        MocksHolder.sync(holder)
+
+                        let replay = Worker.poll_workflow_activation(holder.worker)?
+                        if replay.jobs[0].variant is .Some(.InitializeWorkflow(_)) { () } else { assert false }
+                        Worker.complete_workflow_activation(holder.worker, complete_workflow_completion(replay.run_id.clone()))?
+                        MocksHolder.sync(holder)
+
+                        let seen: std.Vec<str> = []
+                        let qi: u64 = 0
+                        while qi < query_count {
+                            let found: bool = false
+                            let spins: u64 = 0
+                            while spins < 3u64 && !found {
+                                let next = Worker.poll_workflow_activation(holder.worker)?
+                                assert next.run_id == run_id
+                                if next.jobs[0].variant is .Some(.RemoveFromCache(_)) {
+                                    Worker.complete_workflow_activation(holder.worker, qs_empty(next.run_id.clone()))?
+                                    MocksHolder.release_run(holder, next.run_id.clone())
+                                } else if next.jobs[0].variant is .Some(.InitializeWorkflow(_)) {
+                                    Worker.complete_workflow_activation(holder.worker, complete_workflow_completion(next.run_id.clone()))?
+                                } else if next.jobs[0].variant is .Some(.QueryWorkflow(q)) {
+                                    let ty = q.query_type.clone()
+                                    assert !seen.contains(ty)
+                                    seen.push(ty.clone())
+                                    if !first_needs_fetch {
+                                        assert ty == "${qi}"
+                                    }
+                                    Worker.complete_workflow_activation(holder.worker, qs_query_ok(next.run_id.clone(), LEGACY_QUERY_ID.clone()))?
+                                    found = true
+                                } else {
+                                    assert false
+                                }
+                                MocksHolder.sync(holder)
+                                spins += 1
+                            }
+                            assert found
+                            qi += 1
+                        }
+                        let done = MocksHolder.finish(holder)
+                        assert done.ok
+                    }
+                    fi += 1
                 }
-                MocksHolder.sync(holder)
-                spins += 1
+                ki += 1
             }
-            assert found
-            qi += 1
+            ci += 1
         }
-        let done = MocksHolder.finish(holder)
-        assert done.ok
-    }
-    fi += 1
-    }
-    ki += 1
-    }
-    ci += 1
-    }
-    assert ci == 3u64
+        assert ci == 3u64
     }
 }
 

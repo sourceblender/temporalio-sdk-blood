@@ -59,6 +59,10 @@ follow theirs; see AGENTS.md.
 
 ## Divergence log
 
+- 2027-01-01 — **`preserves_queries` cache 0 and shutdown stay unwired.** Cache 0 still
+  drops a finished run (no `RemoveFromCache`). Shutdown-during-eviction would call
+  `Worker.initiate_shutdown`, which closes the slot dealer before the buffered queries
+  are delivered; that interaction is not proven.
 - 2027-01-01 — **`a_cached_run` was not narrowed.** Their `failed_completion` answers a
   legacy query on `Nondeterminism` / `Fatal`; the test's zero query RPCs are a different
   path (heartbeat, then a history the cache cannot apply, then a non-query NDE). The
@@ -5014,7 +5018,7 @@ was missing when the ledger was written.
 | `core_tests/queries.rs::legacy_query_after_complete` | ✓ **LANDED** (`feat/mock-streaming`, `full_history = true`) — `core_tests_query_stream.blood`. The `full_history = false` value was not re-run this pass |
 | `core_tests/queries.rs::build_id_set_properly_on_query_on_first_task` | `deployment_version_for_current_task` is hard-coded `.None` in `workflow_machines.blood` — the port never fills it |
 | `core_tests/queries.rs::queries_arent_lost_in_buffer_void` | ✓ **LANDED** (`feat/mock-streaming`, `buffered_because_cache = false`) — the pump takes the two legacy queries while WFT 1 is outstanding. The cache-full value is still blocked: the cache-slot buffer holds one task per run, and the pump will not skip a non-query head |
-| `core_tests/query_eviction.rs::preserves_queries_buffered_during_same_run_eviction` | ✓ **LANDED partial** (`feat/mock-streaming`) — 12 of 36: counts 1–3 × cache 1 and 10 × both fetch flags. Cache 0 does not ship `RemoveFromCache` (zero-cache drop). The shutdown-during-eviction flag was not wired (the provide would need `ActivityTaskManager`) |
+| `core_tests/query_eviction.rs::preserves_queries_buffered_during_same_run_eviction` | ✓ **LANDED partial** — 12 of 36 still (counts 1–3 × cache 1 and 10 × both fetch flags). Re-checked `feat/gap-fixes-6`: cache 0 still drops a finished run without `RemoveFromCache` (`workflows.blood` retains a finished run only when `max_cached > 0`). Their cache-0 cases expect that eviction, so they stay unwired. Shutdown-during-eviction: `ActivityTaskManager` exists, but `Worker.initiate_shutdown` always `needs` it and closes the slot dealer before buffered queries are delivered — not proven safe, not wired |
 | `core_tests/activity_tasks.rs::worker_shutdown_awaits_activity_completion_flushing_result`, `activities_must_be_flushed_to_server_on_shutdown` | ✓ **LANDED** (`feat/gap-fixes-4`) — `gap_hung_rpc_tests.blood`. `GrpcCaller.Parked` holds one RPC until release (one sleeper, no racing recv). Shutdown waits on `completions_in_flight` and a checked-out heartbeat manager. Grace cancellation is still deferred, so both grace values pin the flush-wait |
 | `core_tests/activity_tasks.rs::graceful_shutdown` | `graceful_shutdown_period` is on `WorkerConfig` but the outstanding activities are NOT cancelled on shutdown (`activities.blood` lists it) |
 | `core_tests/activity_tasks.rs::retryable_net_error_exhaustion_is_nonfatal` | the port's retryable `Internal` on an activity completion is retried by the CLIENT's retry layer; the leg needs the exhaustion (no retries left) to be non-fatal |
