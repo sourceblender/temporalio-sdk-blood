@@ -758,3 +758,77 @@ test "persistent_poll_error_warning_uses_exponential_backoff_and_resets" {
     PersistentPollErrorWarningState.reset(mut state)
     assert PersistentPollErrorWarningState.record_error(mut state, t0 + minute * 45) is .None
 }
+
+// ---------------------------------------------------------------------------------------------
+// Shutdown must not drop a parked buffer recv (2026-12-31).
+// Their `select!` cancels a wait without consuming. Racing `Channel.recv` fails the loser with
+// `ChannelClosed` and the next wait never sees the task. Closing the sink — what the poller does
+// after `ShutdownWorker` — must still deliver a task that was queued while the recv was parked,
+// and an empty park must return promptly rather than wait out a long poll.
+// ---------------------------------------------------------------------------------------------
+
+fn pt_release_wft_buffer(move buffer: std.sync.Shared<std.sync.Mutex<WftBufferState>>, move sink: std.sync.Sink<std.Result<PermittedWft, grpc.Status>>) -> () {
+    std.sync.Sink.release(move sink)
+    std.sync.Shared.release_mutex_with(move buffer) { move s => std.sync.Channel.release(move s.channel) }
+}
+
+test "parked buffer poll keeps a task when shutdown closes the sink" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Fixed } {
+        let ch = std.sync.Channel.unbounded<std.Result<PermittedWft, grpc.Status>>()
+        let sink = std.sync.Channel.sink(ch)
+        let buffer = std.sync.Shared.new_mutex(WftBufferState { channel: ch })
+        let started = new_started_cell()
+        provide {
+            Shutdown.Source(new_shutdown_state(), new_shutdown_wake()),
+            WorkflowTaskPollBuffer.Live(buffer.share(), started),
+        } {
+            scope {
+                let waiter = fork { WorkflowTaskPollBuffer.poll() }
+                // The recv is parked. A task arrives, then shutdown closes the sink — the effect
+                // of the poller exiting after `ShutdownWorker`. The task must come back, not be
+                // dropped with the close.
+                pt_sleep_ms(40u64)
+                let sent = std.sync.Sink.send(sink, .Err(grpc.Status.internal("wft-2")))
+                assert sent is .Ok(_)
+                std.sync.Sink.close(sink)
+                let started_ns: i64 = std.time.wall_ns()
+                let got = std.tasks.Task.join_ok(move waiter)
+                let elapsed_ms: i64 = (std.time.wall_ns() - started_ns) / 1_000_000i64
+                assert got is .Some(.Err(_))
+                if got is .Some(.Err(status)) {
+                    assert status.message == "wft-2"
+                }
+                // Well under a long-poll timeout. A hung recv would not reach this assert.
+                assert elapsed_ms < 2_000i64
+                let after = WorkflowTaskPollBuffer.poll()
+                assert after is .None
+            }
+        }
+        pt_release_wft_buffer(move buffer, sink)
+    }
+}
+
+test "parked empty buffer poll returns promptly when the sink closes" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Fixed } {
+        let ch = std.sync.Channel.unbounded<std.Result<PermittedWft, grpc.Status>>()
+        let sink = std.sync.Channel.sink(ch)
+        let buffer = std.sync.Shared.new_mutex(WftBufferState { channel: ch })
+        let started = new_started_cell()
+        provide {
+            Shutdown.Source(new_shutdown_state(), new_shutdown_wake()),
+            WorkflowTaskPollBuffer.Live(buffer.share(), started),
+        } {
+            scope {
+                let waiter = fork { WorkflowTaskPollBuffer.poll() }
+                pt_sleep_ms(40u64)
+                let started_ns: i64 = std.time.wall_ns()
+                std.sync.Sink.close(sink)
+                let got = std.tasks.Task.join_ok(move waiter)
+                let elapsed_ms: i64 = (std.time.wall_ns() - started_ns) / 1_000_000i64
+                assert got is .None
+                assert elapsed_ms < 2_000i64
+            }
+        }
+        pt_release_wft_buffer(move buffer, sink)
+    }
+}
