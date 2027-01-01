@@ -1,0 +1,225 @@
+namespace temporalio.core
+
+// One live leg: a paused schedule, triggered, is executed by a mini worker.
+//
+// Temporal schedules are server-side. `Trigger` asks the server to start the action's workflow
+// on the action's task queue. There is no worker-side schedule executor — a normal workflow
+// poller runs the fired workflow. This is the named-blocked "worker execution of a fired
+// schedule" item in the schedules ledger.
+//
+// The server appends `-{nominal time}` to the action's workflow id unless the schedule policy
+// sets `keep_original_workflow_id` (their default does not). The fired id is that prefixed id.
+//
+// Enabled with `TEMPORAL_LIVE=1`. Unique ids. No sleeps: describe retries until the server
+// records the action, then the worker poll waits for the task the server already scheduled.
+
+/// Their default schedule id is the configured id plus `-{nominal time}` unless
+/// `keep_original_workflow_id` is set.
+priv fn sched_fired_id(actual: str, configured: str) -> bool {
+    actual == configured || actual.starts_with("${configured}-")
+}
+
+test "live: a triggered paused schedule is executed by a mini worker" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, tls.Disabled } {
+        if !live_enabled() {
+            std.test.skip("set TEMPORAL_LIVE=1 with `temporal server start-dev` running on 127.0.0.1:7233")
+        }
+
+        let options = temporalio.client.ConnectionOptions.new(live_address())
+        let options = temporalio.client.ConnectionOptions.set_client_name(move options, "temporal-blood-sched-worker")
+        let options = temporalio.client.ConnectionOptions.with_compression(move options, .None)
+        let options = temporalio.client.ConnectionOptions.set_identity(move options, "blood-sched-worker")
+        let pool_config: temporalio.client.Connection = temporalio.client.Connection.from_options(options.clone())
+
+        provide {
+            temporalio.client.ChannelPool.Live(pool_config),
+            temporalio.client.GrpcCaller.Network,
+            std.sys.Clock.Live,
+            std.sys.Random.Live,
+        } {
+            let conn: temporalio.client.Connection = temporalio.client.Connection.connect(move options)?
+            let client = temporalio.client.Client.new(
+                conn.clone(),
+                temporalio.client.ClientOptions.new("default"),
+            )
+            let schedule_id: str = "blood-sched-fire-${temporalio.client.new_uuid_v4()}"
+            let workflow_id: str = "blood-sched-fire-wf-${temporalio.client.new_uuid_v4()}"
+            let task_queue: str = "blood-sched-fire-tq-${temporalio.client.new_uuid_v4()}"
+            let opts = temporalio.client.CreateScheduleOptions.new(
+                temporalio.client.ScheduleAction.start_workflow(
+                    temporalio.client.UntypedWorkflow.new("ScheduleFiredWorkflow"),
+                    temporalio.common.RawValue.from_json("fired"),
+                    task_queue.clone(),
+                    workflow_id.clone(),
+                ),
+                temporalio.client.ScheduleSpec.from_interval(std.time.seconds(3600)),
+            )
+            opts.paused = true
+            opts.note = "blood-live-worker-fired"
+            let handle = temporalio.client.Client.create_schedule_handle(client, schedule_id.clone(), move opts)?
+            temporalio.client.ScheduleHandle.trigger(
+                handle,
+                .AllowAll,
+                temporalio.client.TriggerScheduleOptions.default(),
+            )?
+
+            // The server records the action when it starts the workflow. Retry until that
+            // lands so a missing fire fails here, not inside a 60s poll.
+            let started_ns: i64 = std.time.wall_ns()
+            let action_count: i64 = 0
+            let fired_workflow_id: str = ""
+            let fired_run_id: str = ""
+            // A just-started action is a running workflow, not a recent (finished) one.
+            // The server's workflow id is `configured` or `configured-{nominal time}`.
+            while (std.time.wall_ns() - started_ns) < 10_000_000_000i64 && fired_run_id == "" {
+                let desc = temporalio.client.ScheduleHandle.describe(
+                    handle,
+                    temporalio.client.RpcOptions.default(),
+                )?
+                action_count = temporalio.client.ScheduleDescription.action_count(desc)
+                let running = temporalio.client.ScheduleDescription.running_actions(desc)
+                let i: u64 = 0
+                while i < running.len() {
+                    if sched_fired_id(running[i].workflow_id, workflow_id) && running[i].run_id != "" {
+                        fired_workflow_id = running[i].workflow_id.clone()
+                        fired_run_id = running[i].run_id.clone()
+                    }
+                    i += 1
+                }
+                let recent = temporalio.client.ScheduleDescription.recent_actions(desc)?
+                let j: u64 = 0
+                while j < recent.len() {
+                    if sched_fired_id(recent[j].workflow_id, workflow_id) && recent[j].run_id != "" {
+                        fired_workflow_id = recent[j].workflow_id.clone()
+                        fired_run_id = recent[j].run_id.clone()
+                    }
+                    j += 1
+                }
+            }
+            let _ = dbg("sched-fire: action_count=${action_count} workflow_id=${fired_workflow_id} run_id=${fired_run_id} after ${(std.time.wall_ns() - started_ns) / 1_000_000i64} ms")
+            assert action_count >= 1
+            assert fired_workflow_id != ""
+            assert fired_run_id != ""
+
+            // Mini worker — the hello-world wiring, completing the fired workflow on the first WFT.
+            let worker_config = WorkerConfig.new("default", task_queue.clone())
+            let worker = Worker.new(worker_config, conn.clone())
+            let ns_info = Worker.validate(worker)?
+            let capabilities = NamespaceCapabilities.from_namespace_info(ns_info)
+            let poller_behavior = Worker.workflow_poller_behavior(worker)
+            let worker = Worker.with_capabilities(move worker, capabilities)
+            let instance_key: str = Worker.worker_instance_key(worker)
+            let wft_client = WorkerClient.new(conn.clone(), "default", instance_key.clone())
+            let act_client = WorkerClient.new(conn.clone(), "default", instance_key.clone())
+            let wf_client = WorkerClient.new(conn.clone(), "default", instance_key.clone())
+            let mgr_client = WorkerClient.new(conn.clone(), "default", instance_key.clone())
+
+            let counters = std.sync.Shared.new_mutex(dealer_counters(2u64, 2u64))
+            defer std.sync.Shared.release_mutex(move counters)
+            let scaler = std.sync.Shared.new_mutex(
+                new_poll_scaler_state(poller_behavior, capabilities.poller_autoscaling),
+            )
+            defer std.sync.Shared.release_mutex(move scaler)
+            let workflows = new_workflows_state("default", 100u64)
+            defer std.sync.Shared.release_mutex(move workflows)
+            let activities = new_activity_task_manager_state()
+            defer std.sync.Shared.release_mutex(move activities)
+            let act_stream = new_activity_task_poller()
+
+            let wft_ch = std.sync.Channel.unbounded<std.Result<PermittedWft, grpc.Status>>()
+            let wft_sink = std.sync.Channel.sink(wft_ch)
+            defer std.sync.Sink.release(move wft_sink)
+            let wft_buffer = std.sync.Shared.new_mutex(WftBufferState { channel: wft_ch })
+            defer live_free_wft_buffer(move wft_buffer)
+            let wft_started = new_started_cell()
+            let act_ch = std.sync.Channel.unbounded<std.Result<PermittedAct, grpc.Status>>()
+            let act_sink = std.sync.Channel.sink(act_ch)
+            defer std.sync.Sink.release(move act_sink)
+            let act_buffer = std.sync.Shared.new_mutex(ActBufferState { channel: act_ch })
+            defer live_free_act_buffer(move act_buffer)
+            let act_started = new_started_cell()
+
+            let run_id: str = ""
+            provide {
+                Shutdown.Source(new_shutdown_state(), new_shutdown_wake()),
+                SlotDealer.Fixed(counters.share()),
+                PollerCountObserver.None,
+                PollScaler.Fixed(scaler.share()),
+                WorkflowTaskPollSource.Network(wft_client, PollSourceConfig.new(task_queue.clone())),
+                WorkflowTaskPollBuffer.Live(wft_buffer.share(), wft_started),
+                ActivityTaskPollSource.Network(act_client, PollSourceConfig.new(task_queue.clone())),
+                ActivityTaskPollBuffer.Live(act_buffer.share(), act_started),
+                Workflows.Stub(workflows.share(), wf_client, capabilities),
+                ActivityTaskManager.Live(activities.share(), act_stream, mgr_client),
+            } {
+                scope {
+                    let pollers = fork { run_pollers(wft_sink, act_sink, capabilities.graceful_poll_shutdown) }
+                    defer live_stop_pollers(move pollers)
+
+                    let activation = Worker.poll_workflow_activation(worker)?
+                    run_id = activation.run_id.clone()
+                    assert activation.run_id == fired_run_id
+                    assert activation.jobs.len() == 1u64
+                    if activation.jobs[0].variant is .Some(.InitializeWorkflow(job)) {
+                        assert job.workflow_id == fired_workflow_id
+                        assert sched_fired_id(job.workflow_id, workflow_id)
+                        assert job.workflow_type == "ScheduleFiredWorkflow"
+                        assert job.arguments.len() == 1u64
+                        let arg = temporalio.common.from_json_payload<str>(job.arguments[0])?
+                        assert arg == "fired"
+                    } else {
+                        assert false
+                    }
+                    let complete = coresdk.workflow_commands.WorkflowCommand {
+                        variant: .Some(.CompleteWorkflowExecution(
+                            coresdk.workflow_commands.CompleteWorkflowExecution {
+                                result: .Some(temporalio.common.to_json_payload("fired")),
+                            },
+                        )),
+                    }
+                    let completion = coresdk.workflow_completion.WorkflowActivationCompletion {
+                        run_id: run_id.clone(),
+                        status: .Some(.Successful(coresdk.workflow_completion.Success {
+                            commands: [complete],
+                            used_internal_flags: [],
+                            versioning_behavior: .Unspecified,
+                        })),
+                    }
+                    Worker.complete_workflow_activation(worker, move completion)?
+                    Worker.shutdown(worker)
+                }
+            }
+
+            let wh = temporalio.client.WorkflowHandle.new(
+                client,
+                temporalio.client.WorkflowExecutionInfo.new(
+                    "default",
+                    fired_workflow_id.clone(),
+                    .Some(run_id.clone()),
+                    .None,
+                ),
+            )
+            let hist_started: i64 = std.time.wall_ns()
+            let completed: bool = false
+            let events: std.Vec<temporal.api.history.v1.HistoryEvent> = []
+            while (std.time.wall_ns() - hist_started) < 10_000_000_000i64 && !completed {
+                events = temporalio.client.WorkflowHandle.fetch_history_for_run(
+                    wh,
+                    run_id,
+                    temporalio.client.WorkflowFetchHistoryOptions.default(),
+                )?
+                completed = live_has_event(events, .WorkflowExecutionCompleted)
+            }
+            let _ = dbg("sched-fire: history = ${live_event_summary(events)}")
+            assert completed
+            assert live_has_event(events, .WorkflowExecutionStarted)
+            assert live_count(events, .WorkflowTaskCompleted) == 1u64
+
+            temporalio.client.ScheduleHandle.delete(
+                handle,
+                temporalio.client.DeleteScheduleOptions.default(),
+            )?
+            let _ = dbg("sched-fire: worker completed ${workflow_id} run ${run_id}; schedule ${schedule_id} deleted")
+        }
+    }
+}

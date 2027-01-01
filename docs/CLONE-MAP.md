@@ -3570,10 +3570,10 @@ list contained the id, deleted. No sleep, no worker.
 
 ### What stays blocked
 
-- **Worker execution of a fired schedule.** `crates/sdk-core/tests/integ_tests/schedule_tests.rs`
-  (`create_schedule_with_calendar_spec`, `create_schedule_with_trigger_immediately`,
-  `get_schedule_handle_for_existing_schedule`, `list_schedules`, `create_schedule_with_workflow_input`,
-  and any leg that waits for the schedule to start a workflow on a worker). Named follow-up.
+- **Worker execution of a fired schedule.** Closed 2027-01-01 — see "Schedule fired by a
+  mini worker" below. The other `schedule_tests.rs` integ legs (`create_schedule_with_calendar_spec`,
+  `get_schedule_handle_for_existing_schedule`, `list_schedules`, `create_schedule_with_workflow_input`)
+  are still not ported; they do not need a worker.
 - **External payload store / retrieve** (`store_external_payloads`, `retrieve_external_payloads`).
   The two `experimental` tests above, and the `ExternalStorage(NotConfigured)` arm of
   `schedule_describe_leaves_argument_references_to_args`.
@@ -4425,3 +4425,32 @@ Extra pins, not in their `mod tests`: `worker_heartbeat_cadence_follows_the_inte
 - 2027-01-01 — **No in-memory heartbeat metrics.** Slot info, poller info, sticky-cache counters, cpu/mem, plugins, and drivers stay unset. `environment` is a one-shot presence flag cleared on the first successful send (their success callback), not `environment::detect()`.
 - 2027-01-01 — **Host name and process id are caller-supplied.** No `gethostname` in std. The slot carries the snapshot the payload copies. Grouping key lives on the shared loop, not on `Connection` (their `worker_grouping_key()`).
 - 2027-01-01 — **`RecordWorkerHeartbeat` is RPC 28 of 123.** The surface pins moved from 27/96 missing to 28/95 missing.
+
+## Schedule fired by a mini worker (2027-01-01, `packages/core`, branch `feat/worker-heartbeat`)
+
+Closes the schedules-ledger item "worker execution of a fired schedule".
+
+Verified against the dev server, not guessed: a schedule action is started by the **server**.
+`ScheduleHandle.trigger` on a paused schedule records `action_count >= 1` and a running
+workflow within tens of milliseconds. There is no worker-side schedule executor. The
+remaining work is an ordinary workflow poll on the action's task queue.
+
+`packages/core/schedule_worker_live_tests.blood` — `live: a triggered paused schedule is
+executed by a mini worker`. Unique ids, no sleeps. Describe retries until the server lists
+the fired run, the hello-world mini worker completes that WFT with
+`CompleteWorkflowExecution`, history is
+`WorkflowExecutionStarted, WorkflowTaskScheduled, WorkflowTaskStarted, WorkflowTaskCompleted, WorkflowExecutionCompleted`,
+then the schedule is deleted.
+
+Live, `TEMPORAL_LIVE=1`, 127.0.0.1:7233, twice:
+`blood-sched-fire-4907bd6a-083c-48a6-a6e1-738129c33a6f` and
+`blood-sched-fire-088412c8-40c6-4e29-a741-4c61cc3e0780`. Offline the leg skips.
+
+- 2027-01-01 — **The server appends `-{nominal time}` to the action's workflow id.** Their
+  default does not set `keep_original_workflow_id`. The fired id is
+  `configured-{rfc3339}`, not the configured id. The test matches that prefix. Not a missing
+  executor.
+- 2027-01-01 — **Still not ported from `schedule_tests.rs`:** the calendar / list / input integ
+  legs. They do not need a worker. External payload store, interceptor hook counts, `XorCodec`,
+  `MultiArgs2`, typed search attributes, and conflict-token retry stay as the schedules ledger
+  left them.
