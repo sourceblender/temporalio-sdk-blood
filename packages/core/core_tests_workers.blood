@@ -47,6 +47,22 @@ fn wk_sleep_ms(ms: u64) -> () needs { std.tasks.Tasks } {
     }
 }
 
+/// Complete every run in `run_ids` with an empty completion. Returns false if one of the
+/// completions was rejected (the caller asserts on it — the helper cannot fail inside a
+/// `scope` that owns a linear `Task`).
+fn wk_complete_runs(w: Worker, run_ids: std.Vec<str>) -> bool needs { Workflows } {
+    let ok: bool = true
+    let i: u64 = 0u64
+    while i < run_ids.len() {
+        let done: std.Result<(), CompleteWfError> = try {
+            Worker.complete_workflow_activation(w, wk_empty_completion(run_ids[i].clone()))?
+        }
+        if done is .Err(_) { ok = false }
+        i += 1u64
+    }
+    ok
+}
+
 // ---------------------------------------------------------------------------------------------
 // `workers.rs` — the worker-shutdown family
 // ---------------------------------------------------------------------------------------------
@@ -249,6 +265,260 @@ test "shutdown_waits_for_eviction_completion" {
             Worker.complete_workflow_activation(holder.worker, wk_empty_completion(res2.run_id.clone()))?
             Worker.shutdown(holder.worker)
             assert Worker.cached_workflows(holder.worker) == 0u64
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// `workflow_tasks.rs` — the `poller_wont_*` family
+// ---------------------------------------------------------------------------------------------
+
+/// Their `hist_to_poll_resp(&canned_histories::single_timer(&format!("{i}")), format!("wf-{i}"), 1.into())`
+/// — one history per run, each with a single task.
+fn wk_single_timer_run(move run_id: str) -> TestHistoryBuilder {
+    let t = canned_single_timer("1")
+    let t2 = TestHistoryBuilder { original_run_id: run_id, ..t }
+    t2
+}
+
+/// Their `mock.worker_cfg(|wc| wc.max_cached_workflows = N)` — the holder builds the worker with
+/// the zero-cache config, so the capacity is set on the `Workflows` state the test provides.
+fn wk_set_cache(move h: MocksHolder, max_cached_workflows: u64) -> MocksHolder {
+    let _ = std.sync.Shared.with_mutex(h.workflows, { mut s => {
+        s.max_cached_workflows = max_cached_workflows
+    } })
+    h
+}
+
+/// Their `mock.worker_cfg(|w| w.max_outstanding_workflow_tasks = Some(10))` — the number of
+/// workflow-task slots the worker hands out. The harness's slot dealer is fixed-size, so the
+/// slot count is set on the dealer's counters.
+fn wk_set_wft_slots(move h: MocksHolder, slots: u64) -> MocksHolder {
+    let _ = std.sync.Shared.with_mutex(h.counters, { mut c => {
+        c.wft.size = slots
+    } })
+    h
+}
+
+test "poller_wont_run_ahead_of_task_slots" {
+    // Their `poller_wont_run_ahead_of_task_slots`: the poller must not take more workflow tasks
+    // than the worker's task slots allow. "We shouldn't have got more than the 10 tasks from the
+    // poller — verifying that the concurrent polling is not exceeding the task limit."
+    //
+    // Adaptation: their `join!(hung_poll, ender)` becomes Blood's structured `scope` + `fork` —
+    // the hung poll is a forked task and the shutdown runs in the enclosing task. The
+    // observable (the eleventh poll blocks on the slot limit and ends in `PollError::ShutDown`,
+    // and the mock handed out exactly ten tasks) is the same.
+    provide { std.tasks.PoolTasks, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        // Their fifty histories, each with one workflow task.
+        let hists: std.Vec<FakeWfResponses> = []
+        let i: u64 = 0u64
+        while i < 50u64 {
+            hists.push(FakeWfResponses {
+                wf_id: "wf-${i}",
+                hist: wk_single_timer_run("run-${i}"),
+                response_batches: [.ToTaskNum { n: 1u64 }],
+            })
+            i += 1u64
+        }
+        let holder = build_multihist_mock_sg(hists, false, 0u64)
+        let holder = wk_set_cache(move holder, 10u64)
+        let holder = wk_set_wft_slots(holder, 10u64)
+        defer MocksHolder.release(move holder)
+        provide {
+            Shutdown.Source(new_shutdown_state(), new_shutdown_wake()),
+            SlotDealer.Fixed(holder.counters.share()),
+            PollerCountObserver.None,
+            WorkflowTaskPollSource.MockPoll(holder.poll.share()),
+            WorkflowTaskPollBuffer.Permitted,
+            Workflows.Stub(holder.workflows.share(), WorkerClient.duplicate(holder.client), NamespaceCapabilities {}),
+            ActivityTaskPollSource.Manual(std.sync.Shared.new_mutex(ManualPoller { steps: [.Dead {}] })),
+            ActivityTaskPollBuffer.Permitted,
+            ActivityTaskManager.Live(new_activity_task_manager_state(), new_activity_task_poller(), WorkerClient.duplicate(holder.client)),
+            temporalio.client.GrpcCaller.Scripted(holder.script.share()),
+        } {
+            // "Should be able to get up to 10 tasks".
+            let run_ids: std.Vec<str> = []
+            let n: u64 = 0u64
+            while n < 10u64 {
+                let act = Worker.poll_workflow_activation(holder.worker)?
+                assert act.jobs.len() == 1u64
+                run_ids.push(act.run_id.clone())
+                n += 1u64
+            }
+            assert Worker.outstanding_workflow_tasks(holder.worker) == 10u64
+            assert Worker.available_wft_permits(holder.worker) == 0u64
+
+            // "This one should hang until we complete some tasks since we're at the limit" — the
+            // slot dealer has no free slot, so the poll parks until the shutdown releases it.
+            scope {
+                let hung = fork {
+                    let r: std.Result<coresdk.workflow_activation.WorkflowActivation, PollError> = try {
+                        Worker.poll_workflow_activation(holder.worker)?
+                    }
+                    r
+                }
+                // Give the hung poll time to reach the slot limit.
+                wk_sleep_ms(100u64)
+                assert !std.tasks.Task.is_finished(hung)
+                // "initiate shutdown, then complete open tasks".
+                Worker.initiate_shutdown(holder.worker)
+                assert wk_complete_runs(holder.worker, run_ids)
+                MocksHolder.sync(holder)
+                // "This should end up getting shut down after the other routine finishes tasks".
+                let out = std.tasks.Task.join_ok(move hung)
+                if out is .Err(e) {
+                    assert e is .ShutDown
+                } else {
+                    assert false
+                }
+            }
+            // "We shouldn't have got more than the 10 tasks from the poller".
+            assert MocksHolder.polls(holder) == 10u64
+        }
+    }
+}
+
+test "poller_wont_poll_until_lang_polls" {
+    // Their `poller_wont_poll_until_lang_polls`: the pollers do not poll the server until lang
+    // first asks for work. "Nothing should've appeared here or we did poll."
+    //
+    // Adaptation: their `tokio::time::sleep(100ms)` + `drain_pollers_and_shutdown` becomes the
+    // live poll buffer's `did_start` handshake: the forked poller waits for the buffer to be
+    // started (which only `WorkflowTaskPollBuffer.poll()` does), so the source is never polled
+    // before lang asks.
+    provide { std.tasks.PoolTasks, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let counters = std.sync.Shared.new_mutex(dealer_counters(10u64, 10u64))
+        defer std.sync.Shared.release_mutex(move counters)
+        let manual = std.sync.Shared.new_mutex(ManualPoller { steps: [.Dead {}] })
+        defer std.sync.Shared.release_mutex(move manual)
+        let scaler = std.sync.Shared.new_mutex(new_poll_scaler_state(.SimpleMaximum { maximum: 1u64 }, false))
+        defer std.sync.Shared.release_mutex(move scaler)
+        let ch = std.sync.Channel.unbounded<std.Result<PermittedWft, grpc.Status>>()
+        let sink = std.sync.Channel.sink(ch)
+        let buffer = std.sync.Shared.new_mutex(WftBufferState { channel: ch })
+        let started = new_started_cell()
+        provide {
+            Shutdown.Source(new_shutdown_state(), new_shutdown_wake()),
+            SlotDealer.Fixed(counters.share()),
+            PollerCountObserver.None,
+            PollScaler.Fixed(scaler.share()),
+            WorkflowTaskPollSource.Manual(manual.share()),
+            WorkflowTaskPollBuffer.Live(buffer.share(), started),
+        } {
+            scope {
+                let poller = fork { run_workflow_task_poller(sink, true) }
+                // Their `tokio::time::sleep(Duration::from_millis(100))`.
+                wk_sleep_ms(100u64)
+                // "Nothing should've appeared here or we did poll".
+                assert std.sync.Shared.with_mutex(manual, { m => { m.calls } }) == 0u64
+                // Their `worker.drain_pollers_and_shutdown()`.
+                Shutdown.trigger()
+                std.tasks.Task.join_ok(move poller)
+            }
+            // The poller never polled: lang never asked for work.
+            assert std.sync.Shared.with_mutex(manual, { m => { m.calls } }) == 0u64
+        }
+        std.sync.Sink.release(move sink)
+        std.sync.Shared.release_mutex_with(move buffer) { move s => std.sync.Channel.release(move s.channel) }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// `workers.rs` — the `ShutdownWorker` RPC
+// ---------------------------------------------------------------------------------------------
+
+/// A scripted call layer with the `ShutdownWorker` RPC answered as `api_success` says.
+///
+/// Their `worker_shutdown_api` needs a mock client whose `shutdown_worker` expectation is
+/// spelled out ("we want to specify the expected number of calls for shutdown_worker"), which
+/// the mockall client cannot express. Here the scripted call layer plays that role: the step
+/// list is the expectation, and `Script.calls` counts the calls.
+///
+/// The script is the test's own (not the mock holder's) so the `ShutdownWorker` step can be
+/// installed; the mock holder keeps its own script for the completion bookkeeping.
+fn wk_shutdown_script(api_success: bool) -> std.sync.Shared<std.sync.Mutex<temporalio.client.Script>> {
+    let completed = temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedResponse.encode(
+        temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedResponse {},
+    )
+    let shutdown = temporal.api.workflowservice.v1.ShutdownWorkerResponse.encode(
+        temporal.api.workflowservice.v1.ShutdownWorkerResponse {},
+    )
+    let shutdown_step: std.Vec<temporalio.client.ScriptStep> = if api_success {
+        [.Reply { proto: shutdown }]
+    } else {
+        // "worker.shutdown() should succeed even if shutdown_worker fails".
+        [.Fail { status: grpc.Status.unavailable("fake shutdown error"), kind: .Plain }]
+    }
+    std.sync.Shared.new_mutex(
+        temporalio.client.Script.empty()
+            .with("RespondWorkflowTaskCompleted", [.Reply { proto: completed }])
+            .with("ShutdownWorker", move shutdown_step),
+    )
+}
+
+test "worker_shutdown_api" {
+    // Their `worker_shutdown_api`: the worker's shutdown sends the `ShutdownWorker` RPC once,
+    // and the shutdown succeeds whether that RPC succeeds or fails.
+    //
+    // Their three `rstest` cases are `(use_cache, api_success)`: `ok(true, true)`,
+    // `best_effort(true, false)`, `not_sticky(false, true)`. The `use_cache` axis turns the
+    // run cache on — the port supports it non-sticky (the sticky poller is L0-c, and their
+    // sticky queue is not observable through this leg either).
+    //
+    // Adaptation: their `tokio::join!(worker.shutdown(), async { complete … drain })` becomes
+    // sequential steps — the completion first (it is what lets the shutdown finish), then the
+    // shutdown.
+    provide { std.tasks.PoolTasks, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        // (use_cache, api_success) — their three cases.
+        let cases: std.Vec<(bool, bool)> = [
+            // #[case::ok(true, true)]
+            (true, true),
+            // #[case::best_effort(true, false)]
+            (true, false),
+            // #[case::not_sticky(false, true)]
+            (false, true),
+        ]
+        for case in cases {
+            let (use_cache, api_success) = case
+            let holder = build_fake_worker("fakeid", canned_single_timer("1"), [.ToTaskNum { n: 1u64 }])
+            let holder = wk_set_cache(move holder, if use_cache { 1u64 } else { 0u64 })
+            defer MocksHolder.release(move holder)
+            let script = wk_shutdown_script(api_success)
+            defer std.sync.Shared.release_mutex(move script)
+            provide {
+                Shutdown.Source(new_shutdown_state(), new_shutdown_wake()),
+                SlotDealer.Fixed(holder.counters.share()),
+                PollerCountObserver.None,
+                WorkflowTaskPollSource.MockPoll(holder.poll.share()),
+                WorkflowTaskPollBuffer.Permitted,
+                Workflows.Stub(holder.workflows.share(), WorkerClient.duplicate(holder.client), NamespaceCapabilities {}),
+                ActivityTaskPollSource.Manual(std.sync.Shared.new_mutex(ManualPoller { steps: [.Dead {}] })),
+                ActivityTaskPollBuffer.Permitted,
+                ActivityTaskManager.Live(new_activity_task_manager_state(), new_activity_task_poller(), WorkerClient.duplicate(holder.client)),
+                temporalio.client.GrpcCaller.Scripted(script.share()),
+            } {
+                let res = Worker.poll_workflow_activation(holder.worker)?
+                assert res.jobs.len() == 1u64
+                // "Need to complete task for shutdown to finish".
+                Worker.complete_workflow_activation(
+                    holder.worker,
+                    wk_start_timer_completion(res.run_id.clone()),
+                )?
+                Worker.shutdown(holder.worker)
+                // Their `expect_shutdown_worker().times(1)` — the RPC is sent exactly once, and
+                // the shutdown succeeded either way.
+                let calls = std.sync.Shared.with_mutex(script, { s => {
+                    temporalio.client.Script.calls(s, "ShutdownWorker")
+                } })
+                assert calls == 1u64
+                // The poll after the shutdown reports `ShutDown`.
+                let after: std.Result<coresdk.workflow_activation.WorkflowActivation, PollError> = try {
+                    Worker.poll_workflow_activation(holder.worker)?
+                }
+                assert after is .Err(.ShutDown)
+                Worker.finalize_shutdown(holder.worker)
+            }
         }
     }
 }
