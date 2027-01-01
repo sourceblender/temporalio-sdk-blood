@@ -2872,18 +2872,19 @@ lane adds test files only.
 
 ## M6 Lane 3b — the update-protocol core_tests (2027-01-01, `packages/core`, branch `feat/m6-lane3b`)
 
-Shipped: **15** worker-level legs of `crates/sdk-core/src/core_tests/updates.rs` (plus their
-`managed_run.rs` sibling `rejected_update_with_deferred_la_result`), by name, offline. The
+Shipped: **17** worker-level legs of `crates/sdk-core/src/core_tests/updates.rs` (plus their
+`managed_run.rs` sibling `rejected_update_with_deferred_la_result` and their
+`core_tests/workflow_tasks.rs` sibling `lang_internal_flag_with_update`), by name, offline. The
 M5b-2b ports of the same file drive the orchestrator's machines directly; these drive a `Worker`
 through the mock poll harness, so they observe the **wire**: the `DoUpdate` job lang receives, the
 `UpdateResponse` command lang sends back, and the protocol messages + `ProtocolMessage` commands
 the completion carries. No production edits — `workflows.blood` / `workflow_machines.blood` /
 `update_machine.blood` / `history_builder.blood` were not touched. `blood check` clean,
-`blood lint` 130 (baseline, 0 new), **629 offline tests pass** (up from 614).
+`blood lint` 130 (baseline, 0 new), **631 offline tests pass** (up from 614).
 
 | file | their source |
 |---|---|
-| `packages/core/core_tests_updates.blood` (new, ~1150) | the 15 legs below, through the `MockPoll` harness (`ResponseType.Raw` carries the update-request message) + the `ReplayManager` / replay worker for the replay legs |
+| `packages/core/core_tests_updates.blood` (new, ~1750) | the 17 legs below, through the `MockPoll` harness (`ResponseType.Raw` carries the update-request message) + the `ReplayManager` / replay worker for the replay legs |
 
 ### Local helpers (the Lane-1 convention)
 
@@ -2895,6 +2896,8 @@ the completion carries. No production edits — `workflows.blood` / `workflow_ma
   `history_builder.blood` has no such fixture and is not ours to edit.
 - `ux_update_request_message` — their `IncomingProtocolMessage::try_from(Message)`; the M5b-2b
   orchestrator-level helper is file-private.
+- `ux_add_update_request_headers` — the same helper with the request's `input.header` set (the
+  `UpdateRequest::headers` leg).
 
 ### Divergences
 
@@ -2913,8 +2916,11 @@ the completion carries. No production edits — `workflows.blood` / `workflow_ma
 - 2027-01-01 — **an admitted event's message id is `{instance}/request`**, so its acceptance message
   is `{instance}/request/accept` (their `incoming_protocol_message_from_event`: the message id for
   an `UpdateAdmitted` event). The M5b-2b port already reads the same rule.
+- 2027-01-01 — **a replayed update's job does not run the validator** (`run_validator: false`,
+  their `update_machine_init`'s `!replaying`). The live legs pin `run_validator: true`; the
+  replay legs pin the false half.
 
-### Parity — the 15 ported legs (their name → ours; all by name)
+### Parity — the 17 ported legs (their name → ours; all by name)
 
 | # | their test | ours (`core_tests_updates.blood`) | cases | status |
 |---|---|---|---|---|
@@ -2933,6 +2939,8 @@ the completion carries. No production edits — `workflows.blood` / `workflow_ma
 | 13 | the update + timer interleave | `ux_update_and_timer_interleave` | — | matched |
 | 14 | the update + signal interleave (live) | `ux_update_and_signal_in_one_activation` | — | matched (job order — see the divergence) |
 | 15 | `patch_after_discarded_first_task_rejection_replays` (the replay half) | `ux_persisted_update_completion_replays_deterministically` | — | different (the update is delivered exactly once, while replaying; the eviction + the patch half are deferred — see the gaps) |
+| 16 | `lang_internal_flag_with_update` (`core_tests/workflow_tasks.rs`) | `ux_lang_internal_flag_with_update` | — | matched |
+| 17 | their `UpdateRequest::headers` (`protosext/protocol_messages.rs`) | `ux_update_activation_carries_the_request_headers` | — | matched |
 
 ### Production gaps (numbered; not fixed here)
 
