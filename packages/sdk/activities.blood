@@ -1,0 +1,285 @@
+namespace temporalio.sdk
+
+// Activity definitions and the in-process execution contract.
+//
+// Ported from temporalio/sdk-rust `crates/sdk/src/activities.rs` @ 5aee6c9.
+//
+// Their `#[activities]` / `#[activity]` macros have no Blood equivalent (no proc macros; the FSM
+// precedent is hand-rolled flat). An activity is a non-capturing function plus a type name.
+// `json_activity_call` is the generated adapter: it decodes the first JSON payload, calls the
+// typed function, and encodes the result. The worker stores the erased function pointer.
+// Multi-argument activities and the `ActivityImplementer` instance (`self: Arc<Self>`) are
+// deferred — hello-world's `greet` takes one argument and no receiver.
+
+/// Used within activities to get info about the current attempt.
+///
+/// Heartbeat recording and the activity's Temporal client are deferred with the heartbeat
+/// manager. The context the worker passes in is enough to read `info` and to complete the task.
+pub struct ActivityContext {
+    /// Information about this specific activity attempt.
+    pub info: ActivityInfo,
+    /// The task token core expects on `complete_activity_task` (their opaque activity token).
+    pub task_token: std.Vec<u8>,
+}
+
+/// Information about a specific activity attempt (their `ActivityInfo`, subset).
+///
+/// Deferred fields: `heartbeat_timeout`, `scheduled_time`, `started_time`, `deadline`,
+/// `current_attempt_scheduled_time`, `retry_policy`, `priority`, `activity_run_id`. Those need
+/// the timestamp bridges and the priority type, which this slice does not consult.
+pub struct ActivityInfo {
+    /// An opaque token representing a specific Activity task.
+    pub task_token: std.Vec<u8>,
+    /// The type of the workflow that invoked this activity. `.None` for standalone activities.
+    pub workflow_type: std.Option<str>,
+    /// The namespace of this activity.
+    pub r#namespace: str,
+    /// ID of the workflow that invoked this activity. `.None` for standalone activities.
+    pub workflow_id: std.Option<str>,
+    /// Run ID of the workflow that invoked this activity. `.None` for standalone activities.
+    pub workflow_run_id: std.Option<str>,
+    /// The ID of this activity.
+    pub activity_id: str,
+    /// The type of this activity.
+    pub activity_type: str,
+    /// The task queue of this activity (the worker's queue; the activity task proto does not
+    /// carry it).
+    pub task_queue: str,
+    /// Attempt starts from 1, and increases by 1 for every retry, if a retry policy is specified.
+    pub attempt: u32,
+    /// Whether or not this is a local activity.
+    pub is_local: bool,
+}
+
+/// Information about the activity execution (their `ActivityContext::info`).
+pub fn ActivityContext.info(ctx: ActivityContext) -> ActivityInfo {
+    ActivityInfo {
+        task_token: ctx.info.task_token.clone(),
+        workflow_type: clone_opt_str(ctx.info.workflow_type),
+        r#namespace: ctx.info.r#namespace.clone(),
+        workflow_id: clone_opt_str(ctx.info.workflow_id),
+        workflow_run_id: clone_opt_str(ctx.info.workflow_run_id),
+        activity_id: ctx.info.activity_id.clone(),
+        activity_type: ctx.info.activity_type.clone(),
+        task_queue: ctx.info.task_queue.clone(),
+        attempt: ctx.info.attempt,
+        is_local: ctx.info.is_local,
+    }
+}
+
+/// Heartbeat details delivered with an activity attempt (their `ActivityHeartbeatDetails`).
+///
+/// Decoding through a data converter is deferred; the payloads are the wire values.
+pub struct ActivityHeartbeatDetails {
+    /// Codec-decoded payloads are deferred; these are the raw heartbeat payloads.
+    pub payloads: std.Vec<temporal.api.common.v1.Payload>,
+}
+
+/// A typed activity handle (their `ActivityDefinition` marker, minus the proc macro).
+///
+/// `In` and `Out` are the JSON argument and result. The workflow calls
+/// `WorkflowContext.execute_activity` with this handle; the worker registers a function of the
+/// same `type_name`. That is what hides the stringly activity type and the `RawValue` turbofish
+/// at the authoring site.
+pub struct ActivityRef<In, Out> {
+    /// The activity type name recorded on `ScheduleActivity` (their `ActivityDefinition::name`).
+    pub type_name: str,
+}
+
+/// Build a typed activity handle. `In` and `Out` are named so a call site is checked against
+/// the function the worker registered under `type_name`.
+pub fn activity_ref<In, Out>(move type_name: str) -> ActivityRef<In, Out> {
+    ActivityRef { type_name: type_name }
+}
+
+/// The activity type name (their `ActivityDefinition::name`).
+pub fn ActivityRef.type_name<In, Out>(r: ActivityRef<In, Out>) -> str {
+    r.type_name.clone()
+}
+
+/// Marker for starting activities by type name (their `UntypedActivity`).
+///
+/// Input and output are a single JSON payload, which is this slice's `RawValue` stand-in.
+pub struct UntypedActivity {
+    name: str,
+}
+
+/// Create an `UntypedActivity` with the given activity type name (their `UntypedActivity::new`).
+pub fn UntypedActivity.new(move name: str) -> UntypedActivity {
+    UntypedActivity { name: name }
+}
+
+/// The activity type name.
+pub fn UntypedActivity.name(a: UntypedActivity) -> str {
+    a.name.clone()
+}
+
+/// One registered activity, ready for the worker to call (their `ActivityInvocation`, without
+/// the `Arc<dyn Fn>` — a non-capturing function pointer).
+pub struct RegisteredActivity {
+    /// Activity type name.
+    pub activity_type: str,
+    /// Erased implementation. Use `json_activity_call` to build one from a typed function.
+    ///
+    /// Parameters are `move`: a stored `fn` call's result is treated as a view of borrowed
+    /// arguments, so the worker gives the context up and gets an owned completion back.
+    pub run: fn(move ActivityContext, move std.Vec<temporal.api.common.v1.Payload>) -> coresdk.activity_result.ActivityExecutionResult_Status,
+}
+
+/// Contains activity registrations in a form ready for execution by workers.
+pub struct ActivityDefinitions {
+    activities: std.Vec<RegisteredActivity> = [],
+}
+
+/// An empty activity registry (their `ActivityDefinitions::default`).
+pub fn ActivityDefinitions.new() -> ActivityDefinitions {
+    ActivityDefinitions {}
+}
+
+/// True when no activities are registered (their `is_empty`, which they keep crate-private).
+pub fn ActivityDefinitions.is_empty(d: ActivityDefinitions) -> bool {
+    d.activities.len() == 0u64
+}
+
+/// How many activities are registered.
+pub fn ActivityDefinitions.len(d: ActivityDefinitions) -> u64 {
+    d.activities.len()
+}
+
+/// Register an activity. A later registration of the same type replaces the earlier one, matching
+/// their `HashMap::insert`.
+pub fn ActivityDefinitions.register(move d: ActivityDefinitions, move activity: RegisteredActivity) -> ActivityDefinitions {
+    let i: u64 = 0
+    let found: u64 = d.activities.len()
+    while i < d.activities.len() {
+        if d.activities[i].activity_type == activity.activity_type {
+            found = i
+            i = d.activities.len()
+        } else {
+            i += 1
+        }
+    }
+    if found < d.activities.len() {
+        d.activities[found] = activity
+    } else {
+        d.activities.push(activity)
+    }
+    d
+}
+
+/// The registered implementation, if any.
+pub fn ActivityDefinitions.find(d: ActivityDefinitions, activity_type: str) -> std.Option<RegisteredActivity> {
+    let i: u64 = 0
+    while i < d.activities.len() {
+        if d.activities[i].activity_type == activity_type {
+            return .Some(RegisteredActivity {
+                activity_type: d.activities[i].activity_type.clone(),
+                run: d.activities[i].run,
+            })
+        }
+        i += 1
+    }
+    .None
+}
+
+/// Decode one JSON argument, call `f`, and encode the result as an activity completion status.
+///
+/// This is the body their `#[activity]` macro generates around the user's function. One argument
+/// only — their `from_payloads` tuple decoding is deferred with the converter trait. A conversion
+/// failure becomes a failed activity, which is what their converter error becomes.
+pub fn json_activity_call<In: std.Json, Out: std.Json>(
+    f: fn(ActivityContext, In) -> std.Result<Out, ActivityError>,
+    move ctx: ActivityContext,
+    move payloads: std.Vec<temporal.api.common.v1.Payload>,
+) -> coresdk.activity_result.ActivityExecutionResult_Status {
+    if payloads.len() == 0u64 {
+        return activity_failed("activity expected a JSON argument", "PayloadConversion", false)
+    }
+    let decoded: std.Result<In, temporalio.common.PayloadConversionError> = try {
+        temporalio.common.from_json_payload<In>(payloads[0])?
+    }
+    let input: In = match move decoded {
+        .Ok(v) => v,
+        .Err(_) => return activity_failed("activity argument was not the expected JSON type", "PayloadConversion", false),
+    }
+    let ran: std.Result<Out, ActivityError> = f(ctx, input)
+    match move ran {
+        .Ok(value) => .Completed(coresdk.activity_result.Success {
+            result: .Some(temporalio.common.to_json_payload(value)),
+        }),
+        .Err(err) => activity_error_to_status(move err),
+    }
+}
+
+/// Their `activity_error_to_core_result`, for the three variants this slice produces.
+pub fn activity_error_to_status(move err: ActivityError) -> coresdk.activity_result.ActivityExecutionResult_Status {
+    match move err {
+        .Application { message, type_name, non_retryable } => activity_failed(move message, move type_name, non_retryable),
+        .Cancelled { message } => .Cancelled(coresdk.activity_result.Cancellation {
+            failure: .Some(application_failure(move message, "Cancelled", false)),
+        }),
+        .WillCompleteAsync => .WillCompleteAsync(coresdk.activity_result.WillCompleteAsync {}),
+    }
+}
+
+/// A failed activity completion carrying an application failure.
+pub fn activity_failed(move message: str, move type_name: str, non_retryable: bool) -> coresdk.activity_result.ActivityExecutionResult_Status {
+    .Failed(coresdk.activity_result.Failure {
+        failure: .Some(application_failure(move message, move type_name, non_retryable)),
+        cause: .Unspecified,
+    })
+}
+
+/// Copy an activity task's input payloads so the implementation can take them by value.
+pub fn copy_activity_inputs(payloads: std.Vec<temporal.api.common.v1.Payload>) -> std.Vec<temporal.api.common.v1.Payload> {
+    let out: std.Vec<temporal.api.common.v1.Payload> = []
+    let i: u64 = 0
+    while i < payloads.len() {
+        let encoding: str = if temporalio.common.is_binary_null_payload(payloads[i]) {
+            "binary/null"
+        } else {
+            "json/plain"
+        }
+        out.push(temporalio.common.encoded_payload(encoding, payloads[i].data.clone()))
+        i += 1
+    }
+    out
+}
+
+/// Build the context the worker hands an activity implementation.
+pub fn activity_context_from_start(
+    start: coresdk.activity_task.Start,
+    move task_token: std.Vec<u8>,
+    move task_queue: str,
+) -> ActivityContext {
+    let workflow_id: std.Option<str> = match start.workflow_execution {
+        .Some(execution) => {
+            if execution.workflow_id == "" { .None } else { .Some(execution.workflow_id.clone()) }
+        },
+        .None => .None,
+    }
+    let workflow_run_id: std.Option<str> = if start.run_id == "" { .None } else { .Some(start.run_id.clone()) }
+    let workflow_type: std.Option<str> = if start.workflow_type == "" { .None } else { .Some(start.workflow_type.clone()) }
+    ActivityContext {
+        task_token: task_token.clone(),
+        info: ActivityInfo {
+            task_token: task_token,
+            workflow_type: workflow_type,
+            r#namespace: start.workflow_namespace.clone(),
+            workflow_id: workflow_id,
+            workflow_run_id: workflow_run_id,
+            activity_id: start.activity_id.clone(),
+            activity_type: start.activity_type.clone(),
+            task_queue: task_queue,
+            attempt: start.attempt,
+            is_local: start.is_local,
+        },
+    }
+}
+
+fn clone_opt_str(o: std.Option<str>) -> std.Option<str> {
+    match o {
+        .Some(s) => .Some(s.clone()),
+        .None => .None,
+    }
+}

@@ -1,0 +1,229 @@
+namespace temporalio.sdk
+
+// Offline parity for crates/sdk/examples/hello_world/workflows.rs @ 5aee6c9.
+//
+// Their `HelloWorldWorkflow::run` schedules `GreetingActivities::greet` with a 10s
+// start-to-close timeout and returns the greeting. The lang side fills `activity_id` from the
+// sequence and the task queue from the worker (their `ActivityOptions::into_command`), which is
+// what the server requires. The second activation resolves the activity; the re-executed
+// function returns `Hello, Temporal!` and the runner emits `CompleteWorkflowExecution`.
+
+test "hello-world workflow schedules greet, then completes with the greeting" {
+    {
+        let defs = WorkflowDefinitions.register(move WorkflowDefinitions.new(), hello_world_workflow())?
+        let first = coresdk.workflow_activation.WorkflowActivation {
+            run_id: "run-1",
+            jobs: [coresdk.workflow_activation.WorkflowActivationJob {
+                variant: .Some(.InitializeWorkflow(coresdk.workflow_activation.InitializeWorkflow {
+                    workflow_type: "HelloWorldWorkflow",
+                    workflow_id: "wf-1",
+                    arguments: [temporalio.common.to_json_payload("Temporal")],
+                })),
+            }],
+        }
+        let outcome = drive_activation_for(defs, WorkflowRunState {}, move first, "hello-world")
+        assert !outcome.finished
+        assert !outcome.missing_init
+        assert !outcome.unknown_workflow
+        assert outcome.commands.len() == 1u64
+        if outcome.commands[0].variant is .Some(.ScheduleActivity(schedule)) {
+            assert schedule.seq == 1u32
+            assert schedule.activity_id == "1"
+            assert schedule.activity_type == "GreetingActivities::greet"
+            assert schedule.task_queue == "hello-world"
+            assert schedule.arguments.len() == 1u64
+            let name = temporalio.common.from_json_payload<str>(schedule.arguments[0])?
+            assert name == "Temporal"
+            if schedule.start_to_close_timeout is .Some(timeout) {
+                assert timeout.seconds == 10
+                assert timeout.nanos == 0
+            } else {
+                assert false
+            }
+        } else {
+            assert false
+        }
+
+        let second = coresdk.workflow_activation.WorkflowActivation {
+            run_id: "run-1",
+            is_replaying: false,
+            jobs: [coresdk.workflow_activation.WorkflowActivationJob {
+                variant: .Some(.ResolveActivity(coresdk.workflow_activation.ResolveActivity {
+                    seq: 1u32,
+                    result: .Some(coresdk.activity_result.ActivityResolution {
+                        status: .Some(.Completed(coresdk.activity_result.Success {
+                            result: .Some(temporalio.common.to_json_payload("Hello, Temporal!")),
+                        })),
+                    }),
+                })),
+            }],
+        }
+        let done = drive_activation_for(defs, outcome.state, move second, "hello-world")
+        assert done.finished
+        assert done.commands.len() == 1u64
+        if done.commands[0].variant is .Some(.CompleteWorkflowExecution(complete)) {
+            if complete.result is .Some(payload) {
+                let greeting = temporalio.common.from_json_payload<str>(payload)?
+                assert greeting == "Hello, Temporal!"
+            } else {
+                assert false
+            }
+        } else {
+            assert false
+        }
+    }
+}
+
+test "greet activity returns Hello, name" {
+    let ctx = ActivityContext {
+        task_token: [],
+        info: ActivityInfo {
+            task_token: [],
+            workflow_type: .Some("HelloWorldWorkflow"),
+            r#namespace: "default",
+            workflow_id: .Some("wf-1"),
+            workflow_run_id: .Some("run-1"),
+            activity_id: "1",
+            activity_type: "GreetingActivities::greet",
+            task_queue: "hello-world",
+            attempt: 1u32,
+            is_local: false,
+        },
+    }
+    let registered = greet_activity()
+    let run = registered.run
+    let status = run(move ctx, [temporalio.common.to_json_payload("Temporal")])
+    if status is .Completed(success) {
+        if success.result is .Some(payload) {
+            let greeting = temporalio.common.from_json_payload<str>(payload)?
+            assert greeting == "Hello, Temporal!"
+        } else {
+            assert false
+        }
+    } else {
+        assert false
+    }
+}
+
+test "registering the same workflow type twice is an error" {
+    let defs = WorkflowDefinitions.register(move WorkflowDefinitions.new(), hello_world_workflow())?
+    let again: std.Result<WorkflowDefinitions, WorkflowRegistrationError> = try {
+        WorkflowDefinitions.register(move defs, hello_world_workflow())?
+    }
+    if again is .Err(err) {
+        if err is .DuplicateWorkflowType { workflow_type } {
+            assert workflow_type == "HelloWorldWorkflow"
+        } else {
+            assert false
+        }
+    } else {
+        assert false
+    }
+}
+
+test "an unregistered workflow type is reported, not scheduled" {
+    {
+        let activation = coresdk.workflow_activation.WorkflowActivation {
+            run_id: "run-1",
+            jobs: [coresdk.workflow_activation.WorkflowActivationJob {
+                variant: .Some(.InitializeWorkflow(coresdk.workflow_activation.InitializeWorkflow {
+                    workflow_type: "Missing",
+                    workflow_id: "wf-1",
+                    arguments: [temporalio.common.to_json_payload("Temporal")],
+                })),
+            }],
+        }
+        let outcome = drive_activation_for(WorkflowDefinitions.new(), WorkflowRunState {}, move activation, "hello-world")
+        assert outcome.unknown_workflow
+        assert outcome.commands.len() == 0u64
+    }
+}
+
+test "activity options default the activity id to the sequence" {
+    {
+        let custom = RegisteredWorkflow {
+            workflow_type: "CustomId",
+            run: custom_id_erased,
+        }
+        let defs = WorkflowDefinitions.register(move WorkflowDefinitions.new(), move custom)?
+        let activation = coresdk.workflow_activation.WorkflowActivation {
+            run_id: "run-9",
+            jobs: [coresdk.workflow_activation.WorkflowActivationJob {
+                variant: .Some(.InitializeWorkflow(coresdk.workflow_activation.InitializeWorkflow {
+                    workflow_type: "CustomId",
+                    workflow_id: "wf-9",
+                    arguments: [temporalio.common.to_json_payload("Temporal")],
+                })),
+            }],
+        }
+        let outcome = drive_activation_for(defs, WorkflowRunState {}, move activation, "from-the-worker")
+        if outcome.commands[0].variant is .Some(.ScheduleActivity(schedule)) {
+            assert schedule.activity_id == "explicit-id"
+            assert schedule.task_queue == "from-the-options"
+        } else {
+            assert false
+        }
+    }
+}
+
+/// Their `HelloWorldWorkflow`.
+pub fn hello_world_run(mut ctx: WorkflowContext, name: str) -> std.Result<str, WorkflowYield> {
+    let greeting = WorkflowContext.execute_activity(
+        mut ctx,
+        greet_ref(),
+        name,
+        ActivityOptions.start_to_close_timeout(std.time.seconds(10)),
+    )?
+    .Ok(greeting)
+}
+
+/// Their `GreetingActivities::greet`: `format!("Hello, {}!", name)`.
+pub fn greet(_ctx: ActivityContext, name: str) -> std.Result<str, ActivityError> {
+    .Ok("Hello, ${name}!")
+}
+
+pub fn hello_world_erased(
+    move ctx: WorkflowContext,
+    move args: std.Vec<temporal.api.common.v1.Payload>,
+) -> WorkflowFinish {
+    let value = json_workflow_call(hello_world_run, mut ctx, args)
+    WorkflowFinish { commands: std.mem.take(mut ctx.commands), value: value }
+}
+
+pub fn greet_erased(
+    move ctx: ActivityContext,
+    move args: std.Vec<temporal.api.common.v1.Payload>,
+) -> coresdk.activity_result.ActivityExecutionResult_Status {
+    json_activity_call(greet, move ctx, move args)
+}
+
+pub fn hello_world_workflow() -> RegisteredWorkflow {
+    RegisteredWorkflow { workflow_type: "HelloWorldWorkflow", run: hello_world_erased }
+}
+
+pub fn greet_activity() -> RegisteredActivity {
+    RegisteredActivity { activity_type: "GreetingActivities::greet", run: greet_erased }
+}
+
+pub fn greet_ref() -> ActivityRef<str, str> {
+    activity_ref<str, str>("GreetingActivities::greet")
+}
+
+pub fn custom_id_erased(
+    move ctx: WorkflowContext,
+    move args: std.Vec<temporal.api.common.v1.Payload>,
+) -> WorkflowFinish {
+    let value = json_workflow_call(custom_id_workflow, mut ctx, args)
+    WorkflowFinish { commands: std.mem.take(mut ctx.commands), value: value }
+}
+
+pub fn custom_id_workflow(
+    mut ctx: WorkflowContext,
+    name: str,
+) -> std.Result<str, WorkflowYield> {
+    let options = ActivityOptions.start_to_close_timeout(std.time.seconds(10))
+    options.activity_id = .Some("explicit-id")
+    options.task_queue = .Some("from-the-options")
+    let greeting = WorkflowContext.execute_activity(mut ctx, greet_ref(), name, move options)?
+    .Ok(greeting)
+}

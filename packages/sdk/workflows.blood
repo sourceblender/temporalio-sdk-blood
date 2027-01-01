@@ -1,0 +1,565 @@
+namespace temporalio.sdk
+
+// Workflow authoring and the replay runner.
+//
+// Ported from temporalio/sdk-rust `crates/sdk/src/workflow_registry.rs`,
+// `crates/sdk/src/workflow_future.rs` (`execute_activity` / command recording) and
+// `crates/workflow/src/workflow_context/options.rs` (`ActivityOptions`) @ 5aee6c9.
+//
+// Blood has no async and no proc macros, and a stored `fn(...)` cannot declare `needs` or
+// `fails` (language.md, Closures). Their cached workflow future therefore becomes a
+// replay-from-the-start function whose command log lives on `WorkflowContext` — a plain value
+// the runner owns and the function mutably borrows. `execute_activity` either returns the
+// resolved result or records a `ScheduleActivity` and returns `WorkflowYield.Pending`, which
+// `?` propagates because the function's return type is `Result`. The next activation
+// re-executes the function from the top.
+//
+// These types' long-term home is `temporalio.workflow` (their `temporalio-workflow` crate,
+// which this SDK re-exports). That package is another lane, so the hello-world subset lives
+// here until it lands.
+
+/// Selects the worker versioning behavior intended for a command (their `VersioningIntent`).
+@derive(Copy, std.Eq, std.Show)
+pub enum VersioningIntent {
+    /// Let Core choose the appropriate behavior.
+    Unspecified,
+    /// Prefer a worker compatible with the current worker.
+    Compatible,
+    /// Use the target task queue's default worker version.
+    Default,
+}
+
+/// Represents Activity schedule-to-close and start-to-close timeouts for the purposes of
+/// specifying Activity options. Specifying at least one of them is required, but specifying
+/// both is also allowed. Note that this type does not cover all available timeout options for
+/// an Activity.
+@derive(Copy)
+pub enum ActivityCloseTimeouts {
+    /// Total time the Activity is allowed to run, including retries.
+    ScheduleToClose(std.time.Duration),
+    /// Maximum time of a single Activity execution attempt. Note that the Temporal Server doesn't
+    /// detect Worker process failures directly. It relies on this timeout to detect that an
+    /// Activity that didn't complete on time. So this timeout should be as short as the longest
+    /// possible execution of the Activity body. Potentially long running Activities must specify
+    /// `heartbeat_timeout` in options and heartbeat from the activity periodically for timely
+    /// failure detection.
+    StartToClose(std.time.Duration),
+    /// Applies both execution-attempt and overall-completion bounds.
+    ScheduleAndStartToClose {
+        /// Total time the Activity is allowed to run, including retries.
+        schedule_to_close: std.time.Duration,
+        /// Maximum time of a single Activity execution attempt.
+        start_to_close: std.time.Duration,
+    },
+}
+
+/// How the SDK reacts when an Activity is cancelled (their `ActivityCancellationType`).
+@derive(Copy, std.Eq, std.Show)
+pub enum ActivityCancellationType {
+    /// Request cancellation and wait for the activity to acknowledge it. This is their default
+    /// (`TryCancel` — the name is the proto's).
+    TryCancel,
+    /// Wait until the activity has completed cancellation before resolving the activity.
+    WaitCancellationCompleted,
+    /// Do not wait. The activity is abandoned from the workflow's point of view.
+    Abandon,
+}
+
+/// Options for scheduling an activity (their `ActivityOptions`, subset).
+///
+/// Deferred: `cancellation_token`, `summary`, `priority`, and the experimental `event_groups`.
+/// None of those are read by the hello-world command.
+pub struct ActivityOptions {
+    /// Timeouts for activity completion. See `ActivityCloseTimeouts`.
+    pub close_timeouts: ActivityCloseTimeouts,
+    /// Identifier used to track the activity in workflow history. The activity function can read
+    /// it. Does not need to be unique. `.None` uses the context's sequence number
+    /// (`seq.to_string()`), which is what their `ActivityOptions::into_command` fills in.
+    pub activity_id: std.Option<str> = .None,
+    /// Task queue to schedule the activity in. `.None` uses the same task queue as the parent
+    /// workflow — the server rejects a schedule command with an empty task queue name.
+    pub task_queue: std.Option<str> = .None,
+    /// Time that the Activity Task can stay in the Task Queue before it is picked up by a Worker.
+    /// Do not specify this timeout unless host-specific task queues are being used for routing.
+    /// `schedule_to_start_timeout` is always non-retryable.
+    pub schedule_to_start_timeout: std.Option<std.time.Duration> = .None,
+    /// Heartbeat interval. The activity must heartbeat before this interval passes after the last
+    /// heartbeat or the activity start.
+    pub heartbeat_timeout: std.Option<std.time.Duration> = .None,
+    /// Determines what the SDK does when the Activity is cancelled.
+    pub cancellation_type: ActivityCancellationType = .TryCancel,
+    /// Activity retry policy.
+    pub retry_policy: std.Option<temporalio.common.RetryPolicy> = .None,
+    /// If true, disable eager execution for this activity.
+    pub do_not_eagerly_execute: bool = false,
+    /// Worker versioning intent for the schedule command.
+    pub versioning_intent: VersioningIntent = .Unspecified,
+}
+
+/// Options with only `start_to_close_timeout` set (their `ActivityOptions::start_to_close_timeout`).
+pub fn ActivityOptions.start_to_close_timeout(d: std.time.Duration) -> ActivityOptions {
+    ActivityOptions { close_timeouts: .StartToClose(d) }
+}
+
+/// Options with only `schedule_to_close_timeout` set (their
+/// `ActivityOptions::schedule_to_close_timeout`).
+pub fn ActivityOptions.schedule_to_close_timeout(d: std.time.Duration) -> ActivityOptions {
+    ActivityOptions { close_timeouts: .ScheduleToClose(d) }
+}
+
+/// The handle a workflow function receives (their `WorkflowContext`, non-generic subset).
+///
+/// Their context is generic over the workflow type and exposes timers, signals, child workflows,
+/// patches and queries. This slice can `execute_activity` and read the run's identity. The
+/// command log and the replay cursor are fields, not a service: a stored workflow function cannot
+/// declare `needs`, and a `Result` return (rather than `fails`) is what a stored `fn(...)` can
+/// carry.
+pub struct WorkflowContext {
+    /// Workflow type name from `InitializeWorkflow`.
+    pub workflow_type: str,
+    /// Workflow id from `InitializeWorkflow`.
+    pub workflow_id: str,
+    /// Run id of the activation being driven.
+    pub run_id: str,
+    /// The worker's task queue. Used when an activity option leaves `task_queue` unset.
+    pub task_queue: str,
+    /// Their activation `is_replaying` flag, passed through unchanged.
+    pub is_replaying: bool,
+    /// Next command sequence. Starts at 1 on every re-execution, so replay assigns the same ids.
+    pub next_seq: u32 = 1u32,
+    /// Resolutions this run has already seen, copied in by the runner before the call.
+    pub resolved: std.Vec<ResolvedActivity> = [],
+    /// Commands recorded by this execution. The runner reads them after the function returns.
+    pub commands: std.Vec<coresdk.workflow_commands.WorkflowCommand> = [],
+}
+
+/// Schedule an activity and wait for its result (their `WorkflowContext::execute_activity`).
+///
+/// On the first execution the command is recorded on `ctx` and this returns
+/// `WorkflowYield.Pending`. On replay, a resolved activity of the same sequence returns its
+/// value. An activity failure is `WorkflowYield.Failed`, which is their `?` on the activity future.
+pub fn WorkflowContext.execute_activity<In: std.Json, Out: std.Json>(
+    mut ctx: WorkflowContext,
+    activity: ActivityRef<In, Out>,
+    input: In,
+    move options: ActivityOptions,
+) -> std.Result<Out, WorkflowYield> {
+    let seq: u32 = ctx.next_seq
+    ctx.next_seq = ctx.next_seq + 1u32
+    let found: std.Option<ResolvedActivity> = take_resolved(mut ctx, seq)
+    if found is .Some(resolved) {
+        return resolved_to_value<Out>(move resolved)
+    }
+    let activity_id: str = match options.activity_id {
+        .Some(id) => id.clone(),
+        .None => std.text.show(seq),
+    }
+    let task_queue: str = match options.task_queue {
+        .Some(q) => q.clone(),
+        .None => ctx.task_queue.clone(),
+    }
+    let schedule_to_start: std.Option<std.time.Duration> = options.schedule_to_start_timeout
+    let heartbeat: std.Option<std.time.Duration> = options.heartbeat_timeout
+    let cancellation: ActivityCancellationType = options.cancellation_type
+    let eager_disabled: bool = options.do_not_eagerly_execute
+    let versioning: VersioningIntent = options.versioning_intent
+    let (schedule_to_close, start_to_close) = split_close_timeouts(move options.close_timeouts)
+    let argument: temporal.api.common.v1.Payload = temporalio.common.to_json_payload(input)
+    let retry: std.Option<temporal.api.common.v1.RetryPolicy> = match options.retry_policy {
+        .Some(p) => .Some(temporalio.common.RetryPolicy.into_raw(move p)),
+        .None => .None,
+    }
+    ctx.commands.push(coresdk.workflow_commands.WorkflowCommand {
+        variant: .Some(.ScheduleActivity(coresdk.workflow_commands.ScheduleActivity {
+            seq: seq,
+            activity_id: activity_id,
+            activity_type: activity.type_name.clone(),
+            task_queue: task_queue,
+            arguments: [argument],
+            schedule_to_close_timeout: proto_timeout(schedule_to_close),
+            schedule_to_start_timeout: proto_timeout(schedule_to_start),
+            start_to_close_timeout: proto_timeout(start_to_close),
+            heartbeat_timeout: proto_timeout(heartbeat),
+            retry_policy: retry,
+            cancellation_type: cancellation_to_proto(cancellation),
+            do_not_eagerly_execute: eager_disabled,
+            versioning_intent: versioning_to_proto(versioning),
+        })),
+    })
+    .Err(.Pending)
+}
+
+/// One registered workflow (their `RegisteredWorkflow`, with a function pointer instead of an
+/// `Arc<dyn Fn>` factory).
+///
+/// Call the field as `let run = workflow.run; run(move ctx, move args)` — a function field is
+/// not a method, and the call must give the context up so the result is owned.
+pub struct RegisteredWorkflow {
+    /// Workflow type name. Must match the starter's workflow type.
+    pub workflow_type: str,
+    /// Erased `run`. Returns the commands recorded on the context plus the workflow result.
+    pub run: fn(move WorkflowContext, move std.Vec<temporal.api.common.v1.Payload>) -> WorkflowFinish,
+}
+
+/// What one workflow execution produced. The context is consumed by the call, so the commands
+/// it recorded come back here.
+pub struct WorkflowFinish {
+    /// Commands recorded by `execute_activity` during this execution.
+    pub commands: std.Vec<coresdk.workflow_commands.WorkflowCommand>,
+    /// `.Ok` is a completed workflow result. `.Err(.Pending)` means `commands` should be sent
+    /// and the run kept. `.Err(.Failed)` fails the workflow.
+    pub value: std.Result<temporal.api.common.v1.Payload, WorkflowYield>,
+}
+
+/// Contains workflow registrations in a form ready for execution by workers.
+pub struct WorkflowDefinitions {
+    workflows: std.Vec<RegisteredWorkflow> = [],
+}
+
+/// An empty workflow registry (their `WorkflowDefinitions::new`).
+pub fn WorkflowDefinitions.new() -> WorkflowDefinitions {
+    WorkflowDefinitions {}
+}
+
+/// True when no workflows are registered.
+pub fn WorkflowDefinitions.is_empty(d: WorkflowDefinitions) -> bool {
+    d.workflows.len() == 0u64
+}
+
+/// How many workflows are registered.
+pub fn WorkflowDefinitions.len(d: WorkflowDefinitions) -> u64 {
+    d.workflows.len()
+}
+
+/// Register a workflow implementation. Errors if the type is already registered (their
+/// `register_workflow`).
+pub fn WorkflowDefinitions.register(
+    move d: WorkflowDefinitions,
+    move workflow: RegisteredWorkflow,
+) -> WorkflowDefinitions fails { WorkflowRegistrationError } {
+    let i: u64 = 0
+    while i < d.workflows.len() {
+        if d.workflows[i].workflow_type == workflow.workflow_type {
+            fail .DuplicateWorkflowType { workflow_type: workflow.workflow_type.clone() }
+        }
+        i += 1
+    }
+    d.workflows.push(workflow)
+    d
+}
+
+/// The registered implementation, if any.
+pub fn WorkflowDefinitions.find(d: WorkflowDefinitions, workflow_type: str) -> std.Option<RegisteredWorkflow> {
+    let i: u64 = 0
+    while i < d.workflows.len() {
+        if d.workflows[i].workflow_type == workflow_type {
+            return .Some(RegisteredWorkflow {
+                workflow_type: d.workflows[i].workflow_type.clone(),
+                run: d.workflows[i].run,
+            })
+        }
+        i += 1
+    }
+    .None
+}
+
+/// Decode one JSON argument, call `f`, and encode the workflow result.
+///
+/// Their `#[workflow]` macro generates this adapter. One argument only.
+pub fn json_workflow_call<In: std.Json, Out: std.Json>(
+    f: fn(mut WorkflowContext, In) -> std.Result<Out, WorkflowYield>,
+    mut ctx: WorkflowContext,
+    payloads: std.Vec<temporal.api.common.v1.Payload>,
+) -> std.Result<temporal.api.common.v1.Payload, WorkflowYield> {
+    if payloads.len() == 0u64 {
+        return .Err(.Failed { message: "workflow expected a JSON argument" })
+    }
+    let decoded: std.Result<In, temporalio.common.PayloadConversionError> = try {
+        temporalio.common.from_json_payload<In>(payloads[0])?
+    }
+    let input: In = match move decoded {
+        .Ok(v) => v,
+        .Err(_) => return .Err(.Failed { message: "workflow argument was not the expected JSON type" }),
+    }
+    let value: Out = match f(mut ctx, input) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    .Ok(temporalio.common.to_json_payload(value))
+}
+
+/// A payload remembered across activations without requiring `Payload` to be `Clone`.
+pub struct StoredPayload {
+    /// `json/plain` or `binary/null`.
+    pub encoding: str,
+    /// The payload's `data` bytes.
+    pub data: std.Vec<u8>,
+}
+
+/// One activity resolution accumulated for a run.
+pub struct ResolvedActivity {
+    /// Command sequence, assigned by `execute_activity` (`1` for hello-world's single activity).
+    pub seq: u32,
+    /// How the activity resolved.
+    pub outcome: ResolvedOutcome,
+}
+
+/// The activity's outcome, as the workflow runner needs it.
+pub enum ResolvedOutcome {
+    /// Completed. `encoding` + `data` rebuild the result payload.
+    Completed { encoding: str, data: std.Vec<u8> },
+    /// Failed. `message` is the failure proto's message.
+    Failed { message: str },
+    /// Cancelled.
+    Cancelled { message: str },
+}
+
+/// Per-run memory the replay runner keeps between activations (their cached future's inputs).
+pub struct WorkflowRunState {
+    /// Workflow type from `InitializeWorkflow`. Empty until that job has been seen.
+    pub workflow_type: str = "",
+    /// Workflow id from `InitializeWorkflow`.
+    pub workflow_id: str = "",
+    /// Arguments from `InitializeWorkflow`, stored so a later activation can re-execute.
+    pub arguments: std.Vec<StoredPayload> = [],
+    /// Activity resolutions seen so far, in arrival order.
+    pub resolved: std.Vec<ResolvedActivity> = [],
+    /// True once `InitializeWorkflow` has been applied.
+    pub seen_init: bool = false,
+}
+
+/// What driving one activation produced.
+pub struct DriveOutcome {
+    /// Updated per-run memory. Drop it when `finished` is true.
+    pub state: WorkflowRunState,
+    /// Commands to put on the successful completion.
+    pub commands: std.Vec<coresdk.workflow_commands.WorkflowCommand> = [],
+    /// True when the workflow returned or failed — the run should not be retained.
+    pub finished: bool = false,
+    /// Set when the activation had no `InitializeWorkflow` and the run has never seen one.
+    pub missing_init: bool = false,
+    /// Set when the workflow type is not registered.
+    pub unknown_workflow: bool = false,
+}
+
+/// Drive one activation (their `WorkflowExecutor` driving one activation into the workflow).
+pub fn drive_activation_for(
+    defs: WorkflowDefinitions,
+    move state: WorkflowRunState,
+    move activation: coresdk.workflow_activation.WorkflowActivation,
+    move task_queue: str,
+) -> DriveOutcome {
+    let run_id: str = activation.run_id.clone()
+    let replaying: bool = activation.is_replaying
+    let applied = apply_jobs(move state, move activation)
+    if !applied.seen_init {
+        return DriveOutcome { state: applied, missing_init: true }
+    }
+    let found: std.Option<RegisteredWorkflow> = WorkflowDefinitions.find(defs, applied.workflow_type)
+    let registered: RegisteredWorkflow = if found is .Some(w) {
+        w
+    } else {
+        return DriveOutcome { state: applied, unknown_workflow: true }
+    }
+    let ctx = WorkflowContext {
+        workflow_type: applied.workflow_type.clone(),
+        workflow_id: applied.workflow_id.clone(),
+        run_id: run_id,
+        task_queue: task_queue,
+        is_replaying: replaying,
+        next_seq: 1u32,
+        resolved: copy_resolved(applied.resolved),
+        commands: [],
+    }
+    let args: std.Vec<temporal.api.common.v1.Payload> = restore_payloads(applied.arguments)
+    let run = registered.run
+    let finish: WorkflowFinish = run(move ctx, move args)
+    let commands: std.Vec<coresdk.workflow_commands.WorkflowCommand> = finish.commands
+    match move finish.value {
+        .Ok(payload) => DriveOutcome {
+            state: applied,
+            commands: [complete_command(move payload)],
+            finished: true,
+        },
+        .Err(.Pending) => DriveOutcome {
+            state: applied,
+            commands: commands,
+            finished: false,
+        },
+        .Err(.Failed { message }) => DriveOutcome {
+            state: applied,
+            commands: [fail_command(move message)],
+            finished: true,
+        },
+    }
+}
+
+/// Decode one JSON argument, call `f`, and encode the workflow result. See `json_workflow_call`.
+fn take_resolved(mut ctx: WorkflowContext, seq: u32) -> std.Option<ResolvedActivity> {
+    let i: u64 = 0
+    while i < ctx.resolved.len() {
+        if ctx.resolved[i].seq == seq {
+            return .Some(copy_one_resolved(ctx.resolved[i]))
+        }
+        i += 1
+    }
+    .None
+}
+
+fn apply_jobs(
+    move state: WorkflowRunState,
+    move activation: coresdk.workflow_activation.WorkflowActivation,
+) -> WorkflowRunState {
+    let i: u64 = 0
+    while i < activation.jobs.len() {
+        if activation.jobs[i].variant is .Some(.InitializeWorkflow(init)) {
+            state.workflow_type = init.workflow_type.clone()
+            state.workflow_id = init.workflow_id.clone()
+            state.arguments = []
+            for p in init.arguments {
+                state.arguments.push(store_payload(p))
+            }
+            state.seen_init = true
+        } else if activation.jobs[i].variant is .Some(.ResolveActivity(ra)) {
+            state.resolved.push(resolution_from_job(ra))
+        }
+        i += 1
+    }
+    state
+}
+
+fn resolution_from_job(ra: coresdk.workflow_activation.ResolveActivity) -> ResolvedActivity {
+    let outcome: ResolvedOutcome = match ra.result {
+        .Some(res) => match res.status {
+            .Some(.Completed(success)) => match success.result {
+                .Some(p) => .Completed { encoding: payload_encoding_name(p), data: p.data.clone() },
+                .None => .Failed { message: "activity completed without a result payload" },
+            },
+            .Some(.Failed(failure)) => .Failed { message: failure_message(failure.failure) },
+            .Some(.Cancelled(cancellation)) => .Cancelled { message: failure_message(cancellation.failure) },
+            .Some(.Backoff(_)) => .Failed { message: "activity asked the workflow to back off; retry is core's job" },
+            .None => .Failed { message: "activity resolution had no status" },
+        },
+        .None => .Failed { message: "activity resolution was empty" },
+    }
+    ResolvedActivity { seq: ra.seq, outcome: outcome }
+}
+
+fn failure_message(f: std.Option<temporal.api.failure.v1.Failure>) -> str {
+    match f {
+        .Some(failure) => failure.message.clone(),
+        .None => "activity failed",
+    }
+}
+
+fn resolved_to_value<Out: std.Json>(move resolved: ResolvedActivity) -> std.Result<Out, WorkflowYield> {
+    match move resolved.outcome {
+        .Completed { encoding, data } => {
+            let payload = temporalio.common.encoded_payload(encoding, move data)
+            let decoded: std.Result<Out, temporalio.common.PayloadConversionError> = try {
+                temporalio.common.from_json_payload<Out>(payload)?
+            }
+            match move decoded {
+                .Ok(v) => .Ok(v),
+                .Err(_) => .Err(.Failed { message: "activity result was not the expected JSON type" }),
+            }
+        },
+        .Failed { message } => .Err(.Failed { message: message }),
+        .Cancelled { message } => .Err(.Failed { message: message }),
+    }
+}
+
+fn store_payload(p: temporal.api.common.v1.Payload) -> StoredPayload {
+    StoredPayload { encoding: payload_encoding_name(p), data: p.data.clone() }
+}
+
+fn payload_encoding_name(p: temporal.api.common.v1.Payload) -> str {
+    if temporalio.common.is_binary_null_payload(p) {
+        "binary/null"
+    } else {
+        "json/plain"
+    }
+}
+
+fn restore_payloads(stored: std.Vec<StoredPayload>) -> std.Vec<temporal.api.common.v1.Payload> {
+    let out: std.Vec<temporal.api.common.v1.Payload> = []
+    for s in stored {
+        out.push(temporalio.common.encoded_payload(s.encoding, s.data.clone()))
+    }
+    out
+}
+
+fn copy_resolved(items: std.Vec<ResolvedActivity>) -> std.Vec<ResolvedActivity> {
+    let out: std.Vec<ResolvedActivity> = []
+    let i: u64 = 0
+    while i < items.len() {
+        out.push(copy_one_resolved(items[i]))
+        i += 1
+    }
+    out
+}
+
+fn copy_one_resolved(item: ResolvedActivity) -> ResolvedActivity {
+    let seq: u32 = item.seq
+    match item.outcome {
+        .Completed { encoding, data } => ResolvedActivity {
+            seq: seq,
+            outcome: .Completed { encoding: encoding.clone(), data: data.clone() },
+        },
+        .Failed { message } => ResolvedActivity {
+            seq: seq,
+            outcome: .Failed { message: message.clone() },
+        },
+        .Cancelled { message } => ResolvedActivity {
+            seq: seq,
+            outcome: .Cancelled { message: message.clone() },
+        },
+    }
+}
+
+fn complete_command(move payload: temporal.api.common.v1.Payload) -> coresdk.workflow_commands.WorkflowCommand {
+    coresdk.workflow_commands.WorkflowCommand {
+        variant: .Some(.CompleteWorkflowExecution(coresdk.workflow_commands.CompleteWorkflowExecution {
+            result: .Some(payload),
+        })),
+    }
+}
+
+fn fail_command(move message: str) -> coresdk.workflow_commands.WorkflowCommand {
+    coresdk.workflow_commands.WorkflowCommand {
+        variant: .Some(.FailWorkflowExecution(coresdk.workflow_commands.FailWorkflowExecution {
+            failure: .Some(application_failure(move message, "WorkflowFailed", true)),
+        })),
+    }
+}
+
+fn proto_timeout(d: std.Option<std.time.Duration>) -> std.Option<google.protobuf.Duration> {
+    match d {
+        .Some(dur) => .Some(temporalio.common.duration_to_proto_duration(dur)),
+        .None => .None,
+    }
+}
+
+fn split_close_timeouts(move t: ActivityCloseTimeouts) -> (std.Option<std.time.Duration>, std.Option<std.time.Duration>) {
+    match move t {
+        .ScheduleToClose(d) => (.Some(d), .None),
+        .StartToClose(d) => (.None, .Some(d)),
+        .ScheduleAndStartToClose { schedule_to_close, start_to_close } => (.Some(schedule_to_close), .Some(start_to_close)),
+    }
+}
+
+fn cancellation_to_proto(c: ActivityCancellationType) -> coresdk.workflow_commands.ActivityCancellationType {
+    match c {
+        .TryCancel => .TryCancel,
+        .WaitCancellationCompleted => .WaitCancellationCompleted,
+        .Abandon => .Abandon,
+    }
+}
+
+fn versioning_to_proto(v: VersioningIntent) -> coresdk.common.VersioningIntent {
+    match v {
+        .Unspecified => .Unspecified,
+        .Compatible => .Compatible,
+        .Default => .Default,
+    }
+}
