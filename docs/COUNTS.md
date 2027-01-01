@@ -16,10 +16,15 @@ or explained. What changed and what did not:
   landed in. It is counted on its own line and in its own total so it never
   contaminates the contemporaneous total.
 - The 73 unmarked rows are now **categorized** by *why* they are unmarked, and
-  the rows whose status is unambiguous from context are marked in place. The
-  rest are listed in an appendix that asks the lane owner, rather than guessed.
-- The `~378` vs `386` plan discrepancy is **explained** (it is a lane-4
-  estimate, not double-counting).
+  **all 73 carry a `status` cell** in the CLONE-MAP: 59 matched · 13 different ·
+  1 deferred. The rows whose marking rests on an inference rather than on the
+  CLONE-MAP's own explicit statement are listed in an appendix that asks the
+  lane owner, rather than guessed.
+- The `~378` vs `386` plan discrepancy is **explained**: the §5 table's column
+  sums to 386, the total cell says 378, and the 8-test gap is **lane 4**
+  (the table's `~54` vs the subsection's `~46`, where 46 excludes the
+  `worker/mod.rs` 8). It was internal to the plan's first commit `d106654` —
+  not double-counting, not drift between sprints.
 - The PR #16 closed-unmerged fact is **verified** against `gh`, and the merge
   count is restated for `51d0245`.
 - The `841 offline` sentence is **explained** — it was a declaration count at
@@ -293,10 +298,35 @@ Not counted as flips:
 The 43 skips are the live gates (`TEMPORAL_LIVE`, and for the Rust-worker
 interop also `TEMPORAL_RUST_WORKER`). This pass did not re-run live.
 
+### The `~378` vs `386` plan discrepancy — RESOLVED 2027-01-01
+
 [M6-PLAN.md](M6-PLAN.md) §5 says **~378** planned parity ports for lanes 0–7.
 That column is `0 + 30 + 55 + 27 + 54 + 160 + 54 + 6` = **386**, not 378.
-The tilde hides an 8-test drift in the plan itself. Lane 8 is outside that
-figure ("94 + ~300 unblocked").
+
+**386 is the number the plan's own column sums to; 378 is what the plan's total
+cell says. The 8-test difference is lane 4, and it is neither double-counting nor
+estimate drift — it is two different numbers for the same lane inside one
+document, and it was wrong in the plan's very first commit.** The §5 table gives
+lane 4 as **~54**; lane 4's own subsection (§3, "Lane 4 — the activity worker")
+says **"Value: ~46 tests"**, and its own file table sums to 29 + 5 + 7 + 5 + 8 =
+54 — the last row (`worker/mod.rs`, "the 8 unported config legs") is listed under
+"**Also in this lane:**", i.e. *outside* the 46. So `30 + 55 + 27 + **46** + 160 +
+54 + 6` = **378** (the subsection values) while `30 + 55 + 27 + **54** + 160 + 54 +
+6` = **386** (the §5 table's cells): the author summed the subsection "Value:"
+lines, wrote the result into the table's total row, and then wrote a different
+number in the table's lane-4 cell. **The §5 table is the more accurate of the
+two** — it carries lane 4's `worker/mod.rs` 8 legs — and the total row is the one
+that is off by 8.
+
+**Not double-counting, and not drift between sprints.** The plan table was written
+once, in `d106654` ("docs/M6-PLAN: the parity-sweep worklist"), and §5's lane cells
+were never edited afterwards — the only later M6-PLAN commits (`3fd10e3`,
+`54e3a61`) touch the L0-k fixture counts, not §5. So the 8-test disagreement was
+**internal to the original commit** and has been there since the plan landed. A
+"fix the number" edit would be a change to the plan's own historical estimate;
+this section records the discrepancy and its cause instead.
+
+Lane 8 is outside that figure ("94 + ~300 unblocked").
 
 858 is not a recount of 378.
 
