@@ -5522,7 +5522,7 @@ the line it corrects.
   (`crates/sdk-core/src/worker/workflow/machines/nexus_operation_state_machine.rs`, 877 LOC) —
   a 5-lane / 2,650–4,200 LOC core slice per `docs/NEXUS-SCOPE.md` §4. The inventory of
   all 17 upstream machines (16 live, `cancel_nexus_op_state_machine.rs` commented out at
-  `machines/mod.rs:7`) and the 14 tables we do have is in `docs/MACHINE-INV.md`; the 14
+  `machines/mod.rs:7`) and the 15 tables we do have is in `docs/MACHINE-INV.md`; the 15
   match upstream leg for leg. The prose at `:4146` is still unedited, so the contradiction
   is still visible to a reader of the table — a **docs** fix, not a code one. Owner: the
   Nexus core slice (Lane 6).
@@ -5536,16 +5536,19 @@ the line it corrects.
   the number is behind. (The other eight "the N ported" headings — `:2175`, `:2325`,
   `:2570`, `:2657`, `:2923`, `:3101`, `:3233`, `:3433` — were checked and **match** their
   tables exactly.)
-- **2027-01-01 — the "168 coverage rows" figure is one too many.** `rg -c 'covered_transition('
-  packages/core/machines.blood` returns **168**, but `rg -c` counts *lines that match*, and
-  `packages/core/machines.blood:551` is the helper **definition**
-  (`pub fn covered_transition(...)`). The true row count is **167**, across **14** tables.
-  All 14 tables match their upstream machine leg for leg; see `docs/MACHINE-INV.md` §2 and
-  §4a for the count that reproduces.
+- **2027-01-01 — the "170 coverage rows" figure is one too many.** `rg -c 'covered_transition('
+  packages/core/machines.blood` returns **170**, but `rg -c` counts *lines that match*, and
+  `packages/core/machines.blood:569` is the helper **definition**
+  (`pub fn covered_transition(...)`). The true row count is **169**, across **15** tables.
+  All 15 tables match their upstream machine leg for leg; see `docs/MACHINE-INV.md` §2 and
+  §4a for the count that reproduces. (The same artefact is in the §"ModifyWorkflowPropertiesMachine"
+  entry above — "**170** `covered_transition(` lines … The `170` includes the
+  `covered_transition` function definition" — which is accurate about *why* the number is
+  170, but the row count it should be reporting is 169.)
 - **2027-01-01 — the machine inventory itself is now recorded.** Upstream has **17**
   `*_state_machine.rs` files, **16 live** (214 transitions written, 212 live); we have
-  **14** tables / **167** rows. The two live machines we do not have are
-  `nexus_operation_state_machine.rs` (43 legs, deferred — see the Nexus entries above) and
-  `modify_workflow_properties_state_machine.rs` (2 legs, **in flight** on
-  `feat/modify-workflow-properties`; not counted here because it has not merged).
+  **15** tables / **169** rows, and all 15 match upstream leg for leg. The **one** live
+  machine we do not have is `nexus_operation_state_machine.rs` (43 legs, deferred — see the
+  Nexus entries above). (`modify_workflow_properties_state_machine.rs` was the second gap
+  when this inventory was first written; PR #82 landed it, and it is now the 15th table.)
 

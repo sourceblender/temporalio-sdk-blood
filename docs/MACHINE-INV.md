@@ -1,7 +1,12 @@
 # Machine inventory — upstream state machines ↔ ours
 
-**Counted 2027-01-01 on `main` @ `8d05f05` (PR #81 — the rebased `feat/ledger-audit`
-base), Blood 0.0.28.**
+**Counted 2027-01-01 on `main` @ `15099f5` (PR #82 — the `modify_workflow_properties`
+machine), rebased onto `feat/ledger-audit`, Blood 0.0.28.**
+
+> **Base note.** This inventory was first derived on `main` @ `7fb4557` and re-derived
+> twice as main moved under it: PR #81 (`8d05f05`, the event-groups lane) and PR #82
+> (`15099f5`, the `modify_workflow_properties` machine). **All 15 tables now match upstream
+> leg for leg**; the numbers below are the rebased ones.
 
 Upstream reference: `~/Projects/sdk-rust/crates/sdk-core/src/worker/workflow/machines/`
 (read-only; **never edited**). Ours: `packages/core/machines.blood` — the single file that
@@ -36,8 +41,7 @@ So the live upstream surface is **16 machines / 212 transitions**; the full writ
 
 ## 2. The mapping — 17 upstream files → our tables
 
-Our side: **14 tables / 167 rows** today. The 15th table
-(`MODIFY_WORKFLOW_PROPERTIES_TRANSITIONS`) is **in flight** — see §3.
+Our side: **15 tables / 169 rows** today.
 
 | # | upstream file (`machines/`) | upstream machine | upstream legs | our table (`pub const …_TRANSITIONS` in `packages/core/machines.blood`) | our rows | status |
 |---:|---|---|---:|---|---:|---|
@@ -50,7 +54,7 @@ Our side: **14 tables / 167 rows** today. The 15th table
 | 7 | `continue_as_new_workflow_state_machine.rs` | `ContinueAsNewWorkflowMachine` | 3 | `CONTINUE_AS_NEW_TRANSITIONS` (`:593`) | 3 | **ported — exact** |
 | 8 | `fail_workflow_state_machine.rs` | `FailWorkflowMachine` | 3 | `FAIL_WF_TRANSITIONS` (`:574`) | 3 | **ported — exact** |
 | 9 | `local_activity_state_machine.rs` | `LocalActivityMachine` | 19 | `LA_TRANSITIONS` (`:767`) | 19 | **ported — exact** |
-| 10 | `modify_workflow_properties_state_machine.rs` | `ModifyWorkflowPropertiesMachine` | 2 | `MODIFY_WORKFLOW_PROPERTIES_TRANSITIONS` | — | **MISSING from `main` — in flight, PR pending** (§3) |
+| 10 | `modify_workflow_properties_state_machine.rs` | `ModifyWorkflowPropertiesMachine` | 2 | `MODIFY_WORKFLOW_PROPERTIES_TRANSITIONS` (`:781`) | 2 | **ported — exact** (landed by PR #82, `15099f5`) |
 | 11 | `nexus_operation_state_machine.rs` | `NexusOperationMachine` | 43 | — | — | **MISSING — phased-nexus** (deferred by decision; sized in `docs/NEXUS-SCOPE.md`) |
 | 12 | `patch_state_machine.rs` | `PatchMachine` | 5 | `PATCH_TRANSITIONS` (`:745`) | 5 | **ported — exact** |
 | 13 | `signal_external_state_machine.rs` | `SignalExternalMachine` | 10 | `SIGNAL_EXTERNAL_TRANSITIONS` (`:655`) | 10 | **ported — exact** |
@@ -63,19 +67,19 @@ Our side: **14 tables / 167 rows** today. The 15th table
 
 | | upstream | ours |
 |---|---:|---:|
-| files in the machines dir (`*_state_machine.rs`) | 17 | 14 tables in `packages/core/machines.blood` |
-| LIVE (compiled into upstream's build) | 16 | 14 |
-| transitions / coverage rows | 214 written · 212 live | **167** |
-| missing | — | 2 live machines: `nexus_operation` (43 legs, deferred) + `modify_workflow_properties` (2 legs, in flight) |
+| files in the machines dir (`*_state_machine.rs`) | 17 | **15** tables in `packages/core/machines.blood` |
+| LIVE (compiled into upstream's build) | 16 | **15** |
+| transitions / coverage rows | 214 written · 212 live | **169** |
+| missing | — | **1** live machine: `nexus_operation` (43 legs, deferred — see §3b) |
 
 ### "exact" means exact
 
-`ported — exact` is not a vibe: for each of the 14 tables the parser compares the
+`ported — exact` is not a vibe: for each of the 15 tables the parser compares the
 `(from_state, event, to_state)` triple of every upstream `fsm!` leg against every
 `covered_transition("…", "…", "…")` row in our table, after normalising the upstream event
 name (upstream writes `ActivityTaskCompleted(ActivityTaskCompletedEventAttributes), shared
 on_activity_task_completed`; ours writes the bare event name `ActivityTaskCompleted`). The
-14 tables match **leg for leg, in both directions** — no upstream leg is missing, no row of
+15 tables match **leg for leg, in both directions** — no upstream leg is missing, no row of
 ours is extra.
 
 Upstream event names carry a payload type and an optional handler; ours carry the bare
@@ -83,19 +87,18 @@ event name. That normalisation is the only concession in the comparison.
 
 ## 3. The two missing rows
 
-### 3a. `modify_workflow_properties` — in flight, PR pending
+### 3a. `modify_workflow_properties` — ported (PR #82)
 
 - Upstream: `modify_workflow_properties_state_machine.rs` (102 LOC) — 2 legs
   (`Created --(CommandScheduled)--> CommandIssued`, `CommandIssued --(CommandRecorded)--> Done`).
-- Ours: **not on `main`**. `rg -n 'MODIFY_WORKFLOW_PROPERTIES|modify_workflow_properties' --glob '*.blood'`
-  returns nothing in `packages/`.
-- The branch `feat/modify-workflow-properties` exists (`git branch -a`), but
-  `git log --oneline origin/main..feat/modify-workflow-properties` is **empty** and the
-  sibling worktree `…/temporal-grok-mwp` still shows **14 tables** and no
-  `MODIFY_WORKFLOW_PROPERTIES_TRANSITIONS`. So the table is genuinely **in flight**, not
-  landed. **Do not count it as 15 until it merges** — this row is deliberately left
-  uncomputed rather than guessed.
-- **Owner:** the sibling core lane on `feat/modify-workflow-properties`.
+- Ours: `MODIFY_WORKFLOW_PROPERTIES_TRANSITIONS` at `packages/core/machines.blood:781` — 2 rows,
+  matching upstream's 2 legs exactly.
+- **Status when this inventory was first written:** the table did not exist and was marked
+  *in flight, PR pending* on the `feat/modify-workflow-properties` branch. **PR #82
+  (`15099f5`) has since landed it**, so the row is now **ported — exact** and the "15th
+  table" is counted in the totals above. This row is kept in the document rather than
+  deleted because the *history* matters: an earlier draft of this file said 14 tables /
+  167 rows, and a reader comparing against the tree needs to know which is current.
 
 ### 3b. `nexus_operation` — phased-nexus, deferred
 
@@ -115,21 +118,21 @@ event name. That normalisation is the only concession in the comparison.
 ```sh
 # the tables
 rg -c 'pub const [A-Z_]+_TRANSITIONS' packages/core/machines.blood
-#   -> 14
+#   -> 15
 
 # the rows  (NOTE: read the caveat below before quoting a number)
 rg -c 'covered_transition\(' packages/core/machines.blood
-#   -> 168
+#   -> 170
 ```
 
-**The `168` is wrong; the true row count is 167.** `rg -c` counts *lines that match*, and
-`packages/core/machines.blood:551` is the **helper definition** itself:
+**The `170` is wrong; the true row count is 169.** `rg -c` counts *lines that match*, and
+`packages/core/machines.blood:569` is the **helper definition** itself:
 
 ```
-551:pub fn covered_transition(move from: str, move to: str, move event: str) -> CoveredTransition {
+569:pub fn covered_transition(move from: str, move to: str, move event: str) -> CoveredTransition {
 ```
 
-so 168 = 167 rows + 1 definition. The 6 multi-line calls (the LA table's
+so 170 = 169 rows + 1 definition. The 6 multi-line calls (the LA table's
 `covered_transition(` split across four lines) are each counted once by `rg -c`, so they do
 not inflate the number — but the definition line does.
 
@@ -157,32 +160,33 @@ while i < len(lines):
 for k, v in tables.items(): print(f"{k:24} {len(v):4}")
 print("tables", len(tables), "rows", sum(len(v) for v in tables.values()))
 EOF
-#   -> tables 14 rows 167
+#   -> tables 15 rows 169
 
 # (b) subtract the one definition line
-rg -c 'covered_transition\(' packages/core/machines.blood   # 168
-rg -c '^\s+covered_transition\(' packages/core/machines.blood  # 161 single-line calls
-#   161 single-line + 6 multi-line calls + 1 definition = 168 matching lines = 167 rows
+rg -c 'covered_transition\(' packages/core/machines.blood   # 170
+rg -c '^\s+covered_transition\(' packages/core/machines.blood  # 163 single-line calls
+#   163 single-line + 6 multi-line calls + 1 definition = 170 matching lines = 169 rows
 ```
 
 ### 4b. Per-table row counts (the table in §2)
 
 ```
-WF_TASK                     7 rows   lines 557-563
-COMPLETE_WF                 3 rows   lines 568-570
-FAIL_WF                     3 rows   lines 575-577
-CANCEL_WORKFLOW             3 rows   lines 584-586
-CONTINUE_AS_NEW             3 rows   lines 594-596
-TIMER                      11 rows   lines 603-613
-ACTIVITY                   29 rows   lines 621-649
-SIGNAL_EXTERNAL            10 rows   lines 656-665
-CANCEL_EXTERNAL             5 rows   lines 672-676
-CHILD_WORKFLOW             52 rows   lines 686-737
-PATCH                       5 rows   lines 746-750
-UPSERT_SEARCH_ATTRS         2 rows   lines 756-757
-LA                         19 rows   lines 768-810
-UPDATE                     15 rows   lines 820-834
-TOTAL                      14 tables  167 rows
+WF_TASK                     7 rows   lines 575-581
+COMPLETE_WF                 3 rows   lines 586-588
+FAIL_WF                     3 rows   lines 593-595
+CANCEL_WORKFLOW             3 rows   lines 602-604
+CONTINUE_AS_NEW             3 rows   lines 612-614
+TIMER                      11 rows   lines 621-631
+ACTIVITY                   29 rows   lines 639-667
+SIGNAL_EXTERNAL            10 rows   lines 674-683
+CANCEL_EXTERNAL             5 rows   lines 690-694
+CHILD_WORKFLOW             52 rows   lines 704-755
+PATCH                       5 rows   lines 764-768
+UPSERT_SEARCH_ATTRS         2 rows   lines 774-775
+MODIFY_WORKFLOW_PROPERTIES  2 rows   lines 782-783
+LA                         19 rows   lines 794-836
+UPDATE                     15 rows   lines 846-860
+TOTAL                      15 tables  169 rows
 ```
 
 ### 4c. Upstream legs per machine
@@ -248,6 +252,7 @@ complete_workflow_state_machine.rs               3     3  EXACT
 continue_as_new_workflow_state_machine.rs        3     3  EXACT
 fail_workflow_state_machine.rs                   3     3  EXACT
 local_activity_state_machine.rs                 19    19  EXACT
+modify_workflow_properties_state_machine.rs      2     2  EXACT
 patch_state_machine.rs                           5     5  EXACT
 signal_external_state_machine.rs                10    10  EXACT
 timer_state_machine.rs                          11    11  EXACT
@@ -279,10 +284,10 @@ sed -n '1,12p' ~/Projects/sdk-rust/crates/sdk-core/src/worker/workflow/machines/
 
 ## 5. The coverage tests that exercise the tables
 
-`packages/core/machines_tests.blood` holds one coverage driver per table — 14
+`packages/core/machines_tests.blood` holds one coverage driver per table — **15**
 `observed.push(covered_transition(...))` call sites (`:55`, `:70`, `:85`, `:100`, `:373`,
-`:480`, `:812`, `:1298`, `:1533`, `:1765`, `:2291`, `:2535`, `:2761`, `:2906`), each paired
-with a `*_machine_transition_coverage` test (e.g.
+`:480`, `:812`, `:1298`, `:1533`, `:1765`, `:2291`, `:2535`, `:2692`, `:2891`, `:3036`), each
+paired with a `*_machine_transition_coverage` test (e.g.
 `continue_as_new_workflow_machine_transition_coverage` at `:274`).
 
 These are **coverage** tests — they assert that each row of the table is reachable, not
