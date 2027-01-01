@@ -5471,7 +5471,67 @@ cancel-external-upsert-patch/timer-commands/LA-cancel-backoff) assert on HISTORY
 machine family is matched in `packages/core/event_groups_tests.blood` (Lane 3 + the stage-6
 cancellations); the SDK-level context surface lands through legs 5/6/7/12/13 above.
 
+> **2027-01-03 (the counterpart-harvest lane) — the sentence above is a PARTLY FALSE absence,
+> and so is the heading under it.** Two claims are corrected:
+>
+> 1. **"the CORE machine family is matched in `packages/core/event_groups_tests.blood`" does NOT
+>    hold** — the M3 marking lane already proved this in the table's own note above (the core's
+>    file covers `crates/workflow/src/event_groups.rs`'s UNIT tests plus the
+>    `crates/sdk-core/src/core_tests/event_groups.rs` worker-driven legs — **five declarations**,
+>    none of them the SDK integ labels/scopes/aggregation/codec legs; "Those history-level legs
+>    are not ported by name anywhere in `packages/`"). The sentence above contradicts the note
+>    **in the same section**, and it is the sentence a reader skims.
+> 2. **"no dedicated legs" is FALSE for the stage-6 context/options API.** Upstream has **dedicated**
+>    legs for it, and the searches that find them use the API's *own* vocabulary. The clearest is
+>    `crates/sdk-core/tests/integ_tests/workflow_tests/event_groups.rs::event_groups_cancel_external_upsert_and_patch_commands`
+>    @1222 — its workflow (`CancelAndMetadataWf::run` @1139) calls **exactly** the surface this
+>    heading says has no legs:
+>
+>    | upstream call site | the stage-6 API item |
+>    |---|---|
+>    | @1142 `ctx.with_event_group(scope)` | `with_event_group` / `with_event_groups` |
+>    | @1146 `TimerOptions::…event_groups(vec![direct])` | the Timer options' `event_groups` |
+>    | @1158 `ActivityOptions::…event_groups(vec![direct])` | the Activity options' `event_groups` |
+>    | @1173 `SignalWorkflowOptions::…event_groups(vec![direct])` | the Signal options' `event_groups` |
+>    | @1179 `.cancel_with_options(CancelExternalWorkflowOptions::…event_groups(…))` | `CancelChildWorkflowOptions` / the cancel options' `event_groups` |
+>    | @1186 `scoped.upsert_memo_with_options(…, UpsertMemoOptions::…event_groups(…))` | `UpsertMemoOptions` + `upsert_memo_with_options` |
+>    | @1192 `scoped.upsert_search_attributes_with_options(…, UpsertSearchAttributesOptions::…event_groups(…))` | `UpsertSearchAttributesOptions` + `upsert_search_attributes_with_options` |
+>    | @1198 `scoped.patched_with_options("eg-patch-1", PatchedOptions::…event_groups(…))` | `PatchedOptions` + `patched_with_options` |
+>    | @1204 `scoped.deprecate_patch_with_options("eg-patch-2", DeprecatePatchOptions::…event_groups(…))` | `DeprecatePatchOptions` + `deprecate_patch_with_options` |
+>
+>    and it asserts the **merge** (the scope + the direct group) on the resulting HISTORY events —
+>    the timer, the `TimerCanceled`, the `ActivityTaskScheduled`, the `ActivityTaskCancelRequested`,
+>    the `SignalExternalWorkflowExecutionInitiated`, the `RequestCancelExternalWorkflowExecutionInitiated`,
+>    the memo upsert, the search-attribute upserts, and the patch markers (the asserts @1251-1319).
+>    Upstream's `event_groups_timer_commands` @1358 is a second dedicated leg (the timer command
+>    family); `event_groups_local_activity_cancel_and_backoff` @1495, `event_groups_child_workflow_cancel`
+>    @1612, `event_groups_child_workflow_signal` @1706, `event_groups_child_workflow_cancel_handle` @1772,
+>    `event_groups_nexus_operation_cancel` @1853 and `event_groups_continue_as_new` @1985 are the
+>    rest of the family.
+>
+>    **The heading is therefore corrected** to name the upstream legs, and the **gap is named**:
+>    the port has **no** leg for the stage-6 context/options API's *merge* — its closest legs are
+>    the **command-level** ones (rows 5, 6, 7, 12 above), and the M3 note already records that the
+>    history-level legs "are not ported by name anywhere in `packages/`". **`event_groups_cancel_external_upsert_and_patch_commands`
+>    is the named follow-up** — it is the one upstream leg that exercises the whole
+>    `with_event_group` + `*_with_options` + options-`event_groups` surface in one workflow.
+>
+>    **What genuinely has no upstream counterpart** (and so is *not* a missing leg but a port-side
+>    addition): `clone_token` + `clone_token_handles`, `LABackoffLink` / `LABackoffData`, `IssuedOp`,
+>    `TokenHandles`, `ResolvedOutcome.Backoff` — upstream has **no** `clone_token`, no `TokenHandles`,
+>    no `IssuedOp`, no `LABackoffLink`/`LABackoffData` and no `ResolvedOutcome` type at all
+>    (`rg -n 'clone_token|TokenHandles|IssuedOp|LABackoffLink|LABackoffData|ResolvedOutcome' ~/Projects/sdk-rust/crates`
+>    → **no hits**). Upstream's equivalents are `LATimerBackoffFut` (`workflow_context.rs:3184`) and
+>    `activity_resolution::Status::Backoff` (`:3277, :4612`), and upstream's *leg* for that behaviour
+>    is `local_activity_no_timer_retry` @1583 — which the table's row 10 already mirrors. The port's
+>    names are its own; the *behaviour* is upstream's.
+
 ### The stage-6 context/options API (no dedicated legs — exercised by the above)
+<!-- CORRECTED 2027-01-03 (the counterpart-harvest lane): "no dedicated legs" is a FALSE
+     absence -- upstream HAS dedicated legs for this surface. The heading's parenthetical is
+     wrong; the item list below is right. See the dated note immediately above this heading
+     (and the 2027-01-03 entry at the top of this section's Divergences) for the upstream legs
+     and the named follow-up. -->
 
 `WorkflowContext.event_groups` (the `ActiveEventGroups` scope) + `record_command`'s merge onto
 EVERY command; `with_event_group` / `with_event_groups` / `with_implicit_inbound_event` /
@@ -5486,6 +5546,24 @@ fields (Activity / Child / Signal / CancelExternal / LocalActivity / CAN / Timer
 
 ### Divergences (dated)
 
+- 2027-01-03 (the counterpart-harvest lane) — **the stage-6 context/options API HAS dedicated
+  upstream legs; the "no dedicated legs" heading above is withdrawn.** Upstream's
+  `event_groups.rs::event_groups_cancel_external_upsert_and_patch_commands` @1222 exercises the
+  whole surface in one workflow (`CancelAndMetadataWf::run` @1139): `with_event_group` @1142,
+  the Timer/Activity/Signal/CancelExternal options' `event_groups` @1146/@1158/@1173/@1181,
+  `upsert_memo_with_options` @1186, `upsert_search_attributes_with_options` @1192,
+  `patched_with_options` @1198, `deprecate_patch_with_options` @1204 — and asserts the scope+direct
+  merge on the HISTORY events (@1251-1319). Upstream's `event_groups_timer_commands` @1358 is a
+  second dedicated leg. **The port has no leg for this merge** (its closest legs are the
+  command-level ones, and the M3 note already records that the history-level legs "are not ported
+  by name anywhere in `packages/`"). **`event_groups_cancel_external_upsert_and_patch_commands` is
+  the named follow-up.** The searches are in
+  [docs/LEDGER-AUDIT.md](LEDGER-AUDIT.md) §"Absence claims must be searched by scenario, not by
+  our strings" (2027-01-03). **The port's own names** — `clone_token` / `clone_token_handles` /
+  `LABackoffLink` / `LABackoffData` / `IssuedOp` / `TokenHandles` / `ResolvedOutcome.Backoff` —
+  have **no upstream counterpart** (`rg` over `~/Projects/sdk-rust/crates` → no hits); upstream's
+  equivalents are `LATimerBackoffFut` and `activity_resolution::Status::Backoff`, whose leg is
+  `local_activity_no_timer_retry` @1583 — the one row 10 above already mirrors.
 - 2027-01-01 — **the handler seq base.** Their handlers continue ONE shared counter with the
   main routine's; the port seeds handler contexts at `HANDLER_SEQ_BASE` (1000) + the run's
   `handler_seq_cursor` (the cursor merges back for handler-space ops). The base is
