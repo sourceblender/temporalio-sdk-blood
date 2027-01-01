@@ -5578,6 +5578,136 @@ Nexus absent should stop here, not start porting.
 The other missing machine, `ModifyWorkflowPropertiesMachine`, was NOT part of this decision and landed
 immediately after it (PR #82, 15th transition table).
 
+## M6 Lane 8 stage 7 — the crate boundary: `packages/workflow` (2027-01-01, branch `feat/m6-lane8-stage7-crate-boundary`)
+
+The last stage of the Lane 8 split: the workflow-authoring declarations MOVE out of
+`packages/sdk/workflows.blood` (4634 lines, the repo's largest file) into `packages/workflow`,
+mirroring their crate boundary. A MOVE, not a rewrite — names, docs, attribution and behavior
+unchanged; only the declarations' home and the call-site qualification change. Suite **991/0/46**
+offline and **1032/0/5** live — UNCHANGED from the de178c5 baseline; `blood lint` 3 (baseline,
+0 NEW); `sh tools/build-examples.sh` 6/6.
+
+Commits (in order): `dc8590d` wiring (package.blood Dep edges) · `8abc9ef` event-group state
+core → workflow · `82acc4a` runtime_model · `11ce71b` cancellation · `a7fc8ba` options ·
+`cabb002` workflow_context · (docs).
+
+### Files moved (cluster by cluster)
+
+| ours (packages/workflow/) | LOC | their source (crates/workflow/src/) | their LOC |
+|---|---|---|---|
+| `workflow_context.blood` | 1967 | `workflow_context.rs` (context + API) + the port's stage-1..6 context surface | 5918 |
+| `options.blood` | 771 | `workflow_context/options.rs` (+ the port's `ActivityCloseTimeouts` from sdk) | 1227 |
+| `cancellation.blood` | 189 | `cancellation.rs` | 220 |
+| `event_groups.blood` | 290 | `event_groups.rs` (moved from `packages/core` in this stage) | 308 |
+| `runtime_model.blood` | 271 | `runtime/model.rs` (TimerResult/WorkflowResult/WorkflowTermination family) + the port's resolution types | 330 |
+| `event_groups_tests.blood` | 98 | the 6 unit legs + `eg_label_data` split out of `packages/core/event_groups_tests.blood` | — |
+
+`packages/sdk/workflows.blood` 4634 → 1562 lines: what stays is the **sdk-crate side** — their
+`workflow_registry.rs` + `workflow_future.rs` (HANDLER_SEQ_BASE, merge_execution_state/merge_u32_list/
+issued_op_seq, the handler structs, RegisteredWorkflow, WorkflowFinish, WorkflowDefinitions, the
+json_* adapters, WorkflowRunState, DriveOutcome, drive_activation_for, apply_jobs and the
+dispatch/find/copy/restore helpers). `packages/core` loses no production edge (its consumers
+read the proto-level `EventGroupMarker`s only — `machines.blood:120`, `protosext.blood:966`;
+their sdk-core does the same, `crates/sdk-core/src/worker/workflow/mod.rs:1657`'s
+`CommandAnnotations` holding `Vec<EventGroupMarker>`s).
+
+### The boundary, verified against their Cargo.tomls (read-only `~/Projects/sdk-rust`)
+
+| their edge | citation | our edge |
+|---|---|---|
+| `workflow` → `common-wasm` + `macros` ONLY | `crates/workflow/Cargo.toml:46,50` | `workflow` → `temporalio.common` + `temporalio.protos` (`packages/workflow/package.blood`; caps mirror temporalio.common) |
+| `sdk` → `workflow` | `crates/sdk/Cargo.toml:59` | `sdk` → `workflow` (C1's Dep) + 5 example packages (C1) |
+| `client` → `workflow` is DEV-only | `crates/client/Cargo.toml:89` (inside `[dev-dependencies]` @ :77) | no edge — `packages/client` needed no edits |
+| `sdk-core` → `workflow` is DEV-only | `crates/sdk-core/Cargo.toml:177` (inside `[dev-dependencies]` @ :144) | no edge — core keeps its proto-marker consumption |
+
+**Dependency-direction finding:** there is NO `workflow-common` crate (the Lane 8 plan's
+assumption) — their `crates/workflow` depends on `common-wasm` + `macros` only, and the
+client/sdk-core workflow deps are dev-only test legs. Our direction mirrors theirs exactly:
+`workflow` sits below `sdk` and depends only on `common` + `protos`; nothing in `workflow`
+points back at `sdk`. Their `pub use temporalio_workflow::{...}` re-export wall
+(`crates/sdk/src/lib.rs:104-122`) becomes call-site qualification — Blood has no imports and
+no re-exports (language.md), so the sdk's executor and the examples name the moved types
+`temporalio.workflow.X` (the POLISH #5 convention; the divergence their re-export hid is now
+visible at every call site, which is the honest shape).
+
+The re-export list is also the boundary oracle: of the 33+12 types their sdk re-exports, the
+port's slices ride — options + enums + the six experimental option types → `options.blood`;
+`WorkflowCancellationToken` → `cancellation.blood`; `EventGroup` → `event_groups.blood`;
+`ExternalWorkflowHandle` → `workflow_context.blood`; `TimerResult`/`WorkflowResult`/
+`WorkflowTermination`/`StartedChildWorkflow` → `runtime_model.blood` (their two result enums
+merge into the port's `WorkflowYield`). The rest is their wasm/async surface
+(`WorkflowContextFuture`/`WorkflowContextKey`/`WorkflowContextView`/`CancellableFuture*`/
+`SyncWorkflowContext`/`BaseWorkflowContext`/`WorkflowRandomValue`/`WaitConditionOptions`/
+`MemoValue`/`StartChildWorkflowOutput` — generic-over-WD futures and view machinery) the port
+deliberately does not carry (the plain-value context divergence, dated below).
+
+### Divergences (dated)
+
+- 2027-01-01 — **`ActivityCloseTimeouts` home.** Theirs sits in `common-wasm` (re-exported by
+  the workflow crate); the port keeps it next to the options it parameterises
+  (`options.blood`). It parameterises `ActivityOptions`/`LocalActivityOptions` at every call
+  site, so co-location reads better than a phantom `common` crate the port does not have.
+- 2027-01-01 — **`ActivityRef` is a struct, not a trait.** Theirs is a trait in `common-wasm`;
+  the port's is a struct (`runtime_model.blood`) because a stored `fn(...)` cannot be generic
+  over the trait's associated types. `UntypedActivity` stays in `packages/sdk/activities.blood`
+  (its only callers are sdk-side).
+- 2027-01-01 — **`WorkflowYield` merges their result family.** Their `WorkflowResult` +
+  `WorkflowTermination` + `UnblockEvent` (runtime/model.rs) become one `WorkflowYield` enum in
+  `runtime_model.blood`; `packages/sdk/error.blood` keeps the sdk-crate errors only.
+- 2027-01-01 — **Visibility crossings (priv → pub), all for cross-package callers:**
+  `contains_issued_op` + `put_la_backoff` (the sdk-side `merge_execution_state` calls them),
+  `copy_one_resolved` (the sdk's `copy_resolved` calls it), and the proto-bridge helpers
+  (`proto_timeout`, `split_close_timeouts`, `cancellation_to_proto`, `versioning_to_proto`) +
+  `release_child_token` — their PRIVATE `From<Options> for Proto` impls / builder helpers, pub
+  here because the context methods ride the boundary with them. Everything else keeps its
+  visibility; same-package callers stay bare.
+- 2027-01-01 — **Event-group state home fix.** Their `event_groups.rs` is workflow-crate
+  material (`ActiveEventGroups` is `pub(crate)` inside it, `event_groups.rs:50`); the port's
+  pre-stage-7 tree had the state in `packages/core` (a Lane 8 split artifact). The move back is
+  a layout fix, not a behavior change — core's worker-driven test legs stay in core.
+- 2027-01-01 — **The context is a plain value, not `WorkflowContext<WD>` with cached futures.**
+  Carried from stage 6, restated at the new home: Blood has no async and a stored `fn(...)`
+  cannot declare `needs`/`fails`, so the replay-from-the-start executor owns the context and
+  the workflow function mutably borrows it; derivation is consuming
+  (`with_event_group(move ctx, g) -> WorkflowContext`), not their `&self` clone.
+
+### Proc-macro decision — the declarative equivalent is already in the tree (deferred, dated)
+
+Their `crates/macros` (3893 LOC; `workflow_definitions.rs` 1424) expands `#[workflow]` /
+`#[workflow_methods]` + `#[init]`/`#[run]` / `#[signal]` / `#[query]` / `#[update]` /
+`#[update_validator]` into `WorkflowDefinition` + `HasWorkflowDefinition` +
+`SignalDefinition`/`QueryDefinition`/`UpdateDefinition` + the `Executable*` impls
+(`workflow_definitions.rs:654-925`); the descriptor carries `Vec<String>` of handler NAMES and
+the macro generates the name-based dispatch.
+
+Blood has no proc macros. The declarative equivalent ALREADY EXISTS on the sdk side
+(`packages/sdk/workflows.blood`): `RegisteredWorkflow` (workflow_type + run fn),
+`SignalHandler`/`QueryHandler`/`UpdateHandler` (name + fn — "the registration data IS the
+handler"), `WorkflowDefinitions.register/find/all`, the name-based dispatch
+(`find_signal_handler`/`find_query_handler`/`find_update_handler`), and the payload-decoding
+adapters (`json_workflow_call`/`json_signal_call`/`json_signal_call0`/`json_query_call0`/
+`json_update_call`/`json_update_validate_call`/`json_update_validate_call0` +
+`unit_finish_value`) — the Executable-impl equivalents. **Decision: defer the macro surface
+with the dated reasoning** — their macro derives the descriptor from the TYPE; the port's
+examples/tests hand-write the `RegisteredWorkflow` literal with the type name as a string
+literal. Same call as the stage-5 plugins deferral: the shape is declarative in both, only the
+name-derivation is manual. Nothing further to port.
+
+### Proof
+
+- `blood test`: **991 passed / 0 failed / 46 skipped** (1037 executed) — the de178c5 baseline,
+  count-for-count; `TEMPORAL_LIVE=1`: **1032 / 0 / 5** (the 5 skips are the
+  `TEMPORAL_RUST_WORKER=1` interop legs); with the worker also up
+  (`TEMPORAL_RUST_WORKER=1`): **1036 / 0 / 1** — the one remaining skip is the documented
+  ENVELOPE BLOCKER. The interop re-proof post-move: the Blood starter against the freshly
+  built sdk-rust `hello-world-worker` returns `get_result=Hello, Temporal!` in 32 ms
+  (`workflow_type=HelloWorldWorkflow`, `task_queue=hello-world`, 11-event history,
+  describe=Completed — transcript in the test's `--show-output`).
+- `blood check` clean; `blood lint` **3** (baseline: history_update.blood:148/:491 +
+  update_handle.blood:33, 0 NEW); `sh tools/build-examples.sh` **6/6**.
+- POLISH #6 updated below; `packages/sdk/sdk.blood`'s divergence-list note ("Workflow-context
+  types live in this package until packages/workflow is ported") retired — it was the pre-move
+  state.
 
 ## ContinueAsNew preservation legs — the false blocker, closed (2027-01-01, branch `feat/drift-fixes`)
 

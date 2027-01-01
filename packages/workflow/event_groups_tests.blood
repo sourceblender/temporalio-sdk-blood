@@ -1,0 +1,98 @@
+namespace temporalio.workflow
+
+// Event-group parity: their `crates/workflow/src/event_groups.rs` unit tests.
+//
+// Oracle: temporalio/sdk-rust @ 5aee6c9. Stage 7 moved these legs with the file they test:
+// `event_groups.blood` now lives in THIS package (their crate boundary — the event-group
+// state is `temporalio-workflow`'s, not the engine's; see docs/CLONE-MAP.md's stage-7
+// entry). The worker-driven `crates/sdk-core/src/core_tests/event_groups.rs` legs stay in
+// `packages/core` — the same two-file split as upstream.
+
+priv fn eg_label_data(marker: temporal.api.sdk.v1.EventGroupMarker, id: str) -> std.Option<std.Vec<u8>> {
+    match marker.variant {
+        .Some(.Label(label)) => {
+            if label.id == id {
+                match label.label {
+                    .Some(payload) => .Some(payload.data.clone()),
+                    .None => .Some([]),
+                }
+            } else {
+                .None
+            }
+        },
+        _ => .None,
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Their workflow/src/event_groups.rs unit tests
+// ---------------------------------------------------------------------------------------------
+
+test "user_provided_id_is_used_verbatim" {
+    let group = EventGroup.with_label(EventGroup.new("c-id")?, "ccc")?
+    let marker = EventGroup.to_marker(group)
+    let assert .Some(.Label(label)) = marker.variant
+    assert label.id == "c-id"
+    let assert .Some(payload) = label.label
+    assert temporalio.common.is_json_payload(payload)
+    assert payload.data == std.bytes.of_str("\"ccc\"")
+}
+
+test "omitted_label_emits_no_payload" {
+    let group = EventGroup.new("aaa")?
+    let marker = EventGroup.to_marker(group)
+    let assert .Some(.Label(label)) = marker.variant
+    assert label.id == "aaa"
+    assert label.label is .None
+}
+
+test "merge_collapses_duplicate_ids_and_keeps_direct_label" {
+    let active = ActiveEventGroups.with_explicit(ActiveEventGroups.default(), [
+        EventGroup.with_label(EventGroup.new("a-id")?, "aaa")?,
+        EventGroup.with_label(EventGroup.new("b-id")?, "bbb")?,
+    ])
+    let extra: std.Vec<temporal.api.sdk.v1.EventGroupMarker> = []
+    extra.push(EventGroup.to_marker(EventGroup.with_label(EventGroup.new("a-id")?, "aaa-direct")?))
+    let merged = merge_event_group_markers(active, extra)
+    assert merged.len() == 2u64
+    let from_first = eg_label_data(merged[0].clone(), "a-id")
+    let from_second = eg_label_data(merged[1].clone(), "a-id")
+    let first_bytes = match from_first {
+        .Some(data) => data,
+        .None => [],
+    }
+    let second_bytes = match from_second {
+        .Some(data) => data,
+        .None => [],
+    }
+    let direct = if first_bytes.len() > 0u64 { first_bytes } else { second_bytes }
+    assert direct == std.bytes.of_str("\"aaa-direct\"")
+}
+
+test "empty_label_panics" {
+    // Their `#[should_panic]`. Blood fails instead of trapping (CLONE-MAP, 2027-01-01).
+    let built = EventGroup.new("id")?
+    let rejected: std.Result<EventGroup, EventGroupError> = try { EventGroup.with_label(move built, "")? }
+    assert rejected is .Err(.EmptyLabel)
+}
+
+test "empty_id_panics" {
+    let rejected: std.Result<EventGroup, EventGroupError> = try { EventGroup.new("")? }
+    assert rejected is .Err(.EmptyId)
+}
+
+test "inbound_event_and_update_become_markers" {
+    // Their `inbound_event` / `inbound_update` / `with_implicit` — not a named unit test, but the
+    // constructors Lane 6's handler scope calls. An implicit group replaces the explicit scope.
+    assert EventGroup.inbound_event(0) is .None
+    let assert .Some(ev) = EventGroup.inbound_event(7)
+    let marker = EventGroup.to_marker(ev)
+    let assert .Some(.InboundEvent(event)) = marker.variant
+    assert event.inbound_event_id == 7
+    let scoped = ActiveEventGroups.with_explicit(ActiveEventGroups.default(), [EventGroup.new("keep")?])
+    let active = ActiveEventGroups.with_implicit(scoped, EventGroup.inbound_update("upd-1"))
+    let markers = merge_event_group_markers(active, [])
+    assert markers.len() == 1u64
+    let assert .Some(.InboundUpdate(only)) = markers[0].variant
+    assert only.inbound_update_id == "upd-1"
+}

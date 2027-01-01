@@ -20,7 +20,11 @@ when actually changed. Ordered by submission impact.
 
 ## Structural (phase-scoped)
 6. **Typed workflows** (`HelloWorldWorkflow::run` vs stringly `UntypedWorkflow.new("...")`) —
-   arrives with `temporalio.workflow` (machines phase).
+   the AUTHORING half arrived with stage 7 (2027-01-01): the typed context/options/handlers/
+   cancellation/event-group surface is `packages/workflow` (their `temporalio-workflow` crate
+   boundary, CLONE-MAP stage-7 entry). The REMAINING half — their `#[workflow]` proc macro
+   deriving the descriptor from the type — is deferred with dated reasoning (Blood has no proc
+   macros; the hand-written `RegisteredWorkflow` literal IS the declarative equivalent).
 7. **envconfig** (TOML profiles, TLS, api_key, grpc_meta) — deferred Phase-1 divergence;
    examples hand-roll `TEMPORAL_ADDRESS`/`TEMPORAL_NAMESPACE` meanwhile.
 8. **TLS opt-in footgun**: h2c needs explicit `provide { tls.Disabled }`; Temporal Cloud needs
@@ -65,6 +69,15 @@ get_result_json's "tied to deferred seam" wording now points at the existing typ
 accessors + memo_view). Additivity proved: `packages/core`, `packages/sdk` and `examples` are
 untouched; the seam's patch applies onto the concurrent `packages/core` branch (`b2c4b22`) with
 `blood check` clean and 321/321 offline tests green.
+
+2027-01-01: **#6 authoring half CLOSED** (M6 Lane 8 stage 7 — `feat/m6-lane8-stage7-crate-boundary`):
+the typed workflow surface is `packages/workflow` (their `temporalio-workflow` crate boundary —
+context, options, cancellation, event groups, runtime-model types; `packages/sdk/workflows.blood`
+4634 → 1562 lines). Suite unchanged (991/0/46 offline, 1032/0/5 live), build gate 6/6. The
+macro-derived registration half stays deferred with dated reasoning (CLONE-MAP stage-7 entry);
+#5's facade story is unchanged — the stage-7 move makes the fully-qualified wall bigger and
+more honest (every moved type is `temporalio.workflow.X` at the call sites; Blood has no
+re-exports).
 
 ## Item-by-item verification (2027-01-01, `feat/ci-build-gate`)
 
