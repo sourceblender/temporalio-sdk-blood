@@ -1,0 +1,134 @@
+namespace temporalio.common
+
+// Parity oracle: temporalio/sdk-rust `crates/common/src/payload_limits.rs` (`CollectingSink::check`,
+// `Display` for `PayloadLimitViolation`) and `crates/client/src/grpc.rs`
+// `payload_limits_warn_only_vs_error` @ 5aee6c9. The generated walker is not ported; these assert
+// the value-level rules the activity send path depends on.
+
+fn one_byte_payloads() -> temporal.api.common.v1.Payloads {
+    temporal.api.common.v1.Payloads {
+        payloads: [temporal.api.common.v1.Payload { data: [1u8] }],
+    }
+}
+
+test "payload_limit_message_is_tmprl1103" {
+    assert payload_limit_message(.Blob, .Error) == "[TMPRL1103] Attempted to upload payloads with size that exceeded the error limit."
+    assert payload_limit_message(.Memo, .Warning) == "[TMPRL1103] Attempted to upload memo with size that exceeded the warning limit."
+}
+
+test "payload_limits_options_default_to_their_warn_thresholds" {
+    let options = PayloadLimitsOptions.default()
+    assert options.payloads_warn_size == DEFAULT_PAYLOADS_WARN_SIZE
+    assert options.memo_warn_size == DEFAULT_MEMO_WARN_SIZE
+    assert DEFAULT_PAYLOADS_WARN_SIZE == 512u64 * 1024u64
+    assert DEFAULT_MEMO_WARN_SIZE == 2u64 * 1024u64
+}
+
+test "payload_limits_warn_only_vs_error" {
+    let size: u64 = payloads_size(one_byte_payloads())
+    assert size > 1u64
+    // Warn thresholds set, no error limits: over-warn is allowed (their warn-only arm).
+    let warn_only = classify_payload_field(
+        "input",
+        .Blob,
+        size,
+        true,
+        PayloadLimits { blob_warn: 1, memo_warn: 1 },
+    )
+    assert warn_only is .None
+    // Error limits below the payload size: rejected, carrying the typed violation.
+    let rejected = classify_payload_field(
+        "input",
+        .Blob,
+        size,
+        true,
+        PayloadLimits { blob_warn: 1, memo_warn: 1, blob_error: 1, memo_error: 1 },
+    )
+    if rejected is .Some(violation) {
+        assert violation.path == "input"
+        assert violation.class is .Blob
+        assert violation.severity is .Error
+        assert violation.size > violation.limit
+        assert violation.limit == 1u64
+    } else {
+        assert false
+    }
+    // A zero error threshold means "no limit" for that class.
+    let zero_error = classify_payload_field(
+        "input",
+        .Blob,
+        size,
+        true,
+        PayloadLimits { blob_warn: 1, memo_warn: 1, blob_error: 0, memo_error: 0 },
+    )
+    assert zero_error is .None
+    // Equal to the threshold is not over it (their `size > error`).
+    let exact = classify_payload_field(
+        "details",
+        .Blob,
+        size,
+        true,
+        PayloadLimits { blob_error: size },
+    )
+    assert exact is .None
+}
+
+test "warn_only_fields_do_not_error" {
+    // Their `BLOB_WARN_FIELDS` (`RespondActivityTaskFailedRequest.failure` /
+    // `last_heartbeat_details`): `enforce_error` is false, so an over-error size warns and is
+    // still sent. The activity manager checks heartbeat details itself, against the heartbeat
+    // request shape, before attaching them.
+    let size: u64 = 1024
+    let warned = classify_payload_field(
+        "failure",
+        .Blob,
+        size,
+        false,
+        PayloadLimits { blob_warn: 1, blob_error: 10 },
+    )
+    assert warned is .None
+}
+
+test "make_payloads_too_large_failure_is_retryable" {
+    let violation = PayloadLimitViolation {
+        path: "details",
+        class: .Blob,
+        severity: .Error,
+        size: 1024,
+        limit: 10,
+    }
+    let failure = make_payloads_too_large_failure(violation)
+    assert failure.message == "[TMPRL1103] Attempted to upload payloads with size that exceeded the error limit."
+    if failure.failure_info is .Some(.ApplicationFailureInfo(info)) {
+        assert info.r#type == PAYLOADS_TOO_LARGE_FAILURE_TYPE
+        assert !info.non_retryable
+    } else {
+        assert false
+    }
+}
+
+test "heartbeat_details_limit_violation_uses_details_path" {
+    let big = temporal.api.common.v1.Payloads {
+        payloads: [temporal.api.common.v1.Payload { data: std.Vec.filled(1024u64, 0u8) }],
+    }
+    let none = heartbeat_details_limit_violation(.Some(big.clone()), .None)
+    assert none is .None
+    let hit = heartbeat_details_limit_violation(
+        .Some(big),
+        .Some(PayloadErrorLimits { blob: 10, memo: 10 }),
+    )
+    if hit is .Some(violation) {
+        assert violation.path == "details"
+        assert violation.class is .Blob
+        assert violation.severity is .Error
+        assert violation.limit == 10u64
+        assert violation.size > 10u64
+    } else {
+        assert false
+    }
+    let small = heartbeat_details_limit_violation(
+        .Some(one_byte_payloads()),
+        .Some(PayloadErrorLimits { blob: 100, memo: 0 }),
+    )
+    assert small is .None
+}

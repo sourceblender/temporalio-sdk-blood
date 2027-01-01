@@ -75,6 +75,10 @@ pub struct WorkerRpcError {
     /// Their `MESSAGE_TOO_LARGE_KEY` status-metadata marker — a `ResourceExhausted` status whose
     /// message is the server's "received message larger than max" short circuit.
     pub message_too_large: bool = false,
+    /// Their `PayloadLimitViolation` carried as the status source. Blood's `grpc.Status` has no
+    /// source chain, so the violation rides on the error — the same treatment as
+    /// `message_too_large`. Set when the client rejected the request locally, before send.
+    pub payload_limit: std.Option<temporalio.common.PayloadLimitViolation> = .None,
 }
 
 /// Wrap a client `CallFailure` as a worker RPC error.
@@ -95,6 +99,11 @@ pub struct WorkerClient {
     pub worker_instance_key: str,
     /// Their `WorkerVersioningStrategy::None { build_id }`; empty in this slice.
     pub build_id: str = "",
+    /// Per-worker payload/memo error limits (their `WorkerClient::payload_error_limits`).
+    ///
+    /// `.None` means no error enforcement (warnings still follow the connection). Installed from
+    /// the namespace description by `Worker::validate` upstream; this slice sets it directly.
+    pub payload_error_limits: std.Option<temporalio.common.PayloadErrorLimits> = .None,
 }
 
 /// Build a worker client bag (their `WorkerClientBag::new`).
@@ -120,7 +129,17 @@ pub fn WorkerClient.duplicate(c: WorkerClient) -> WorkerClient {
         r#namespace: c.r#namespace.clone(),
         worker_instance_key: c.worker_instance_key.clone(),
         build_id: c.build_id.clone(),
+        payload_error_limits: c.payload_error_limits,
     }
+}
+
+/// Install per-worker payload error limits (their `set_payload_error_limits`).
+pub fn WorkerClient.with_payload_error_limits(
+    move c: WorkerClient,
+    limits: temporalio.common.PayloadErrorLimits,
+) -> WorkerClient {
+    c.payload_error_limits = .Some(limits)
+    c
 }
 
 /// The worker identity (their `WorkerClient::identity`).
@@ -349,6 +368,40 @@ fn wft_completion_page_controls() -> temporalio.client.CallControls {
         retry_short_circuit: .Some(temporalio.client.NoRetryOnMatching {
             predicate: is_workflow_task_completion_buffer_lost,
         }),
+    }
+}
+
+/// Reject an outbound blob field before it is sent (their `validate_request_payload_limits`).
+///
+/// Warn thresholds come from the connection; error thresholds from `payload_error_limits`.
+/// `enforce_error` is false for their `BLOB_WARN_FIELDS` (a failure request's `failure` and
+/// `last_heartbeat_details`): those warn and are still sent, so this returns without failing.
+/// A hit is `InvalidArgument` carrying the violation, and the RPC is not attempted.
+priv fn guard_activity_blob(
+    c: WorkerClient,
+    move path: str,
+    size: u64,
+    enforce_error: bool,
+) -> () fails { WorkerRpcError } {
+    let error_blob: u64 = 0
+    let error_memo: u64 = 0
+    if c.payload_error_limits is .Some(lim) {
+        error_blob = lim.blob
+        error_memo = lim.memo
+    }
+    let limits = temporalio.common.PayloadLimits {
+        blob_warn: c.connection.payloads_warn_size,
+        blob_error: error_blob,
+        memo_warn: c.connection.memo_warn_size,
+        memo_error: error_memo,
+    }
+    let found = temporalio.common.classify_payload_field(path, .Blob, size, enforce_error, limits)
+    if found is .Some(violation) {
+        let message = temporalio.common.payload_limit_message(violation.class, violation.severity)
+        fail WorkerRpcError {
+            status: grpc.Status.invalid_argument(message),
+            payload_limit: .Some(violation),
+        }
     }
 }
 
@@ -754,6 +807,10 @@ pub fn WorkerClient.complete_activity_task(
 ) -> temporal.api.workflowservice.v1.RespondActivityTaskCompletedResponse
     needs { temporalio.client.GrpcCaller, std.sys.Clock, std.sys.Random }
     fails { WorkerRpcError } {
+    // Their client checks `result` (blob, error-enforced) before the bytes leave.
+    if result is .Some(payloads) {
+        guard_activity_blob(c, "result", temporalio.common.payloads_size(payloads), true)?
+    }
     let request = temporal.api.workflowservice.v1.RespondActivityTaskCompletedRequest {
         task_token: temporalio.common.TaskToken.into_inner(move task.task_token),
         result: result,
@@ -938,6 +995,10 @@ pub fn WorkerClient.record_activity_heartbeat(
 ) -> temporal.api.workflowservice.v1.RecordActivityTaskHeartbeatResponse
     needs { temporalio.client.GrpcCaller, std.sys.Clock, std.sys.Random }
     fails { WorkerRpcError } {
+    // Their client checks `details` (blob, error-enforced) before the bytes leave.
+    if details is .Some(payloads) {
+        guard_activity_blob(c, "details", temporalio.common.payloads_size(payloads), true)?
+    }
     let request = temporal.api.workflowservice.v1.RecordActivityTaskHeartbeatRequest {
         task_token: temporalio.common.TaskToken.into_inner(move task.task_token),
         details: details,
@@ -1037,6 +1098,10 @@ pub fn WorkerClient.cancel_activity_task(
 ) -> temporal.api.workflowservice.v1.RespondActivityTaskCanceledResponse
     needs { temporalio.client.GrpcCaller, std.sys.Clock, std.sys.Random }
     fails { WorkerRpcError } {
+    // Their client checks `details` (blob, error-enforced) before the bytes leave.
+    if details is .Some(payloads) {
+        guard_activity_blob(c, "details", temporalio.common.payloads_size(payloads), true)?
+    }
     let request = temporal.api.workflowservice.v1.RespondActivityTaskCanceledRequest {
         task_token: temporalio.common.TaskToken.into_inner(move task.task_token),
         details: details,

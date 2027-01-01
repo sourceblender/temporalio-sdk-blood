@@ -291,15 +291,40 @@ priv fn hb_send_one(
             })
         }
     } else if out is .Err(e) {
-        if e.status.code is .NotFound {
+        // Caught client-side, so we fail the activity ourselves (the server otherwise would have)
+        // and stop it with the same `Cancelled` / `cancel_requested` signal the server uses.
+        let violation = e.payload_limit
+        let code = e.status.code
+        if violation is .Some(hit) {
+            let failure = temporalio.common.make_payloads_too_large_failure(hit)
+            let recovered: std.Result<temporal.api.workflowservice.v1.RespondActivityTaskFailedResponse, WorkerRpcError> = try {
+                WorkerClient.fail_activity_task(
+                    client,
+                    TaskInfo {
+                        task_token: temporalio.common.TaskToken.new(report.task_token.clone()),
+                        resource_id: report.resource_id.clone(),
+                    },
+                    .PayloadsTooLarge,
+                    .Some(failure),
+                    .None,
+                )?
+            }
+            // Their warn on a failed self-fail. `tracing` is still deferred; the cancel is queued
+            // either way so lang stops.
+            let _ = recovered
+            mgr.pending_cancels.push(PendingActivityCancel {
+                task_token: report.task_token.clone(),
+                reason: .Cancelled,
+                details: coresdk.activity_task.ActivityCancellationDetails { is_cancelled: true },
+            })
+        } else if code is .NotFound {
             mgr.pending_cancels.push(PendingActivityCancel {
                 task_token: report.task_token.clone(),
                 reason: .NotFound,
                 details: coresdk.activity_task.ActivityCancellationDetails { is_not_found: true },
             })
         }
-        // Their other errors are a warn. Payload-too-large self-fail is deferred with the
-        // payload-limit layer (docs/CLONE-MAP.md).
+        // Their other errors are a warn (`tracing` deferred).
     }
     hb_report_completed(mut mgr, key)
 }
