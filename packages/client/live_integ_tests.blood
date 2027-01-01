@@ -672,3 +672,197 @@ test "live integ: per_call_timeout_respected_whole_client — a connection-wide 
         }
     }
 }
+
+// Parity oracle: `client_tests.rs::non_retryable_errors`.
+//
+// Upstream:
+// ```rust
+// for code in [Code::InvalidArgument, Code::NotFound, Code::AlreadyExists, Code::PermissionDenied,
+//              Code::FailedPrecondition, Code::Cancelled, Code::DeadlineExceeded,
+//              Code::Unauthenticated, Code::Unimplemented] {
+//     let mut fs = fake_server(move |_| { let s = Status::new(code, "bla").into_http(); async { s }.boxed() }).await;
+//     let mut opts = get_integ_server_options();
+//     opts.target = format!("http://localhost:{}", fs.addr.port()).parse::<url::Url>().unwrap();
+//     opts.set_skip_get_system_info(true);
+//     let connection = Connection::connect(opts).await.unwrap();
+//     let client = temporalio_client::Client::new(connection, client_opts).unwrap();
+//     let result = client.count_workflows("whatever", Default::default()).await;
+//     // Expecting an error after a single attempt, since there was a non-retryable error.
+//     assert!(result.is_err());
+//     let mut all_calls = vec![];
+//     fs.header_rx.recv_many(&mut all_calls, 9999).await;
+//     assert_eq!(all_calls.len(), 1);
+//     fs.shutdown().await;
+// }
+// ```
+//
+// Ported: the same claim — a non-retryable server error is surfaced after a SINGLE attempt, and
+// the client does not retry it — asserted against the REAL dev server.
+//
+// Divergences (docs/CLONE-MAP.md):
+//
+//   * Upstream drives a FAKE server that answers each of the nine codes in turn. This leg uses the
+//     real server, so it drives the conditions the real server can actually produce:
+//     `NotFound` (describing a workflow that does not exist) and `AlreadyExists` (starting a
+//     workflow whose id is taken). `PermissionDenied` / `Unauthenticated` / `Unimplemented` need
+//     credentials or a server that does not implement the method, and `InvalidArgument` /
+//     `Cancelled` / `DeadlineExceeded` / `FailedPrecondition` are covered by the other legs in
+//     this file (the timeout legs) or are not producible by a stock dev server.
+//
+//   * Upstream counts the requests that reached the fake server. Here the count is observed
+//     DIFFERENTLY and, if anything, more strictly: the leg runs under `std.sys.Clock.Test`, whose
+//     `sleep` ADVANCES the clock reading by exactly the slept duration and returns at once. A
+//     retry costs a backoff sleep, so a retried call ADVANCES the clock and an un-retried call
+//     leaves it where it was. The leg asserts the clock reading is UNCHANGED across the failing
+//     call (the client did not retry) — and the control leg asserts the opposite for a retryable
+//     code, so the observable is shown to be live rather than vacuous.
+//
+//   * Upstream's `count_workflows` is the RPC it drives; `CountWorkflowExecutions` IS one of the
+//     14 RPCs this port implements, so the leg could use it — but the dev server has no way to
+//     make it answer a chosen code, so the leg drives `DescribeWorkflowExecution` (also ported)
+//     instead.
+test "live integ: non_retryable_errors — a non-retryable code is surfaced without a retry" {
+    provide { std.sys.SystemEnv, std.sys.Clock.Test, std.sys.Dns.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.tasks.PoolTasks, http.DnsLookup, tls.Disabled } {
+        if !integ_live_enabled() {
+            std.test.skip("set TEMPORAL_LIVE=1 with `temporal server start-dev` running on 127.0.0.1:7233")
+        }
+        provide { Transport.Live(integ_live_options("temporal-blood-integ-nonretryable")) } {
+            let client = Client.connect_live(ClientOptions.new("default"))?
+
+            // 1. `NotFound`: describing a workflow that does not exist. `NotFound` is one of the
+            //    nine codes upstream lists, and one the client does NOT retry.
+            let handle = WorkflowHandle.new(
+                client.clone(),
+                WorkflowExecutionInfo.new("default", "integ-nonretryable-missing-${new_uuid_v4()}", .None, .None),
+            )
+            let before: u64 = std.sys.Clock.Test.reading()
+            let outcome: std.Result<WorkflowExecutionDescription, WorkflowInteractionError> = try {
+                WorkflowHandle.describe(handle, WorkflowDescribeOptions.default())?
+            }
+            let after: u64 = std.sys.Clock.Test.reading()
+            match outcome {
+                .Ok(_) => assert false,
+                .Err(err) => {
+                    match err {
+                        .NotFound { status } => {
+                            assert status.code is .NotFound
+                            let _ = dbg("blood-integ: NotFound surfaced")
+                        },
+                        other => {
+                            let _ = dbg("blood-integ: unexpected describe error ${other}")
+                            assert false
+                        },
+                    }
+                },
+            }
+            // The clock did NOT move: no backoff sleep happened, so the client made ONE attempt.
+            assert after == before
+            let _ = dbg("blood-integ: the NotFound call did not back off — the clock stayed at ${after}")
+
+            // 2. `AlreadyExists`: starting a workflow whose id is taken. `AlreadyExists` is the
+            //    second of upstream's nine codes, and the client does NOT retry it either.
+            let workflow_id: str = "integ-nonretryable-dup-${new_uuid_v4()}"
+            let task_queue: str = "integ-nonretryable-tq-${new_uuid_v4()}"
+            let _first = Client.start_workflow(
+                client.clone(),
+                UntypedWorkflow.new("IntegNonRetryableWorkflow"),
+                temporalio.common.RawValue.from_json("Temporal"),
+                WorkflowStartOptions.new(task_queue.clone(), workflow_id.clone()),
+            )?
+            let before2: u64 = std.sys.Clock.Test.reading()
+            let outcome2: std.Result<WorkflowHandle, WorkflowStartError> = try {
+                Client.start_workflow(
+                    client.clone(),
+                    UntypedWorkflow.new("IntegNonRetryableWorkflow"),
+                    temporalio.common.RawValue.from_json("Temporal"),
+                    WorkflowStartOptions.new(task_queue, workflow_id.clone()),
+                )?
+            }
+            let after2: u64 = std.sys.Clock.Test.reading()
+            match outcome2 {
+                .Ok(_) => assert false,
+                .Err(err) => {
+                    match err {
+                        .AlreadyStarted { status, .. } => {
+                            assert status.code is .AlreadyExists
+                            let _ = dbg("blood-integ: AlreadyExists surfaced")
+                        },
+                        other => {
+                            let _ = dbg("blood-integ: unexpected start error ${other}")
+                            assert false
+                        },
+                    }
+                },
+            }
+            assert after2 == before2
+            let _ = dbg("blood-integ: the AlreadyExists call did not back off — the clock stayed at ${after2}")
+        }
+    }
+}
+
+// Parity oracle: `client_tests.rs::non_retryable_errors` — the CONTROL half.
+//
+// Upstream's leg asserts "an error after a single attempt, since there was a non-retryable
+// error", and it proves the request counter works by counting the requests its fake server saw.
+// This leg is the live counterpart of that counter: it shows that the observable the
+// `non_retryable_errors` leg relies on — the `std.sys.Clock.Test` reading — really DOES move when
+// the client retries, so a still reading there means "no retry" and not "the observable is dead".
+//
+// A retryable code the real dev server produces: `ResourceExhausted`. A start whose payload is
+// bigger than the transport's send limit comes back `ResourceExhausted`, which IS one of the
+// seven codes the client retries (`RETRYABLE_ERROR_CODES`), so the client backs off and retries —
+// and each backoff advances the test clock.
+//
+// Divergence: upstream has no counterpart for this leg — its control is the request count on the
+// fake server. This is the same evidence, measured the way this port can measure it.
+test "live integ: non_retryable_errors — the control: a retryable code DOES back off" {
+    provide { std.sys.SystemEnv, std.sys.Clock.Test, std.sys.Dns.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.tasks.PoolTasks, http.DnsLookup, tls.Disabled } {
+        if !integ_live_enabled() {
+            std.test.skip("set TEMPORAL_LIVE=1 with `temporal server start-dev` running on 127.0.0.1:7233")
+        }
+        provide { Transport.Live(integ_live_options("temporal-blood-integ-retryable")) } {
+            let client = Client.connect_live(ClientOptions.new("default"))?
+
+            // A payload far above the transport's send limit.
+            let big: std.Vec<u8> = []
+            let i: u64 = 0
+            while i < 5_000_000u64 {
+                big.push(65u8)
+                i += 1u64
+            }
+            let payload = temporal.api.common.v1.Payload { data: big, metadata: [] }
+
+            let before: u64 = std.sys.Clock.Test.reading()
+            let outcome: std.Result<WorkflowHandle, WorkflowStartError> = try {
+                Client.start_workflow(
+                    client.clone(),
+                    UntypedWorkflow.new("IntegRetryableWorkflow"),
+                    temporalio.common.RawValue.new([payload]),
+                    WorkflowStartOptions.new("integ-retryable-tq-${new_uuid_v4()}", "integ-retryable-wf-${new_uuid_v4()}"),
+                )?
+            }
+            let after: u64 = std.sys.Clock.Test.reading()
+
+            match outcome {
+                .Ok(_) => assert false,
+                .Err(err) => {
+                    match err {
+                        .Rpc { status } => {
+                            // `ResourceExhausted` is one of the seven retryable codes.
+                            assert status.code is .ResourceExhausted
+                            let _ = dbg("blood-integ: ResourceExhausted surfaced")
+                        },
+                        other => {
+                            let _ = dbg("blood-integ: unexpected start error ${other}")
+                            assert false
+                        },
+                    }
+                },
+            }
+            // The clock DID move: the client backed off and retried, so the observable the
+            // `non_retryable_errors` leg reads is live.
+            assert after > before
+            let _ = dbg("blood-integ: the retryable call backed off — the clock moved ${before} -> ${after}")
+        }
+    }
+}
