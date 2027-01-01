@@ -3482,9 +3482,9 @@ list contained the id, deleted. No sleep, no worker.
 
 ## M6 Lane 3 — the local-activity core_tests (2027-01-01, `packages/core`, branch `feat/m6-la`)
 
-Shipped: **14** local-activity legs in the new `packages/core/core_tests_local_activity.blood` —
+Shipped: **17** local-activity legs in the new `packages/core/core_tests_local_activity.blood` —
 the LA *basic flows* at the worker level. `blood check` clean, `blood lint` 130 (baseline, 0 new),
-**755 offline tests pass** (741 + 14).
+**758 offline tests pass** (741 + 17).
 
 The lane brief named `crates/sdk-core/src/core_tests/local_activity.rs` as the parity oracle.
 **That file does not exist upstream.** The LA core_tests live in two files, and both are already
@@ -3521,8 +3521,11 @@ is named so the parity claim is traceable.
 | 12 | `la_resolution_records_a_local_activity_marker_command` | their `completion_mock_fn`'s deep `RecordMarker` assert | matched |
 | 13 | `la_update_reaches_lang_while_the_activity_is_outstanding` | `rejected_update_with_deferred_la_result` (the LA side) | matched |
 | 14 | `la_two_activities_in_one_task_are_both_dispatched` | `local_activities.rs::queued_activity_is_dispatched_after_workflows_shutdown` | matched |
+| 15 | `la_result_payload_reaches_lang_unchanged` | `local_activity_workflow_task.rs`'s `finish` (their `ActivityExecutionResult::ok`) | matched |
+| 16 | `la_abandon_cancel_resolves_the_activity_without_waiting_for_the_attempt` | the `Abandon` cancellation type (their `la_adapt_response`'s `AbandonLocalActivity`) | matched |
+| 17 | `la_workflow_completion_is_held_while_the_activity_is_outstanding` | their `should_respond`'s LA gate + their `complete_wft`'s `saw_final` leg (`workflow_stream.rs:549`) | matched |
 
-**14 / 14 matched.** No name collides with the existing `la_*` legs (`run_cache_tests.blood`'s
+**17 / 17 matched.** No name collides with the existing `la_*` legs (`run_cache_tests.blood`'s
 eviction family, `replay_tests.blood`'s replay family, `local_activities_tests.blood`'s manager
 legs).
 
@@ -3554,6 +3557,15 @@ legs).
 - 2027-01-01 — **The marker leg asserts the command *type* only** (`RecordMarker`), not the
   marker's details — the harness's completion sink has no deep marker assert (the same gap
   `run_cache_tests.blood` names).
+- 2027-01-01 — **An abandon-cancel keeps the running attempt tracked.** The abandon drops the
+  activity from the *run's* tracking (`AbandonLocalActivity` → `lad_done_executing`) but the
+  manager's in-flight map still holds the attempt; lang may still report it, and the report is
+  then untracked and silently dropped. The leg pins both halves.
+- 2027-01-01 — **A workflow completion with an outstanding LA is not reported.** Their
+  `should_respond` gate holds the response, and their `complete_wft`'s `saw_final` leg then
+  releases the run (the completion carried a terminal command). The activity's late resolution
+  therefore finds no run — it never reaches lang. The leg pins the held completion, the released
+  run, and the unsurfaced resolution.
 
 ### Deferred (not this lane)
 
