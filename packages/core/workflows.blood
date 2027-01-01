@@ -616,6 +616,62 @@ priv fn wf_autofail_history_apply(
     wf_issue_next_eviction(state)
 }
 
+/// Their `handle_activation_completed_success`'s `Err` arm: a completion the server (or the
+/// client, before send) rejected for size is also a workflow-task failure. The first attempt
+/// reports it; later attempts of the same task are dropped (`report_wft_failure`'s
+/// `attempt > 1` rule) so a retry does not spam `RespondWorkflowTaskFailed`. The caller still
+/// evicts via `wf_handle_wft_reporting_errs`.
+priv fn wf_report_completion_size_failure(
+    move client: WorkerClient,
+    move task_token: temporalio.common.TaskToken,
+    move workflow_id: str,
+    attempt: u32,
+    e: WorkerRpcError,
+) -> ()
+    needs { temporalio.client.GrpcCaller, std.sys.Clock, std.sys.Random } {
+    let cause: temporal.api.enums.v1.WorkflowTaskFailedCause = .Unspecified
+    let failure: temporal.api.failure.v1.Failure = temporal.api.failure.v1.Failure {}
+    let classified: bool = false
+    if e.request_too_large {
+        cause = .RequestTooLarge
+        failure = request_too_large_api_failure()
+        classified = true
+    } else if e.message_too_large {
+        cause = .GrpcMessageTooLarge
+        failure = grpc_message_too_large_api_failure()
+        classified = true
+    } else if e.payload_limit is .Some(_) {
+        // Rebuild from the status message so this borrow does not move `e` (the caller still
+        // evicts with it). Class/severity are all `make_payloads_too_large_failure` reads.
+        let rebuilt = payload_limit_from_status_message(e.status.message.clone())
+        let violation = match rebuilt {
+            .Some(v) => v,
+            .None => temporalio.common.PayloadLimitViolation {
+                path: "",
+                class: .Blob,
+                severity: .Error,
+                size: 0u64,
+                limit: 0u64,
+            },
+        }
+        cause = .PayloadsTooLarge
+        failure = temporalio.common.make_payloads_too_large_failure(violation)
+        classified = true
+    }
+    if !classified { return }
+    let _ = report_wft_failure(
+        client,
+        FailedActivationWFTReport {
+            task_token: task_token,
+            workflow_id: workflow_id,
+            attempt: attempt,
+            cause: cause,
+            failure: failure,
+            kind: .Task,
+        },
+    )
+}
+
 /// Their `Workflows::handle_wft_reporting_errs`: a server error from completing or failing a
 /// workflow task evicts the run instead of surfacing to lang. `InvalidArgument` +
 /// "UnhandledCommand" and `NotFound` are named reasons; anything else is `Fatal`. The completion
@@ -2137,6 +2193,11 @@ priv fn wf_activation_completed(
         .Some(.Successful(success)) => success.versioning_behavior,
         _ => .Unspecified,
     }
+    // Copied before the request consumes the token. A size rejection reports a task failure
+    // with these (their `FailedActivationWFTReport` built from the completion's task info).
+    let fail_token = copy_task_token(task.task_token)
+    let fail_wf_id = task.workflow_id.clone()
+    let fail_attempt = task.attempt
 
     // M6 L0-c: sticky attributes + return_new_workflow_task when a sticky queue is configured
     // (their `handle_activation_completed_success`). `.None` keeps both at the no-sticky
@@ -2249,10 +2310,19 @@ priv fn wf_activation_completed(
         let _ = wf_request_eviction(state, run_id.clone(), "Workflow completed", .WorkflowExecutionEnding, .None)
     }
     if sent is .Err(e) {
+        // Their size-rejection arm reports the task failure (once) before the eviction. A
+        // plain server error still only evicts.
+        wf_report_completion_size_failure(
+            WorkerClient.duplicate(client),
+            fail_token,
+            fail_wf_id,
+            fail_attempt,
+            e,
+        )
         // Their `handle_wft_reporting_errs`: the rejection evicts the run (NotFound →
         // TaskNotFound, UnhandledCommand → UnhandledCommand, else Fatal) and lang sees `Ok`.
         // An unfinished run was retained above, so the request finds it.
-        wf_handle_wft_reporting_errs(state, run_id.clone(), e)
+        wf_handle_wft_reporting_errs(state, run_id.clone(), move e)
     }
 }
 

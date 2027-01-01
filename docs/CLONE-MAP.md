@@ -4688,7 +4688,7 @@ was missing when the ledger was written.
 | `core_tests/mod.rs`'s `ignores_workflow_options_updated_event`'s sibling — none | — (landed) |
 | `core_tests/workflow_tasks.rs::continue_as_new_preserves_some_values` | the ContinueAsNew machine is on the Lane 8 branch (`c537734`), NOT in `origin/main` — the port's workflow machines still answer "Workflow command not yet supported by the M5b-2a-2 machines" for `ContinueAsNewWorkflowExecution` |
 | `core_tests/workflow_tasks.rs::jobless_replay_autocompletions_resume_in_fetch_completion_order`, `jobless_replay_fetch_does_not_hold_other_runs_activations`, `paginated_replay_forced_failure_does_not_request_history` | the replay worker's PAGE-FETCH interaction — the port fetches every page eagerly (the `WorkflowHistory` divergence), so the "fetch in the middle of a replay, at a specific page, with a GATED second page" seam the three legs need does not exist. (`fetching_to_continue_replay_works` and `paginated_replay_runs_cancellation_activation_before_advancing` DID port: their fetches are the whole remaining history, which the eager fetch covers — the two-page scripted reply cycles through the `Script`'s steps.) |
-| `core_tests/workflow_tasks.rs::payloads_too_large_doesnt_spam_task_fails`, `grpc_message_too_large_doesnt_spam_task_fails` | the port's WFT-completion path does not detect a payload-limit rejection (only the ACTIVITY path does — `activities.blood`'s `recover_payload_limit`); the leg needs that production change |
+| `core_tests/workflow_tasks.rs::payloads_too_large_doesnt_spam_task_fails`, `grpc_message_too_large_doesnt_spam_task_fails` | ✓ **LANDED** (`feat/gap-fixes-4`) — `gap_wft_limits_tests.blood`. The completion path reports the size rejection once (`report_wft_failure`'s attempt > 1 drop) then evicts. Their status-source downcast is the `[TMPRL1103]` message (`WorkerRpcError.from_call`); the meter count of 5 is deferred with workflow-task metrics |
 | `core_tests/workflow_tasks.rs::buffered_work_drained_on_shutdown` | the 50-task streaming poll (`stream::iter`) — the mock poller hands out a bounded list, and their claim needs the poll loop to spin and buffer |
 | `core_tests/workflow_tasks.rs::no_race_acquiring_permits`, `reserve_slot` | a `tokio::sync::Barrier` seam for two concurrent polls — the port's poll source is a single-threaded scripted list |
 | `core_tests/workflow_tasks.rs::ignores_reload_for_timed_out_task_after_retry_advances_cache` | the WFT-timeout RETRY path (the port's WFT timeout reporting is one-shot) |
@@ -4714,3 +4714,18 @@ was missing when the ledger was written.
 `blood check` clean; `blood lint` 3 (baseline, 0 new). The seven legs are offline — they need no
 server. (The workspace's offline count after this branch also includes PR #70's eager-activity
 legs: 880 pass offline, up from 858 at `c77fd7b`.)
+
+## Gap sprint 4 — WFT completion size rejection (2027-01-01, `feat/gap-fixes-4`)
+
+`wf_activation_completed` now classifies a failed `complete_workflow_task` the way their
+`handle_activation_completed_success` does: `request_too_large` → `RequestTooLarge`,
+`message_too_large` → `GrpcMessageTooLarge`, `payload_limit` → `PayloadsTooLarge`. The report
+goes through `report_wft_failure` (first attempt only); the existing eviction still runs.
+
+- 2027-01-01 — **Their status-source downcast is the `[TMPRL1103]` message.** `grpc.Status` has
+  no source chain. `WorkerRpcError.from_call` sets `payload_limit` when the message is the
+  error-limit display. Path/size/limit are not on the wire; the failure text only needs class
+  and severity.
+- 2027-01-01 — **The meter count of 5 is not asserted.** `workflow_task_execution_failed` is
+  still deferred with the workflow-task metric set. The mock fail tally (1, with the cause)
+  is their `num_expected_fails` + matcher.
