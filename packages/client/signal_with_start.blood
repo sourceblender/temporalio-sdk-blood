@@ -1,0 +1,151 @@
+namespace temporalio.client
+
+// Signal-with-start: the raw `SignalWithStartWorkflowExecution` proxy and the client entry that
+// composes it from a start request plus a signal.
+//
+// Ported from temporalio/sdk-rust `crates/client/src/grpc.rs` (`signal_with_start_workflow_execution`
+// `proxier!` entry) and `crates/client/src/lib.rs` (`signal_with_start_workflow`, the field copy
+// out of `build_start_workflow_request`) @ 5aee6c9.
+//
+// Their `proxier!` tags `namespaced_request!` and copies the task queue onto the metric labels.
+// It does NOT tag `IsUserLongPoll`, and it does not reserve an eager WFT slot — that closure is
+// only on `start_workflow_execution`. Callers pass `CallControls.normal()`.
+
+/// Copy a start request into a signal-with-start request and attach the signal.
+///
+/// Their body sets `task_queue.kind = TaskQueueKind::Normal` before the copy, and always wraps
+/// the signal payloads in `Some` (unlike workflow input, which uses `into_payloads`).
+pub fn signal_with_start_from_start(
+    start: temporal.api.workflowservice.v1.StartWorkflowExecutionRequest,
+    move signal_name: str,
+    move signal_input: std.Option<temporal.api.common.v1.Payloads>,
+) -> temporal.api.workflowservice.v1.SignalWithStartWorkflowExecutionRequest {
+    let task_queue: std.Option<temporal.api.taskqueue.v1.TaskQueue> = match start.task_queue {
+        .None => .None,
+        .Some(tq) => .Some(temporal.api.taskqueue.v1.TaskQueue {
+            name: tq.name.clone(),
+            kind: .Normal,
+            normal_name: tq.normal_name.clone(),
+        }),
+    }
+    temporal.api.workflowservice.v1.SignalWithStartWorkflowExecutionRequest {
+        r#namespace: start.r#namespace.clone(),
+        workflow_id: start.workflow_id.clone(),
+        workflow_type: start.workflow_type.clone(),
+        task_queue: task_queue,
+        input: start.input.clone(),
+        workflow_execution_timeout: start.workflow_execution_timeout.clone(),
+        workflow_run_timeout: start.workflow_run_timeout.clone(),
+        workflow_task_timeout: start.workflow_task_timeout.clone(),
+        identity: start.identity.clone(),
+        request_id: start.request_id.clone(),
+        workflow_id_reuse_policy: start.workflow_id_reuse_policy,
+        workflow_id_conflict_policy: start.workflow_id_conflict_policy,
+        signal_name: signal_name,
+        signal_input: signal_input,
+        retry_policy: start.retry_policy.clone(),
+        cron_schedule: start.cron_schedule.clone(),
+        memo: start.memo.clone(),
+        search_attributes: start.search_attributes.clone(),
+        header: start.header.clone(),
+        workflow_start_delay: start.workflow_start_delay.clone(),
+        user_metadata: start.user_metadata.clone(),
+        links: start.links.clone(),
+        versioning_override: start.versioning_override.clone(),
+        priority: start.priority.clone(),
+        time_skipping_config: start.time_skipping_config.clone(),
+    }
+}
+
+/// `SignalWithStartWorkflowExecution`.
+pub fn Client.signal_with_start_workflow_execution(
+    c: Client,
+    request: temporal.api.workflowservice.v1.SignalWithStartWorkflowExecutionRequest,
+    move controls: CallControls,
+) -> temporal.api.workflowservice.v1.SignalWithStartWorkflowExecutionResponse
+    needs { GrpcCaller, std.sys.Clock, std.sys.Random }
+    fails { CallFailure } {
+    let ns: str = request.r#namespace.clone()
+    let body = temporal.api.workflowservice.v1.SignalWithStartWorkflowExecutionRequest.encode(request)
+    let reply = call_bytes(c.connection, ns, "signal_with_start_workflow_execution", RpcTarget { service: WORKFLOW_SERVICE, rpc: "SignalWithStartWorkflowExecution" }, move body, move controls)?
+    decode_signal_with_start_workflow_execution_response(reply.view_of(), response_decode_options(c.connection))?
+}
+
+priv fn decode_signal_with_start_workflow_execution_response(
+    data: [u8],
+    opts: proto.Options,
+) -> temporal.api.workflowservice.v1.SignalWithStartWorkflowExecutionResponse fails { CallFailure } {
+    let out: std.Result<temporal.api.workflowservice.v1.SignalWithStartWorkflowExecutionResponse, proto.Error> = try {
+        temporal.api.workflowservice.v1.SignalWithStartWorkflowExecutionResponse.decode(data, opts)?
+    }
+    match out {
+        .Ok(v) => v,
+        .Err(_) => fail CallFailure.plain(grpc.Status.internal("invalid response message")),
+    }
+}
+
+/// Start a workflow and deliver a signal in the same RPC (their
+/// `WorkflowClientTrait::signal_with_start_workflow`).
+///
+/// Returns a handle for the started (or already-running) execution. The interceptor chain and the
+/// Nexus request-id claim are not ported — the standing interceptor divergence.
+pub fn Client.signal_with_start_workflow(
+    move c: Client,
+    workflow: UntypedWorkflow,
+    move workflow_input: temporalio.common.RawValue,
+    signal: UntypedSignal,
+    move signal_input: temporalio.common.RawValue,
+    move options: WorkflowStartOptions,
+) -> WorkflowHandle
+    needs { GrpcCaller, std.sys.Clock, std.sys.Random }
+    fails { WorkflowStartError } {
+    let ns: str = c.options.r#namespace.clone()
+    let identity: str = c.connection.identity.clone()
+    let rpc_options: RpcOptions = options.rpc_options.clone()
+    let workflow_id: str = options.workflow_id.clone()
+    let data_converter = Client.data_converter(c)
+    let memo = try {
+        encode_memo(options.memo, data_converter)?
+    } catch {
+        e => fail .PayloadConversion { error: e },
+    }
+    let user_metadata = try {
+        encode_user_metadata_with(options.static_summary, options.static_details, data_converter)?
+    } catch {
+        e => fail .PayloadConversion { error: e },
+    }
+    let start = build_start_workflow_request(
+        ns,
+        identity,
+        workflow.name,
+        temporalio.common.into_payloads(temporalio.common.RawValue.to_payloads(move workflow_input)),
+        memo,
+        user_metadata,
+        move options,
+    )
+    let request = signal_with_start_from_start(
+        start,
+        signal.name.clone(),
+        .Some(temporal.api.common.v1.Payloads {
+            payloads: temporalio.common.RawValue.to_payloads(move signal_input),
+        }),
+    )
+    let response = try {
+        Client.signal_with_start_workflow_execution(
+            c,
+            request,
+            CallControls.with_rpc_options(CallControls.normal(), move rpc_options),
+        )?
+    } catch {
+        CallFailure { status, .. } => fail WorkflowStartError.from_status(status),
+    }
+    WorkflowHandle.new(
+        move c,
+        WorkflowExecutionInfo.new(
+            ns,
+            workflow_id,
+            .Some(response.run_id.clone()),
+            .Some(response.run_id),
+        ),
+    )
+}

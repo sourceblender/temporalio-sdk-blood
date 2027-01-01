@@ -1,0 +1,388 @@
+namespace temporalio.client
+
+// Signal-with-start and the update-with-start request the multi-operation RPC carries.
+// One test drives `Client.signal_with_start_workflow` end to end through the scripted call layer.
+
+fn sws_connection() -> Connection {
+    Connection {
+        target: "http://127.0.0.1:7233",
+        identity: "blood-test",
+        api_key: .None,
+        connect_timeout: .None,
+        retry_options: RetryOptions.default(),
+        headers: [],
+        binary_headers: [],
+        client_name: "temporal-blood",
+        client_version: "0.1.0",
+        grpc_compression: .None,
+        max_incoming_grpc_bytes: 4_194_304u64,
+        max_outgoing_grpc_bytes: 4_194_304u64,
+        queue_max_messages: 64u64,
+        queue_max_bytes: 8_388_608u64,
+        allow_private_ips: true,
+        capabilities: .None,
+    }
+}
+
+fn sws_client() -> Client {
+    Client.new(sws_connection(), ClientOptions.new("default"))
+}
+
+fn sws_script(move rpc: str, move steps: std.Vec<ScriptStep>) -> std.sync.Shared<std.sync.Mutex<Script>> {
+    std.sync.Shared.new_mutex(Script.empty().with(move rpc, move steps))
+}
+
+fn sws_requests(state: std.sync.Shared<std.sync.Mutex<Script>>) -> std.Vec<GrpcRequest> {
+    std.sync.Shared.with_mutex(state, { mut s => { Script.requests(s) } })
+}
+
+fn sws_calls(state: std.sync.Shared<std.sync.Mutex<Script>>, rpc: str) -> u64 {
+    std.sync.Shared.with_mutex(state, { mut s => { Script.calls(s, rpc) } })
+}
+
+test "signal_with_start_workflow_execution_carries_request_bytes_headers_and_the_ordinary_deadline" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let reply = temporal.api.workflowservice.v1.SignalWithStartWorkflowExecutionResponse.encode(
+            temporal.api.workflowservice.v1.SignalWithStartWorkflowExecutionResponse {
+                run_id: "run-raw",
+                started: true,
+            },
+        )
+        let state = sws_script("SignalWithStartWorkflowExecution", [ScriptStep.Reply { proto: reply }])
+        defer std.sync.Shared.release_mutex(move state)
+        let request = temporal.api.workflowservice.v1.SignalWithStartWorkflowExecutionRequest {
+            r#namespace: "default",
+            workflow_id: "wf-1",
+            workflow_type: .Some(temporal.api.common.v1.WorkflowType { name: "MyWorkflow" }),
+            task_queue: .Some(temporal.api.taskqueue.v1.TaskQueue { name: "tq", kind: .Normal }),
+            signal_name: "wake",
+            signal_input: .Some(temporal.api.common.v1.Payloads {
+                payloads: [temporalio.common.to_json_payload("ping")],
+            }),
+            identity: "blood-test",
+            request_id: "req-sws",
+        }
+        let expected = temporal.api.workflowservice.v1.SignalWithStartWorkflowExecutionRequest.encode(request)
+        provide { GrpcCaller.Scripted(state.share()) } {
+            let resp = Client.signal_with_start_workflow_execution(sws_client(), request, CallControls.normal())?
+            assert resp.run_id == "run-raw"
+            assert resp.started
+        }
+        let seen = sws_requests(state)
+        assert seen.len() == 1u64
+        assert seen[0].service == WORKFLOW_SERVICE
+        assert seen[0].rpc == "SignalWithStartWorkflowExecution"
+        // Their `proxier!` does not tag this RPC `IsUserLongPoll`.
+        assert seen[0].timeout_ms == OTHER_CALL_TIMEOUT_MS
+        assert (seen[0].metadata.get(TEMPORAL_NAMESPACE_HEADER_KEY) ?? "") == "default"
+        assert (seen[0].metadata.get(CLIENT_NAME_HEADER_KEY) ?? "") == "temporal-blood"
+        assert seen[0].proto == expected
+    }
+}
+
+test "signal_with_start_workflow_composes_the_start_request_end_to_end" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        // The integration leg: memo + signal payloads + task-queue kind Normal, through the fake,
+        // and the handle carries the server's run id. One RPC, the ordinary deadline.
+        let reply = temporal.api.workflowservice.v1.SignalWithStartWorkflowExecutionResponse.encode(
+            temporal.api.workflowservice.v1.SignalWithStartWorkflowExecutionResponse {
+                run_id: "run-sws",
+                started: true,
+            },
+        )
+        let state = sws_script("SignalWithStartWorkflowExecution", [ScriptStep.Reply { proto: reply }])
+        defer std.sync.Shared.release_mutex(move state)
+        let options = WorkflowStartOptions.with_memo(
+            WorkflowStartOptions.new("tq", "wf-sws"),
+            .Some([MemoField { key: "note", value: temporalio.common.to_json_payload("hello") }]),
+        )
+        provide { GrpcCaller.Scripted(state.share()) } {
+            let handle = Client.signal_with_start_workflow(
+                sws_client(),
+                UntypedWorkflow.new("MyWorkflow"),
+                temporalio.common.RawValue.from_json("wf-arg"),
+                UntypedSignal.new("wake"),
+                temporalio.common.RawValue.from_json("sig-arg"),
+                move options,
+            )?
+            assert handle.info.workflow_id == "wf-sws"
+            assert handle.info.r#namespace == "default"
+            if handle.info.run_id is .Some(id) { assert id == "run-sws" } else { assert false }
+            if handle.info.first_execution_run_id is .Some(id) { assert id == "run-sws" } else { assert false }
+        }
+        let seen = sws_requests(state)
+        assert seen.len() == 1u64
+        assert seen[0].rpc == "SignalWithStartWorkflowExecution"
+        assert seen[0].timeout_ms == OTHER_CALL_TIMEOUT_MS
+        assert (seen[0].metadata.get(TEMPORAL_NAMESPACE_HEADER_KEY) ?? "") == "default"
+        let decoded = temporal.api.workflowservice.v1.SignalWithStartWorkflowExecutionRequest.decode(
+            seen[0].proto.view_of(),
+            proto.Options.standard(),
+        )?
+        assert seen[0].proto == temporal.api.workflowservice.v1.SignalWithStartWorkflowExecutionRequest.encode(decoded)
+        assert decoded.workflow_id == "wf-sws"
+        assert decoded.signal_name == "wake"
+        assert decoded.identity == "blood-test"
+        assert decoded.request_id != ""
+        if decoded.workflow_type is .Some(t) { assert t.name == "MyWorkflow" } else { assert false }
+        if decoded.task_queue is .Some(tq) {
+            assert tq.name == "tq"
+            assert tq.kind is .Normal
+        } else {
+            assert false
+        }
+        if decoded.input is .Some(p) { assert p.payloads.len() == 1u64 } else { assert false }
+        if decoded.signal_input is .Some(p) { assert p.payloads.len() == 1u64 } else { assert false }
+        if decoded.memo is .Some(m) {
+            assert m.fields.len() == 1u64
+            assert m.fields[0].key == "note"
+        } else {
+            assert false
+        }
+    }
+}
+
+test "signal_with_start_workflow_does_not_send_when_memo_encoding_fails" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let reply = temporal.api.workflowservice.v1.SignalWithStartWorkflowExecutionResponse.encode(
+            temporal.api.workflowservice.v1.SignalWithStartWorkflowExecutionResponse { run_id: "unused" },
+        )
+        let state = sws_script("SignalWithStartWorkflowExecution", [ScriptStep.Reply { proto: reply }])
+        defer std.sync.Shared.release_mutex(move state)
+        let dc = temporalio.common.DataConverter.new(
+            temporalio.common.PayloadConverter.default(),
+            temporalio.common.FailureConverter.default(),
+            temporalio.common.PayloadCodec.failing(),
+        )
+        let client = Client.new(
+            sws_connection(),
+            ClientOptions.set_data_converter(ClientOptions.new("default"), .Some(dc)),
+        )
+        let options = WorkflowStartOptions.with_memo(
+            WorkflowStartOptions.new("tq", "wf-sws"),
+            .Some([MemoField { key: "bad", value: temporal.api.common.v1.Payload { data: [1u8] } }]),
+        )
+        provide { GrpcCaller.Scripted(state.share()) } {
+            let outcome: std.Result<WorkflowHandle, WorkflowStartError> = try {
+                Client.signal_with_start_workflow(
+                    client,
+                    UntypedWorkflow.new("MyWorkflow"),
+                    temporalio.common.RawValue.from_json("wf-arg"),
+                    UntypedSignal.new("wake"),
+                    temporalio.common.RawValue.from_json("sig-arg"),
+                    move options,
+                )?
+            }
+            if outcome is .Err(err) {
+                if err is .PayloadConversion { error } {
+                    if error is .EncodingError { message } {
+                        assert message == temporalio.common.CODEC_ENCODE_ERROR
+                    } else {
+                        assert false
+                    }
+                } else {
+                    assert false
+                }
+            } else {
+                assert false
+            }
+        }
+        assert sws_calls(state, "SignalWithStartWorkflowExecution") == 0u64
+    }
+}
+
+test "signal_with_start_workflow_execution_rejects_an_invalid_response" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let state = sws_script("SignalWithStartWorkflowExecution", [ScriptStep.Reply { proto: [10u8, 5u8] }])
+        defer std.sync.Shared.release_mutex(move state)
+        provide { GrpcCaller.Scripted(state.share()) } {
+            let outcome: std.Result<temporal.api.workflowservice.v1.SignalWithStartWorkflowExecutionResponse, CallFailure> = try {
+                Client.signal_with_start_workflow_execution(
+                    sws_client(),
+                    temporal.api.workflowservice.v1.SignalWithStartWorkflowExecutionRequest {
+                        r#namespace: "default",
+                        workflow_id: "wf-1",
+                        signal_name: "wake",
+                    },
+                    CallControls.normal(),
+                )?
+            }
+            if outcome is .Err(failure) {
+                assert failure.status.message == "invalid response message"
+            } else {
+                assert false
+            }
+        }
+    }
+}
+
+test "execute_multi_operation_is_a_user_long_poll" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        // Their `proxier!` always inserts `IsUserLongPoll`, even when the caller asked for a
+        // normal call. An explicit timeout still wins.
+        let reply = temporal.api.workflowservice.v1.ExecuteMultiOperationResponse.encode(
+            temporal.api.workflowservice.v1.ExecuteMultiOperationResponse {
+                responses: [
+                    temporal.api.workflowservice.v1.ExecuteMultiOperationResponse_Response {
+                        response: .Some(.StartWorkflow(temporal.api.workflowservice.v1.StartWorkflowExecutionResponse {
+                            run_id: "run-1",
+                        })),
+                    },
+                    temporal.api.workflowservice.v1.ExecuteMultiOperationResponse_Response {
+                        response: .Some(.UpdateWorkflow(temporal.api.workflowservice.v1.UpdateWorkflowExecutionResponse {
+                            stage: temporal.api.enums.v1.UpdateWorkflowExecutionLifecycleStage.Accepted,
+                        })),
+                    },
+                ],
+            },
+        )
+        let state = sws_script("ExecuteMultiOperation", [ScriptStep.Reply { proto: reply }])
+        defer std.sync.Shared.release_mutex(move state)
+        let request = temporal.api.workflowservice.v1.ExecuteMultiOperationRequest {
+            r#namespace: "default",
+            resource_id: "wf-1",
+        }
+        let expected = temporal.api.workflowservice.v1.ExecuteMultiOperationRequest.encode(request)
+        provide { GrpcCaller.Scripted(state.share()) } {
+            let resp = Client.execute_multi_operation(sws_client(), request, CallControls.normal())?
+            assert resp.responses.len() == 2u64
+            if resp.responses[0].response is .Some(op) {
+                if op is .StartWorkflow(start) { assert start.run_id == "run-1" } else { assert false }
+            } else {
+                assert false
+            }
+        }
+        let seen = sws_requests(state)
+        assert seen.len() == 1u64
+        assert seen[0].rpc == "ExecuteMultiOperation"
+        assert seen[0].timeout_ms == LONG_POLL_TIMEOUT_MS
+        assert (seen[0].metadata.get(TEMPORAL_NAMESPACE_HEADER_KEY) ?? "") == "default"
+        assert seen[0].proto == expected
+    }
+}
+
+test "an_explicit_timeout_overrides_the_multi_operation_long_poll_tag" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let reply = temporal.api.workflowservice.v1.ExecuteMultiOperationResponse.encode(
+            temporal.api.workflowservice.v1.ExecuteMultiOperationResponse {},
+        )
+        let state = sws_script("ExecuteMultiOperation", [ScriptStep.Reply { proto: reply }])
+        defer std.sync.Shared.release_mutex(move state)
+        let controls = CallControls.with_rpc_options(
+            CallControls.normal(),
+            RpcOptions {
+                metadata: RpcMetadata.new(),
+                timeout: .Some(std.time.millis(1500)),
+                retry_options: .None,
+            },
+        )
+        provide { GrpcCaller.Scripted(state.share()) } {
+            let _ = Client.execute_multi_operation(
+                sws_client(),
+                temporal.api.workflowservice.v1.ExecuteMultiOperationRequest { r#namespace: "default" },
+                controls,
+            )?
+        }
+        let seen = sws_requests(state)
+        assert seen.len() == 1u64
+        assert seen[0].timeout_ms == 1500u64
+    }
+}
+
+test "update_with_start_request_composes_start_then_update" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        // Their `start_update_with_start_workflow` sends start then the update built by
+        // `build_update_workflow_request` (empty run id), and sets `resource_id` to the workflow id.
+        // The RPC is the user long poll even though the caller passed `CallControls.normal()`.
+        let reply = temporal.api.workflowservice.v1.ExecuteMultiOperationResponse.encode(
+            temporal.api.workflowservice.v1.ExecuteMultiOperationResponse {},
+        )
+        let state = sws_script("ExecuteMultiOperation", [ScriptStep.Reply { proto: reply }])
+        defer std.sync.Shared.release_mutex(move state)
+        let start = build_start_workflow_request(
+            "default",
+            "blood-test",
+            "MyWorkflow",
+            temporalio.common.into_payloads([temporalio.common.to_json_payload("wf")]),
+            .None,
+            .None,
+            WorkflowStartOptions.new("tq", "wf-uws"),
+        )
+        let request = build_update_with_start_request(
+            "default",
+            "wf-uws",
+            start,
+            UpdateWithStartParts {
+                identity: "blood-test",
+                update_id: "upd-1",
+                update_name: "my-update",
+                header: .None,
+                payloads: [temporalio.common.to_json_payload("arg")],
+                wait_stage: temporal.api.enums.v1.UpdateWorkflowExecutionLifecycleStage.Accepted,
+            },
+        )
+        assert request.operations.len() == 2u64
+        assert request.resource_id == "wf-uws"
+        let expected = temporal.api.workflowservice.v1.ExecuteMultiOperationRequest.encode(request)
+        provide { GrpcCaller.Scripted(state.share()) } {
+            let _ = Client.execute_multi_operation(sws_client(), request, CallControls.normal())?
+        }
+        let seen = sws_requests(state)
+        assert seen.len() == 1u64
+        assert seen[0].timeout_ms == LONG_POLL_TIMEOUT_MS
+        assert (seen[0].metadata.get(TEMPORAL_NAMESPACE_HEADER_KEY) ?? "") == "default"
+        assert (seen[0].metadata.get(CLIENT_NAME_HEADER_KEY) ?? "") == "temporal-blood"
+        assert seen[0].proto == expected
+        let decoded = temporal.api.workflowservice.v1.ExecuteMultiOperationRequest.decode(
+            seen[0].proto.view_of(),
+            proto.Options.standard(),
+        )?
+        assert decoded.operations.len() == 2u64
+        if decoded.operations[0].operation is .Some(op) {
+            if op is .StartWorkflow(start_req) {
+                assert start_req.workflow_id == "wf-uws"
+                if start_req.task_queue is .Some(tq) { assert tq.name == "tq" } else { assert false }
+            } else {
+                assert false
+            }
+        } else {
+            assert false
+        }
+        if decoded.operations[1].operation is .Some(op) {
+            if op is .UpdateWorkflow(update_req) {
+                assert update_req.r#namespace == "default"
+                if update_req.workflow_execution is .Some(exec) {
+                    assert exec.workflow_id == "wf-uws"
+                    assert exec.run_id == ""
+                } else {
+                    assert false
+                }
+                if update_req.wait_policy is .Some(policy) {
+                    assert policy.lifecycle_stage is .Accepted
+                } else {
+                    assert false
+                }
+                if update_req.request is .Some(inner) {
+                    if inner.meta is .Some(meta) {
+                        assert meta.update_id == "upd-1"
+                        assert meta.identity == "blood-test"
+                    } else {
+                        assert false
+                    }
+                    if inner.input is .Some(input) {
+                        assert input.name == "my-update"
+                        if input.args is .Some(args) { assert args.payloads.len() == 1u64 } else { assert false }
+                    } else {
+                        assert false
+                    }
+                } else {
+                    assert false
+                }
+            } else {
+                assert false
+            }
+        } else {
+            assert false
+        }
+    }
+}

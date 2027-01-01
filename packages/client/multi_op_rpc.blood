@@ -1,0 +1,100 @@
+namespace temporalio.client
+
+// Update-with-start's RPC: `ExecuteMultiOperation`, plus the request that places a start and an
+// update in that order.
+//
+// Ported from temporalio/sdk-rust `crates/client/src/grpc.rs` (the `execute_multi_operation`
+// `proxier!` entry) and `crates/client/src/lib.rs` (`start_update_with_start_workflow`'s request
+// assembly) @ 5aee6c9.
+//
+// Their `proxier!` always inserts `IsUserLongPoll` ("Update-with-start blocks until the update
+// reaches the requested wait stage"). The wrapper applies that tag. The acceptance loop and
+// `WorkflowUpdateWithStartError` stay deferred — `google.rpc.Status` and
+// `temporal.api.errordetails.v1` are not in the generated proto closure.
+
+/// The update half of an update-with-start, passed as one value so the composer does not take
+/// four consecutive `str` parameters (lint's `swappable_str_params`). Their call site inlines
+/// these into `build_update_workflow_request` with an empty run id.
+pub struct UpdateWithStartParts {
+    /// Identity written on the update meta.
+    pub identity: str,
+    /// Update id. Their caller generates one when the options omit it.
+    pub update_id: str,
+    /// Update name.
+    pub update_name: str,
+    /// Update header, if any.
+    pub header: std.Option<temporal.api.common.v1.Header>,
+    /// Already-encoded update arguments.
+    pub payloads: std.Vec<temporal.api.common.v1.Payload>,
+    /// How far the RPC should wait.
+    pub wait_stage: temporal.api.enums.v1.UpdateWorkflowExecutionLifecycleStage,
+}
+
+/// Their update-with-start `ExecuteMultiOperationRequest`: start, then the update built by
+/// `build_update_workflow_request` (empty run id), `resource_id` = workflow id.
+pub fn build_update_with_start_request(
+    move r#namespace: str,
+    move workflow_id: str,
+    move start: temporal.api.workflowservice.v1.StartWorkflowExecutionRequest,
+    move update: UpdateWithStartParts,
+) -> temporal.api.workflowservice.v1.ExecuteMultiOperationRequest {
+    let update_request = build_update_workflow_request(
+        r#namespace.clone(),
+        update.identity,
+        workflow_id.clone(),
+        "",
+        update.update_id,
+        update.update_name,
+        update.header,
+        update.payloads,
+        update.wait_stage,
+    )
+    temporal.api.workflowservice.v1.ExecuteMultiOperationRequest {
+        r#namespace: r#namespace,
+        operations: [
+            temporal.api.workflowservice.v1.ExecuteMultiOperationRequest_Operation {
+                operation: .Some(.StartWorkflow(start)),
+            },
+            temporal.api.workflowservice.v1.ExecuteMultiOperationRequest_Operation {
+                operation: .Some(.UpdateWorkflow(update_request)),
+            },
+        ],
+        resource_id: workflow_id,
+    }
+}
+
+/// Apply their always-on `IsUserLongPoll` tag, keeping an explicit timeout and retry override.
+priv fn tag_user_long_poll(move controls: CallControls) -> CallControls {
+    CallControls {
+        call_type: .UserLongPoll,
+        rpc_options: controls.rpc_options,
+        retry_short_circuit: controls.retry_short_circuit,
+    }
+}
+
+/// `ExecuteMultiOperation`. Tagged `IsUserLongPoll` regardless of the caller's call type.
+pub fn Client.execute_multi_operation(
+    c: Client,
+    request: temporal.api.workflowservice.v1.ExecuteMultiOperationRequest,
+    move controls: CallControls,
+) -> temporal.api.workflowservice.v1.ExecuteMultiOperationResponse
+    needs { GrpcCaller, std.sys.Clock, std.sys.Random }
+    fails { CallFailure } {
+    let ns: str = request.r#namespace.clone()
+    let body = temporal.api.workflowservice.v1.ExecuteMultiOperationRequest.encode(request)
+    let reply = call_bytes(c.connection, ns, "execute_multi_operation", RpcTarget { service: WORKFLOW_SERVICE, rpc: "ExecuteMultiOperation" }, move body, tag_user_long_poll(move controls))?
+    decode_execute_multi_operation_response(reply.view_of(), response_decode_options(c.connection))?
+}
+
+priv fn decode_execute_multi_operation_response(
+    data: [u8],
+    opts: proto.Options,
+) -> temporal.api.workflowservice.v1.ExecuteMultiOperationResponse fails { CallFailure } {
+    let out: std.Result<temporal.api.workflowservice.v1.ExecuteMultiOperationResponse, proto.Error> = try {
+        temporal.api.workflowservice.v1.ExecuteMultiOperationResponse.decode(data, opts)?
+    }
+    match out {
+        .Ok(v) => v,
+        .Err(_) => fail CallFailure.plain(grpc.Status.internal("invalid response message")),
+    }
+}
