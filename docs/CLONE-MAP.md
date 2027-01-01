@@ -1843,3 +1843,65 @@ Divergences:
   Their `canned_histories` use `add_by_type(TimerStarted)` and rely on an empty id. Ours record
   the id the fired/canceled event will carry, which is what the stamp also repairs for the
   remaining `add_by_type` call sites.
+
+## M6 L0-g — activity heartbeat machinery (2027-01-01, `packages/core` + `packages/client`)
+
+The activity heartbeat stack: throttle state, the lang → worker → `RecordActivityTaskHeartbeat`
+path, and the local heartbeat / start-to-close timers. `blood check` clean. Branch:
+`feat/l0g-heartbeats`.
+
+| file | their source |
+|---|---|
+| `packages/core/activity_heartbeat.blood` (new) | `worker/activities/activity_heartbeat_manager.rs` (`ActivityHeartbeatManager`, `HeartbeatStreamState`, `ActivityHeartbeatError`) + `ActivityLocalTimers` from `worker/activities.rs` |
+| `packages/core/activities.blood` | `record_heartbeat` / `complete` / `poll` / `shutdown` now go through the manager; local timeouts are deadlines the next poll turns into a `TimedOut` cancel |
+| `packages/core/activity_heartbeat_tests.blood` (new) | the 7 `activity_heartbeat_manager.rs` tests by name, the 4 heartbeat legs of `activities.rs` `mod tests`, and `complete_act_with_fail_includes_latest_heartbeat` |
+| `packages/client/activity_rpc.blood` (new) | `grpc.rs` `proxier!` for `record_activity_task_heartbeat` and `record_activity_task_heartbeat_by_id` |
+| `packages/client/activity_rpc_tests.blood` (new) | the proxier tag: neither RPC is `IsUserLongPoll` (30s deadline, not 70s) |
+| `packages/core/worker.blood` | comment only — `Worker.record_activity_heartbeat` already called `ActivityTaskManager.record_heartbeat`; that call is now the real throttle path |
+
+What was stubbed and is now real:
+
+- Heartbeat throttling. A heartbeat used to call `RecordActivityTaskHeartbeat` immediately. The first report for a token is still immediate; later ones inside the window (80% of `heartbeat_timeout`, or the 30s default when the server sends 0, capped at 60s) are stored and flushed when the window ends.
+- `last_heartbeat_details` on the outstanding activity is the latest lang report, independent of whether it has been flushed. A failure request carries those details. `activity_failure_request_includes_last_heartbeat_details` was already a real `WorkerClient.fail_activity_task` assertion (not fake-fed); the runtime path is now `complete_act_with_fail_includes_latest_heartbeat` (50 lang heartbeats, 1 RPC with `[1]`, failure carries `[50]`).
+- Local heartbeat and start-to-close timers. A due timer is a `TimedOut` cancel with `is_not_found`, so completion does not report the attempt. A heartbeat ack resets only the heartbeat timer.
+- A heartbeat response of cancel / pause / reset / not-found is queued for the next poll. Payload-too-large self-fail is still deferred (no payload-limit layer).
+
+Activity machine: no heartbeat rows. `ActivityMachine` is 12 states / 12 events / 29 transitions (`ACTIVITY_TRANSITIONS`). Heartbeats are not history events and not commands — they never enter that FSM. The coverage driver already walks every row both ways. Nothing to extend. Lane 4's activity-machine work is unaffected.
+
+Parity oracle:
+
+| their test | the port | status |
+|---|---|---|
+| `process_heartbeats_and_shutdown` | same name | matched |
+| `send_heartbeats_less_frequently_than_throttle_interval` | same name | matched |
+| `process_tight_loop_and_shutdown` | same name | matched |
+| `report_heartbeat_after_timeout` | same name | matched |
+| `evict_works` | same name | matched |
+| `evict_immediate_after_record` | same name | matched |
+| `no_flush_on_successful_completion` | same name | matched |
+| `activity_local_timers_start_to_close_wins_despite_resets` | same name | matched |
+| `local_timeouts` | same name | matched |
+| `local_timeout_heartbeating` | same name | matched |
+| `start_to_close_fires_when_heartbeat_timeout_shorter` | same name | matched |
+| `per_worker_ratelimit` | — | not this slice (rate limiter, not heartbeats) |
+| `complete_act_with_fail_includes_latest_heartbeat` | same name, scripted RPC | matched |
+| `activity_failure_request_includes_last_heartbeat_details` | already in `worker_client_tests.blood` | matched (client encoding; runtime path is the test above) |
+
+Lane 4 can now port, against this manager:
+
+- `heartbeats_report_cancels_only_once`, `many_concurrent_heartbeat_cancels`, `can_heartbeat_acts_during_shutdown`, `activity_cancellation_still_flushes_latest_heartbeat`, `heartbeat_response_can_be_paused` — the cancel/pause/reset queue and `hb_evict(should_flush)` are real.
+- `activity_failure_distinguishes_no_heartbeat_from_empty_heartbeat` — a heartbeat always stores `Some`, including an empty vec.
+- The oversized-heartbeat family (`oversized_heartbeat_fails_activity`, `oversized_throttled_heartbeat_failure_is_reported`, `oversized_final_heartbeat_details_replace_reported_failure`, `oversized_activity_result_failure_includes_latest_heartbeat`) still needs the payload-limit layer. The manager warns and continues on a non-`NotFound` heartbeat error; it does not yet self-fail the activity.
+- `worker/heartbeat.rs` (worker heartbeat RPC, worker-command queue) is not this slice. It needs `worker.blood`, which L0-b owns.
+
+Live: skipped. The legs are throttle timing and a failure request; they do not need a long-running activity on 127.0.0.1:7233.
+
+Divergences:
+
+- 2027-01-01 — **The heartbeat manager is lazy, not a spawned stream.** Their `tokio::spawn` + `tokio::time::sleep` is deadlines on `std.sys.Clock`, pumped by `hb_pump` / `activity_heartbeat_pump` / `poll` / `record_heartbeat` / `complete` / `shutdown`. Tests advance `Clock.Test` and pump where their sleep would have polled the task (same precedent as the local-activity manager).
+- 2027-01-01 — **A synchronous report sees elapsed 0.** Their spawned report always observes a positive `Instant` elapsed, so the throttle sleep is `interval - elapsed`. A pump in the same instant would collapse that to 0 and forget the token before the next record (`process_tight_loop_and_shutdown` would send 50 RPCs). Elapsed 0 keeps the full interval.
+- 2027-01-01 — **`mul_f64(0.8)` is integer `* 4 / 5`.** Truncation matches their float for every nanosecond count a prost duration can carry.
+- 2027-01-01 — **Start-to-close wins a tie** with the heartbeat timer. Their `select!` is unbiased when both are ready in one poll. The regression (`start_to_close_fires_when_heartbeat_timeout_shorter`) is heartbeat winning exclusively; preferring start-to-close is the safe side of that tie.
+- 2027-01-01 — **Shutdown poll on `Clock.Test` needs `Shutdown.trigger()`.** `initiate_shutdown` closes the slot dealer. `SlotDealer.acquire` then sleeps until `Shutdown` fires; on `Clock.Test` that sleep never elapses unless the test triggers shutdown. Their cancel token is that signal.
+- 2027-01-01 — **Worker heartbeat (`worker/heartbeat.rs`) is not ported.** Different subsystem, and it would edit `worker.blood` (L0-b's file). The activity path did not need it.
+- 2027-01-01 — **`Worker.record_activity_heartbeat`'s comment was the only `worker.blood` edit.** The function already forwarded to the activity manager. Flagged so L0-b can ignore the comment-only diff.

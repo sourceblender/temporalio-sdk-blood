@@ -1,0 +1,440 @@
+namespace temporalio.core
+
+// Activity heartbeat throttling and the local heartbeat / start-to-close timers.
+//
+// Ported from temporalio/sdk-rust `crates/sdk-core/src/worker/activities/activity_heartbeat_manager.rs`
+// (`ActivityHeartbeatManager`, `HeartbeatStreamState`) and the `ActivityLocalTimers` half of
+// `crates/sdk-core/src/worker/activities.rs` @ 5aee6c9.
+//
+// Their manager is a spawned stream: the first heartbeat for a token is reported immediately, later
+// ones within the throttle window are stored, and a sleep (cancelled on evict / shutdown) flushes
+// the latest details or forgets the token. Blood has no `JoinHandle`, so this is the local-activity
+// shape — deadlines on `std.sys.Clock`, pumped by the caller (`hb_pump` / `hb_evict` / `hb_shutdown`).
+// A report is synchronous; their mock RPC is instant, so the call counts match once the pump runs
+// where their `sleep` would have polled the task.
+
+/// Errors thrown when heartbeating (their `ActivityHeartbeatError`).
+@derive(Copy)
+pub enum ActivityHeartbeatError {
+    /// Heartbeat referenced an activity that we don't think exists. It may have completed already.
+    UnknownActivity,
+    /// There was a set heartbeat timeout, but it was not parseable.
+    InvalidHeartbeatTimeout,
+}
+
+/// A cancel the heartbeat response (or a local timer) wants lang to see (their
+/// `PendingActivityCancel`).
+pub struct PendingActivityCancel {
+    pub task_token: std.Vec<u8>,
+    pub reason: coresdk.activity_task.ActivityCancelReason,
+    pub details: coresdk.activity_task.ActivityCancellationDetails,
+}
+
+/// One heartbeat waiting to be reported (their `HeartbeatExecutorAction::Report`).
+struct HeartbeatReport {
+    task_token: std.Vec<u8>,
+    details: std.Vec<temporal.api.common.v1.Payload>,
+    resource_id: str,
+}
+
+/// Per-token throttle bookkeeping (their `ActivityHeartbeatState`).
+struct HeartbeatTrack {
+    task_token: std.Vec<u8>,
+    /// `None` after a flush means "forget this token when the throttle ends".
+    last_recorded_details: std.Option<std.Vec<temporal.api.common.v1.Payload>>,
+    is_record_in_flight: bool,
+    last_send_requested_ns: u64,
+    throttle_interval_ns: u64,
+    /// Set when a report has completed and we are waiting out the throttle. `None` means not sleeping.
+    throttle_deadline_ns: std.Option<u64>,
+    resource_id: str,
+}
+
+/// The heartbeat manager (their `ActivityHeartbeatManager` + `HeartbeatStreamState`).
+pub struct ActivityHeartbeatManager {
+    tasks: std.Map<str, HeartbeatTrack> = std.Map.new<str, HeartbeatTrack>(),
+    pending_reports: std.Vec<HeartbeatReport> = [],
+    pending_cancels: std.Vec<PendingActivityCancel> = [],
+    /// Tokens whose heartbeat RPC just acked — the activity manager resets that attempt's local
+    /// heartbeat timer (their `timeout_resetter.notify_one()`).
+    reset_tokens: std.Vec<str> = [],
+    shutdown: bool = false,
+}
+
+/// Their `WorkerConfig` default: longest interval for throttling activity heartbeats (60s).
+pub const MAX_HEARTBEAT_THROTTLE_NS: u64 = 60_000_000_000
+
+/// Their `WorkerConfig` default when `heartbeat_timeout` is unset or zero (30s).
+pub const DEFAULT_HEARTBEAT_THROTTLE_NS: u64 = 30_000_000_000
+
+/// Their `local_timeout_buffer_for_activities` default (5s).
+pub const DEFAULT_LOCAL_TIMEOUT_BUFFER_NS: u64 = 5_000_000_000
+
+/// Which of an activity's two local timers fired first (their `ActivityLocalTimeoutKind`).
+@derive(Copy)
+pub enum ActivityLocalTimeoutKind {
+    Heartbeat,
+    StartToClose,
+}
+
+/// A resettable heartbeat deadline raced against a fixed start-to-close deadline (their
+/// `ActivityLocalTimers`). Construction is `None` when both timeouts are unset or zero, so the
+/// caller does not track a timer at all.
+@derive(Copy)
+pub struct ActivityLocalTimers {
+    /// Sleep length of the heartbeat timer, including the local-timeout buffer. `None` when unset.
+    heartbeat_sleep_ns: std.Option<u64> = .None,
+    /// Absolute deadline. Reset to `now + heartbeat_sleep_ns` on every heartbeat ack.
+    heartbeat_deadline_ns: std.Option<u64> = .None,
+    /// Absolute deadline. Never reset.
+    start_to_close_deadline_ns: std.Option<u64> = .None,
+}
+
+/// Throttle interval for one activity (their `WorkerActivityTasks::record_heartbeat` arithmetic).
+///
+/// A missing timeout is 0. The server bug that turns an unset timeout into a zero duration is why
+/// 0 uses `default_ns` rather than hammering the server. Otherwise the interval is 80% of the
+/// timeout, capped at `max_ns`.
+pub fn heartbeat_throttle_ns(
+    timeout: std.Option<google.protobuf.Duration>,
+    default_ns: u64,
+    max_ns: u64,
+) -> u64 fails { ActivityHeartbeatError } {
+    let timeout_ns: u64 = 0
+    if timeout is .Some(proto) {
+        let parsed = temporalio.common.proto_duration_to_duration(proto)
+        if parsed is .None { fail .InvalidHeartbeatTimeout }
+        let .Some(dur) = parsed else { fail .InvalidHeartbeatTimeout }
+        let ns: i64 = temporalio.common.duration_nanos(dur) ?? 0
+        if ns < 0 { fail .InvalidHeartbeatTimeout }
+        timeout_ns = ns.to_u64()
+    }
+    let interval: u64 = if timeout_ns == 0 {
+        default_ns
+    } else {
+        // Their `heartbeat_timeout.mul_f64(0.8)`, truncated. Integer 4/5 matches that for every
+        // nanosecond count their prost duration can carry.
+        timeout_ns * 4 / 5
+    }
+    if interval < max_ns { interval } else { max_ns }
+}
+
+/// Record a heartbeat from lang (their `HeartbeatStreamState::record`).
+///
+/// The first call for a token queues an immediate report. A later call while the token is still
+/// tracked only stores the details — the pump sends them when the throttle ends.
+pub fn hb_record(
+    mut mgr: ActivityHeartbeatManager,
+    move task_token: std.Vec<u8>,
+    move details: std.Vec<temporal.api.common.v1.Payload>,
+    throttle_ns: u64,
+    move resource_id: str,
+) -> () needs { std.sys.Clock } {
+    let key = temporalio.common.format_task_token(task_token.view_of())
+    let existing = mgr.tasks.remove(key.clone())
+    if existing is .None {
+        mgr.tasks.insert(key, HeartbeatTrack {
+            task_token: task_token.clone(),
+            last_recorded_details: .None,
+            is_record_in_flight: true,
+            last_send_requested_ns: std.sys.Clock.now(),
+            throttle_interval_ns: throttle_ns,
+            throttle_deadline_ns: .None,
+            resource_id: resource_id.clone(),
+        })
+        mgr.pending_reports.push(HeartbeatReport {
+            task_token: task_token,
+            details: details,
+            resource_id: resource_id,
+        })
+        return
+    }
+    let .Some(track) = existing else { return }
+    track.last_recorded_details = .Some(details)
+    mgr.tasks.insert(key, track)
+}
+
+/// Send queued reports and fire throttle deadlines that a previous pump scheduled (their
+/// `for_each_concurrent` of `Report` / `Sleep`, pumped explicitly).
+pub fn hb_pump(
+    mut mgr: ActivityHeartbeatManager,
+    client: WorkerClient,
+) -> () needs { temporalio.client.GrpcCaller, std.sys.Clock, std.sys.Random } {
+    if mgr.shutdown { hb_clear_throttles(mut mgr) }
+    loop {
+        let queued = std.mem.take(mut mgr.pending_reports)
+        let sent: u64 = queued.len()
+        let i: u64 = 0
+        while i < queued.len() {
+            hb_send_one(mut mgr, client, copy_report(queued[i]))
+            i += 1
+        }
+        let fired: u64 = if mgr.shutdown { 0u64 } else { hb_fire_due(mut mgr) }
+        if sent == 0 && fired == 0 { break }
+    }
+}
+
+/// Forget a token (their `evict`). `should_flush` forces the latest stored details out — a
+/// cancellation cannot carry them. A successful completion passes false. Returns after any
+/// in-flight or flushed report has been sent.
+pub fn hb_evict(
+    mut mgr: ActivityHeartbeatManager,
+    move task_token: std.Vec<u8>,
+    should_flush: bool,
+    client: WorkerClient,
+) -> () needs { temporalio.client.GrpcCaller, std.sys.Clock, std.sys.Random } {
+    let key = temporalio.common.format_task_token(task_token.view_of())
+    let removed = mgr.tasks.remove(key)
+    if removed is .Some(track) {
+        if should_flush {
+            if track.last_recorded_details is .Some(details) {
+                mgr.pending_reports.push(HeartbeatReport {
+                    task_token: track.task_token.clone(),
+                    details: details,
+                    resource_id: track.resource_id.clone(),
+                })
+            }
+        }
+    }
+    hb_pump(mut mgr, client)
+}
+
+/// Stop throttling. In-flight reports are still sent; stored-but-unsent details are not flushed
+/// (their shutdown cancels the sleep and does not evict).
+pub fn hb_shutdown(
+    mut mgr: ActivityHeartbeatManager,
+    client: WorkerClient,
+) -> () needs { temporalio.client.GrpcCaller, std.sys.Clock, std.sys.Random } {
+    mgr.shutdown = true
+    hb_clear_throttles(mut mgr)
+    hb_pump(mut mgr, client)
+}
+
+/// Tokens whose heartbeat RPC acked since the last take (their `timeout_resetter` notifies).
+pub fn hb_take_resets(mut mgr: ActivityHeartbeatManager) -> std.Vec<str> {
+    std.mem.take(mut mgr.reset_tokens)
+}
+
+/// Cancels learned from heartbeat responses since the last take.
+pub fn hb_take_cancels(mut mgr: ActivityHeartbeatManager) -> std.Vec<PendingActivityCancel> {
+    std.mem.take(mut mgr.pending_cancels)
+}
+
+/// How many tokens the manager is still tracking. Tests use this to see an evict forget.
+pub fn hb_tracked(mgr: ActivityHeartbeatManager) -> u64 {
+    mgr.tasks.len()
+}
+
+priv fn copy_report(report: HeartbeatReport) -> HeartbeatReport {
+    HeartbeatReport {
+        task_token: report.task_token.clone(),
+        details: report.details.clone(),
+        resource_id: report.resource_id.clone(),
+    }
+}
+
+priv fn hb_clear_throttles(mut mgr: ActivityHeartbeatManager) -> () {
+    let keys: std.Vec<str> = []
+    for k in mgr.tasks.keys_view() { keys.push(k.clone()) }
+    let i: u64 = 0
+    while i < keys.len() {
+        let removed = mgr.tasks.remove(keys[i].clone())
+        if removed is .Some(_) {
+            let .Some(track) = removed else { i += 1; continue }
+            track.throttle_deadline_ns = .None
+            mgr.tasks.insert(keys[i].clone(), track)
+        }
+        i += 1
+    }
+}
+
+priv fn hb_send_one(
+    mut mgr: ActivityHeartbeatManager,
+    client: WorkerClient,
+    report: HeartbeatReport,
+) -> () needs { temporalio.client.GrpcCaller, std.sys.Clock, std.sys.Random } {
+    let key = temporalio.common.format_task_token(report.task_token.view_of())
+    let details: std.Option<temporal.api.common.v1.Payloads> = if report.details.len() == 0 {
+        // Their `IntoPayloadsExt`: an empty vec is `None`, not an empty `Payloads`.
+        .None
+    } else {
+        .Some(temporal.api.common.v1.Payloads { payloads: report.details.clone() })
+    }
+    let out: std.Result<temporal.api.workflowservice.v1.RecordActivityTaskHeartbeatResponse, WorkerRpcError> = try {
+        WorkerClient.record_activity_heartbeat(
+            client,
+            TaskInfo {
+                task_token: temporalio.common.TaskToken.new(report.task_token.clone()),
+                resource_id: report.resource_id.clone(),
+            },
+            move details,
+        )?
+    }
+    if out is .Ok(resp) {
+        if resp.cancel_requested || resp.activity_paused || resp.activity_reset {
+            // Prioritize Cancel / reset over pause.
+            let reason: coresdk.activity_task.ActivityCancelReason = if resp.cancel_requested {
+                .Cancelled
+            } else if resp.activity_reset {
+                .Reset
+            } else {
+                .Paused
+            }
+            mgr.pending_cancels.push(PendingActivityCancel {
+                task_token: report.task_token.clone(),
+                reason: reason,
+                details: coresdk.activity_task.ActivityCancellationDetails {
+                    is_cancelled: resp.cancel_requested,
+                    is_paused: resp.activity_paused,
+                    is_reset: resp.activity_reset,
+                },
+            })
+        }
+    } else if out is .Err(e) {
+        if e.status.code is .NotFound {
+            mgr.pending_cancels.push(PendingActivityCancel {
+                task_token: report.task_token.clone(),
+                reason: .NotFound,
+                details: coresdk.activity_task.ActivityCancellationDetails { is_not_found: true },
+            })
+        }
+        // Their other errors are a warn. Payload-too-large self-fail is deferred with the
+        // payload-limit layer (docs/CLONE-MAP.md).
+    }
+    hb_report_completed(mut mgr, key)
+}
+
+priv fn hb_report_completed(mut mgr: ActivityHeartbeatManager, move key: str) -> () needs { std.sys.Clock } {
+    let removed = mgr.tasks.remove(key.clone())
+    if removed is .None { return }
+    let .Some(track) = removed else { return }
+    track.is_record_in_flight = false
+    let sleep_ns = hb_throttle_sleep_ns(track.last_send_requested_ns, track.throttle_interval_ns)
+    track.throttle_deadline_ns = .Some(std.sys.Clock.now() + sleep_ns)
+    mgr.reset_tokens.push(key.clone())
+    mgr.tasks.insert(key, track)
+}
+
+/// Their `get_throttle_sleep_duration`. A synchronous pump observes elapsed 0 (their spawned
+/// report always sees a positive elapsed), and a zero sleep would forget the token before the
+/// next record. Elapsed 0 therefore keeps the full interval — the async gap their tests rely on.
+priv fn hb_throttle_sleep_ns(last_send_ns: u64, interval_ns: u64) -> u64 needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    if now > last_send_ns {
+        let elapsed: u64 = now - last_send_ns
+        if interval_ns > elapsed { interval_ns - elapsed } else { 0u64 }
+    } else {
+        interval_ns
+    }
+}
+
+/// Throttles whose deadline has passed: report stored details, or forget the token
+/// (their `handle_throttle_completed`). Returns how many tokens were due.
+priv fn hb_fire_due(mut mgr: ActivityHeartbeatManager) -> u64 needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    let keys: std.Vec<str> = []
+    for k in mgr.tasks.keys_view() { keys.push(k.clone()) }
+    let fired: u64 = 0
+    let i: u64 = 0
+    while i < keys.len() {
+        let key = keys[i].clone()
+        let removed = mgr.tasks.remove(key.clone())
+        if removed is .None {
+            i += 1
+            continue
+        }
+        let .Some(track) = removed else {
+            i += 1
+            continue
+        }
+        let due: bool = match track.throttle_deadline_ns {
+            .Some(deadline) => now >= deadline,
+            .None => false,
+        }
+        if !due {
+            mgr.tasks.insert(key, track)
+        } else if track.last_recorded_details is .Some(details) {
+            let owned = details
+            track.last_recorded_details = .None
+            track.throttle_deadline_ns = .None
+            track.last_send_requested_ns = now
+            track.is_record_in_flight = true
+            mgr.pending_reports.push(HeartbeatReport {
+                task_token: track.task_token.clone(),
+                details: owned,
+                resource_id: track.resource_id.clone(),
+            })
+            mgr.tasks.insert(key, track)
+            fired += 1
+        } else {
+            // Nothing to report. Forget the token.
+            fired += 1
+        }
+        i += 1
+    }
+    fired
+}
+
+/// Build the local timers for one attempt (their `ActivityLocalTimers::new`). `now_ns` is the
+/// clock at poll time so the function itself does not need `Clock`.
+pub fn activity_local_timers_arm(
+    heartbeat: std.Option<google.protobuf.Duration>,
+    start_to_close: std.Option<google.protobuf.Duration>,
+    buffer_ns: u64,
+    now_ns: u64,
+) -> std.Option<ActivityLocalTimers> {
+    let hb = timeout_sleep_ns(heartbeat, buffer_ns)
+    let stc = timeout_sleep_ns(start_to_close, buffer_ns)
+    if hb is .None && stc is .None { return .None }
+    let hb_deadline: std.Option<u64> = match hb {
+        .Some(sleep) => .Some(now_ns + sleep),
+        .None => .None,
+    }
+    let stc_deadline: std.Option<u64> = match stc {
+        .Some(sleep) => .Some(now_ns + sleep),
+        .None => .None,
+    }
+    .Some(ActivityLocalTimers {
+        heartbeat_sleep_ns: hb,
+        heartbeat_deadline_ns: hb_deadline,
+        start_to_close_deadline_ns: stc_deadline,
+    })
+}
+
+/// Restart the heartbeat timer (their `Notify` on a heartbeat ack). Start-to-close is not touched.
+pub fn activity_local_timers_reset(mut timers: ActivityLocalTimers, now_ns: u64) -> () {
+    if timers.heartbeat_sleep_ns is .Some(sleep) {
+        timers.heartbeat_deadline_ns = .Some(now_ns + sleep)
+    }
+}
+
+/// Whichever deadline has passed. Start-to-close wins a tie: that is the regression their
+/// `start_to_close_fires_when_heartbeat_timeout_shorter` pins (a resetting heartbeat timer must
+/// not swallow start-to-close). Their `select!` is unbiased when both are ready in the same
+/// poll; the bug was heartbeat winning exclusively.
+pub fn activity_local_timers_due(
+    timers: ActivityLocalTimers,
+    now_ns: u64,
+) -> std.Option<ActivityLocalTimeoutKind> {
+    if timers.start_to_close_deadline_ns is .Some(deadline) {
+        if now_ns >= deadline { return .Some(.StartToClose) }
+    }
+    if timers.heartbeat_deadline_ns is .Some(deadline) {
+        if now_ns >= deadline { return .Some(.Heartbeat) }
+    }
+    .None
+}
+
+priv fn timeout_sleep_ns(
+    timeout: std.Option<google.protobuf.Duration>,
+    buffer_ns: u64,
+) -> std.Option<u64> {
+    if timeout is .None { return .None }
+    let .Some(proto) = timeout else { return .None }
+    let parsed = temporalio.common.proto_duration_to_duration(proto)
+    if parsed is .None { return .None }
+    let .Some(dur) = parsed else { return .None }
+    let ns: i64 = temporalio.common.duration_nanos(dur) ?? 0
+    if ns <= 0 { return .None }
+    .Some(ns.to_u64() + buffer_ns)
+}

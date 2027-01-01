@@ -1,0 +1,629 @@
+namespace temporalio.core
+
+// Heartbeat manager + local-timer tests.
+//
+// Parity oracle: temporalio/sdk-rust
+// `crates/sdk-core/src/worker/activities/activity_heartbeat_manager.rs` `mod test` (the 7 names)
+// and the heartbeat legs of `crates/sdk-core/src/worker/activities.rs` `mod tests`
+// (`activity_local_timers_start_to_close_wins_despite_resets`, `local_timeouts`,
+// `local_timeout_heartbeating`, `start_to_close_fires_when_heartbeat_timeout_shorter`) @ 5aee6c9.
+//
+// `per_worker_ratelimit` is the rate limiter, not the heartbeat stack — Lane 4.
+//
+// Their `tokio::time::sleep` is `std.sys.Clock.Test.advance` plus `hb_pump` /
+// `activity_heartbeat_pump` (the manager is lazy; docs/CLONE-MAP.md).
+
+fn hb_connection() -> temporalio.client.Connection {
+    temporalio.client.Connection {
+        target: "http://127.0.0.1:7233",
+        identity: "identity",
+        api_key: .None,
+        connect_timeout: .None,
+        retry_options: temporalio.client.RetryOptions.default(),
+        headers: [],
+        binary_headers: [],
+        client_name: "temporal-blood",
+        client_version: "0.1.0",
+        grpc_compression: .None,
+        max_incoming_grpc_bytes: 4_194_304u64,
+        max_outgoing_grpc_bytes: 4_194_304u64,
+        queue_max_messages: 64u64,
+        queue_max_bytes: 8_388_608u64,
+        allow_private_ips: true,
+        capabilities: .None,
+    }
+}
+
+fn hb_client() -> WorkerClient {
+    WorkerClient.new(hb_connection(), "namespace", "worker-key")
+}
+
+fn hb_ns(d: std.time.Duration) -> u64 {
+    let ns: i64 = temporalio.common.duration_nanos(d) ?? 0
+    if ns < 0 { 0u64 } else { ns.to_u64() }
+}
+
+fn hb_proto(d: std.time.Duration) -> google.protobuf.Duration {
+    temporalio.common.duration_to_proto_duration(d)
+}
+
+fn hb_reply() -> std.Vec<u8> {
+    temporal.api.workflowservice.v1.RecordActivityTaskHeartbeatResponse.encode(
+        temporal.api.workflowservice.v1.RecordActivityTaskHeartbeatResponse {},
+    )
+}
+
+fn hb_fail_reply() -> std.Vec<u8> {
+    temporal.api.workflowservice.v1.RespondActivityTaskFailedResponse.encode(
+        temporal.api.workflowservice.v1.RespondActivityTaskFailedResponse {},
+    )
+}
+
+fn hb_script() -> std.sync.Shared<std.sync.Mutex<temporalio.client.Script>> {
+    std.sync.Shared.new_mutex(
+        temporalio.client.Script.empty().with("RecordActivityTaskHeartbeat", [.Reply { proto: hb_reply() }]),
+    )
+}
+
+fn hb_calls(script: std.sync.Shared<std.sync.Mutex<temporalio.client.Script>>) -> u64 {
+    std.sync.Shared.with_mutex(script, { s => { temporalio.client.Script.calls(s, "RecordActivityTaskHeartbeat") } })
+}
+
+fn hb_token() -> std.Vec<u8> {
+    [1u8, 2u8, 3u8]
+}
+
+/// Their test helper `record_heartbeat`: one payload byte, the throttle they pass, empty resource id.
+fn hb_test_record(
+    mut mgr: ActivityHeartbeatManager,
+    payload_data: u8,
+    throttle: std.time.Duration,
+) -> () needs { std.sys.Clock } {
+    hb_record(
+        mut mgr,
+        hb_token(),
+        [temporal.api.common.v1.Payload { data: [payload_data] }],
+        hb_ns(throttle),
+        "",
+    )
+}
+
+fn hb_advance(ms: i64) -> () needs { std.sys.Clock.TestControl } {
+    std.sys.Clock.TestControl.advance(std.time.millis(ms))
+}
+
+fn act_is_timeout(task: coresdk.activity_task.ActivityTask) -> bool {
+    if task.variant is .Some(.Cancel(cancel)) {
+        if cancel.reason is .TimedOut { return true }
+        if cancel.details is .Some(details) { return details.is_timed_out }
+        false
+    } else {
+        false
+    }
+}
+
+fn act_response(
+    move token: std.Vec<u8>,
+    move activity_id: str,
+    heartbeat: std.Option<std.time.Duration>,
+    start_to_close: std.Option<std.time.Duration>,
+) -> temporal.api.workflowservice.v1.PollActivityTaskQueueResponse {
+    let hb: std.Option<google.protobuf.Duration> = match heartbeat {
+        .Some(d) => .Some(hb_proto(d)),
+        .None => .None,
+    }
+    let stc: std.Option<google.protobuf.Duration> = match start_to_close {
+        .Some(d) => .Some(hb_proto(d)),
+        .None => .None,
+    }
+    temporal.api.workflowservice.v1.PollActivityTaskQueueResponse {
+        task_token: token,
+        activity_id: activity_id,
+        heartbeat_timeout: hb,
+        start_to_close_timeout: stc,
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// activity_heartbeat_manager.rs `mod test` — by name
+// ---------------------------------------------------------------------------------------------
+
+test "process_heartbeats_and_shutdown" {
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed } {
+        let script = hb_script()
+        defer std.sync.Shared.release_mutex(move script)
+        provide { temporalio.client.GrpcCaller.Scripted(script.share()) } {
+            let mgr = ActivityHeartbeatManager {}
+            let client = hb_client()
+            // 20ms apart, throttle 50ms. First report is immediate; the second waits out the window.
+            hb_test_record(mut mgr, 0u8, std.time.millis(50))
+            hb_pump(mut mgr, client)
+            hb_advance(20)
+            hb_test_record(mut mgr, 1u8, std.time.millis(50))
+            hb_pump(mut mgr, client)
+            hb_advance(20)
+            hb_pump(mut mgr, client)
+            hb_advance(20)
+            hb_pump(mut mgr, client)
+            hb_shutdown(mut mgr, client)
+            assert hb_calls(script) == 2u64
+        }
+    }
+}
+
+test "send_heartbeats_less_frequently_than_throttle_interval" {
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed } {
+        let script = hb_script()
+        defer std.sync.Shared.release_mutex(move script)
+        provide { temporalio.client.GrpcCaller.Scripted(script.share()) } {
+            let mgr = ActivityHeartbeatManager {}
+            let client = hb_client()
+            let i: u8 = 0
+            while i < 3u8 {
+                hb_test_record(mut mgr, i, std.time.millis(10))
+                hb_pump(mut mgr, client)
+                hb_advance(20)
+                hb_pump(mut mgr, client)
+                i += 1
+            }
+            hb_shutdown(mut mgr, client)
+            assert hb_calls(script) == 3u64
+        }
+    }
+}
+
+test "process_tight_loop_and_shutdown" {
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed } {
+        let script = hb_script()
+        defer std.sync.Shared.release_mutex(move script)
+        provide { temporalio.client.GrpcCaller.Scripted(script.share()) } {
+            let mgr = ActivityHeartbeatManager {}
+            let client = hb_client()
+            let i: u8 = 0
+            while i < 50u8 {
+                hb_test_record(mut mgr, i, std.time.millis(2000))
+                hb_pump(mut mgr, client)
+                hb_advance(10)
+                hb_pump(mut mgr, client)
+                i += 1
+            }
+            hb_shutdown(mut mgr, client)
+            assert hb_calls(script) == 1u64
+        }
+    }
+}
+
+test "report_heartbeat_after_timeout" {
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed } {
+        let script = hb_script()
+        defer std.sync.Shared.release_mutex(move script)
+        provide { temporalio.client.GrpcCaller.Scripted(script.share()) } {
+            let mgr = ActivityHeartbeatManager {}
+            let client = hb_client()
+            hb_test_record(mut mgr, 0u8, std.time.millis(100))
+            hb_pump(mut mgr, client)
+            hb_advance(500)
+            hb_pump(mut mgr, client)
+            hb_test_record(mut mgr, 1u8, std.time.millis(100))
+            hb_pump(mut mgr, client)
+            hb_advance(50)
+            hb_pump(mut mgr, client)
+            hb_shutdown(mut mgr, client)
+            assert hb_calls(script) == 2u64
+        }
+    }
+}
+
+test "evict_works" {
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed } {
+        let script = hb_script()
+        defer std.sync.Shared.release_mutex(move script)
+        provide { temporalio.client.GrpcCaller.Scripted(script.share()) } {
+            let mgr = ActivityHeartbeatManager {}
+            let client = hb_client()
+            hb_test_record(mut mgr, 0u8, std.time.millis(100))
+            hb_pump(mut mgr, client)
+            hb_advance(10)
+            hb_pump(mut mgr, client)
+            hb_evict(mut mgr, hb_token(), true, client)
+            hb_test_record(mut mgr, 0u8, std.time.millis(100))
+            hb_pump(mut mgr, client)
+            hb_advance(10)
+            hb_pump(mut mgr, client)
+            hb_shutdown(mut mgr, client)
+            // Without evict the second record would still be inside the throttle window.
+            assert hb_calls(script) == 2u64
+        }
+    }
+}
+
+test "evict_immediate_after_record" {
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed } {
+        let script = hb_script()
+        defer std.sync.Shared.release_mutex(move script)
+        provide { temporalio.client.GrpcCaller.Scripted(script.share()) } {
+            let mgr = ActivityHeartbeatManager {}
+            let client = hb_client()
+            hb_test_record(mut mgr, 0u8, std.time.millis(100))
+            hb_evict(mut mgr, hb_token(), true, client)
+            hb_shutdown(mut mgr, client)
+            assert hb_calls(script) == 1u64
+        }
+    }
+}
+
+test "no_flush_on_successful_completion" {
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed } {
+        let script = hb_script()
+        defer std.sync.Shared.release_mutex(move script)
+        provide { temporalio.client.GrpcCaller.Scripted(script.share()) } {
+            let mgr = ActivityHeartbeatManager {}
+            let client = hb_client()
+            hb_test_record(mut mgr, 0u8, std.time.millis(100))
+            hb_pump(mut mgr, client)
+            hb_advance(50)
+            hb_pump(mut mgr, client)
+            hb_test_record(mut mgr, 1u8, std.time.millis(100))
+            hb_pump(mut mgr, client)
+            hb_advance(10)
+            hb_pump(mut mgr, client)
+            hb_evict(mut mgr, hb_token(), false, client)
+            hb_shutdown(mut mgr, client)
+            assert hb_calls(script) == 1u64
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// activities.rs `mod tests` — the heartbeat legs, by name
+// ---------------------------------------------------------------------------------------------
+
+test "activity_local_timers_start_to_close_wins_despite_resets" {
+    provide { std.sys.Clock.Test } {
+        let armed = activity_local_timers_arm(
+            .Some(hb_proto(std.time.millis(100))),
+            .Some(hb_proto(std.time.millis(300))),
+            0u64,
+            std.sys.Clock.now(),
+        )
+        assert armed is .Some(_)
+        let timers = armed ?? ActivityLocalTimers {}
+        // Reset every 20ms. At 300ms start-to-close is due; the heartbeat timer was last reset
+        // at 280ms, so it is not.
+        let i: u64 = 0
+        while i < 15u64 {
+            activity_local_timers_reset(mut timers, std.sys.Clock.now())
+            hb_advance(20)
+            i += 1
+        }
+        assert activity_local_timers_due(timers, std.sys.Clock.now()) is .Some(.StartToClose)
+    }
+}
+
+test "local_timeouts" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Test, std.sys.Random.Fixed } {
+        let counters = std.sync.Shared.new_mutex(dealer_counters(2u64, 2u64))
+        defer std.sync.Shared.release_mutex(move counters)
+        let manual = std.sync.Shared.new_mutex(ManualPoller {
+            steps: [
+                .Ok { resp: .Activity(act_response([1u8], "act1", .Some(std.time.millis(0)), .Some(std.time.millis(100)))) },
+                .Ok { resp: .Activity(act_response([2u8], "act2", .Some(std.time.millis(100)), .None)) },
+                .Ok { resp: .Activity(act_response([3u8], "act3", .Some(std.time.millis(100)), .Some(std.time.seconds(100)))) },
+                .Dead {},
+            ],
+        })
+        defer std.sync.Shared.release_mutex(move manual)
+        let activities = new_activity_task_manager_state()
+        defer std.sync.Shared.release_mutex(move activities)
+        let _ = std.sync.Shared.with_mutex(activities, { mut s => {
+            s.local_timeout_buffer_ns = hb_ns(std.time.millis(100))
+        } })
+        let stream = new_activity_task_poller()
+        let client = hb_client()
+        let pump_client = WorkerClient.duplicate(client)
+        let script = hb_script()
+        defer std.sync.Shared.release_mutex(move script)
+        provide {
+            Shutdown.Source(new_shutdown_state(), new_shutdown_wake()),
+            SlotDealer.Fixed(counters.share()),
+            PollerCountObserver.None,
+            ActivityTaskPollSource.Manual(manual.share()),
+            ActivityTaskPollBuffer.Permitted,
+            ActivityTaskManager.Live(activities.share(), stream, client),
+            temporalio.client.GrpcCaller.Scripted(script.share()),
+        } {
+            let n: u64 = 0
+            while n < 3u64 {
+                let started = std.sys.Clock.now()
+                let task = ActivityTaskManager.poll()?
+                assert task.variant is .Some(.Start(_))
+                // timeout + buffer = 200ms. Their elapsed check is `> 200ms` once the sleep returns;
+                // the deadline is that 200ms, so it is due at exactly 200 and not before.
+                hb_advance(199)
+                activity_heartbeat_pump(activities, pump_client)
+                hb_advance(1)
+                let timed = ActivityTaskManager.poll()?
+                assert act_is_timeout(timed)
+                assert std.sys.Clock.now() - started >= hb_ns(std.time.millis(200))
+                assert std.sys.Clock.now() - started < hb_ns(std.time.seconds(5))
+                ActivityTaskManager.complete(
+                    temporalio.common.TaskToken.new(task.task_token.clone()),
+                    .Failed(coresdk.activity_result.Failure {
+                        failure: .Some(temporal.api.failure.v1.Failure { message: "unimportant" }),
+                        cause: .Unspecified,
+                    }),
+                )?
+                n += 1
+            }
+            ActivityTaskManager.initiate_shutdown()
+            // Their cancel token makes the next poll ShutDown. Closing the slot dealer is not
+            // enough here: `SlotDealer.acquire` sleeps on Clock.Test until `Shutdown` fires.
+            Shutdown.trigger()
+            let shut: std.Result<coresdk.activity_task.ActivityTask, PollError> = try {
+                ActivityTaskManager.poll()?
+            }
+            assert shut is .Err(.ShutDown)
+            ActivityTaskManager.shutdown()
+        }
+    }
+}
+
+test "local_timeout_heartbeating" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Test, std.sys.Random.Fixed } {
+        let counters = std.sync.Shared.new_mutex(dealer_counters(2u64, 2u64))
+        defer std.sync.Shared.release_mutex(move counters)
+        let manual = std.sync.Shared.new_mutex(ManualPoller {
+            steps: [
+                .Ok { resp: .Activity(act_response(
+                    [1u8],
+                    "act1",
+                    .Some(std.time.millis(100)),
+                    .Some(std.time.seconds(100)),
+                )) },
+                .Dead {},
+            ],
+        })
+        defer std.sync.Shared.release_mutex(move manual)
+        let activities = new_activity_task_manager_state()
+        defer std.sync.Shared.release_mutex(move activities)
+        let _ = std.sync.Shared.with_mutex(activities, { mut s => { s.local_timeout_buffer_ns = 0u64 } })
+        let stream = new_activity_task_poller()
+        let client = hb_client()
+        let pump_client = WorkerClient.duplicate(client)
+        let script = hb_script()
+        defer std.sync.Shared.release_mutex(move script)
+        provide {
+            Shutdown.Source(new_shutdown_state(), new_shutdown_wake()),
+            SlotDealer.Fixed(counters.share()),
+            PollerCountObserver.None,
+            ActivityTaskPollSource.Manual(manual.share()),
+            ActivityTaskPollBuffer.Permitted,
+            ActivityTaskManager.Live(activities.share(), stream, client),
+            temporalio.client.GrpcCaller.Scripted(script.share()),
+        } {
+            let task = ActivityTaskManager.poll()?
+            let token = task.task_token.clone()
+            // Two heartbeats, 60ms apart, against a 100ms heartbeat timeout (throttle 80ms).
+            // The second is stored, then flushed when the throttle ends — their `times(2)`.
+            hb_advance(60)
+            ActivityTaskManager.record_heartbeat(
+                temporalio.common.TaskToken.new(token.clone()),
+                .Some(temporal.api.common.v1.Payloads {}),
+            )?
+            hb_advance(60)
+            ActivityTaskManager.record_heartbeat(
+                temporalio.common.TaskToken.new(token.clone()),
+                .Some(temporal.api.common.v1.Payloads {}),
+            )?
+            // Throttle opened at t=60 and is 80ms, so the stored details flush at t=140 and that
+            // ack resets the local heartbeat timer. Their spawned sleep does this without a poll.
+            hb_advance(20)
+            activity_heartbeat_pump(activities, pump_client)
+            assert hb_calls(script) == 2u64
+            hb_advance(100)
+            let timed = ActivityTaskManager.poll()?
+            assert act_is_timeout(timed)
+            assert std.sys.Clock.now() > hb_ns(std.time.millis(120))
+            ActivityTaskManager.complete(
+                temporalio.common.TaskToken.new(token),
+                .Failed(coresdk.activity_result.Failure {
+                    failure: .Some(temporal.api.failure.v1.Failure { message: "unimportant" }),
+                    cause: .Unspecified,
+                }),
+            )?
+            ActivityTaskManager.initiate_shutdown()
+            // Their cancel token makes the next poll ShutDown. `SlotDealer.acquire` otherwise
+            // sleeps on Clock.Test until `Shutdown` fires.
+            Shutdown.trigger()
+            let shut: std.Result<coresdk.activity_task.ActivityTask, PollError> = try {
+                ActivityTaskManager.poll()?
+            }
+            assert shut is .Err(.ShutDown)
+            ActivityTaskManager.shutdown()
+        }
+    }
+}
+
+test "start_to_close_fires_when_heartbeat_timeout_shorter" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Test, std.sys.Random.Fixed } {
+        let counters = std.sync.Shared.new_mutex(dealer_counters(2u64, 2u64))
+        defer std.sync.Shared.release_mutex(move counters)
+        let manual = std.sync.Shared.new_mutex(ManualPoller {
+            steps: [
+                .Ok { resp: .Activity(act_response(
+                    [1u8],
+                    "act1",
+                    .Some(std.time.millis(100)),
+                    .Some(std.time.millis(300)),
+                )) },
+                .Dead {},
+            ],
+        })
+        defer std.sync.Shared.release_mutex(move manual)
+        let activities = new_activity_task_manager_state()
+        defer std.sync.Shared.release_mutex(move activities)
+        let _ = std.sync.Shared.with_mutex(activities, { mut s => { s.local_timeout_buffer_ns = 0u64 } })
+        let stream = new_activity_task_poller()
+        let client = hb_client()
+        let pump_client = WorkerClient.duplicate(client)
+        let script = hb_script()
+        defer std.sync.Shared.release_mutex(move script)
+        provide {
+            Shutdown.Source(new_shutdown_state(), new_shutdown_wake()),
+            SlotDealer.Fixed(counters.share()),
+            PollerCountObserver.None,
+            ActivityTaskPollSource.Manual(manual.share()),
+            ActivityTaskPollBuffer.Permitted,
+            ActivityTaskManager.Live(activities.share(), stream, client),
+            temporalio.client.GrpcCaller.Scripted(script.share()),
+        } {
+            let task = ActivityTaskManager.poll()?
+            let token = task.task_token.clone()
+            // Heartbeat faster than the 100ms heartbeat timeout so each ack resets that timer.
+            // start_to_close (300ms) must still fire.
+            let guard: u64 = 0
+            while std.sys.Clock.now() < hb_ns(std.time.millis(300)) {
+                ActivityTaskManager.record_heartbeat(
+                    temporalio.common.TaskToken.new(token.clone()),
+                    .Some(temporal.api.common.v1.Payloads {}),
+                )?
+                hb_advance(50)
+                activity_heartbeat_pump(activities, pump_client)
+                guard += 1
+                if guard > 20u64 { assert false }
+            }
+            let timed = ActivityTaskManager.poll()?
+            assert act_is_timeout(timed)
+            assert std.sys.Clock.now() >= hb_ns(std.time.millis(300))
+            ActivityTaskManager.complete(
+                temporalio.common.TaskToken.new(token),
+                .Failed(coresdk.activity_result.Failure {
+                    failure: .Some(temporal.api.failure.v1.Failure { message: "unimportant" }),
+                    cause: .Unspecified,
+                }),
+            )?
+            ActivityTaskManager.initiate_shutdown()
+            // Their cancel token makes the next poll ShutDown. `SlotDealer.acquire` otherwise
+            // sleeps on Clock.Test until `Shutdown` fires.
+            Shutdown.trigger()
+            let shut: std.Result<coresdk.activity_task.ActivityTask, PollError> = try {
+                ActivityTaskManager.poll()?
+            }
+            assert shut is .Err(.ShutDown)
+            ActivityTaskManager.shutdown()
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Fake-RPC end-to-end: two-or-more heartbeats, failure carries the LAST details.
+// Their `complete_act_with_fail_includes_latest_heartbeat`.
+// ---------------------------------------------------------------------------------------------
+
+test "complete_act_with_fail_includes_latest_heartbeat" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Test, std.sys.Random.Fixed } {
+        let counters = std.sync.Shared.new_mutex(dealer_counters(2u64, 2u64))
+        defer std.sync.Shared.release_mutex(move counters)
+        let manual = std.sync.Shared.new_mutex(ManualPoller {
+            steps: [
+                .Ok { resp: .Activity(act_response([1u8], "act1", .Some(std.time.seconds(10)), .None)) },
+                .Dead {},
+            ],
+        })
+        defer std.sync.Shared.release_mutex(move manual)
+        let activities = new_activity_task_manager_state()
+        defer std.sync.Shared.release_mutex(move activities)
+        let stream = new_activity_task_poller()
+        let client = hb_client()
+        let script = std.sync.Shared.new_mutex(
+            temporalio.client.Script.empty()
+                .with("RecordActivityTaskHeartbeat", [.Reply { proto: hb_reply() }])
+                .with("RespondActivityTaskFailed", [.Reply { proto: hb_fail_reply() }]),
+        )
+        defer std.sync.Shared.release_mutex(move script)
+        provide {
+            Shutdown.Source(new_shutdown_state(), new_shutdown_wake()),
+            SlotDealer.Fixed(counters.share()),
+            PollerCountObserver.None,
+            ActivityTaskPollSource.Manual(manual.share()),
+            ActivityTaskPollBuffer.Permitted,
+            ActivityTaskManager.Live(activities.share(), stream, client),
+            temporalio.client.GrpcCaller.Scripted(script.share()),
+        } {
+            let task = ActivityTaskManager.poll()?
+            let token = task.task_token.clone()
+            let last_hb: u8 = 50u8
+            let i: u8 = 1
+            while i <= last_hb {
+                ActivityTaskManager.record_heartbeat(
+                    temporalio.common.TaskToken.new(token.clone()),
+                    .Some(temporal.api.common.v1.Payloads {
+                        payloads: [temporal.api.common.v1.Payload { data: [i] }],
+                    }),
+                )?
+                i += 1
+            }
+            ActivityTaskManager.complete(
+                temporalio.common.TaskToken.new(token),
+                .Failed(coresdk.activity_result.Failure {
+                    failure: .Some(temporal.api.failure.v1.Failure { message: "Ahh" }),
+                    cause: .Unspecified,
+                }),
+            )?
+            let requests = std.sync.Shared.with_mutex(script, { s => { temporalio.client.Script.requests(s) } })
+            let heartbeats: u64 = 0
+            let failures: u64 = 0
+            let j: u64 = 0
+            while j < requests.len() {
+                if requests[j].rpc == "RecordActivityTaskHeartbeat" {
+                    heartbeats += 1
+                    let decoded: std.Result<temporal.api.workflowservice.v1.RecordActivityTaskHeartbeatRequest, proto.Error> = try {
+                        temporal.api.workflowservice.v1.RecordActivityTaskHeartbeatRequest.decode(
+                            requests[j].proto.view_of(),
+                            proto.Options.standard(),
+                        )?
+                    }
+                    if decoded is .Ok(req) {
+                        // Only the first details were flushed. The rest stayed inside the throttle.
+                        if req.details is .Some(payloads) {
+                            assert payloads.payloads.len() == 1u64
+                            assert payloads.payloads[0].data == [1u8]
+                        } else {
+                            assert false
+                        }
+                    } else {
+                        assert false
+                    }
+                }
+                if requests[j].rpc == "RespondActivityTaskFailed" {
+                    failures += 1
+                    let decoded: std.Result<temporal.api.workflowservice.v1.RespondActivityTaskFailedRequest, proto.Error> = try {
+                        temporal.api.workflowservice.v1.RespondActivityTaskFailedRequest.decode(
+                            requests[j].proto.view_of(),
+                            proto.Options.standard(),
+                        )?
+                    }
+                    if decoded is .Ok(req) {
+                        assert req.cause == .ActivityWorkerUnhandledFailure
+                        if req.failure is .Some(failure) {
+                            assert failure.message == "Ahh"
+                        } else {
+                            assert false
+                        }
+                        if req.last_heartbeat_details is .Some(payloads) {
+                            assert payloads.payloads.len() == 1u64
+                            assert payloads.payloads[0].data == [last_hb]
+                        } else {
+                            assert false
+                        }
+                    } else {
+                        assert false
+                    }
+                }
+                j += 1
+            }
+            assert heartbeats == 1u64
+            assert failures == 1u64
+        }
+    }
+}

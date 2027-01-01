@@ -1,0 +1,99 @@
+namespace temporalio.client
+
+// The activity-heartbeat RPC proxies. Their `proxier!` tags both `namespaced_request!` only —
+// not `IsUserLongPoll` — so a normal call uses the 30s deadline, not the 70s long-poll one.
+
+fn ar_connection() -> Connection {
+    Connection {
+        target: "http://127.0.0.1:7233",
+        identity: "blood-test",
+        api_key: .None,
+        connect_timeout: .None,
+        retry_options: RetryOptions.default(),
+        headers: [],
+        binary_headers: [],
+        client_name: "temporal-blood",
+        client_version: "0.1.0",
+        grpc_compression: .None,
+        max_incoming_grpc_bytes: 4_194_304u64,
+        max_outgoing_grpc_bytes: 4_194_304u64,
+        queue_max_messages: 64u64,
+        queue_max_bytes: 8_388_608u64,
+        allow_private_ips: true,
+        capabilities: .None,
+    }
+}
+
+fn ar_client() -> Client {
+    Client.new(ar_connection(), ClientOptions.new("default"))
+}
+
+test "record_activity_task_heartbeat_is_not_a_long_poll" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let reply = temporal.api.workflowservice.v1.RecordActivityTaskHeartbeatResponse.encode(
+            temporal.api.workflowservice.v1.RecordActivityTaskHeartbeatResponse { cancel_requested: true },
+        )
+        let state = std.sync.Shared.new_mutex(
+            Script.empty().with("RecordActivityTaskHeartbeat", [.Reply { proto: reply }]),
+        )
+        defer std.sync.Shared.release_mutex(move state)
+        provide { GrpcCaller.Scripted(state.share()) } {
+            let resp = Client.record_activity_task_heartbeat(
+                ar_client(),
+                temporal.api.workflowservice.v1.RecordActivityTaskHeartbeatRequest {
+                    task_token: [1u8, 2u8],
+                    details: .Some(temporal.api.common.v1.Payloads {
+                        payloads: [temporal.api.common.v1.Payload { data: [9u8] }],
+                    }),
+                    identity: "blood-test",
+                    r#namespace: "default",
+                    resource_id: "workflow:wf",
+                },
+                CallControls.normal(),
+            )?
+            assert resp.cancel_requested
+        }
+        let seen = std.sync.Shared.with_mutex(state, { mut s => { Script.requests(s) } })
+        assert seen.len() == 1u64
+        assert seen[0].service == WORKFLOW_SERVICE
+        assert seen[0].rpc == "RecordActivityTaskHeartbeat"
+        // Their `proxier!` does not tag this RPC `IsUserLongPoll`.
+        assert seen[0].timeout_ms == OTHER_CALL_TIMEOUT_MS
+        let request = temporal.api.workflowservice.v1.RecordActivityTaskHeartbeatRequest.decode(
+            seen[0].proto.view_of(),
+            proto.Options.standard(),
+        )?
+        assert request.r#namespace == "default"
+        assert request.identity == "blood-test"
+        assert request.resource_id == "workflow:wf"
+        assert request.task_token == [1u8, 2u8]
+    }
+}
+
+test "record_activity_task_heartbeat_by_id_is_not_a_long_poll" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let reply = temporal.api.workflowservice.v1.RecordActivityTaskHeartbeatByIdResponse.encode(
+            temporal.api.workflowservice.v1.RecordActivityTaskHeartbeatByIdResponse {},
+        )
+        let state = std.sync.Shared.new_mutex(
+            Script.empty().with("RecordActivityTaskHeartbeatById", [.Reply { proto: reply }]),
+        )
+        defer std.sync.Shared.release_mutex(move state)
+        provide { GrpcCaller.Scripted(state.share()) } {
+            let _ = Client.record_activity_task_heartbeat_by_id(
+                ar_client(),
+                temporal.api.workflowservice.v1.RecordActivityTaskHeartbeatByIdRequest {
+                    r#namespace: "default",
+                    workflow_id: "wf",
+                    activity_id: "act",
+                    identity: "blood-test",
+                },
+                CallControls.normal(),
+            )?
+        }
+        let seen = std.sync.Shared.with_mutex(state, { mut s => { Script.requests(s) } })
+        assert seen.len() == 1u64
+        assert seen[0].rpc == "RecordActivityTaskHeartbeatById"
+        assert seen[0].timeout_ms == OTHER_CALL_TIMEOUT_MS
+    }
+}
