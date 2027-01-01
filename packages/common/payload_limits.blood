@@ -1,0 +1,215 @@
+namespace temporalio.common
+
+// Payload/memo size-limit validation.
+//
+// Ported from temporalio/sdk-rust `crates/common/src/payload_limits.rs` and the client options
+// that feed it (`PayloadLimitsOptions` in `crates/client/src/options_structs.rs`,
+// `PayloadErrorLimits` in `crates/client/src/request_extensions.rs`) @ 5aee6c9.
+//
+// Their generated `PayloadLimitsValidatable` walker (a `build.rs` trait over every outbound
+// request) does not exist here: Blood has no request-extension `Any`, so a caller passes the
+// field path, class, serialized size and whether an error threshold is enforced. The activity
+// send path is that caller. Size is still `encoded_len()`, the same measure the server uses.
+//
+// A `0` threshold disables that check: `0` warn = no warnings, `0` error = no error enforcement.
+
+/// Which server-enforced size limit a payload field is subject to (their `LimitClass`).
+@derive(Copy, std.Eq, std.Show)
+pub enum LimitClass {
+    /// Subject to the blob (payload) size limit.
+    Blob,
+    /// Subject to the memo size limit.
+    Memo,
+}
+
+/// Whether a violation exceeded the warning threshold or the error threshold (their
+/// `LimitSeverity`).
+@derive(Copy, std.Eq, std.Show)
+pub enum LimitSeverity {
+    /// Exceeded the warning threshold.
+    Warning,
+    /// Exceeded the error threshold.
+    Error,
+}
+
+/// Warn/error thresholds (bytes) for both limit classes (their `PayloadLimits`).
+///
+/// A `0` threshold disables that check for that class.
+@derive(Copy, std.Eq, std.Show)
+pub struct PayloadLimits {
+    /// Blob warning threshold (bytes); `0` disables blob warnings.
+    pub blob_warn: u64 = 0,
+    /// Blob error threshold (bytes); `0` disables blob error enforcement.
+    pub blob_error: u64 = 0,
+    /// Memo warning threshold (bytes); `0` disables memo warnings.
+    pub memo_warn: u64 = 0,
+    /// Memo error threshold (bytes); `0` disables memo error enforcement.
+    pub memo_error: u64 = 0,
+}
+
+/// A payload field whose size exceeded one of its configured thresholds (their
+/// `PayloadLimitViolation`).
+pub struct PayloadLimitViolation {
+    /// Path of proto field names from the root message (e.g. `details`).
+    pub path: str,
+    /// Which limit class the threshold belongs to.
+    pub class: LimitClass,
+    /// Which threshold was exceeded.
+    pub severity: LimitSeverity,
+    /// The field's measured size in bytes.
+    pub size: u64,
+    /// The threshold that was exceeded.
+    pub limit: u64,
+}
+
+/// Per-call payload/memo size error limits (their `PayloadErrorLimits`).
+///
+/// Attached by a caller that wants error-level enforcement on this call. `0` disables that class.
+@derive(Copy, std.Eq, std.Show)
+pub struct PayloadErrorLimits {
+    /// Blob (payload) size error threshold, in bytes.
+    pub blob: u64,
+    /// Memo size error threshold, in bytes.
+    pub memo: u64,
+}
+
+/// Warning threshold (bytes) for an outbound payload-bearing field. Their
+/// `DEFAULT_PAYLOADS_WARN_SIZE` (512 KiB). `0` disables.
+pub const DEFAULT_PAYLOADS_WARN_SIZE: u64 = 524_288
+
+/// Warning threshold (bytes) for outbound memo sizes. Their `DEFAULT_MEMO_WARN_SIZE` (2 KiB).
+/// `0` disables.
+pub const DEFAULT_MEMO_WARN_SIZE: u64 = 2_048
+
+/// Payload size limit options for a connection (their `PayloadLimitsOptions`).
+///
+/// Over-threshold fields are logged but still sent. Set a threshold to `0` to disable that
+/// warning. Error thresholds are not on this struct — they ride `PayloadErrorLimits`, installed
+/// from the namespace description.
+@derive(Copy, std.Eq, std.Show)
+pub struct PayloadLimitsOptions {
+    /// Warning threshold (bytes) for an outbound payload-bearing field. Defaults to 512 KiB.
+    pub payloads_warn_size: u64 = DEFAULT_PAYLOADS_WARN_SIZE,
+    /// Warning threshold (bytes) for outbound memo sizes. Defaults to 2 KiB.
+    pub memo_warn_size: u64 = DEFAULT_MEMO_WARN_SIZE,
+}
+
+/// Their `PayloadLimitsOptions::default` (the builder defaults).
+pub fn PayloadLimitsOptions.default() -> PayloadLimitsOptions {
+    PayloadLimitsOptions {}
+}
+
+/// Their `PAYLOADS_TOO_LARGE_FAILURE_TYPE` (`worker/mod.rs`). The application-failure type on a
+/// client-side payload-limit failure. Retryable: catching the violation client-side exists to
+/// turn what the server would hard-fail into a recoverable activity task failure.
+pub const PAYLOADS_TOO_LARGE_FAILURE_TYPE: str = "PayloadsTooLarge"
+
+/// Their `Display` for `PayloadLimitViolation`.
+///
+/// `[TMPRL1103] Attempted to upload {payloads|memo} with size that exceeded the {warning|error} limit.`
+pub fn payload_limit_message(class: LimitClass, severity: LimitSeverity) -> str {
+    let limit_class: str = match class {
+        .Blob => "payloads",
+        .Memo => "memo",
+    }
+    let limit_kind: str = match severity {
+        .Warning => "warning",
+        .Error => "error",
+    }
+    "[TMPRL1103] Attempted to upload ${limit_class} with size that exceeded the ${limit_kind} limit."
+}
+
+/// The failure reported when a payload exceeded its error limit (their
+/// `make_payloads_too_large_failure`). Deliberately retryable.
+pub fn make_payloads_too_large_failure(
+    violation: PayloadLimitViolation,
+) -> temporal.api.failure.v1.Failure {
+    temporal.api.failure.v1.Failure {
+        message: payload_limit_message(violation.class, violation.severity),
+        failure_info: .Some(.ApplicationFailureInfo(temporal.api.failure.v1.ApplicationFailureInfo {
+            r#type: PAYLOADS_TOO_LARGE_FAILURE_TYPE,
+            non_retryable: false,
+        })),
+    }
+}
+
+/// Classify one field the way their `CollectingSink::check` does.
+///
+/// Returns the error-level violation, or `.None` when the field is under the enforced error
+/// threshold (including warn-only fields, `enforce_error == false`, and a `0` error threshold).
+/// Warnings are not returned: their `validate_payload_limits` logs them and returns `None`, and
+/// `tracing` → `std.Log` is still deferred on this path (same note as `retry.blood`).
+pub fn classify_payload_field(
+    move path: str,
+    class: LimitClass,
+    size: u64,
+    enforce_error: bool,
+    limits: PayloadLimits,
+) -> std.Option<PayloadLimitViolation> {
+    let warn: u64 = 0
+    let error: u64 = 0
+    match class {
+        .Blob => {
+            warn = limits.blob_warn
+            error = limits.blob_error
+        },
+        .Memo => {
+            warn = limits.memo_warn
+            error = limits.memo_error
+        },
+    }
+    // Their sink: an enforced error wins; otherwise a warning is recorded and not returned.
+    if enforce_error && error > 0 && size > error {
+        return .Some(PayloadLimitViolation {
+            path: path,
+            class: class,
+            severity: .Error,
+            size: size,
+            limit: error,
+        })
+    }
+    let _ = warn
+    .None
+}
+
+/// Serialized size of a `Payloads` message, as the server measures it (their `payloads_size`).
+pub fn payloads_size(payloads: temporal.api.common.v1.Payloads) -> u64 {
+    temporal.api.common.v1.Payloads.encoded_len(payloads)
+}
+
+/// Serialized size of a single `Payload` (their `payload_size`).
+pub fn payload_size(payload: temporal.api.common.v1.Payload) -> u64 {
+    temporal.api.common.v1.Payload.encoded_len(payload)
+}
+
+/// Serialized size of a `Failure`, as the server measures a whole-message blob field (their
+/// `message_size`).
+pub fn failure_message_size(failure: temporal.api.failure.v1.Failure) -> u64 {
+    temporal.api.failure.v1.Failure.encoded_len(failure)
+}
+
+/// Build the limits their heartbeat-details check uses: error thresholds from the worker, warnings
+/// off (their `heartbeat_details_limit_violation` sets only `blob_error` / `memo_error`).
+pub fn limits_from_error(limits: PayloadErrorLimits) -> PayloadLimits {
+    PayloadLimits {
+        blob_error: limits.blob,
+        memo_error: limits.memo,
+    }
+}
+
+/// Validates final heartbeat details against the worker's payload error limits (their
+/// `heartbeat_details_limit_violation`).
+///
+/// The synthetic request is a `RecordActivityTaskHeartbeatRequest`, so the path is `details` and
+/// the field is error-enforced — attaching those details to a failure request would only warn
+/// (their `BLOB_WARN_FIELDS`), and the server would then reject the whole failure.
+pub fn heartbeat_details_limit_violation(
+    details: std.Option<temporal.api.common.v1.Payloads>,
+    limits: std.Option<PayloadErrorLimits>,
+) -> std.Option<PayloadLimitViolation> {
+    if limits is .None { return .None }
+    let .Some(lim) = limits else { return .None }
+    if details is .None { return .None }
+    let .Some(payloads) = details else { return .None }
+    classify_payload_field("details", .Blob, payloads_size(payloads), true, limits_from_error(lim))
+}

@@ -1891,7 +1891,7 @@ Lane 4 can now port, against this manager:
 
 - `heartbeats_report_cancels_only_once`, `many_concurrent_heartbeat_cancels`, `can_heartbeat_acts_during_shutdown`, `activity_cancellation_still_flushes_latest_heartbeat`, `heartbeat_response_can_be_paused` — the cancel/pause/reset queue and `hb_evict(should_flush)` are real.
 - `activity_failure_distinguishes_no_heartbeat_from_empty_heartbeat` — a heartbeat always stores `Some`, including an empty vec.
-- The oversized-heartbeat family (`oversized_heartbeat_fails_activity`, `oversized_throttled_heartbeat_failure_is_reported`, `oversized_final_heartbeat_details_replace_reported_failure`, `oversized_activity_result_failure_includes_latest_heartbeat`) still needs the payload-limit layer. The manager warns and continues on a non-`NotFound` heartbeat error; it does not yet self-fail the activity.
+- The oversized-heartbeat family landed with the payload-limit layer (see §"Payload limits"). The manager self-fails on a client-side size rejection; other non-`NotFound` heartbeat errors are still a warn.
 - `worker/heartbeat.rs` (worker heartbeat RPC, worker-command queue) is not this slice. It needs `worker.blood`, which L0-b owns.
 
 Live: skipped. The legs are throttle timing and a failure request; they do not need a long-running activity on 127.0.0.1:7233.
@@ -2025,6 +2025,41 @@ Lane impact: of the ~43 worker legs in M6-PLAN §1.1.1, **21 now ship** (all in
 `run_cache_tests.blood`); the remaining ~22 ride Lane 2 (the replay-flavored ones also want
 L0-i). Lane 3 keeps its `query_eviction.rs` leg until the streaming-mock harness work lands.
 
+## Payload limits (2027-01-01, `packages/common` + `packages/client` + `packages/core`)
+
+The missing middle between the existing `message_too_large` markers and the activity self-fail.
+`blood check` clean. Branch: `feat/payload-limits`.
+
+| file | their source |
+|---|---|
+| `packages/common/payload_limits.blood` (new) | `common/src/payload_limits.rs` (`LimitClass`, `LimitSeverity`, `PayloadLimits`, `PayloadLimitViolation`, `classify` / `CollectingSink::check`, the `[TMPRL1103]` display) + `PayloadLimitsOptions` / `PayloadErrorLimits` / the two default warn sizes + `make_payloads_too_large_failure` |
+| `packages/client/connection.blood` | additive `ConnectionOptions.payload_limits` and the resolved `payloads_warn_size` / `memo_warn_size` on `Connection` |
+| `packages/core/worker_client.blood` | `WorkerClient.payload_error_limits` + `guard_activity_blob` (their `validate_request_payload_limits`, before `rpc`) + `WorkerRpcError.payload_limit` (their status-source downcast) |
+| `packages/core/activities.blood` | the completion-time heartbeat-details check and the complete/cancel self-fail |
+| `packages/core/activity_heartbeat.blood` | the heartbeat-RPC self-fail + `Cancelled` cancel |
+
+Parity oracle:
+
+| their test | the port | status |
+|---|---|---|
+| `payload_limits_warn_only_vs_error` | `payload_limits_warn_only_vs_error` | matched (value-level; no tonic `Request`) |
+| `oversized_heartbeat_fails_activity` | same name | matched |
+| `oversized_throttled_heartbeat_failure_is_reported` | same name | matched |
+| `oversized_final_heartbeat_details_replace_reported_failure` | same name | matched |
+| `oversized_activity_result_failure_includes_latest_heartbeat` | same name | matched |
+| `oversized_cancel_details_fails_activity` | same name | matched |
+
+The 4 MiB envelope blocker is unchanged. This layer is the client-side check that runs before `rpc()`; it does not raise `grpc`'s send cap.
+
+Divergences:
+
+- 2027-01-01 — **The generated `PayloadLimitsValidatable` walker is not ported.** Their `build.rs` emits a trait impl per outbound request and `validate_known_payload_limits` downcasts `Any`. Blood has no request-extension `Any`. Callers pass path, class, `encoded_len()` and `enforce_error`. This slice checks the activity blob fields (`details` / `result` error-enforced; a failure request's `failure` and `last_heartbeat_details` stay warn-only, so the manager still does the heartbeat-details check itself). Memo fields and the other request roots wait for the slice that sends them.
+- 2027-01-01 — **Byte counts are `u64`, not `usize`.** Blood sizes are `u64`. The thresholds and the measured size use that.
+- 2027-01-01 — **Warnings are not logged.** Their sink `warn!`/`error!`s. `tracing` → `std.Log` is still deferred on the worker RPC path (same note as `retry.blood`). An error-level hit is still returned; a warning is dropped.
+- 2027-01-01 — **`ActivityTaskManagerState.payload_error_limits` is the mock seam for the completion-time check.** Their `oversized_final_heartbeat_details_replace_reported_failure` uses a mock whose `record_activity_heartbeat` returns `Ok` while `payload_error_limits()` returns `Some`. Blood's `WorkerClient` is a value, so the send-side guard and the completion check share one field. The state override lets that test accept the heartbeat RPC and still replace the lang failure. Production leaves it `.None`.
+- 2027-01-01 — **No `PayloadsTooLarge` activity metric.** Their self-fail records `failure_reason=PayloadsTooLarge`. Activity metrics are still deferred with the rest of the activity metric set.
+- 2027-01-01 — **`Worker::validate` does not yet install namespace error limits.** Their `validate` copies `blob_size_limit_error` / `memo_size_limit_error` onto the client. This slice sets `WorkerClient.payload_error_limits` directly; the describe-namespace install waits for the worker-validation slice (`worker.blood` is not this session's file).
+||||||| eda597a
 ## M6 L2 — the worker-lifecycle core_tests (2027-01-01, `packages/core`)
 
 Shipped: **16 worker-level legs** ported by name into the new `core_tests_workers.blood` — the
