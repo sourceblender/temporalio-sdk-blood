@@ -1,0 +1,1209 @@
+namespace temporalio.sdk
+
+// M6 Lane 8 stage 6 — the event-groups half: lang-side event-group markers on commands, the
+// context-scope derivation family, the instance legs, and the LA timer-backoff chain.
+//
+// Oracle: temporalio/sdk-rust @ 5aee6c9 —
+//   * `crates/sdk-core/tests/integ_tests/workflow_tests/event_groups.rs` — the four
+//     `pass_event_group_markers_on_*` mock legs (activity / child / timer / local activity).
+//     Their remaining legs assert on HISTORY (labels/scopes/aggregation/codec) — the CORE-level
+//     machine family is already matched in `packages/core/event_groups_tests.blood` (Lane 3);
+//     the SDK-level context-scope merge and the CAN merge get their own legs below, and one
+//     live leg (bottom) proves the markers persist through a real server.
+//   * `crates/workflow/src/runtime/instance.rs` — `cancelled_timer_can_fire_in_same_activation`
+//     + `forced_failure_set_during_ready_poll_wins_over_completion`.
+//   * `crates/workflow/src/workflow_context.rs` — `invalid_inbound_event_id_isolates_from_enclosing_explicit`,
+//     the `continue_as_new` event-group merge (@2008), `local_activity_token_cancels_retry_backoff_timer`
+//     (@4581), and the `LATimerBackoffFut` chain (@3184-3340).
+//
+// Drive shape: `drive_activation_for` (the direct executor pattern — hello_world_tests /
+// signal_query_tests). The marker assertions read the LANG commands; the RecordMarker half of
+// their LA leg (the marker recorded at LA completion) is the CORE machine's — already matched
+// by `la_resolution_records_a_local_activity_marker_command` in core_tests_local_activity.
+
+// ---------------------------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------------------------
+
+fn egs_test_context() -> WorkflowContext {
+    WorkflowContext {
+        workflow_type: "TestWorkflow",
+        workflow_id: "workflow-id",
+        run_id: "run-id",
+        task_queue: "task-queue",
+        is_replaying: false,
+    }
+}
+
+/// A command's event-group marker ids, in order (Label → the id; InboundEvent → "e:N";
+/// InboundUpdate → "u:id"). Their legs compare full marker lists; the ids carry the same
+/// information for these legs (the label payload gets its own assertion where it matters).
+fn egs_marker_ids(cmd: coresdk.workflow_commands.WorkflowCommand) -> std.Vec<str> {
+    let ids: std.Vec<str> = []
+    let i: u64 = 0
+    while i < cmd.event_group_markers.len() {
+        match cmd.event_group_markers[i].variant {
+            .Some(.Label(l)) => ids.push(l.id.clone()),
+            .Some(.InboundEvent(e)) => ids.push("e:${e.inbound_event_id}"),
+            .Some(.InboundUpdate(u)) => ids.push("u:${u.inbound_update_id}"),
+            .None => ids.push("<none>"),
+        }
+        i += 1u64
+    }
+    ids
+}
+
+/// An unlabeled group. `EventGroup.new` fails only on an empty id (theirs PANICS there); the
+/// leg ids are never empty, so the fallback keeps the helper total for non-failing contexts.
+fn egs_group(move id: str) -> temporalio.core.EventGroup {
+    let built: std.Result<temporalio.core.EventGroup, temporalio.core.EventGroupError> = try {
+        temporalio.core.EventGroup.new(id.clone())?
+    }
+    match built {
+        .Ok(g) => g,
+        .Err(_) => temporalio.core.EventGroup.inbound_update(move id),
+    }
+}
+
+/// A labeled group (same totality note as `egs_group`).
+fn egs_labeled(move id: str, move label: str) -> temporalio.core.EventGroup {
+    let built: std.Result<temporalio.core.EventGroup, temporalio.core.EventGroupError> = try {
+        temporalio.core.EventGroup.with_label(temporalio.core.EventGroup.new(id.clone())?, label)?
+    }
+    match built {
+        .Ok(g) => g,
+        .Err(_) => temporalio.core.EventGroup.inbound_update(move id),
+    }
+}
+
+fn egs_echo_ref() -> ActivityRef<str, str> {
+    activity_ref<str, str>("EgsActivities::echo")
+}
+
+fn egs_init_job(move workflow_type: str, move workflow_id: str, move argument: str) -> coresdk.workflow_activation.WorkflowActivationJob {
+    coresdk.workflow_activation.WorkflowActivationJob {
+        variant: .Some(.InitializeWorkflow(coresdk.workflow_activation.InitializeWorkflow {
+            workflow_type: workflow_type,
+            workflow_id: workflow_id,
+            arguments: [temporalio.common.to_json_payload(argument)],
+            randomness_seed: 1u64,
+        })),
+    }
+}
+
+fn egs_activation(move run_id: str, move job: coresdk.workflow_activation.WorkflowActivationJob) -> coresdk.workflow_activation.WorkflowActivation {
+    coresdk.workflow_activation.WorkflowActivation { run_id: run_id, is_replaying: false, jobs: [job] }
+}
+
+fn egs_activation2(
+    move run_id: str,
+    move j1: coresdk.workflow_activation.WorkflowActivationJob,
+    move j2: coresdk.workflow_activation.WorkflowActivationJob,
+) -> coresdk.workflow_activation.WorkflowActivation {
+    coresdk.workflow_activation.WorkflowActivation { run_id: run_id, is_replaying: false, jobs: [j1, j2] }
+}
+
+/// An activity's COMPLETED resolution job (the `is_local` flag distinguishes the LA legs).
+fn egs_activity_done_job(seq: u32, move result: str, is_local: bool) -> coresdk.workflow_activation.WorkflowActivationJob {
+    coresdk.workflow_activation.WorkflowActivationJob {
+        variant: .Some(.ResolveActivity(coresdk.workflow_activation.ResolveActivity {
+            seq: seq,
+            result: .Some(coresdk.activity_result.ActivityResolution {
+                status: .Some(.Completed(coresdk.activity_result.Success {
+                    result: .Some(temporalio.common.to_json_payload(result)),
+                })),
+            }),
+            is_local: is_local,
+        })),
+    }
+}
+
+/// Their `DoBackoff` resolution — the LA timer-backoff chain's trigger. `attempt` is the number
+/// the retry schedules at (their proto: "If the LA failed on attempt 4 ... this number will be
+/// 5"), so these legs use 2 after the first attempt failed.
+fn egs_la_backoff_job(seq: u32) -> coresdk.workflow_activation.WorkflowActivationJob {
+    coresdk.workflow_activation.WorkflowActivationJob {
+        variant: .Some(.ResolveActivity(coresdk.workflow_activation.ResolveActivity {
+            seq: seq,
+            result: .Some(coresdk.activity_result.ActivityResolution {
+                status: .Some(.Backoff(coresdk.activity_result.DoBackoff {
+                    attempt: 2u32,
+                    backoff_duration: .Some(google.protobuf.Duration { seconds: 5, nanos: 0 }),
+                    original_schedule_time: .Some(google.protobuf.Timestamp {
+                        seconds: 1_767_225_600i64,
+                        nanos: 0i32,
+                    }),
+                    local_activity_origin: .Some(coresdk.common.LocalActivityOrigin {
+                        seq: seq,
+                        activity_id: "1",
+                    }),
+                })),
+            }),
+            is_local: true,
+        })),
+    }
+}
+
+fn egs_fire_timer_job(seq: u32) -> coresdk.workflow_activation.WorkflowActivationJob {
+    coresdk.workflow_activation.WorkflowActivationJob {
+        variant: .Some(.FireTimer(coresdk.workflow_activation.FireTimer { seq: seq })),
+    }
+}
+
+fn egs_cancel_job() -> coresdk.workflow_activation.WorkflowActivationJob {
+    coresdk.workflow_activation.WorkflowActivationJob {
+        variant: .Some(.CancelWorkflow(coresdk.workflow_activation.CancelWorkflow { reason: "" })),
+    }
+}
+
+/// The child START resolution job (their `ResolveChildWorkflowExecutionStart(Succeeded)`).
+fn egs_child_started_job(seq: u32, move run_id: str) -> coresdk.workflow_activation.WorkflowActivationJob {
+    coresdk.workflow_activation.WorkflowActivationJob {
+        variant: .Some(.ResolveChildWorkflowExecutionStart(
+            coresdk.workflow_activation.ResolveChildWorkflowExecutionStart {
+                seq: seq,
+                status: .Some(.Succeeded(
+                    coresdk.workflow_activation.ResolveChildWorkflowExecutionStartSuccess {
+                        run_id: run_id,
+                    },
+                )),
+            },
+        )),
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// The four oracle mock legs — their `pass_event_group_markers_on_*` family
+// ---------------------------------------------------------------------------------------------
+
+// ---- 1. The activity marker (their `pass_event_group_markers_on_schedule_activity`).
+
+fn egs_activity_wf_run(mut ctx: WorkflowContext, _input: str) -> std.Result<str, WorkflowYield> {
+    let opts = ActivityOptions {
+        event_groups: [egs_labeled("activity-group", "activity-group-label")],
+        ..ActivityOptions.start_to_close_timeout(std.time.seconds(5))
+    }
+    let value: str = match WorkflowContext.execute_activity(mut ctx, egs_echo_ref(), "x", move opts) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    .Ok("activity: ${value}")
+}
+
+fn egs_activity_wf_erased(
+    move ctx: WorkflowContext,
+    move args: std.Vec<temporal.api.common.v1.Payload>,
+) -> WorkflowFinish {
+    let value = json_workflow_call(egs_activity_wf_run, mut ctx, args)
+    WorkflowFinish { commands: std.mem.take(mut ctx.commands), value: value }
+}
+
+fn egs_activity_workflow() -> RegisteredWorkflow {
+    RegisteredWorkflow { workflow_type: "EgsActivityWf", run: egs_activity_wf_erased }
+}
+
+test "event_groups_markers_on_schedule_activity" {
+    {
+        let defs = WorkflowDefinitions.register(WorkflowDefinitions.new(), egs_activity_workflow())?
+        let first = drive_activation_for(
+            defs,
+            WorkflowRunState {},
+            move egs_activation("run-egs-act", move egs_init_job("EgsActivityWf", "wf-egs-act", "x")),
+            "egs-tq",
+        )
+        assert !first.finished
+        assert !first.missing_init
+        assert !first.unknown_workflow
+        // Their `wft.commands.len() == 1` + `ScheduleActivityTask` + the markers.
+        assert first.commands.len() == 1u64
+        let schedule_ids = egs_marker_ids(first.commands[0])
+        assert schedule_ids.len() == 1u64
+        assert schedule_ids[0] == "activity-group"
+        if first.commands[0].variant is .Some(.ScheduleActivity(schedule)) {
+            assert schedule.seq == 1u32
+        } else {
+            assert false
+        }
+        // The label payload rides the marker (their `expected_markers`' label).
+        let assert .Some(.Label(label)) = first.commands[0].event_group_markers[0].variant
+        assert label.id == "activity-group"
+        let assert .Some(lp) = label.label
+        let label_text: str = temporalio.common.from_json_payload<str>(lp)?
+        assert label_text == "activity-group-label"
+
+        let done = drive_activation_for(
+            defs,
+            first.state,
+            move egs_activation("run-egs-act", move egs_activity_done_job(1u32, "activity done", false)),
+            "egs-tq",
+        )
+        assert done.finished
+        // Their second expectation: ONE `CompleteWorkflowExecution`, NO markers.
+        assert done.commands.len() == 1u64
+        assert egs_marker_ids(done.commands[0]).len() == 0u64
+        if done.commands[0].variant is .Some(.CompleteWorkflowExecution(complete)) {
+            if complete.result is .Some(payload) {
+                let result: str = temporalio.common.from_json_payload<str>(payload)?
+                assert result == "activity: activity done"
+            } else {
+                assert false
+            }
+        } else {
+            assert false
+        }
+    }
+}
+
+// ---- 2. The child marker (their `pass_event_group_markers_on_start_child_workflow`).
+
+fn egs_child_wf_run(mut ctx: WorkflowContext, _input: str) -> std.Result<str, WorkflowYield> {
+    let opts = ChildWorkflowOptions {
+        workflow_id: .Some("egs-child-1"),
+        event_groups: [egs_labeled("child-group", "child-group-label")],
+        ..ChildWorkflowOptions.default()
+    }
+    let started = WorkflowContext.start_child_workflow(mut ctx, child_workflow_ref("EgsChildWf"), [], move opts)
+    match move started {
+        // Their leg awaits the START handshake only — the handle's existence completes the run.
+        .Ok(_s) => .Ok("started"),
+        .Err(.Pending) => .Err(.Pending),
+        .Err(.StartFailed { workflow_id, .. }) => .Err(.Failed { message: "child start failed: ${workflow_id}" }),
+        .Err(.Cancelled { message }) => .Err(.Failed { message: message }),
+    }
+}
+
+fn egs_child_wf_erased(
+    move ctx: WorkflowContext,
+    move args: std.Vec<temporal.api.common.v1.Payload>,
+) -> WorkflowFinish {
+    let value = json_workflow_call(egs_child_wf_run, mut ctx, args)
+    WorkflowFinish { commands: std.mem.take(mut ctx.commands), value: value }
+}
+
+fn egs_child_workflow() -> RegisteredWorkflow {
+    RegisteredWorkflow { workflow_type: "EgsChildWf", run: egs_child_wf_erased }
+}
+
+test "event_groups_markers_on_start_child_workflow" {
+    {
+        let defs = WorkflowDefinitions.register(WorkflowDefinitions.new(), egs_child_workflow())?
+        let first = drive_activation_for(
+            defs,
+            WorkflowRunState {},
+            move egs_activation("run-egs-child", move egs_init_job("EgsChildWf", "wf-egs-child", "x")),
+            "egs-tq",
+        )
+        assert !first.finished
+        assert first.commands.len() == 1u64
+        let child_ids = egs_marker_ids(first.commands[0])
+        assert child_ids.len() == 1u64
+        assert child_ids[0] == "child-group"
+        if first.commands[0].variant is .Some(.StartChildWorkflowExecution(sc)) {
+            assert sc.seq == 1u32
+            assert sc.workflow_id == "egs-child-1"
+        } else {
+            assert false
+        }
+
+        let done = drive_activation_for(
+            defs,
+            first.state,
+            move egs_activation("run-egs-child", move egs_child_started_job(1u32, "child-run")),
+            "egs-tq",
+        )
+        assert done.finished
+        assert done.commands.len() == 1u64
+        assert egs_marker_ids(done.commands[0]).len() == 0u64
+        if done.commands[0].variant is .Some(.CompleteWorkflowExecution(complete)) {
+            if complete.result is .Some(payload) {
+                let result: str = temporalio.common.from_json_payload<str>(payload)?
+                assert result == "started"
+            } else {
+                assert false
+            }
+        } else {
+            assert false
+        }
+    }
+}
+
+// ---- 3. The timer marker (their `pass_event_group_markers_on_start_timer`).
+
+fn egs_timer_wf_run(mut ctx: WorkflowContext, _input: str) -> std.Result<str, WorkflowYield> {
+    let opts = TimerOptions {
+        duration: std.time.seconds(1),
+        event_groups: [egs_labeled("timer-group", "timer-group-label")],
+        ..TimerOptions.from_duration(std.time.seconds(1))
+    }
+    let result = WorkflowContext.timer(mut ctx, move opts)?
+    match result {
+        .Cancelled => .Ok("cancelled"),
+        .Fired => .Ok("fired"),
+    }
+}
+
+fn egs_timer_wf_erased(
+    move ctx: WorkflowContext,
+    move args: std.Vec<temporal.api.common.v1.Payload>,
+) -> WorkflowFinish {
+    let value = json_workflow_call(egs_timer_wf_run, mut ctx, args)
+    WorkflowFinish { commands: std.mem.take(mut ctx.commands), value: value }
+}
+
+fn egs_timer_workflow() -> RegisteredWorkflow {
+    RegisteredWorkflow { workflow_type: "EgsTimerWf", run: egs_timer_wf_erased }
+}
+
+test "event_groups_markers_on_start_timer" {
+    {
+        let defs = WorkflowDefinitions.register(WorkflowDefinitions.new(), egs_timer_workflow())?
+        let first = drive_activation_for(
+            defs,
+            WorkflowRunState {},
+            move egs_activation("run-egs-timer", move egs_init_job("EgsTimerWf", "wf-egs-timer", "x")),
+            "egs-tq",
+        )
+        assert !first.finished
+        assert first.commands.len() == 1u64
+        let timer_ids = egs_marker_ids(first.commands[0])
+        assert timer_ids.len() == 1u64
+        assert timer_ids[0] == "timer-group"
+        if first.commands[0].variant is .Some(.StartTimer(start)) {
+            assert start.seq == 1u32
+        } else {
+            assert false
+        }
+
+        let done = drive_activation_for(
+            defs,
+            first.state,
+            move egs_activation("run-egs-timer", move egs_fire_timer_job(1u32)),
+            "egs-tq",
+        )
+        assert done.finished
+        assert done.commands.len() == 1u64
+        assert egs_marker_ids(done.commands[0]).len() == 0u64
+        if done.commands[0].variant is .Some(.CompleteWorkflowExecution(complete)) {
+            if complete.result is .Some(payload) {
+                let result: str = temporalio.common.from_json_payload<str>(payload)?
+                assert result == "fired"
+            } else {
+                assert false
+            }
+        } else {
+            assert false
+        }
+    }
+}
+
+// ---- 4. The local-activity marker (their `pass_event_group_markers_on_schedule_local_activity`).
+//
+// Their leg asserts the completion carries `[RecordMarker(marker), CompleteWorkflowExecution]` —
+// the RecordMarker is the CORE machine's LA-completion marker (matched at the core level by
+// `la_resolution_records_a_local_activity_marker_command`); the lang side's assertion is the
+// `ScheduleLocalActivity`'s markers + the marker-less completion.
+
+fn egs_la_wf_run(mut ctx: WorkflowContext, _input: str) -> std.Result<str, WorkflowYield> {
+    let opts = LocalActivityOptions {
+        event_groups: [egs_labeled("local-activity-group", "local-activity-label")],
+        ..LocalActivityOptions.default()
+    }
+    let value: str = match WorkflowContext.execute_local_activity(mut ctx, egs_echo_ref(), "x", move opts) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    .Ok("la: ${value}")
+}
+
+fn egs_la_wf_erased(
+    move ctx: WorkflowContext,
+    move args: std.Vec<temporal.api.common.v1.Payload>,
+) -> WorkflowFinish {
+    let value = json_workflow_call(egs_la_wf_run, mut ctx, args)
+    WorkflowFinish { commands: std.mem.take(mut ctx.commands), value: value }
+}
+
+fn egs_la_workflow() -> RegisteredWorkflow {
+    RegisteredWorkflow { workflow_type: "EgsLaWf", run: egs_la_wf_erased }
+}
+
+test "event_groups_markers_on_schedule_local_activity" {
+    {
+        let defs = WorkflowDefinitions.register(WorkflowDefinitions.new(), egs_la_workflow())?
+        let first = drive_activation_for(
+            defs,
+            WorkflowRunState {},
+            move egs_activation("run-egs-la", move egs_init_job("EgsLaWf", "wf-egs-la", "x")),
+            "egs-tq",
+        )
+        assert !first.finished
+        assert first.commands.len() == 1u64
+        let la_ids = egs_marker_ids(first.commands[0])
+        assert la_ids.len() == 1u64
+        assert la_ids[0] == "local-activity-group"
+        if first.commands[0].variant is .Some(.ScheduleLocalActivity(schedule)) {
+            assert schedule.seq == 1u32
+            assert schedule.attempt == 1u32
+        } else {
+            assert false
+        }
+
+        let done = drive_activation_for(
+            defs,
+            first.state,
+            move egs_activation("run-egs-la", move egs_activity_done_job(1u32, "la done", true)),
+            "egs-tq",
+        )
+        assert done.finished
+        assert done.commands.len() == 1u64
+        assert egs_marker_ids(done.commands[0]).len() == 0u64
+        if done.commands[0].variant is .Some(.CompleteWorkflowExecution(complete)) {
+            if complete.result is .Some(payload) {
+                let result: str = temporalio.common.from_json_payload<str>(payload)?
+                assert result == "la: la done"
+            } else {
+                assert false
+            }
+        } else {
+            assert false
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// The context-scope legs — `with_event_group` merges onto the commands (their
+// `event_groups_labels_scopes_and_aggregation`'s scoped/explicit family, command-level)
+// ---------------------------------------------------------------------------------------------
+
+fn egs_scoped_wf_run(mut ctx: WorkflowContext, _input: str) -> std.Result<str, WorkflowYield> {
+    // The derivation is CONSUMING (the dated divergence — a Blood `WorkflowContext` is not
+    // structurally `Clone`): move the ctx in, refill the place with the derived context.
+    ctx = WorkflowContext.with_event_group(move ctx, egs_group("scope-g"))
+    // Activity A: the scope + a DIRECT group — the merge carries BOTH (scope first, then the
+    // direct — their `merge_event_group_markers`' ordering).
+    let opts_a = ActivityOptions {
+        event_groups: [egs_group("direct-g")],
+        ..ActivityOptions.start_to_close_timeout(std.time.seconds(5))
+    }
+    let a = WorkflowContext.execute_activity(mut ctx, egs_echo_ref(), "a", move opts_a)
+    // Activity B: the scope only — their `scoped` assertion (`label_ids == ["payment-processing"]`).
+    let opts_b = ActivityOptions.start_to_close_timeout(std.time.seconds(5))
+    let b = WorkflowContext.execute_activity(mut ctx, egs_echo_ref(), "b", move opts_b)
+    match move a {
+        .Ok(v) => match move b {
+            .Ok(v2) => .Ok("${v}/${v2}"),
+            .Err(e) => .Err(e),
+        },
+        .Err(e) => .Err(e),
+    }
+}
+
+fn egs_scoped_wf_erased(
+    move ctx: WorkflowContext,
+    move args: std.Vec<temporal.api.common.v1.Payload>,
+) -> WorkflowFinish {
+    let value = json_workflow_call(egs_scoped_wf_run, mut ctx, args)
+    WorkflowFinish { commands: std.mem.take(mut ctx.commands), value: value }
+}
+
+fn egs_scoped_workflow() -> RegisteredWorkflow {
+    RegisteredWorkflow { workflow_type: "EgsScopedWf", run: egs_scoped_wf_erased }
+}
+
+test "event_group_scope_merges_with_direct_command_groups" {
+    {
+        let defs = WorkflowDefinitions.register(WorkflowDefinitions.new(), egs_scoped_workflow())?
+        let first = drive_activation_for(
+            defs,
+            WorkflowRunState {},
+            move egs_activation("run-egs-scope", move egs_init_job("EgsScopedWf", "wf-egs-scope", "x")),
+            "egs-tq",
+        )
+        assert !first.finished
+        assert first.commands.len() == 2u64
+        // Activity A: scope + direct — BOTH ride, scope first.
+        let a_ids = egs_marker_ids(first.commands[0])
+        assert a_ids.len() == 2u64
+        assert a_ids[0] == "scope-g"
+        assert a_ids[1] == "direct-g"
+        // Activity B: the scope only.
+        let b_ids = egs_marker_ids(first.commands[1])
+        assert b_ids.len() == 1u64
+        assert b_ids[0] == "scope-g"
+
+        let done = drive_activation_for(
+            defs,
+            first.state,
+            move egs_activation2(
+                "run-egs-scope",
+                move egs_activity_done_job(1u32, "A", false),
+                move egs_activity_done_job(2u32, "B", false),
+            ),
+            "egs-tq",
+        )
+        assert done.finished
+        if done.commands[0].variant is .Some(.CompleteWorkflowExecution(complete)) {
+            if complete.result is .Some(payload) {
+                let result: str = temporalio.common.from_json_payload<str>(payload)?
+                assert result == "A/B"
+            } else {
+                assert false
+            }
+        } else {
+            assert false
+        }
+    }
+}
+
+/// Their `invalid_inbound_event_id_isolates_from_enclosing_explicit` (workflow_context.rs
+/// unit leg @4646): a MISSING inbound event id (0 or -1 — `EventGroup::inbound_event`'s None)
+/// must NOT fail the WFT and must NOT inherit the enclosing explicit scope. Direct-context
+/// legs (their shape: BaseWorkflowContext + RecordingHost).
+test "invalid_inbound_event_id_isolates_from_enclosing_explicit" {
+    // (1) inbound id 0 — isolation: NO markers (the "outside" scope does NOT leak).
+    let c0 = WorkflowContext.with_implicit_inbound_event(
+        WorkflowContext.with_event_group(egs_test_context(), egs_group("outside")),
+        0i64,
+    )
+    let r0 = WorkflowContext.timer(mut c0, TimerOptions.from_duration(std.time.seconds(1)))
+    assert r0.is_err() // .Err(.Pending) — the timer issued
+    assert c0.commands.len() == 1u64
+    assert c0.commands[0].event_group_markers.len() == 0u64
+
+    // (2) inbound id -1 — the same isolation.
+    let c1 = WorkflowContext.with_implicit_inbound_event(
+        WorkflowContext.with_event_group(egs_test_context(), egs_group("outside")),
+        -1i64,
+    )
+    let r1 = WorkflowContext.timer(mut c1, TimerOptions.from_duration(std.time.seconds(1)))
+    assert r1.is_err()
+    assert c1.commands.len() == 1u64
+    assert c1.commands[0].event_group_markers.len() == 0u64
+
+    // (3) the PLAIN scoped context — the "outside" marker rides (their `timers[2]`).
+    let c2 = WorkflowContext.with_event_group(egs_test_context(), egs_group("outside"))
+    let r2 = WorkflowContext.timer(mut c2, TimerOptions.from_duration(std.time.seconds(1)))
+    assert r2.is_err()
+    assert c2.commands.len() == 1u64
+    let scoped_ids = egs_marker_ids(c2.commands[0])
+    assert scoped_ids.len() == 1u64
+    assert scoped_ids[0] == "outside"
+}
+
+/// Their `continue_as_new`'s event-group merge (workflow_context.rs @2008): the CAN command
+/// carries `merge_event_group_markers(scope, direct)` — the enclosing scope's markers PLUS the
+/// options' direct ones.
+fn egs_can_wf_run(mut ctx: WorkflowContext, _input: str) -> std.Result<str, WorkflowYield> {
+    // The consuming derivation (see `egs_scoped_wf_run`'s note) — refill the place.
+    ctx = WorkflowContext.with_event_group(move ctx, egs_group("can-scope-g"))
+    let opts = ContinueAsNewOptions {
+        event_groups: [egs_group("can-direct-g")],
+        ..ContinueAsNewOptions.default()
+    }
+    let yielded: WorkflowYield =
+        WorkflowContext.continue_as_new(mut ctx, [temporalio.common.to_json_payload("next")], move opts)
+    .Err(yielded)
+}
+
+fn egs_can_wf_erased(
+    move ctx: WorkflowContext,
+    move args: std.Vec<temporal.api.common.v1.Payload>,
+) -> WorkflowFinish {
+    let value = json_workflow_call(egs_can_wf_run, mut ctx, args)
+    WorkflowFinish { commands: std.mem.take(mut ctx.commands), value: value }
+}
+
+fn egs_can_workflow() -> RegisteredWorkflow {
+    RegisteredWorkflow { workflow_type: "EgsCanWf", run: egs_can_wf_erased }
+}
+
+test "continue_as_new_merges_scope_and_direct_event_groups" {
+    {
+        let defs = WorkflowDefinitions.register(WorkflowDefinitions.new(), egs_can_workflow())?
+        let done = drive_activation_for(
+            defs,
+            WorkflowRunState {},
+            move egs_activation("run-egs-can", move egs_init_job("EgsCanWf", "wf-egs-can", "x")),
+            "egs-tq",
+        )
+        // CAN is TERMINAL — the run finishes with the command.
+        assert done.finished
+        assert done.commands.len() == 1u64
+        let can_ids = egs_marker_ids(done.commands[0])
+        assert can_ids.len() == 2u64
+        assert can_ids[0] == "can-scope-g"
+        assert can_ids[1] == "can-direct-g"
+        if done.commands[0].variant is .Some(.ContinueAsNewWorkflowExecution(_)) {
+            ()
+        } else {
+            assert false
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// The instance legs (their `crates/workflow/src/runtime/instance.rs`)
+// ---------------------------------------------------------------------------------------------
+
+// ---- `cancelled_timer_can_fire_in_same_activation` (@1268): the cancellation AND the fire
+// ride the SAME activation. Their workflow asserts the timer resolves `TimerResult::Cancelled`
+// and the run COMPLETES. The port's path: the `CancelWorkflow` job's pre-mark swallows the
+// same-activation fire (the `apply_jobs` root-inheriting issued-timer swallow), and the
+// re-executed timer method resolves `.Cancelled` with the one `CancelTimer`.
+
+fn egs_cancel_timer_wf_run(mut ctx: WorkflowContext, _input: str) -> std.Result<str, WorkflowYield> {
+    let result = WorkflowContext.timer(mut ctx, TimerOptions.from_duration(std.time.seconds(1000)))?
+    match result {
+        .Cancelled => .Ok("cancelled"),
+        .Fired => .Ok("fired"),
+    }
+}
+
+fn egs_cancel_timer_wf_erased(
+    move ctx: WorkflowContext,
+    move args: std.Vec<temporal.api.common.v1.Payload>,
+) -> WorkflowFinish {
+    let value = json_workflow_call(egs_cancel_timer_wf_run, mut ctx, args)
+    WorkflowFinish {
+        commands: std.mem.take(mut ctx.commands),
+        cancelled_timers: std.mem.take(mut ctx.cancelled_timers),
+        issued_ops: std.mem.take(mut ctx.issued_ops),
+        value: value,
+    }
+}
+
+fn egs_cancel_timer_workflow() -> RegisteredWorkflow {
+    RegisteredWorkflow { workflow_type: "EgsCancelTimerWf", run: egs_cancel_timer_wf_erased }
+}
+
+test "cancelled_timer_can_fire_in_same_activation" {
+    {
+        let defs = WorkflowDefinitions.register(WorkflowDefinitions.new(), egs_cancel_timer_workflow())?
+        let first = drive_activation_for(
+            defs,
+            WorkflowRunState {},
+            move egs_activation("run-egs-ct", move egs_init_job("EgsCancelTimerWf", "wf-egs-ct", "x")),
+            "egs-tq",
+        )
+        assert !first.finished
+        assert first.commands.len() == 1u64
+        if first.commands[0].variant is .Some(.StartTimer(start)) {
+            assert start.seq == 1u32
+        } else {
+            assert false
+        }
+
+        // Their activation: `[CancelWorkflow, FireTimer(seq 1)]` — ONE activation.
+        let done = drive_activation_for(
+            defs,
+            first.state,
+            move egs_activation2("run-egs-ct", move egs_cancel_job(), move egs_fire_timer_job(1u32)),
+            "egs-tq",
+        )
+        // Their assertion: the run COMPLETES (the timer resolved Cancelled — NOT the fire).
+        assert done.finished
+        assert !done.failed_task
+        let saw_cancel_timer: bool = false
+        let saw_complete: bool = false
+        let i: u64 = 0
+        while i < done.commands.len() {
+            if done.commands[i].variant is .Some(.CancelTimer(ct)) {
+                assert ct.seq == 1u32
+                saw_cancel_timer = true
+            }
+            if done.commands[i].variant is .Some(.CompleteWorkflowExecution(_)) {
+                saw_complete = true
+            }
+            i += 1u64
+        }
+        assert saw_cancel_timer
+        assert saw_complete
+        // The resolution the leg asserts: `TimerResult::Cancelled` → the run's result.
+        if done.commands[done.commands.len() - 1u64].variant is .Some(.CompleteWorkflowExecution(complete)) {
+            if complete.result is .Some(payload) {
+                let result: str = temporalio.common.from_json_payload<str>(payload)?
+                assert result == "cancelled"
+            } else {
+                assert false
+            }
+        } else {
+            assert false
+        }
+    }
+}
+
+// ---- `forced_failure_set_during_ready_poll_wins_over_completion` (@1666): the workflow
+// RETURNS (`.Ok`) but a forced WFT failure was set during the poll — the TASK failure WINS.
+
+fn egs_forced_wf_run(mut ctx: WorkflowContext, _input: str) -> std.Result<str, WorkflowYield> {
+    WorkflowContext.force_task_fail(mut ctx, "forced failure")
+    .Ok("done")
+}
+
+fn egs_forced_wf_erased(
+    move ctx: WorkflowContext,
+    move args: std.Vec<temporal.api.common.v1.Payload>,
+) -> WorkflowFinish {
+    let value = json_workflow_call(egs_forced_wf_run, mut ctx, args)
+    // The forced failure rides the finish (the runner checks it BEFORE the completion).
+    WorkflowFinish {
+        commands: std.mem.take(mut ctx.commands),
+        forced_failure: std.mem.take(mut ctx.forced_failure),
+        value: value,
+    }
+}
+
+fn egs_forced_workflow() -> RegisteredWorkflow {
+    RegisteredWorkflow { workflow_type: "EgsForcedWf", run: egs_forced_wf_erased }
+}
+
+test "forced_failure_set_during_ready_poll_wins_over_completion" {
+    {
+        let defs = WorkflowDefinitions.register(WorkflowDefinitions.new(), egs_forced_workflow())?
+        let done = drive_activation_for(
+            defs,
+            WorkflowRunState {},
+            move egs_activation("run-egs-forced", move egs_init_job("EgsForcedWf", "wf-egs-forced", "x")),
+            "egs-tq",
+        )
+        // Their `TaskFailed(failure)` with message "forced failure" — NOT the completion.
+        assert done.failed_task
+        assert done.task_failure_message == "forced failure"
+        assert !done.finished
+        // The completion is dropped — nothing recorded here, so nothing rides.
+        assert done.commands.len() == 0u64
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// The LA timer-backoff chain (their `LATimerBackoffFut` @3184-3340 + `local_activity_no_timer_retry`)
+// ---------------------------------------------------------------------------------------------
+
+// The chain: a `.Backoff` resolution schedules the backoff timer at the LINK's fixed timer seq
+// (the link reserves timer + retry seqs); the fired timer records the retry LA at the reserved
+// seq (carrying the backoff's attempt / original schedule time / origin); the retry's
+// resolution values the call site. Four drives — one per activation of their fut's poll loop.
+
+fn egs_la_backoff_wf_run(mut ctx: WorkflowContext, _input: str) -> std.Result<str, WorkflowYield> {
+    let opts = LocalActivityOptions {
+        event_groups: [egs_group("la-backoff-g")],
+        ..LocalActivityOptions.default()
+    }
+    let value: str = match WorkflowContext.execute_local_activity(mut ctx, egs_echo_ref(), "x", move opts) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    .Ok(value)
+}
+
+fn egs_la_backoff_wf_erased(
+    move ctx: WorkflowContext,
+    move args: std.Vec<temporal.api.common.v1.Payload>,
+) -> WorkflowFinish {
+    let value = json_workflow_call(egs_la_backoff_wf_run, mut ctx, args)
+    // The chain's bookkeeping merges back (the issued guard + the LA links persist across
+    // activations — their runtime-side persistence).
+    WorkflowFinish {
+        commands: std.mem.take(mut ctx.commands),
+        issued_ops: std.mem.take(mut ctx.issued_ops),
+        cancelled_las: std.mem.take(mut ctx.cancelled_las),
+        la_backoffs: std.mem.take(mut ctx.la_backoffs),
+        value: value,
+    }
+}
+
+fn egs_la_backoff_workflow() -> RegisteredWorkflow {
+    RegisteredWorkflow { workflow_type: "EgsLaBackoffWf", run: egs_la_backoff_wf_erased }
+}
+
+test "local_activity_backoff_uses_timer_and_retry_chain" {
+    {
+        let defs = WorkflowDefinitions.register(WorkflowDefinitions.new(), egs_la_backoff_workflow())?
+        // ---- Drive 1: the LA issues (their `single_local_activity`'s first WFT).
+        let first = drive_activation_for(
+            defs,
+            WorkflowRunState {},
+            move egs_activation("run-egs-lab", move egs_init_job("EgsLaBackoffWf", "wf-egs-lab", "x")),
+            "egs-tq",
+        )
+        assert !first.finished
+        assert first.commands.len() == 1u64
+        let first_ids = egs_marker_ids(first.commands[0])
+        assert first_ids.len() == 1u64
+        assert first_ids[0] == "la-backoff-g"
+        if first.commands[0].variant is .Some(.ScheduleLocalActivity(schedule)) {
+            assert schedule.seq == 1u32
+            assert schedule.attempt == 1u32
+        } else {
+            assert false
+        }
+
+        // ---- Drive 2: the BACKOFF resolution — the chain's timer issues at the reserved seq.
+        // Their `DoBackoff { attempt: 2, backoff_duration: 5s, ... }` → the link reserves
+        // timer_seq = 1 (the run's next timer seq) + retry_seq = 2 (the next activity seq).
+        let backed = drive_activation_for(
+            defs,
+            first.state,
+            move egs_activation("run-egs-lab", move egs_la_backoff_job(1u32)),
+            "egs-tq",
+        )
+        assert !backed.finished
+        assert backed.commands.len() == 1u64
+        // The backoff timer carries the LA's EVENT GROUPS (their fut clones `la_opts.event_groups`).
+        let timer_ids = egs_marker_ids(backed.commands[0])
+        assert timer_ids.len() == 1u64
+        assert timer_ids[0] == "la-backoff-g"
+        if backed.commands[0].variant is .Some(.StartTimer(start)) {
+            assert start.seq == 1u32
+        } else {
+            assert false
+        }
+
+        // ---- Drive 3: the timer FIRES — the retry LA records at the reserved seq, carrying
+        // the backoff's attempt (2) + original schedule time + origin.
+        let fired = drive_activation_for(
+            defs,
+            backed.state,
+            move egs_activation("run-egs-lab", move egs_fire_timer_job(1u32)),
+            "egs-tq",
+        )
+        assert !fired.finished
+        assert fired.commands.len() == 1u64
+        let retry_ids = egs_marker_ids(fired.commands[0])
+        assert retry_ids.len() == 1u64
+        assert retry_ids[0] == "la-backoff-g"
+        if fired.commands[0].variant is .Some(.ScheduleLocalActivity(retry)) {
+            assert retry.seq == 2u32
+            assert retry.attempt == 2u32
+            // The backoff's original schedule time + origin ride the retry (their proto's
+            // "Must be passed with attempt to the retry LA").
+            if retry.original_schedule_time is .Some(ts) {
+                assert ts.seconds == 1_767_225_600i64
+            } else {
+                assert false
+            }
+            if retry.local_activity_origin is .Some(origin) {
+                assert origin.seq == 1u32
+                assert origin.activity_id == "1"
+            } else {
+                assert false
+            }
+        } else {
+            assert false
+        }
+
+        // ---- Drive 4: the retry COMPLETES — the call site values and the run completes.
+        let done = drive_activation_for(
+            defs,
+            fired.state,
+            move egs_activation("run-egs-lab", move egs_activity_done_job(2u32, "la done", true)),
+            "egs-tq",
+        )
+        assert done.finished
+        assert done.commands.len() == 1u64
+        if done.commands[0].variant is .Some(.CompleteWorkflowExecution(complete)) {
+            if complete.result is .Some(payload) {
+                let result: str = temporalio.common.from_json_payload<str>(payload)?
+                assert result == "la done"
+            } else {
+                assert false
+            }
+        } else {
+            assert false
+        }
+    }
+}
+
+/// Their `local_activity_token_cancels_retry_backoff_timer` (@4581): the LA's cancellation
+/// token cancels the retry backoff timer. The port's LA carries the ROOT token (a detached
+/// per-call token does not survive activations — the dated divergence below), so the leg
+/// cancels via the `CancelWorkflow` job alongside the Backoff resolution.
+///
+/// DIVERGENCE (dated, docs/CLONE-MAP.md): their timer COMMAND FUT pushes `StartTimer` at
+/// creation and the cancellation adds a `CancelTimer` after it (their leg asserts BOTH). The
+/// port's `timer` method observes the cancellation BEFORE issuing — it records the ONE
+/// `CancelTimer` (the resolution is the same `TimerResult::Cancelled`; the server-visible
+/// timer never needed to start).
+fn egs_la_cancel_wf_run(mut ctx: WorkflowContext, _input: str) -> std.Result<str, WorkflowYield> {
+    let opts = LocalActivityOptions {
+        event_groups: [egs_group("la-cancel-g")],
+        ..LocalActivityOptions.default()
+    }
+    let value: str = match WorkflowContext.execute_local_activity(mut ctx, egs_echo_ref(), "x", move opts) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    .Ok(value)
+}
+
+fn egs_la_cancel_wf_erased(
+    move ctx: WorkflowContext,
+    move args: std.Vec<temporal.api.common.v1.Payload>,
+) -> WorkflowFinish {
+    let value = json_workflow_call(egs_la_cancel_wf_run, mut ctx, args)
+    WorkflowFinish {
+        commands: std.mem.take(mut ctx.commands),
+        cancelled_timers: std.mem.take(mut ctx.cancelled_timers),
+        issued_ops: std.mem.take(mut ctx.issued_ops),
+        cancelled_las: std.mem.take(mut ctx.cancelled_las),
+        la_backoffs: std.mem.take(mut ctx.la_backoffs),
+        value: value,
+    }
+}
+
+fn egs_la_cancel_workflow() -> RegisteredWorkflow {
+    RegisteredWorkflow { workflow_type: "EgsLaCancelWf", run: egs_la_cancel_wf_erased }
+}
+
+test "local_activity_token_cancels_the_backoff_timer" {
+    {
+        let defs = WorkflowDefinitions.register(WorkflowDefinitions.new(), egs_la_cancel_workflow())?
+        let first = drive_activation_for(
+            defs,
+            WorkflowRunState {},
+            move egs_activation("run-egs-lac", move egs_init_job("EgsLaCancelWf", "wf-egs-lac", "x")),
+            "egs-tq",
+        )
+        assert !first.finished
+        assert first.commands.len() == 1u64
+
+        // The cancellation + the Backoff resolution in ONE activation (their order: the token
+        // cancels, THEN the backoff unblock arrives).
+        let done = drive_activation_for(
+            defs,
+            first.state,
+            move egs_activation2("run-egs-lac", move egs_cancel_job(), move egs_la_backoff_job(1u32)),
+            "egs-tq",
+        )
+        assert done.finished
+        // The chain's timer resolves CANCELLED → the LA folds to "Activity cancelled" (their
+        // `TimerResult::Cancelled` arm).
+        let saw_cancel_timer: bool = false
+        let i: u64 = 0
+        while i < done.commands.len() {
+            if done.commands[i].variant is .Some(.CancelTimer(ct)) {
+                assert ct.seq == 1u32
+                // The cancel command carries the LA's event groups (their timer's markers).
+                let cancel_ids = egs_marker_ids(done.commands[i])
+                assert cancel_ids.len() == 1u64
+                assert cancel_ids[0] == "la-cancel-g"
+                saw_cancel_timer = true
+            }
+            i += 1u64
+        }
+        assert saw_cancel_timer
+        if done.commands[done.commands.len() - 1u64].variant is .Some(.FailWorkflowExecution(fail)) {
+            if fail.failure is .Some(f) {
+                assert f.message == "Activity cancelled"
+            } else {
+                assert false
+            }
+        } else {
+            assert false
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// The implicit-handler leg (their `event_groups_implicit_signal_and_update_handlers`'s signal
+// half): a signal handler's commands ride the handler's IMPLICIT INBOUND EVENT scope — the
+// signal's history event id becomes an InboundEvent marker.
+// ---------------------------------------------------------------------------------------------
+
+fn egs_signal_wf_run(mut ctx: WorkflowContext, _input: str) -> std.Result<str, WorkflowYield> {
+    if WorkflowContext.has_delivered_signal(ctx, "ping") {
+        .Ok("pung")
+    } else {
+        .Err(.Pending)
+    }
+}
+
+fn egs_signal_wf_erased(
+    move ctx: WorkflowContext,
+    move args: std.Vec<temporal.api.common.v1.Payload>,
+) -> WorkflowFinish {
+    let value = json_workflow_call(egs_signal_wf_run, mut ctx, args)
+    WorkflowFinish { commands: std.mem.take(mut ctx.commands), value: value }
+}
+
+/// The handler SCHEDULES AN ACTIVITY (their implicit-handler leg's shape — the stage-6 reason
+/// the handler contract returns `WorkflowFinish`): the command rides the handler's implicit
+/// inbound scope + any direct groups.
+fn egs_ping_handler(mut ctx: WorkflowContext) -> std.Result<(), WorkflowYield> {
+    let opts = ActivityOptions {
+        event_groups: [egs_group("handler-direct")],
+        ..ActivityOptions.start_to_close_timeout(std.time.seconds(5))
+    }
+    let _ = WorkflowContext.execute_activity(mut ctx, egs_echo_ref(), "x", move opts)
+    .Ok(())
+}
+
+fn egs_ping_erased(
+    move ctx: WorkflowContext,
+    move args: std.Vec<temporal.api.common.v1.Payload>,
+) -> WorkflowFinish {
+    let _ = args
+    let value = unit_finish_value(json_signal_call0(egs_ping_handler, mut ctx))
+    WorkflowFinish {
+        commands: std.mem.take(mut ctx.commands),
+        issued_ops: std.mem.take(mut ctx.issued_ops),
+        value: value,
+    }
+}
+
+fn egs_signal_workflow() -> RegisteredWorkflow {
+    RegisteredWorkflow {
+        workflow_type: "EgsSignalWf",
+        run: egs_signal_wf_erased,
+        signals: [SignalHandler { name: "ping", run: egs_ping_erased }],
+    }
+}
+
+test "implicit_signal_handler_commands_carry_the_inbound_event_marker" {
+    {
+        let defs = WorkflowDefinitions.register(WorkflowDefinitions.new(), egs_signal_workflow())?
+        let first = drive_activation_for(
+            defs,
+            WorkflowRunState {},
+            move egs_activation("run-egs-sig", move egs_init_job("EgsSignalWf", "wf-egs-sig", "x")),
+            "egs-tq",
+        )
+        assert !first.finished
+
+        // The signal's history event id (5) scopes the handler's context.
+        let signal_job = coresdk.workflow_activation.WorkflowActivationJob {
+            variant: .Some(.SignalWorkflow(coresdk.workflow_activation.SignalWorkflow {
+                signal_name: "ping",
+                input: [temporalio.common.to_json_payload("hi")],
+                originating_event_id: 5i64,
+            })),
+        }
+        let done = drive_activation_for(defs, first.state, move egs_activation("run-egs-sig", move signal_job), "egs-tq")
+        assert done.finished
+        assert !done.failed_task
+        // The handler's activity command rides FIRST (the handler bucket precedes the
+        // execution's commands), scoped with the inbound event + the direct group.
+        assert done.commands.len() >= 1u64
+        let handler_ids = egs_marker_ids(done.commands[0])
+        assert handler_ids.len() == 2u64
+        assert handler_ids[0] == "e:5"
+        assert handler_ids[1] == "handler-direct"
+        if done.commands[0].variant is .Some(.ScheduleActivity(schedule)) {
+            // The handler-space seq (the dated base divergence — the seq appears in no leg
+            // assertion, but the command is the HANDLER's, not the main's).
+            assert schedule.seq >= 1000u32
+        } else {
+            assert false
+        }
+        // The delivery unblocks the main routine → it completes.
+        let saw_complete: bool = false
+        let i: u64 = 0
+        while i < done.commands.len() {
+            if done.commands[i].variant is .Some(.CompleteWorkflowExecution(_)) {
+                saw_complete = true
+            }
+            i += 1u64
+        }
+        assert saw_complete
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// The LIVE leg — their `event_group_markers_persist_to_history_events`'s activity half: the
+// markers survive the round trip through a real server (the history's
+// `ActivityTaskScheduled` event carries them). Their LA half needs the live LA machinery;
+// the core-level marker persistence is already matched in core_tests_local_activity.
+// ---------------------------------------------------------------------------------------------
+
+fn egs_live_wf_run(mut ctx: WorkflowContext, input: str) -> std.Result<str, WorkflowYield> {
+    let opts = ActivityOptions {
+        event_groups: [egs_labeled("live-group", "live-label")],
+        ..ActivityOptions.start_to_close_timeout(std.time.seconds(10))
+    }
+    let value: str = match WorkflowContext.execute_activity(mut ctx, greet_ref(), input, move opts) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    .Ok(value)
+}
+
+fn egs_live_wf_erased(
+    move ctx: WorkflowContext,
+    move args: std.Vec<temporal.api.common.v1.Payload>,
+) -> WorkflowFinish {
+    let value = json_workflow_call(egs_live_wf_run, mut ctx, args)
+    WorkflowFinish { commands: std.mem.take(mut ctx.commands), value: value }
+}
+
+fn egs_live_workflow() -> RegisteredWorkflow {
+    RegisteredWorkflow { workflow_type: "EgsLiveWf", run: egs_live_wf_erased }
+}
+
+test "live: event-group markers ride a live activity schedule into history" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, tls.Disabled } {
+        if !sdk_live_enabled() {
+            std.test.skip("set TEMPORAL_LIVE=1 with `temporal server start-dev` running on 127.0.0.1:7233")
+        }
+        let options = temporalio.client.ConnectionOptions.new(sdk_live_address())
+        let options = temporalio.client.ConnectionOptions.set_client_name(move options, "temporal-blood-sdk-event-groups")
+        let options = temporalio.client.ConnectionOptions.with_compression(move options, .None)
+        let options = temporalio.client.ConnectionOptions.set_identity(move options, "blood-sdk-event-groups")
+        let pool_config: temporalio.client.Connection = temporalio.client.Connection.from_options(options.clone())
+        provide {
+            temporalio.client.ChannelPool.Live(pool_config),
+            temporalio.client.GrpcCaller.Network,
+            std.sys.Clock.Live,
+            std.sys.Random.Live,
+        } {
+            let conn: temporalio.client.Connection = temporalio.client.Connection.connect(move options)?
+            let starter = temporalio.client.Client.new(conn.clone(), temporalio.client.ClientOptions.new("default"))
+            let worker_client = temporalio.client.Client.new(conn, temporalio.client.ClientOptions.new("default"))
+            let task_queue: str = "sdk-egs-${temporalio.client.new_uuid_v4()}"
+            let workflow_id: str = "sdk-egs-${temporalio.client.new_uuid_v4()}"
+            let handle = temporalio.client.Client.start_workflow(
+                starter,
+                temporalio.client.UntypedWorkflow.new("EgsLiveWf"),
+                temporalio.common.RawValue.from_json("Temporal"),
+                temporalio.client.WorkflowStartOptions.new(task_queue.clone(), workflow_id),
+            )?
+            let worker_options = WorkerOptions.register_activity(
+                move WorkerOptions.register_workflow(move WorkerOptions.new(task_queue), egs_live_workflow())?,
+                greet_activity(),
+            )
+            let worker = Worker.new(Runtime.from_current(), worker_client, move worker_options)?
+            Worker.run_until_completions(move worker, 1u64)?
+            let result = temporalio.client.WorkflowHandle.get_result(
+                handle,
+                temporalio.client.WorkflowGetResultOptions.default(),
+            )?
+            let greeting: str = temporalio.common.RawValue.to_json<str>(move result)?
+            assert greeting == "Hello, Temporal!"
+            // The history: the `ActivityTaskScheduled` event carries the event-group marker.
+            let history = temporalio.client.WorkflowHandle.fetch_history(
+                handle,
+                temporalio.client.WorkflowFetchHistoryOptions.default(),
+            )?
+            let events = temporalio.client.WorkflowHistory.into_events(history)
+            let saw_marker: bool = false
+            let ei: u64 = 0
+            while ei < events.len() {
+                if events[ei].event_type == temporal.api.enums.v1.EventType.ActivityTaskScheduled {
+                    let mi: u64 = 0
+                    while mi < events[ei].event_group_markers.len() {
+                        let m = events[ei].event_group_markers[mi]
+                        if m.variant is .Some(.Label(label)) {
+                            assert label.id == "live-group"
+                            let assert .Some(lp) = label.label
+                            let label_text: str = temporalio.common.from_json_payload<str>(lp)?
+                            assert label_text == "live-label"
+                            saw_marker = true
+                        }
+                        mi += 1u64
+                    }
+                }
+                ei += 1u64
+            }
+            assert saw_marker
+        }
+    }
+}
