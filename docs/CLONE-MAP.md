@@ -4629,15 +4629,52 @@ memo + retry policy + search attributes inherit).
 
 ### The child-workflow legs
 
-| # | their test | ours | notes |
-|---|---|---|---|
-| 12 | `workflow_context.rs::child_start_failure_preserves_server_cause` | same name | the 4-cause loop (999 → `Unknown` passthrough); the api-i32 → lang mapping is core's `child_start_fail_cause_to_lang` (M5b-1), so the ctx-level leg loops the LANG causes |
-| 13 | the unblocked start future (`start_child_workflow` + `unblock(WorkflowStart(Succeeded))`) | `a recorded child start resolution hands the started handle back` | no command on the resolution path; `Cancelled` start → `a cancelled child start resolution fails the call` |
-| 14 | `StartedChildWorkflow::result()` | `await_child_result decodes the child's result` | completed / failed / cancelled / unresolved — 4 legs in one test |
-| 15 | `StartedChildWorkflow::cancel` (first-reason-wins — their `custom_token_cancels_command_backed_operations` asserts exactly one cancel with the first reason) | `cancel_child keeps the first reason` | the dedupe list seeds from the run state, rides back through `WorkflowFinish.cancelled_children` |
-| 16 | `child_workflows.rs::cancel_child_after_cancel_external_uses_correct_seq` | same name | the seq counters are INDEPENDENT per family (cancel-external seq 1 → child seq stays 1) |
-| 17 | `random_is_deterministic_for_supported_numeric_types`'s `uuid4` assertion | `a default child workflow id is deterministic per seed` | two runs, same seed → same v4-shaped id (8-4-4-4-12); the draw precedes the resolution check (replay re-derives) |
-| 18 | `custom_token_cancels_command_backed_operations` (the child + signal legs — the timer/activity/local-activity legs are stages 1-2) | `an already-cancelled token cancels the child and signal commands at once` | the dated PULL divergence below; the cancel rides the same completion WITH the token's reason |
+| # | their test | ours | notes | status |
+|---|---|---|---|---|
+| 12 | `workflow_context.rs::child_start_failure_preserves_server_cause` | same name | the 4-cause loop (999 → `Unknown` passthrough); the api-i32 → lang mapping is core's `child_start_fail_cause_to_lang` (M5b-1), so the ctx-level leg loops the LANG causes | matched |
+| 13 | the unblocked start future (`start_child_workflow` + `unblock(WorkflowStart(Succeeded))`) | `a recorded child start resolution hands the started handle back` | no command on the resolution path; `Cancelled` start → `a cancelled child start resolution fails the call` | matched |
+| 14 | `StartedChildWorkflow::result()` | `await_child_result decodes the child's result` | completed / failed / cancelled / unresolved — 4 legs in one test | matched |
+| 15 | `StartedChildWorkflow::cancel` (first-reason-wins — their `custom_token_cancels_command_backed_operations` asserts exactly one cancel with the first reason) | `cancel_child keeps the first reason` | the dedupe list seeds from the run state, rides back through `WorkflowFinish.cancelled_children` | matched |
+| 16 | `child_workflows.rs::cancel_child_after_cancel_external_uses_correct_seq` | same name | the seq counters are INDEPENDENT per family (cancel-external seq 1 → child seq stays 1) | matched |
+| 17 | `random_is_deterministic_for_supported_numeric_types`'s `uuid4` assertion | `a default child workflow id is deterministic per seed` | two runs, same seed → same v4-shaped id (8-4-4-4-12); the draw precedes the resolution check (replay re-derives) | different |
+| 18 | `custom_token_cancels_command_backed_operations` (the child + signal legs — the timer/activity/local-activity legs are stages 1-2) | `an already-cancelled token cancels the child and signal commands at once` | the dated PULL divergence below; the cancel rides the same completion WITH the token's reason | different |
+
+> **2027-01-02 (the M3 marking lane) — the status column, and why these verdicts.**
+> The 7 rows of this table were UNMARKED (the last cell was prose). Every verdict rests on
+> the TREE — `packages/sdk/command_surface_tests.blood` declares a leg for all seven, and
+> each declaration's doc comment names the upstream surface it ports:
+>
+> - **row 12 `matched`, row 16 `matched`** — ported BY NAME. The upstream names are
+>   `crates/workflow/src/workflow_context.rs::child_start_failure_preserves_server_cause`
+>   (@4228) and `crates/sdk-core/tests/integ_tests/workflow_tests/child_workflows.rs::cancel_child_after_cancel_external_uses_correct_seq`
+>   (@1803); our declarations carry the SAME two names.
+> - **rows 13, 14, 15 `matched`** — these rows name an upstream API SURFACE, not an upstream
+>   test. The tree's own doc comments carry the mapping ("Their unblocked start future…",
+>   "Their `temporalio.workflow.StartedChildWorkflow::result()`…", "Their
+>   `temporalio.workflow.StartedChildWorkflow::cancel` — idempotent, FIRST reason wins"), and
+>   the upstream surfaces exist (`start_child_workflow` @2748, `StartedChildWorkflow::result`
+>   @3881, `StartedChildWorkflow::cancel` @3899). The observables are the same ones upstream
+>   asserts: one cancel command carrying the FIRST reason; the four result outcomes.
+> - **row 17 `different`** — the DATE DIVERGENCE, not a guess: "the uuid4 draw is two
+>   `u64`s" (2027-01-01) — upstream draws ONE `u128` and builds a UUID from it
+>   (`workflow_context.rs` @493); the port draws two `u64`s. The determinism property upstream
+>   asserts (`first.uuid4() == second.uuid4()`) still holds, but the draw is not the same
+>   draw — the same divergence the M7 bookkeeping marked `different` for stage 1's
+>   `random()` row.
+> - **row 18 `different`** — the dated divergence NAMES this leg: "an ALREADY-CANCELLED token
+>   reads as an immediate cancel (the stage-2c PULL divergence's child/signal legs)"
+>   (2027-01-01) — and it cites `custom_token_cancels_command_backed_operations'`
+>   `child_cancellations[0].reason == "group cancelled"` by name. The SCENARIO differs, not
+>   only the mechanism: upstream starts the child with a LIVE token and cancels it AFTER
+>   (`token.cancel_with_reason("group cancelled")` at `workflow_context.rs` @4421 — the leg
+>   proves a cancel after the start still propagates), while ours cancels the token BEFORE
+>   the start and reads it at start/signal time. The observable upstream asserts (exactly
+>   ONE `CancelChildWorkflowExecution` carrying the token's reason) is what ours asserts too,
+>   but a different scenario is exercised, so the row is `different` — the same call the M7
+>   bookkeeping made for the stage-2d rows the PULL divergence names. Upstream's
+>   timer/activity/local-activity/nexus halves of the same leg are stages 1-2 and the nexus
+>   half is deferred (stage 6's submission boundary); this row names the child + signal
+>   halves only.
 
 ### The signal / cancel-external legs
 
