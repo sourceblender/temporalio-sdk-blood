@@ -165,6 +165,18 @@ pub struct WorkflowsState {
     pub dropped_tasks: u64 = 0,
     /// Workflow-task failures reported to the server (`RespondWorkflowTaskFailed`).
     pub reported_failures: u64 = 0,
+    /// Their `MetricsContext.sticky_cache_hit` — an incremental WFT reused a cached run and the
+    /// update was real (`managed_run.rs`, only when `is_incremental`).
+    pub heartbeat_sticky_hit: u64 = 0,
+    /// Their `MetricsContext.sticky_cache_miss` — an incremental WFT arrived for a run that is
+    /// not in the cache (`workflow_stream.rs`, before the full-history refetch).
+    pub heartbeat_sticky_miss: u64 = 0,
+    /// Their `workflow_task_execution_latency` call count — the heartbeat's
+    /// `total_processed_tasks` for workflow slots. Recorded when a completion is reported.
+    pub heartbeat_wft_processed: u64 = 0,
+    /// Their `workflow_task_execution_failed` — recorded when a `FailedActivationWFTReport` is
+    /// built, including attempts that are not sent (`FailedActivationWFTReport::new`).
+    pub heartbeat_wft_failed: u64 = 0,
     pub shutdown: bool = false,
     /// Run retention (the harness's stand-in for their `RunCache`): a run's `WorkflowMachines`
     /// after an activation completed with the workflow unfinished, keyed by run id. The next WFT
@@ -320,6 +332,14 @@ pub shareable service Workflows {
     fn dropped_tasks() -> u64;
     /// How many workflow-task failures it reported to the server.
     fn reported_failures() -> u64;
+    /// Sticky-cache hits the heartbeat reads (`WorkerHeartbeatMetrics.total_sticky_cache_hit`).
+    fn heartbeat_sticky_hit() -> u64;
+    /// Sticky-cache misses the heartbeat reads (`WorkerHeartbeatMetrics.total_sticky_cache_miss`).
+    fn heartbeat_sticky_miss() -> u64;
+    /// Workflow tasks whose completion was reported (`workflow_task_execution_latency` count).
+    fn heartbeat_wft_processed() -> u64;
+    /// Workflow-task failures recorded for the heartbeat (`workflow_task_execution_failed`).
+    fn heartbeat_wft_failed() -> u64;
     /// The events of the history update extracted for `run_id`'s outstanding task — the input step
     /// 4's machines receive (their `RunBasics.history`).
     fn outstanding_update_events(run_id: str) -> std.Vec<temporal.api.history.v1.HistoryEvent>;
@@ -572,6 +592,11 @@ priv fn complete_failed_activation(
     } else {
         .LegacyQuery
     }
+    // Their `FailedActivationWFTReport::new` records `workflow_task_execution_failed` as it
+    // builds the report, before the first-attempt send rule.
+    let _ = std.sync.Shared.with_mutex(state, { mut s => {
+        s.heartbeat_wft_failed = s.heartbeat_wft_failed + 1u64
+    } })
     let report = FailedActivationWFTReport {
         task_token: task.task_token,
         workflow_id: task.workflow_id,
@@ -641,6 +666,7 @@ priv fn wf_autofail_history_apply(
 /// `attempt > 1` rule) so a retry does not spam `RespondWorkflowTaskFailed`. The caller still
 /// evicts via `wf_handle_wft_reporting_errs`.
 priv fn wf_report_completion_size_failure(
+    state: std.sync.Shared<std.sync.Mutex<WorkflowsState>>,
     move client: WorkerClient,
     move task_token: temporalio.common.TaskToken,
     move workflow_id: str,
@@ -678,6 +704,10 @@ priv fn wf_report_completion_size_failure(
         classified = true
     }
     if !classified { return }
+    // Their `FailedActivationWFTReport::new` counts this size rejection too.
+    let _ = std.sync.Shared.with_mutex(state, { mut s => {
+        s.heartbeat_wft_failed = s.heartbeat_wft_failed + 1u64
+    } })
     let _ = report_wft_failure(
         client,
         FailedActivationWFTReport {
@@ -875,6 +905,11 @@ pub layer Workflows.Stub(
                             } else {
                                 let incremental: bool = PreparedWFT.is_incremental(permitted.work.clone())
                                 if incremental {
+                                    // Their `metrics.sticky_cache_miss()` — counted here, before the
+                                    // refetch, not when the refetch returns.
+                                    let _ = std.sync.Shared.with_mutex(state, { mut s => {
+                                        s.heartbeat_sticky_miss = s.heartbeat_sticky_miss + 1u64
+                                    } })
                                     let _ = dbg("blood-core: workflow task has partial history, but workflow is not in cache. Will fetch history")
                                     let out: WFTExtractorOutput = extract_full_history(
                                         CacheMissFetchReq { original_wft: permitted.clone() },
@@ -903,6 +938,10 @@ pub layer Workflows.Stub(
                         }
                         continue
                     }
+                    // Computed before `query_requests` is moved out of `permitted`. Their hit is
+                    // this flag AND a cache reuse (`managed_run`: incremental + `update.is_real`).
+                    let sticky_hit_update: bool = PreparedWFT.is_incremental(permitted.work.clone())
+                        && HistoryUpdate.is_real(permitted.work.update.clone())
                     let workflow_id: str = permitted.work.execution.workflow_id.clone()
                     let workflow_type: str = permitted.work.workflow_type.clone()
                     let attempt: u32 = permitted.work.attempt
@@ -970,6 +1009,13 @@ pub layer Workflows.Stub(
                                 }
                             }
                         } })
+                    // Their `managed_run` hit: only an incremental update that found the run.
+                    // A full-history bootstrap is not a hit.
+                    if reuse is .Some(_) && sticky_hit_update {
+                        let _ = std.sync.Shared.with_mutex(state, { mut s => {
+                            s.heartbeat_sticky_hit = s.heartbeat_sticky_hit + 1u64
+                        } })
+                    }
                     let (sdk_name, sdk_version) = WorkerClient.sdk_name_and_version(client)
                     let basics = RunBasics {
                         workflow_id: workflow_id.clone(),
@@ -1371,6 +1417,22 @@ pub layer Workflows.Stub(
 
     fn reported_failures() -> u64 {
         std.sync.Shared.with_mutex(state, { s => { s.reported_failures } })
+    }
+
+    fn heartbeat_sticky_hit() -> u64 {
+        std.sync.Shared.with_mutex(state, { s => { s.heartbeat_sticky_hit } })
+    }
+
+    fn heartbeat_sticky_miss() -> u64 {
+        std.sync.Shared.with_mutex(state, { s => { s.heartbeat_sticky_miss } })
+    }
+
+    fn heartbeat_wft_processed() -> u64 {
+        std.sync.Shared.with_mutex(state, { s => { s.heartbeat_wft_processed } })
+    }
+
+    fn heartbeat_wft_failed() -> u64 {
+        std.sync.Shared.with_mutex(state, { s => { s.heartbeat_wft_failed } })
     }
 
     fn outstanding_update_events(run_id: str) -> std.Vec<temporal.api.history.v1.HistoryEvent> {
@@ -2314,6 +2376,11 @@ priv fn wf_activation_completed(
     let eager_tasks: std.Vec<temporal.api.workflowservice.v1.PollActivityTaskQueueResponse> = []
     let eager_ok: bool = false
     if sent is .Ok(resp) {
+        // Their `mark_wft_complete` records `wf_task_latency` when the report was sent.
+        // The call count is the heartbeat's workflow `total_processed_tasks`.
+        let _ = std.sync.Shared.with_mutex(state, { mut s => {
+            s.heartbeat_wft_processed = s.heartbeat_wft_processed + 1u64
+        } })
         eager_ok = true
         eager_tasks = resp.activity_tasks.clone()
         if resp.reset_history_event_id > 0i64 {
@@ -2396,6 +2463,7 @@ priv fn wf_activation_completed(
         // Their size-rejection arm reports the task failure (once) before the eviction. A
         // plain server error still only evicts.
         wf_report_completion_size_failure(
+            state,
             WorkerClient.duplicate(client),
             fail_token,
             fail_wf_id,
@@ -3302,6 +3370,11 @@ priv fn wf_eviction_report_buffered(
         // Their `handle_wft_reporting_errs` wraps this report too. The run is already evicting;
         // a rejected report updates the reason and still returns Ok to lang.
         wf_handle_wft_reporting_errs(state, run_id, e)
+    } else {
+        // Their `mark_wft_complete` on a reported eviction completion.
+        let _ = std.sync.Shared.with_mutex(state, { mut s => {
+            s.heartbeat_wft_processed = s.heartbeat_wft_processed + 1u64
+        } })
     }
 }
 
@@ -3341,14 +3414,17 @@ priv fn wf_finish_retained_eviction(
             .Some(m) => {
                 let arf: std.Option<UnstoredWftFailInfo> = m.auto_reply_fail.clone()
                 match arf {
-                    .Some(info) => .Some(FailedActivationWFTReport {
-                        task_token: info.task_token,
-                        workflow_id: info.workflow_id,
-                        attempt: info.attempt,
-                        cause: .WorkflowWorkerUnhandledFailure,
-                        failure: application_failure(m.message.clone(), true),
-                        kind: info.kind,
-                    }),
+                    .Some(info) => {
+                        s.heartbeat_wft_failed = s.heartbeat_wft_failed + 1u64
+                        .Some(FailedActivationWFTReport {
+                            task_token: info.task_token,
+                            workflow_id: info.workflow_id,
+                            attempt: info.attempt,
+                            cause: .WorkflowWorkerUnhandledFailure,
+                            failure: application_failure(m.message.clone(), true),
+                            kind: info.kind,
+                        })
+                    },
                     .None => .None,
                 }
             },

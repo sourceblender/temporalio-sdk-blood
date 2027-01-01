@@ -65,6 +65,12 @@ pub struct ActivityTaskManagerState {
     pub shutdown_initiated: bool = false,
     pub tasks_polled: u64 = 0,
     pub tasks_completed: u64 = 0,
+    /// Their `activity_execution_latency` call count — the heartbeat's `total_processed_tasks`
+    /// for activity slots. Recorded once per tracked completion, before the RPC.
+    pub heartbeat_processed: u64 = 0,
+    /// Their `activity_execution_failed`. A non-benign failure, or a payloads-too-large
+    /// replacement. Worker-shutdown cancels reported as failures do not count.
+    pub heartbeat_failed: u64 = 0,
     /// Completions for a token this worker was not tracking (their "we were not tracking it" warning).
     pub unknown_completions: u64 = 0,
     /// Heartbeat throttle state (their `ActivityHeartbeatManager`).
@@ -132,6 +138,10 @@ pub shareable service ActivityTaskManager {
     fn tasks_polled() -> u64;
     /// How many completions have been reported.
     fn tasks_completed() -> u64;
+    /// Activity completions counted for the heartbeat (`activity_execution_latency`).
+    fn heartbeat_processed() -> u64;
+    /// Activity failures counted for the heartbeat (`activity_execution_failed`).
+    fn heartbeat_failed() -> u64;
     /// Their `unused_permits`.
     fn unused_permits() -> u64;
 }
@@ -456,6 +466,8 @@ pub layer ActivityTaskManager.Live(
         // not finished reporting. `defer` covers every exit, including a failing RPC.
         let _ = std.sync.Shared.with_mutex(state, { mut s => {
             s.completions_in_flight = s.completions_in_flight + 1u64
+            // Their `act_execution_latency` — counted before the RPC, once per tracked completion.
+            s.heartbeat_processed = s.heartbeat_processed + 1u64
         } })
         defer {
             let _ = std.sync.Shared.with_mutex(state, { mut s => {
@@ -525,6 +537,7 @@ pub layer ActivityTaskManager.Live(
                         .None
                     },
                     .Err(e) => recover_payload_limit(
+                        state,
                         client,
                         token_bytes.view_of(),
                         resource_id.clone(),
@@ -534,6 +547,13 @@ pub layer ActivityTaskManager.Live(
                 }
             },
             .Failed(failure) => {
+                // Their `act_execution_failed`: payloads-too-large always counts; otherwise a
+                // non-benign application failure. Recorded before the RPC.
+                if too_large is .Some(_) || activity_failure_is_counted(failure.failure) {
+                    let _ = std.sync.Shared.with_mutex(state, { mut s => {
+                        s.heartbeat_failed = s.heartbeat_failed + 1u64
+                    } })
+                }
                 // Their normalization: an SDK that reports no cause gets
                 // `ActivityWorkerUnhandledFailure`. An oversized-details violation replaces both
                 // the cause and the failure, and the details were already dropped above.
@@ -604,6 +624,7 @@ pub layer ActivityTaskManager.Live(
                             .None
                         },
                         .Err(e) => recover_payload_limit(
+                            state,
                             client,
                             token_bytes.view_of(),
                             resource_id.clone(),
@@ -723,6 +744,14 @@ pub layer ActivityTaskManager.Live(
         std.sync.Shared.with_mutex(state, { s => { s.tasks_completed } })
     }
 
+    fn heartbeat_processed() -> u64 {
+        std.sync.Shared.with_mutex(state, { s => { s.heartbeat_processed } })
+    }
+
+    fn heartbeat_failed() -> u64 {
+        std.sync.Shared.with_mutex(state, { s => { s.heartbeat_failed } })
+    }
+
     fn unused_permits() -> u64 {
         SlotDealer.unused(.Activity)
     }
@@ -766,6 +795,7 @@ priv fn activity_task_info(token: [u8], move resource_id: str) -> TaskInfo {
 /// Their `payload_limit_violation_from` arm: a client-side size rejection becomes a retryable
 /// `PayloadsTooLarge` failure. Any other error is returned unchanged.
 priv fn recover_payload_limit(
+    state: std.sync.Shared<std.sync.Mutex<ActivityTaskManagerState>>,
     client: WorkerClient,
     token: [u8],
     move resource_id: str,
@@ -774,6 +804,11 @@ priv fn recover_payload_limit(
 ) -> std.Option<WorkerRpcError>
     needs { temporalio.client.GrpcCaller, std.sys.Clock, std.sys.Random } {
     if err.payload_limit is .None { return .Some(err) }
+    // Their complete-success / cancel error arm records `act_execution_failed` for
+    // `PayloadsTooLarge` before the replacement failure is sent.
+    let _ = std.sync.Shared.with_mutex(state, { mut s => {
+        s.heartbeat_failed = s.heartbeat_failed + 1u64
+    } })
     let .Some(violation) = err.payload_limit else { return .Some(err) }
     let failure = temporalio.common.make_payloads_too_large_failure(violation)
     let out: std.Result<temporal.api.workflowservice.v1.RespondActivityTaskFailedResponse, WorkerRpcError> = try {
@@ -788,6 +823,18 @@ priv fn recover_payload_limit(
     match move out {
         .Ok(_) => .None,
         .Err(e) => .Some(e),
+    }
+}
+
+/// Their `should_record_failure_metric`: a benign application failure is not a heartbeat
+/// failure. Missing info, and every other failure kind, counts.
+priv fn activity_failure_is_counted(failure: std.Option<temporal.api.failure.v1.Failure>) -> bool {
+    match failure {
+        .None => true,
+        .Some(f) => match f.failure_info {
+            .Some(.ApplicationFailureInfo(info)) => info.category != .Benign,
+            _ => true,
+        },
     }
 }
 
