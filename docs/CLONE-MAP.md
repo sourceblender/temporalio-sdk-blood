@@ -3041,4 +3041,67 @@ builder's mutator closure had been replaced by `complete_time`, so the index sta
 
 No shared-file edits. `replay.blood`, `workflows.blood`, and `packages/sdk` were not touched.
 `history_builder.blood` gained `add_local_activity_marker_at`; the old signature delegates.
-||||||| parent of 33eaef7 (M6 Lane 3b: the CLONE-MAP entry for the update-protocol core_tests lane)
+
+## M6 L0-d — worker tuner / slot suppliers (2027-01-01, `packages/core`)
+
+Shipped: the fixed-size tuner surface and the eager-reservation slot provider, offline.
+`blood check` clean, `blood lint` 130 (baseline, 0 new), **636** offline tests pass
+(was 625; +11). Branch: `feat/l0d-tuner`.
+
+| file | their source |
+|---|---|
+| `packages/core/tuner.blood` (new) | `worker/tuner.rs` + `tuner/fixed_size.rs` — `TunerHolder`, `TunerBuilder`, `TunerHolderOptions`, `FixedSizeSlotSupplier`, the `resource_based_config` validation, `Worker::new`'s dealer construction (`dealer_counters_for_config`) |
+| `packages/core/tuner_tests.blood` (new) | the three fixed-size / validation legs of `tuner.rs`'s `mod tests`, plus pins of `from_config`, the conflict rule, and the cache cap |
+| `packages/core/slot_provider.blood` (new) | `worker/slot_provider.rs` — `SlotProvider`, `try_reserve_wft_slot`, `schedule_wft` |
+| `packages/core/slot_provider_tests.blood` (new) | the three `slot_provider.rs` unit tests, by name |
+| `packages/core/worker.blood` | `WorkerConfig.tuner`, `max_outstanding_nexus_tasks`, the mutual-exclusion rule (worker/mod.rs:412), `unused_wft_permits` |
+| `packages/core/workflows.blood` | additive `unused_wft_permits` (their test-only getter; `SlotDealer.unused`) |
+
+### Surface mapping
+
+| theirs | ours |
+|---|---|
+| `Arc<dyn SlotSupplier>` / `Arc<dyn WorkerTuner>` | `TunerHolder` of four `u64` sizes + `FixedSizeSlotSupplier { size }` (no trait objects) |
+| `FixedSizeSlotSupplier`'s semaphore | `SlotDealer.Fixed` built from `dealer_counters_for_config` |
+| `TunerBuilder::build` default 100 | `DEFAULT_FIXED_SIZE_SLOTS` |
+| `MeteredPermitDealer::new(..., max(2, max_cached_workflows))` | `DealerCounters.wft.max_permits` |
+| `Slot` / `SlotProvider` `Drop` | `WftSlot.release` / `SlotProvider.release` |
+| `unused_wft_permits() -> Option<usize>` | `u64` (`SlotDealer.unused` = available + unused claimants). A fixed dealer always knows. |
+
+### Parity — tuner.rs + slot_provider.rs unit tests
+
+| their test | ours | status |
+|---|---|---|
+| `tuner_holder_options_nexus_fixed_size` | same name | matched (also asserts the 50 / 100 sizes) |
+| `tuner_builder_with_nexus_slot_supplier` | same name | matched |
+| `tuner_holder_options_builder_validates_resource_based_requirements` | same name | matched (message contains `resource_based_config`) |
+| `tuner_holder_options_nexus_resource_based` | — | deferred (resource-based supplier) |
+| `tuner_holder_options_nexus_custom` | — | deferred (no trait objects) |
+| `tuner_holder_options_all_slot_types` | — | deferred (resource-based supplier) |
+| `slot_propagates_through_channel` | same name | matched |
+| `channel_closes_when_provider_drops` | same name | different (explicit `release`, not `Drop`; the last sender share closing the channel is the same) |
+| `unused_slots_reclaimed` | same name | different (explicit `WftSlot.release`; available 2 → 1 → 2 is the same) |
+
+### Resource-based verdict
+
+**Deferred.** `blood pkg search sysinfo` finds no package. `std.sys` has cgroup *string* parsers (`parse_cgroup_cpu_max`, `parse_cgroup_cpu_stat`) and `std.rt.proc_cpu_ns` / `std.os.cpu_count`, but no process RSS and no global-CPU refresh. `RealSysInfo` reads those from the `sysinfo` crate plus a cgroup filesystem walker. Porting the PID half against a fake sampler would invent a supplier their `RealSysInfo` tests do not exercise and still could not run `realsysinfo_reports_sane_values` or the cgroup filesystem legs. Same deferral shape as Nexus: the option variant exists so the validation rule is real; `build_tuner_holder` fails `ResourceBasedNotImplemented` rather than substituting fixed slots.
+
+Deferred by name (`tuner/resource_based.rs`): `refresh_interval_clamped`, `realsysinfo_reports_sane_values`, `mem_workflow_sync`, `mem_activity_sync`, `shared_controller_has_same_behavior_across_tuners`, `mem_workflow_async`, `mem_activity_async`, `minimum_respected`, `cgroup_cpu_files_support_v1_mounts_and_prefer_v2`, `cgroup_quota_respected`, `cgroup_unlimited_quota_is_ignored`, `cgroup_stat_file_temporarily_unavailable`, `cgroup_realsysinfo_uses_cgroup_limits_cpu`, `cgroup_realsysinfo_uses_cgroup_limits_mem`.
+
+### What did not get un-deferred
+
+- **`max_worker_acts_per_second_respected`.** `max_worker_activities_per_second` is `PollRateLimiter` in `pollers/poll_buffer.rs` (a pre-permit delay on the activity long-poll), not the tuner. The field stays off `WorkerConfig`. Not this lane.
+- **`slot_provider_cant_hand_out_more_permits_than_cache_size`.** Their leg installs an `EndlessSupplier` (a custom `SlotSupplier` that never refuses) and asserts the cache cap still stops the 11th task. No trait object, so the supplier cannot be represented. The cap itself is wired (`max_permits = max(2, max_cached_workflows)`) and pinned by `dealer_counters_follow_the_tuner`.
+- **`packages/sdk` worker start** still builds `SlotDealer.Fixed` from its own `DEFAULT_WORKFLOW_SLOTS` (2), not `dealer_counters_for_config`. Out of this lane's ownership.
+
+### poller_wont_run_ahead_of_task_slots
+
+Left as Lane 2's fork (their `join!(hung_poll, ender)`). The permits getters did fall out: `unused_wft_permits` is `SlotDealer.unused`, and the test now asserts it is 0 next to `available_wft_permits`, matching their two assertions. No further concurrency change — a Blood `race` still does not cancel an in-flight poll, which is why the hung poll is a forked task shutdown ends.
+
+### Divergences
+
+- 2027-01-01 — **The tuner is fixed sizes, not `dyn SlotSupplier`.** Blood has no trait objects. `TunerHolder` stores four capacities. Custom suppliers are not a variant.
+- 2027-01-01 — **Resource-based slot suppliers are not implemented.** See the verdict above. `SlotSupplierOptions.ResourceBased` exists only so `validate_tuner_holder_options` can emit their exact message: `` `resource_based_config` must be set if any slot options are ResourceBased ``.
+- 2027-01-01 — **Their conflict check omits `max_outstanding_nexus_tasks`.** worker/mod.rs:412 names workflow, activity, and local activity only. Matched, not widened. The `> 0` check for the nexus field is ported with the field.
+- 2027-01-01 — **Nexus slots are recorded, not dealt.** `SlotKind` has no Nexus arm. `dealer_counters_for_config` feeds workflow / activity / local activity only.
+- 2027-01-01 — **`SlotProvider` is not installed on the worker.** Eager workflow start is a separate path. The type and its three unit tests stand alone, the way their `mod tests` construct a provider without a worker.

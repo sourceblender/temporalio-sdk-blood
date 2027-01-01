@@ -19,10 +19,13 @@ namespace temporalio.core
 //   subsystems are `shareable service`s the caller `provide`s, and the pollers are forked by the
 //   caller inside a `scope` (`run_pollers`). `Worker.shutdown` is a plain function that triggers
 //   the shutdown signal and waits for the subsystems and permits.
-// * **Fixed slots, no tuner** (docs/core-evaluation.md §3 item 4): `max_outstanding_*` feed a
-//   fixed-size `SlotDealer`; `tuner`, `resource_based`, `fixed_size` and `slot_provider` are not
-//   ported. Sticky queues (L0-c) are the poll-ratio split plus one sticky poller task, not their
-//   sized pool.
+// * **Fixed-size tuner** (M6 L0-d): `WorkerConfig.tuner` is a `TunerHolder` of fixed sizes.
+//   `max_outstanding_*` and `tuner` are mutually exclusive (their `WorkerConfigBuilder::build`).
+//   `dealer_counters_for_config` is their `Worker::new` dealer construction. Resource-based
+//   suppliers and custom `SlotSupplier` trait objects are not ported (no `sysinfo` sampler, no
+//   trait objects). `slot_provider` is a standalone eager-reservation type; the worker does not
+//   install one. Sticky queues (L0-c) are the poll-ratio split plus one sticky poller task, not
+//   their sized pool.
 // * **Deferred config**:
 //   `max_heartbeat_throttle_interval`, `default_heartbeat_throttle_interval`,
 //   `max_worker_activities_per_second`, `max_eager_activity_reservations_per_workflow_task`,
@@ -132,14 +135,31 @@ pub struct WorkerConfig {
     pub graceful_shutdown_period: std.Option<std.time.Duration> = .None,
     /// The maximum allowed number of workflow tasks that will ever be given to this worker at one
     /// time. Must be at least 2 if `max_cached_workflows` is > 0, or is an error.
+    ///
+    /// Mutually exclusive with `tuner`.
     pub max_outstanding_workflow_tasks: std.Option<u64> = .None,
     /// The maximum number of activity tasks that will ever be given to this worker concurrently.
+    ///
+    /// Mutually exclusive with `tuner`.
     pub max_outstanding_activities: std.Option<u64> = .None,
     /// The maximum number of local activities that will ever be given to this worker
     /// concurrently. Their tuner defaults an unset value to 100 fixed slots (their
     /// `TunerBuilder::from_config` — "Any supplier which is not provided will default to a
     /// [FixedSizeSlotSupplier] with a capacity of 100"). M5b-2a-2.
+    ///
+    /// Mutually exclusive with `tuner`.
     pub max_outstanding_local_activities: std.Option<u64> = .None,
+    /// The maximum number of nexus tasks that will ever be given to this worker concurrently.
+    ///
+    /// Their docs say this is mutually exclusive with `tuner`. Their `build()` check does not
+    /// include it (worker/mod.rs:412) — this port matches that check. M6 L0-d.
+    pub max_outstanding_nexus_tasks: std.Option<u64> = .None,
+    /// Set a tuner for this worker. Either this or at least one of the `max_outstanding_*`
+    /// fields must be set. Mutually exclusive with `max_outstanding_workflow_tasks`,
+    /// `max_outstanding_activities`, and `max_outstanding_local_activities`.
+    ///
+    /// Resource-based and custom suppliers are not representable (see `tuner.blood`). M6 L0-d.
+    pub tuner: std.Option<TunerHolder> = .None,
     /// A versioning strategy for this worker.
     pub versioning_strategy: WorkerVersioningStrategy = .None { build_id: "" },
     /// Whether this worker only replays canned histories (their `WorkerConfig.replay_only`).
@@ -199,6 +219,13 @@ pub fn WorkerConfig.validate(c: WorkerConfig) -> () fails { WorkerConfigError } 
     }
     if c.max_outstanding_local_activities is .Some(v) {
         if v == 0u64 { fail .Invalid { message: "`max_outstanding_local_activities` must be > 0" } }
+    }
+    if c.max_outstanding_nexus_tasks is .Some(v) {
+        if v == 0u64 { fail .Invalid { message: "`max_outstanding_nexus_tasks` must be > 0" } }
+    }
+    // Their check omits `max_outstanding_nexus_tasks` (worker/mod.rs:412). Matched, not widened.
+    if c.tuner is .Some(_) && (c.max_outstanding_workflow_tasks is .Some(_) || c.max_outstanding_activities is .Some(_) || c.max_outstanding_local_activities is .Some(_)) {
+        fail .Invalid { message: "max_outstanding_* fields are mutually exclusive with `tuner`" }
     }
     if c.max_cached_workflows > 0u64 {
         // Their rule: a nonzero cache needs room for the cached run plus the task in flight,
@@ -474,6 +501,14 @@ pub fn Worker.outstanding_workflow_tasks(w: Worker) -> u64 needs { Workflows } {
 pub fn Worker.available_wft_permits(w: Worker) -> u64 needs { Workflows } {
     if !w.config.task_types.enable_workflows { return 0u64 }
     Workflows.available_wft_permits()
+}
+
+/// Unused workflow-task permits: available slots plus reservations not yet marked used
+/// (their test-only `unused_wft_permits`). Theirs is `Option` because a custom supplier may
+/// not know; a fixed dealer always knows, so this is a `u64`, same as `available_wft_permits`.
+pub fn Worker.unused_wft_permits(w: Worker) -> u64 needs { Workflows } {
+    if !w.config.task_types.enable_workflows { return 0u64 }
+    Workflows.unused_wft_permits()
 }
 
 /// Initiate shutdown: cease polling and stop handing out slots (their `initiate_shutdown`).

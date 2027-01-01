@@ -1,0 +1,293 @@
+namespace temporalio.core
+
+// The worker tuner: fixed-size slot suppliers, and the holder that composes them.
+//
+// Ported from temporalio/sdk-rust `crates/sdk-core/src/worker/tuner.rs` +
+// `crates/sdk-core/src/worker/tuner/fixed_size.rs` @ 5aee6c9 — `TunerHolder`,
+// `TunerHolder::fixed_size`, `TunerHolderOptions`, `TunerBuilder`, `TunerBuilder::from_config`,
+// `FixedSizeSlotSupplier`, `WorkerTuner`'s four supplier getters, and the
+// `resource_based_config` validation. `Worker::new`'s dealer construction
+// (worker/mod.rs:779) is `dealer_counters_for_config`.
+//
+// Divergences (docs/CLONE-MAP.md, 2027-01-01):
+//
+// * **Values, not `Arc<dyn SlotSupplier>`.** Blood has no trait objects. A holder stores the
+//   resolved fixed sizes; `FixedSizeSlotSupplier` is that size. The semaphore lives in
+//   `SlotDealer` (their `MeteredPermitDealer` wrapping the supplier).
+// * **Resource-based suppliers are not implemented.** `SlotSupplierOptions.ResourceBased` and
+//   `ResourceSlotOptions` exist so the holder's validation can reject a missing
+//   `resource_based_config`. Building a holder from a resource-based option fails: Blood has
+//   cgroup *string* parsers and `std.rt.proc_cpu_ns`, but no `sysinfo` crate and no process
+//   RSS / global-CPU sampler, which is what `RealSysInfo` reads. Same deferral shape as Nexus.
+// * **No custom supplier.** `SlotSupplierOptions::Custom` is a trait object. It is not a variant.
+// * **Nexus size is recorded, not dealt.** `SlotKind` has no Nexus arm (the Nexus subsystem is
+//   deferred). `dealer_counters_for_config` feeds workflow / activity / local-activity only.
+
+/// Slots a missing supplier gets (their `TunerBuilder::build` — "a capacity of 100").
+pub const DEFAULT_FIXED_SIZE_SLOTS: u64 = 100u64
+
+/// A fixed-size slot supplier (their `FixedSizeSlotSupplier`).
+///
+/// The semaphore is the `SlotDealer` this size is built into. `available_slots` on a fresh
+/// supplier is the capacity; live availability is `SlotDealer.available`.
+@derive(Copy)
+pub struct FixedSizeSlotSupplier {
+    pub size: u64,
+}
+
+/// Create a supplier that will hand out at most `size` slots (their `FixedSizeSlotSupplier::new`).
+pub fn FixedSizeSlotSupplier.new(size: u64) -> FixedSizeSlotSupplier {
+    FixedSizeSlotSupplier { size: size }
+}
+
+/// Their `available_slots` on a supplier that has not yet issued a permit.
+pub fn FixedSizeSlotSupplier.available_slots(s: FixedSizeSlotSupplier) -> u64 {
+    s.size
+}
+
+/// Their `slot_supplier_kind` (`"Fixed"`).
+pub fn FixedSizeSlotSupplier.slot_supplier_kind(_s: FixedSizeSlotSupplier) -> str {
+    "Fixed"
+}
+
+/// Options for one slot type (their `ResourceSlotOptions`). Data only — the supplier that
+/// consumes them is deferred with the resource-based tuner.
+@derive(Copy)
+pub struct ResourceSlotOptions {
+    /// Slots issued regardless of any other check (their `min_slots`).
+    pub min_slots: u64,
+    /// Maximum slots of this type (their `max_slots`).
+    pub max_slots: u64,
+    /// Minimum wait between slots after the minimum is passed (their `ramp_throttle`).
+    pub ramp_throttle: std.time.Duration,
+}
+
+/// Their `ResourceSlotOptions::new`.
+pub fn ResourceSlotOptions.new(min_slots: u64, max_slots: u64, ramp_throttle: std.time.Duration) -> ResourceSlotOptions {
+    ResourceSlotOptions { min_slots: min_slots, max_slots: max_slots, ramp_throttle: ramp_throttle }
+}
+
+/// Targets a resource-based tuner would track (their `ResourceBasedSlotsOptions`, the two
+/// fields the holder tests set). PID gains stay at their defaults and are not stored: nothing
+/// reads them until the supplier lands.
+@derive(Copy)
+pub struct ResourceBasedSlotsOptions {
+    pub target_mem_usage: f64,
+    pub target_cpu_usage: f64,
+}
+
+/// Their `ResourceBasedSlotsOptions::builder().target_mem_usage().target_cpu_usage().build()`.
+pub fn ResourceBasedSlotsOptions.new(target_mem_usage: f64, target_cpu_usage: f64) -> ResourceBasedSlotsOptions {
+    ResourceBasedSlotsOptions { target_mem_usage: target_mem_usage, target_cpu_usage: target_cpu_usage }
+}
+
+/// How a holder shares one resource sampler (their `ResourceBasedTunerConfig`).
+///
+/// `Controller` is not a variant: it holds the deferred `ResourceController`.
+@derive(Copy)
+pub enum ResourceBasedTunerConfig {
+    /// Create a controller from these options (their `Options`).
+    Options(ResourceBasedSlotsOptions),
+}
+
+/// Options for a known slot-supplier kind (their `SlotSupplierOptions`).
+///
+/// `Custom` is absent (no trait objects). `ResourceBased` is data for the validation rule;
+/// `TunerHolderOptions.build_tuner_holder` rejects it.
+@derive(Copy)
+pub enum SlotSupplierOptions {
+    /// Their `FixedSize { slots }`.
+    FixedSize { slots: u64 },
+    /// Their `ResourceBased`.
+    ResourceBased(ResourceSlotOptions),
+}
+
+/// Why a tuner holder could not be built (their `build`'s `Err(String)`, typed).
+pub enum TunerError {
+    Invalid { message: str },
+    /// A resource-based supplier was requested. The sampler is not ported.
+    ResourceBasedNotImplemented { message: str },
+}
+
+/// A tuner composed of one supplier per slot kind (their `TunerHolder` + `WorkerTuner`).
+@derive(Copy)
+pub struct TunerHolder {
+    pub workflow_slots: u64,
+    pub activity_slots: u64,
+    pub local_activity_slots: u64,
+    pub nexus_slots: u64,
+}
+
+/// Fixed-size suppliers for every slot kind (their `TunerHolder::fixed_size`).
+pub fn TunerHolder.fixed_size(workflow_slots: u64, activity_slots: u64, local_activity_slots: u64, nexus_slots: u64) -> TunerHolder {
+    TunerHolder {
+        workflow_slots: workflow_slots,
+        activity_slots: activity_slots,
+        local_activity_slots: local_activity_slots,
+        nexus_slots: nexus_slots,
+    }
+}
+
+/// Their `WorkerTuner::workflow_task_slot_supplier`.
+pub fn TunerHolder.workflow_task_slot_supplier(t: TunerHolder) -> FixedSizeSlotSupplier {
+    FixedSizeSlotSupplier.new(t.workflow_slots)
+}
+
+/// Their `WorkerTuner::activity_task_slot_supplier`.
+pub fn TunerHolder.activity_task_slot_supplier(t: TunerHolder) -> FixedSizeSlotSupplier {
+    FixedSizeSlotSupplier.new(t.activity_slots)
+}
+
+/// Their `WorkerTuner::local_activity_slot_supplier`.
+pub fn TunerHolder.local_activity_slot_supplier(t: TunerHolder) -> FixedSizeSlotSupplier {
+    FixedSizeSlotSupplier.new(t.local_activity_slots)
+}
+
+/// Their `WorkerTuner::nexus_task_slot_supplier`.
+pub fn TunerHolder.nexus_task_slot_supplier(t: TunerHolder) -> FixedSizeSlotSupplier {
+    FixedSizeSlotSupplier.new(t.nexus_slots)
+}
+
+/// Holder options before they become suppliers (their `TunerHolderOptions`).
+///
+/// Not `Copy`: the struct is larger than the copy limit. Callers pass it by borrow;
+/// the slot-option fields themselves copy.
+pub struct TunerHolderOptions {
+    pub workflow_slot_options: std.Option<SlotSupplierOptions> = .None,
+    pub activity_slot_options: std.Option<SlotSupplierOptions> = .None,
+    pub local_activity_slot_options: std.Option<SlotSupplierOptions> = .None,
+    pub nexus_slot_options: std.Option<SlotSupplierOptions> = .None,
+    /// Shared by every resource-based supplier (their `resource_based_config`).
+    pub resource_based_config: std.Option<ResourceBasedTunerConfig> = .None,
+}
+
+priv fn slot_option_is_resource_based(o: std.Option<SlotSupplierOptions>) -> bool {
+    if o is .Some(.ResourceBased(_)) { true } else { false }
+}
+
+/// Their `validate_tuner_holder_options`.
+pub fn validate_tuner_holder_options(o: TunerHolderOptions) -> () fails { TunerError } {
+    let any: bool = slot_option_is_resource_based(o.workflow_slot_options)
+        || slot_option_is_resource_based(o.activity_slot_options)
+        || slot_option_is_resource_based(o.local_activity_slot_options)
+        || slot_option_is_resource_based(o.nexus_slot_options)
+    if any && o.resource_based_config is .None {
+        fail .Invalid { message: "`resource_based_config` must be set if any slot options are ResourceBased" }
+    }
+}
+
+/// Validate the options (their `TunerHolderOptionsBuilder::build`).
+///
+/// Theirs returns the options. This returns `()` because the struct is not `Copy` and a
+/// bare parameter is a borrow — the caller already holds the options.
+pub fn TunerHolderOptions.build(o: TunerHolderOptions) -> () fails { TunerError } {
+    validate_tuner_holder_options(o)?
+}
+
+priv fn fixed_slots_or_default(o: std.Option<SlotSupplierOptions>) -> u64 fails { TunerError } {
+    match o {
+        .None => DEFAULT_FIXED_SIZE_SLOTS,
+        .Some(.FixedSize { slots }) => slots,
+        .Some(.ResourceBased(_)) => {
+            fail .ResourceBasedNotImplemented { message: "resource-based slot suppliers are not implemented (no sysinfo sampler)" }
+        },
+    }
+}
+
+/// Build a holder (their `TunerHolderOptions::build_tuner_holder`).
+///
+/// A `ResourceBased` option fails even when `resource_based_config` is set: the supplier is
+/// deferred. Unset kinds default to `DEFAULT_FIXED_SIZE_SLOTS`, as their `TunerBuilder::build`.
+pub fn TunerHolderOptions.build_tuner_holder(o: TunerHolderOptions) -> TunerHolder fails { TunerError } {
+    validate_tuner_holder_options(o)?
+    TunerHolder {
+        workflow_slots: fixed_slots_or_default(o.workflow_slot_options)?,
+        activity_slots: fixed_slots_or_default(o.activity_slot_options)?,
+        local_activity_slots: fixed_slots_or_default(o.local_activity_slot_options)?,
+        nexus_slots: fixed_slots_or_default(o.nexus_slot_options)?,
+    }
+}
+
+/// Builds a `TunerHolder` from individual fixed suppliers (their `TunerBuilder`).
+///
+/// Any supplier which is not provided defaults to a fixed supplier of
+/// `DEFAULT_FIXED_SIZE_SLOTS`.
+@derive(Copy)
+pub struct TunerBuilder {
+    pub workflow_slots: std.Option<u64> = .None,
+    pub activity_slots: std.Option<u64> = .None,
+    pub local_activity_slots: std.Option<u64> = .None,
+    pub nexus_slots: std.Option<u64> = .None,
+}
+
+/// Their `TunerBuilder::from_config`: each set `max_outstanding_*` becomes a fixed supplier.
+/// Unset fields stay unset so `build` defaults them to 100.
+pub fn TunerBuilder.from_config(c: WorkerConfig) -> TunerBuilder {
+    let b = TunerBuilder {}
+    if c.max_outstanding_workflow_tasks is .Some(m) { b.workflow_slots = .Some(m) }
+    if c.max_outstanding_activities is .Some(m) { b.activity_slots = .Some(m) }
+    if c.max_outstanding_local_activities is .Some(m) { b.local_activity_slots = .Some(m) }
+    if c.max_outstanding_nexus_tasks is .Some(m) { b.nexus_slots = .Some(m) }
+    b
+}
+
+/// Their `TunerBuilder::workflow_slot_supplier`.
+pub fn TunerBuilder.workflow_slot_supplier(move b: TunerBuilder, s: FixedSizeSlotSupplier) -> TunerBuilder {
+    b.workflow_slots = .Some(s.size)
+    b
+}
+
+/// Their `TunerBuilder::activity_slot_supplier`.
+pub fn TunerBuilder.activity_slot_supplier(move b: TunerBuilder, s: FixedSizeSlotSupplier) -> TunerBuilder {
+    b.activity_slots = .Some(s.size)
+    b
+}
+
+/// Their `TunerBuilder::local_activity_slot_supplier`.
+pub fn TunerBuilder.local_activity_slot_supplier(move b: TunerBuilder, s: FixedSizeSlotSupplier) -> TunerBuilder {
+    b.local_activity_slots = .Some(s.size)
+    b
+}
+
+/// Their `TunerBuilder::nexus_slot_supplier`.
+pub fn TunerBuilder.nexus_slot_supplier(move b: TunerBuilder, s: FixedSizeSlotSupplier) -> TunerBuilder {
+    b.nexus_slots = .Some(s.size)
+    b
+}
+
+priv fn slots_or_default(n: std.Option<u64>) -> u64 {
+    if n is .Some(v) { v } else { DEFAULT_FIXED_SIZE_SLOTS }
+}
+
+/// Their `TunerBuilder::build`.
+pub fn TunerBuilder.build(b: TunerBuilder) -> TunerHolder {
+    TunerHolder {
+        workflow_slots: slots_or_default(b.workflow_slots),
+        activity_slots: slots_or_default(b.activity_slots),
+        local_activity_slots: slots_or_default(b.local_activity_slots),
+        nexus_slots: slots_or_default(b.nexus_slots),
+    }
+}
+
+/// The tuner `Worker::new` would install (their lines 780–784): the configured holder, or
+/// `TunerBuilder::from_config` + `build`.
+pub fn resolve_tuner(c: WorkerConfig) -> TunerHolder {
+    if c.tuner is .Some(t) { t } else { TunerBuilder.build(TunerBuilder.from_config(c)) }
+}
+
+/// Counters for the `SlotDealer` their `Worker::new` builds from the tuner
+/// (`MeteredPermitDealer::new` for workflow, activity, and local activity).
+///
+/// When `max_cached_workflows > 0`, the workflow dealer's `max_permits` is
+/// `max(2, max_cached_workflows)` — their cache cap, separate from the supplier size.
+/// Nexus slots stay on the holder; `SlotKind` has no Nexus arm.
+pub fn dealer_counters_for_config(c: WorkerConfig) -> DealerCounters {
+    let tuner = resolve_tuner(c)
+    let counters = dealer_counters_with_la(tuner.workflow_slots, tuner.activity_slots, tuner.local_activity_slots)
+    if c.max_cached_workflows > 0u64 {
+        let cap: u64 = if c.max_cached_workflows > 2u64 { c.max_cached_workflows } else { 2u64 }
+        counters.wft.max_permits = .Some(cap)
+    }
+    counters.supplier_kind = .Fixed
+    counters
+}

@@ -1,0 +1,182 @@
+namespace temporalio.core
+
+// Tuner unit tests.
+//
+// Parity oracle: temporalio/sdk-rust `crates/sdk-core/src/worker/tuner.rs` `mod tests` @ 5aee6c9.
+// Resource-based and custom-supplier legs are deferred (docs/CLONE-MAP.md, 2027-01-01): they
+// need `RealSysInfo` / a `SlotSupplier` trait object. The conflict rule has no upstream unit
+// test; `tuner_conflicts_with_max_outstanding` pins their `WorkerConfigBuilder::build` message.
+
+test "tuner_holder_options_nexus_fixed_size" {
+    let options = TunerHolderOptions {
+        nexus_slot_options: .Some(.FixedSize { slots: 50u64 }),
+    }
+    let built: std.Result<TunerHolder, TunerError> = try {
+        TunerHolderOptions.build_tuner_holder(options)?
+    }
+    if built is .Ok(tuner) {
+        assert TunerHolder.nexus_task_slot_supplier(tuner).size == 50u64
+        assert TunerHolder.workflow_task_slot_supplier(tuner).size == DEFAULT_FIXED_SIZE_SLOTS
+        assert TunerHolder.activity_task_slot_supplier(tuner).size == DEFAULT_FIXED_SIZE_SLOTS
+        assert TunerHolder.local_activity_slot_supplier(tuner).size == DEFAULT_FIXED_SIZE_SLOTS
+        assert FixedSizeSlotSupplier.slot_supplier_kind(TunerHolder.nexus_task_slot_supplier(tuner)) == "Fixed"
+    } else {
+        assert false
+    }
+}
+
+test "tuner_builder_with_nexus_slot_supplier" {
+    let builder = TunerBuilder {}
+    let builder = TunerBuilder.nexus_slot_supplier(move builder, FixedSizeSlotSupplier.new(25u64))
+    let tuner = TunerBuilder.build(builder)
+    assert TunerHolder.nexus_task_slot_supplier(tuner).size == 25u64
+    assert FixedSizeSlotSupplier.available_slots(TunerHolder.nexus_task_slot_supplier(tuner)) == 25u64
+    assert TunerHolder.workflow_task_slot_supplier(tuner).size == DEFAULT_FIXED_SIZE_SLOTS
+}
+
+test "tuner_holder_options_builder_validates_resource_based_requirements" {
+    // Should fail when nexus uses ResourceBased but resource_based_config is not set.
+    let options = TunerHolderOptions {
+        nexus_slot_options: .Some(.ResourceBased(ResourceSlotOptions.new(5u64, 100u64, std.time.millis(100)))),
+    }
+    let result: std.Result<(), TunerError> = try {
+        TunerHolderOptions.build(options)?
+    }
+    if result is .Err(e) {
+        match move e {
+            .Invalid { message } => assert message.contains("resource_based_config"),
+            .ResourceBasedNotImplemented { message: _ } => assert false,
+        }
+    } else {
+        assert false
+    }
+}
+
+test "tuner_holder_fixed_size_records_every_kind" {
+    // Their `TunerHolder::fixed_size` — the four capacities, including nexus (recorded, not dealt).
+    let tuner = TunerHolder.fixed_size(10u64, 20u64, 30u64, 40u64)
+    assert TunerHolder.workflow_task_slot_supplier(tuner).size == 10u64
+    assert TunerHolder.activity_task_slot_supplier(tuner).size == 20u64
+    assert TunerHolder.local_activity_slot_supplier(tuner).size == 30u64
+    assert TunerHolder.nexus_task_slot_supplier(tuner).size == 40u64
+}
+
+test "tuner_builder_from_config_defaults_unset_slots" {
+    // Their `TunerBuilder::from_config` + `build`: a set field passes through; the rest are 100.
+    let cfg = WorkerConfig {
+        r#namespace: "default",
+        task_queue: "tq",
+        max_outstanding_workflow_tasks: .Some(7u64),
+        max_outstanding_nexus_tasks: .Some(3u64),
+    }
+    let tuner = TunerBuilder.build(TunerBuilder.from_config(cfg))
+    assert tuner.workflow_slots == 7u64
+    assert tuner.activity_slots == DEFAULT_FIXED_SIZE_SLOTS
+    assert tuner.local_activity_slots == DEFAULT_FIXED_SIZE_SLOTS
+    assert tuner.nexus_slots == 3u64
+}
+
+test "dealer_counters_follow_the_tuner" {
+    // Their `Worker::new` dealer construction: supplier sizes, plus the cache cap
+    // `max(2, max_cached_workflows)` on the workflow dealer only.
+    let cfg = WorkerConfig {
+        r#namespace: "default",
+        task_queue: "tq",
+        max_cached_workflows: 10u64,
+        tuner: .Some(TunerHolder.fixed_size(4u64, 6u64, 8u64, 1u64)),
+    }
+    let out: std.Result<(), WorkerConfigError> = try { WorkerConfig.validate(cfg)? }
+    assert out is .Ok(_)
+    let counters = dealer_counters_for_config(cfg)
+    assert counters.wft.size == 4u64
+    assert counters.act.size == 6u64
+    assert counters.la.size == 8u64
+    assert counters.wft.max_permits == .Some(10u64)
+    assert counters.supplier_kind == .Fixed
+    // A cache of 1 still needs room for the normal queue and the sticky queue.
+    let small = WorkerConfig {
+        r#namespace: "default",
+        task_queue: "tq",
+        max_cached_workflows: 1u64,
+        tuner: .Some(TunerHolder.fixed_size(4u64, 6u64, 8u64, 1u64)),
+    }
+    let small_counters = dealer_counters_for_config(small)
+    assert small_counters.wft.max_permits == .Some(2u64)
+}
+
+test "tuner_conflicts_with_max_outstanding" {
+    // Their `WorkerConfigBuilder::build`: the three max_outstanding fields conflict with `tuner`.
+    // `max_outstanding_nexus_tasks` is not in that check (worker/mod.rs:412).
+    let conflict = WorkerConfig {
+        r#namespace: "default",
+        task_queue: "tq",
+        max_outstanding_workflow_tasks: .Some(2u64),
+        tuner: .Some(TunerHolder.fixed_size(4u64, 4u64, 4u64, 4u64)),
+    }
+    let out: std.Result<(), WorkerConfigError> = try { WorkerConfig.validate(conflict)? }
+    if out is .Err(e) {
+        match move e {
+            .Invalid { message } => assert message == "max_outstanding_* fields are mutually exclusive with `tuner`",
+        }
+    } else {
+        assert false
+    }
+    let activities = WorkerConfig {
+        r#namespace: "default",
+        task_queue: "tq",
+        max_outstanding_activities: .Some(2u64),
+        tuner: .Some(TunerHolder.fixed_size(4u64, 4u64, 4u64, 4u64)),
+    }
+    let out_act: std.Result<(), WorkerConfigError> = try { WorkerConfig.validate(activities)? }
+    assert out_act is .Err(_)
+    let local = WorkerConfig {
+        r#namespace: "default",
+        task_queue: "tq",
+        max_outstanding_local_activities: .Some(2u64),
+        tuner: .Some(TunerHolder.fixed_size(4u64, 4u64, 4u64, 4u64)),
+    }
+    let out_la: std.Result<(), WorkerConfigError> = try { WorkerConfig.validate(local)? }
+    assert out_la is .Err(_)
+    // Their check does not mention nexus. A tuner plus a nexus cap validates.
+    let nexus_ok = WorkerConfig {
+        r#namespace: "default",
+        task_queue: "tq",
+        max_outstanding_nexus_tasks: .Some(2u64),
+        tuner: .Some(TunerHolder.fixed_size(4u64, 4u64, 4u64, 4u64)),
+    }
+    let out_nexus: std.Result<(), WorkerConfigError> = try { WorkerConfig.validate(nexus_ok)? }
+    assert out_nexus is .Ok(_)
+    let zero = WorkerConfig {
+        r#namespace: "default",
+        task_queue: "tq",
+        max_outstanding_nexus_tasks: .Some(0u64),
+    }
+    let out_zero: std.Result<(), WorkerConfigError> = try { WorkerConfig.validate(zero)? }
+    if out_zero is .Err(e) {
+        match move e {
+            .Invalid { message } => assert message == "`max_outstanding_nexus_tasks` must be > 0",
+        }
+    } else {
+        assert false
+    }
+}
+
+test "resource_based_supplier_is_not_implemented" {
+    // Config is present, so their validation would pass and build a resource supplier.
+    // This port refuses the supplier (no sysinfo sampler) rather than substituting fixed slots.
+    let options = TunerHolderOptions {
+        nexus_slot_options: .Some(.ResourceBased(ResourceSlotOptions.new(5u64, 100u64, std.time.millis(100)))),
+        resource_based_config: .Some(.Options(ResourceBasedSlotsOptions.new(0.8, 0.9))),
+    }
+    let validated: std.Result<(), TunerError> = try { TunerHolderOptions.build(options)? }
+    assert validated is .Ok(_)
+    let built: std.Result<TunerHolder, TunerError> = try { TunerHolderOptions.build_tuner_holder(options)? }
+    if built is .Err(e) {
+        match move e {
+            .ResourceBasedNotImplemented { message } => assert message.contains("sysinfo"),
+            .Invalid { message: _ } => assert false,
+        }
+    } else {
+        assert false
+    }
+}
