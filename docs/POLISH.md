@@ -40,3 +40,11 @@ when actually changed. Ordered by submission impact.
 Live proof achieved 2026-12-31: Blood starter → real Rust `hello-world-worker` →
 `Workflow result: Hello, Temporal!` (identical to their binary's output; transcript in
 examples/README.md + git history of PR landing examples/).
+
+2027-01-01 progress: **#2 closed** (PR #7 — error enums carry their `#[error]` texts).
+**#5/#6 partially closed** (PR #15 lang slice — `ActivityRef<In,Out>` hides the stringly type +
+`RawValue` turbofish at activity call sites; typed workflow *handles* ride with
+`packages/workflow`). **#1, #3, #4** still open. New core follow-ups from PR #15: cancellable
+poll wait (racing `Channel.recv` drops the loser — measured), and `Worker` shareability for
+concurrent workflow+activity lang loops (polls are sequential today: correct for hello-world,
+wrong when a second WFT arrives during an activity).
