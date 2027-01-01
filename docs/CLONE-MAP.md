@@ -5887,3 +5887,18 @@ completion carries both `ModifyWorkflowProperties` commands and `CompleteWorkflo
 History contains `WorkflowPropertiesModified` and `WorkflowExecutionCompleted`. Removal is
 `binary/null`, the same sentinel `WorkflowContext.upsert_memo_with_options` writes for `None`.
 No `packages/workflow` edit.
+
+## Gap-fixes-7 — tuner rows are not closed by a data-shaped supplier (2027-01-01)
+
+Checked, not changed. The two Nexus-report rows are not Nexus:
+
+- `tuner_holder_options_nexus_resource_based` builds a resource-based supplier and calls
+  `nexus_task_slot_supplier()`. A data tag could make `build_tuner_holder` return instead of
+  `ResourceBasedNotImplemented`, which is all their test asserts. It would not close the row:
+  `SlotProvider.try_reserve_wft_slot` (`slot_provider.blood`) calls `SlotDealer.try_acquire`,
+  not a supplier `reserve_slot`. The ramp / min / sysinfo behavior their supplier implements
+  has nowhere to run, and `resource_based_supplier_is_not_implemented` pins the refusal.
+- `tuner_holder_options_nexus_custom` passes `Arc<dyn SlotSupplier>` (`TestSlotSupplier` with
+  `reserve_slot` / `try_reserve_slot` / `mark_slot_used` / `release_slot`). Blood has no trait
+  objects. A named data variant cannot accept that impl, and the slot provider would still
+  ignore it. Still deferred.
