@@ -2081,7 +2081,11 @@ priv fn wf_activation_completed(
     // Their `completing_la_heartbeat`: the WFT-timeout heartbeat reports the held completion
     // even though local activities are still outstanding (`due_to_heartbeat_timeout`).
     let heartbeat_autocomplete: bool = task.heartbeat_autocomplete
-    if !should_respond && !has_query_responses && !heartbeat_autocomplete {
+    // A heartbeat must not report while queries are still unanswered — that completion
+    // consumes the task token, and the follow-up `ReadyForQueries` activation never ships.
+    // Their `_check_more_activations` emits the query activation before the report.
+    let hold_unanswered_queries: bool = task.pending_queries.len() > 0u64 && query_responses.len() == 0u64
+    if (!should_respond && !has_query_responses && !heartbeat_autocomplete) || (heartbeat_autocomplete && hold_unanswered_queries) {
         // Their `DoNothing`: the activation is removed, but the run keeps its outstanding
         // WFT — the harness keeps the task outstanding with the updated machines.
         task.machines = wfm
@@ -2343,7 +2347,15 @@ priv fn wf_activation_completed(
     // was reported requests the WorkflowExecutionEnding eviction — the run leaves the cache
     // when that activation completes. At 0 the run is simply dropped (the M4c stand-in —
     // hello-world asserts `retained == 0` after the final completion). M6 L0-b.
-    if workflow_finished && max_cached > 0u64 && sent is .Ok(_) {
+    //
+    // Their same function applies a WFT returned on the completion (and a buffered query)
+    // BEFORE that check. Requesting the eviction here would make the next poll issue
+    // `RemoveFromCache` before the follow-up task is applied, and a query on that task
+    // would leave with the run. Hold the request until the follow-up is gone.
+    let defer_ending: bool = std.sync.Shared.with_mutex(state, { s => {
+        wf_run_has_queued_followup(s, run_id.clone())
+    } })
+    if workflow_finished && max_cached > 0u64 && sent is .Ok(_) && !defer_ending {
         let _ = wf_request_eviction(state, run_id.clone(), "Workflow completed", .WorkflowExecutionEnding, .None)
     }
     if sent is .Err(e) {
@@ -2761,6 +2773,35 @@ priv fn wf_issue_next_eviction(
         oi += 1u64
     }
     .None
+}
+
+/// True when a follow-up task for `run_id` is already queued: a WFT the completion response
+/// carried, a query the streaming mock buffered, or a task held for this run. Their
+/// `process_post_activation` applies those before the ending-eviction check. The next poll
+/// must see the query (or the partial task) before `RemoveFromCache`.
+priv fn wf_run_has_queued_followup(s: view WorkflowsState, run_id: str) -> bool {
+    let i: u64 = 0
+    while i < s.completion_wfts.len() {
+        if s.completion_wfts[i].work.execution.run_id == run_id {
+            return true
+        }
+        i += 1
+    }
+    i = 0
+    while i < s.query_inbox.len() {
+        let rid: str = match s.query_inbox[i].workflow_execution {
+            .Some(e) => e.run_id.clone(),
+            .None => "",
+        }
+        if rid == run_id {
+            return true
+        }
+        i += 1
+    }
+    match s.buffered.lookup(run_id) {
+        .Some(_) => true,
+        .None => false,
+    }
 }
 
 /// One candidate of the issuance loop: their `update_to_acts`'s None branch — the run has no

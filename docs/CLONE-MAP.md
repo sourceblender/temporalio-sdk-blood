@@ -5154,6 +5154,25 @@ query-alongside seam and against a repeat-count:
 Not landed. The missing piece is a poll loop that keeps pulling while an activation is
 outstanding — their stream, not a script row.
 
+## Gap sprint 5 — query before ending eviction (2027-01-01, `feat/gap-fixes-5`)
+
+A finished run at a nonzero cache used to request `WorkflowExecutionEnding` in the same
+completion that queued a follow-up WFT. The next poll issued `RemoveFromCache` before
+applying that task, so a query the server returned on the completion left with the run.
+Their `process_post_activation` applies `wft_from_complete` (and a buffered query) before
+the ending-eviction check; `_check_more_activations` then emits `ReadyForQueries`.
+
+The port now holds the ending-eviction request while a completion-returned task, a
+query-inbox task, or a buffered task for that run is queued (`wf_run_has_queued_followup`).
+A heartbeat autocomplete also holds when queries are still unanswered, so that report
+cannot consume the task token first.
+
+- 2027-01-01 — **The follow-up is applied on the next poll, not inside the completion.**
+  Their stream applies it before returning. The pull harness pops `completion_wfts` at
+  the top of the next activation, after pending activations and before a new poll. The
+  observable is the same: the query activation ships, then the held completion, and only
+  then may the ending eviction issue.
+
 ## Mock streaming — paged history client (2027-01-01, dissolved)
 
 `failed_tasks_from_every_history_page_are_named` was listed as blocked on a paged mock
