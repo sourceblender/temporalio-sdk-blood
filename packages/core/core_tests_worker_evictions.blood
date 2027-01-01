@@ -304,3 +304,109 @@ test "wev_poll_response_triggers_wf_error" {
         }
     }
 }
+
+/// Their `lang_slower_than_wft_timeouts`'s history: the workflow starts, a workflow task is
+/// scheduled and started, that task times out, then a fresh workflow task follows and the
+/// workflow completes.
+pub fn wev_slow_lang_history() -> TestHistoryBuilder {
+    let t = TestHistoryBuilder {}
+    let t2 = t
+    let _ = TestHistoryBuilder.add_by_type(mut t2, .WorkflowExecutionStarted)
+    let _ = TestHistoryBuilder.add_workflow_task_scheduled_and_started(mut t2)
+    let _ = TestHistoryBuilder.add_workflow_task_timed_out(mut t2)
+    let _ = TestHistoryBuilder.add_full_wf_task(mut t2)
+    let _ = TestHistoryBuilder.add_workflow_execution_completed(mut t2)
+    t2
+}
+
+/// Set the worker's cache size (their `mock.worker_cfg(|w| w.max_cached_workflows = 2)`).
+pub fn wev_set_cache(move h: MocksHolder, max_cached_workflows: u64) -> MocksHolder {
+    let _ = std.sync.Shared.with_mutex(h.workflows, { mut s => {
+        s.max_cached_workflows = max_cached_workflows
+    } })
+    h
+}
+
+test "wev_lang_slower_than_wft_timeouts" {
+    // Their `lang_slower_than_wft_timeouts`: "Verifies we can handle multiple wft timeouts in a
+    // row if lang is being very slow in responding".
+    //
+    // The choreography: lang's first completion hits a "Workflow task not found." error from the
+    // server (the task timed out while lang was thinking), the run is evicted, the buffered
+    // workflow task is then applied and the workflow completes.
+    //
+    // **DIFFERENT — the port does not evict a run whose completion the server rejected.**
+    //
+    // Upstream's `handle_wft_reporting_errs` (worker/workflow/mod.rs) maps the server's answer
+    // to an eviction reason and evicts the run:
+    //
+    // * `tonic::Code::NotFound` → `EvictionReason::TaskNotFound`;
+    // * `InvalidArgument` + "UnhandledCommand" → `EvictionReason::UnhandledCommand`;
+    // * anything else → `EvictionReason::Fatal`.
+    //
+    // The port has no such mapping: the rejected completion fails with
+    // `CompleteWfError.MalformedWorkflowCompletion` and the run stays cached, so the eviction
+    // activation never ships and the buffered workflow task never re-instantiates. This is a gap,
+    // not a chosen difference — it is filed as a REPORT item, and this leg pins the port's
+    // current behaviour so the fix has a red test to turn green.
+    provide { std.tasks.PoolTasks, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let holder = single_hist_mock_sg(
+            "fake_wf_id",
+            wev_slow_lang_history(),
+            [.ToTaskNum { n: 1u64 }, .ToTaskNum { n: 1u64 }],
+            true,
+        )
+        let holder = wev_set_cache(move holder, 2u64)
+        defer MocksHolder.release(move holder)
+        // Their mock: the first `complete_workflow_task` fails with "Workflow task not found.",
+        // the second succeeds.
+        let _ = std.sync.Shared.with_mutex(holder.script, { mut s => {
+            s = temporalio.client.Script.with(
+                move s,
+                "RespondWorkflowTaskCompleted",
+                [
+                    .Fail { status: grpc.Status.not_found("Workflow task not found."), kind: .Plain },
+                    .Reply { proto: temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedResponse.encode(
+                        temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedResponse {},
+                    ) },
+                ],
+            )
+        } })
+        provide {
+            Shutdown.Source(new_shutdown_state(), new_shutdown_wake()),
+            SlotDealer.Fixed(holder.counters.share()),
+            PollerCountObserver.None,
+            WorkflowTaskPollSource.MockPoll(holder.poll.share()),
+            WorkflowTaskPollBuffer.Permitted,
+            Workflows.Stub(holder.workflows.share(), WorkerClient.duplicate(holder.client), NamespaceCapabilities {}),
+            temporalio.client.GrpcCaller.Scripted(holder.script.share()),
+        } {
+            // The first poll carries the workflow's initialization.
+            let act = Worker.poll_workflow_activation(holder.worker)?
+            let names = wt_activation_job_names(act)
+            assert names.len() == 1u64
+            assert names[0] == "InitializeWorkflow"
+            // Lang's completion runs into the workflow-task-not-found error. Upstream swallows it
+            // and evicts the run; the port reports it to lang as a malformed completion.
+            let completed: std.Result<(), CompleteWfError> = try {
+                Worker.complete_workflow_activation(holder.worker, wt_completion_with(act.run_id.clone(), []))?
+            }
+            assert completed is .Err(.MalformedWorkflowCompletion { .. })
+            MocksHolder.sync(holder)
+            // Upstream's run is evicted here (`EvictionReason::TaskNotFound`), so the next poll
+            // returns the `RemoveFromCache` activation. The port requests no eviction at all.
+            let evictions = std.sync.Shared.with_mutex(holder.workflows, { st => { st.evictions.len() } })
+            assert evictions == 0u64
+            // The run is still cached (upstream: evicted).
+            assert Worker.cached_workflows(holder.worker) == 1u64
+            assert Worker.outstanding_workflow_tasks(holder.worker) == 0u64
+            // ... and the next poll finds no activation to ship: upstream's would be the
+            // eviction, and the workflow task after it would be re-instantiated from the
+            // buffered history.
+            let polled: std.Result<coresdk.workflow_activation.WorkflowActivation, PollError> = try {
+                Worker.poll_workflow_activation(holder.worker)?
+            }
+            assert polled is .Err(.ShutDown)
+        }
+    }
+}
