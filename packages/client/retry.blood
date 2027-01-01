@@ -192,7 +192,8 @@ priv enum RetryDecision {
     /// Wait `delay` and send it again.
     WaitRetry { delay: std.time.Duration },
     /// Return `status` to the caller. The two flags mirror the metadata their handler inserts.
-    ForwardError { status: grpc.Status, short_circuited: bool, message_too_large: bool },
+    /// `kind` is the source-chain stand-in their forwarded `tonic::Status` still carries.
+    ForwardError { status: grpc.Status, kind: CallFailureKind, short_circuited: bool, message_too_large: bool },
 }
 
 /// A uniform draw in `[0, 1)`.
@@ -341,18 +342,18 @@ priv fn RetryHandler.handle(mut h: RetryHandler, current_attempt: u64, move e: C
 
     // 0 max retries means unlimited retries
     if h.max_retries > 0u64 && attempt >= h.max_retries {
-        return .ForwardError { status: status, short_circuited: false, message_too_large: false }
+        return .ForwardError { status: status, kind: kind, short_circuited: false, message_too_large: false }
     }
 
     if h.retry_short_circuit is .Some(sc) {
         if (sc.predicate)(status) {
-            return .ForwardError { status: status, short_circuited: true, message_too_large: false }
+            return .ForwardError { status: status, kind: kind, short_circuited: true, message_too_large: false }
         }
     }
 
     // Short circuit if message is too large - this is not retryable
     if status.code is .ResourceExhausted && is_message_too_large(status) {
-        return .ForwardError { status: status, short_circuited: false, message_too_large: true }
+        return .ForwardError { status: status, kind: kind, short_circuited: false, message_too_large: true }
     }
 
     // Task polls are OK with being cancelled or running into the timeout because there's
@@ -369,7 +370,7 @@ priv fn RetryHandler.handle(mut h: RetryHandler, current_attempt: u64, move e: C
         let next: std.Option<std.time.Duration> = JitteredBackoff.next_backoff(mut h.backoff)
         if next is .None {
             // `None` is returned when we've ran out of time
-            return .ForwardError { status: status, short_circuited: false, message_too_large: false }
+            return .ForwardError { status: status, kind: kind, short_circuited: false, message_too_large: false }
         }
         let backoff: std.time.Duration = next ?? std.time.nanos(0u64)
         if status.code is .ResourceExhausted {
@@ -394,7 +395,7 @@ priv fn RetryHandler.handle(mut h: RetryHandler, current_attempt: u64, move e: C
         }
     }
 
-    .ForwardError { status: status, short_circuited: false, message_too_large: false }
+    .ForwardError { status: status, kind: kind, short_circuited: false, message_too_large: false }
 }
 
 /// Select the per-call deadline.
@@ -472,10 +473,12 @@ pub fn call_bytes(
                     // Send it again without backing off and without spending the retry budget.
                     .Repeat => (),
                     .WaitRetry { delay } => std.time.sleep(delay),
-                    .ForwardError { status, short_circuited, message_too_large } => {
+                    .ForwardError { status, kind, short_circuited, message_too_large } => {
+                        // Their `RetryPolicy::ForwardError(e)` returns the original status, whose
+                        // source chain still answers `is_transport_cancelled` / `is_unsent_request`.
                         fail CallFailure {
                             status: status,
-                            kind: .Plain,
+                            kind: kind,
                             short_circuited: short_circuited,
                             message_too_large: message_too_large,
                         }

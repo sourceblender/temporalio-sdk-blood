@@ -123,21 +123,45 @@ pub fn PayloadConverter.from_payloads<T: std.Json>(
 ///
 /// Reduction (docs/CLONE-MAP.md): upstream's `PayloadCodec` is a trait implemented by
 /// `DefaultPayloadCodec` (a no-op) and by user codecs that encrypt or compress. Blood has no
-/// trait objects, so this is a value type whose only codec is the identity one; custom codecs are
-/// deferred with the trait-object story.
+/// trait objects, so this is a value type. `fail_encode` is the value-type stand-in for a user
+/// codec whose `encode` returns `Err` — `DataConverter` is `Copy`, so the error string cannot
+/// ride on the codec; `try_encode` reports `CODEC_ENCODE_ERROR`.
 @derive(Copy)
 pub struct PayloadCodec {
     /// Whether this codec is the identity one (upstream's `DefaultPayloadCodec`).
     pub is_identity: bool,
+    /// When set, `try_encode` fails. Their `PayloadCodec::encode` returns `Result`.
+    pub fail_encode: bool = false,
 }
+
+/// The message a failing codec reports. Fixed because a `Copy` codec cannot hold a `str`.
+pub const CODEC_ENCODE_ERROR: str = "memo serialization failure"
 
 /// A no-op codec that passes payloads through unchanged (their `DefaultPayloadCodec`).
 pub fn PayloadCodec.default() -> PayloadCodec {
     PayloadCodec { is_identity: true }
 }
 
+/// A codec whose encode fails (their user `PayloadCodec` that returns `Err`).
+pub fn PayloadCodec.failing() -> PayloadCodec {
+    PayloadCodec { is_identity: false, fail_encode: true }
+}
+
 /// Encode payloads before they are sent to the server (their `PayloadCodec::encode`).
+///
+/// Does not fail. Callers that must surface a codec rejection use `try_encode`.
 pub fn PayloadCodec.encode(pc: PayloadCodec, move payloads: std.Vec<temporal.api.common.v1.Payload>) -> std.Vec<temporal.api.common.v1.Payload> {
+    payloads
+}
+
+/// Their `PayloadCodec::encode`, including the `Err` a non-identity codec can return.
+pub fn PayloadCodec.try_encode(
+    pc: PayloadCodec,
+    move payloads: std.Vec<temporal.api.common.v1.Payload>,
+) -> std.Vec<temporal.api.common.v1.Payload> fails { PayloadConversionError } {
+    if pc.fail_encode {
+        fail .EncodingError { message: CODEC_ENCODE_ERROR }
+    }
     payloads
 }
 
@@ -227,7 +251,7 @@ pub fn DataConverter.codec(dc: DataConverter) -> PayloadCodec {
 /// Upstream takes the first payload of the codec's output and reports `WrongEncoding` when the
 /// codec produced none.
 pub fn DataConverter.to_payload<T: std.Json>(dc: DataConverter, value: T) -> temporal.api.common.v1.Payload fails { PayloadConversionError } {
-    let encoded: std.Vec<temporal.api.common.v1.Payload> = dc.codec.encode([dc.payload_converter.to_payload(value)])
+    let encoded: std.Vec<temporal.api.common.v1.Payload> = dc.codec.try_encode([dc.payload_converter.to_payload(value)])?
     if encoded.len() == 0 { fail .WrongEncoding }
     encoded[0].clone()
 }

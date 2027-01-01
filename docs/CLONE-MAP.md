@@ -2285,6 +2285,144 @@ its own section), `fanout_tasks`/interminable stream (GAP-7, `lots_of_workflows`
 shortcut (3 tests), LA+versioning legs (L0-h), the sticky queues (L0-c), the replay worker
 (L0-i), the worker tuner (L0-d), and the ~22 run-cache legs waiting on them (the table above).
 
+## M6 L0-i — the replay worker machinery (2027-01-01, `packages/core`)
+
+Shipped: the replay worker port (`replay/mod.rs` + `replay/history_info.rs` → the new
+`replay.blood`), the deferred `replay_only` `WorkerConfig` field threaded through
+`RunBasics`/`WorkflowMachines`/`WorkflowsState`, the post-activate hook, and the
+`force_new_wft` completion flag — the lane-0 item that unblocks the replay-flavored legs of
+Lanes 0/2. **8 replay legs ported by name** (12 rstest cases) into the new
+`replay_tests.blood`. `blood check` clean, `blood lint` 130 (baseline, 0 new), **497 offline
+tests pass** (489 + 8). Branch: `m6-l0i-replay-worker`.
+
+| file | their source |
+|---|---|
+| `packages/core/replay.blood` (new, 393) | `replay/mod.rs` — `HistoryForReplay` (+ the `From` constructors + `orig_run_id`), the `Historator` + its post-activate-hook behavior, `ReplayWorkerInput`, `init_replay_worker` (their `into_core_worker`'s overrides); `replay/history_info.rs` — the validation + poll-response construction (the `HistoryInfo` itself lives in `history_builder.blood`) |
+| `packages/core/worker.blood` | `WorkerConfig.replay_only` (the deferred field lands; the absent-fields list shrinks) |
+| `packages/core/machines.blood` | `RunBasics.replay_only` |
+| `packages/core/workflow_machines.blood` | `WorkflowMachines.replay_only` (copied in `wm_new`) + the `wm_apply_next_wft_from_history` LA gate (`replaying \|\| update_only_task \|\| replay_only`) + `la_new_local_activity`'s `replaying \|\| replay_only` (workflow_machines.rs:882-891's rule — both legs) |
+| `packages/core/workflows.blood` | `WorkflowsState.replay_only`/`replay_reports` + the `RunBasics` threading in `Workflows.Stub` + the `wf_replay_post_activate` hook fired at the completion's iterate point + `force_new_wft` on the normal report path (their `prepare_complete_resp`, managed_run.rs:853-908) |
+| `packages/core/replay_tests.blood` (new, 1568) | the 8 legs below + the `ReplayManager` driver (their `WorkflowManager`, managed_run.rs:1600-1752) + the `rd_*`/`rp_*` helpers |
+
+### Replay-worker mapping (their `replay/mod.rs` → ours)
+
+| theirs | ours |
+|---|---|
+| `ReplayWorkerInput { config, history_stream: I, client_override }` | same shape; the stream is the data (`Vec<HistoryForReplay>` — pull world); `client_override` is `DescribeNamespace` script steps |
+| `init_replay_worker` → `into_core_worker`'s overrides | `replay_worker_config` + `init_replay_worker` — `max_cached_workflows = 1`, `workflow_task_poller_behavior = SimpleMaximum(1)`, `task_types = workflow_only()`, `replay_only = true`; the result is a `ReplayWorkerHolder` (the `MocksHolder` shape for the replay worker) |
+| `Historator` (mpsc pair + `CancellationToken`) | `HistoratorState` + `HistoratorPoll { Delivered, Blocked, Exhausted }` — the await is a `Blocked` poll, the shutdown a dead poll source (`.None` → `PollError.ShutDown`) |
+| `WorkflowTaskPollSource`'s replay closure (`expect_poll_workflow_task`) | `WorkflowTaskPollSource.Replay` — syncs the hook's `replay_reports` + the fail RPCs' tokens (`sync_fail_reports`) into the historator, then delivers |
+| the post-activate hook (`Worker.set_post_activate_hook`'s `Arc` callback) | `WorkflowsState.replay_only` + `replay_reports`; `wf_replay_post_activate` fires at their point — after the machines iterated and the next WFT sequence applied (`finish_activation_completion` reads `completion_outcome.replaying` = `self.replaying` at `prepare_for_wft_response`) — "Always evict workflows after replay" (`LangRequested`) + the token report |
+| `expect_fail_workflow_task`'s `hist_allow_tx.send` | `sync_fail_reports` — the script's `RespondWorkflowTaskFailed` request tokens feed the historator (a history that fails while replaying never completes an activation after replay) |
+| their `WorkflowManager` test driver | `ReplayManager` + the `rd_*` helpers; their closures (`respond`, the replay responder) become the `RdReplayMode` enum — Blood cannot store a capturing closure |
+
+### Divergences
+
+- 2027-01-01 — **the history stream is a `Vec`, not a `Stream`**: Blood's harness is
+  pull-driven, so the stream is the data. `HistoryFeeder`/`HistoryFeederStream` (their mpsc
+  pair, the lang SDK's feed side) defer to the lang lane with the `WorkflowReplayer` that
+  feeds them (Lane 7).
+- 2027-01-01 — **the worker auto-shutdown is a dead poll source**: their `Historator` cancels a
+  `CancellationToken` when the histories run out and the poll loop ends; here the exhausted
+  historator makes `WorkflowTaskPollSource.Replay.poll` return `.None`, which `Workflows.Stub`
+  turns into `PollError.ShutDown` — the same observable the `MockPoll` source's exhaustion
+  produces.
+- 2027-01-01 — **the historator's wait becomes a `Blocked` poll**: their `next_poll_response`
+  awaits the last delivery's report; the pull harness has nothing to await, so a poll before
+  the report returns nothing. The unit test (`delivers_a_history_only_after_the_one_before_
+  reports_back`) pins the `Blocked` state directly.
+- 2027-01-01 — **the task token is a deterministic counter** (`replay-token-N`), not their
+  `random()` 16 bytes — the role is uniqueness per delivery, so the reports tell histories
+  apart.
+- 2027-01-01 — **`client_override` is `DescribeNamespace` steps**, not a whole mock client:
+  the holder's call layer is the `Script`, and a `Script` picks the LAST entry per RPC name —
+  so the override is installed after the fallback (their mockall picks the FIRST; the
+  construction order inverts, the precedence is the same).
+- 2027-01-01 — **the post-activate hook is a `WorkflowsState` flag, not a closure on the
+  worker**: their `Worker.set_post_activate_hook` stores an `Arc` callback; Blood's
+  `Workflows.Stub` drives completions, so the hook's two effects (request the eviction of a
+  finished replay, report the completion's task token) ride `WorkflowsState.replay_only` +
+  `replay_reports`. Their hook fires on EVERY completion including the eviction activations;
+  ours skips the eviction-completion exit — harmless: duplicate same-token reports are
+  absorbed by the historator's gate.
+- 2027-01-01 — **the hook's lang-`Failed` and query-only exits report via the RPC instead**:
+  there the fail/query RPC's token carries the report (`sync_fail_reports` reads the script's
+  `RespondWorkflowTaskFailed`). A legacy-query-only exit reports via the query RPC — a
+  divergence from the M5b-2b hook placement: legacy-only + `replay_only` would leave the
+  historator Blocked; untested by the ported legs.
+- 2027-01-01 — **`skip_client_worker_set_check` is not ported** (a deferred `WorkerConfig`
+  field); the replay worker's `into_core_worker` sets everything else.
+- 2027-01-01 — **`force_new_wft` on the normal report path**: their `prepare_complete_resp`
+  computes `due_to_heartbeat_timeout || (can_report_eviction && outstanding_las)`; the port's
+  normal path reduces it to `outstanding_las && has_query_responses` — the LA gate in
+  `should_respond` holds every non-query report until the LA resolves, so a reported
+  completion with an outstanding LA is always a query-responses escape-hatch report (their
+  managed_run.rs:886-908 passes `due_to_heartbeat_timeout = true` exactly there). The
+  eviction path keeps the full rule (`wf_eviction_report_buffered`). Exposed by
+  `local_activity_queued_before_eviction_runs_only_for_rebuilt_run`.
+- 2027-01-01 — **(test) `job_names`'s panic arm is `""`** — their matcher is exhaustive over
+  the job set; the ported legs never see another variant.
+- 2027-01-01 — **(test) `replay_matches_live_activations` compares job names + resolution
+  identity**, not full proto equality — the proto structs carry no `Eq`; the names + the
+  seq/is_local/result-status of each `ResolveActivity` pin the same observable.
+- 2027-01-01 — **(test) the LA-eviction leg's `drain_pollers_and_shutdown` is skipped** — the
+  harness's synchronous completions leave nothing to drain, and the replay worker phase ends
+  on its own (`PollError.ShutDown` from the exhausted historator).
+- 2027-01-01 — **(test) the mock-harness legs rebuild the history builder per response** —
+  our `Script`/`MockPollCfg` consume their builder by value (theirs borrow); a `.Raw` batch
+  ignores the stored builder entirely, so the second `from_resp_batches` call carries an empty
+  one.
+
+Re-verification (scope item 4): the M4c `is_replaying` entry above ("The second activation's
+`is_replaying` is `false`, by their own rule") is NOT stale — their `workflow_machines.rs:882-891`
+rule (the replaying gate ends on the sequence's first non-command event) matches ours, and the
+two `replay_flag.rs` legs ported below pin the same behavior end to end.
+
+### Parity — the 8 ported legs (their name → ours; all by name)
+
+| # | their test | ours (`replay_tests.blood`) | cases |
+|---|---|---|---|
+| 1 | `delivers_a_history_only_after_the_one_before_reports_back` (`replay/mod.rs`) | same name | — |
+| 2 | `client_override_describe_namespace_precedes_fallback` (`replay/mod.rs`) | same name — the port's override response carries a name (theirs is `Default`), pinning the precedence the ported script order gives | — |
+| 3 | `a_replay_worker_starts_no_local_activity_after_the_last_completed_task` | same name | — |
+| 4 | `local_activity_timeout_failure_matches_on_replay` | same name | — |
+| 5 | `replay_matches_live_activations` | same name | 6/6 |
+| 6 | `replay_flag_correct_with_query` (`replay_flag.rs`) | same name | — |
+| 7 | `replay_flag_correct_signal_before_query_ending_on_wft_completed` | same name | — |
+| 8 | `local_activity_queued_before_eviction_runs_only_for_rebuilt_run` (`local_activity_eviction.rs`) | same name | 2/2 (`evicted_before_polled`, `kept_in_cache`) |
+
+### Deferred (blocked)
+
+| their leg | blocked on |
+|---|---|
+| `histories_without_activation_indices_replay_unchanged` + `..._continue_and_replay` (the two gold tests) | `TestHistoryBuilder::from_history` (the JSON fixture), a length-delimited `History` reader, and the first file-reading test in the tree (a cwd-relative `include_str!` analogue) |
+| `local_activity_fanout_replay` | rides the gold-fixture family; the `RdFanoutWorkflow` driver + the `.Fanout` responder mode are pre-staged in `replay_tests.blood` for it |
+| `rejected_update_with_deferred_la_result` | the `add_update_request` protocol-message helper on the poll response + the `Rejected` `UpdateResponse` path (the `DoUpdate`/`run_validator` + held-resolution machinery is ported) |
+| `chunking_mode_is_chosen_only_on_first_completion` | the chunked history delivery — `HistoryFeeder`/`HistoryFeederStream` (Lane 7) |
+| `unchunked_local_activity_heartbeats_do_not_activate_lang` | the LA heartbeat timeout (`StartHeartbeatTimeout` — deferred since L0-b) + the Fanout driver |
+| `unchunked_held_la_resolutions_preserve_separate_activations` | the marker's `activation_index` (the builder's mutator closure was replaced by `complete_time`; `activation_index` is `.None`) |
+| `cancel_does_not_pull_resolution_from_later_activation` | the marker's `activation_index` + the Fanout driver |
+| `each_local_activity_marker_records_its_position` | the marker's `activation_index` + the closure responders |
+| `HistoryFeeder`/`HistoryFeederStream` | Lane 7 — the lang-side feed with the `WorkflowReplayer` |
+
+### The L0-c conflict shape (merge note)
+
+L0-c (sticky queues) edits the same three production files uncommitted in its side worktree:
+WorkflowsState fields appended after `fail_workflow_on_nondeterminism`, the head of
+`next_workflow_activation`, and `wf_activation_completed`. This branch's additions are
+disjoint from all three: the state fields sit after the `max_cached_workflows` block
+(~:171-181, their anchor is ~:220), the hook fires mid-`wf_activation_completed`
+(after the iterate + LA drain, ~:1417-1430) with its helper ~:1919-1943, and the
+`force_new_wft` computation sits just before the report construction (~:1611-1621 +
+:1671). Expect a clean auto-merge; the review points are the `WorkflowsState` field block
+and `wf_activation_completed`'s head if L0-c rebase moved them.
+
+Lane impact: the L0-b deferred table's
+`local_activity_queued_before_eviction_runs_only_for_rebuilt_run` (blocked on "the replay
+worker (L0-i)") now ships; the remaining replay-flavored legs (the gold/fanout/chunking
+family above) ride Lane 7's `WorkflowReplayer` + the marker-builder `activation_index`
+extension. The worker-lane legs that wanted L0-i (`replay_flag.rs` ×2, the eviction leg)
+are done.
 ## M6 Lane 4 — activity heartbeat core_tests (2027-01-01, `packages/core`)
 
 Shipped: **10** `core_tests/activity_tasks.rs` legs, by name, offline. The six heartbeat
@@ -2646,3 +2784,88 @@ lane adds test files only.
 | the seven `nexus/tests.rs` tests | the `#[nexus_rpc::service]` macro + the Nexus client + the interceptor chain — unchanged from Lane 5's ledger |
 | the `start_workflow_execution` slot-reservation leg + the eager-task dispatch leg (grpc.rs) | the client-side worker registry — reported as a production gap above |
 
+## Gap fixes — call_bytes keeps CallFailureKind (2027-01-01, `feat/gap-fixes`)
+
+- 2027-01-01 — **`call_bytes` forwards the incoming `CallFailure.kind`.** Their
+  `RetryPolicy::ForwardError(e)` returns the original `tonic::Status`, so the source chain still
+  answers `is_transport_cancelled` / `is_unsent_request` after the budget runs out. The port had
+  rebuilt the failure with `kind: .Plain`. `RetryDecision.ForwardError` now carries `kind`, and
+  `call_bytes` fails with that kind. The two Lane 5 rows that were `different` only because the
+  kind was dropped are now **matched**:
+  `received_request_not_sent_again_when_retries_disabled` and
+  `unsent_request_retried_when_retries_disabled` (ported as
+  `the unsent request is re-sent but the received one is not`). The kind itself is pinned by
+  `gap_fixes_tests.blood::forwarded_transport_failure_keeps_its_kind` and
+  `forwarded_unsent_failure_keeps_its_kind` (Lane 5b owns the existing `*_tests.blood` files).
+
+## Gap fixes — start_workflow surfaces a codec rejection (2027-01-01, `feat/gap-fixes`)
+
+- 2027-01-01 — **`WorkflowStartError.PayloadConversion` is reachable from `start_workflow`.** Their
+  `encoded_memo` serializes memo values and then runs `encode_payloads` through the codec; a
+  failure is `PayloadConversion` and the request is not sent. This port's `MemoField.value` is
+  already a payload, so the producer is the codec pass: `encode_memo` now calls
+  `PayloadCodec.try_encode`, and `DataConverter.to_payload` does too (static summary / details).
+  A user codec is still not a trait object (`DataConverter` is `Copy`); `PayloadCodec.failing`
+  is the value that makes `encode` return `Err`, reporting the fixed `CODEC_ENCODE_ERROR`
+  (`"memo serialization failure"`). Pinned by
+  `gap_fixes_tests.blood::gf_start_workflow_reports_memo_serialization_errors` (the Lane 5 name
+  is already taken by the weaker port in `client_lib_tests.blood`, which this session does not
+  edit). Status: **matched** for the failure path; the pre-encoded memo field remains the
+  standing reduction.
+
+## Gap fixes — empty activity poll releases its slot (2027-01-01, `feat/gap-fixes`)
+
+- 2027-01-01 — **An empty activity poll drops its permit.** Their `TaskPollerStream` `continue`s
+  on a long-poll timeout and the `permit` goes out of scope (`Drop`). Blood has no `Drop`, and
+  `ActPollStream.poll_once` continued without `OwnedMeteredSemPermit.release`, so each timeout
+  held a slot. A worker whose outstanding cap was ≤ the number of consecutive timeouts blocked
+  the retry. The release is now explicit on that arm (the shutdown arm already released).
+  `activity_poll_timeout_retries` runs at a cap of 1 and is **matched** — the four-slot workaround
+  is gone.
+
+## Gap fixes — untracked activity complete returns Ok (2027-01-01, `feat/gap-fixes`)
+
+- 2027-01-01 — **Completing an untracked activity returns `Ok`.** Their `WorkerActivityTasks::complete`
+  warns and returns when the token is not in the outstanding map; the public
+  `complete_activity_task` then returns `Ok(())` and the mock expects zero completion RPCs. The
+  port failed `MalformedActivityCompletion`. It now increments `unknown_completions` and returns.
+  `activity_not_found_returns_ok` is **matched**. `activity_manager_ignores_a_completion_for_an_untracked_token`
+  asserted the old error; it now asserts `Ok` and the counter.
+
+## Gap fixes — task-queue activity rate reaches the poll (2027-01-01, `feat/gap-fixes`)
+
+- 2027-01-01 — **`max_task_queue_activities_per_second` is copied onto the activity poll.** Their
+  `LongPollBuffer::new_activity_task` sets `ActivityTaskOptions.max_tps` from
+  `config.max_task_queue_activities_per_second`, and the client encodes it as
+  `task_queue_metadata.max_tasks_per_second`. The port's client already encoded
+  `PollActivityOptions.max_tasks_per_sec`, but `sdk` worker start built
+  `PollSourceConfig.new(task_queue)` and dropped the rate. `activity_poll_config` is that copy;
+  `Worker.run_for` uses it. `max_tq_acts_set_passed_to_poll_properly` is **matched** (rate 9.28
+  on the decoded poll request).
+
+## Gap fixes — unset activity success payload is rejected (2027-01-01, `feat/gap-fixes`)
+
+- 2027-01-01 — **A successful completion with an unset result is not sent.** Their
+  `validate_activity_completion` rejects `Completed { result: None }` as
+  `MalformedActivityCompletion` ("Activity completions must contain a `result` payload (which may
+  be empty)") before any RPC. The port forwarded `None` as an empty `Payloads`.
+  `reject_unset_activity_result` runs at the start of `ActivityTaskManager.complete`, before the
+  outstanding-map removal, so a rejection keeps the slot. `cant_complete_activity_with_unset_result_payload`
+  is **matched**. Their check also covers local activities (it sits on `Worker::complete_activity_task`
+  before the local/remote split); this port's local-activity completions still accept an unset
+  result, because the stamp tests complete local activities with `Success {}` and that path does
+  not send a result RPC.
+### M6 L0-i gate fix — config validation moved to the build boundary (2027-01-01)
+
+- 2027-01-01 — **`Worker.validate` no longer runs `WorkerConfig.validate`.** Their
+  `Worker::validate` (worker/mod.rs:668) is async-only (describe namespace + payload limits +
+  eager pollers); the config rules live in `WorkerConfigBuilder::build` (worker/mod.rs:354, the
+  SimpleMaximum>=2 rule at :406). Our port had folded the build rules into `validate`, which the
+  sticky lane's new SimpleMaximum rule made fatal for the REPLAY worker: their
+  `replay/mod.rs:79-80` sets `max_cached_workflows = 1` + `SimpleMaximum(1)` AFTER build, and
+  `Worker::new` (pub(crate), :633) validates nothing. Caught by the L0-i merge gate
+  (`client_override_describe_namespace_precedes_fallback` — InvalidConfig on the replay path).
+- 2027-01-01 — **core `WorkerValidationError` drops the `InvalidConfig` variant** (theirs has
+  only `NamespaceDescribeError`, worker/mod.rs:1807). The lang boundary gains
+  `WorkerCreateError.InvalidConfig` — their build error is an anyhow string; typing it is our
+  divergence, at the same lifecycle point (create, not run).

@@ -670,10 +670,9 @@ test "activity_poll_timeout_retries" {
     // Their `activity_poll_timeout_retries`: two empty long-poll timeouts, then a real task.
     // `ActPollStream` skips empty responses, so one lang poll returns the third response.
     provide { std.tasks.PoolTasks, std.sys.Clock.Test, std.sys.Random.Fixed } {
-        // Two empty replies each keep a slot (their permit drops; ours does not — see the
-        // clone-map gap). Their default outstanding cap is far above two, so three slots let
-        // the third poll return the real task, which is the assertion.
-        let counters = std.sync.Shared.new_mutex(dealer_counters(2u64, 4u64))
+        // Their permit drops on an empty poll, so one activity slot is enough for the two
+        // timeouts and the real task. A leak would park the third acquire forever.
+        let counters = std.sync.Shared.new_mutex(dealer_counters(2u64, 1u64))
         defer std.sync.Shared.release_mutex(move counters)
         let hello = std.bytes.of_str("hello!")
         let manual = std.sync.Shared.new_mutex(ManualPoller {
@@ -825,5 +824,149 @@ test "activity_rpcs_carry_resource_id" {
             }
         }
         arm += 1
+    }
+}
+
+test "activity_not_found_returns_ok" {
+    // Their `activity_not_found_returns_ok`: completing a token this worker never polled returns
+    // Ok and does not call the server. The mock expects `complete_activity_task` zero times.
+    provide { std.tasks.PoolTasks, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let counters = std.sync.Shared.new_mutex(dealer_counters(2u64, 2u64))
+        defer std.sync.Shared.release_mutex(move counters)
+        let manual = std.sync.Shared.new_mutex(ManualPoller { steps: [.Dead {}] })
+        defer std.sync.Shared.release_mutex(move manual)
+        let activities = new_activity_task_manager_state()
+        defer std.sync.Shared.release_mutex(move activities)
+        let stream = new_activity_task_poller()
+        let client = hb_client()
+        let script = std.sync.Shared.new_mutex(temporalio.client.Script.empty())
+        defer std.sync.Shared.release_mutex(move script)
+        provide {
+            Shutdown.Source(new_shutdown_state(), new_shutdown_wake()),
+            SlotDealer.Fixed(counters.share()),
+            PollerCountObserver.None,
+            ActivityTaskPollSource.Manual(manual.share()),
+            ActivityTaskPollBuffer.Permitted,
+            ActivityTaskManager.Live(activities.share(), stream, client),
+            temporalio.client.GrpcCaller.Scripted(script.share()),
+        } {
+            ActivityTaskManager.complete(
+                temporalio.common.TaskToken.new([1u8]),
+                .Completed(coresdk.activity_result.Success {
+                    result: .Some(temporal.api.common.v1.Payload { data: [1u8] }),
+                }),
+            )?
+            assert ActivityTaskManager.tasks_completed() == 0u64
+        }
+        assert std.sync.Shared.with_mutex(script, { s => { temporalio.client.Script.requests(s).len() } }) == 0u64
+        assert std.sync.Shared.with_mutex(activities, { s => { s.unknown_completions } }) == 1u64
+    }
+}
+
+test "max_tq_acts_set_passed_to_poll_properly" {
+    // Their `max_tq_acts_set_passed_to_poll_properly`: worker config's
+    // `max_task_queue_activities_per_second` is `PollActivityOptions.max_tasks_per_sec` on the
+    // poll, which the client encodes as `task_queue_metadata.max_tasks_per_second`.
+    provide { std.tasks.PoolTasks, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let rate: f64 = 9.28
+        let config = WorkerConfig.new("default", "test-tq")
+        config.max_task_queue_activities_per_second = .Some(rate)
+        config.activity_task_poller_behavior = .Some(.SimpleMaximum { maximum: 1u64 })
+        WorkerConfig.validate(config)?
+        let poll_config = activity_poll_config(config)
+
+        let reply = temporal.api.workflowservice.v1.PollActivityTaskQueueResponse.encode(
+            temporal.api.workflowservice.v1.PollActivityTaskQueueResponse { task_token: [1u8] },
+        )
+        let script = std.sync.Shared.new_mutex(
+            temporalio.client.Script.empty().with("PollActivityTaskQueue", [.Reply { proto: reply }]),
+        )
+        defer std.sync.Shared.release_mutex(move script)
+        let scaler = std.sync.Shared.new_mutex(new_poll_scaler_state(.SimpleMaximum { maximum: 1u64 }, false))
+        defer std.sync.Shared.release_mutex(move scaler)
+
+        provide {
+            Shutdown.Source(new_shutdown_state(), new_shutdown_wake()),
+            PollerCountObserver.None,
+            PollScaler.Fixed(scaler.share()),
+            temporalio.client.GrpcCaller.Scripted(script.share()),
+            ActivityTaskPollSource.Network(hb_client(), poll_config),
+        } {
+            let out = ActivityTaskPollSource.poll()
+            assert out is .Some(.Ok(_))
+        }
+        let requests = std.sync.Shared.with_mutex(script, { s => { temporalio.client.Script.requests(s) } })
+        assert requests.len() == 1u64
+        let decoded: std.Result<temporal.api.workflowservice.v1.PollActivityTaskQueueRequest, proto.Error> = try {
+            temporal.api.workflowservice.v1.PollActivityTaskQueueRequest.decode(
+                requests[0].proto.view_of(),
+                proto.Options.standard(),
+            )?
+        }
+        if decoded is .Ok(req) {
+            if req.task_queue_metadata is .Some(meta) {
+                if meta.max_tasks_per_second is .Some(tps) {
+                    assert tps.value == rate
+                } else {
+                    assert false
+                }
+            } else {
+                assert false
+            }
+        } else {
+            assert false
+        }
+    }
+}
+
+test "cant_complete_activity_with_unset_result_payload" {
+    // Their `cant_complete_activity_with_unset_result_payload`: a success whose `result` is unset
+    // is `MalformedActivityCompletion` and no completion RPC is sent. An empty payload would be
+    // fine; `None` is not.
+    provide { std.tasks.PoolTasks, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let counters = std.sync.Shared.new_mutex(dealer_counters(2u64, 2u64))
+        defer std.sync.Shared.release_mutex(move counters)
+        let manual = std.sync.Shared.new_mutex(ManualPoller {
+            steps: [
+                .Ok { resp: .Activity(act_response([1u8], "act1", .None, .None)) },
+                .Dead {},
+            ],
+        })
+        defer std.sync.Shared.release_mutex(move manual)
+        let activities = new_activity_task_manager_state()
+        defer std.sync.Shared.release_mutex(move activities)
+        let stream = new_activity_task_poller()
+        let client = hb_client()
+        let script = std.sync.Shared.new_mutex(temporalio.client.Script.empty())
+        defer std.sync.Shared.release_mutex(move script)
+        provide {
+            Shutdown.Source(new_shutdown_state(), new_shutdown_wake()),
+            SlotDealer.Fixed(counters.share()),
+            PollerCountObserver.None,
+            ActivityTaskPollSource.Manual(manual.share()),
+            ActivityTaskPollBuffer.Permitted,
+            ActivityTaskManager.Live(activities.share(), stream, client),
+            temporalio.client.GrpcCaller.Scripted(script.share()),
+        } {
+            let task = ActivityTaskManager.poll()?
+            let out: std.Result<(), CompleteActivityError> = try {
+                ActivityTaskManager.complete(
+                    at_token(task),
+                    .Completed(coresdk.activity_result.Success { result: .None }),
+                )?
+            }
+            if out is .Err(e) {
+                if e is .MalformedActivityCompletion { reason } {
+                    assert reason.contains("result")
+                } else {
+                    assert false
+                }
+            } else {
+                assert false
+            }
+            // Rejected before the map removal, so the slot and the tracking entry stay.
+            assert ActivityTaskManager.outstanding_tasks() == 1u64
+        }
+        assert std.sync.Shared.with_mutex(script, { s => { temporalio.client.Script.requests(s).len() } }) == 0u64
     }
 }
