@@ -55,9 +55,14 @@ fn qs_empty(move run_id: str) -> coresdk.workflow_completion.WorkflowActivationC
 }
 
 /// Their `mock.worker_cfg(|wc| wc.max_cached_workflows = N)`.
+///
+/// Cache 0 also turns on `evict_finished_at_zero`: their zero-size cache still issues
+/// `RemoveFromCache` when the run finishes (`process_post_activation`, no cache-size check).
+/// The harness default leaves that off so hello-world's `retained == 0` holds. Gap-fixes-7.
 fn qs_set_cache(h: MocksHolder, max_cached_workflows: u64) -> () {
     let _ = std.sync.Shared.with_mutex(h.workflows, { mut s => {
         s.max_cached_workflows = max_cached_workflows
+        s.evict_finished_at_zero = max_cached_workflows == 0u64
     } })
 }
 
@@ -178,17 +183,17 @@ fn qs_query_type_is(job: coresdk.workflow_activation.WorkflowActivationJob, move
 }
 
 test "preserves_queries_buffered_during_same_run_eviction" {
-    // Their `preserves_queries_buffered_during_same_run_eviction`, the nonzero-cache half:
-    // counts 1..3 × cache 1 and 10 × both fetch flags (12 of 36). Re-checked 2027-01-01:
-    // cache 0 still drops a finished run (`max_cached > 0` is what retains it for the
-    // ending eviction), so those 6 cases stay unwired. Shutdown-during-eviction is also
-    // unwired: `Worker.initiate_shutdown` closes the slot dealer, and that is not proven
-    // to leave buffered queries deliverable. Their channel sends the queries after the
-    // eviction is in lang's hands; the pump runs after the completion and before the
-    // eviction is acknowledged, while the mock still holds the run.
+    // Their `preserves_queries_buffered_during_same_run_eviction`, the non-shutdown half:
+    // counts 1..3 × cache 0, 1 and 10 × both fetch flags (18 of 36). Cache 0 engages
+    // `evict_finished_at_zero` so the finished run is retained for `RemoveFromCache` instead
+    // of being dropped. Shutdown-during-eviction stays unwired in this leg: `initiate_shutdown`
+    // closes the slot dealer, and a query buffered without a permit cannot take one after that.
+    // Their channel sends the queries after the eviction is in lang's hands; the pump runs
+    // after the completion and before the eviction is acknowledged, while the mock still holds
+    // the run.
     provide { std.tasks.PoolTasks, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
         let counts: [u64] = [1u64, 2u64, 3u64]
-        let caches: [u64] = [1u64, 10u64]
+        let caches: [u64] = [0u64, 1u64, 10u64]
         let fetches: [bool] = [false, true]
         let ci: u64 = 0
         while ci < counts.len() {
