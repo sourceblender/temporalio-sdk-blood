@@ -2870,6 +2870,109 @@ lane adds test files only.
   `WorkerCreateError.InvalidConfig` — their build error is an anyhow string; typing it is our
   divergence, at the same lifecycle point (create, not run).
 
+## M6 Lane 3b — the update-protocol core_tests (2027-01-01, `packages/core`, branch `feat/m6-lane3b`)
+
+Shipped: **17** worker-level legs of `crates/sdk-core/src/core_tests/updates.rs` (plus their
+`managed_run.rs` sibling `rejected_update_with_deferred_la_result` and their
+`core_tests/workflow_tasks.rs` sibling `lang_internal_flag_with_update`), by name, offline. The
+M5b-2b ports of the same file drive the orchestrator's machines directly; these drive a `Worker`
+through the mock poll harness, so they observe the **wire**: the `DoUpdate` job lang receives, the
+`UpdateResponse` command lang sends back, and the protocol messages + `ProtocolMessage` commands
+the completion carries. No production edits — `workflows.blood` / `workflow_machines.blood` /
+`update_machine.blood` / `history_builder.blood` were not touched. `blood check` clean,
+`blood lint` 130 (baseline, 0 new), **631 offline tests pass** (up from 614).
+
+| file | their source |
+|---|---|
+| `packages/core/core_tests_updates.blood` (new, ~1750) | the 17 legs below, through the `MockPoll` harness (`ResponseType.Raw` carries the update-request message) + the `ReplayManager` / replay worker for the replay legs |
+
+### Local helpers (the Lane-1 convention)
+
+- `ux_add_update_request` / `ux_add_update_request_ctx` — their `PollWFTRespExt::add_update_request`
+  (a trait method on the poll response). `test_help.blood` is not ours to edit, so the helper is
+  local (<30 LOC): the update-request protocol message a poll response carries, packed by hand
+  (the port has no prost registry — M5b-2b's `UPDATE_REQUEST_TYPE_URL`).
+- `ux_add_update_admitted` — their `TestHistoryBuilder::add_update_admitted`. The port's
+  `history_builder.blood` has no such fixture and is not ours to edit.
+- `ux_update_request_message` — their `IncomingProtocolMessage::try_from(Message)`; the M5b-2b
+  orchestrator-level helper is file-private.
+- `ux_add_update_request_headers` — the same helper with the request's `input.header` set (the
+  `UpdateRequest::headers` leg).
+
+### Divergences
+
+- 2027-01-01 — **the live activation's job order is `[DoUpdate, SignalWorkflow]`; the replay
+  activation's is `[SignalWorkflow, DoUpdate]`.** Their `replay_with_signal_and_update_same_task`
+  is a replay leg — the update message is made by the lookahead, after the signal event, so the
+  signal comes first. The port's live leg (a protocol message on a poll response) handles the
+  message when its sequencing event id is reached, which is before the signal's own event is
+  processed. Both orders are pinned (the replay leg by `ux_replay_with_signal_and_update_same_task`,
+  the live one by `ux_update_and_signal_in_one_activation`).
+- 2027-01-01 — **the update machine's `ProtocolMessage` command is re-sent until the accepted event
+  arrives.** Their `commands()` filter (`!machine.is_final_state()`) keeps the command while the
+  machine waits in `AcceptCommandCreated`, so a later completion carries it again. The port matches
+  (the `ux_update_accepted_in_one_task_rejected_in_another` leg's third completion carries two
+  `ProtocolMessage` commands — the re-sent accept and the rejection's own task's command).
+- 2027-01-01 — **an admitted event's message id is `{instance}/request`**, so its acceptance message
+  is `{instance}/request/accept` (their `incoming_protocol_message_from_event`: the message id for
+  an `UpdateAdmitted` event). The M5b-2b port already reads the same rule.
+- 2027-01-01 — **a replayed update's job does not run the validator** (`run_validator: false`,
+  their `update_machine_init`'s `!replaying`). The live legs pin `run_validator: true`; the
+  replay legs pin the false half.
+
+### Parity — the 17 ported legs (their name → ours; all by name)
+
+| # | their test | ours (`core_tests_updates.blood`) | cases | status |
+|---|---|---|---|---|
+| 1 | `initial_request_sent_back` | `ux_initial_request_sent_back` | 2/2 | matched (the wire: the acceptance / rejection message + the `ProtocolMessage` command) |
+| 2 | `update_activation_has_update_id` | `ux_update_activation_has_update_id` | — | matched |
+| 3 | `update_activation_has_propagated_nexus_serialization_context` | `ux_update_activation_has_propagated_nexus_serialization_context` | — | matched |
+| 4 | `replay_with_signal_and_update_same_task` | `ux_replay_with_signal_and_update_same_task` | — | matched |
+| 5 | `replay_with_empty_first_task` | `ux_replay_with_empty_first_task` | — | matched |
+| 6 | `speculative_wft_with_command_event` | `ux_speculative_wft_with_command_event` | — | matched (the reset rides the completion's response) |
+| 7 | `rejected_update_with_deferred_la_result` (`managed_run.rs`) | `ux_rejected_update_with_deferred_la_result` | 2/2 | matched (the L0-i deferral this lane unblocks) |
+| 8 | the update-only task gate (`workflow_machines.rs:721-731`) | `ux_update_only_task_accepts` | — | matched |
+| 9 | the update-only task gate | `ux_update_only_task_rejects_a_non_update_command` | — | matched (the nondeterminism → the task fails with `NonDeterministicError`) |
+| 10 | the durable-update path (live) | `ux_update_admitted_event_drives_a_do_update_job` | — | matched |
+| 11 | the durable-update path (replay stash) | `ux_update_admitted_stashed_on_replay` | — | matched |
+| 12 | the accept-in-one / reject-in-another shape | `ux_update_accepted_in_one_task_rejected_in_another` | — | matched |
+| 13 | the update + timer interleave | `ux_update_and_timer_interleave` | — | matched |
+| 14 | the update + signal interleave (live) | `ux_update_and_signal_in_one_activation` | — | matched (job order — see the divergence) |
+| 15 | `patch_after_discarded_first_task_rejection_replays` (the replay half) | `ux_persisted_update_completion_replays_deterministically` | — | different (the update is delivered exactly once, while replaying; the eviction + the patch half are deferred — see the gaps) |
+| 16 | `lang_internal_flag_with_update` (`core_tests/workflow_tasks.rs`) | `ux_lang_internal_flag_with_update` | — | matched |
+| 17 | their `UpdateRequest::headers` (`protosext/protocol_messages.rs`) | `ux_update_activation_carries_the_request_headers` | — | matched |
+
+### Production gaps (numbered; not fixed here)
+
+1. **`evict_after_report` is not wired.** Their `prepare_complete_resp` (managed_run.rs:1298-1309)
+   evicts a run whose FIRST task's completion only rejected updates — "The server may discard a
+   completion that only rejects updates, without persisting it … On the first task, workflow
+   initialization still ran, so the cached state can diverge from whatever history the server goes
+   on to record." The port computes `wm_only_rejects_updates` (workflow_machines.blood) but the
+   completion path never calls it, and the port has no `previous_started_event_id == 0` check at the
+   completion point. This blocks the live half of `patch_after_discarded_first_task_rejection_replays`,
+   `lang_flag_selection_after_discarded_first_task_rejection_matches_replay` and
+   `cached_replay_of_other_workers_task_ignores_discarded_lang_flags`.
+2. **The replay worker's `LangRequested` eviction is dropped.** `wf_replay_post_activate` requests
+   the eviction from inside the completion path, which removes the run from the outstanding map
+   before the retention insert — so `wf_request_eviction` finds no run ("eviction requested for
+   unknown run") and the eviction never happens. Their `post_activate_hook` runs against the run
+   cache, where the run is still present.
+3. **A replayed update's patch marker finds no change command.** The persisted history's
+   `WorkflowExecutionUpdateAccepted` / `WorkflowExecutionUpdateCompleted` events consume the update
+   machine's two `ProtocolMessage` commands, and the patch machine's `RecordMarker` command goes
+   with them; the `MarkerRecorded` event then finds no matching change command ("Non-deprecated
+   patch marker encountered for change …, but there is no corresponding change command!"). The
+   reference's `patch_after_discarded_first_task_rejection_replays` needs this shape to replay.
+
+### Deferred (blocked)
+
+| their leg | blocked on |
+|---|---|
+| `patch_after_discarded_first_task_rejection_replays` (the live half) | gap 1 (`evict_after_report`) + gap 3 (the patch marker) |
+| `lang_flag_selection_after_discarded_first_task_rejection_matches_replay` | gap 1 (the discarded first task's rejection must evict the run) + the completion-metadata capture of the *dropped* completion |
+| `cached_replay_of_other_workers_task_ignores_discarded_lang_flags` | gap 1 (same) + the lang-flag adoption path for a cached replay |
+
 ## M6 L0-j — event groups (2027-01-01, `packages/core`)
 
 Shipped: the lang grouping state (`EventGroup` / `ActiveEventGroups` / `merge_event_group_markers`)
