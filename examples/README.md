@@ -61,6 +61,7 @@ wire — same server, same task queue, same payloads — which is the interop ac
    (`cargo` writes `target/`):
 
    ```bash
+   TMP=$(mktemp -d)
    rsync -a --exclude target ~/Projects/sdk-rust/ "$TMP/sdk-rust-build/"
    cd "$TMP/sdk-rust-build"
    TEMPORAL_ADDRESS=http://127.0.0.1:7233 \
@@ -71,10 +72,9 @@ wire — same server, same task queue, same payloads — which is the interop ac
    `http://localhost:7233` (`crates/client/src/envconfig.rs:45`) and the dev server listens on
    IPv4 only.
 
-3. In another terminal, run the workflow:
+3. In another terminal, run the workflow (from the repository root):
 
    ```bash
-   cd /Users/ericmey/Projects/temporalio-sdk-blood
    TEMPORAL_ADDRESS=http://127.0.0.1:7233 blood run temporalio.examples.main
    ```
 
