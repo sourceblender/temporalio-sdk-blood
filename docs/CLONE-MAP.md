@@ -5577,3 +5577,56 @@ Nexus absent should stop here, not start porting.
 
 The other missing machine, `ModifyWorkflowPropertiesMachine`, was NOT part of this decision and landed
 immediately after it (PR #82, 15th transition table).
+
+
+## ContinueAsNew preservation legs — the false blocker, closed (2027-01-01, branch `feat/drift-fixes`)
+
+**The upstream leg.** `crates/sdk-core/src/core_tests/workflow_tasks.rs:3474`
+`continue_as_new_preserves_some_values` — the WES event carries the run's memo, search
+attributes and retry policy; lang answers with a bare
+`ContinueAsNewWorkflowExecution { workflow_type: "meow" }`; the shipped
+`ContinueAsNewWorkflowExecutionCommandAttributes` must carry the workflow type AND all three
+of the run's values.
+
+**The blocker was false.** `docs/CLONE-MAP.md:4973`'s deferred-ledger row named the blocker
+"the ContinueAsNew machine is on the Lane 8 branch (`c537734`), NOT in `origin/main`". The
+ledger-audit pass proved that wrong (`docs/LEDGER-AUDIT.md` §2 C1):
+`git merge-base --is-ancestor c537734 origin/main` succeeds. The machine, its dispatch arm
+and the augment were all in the tree. What was missing was a **test leg only** — so the row
+sat behind a blocker that a merge had already removed.
+
+**Landed, for real.** `packages/core/continue_as_new_legs_tests.blood` — three legs, all
+offline, all in `packages/core` (a test-only slice; **no production change**):
+
+| leg | what it pins |
+|---|---|
+| `continue_as_new_preserves_some_values` | the shipped server command carries the run's memo, search attributes and retry policy, plus the lang command's workflow type |
+| `continue_as_new_preserves_some_values_on_the_augmented_lang_command` | the AUGMENTED lang command (`wm_augment_continue_as_new`) carries them too — so a divergence in the projection cannot hide one in the augment |
+| `continue_as_new_explicit_values_win_over_the_runs` | the augment is CONDITIONAL: a lang command that sets its own values keeps them (their `if attrs.memo.is_empty()` / `if attrs.retry_policy.is_none()` / `if attrs.search_attributes.is_none()`) |
+
+**The path the leg drives** (upstream drives it through the worker; the port drives the
+orchestrator, which is the same value one step earlier — the server command is
+`continue_as_new_cmd_to_api(augmented)`, a pure projection, and the leg asserts BOTH sides):
+
+```
+WES event (memo / search_attributes / retry_policy)
+  → driven_workflow_start           (packages/core/machines.blood:214)
+  → DrivenWorkflow.started_attrs
+  → wm_augment_continue_as_new       (packages/core/workflow_machines.blood:540)
+  → ContinueAsNewWorkflowExecutionCommandAttributes
+```
+
+**No `packages/sdk` work was needed.** The lang surface was already complete:
+`packages/sdk/workflows.blood`'s `ContinueAsNewOptions.into_request` (`:494`) carries `memo`
+/ `search_attributes` / `retry_policy`, and `packages/core/workflow_machines.blood:2186`'s
+`.ContinueAsNewWorkflowExecution` dispatch arm calls the augment before the machine is
+created. The upstream leg's lang command sets none of the three, so the preservation is
+entirely the core's work — which is why the leg lives in `packages/core` and not in the lang
+slice.
+
+**The verdict.** Their leg asserts `assert_eq!(a.memo, wes_attrs.memo)` — equality of the
+whole map. The port asserts the same three values field-by-field, because the Blood proto's
+memo is a `Vec<MemoEntry>` on the lang side and a `Memo` on the server-command side (their
+`HashMap<String, Payload>` is both at once). Their map holds one entry each, so ordering is
+not a difference. **matched** — the preserved set is the same three values, read from the
+same source (the run's start attributes).
