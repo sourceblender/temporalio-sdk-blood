@@ -725,3 +725,202 @@ test "can_shutdown_local_act_only_worker_when_act_polling" {
         }
     }
 }
+
+test "worker_shutdown_during_poll_doesnt_deadlock" {
+    // Their `worker_shutdown_during_poll_doesnt_deadlock`: a poll that is in flight when the
+    // worker shuts down must not deadlock — it ends in `PollError::ShutDown`.
+    //
+    // Adaptation: their poll blocks on the server until the shutdown releases it. The port's
+    // poll parks on the workflow-task slot limit (`SlotDealer.acquire`), which the shutdown
+    // closes — the same "the poll does not resolve until the worker shuts down" shape, and the
+    // same observable. Their `tokio::join!` becomes Blood's structured `scope` + `fork`.
+    provide { std.tasks.PoolTasks, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        // No free workflow-task slot: the poll parks until the shutdown closes the dealer.
+        let counters = std.sync.Shared.new_mutex(dealer_counters(0u64, 0u64))
+        defer std.sync.Shared.release_mutex(move counters)
+        let wft_manual = std.sync.Shared.new_mutex(ManualPoller { steps: [.Dead {}] })
+        defer std.sync.Shared.release_mutex(move wft_manual)
+        let worker = Worker.new(test_worker_cfg(), mock_connection())
+        provide {
+            Shutdown.Source(new_shutdown_state(), new_shutdown_wake()),
+            SlotDealer.Fixed(counters.share()),
+            PollerCountObserver.None,
+            WorkflowTaskPollSource.Manual(wft_manual.share()),
+            WorkflowTaskPollBuffer.Permitted,
+            ActivityTaskPollSource.Manual(std.sync.Shared.new_mutex(ManualPoller { steps: [.Dead {}] })),
+            ActivityTaskPollBuffer.Permitted,
+            ActivityTaskManager.Live(new_activity_task_manager_state(), new_activity_task_poller(), WorkerClient.duplicate(worker.client)),
+            Workflows.Stub(new_workflows_state(NAMESPACE.clone(), 100u64), WorkerClient.duplicate(worker.client), NamespaceCapabilities {}),
+            temporalio.client.GrpcCaller.Scripted(std.sync.Shared.new_mutex(temporalio.client.Script.empty())),
+        } {
+            scope {
+                let poll = fork {
+                    let r: std.Result<coresdk.workflow_activation.WorkflowActivation, PollError> = try {
+                        Worker.poll_workflow_activation(worker)?
+                    }
+                    r
+                }
+                // The poll is parked on the slot limit.
+                wk_sleep_ms(100u64)
+                assert !std.tasks.Task.is_finished(poll)
+                // The shutdown releases it.
+                Worker.initiate_shutdown(worker)
+                let out = std.tasks.Task.join_ok(move poll)
+                assert out is .Err(.ShutDown)
+            }
+            Worker.finalize_shutdown(worker)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// `workers.rs` — the namespace capabilities
+// ---------------------------------------------------------------------------------------------
+
+/// A scripted `DescribeNamespace` reply carrying the auto-enroll capability.
+priv fn wk_describe_script(
+    auto_enroll: bool,
+) -> std.sync.Shared<std.sync.Mutex<temporalio.client.Script>> {
+    let described = temporal.api.workflowservice.v1.DescribeNamespaceResponse.encode(
+        temporal.api.workflowservice.v1.DescribeNamespaceResponse {
+            namespace_info: .Some(temporal.api.r#namespace.v1.NamespaceInfo {
+                capabilities: .Some(temporal.api.r#namespace.v1.NamespaceInfo_Capabilities {
+                    poller_autoscaling_auto_enroll: auto_enroll,
+                }),
+            }),
+        },
+    )
+    std.sync.Shared.new_mutex(
+        temporalio.client.Script.empty().with("DescribeNamespace", [.Reply { proto: described }]),
+    )
+}
+
+test "validate_enables_auto_enroll_capability" {
+    // Their `validate_enables_auto_enroll_capability`: reading the namespace description turns
+    // on the auto-enroll capability. "The two capabilities are independent: advertising
+    // auto-enroll alone does not imply the `poller_autoscaling` capability."
+    //
+    // Adaptation: their `worker.validate()` stores the capabilities on the worker; the port's
+    // `Worker.validate` returns the namespace info and the caller installs the capabilities
+    // with `Worker.with_capabilities` — the same two steps.
+    provide { std.tasks.PoolTasks, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let script = wk_describe_script(true)
+        defer std.sync.Shared.release_mutex(move script)
+        let worker = Worker.new(test_worker_cfg(), mock_connection())
+        provide {
+            Shutdown.Source(new_shutdown_state(), new_shutdown_wake()),
+            SlotDealer.Fixed(std.sync.Shared.new_mutex(dealer_counters(10u64, 10u64))),
+            PollerCountObserver.None,
+            ActivityTaskPollSource.Manual(std.sync.Shared.new_mutex(ManualPoller { steps: [.Dead {}] })),
+            ActivityTaskPollBuffer.Permitted,
+            ActivityTaskManager.Live(new_activity_task_manager_state(), new_activity_task_poller(), WorkerClient.duplicate(worker.client)),
+            temporalio.client.GrpcCaller.Scripted(script.share()),
+        } {
+            let info = Worker.validate(worker)?
+            let worker = Worker.with_capabilities(worker, NamespaceCapabilities.from_namespace_info(info))
+            let caps = Worker.get_namespace_capabilities(worker)
+            assert caps.poller_autoscaling_auto_enroll
+            // "advertising auto-enroll alone does not imply the `poller_autoscaling` capability".
+            assert !caps.poller_autoscaling
+            assert caps.resolved
+        }
+    }
+}
+
+test "validate_without_auto_enroll_leaves_capabilities_off" {
+    // Their `validate_without_auto_enroll_leaves_capabilities_off`: a namespace that does not
+    // advertise auto-enroll leaves both capabilities off.
+    provide { std.tasks.PoolTasks, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let script = wk_describe_script(false)
+        defer std.sync.Shared.release_mutex(move script)
+        let worker = Worker.new(test_worker_cfg(), mock_connection())
+        provide {
+            Shutdown.Source(new_shutdown_state(), new_shutdown_wake()),
+            SlotDealer.Fixed(std.sync.Shared.new_mutex(dealer_counters(10u64, 10u64))),
+            PollerCountObserver.None,
+            ActivityTaskPollSource.Manual(std.sync.Shared.new_mutex(ManualPoller { steps: [.Dead {}] })),
+            ActivityTaskPollBuffer.Permitted,
+            ActivityTaskManager.Live(new_activity_task_manager_state(), new_activity_task_poller(), WorkerClient.duplicate(worker.client)),
+            temporalio.client.GrpcCaller.Scripted(script.share()),
+        } {
+            let info = Worker.validate(worker)?
+            let worker = Worker.with_capabilities(worker, NamespaceCapabilities.from_namespace_info(info))
+            let caps = Worker.get_namespace_capabilities(worker)
+            assert !caps.poller_autoscaling_auto_enroll
+            assert !caps.poller_autoscaling
+        }
+    }
+}
+
+test "graceful_shutdown_sends_shutdown_worker_rpc_during_initiate" {
+    // Their `graceful_shutdown_sends_shutdown_worker_rpc_during_initiate`: "Verifies that
+    // `initiate_shutdown` sends the `ShutdownWorker` RPC so that the server can complete in-flight
+    // polls. Without this, graceful poll shutdown deadlocks."
+    //
+    // Adaptation: their `join!(poll_fut, shutdown_fut)` becomes Blood's structured `scope` +
+    // `fork`; the poll parks on the workflow-task slot limit and the shutdown releases it.
+    provide { std.tasks.PoolTasks, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        // No free workflow-task slot: the poll parks until the shutdown closes the dealer.
+        let counters = std.sync.Shared.new_mutex(dealer_counters(0u64, 0u64))
+        defer std.sync.Shared.release_mutex(move counters)
+        let wft_manual = std.sync.Shared.new_mutex(ManualPoller { steps: [.Dead {}] })
+        defer std.sync.Shared.release_mutex(move wft_manual)
+        // The namespace advertises the graceful-poll capability.
+        let described = temporal.api.workflowservice.v1.DescribeNamespaceResponse.encode(
+            temporal.api.workflowservice.v1.DescribeNamespaceResponse {
+                namespace_info: .Some(temporal.api.r#namespace.v1.NamespaceInfo {
+                    capabilities: .Some(temporal.api.r#namespace.v1.NamespaceInfo_Capabilities {
+                        worker_poll_complete_on_shutdown: true,
+                    }),
+                }),
+            },
+        )
+        let completed = temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedResponse.encode(
+            temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedResponse {},
+        )
+        let shutdown_reply = temporal.api.workflowservice.v1.ShutdownWorkerResponse.encode(
+            temporal.api.workflowservice.v1.ShutdownWorkerResponse {},
+        )
+        let script = std.sync.Shared.new_mutex(
+            temporalio.client.Script.empty()
+                .with("DescribeNamespace", [.Reply { proto: described }])
+                .with("RespondWorkflowTaskCompleted", [.Reply { proto: completed }])
+                .with("ShutdownWorker", [.Reply { proto: shutdown_reply }]),
+        )
+        defer std.sync.Shared.release_mutex(move script)
+        let worker = Worker.new(test_worker_cfg(), mock_connection())
+        provide {
+            Shutdown.Source(new_shutdown_state(), new_shutdown_wake()),
+            SlotDealer.Fixed(counters.share()),
+            PollerCountObserver.None,
+            WorkflowTaskPollSource.Manual(wft_manual.share()),
+            WorkflowTaskPollBuffer.Permitted,
+            ActivityTaskPollSource.Manual(std.sync.Shared.new_mutex(ManualPoller { steps: [.Dead {}] })),
+            ActivityTaskPollBuffer.Permitted,
+            ActivityTaskManager.Live(new_activity_task_manager_state(), new_activity_task_poller(), WorkerClient.duplicate(worker.client)),
+            Workflows.Stub(new_workflows_state(NAMESPACE.clone(), 100u64), WorkerClient.duplicate(worker.client), NamespaceCapabilities {}),
+            temporalio.client.GrpcCaller.Scripted(script.share()),
+        } {
+            scope {
+                let poll = fork {
+                    let r: std.Result<coresdk.workflow_activation.WorkflowActivation, PollError> = try {
+                        Worker.poll_workflow_activation(worker)?
+                    }
+                    r
+                }
+                wk_sleep_ms(100u64)
+                assert !std.tasks.Task.is_finished(poll)
+                // "initiate_shutdown must send the ShutdownWorker RPC, which releases the polls".
+                Worker.initiate_shutdown(worker)
+                let out = std.tasks.Task.join_ok(move poll)
+                assert out is .Err(.ShutDown)
+            }
+            // "ShutdownWorker RPC must be called during initiate_shutdown".
+            let calls = std.sync.Shared.with_mutex(script, { s => {
+                temporalio.client.Script.calls(s, "ShutdownWorker")
+            } })
+            assert calls == 1u64
+            Worker.finalize_shutdown(worker)
+        }
+    }
+}
