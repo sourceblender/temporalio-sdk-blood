@@ -50,6 +50,9 @@ number), so a README whose numbers have drifted **fails the build**. Refresh the
 block in the same commit as the change that moved the numbers — not in a
 follow-up.
 
+If two branches both regenerate the block and it conflicts, take either side and
+re-run `--write` at the merged state — never hand-merge generated lines.
+
 `--write` measures the live suite when a Temporal dev server answers on
 `127.0.0.1:7233` and derives it otherwise; the block records which
 (`<!-- live numbers: measured -->` or `<!-- live numbers: derived -->`).
