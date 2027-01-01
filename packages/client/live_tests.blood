@@ -90,6 +90,231 @@ fn rust_worker_enabled() -> bool needs { std.sys.Env } {
     }
 }
 
+// --- The update live test's raw worker loop ----------------------------------------------
+//
+// The client package cannot depend on core's worker runtime (core depends on client), so the
+// update live test drives a **raw-RPC mini worker loop**: it plays `lang` directly — decoding
+// the update request protocol message from `PollWorkflowTaskQueueResponse.messages` and
+// answering with the accept + complete messages, the `ProtocolMessage` commands that record
+// them, and the workflow completion — the same shapes the update machine ships (their
+// `build_msg` / `build_command_msg` in sdk-core).
+
+/// A raw `PollWorkflowTaskQueue` (their `WorkerClient::poll_workflow_task` without the worker).
+priv fn live_u_poll_task(
+    client: Client,
+    move task_queue: str,
+) -> temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse
+    needs { GrpcCaller, std.sys.Clock, std.sys.Random }
+    fails { CallFailure } {
+    let ns: str = client.options.r#namespace.clone()
+    let request = temporal.api.workflowservice.v1.PollWorkflowTaskQueueRequest {
+        r#namespace: ns.clone(),
+        task_queue: .Some(temporal.api.taskqueue.v1.TaskQueue {
+            name: task_queue,
+            kind: .Normal,
+            normal_name: "",
+        }),
+        identity: client.connection.identity.clone(),
+    }
+    let body = temporal.api.workflowservice.v1.PollWorkflowTaskQueueRequest.encode(request)
+    let reply = call_bytes(
+        client.connection,
+        ns,
+        "poll_workflow_task_queue",
+        RpcTarget { service: WORKFLOW_SERVICE, rpc: "PollWorkflowTaskQueue" },
+        move body,
+        CallControls.task_long_poll(),
+    )?
+    let out: std.Result<temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse, proto.Error> = try {
+        temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse.decode(
+            reply.view_of(),
+            proto.Options.standard(),
+        )?
+    }
+    match out {
+        .Ok(v) => v,
+        .Err(_) => fail CallFailure.plain(grpc.Status.internal("invalid response message")),
+    }
+}
+
+/// A raw `RespondWorkflowTaskCompleted` (their `WorkerClient::complete_workflow_task` without
+/// the worker).
+priv fn live_u_respond(
+    client: Client,
+    move task_token: std.Vec<u8>,
+    move resource_id: str,
+    move commands: std.Vec<temporal.api.command.v1.Command>,
+    move messages: std.Vec<temporal.api.protocol.v1.Message>,
+) -> temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedResponse
+    needs { GrpcCaller, std.sys.Clock, std.sys.Random }
+    fails { CallFailure } {
+    let ns: str = client.options.r#namespace.clone()
+    let request = temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedRequest {
+        task_token: task_token,
+        commands: commands,
+        messages: messages,
+        identity: client.connection.identity.clone(),
+        r#namespace: ns.clone(),
+        resource_id: resource_id,
+    }
+    let body = temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedRequest.encode(request)
+    let reply = call_bytes(
+        client.connection,
+        ns,
+        "respond_workflow_task_completed",
+        RpcTarget { service: WORKFLOW_SERVICE, rpc: "RespondWorkflowTaskCompleted" },
+        move body,
+        CallControls.normal(),
+    )?
+    let out: std.Result<temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedResponse, proto.Error> = try {
+        temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedResponse.decode(
+            reply.view_of(),
+            proto.Options.standard(),
+        )?
+    }
+    match out {
+        .Ok(v) => v,
+        .Err(_) => fail CallFailure.plain(grpc.Status.internal("invalid response message")),
+    }
+}
+
+/// Play the `greet` lang on the update task: decode the update request message, ship the
+/// accept + complete protocol messages with the `ProtocolMessage` commands that record them,
+/// and complete the workflow — one raw completion. Returns the update ID the task carried, so
+/// the test can assert the round trip.
+priv fn live_u_play_greet(
+    client: Client,
+    move task: temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse,
+) -> str
+    needs { GrpcCaller, std.sys.Clock, std.sys.Random }
+    fails { CallFailure } {
+    // The update task carries exactly one protocol message: the update request.
+    if task.messages.len() != 1u64 {
+        fail CallFailure.plain(
+            grpc.Status.new(.Internal, "update task carries ${task.messages.len()} protocol message(s), expected 1"),
+        )
+    }
+    let message = task.messages[0]
+    let msg_id: str = message.id.clone()
+    let instance_id: str = message.protocol_instance_id.clone()
+    // Their `SEQIDERR` — an update request message must carry an event sequencing id.
+    let seq: i64 = match message.sequencing_id {
+        .Some(.EventId(eid)) => eid,
+        _ => fail CallFailure.plain(grpc.Status.new(.Internal, "update request message has no event sequencing id")),
+    }
+    let request: temporal.api.update.v1.Request = match message.body {
+        .None => fail CallFailure.plain(grpc.Status.new(.Internal, "update request message has no body")),
+        .Some(any) => {
+            if any.type_url != "type.googleapis.com/temporal.api.update.v1.Request" {
+                fail CallFailure.plain(grpc.Status.new(.Internal, "unexpected protocol body ${any.type_url}"))
+            }
+            let decoded: std.Result<temporal.api.update.v1.Request, proto.Error> = try {
+                temporal.api.update.v1.Request.decode(any.value.view_of(), proto.Options.standard())?
+            }
+            match decoded {
+                .Ok(req) => req,
+                .Err(_) => fail CallFailure.plain(grpc.Status.internal("invalid update request message")),
+            }
+        },
+    }
+    let update_id: str = match request.meta {
+        .Some(meta) => meta.update_id.clone(),
+        .None => "",
+    }
+    // The `greet` handler: echo the JSON-string argument back, prefixed.
+    let arg: str = match request.input {
+        .Some(input) => match input.args {
+            .Some(args) => {
+                if args.payloads.len() != 1u64 {
+                    fail CallFailure.plain(
+                        grpc.Status.new(.Internal, "update input carries ${args.payloads.len()} payload(s)"),
+                    )
+                }
+                let decoded: std.Result<str, temporalio.common.PayloadConversionError> = try {
+                    temporalio.common.from_json_payload<str>(args.payloads[0])?
+                }
+                match decoded {
+                    .Ok(v) => v,
+                    .Err(_) => fail CallFailure.plain(grpc.Status.new(.Internal, "update input is not a JSON string")),
+                }
+            },
+            .None => fail CallFailure.plain(grpc.Status.new(.Internal, "update input has no args")),
+        },
+        .None => fail CallFailure.plain(grpc.Status.new(.Internal, "update request has no input")),
+    }
+    let workflow_id: str = match task.workflow_execution {
+        .Some(execution) => execution.workflow_id.clone(),
+        .None => "",
+    }
+    // Their `build_msg` / `build_command_msg` shapes: the accept + complete messages and the
+    // commands that record them, then the workflow completion.
+    let acceptance = temporal.api.update.v1.Acceptance {
+        accepted_request_message_id: msg_id.clone(),
+        accepted_request_sequencing_event_id: seq,
+        accepted_request: .Some(request.clone()),
+    }
+    let response = temporal.api.update.v1.Response {
+        meta: request.meta.clone(),
+        outcome: .Some(temporal.api.update.v1.Outcome {
+            value: .Some(.Success(temporal.api.common.v1.Payloads {
+                payloads: [temporalio.common.to_json_payload("hello, ${arg}")],
+            })),
+        }),
+    }
+    let messages: std.Vec<temporal.api.protocol.v1.Message> = [
+        temporal.api.protocol.v1.Message {
+            id: "${msg_id}/accept",
+            protocol_instance_id: instance_id.clone(),
+            sequencing_id: .None,
+            body: .Some(google.protobuf.Any {
+                type_url: "type.googleapis.com/temporal.api.update.v1.Acceptance",
+                value: temporal.api.update.v1.Acceptance.encode(acceptance),
+            }),
+        },
+        temporal.api.protocol.v1.Message {
+            id: "${msg_id}/complete",
+            protocol_instance_id: instance_id,
+            sequencing_id: .None,
+            body: .Some(google.protobuf.Any {
+                type_url: "type.googleapis.com/temporal.api.update.v1.Response",
+                value: temporal.api.update.v1.Response.encode(response),
+            }),
+        },
+    ]
+    let commands: std.Vec<temporal.api.command.v1.Command> = [
+        temporal.api.command.v1.Command {
+            command_type: .ProtocolMessage,
+            attributes: .Some(.ProtocolMessageCommandAttributes(
+                temporal.api.command.v1.ProtocolMessageCommandAttributes { message_id: "${msg_id}/accept" },
+            )),
+        },
+        temporal.api.command.v1.Command {
+            command_type: .ProtocolMessage,
+            attributes: .Some(.ProtocolMessageCommandAttributes(
+                temporal.api.command.v1.ProtocolMessageCommandAttributes { message_id: "${msg_id}/complete" },
+            )),
+        },
+        temporal.api.command.v1.Command {
+            command_type: .CompleteWorkflowExecution,
+            attributes: .Some(.CompleteWorkflowExecutionCommandAttributes(
+                temporal.api.command.v1.CompleteWorkflowExecutionCommandAttributes {
+                    result: .Some(temporal.api.common.v1.Payloads {
+                        payloads: [temporalio.common.to_json_payload("wf done")],
+                    }),
+                },
+            )),
+        },
+    ]
+    let _ = live_u_respond(
+        client,
+        task.task_token.clone(),
+        "workflow:${workflow_id}",
+        move commands,
+        move messages,
+    )?
+    update_id
+}
+
 test "live: start a workflow, signal it, and assert both history events" {
     provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, tls.Disabled } {
         if !live_enabled() {
@@ -889,6 +1114,104 @@ test "live: list and count workflow executions" {
             let count = Client.count_workflow_executions(client, "", WorkflowCountOptions.default())?
             assert count.count() >= 1u64
             let _ = dbg("blood-rpc: list found ${id} after ${tries} try(ies), ${pages} page(s); count=${count.count()}")
+        }
+    }
+}
+
+test "live: execute_update against a raw worker loop — the update result round-trips through the handle API" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, tls.Disabled } {
+        if !live_enabled() {
+            std.test.skip("set TEMPORAL_LIVE=1 with `temporal server start-dev` running on 127.0.0.1:7233")
+        }
+
+        let options = ConnectionOptions.new("http://127.0.0.1:7233")
+        let options = ConnectionOptions.set_client_name(move options, "temporal-blood-update-live")
+        let options = ConnectionOptions.with_compression(move options, .None)
+        let options = ConnectionOptions.set_identity(move options, "blood-update-live")
+        let pool_config: Connection = Connection.from_options(options.clone())
+
+        provide { ChannelPool.Live(pool_config), GrpcCaller.Network } {
+            let conn: Connection = Connection.connect(move options)?
+            let client = Client.new(conn, ClientOptions.new("default"))
+            let task_queue: str = "upd-live-tq-${new_uuid_v4()}"
+            let workflow_id: str = "upd-live-wf-${new_uuid_v4()}"
+            let update_id: str = "upd-live-${new_uuid_v4()}"
+
+            // 1. Start the workflow. The mini worker below plays `lang` directly — the client
+            //    package cannot depend on core's worker runtime.
+            let handle = Client.start_workflow(
+                client.clone(),
+                UntypedWorkflow.new("UpdateLive"),
+                temporalio.common.RawValue.from_json("Temporal"),
+                WorkflowStartOptions.new(task_queue.clone(), workflow_id.clone()),
+            )?
+            let run_id: str = WorkflowHandle.run_id(handle) ?? ""
+            assert run_id != ""
+            let _ = dbg("blood-update: started workflow_id=${workflow_id} run_id=${run_id}")
+
+            // 2. WFT #1 is the init task — the update RPC has not been sent yet, so it carries
+            //    no protocol messages. Answer it with zero commands so the run waits.
+            let task1 = live_u_poll_task(client, task_queue.clone())?
+            assert task1.messages.len() == 0u64
+            if task1.workflow_execution is .Some(execution) {
+                assert execution.workflow_id == workflow_id
+                assert execution.run_id == run_id
+            } else {
+                assert false
+            }
+            let _ = live_u_respond(client, task1.task_token.clone(), "workflow:${workflow_id}", [], [])?
+            let _ = dbg("blood-update: WFT #1 answered with zero commands; the run waits")
+
+            // 3+4. The UPDATE leg and the worker drive — ONE `all`, the M4 interlock. Branch 1
+            //    runs `execute_update` (wait stage `Completed`): the RPC blocks until the update
+            //    completes. Branch 2 drives the raw worker loop: the server schedules the update
+            //    task (created by branch 1's RPC), the mini worker plays the `greet` handler —
+            //    accept + complete messages + the `ProtocolMessage` commands + the workflow
+            //    completion — and branch 1's RPC returns with the outcome.
+            let (upd_result, _drive_leg) = all {
+                {
+                    WorkflowHandle.execute_update(
+                        handle,
+                        UntypedUpdate.new("greet"),
+                        temporalio.common.RawValue.from_json("u-in"),
+                        WorkflowExecuteUpdateOptions.with_update_id(
+                            WorkflowExecuteUpdateOptions.default(),
+                            .Some(update_id.clone()),
+                        ),
+                    )?
+                },
+                {
+                    let task2 = live_u_poll_task(client, task_queue.clone())?
+                    let seen_update_id = live_u_play_greet(client, task2)?
+                    assert seen_update_id == update_id
+                    let _ = dbg("blood-update: the update task was answered (accept + complete + completion)")
+                    0u64
+                },
+            }
+
+            // 5. The update result round-tripped: "hello, u-in".
+            let upd_out: str = temporalio.common.RawValue.to_json(move upd_result)?
+            assert upd_out == "hello, u-in"
+            let _ = dbg("blood-update: execute_update returned ${upd_out}")
+
+            // 6. The workflow completed on the update task's completion.
+            let wf_result = WorkflowHandle.get_result(handle, WorkflowGetResultOptions.default())?
+            let wf_out: str = temporalio.common.RawValue.to_json(move wf_result)?
+            assert wf_out == "wf done"
+            let _ = dbg("blood-update: workflow result = ${wf_out}")
+
+            // 7. The recorded history: one accepted + one completed update, no durable-admit
+            //    event, and the workflow completion (the same counts the M4 live test asserts).
+            let events = WorkflowHandle.fetch_history_for_run(
+                handle,
+                run_id,
+                WorkflowFetchHistoryOptions.default(),
+            )?
+            let _ = dbg("blood-update: history = ${live_event_summary(events)}")
+            assert live_event_count(events, .WorkflowExecutionUpdateAdmitted) == 0u64
+            assert live_event_count(events, .WorkflowExecutionUpdateAccepted) == 1u64
+            assert live_event_count(events, .WorkflowExecutionUpdateCompleted) == 1u64
+            assert live_has_event(events, .WorkflowExecutionCompleted)
         }
     }
 }
