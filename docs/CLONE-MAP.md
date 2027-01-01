@@ -4446,7 +4446,7 @@ Their surfaces: `cancel_wf.rs`'s `CancelledWf` + `cancel_during_timer` + the shi
 | # | their test | ours | notes | status |
 | --- | --- | --- | --- | --- |
 | 6 | `cancel_wf.rs`'s `CancelledWf` (the cancel job + the waiting run) | `a cancel job cancels the run and a waiting function observes it` | the `CancelWorkflow` job cancels the run (first reason wins, idempotent, empty reason → `.None`); the failure carries the reason | different |
-| 7 | `cancel_wf.rs::cancel_during_timer` (the timer-cancel family) | `a cancelled timer resolves TimerResult.Cancelled with a CancelTimer command` | stage 1's divergence RESOLVES — `TimerResult.Cancelled` is reachable; the `CancelTimer` command ships | matched |
+| 7 | `cancel_wf.rs::cancel_during_timer` (the timer-cancel family) | `a cancelled timer resolves TimerResult.Cancelled with a CancelTimer command` | stage 1's divergence RESOLVES — `TimerResult.Cancelled` is reachable; the `CancelTimer` command ships. **But the upstream leg's observable is at a different layer**: upstream (`cancel_wf.rs` @103) asserts the **server-side** execution status is `Canceled` (read via `describe()`); the port asserts the **lang-side** resolution + the `CancelTimer` command. The server-side status has no lang-side oracle leg (see the "the cancellation termination is a workflow FAILURE" divergence below) — the same reason rows 6 and 10 are `different` | different |
 | 8 | `workflow_context.rs::cancelled_timer_accepts_only_one_late_fire` | `a cancelled timer accepts only one late fire` | the late `FireTimer` is SWALLOWED (the `apply_jobs` FireTimer arm checks `cancelled_timers`); the timer stays cancelled | matched |
 | 9 | `workflow_context.rs::fired_timer_does_not_accept_another_fire_after_cancel` | `a fired timer does not accept a cancel` | the fired check precedes the cancel path — a fired timer never re-resolves, no `CancelTimer` ships | matched |
 | 10 | `cancel_wf.rs::detached_token_shields_work_after_workflow_cancellation` (`ShieldedCancellationWf`) | `a detached cancellation token shields the timer from the workflow cancellation` | the explicit `TimerOptions.cancellation_token` REPLACES the root inheritance — the workflow's cancellation does not resolve the timer; it still fires | different |
@@ -4750,7 +4750,7 @@ memo + retry policy + search attributes inherit).
 | # | their test | ours | notes | status |
 |---|---|---|---|---|
 | 25 | `child_workflows.rs::single_child_workflow` (the canned core leg) | `fake-sdk: a parent starts a child and gets its result` | the child lifecycle INLINE in the parent's history (their canned shape — including the preamble's second full task; without it both resolves bundle into one activation); the start command must carry the started event's wf id + type (the child machine's determinism check); the completion's RESULT payload is built inline (their `add_child_wf_completed` carries none). 3 activations, all replaying; the run finishing at (3) ends the drive | different |
-| 26 | the stage-3 live requirement | `live: a parent workflow starts a child and proves the chain` | `ParentWf` starts `ChildWf` + awaits the result; `run_until_completions(2)`; `get_result(parent)` == `"parent saw child says hi"` — the chain proven end-to-end on the dev server | — |
+| 26 | the stage-3 live requirement | `live: a parent workflow starts a child and proves the chain` | `ParentWf` starts `ChildWf` + awaits the result; `run_until_completions(2)`; `get_result(parent)` == `"parent saw child says hi"` — the chain proven end-to-end on the dev server. **The upstream leg IS `child_workflows.rs::child_workflow_happy_path` @88** (a LIVE `CoreWfStarter` leg): the same scenario — a parent starts a child and awaits its result — but a different ASSERTION: upstream's `ChildWf::run` @60 asserts `info.parent().workflow_id() == info.root().workflow_id()` and the leg replays the fetched history with no nondeterminism failure (`fetch_history_and_replay` @1094); the parent returns `()` and **no result value is asserted**. The port asserts the parent's **result payload** carries the child's decoded value and does not assert the identity or the replay | different |
 
 > **2027-01-02 (the M3 marking lane) — the status column, and why these verdicts.**
 > The 2 rows of this table were UNMARKED (the last cell was prose). One is marked; one is
@@ -4770,16 +4770,24 @@ memo + retry policy + search attributes inherit).
 >   inline (their `add_child_wf_completed` carries none)". Same observable, different
 >   assertion strategy and a narrower case set — the call the M7 bookkeeping made for stage 1
 >   row 2 ("a different assertion strategy, the same observable" → `different`).
-> - **row 26 — LEFT UNMARKED on purpose.** There is NO upstream leg behind it: the row names
->   "the stage-3 live requirement", and upstream's tree contains no
->   `single_child_workflow` LIVE counterpart (`rg "parent saw child says hi"` over
->   `~/Projects/sdk-rust` finds nothing). The tree does declare the leg
->   (`command_surface_tests.blood:1063`, `test "live: a parent workflow starts a child and
->   proves the chain"`, gated on `TEMPORAL_LIVE=1`), but a port-only live row has no upstream
->   test to be matched TO, so any verdict for it would rest on INFERENCE. Per the M7
->   bookkeeping's discipline (and API-AUDIT §7.6 item 3, which raises the same question for
->   port-only surface rows), it is listed in the COUNTS.md appendix asking the lane owner to
->   confirm — it is NOT counted here.
+> - **row 26 — marked `different` on 2027-01-02 (the lane-owner proxy).** The M3 marking
+>   lane left it unmarked on the premise that "there is NO upstream leg behind it". **That
+>   premise was wrong**, and it came from searching upstream for the PORT's own result
+>   string (`rg "parent saw child says hi"`) instead of for the **scenario**. The upstream
+>   leg exists: `crates/sdk-core/tests/integ_tests/workflow_tests/child_workflows.rs::
+>   child_workflow_happy_path` @88 — a LIVE `CoreWfStarter` leg whose `HappyParent::run`
+>   @77 starts `ChildWf::run` and awaits `started.result()`. The port's leg
+>   (`command_surface_tests.blood:1063`) is the same scenario against the dev server.
+>   **The assertions differ in kind**, which is why the row is `different` and not
+>   `matched`: upstream's `ChildWf::run` @60 asserts the child's `info.parent() ==
+>   info.root()` workflow-id identity, and the leg replays the fetched history with
+>   `FailOnNondeterminismInterceptor` (no nondeterminism failure); upstream's parent
+>   returns `()` and asserts **no result value**. The port asserts the parent's **result
+>   payload** carries the child's decoded value (`"parent saw child says hi"`) and asserts
+>   neither the identity nor the replay. **The "port-only LIVE requirement" framing is
+>   withdrawn**; the row now carries a verdict that rests on a test-body comparison, not
+>   on an inference. See [docs/COUNTS.md](COUNTS.md) §"Appendix — the M3 marking lane's
+>   rows needing lane-owner confirmation — RESOLVED 2027-01-02".
 
 ### Divergences
 
@@ -6418,15 +6426,15 @@ worker data.
 
 | their test | status |
 |---|---|
-| `docker_worker_heartbeat_basic` | blocked on `WorkerHeartbeat.current_sticky_cache_size` / `total_sticky_cache_hit` (`WorkerHeartbeatMetrics`); also `PluginInfo`, `StorageDriverInfo`, docker OTEL |
-| `worker_heartbeat_without_exporter` | blocked on the same sticky-cache counters, plus `WorkerSlotsInfo.total_processed_tasks` |
-| `docker_worker_heartbeat_tuner` | blocked on `ResourceBasedSlotSupplier` / `TunerError.ResourceBasedNotImplemented` |
-| `worker_heartbeat_sticky_cache_miss` | blocked on `WorkerHeartbeat.total_sticky_cache_miss` |
+| `docker_worker_heartbeat_basic` | deferred — blocked on `WorkerHeartbeat.current_sticky_cache_size` / `total_sticky_cache_hit` (`WorkerHeartbeatMetrics`); also `PluginInfo`, `StorageDriverInfo`, docker OTEL |
+| `worker_heartbeat_without_exporter` | deferred — blocked on the same sticky-cache counters, plus `WorkerSlotsInfo.total_processed_tasks` |
+| `docker_worker_heartbeat_tuner` | deferred — blocked on `ResourceBasedSlotSupplier` / `TunerError.ResourceBasedNotImplemented` |
+| `worker_heartbeat_sticky_cache_miss` | deferred — blocked on `WorkerHeartbeat.total_sticky_cache_miss` |
 | `worker_heartbeat_multiple_workers` | matched (environment, shared grouping key, key filter, describe vs list, `ShuttingDown`) |
-| `worker_heartbeat_failure_metrics` | blocked on `WorkerSlotsInfo.last_interval_failure_tasks` / `total_failed_tasks` |
+| `worker_heartbeat_failure_metrics` | deferred — blocked on `WorkerSlotsInfo.last_interval_failure_tasks` / `total_failed_tasks` |
 | `worker_heartbeat_no_runtime_heartbeat` | matched |
 | `worker_heartbeat_skip_client_worker_set_check` | matched (environment absent; slot kind `Fixed` and the workflow poller reading echoed) |
-| `worker_heartbeat_reports_storage_driver_types` | blocked on `WorkerConfig.storage_drivers` / `StorageDriverInfo` |
+| `worker_heartbeat_reports_storage_driver_types` | deferred — blocked on `WorkerConfig.storage_drivers` / `StorageDriverInfo` |
 
 Live, `TEMPORAL_LIVE=1`, 127.0.0.1:7233, the three matched legs green twice (second with
 `BLOOD_NO_VERDICT_CACHE=1`). The six blocked legs skip with the symbol above even when the
