@@ -1,0 +1,1105 @@
+namespace temporalio.sdk
+
+// M6 Lane 8 stage 3 — the command surface: child workflows, signal/cancel-external,
+// continue-as-new.
+//
+// Parity oracle: temporalio/sdk-rust @ 5aee6c9.
+//  * `crates/workflow/src/workflow_context/options.rs` (the tests module, lines 953-1227) —
+//    10 legs ported BY NAME; `child_versioning_overrides_map_to_command` is deferred (the
+//    experimental `WorkerDeploymentVersion` type has no analogue — docs/CLONE-MAP.md).
+//  * `crates/workflow/src/workflow_context.rs` — `child_start_failure_preserves_server_cause`
+//    (the ctx-level leg loops the 4 causes; the api-i32 → lang mapping is core's
+//    `child_start_fail_cause_to_lang`, M5b-1), `custom_token_cancels_command_backed_operations`
+//    (the child + signal legs — the timer/activity/local-activity legs are stages 1-2).
+//  * `crates/sdk-core/tests/integ_tests/workflow_tests/child_workflows.rs` —
+//    `cancel_child_after_cancel_external_uses_correct_seq` (the seq-independence leg).
+//  * The child-workflow drive: the fake-sdk leg mirrors their `single_child_workflow` core leg
+//    (`canned_histories::single_child_workflow` — the child lifecycle inline in the PARENT's
+//    history); the ONE live leg is the stage-3 requirement (parent starts child, both complete,
+//    `get_result` proves the chain).
+
+// ---------------------------------------------------------------------------------------------
+// Direct-context helper (their `patch_test_context` shape)
+// ---------------------------------------------------------------------------------------------
+
+/// A `WorkflowContext` built directly for the command-surface legs — the stage-3 counterpart of
+/// their `patch_test_context(None)`. The resolution lists start empty; a leg pushes the records
+/// its replay re-execution would see.
+fn cs_test_context() -> WorkflowContext {
+    WorkflowContext {
+        workflow_type: "TestWorkflow",
+        workflow_id: "workflow-id",
+        run_id: "run-id",
+        task_queue: "task-queue",
+        is_replaying: false,
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// The options.rs legs (10 by name; `child_versioning_overrides_map_to_command` deferred)
+// ---------------------------------------------------------------------------------------------
+
+/// Their `activity_cancellation_default_preserves_sdk_behavior`.
+test "activity_cancellation_default_preserves_sdk_behavior" {
+    assert ActivityCancellationType.default() is .TryCancel
+}
+
+/// Their `child_workflow_cancellation_defaults_to_wait_for_completion`.
+test "child_workflow_cancellation_defaults_to_wait_for_completion" {
+    assert ChildWorkflowOptions.default().cancel_type is .WaitCancellationCompleted
+    let opts = ChildWorkflowOptions.default()
+    let cmd = ChildWorkflowOptions.into_command(move opts, 1u32, "child", [], "child-id")
+    if cmd.variant is .Some(.StartChildWorkflowExecution(c)) {
+        assert c.cancellation_type is .WaitCancellationCompleted
+        assert c.seq == 1u32
+        assert c.workflow_id == "child-id"
+        assert c.workflow_type == "child"
+    } else {
+        assert false
+    }
+}
+
+/// Their `other_policy_defaults_preserve_sdk_behavior`.
+test "other_policy_defaults_preserve_sdk_behavior" {
+    assert ParentClosePolicy.default() is .Unspecified
+    assert WorkflowIdReusePolicy.default() is .Unspecified
+    assert VersioningIntent.default() is .Unspecified
+}
+
+/// Their `continue_as_new_options_maps_backoff_start_interval_to_request`.
+test "continue_as_new_options_maps_backoff_start_interval_to_request" {
+    let base = ContinueAsNewOptions.default()
+    let opts = ContinueAsNewOptions {
+        backoff_start_interval: .Some(std.time.seconds(7)),
+        versioning_intent: .Some(.Compatible),
+        ..base
+    }
+    let req = ContinueAsNewOptions.into_request(move opts, "test-workflow", [])
+    if req.backoff_start_interval is .Some(b) {
+        assert b.seconds == 7
+        assert b.nanos == 0
+    } else {
+        assert false
+    }
+    assert req.versioning_intent is .Compatible
+    assert req.workflow_type == "test-workflow"
+}
+
+/// Their `activity_options_with_start_to_close_timeout_wrapper_supports_builder_chaining`.
+test "activity_options_with_start_to_close_timeout_wrapper_supports_builder_chaining" {
+    let base = ActivityOptions.start_to_close_timeout(std.time.seconds(5))
+    let opts = ActivityOptions { heartbeat_timeout: .Some(std.time.seconds(2)), ..base }
+    if opts.close_timeouts is .StartToClose(d) {
+        let pd = temporalio.common.duration_to_proto_duration(d)
+        assert pd.seconds == 5
+        assert pd.nanos == 0
+    } else {
+        assert false
+    }
+    if opts.heartbeat_timeout is .Some(h) {
+        let ph = temporalio.common.duration_to_proto_duration(h)
+        assert ph.seconds == 2
+        assert ph.nanos == 0
+    } else {
+        assert false
+    }
+}
+
+/// Their `activity_options_with_schedule_to_close_timeout_wrapper_supports_builder_chaining`.
+test "activity_options_with_schedule_to_close_timeout_wrapper_supports_builder_chaining" {
+    let base = ActivityOptions.schedule_to_close_timeout(std.time.seconds(5))
+    let opts = ActivityOptions { heartbeat_timeout: .Some(std.time.seconds(2)), ..base }
+    if opts.close_timeouts is .ScheduleToClose(d) {
+        let pd = temporalio.common.duration_to_proto_duration(d)
+        assert pd.seconds == 5
+        assert pd.nanos == 0
+    } else {
+        assert false
+    }
+    if opts.heartbeat_timeout is .Some(h) {
+        let ph = temporalio.common.duration_to_proto_duration(h)
+        assert ph.seconds == 2
+        assert ph.nanos == 0
+    } else {
+        assert false
+    }
+}
+
+/// Their `activity_options_both_close_timeouts_map_to_command`.
+test "activity_options_both_close_timeouts_map_to_command" {
+    let opts = ActivityOptions {
+        close_timeouts: .ScheduleAndStartToClose {
+            schedule_to_close: std.time.seconds(8),
+            start_to_close: std.time.seconds(3),
+        },
+        cancellation_type: .Abandon,
+    }
+    let cmd = ActivityOptions.into_command(move opts, 7u32, "test", [])
+    if cmd.variant is .Some(.ScheduleActivity(sa)) {
+        assert sa.seq == 7u32
+        if sa.start_to_close_timeout is .Some(t) {
+            assert t.seconds == 3
+        } else {
+            assert false
+        }
+        if sa.schedule_to_close_timeout is .Some(t) {
+            assert t.seconds == 8
+        } else {
+            assert false
+        }
+        assert sa.cancellation_type is .Abandon
+    } else {
+        assert false
+    }
+}
+
+/// Their `local_activity_arguments_marker_option_maps_to_command`. The 100s
+/// `schedule_to_close` normalization their `into_command` runs is asserted here too (the
+/// stage-3 note in `LocalActivityOptions`'s header).
+test "local_activity_arguments_marker_option_maps_to_command" {
+    let default_command = LocalActivityOptions.into_command(LocalActivityOptions.default(), 1u32, "test", [])
+    let enabled = LocalActivityOptions { include_arguments_in_marker: true }
+    let enabled_command = LocalActivityOptions.into_command(move enabled, 1u32, "test", [])
+    if default_command.variant is .Some(.ScheduleLocalActivity(dc)) {
+        assert !dc.include_arguments_in_marker
+        assert dc.activity_id == "1"
+        // Their `get_or_insert(Duration::from_secs(100))`.
+        if dc.schedule_to_close_timeout is .Some(d) {
+            assert d.seconds == 100
+        } else {
+            assert false
+        }
+    } else {
+        assert false
+    }
+    if enabled_command.variant is .Some(.ScheduleLocalActivity(ec)) {
+        assert ec.include_arguments_in_marker
+    } else {
+        assert false
+    }
+}
+
+/// Their `child_workflow_run_timeout_uses_run_timeout_field`.
+test "child_workflow_run_timeout_uses_run_timeout_field" {
+    let opts = ChildWorkflowOptions {
+        workflow_id: .Some("test-wf"),
+        cancel_type: .WaitCancellationRequested,
+        parent_close_policy: .RequestCancel,
+        id_reuse_policy: .RejectDuplicate,
+        execution_timeout: .Some(std.time.seconds(60)),
+        run_timeout: .Some(std.time.seconds(10)),
+    }
+    let cmd = ChildWorkflowOptions.into_command(move opts, 1u32, "TestWorkflow", [], "test-wf")
+    if cmd.variant is .Some(.StartChildWorkflowExecution(c)) {
+        if c.workflow_execution_timeout is .Some(t) {
+            assert t.seconds == 60
+        } else {
+            assert false
+        }
+        if c.workflow_run_timeout is .Some(t) {
+            assert t.seconds == 10
+        } else {
+            assert false
+        }
+        assert c.cancellation_type is .WaitCancellationRequested
+        assert c.parent_close_policy is .RequestCancel
+        assert c.workflow_id_reuse_policy is .RejectDuplicate
+    } else {
+        assert false
+    }
+}
+
+/// Their `child_workflow_run_timeout_none_when_unset`. The `Unspecified` id-reuse policy maps
+/// to the command's `AllowDuplicate` (their match INSIDE `into_command`).
+test "child_workflow_run_timeout_none_when_unset" {
+    let opts = ChildWorkflowOptions {
+        workflow_id: .Some("test-wf"),
+        execution_timeout: .Some(std.time.seconds(60)),
+    }
+    let cmd = ChildWorkflowOptions.into_command(move opts, 1u32, "TestWorkflow", [], "test-wf")
+    if cmd.variant is .Some(.StartChildWorkflowExecution(c)) {
+        if c.workflow_execution_timeout is .Some(t) {
+            assert t.seconds == 60
+        } else {
+            assert false
+        }
+        assert c.workflow_run_timeout.is_none()
+        assert c.workflow_id_reuse_policy is .AllowDuplicate
+    } else {
+        assert false
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// The child-workflow legs (workflow_context.rs + the child_workflows integ leg)
+// ---------------------------------------------------------------------------------------------
+
+/// Their `child_start_failure_preserves_server_cause` (workflow_context.rs:4228) — the ctx-level
+/// leg loops the four causes. Their loop feeds raw i32 causes through the api mapping; the
+/// mapping is core's `child_start_fail_cause_to_lang` (M5b-1), so the port loops the four LANG
+/// causes directly — including the 999 → `Unknown` passthrough.
+test "child_start_failure_preserves_server_cause" {
+    let causes: std.Vec<coresdk.child_workflow.StartChildWorkflowExecutionFailedCause> = [
+        .WorkflowAlreadyExists,
+        .NamespaceNotFound,
+        .InvalidVersioningOverride,
+        .Unknown(999),
+    ]
+    // The enumeration pinned outside the loop (their rstest's four cases).
+    assert causes.len() == 4u64
+    let ci: u64 = 0
+    while ci < causes.len() {
+        let cause = causes[ci]
+        let ctx = cs_test_context()
+        ctx.resolved_child_starts.push(ResolvedChildStart {
+            seq: 1u32,
+            status: .StartFailed {
+                workflow_id: "child-id",
+                workflow_type: "TestWorkflow",
+                cause: cause,
+            },
+        })
+        let opts = ChildWorkflowOptions { workflow_id: .Some("child-id") }
+        let res = WorkflowContext.start_child_workflow(
+            mut ctx,
+            child_workflow_ref("ChildWf"),
+            [],
+            move opts,
+        )
+        // Their `assert!(matches!(error, StartFailed { workflow_id, workflow_type, cause }))`.
+        assert res is .Err(_)
+        if res is .Err(.StartFailed { workflow_id, workflow_type, cause: mapped }) {
+            assert workflow_id == "child-id"
+            assert workflow_type == "TestWorkflow"
+            assert mapped == cause
+        } else {
+            assert false
+        }
+        ci += 1u64
+    }
+}
+
+/// Their unblocked start future: a recorded `ResolveChildWorkflowExecutionStart(Succeeded)`
+/// answers `start_child_workflow` with the handle — no command on this execution.
+test "a recorded child start resolution hands the started handle back" {
+    let ctx = cs_test_context()
+    ctx.resolved_child_starts.push(ResolvedChildStart {
+        seq: 1u32,
+        status: .Started { run_id: "child-run" },
+    })
+    let opts = ChildWorkflowOptions { workflow_id: .Some("child-1") }
+    let res = WorkflowContext.start_child_workflow(mut ctx, child_workflow_ref("ChildWf"), [], move opts)
+    if res is .Ok(started) {
+        assert started.run_id == "child-run"
+        assert started.workflow_id == "child-1"
+        assert started.child_seq == 1u32
+        assert ctx.commands.len() == 0u64
+    } else {
+        assert false
+    }
+}
+
+/// A recorded child START CANCELLED resolves the call to `Cancelled` (their
+/// `ChildWorkflowStartError::Cancelled`).
+test "a cancelled child start resolution fails the call" {
+    let ctx = cs_test_context()
+    ctx.resolved_child_starts.push(ResolvedChildStart {
+        seq: 1u32,
+        status: .StartCancelled { message: "start cancelled" },
+    })
+    let opts = ChildWorkflowOptions { workflow_id: .Some("child-1") }
+    let res = WorkflowContext.start_child_workflow(mut ctx, child_workflow_ref("ChildWf"), [], move opts)
+    if res is .Err(error) {
+        if error is .Cancelled { message } {
+            assert message == "start cancelled"
+        } else {
+            assert false
+        }
+    } else {
+        assert false
+    }
+}
+
+/// A started child handle (the resolve legs' input).
+fn cs_started_handle() -> StartedChildWorkflow {
+    StartedChildWorkflow { run_id: "child-run", workflow_id: "child-1", child_seq: 1u32 }
+}
+
+/// Their `StartedChildWorkflow::result()` — the three outcome legs plus the unresolved one.
+test "await_child_result decodes the child's result" {
+    // The unresolved leg: `.Err(.Pending)` — the workflow function yields.
+    let ctx = cs_test_context()
+    let pending = WorkflowContext.await_child_result<str>(mut ctx, cs_started_handle())
+    assert pending.is_err()
+
+    // Completed: the result payload decodes. (The `encoding` rides the resolution exactly as
+    // `child_result_from_job` records it — `payload_encoding_name`'s `"json/plain"` for a JSON
+    // payload.)
+    let payload = temporalio.common.to_json_payload("child-said-hi")
+    let ctx2 = cs_test_context()
+    ctx2.resolved_child_results.push(ResolvedChild {
+        seq: 1u32,
+        result: .Completed { encoding: temporalio.common.JSON_ENCODING_VAL, data: payload.data },
+    })
+    let done = WorkflowContext.await_child_result<str>(mut ctx2, cs_started_handle())
+    if done is .Ok(v) {
+        assert v == "child-said-hi"
+    } else {
+        assert false
+    }
+
+    // Failed: the failure message rides the error.
+    let ctx3 = cs_test_context()
+    ctx3.resolved_child_results.push(ResolvedChild {
+        seq: 1u32,
+        result: .Failed { message: "child boom" },
+    })
+    let failed = WorkflowContext.await_child_result<str>(mut ctx3, cs_started_handle())
+    if failed is .Err(error) {
+        if error is .Failed { message } {
+            assert message == "child boom"
+        } else {
+            assert false
+        }
+    } else {
+        assert false
+    }
+
+    // Cancelled: likewise.
+    let ctx4 = cs_test_context()
+    ctx4.resolved_child_results.push(ResolvedChild {
+        seq: 1u32,
+        result: .Cancelled { message: "child went away" },
+    })
+    let cancelled = WorkflowContext.await_child_result<str>(mut ctx4, cs_started_handle())
+    if cancelled is .Err(error) {
+        if error is .Cancelled { message } {
+            assert message == "child went away"
+        } else {
+            assert false
+        }
+    } else {
+        assert false
+    }
+}
+
+/// Their `StartedChildWorkflow::cancel` — idempotent, FIRST reason wins (their
+/// `cancelled_operations.insert` returning false makes the second call a no-op).
+test "cancel_child keeps the first reason" {
+    let ctx = cs_test_context()
+    let first = StartedChildWorkflow { run_id: "child-run", workflow_id: "child-1", child_seq: 1u32 }
+    WorkflowContext.cancel_child(mut ctx, first, "first reason")
+    let second = StartedChildWorkflow { run_id: "child-run", workflow_id: "child-1", child_seq: 1u32 }
+    WorkflowContext.cancel_child(mut ctx, second, "second reason")
+    assert ctx.commands.len() == 1u64
+    if ctx.commands[0].variant is .Some(.CancelChildWorkflowExecution(c)) {
+        assert c.child_workflow_seq == 1u32
+        assert c.reason == "first reason"
+    } else {
+        assert false
+    }
+    assert ctx.cancelled_children.len() == 1u64
+    assert ctx.cancelled_children[0] == 1u32
+}
+
+/// Their `cancel_child_after_cancel_external_uses_correct_seq` (child_workflows.rs:1803) — the
+/// cancel-external counter and the child counter are INDEPENDENT: cancelling an external
+/// workflow first must not shift the child's seq.
+test "cancel_child_after_cancel_external_uses_correct_seq" {
+    let ctx = cs_test_context()
+    let handle = WorkflowContext.external_workflow(ctx, "ext-wf", .None)
+    let _ = WorkflowContext.cancel_external(
+        mut ctx,
+        handle,
+        CancelExternalWorkflowOptions { reason: .Some("first") },
+    )
+    let started = StartedChildWorkflow { run_id: "child-run", workflow_id: "child-1", child_seq: 1u32 }
+    WorkflowContext.cancel_child(mut ctx, started, "second")
+    assert ctx.commands.len() == 2u64
+    if ctx.commands[0].variant is .Some(.RequestCancelExternalWorkflowExecution(rce)) {
+        assert rce.seq == 1u32
+        assert rce.reason == "first"
+    } else {
+        assert false
+    }
+    if ctx.commands[1].variant is .Some(.CancelChildWorkflowExecution(c)) {
+        // The child's OWN counter: 1, not 2.
+        assert c.child_workflow_seq == 1u32
+        assert c.reason == "second"
+    } else {
+        assert false
+    }
+}
+
+/// Their `custom_token_cancels_command_backed_operations` — the child + signal legs of the
+/// group-token test (the timer/activity/local-activity legs are stages 1-2). Divergence
+/// (dated, docs/CLONE-MAP.md): their token PUSHES the cancel through the registered unblocker;
+/// an ALREADY-CANCELLED token at start/signal reads as an immediate cancel here — the cancel
+/// commands ride the same completion, carrying the token's reason (their
+/// `child_cancellations[0].reason == "group cancelled"`).
+test "an already-cancelled token cancels the child and signal commands at once" {
+    let ctx = cs_test_context()
+    let child_token = WorkflowCancellationToken.new()
+    WorkflowCancellationToken.cancel_with_reason(mut child_token, "group cancelled")
+    let signal_token = WorkflowCancellationToken.new()
+    WorkflowCancellationToken.cancel_with_reason(mut signal_token, "group cancelled")
+
+    let child_opts = ChildWorkflowOptions {
+        workflow_id: .Some("child-1"),
+        cancellation_token: .Some(child_token),
+    }
+    let res = WorkflowContext.start_child_workflow(mut ctx, child_workflow_ref("ChildWf"), [], move child_opts)
+    assert res.is_err() // .Pending — the run waits for the child
+    assert ctx.commands.len() == 2u64
+    if ctx.commands[0].variant is .Some(.StartChildWorkflowExecution(sc)) {
+        assert sc.seq == 1u32
+        assert sc.workflow_id == "child-1"
+    } else {
+        assert false
+    }
+    if ctx.commands[1].variant is .Some(.CancelChildWorkflowExecution(cc)) {
+        assert cc.child_workflow_seq == 1u32
+        assert cc.reason == "group cancelled"
+    } else {
+        assert false
+    }
+    assert ctx.cancelled_children.len() == 1u64
+
+    let sig_opts = SignalWorkflowOptions { cancellation_token: .Some(signal_token) }
+    let res2 = WorkflowContext.signal_workflow(
+        mut ctx,
+        .Child { workflow_id: "child-1" },
+        "greet",
+        [],
+        move sig_opts,
+    )
+    assert res2.is_err() // .Pending
+    assert ctx.commands.len() == 4u64
+    if ctx.commands[2].variant is .Some(.SignalExternalWorkflowExecution(se)) {
+        assert se.seq == 1u32
+    } else {
+        assert false
+    }
+    if ctx.commands[3].variant is .Some(.CancelSignalWorkflow(cs)) {
+        assert cs.seq == 1u32
+    } else {
+        assert false
+    }
+    assert ctx.cancelled_signals.len() == 1u64
+}
+
+/// The default child workflow id is drawn from the run's random stream — replay-deterministic
+/// (their `random_is_deterministic_for_supported_numeric_types`'s `uuid4` assertion). Two
+/// executions with the SAME seed draw the SAME id.
+fn cs_child_start_run(mut ctx: WorkflowContext, _input: str) -> std.Result<str, WorkflowYield> {
+    let started = WorkflowContext.start_child_workflow(
+        mut ctx,
+        child_workflow_ref("ChildWf"),
+        [],
+        ChildWorkflowOptions.default(),
+    )
+    match move started {
+        // The leg's drive never resolves the start — both outcomes yield.
+        .Ok(_) => .Err(.Pending),
+        .Err(.Pending) => .Err(.Pending),
+        .Err(.StartFailed { .. }) => .Err(.Failed { message: "child start failed" }),
+        .Err(.Cancelled { message }) => .Err(.Failed { message: message }),
+    }
+}
+
+fn cs_child_start_erased(
+    move ctx: WorkflowContext,
+    move args: std.Vec<temporal.api.common.v1.Payload>,
+) -> WorkflowFinish {
+    let value = json_workflow_call(cs_child_start_run, mut ctx, args)
+    WorkflowFinish { commands: std.mem.take(mut ctx.commands), value: value }
+}
+
+fn cs_child_start_defs() -> WorkflowDefinitions fails { WorkflowRegistrationError } {
+    WorkflowDefinitions.register(
+        WorkflowDefinitions.new(),
+        RegisteredWorkflow { workflow_type: "CsChildStartWf", run: cs_child_start_erased },
+    )?
+}
+
+/// The determinism leg's `InitializeWorkflow` job — the same seed on both executions.
+fn cs_child_start_init_job() -> coresdk.workflow_activation.WorkflowActivationJob {
+    coresdk.workflow_activation.WorkflowActivationJob {
+        variant: .Some(.InitializeWorkflow(coresdk.workflow_activation.InitializeWorkflow {
+            workflow_type: "CsChildStartWf",
+            workflow_id: "wf-1",
+            arguments: [temporalio.common.to_json_payload("x")],
+            randomness_seed: 7u64,
+        })),
+    }
+}
+
+test "a default child workflow id is deterministic per seed" {
+    {
+        let defs = cs_child_start_defs()?
+        let first = coresdk.workflow_activation.WorkflowActivation {
+            run_id: "run-a",
+            jobs: [cs_child_start_init_job()],
+        }
+        let out1 = drive_activation_for(defs, WorkflowRunState {}, move first, "tq")
+        assert !out1.finished
+        assert out1.commands.len() == 1u64
+        let id1: str = ""
+        if out1.commands[0].variant is .Some(.StartChildWorkflowExecution(c1)) {
+            id1 = c1.workflow_id.clone()
+        } else {
+            assert false
+        }
+        // v4-shaped: 8-4-4-4-12 hex.
+        assert id1.len() == 36u64
+        assert id1[8..9] == "-"
+        assert id1[13..14] == "-"
+        assert id1[18..19] == "-"
+        assert id1[23..24] == "-"
+
+        // The same seed draws the same id (the replay re-execution's uuid4 leg).
+        let second = coresdk.workflow_activation.WorkflowActivation {
+            run_id: "run-b",
+            jobs: [cs_child_start_init_job()],
+        }
+        let out2 = drive_activation_for(defs, WorkflowRunState {}, move second, "tq")
+        if out2.commands[0].variant is .Some(.StartChildWorkflowExecution(c2)) {
+            assert c2.workflow_id == id1
+        } else {
+            assert false
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// The signal / cancel-external legs
+// ---------------------------------------------------------------------------------------------
+
+/// Their `signal_workflow`'s target mapping: `Child { workflow_id }` → `ChildWorkflowId`,
+/// `External { .. }` → `WorkflowExecution(NamespacedWorkflowExecution)` with
+/// `run_id.unwrap_or_default()`.
+test "signal_workflow maps child and external targets to commands" {
+    // The child target.
+    let ctx = cs_test_context()
+    let res = WorkflowContext.signal_workflow(
+        mut ctx,
+        .Child { workflow_id: "child-1" },
+        "greet",
+        [temporalio.common.to_json_payload("hi")],
+        SignalWorkflowOptions {},
+    )
+    assert res.is_err() // .Pending — the run waits for the resolve job
+    assert ctx.commands.len() == 1u64
+    if ctx.commands[0].variant is .Some(.SignalExternalWorkflowExecution(se)) {
+        assert se.seq == 1u32
+        assert se.signal_name == "greet"
+        assert se.args.len() == 1u64
+        if se.target is .Some(t) {
+            if t is .ChildWorkflowId(id) {
+                assert id == "child-1"
+            } else {
+                assert false
+            }
+        } else {
+            assert false
+        }
+    } else {
+        assert false
+    }
+
+    // The external target WITH a run id.
+    let ctx2 = cs_test_context()
+    let res2 = WorkflowContext.signal_workflow(
+        mut ctx2,
+        .External { r#namespace: "ext-ns", workflow_id: "ext-wf", run_id: .Some("run-9") },
+        "ping",
+        [],
+        SignalWorkflowOptions {},
+    )
+    assert res2.is_err()
+    if ctx2.commands[0].variant is .Some(.SignalExternalWorkflowExecution(se2)) {
+        if se2.target is .Some(t2) {
+            if t2 is .WorkflowExecution(exec) {
+                assert exec.r#namespace == "ext-ns"
+                assert exec.workflow_id == "ext-wf"
+                assert exec.run_id == "run-9"
+            } else {
+                assert false
+            }
+        } else {
+            assert false
+        }
+    } else {
+        assert false
+    }
+
+    // The external target WITHOUT a run id → "" (their `unwrap_or_default`).
+    let ctx3 = cs_test_context()
+    let _ = WorkflowContext.signal_workflow(
+        mut ctx3,
+        .External { r#namespace: "", workflow_id: "ext-wf", run_id: .None },
+        "ping",
+        [],
+        SignalWorkflowOptions {},
+    )
+    if ctx3.commands[0].variant is .Some(.SignalExternalWorkflowExecution(se3)) {
+        if se3.target is .Some(t3) {
+            if t3 is .WorkflowExecution(exec3) {
+                assert exec3.run_id == ""
+            } else {
+                assert false
+            }
+        } else {
+            assert false
+        }
+    } else {
+        assert false
+    }
+}
+
+/// Their `ExternalWorkflowHandle` — built by `external_workflow`, carrying the worker's
+/// namespace; `signal` / `cancel` delegate to the outbound legs.
+test "an external workflow handle signals and cancels its target" {
+    let ctx = cs_test_context()
+    ctx.r#namespace = "worker-ns"
+    let handle = WorkflowContext.external_workflow(ctx, "ext-wf", .Some("run-1"))
+    assert handle.workflow_id == "ext-wf"
+    assert handle.r#namespace == "worker-ns"
+
+    let res = ExternalWorkflowHandle.signal(
+        mut ctx,
+        handle,
+        "ping",
+        [],
+        SignalWorkflowOptions {},
+    )
+    assert res.is_err() // .Pending
+    assert ctx.commands.len() == 1u64
+    if ctx.commands[0].variant is .Some(.SignalExternalWorkflowExecution(se)) {
+        assert se.seq == 1u32
+        if se.target is .Some(t) {
+            if t is .WorkflowExecution(exec) {
+                assert exec.r#namespace == "worker-ns"
+                assert exec.workflow_id == "ext-wf"
+                assert exec.run_id == "run-1"
+            } else {
+                assert false
+            }
+        } else {
+            assert false
+        }
+    } else {
+        assert false
+    }
+
+    let handle2 = WorkflowContext.external_workflow(ctx, "ext-wf", .Some("run-1"))
+    let res2 = ExternalWorkflowHandle.cancel(
+        mut ctx,
+        handle2,
+        CancelExternalWorkflowOptions { reason: .Some("done") },
+    )
+    assert res2.is_err() // .Pending
+    assert ctx.commands.len() == 2u64
+    if ctx.commands[1].variant is .Some(.RequestCancelExternalWorkflowExecution(rce)) {
+        // The CANCEL counter is independent of the signal counter: seq 1.
+        assert rce.seq == 1u32
+        assert rce.reason == "done"
+        if rce.workflow_execution is .Some(exec) {
+            assert exec.workflow_id == "ext-wf"
+            assert exec.run_id == "run-1"
+        } else {
+            assert false
+        }
+    } else {
+        assert false
+    }
+}
+
+/// Their `register_unblocker` replay re-execution: a recorded resolve job answers the call —
+/// no command on this execution.
+test "recorded signal and cancel-external resolutions answer the calls" {
+    // A successful signal resolution.
+    let ctx = cs_test_context()
+    ctx.resolved_signal_externals.push(ResolvedSignalExternal {
+        seq: 1u32,
+        failure: .None,
+        cause: .Unspecified,
+    })
+    let res = WorkflowContext.signal_workflow(
+        mut ctx,
+        .Child { workflow_id: "child-1" },
+        "greet",
+        [],
+        SignalWorkflowOptions {},
+    )
+    assert res.is_ok()
+    assert ctx.commands.len() == 0u64
+
+    // A failed signal resolution: the failure message rides the error.
+    let ctx2 = cs_test_context()
+    ctx2.resolved_signal_externals.push(ResolvedSignalExternal {
+        seq: 1u32,
+        failure: .Some(temporal.api.failure.v1.Failure { message: "target gone" }),
+        cause: .ExternalWorkflowExecutionNotFound,
+    })
+    let res2 = WorkflowContext.signal_workflow(
+        mut ctx2,
+        .Child { workflow_id: "child-1" },
+        "greet",
+        [],
+        SignalWorkflowOptions {},
+    )
+    if res2 is .Err(error) {
+        if error is .Failed { message } {
+            assert message == "target gone"
+        } else {
+            assert false
+        }
+    } else {
+        assert false
+    }
+
+    // A successful cancel-external resolution.
+    let ctx3 = cs_test_context()
+    ctx3.resolved_cancel_externals.push(ResolvedCancelExternal {
+        seq: 1u32,
+        failure: .None,
+        cause: .Unspecified,
+    })
+    let handle = WorkflowContext.external_workflow(ctx3, "ext-wf", .None)
+    let res3 = WorkflowContext.cancel_external(mut ctx3, handle, CancelExternalWorkflowOptions {})
+    assert res3.is_ok()
+    assert ctx3.commands.len() == 0u64
+
+    // A failed cancel-external resolution.
+    let ctx4 = cs_test_context()
+    ctx4.resolved_cancel_externals.push(ResolvedCancelExternal {
+        seq: 1u32,
+        failure: .Some(temporal.api.failure.v1.Failure { message: "already done" }),
+        cause: .ExternalWorkflowExecutionNotFound,
+    })
+    let handle2 = WorkflowContext.external_workflow(ctx4, "ext-wf", .None)
+    let res4 = WorkflowContext.cancel_external(mut ctx4, handle2, CancelExternalWorkflowOptions {})
+    if res4 is .Err(error) {
+        if error is .Failed { message } {
+            assert message == "already done"
+        } else {
+            assert false
+        }
+    } else {
+        assert false
+    }
+}
+
+/// Their `cancelled_operations` insert for `CancellableID::SignalExternalWorkflow(seq)` —
+/// idempotent: the second `cancel_signal_workflow` is a no-op.
+test "cancel_signal_workflow is idempotent" {
+    let ctx = cs_test_context()
+    WorkflowContext.cancel_signal_workflow(mut ctx, 1u32)
+    WorkflowContext.cancel_signal_workflow(mut ctx, 1u32)
+    assert ctx.commands.len() == 1u64
+    if ctx.commands[0].variant is .Some(.CancelSignalWorkflow(cs)) {
+        assert cs.seq == 1u32
+    } else {
+        assert false
+    }
+    assert ctx.cancelled_signals.len() == 1u64
+}
+
+// ---------------------------------------------------------------------------------------------
+// The continue-as-new legs
+// ---------------------------------------------------------------------------------------------
+
+/// Their `WorkflowContext::continue_as_new(input, opts)` — the `WorkflowTermination::continue_as_new`
+/// leg (always Err). The default inherits the run's type; the overrides win.
+test "continue_as_new builds the continuation attributes" {
+    let ctx = cs_test_context()
+    let y = WorkflowContext.continue_as_new(
+        mut ctx,
+        [temporalio.common.to_json_payload("x")],
+        ContinueAsNewOptions.default(),
+    )
+    if y is .ContinueAsNew { attributes } {
+        assert attributes.workflow_type == "TestWorkflow"
+        assert attributes.task_queue == ""
+        assert attributes.arguments.len() == 1u64
+    } else {
+        assert false
+    }
+
+    let ctx2 = cs_test_context()
+    let opts = ContinueAsNewOptions {
+        workflow_type: .Some("next-wf"),
+        task_queue: .Some("next-tq"),
+        run_timeout: .Some(std.time.seconds(30)),
+    }
+    let y2 = WorkflowContext.continue_as_new(mut ctx2, [], move opts)
+    if y2 is .ContinueAsNew { attributes } {
+        assert attributes.workflow_type == "next-wf"
+        assert attributes.task_queue == "next-tq"
+        if attributes.workflow_run_timeout is .Some(d) {
+            assert d.seconds == 30
+        } else {
+            assert false
+        }
+    } else {
+        assert false
+    }
+}
+
+/// Their `continue_as_new` workflow fn + the runner's terminal-command arm
+/// (`drive_activation_for`'s `.Err(.ContinueAsNew)` leg): the run is FINISHED and the
+/// `ContinueAsNewWorkflowExecution` command rides the completion.
+fn cs_continue_run(mut ctx: WorkflowContext, input: str) -> std.Result<str, WorkflowYield> {
+    let y = WorkflowContext.continue_as_new(
+        mut ctx,
+        [temporalio.common.to_json_payload(input)],
+        ContinueAsNewOptions { task_queue: .Some("continued-tq") },
+    )
+    .Err(y)
+}
+
+fn cs_continue_erased(
+    move ctx: WorkflowContext,
+    move args: std.Vec<temporal.api.common.v1.Payload>,
+) -> WorkflowFinish {
+    let value = json_workflow_call(cs_continue_run, mut ctx, args)
+    WorkflowFinish { commands: std.mem.take(mut ctx.commands), value: value }
+}
+
+test "the runner emits a terminal continue-as-new command" {
+    {
+        let defs = WorkflowDefinitions.register(
+            WorkflowDefinitions.new(),
+            RegisteredWorkflow { workflow_type: "CsContinueWf", run: cs_continue_erased },
+        )?
+        let activation = coresdk.workflow_activation.WorkflowActivation {
+            run_id: "run-1",
+            jobs: [coresdk.workflow_activation.WorkflowActivationJob {
+                variant: .Some(.InitializeWorkflow(coresdk.workflow_activation.InitializeWorkflow {
+                    workflow_type: "CsContinueWf",
+                    workflow_id: "wf-1",
+                    arguments: [temporalio.common.to_json_payload("x")],
+                })),
+            }],
+        }
+        let outcome = drive_activation_for(defs, WorkflowRunState {}, move activation, "continue-tq")
+        assert outcome.finished
+        assert outcome.commands.len() == 1u64
+        if outcome.commands[0].variant is .Some(.ContinueAsNewWorkflowExecution(can)) {
+            // The lang ctx's type (the options left it unset) + the options' task queue.
+            assert can.workflow_type == "CsContinueWf"
+            assert can.task_queue == "continued-tq"
+            assert can.arguments.len() == 1u64
+        } else {
+            assert false
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// The fake-sdk child leg — their `single_child_workflow` core leg driven through the lang worker
+// ---------------------------------------------------------------------------------------------
+
+/// The child-workflow drive: the child's lifecycle INLINE in the parent's history (their
+/// `canned_histories::single_child_workflow` shape), with a RESULT payload on the completion
+/// (their `add_child_wf_completed` carries none — the attrs are built inline). The parent's
+/// start command must carry the started event's wf id + type (the child machine's
+/// id-and-type determinism check).
+fn cs_child_parent_history() -> temporalio.core.TestHistoryBuilder {
+    let t = temporalio.core.TestHistoryBuilder {}
+    let _ = temporalio.core.TestHistoryBuilder.add_by_type(mut t, .WorkflowExecutionStarted)
+    temporalio.core.TestHistoryBuilder.add_full_wf_task(mut t)
+    let initiated = temporalio.core.TestHistoryBuilder.add_start_child_wf_initiated(mut t, "child-1", "child")
+    let started = temporalio.core.TestHistoryBuilder.add_child_wf_started(
+        mut t,
+        initiated,
+        "child-1",
+        move temporalio.core.CANNED_CHILD_RUN_ID,
+    )
+    // The preamble's second full task: without it the child's completion rides the SAME WFT
+    // batch as the child's start, and both resolves arrive in one activation.
+    temporalio.core.TestHistoryBuilder.add_full_wf_task(mut t)
+    let attrs = temporal.api.history.v1.ChildWorkflowExecutionCompletedEventAttributes {
+        initiated_event_id: initiated,
+        started_event_id: started,
+        result: .Some(temporal.api.common.v1.Payloads {
+            payloads: [temporalio.common.to_json_payload("child-said-hi")],
+        }),
+    }
+    let _ = temporalio.core.TestHistoryBuilder.push_event(
+        mut t,
+        .ChildWorkflowExecutionCompleted,
+        .ChildWorkflowExecutionCompletedEventAttributes(attrs),
+    )
+    temporalio.core.TestHistoryBuilder.add_full_wf_task(mut t)
+    let _ = temporalio.core.TestHistoryBuilder.add_workflow_execution_completed(mut t)
+    temporalio.core.TestHistoryBuilder.set_wf_type(mut t, "CsParentChildWf")
+    temporalio.core.TestHistoryBuilder.set_wf_input(
+        mut t,
+        temporal.api.common.v1.Payloads { payloads: [temporalio.common.to_json_payload("x")] },
+    )
+    t
+}
+
+/// The parent: starts the child (id "child-1" — the history's started event), awaits its result.
+fn cs_parent_child_run(mut ctx: WorkflowContext, _input: str) -> std.Result<str, WorkflowYield> {
+    let opts = ChildWorkflowOptions { workflow_id: .Some("child-1") }
+    let started = WorkflowContext.start_child_workflow(
+        mut ctx,
+        child_workflow_ref("child"),
+        [],
+        move opts,
+    )
+    match move started {
+        .Ok(s) => {
+            match WorkflowContext.await_child_result<str>(mut ctx, s) {
+                .Ok(v) => .Ok("parent saw: ${v}"),
+                .Err(.Pending) => .Err(.Pending),
+                .Err(.Failed { message }) => .Err(.Failed { message: "child failed: ${message}" }),
+                .Err(.Cancelled { message }) => .Err(.Failed { message: message }),
+            }
+        },
+        .Err(.Pending) => .Err(.Pending),
+        .Err(.StartFailed { workflow_id, .. }) => .Err(.Failed { message: "child start failed: ${workflow_id}" }),
+        .Err(.Cancelled { message }) => .Err(.Failed { message: message }),
+    }
+}
+
+fn cs_parent_child_erased(
+    move ctx: WorkflowContext,
+    move args: std.Vec<temporal.api.common.v1.Payload>,
+) -> WorkflowFinish {
+    let value = json_workflow_call(cs_parent_child_run, mut ctx, args)
+    WorkflowFinish { commands: std.mem.take(mut ctx.commands), value: value }
+}
+
+test "fake-sdk: a parent starts a child and gets its result" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        // Their `single_child_workflow` core leg's activation sequence: (1) InitializeWorkflow →
+        // the parent starts the child; (2) the child's START resolves; (3) the child's RESULT
+        // resolves → the parent completes (its result decoded). A complete history is always
+        // replaying; the run finishing at (3) ends the drive (no eviction activation follows).
+        let t = cs_child_parent_history()
+        let cfg = temporalio.core.MockPollCfg.from_resps(move t, [.AllHistory])
+        let defs = WorkflowDefinitions.register(
+            WorkflowDefinitions.new(),
+            RegisteredWorkflow { workflow_type: "CsParentChildWf", run: cs_parent_child_erased },
+        )?
+        let icept = FakeSdkInterceptors {
+            activations: ActivationAssertionsInterceptor { expect_replaying: [true, true, true] },
+        }
+        let done = fake_sdk_run(move cfg, defs, move icept)?
+        assert done.activations.used
+        assert done.activations.seen_replaying.len() == 3u64
+        let i: u64 = 0
+        while i < done.activations.seen_replaying.len() {
+            assert done.activations.seen_replaying[i]
+            i += 1u64
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// The ONE live leg — the stage-3 requirement: parent starts child, both complete, the parent's
+// result proves the chain.
+// ---------------------------------------------------------------------------------------------
+
+fn cs_live_child_run(mut ctx: WorkflowContext, input: str) -> std.Result<str, WorkflowYield> {
+    .Ok("child says ${input}")
+}
+
+fn cs_live_child_erased(
+    move ctx: WorkflowContext,
+    move args: std.Vec<temporal.api.common.v1.Payload>,
+) -> WorkflowFinish {
+    let value = json_workflow_call(cs_live_child_run, mut ctx, args)
+    WorkflowFinish { commands: std.mem.take(mut ctx.commands), value: value }
+}
+
+fn cs_live_child_workflow() -> RegisteredWorkflow {
+    RegisteredWorkflow { workflow_type: "CsLiveChildWf", run: cs_live_child_erased }
+}
+
+fn cs_live_parent_run(mut ctx: WorkflowContext, _input: str) -> std.Result<str, WorkflowYield> {
+    let started = WorkflowContext.start_child_workflow(
+        mut ctx,
+        child_workflow_ref("CsLiveChildWf"),
+        [temporalio.common.to_json_payload("hi")],
+        ChildWorkflowOptions.default(),
+    )
+    match move started {
+        .Ok(s) => {
+            match WorkflowContext.await_child_result<str>(mut ctx, s) {
+                .Ok(v) => .Ok("parent saw ${v}"),
+                .Err(.Pending) => .Err(.Pending),
+                .Err(.Failed { message }) => .Err(.Failed { message: "child failed: ${message}" }),
+                .Err(.Cancelled { message }) => .Err(.Failed { message: message }),
+            }
+        },
+        .Err(.Pending) => .Err(.Pending),
+        .Err(.StartFailed { workflow_id, .. }) => .Err(.Failed { message: "child start failed: ${workflow_id}" }),
+        .Err(.Cancelled { message }) => .Err(.Failed { message: message }),
+    }
+}
+
+fn cs_live_parent_erased(
+    move ctx: WorkflowContext,
+    move args: std.Vec<temporal.api.common.v1.Payload>,
+) -> WorkflowFinish {
+    let value = json_workflow_call(cs_live_parent_run, mut ctx, args)
+    WorkflowFinish { commands: std.mem.take(mut ctx.commands), value: value }
+}
+
+fn cs_live_parent_workflow() -> RegisteredWorkflow {
+    RegisteredWorkflow { workflow_type: "CsLiveParentWf", run: cs_live_parent_erased }
+}
+
+test "live: a parent workflow starts a child and proves the chain" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, tls.Disabled } {
+        if !sdk_live_enabled() {
+            std.test.skip("set TEMPORAL_LIVE=1 with `temporal server start-dev` running on 127.0.0.1:7233")
+        }
+        let options = temporalio.client.ConnectionOptions.new(sdk_live_address())
+        let options = temporalio.client.ConnectionOptions.set_client_name(move options, "temporal-blood-sdk-command-surface")
+        let options = temporalio.client.ConnectionOptions.with_compression(move options, .None)
+        let options = temporalio.client.ConnectionOptions.set_identity(move options, "blood-sdk-command-surface")
+        let pool_config: temporalio.client.Connection = temporalio.client.Connection.from_options(options.clone())
+        provide {
+            temporalio.client.ChannelPool.Live(pool_config),
+            temporalio.client.GrpcCaller.Network,
+            std.sys.Clock.Live,
+            std.sys.Random.Live,
+        } {
+            let conn: temporalio.client.Connection = temporalio.client.Connection.connect(move options)?
+            let starter = temporalio.client.Client.new(conn.clone(), temporalio.client.ClientOptions.new("default"))
+            let worker_client = temporalio.client.Client.new(conn, temporalio.client.ClientOptions.new("default"))
+            let task_queue: str = "sdk-command-surface-${temporalio.client.new_uuid_v4()}"
+            let workflow_id: str = "sdk-command-surface-${temporalio.client.new_uuid_v4()}"
+            let handle = temporalio.client.Client.start_workflow(
+                starter,
+                temporalio.client.UntypedWorkflow.new("CsLiveParentWf"),
+                temporalio.common.RawValue.from_json("x"),
+                temporalio.client.WorkflowStartOptions.new(task_queue.clone(), workflow_id),
+            )?
+            let _ = dbg("sdk command surface: started ${task_queue}")
+            // BOTH workflows registered — the parent's child resolves through the same worker.
+            let worker_options = WorkerOptions.register_workflow(
+                WorkerOptions.register_workflow(WorkerOptions.new(task_queue), cs_live_child_workflow())?,
+                cs_live_parent_workflow(),
+            )?
+            let worker = Worker.new(Runtime.from_current(), worker_client, move worker_options)?
+            // Two completions: the child, then the parent (the parent's result needs the
+            // child's — `run_until_completions` waits for both).
+            Worker.run_until_completions(move worker, 2u64)?
+            let result = temporalio.client.WorkflowHandle.get_result(
+                handle,
+                temporalio.client.WorkflowGetResultOptions.default(),
+            )?
+            let outcome: str = temporalio.common.RawValue.to_json<str>(move result)?
+            let _ = dbg("sdk command surface: parent result = ${outcome}")
+            // The chain: the child's result decoded into the parent, which returned it.
+            assert outcome == "parent saw child says hi"
+        }
+    }
+}
