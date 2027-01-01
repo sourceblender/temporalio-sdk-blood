@@ -3205,3 +3205,62 @@ covered offline by `update_handle_tests.blood::get_update_handle_polls_again_whe
 
 The full list, with the reason for each, is at the bottom of
 `packages/client/live_integ_tests.blood`.
+## Client RPC widening 2 (2027-01-01, `packages/client`, branch `feat/client-rpc-widening-2`)
+
+The next proxier batch after the Phase-1 / list / heartbeat wrappers. Shipped: **13 typed
+WorkflowService RPCs** plus the signal-with-start composer and the update-with-start request
+the multi-operation RPC carries. `blood check` clean, `blood lint` 130 (baseline, 0 new),
+**675 offline** (was 653 on `origin/main` @ `ab377ed`; +22 scripted tests). No proto codegen —
+every request and response was already in `packages/protos/gen`.
+
+| file | their source |
+|---|---|
+| `packages/client/schedule_rpc.blood` | `grpc.rs` `proxier!` — `create_schedule`, `describe_schedule`, `update_schedule`, `patch_schedule`, `delete_schedule`, `list_schedules`, `list_schedule_matching_times` |
+| `packages/client/activity_rpc.blood` | `grpc.rs` — `respond_activity_task_{completed,failed,canceled}_by_id`, `poll_activity_task_queue`; `async_activity_handle.rs` `activity_resource_id` |
+| `packages/client/signal_with_start.blood` | `grpc.rs` `signal_with_start_workflow_execution`; `lib.rs` `signal_with_start_workflow` field copy (`task_queue.kind = Normal`, signal payloads always `Some`) |
+| `packages/client/multi_op_rpc.blood` | `grpc.rs` `execute_multi_operation` (always `IsUserLongPoll`); `lib.rs` update-with-start request (start, then `build_update_workflow_request` with an empty run id, `resource_id` = workflow id) |
+
+### Per-RPC status
+
+| RPC | status | proxier tag |
+|---|---|---|
+| `CreateSchedule` / `DescribeSchedule` / `UpdateSchedule` / `PatchSchedule` / `DeleteSchedule` / `ListSchedules` / `ListScheduleMatchingTimes` | ported | `namespaced_request!` only — 30s |
+| `SignalWithStartWorkflowExecution` | ported (raw + `Client.signal_with_start_workflow`) | `namespaced_request!` + task-queue label — 30s, not a long poll, no eager slot |
+| `RespondActivityTaskCompletedById` / `FailedById` / `CanceledById` | ported | `namespaced_request!` only — 30s. Spelling is `canceled` |
+| `PollActivityTaskQueue` | ported | `namespaced_request!` + task-queue label — not `IsUserLongPoll`. A worker passes `CallControls.task_long_poll()` |
+| `DescribeWorkflowExecution` | already ported — no addition | `namespaced_request!` only |
+| `ExecuteMultiOperation` | ported | always `IsUserLongPoll` (70s). An explicit `RpcOptions.timeout` still wins |
+
+Decode failure is `CallFailure.plain(grpc.Status.internal("invalid response message"))`, the same
+convention as the earlier wrappers. A server status is forwarded unchanged.
+
+### Unlock table
+
+| deferred block | substrate now | still blocked |
+|---|---|---|
+| the ~43 `schedules.rs` tests | the seven schedule RPCs | `ScheduleHandle` / `ScheduleDescription` / `ScheduleSummary` (24 schedule types). Not this lane |
+| signal-with-start (4): `signal_with_start_workflow_encodes_memo`, the four interceptor legs, the Nexus request-id claim | the RPC + the composer (memo reaches the request; a codec rejection does not send) | the `ClientInterceptor` chain; Nexus `__internal::scope_nexus_links` / `claim_nexus_request_id` |
+| update-with-start (10) | `ExecuteMultiOperation` + `build_update_with_start_request` (uses `build_update_workflow_request`) | the acceptance loop and `WorkflowUpdateWithStartError` — `google.rpc.Status` and `temporal.api.errordetails.v1` are not generated |
+| async-activity by-id (the rstest, 2 cases) | the three by-id respond RPCs + production `activity_resource_id` | `AsyncActivityHandle` itself (codec, external payloads, interceptors). The Lane 5b test now calls the production helper |
+| eager-reservations worker legs | **not unlocked** | the slot reservation is the second closure on `start_workflow_execution`, not on signal-with-start. Still needs the client worker registry (`packages/core` owns the slot provider) |
+
+The Lane 5b service-membership pin moved from 14 / 109 missing to **27 / 96 missing** of 123.
+`DescribeWorkflowExecution` was already in the 14.
+
+### Divergences
+
+- 2027-01-01 — **`UpdateWithStartParts` groups the update half.** Their
+  `start_update_with_start_workflow` inlines the arguments to `build_update_workflow_request`.
+  A faithful 6-`str` signature would add a `swappable_str_params` advice on top of the 130
+  baseline (the existing advice is the priv builder). The parts struct keeps the empty-run-id
+  decision in one place without a new lint.
+- 2027-01-01 — **Signal-with-start does not reserve an eager slot.** Their proxier closure for
+  this RPC only attaches metric labels. Eager reservation stays on `StartWorkflowExecution` and
+  is still deferred with the worker set.
+- 2027-01-01 — **Interceptors and Nexus links are not wrapped around signal-with-start.** The
+  standing interceptor divergence. The composer calls the RPC directly, the way `start_workflow`
+  does.
+- 2027-01-01 — **`activity_resource_id` is `pub`.** Theirs is a private helper of
+  `async_activity_handle.rs`. Blood's package boundary is the crate boundary, and the Lane 5b
+  test (and the next handle lane) call it by name. The derivation matches: `workflow:<id>`, else
+  `activity:<id>`, else empty.
