@@ -1,0 +1,393 @@
+namespace temporalio.core
+
+// The replay worker machinery: workers that replay canned histories instead of polling a
+// server. Ported from temporalio/sdk-rust @ 5aee6c9:
+//   * `crates/sdk-core/src/replay/mod.rs` — `HistoryForReplay`, `ReplayWorkerInput`,
+//     `init_replay_worker` (their `into_core_worker`), the `Historator` and its
+//     post-activate-hook behavior, and the `HistoryFeeder` pair.
+//   * `crates/sdk-core/src/replay/history_info.rs` — the `HistoryInfo` validation + the
+//     poll-response construction (`HistoryInfo` itself lives in `history_builder.blood`).
+//
+// Divergences (docs/CLONE-MAP.md, 2027-01-01):
+//
+// * **The history stream is a `Vec`, not a `Stream`.** Their `ReplayWorkerInput` consumes a
+//   `Stream<Item = HistoryForReplay>`; Blood's harness is pull-driven, so the stream is the
+//   data. `HistoryFeeder`/`HistoryFeederStream` (their mpsc pair, the lang SDK's feed side)
+//   are deferred to the lang lane with the `WorkflowReplayer` that feeds them.
+// * **The worker auto-shutdown is a dead poll source.** Their `Historator` cancels a
+//   `CancellationToken` when the histories run out; the worker's poll loop then ends. Here
+//   the exhausted historator makes `WorkflowTaskPollSource.Replay.poll` return `.None`, which
+//   `Workflows.Stub` turns into `PollError.ShutDown` — the same observable the existing
+//   `MockPoll` source's exhaustion produces (docs/CLONE-MAP.md, M6 Lane 2).
+// * **The historator's wait becomes a `Blocked` poll.** Their `next_poll_response` awaits the
+//   last delivery's report; the pull harness has nothing to await, so a poll before the
+//   report returns nothing (the `MockPoll` adaptation above). The unit test pins the
+//   `Blocked` state directly.
+// * **The task token is a deterministic counter**, not their `random()` 16 bytes — the role
+//   is uniqueness per delivery, so the reports tell histories apart.
+// * **`client_override` is `DescribeNamespace` steps**, not a whole mock client: the holder's
+//   call layer is the `Script`, and a `Script` picks the LAST entry per RPC name — so the
+//   override is installed after the fallback (their mockall picks the FIRST; the construction
+//   order inverts, the precedence is the same).
+// * **`skip_client_worker_set_check` is not ported** (a deferred `WorkerConfig` field); the
+//   replay worker's `into_core_worker` sets everything else: `max_cached_workflows = 1`,
+//   `workflow_task_poller_behavior = SimpleMaximum(1)`, `task_types = workflow_only()`,
+//   `replay_only = true`.
+// * **The post-activate hook is a `WorkflowsState` flag, not a closure on the worker.** Their
+//   `Worker.set_post_activate_hook` stores an `Arc` callback; Blood's `Workflows.Stub` drives
+//   completions, so the hook's two effects (request the eviction of a finished replay, report
+//   the completion's task token) ride `WorkflowsState.replay_only` + `replay_reports`
+//   (see `wf_replay_post_activate` in `workflows.blood`).
+
+// ---------------------------------------------------------------------------------------------
+// HistoryForReplay
+// ---------------------------------------------------------------------------------------------
+
+/// The workflow id `HistoryForReplay`'s builder-derived constructors use (their
+/// `"fake".to_owned()`).
+pub const REPLAY_FAKE_WORKFLOW_ID: str = "fake"
+
+/// A history which will be used during replay verification. Since histories do not include the
+/// workflow id, it must be manually attached (their `HistoryForReplay`).
+pub struct HistoryForReplay {
+    pub history: temporal.api.history.v1.History,
+    pub workflow_id: str,
+}
+
+/// Create a new history for replay from something that looks like a history and a workflow
+/// id (their `HistoryForReplay::new`).
+pub fn HistoryForReplay.new(
+    move history: temporal.api.history.v1.History,
+    move workflow_id: str,
+) -> HistoryForReplay {
+    HistoryForReplay { history: history, workflow_id: workflow_id }
+}
+
+/// From a test history builder (their `From<TestHistoryBuilder>` — the full history's events
+/// under the `"fake"` workflow id).
+pub fn HistoryForReplay.from_builder(move t: TestHistoryBuilder) -> HistoryForReplay {
+    let info = TestHistoryBuilder.full_history_info(t)
+    HistoryForReplay {
+        history: temporal.api.history.v1.History { events: info.events },
+        workflow_id: REPLAY_FAKE_WORKFLOW_ID.clone(),
+    }
+}
+
+/// From a validated `HistoryInfo` (their `From<HistoryInfo>` — the `"fake"` workflow id).
+pub fn HistoryForReplay.from_history_info(move info: HistoryInfo) -> HistoryForReplay {
+    HistoryForReplay {
+        history: temporal.api.history.v1.History { events: info.events },
+        workflow_id: REPLAY_FAKE_WORKFLOW_ID.clone(),
+    }
+}
+
+/// The original run id from the history's workflow execution started event (their
+/// `History::extract_run_id_from_start`). Their `expect`s a run id in the started event; here
+/// a missing one is `""` (the divergence the module docs record).
+pub fn HistoryForReplay.orig_run_id(h: HistoryForReplay) -> str {
+    let first: std.Option<view temporal.api.history.v1.HistoryEvent> =
+        h.history.events.get_view(0u64)
+    match first {
+        .Some(event) => {
+            match event.attributes {
+                .Some(.WorkflowExecutionStartedEventAttributes(a)) => {
+                    a.original_execution_run_id.clone()
+                },
+                _ => "",
+            }
+        },
+        .None => "",
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// The Historator
+// ---------------------------------------------------------------------------------------------
+
+/// What the historator's `next_poll_response` produced.
+pub enum HistoratorPoll {
+    /// The next history, as a poll response (their `Poll::Ready`).
+    Delivered { resp: temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse },
+    /// The last delivered history has not reported back yet. Their `next_poll_response` awaits
+    /// the report; the pull harness's poll has nothing to await — see the module docs.
+    Blocked,
+    /// No histories are left — the worker ends (their `worker_closer` cancellation + the empty
+    /// response).
+    Exhausted,
+}
+
+/// The historator's state (their `Historator`): the queued histories, the reports the engine
+/// has made about delivered ones, and the task token of the last delivery.
+pub struct HistoratorState {
+    /// Every history to replay, in order (their `Stream` — the pull harness's data).
+    pub histories: std.Vec<HistoryForReplay> = [],
+    /// How many histories have been delivered.
+    pub next: u64 = 0,
+    /// The task token of the History delivered last. That History's reports carry this token,
+    /// which tells them apart from the reports of earlier Histories.
+    pub last_delivered: std.Option<temporalio.common.TaskToken> = .None,
+    /// Reported task tokens, in order (their `allow_stream`).
+    pub reports: std.Vec<temporalio.common.TaskToken> = [],
+    /// Whether the histories ran out (their `all_dispatched` + the cancelled token).
+    pub finished: bool = false,
+    /// How many histories have been delivered — the unique token's counter.
+    pub delivered_count: u64 = 0,
+    /// How many script requests the fail-report sync has consumed.
+    pub synced: u64 = 0,
+}
+
+/// A fresh historator over `histories` (their `Historator::new`).
+pub fn HistoratorState.new(move histories: std.Vec<HistoryForReplay>) -> HistoratorState {
+    HistoratorState { histories: histories }
+}
+
+/// Deliver the next History once the one before it has reported back, or end the worker when
+/// none are left (their `Historator::next_poll_response`).
+pub fn HistoratorState.next_poll_response(mut st: HistoratorState) -> HistoratorPoll {
+    // Earlier Histories can report back again. Only a report from the last one shows Core took
+    // it from the poll buffer, and ending the worker before that drops it.
+    match st.last_delivered {
+        .Some(last) => {
+            let last = last.clone()
+            let matched: bool = false
+            while st.reports.len() > 0u64 && !matched {
+                let report = st.reports[0].clone()
+                st.reports = st.reports.slice(1u64, st.reports.len())
+                let is_match: bool = report == last
+                if is_match {
+                    matched = true
+                }
+            }
+            if !matched {
+                return .Blocked
+            }
+        },
+        .None => (),
+    }
+    if st.next < st.histories.len() {
+        let hfr = st.histories[st.next]
+        st.next = st.next + 1u64
+        let run_id = HistoryForReplay.orig_run_id(hfr)
+        let events = hfr.history.events.clone()
+        let wf_id = hfr.workflow_id.clone()
+        let info = history_info_from_events(events, .None)
+        let resp = replay_poll_response(info, move run_id, move wf_id)
+        st.delivered_count = st.delivered_count + 1u64
+        let n = st.delivered_count
+        resp.task_token = std.bytes.of_str("replay-token-${n}")
+        st.last_delivered = .Some(temporalio.common.TaskToken.new(resp.task_token.clone()))
+        return .Delivered { resp: resp }
+    }
+    st.finished = true
+    .Exhausted
+}
+
+/// Build the poll response for a delivered history: the validated history as a poll response
+/// with the workflow execution attached (their `next_poll_response`'s `HistoryInfo::
+/// from_owned_history` + `into_poll_wft_response` + the `workflow_execution` attach).
+pub fn replay_poll_response(
+    info: HistoryInfo,
+    move run_id: str,
+    move workflow_id: str,
+) -> temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse {
+    let resp = HistoryInfo.as_poll_wft_response(info)
+    resp.workflow_execution = .Some(temporal.api.common.v1.WorkflowExecution {
+        workflow_id: workflow_id,
+        run_id: run_id,
+    })
+    resp
+}
+
+/// Report a delivered history's task token back to the historator (their `replay_done_tx`
+/// send — the post-activate hook and the fail-WFT expectation both report).
+pub fn HistoratorState.report(
+    mut st: HistoratorState,
+    move token: temporalio.common.TaskToken,
+) -> () {
+    st.reports.push(token)
+}
+
+// ---------------------------------------------------------------------------------------------
+// The replay worker
+// ---------------------------------------------------------------------------------------------
+
+/// Contains inputs to a replay worker (their `ReplayWorkerInput`).
+pub struct ReplayWorkerInput {
+    /// The worker's configuration. Some portions are overridden to required values once the
+    /// worker is instantiated (their `into_core_worker`).
+    pub config: WorkerConfig,
+    /// The histories to replay, in order (their `history_stream: I`).
+    pub histories: std.Vec<HistoryForReplay> = [],
+    /// If specified, use these as the basis for the internal mocked client's
+    /// `DescribeNamespace` (their `client_override: Option<MockManualWorkerClient>` — the
+    /// override's expectation precedes the fallback's).
+    pub client_override: std.Option<std.Vec<temporalio.client.ScriptStep>> = .None,
+}
+
+/// A fresh input (their `ReplayWorkerInput::new`).
+pub fn ReplayWorkerInput.new(
+    move config: WorkerConfig,
+    move histories: std.Vec<HistoryForReplay>,
+) -> ReplayWorkerInput {
+    ReplayWorkerInput { config: config, histories: histories }
+}
+
+/// The replay worker the test drives: the worker, its call layer, the engine state, the
+/// historator, and the slot counters — the same shape `MocksHolder` has for the mock-poll
+/// worker, with `WorkflowTaskPollSource.Replay` in place of `WorkflowTaskPollSource.MockPoll`.
+pub struct ReplayWorkerHolder {
+    pub worker: Worker,
+    pub client: WorkerClient,
+    pub config: WorkerConfig,
+    pub workflows: std.sync.Shared<std.sync.Mutex<WorkflowsState>>,
+    pub historator: std.sync.Shared<std.sync.Mutex<HistoratorState>>,
+    pub script: std.sync.Shared<std.sync.Mutex<temporalio.client.Script>>,
+    pub counters: std.sync.Shared<std.sync.Mutex<DealerCounters>>,
+}
+
+/// Release every shared the holder owns. Call this from `defer` in the test.
+pub fn ReplayWorkerHolder.release(move h: ReplayWorkerHolder) -> () {
+    std.sync.Shared.release_mutex(move h.workflows)
+    std.sync.Shared.release_mutex(move h.historator)
+    std.sync.Shared.release_mutex(move h.script)
+    std.sync.Shared.release_mutex(move h.counters)
+}
+
+/// The replay worker's forced configuration (their `into_core_worker`'s overrides): one cached
+/// run, one workflow-task poll at a time, workflows only, and the replay-only flag.
+pub fn replay_worker_config(move config: WorkerConfig) -> WorkerConfig {
+    config.max_cached_workflows = 1u64
+    config.workflow_task_poller_behavior = .Some(.SimpleMaximum { maximum: 1u64 })
+    config.task_types = WorkerTaskTypes.workflow_only()
+    config.replay_only = true
+    config
+}
+
+/// Build a replay worker (their `init_replay_worker` → `ReplayWorkerInput::
+/// into_core_worker`). The mock client serves each entire history in one workflow task, and
+/// returns the next one only after the one before it reports back; when no histories are left
+/// the worker ends.
+pub fn init_replay_worker(move input: ReplayWorkerInput) -> ReplayWorkerHolder
+    needs { std.sys.Random } {
+    let config = replay_worker_config(input.config)
+    let historator = HistoratorState.new(input.histories)
+    // Their `client_override` (a whole mock client) collapses into the call layer's script:
+    // the override's `DescribeNamespace` steps are installed after the fallback's, and the
+    // script picks the last entry per RPC name — the override precedes the fallback.
+    let script = mock_completion_script()
+    let script = match move input.client_override {
+        .Some(steps) => temporalio.client.Script.with(script, "DescribeNamespace", steps),
+        .None => script,
+    }
+    let worker = Worker.new(config.clone(), mock_connection())
+    let client =
+        WorkerClient.new(mock_connection(), config.r#namespace.clone(), "replay-worker-key")
+    let ns: str = config.r#namespace.clone()
+    // The engine's replay flag: the post-activate hook (`wf_replay_post_activate`) and the
+    // run's `RunBasics.replay_only` both read it. Their `WorkerConfig.replay_only = true`
+    // reaches the stream through the worker; here the state carries it.
+    let workflows = new_workflows_state_with_cache(ns, 100u64, 1u64)
+    let _ = std.sync.Shared.with_mutex(workflows, { mut s => { s.replay_only = true } })
+    ReplayWorkerHolder {
+        worker: worker,
+        client: client,
+        config: config,
+        workflows: workflows,
+        historator: std.sync.Shared.new_mutex(historator),
+        script: std.sync.Shared.new_mutex(script),
+        counters: std.sync.Shared.new_mutex(dealer_counters(1u64, 1u64)),
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// The replay poll source
+// ---------------------------------------------------------------------------------------------
+
+/// The replay worker's workflow-task poll source (their `MockManualWorkerClient`'s
+/// `expect_poll_workflow_task` closure). Each poll syncs the engine's reports into the
+/// historator first: the post-activate hook's tokens ride `WorkflowsState.replay_reports`,
+/// and the fail RPCs' tokens ride the script (their `expect_fail_workflow_task` reports the
+/// failed task's token, because a history that fails while replaying never completes an
+/// activation after replay).
+pub layer WorkflowTaskPollSource.Replay(
+    move historator: std.sync.Shared<std.sync.Mutex<HistoratorState>>,
+    move workflows: std.sync.Shared<std.sync.Mutex<WorkflowsState>>,
+    move script: std.sync.Shared<std.sync.Mutex<temporalio.client.Script>>,
+): WorkflowTaskPollSource {
+    defer free_replay_poll(move historator, move workflows, move script)
+
+    fn poll() -> std.Option<std.Result<temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse, PollFailure>> {
+        // The hook's reports (their `replay_done` channel's completion half).
+        let hook_reports: std.Vec<temporalio.common.TaskToken> =
+            std.sync.Shared.with_mutex(workflows, { mut s => { std.mem.take(mut s.replay_reports) } })
+        let _ = std.sync.Shared.with_mutex(historator, { mut st => {
+            let i: u64 = 0
+            while i < hook_reports.len() {
+                HistoratorState.report(mut st, hook_reports[i].clone())
+                i += 1u64
+            }
+        } })
+        // The fail RPCs' reports (their `expect_fail_workflow_task`'s `hist_allow_tx.send`).
+        sync_fail_reports(historator, script)
+        let got = std.sync.Shared.with_mutex(historator, { mut st => {
+            HistoratorState.next_poll_response(mut st)
+        } })
+        match move got {
+            .Delivered { resp } => .Some(.Ok(resp)),
+            .Blocked => .None,
+            .Exhausted => .None,
+        }
+    }
+
+    fn notify_shutdown() -> () {
+        // Their worker-closer cancellation has nothing to close here: the exhausted historator
+        // ends the poll loop with `.None` (→ `PollError.ShutDown`).
+        let _ = historator
+        let _ = workflows
+        let _ = script
+    }
+}
+
+/// Move the script's unseen `RespondWorkflowTaskFailed` requests' task tokens into the
+/// historator's reports.
+priv fn sync_fail_reports(
+    historator: std.sync.Shared<std.sync.Mutex<HistoratorState>>,
+    script: std.sync.Shared<std.sync.Mutex<temporalio.client.Script>>,
+) -> () {
+    let requests = std.sync.Shared.with_mutex(script, { s => { temporalio.client.Script.requests(s) } })
+    let start: u64 = std.sync.Shared.with_mutex(historator, { st => { st.synced } })
+    let new_tokens: std.Vec<temporalio.common.TaskToken> = []
+    let i: u64 = start
+    while i < requests.len() {
+        let rpc = requests[i].rpc.clone()
+        let bytes = requests[i].proto.view_of()
+        if rpc == "RespondWorkflowTaskFailed" {
+            let decoded: std.Result<temporal.api.workflowservice.v1.RespondWorkflowTaskFailedRequest, proto.Error> = try {
+                temporal.api.workflowservice.v1.RespondWorkflowTaskFailedRequest.decode(bytes, proto.Options.standard())?
+            }
+            match move decoded {
+                .Ok(req) => new_tokens.push(temporalio.common.TaskToken.new(req.task_token.clone())),
+                .Err(_) => (),
+            }
+        }
+        i += 1u64
+    }
+    let _ = std.sync.Shared.with_mutex(historator, { mut st => {
+        st.synced = requests.len()
+        let j: u64 = 0
+        while j < new_tokens.len() {
+            HistoratorState.report(mut st, new_tokens[j].clone())
+            j += 1u64
+        }
+    } })
+}
+
+priv fn free_replay_poll(
+    move historator: std.sync.Shared<std.sync.Mutex<HistoratorState>>,
+    move workflows: std.sync.Shared<std.sync.Mutex<WorkflowsState>>,
+    move script: std.sync.Shared<std.sync.Mutex<temporalio.client.Script>>,
+) -> () {
+    std.sync.Shared.release_mutex(move historator)
+    std.sync.Shared.release_mutex(move workflows)
+    std.sync.Shared.release_mutex(move script)
+}

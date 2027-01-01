@@ -1,0 +1,1568 @@
+namespace temporalio.core
+
+// The replay legs, ported by name from temporalio/sdk-rust @ 5aee6c9:
+//   * `crates/sdk-core/src/replay/mod.rs` — the `Historator`'s report gating test + the
+//     `client_override` precedence test.
+//   * `crates/sdk-core/src/worker/workflow/managed_run.rs` — the `local_activity_replay_tests`
+//     module: the `WorkflowManager` driver tests (`a_replay_worker_starts_no_local_activity_
+//     after_the_last_completed_task`, `local_activity_timeout_failure_matches_on_replay`,
+//     `replay_matches_live_activations`).
+//   * `crates/sdk-core/src/core_tests/replay_flag.rs` — the two `is_replaying` legs.
+//   * `crates/sdk-core/src/core_tests/local_activity_eviction.rs` — the queued-LA eviction leg.
+//
+// The `WorkflowManager` (managed_run.rs:1600) is ported as `ReplayManager` + the `rd_*`
+// helpers: their driver mutates a `WorkflowMachines` and defers local resolutions between
+// WFTs. Their closures (`respond`, `replay`'s responder) become the `RdReplayMode` enum —
+// Blood cannot store a capturing closure.
+//
+// Divergences (docs/CLONE-MAP.md, 2027-01-01):
+//
+// * **The two gold tests + `local_activity_fanout_replay` are deferred** (CLONE-MAP): the
+//   gold fixtures need `TestHistoryBuilder::from_history`, a length-delimited `History`
+//   reader and the first file-reading test in the tree (a cwd-relative `include_str!`
+//   analogue); the Fanout workflow rides on them. The same machinery they exercise
+//   (LA replay against recorded markers) is covered by the ported legs below.
+// * **`job_names`'s panic arm is `""`** — their matcher is exhaustive over the job set;
+//   the ported legs never see another variant.
+// * **`replay_matches_live_activations` compares job names + resolution identity**, not
+//   full proto equality — the proto structs carry no `Eq`; the names + the seq/is_local/
+//   result-status of each `ResolveActivity` pin the same observable.
+// * **The LA-eviction leg's `drain_pollers_and_shutdown` is skipped** — the harness's
+//   synchronous completions leave nothing to drain, and the replay worker phase below
+//   ends on its own (`PollError.ShutDown` from the exhausted historator).
+// * **The mock-harness legs rebuild the history builder per response** — our `Script`/
+//   `MockPollCfg` consume their builder by value (theirs borrow); a `.Raw` batch ignores
+//   the stored builder entirely, so the second `from_resp_batches` call carries an empty
+//   one (the `wf_task_count` it reads feeds only the `ToTaskNum` limit check).
+
+// ---------------------------------------------------------------------------------------------
+// The replay manager (their `WorkflowManager`, managed_run.rs:1600-1752)
+// ---------------------------------------------------------------------------------------------
+
+/// Manages one `WorkflowMachines` plus the data associated with that specific run (their
+/// `WorkflowManager`): the awaiting flags decide whether a local resolution applies now or
+/// waits for the next activation / WFT.
+pub struct ReplayManager {
+    pub wfm: WorkflowMachines,
+    /// Their `awaiting_activation_completion` — an activation shipped and lang has not
+    /// answered it yet.
+    pub awaiting_activation_completion: bool = false,
+    /// Their `awaiting_next_wft` (`hold_local_resolutions_until_next_wft`).
+    pub awaiting_next_wft: bool = false,
+    /// Their `deferred_local_resolutions`.
+    pub deferred_local_resolutions: std.Vec<LocalResolution> = [],
+}
+
+pub fn ReplayManager.new(move basics: RunBasics) -> ReplayManager {
+    ReplayManager { wfm: wm_new(basics) }
+}
+
+/// Fetch the next workflow activation if one is required, applying the next unapplied WFT
+/// sequence first (their `WorkflowManager::get_next_activation`).
+pub fn ReplayManager.get_next_activation(
+    mut d: ReplayManager,
+) -> std.Result<coresdk.workflow_activation.WorkflowActivation, WFMachinesError> {
+    // Replay can produce another activation if the buffered history includes enough lookahead.
+    if !wm_activation_needed(d.wfm) && wm_ready_to_apply_next_wft(d.wfm) {
+        let _ = wm_apply_next_wft_from_history(mut d.wfm)?
+    }
+    d.awaiting_activation_completion = wm_activation_needed(d.wfm)
+    .Ok(wm_get_wf_activation(mut d.wfm))
+}
+
+/// Feed lang's commands into the machines and iterate (their `push_commands_and_iterate`).
+pub fn ReplayManager.push_commands_and_iterate(
+    mut d: ReplayManager,
+    move cmds: std.Vec<WFCommand>,
+) -> std.Result<(), WFMachinesError> needs { std.sys.Clock } {
+    wm_iterate_machines(mut d.wfm, cmds)?
+    d.awaiting_activation_completion = false
+    ReplayManager.apply_deferred_local_resolutions(mut d)
+}
+
+/// Pipe a new WFT's history into the machines and pull the activation (their
+/// `new_work_from_server`) — a legacy query task does not release the deferred resolutions.
+pub fn ReplayManager.new_work_from_server(
+    mut d: ReplayManager,
+    move update: HistoryUpdate,
+    move protocol_messages: std.Vec<IncomingProtocolMessage>,
+    preparing_legacy_query: bool,
+) -> std.Result<coresdk.workflow_activation.WorkflowActivation, WFMachinesError> {
+    let is_legacy_query_task: bool = preparing_legacy_query && update.wft_started_id == 0i64
+    wm_new_work_from_server(mut d.wfm, update, protocol_messages, preparing_legacy_query)?
+    if !is_legacy_query_task {
+        d.awaiting_next_wft = false
+        let _ = ReplayManager.apply_deferred_local_resolutions(mut d)?
+    }
+    ReplayManager.get_next_activation(mut d)
+}
+
+/// Remove and return all queued local activities (their `drain_queued_local_activities`).
+pub fn ReplayManager.drain_queued_local_activities(mut d: ReplayManager) -> std.Vec<LocalActRequest> needs { std.sys.Clock } {
+    wm_drain_queued_local_activities(mut d.wfm)
+}
+
+/// Tell the run something it was waiting on locally has resolved (their
+/// `notify_of_local_result`) — deferred while lang works on an activation or between WFTs.
+pub fn ReplayManager.notify_of_local_result(
+    mut d: ReplayManager,
+    move resolution: LocalResolution,
+) -> std.Result<(), WFMachinesError> {
+    if d.awaiting_activation_completion || d.awaiting_next_wft {
+        d.deferred_local_resolutions.push(resolution)
+        return .Ok(())
+    }
+    let applied: std.Result<bool, WFMachinesError> = wm_local_resolution(mut d.wfm, resolution)
+    match move applied {
+        .Ok(_) => .Ok(()),
+        .Err(e) => .Err(e),
+    }
+}
+
+/// Their `hold_local_resolutions_until_next_wft`.
+pub fn ReplayManager.hold_local_resolutions_until_next_wft(mut d: ReplayManager) -> () {
+    d.awaiting_next_wft = true
+}
+
+pub fn ReplayManager.apply_deferred_local_resolutions(
+    mut d: ReplayManager,
+) -> std.Result<(), WFMachinesError> {
+    if d.awaiting_activation_completion || d.awaiting_next_wft {
+        return .Ok(())
+    }
+    let resolutions: std.Vec<LocalResolution> = std.mem.take(mut d.deferred_local_resolutions)
+    let i: u64 = 0
+    while i < resolutions.len() {
+        let applied: std.Result<bool, WFMachinesError> =
+            wm_local_resolution(mut d.wfm, resolutions[i].clone())
+        applied?
+        i += 1u64
+    }
+    .Ok(())
+}
+
+/// A manager over `t`'s full history (their `manager` — the `"fanout"` workflow id, the
+/// default workflow type, the test worker config).
+pub fn rd_manager(move t: TestHistoryBuilder) -> ReplayManager {
+    rd_manager_of(move t, test_worker_cfg())
+}
+
+/// Their `manager_of` — the config's `replay_only` reaches the run through `RunBasics`.
+pub fn rd_manager_of(move t: TestHistoryBuilder, move config: WorkerConfig) -> ReplayManager {
+    let run_id: str = t.original_run_id.clone()
+    let info = TestHistoryBuilder.full_history_info(t)
+    let update = HistoryUpdate.new_from_events(
+        info.events.clone(),
+        info.previous_started_event_id,
+        info.workflow_task_started_event_id,
+    )
+    ReplayManager.new(RunBasics {
+        workflow_id: "fanout",
+        workflow_type: DEFAULT_WORKFLOW_TYPE,
+        run_id: run_id,
+        history: update,
+        capabilities: .Some(temporal.api.workflowservice.v1.GetSystemInfoResponse_Capabilities {
+            sdk_metadata: false,
+        }),
+        sdk_name: "test",
+        sdk_version: "test",
+        task_queue: "test-tq",
+        r#namespace: NAMESPACE,
+        replay_only: config.replay_only,
+    })
+}
+
+// ---------------------------------------------------------------------------------------------
+// The job-name + responder helpers (their `job_names` / `respond` / `resolve` /
+// `record_wft_completion` / `replay`)
+// ---------------------------------------------------------------------------------------------
+
+/// The activation's job names (their `job_names`): `init`, `signal`, `la-{seq}`, `act-{seq}`.
+pub fn rd_job_names(a: coresdk.workflow_activation.WorkflowActivation) -> std.Vec<str> {
+    let names: std.Vec<str> = []
+    let ji: u64 = 0
+    while ji < a.jobs.len() {
+        let job = a.jobs[ji]
+        match job.variant {
+            .Some(.InitializeWorkflow(_)) => names.push("init"),
+            .Some(.SignalWorkflow(_)) => names.push("signal"),
+            .Some(.ResolveActivity(r)) => {
+                if r.is_local {
+                    names.push("la-${r.seq}")
+                } else {
+                    names.push("act-${r.seq}")
+                }
+            },
+            _ => names.push(""),
+        }
+        ji += 1u64
+    }
+    names
+}
+
+/// What `respond` does when lang sees LA 1's result (their `OnFirstResult`).
+@derive(Copy)
+pub enum RdOnFirstResult {
+    Nothing,
+    CancelActivity,
+    CancelLaThenActivity,
+}
+
+/// A `WFCommand` from a lang command variant (their `WFCommand::new`).
+pub fn rd_wf_command(move variant: coresdk.workflow_commands.WorkflowCommand_Variant) -> WFCommand {
+    WFCommand { variant: variant, annotations: empty_annotations() }
+}
+
+/// Their `schedule_local_activity_cmd`.
+pub fn rd_schedule_la(
+    seq: u32,
+    move activity_id: str,
+    cancellation_type: coresdk.workflow_commands.ActivityCancellationType,
+    timeout_secs: u64,
+) -> WFCommand {
+    rd_wf_command(.ScheduleLocalActivity(coresdk.workflow_commands.ScheduleLocalActivity {
+        seq: seq,
+        activity_id: activity_id,
+        activity_type: DEFAULT_ACTIVITY_TYPE,
+        schedule_to_start_timeout: .Some(google.protobuf.Duration { seconds: timeout_secs.to_i64(), nanos: 0 }),
+        start_to_close_timeout: .Some(google.protobuf.Duration { seconds: timeout_secs.to_i64(), nanos: 0 }),
+        schedule_to_close_timeout: .Some(google.protobuf.Duration { seconds: timeout_secs.to_i64(), nanos: 0 }),
+        cancellation_type: cancellation_type,
+    }))
+}
+
+/// Their `schedule_activity_cmd`.
+pub fn rd_schedule_activity(
+    seq: u32,
+    move task_q: str,
+    move activity_id: str,
+    cancellation_type: coresdk.workflow_commands.ActivityCancellationType,
+    timeout_secs: u64,
+    heartbeat_secs: u64,
+) -> WFCommand {
+    rd_wf_command(.ScheduleActivity(coresdk.workflow_commands.ScheduleActivity {
+        seq: seq,
+        activity_id: activity_id,
+        activity_type: DEFAULT_ACTIVITY_TYPE,
+        task_queue: task_q,
+        schedule_to_start_timeout: .Some(google.protobuf.Duration { seconds: timeout_secs.to_i64(), nanos: 0 }),
+        start_to_close_timeout: .Some(google.protobuf.Duration { seconds: timeout_secs.to_i64(), nanos: 0 }),
+        schedule_to_close_timeout: .Some(google.protobuf.Duration { seconds: timeout_secs.to_i64(), nanos: 0 }),
+        heartbeat_timeout: .Some(google.protobuf.Duration { seconds: heartbeat_secs.to_i64(), nanos: 0 }),
+        cancellation_type: cancellation_type,
+    }))
+}
+
+/// Lang's reply to the run's jobs (their `respond`): the workflow schedules LAs 1 and 2 plus
+/// regular activity 3, reacts to LA 1's result as directed, and completes once LA 2's result
+/// arrives.
+pub fn rd_respond(on_first: RdOnFirstResult, jobs: std.Vec<str>) -> std.Vec<WFCommand> {
+    let cancel_activity = rd_wf_command(.RequestCancelActivity(
+        coresdk.workflow_commands.RequestCancelActivity { seq: 3u32 },
+    ))
+    if jobs.len() == 1u64 && jobs[0] == "init" {
+        return [
+            rd_schedule_la(1u32, "la-1", coresdk.workflow_commands.ActivityCancellationType.TryCancel, 10u64),
+            rd_schedule_la(2u32, "la-2", coresdk.workflow_commands.ActivityCancellationType.TryCancel, 10u64),
+            rd_schedule_activity(3u32, "q", "act-3", coresdk.workflow_commands.ActivityCancellationType.TryCancel, 10u64, 10u64),
+        ]
+    }
+    if jobs.len() == 1u64 && jobs[0] == "la-1" {
+        match on_first {
+            .Nothing => return [],
+            .CancelActivity => return [cancel_activity],
+            .CancelLaThenActivity => {
+                let cancel_la = rd_wf_command(.RequestCancelLocalActivity(
+                    coresdk.workflow_commands.RequestCancelLocalActivity { seq: 2u32 },
+                ))
+                return [cancel_la, cancel_activity]
+            },
+        }
+    }
+    let has_la2: bool = false
+    let hi: u64 = 0
+    while hi < jobs.len() {
+        if jobs[hi] == "la-2" { has_la2 = true }
+        hi += 1u64
+    }
+    if has_la2 {
+        return [rd_wf_command(.CompleteWorkflowExecution(
+            coresdk.workflow_commands.CompleteWorkflowExecution {},
+        ))]
+    }
+    []
+}
+
+/// Drain the run's queued LAs and resolve `seq` with its JSON payload (their `resolve`).
+pub fn rp_resolve(
+    mut d: ReplayManager,
+    seq: u32,
+) -> std.Result<(), WFMachinesError> needs { std.sys.Clock } {
+    let _ = ReplayManager.drain_queued_local_activities(mut d)
+    ReplayManager.notify_of_local_result(
+        mut d,
+        LocalResolution.LocalActivity(LocalActivityResolution {
+            seq: seq,
+            result: LocalActivityExecutionResult.Completed(coresdk.activity_result.Success {
+                result: .Some(temporalio.common.to_json_payload("${seq}")),
+            }),
+            runtime: std.time.nanos(0u64),
+            attempt: 1u32,
+            backoff: .None,
+            original_schedule_time: .None,
+        }),
+    )
+}
+
+/// Record the live run's WFT completion into the history (their `record_wft_completion`):
+/// the WFT-completed event, then every command the machines queued.
+pub fn rd_record_wft_completion(move t: TestHistoryBuilder, mut d: ReplayManager) -> TestHistoryBuilder {
+    let _ = TestHistoryBuilder.add_workflow_task_completed(mut t)
+    let wft_completed_id = TestHistoryBuilder.current_event_id(t)
+    let commands = wm_get_commands(mut d.wfm)
+    let ci: u64 = 0
+    while ci < commands.len() {
+        let cmd = commands[ci].clone()
+        match cmd.attributes {
+            .Some(.RecordMarkerCommandAttributes(m)) => {
+                let details: std.Vec<temporal.api.history.v1.MarkerRecordedEventAttributes_DetailsEntry> = []
+                let di: u64 = 0
+                while di < m.details.len() {
+                    let e = m.details[di]
+                    details.push(temporal.api.history.v1.MarkerRecordedEventAttributes_DetailsEntry {
+                        key: e.key.clone(),
+                        value: e.value.clone(),
+                    })
+                    di += 1u64
+                }
+                let attrs = temporal.api.history.v1.MarkerRecordedEventAttributes {
+                    marker_name: m.marker_name.clone(),
+                    details: details,
+                    header: m.header,
+                    failure: m.failure,
+                    workflow_task_completed_event_id: wft_completed_id,
+                }
+                let _ = TestHistoryBuilder.push_event(mut t, .MarkerRecorded, .MarkerRecordedEventAttributes(attrs))
+            },
+            .Some(.ScheduleActivityTaskCommandAttributes(a)) => {
+                let _ = TestHistoryBuilder.add_activity_task_scheduled(mut t, a.activity_id)
+            },
+            .Some(.CompleteWorkflowExecutionCommandAttributes(_)) => {
+                let _ = TestHistoryBuilder.add_workflow_execution_completed(mut t)
+            },
+            _ => (),
+        }
+        ci += 1u64
+    }
+    t
+}
+
+/// The history of the `replay_matches_live_activations` scenarios: WES + a scheduled and
+/// started first WFT (their per-case `start`).
+pub fn rp_start_history() -> TestHistoryBuilder {
+    let t = TestHistoryBuilder {}
+    let _ = TestHistoryBuilder.add_by_type(mut t, .WorkflowExecutionStarted)
+    TestHistoryBuilder.add_workflow_task_scheduled_and_started(mut t)
+    t
+}
+
+/// One WFT's worth of a builder's history without consuming it (their `get_one_wft(&history)`
+/// — our builder is move-only).
+pub fn rp_one_wft(
+    move hist: TestHistoryBuilder,
+    from_wft_number: u64,
+) -> (HistoryInfo, TestHistoryBuilder) {
+    let info = history_info_from_events(hist.events.clone(), .Some(from_wft_number))
+    let info2 = info
+    HistoryInfo.make_incremental(mut info2)
+    (info2, hist)
+}
+
+/// One step of the `replay_matches_live_activations` driver (their `Step`).
+@derive(Copy)
+pub enum RdStep {
+    /// Resolve LA `seq` (their `Step::Resolve`).
+    Resolve { seq: u32 },
+    /// Pull the next activation (their `Step::Activate`).
+    Activate,
+    /// Pull the next activation, resolving LA `seq` while lang works on it (their
+    /// `Step::ActivateResolving`).
+    ActivateResolving { seq: u32 },
+    /// Report the WFT complete while LAs are still running (their `Step::CompleteWft`).
+    CompleteWft,
+    /// Apply the WFT the server issues after a heartbeat completion (their
+    /// `Step::NextWft`).
+    NextWft { signal: bool },
+}
+
+/// The live leg + the replay leg of `replay_matches_live_activations`: drive the live run
+/// through the steps, record the history, replay it, and compare the activation job lists.
+pub fn rp_replay_matches_live(
+    on_first: RdOnFirstResult,
+    steps: std.Vec<RdStep>,
+) -> std.Result<(), WFMachinesError> needs { std.sys.Clock } {
+    let live = rd_manager(rp_start_history())
+    let hist = rp_start_history()
+    let live_activations: std.Vec<std.Vec<str>> = []
+    let first_act: coresdk.workflow_activation.WorkflowActivation =
+        ReplayManager.get_next_activation(mut live)?
+    let first_jobs = rd_job_names(first_act)
+    let _ = ReplayManager.push_commands_and_iterate(mut live, rd_respond(on_first, first_jobs))?
+    live_activations.push(first_jobs)
+    let wft_number = 1u64
+    let si: u64 = 0
+    while si < steps.len() {
+        let step = steps[si]
+        match move step {
+            .Resolve { seq } => {
+                let _ = rp_resolve(mut live, seq)?
+            },
+            .Activate => {
+                let act = ReplayManager.get_next_activation(mut live)?
+                let jobs = rd_job_names(act)
+                let _ = ReplayManager.push_commands_and_iterate(mut live, rd_respond(on_first, jobs))?
+                live_activations.push(jobs)
+            },
+            .ActivateResolving { seq } => {
+                let act = ReplayManager.get_next_activation(mut live)?
+                let _ = rp_resolve(mut live, seq)?
+                let jobs = rd_job_names(act)
+                let _ = ReplayManager.push_commands_and_iterate(mut live, rd_respond(on_first, jobs))?
+                live_activations.push(jobs)
+            },
+            .CompleteWft => {
+                hist = rd_record_wft_completion(move hist, mut live)
+                ReplayManager.hold_local_resolutions_until_next_wft(mut live)
+            },
+            .NextWft { signal } => {
+                if signal {
+                    let _ = TestHistoryBuilder.add_we_signaled(mut hist, "signal", [])
+                }
+                TestHistoryBuilder.add_workflow_task_scheduled_and_started(mut hist)
+                wft_number = wft_number + 1u64
+                let (info, h2) = rp_one_wft(move hist, wft_number)
+                hist = h2
+                let update = HistoryUpdate.new_from_events(
+                    info.events.clone(),
+                    info.previous_started_event_id,
+                    info.workflow_task_started_event_id,
+                )
+                let act = ReplayManager.new_work_from_server(mut live, update, [], false)?
+                if act.jobs.len() > 0u64 {
+                    let jobs = rd_job_names(act)
+                    let _ = ReplayManager.push_commands_and_iterate(mut live, rd_respond(on_first, jobs))?
+                    live_activations.push(jobs)
+                }
+            },
+        }
+        si += 1u64
+    }
+    hist = rd_record_wft_completion(move hist, mut live)
+    let replay_activations = rd_replay(hist, .Respond { on_first: on_first })?
+    assert rp_activations_eq(replay_activations, live_activations)
+    .Ok(())
+}
+
+/// The replay mode of `rd_replay` (their `replay`'s `respond` closure).
+@derive(Copy)
+pub enum RdReplayMode {
+    Fanout,
+    Respond { on_first: RdOnFirstResult },
+}
+
+/// Replay `t`'s history, returning the job names of each activation (their `replay`).
+pub fn rd_replay(
+    move t: TestHistoryBuilder,
+    mode: RdReplayMode,
+) -> std.Result<std.Vec<std.Vec<str>>, WFMachinesError> needs { std.sys.Clock } {
+    let d = rd_manager(move t)
+    let fanout = RdFanoutWorkflow {}
+    let activations: std.Vec<std.Vec<str>> = []
+    loop {
+        let activation = ReplayManager.get_next_activation(mut d)?
+        if activation.jobs.len() == 0u64 {
+            return .Ok(activations)
+        }
+        let names = rd_job_names(activation)
+        let cmds: std.Vec<WFCommand> = match mode {
+            .Fanout => rd_fanout_activate(mut fanout, activation),
+            .Respond { on_first } => rd_respond(on_first, names),
+        }
+        let _ = ReplayManager.push_commands_and_iterate(mut d, cmds)?
+        activations.push(names)
+    }
+}
+
+pub fn rp_activations_eq(a: std.Vec<std.Vec<str>>, b: std.Vec<std.Vec<str>>) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let i: u64 = 0
+    while i < a.len() {
+        if a[i].len() != b[i].len() {
+            return false
+        }
+        let j: u64 = 0
+        while j < a[i].len() {
+            if a[i][j] != b[i][j] {
+                return false
+            }
+            j += 1u64
+        }
+        i += 1u64
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------------------------
+// The Fanout workflow (their `FanoutWorkflow` — the gold tests + `local_activity_fanout_replay`)
+// ---------------------------------------------------------------------------------------------
+
+/// The activity a fanout step schedules (their `Activity`).
+@derive(Copy)
+pub enum RdActivity {
+    Work { index: u32 },
+    Expired,
+    Finish,
+}
+
+/// The fanout workflow's state (their `FanoutWorkflow`): the outstanding LA seqs + their
+/// kinds, the work bookkeeping, and the finish flag.
+pub struct RdFanoutWorkflow {
+    pub seqs: std.Vec<u32> = [],
+    pub kinds: std.Vec<RdActivity> = [],
+    pub next_seq: u32 = 0,
+    pub pending_work: u64 = 0,
+    pub completed_work: u64 = 0,
+    pub waiting_on_expired: bool = false,
+    pub finished: bool = false,
+}
+
+/// The activity's result payload (their `Activity::result`).
+pub fn rd_activity_payload(move a: RdActivity) -> temporal.api.common.v1.Payload {
+    match move a {
+        .Work { index } => temporalio.common.to_json_payload("${index}"),
+        .Expired => temporalio.common.to_json_payload(false),
+        .Finish => temporalio.common.to_json_payload("finished"),
+    }
+}
+
+pub fn rp_payload_eq(a: temporal.api.common.v1.Payload, b: temporal.api.common.v1.Payload) -> bool {
+    if a.data.len() != b.data.len() {
+        return false
+    }
+    let i: u64 = 0
+    while i < a.data.len() {
+        if a.data[i] != b.data[i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// Schedule the activity as the next seq's LA (their `FanoutWorkflow::schedule`).
+pub fn rd_fanout_schedule(mut w: RdFanoutWorkflow, activity: RdActivity) -> WFCommand {
+    w.next_seq = w.next_seq + 1u32
+    w.seqs.push(w.next_seq)
+    w.kinds.push(activity)
+    let id: str = match activity {
+        .Work { index } => "work-${index}",
+        .Expired => "expired",
+        .Finish => "finish",
+    }
+    rd_schedule_la(w.next_seq, id, coresdk.workflow_commands.ActivityCancellationType.TryCancel, 10u64)
+}
+
+/// React to an activation (their `FanoutWorkflow::activate`).
+pub fn rd_fanout_activate(
+    mut w: RdFanoutWorkflow,
+    a: coresdk.workflow_activation.WorkflowActivation,
+) -> std.Vec<WFCommand> {
+    let commands: std.Vec<WFCommand> = []
+    let ji: u64 = 0
+    while ji < a.jobs.len() {
+        let job = a.jobs[ji]
+        match job.variant {
+            .Some(.InitializeWorkflow(_)) => {
+                w.pending_work = 3u64
+                commands.push(rd_fanout_schedule(mut w, .Work { index: 1u32 }))
+                commands.push(rd_fanout_schedule(mut w, .Work { index: 2u32 }))
+                commands.push(rd_fanout_schedule(mut w, .Work { index: 3u32 }))
+            },
+            .Some(.ResolveActivity(r)) => {
+                let idx: u64 = 0
+                let found: bool = false
+                while idx < w.seqs.len() && !found {
+                    if w.seqs[idx] == r.seq {
+                        found = true
+                    } else {
+                        idx += 1u64
+                    }
+                }
+                if found {
+                    // Their `assert_eq!(resolution.result, Completed(Success { activity.result() }))`.
+                    let want = rd_activity_payload(w.kinds[idx])
+                    match r.result {
+                        .Some(res) => match res.status {
+                            .Some(.Completed(ok)) => match ok.result {
+                                .Some(p) => assert rp_payload_eq(p, want),
+                                .None => assert false,
+                            },
+                            _ => assert false,
+                        },
+                        .None => assert false,
+                    }
+                    let kind = w.kinds[idx]
+                    let _ = w.seqs.swap_remove(idx) ?? 0u32
+                    let _ = w.kinds.swap_remove(idx) ?? .Finish
+                    match kind {
+                        .Work { .. } => w.completed_work = w.completed_work + 1u64,
+                        .Expired => w.waiting_on_expired = false,
+                        .Finish => {
+                            w.finished = true
+                            commands.push(rd_wf_command(.CompleteWorkflowExecution(
+                                coresdk.workflow_commands.CompleteWorkflowExecution {},
+                            )))
+                        },
+                    }
+                }
+            },
+            _ => (),
+        }
+        ji += 1u64
+    }
+    // The number of work results delivered together determines whether another activity is
+    // scheduled before the remaining work completes.
+    if !w.waiting_on_expired && w.completed_work > 0u64 {
+        w.pending_work = w.pending_work - w.completed_work
+        w.completed_work = 0u64
+        if w.pending_work == 0u64 {
+            commands.push(rd_fanout_schedule(mut w, .Finish))
+        } else {
+            w.waiting_on_expired = true
+            commands.push(rd_fanout_schedule(mut w, .Expired))
+        }
+    }
+    commands
+}
+
+// ---------------------------------------------------------------------------------------------
+// The Historator + replay worker tests (their `replay/mod.rs` tests)
+// ---------------------------------------------------------------------------------------------
+
+test "delivers_a_history_only_after_the_one_before_reports_back" {
+    // Their `Historator` test: the same History three times, so run ids can't tell the
+    // histories apart. Earlier histories report back again with each activation they complete;
+    // only the LAST delivery's report lets the next one ship, and the worker ends once the
+    // histories run out.
+    provide { std.tasks.PoolTasks, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let st = HistoratorState.new([
+            HistoryForReplay.from_builder(canned_single_timer("1")),
+            HistoryForReplay.from_builder(canned_single_timer("1")),
+            HistoryForReplay.from_builder(canned_single_timer("1")),
+        ])
+        let earlier_reports: std.Vec<temporalio.common.TaskToken> = []
+        let round: u64 = 0
+        while round < 3u64 {
+            let got = HistoratorState.next_poll_response(mut st)
+            let token: temporalio.common.TaskToken = match move got {
+                .Delivered { resp } => temporalio.common.TaskToken.new(resp.task_token),
+                .Blocked => {
+                    assert false
+                    temporalio.common.TaskToken.new(std.bytes.of_str(""))
+                },
+                .Exhausted => {
+                    assert false
+                    temporalio.common.TaskToken.new(std.bytes.of_str(""))
+                },
+            }
+            // Earlier histories report back again with each activation they complete.
+            let ei: u64 = 0
+            while ei < earlier_reports.len() {
+                let _ = HistoratorState.report(mut st, earlier_reports[ei].clone())
+                ei += 1u64
+            }
+            let again = HistoratorState.next_poll_response(mut st)
+            assert again is .Blocked
+            assert !st.finished
+            let _ = HistoratorState.report(mut st, token.clone())
+            earlier_reports.push(token.clone())
+            round += 1u64
+        }
+        // The histories ran out: the worker ends.
+        let last = HistoratorState.next_poll_response(mut st)
+        assert last is .Exhausted
+        assert st.finished
+    }
+}
+
+test "client_override_describe_namespace_precedes_fallback" {
+    // Their test: the override client's `DescribeNamespace` expectation precedes the fallback's
+    // — `into_core_worker().validate()` takes the override's response. The fallback in our
+    // script carries no `namespace_info`, so a validate that succeeds on the override's name
+    // pins the precedence.
+    provide { std.tasks.PoolTasks, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let described = temporal.api.workflowservice.v1.DescribeNamespaceResponse {
+            namespace_info: .Some(temporal.api.r#namespace.v1.NamespaceInfo { name: "override-ns" }),
+        }
+        let input = ReplayWorkerInput.new(test_worker_cfg(), [])
+        input.client_override = .Some([
+            .Reply { proto: temporal.api.workflowservice.v1.DescribeNamespaceResponse.encode(described) },
+        ])
+        let holder = init_replay_worker(move input)
+        defer ReplayWorkerHolder.release(move holder)
+        provide {
+            Shutdown.Source(new_shutdown_state(), new_shutdown_wake()),
+            temporalio.client.GrpcCaller.Scripted(holder.script.share()),
+        } {
+            let info = Worker.validate(holder.worker)?
+            assert info.name == "override-ns"
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// The managed_run replay legs (their `local_activity_replay_tests`)
+// ---------------------------------------------------------------------------------------------
+
+test "a_replay_worker_starts_no_local_activity_after_the_last_completed_task" {
+    // A history can end in events no workflow task completes, and the machines treat them as
+    // live. A replay worker must not queue any local activity for them — the test checks the
+    // run's requests, because a replay worker drops them anyway.
+    provide { std.tasks.PoolTasks, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let t = TestHistoryBuilder {}
+        let _ = TestHistoryBuilder.add_by_type(mut t, .WorkflowExecutionStarted)
+        let _ = TestHistoryBuilder.add_workflow_task_scheduled(mut t)
+        let _ = TestHistoryBuilder.add_we_signaled(mut t, "go", [])
+        let config = test_worker_cfg()
+        config.replay_only = true
+        let replay = rd_manager_of(move t, config)
+        let _ = ReplayManager.get_next_activation(mut replay)?
+        let local = rd_fanout_schedule_work_1()
+        let _ = ReplayManager.push_commands_and_iterate(mut replay, [local])?
+        let drained = ReplayManager.drain_queued_local_activities(mut replay)
+        assert drained.len() == 0u64
+    }
+}
+
+/// The `FanoutWorkflow::default().schedule(Activity::Work(1))` command (their test's `local`).
+pub fn rd_fanout_schedule_work_1() -> WFCommand {
+    rd_schedule_la(1u32, "work-1", coresdk.workflow_commands.ActivityCancellationType.TryCancel, 10u64)
+}
+
+test "local_activity_timeout_failure_matches_on_replay" {
+    // A live run's timed-out LA and the replay of its recorded marker must produce the same
+    // resolution job.
+    provide { std.tasks.PoolTasks, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        // The history: WES + a scheduled and started first WFT (their test's `history`).
+        let la_cmd = rd_schedule_la(1u32, "local", coresdk.workflow_commands.ActivityCancellationType.TryCancel, 10u64)
+
+        // ---- The live leg.
+        let live = rd_manager(rp_start_history())
+        let hist = rp_start_history()
+        let _ = ReplayManager.get_next_activation(mut live)?
+        let _ = ReplayManager.push_commands_and_iterate(mut live, [la_cmd.clone()])?
+        let _ = ReplayManager.drain_queued_local_activities(mut live)
+        let timeout_resolution = LocalResolution.LocalActivity(LocalActivityResolution {
+            seq: 1u32,
+            result: la_timeout(temporal.api.enums.v1.TimeoutType.ScheduleToClose),
+            runtime: std.time.nanos(0u64),
+            attempt: 1u32,
+            backoff: .None,
+            original_schedule_time: .None,
+        })
+        let _ = ReplayManager.notify_of_local_result(mut live, timeout_resolution)?
+        let live_resolution = ReplayManager.get_next_activation(mut live)?
+        assert rp_is_timeout_resolution(live_resolution)
+        let _ = ReplayManager.push_commands_and_iterate(mut live, [])?
+        hist = rd_record_wft_completion(move hist, mut live)
+        TestHistoryBuilder.add_workflow_task_scheduled_and_started(mut hist)
+
+        // ---- The replay leg: the same history, now with the recorded marker.
+        let replay = rd_manager(move hist)
+        let _ = ReplayManager.get_next_activation(mut replay)?
+        let _ = ReplayManager.push_commands_and_iterate(mut replay, [la_cmd.clone()])?
+        let replay_resolution = ReplayManager.get_next_activation(mut replay)?
+        assert rp_is_timeout_resolution(replay_resolution)
+        assert rp_resolution_jobs_eq(live_resolution, replay_resolution)
+    }
+}
+
+/// The `assert_matches!` on the resolution: a `ResolveActivity` for seq 1, local, failed with
+/// an `ActivityFailureInfo` (their matcher).
+pub fn rp_is_timeout_resolution(a: coresdk.workflow_activation.WorkflowActivation) -> bool {
+    if a.jobs.len() != 1u64 {
+        return false
+    }
+    match a.jobs[0].variant {
+        .Some(.ResolveActivity(r)) => {
+            if r.seq != 1u32 || !r.is_local {
+                return false
+            }
+            match r.result {
+                .Some(res) => match res.status {
+                    .Some(.Failed(f)) => match f.failure {
+                        .Some(fail) => match fail.failure_info {
+                            .Some(.ActivityFailureInfo(_)) => true,
+                            _ => false,
+                        },
+                        .None => false,
+                    },
+                    _ => false,
+                },
+                .None => false,
+            }
+        },
+        _ => false,
+    }
+}
+
+/// The two resolution activations' job equality (names + the resolution's seq / locality /
+/// failed status).
+pub fn rp_resolution_jobs_eq(
+    a: coresdk.workflow_activation.WorkflowActivation,
+    b: coresdk.workflow_activation.WorkflowActivation,
+) -> bool {
+    if rd_job_names(a) != rd_job_names(b) {
+        return false
+    }
+    let ji: u64 = 0
+    while ji < a.jobs.len() {
+        let ja = a.jobs[ji]
+        let jb = b.jobs[ji]
+        match ja.variant {
+            .Some(.ResolveActivity(ra)) => match jb.variant {
+                .Some(.ResolveActivity(rb)) => {
+                    if ra.seq != rb.seq || ra.is_local != rb.is_local {
+                        return false
+                    }
+                    let failed_a: bool = match ra.result {
+                        .Some(res) => match res.status { .Some(.Failed(_)) => true, _ => false },
+                        .None => false,
+                    }
+                    let failed_b: bool = match rb.result {
+                        .Some(res) => match res.status { .Some(.Failed(_)) => true, _ => false },
+                        .None => false,
+                    }
+                    if failed_a != failed_b {
+                        return false
+                    }
+                },
+                _ => return false,
+            },
+            _ => (),
+        }
+        ji += 1u64
+    }
+    true
+}
+
+test "replay_matches_live_activations" {
+    // Their six `replay_matches_live_activations` cases: the live leg's activations and the
+    // replayed history's must match, step by step.
+    provide { std.tasks.PoolTasks, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        // activation_without_la_results: cancelling the never-sent regular activity resolves it
+        // immediately, in an activation holding no LA results.
+        let _ = rp_replay_matches_live(
+            .CancelActivity,
+            [.Resolve { seq: 1u32 }, .Activate, .Activate, .Resolve { seq: 2u32 }, .Activate],
+        )?
+        // la_try_cancel_order: a TryCancel LA cancel resolves immediately, so live delivers
+        // LA 2's cancellation before the regular activity's, matching command order.
+        let _ = rp_replay_matches_live(
+            .CancelLaThenActivity,
+            [.Resolve { seq: 1u32 }, .Activate, .Activate],
+        )?
+        // la_resolves_while_activation_outstanding: LA 2 resolving while lang handles LA 1
+        // must not jump ahead of the jobs produced by lang's response.
+        let _ = rp_replay_matches_live(
+            .CancelActivity,
+            [.Resolve { seq: 1u32 }, .ActivateResolving { seq: 2u32 }, .Activate],
+        )?
+        // heartbeat_signal_before_la: a signal in the heartbeat WFT is delivered on its own
+        // before LA 2 resolves.
+        let _ = rp_replay_matches_live(
+            .Nothing,
+            [.Resolve { seq: 1u32 }, .Activate, .CompleteWft, .NextWft { signal: true }, .Resolve { seq: 2u32 }, .Activate],
+        )?
+        // la_resolves_before_heartbeat_wft_with_signal: LA 2 resolving between the heartbeat
+        // completion and the next WFT belongs to that WFT's first activation.
+        let _ = rp_replay_matches_live(
+            .Nothing,
+            [.Resolve { seq: 1u32 }, .Activate, .CompleteWft, .Resolve { seq: 2u32 }, .NextWft { signal: true }],
+        )?
+        // la_resolves_before_heartbeat_wft: the same without the signal.
+        let _ = rp_replay_matches_live(
+            .Nothing,
+            [.Resolve { seq: 1u32 }, .Activate, .CompleteWft, .Resolve { seq: 2u32 }, .NextWft { signal: false }],
+        )?
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// The replay-flag legs (their `core_tests/replay_flag.rs`)
+// ---------------------------------------------------------------------------------------------
+
+test "replay_flag_correct_with_query" {
+    // The server can issue queries that contain the WFT completion and the subsequent commands,
+    // but not the consequences yet: the truncated first task carries the legacy query, and the
+    // run's `is_replaying` flips only once the replayed sequence is the last one.
+    provide { std.tasks.PoolTasks, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let pr1 = hist_to_poll_resp(canned_single_timer("1"), "fake_wf_id", .ToTaskNum { n: 2u64 }).resp
+        pr1.query = .Some(temporal.api.query.v1.WorkflowQuery {
+            query_type: "query-type",
+            query_args: .Some(temporal.api.common.v1.Payloads {
+                payloads: [temporalio.common.to_json_payload("hi")],
+            }),
+            header: .None,
+        })
+        // Truncate the history to 5 events: the WFT completion and the timer's start are there,
+        // but not the consequences.
+        match pr1.history {
+            .Some(h) => {
+                let h2 = h
+                h2.events = h2.events.slice(0u64, 5u64)
+                pr1.history = .Some(h2)
+            },
+            .None => assert false,
+        }
+        pr1.started_event_id = 3i64
+        let cfg = MockPollCfg.from_resp_batches(
+            "fake_wf_id",
+            canned_single_timer("1"),
+            [.Raw { resp: pr1 }, .ToTaskNum { n: 2u64 }],
+        )
+        cfg.num_expected_legacy_query_resps = 1u64
+        let holder = build_mock_pollers(move cfg)
+        // Their `mock.worker_cfg(|wc| wc.max_cached_workflows = 10)`.
+        let _ = std.sync.Shared.with_mutex(holder.workflows, { mut s => {
+            s.max_cached_workflows = 10u64
+        } })
+        defer MocksHolder.release(move holder)
+        provide {
+            Shutdown.Source(new_shutdown_state(), new_shutdown_wake()),
+            SlotDealer.Fixed(holder.counters.share()),
+            PollerCountObserver.None,
+            WorkflowTaskPollSource.MockPoll(holder.poll.share()),
+            WorkflowTaskPollBuffer.Permitted,
+            Workflows.Stub(holder.workflows.share(), WorkerClient.duplicate(holder.client), NamespaceCapabilities {}),
+            temporalio.client.GrpcCaller.Scripted(holder.script.share()),
+        } {
+            let task1 = Worker.poll_workflow_activation(holder.worker)?
+            let _ = Worker.complete_workflow_activation(
+                holder.worker,
+                start_timer_completion(task1.run_id.clone(), 1u32),
+            )?
+            MocksHolder.sync(holder)
+            let task2 = Worker.poll_workflow_activation(holder.worker)?
+            assert task2.is_replaying
+            let _ = Worker.complete_workflow_activation(
+                holder.worker,
+                rp_query_completion(task2.run_id.clone(), move LEGACY_QUERY_ID, "hi"),
+            )?
+            MocksHolder.sync(holder)
+            let task3 = Worker.poll_workflow_activation(holder.worker)?
+            assert !task3.is_replaying
+        }
+    }
+}
+
+/// Lang's `query_ok` reply (their `query_ok(id, response)`).
+pub fn rp_query_ok(move query_id: str, move answer: str) -> coresdk.workflow_commands.WorkflowCommand {
+    coresdk.workflow_commands.WorkflowCommand {
+        variant: .Some(.RespondToQuery(coresdk.workflow_commands.QueryResult {
+            query_id: query_id,
+            variant: .Some(.Succeeded(coresdk.workflow_commands.QuerySuccess {
+                response: .Some(temporalio.common.to_json_payload(answer)),
+            })),
+        })),
+    }
+}
+
+pub fn rp_query_completion(
+    move run_id: str,
+    move query_id: str,
+    move answer: str,
+) -> coresdk.workflow_completion.WorkflowActivationCompletion {
+    coresdk.workflow_completion.WorkflowActivationCompletion {
+        run_id: run_id,
+        status: .Some(.Successful(coresdk.workflow_completion.Success {
+            commands: [rp_query_ok(query_id, answer)],
+            used_internal_flags: [],
+            versioning_behavior: .Unspecified,
+        })),
+    }
+}
+
+test "replay_flag_correct_signal_before_query_ending_on_wft_completed" {
+    // The signal ships on its own activation; the query's activation comes after it, and the
+    // WFT ends on the query's completion. Both activations carry `is_replaying`.
+    provide { std.tasks.PoolTasks, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let t = TestHistoryBuilder {}
+        let _ = TestHistoryBuilder.add_by_type(mut t, .WorkflowExecutionStarted)
+        TestHistoryBuilder.add_full_wf_task(mut t)
+        let _ = TestHistoryBuilder.add_we_signaled(mut t, "signal", [])
+        TestHistoryBuilder.add_full_wf_task(mut t)
+        let pr = hist_to_poll_resp(t, "fake_wf_id", .AllHistory).resp
+        pr.query = .Some(temporal.api.query.v1.WorkflowQuery {
+            query_type: "query-type",
+            query_args: .Some(temporal.api.common.v1.Payloads {
+                payloads: [temporalio.common.to_json_payload("hi")],
+            }),
+            header: .None,
+        })
+        // A `.Raw` batch ignores the stored builder — the empty one stands in for it.
+        let cfg = MockPollCfg.from_resp_batches(
+            "fake_wf_id",
+            TestHistoryBuilder {},
+            [.Raw { resp: pr }],
+        )
+        cfg.num_expected_legacy_query_resps = 1u64
+        let holder = build_mock_pollers(move cfg)
+        let _ = std.sync.Shared.with_mutex(holder.workflows, { mut s => {
+            s.max_cached_workflows = 10u64
+        } })
+        defer MocksHolder.release(move holder)
+        provide {
+            Shutdown.Source(new_shutdown_state(), new_shutdown_wake()),
+            SlotDealer.Fixed(holder.counters.share()),
+            PollerCountObserver.None,
+            WorkflowTaskPollSource.MockPoll(holder.poll.share()),
+            WorkflowTaskPollBuffer.Permitted,
+            Workflows.Stub(holder.workflows.share(), WorkerClient.duplicate(holder.client), NamespaceCapabilities {}),
+            temporalio.client.GrpcCaller.Scripted(holder.script.share()),
+        } {
+            let task1 = Worker.poll_workflow_activation(holder.worker)?
+            let _ = Worker.complete_workflow_activation(
+                holder.worker,
+                wt_completion_with(task1.run_id.clone(), []),
+            )?
+            MocksHolder.sync(holder)
+            let task2 = Worker.poll_workflow_activation(holder.worker)?
+            assert task2.is_replaying
+            assert rp_job_variant_names(task2) == ["SignalWorkflow"]
+            let _ = Worker.complete_workflow_activation(
+                holder.worker,
+                wt_completion_with(task2.run_id.clone(), []),
+            )?
+            MocksHolder.sync(holder)
+            let task3 = Worker.poll_workflow_activation(holder.worker)?
+            assert task3.is_replaying
+            assert rp_job_variant_names(task3) == ["QueryWorkflow"]
+            let _ = Worker.complete_workflow_activation(
+                holder.worker,
+                rp_query_completion(task3.run_id.clone(), move LEGACY_QUERY_ID, "hi"),
+            )?
+            MocksHolder.sync(holder)
+        }
+    }
+}
+
+pub fn rp_job_variant_names(a: coresdk.workflow_activation.WorkflowActivation) -> std.Vec<str> {
+    let names: std.Vec<str> = []
+    let ji: u64 = 0
+    while ji < a.jobs.len() {
+        names.push(wt_job_variant_name(a.jobs[ji]))
+        ji += 1u64
+    }
+    names
+}
+
+// ---------------------------------------------------------------------------------------------
+// The queued-LA eviction leg (their `core_tests/local_activity_eviction.rs`)
+// ---------------------------------------------------------------------------------------------
+
+/// The leg's first history: WES with a 1s WFT timeout + a scheduled and started first WFT.
+pub fn rp_la_eviction_history_start() -> TestHistoryBuilder {
+    let t = TestHistoryBuilder {}
+    let _ = TestHistoryBuilder.add_wfe_started_with_wft_timeout(
+        mut t,
+        google.protobuf.Duration { seconds: 1, nanos: 0 },
+    )
+    TestHistoryBuilder.add_workflow_task_scheduled_and_started(mut t)
+    t
+}
+
+/// A poll response over `events` for the `la-eviction` run (their `hist_to_poll_resp` +
+/// `ResponseType::AllHistory`).
+pub fn rp_resp_from(
+    move events: std.Vec<temporal.api.history.v1.HistoryEvent>,
+    move run_id: str,
+) -> temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse {
+    let info = history_info_from_events(events, .None)
+    let resp = HistoryInfo.as_poll_wft_response(info)
+    resp.workflow_execution = .Some(temporal.api.common.v1.WorkflowExecution {
+        workflow_id: "la-eviction",
+        run_id: run_id,
+    })
+    resp
+}
+
+/// The attached query of the leg's second task (their `queried_task.queries.insert("q", ..)`).
+pub fn rp_wf_query(move query_type: str) -> temporal.api.query.v1.WorkflowQuery {
+    temporal.api.query.v1.WorkflowQuery {
+        query_type: query_type,
+        query_args: .Some(temporal.api.common.v1.Payloads {
+            payloads: [temporalio.common.to_json_payload("hi")],
+        }),
+        header: .None,
+    }
+}
+
+/// Their `workflow(activation)`: the lang responder every activation of the leg gets.
+pub fn rp_workflow_cmds(a: coresdk.workflow_activation.WorkflowActivation) -> std.Vec<coresdk.workflow_commands.WorkflowCommand> {
+    let cmds: std.Vec<coresdk.workflow_commands.WorkflowCommand> = []
+    let ji: u64 = 0
+    while ji < a.jobs.len() {
+        match a.jobs[ji].variant {
+            .Some(.InitializeWorkflow(_)) => {
+                cmds.push(coresdk.workflow_commands.WorkflowCommand {
+                    variant: .Some(.StartTimer(coresdk.workflow_commands.StartTimer {
+                        seq: 1u32,
+                        start_to_fire_timeout: .Some(google.protobuf.Duration { seconds: 1, nanos: 0 }),
+                    })),
+                })
+            },
+            .Some(.FireTimer(_)) => {
+                cmds.push(coresdk.workflow_commands.WorkflowCommand {
+                    variant: .Some(.ScheduleLocalActivity(coresdk.workflow_commands.ScheduleLocalActivity {
+                        seq: 1u32,
+                        activity_id: "1",
+                        activity_type: DEFAULT_ACTIVITY_TYPE,
+                        start_to_close_timeout: .Some(google.protobuf.Duration { seconds: 60, nanos: 0 }),
+                        cancellation_type: coresdk.workflow_commands.ActivityCancellationType.TryCancel,
+                    })),
+                })
+                cmds.push(coresdk.workflow_commands.WorkflowCommand {
+                    variant: .Some(.SignalExternalWorkflowExecution(
+                        coresdk.workflow_commands.SignalExternalWorkflowExecution {
+                            seq: 1u32,
+                            target: .Some(.WorkflowExecution(coresdk.common.NamespacedWorkflowExecution {
+                                r#namespace: "default",
+                                workflow_id: "signal-target",
+                                run_id: "",
+                            })),
+                            signal_name: "wake",
+                        },
+                    )),
+                })
+            },
+            .Some(.ResolveActivity(_)) => {
+                cmds.push(coresdk.workflow_commands.WorkflowCommand {
+                    variant: .Some(.CompleteWorkflowExecution(coresdk.workflow_commands.CompleteWorkflowExecution {})),
+                })
+            },
+            .Some(.QueryWorkflow(q)) => {
+                cmds.push(rp_query_ok(q.query_id.clone(), "answer"))
+            },
+            .Some(.ResolveSignalExternalWorkflow(_)) => (),
+            .Some(.RemoveFromCache(_)) => (),
+            _ => (),
+        }
+        ji += 1u64
+    }
+    cmds
+}
+
+pub fn rp_wf_completion(
+    move run_id: str,
+    a: coresdk.workflow_activation.WorkflowActivation,
+) -> coresdk.workflow_completion.WorkflowActivationCompletion {
+    coresdk.workflow_completion.WorkflowActivationCompletion {
+        run_id: run_id,
+        status: .Some(.Successful(coresdk.workflow_completion.Success {
+            commands: rp_workflow_cmds(a),
+            used_internal_flags: [],
+            versioning_behavior: .Unspecified,
+        })),
+    }
+}
+
+/// The completed local activity result's payload data, if the activation resolves one (their
+/// `resolved_result`).
+pub fn rp_resolved_result(a: coresdk.workflow_activation.WorkflowActivation) -> std.Option<std.Vec<u8>> {
+    let ji: u64 = 0
+    while ji < a.jobs.len() {
+        match a.jobs[ji].variant {
+            .Some(.ResolveActivity(r)) => match r.result {
+                .Some(res) => match res.status {
+                    .Some(.Completed(ok)) => match ok.result {
+                        .Some(p) => return .Some(p.data.clone()),
+                        .None => (),
+                    },
+                    _ => (),
+                },
+                .None => (),
+            },
+            _ => (),
+        }
+        ji += 1u64
+    }
+    .None
+}
+
+pub fn rp_payload_eq_data(a: std.Vec<u8>, b: std.Vec<u8>) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let i: u64 = 0
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// One `RespondWorkflowTaskCompleted` RPC (their `next_completion`'s payload).
+pub struct RpCompletion {
+    pub force_new: bool,
+    pub commands: std.Vec<temporal.api.command.v1.Command>,
+}
+
+/// The script's `RespondWorkflowTaskCompleted` requests from `synced` on (their
+/// `expect_complete_workflow_task`'s capture).
+pub fn rp_new_completions(
+    script: std.sync.Shared<std.sync.Mutex<temporalio.client.Script>>,
+    synced: u64,
+) -> (std.Vec<RpCompletion>, u64) {
+    let requests = std.sync.Shared.with_mutex(script, { s => { temporalio.client.Script.requests(s) } })
+    let out: std.Vec<RpCompletion> = []
+    let i: u64 = synced
+    while i < requests.len() {
+        let rpc = requests[i].rpc.clone()
+        let bytes = requests[i].proto.view_of()
+        if rpc == "RespondWorkflowTaskCompleted" {
+            let decoded: std.Result<temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedRequest, proto.Error> = try {
+                temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedRequest.decode(bytes, proto.Options.standard())?
+            }
+            match move decoded {
+                .Ok(req) => out.push(RpCompletion {
+                    force_new: req.force_create_new_workflow_task,
+                    commands: req.commands,
+                }),
+                .Err(_) => (),
+            }
+        }
+        i += 1u64
+    }
+    (out, i)
+}
+
+/// The marker's `result` detail carries the LA's result payload (their
+/// `marker.details["result"].payloads[0].data`).
+pub fn rp_marker_has_result(
+    m: temporal.api.command.v1.RecordMarkerCommandAttributes,
+    want: temporal.api.common.v1.Payload,
+) -> bool {
+    let di: u64 = 0
+    while di < m.details.len() {
+        if m.details[di].key == "result" {
+            match m.details[di].value {
+                .Some(p) => {
+                    if p.payloads.len() != 1u64 {
+                        return false
+                    }
+                    return rp_payload_eq_data(p.payloads[0].data, want.data)
+                },
+                .None => return false,
+            }
+        }
+        di += 1u64
+    }
+    false
+}
+
+/// The live leg of the queued-LA eviction test (their `local_activity_queued_before_eviction_
+/// runs_only_for_rebuilt_run` body): returns the final history's events for the replay leg.
+pub fn rp_la_eviction_flow(
+    move h: MocksHolder,
+    evict: bool,
+    original_wft: i64,
+    next_wft: i64,
+    move t: TestHistoryBuilder,
+) -> std.Vec<temporal.api.history.v1.HistoryEvent>
+    needs {
+    Workflows,
+    ActivityTaskManager,
+} fails { PollError, CompleteWfError, CompleteActivityError } {
+    defer MocksHolder.release(move h)
+    // ---- WFT 1: the init activation answers with the timer; the reported command's timer id
+    // is the seq's string form ("1" — `timer_id_of_seq`), which the snapshots already used.
+    let task1 = Worker.poll_workflow_activation(h.worker)?
+    let run_id = task1.run_id.clone()
+    let _ = Worker.complete_workflow_activation(h.worker, rp_wf_completion(run_id.clone(), task1))?
+    MocksHolder.sync(h)
+
+    // ---- WFT 2 + the attached query: the FireTimer activation schedules the LA and signals,
+    // then the query activation answers and the WFT reports without waiting on the LA.
+    let loop_i: u64 = 0
+    while loop_i < 2u64 {
+        let act = Worker.poll_workflow_activation(h.worker)?
+        let _ = Worker.complete_workflow_activation(h.worker, rp_wf_completion(run_id.clone(), act))?
+        MocksHolder.sync(h)
+        loop_i += 1u64
+    }
+    let (comps, _) = rp_new_completions(h.script, 0u64)
+    let last = comps[comps.len() - 1u64]
+    assert last.force_new
+    assert last.commands.len() == 1u64
+    match last.commands[0].attributes {
+        .Some(.SignalExternalWorkflowExecutionCommandAttributes(_)) => (),
+        _ => assert false,
+    }
+
+    // ---- The signal's WFT completes; then the eviction decision.
+    if evict {
+        let _ = Worker.request_workflow_eviction(h.worker, run_id)
+        let eviction = Worker.poll_workflow_activation(h.worker)?
+        assert eviction.run_id == run_id
+        let is_lang: bool = false
+        let ji: u64 = 0
+        while ji < eviction.jobs.len() {
+            match eviction.jobs[ji].variant {
+                .Some(.RemoveFromCache(r)) => {
+                    if r.reason is .LangRequested {
+                        is_lang = true
+                    }
+                },
+                _ => (),
+            }
+            ji += 1u64
+        }
+        assert is_lang
+        let _ = Worker.complete_workflow_activation(h.worker, wt_completion_with(run_id.clone(), []))?
+        MocksHolder.sync(h)
+        MocksHolder.release_run(h, run_id.clone())
+    }
+
+    // ---- The rebuilt (or still-cached) run takes the third task; the loop runs until the
+    // initiated signal resolves.
+    let rebuilt = false
+    let acked = false
+    while !acked {
+        let act = Worker.poll_workflow_activation(h.worker)?
+        assert act.run_id == run_id
+        let ji: u64 = 0
+        while ji < act.jobs.len() {
+            match act.jobs[ji].variant {
+                .Some(.InitializeWorkflow(_)) => rebuilt = true,
+                .Some(.ResolveSignalExternalWorkflow(_)) => acked = true,
+                _ => (),
+            }
+            ji += 1u64
+        }
+        let _ = Worker.complete_workflow_activation(h.worker, rp_wf_completion(run_id.clone(), act))?
+        MocksHolder.sync(h)
+    }
+    assert rebuilt == evict
+
+    // ---- The LA reaches lang — from the rebuilt run's replay (evict) or the original
+    // queued request (kept in cache), each stamped with its dispatching WFT.
+    let requested_in: i64 = if evict { next_wft } else { original_wft }
+    let la = Worker.poll_activity_task(h.worker)?
+    match la.variant {
+        .Some(.Start(s)) => {
+            assert s.activity_id == "1"
+            match s.workflow_execution {
+                .Some(we) => assert we.run_id == run_id,
+                .None => assert false,
+            }
+            match s.workflow_task {
+                .Some(wta) => assert wta.started_event_id == requested_in,
+                .None => assert false,
+            }
+        },
+        _ => assert false,
+    }
+    let result = temporalio.common.to_json_payload("from-WFT${requested_in}")
+    let _ = Worker.complete_activity_task(
+        h.worker,
+        temporalio.common.TaskToken.new(la.task_token),
+        .Completed(coresdk.activity_result.Success { result: .Some(result.clone()) }),
+    )?
+
+    // ---- The resolution ships, lang completes the workflow, and the WFT reports the marker
+    // + the completion.
+    let act2 = Worker.poll_workflow_activation(h.worker)?
+    match rp_resolved_result(act2) {
+        .Some(data) => assert rp_payload_eq_data(data, result.data),
+        .None => assert false,
+    }
+    let _ = Worker.complete_workflow_activation(h.worker, rp_wf_completion(run_id.clone(), act2))?
+    MocksHolder.sync(h)
+    let (comps2, _) = rp_new_completions(h.script, 0u64)
+    let last2 = comps2[comps2.len() - 1u64]
+    assert last2.commands.len() == 2u64
+    let cmd0 = last2.commands[0].clone()
+    let marker_attrs: temporal.api.command.v1.RecordMarkerCommandAttributes = match cmd0.attributes {
+        .Some(.RecordMarkerCommandAttributes(m)) => m,
+        _ => assert false,
+    }
+    let cmd1 = last2.commands[1].clone()
+    match cmd1.attributes {
+        .Some(.CompleteWorkflowExecutionCommandAttributes(_)) => (),
+        _ => assert false,
+    }
+    assert rp_marker_has_result(marker_attrs, result)
+
+    // ---- The history records the marker + the workflow's completion; the replay leg takes it
+    // from here (their `drain_pollers_and_shutdown` has nothing to drain in the pull harness).
+    let _ = TestHistoryBuilder.add_workflow_task_completed(mut t)
+    let wftc = TestHistoryBuilder.current_event_id(t)
+    let details: std.Vec<temporal.api.history.v1.MarkerRecordedEventAttributes_DetailsEntry> = []
+    let di: u64 = 0
+    while di < marker_attrs.details.len() {
+        let e = marker_attrs.details[di]
+        details.push(temporal.api.history.v1.MarkerRecordedEventAttributes_DetailsEntry {
+            key: e.key.clone(),
+            value: e.value.clone(),
+        })
+        di += 1u64
+    }
+    let history_attrs = temporal.api.history.v1.MarkerRecordedEventAttributes {
+        marker_name: marker_attrs.marker_name.clone(),
+        details: details,
+        header: marker_attrs.header,
+        failure: marker_attrs.failure,
+        workflow_task_completed_event_id: wftc,
+    }
+    let _ = TestHistoryBuilder.push_event(mut t, .MarkerRecorded, .MarkerRecordedEventAttributes(history_attrs))
+    let _ = TestHistoryBuilder.add_workflow_execution_completed(mut t)
+    let final_events = t.events.clone()
+    final_events
+}
+
+test "local_activity_queued_before_eviction_runs_only_for_rebuilt_run" {
+    // Their `#[case::evicted_before_polled(true)]` + `#[case::kept_in_cache(false)]`: the
+    // queued LA runs for the rebuilt run only when the first request was evicted.
+    provide { std.tasks.PoolTasks, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let evicts: std.Vec<bool> = [true, false]
+        assert evicts.len() == 2u64
+        let ei: u64 = 0
+        while ei < evicts.len() {
+            let evict = evicts[ei]
+
+            // ---- The three task snapshots: the builder grows deterministically alongside
+            // the flow (the timer id is the seq's string form), so every task is known up
+            // front. Their `hist_to_poll_resp` + `ResponseType::AllHistory` equivalents.
+            let t = rp_la_eviction_history_start()
+            let snap1 = rp_resp_from(t.events.clone(), move TEST_ORIGINAL_RUN_ID)
+            let _ = TestHistoryBuilder.add_workflow_task_completed(mut t)
+            let timer_event = TestHistoryBuilder.add_timer_started(mut t, "1")
+            let _ = TestHistoryBuilder.add_timer_fired(mut t, timer_event, "1")
+            TestHistoryBuilder.add_workflow_task_scheduled_and_started(mut t)
+            let original_wft = TestHistoryBuilder.current_event_id(t)
+            let snap2 = rp_resp_from(t.events.clone(), move TEST_ORIGINAL_RUN_ID)
+            snap2.queries.push(temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse_QueriesEntry {
+                key: "q",
+                value: .Some(rp_wf_query("query-type")),
+            })
+            let _ = TestHistoryBuilder.add_workflow_task_completed(mut t)
+            let initiated_id = TestHistoryBuilder.add_signal_wf(mut t, "wake", "signal-target", "")
+            TestHistoryBuilder.add_workflow_task_scheduled(mut t)
+            let _ = TestHistoryBuilder.add_external_signal_completed(mut t, initiated_id)
+            TestHistoryBuilder.add_workflow_task_started(mut t)
+            let next_wft = TestHistoryBuilder.current_event_id(t)
+            let snap3 = rp_resp_from(t.events.clone(), move TEST_ORIGINAL_RUN_ID)
+
+            // ---- The mock worker: one cached run, local activities enabled.
+            let cfg = MockPollCfg.from_resp_batches(
+                "la-eviction",
+                TestHistoryBuilder {},
+                [.Raw { resp: snap1 }, .Raw { resp: snap2 }, .Raw { resp: snap3 }],
+            )
+            let holder = build_mock_pollers(move cfg)
+            let _ = std.sync.Shared.with_mutex(holder.workflows, { mut s => {
+                s.max_cached_workflows = 1u64
+            } })
+            holder.worker.config.task_types.enable_local_activities = true
+            let activities = new_activity_task_manager_state()
+            defer std.sync.Shared.release_mutex(move activities)
+            let act_stream = new_activity_task_poller()
+            provide {
+                Shutdown.Source(new_shutdown_state(), new_shutdown_wake()),
+                SlotDealer.Fixed(holder.counters.share()),
+                PollerCountObserver.None,
+                WorkflowTaskPollSource.MockPoll(holder.poll.share()),
+                WorkflowTaskPollBuffer.Permitted,
+                ActivityTaskPollSource.Manual(std.sync.Shared.new_mutex(ManualPoller { steps: [.Dead {}] })),
+                ActivityTaskPollBuffer.Permitted,
+                ActivityTaskManager.Live(activities.share(), act_stream, WorkerClient.duplicate(holder.client)),
+                Workflows.Stub(holder.workflows.share(), WorkerClient.duplicate(holder.client), NamespaceCapabilities {}),
+                temporalio.client.GrpcCaller.Scripted(holder.script.share()),
+            } {
+                // ---- The live leg: three WFTs (the second carries the attached query), the
+                // eviction decision, the LA dispatch + resolution, the completion marker.
+                let final_events = rp_la_eviction_flow(
+                    move holder,
+                    evict,
+                    original_wft,
+                    next_wft,
+                    move t,
+                )?
+
+                // ---- The replay leg: the final history replays without diverging, and the
+                // LA's recorded result reaches the run.
+                let replay_holder = init_replay_worker(ReplayWorkerInput.new(test_worker_cfg(), [
+                    HistoryForReplay {
+                        history: temporal.api.history.v1.History { events: final_events },
+                        workflow_id: "la-eviction",
+                    },
+                ]))
+                defer ReplayWorkerHolder.release(move replay_holder)
+                provide {
+                    Shutdown.Source(new_shutdown_state(), new_shutdown_wake()),
+                    SlotDealer.Fixed(replay_holder.counters.share()),
+                    PollerCountObserver.None,
+                    WorkflowTaskPollSource.Replay(
+                        replay_holder.historator.share(),
+                        replay_holder.workflows.share(),
+                        replay_holder.script.share(),
+                    ),
+                    WorkflowTaskPollBuffer.Permitted,
+                    Workflows.Stub(replay_holder.workflows.share(), WorkerClient.duplicate(replay_holder.client), NamespaceCapabilities {}),
+                    temporalio.client.GrpcCaller.Scripted(replay_holder.script.share()),
+                } {
+                    let requested_in: i64 = if evict { next_wft } else { original_wft }
+                    let want = temporalio.common.to_json_payload("from-WFT${requested_in}")
+                    let resolved_on_replay = false
+                    loop {
+                        let got: std.Result<coresdk.workflow_activation.WorkflowActivation, PollError> = try {
+                            Worker.poll_workflow_activation(replay_holder.worker)?
+                        }
+                        match move got {
+                            .Err(.ShutDown) => break,
+                            .Err(_) => assert false,
+                            .Ok(act) => {
+                                let ji: u64 = 0
+                                while ji < act.jobs.len() {
+                                    match act.jobs[ji].variant {
+                                        .Some(.RemoveFromCache(r)) => assert r.reason != .Nondeterminism,
+                                        _ => (),
+                                    }
+                                    ji += 1u64
+                                }
+                                match rp_resolved_result(act) {
+                                    .Some(data) => {
+                                        assert rp_payload_eq_data(data, want.data)
+                                        resolved_on_replay = true
+                                    },
+                                    .None => (),
+                                }
+                                let _ = Worker.complete_workflow_activation(
+                                    replay_holder.worker,
+                                    rp_wf_completion(act.run_id.clone(), act),
+                                )?
+                            },
+                        }
+                    }
+                    assert resolved_on_replay
+                }
+            }
+            ei += 1u64
+        }
+    }
+}

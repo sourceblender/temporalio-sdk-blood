@@ -28,7 +28,7 @@ namespace temporalio.core
 //   `max_worker_activities_per_second`, `max_eager_activity_reservations_per_workflow_task`,
 //   `fetching_concurrency`, `local_timeout_buffer_for_activities`, `workflow_failure_errors`,
 //   `workflow_types_to_failure_errors`, `plugins`, `storage_drivers`, `stream_runtimes`,
-//   `replay_only`, `disable_payload_error_limit`, `evict_cached_workflows_on_shutdown`,
+//   `disable_payload_error_limit`, `evict_cached_workflows_on_shutdown`,
 //   `skip_client_worker_set_check` and `nexus_task_poller_behavior` are absent with their subsystems.
 // * **No `ShutdownWorker` RPC and no worker heartbeat.** Neither is in docs/core-evaluation.md §3's
 //   nine RPCs; shutdown is local (the pollers' long polls are cancelled), which is their
@@ -142,6 +142,12 @@ pub struct WorkerConfig {
     pub max_outstanding_local_activities: std.Option<u64> = .None,
     /// A versioning strategy for this worker.
     pub versioning_strategy: WorkerVersioningStrategy = .None { build_id: "" },
+    /// Whether this worker only replays canned histories (their `WorkerConfig.replay_only`).
+    /// The replay worker (`init_replay_worker` in `replay.blood`) sets it: activations are
+    /// built purely from history, the machines never start local activities without recorded
+    /// results, and a replayed run's eviction is requested as soon as its replay finishes.
+    /// M6 L0-i.
+    pub replay_only: bool = false,
 }
 
 /// Their `WorkerConfigBuilder::new(namespace, task_queue)` with every other field defaulted.
@@ -217,12 +223,12 @@ pub fn WorkerConfig.validate(c: WorkerConfig) -> () fails { WorkerConfigError } 
 /// `tokio::time::timeout(Duration::from_secs(5), all_done)`).
 pub const SHUTDOWN_PERMIT_WAIT_MS: u64 = 5_000u64
 
-/// Errors thrown by `Worker.validate` (their `WorkerValidationError`).
+/// Errors thrown by `Worker.validate` (their `WorkerValidationError`). Their enum has only the
+/// describe variant — the config rules run at build time (their `WorkerConfigBuilder::build`,
+/// our lang `Worker.new`), not here. M6 L0-i.
 pub enum WorkerValidationError {
     /// The namespace provided to the worker does not exist on the server.
     NamespaceDescribeError { status: grpc.Status, r#namespace: str },
-    /// The configuration is invalid.
-    InvalidConfig { message: str },
 }
 
 /// A worker polls on a certain task queue (their `Worker`).
@@ -298,18 +304,14 @@ pub fn Worker.activity_poller_behavior(w: Worker) -> PollerBehavior {
     resolve_effective_behavior(w.config.activity_task_poller_behavior, w.capabilities)
 }
 
-/// Validate the worker against the server (their `Worker::validate`).
+/// Validate the worker against the server (their `Worker::validate`) — the async validation
+/// only: describe the namespace and return its info. The synchronous config rules run at
+/// build time (their `WorkerConfigBuilder::build`, our lang `Worker.new`). The replay worker
+/// sets `max_cached_workflows = 1` + `SimpleMaximum(1)` AFTER build, so re-running those rules
+/// here would reject it. M6 L0-i.
 pub fn Worker.validate(w: Worker) -> temporal.api.r#namespace.v1.NamespaceInfo
     needs { temporalio.client.GrpcCaller, std.sys.Clock, std.sys.Random }
     fails { WorkerValidationError } {
-    let cfg: std.Result<(), WorkerConfigError> = try {
-        WorkerConfig.validate(w.config)?
-    }
-    if cfg is .Err(e) {
-        match move e {
-            .Invalid { message } => fail .InvalidConfig { message: message },
-        }
-    }
     let out: std.Result<temporal.api.workflowservice.v1.DescribeNamespaceResponse, WorkerRpcError> = try {
         WorkerClient.describe_namespace(w.client)?
     }

@@ -168,6 +168,16 @@ pub struct WorkflowsState {
     /// retention stays unbounded and no eviction activation is ever issued on the cache's
     /// behalf. M6 L0-b.
     pub max_cached_workflows: u64 = 0u64,
+    /// The replay worker's flag (their `WorkerConfig.replay_only`): the engine replays canned
+    /// histories — activations come purely from history, the run's `RemoveFromCache` is
+    /// requested as soon as its replay finishes (`wf_replay_post_activate`), and the machines
+    /// (via `RunBasics.replay_only`) never start local activities without recorded results.
+    /// `init_replay_worker`'s holder sets it. M6 L0-i.
+    pub replay_only: bool = false,
+    /// Task tokens the replay worker's post-activate hook has reported (their `Historator`'s
+    /// `replay_done` channel): `WorkflowTaskPollSource.Replay` drains them into the
+    /// historator's gating on the next poll. Empty unless `replay_only`. M6 L0-i.
+    pub replay_reports: std.Vec<temporalio.common.TaskToken> = [],
     /// The run cache's LRU order (their `LruCache`'s position bookkeeping over the split
     /// outstanding/retained state): LRU-first, MRU-last. A run joins on instantiation and is
     /// touched (moved to the MRU end) on a completion or a new WFT — their `get`/`get_mut`'s
@@ -797,6 +807,10 @@ pub layer Workflows.Stub(
                         sdk_version: sdk_version,
                         task_queue: task_queue,
                         r#namespace: WorkerClient.namespace(client),
+                        // ---- M6 L0-i: the replay worker's flag reaches the machines
+                        // through `RunBasics.replay_only` (their `worker_config` on the run's
+                        // basics).
+                        replay_only: std.sync.Shared.with_mutex(state, { s => { s.replay_only } }),
                     }
                     let wfm = match move reuse {
                         .Some(pair) => {
@@ -1427,6 +1441,15 @@ priv fn wf_activation_completed(
             }
         },
     }
+    // ---- M6 L0-i: the replay worker's post-activate hook — their
+    // `Historator::get_post_activate_hook`, fired once per processed completion (their
+    // `finish_activation_completion`). A replay worker always evicts a run once its replay is
+    // finished ("Always evict workflows after replay") and reports the completion's task token
+    // so the historator can deliver the next history. The pull world's adaptation: the hook's
+    // token report rides `replay_reports` (the replay poll source drains them on the next
+    // poll). Their hook also fires on the lang-`Failed` and query-only exits above — there the
+    // fail/query RPC's token carries the report instead (CLONE-MAP divergence).
+    wf_replay_post_activate(state, run_id.clone(), copy_task_token(task.task_token), wfm.replaying)
     if applied is .Err(e) {
         // Their `update_to_acts(Err(fail))` → `failed_completion`: a machine error (bad
         // command, nondeterminism, replay failure) reports the WFT failure — first attempt
@@ -1612,6 +1635,17 @@ priv fn wf_activation_completed(
     }
 
     let was_replaying: bool = wfm.replaying
+    // Their `prepare_complete_resp`'s `force_new_wft` (managed_run.rs:853-908): a completion
+    // reported while a local activity is still outstanding must request a replacement task —
+    // "Reporting a query while an LA is still running must request another WFT; otherwise the
+    // LA could resolve without a task on which to deliver its job" (their `due_to_heartbeat_timeout`
+    // leg, set when `!data.query_responses.is_empty()`). The port reaches this path with an
+    // outstanding LA only through the query-responses escape hatch — `should_respond`'s LA gate
+    // holds every other report until the LA resolves — so the condition reduces to
+    // `outstanding_las && has_query_responses`. Their `can_report_eviction` leg lives in
+    // `wf_eviction_report_buffered`. M6 L0-i.
+    let outstanding_las_report: bool = wm_outstanding_local_activity_count(wfm) > 0u64
+    let force_new_wft: bool = outstanding_las_report && has_query_responses
     let commands = wm_get_commands(mut wfm)
     // Their `prepare_complete_resp`: the server already has the replayed task lang's queued
     // commands came from, so a forced failure sends only its `FailWorkflowExecution` — not the
@@ -1665,7 +1699,7 @@ priv fn wf_activation_completed(
         // (`ServerCommandsWithWorkflowInfo.query_responses`). M5b-2b.
         query_responses: query_responses,
         return_new_workflow_task: return_new_workflow_task,
-        force_create_new_workflow_task: false,
+        force_create_new_workflow_task: force_new_wft,
         sdk_metadata: sdk_metadata,
         metering_metadata: temporal.api.common.v1.MeteringMetadata {},
         versioning_behavior: versioning_behavior,
@@ -1930,6 +1964,32 @@ priv fn wf_request_eviction(
                 EvictionRequestResult.Requested
             }
         }
+    } })
+}
+
+/// Their `Historator::get_post_activate_hook`'s per-completion behavior (their worker's
+/// `post_activate_hook`), gated on the replay worker (`WorkflowsState.replay_only`): a replay
+/// worker always evicts a run once its replay is finished — "Always evict workflows after
+/// replay", `EvictionReason::LangRequested` — and reports every completion's task token so the
+/// historator knows Core took the delivered history (their `replay_done_tx.send`). Their hook's
+/// `replaying` is the run's replaying state at completion-processing time — `wfm.replaying`
+/// after the machines iterated and the next WFT sequence applied, the same point their
+/// `ActivationCompleteResult` reads it. M6 L0-i.
+priv fn wf_replay_post_activate(
+    state: std.sync.Shared<std.sync.Mutex<WorkflowsState>>,
+    move run_id: str,
+    move task_token: temporalio.common.TaskToken,
+    replaying: bool,
+) -> () {
+    let active: bool = std.sync.Shared.with_mutex(state, { s => { s.replay_only } })
+    if !active {
+        return
+    }
+    if !replaying {
+        let _ = wf_request_eviction(state, run_id, "Always evict workflows after replay", .LangRequested, .None)
+    }
+    let _ = std.sync.Shared.with_mutex(state, { mut s => {
+        s.replay_reports.push(task_token)
     } })
 }
 
