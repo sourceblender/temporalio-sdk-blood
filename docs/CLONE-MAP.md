@@ -7,7 +7,7 @@ follow theirs; see AGENTS.md.
 | Crate (rust) | LOC | Blood crate | Plan |
 |---|---|---|---|
 | `temporalio-protos` | 103 .proto (25.1k) + 3.5k hand glue | `packages/protos` | **Decided 2026-12-31: codegen via `proto.gen`/`bproto --grpc`, not a port.** Generated code checked in. ~1.2k LOC hand glue (`sdk_helpers`, proto-JSON). Phase 1 moved WKT bridges, `TaskToken`, and payload-key constants into `packages/common`. Blockers + workarounds in docs/protos-grpc-evaluation.md. |
-| `temporalio-common` | 10,975 | `packages/common` | Mostly re-exports from `common-wasm` (below). Telemetry → `std.Log`+`metrics` (~80 shim). envconfig/external_storage/payload_limits deferred. |
+| `temporalio-common` | 10,975 | `packages/common` | Mostly re-exports from `common-wasm` (below). Telemetry → `std.Log`+`metrics` (~80 shim). external_storage/payload_limits deferred. envconfig landed 2027-01-01 in `packages/client` (this lane owns client only). |
 | `temporalio-common-wasm` | 9,006 | → `packages/common` | **Promoted 2026-12-31 from "deferred" — Phase 1 dependency**: `RetryPolicy` (wire type, ~120 LOC — `schedule` does NOT replace it), `data_converters` (JSON-only converter ~250), `error`/failure decode (~200). |
 | `temporalio-client` | 26,561 | `packages/client` | **Port first (Phase 1, ~3.1k LOC + ~900 tests).** `grpc.rs` (2.5k of proxied RPCs) replaced by `grpc`+codegen; port Connection/retry-on-`schedule`/WorkflowHandle subset. Full classification in docs/client-evaluation.md. |
 | `temporalio-sdk-core` | 110k raw / **~33.6k prod** | `packages/core` | The engine; ~14k LOC to write fully, ~5.5k for hello-world slice. Sequencing per docs/core-evaluation.md §4. |
@@ -82,6 +82,9 @@ follow theirs; see AGENTS.md.
   erasure story; header injection maps to plain `grpc.CallOptions.with_metadata`.
 - 2026-12-31 — `envconfig` deferred; Phase 1 reads `TEMPORAL_ADDRESS`/`TEMPORAL_NAMESPACE` via
   `std.sys.Env`.
+- 2027-01-01 — `envconfig` landed (`packages/client/envconfig.blood`). The Phase-1 example still
+  hand-rolls those two variables; `ClientOptions.load_from_config` is the replacement. See
+  §"envconfig".
 - 2026-12-31 — gRPC retry/interceptor/reconnect/envelope-limit policy lives in `temporalio.client`
   (on `schedule`), not in the `grpc` package — `grpc` has no retry/reconnect (sticky
   `Channel.failure()` → retry loop must open a new Channel).
@@ -2750,7 +2753,7 @@ file touched — the lane adds test files only.
 | the three `proxy.rs` tests | `HttpConnectProxyOptions` + the CONNECT proxy transport — the HTTP-connect-proxy subsystem is not ported |
 | the three `replaceable.rs` tests | `SharedReplaceableClient` (their `Cow`-returning, generation-counting client wrapper) — not ported |
 | `plugins_follow_target_lifecycles` (plugins.rs) | the `ClientPlugin` trait + `apply_connection_plugins` / `apply_client_plugins` — not ported |
-| the ~19 `envconfig.rs` tests | the `envconfig` subsystem (config-file / TOML profile loading) — deferred since Phase 1 |
+| the ~19 `envconfig.rs` tests | **closed 2027-01-01** — see §"envconfig" |
 | the ~21 `worker.rs` tests | `ClientWorkerSet` / `NamespaceDescriptionSource` / the slot-reservation registry — the client-side worker registry is not ported |
 | the ~43 `schedules.rs` tests | the `DescribeSchedule` / `UpdateSchedule` / `DeleteSchedule` / `PatchSchedule` / `ListSchedules` RPCs + the schedule handle — none of the five schedule RPCs is ported |
 | `by_id_requests_carry_resource_id` (async_activity_handle.rs, rstest 2 cases) | `AsyncActivityHandle` + the `RespondActivityTaskCompletedById` / `RespondActivityTaskFailedById` / `RespondActivityTaskCanceledById` RPCs (only `RecordActivityTaskHeartbeatById` is ported) |
@@ -2879,7 +2882,7 @@ lane adds test files only.
 | the three `proxy.rs` tests | the HTTP-connect-proxy subsystem — unchanged from Lane 5's ledger |
 | the three `replaceable.rs` tests | `SharedReplaceableClient` — unchanged from Lane 5's ledger |
 | `plugins_follow_target_lifecycles` (plugins.rs) | the `ClientPlugin` trait — unchanged from Lane 5's ledger |
-| the ~19 `envconfig.rs` tests | the `envconfig` subsystem — unchanged from Lane 5's ledger |
+| the ~19 `envconfig.rs` tests | **closed 2027-01-01** — see §"envconfig" |
 | the ~21 `worker.rs` tests | `ClientWorkerSet` / `NamespaceDescriptionSource` / the slot-reservation registry — unchanged from Lane 5's ledger |
 | the ~43 `schedules.rs` tests | the schedule handle + the `ScheduleDescription` / `ScheduleSummary` types (24 schedule types are absent; the five schedule RPCs have no client wrapper) — unchanged from Lane 5's ledger |
 | `result_decodes_failure_attributes_with_codec` / `describe_decodes_failure_attributes_with_codec` / `describe_leaves_references_to_the_accessor_that_reads_them` (activity/activity_handle.rs) | the `PollActivityExecution` / `DescribeActivityExecution` RPCs + the standalone-activity handle — unchanged from Lane 5's ledger |
@@ -4520,3 +4523,89 @@ core `Worker` is configuration. There is no multi-worker-per-client map.
 
 Deferred with the multi-worker set: the ~21 `worker.rs` tests that need a second worker,
 heartbeat callbacks, or `NamespaceDescriptionSource`; shuffle order; SDK auto-registration.
+
+## envconfig (2027-01-01, `packages/client`, branch `feat/envconfig`)
+
+Shipped: the profile loader and the `ClientOptions::load_from_config` conversion.
+Oracle: temporalio/sdk-rust `crates/common/src/envconfig.rs` + `crates/client/src/envconfig.rs`
+@ `5aee6c9`. `blood check` clean, `blood lint` 3 (baseline, 0 new), **910 passed / 44 skipped /
+0 failed** (was 873 passed on `b6bb293`; +37). Examples were not switched.
+
+| file | their source |
+|---|---|
+| `packages/client/envconfig.blood` | `crates/common/src/envconfig.rs` (loader) + `crates/client/src/envconfig.rs` (conversion) |
+| `packages/client/envconfig_tests.blood` | their client `mod tests` (13 names; rstest cases unrolled) + their common `mod tests` (24 names) |
+| `packages/client/connection.blood` | additive `TlsOptions` / `ClientTlsOptions` / `ConnectionOptions.tls_options` (carried, not applied) |
+
+### Substrate mapping
+
+| theirs | ours |
+|---|---|
+| `temporalio_common::envconfig` + client re-exports | `temporalio.client` (this lane owns `packages/client` only; a later split can move the loader) |
+| `std::env` / `HashMap` override | `std.sys.Env` when the override map is `.None`; the map otherwise. Tests use `Env.Fixed` or the map |
+| `std::fs` | `std.sys.Fs` |
+| `dirs::config_dir()` | macOS: `$HOME/Library/Application Support` (their `dirs` path). Linux/Windows: `std.sys.config_dir` (XDG / APPDATA), which is what `dirs` uses there |
+| `toml` crate + serde deny-unknown | `toml.parse` + a key walk. Strict errors include the unknown key name |
+| `ClientConfigExtension` (`experimental`, trait object → `ErasedClientPlugin`) | not ported. `ext` tables are carried as `Map<str, toml.Value>`. Plugin registration stays deferred with `ClientPlugin` |
+| `ClientOptions::load_from_config` → `Client::connect` | returns `(ConnectionOptions, ClientOptions)`. Caller passes the first to `Transport.Live` and the second to `Client.connect_live`. `connect_live`'s signature is unchanged |
+
+### Inert fields (POLISH #8 — parsed and carried, not read by `connect` / `Transport.Live` / channel open)
+
+- `ConnectionOptions.tls_options.server_root_ca_cert`
+- `ConnectionOptions.tls_options.domain` (SNI / `server_name`)
+- `ConnectionOptions.tls_options.client_tls_options.client_cert`
+- `ConnectionOptions.tls_options.client_tls_options.client_private_key`
+- `ClientConfigTLS.disable_host_verification` — not copied onto `TlsOptions`. Their `build_tls_options` drops it too
+- `ClientConfigCodec.endpoint` / `.auth` — on the profile only. Their `TryFrom` ignores `codec` the same way
+
+Live: the target string (a missing scheme becomes `https` when TLS will be enabled, else `http`),
+`api_key` (already the authorization header), `grpc_meta` → `headers`, and the namespace.
+
+### Env race
+
+`blood test` workers are parallel (`BLOOD_JOBS`, default from RAM). Process-global set/unset
+would race. This slice never mutates the process env: overrides are a `Map`, and the
+system-env leg provides `std.sys.Env.Fixed`. No race observed.
+
+### File fixtures
+
+Their tests write `temporal.toml` / certs with `tempfile::TempDir`. Ours use
+`std.test.TempDir` (real `std.sys.Fs` under `Host`), not the walk-up reader — these tests
+create files, they do not search for a vendored one.
+
+### Parity — client `mod tests` (the ~19 block; 13 names, rstest cases inside the name)
+
+| their test | ours | status |
+|---|---|---|
+| `address_parsing` (5 cases) | `address_parsing` | matched |
+| `invalid_address_errors` | same | matched |
+| `empty_profile_defaults` | same | different (their `headers: Option` is our empty `Vec`; tls/api_key `None` matched) |
+| `namespace_override` | same | matched |
+| `grpc_metadata_passthrough` | same | matched |
+| `api_key_populates_field` | same | matched |
+| `tls_enablement` (7 cases) | same | matched (on the carried field; connect does not apply it) |
+| `data_source_certs` | same | matched (carried bytes) |
+| `path_source_certs` | same | matched |
+| `server_ca_cert` | same | matched (carried) |
+| `server_name_sni` | same | matched (carried `domain`) |
+| `partial_tls_errors` (2 cases) | same | matched |
+| `load_from_config_from_toml` | same | matched |
+
+The common `mod tests` (24, including `test_load_client_config_profile_with_env_overrides`,
+the path/data conflict texts, strict unknown keys, and `test_profile_not_found`) are ported
+under the same names. `test_load_client_config_profile_from_system_env` is the `Env.Fixed`
+leg, not their cargo subprocess. The experimental `extensions` submodule (plugin trait
+objects) is not ported.
+
+### Divergences
+
+- 2027-01-01 — **loader lives in `temporalio.client`, not `temporalio.common`.** Ownership of
+  this lane is `packages/client`. Upstream's client module already re-exports the types callers
+  use. A later common split can move the file without changing names.
+- 2027-01-01 — **`namespace` field is `r#namespace`.** `namespace` is a keyword (same escape as
+  `ClientOptions` and the protos). TOML key stays `namespace`.
+- 2027-01-01 — **`load_from_config_with_env` is public.** Theirs is a private test seam. Sibling
+  test files cannot see a file-private item, and callers need the map injection.
+- 2027-01-01 — **no `ClientConfigExtension`.** Experimental, and it returns `ErasedClientPlugin`,
+  which this port does not have. `ext` tables are still parsed and left untouched by env overrides.
+- 2027-01-01 — **TLS material is inert** (list above). The scheme written into `target` is not.

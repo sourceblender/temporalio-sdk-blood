@@ -1,0 +1,1119 @@
+namespace temporalio.client
+
+// Environment and file-based configuration for Temporal clients.
+//
+// Ported from temporalio/sdk-rust `crates/common/src/envconfig.rs` and
+// `crates/client/src/envconfig.rs` @ 5aee6c9 (MIT, © Temporal Technologies).
+//
+// Upstream splits this across `temporalio-common` (profile loading) and `temporalio-client`
+// (conversion to `ConnectionOptions`). Both live here: this lane owns `packages/client` only.
+// See docs/CLONE-MAP.md.
+//
+// ## Environment variables
+//
+// `TEMPORAL_CONFIG_FILE`, `TEMPORAL_PROFILE`, `TEMPORAL_ADDRESS`, `TEMPORAL_NAMESPACE`,
+// `TEMPORAL_API_KEY`, `TEMPORAL_TLS`, the `TEMPORAL_TLS_*` cert/key/CA/SNI/host-verification
+// variables, `TEMPORAL_CODEC_ENDPOINT`, `TEMPORAL_CODEC_AUTH`, and `TEMPORAL_GRPC_META_*`
+// (prefix stripped, lowercased, underscores become hyphens).
+//
+// File location: `options.config_source`, else `TEMPORAL_CONFIG_FILE`, else
+// `<config dir>/temporalio/temporal.toml`. The config dir matches the `dirs` crate their
+// loader uses (Application Support on macOS), not `std.sys.config_dir` (XDG on macOS).
+//
+// Env overrides are applied on top of the file. An explicit `config_file_profile` or a
+// non-empty `TEMPORAL_PROFILE` that is missing is `ProfileNotFound`; a missing *default*
+// profile is an empty profile. `disable_env` does not stop `TEMPORAL_CONFIG_FILE` from
+// selecting the file — their `load_client_config` still receives the env map.
+//
+// TLS cert bytes, the CA, and SNI are carried on `ConnectionOptions.tls_options` and are
+// not applied by `connect` / `Transport.Live` (POLISH #8). The address *scheme* is live:
+// a missing scheme becomes `https` when TLS will be enabled, otherwise `http`.
+
+/// Default profile name when none is specified.
+pub const DEFAULT_PROFILE: str = "default"
+
+/// Default configuration file name.
+pub const DEFAULT_CONFIG_FILE: str = "temporal.toml"
+
+/// Address used when the profile and the env leave it unset (`crates/client/src/envconfig.rs`).
+pub const DEFAULT_ADDRESS: str = "http://localhost:7233"
+
+/// Namespace used when the profile and the env leave it unset.
+pub const DEFAULT_NAMESPACE: str = "default"
+
+/// Errors that can occur during configuration loading (their `ConfigError`).
+pub enum ConfigError {
+    /// The requested profile was not found in the configuration.
+    ProfileNotFound { name: str },
+    /// The configuration is invalid (conflicting options, bad address).
+    InvalidConfig { message: str },
+    /// An I/O or parsing error occurred while loading configuration.
+    LoadError { message: str },
+}
+
+impl std.Show for ConfigError {
+    fn show(e: ConfigError, mut s: str) {
+        match e {
+            .ProfileNotFound { name } => s.push("Profile '${name}' not found"),
+            .InvalidConfig { message } => s.push("Invalid configuration: ${message}"),
+            .LoadError { message } => s.push("Configuration loading error: ${message}"),
+        }
+    }
+}
+
+/// A source for configuration or a TLS certificate/key, from a path or raw data.
+pub enum DataSource {
+    /// A filesystem path to the data.
+    Path { path: str },
+    /// The raw data bytes.
+    Data { data: std.Vec<u8> },
+}
+
+/// A client config file (their `ClientConfig`).
+pub struct ClientConfig {
+    /// Profiles, keyed by profile name.
+    pub profiles: std.Map<str, ClientConfigProfile>,
+}
+
+/// Profile-level configuration for a client (their `ClientConfigProfile`).
+pub struct ClientConfigProfile {
+    /// Client address.
+    pub address: std.Option<str> = .None,
+    /// Client namespace.
+    ///
+    /// Named `r#namespace` because `namespace` is a Blood keyword (the same escape `ClientOptions`
+    /// and the generated protos use).
+    pub r#namespace: std.Option<str> = .None,
+    /// Client API key. If present and TLS is not explicitly disabled, TLS defaults to enabled.
+    pub api_key: std.Option<str> = .None,
+    /// Optional client TLS config.
+    pub tls: std.Option<ClientConfigTLS> = .None,
+    /// Optional client codec config. Carried on the profile; the connection conversion drops it,
+    /// matching their `TryFrom` (`codec: _`).
+    pub codec: std.Option<ClientConfigCodec> = .None,
+    /// gRPC metadata. Keys are lowercased and underscores replaced with hyphens when loaded
+    /// from TOML or env. An empty env value removes the key.
+    pub grpc_meta: std.Map<str, str> = std.Map.new<str, str>(),
+    /// Raw extension tables from `profile.<name>.ext`, keyed by extension name. Not modified
+    /// by environment variables. Their `HashMap<String, toml::Table>`.
+    pub ext: std.Map<str, toml.Value> = std.Map.new<str, toml.Value>(),
+}
+
+/// TLS configuration for a client (their `ClientConfigTLS`).
+pub struct ClientConfigTLS {
+    /// `Some(true)` disables TLS. `Some(false)` enables it. `None` leaves it to other factors.
+    pub disabled: std.Option<bool> = .None,
+    /// Client certificate source.
+    pub client_cert: std.Option<DataSource> = .None,
+    /// Client key source.
+    pub client_key: std.Option<DataSource> = .None,
+    /// Server CA certificate source.
+    pub server_ca_cert: std.Option<DataSource> = .None,
+    /// SNI override.
+    pub server_name: std.Option<str> = .None,
+    /// True if host verification should be skipped. Not copied onto `TlsOptions` — their
+    /// `build_tls_options` drops it too.
+    pub disable_host_verification: bool = false,
+}
+
+/// Codec configuration for a client (their `ClientConfigCodec`).
+pub struct ClientConfigCodec {
+    /// Remote endpoint for the codec.
+    pub endpoint: std.Option<str> = .None,
+    /// Auth for the codec.
+    pub auth: std.Option<str> = .None,
+}
+
+/// Options for loading a whole client config file (their `LoadClientConfigOptions`).
+pub struct LoadClientConfigOptions {
+    /// Where to load config from. If unset, env vars then the default path.
+    pub config_source: std.Option<DataSource> = .None,
+    /// If true, error on unrecognized keys.
+    pub config_file_strict: bool = false,
+}
+
+/// Options for loading one profile (their `LoadClientConfigProfileOptions`).
+pub struct LoadClientConfigProfileOptions {
+    /// Where to load config from. If unset, env vars then the default path.
+    pub config_source: std.Option<DataSource> = .None,
+    /// Specific profile to use.
+    pub config_file_profile: std.Option<str> = .None,
+    /// If true, error on unrecognized keys.
+    pub config_file_strict: bool = false,
+    /// Disable loading from file.
+    pub disable_file: bool = false,
+    /// Disable applying environment variables onto the profile. Does not stop
+    /// `TEMPORAL_CONFIG_FILE` from selecting the file.
+    pub disable_env: bool = false,
+}
+
+/// Options for parsing TOML (their `ClientConfigFromTOMLOptions`).
+@derive(Copy)
+pub struct ClientConfigFromTOMLOptions {
+    /// If true, error on unrecognized keys. Keys inside `ext` are never rejected.
+    pub strict: bool = false,
+}
+
+/// Their `ClientConfig::default`.
+pub fn ClientConfig.default() -> ClientConfig {
+    ClientConfig { profiles: std.Map.new<str, ClientConfigProfile>() }
+}
+
+/// Their `ClientConfigProfile::default`.
+pub fn ClientConfigProfile.default() -> ClientConfigProfile {
+    ClientConfigProfile {}
+}
+
+/// Their `ClientConfigTLS::default`.
+pub fn ClientConfigTLS.default() -> ClientConfigTLS {
+    ClientConfigTLS {}
+}
+
+/// Their `ClientConfigCodec::default`.
+pub fn ClientConfigCodec.default() -> ClientConfigCodec {
+    ClientConfigCodec {}
+}
+
+/// Their `LoadClientConfigOptions::default`.
+pub fn LoadClientConfigOptions.default() -> LoadClientConfigOptions {
+    LoadClientConfigOptions {}
+}
+
+/// Their `LoadClientConfigProfileOptions::default`.
+pub fn LoadClientConfigProfileOptions.default() -> LoadClientConfigProfileOptions {
+    LoadClientConfigProfileOptions {}
+}
+
+/// Their `ClientConfigFromTOMLOptions::default`.
+pub fn ClientConfigFromTOMLOptions.default() -> ClientConfigFromTOMLOptions {
+    ClientConfigFromTOMLOptions {}
+}
+
+/// Normalize a gRPC metadata key (lowercase, underscores to hyphens).
+pub fn normalize_grpc_meta_key(key: str) -> str {
+    std.text.ascii_lower_str(key).replace("_", "-")
+}
+
+/// Parse a boolean env value (`true`/`false`/`1`/`0`, case-insensitive). Anything else is `None`
+/// and the variable is ignored.
+pub fn env_var_to_bool(s: str) -> std.Option<bool> {
+    let lower = std.text.ascii_lower_str(s)
+    if lower == "true" || lower == "1" {
+        .Some(true)
+    } else if lower == "false" || lower == "0" {
+        .Some(false)
+    } else {
+        .None
+    }
+}
+
+/// Read one variable. A provided map wins over the `std.sys.Env` service (their
+/// `EnvProvider::Map` vs `System`). The service is the process env under `std.sys.Host`.
+fn env_get(key: str, env: std.Option<std.Map<str, str>>) -> std.Option<str> needs { std.sys.Env } {
+    if env is .Some(map) {
+        map.lookup(key)
+    } else {
+        std.sys.Env.var(key)
+    }
+}
+
+/// Whether a variable is set, including set-to-empty. Their `contains_key`.
+fn env_has(key: str, env: std.Option<std.Map<str, str>>) -> bool needs { std.sys.Env } {
+    if env is .Some(map) {
+        map.contains(key)
+    } else {
+        std.sys.Env.var(key) is .Some(_)
+    }
+}
+
+/// `<config dir>/temporalio/temporal.toml`, using the `dirs` crate's directory.
+///
+/// macOS is `$HOME/Library/Application Support`, not `std.sys.config_dir` (`$HOME/.config`).
+/// Linux and Windows match `std.sys.config_dir` (XDG / APPDATA), which is what `dirs` uses there.
+fn default_config_file_path() -> std.Option<str> needs { std.sys.Env } {
+    if std.os.macos() {
+        if std.sys.home_dir() is .Some(home) {
+            let support = std.path.join(home, "Library/Application Support")
+            let dir = std.path.join(support, "temporalio")
+            return .Some(std.path.join(dir, DEFAULT_CONFIG_FILE))
+        }
+        return .None
+    }
+    if std.sys.config_dir() is .Some(dir) {
+        return .Some(std.path.join(std.path.join(dir, "temporalio"), DEFAULT_CONFIG_FILE))
+    }
+    .None
+}
+
+/// Read a file, or `None` if it does not exist (their `read_path_bytes`).
+fn read_path_bytes(path: str) -> std.Option<std.Vec<u8>> needs { std.sys.Fs } fails { ConfigError } {
+    let present = try {
+        std.sys.Fs.exists(path)?
+    } catch {
+        e => fail .LoadError { message: std.text.show(e) },
+    }
+    if !present {
+        return .None
+    }
+    let bytes = try {
+        std.sys.Fs.read(path)?
+    } catch {
+        e => fail .LoadError { message: std.text.show(e) },
+    }
+    std.Option.Some(bytes)
+}
+
+/// Load a config file. Does not apply address/namespace/TLS env overrides — that is
+/// `load_client_config_profile`. A missing file is an empty config, not an error.
+pub fn load_client_config(
+    move options: LoadClientConfigOptions,
+    env: std.Option<std.Map<str, str>>,
+) -> ClientConfig
+    needs { std.sys.Env, std.sys.Fs }
+    fails { ConfigError } {
+    let source = options.config_source.clone()
+    let bytes = match move source {
+        .Some(src) => match move src {
+            .Data { data } => std.Option.Some(data),
+            .Path { path } => read_path_bytes(path)?,
+        },
+        .None => {
+            let from_env = env_get("TEMPORAL_CONFIG_FILE", env)
+            let path = if from_env is .Some(p) && p != "" {
+                std.Option.Some(p)
+            } else {
+                default_config_file_path()
+            }
+            let loaded: std.Option<std.Vec<u8>> = if path is .Some(p) {
+                read_path_bytes(p)?
+            } else {
+                .None
+            }
+            loaded
+        },
+    }
+    if bytes is .Some(data) {
+        ClientConfig.from_toml(data, ClientConfigFromTOMLOptions { strict: options.config_file_strict })?
+    } else {
+        ClientConfig.default()
+    }
+}
+
+/// Load one profile: file, then env overrides (their `load_client_config_profile`).
+pub fn load_client_config_profile(
+    options: LoadClientConfigProfileOptions,
+    env: std.Option<std.Map<str, str>>,
+) -> ClientConfigProfile
+    needs { std.sys.Env, std.sys.Fs }
+    fails { ConfigError } {
+    if options.disable_file && options.disable_env {
+        fail .InvalidConfig { message: "Cannot disable both file and environment loading" }
+    }
+    let profile = if options.disable_file {
+        ClientConfigProfile.default()
+    } else {
+        // `disable_env` does not apply here: their `load_client_config` still sees the env map,
+        // so `TEMPORAL_CONFIG_FILE` still selects the file.
+        let config = load_client_config(
+            LoadClientConfigOptions {
+                config_source: options.config_source.clone(),
+                config_file_strict: options.config_file_strict,
+            },
+            env,
+        )?
+        let name_and_unset = profile_name(options, env)
+        let name = name_and_unset.0
+        let unset = name_and_unset.1
+        let found: std.Option<ClientConfigProfile> = try {
+            std.Option.Some(config.profiles.get(name)?)
+        } catch {
+            NotFound { .. } => .None,
+        }
+        if found is .Some(prof) {
+            prof
+        } else if !unset {
+            fail .ProfileNotFound { name: name }
+        } else {
+            ClientConfigProfile.default()
+        }
+    }
+    if !options.disable_env {
+        profile = apply_env(move profile, env)?
+    }
+    profile
+}
+
+/// `(name, name_was_implicit)`. An implicit missing profile is not an error.
+fn profile_name(
+    options: LoadClientConfigProfileOptions,
+    env: std.Option<std.Map<str, str>>,
+) -> (str, bool)
+    needs { std.sys.Env } {
+    if options.config_file_profile is .Some(name) {
+        return (name.clone(), false)
+    }
+    if options.disable_env {
+        return (DEFAULT_PROFILE, true)
+    }
+    if env_get("TEMPORAL_PROFILE", env) is .Some(name) {
+        if name != "" {
+            return (name, false)
+        }
+    }
+    (DEFAULT_PROFILE, true)
+}
+
+/// Apply env overrides onto a profile (their `ClientConfigProfile::load_from_env`).
+pub fn apply_env(
+    move profile: ClientConfigProfile,
+    env: std.Option<std.Map<str, str>>,
+) -> ClientConfigProfile
+    needs { std.sys.Env }
+    fails { ConfigError } {
+    if env_get("TEMPORAL_ADDRESS", env) is .Some(address) {
+        profile.address = .Some(address)
+    }
+    if env_get("TEMPORAL_NAMESPACE", env) is .Some(ns) {
+        profile.r#namespace = .Some(ns)
+    }
+    if env_get("TEMPORAL_API_KEY", env) is .Some(api_key) {
+        profile.api_key = .Some(api_key)
+    }
+    profile = apply_tls_env(move profile, env)?
+    profile = apply_codec_env(move profile, env)
+    apply_grpc_meta_env(move profile, env)
+}
+
+fn tls_env_set(env: std.Option<std.Map<str, str>>) -> bool needs { std.sys.Env } {
+    env_has("TEMPORAL_TLS", env)
+        || env_has("TEMPORAL_TLS_CLIENT_CERT_PATH", env)
+        || env_has("TEMPORAL_TLS_CLIENT_CERT_DATA", env)
+        || env_has("TEMPORAL_TLS_CLIENT_KEY_PATH", env)
+        || env_has("TEMPORAL_TLS_CLIENT_KEY_DATA", env)
+        || env_has("TEMPORAL_TLS_SERVER_CA_CERT_PATH", env)
+        || env_has("TEMPORAL_TLS_SERVER_CA_CERT_DATA", env)
+        || env_has("TEMPORAL_TLS_SERVER_NAME", env)
+        || env_has("TEMPORAL_TLS_DISABLE_HOST_VERIFICATION", env)
+}
+
+fn apply_tls_env(
+    move profile: ClientConfigProfile,
+    env: std.Option<std.Map<str, str>>,
+) -> ClientConfigProfile
+    needs { std.sys.Env }
+    fails { ConfigError } {
+    let missing = profile.tls is .None
+    if missing && tls_env_set(env) {
+        profile.tls = .Some(ClientConfigTLS.default())
+    }
+    let taken = profile.tls.clone()
+    if taken is .Some(_) {
+        let tls = taken.clone() ?? ClientConfigTLS.default()
+        if env_get("TEMPORAL_TLS", env) is .Some(raw) {
+            if env_var_to_bool(raw) is .Some(enabled) {
+                // Their `TEMPORAL_TLS=true` means TLS is on, so `disabled = Some(false)`.
+                tls.disabled = .Some(!enabled)
+            }
+        }
+        tls.client_cert = apply_data_source_env(
+            env,
+            "cert",
+            "TEMPORAL_TLS_CLIENT_CERT_PATH",
+            "TEMPORAL_TLS_CLIENT_CERT_DATA",
+            tls.client_cert.clone(),
+        )?
+        tls.client_key = apply_data_source_env(
+            env,
+            "key",
+            "TEMPORAL_TLS_CLIENT_KEY_PATH",
+            "TEMPORAL_TLS_CLIENT_KEY_DATA",
+            tls.client_key.clone(),
+        )?
+        tls.server_ca_cert = apply_data_source_env(
+            env,
+            "server CA cert",
+            "TEMPORAL_TLS_SERVER_CA_CERT_PATH",
+            "TEMPORAL_TLS_SERVER_CA_CERT_DATA",
+            tls.server_ca_cert.clone(),
+        )?
+        if env_get("TEMPORAL_TLS_SERVER_NAME", env) is .Some(name) {
+            tls.server_name = .Some(name.clone())
+        }
+        if env_get("TEMPORAL_TLS_DISABLE_HOST_VERIFICATION", env) is .Some(raw) {
+            if env_var_to_bool(raw) is .Some(flag) {
+                tls.disable_host_verification = flag
+            }
+        }
+        profile.tls = .Some(tls)
+    }
+    profile
+}
+
+fn apply_data_source_env(
+    env: std.Option<std.Map<str, str>>,
+    name: str,
+    path_var: str,
+    data_var: str,
+    move dest: std.Option<DataSource>,
+) -> std.Option<DataSource>
+    needs { std.sys.Env }
+    fails { ConfigError } {
+    let path_val = env_get(path_var, env)
+    let data_val = env_get(data_var, env)
+    if path_val is .Some(_) && data_val is .Some(_) {
+        fail .InvalidConfig { message: "Cannot specify both ${path_var} and ${data_var}" }
+    }
+    if path_val is .Some(path) {
+        if dest is .Some(.Data { .. }) {
+            fail .InvalidConfig { message: "Cannot specify ${name} path via ${path_var} when ${name} data is already specified" }
+        }
+        return .Some(.Path { path: path.clone() })
+    }
+    if data_val is .Some(data) {
+        if dest is .Some(.Path { .. }) {
+            fail .InvalidConfig { message: "Cannot specify ${name} data via ${data_var} when ${name} path is already specified" }
+        }
+        return .Some(.Data { data: std.bytes.of_str(data) })
+    }
+    dest
+}
+
+fn apply_codec_env(
+    move profile: ClientConfigProfile,
+    env: std.Option<std.Map<str, str>>,
+) -> ClientConfigProfile
+    needs { std.sys.Env } {
+    let codec_set = env_has("TEMPORAL_CODEC_ENDPOINT", env) || env_has("TEMPORAL_CODEC_AUTH", env)
+    let missing = profile.codec is .None
+    if missing && codec_set {
+        profile.codec = .Some(ClientConfigCodec.default())
+    }
+    let taken = profile.codec.clone()
+    if taken is .Some(_) {
+        let codec = taken.clone() ?? ClientConfigCodec.default()
+        if env_get("TEMPORAL_CODEC_ENDPOINT", env) is .Some(endpoint) {
+            codec.endpoint = .Some(endpoint.clone())
+        }
+        if env_get("TEMPORAL_CODEC_AUTH", env) is .Some(auth) {
+            codec.auth = .Some(auth.clone())
+        }
+        profile.codec = .Some(codec)
+    }
+    profile
+}
+
+fn apply_grpc_meta_env(
+    move profile: ClientConfigProfile,
+    env: std.Option<std.Map<str, str>>,
+) -> ClientConfigProfile
+    needs { std.sys.Env } {
+    if env is .Some(map) {
+        let keys = map.keys_view()
+        let i: u64 = 0
+        while i < keys.len() {
+            let key = keys[i].clone()
+            profile = apply_one_meta(move profile, key, map)
+            i += 1
+        }
+        return profile
+    }
+    let pairs = std.sys.Env.vars()
+    let j: u64 = 0
+    while j < pairs.len() {
+        let pair = pairs[j]
+        profile = apply_one_meta_pair(move profile, pair.0, pair.1)
+        j += 1
+    }
+    profile
+}
+
+fn apply_one_meta(
+    move profile: ClientConfigProfile,
+    key: str,
+    map: std.Map<str, str>,
+) -> ClientConfigProfile {
+    if map.lookup(key) is .Some(value) {
+        apply_one_meta_pair(move profile, key, value)
+    } else {
+        profile
+    }
+}
+
+fn apply_one_meta_pair(move profile: ClientConfigProfile, key: str, value: str) -> ClientConfigProfile {
+    let prefix = "TEMPORAL_GRPC_META_"
+    if key.starts_with(prefix) {
+        let header = normalize_grpc_meta_key(key[prefix.len()..].clone())
+        if value == "" {
+            let _removed = profile.grpc_meta.remove(header)
+        } else {
+            profile.grpc_meta.insert(header, value.clone())
+        }
+    }
+    profile
+}
+
+/// Load configuration from TOML bytes (their `ClientConfig::from_toml`). Replaces every profile;
+/// it does not merge.
+pub fn ClientConfig.from_toml(
+    bytes: std.Vec<u8>,
+    options: ClientConfigFromTOMLOptions,
+) -> ClientConfig
+    fails { ConfigError } {
+    let text = try {
+        std.text.from_utf8(bytes)?
+    } catch {
+        e => fail .LoadError { message: std.text.show(e) },
+    }
+    ClientConfig.from_toml_str(text, options)?
+}
+
+/// `from_toml` for a string. Empty or whitespace-only input is an empty config.
+pub fn ClientConfig.from_toml_str(
+    text: str,
+    options: ClientConfigFromTOMLOptions,
+) -> ClientConfig
+    fails { ConfigError } {
+    if text.trim().is_empty() {
+        return ClientConfig.default()
+    }
+    let root = try {
+        toml.parse(text)?
+    } catch {
+        e => fail .LoadError { message: std.text.show(e) },
+    }
+    config_from_value(move root, options.strict)?
+}
+
+/// Serialize to TOML (their `ClientConfig::to_toml`, pretty). `None` and empty maps are omitted.
+/// `disabled = false` is written; an unset `disabled` is not. `disable_host_verification` is
+/// omitted when false.
+pub fn ClientConfig.to_toml(config: ClientConfig) -> str {
+    let out = ""
+    let names = config.profiles.keys_view()
+    let i: u64 = 0
+    while i < names.len() {
+        let name = names[i].clone()
+        if config.profiles.lookup(name) is .Some(profile) {
+            if out != "" {
+                out.push("\n")
+            }
+            append_profile(mut out, name, profile)
+        }
+        i += 1
+    }
+    out
+}
+
+fn append_profile(mut out: str, name: str, profile: ClientConfigProfile) {
+    out.push("[profile.")
+    out.push(toml_key(name))
+    out.push("]\n")
+    append_opt_str(mut out, "address", profile.address)
+    append_opt_str(mut out, "namespace", profile.r#namespace)
+    append_opt_str(mut out, "api_key", profile.api_key)
+    if profile.tls is .Some(tls) {
+        out.push("\n[profile.")
+        out.push(toml_key(name))
+        out.push(".tls]\n")
+        append_tls(mut out, tls)
+    }
+    if profile.codec is .Some(codec) {
+        out.push("\n[profile.")
+        out.push(toml_key(name))
+        out.push(".codec]\n")
+        append_opt_str(mut out, "endpoint", codec.endpoint)
+        append_opt_str(mut out, "auth", codec.auth)
+    }
+    if profile.grpc_meta.len() > 0 {
+        out.push("\n[profile.")
+        out.push(toml_key(name))
+        out.push(".grpc_meta]\n")
+        append_str_map(mut out, profile.grpc_meta)
+    }
+    if profile.ext.len() > 0 {
+        let keys = profile.ext.keys_view()
+        let i: u64 = 0
+        while i < keys.len() {
+            let key = keys[i].clone()
+            if profile.ext.lookup(key) is .Some(value) {
+                out.push("\n[profile.")
+                out.push(toml_key(name))
+                out.push(".ext.")
+                out.push(toml_key(key))
+                out.push("]\n")
+                append_table_body(mut out, value)
+            }
+            i += 1
+        }
+    }
+}
+
+fn append_tls(mut out: str, tls: ClientConfigTLS) {
+    if tls.disabled is .Some(flag) {
+        out.push("disabled = ")
+        out.push(if flag { "true" } else { "false" })
+        out.push("\n")
+    }
+    append_source(mut out, "client_cert", tls.client_cert)
+    append_source(mut out, "client_key", tls.client_key)
+    append_source(mut out, "server_ca_cert", tls.server_ca_cert)
+    append_opt_str(mut out, "server_name", tls.server_name)
+    if tls.disable_host_verification {
+        out.push("disable_host_verification = true\n")
+    }
+}
+
+fn append_source(mut out: str, name: str, source: std.Option<DataSource>) {
+    if source is .Some(src) {
+        match src {
+            .Path { path } => {
+                out.push(name)
+                out.push("_path = ")
+                out.push(toml.format_toml_string(path))
+                out.push("\n")
+            },
+            .Data { data } => {
+                // Their serializer uses `from_utf8_lossy`. Non-UTF8 cert bytes still round-trip
+                // as the lossy string, which is what a later parse stores.
+                let text = std.text.from_utf8_lossy(data.view_of())
+                if text != "" {
+                    out.push(name)
+                    out.push("_data = ")
+                    out.push(toml.format_toml_string(text))
+                    out.push("\n")
+                }
+            },
+        }
+    }
+}
+
+fn append_opt_str(mut out: str, key: str, value: std.Option<str>) {
+    if value is .Some(v) {
+        out.push(key)
+        out.push(" = ")
+        out.push(toml.format_toml_string(v))
+        out.push("\n")
+    }
+}
+
+fn append_str_map(mut out: str, map: std.Map<str, str>) {
+    let keys = map.keys_view()
+    let i: u64 = 0
+    while i < keys.len() {
+        let key = keys[i].clone()
+        if map.lookup(key) is .Some(value) {
+            out.push(toml_key(normalize_grpc_meta_key(key)))
+            out.push(" = ")
+            out.push(toml.format_toml_string(value))
+            out.push("\n")
+        }
+        i += 1
+    }
+}
+
+fn append_table_body(mut out: str, value: toml.Value) {
+    if value is toml.Value.Table { entries } {
+        let i: u64 = 0
+        while i < entries.len() {
+            out.push(toml_key(entries[i].key.clone()))
+            out.push(" = ")
+            append_value(mut out, entries[i].value.clone())
+            out.push("\n")
+            i += 1
+        }
+    }
+}
+
+fn append_value(mut out: str, value: toml.Value) {
+    match value {
+        toml.Value.Str { v } => out.push(toml.format_toml_string(v)),
+        toml.Value.Int { v } => std.text.push_i64(mut out, v),
+        toml.Value.Bool { v } => out.push(if v { "true" } else { "false" }),
+        toml.Value.Float { v } => out.push(std.text.show(v)),
+        toml.Value.DateTime { raw, kind: _ } => out.push(raw),
+        toml.Value.Array { items } => {
+            out.push("[")
+            let i: u64 = 0
+            while i < items.len() {
+                if i > 0 {
+                    out.push(", ")
+                }
+                append_value(mut out, items[i].clone())
+                i += 1
+            }
+            out.push("]")
+        },
+        toml.Value.Table { entries } => {
+            out.push("{")
+            let i: u64 = 0
+            while i < entries.len() {
+                if i > 0 {
+                    out.push(", ")
+                }
+                out.push(toml_key(entries[i].key.clone()))
+                out.push(" = ")
+                append_value(mut out, entries[i].value.clone())
+                i += 1
+            }
+            out.push("}")
+        },
+    }
+}
+
+fn toml_key(key: str) -> str {
+    if toml.is_valid_bare_key(key) {
+        key.clone()
+    } else {
+        toml.format_toml_string(key)
+    }
+}
+
+fn config_from_value(move root: toml.Value, strict: bool) -> ClientConfig fails { ConfigError } {
+    let entries = expect_table(move root, "configuration root")?
+    if strict {
+        ensure_keys(entries, "root")?
+    }
+    let config = ClientConfig.default()
+    if entry(entries, "profile") is .Some(profiles) {
+        let profile_entries = expect_table(profiles, "profile")?
+        let i: u64 = 0
+        while i < profile_entries.len() {
+            let name = profile_entries[i].key.clone()
+            let profile = profile_from_value(move profile_entries[i].value.clone(), strict)?
+            config.profiles.insert(name, profile)
+            i += 1
+        }
+    }
+    config
+}
+
+fn profile_from_value(move value: toml.Value, strict: bool) -> ClientConfigProfile fails { ConfigError } {
+    let entries = expect_table(move value, "profile")?
+    if strict {
+        ensure_keys(entries, "profile")?
+    }
+    let profile = ClientConfigProfile.default()
+    profile.address = optional_str(entries, "address")?
+    profile.r#namespace = optional_str(entries, "namespace")?
+    profile.api_key = optional_str(entries, "api_key")?
+    if entry(entries, "tls") is .Some(tls) {
+        profile.tls = .Some(tls_from_value(tls.clone(), strict)?)
+    }
+    if entry(entries, "codec") is .Some(codec) {
+        profile.codec = .Some(codec_from_value(codec.clone(), strict)?)
+    }
+    if entry(entries, "grpc_meta") is .Some(meta) {
+        profile.grpc_meta = grpc_meta_from_value(meta.clone())?
+    }
+    if entry(entries, "ext") is .Some(ext) {
+        profile.ext = ext_from_value(ext.clone())?
+    }
+    profile
+}
+
+fn tls_from_value(move value: toml.Value, strict: bool) -> ClientConfigTLS fails { ConfigError } {
+    let entries = expect_table(move value, "tls")?
+    if strict {
+        ensure_keys(entries, "tls")?
+    }
+    let cert_path = optional_str(entries, "client_cert_path")?
+    let cert_data = optional_str(entries, "client_cert_data")?
+    let key_path = optional_str(entries, "client_key_path")?
+    let key_data = optional_str(entries, "client_key_data")?
+    let ca_path = optional_str(entries, "server_ca_cert_path")?
+    let ca_data = optional_str(entries, "server_ca_cert_data")?
+    if cert_path is .Some(_) && cert_data is .Some(_) {
+        fail .InvalidConfig { message: "Cannot specify both client_cert_path and client_cert_data" }
+    }
+    if key_path is .Some(_) && key_data is .Some(_) {
+        fail .InvalidConfig { message: "Cannot specify both client_key_path and client_key_data" }
+    }
+    if ca_path is .Some(_) && ca_data is .Some(_) {
+        fail .InvalidConfig { message: "Cannot specify both server_ca_cert_path and server_ca_cert_data" }
+    }
+    let tls = ClientConfigTLS.default()
+    tls.disabled = optional_bool(entries, "disabled")?
+    tls.client_cert = source_of(cert_path, cert_data)
+    tls.client_key = source_of(key_path, key_data)
+    tls.server_ca_cert = source_of(ca_path, ca_data)
+    tls.server_name = optional_str(entries, "server_name")?
+    if optional_bool(entries, "disable_host_verification")? is .Some(flag) {
+        tls.disable_host_verification = flag
+    }
+    tls
+}
+
+fn source_of(path: std.Option<str>, data: std.Option<str>) -> std.Option<DataSource> {
+    if path is .Some(p) {
+        return .Some(.Path { path: p.clone() })
+    }
+    if data is .Some(raw) {
+        if raw == "" {
+            return .None
+        }
+        return .Some(.Data { data: std.bytes.of_str(raw) })
+    }
+    .None
+}
+
+fn codec_from_value(move value: toml.Value, strict: bool) -> ClientConfigCodec fails { ConfigError } {
+    let entries = expect_table(move value, "codec")?
+    if strict {
+        ensure_keys(entries, "codec")?
+    }
+    let codec = ClientConfigCodec.default()
+    codec.endpoint = optional_str(entries, "endpoint")?
+    codec.auth = optional_str(entries, "auth")?
+    codec
+}
+
+fn grpc_meta_from_value(move value: toml.Value) -> std.Map<str, str> fails { ConfigError } {
+    let entries = expect_table(move value, "grpc_meta")?
+    let meta = std.Map.new<str, str>()
+    let i: u64 = 0
+    while i < entries.len() {
+        let key = normalize_grpc_meta_key(entries[i].key.clone())
+        if entries[i].value is toml.Value.Str { v } {
+            meta.insert(key, v.clone())
+        } else {
+            fail .LoadError { message: "grpc_meta.${entries[i].key} must be a string" }
+        }
+        i += 1
+    }
+    meta
+}
+
+fn ext_from_value(move value: toml.Value) -> std.Map<str, toml.Value> fails { ConfigError } {
+    let entries = expect_table(move value, "ext")?
+    let ext = std.Map.new<str, toml.Value>()
+    let i: u64 = 0
+    while i < entries.len() {
+        let key = entries[i].key.clone()
+        let child = entries[i].value.clone()
+        if child is toml.Value.Table { .. } {
+            ext.insert(key, child)
+        } else {
+            fail .LoadError { message: "ext.${key} must be a table" }
+        }
+        i += 1
+    }
+    ext
+}
+
+fn expect_table(move value: toml.Value, what: str) -> std.Vec<toml.Entry> fails { ConfigError } {
+    match move value {
+        toml.Value.Table { entries } => entries,
+        _ => fail .LoadError { message: "${what} must be a table" },
+    }
+}
+
+fn entry(entries: std.Vec<toml.Entry>, key: str) -> std.Option<toml.Value> {
+    let i: u64 = 0
+    while i < entries.len() {
+        if entries[i].key == key {
+            return .Some(entries[i].value.clone())
+        }
+        i += 1
+    }
+    .None
+}
+
+fn optional_str(entries: std.Vec<toml.Entry>, key: str) -> std.Option<str> fails { ConfigError } {
+    if entry(entries, key) is .Some(value) {
+        if value is toml.Value.Str { v } {
+            .Some(v)
+        } else {
+            fail .LoadError { message: "${key} must be a string" }
+        }
+    } else {
+        .None
+    }
+}
+
+fn optional_bool(entries: std.Vec<toml.Entry>, key: str) -> std.Option<bool> fails { ConfigError } {
+    if entry(entries, key) is .Some(value) {
+        if value is toml.Value.Bool { v } {
+            .Some(v)
+        } else {
+            fail .LoadError { message: "${key} must be a boolean" }
+        }
+    } else {
+        .None
+    }
+}
+
+fn ensure_keys(entries: std.Vec<toml.Entry>, kind: str) -> () fails { ConfigError } {
+    let i: u64 = 0
+    while i < entries.len() {
+        let key = entries[i].key.clone()
+        if !key_known(kind, key) {
+            fail .LoadError { message: "unknown field '${key}'" }
+        }
+        i += 1
+    }
+}
+
+fn key_known(kind: str, key: str) -> bool {
+    if kind == "root" {
+        key == "profile"
+    } else if kind == "profile" {
+        key == "address" || key == "namespace" || key == "api_key" || key == "tls" || key == "codec" || key == "grpc_meta" || key == "ext"
+    } else if kind == "tls" {
+        key == "disabled"
+            || key == "client_cert_path"
+            || key == "client_cert_data"
+            || key == "client_key_path"
+            || key == "client_key_data"
+            || key == "server_ca_cert_path"
+            || key == "server_ca_cert_data"
+            || key == "server_name"
+            || key == "disable_host_verification"
+    } else if kind == "codec" {
+        key == "endpoint" || key == "auth"
+    } else {
+        true
+    }
+}
+
+/// Parse an address, prepending a scheme when the user omitted one (their `parse_address`).
+///
+/// `Url::parse("localhost:7233")` in the `url` crate succeeds with no host. WHATWG parse rejects
+/// that string, which is the same rejection. A parse with an empty host is also rejected.
+/// When the scheme is added, TLS uses `https`, otherwise `http`. An explicit scheme is kept.
+fn parse_address(address: str, use_tls: bool) -> str fails { ConfigError } {
+    let parsed: std.Option<std.url.Url> = try {
+        std.Option.Some(std.url.parse(address)?)
+    } catch {
+        std.Malformed { .. } => .None,
+    }
+    if parsed is .Some(url) {
+        if url.host != "" {
+            return std.url.Url.href(url)
+        }
+    }
+    let scheme = if use_tls { "https" } else { "http" }
+    let with_scheme = "${scheme}://${address}"
+    let url = try {
+        std.url.parse(with_scheme)?
+    } catch {
+        e => fail .InvalidConfig { message: "Invalid address: ${std.text.show(e)}" },
+    }
+    if url.host == "" {
+        fail .InvalidConfig { message: "Invalid address: missing host" }
+    }
+    std.url.Url.href(url)
+}
+
+/// TLS is on when the TLS section is not explicitly disabled, or when an API key is set and
+/// TLS is not explicitly disabled (their `should_enable_tls`).
+fn should_enable_tls(tls: std.Option<ClientConfigTLS>, has_api_key: bool) -> bool {
+    match tls {
+        .Some(section) => section.disabled != .Some(true),
+        .None => has_api_key,
+    }
+}
+
+fn build_tls_options(move tls: ClientConfigTLS) -> TlsOptions needs { std.sys.Fs } fails { ConfigError } {
+    let certs = (tls.client_cert.clone(), tls.client_key.clone())
+    let client: std.Option<ClientTlsOptions> = match move certs {
+        (.Some(cert), .Some(key)) => {
+            let cert_bytes = resolve_datasource(move cert)?
+            let key_bytes = resolve_datasource(move key)?
+            std.Option.Some(ClientTlsOptions { client_cert: cert_bytes, client_private_key: key_bytes })
+        },
+        (.Some(_), .None) => fail .InvalidConfig { message: "Both client certificate and client key must be provided together" },
+        (.None, .Some(_)) => fail .InvalidConfig { message: "Both client certificate and client key must be provided together" },
+        (.None, .None) => .None,
+    }
+    let ca_source = tls.server_ca_cert.clone()
+    let ca: std.Option<std.Vec<u8>> = if ca_source is .Some(source) {
+        std.Option.Some(resolve_datasource(source.clone())?)
+    } else {
+        .None
+    }
+    TlsOptions {
+        server_root_ca_cert: ca,
+        domain: tls.server_name.clone(),
+        client_tls_options: client,
+    }
+}
+
+fn resolve_datasource(move source: DataSource) -> std.Vec<u8> needs { std.sys.Fs } fails { ConfigError } {
+    match move source {
+        .Path { path } => {
+            try {
+                std.sys.Fs.read(path)?
+            } catch {
+                e => fail .LoadError { message: std.text.show(e) },
+            }
+        },
+        .Data { data } => data,
+    }
+}
+
+fn headers_of(meta: std.Map<str, str>) -> std.Vec<HeaderPair> {
+    let headers: std.Vec<HeaderPair> = []
+    let keys = meta.keys_view()
+    let i: u64 = 0
+    while i < keys.len() {
+        let key = keys[i].clone()
+        if meta.lookup(key) is .Some(value) {
+            headers.push(HeaderPair { key: key.clone(), value: value })
+        }
+        i += 1
+    }
+    headers
+}
+
+/// Their `TryFrom<ClientConfigProfile> for ConnectionOptions`, plus the namespace their
+/// `load_from_config` reads off the same profile.
+pub fn connection_options_from_profile(move profile: ClientConfigProfile) -> ConnectionOptions
+    needs { std.sys.Env, std.sys.Fs }
+    fails { ConfigError } {
+    let has_api_key = profile.api_key is .Some(_)
+    let use_tls = should_enable_tls(profile.tls, has_api_key)
+    let address = if profile.address is .Some(raw) { raw } else { DEFAULT_ADDRESS }
+    let target = parse_address(address, use_tls)?
+    let tls_options: std.Option<TlsOptions> = if use_tls {
+        if profile.tls is .Some(section) {
+            std.Option.Some(build_tls_options(section.clone())?)
+        } else {
+            std.Option.Some(TlsOptions.default())
+        }
+    } else {
+        .None
+    }
+    let options = ConnectionOptions.new(target)
+    options.api_key = profile.api_key
+    options.headers = headers_of(profile.grpc_meta)
+    options.tls_options = tls_options
+    options
+}
+
+/// Load connection and client options from the env service and/or a TOML file
+/// (their `ClientOptions::load_from_config`).
+///
+/// Pass the connection options to `Transport.Live` and the client options to
+/// `Client.connect_live`. `connect_live`'s signature is unchanged — the transport still owns
+/// the connection options, so this function does not open a channel.
+pub fn ClientOptions.load_from_config(options: LoadClientConfigProfileOptions) -> (ConnectionOptions, ClientOptions)
+    needs { std.sys.Env, std.sys.Fs }
+    fails { ConfigError } {
+    ClientOptions.load_from_config_with_env(options, .None)?
+}
+
+/// Their private `load_from_config_with_env`. Public because a caller (and the tests) inject
+/// an env map instead of reading the process, and Blood has no same-file-only privacy that
+/// would still let `envconfig_tests.blood` call it.
+pub fn ClientOptions.load_from_config_with_env(
+    options: LoadClientConfigProfileOptions,
+    env: std.Option<std.Map<str, str>>,
+) -> (ConnectionOptions, ClientOptions)
+    needs { std.sys.Env, std.sys.Fs }
+    fails { ConfigError } {
+    let profile = load_client_config_profile(options, env)?
+    let ns = if profile.r#namespace is .Some(name) { name.clone() } else { DEFAULT_NAMESPACE }
+    let connection = connection_options_from_profile(move profile)?
+    let client = ClientOptions.new(ns)
+    (connection, client)
+}
