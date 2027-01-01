@@ -4999,6 +4999,184 @@ was missing when the ledger was written.
 server. (The workspace's offline count after this branch also includes PR #70's eager-activity
 legs: 880 pass offline, up from 858 at `c77fd7b`.)
 
+## M6 Lane 8 stage 6 — the event-groups half: context API, LA backoff chain, handler contract (2027-01-01, branch `feat/m6-lane8-stage6-event-groups`)
+
+The lang-side event-group/annotation context API lands: every command option struct gains
+`event_groups`, the context gains the `with_event_group(s)` / `with_implicit_inbound_event(_update)`
+derivation family + `record_command`'s scope merge, the handler contract becomes `WorkflowFinish`
+(handlers SCHEDULE — their implicit-handler leg), the LA timer-backoff chain
+(`LATimerBackoffFut`) ports whole, and the remaining workflow_context + instance.rs legs whose
+machinery already exists land. **The Nexus half is a pending scope decision — nothing Nexus is
+ported** (the submission-boundary list below is what stays blocked on it).
+
+Suite: **959 passed / 0 failed** offline (947 baseline + 12 new legs), **1000 passed / 0 failed**
+under `TEMPORAL_LIVE=1` (the dev server on 127.0.0.1:7233 — the new live leg included); `blood
+check` clean; `blood lint` **3** (baseline, 0 NEW).
+
+| file | their source |
+|---|---|
+| `packages/sdk/workflows.blood` (+1592/-206) | `crates/workflow/src/workflow_context.rs` — the `with_event_group` family (@985-1030), `record_command`'s merge (@877), the options' `event_groups` fields (options.rs), `PatchedOptions`/`DeprecatePatchOptions`/`UpsertMemoOptions`/`UpsertSearchAttributesOptions`/`CancelChildWorkflowOptions` (@2196-2410), `force_task_fail`, the CAN merge (@2008), `local_activity_no_timer_retry` (@1583) + the `LATimerBackoffFut` chain (@3184-3340), `HANDLER_SEQ_BASE` |
+| `packages/sdk/error.blood` (+6/-2) | `WorkflowYield.ContinueAsNew` gains `event_group_markers` (their `ContinueAsNewRequest`) |
+| `packages/sdk/event_groups_tests.blood` (NEW, 1209 lines) | the legs below — `crates/sdk-core/tests/integ_tests/workflow_tests/event_groups.rs` + the workflow_context/instance unit legs |
+| `packages/sdk/signal_query_tests.blood` (+10/-7), `update_cancel_patch_tests.blood` (+9/-6) | the six erased wrappers migrated to the `WorkflowFinish` contract (+ the `unit_finish_value` helper) |
+| `packages/sdk/command_surface_tests.blood` (+5) | two tests' `release_opt(move opts.cancellation_token)` fixes (the token leaves the options on every exit path) |
+
+### The handler contract — handlers SCHEDULE (their implicit-handler leg)
+
+Their `event_groups_implicit_signal_and_update_handlers` schedules activities INSIDE signal/update
+handlers — the port's handlers must return the commands they recorded. `SignalHandler.run` +
+`UpdateHandler.run` now return `WorkflowFinish` (commands + value + the stage-6 merge-back
+fields); `QueryHandler` stays `std.Result<Payload, WorkflowYield>`, validators stay
+`std.Result<(), WorkflowYield>`. The wrapper pattern: `let value = ...; WorkflowFinish {
+commands: std.mem.take(mut ctx.commands), value: value }` (unit handlers map via the new
+`unit_finish_value`). Six existing wrappers migrated; the drive's handler commands ride in a NEW
+bucket: **all job responses (incl. query responses) → handler commands (update-handler bucket
+first, then signal-handler bucket) → execution commands → completion**.
+
+### The ride order + `merge_execution_state`
+
+`merge_execution_state(mut state, move finish) -> (commands, value, forced_failure)` mutates the
+run state IN PLACE and CONSUMES the finish whole — a whole-struct move after piecemeal field
+moves is rejected (`use_after_move`), and cloning `value` was avoided (WorkflowYield's
+Clone-ability unknown). It merges the stage-6 bookkeeping back: `issued_ops` (the cached-future
+guard + the handler seq cursor), the five cancelled lists, and the LA chain links (replaced by
+`la_seq`). Callers: `drive` (`mut applied`), `dispatch_signals`/`dispatch_updates` (`mut state`).
+
+### Token linearity (verified by compile)
+
+Plain param = VIEW; `move t` = consume; `mut t` = mut borrow. Every exit path must consume the
+linear token fields — the options' `cancellation_token` leaves the options BEFORE the resolution
+check (their `opts.cancellation_token.take().unwrap_or_else(root)`); a no-`move` `match x` MOVES
+x; `std.mem.take(mut field)` keeps the struct WHOLE (the key to whole-struct moves after field
+extraction — the `start_child_workflow` pattern). The LA chain's two handles (the timer's + the
+retry recursion's SPARE — their `self.cancellation_token.clone()` on every poll) ride the new
+`TokenHandles` struct + `clone_token_handles` so each field moves separately.
+
+### The handler seq space — `HANDLER_SEQ_BASE: u32 = 1000`
+
+`handler_context_from` seeds ALL five counters at the base + `state.handler_seq_cursor`;
+`merge_execution_state` advances the cursor (`op_seq - 999`) for ops at/above the base. The MAIN
+context restarts at 1 every execution (the replay determinism). **Divergence (dated): theirs
+continues ONE shared counter** with the main routine's — the base is internal-only, the seqs
+appear in no leg assertion.
+
+### The LA timer-backoff chain (`LATimerBackoffFut`)
+
+`execute_local_activity` → resolution branch (a `.Backoff` resolution → `la_backoff_chain`; else
+`resolved_to_value`) → link branch (`find_la_backoff` → chain) → issue side. `la_backoff_chain`
+creates the link on first reach (timer_seq = next_timer_seq, retry_seq = next_activity_seq
+RESERVED — their shared-counter consumption replayed), runs the backoff timer through the `timer`
+method at the link's FIXED seq (NO save/restore — the counters restart every execution →
+deterministic replay), and on fire runs `la_run_retry` at the reserved seq (advancing
+`next_activity_seq` past it on BOTH resolution and record paths); a retry that BACKOFFS again
+RECURSES the chain (the link follows: same `la_seq` slot, next-level seqs). Timer-cancelled →
+`.Err(.Failed { "Activity cancelled" })` (their "Activity cancelled" Cancellation's house fold).
+The backoff timer + the retry LA carry the LA's OWN event groups (their fut clones `la_opts`
+onto every level).
+
+### The FireTimer pre-mark + forced failure + CAN markers
+
+- **FireTimer pre-mark**: swallow if the seq is in `cancelled_timers` OR (`state.cancelled` &&
+  an ISSUED root-inheriting timer at that seq) — their instance.rs cancel-time marking; a
+  same-activation `FireTimer` after `CancelWorkflow` is swallowed, the re-execution resolves
+  `.Cancelled` with the one `CancelTimer`.
+- **`forced_failure`**: `WorkflowFinish.forced_failure`; the drive checks it BEFORE the
+  completion match — it WINS over a ready completion (the job responses + handler commands +
+  the execution's commands still ride; `finished: false`, `failed_task: true`).
+- **CAN markers**: `WorkflowYield.ContinueAsNew { attributes, event_group_markers }`; the drive
+  passes both to `continue_as_new_command`.
+
+### Parity — the stage-6 legs (their name → ours)
+
+`packages/sdk/event_groups_tests.blood` (12 offline + 1 live):
+
+| # | their test | ours | notes |
+|---|---|---|---|
+| 1 | `event_groups.rs::pass_event_group_markers_on_schedule_activity` | same name | the `ScheduleActivity` markers (+ the label payload); the completion carries NONE |
+| 2 | `event_groups.rs::pass_event_group_markers_on_start_child_workflow` | same name | the `StartChildWorkflowExecution` markers; the start resolution completes |
+| 3 | `event_groups.rs::pass_event_group_markers_on_start_timer` | same name | the `StartTimer` markers; the fire completes |
+| 4 | `event_groups.rs::pass_event_group_markers_on_schedule_local_activity` | same name | the `ScheduleLocalActivity` markers; their `[RecordMarker, Complete]` completion's RecordMarker is the CORE machine's — matched by `la_resolution_records_a_local_activity_marker_command` (core_tests_local_activity) |
+| 5 | `event_groups.rs::event_groups_labels_scopes_and_aggregation`'s scoped/explicit family (command level) | `event_group_scope_merges_with_direct_command_groups` | the scope + direct merge (scope first, then direct); the scope-only command. Their HISTORY-level label/aggregation/codec legs stay matched at the CORE (`event_groups_tests.blood`, Lane 3) |
+| 6 | `workflow_context.rs::invalid_inbound_event_id_isolates_from_enclosing_explicit` | same name | inbound id 0/-1 → NO markers (the enclosing scope does not leak); the plain scoped timer keeps its marker |
+| 7 | `workflow_context.rs::continue_as_new`'s merge (@2008) | `continue_as_new_merges_scope_and_direct_event_groups` | the CAN command carries `merge(scope, direct)`; TERMINAL |
+| 8 | `instance.rs::cancelled_timer_can_fire_in_same_activation` | same name | `[CancelWorkflow, FireTimer]` in ONE activation → the fire is pre-mark-swallowed; the run COMPLETES with the `.Cancelled` resolution + the one `CancelTimer` |
+| 9 | `instance.rs::forced_failure_set_during_ready_poll_wins_over_completion` | same name | the forced WFT failure WINS over the `.Ok` completion (`failed_task`, no completion command) |
+| 10 | `workflow_context.rs`'s `LATimerBackoffFut` chain (@3184-3340) + `local_activity_no_timer_retry` | `local_activity_backoff_uses_timer_and_retry_chain` | four drives: issue → `.Backoff` → timer at the reserved seq → fire → retry at the reserved seq (attempt 2 + original schedule time + origin) → the retry's resolution values the call site |
+| 11 | `workflow_context.rs::local_activity_token_cancels_retry_backoff_timer` (@4581) | `local_activity_token_cancels_the_backoff_timer` | the root-cancel variant (a detached per-call token does not survive activations — divergence below); the chain's timer resolves CANCELLED → "Activity cancelled" |
+| 12 | `event_groups.rs::event_groups_implicit_signal_and_update_handlers`'s signal half | `implicit_signal_handler_commands_carry_the_inbound_event_marker` | the handler's activity command rides the IMPLICIT inbound-event scope (`e:5`) + its direct group; the handler-space seq (≥ the base) |
+| 13 | `event_groups.rs::event_group_markers_persist_to_history_events`'s activity half | `live: event-group markers ride a live activity schedule into history` | the markers survive the round trip through the dev server into the history's `ActivityTaskScheduled` event. Their LA half needs the live LA machinery (the core-level persistence is already matched) |
+
+The remaining `event_groups.rs` legs (labels/scopes/aggregation/codec/persist-LA/implicit-update/
+cancel-external-upsert-patch/timer-commands/LA-cancel-backoff) assert on HISTORY — the CORE
+machine family is matched in `packages/core/event_groups_tests.blood` (Lane 3 + the stage-6
+cancellations); the SDK-level context surface lands through legs 5/6/7/12/13 above.
+
+### The stage-6 context/options API (no dedicated legs — exercised by the above)
+
+`WorkflowContext.event_groups` (the `ActiveEventGroups` scope) + `record_command`'s merge onto
+EVERY command; `with_event_group` / `with_event_groups` / `with_implicit_inbound_event` /
+`with_implicit_inbound_update`; `clone_token` + `clone_token_handles`; the options' `event_groups`
+fields (Activity / Child / Signal / CancelExternal / LocalActivity / CAN / Timer);
+`PatchedOptions` / `DeprecatePatchOptions` / `UpsertMemoOptions` / `UpsertSearchAttributesOptions`
+/ `CancelChildWorkflowOptions` + `patched_with_options` / `deprecate_patch_with_options` /
+`upsert_memo_with_options` / `upsert_search_attributes_with_options` / `force_task_fail`; the
+`ResolvedOutcome.Backoff` variant + `resolution_from_job`'s pass-through; `LABackoffLink` /
+`LABackoffData` / `IssuedOp` / `TokenHandles`; `merge_execution_state`'s stage-6 fields
+(`handler_seq_cursor`); the dispatch's implicit-handler scoping (`originating_event_id`).
+
+### Divergences (dated)
+
+- 2027-01-01 — **the handler seq base.** Their handlers continue ONE shared counter with the
+  main routine's; the port seeds handler contexts at `HANDLER_SEQ_BASE` (1000) + the run's
+  `handler_seq_cursor` (the cursor merges back for handler-space ops). The base is
+  internal-only — the seqs appear in no leg assertion.
+- 2027-01-01 — **the consuming derivation.** Their `with_event_group(&self)` returns a derived
+  context sharing the inner; a Blood `WorkflowContext` is not structurally `Clone` (the Rng/
+  Atomic fields), so derivation CONSUMES the context and returns it. Test legs re-derive per
+  call; workflow bodies refill the `mut` place (`ctx = with_event_group(move ctx, g)`).
+- 2027-01-01 — **the synchronous handlers.** Their signal/update handlers are async routines;
+  the port's handlers return `WorkflowFinish` (the commands they recorded ride the drive's
+  handler bucket). A handler that yields `.Pending` fails the task (their `Signal(Err)` shape).
+- 2027-01-01 — **the LA backoff timer's command shape.** Their timer COMMAND FUT pushes
+  `StartTimer` at creation and the cancellation adds a `CancelTimer` after it (their
+  `local_activity_token_cancels_retry_backoff_timer` asserts BOTH). The port's `timer` method
+  observes the cancellation BEFORE issuing — it records the ONE `CancelTimer` (the resolution
+  is the same `TimerResult::Cancelled`).
+- 2027-01-01 — **the per-call LA token does not survive activations.** Their `LATimerBackoffFut`
+  holds the LA's resolved token across the chain; the port's per-call token cell dies with the
+  execution (only the ROOT token persists as run state), so the token-cancellation leg cancels
+  via the `CancelWorkflow` job. The chain's timer/retry still clone the LA's token handles when
+  one exists (the `TokenHandles` shape is theirs).
+- 2027-01-01 — **the label codec.** Their label legs run a DATA CONVERTER codec
+  (`json/plain` metadata + codec-encoded ids); the port's convention is one-JSON payloads —
+  the marker's label payload is the JSON of the label string (their `to_json_payload`).
+- 2027-01-01 — **the upsert family is proto-level.** Their typed `MemoValues` /
+  `SearchAttributes` need the common package's typed keys; the stage-6 legs read the proto
+  entries (`temporal.api.common.v1.SearchAttributes` etc.).
+
+### Deferral dispositions (re-checked on this branch)
+
+| stage 1-3 deferral | disposition |
+|---|---|
+| `TimerOptions.event_groups` | **DISSOLVED** — the field landed; leg 3 asserts it |
+| the event-group summary (`user_metadata`) | STAYS — the proto's `UserMetadata` summary path is not ported |
+| `short_circuited_outbound_call` (workflow_context.rs @4304) | STAYS — the outbound-call short-circuit needs the interceptor seam |
+| `interceptor_constructors_run_before_workflow_input_decoding` (@1703) + the named random streams | STAYS — the interceptor-constructor seam is stage 5's deferral; the named streams need their typed random API |
+| `child_and_nexus`'s child half | **LANDED (stage 3)** — the child tokens/cancels; the NEXUS half stays blocked |
+| `event_groups_nexus_operation_cancel` | BLOCKED — no Nexus machine |
+| the label-codec legs | DIVERGENCE above (one-JSON convention) |
+| the upsert family | PROTO-level above |
+
+### The submission boundary — what remains ONLY-Nexus / deployment-blocked
+
+1. The Nexus legs (`event_groups_nexus_operation_cancel`, the `child_and_nexus` Nexus half, the
+   `nexus_operations.rs` family) — the Nexus machine is not ported; pending the scope decision.
+2. The live LA half of `event_group_markers_persist_to_history_events` — the live worker's LA
+   machinery (the core LA machine + the live activity path) is not wired for a lang-driven LA on
+   the dev server yet.
+3. The stage-5 deferrals that need seams Grok's gap-sprint-4 owns (`test_worker_cfg` LA-on and
+   the interceptor-constructor seam) — deferred WITH NAME (the sprint-4 worktree stayed out of
+   this branch; no seam was needed for a stage-6 leg).
 ## Gap sprint 4 — WFT completion size rejection (2027-01-01, `feat/gap-fixes-4`)
 
 `wf_activation_completed` now classifies a failed `complete_workflow_task` the way their
