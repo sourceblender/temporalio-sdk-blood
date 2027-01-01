@@ -1,0 +1,231 @@
+namespace temporalio.core
+
+// Sticky-queue tests.
+//
+// Parity oracle: temporalio/sdk-rust @ 5aee6c9
+// `crates/sdk-core/src/pollers/sticky.rs` (`max_polls_calculated_properly`),
+// `crates/sdk-core/src/worker/workflow/wft_poller.rs` (`sticky_priority_respects_poller_target`'s
+// allow predicate), and `crates/sdk-core/src/core_tests/workflow_tasks.rs`
+// (`sends_appropriate_sticky_task_queue_responses`).
+
+test "max_polls_calculated_properly" {
+    // Their `sticky.rs` test: SimpleMaximum(5) at the default 0.2 ratio is 1 non-sticky and 4
+    // sticky. Autoscaling is unchanged.
+    let ratio: f32 = DEFAULT_NONSTICKY_TO_STICKY_POLL_RATIO
+    let behavior: PollerBehavior = .SimpleMaximum { maximum: 5u64 }
+    let nonsticky = sticky_poller_behavior(behavior, ratio, false)
+    let sticky = sticky_poller_behavior(behavior, ratio, true)
+    match nonsticky {
+        .SimpleMaximum { maximum } => assert maximum == 1u64,
+        .Autoscaling { .. } => assert false,
+    }
+    match sticky {
+        .SimpleMaximum { maximum } => assert maximum == 4u64,
+        .Autoscaling { .. } => assert false,
+    }
+    let auto: PollerBehavior = .Autoscaling { minimum: 1u64, maximum: 5u64, initial: 2u64 }
+    let auto_sticky = sticky_poller_behavior(auto, ratio, true)
+    match auto_sticky {
+        .Autoscaling { minimum, maximum, initial } => {
+            assert minimum == 1u64
+            assert maximum == 5u64
+            assert initial == 2u64
+        },
+        .SimpleMaximum { .. } => assert false,
+    }
+}
+
+test "sticky_q_name_for_worker_follows_cache" {
+    provide { std.sys.Random.Fixed } {
+        assert sticky_q_name_for_worker("unit-test", 0u64) is .None
+        let named = sticky_q_name_for_worker("unit-test", 1u64)
+        if named is .Some(name) {
+            assert name.starts_with("unit-test-")
+            assert name.len() > "unit-test-".len()
+        } else {
+            assert false
+        }
+    }
+}
+
+test "sticky_allow_poll_reserves_a_first_of_each_kind" {
+    // Their `sticky_priority_respects_poller_target`: backlog 10, sticky active 2, target 3,
+    // non-sticky active 1, max slots 4 — non-sticky must wait, sticky must not start another
+    // once it is at target.
+    let waiting = StickyPollerView {
+        is_sticky: false,
+        max_slots: 4u64,
+        num_sticky_active: 2u64,
+        num_sticky_target: 3u64,
+        num_non_sticky_active: 1u64,
+        num_sticky_backlog: 10u64,
+    }
+    assert !sticky_allow_poll(waiting)
+    let at_target = StickyPollerView {
+        is_sticky: true,
+        max_slots: 4u64,
+        num_sticky_active: 2u64,
+        num_sticky_target: 2u64,
+        num_non_sticky_active: 1u64,
+        num_sticky_backlog: 10u64,
+    }
+    assert !sticky_allow_poll(at_target)
+    let first_nonsticky = StickyPollerView {
+        is_sticky: false,
+        max_slots: 4u64,
+        num_sticky_active: 2u64,
+        num_sticky_target: 2u64,
+        num_non_sticky_active: 0u64,
+        num_sticky_backlog: 10u64,
+    }
+    assert sticky_allow_poll(first_nonsticky)
+    let first_sticky = StickyPollerView {
+        is_sticky: true,
+        max_slots: 4u64,
+        num_sticky_active: 0u64,
+        num_sticky_target: 3u64,
+        num_non_sticky_active: 1u64,
+        num_sticky_backlog: 10u64,
+    }
+    assert sticky_allow_poll(first_sticky)
+    // No balancer installed (their `max_slots: None`) always allows.
+    assert sticky_allow_poll(StickyPollerView { is_sticky: true })
+}
+
+test "sticky_cache_rejects_poller_maximum_below_two" {
+    // Their `WorkerConfigBuilder::build`: SimpleMaximum < 2 is an error when the cache is on.
+    let bad = WorkerConfig {
+        r#namespace: "default",
+        task_queue: "tq",
+        max_cached_workflows: 1u64,
+        max_outstanding_workflow_tasks: .Some(2u64),
+        workflow_task_poller_behavior: .Some(.SimpleMaximum { maximum: 1u64 }),
+    }
+    let out: std.Result<(), WorkerConfigError> = try {
+        WorkerConfig.validate(bad)?
+    }
+    assert out is .Err(_)
+    let ok = WorkerConfig {
+        r#namespace: "default",
+        task_queue: "tq",
+        max_cached_workflows: 1u64,
+        max_outstanding_workflow_tasks: .Some(2u64),
+        workflow_task_poller_behavior: .Some(.SimpleMaximum { maximum: 2u64 }),
+    }
+    let out_ok: std.Result<(), WorkerConfigError> = try {
+        WorkerConfig.validate(ok)?
+    }
+    assert out_ok is .Ok(_)
+}
+
+test "sends_appropriate_sticky_task_queue_responses" {
+    // Their test: a completion with the cache on includes the sticky attributes that tell the
+    // server to enqueue the next task on the sticky queue, and asks for that task back
+    // (`return_new_workflow_task`, because a returned task is always partial).
+    provide { std.tasks.PoolTasks, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let holder = wt_fake_worker(
+            "fake_wf_id",
+            canned_single_timer("1"),
+            [.ToTaskNum { n: 1u64 }],
+        )
+        defer MocksHolder.release(move holder)
+        workflows_enable_sticky(
+            holder.workflows.share(),
+            10u64,
+            "sticky-test-tq",
+            "test-tq",
+            .Some(temporalio.common.duration_to_proto_duration(std.time.seconds(10))),
+        )
+        provide {
+            Shutdown.Source(new_shutdown_state(), new_shutdown_wake()),
+            SlotDealer.Fixed(holder.counters.share()),
+            PollerCountObserver.None,
+            WorkflowTaskPollSource.MockPoll(holder.poll.share()),
+            WorkflowTaskPollBuffer.Permitted,
+            Workflows.Stub(holder.workflows.share(), WorkerClient.duplicate(holder.client), NamespaceCapabilities {}),
+            temporalio.client.GrpcCaller.Scripted(holder.script.share()),
+        } {
+            let run = wt_drive(holder, [
+                wt_step(["InitializeWorkflow"], [WtCmd.StartTimer { seq: 1u32 }]),
+            ])?
+            assert run.jobs.len() == 1u64
+            let requests = std.sync.Shared.with_mutex(holder.script, { s => { temporalio.client.Script.requests(s) } })
+            assert requests.len() >= 1u64
+            let decoded: std.Result<temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedRequest, proto.Error> = try {
+                temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedRequest.decode(
+                    requests[0].proto.view_of(),
+                    proto.Options.standard(),
+                )?
+            }
+            if decoded is .Ok(req) {
+                assert req.return_new_workflow_task
+                if req.sticky_attributes is .Some(attrs) {
+                    if attrs.worker_task_queue is .Some(tq) {
+                        assert tq.name == "sticky-test-tq"
+                        assert tq.kind is .Sticky
+                        assert tq.normal_name == "test-tq"
+                    } else {
+                        assert false
+                    }
+                } else {
+                    assert false
+                }
+            } else {
+                assert false
+            }
+        }
+    }
+}
+
+test "sticky_returned_partial_history_applies_to_cached_run" {
+    // Their incremental path (`new_work_from_server` on a cached run, the completion's
+    // `wft_from_complete`): a partial history the server returned with the completion is applied
+    // to the retained machines. No second poll, and not a cache-miss refetch — the run is cached.
+    provide { std.tasks.PoolTasks, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let holder = wt_fake_worker(
+            "fake_wf_id",
+            canned_single_timer("1"),
+            [.ToTaskNum { n: 1u64 }],
+        )
+        defer MocksHolder.release(move holder)
+        workflows_enable_sticky(holder.workflows.share(), 10u64, "sticky-test-tq", "test-tq", .None)
+        provide {
+            Shutdown.Source(new_shutdown_state(), new_shutdown_wake()),
+            SlotDealer.Fixed(holder.counters.share()),
+            PollerCountObserver.None,
+            WorkflowTaskPollSource.MockPoll(holder.poll.share()),
+            WorkflowTaskPollBuffer.Permitted,
+            Workflows.Stub(holder.workflows.share(), WorkerClient.duplicate(holder.client), NamespaceCapabilities {}),
+            temporalio.client.GrpcCaller.Scripted(holder.script.share()),
+        } {
+            let _run = wt_drive(holder, [
+                wt_step(["InitializeWorkflow"], [WtCmd.StartTimer { seq: 1u32 }]),
+            ])?
+            let partial = hist_to_poll_resp(canned_single_timer("1"), "fake_wf_id", .OneTask { n: 2u64 })
+            let .Some(slot) = SlotDealer.acquire(.Workflow) else { assert false; return }
+            let permit = OwnedMeteredSemPermit { kind: .Workflow, slot: slot }
+            let used = OwnedMeteredSemPermit.into_used(
+                move permit,
+                .Workflow(WorkflowSlotInfo { workflow_type: "test", is_sticky: true }),
+            )
+            let built = permitted_from_returned_wft(
+                partial.resp,
+                move used,
+                WorkerClient.duplicate(holder.client),
+            )
+            if built is .Some(wft) {
+                workflows_queue_permitted_wft(holder.workflows.share(), move wft)
+            } else {
+                assert false
+                return
+            }
+            let act = Workflows.next_workflow_activation()?
+            assert act.run_id == TEST_ORIGINAL_RUN_ID
+            assert act.jobs.len() >= 1u64
+            if act.jobs[0].variant is .Some(.FireTimer(_)) { () } else { assert false }
+            // The partial task was applied from the completion queue, not a second poll.
+            assert MocksHolder.polls(holder) == 1u64
+            Workflows.shutdown()
+        }
+    }
+}

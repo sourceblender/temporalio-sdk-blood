@@ -208,6 +208,17 @@ pub struct WorkflowsState {
     /// `WorkerConfig::should_fail_workflow(_, Nondeterminism)`; the per-workflow-type map is not
     /// ported. M5b-2a-2.
     pub fail_workflow_on_nondeterminism: bool = false,
+    /// Sticky queue name advertised on WFT completions (their `Workflows.sticky_attrs`'s task
+    /// queue). `.None` is the no-sticky equivalent: completions omit `sticky_attributes` and do
+    /// not ask for a returned task. M6 L0-c.
+    pub sticky_queue_name: std.Option<str> = .None,
+    /// The normal task queue named inside `StickyExecutionAttributes.worker_task_queue`. M6 L0-c.
+    pub sticky_normal_queue: str = "",
+    /// `schedule_to_start_timeout` on the sticky attributes. `.None` uses their 10s default. M6 L0-c.
+    pub sticky_schedule_to_start: std.Option<google.protobuf.Duration> = .None,
+    /// WFTs the server returned inside a completion (their `wft_from_complete`). Always partial;
+    /// applied to the cached run before the next poll. M6 L0-c.
+    pub completion_wfts: std.Vec<PermittedWFT> = [],
 }
 
 /// The workflow subsystem (their `Workflows`).
@@ -596,7 +607,14 @@ pub layer Workflows.Stub(
             // buffer is reconciled first (their reconcile_buffered runs after every input),
             // then — only when a cache slot has opened and the front run is not evicting —
             // one task pops and instantiates as a NewWFT.
-            let popped: std.Option<PermittedWFT> = wf_pop_buffered_for_slot(state)
+            // M6 L0-c: a WFT the server returned inside the previous completion (always partial)
+            // is applied before any buffered or polled task — their `wft_from_complete` wins
+            // over a new poll. The run is already cached, so this is not a cache-slot pop.
+            let from_complete: std.Option<PermittedWFT> = wf_pop_completion_wft(state)
+            let popped: std.Option<PermittedWFT> = match from_complete {
+                .Some(p) => .Some(p),
+                .None => wf_pop_buffered_for_slot(state),
+            }
             let extracted: std.Option<WFTExtractorOutput> = .None
             match move popped {
                 .Some(p) => {
@@ -1025,6 +1043,15 @@ pub layer Workflows.Stub(
             }
             s.evict_hint = .None
             s.lru = RunLru {}
+            // M6 L0-c: a completion-returned WFT still holds the transferred permit.
+            let more: bool = true
+            while more {
+                let got: std.Result<PermittedWFT, NotFound> = try { s.completion_wfts.pop()? }
+                match move got {
+                    .Ok(p) => UsedMeteredSemPermit.release(move p.permit),
+                    .Err(_) => more = false,
+                }
+            }
         } })
     }
 
@@ -1625,15 +1652,19 @@ priv fn wf_activation_completed(
         _ => .Unspecified,
     }
 
+    // M6 L0-c: sticky attributes + return_new_workflow_task when a sticky queue is configured
+    // (their `handle_activation_completed_success`). `.None` keeps both at the no-sticky
+    // defaults, so a cache-only test that never called `workflows_enable_sticky` is unchanged.
+    let (sticky_attributes, return_new_workflow_task) = wf_sticky_request_fields(state)
     let request = WorkflowTaskCompletion {
         task_token: task.task_token,
         commands: commands,
         messages: messages,
-        sticky_attributes: .None,
+        sticky_attributes: sticky_attributes,
         // Their `preprocess_command_sequence`'s query results ride the WFT completion
         // (`ServerCommandsWithWorkflowInfo.query_responses`). M5b-2b.
         query_responses: query_responses,
-        return_new_workflow_task: false,
+        return_new_workflow_task: return_new_workflow_task,
         force_create_new_workflow_task: false,
         sdk_metadata: sdk_metadata,
         metering_metadata: temporal.api.common.v1.MeteringMetadata {},
@@ -1649,16 +1680,36 @@ priv fn wf_activation_completed(
     // The slot comes back whether or not the server accepted the completion; their permit is
     // dropped when the `ManagedRun` entry is removed. The extracted history update and paginator
     // go with it — step 4 consumes them before this point.
-    UsedMeteredSemPermit.release(move task.permit)
     // Their `mark_wft_complete`: a server completion response's `reset_history_event_id`
     // undoes a speculative workflow task (an update rejection the server discarded without
     // persisting it). The reset lands on the retained machines — an unretained (finished)
     // run has nothing left to reset. M5b-2b.
+    //
+    // M6 L0-c: a `workflow_task` on that response is always partial. The completed task's
+    // permit transfers onto it (their `wft_from_complete`) instead of being released, and the
+    // next activation applies it to the cached run. No returned task — the slot comes back,
+    // as before.
     let reset_to: std.Option<i64> = .None
+    let returned: std.Option<temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse> = .None
     if sent is .Ok(resp) {
         if resp.reset_history_event_id > 0i64 {
             reset_to = .Some(resp.reset_history_event_id)
         }
+        match resp.workflow_task.clone() {
+            .Some(wft) => returned = .Some(wft),
+            .None => (),
+        }
+    }
+    if returned is .Some(wft) {
+        let built = permitted_from_returned_wft(move wft, task.permit, WorkerClient.duplicate(client))
+        if built is .Some(p) {
+            let _ = std.sync.Shared.with_mutex(state, { mut s => { s.completion_wfts.push(p) } })
+        }
+    } else {
+        // The slot comes back whether or not the server accepted the completion; their permit is
+        // dropped when the `ManagedRun` entry is removed. The extracted history update and paginator
+        // go with it — step 4 consumes them before this point.
+        UsedMeteredSemPermit.release(move task.permit)
     }
     // Retention lands here — outside the outstanding map, so no permit rides with it.
     match move retained_machines {
@@ -2234,6 +2285,9 @@ priv fn wf_eviction_report_buffered(
     }
     let force_new_wft: bool = eviction_has_output && outstanding_las
     let sdk_metadata = wm_metadata_for_wft_complete(move wfm)
+    // The run is leaving the cache, so this completion does not ask for a partial returned task
+    // and does not advertise sticky (their "do not return new WFT if we would not cache"). The
+    // normal completion path is the one that sets sticky attributes. M6 L0-c.
     let request = WorkflowTaskCompletion {
         task_token: task_token,
         commands: commands,
@@ -2322,6 +2376,39 @@ priv fn wf_finish_retained_eviction(
         },
         .None => (),
     }
+}
+
+/// Sticky completion fields (their `handle_activation_completed_success`). `.None` queue name
+/// keeps `sticky_attributes` unset and `return_new_workflow_task` false. M6 L0-c.
+priv fn wf_sticky_request_fields(
+    state: std.sync.Shared<std.sync.Mutex<WorkflowsState>>,
+) -> (std.Option<temporal.api.taskqueue.v1.StickyExecutionAttributes>, bool) {
+    std.sync.Shared.with_mutex(state, { s => {
+        sticky_completion_fields(
+            s.sticky_queue_name.clone(),
+            s.sticky_normal_queue.clone(),
+            s.sticky_schedule_to_start.clone(),
+        )
+    } })
+}
+
+/// Pop one completion-returned WFT, FIFO (their `wft_from_complete` consumed before the next
+/// poll). `Vec.pop` is the tail; completions enqueue one task and the next activation drains it
+/// before another completion, so the tail is the only element. M6 L0-c.
+priv fn wf_pop_completion_wft(
+    state: std.sync.Shared<std.sync.Mutex<WorkflowsState>>,
+) -> std.Option<PermittedWFT> {
+    std.sync.Shared.with_mutex(state, { mut s => {
+        if s.completion_wfts.len() == 0u64 {
+            .None
+        } else {
+            let got: std.Result<PermittedWFT, NotFound> = try { s.completion_wfts.pop()? }
+            match move got {
+                .Ok(p) => .Some(p),
+                .Err(_) => .None,
+            }
+        }
+    } })
 }
 
 /// A fresh `Workflows` state. Their `Worker` builds the LA manager from `config.namespace` +

@@ -1905,7 +1905,6 @@ Divergences:
 - 2027-01-01 — **Shutdown poll on `Clock.Test` needs `Shutdown.trigger()`.** `initiate_shutdown` closes the slot dealer. `SlotDealer.acquire` then sleeps until `Shutdown` fires; on `Clock.Test` that sleep never elapses unless the test triggers shutdown. Their cancel token is that signal.
 - 2027-01-01 — **Worker heartbeat (`worker/heartbeat.rs`) is not ported.** Different subsystem, and it would edit `worker.blood` (L0-b's file). The activity path did not need it.
 - 2027-01-01 — **`Worker.record_activity_heartbeat`'s comment was the only `worker.blood` edit.** The function already forwarded to the activity manager. Flagged so L0-b can ignore the comment-only diff.
-||||||| 5a30443
 ## M6 L0-b — run cache + eviction (2027-01-01, `packages/core`)
 
 Shipped: the real run cache (bounded LRU over retained machines) + the faithful eviction
@@ -2018,7 +2017,8 @@ cache/eviction legs of Lanes 2-3. **21 worker-level legs ported by name** into t
 | `local_activity_queued_before_eviction_runs_only_for_rebuilt_run` (local_activity_eviction.rs) | the replay worker (L0-i) |
 | `wft_heartbeat_carries_lang_versioning_behavior` | the heartbeat manager (L0-g) |
 | `preserves_queries_buffered_during_same_run_eviction` (query_eviction.rs, 36 rstest combos) | the streaming mock + the buffered-query channel — Lane 3's harness work |
-| `sends_appropriate_sticky_task_queue_responses`, `both_normal_and_sticky_pollers_poll_concurrently` | the sticky queues (L0-c) |
+| `sends_appropriate_sticky_task_queue_responses` | landed in L0-c (`sticky_tests.blood`) |
+| `both_normal_and_sticky_pollers_poll_concurrently` | still blocked: one poller task per queue, not their concurrent pool (L0-c divergence) |
 | the tuner legs (`slot_provider_cant_hand_out_more_permits_than_cache_size` and friends) | the worker tuner (L0-d) |
 
 Lane impact: of the ~43 worker legs in M6-PLAN §1.1.1, **21 now ship** (all in
@@ -2059,7 +2059,6 @@ Divergences:
 - 2027-01-01 — **`ActivityTaskManagerState.payload_error_limits` is the mock seam for the completion-time check.** Their `oversized_final_heartbeat_details_replace_reported_failure` uses a mock whose `record_activity_heartbeat` returns `Ok` while `payload_error_limits()` returns `Some`. Blood's `WorkerClient` is a value, so the send-side guard and the completion check share one field. The state override lets that test accept the heartbeat RPC and still replace the lang failure. Production leaves it `.None`.
 - 2027-01-01 — **No `PayloadsTooLarge` activity metric.** Their self-fail records `failure_reason=PayloadsTooLarge`. Activity metrics are still deferred with the rest of the activity metric set.
 - 2027-01-01 — **`Worker::validate` does not yet install namespace error limits.** Their `validate` copies `blob_size_limit_error` / `memo_size_limit_error` onto the client. This slice sets `WorkerClient.payload_error_limits` directly; the describe-namespace install waits for the worker-validation slice (`worker.blood` is not this session's file).
-||||||| eda597a
 ## M6 L2 — the worker-lifecycle core_tests (2027-01-01, `packages/core`)
 
 Shipped: **16 worker-level legs** ported by name into the new `core_tests_workers.blood` — the
@@ -2167,7 +2166,48 @@ the shutdown exactly as theirs is.
 Lane impact: the `poller_wont_*` pair leaves the deferred ledger (both shipped);
 `core_tests/workers.rs` is down to its not-found-completion, cached-run-eviction and Nexus legs.
 
-||||||| 0491562
+## M6 L0-c — sticky queues (2027-01-01, `packages/core` + `packages/sdk`)
+
+Shipped: the sticky completion protocol and the incremental path a cached run takes when the
+server returns a partial WFT. There is no `no_sticky` field in their `WorkerConfig` — sticky is
+`max_cached_workflows > 0`, which yields a queue name (`sticky_q_name_for_worker`) and
+`StickyExecutionAttributes`. Cache 0 leaves completions non-sticky (`sticky_attributes` unset,
+`return_new_workflow_task` false, because a returned task is always partial).
+
+| file | their source |
+|---|---|
+| `packages/core/sticky.blood` (new) | `pollers/sticky.rs` (`calc_max_nonsticky`, `sticky_poller_behavior`, the `wait_if_needed` allow predicate) + `lib.rs` `sticky_q_name_for_worker` + the `StickyExecutionAttributes` build in `worker/mod.rs` |
+| `packages/core/worker.blood` | `nonsticky_to_sticky_poll_ratio` (default 0.2), `sticky_queue_schedule_to_start_timeout` (default 10s), the SimpleMaximum-below-2 rejection, `Worker.sticky_queue_name` |
+| `packages/core/workflows.blood` | additive: sticky fields on `WorkflowsState` (default `.None`, current completions unchanged), the completion request's sticky attributes + `return_new_workflow_task`, `completion_wfts` drained before the next poll (their `wft_from_complete`), shutdown releases a transferred permit |
+| `packages/sdk/worker.blood` | lifts `StickyQueuesUnsupported`; forks one sticky long-poll beside the normal poller when the name is set |
+
+### What already existed (not duplicated)
+
+- Incremental apply against a retained run is `wm_new_work_from_server` (L0-b retention). A partial poll for a cached run already takes that path.
+- Sticky cache miss (incremental task, run not cached) already refetches full history (`workflows.blood`'s `PreparedWFT.is_incremental` arm, their `HistoryFetchReq::Full`). `cache_miss_will_fetch_history` covers it. No second miss path.
+
+### Divergences
+
+- 2027-01-01 — **No `no_sticky` field was invented.** Their switch is `max_cached_workflows > 0`.
+- 2027-01-01 — **One poller task per queue, not a sized pool.** Their `StickyTaskPoller` is `tokio::select!` over two `LongPollBuffer`s whose `SimpleMaximum` was split by the ratio. A Blood `race` does not cancel an in-flight gRPC long poll (measured, `Worker.initiate_shutdown`). The ratio function is ported and tested; the live worker forks one normal loop and, when sticky is on, one sticky loop. `StickyPollerShared`'s async `watch` wake is not ported; the allow predicate is (`sticky_allow_poll`).
+- 2027-01-01 — **The mock harness does not auto-enable sticky when a test only sets `max_cached_workflows`.** Their `mock_worker` derives a sticky queue name whenever the cache is nonzero. Ours stays non-sticky until `workflows_enable_sticky`, so the L0-b legs and the Lane-1 gap-9 stand-ins keep their completions. Those 7 tests were not given a sticky-mode variant.
+- 2027-01-01 — **Eviction completions do not advertise sticky.** The run is leaving the cache, so the completion does not ask for a partial returned task. Their shared success path sets sticky attributes whenever the worker has them; this eviction builder does not have the workflows state in hand, and threading it through would not be additive.
+
+### Parity
+
+| their test | ours | status |
+|---|---|---|
+| `max_polls_calculated_properly` (`pollers/sticky.rs`) | same name | matched |
+| `sticky_priority_respects_poller_target` (allow predicate only) | `sticky_allow_poll_reserves_a_first_of_each_kind` | different (decision table, not the async wake) |
+| `sends_appropriate_sticky_task_queue_responses` | same name | matched |
+| incremental `wft_from_complete` against a cached run | `sticky_returned_partial_history_applies_to_cached_run` | matched (partial history applied, no second poll, no cache-miss fetch) |
+| `both_normal_and_sticky_pollers_poll_concurrently` | — | deferred (concurrent pool + mock that records `sticky_queue_name`) |
+| `wft_poller.rs` `target_change_wakes_balancer`, `small_cache_does_not_starve_nonsticky_poller` | — | deferred (async watch / permit-starvation race) |
+| `wft_poller.rs` timeout / shutdown / poll-error legs | — | not sticky-specific; the existing poller tests cover the same stream behavior |
+| `stickyness.rs` (3 integ) | — | deferred (needs a real server + lang SDK sticky worker; live hello-world sticky is the acceptance stand-in) |
+
+Lane-1 gap-9 sticky-mode variants: not added. The 7 legs still run against run-retention; assertions unchanged. Follow-up if a caller wants them re-run with `workflows_enable_sticky`.
+
 ## M6 Lane 1 — GAP-3/4/5 production fixes + the two-failure-point port (2027-01-01, branch `m6-gap-345-production-fixes`)
 
 The three production gaps that blocked the lane (the §"M6 Lane 1" deferred ledger above), plus
