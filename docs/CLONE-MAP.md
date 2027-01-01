@@ -2395,15 +2395,15 @@ two `replay_flag.rs` legs ported below pin the same behavior end to end.
 
 | their leg | blocked on |
 |---|---|
-| `histories_without_activation_indices_replay_unchanged` + `..._continue_and_replay` (the two gold tests) | `TestHistoryBuilder::from_history` (the JSON fixture), a length-delimited `History` reader, and the first file-reading test in the tree (a cwd-relative `include_str!` analogue) |
-| `local_activity_fanout_replay` | rides the gold-fixture family; the `RdFanoutWorkflow` driver + the `.Fanout` responder mode are pre-staged in `replay_tests.blood` for it |
+| `histories_without_activation_indices_replay_unchanged` + `..._continue_and_replay` (the two gold tests) | ✓ **LANDED (Lane 7, `0167ed4`)** — `TestHistoryBuilder::from_history` + the length-delimited `History` reader + the first file-reading test (`rd_gold_histories`, the cwd-relative `include_str!` analogue) |
+| `local_activity_fanout_replay` | ✓ **LANDED (Lane 7, `0167ed4`)** — the `RdFanoutWorkflow` driver + the `.Fanout` responder mode |
 | `rejected_update_with_deferred_la_result` | the `add_update_request` protocol-message helper on the poll response + the `Rejected` `UpdateResponse` path (the `DoUpdate`/`run_validator` + held-resolution machinery is ported) |
-| `chunking_mode_is_chosen_only_on_first_completion` | the chunked history delivery — `HistoryFeeder`/`HistoryFeederStream` (Lane 7) |
+| `chunking_mode_is_chosen_only_on_first_completion` | ✓ **LANDED (Lane 7, `b533a55` + `0167ed4`)** — the `WM_DISABLE_WORKFLOW_TASK_CHUNKING` feature pin + the chunked history delivery (`HistoryFeeder`/`HistoryFeederStream`) |
 | `unchunked_local_activity_heartbeats_do_not_activate_lang` | the LA heartbeat timeout (`StartHeartbeatTimeout` — deferred since L0-b) + the Fanout driver |
 | `unchunked_held_la_resolutions_preserve_separate_activations` | the marker's `activation_index` (the builder's mutator closure was replaced by `complete_time`; `activation_index` is `.None`) |
 | `cancel_does_not_pull_resolution_from_later_activation` | the marker's `activation_index` + the Fanout driver |
 | `each_local_activity_marker_records_its_position` | the marker's `activation_index` + the closure responders |
-| `HistoryFeeder`/`HistoryFeederStream` | Lane 7 — the lang-side feed with the `WorkflowReplayer` |
+| `HistoryFeeder`/`HistoryFeederStream` | ✓ **LANDED (Lane 7, `3783a3d` + `0167ed4`)** — the lang-side feed with the `WorkflowReplayer` (`history_feeder_streams_until_dropped`) |
 
 ### The L0-c conflict shape (merge note)
 
@@ -2869,3 +2869,124 @@ lane adds test files only.
   only `NamespaceDescribeError`, worker/mod.rs:1807). The lang boundary gains
   `WorkerCreateError.InvalidConfig` — their build error is an anyhow string; typing it is our
   divergence, at the same lifecycle point (create, not run).
+
+## M6 Lane 7 — the lang-level `WorkflowReplayer` (2027-01-01, branch `feat/m6-lane7`)
+
+Lane 7 ports temporalio/sdk-rust's **lang SDK `WorkflowReplayer`** (their
+`crates/sdk/src/workflow_replayer.rs`, 542 LOC) on top of the landed L0-i replay core — the
+headline feature: feed a `WorkflowHistory` through a registered workflow and get back the
+per-history replay outcome, in input order. The core legs (the `HistoryFeeder` pair, the
+length-delimited `History` reader, the chunking feature pin, the gold/fanout/history_info
+fixtures) landed in the three commits before this lane's SDK + test commits.
+
+### What landed where
+
+| commit | surface |
+|---|---|
+| `3783a3d` | core: `TestHistoryBuilder::from_history` + the length-delimited `History` reader + `HistoryFeeder`/`HistoryFeederStream` + 69 gold fixtures (`packages/core/replay.blood`, `history_builder.blood`) |
+| `b533a55` | core: `WM_DISABLE_WORKFLOW_TASK_CHUNKING` feature pin + the chunking `try_use` in `get_metadata_for_wft_complete` — the ONE flagged `workflows.blood` edit; `wt_core_internal_flags` mirror-test 4→5 |
+| `0167ed4` | core tests: the gold ×2 + fanout + chunking + history_info ×2 + the feeder leg (`packages/core/replay_tests.blood`, 7 legs) |
+| this lane | sdk: `packages/sdk/workflow_replayer.blood` (513 LOC) + `packages/sdk/replay_tests.blood` (423 LOC) + the fail-leg hook + the eviction LRU fallback + the `DriveOutcome.failed_task` / `WorkflowYield.FailedTask` surfacing |
+
+### Replay-worker mapping (their `workflow_replayer.rs` → ours)
+
+| their surface | ours (`packages/sdk/workflow_replayer.blood`) |
+|---|---|
+| `WorkflowReplayer::new(options)` | `WorkflowReplayer.new(opts)` (`needs { Clock, Random, Tasks }`) |
+| `WorkflowReplayer::options(&self)` | — not ported (no accessor; see divergences) |
+| `WorkflowReplayer::replay_workflow(history)` | `WorkflowReplayer.replay_workflow(r, history)` — `r` by view |
+| `WorkflowReplayer::replay_workflows(histories)` | `WorkflowReplayer.replay_workflows(r, histories)` |
+| `WorkflowReplayerOptions::new()` | `WorkflowReplayerOptions.new()` |
+| `.register_workflow::<T>()` | `WorkflowReplayerOptions.register_workflow(opts, wf)` |
+| `.with_worker_plugins(...)` (experimental) | `WorkflowReplayerOptions.worker_plugin(opts, plugin)` |
+| `.with_worker_interceptors(...)` | `WorkflowReplayerOptions.worker_interceptor(opts, interceptor)` |
+| `.workflow_failure_errors({Nondeterminism})` | `WorkflowReplayerOptions.fail_workflow_on_nondeterminism: bool` (the bool stand-in) |
+| `WorkflowReplayFailure` (Nondeterminism / WorkflowTaskFailure) | `WorkflowReplayFailure` (+ `InvalidHistory` / `Internal`) |
+| `WorkflowReplayResult` / `ReplayHistory` | same names (`ReplayHistory.events` / `.workflow_id` accessors) |
+| `ReplayOutcomeInterceptor::on_workflow_activation` | the observer inside `rd_drive_one_activation` (`rd_replay_failure`) — one outcome per `RemoveFromCache` job, in delivery order |
+| `HistoryForReplay` + `init_replay_worker(ReplayWorkerInput)` | the L0-i core replay worker (`temporalio.core`) |
+| the drive loop (`worker.run_inner`) | `rd_replay_drive` + `rd_drive_one_activation` — SEPARATE top-level `needs { temporalio.core.Workflows }` fns (the `lang_loop` shape); an inline-in-`provide` loop fails the ownership analysis |
+| `WorkflowReplayer::replay_workflow` → single-result unwrap | same: `.pop()` → `.Err(.Worker(.Internal))` if empty, `.Err(.Replay(failure))` on a failure |
+
+### Parity — the 8 ported legs (their name → ours; all by name, `replay_tests.blood`)
+
+| # | their test (`workflow_replayer_tests.rs`) | ours | notes |
+|---|---|---|---|
+| 1 | `workflow_replayer_replays_completed_workflow` | same name | `replay_workflow` + `replay_workflows([h, h])` (shared run id) |
+| 2 | `workflow_replayer_replays_incomplete_workflow` | same name | their `waiting` query → the history-polling sync stand-in (divergence) |
+| 3 | `workflow_replayer_replays_failed_workflow` | same name | `should_error` → `.Err(.Failed)` |
+| 4 | `workflow_replayer_reports_nondeterminism` | same name | the `StartTimer`-push nondeterminism branch |
+| 5 | `workflow_replayer_replays_history_with_workflow_task_failure` | same name | `should_fail_task` → `.Err(.FailedTask)`; exercises the fail-leg hook fix |
+| 6 | `workflow_replayer_returns_ordered_results_for_multiple_histories` | same name | success + nondeterministic, DISTINCT run ids |
+| 7 | `workflow_replayer_returns_every_outcome_in_order` | same name | the 3 rstest cases folded into one test (`rd_every_outcome_case`): `histories_sharing_a_run_id`, `nondeterminism_failing_the_workflow`, `nondeterminism_failing_the_workflow_first` |
+| 8 | `workflow_replayer_applies_plugins` | same name | 2 legs: the worker plugin (`configure_calls`) + the lifecycle interceptor (`run_calls` 0 / `replay_calls` 1) |
+
+### Divergences
+
+- 2027-01-01 — **the post-activate hook fires on the FAILED completion too** (the fail-leg
+  hook fix). Their `finish_activation_completion` runs `get_post_activate_hook` for EVERY
+  completion (their `replay/mod.rs:305-323`); the port's `wf_activation_completed` only fired it
+  on the success leg. Core `workflows.blood` now captures `task.machines.replaying` + the task
+  token before the failed task moves and fires `wf_replay_post_activate` after
+  `complete_failed_activation`. `wf_request_eviction` keeps the MOST RECENT reason, so a replay
+  worker's "Always evict workflows after replay" (LangRequested) overrides the LangFail — the
+  replayer's fail-task leg observes LangRequested → `None` (their leg 5 expects `Ok`). Their
+  capture point is `reply_to_complete`'s read of `wfm.machines.replaying` (managed_run.rs:1437).
+- 2027-01-01 — **the eviction request must tolerate the hook's mid-completion tracking gap.**
+  Their hook runs AFTER `handle_activation_completed_result` (the run is still cached); ours fires
+  mid-`wf_activation_completed` — after the task left `outstanding` (the completion's first act)
+  but before a finished run is re-cached. A replay worker's finished run would otherwise land in
+  `retained` with no eviction request, filling the `max_cached_workflows = 1` slot and stalling
+  the next history (their two live runs have distinct run ids; the port keys the engine run cache
+  on the WES `original_execution_run_id`). `wf_request_eviction` now registers for a run the LRU
+  still knows (`run_lru_contains`) instead of `NotFound`; the LRU scan ships it once the run is
+  cached. Exposed by legs 6/7 (multi-history).
+- 2027-01-01 — **(test) the histories' run ids are derived from the wf_id.** Their legs 6/7 build
+  two SEPARATE live runs (`wf_id-success` / `wf_id-nondeterministic`) with distinct run ids, and a
+  reset run keeps the original run id. The port's `say_hello_base` derives the WES
+  `original_execution_run_id` from the wf_id, so two histories with different ids are separate
+  runs to the engine; histories sharing a wf_id share the id (their reset runs).
+- 2027-01-01 — **the chunking feature is pinned, not negotiated.** `WM_DISABLE_WORKFLOW_TASK_CHUNKING: bool = true`
+  (a `temporalio.core` const) — the replay worker always disables Workflow Task chunking; the
+  `wt_core_internal_flags` mirror-test now expects 5 flags.
+- 2027-01-01 — **the plugin + interceptor are eager, not lazy.** `worker_plugin` bumps
+  `configure_calls` + merges the plugin's workflows at BUILDER time; `worker_interceptor` bumps
+  `replay_calls` at builder time. Divergence: their `replay_calls` bumps per replay RUN, ours at
+  registration — equivalent for the oracle's single-replay `applies_plugins` leg (the interceptor
+  asserts `run_calls` stays 0, which holds either way).
+- 2027-01-01 — **leg 2's `waiting` query is a history-polling sync stand-in**, not their
+  `handle.query(SayHelloWorkflow::waiting)`: the port's histories are offline
+  (TestHistoryBuilder-constructed), so the "workflow is waiting" gate becomes a poll of the
+  constructed history.
+- 2027-01-01 — **`WorkflowReplayer::options` is not ported** (no accessor). Their `options()`
+  exposes the built `WorkflowReplayerOptions`; the port's replayer consumes them at construction
+  and no ported leg reads them back.
+- 2027-01-01 — **the `WorkflowHistory` JSON round-trip is deferred.** Their legs serialize +
+  re-parse the history (`to_json` / `from_json`); the port's `WorkflowHistory` carries no `Json`
+  derive, so the legs feed the constructed history directly.
+- 2027-01-01 — **the 12 `integ_tests/workflow_tests/replay.rs` legs are deferred** — they need
+  the fake-sdk harness + timer lang support the replay worker's `replay.rs` suite uses, which the
+  lang slice does not have yet.
+
+### The file-reading finding (the tree's first file-reading test)
+
+Their gold fixtures ride `include_str!` / `include_bytes!` of
+`tests/histories/la_replay_without_activation_index.{json,bin}`. Blood has no `include_str!`, so
+the port's `rd_gold_histories` (`packages/core/replay_tests.blood`) reads them at RUNTIME through
+`std.sys.Fs`: a CWD-relative walk-up (`rd_workspace_file` / `rd_workspace_bytes`, the
+`crst_workspace_file` precedent — up to 6 `..` so the test works from the workspace root OR a
+package directory), the JSON side `std.json.decode`d into `RdGoldJson` and zipped with the
+length-delimited `History` buffer read via `read_regular_bounded`. This is the first test in the
+tree that reads a fixture off disk; the pattern is reusable for any future file-backed leg.
+
+### What the other lanes can now port
+
+- **Lane 6 / Lane 8 (the worker-lane replay legs):** the lang `WorkflowReplayer` + the
+  `HistoryFeeder` pair are in place, so a worker lane can drive a replay worker end to end (the
+  `replay.rs`-style legs that only need a registered workflow + a history, not the fake-sdk
+  harness).
+- **The gold/fanout/chunking/history_info family** is DONE at the core level (`0167ed4`); a lane
+  needing them reads the fixtures via the `rd_gold_histories` pattern above.
+- **Still blocked:** the 12 `replay.rs` legs (fake-sdk harness + timer lang support), the
+  `WorkflowHistory` JSON round-trip (no `Json` derive), and the marker `activation_index`
+  extension (the L0-i deferred rows that ride it).
