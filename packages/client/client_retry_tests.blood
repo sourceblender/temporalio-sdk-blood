@@ -400,3 +400,77 @@ test "a retryable status keeps its code and message" {
         assert crt_calls(state, "GetSystemInfo") == 3u64
     }
 }
+
+// Their `transport_sourced_cancelled_retried_on_full_budget`: a status that carries a transport
+// source is retried, never treated as a caller cancellation. Their test drives the retry handler
+// directly with a transport-sourced `Cancelled` status five times and asserts each attempt asks
+// for a wait-and-retry.
+//
+// Divergence: their `tonic::Status` cannot carry both `Code::Cancelled` and a transport source
+// chain, so their test uses a transport error (which tonic reports as `Code::Unknown`) and notes
+// that both paths lead to a retry. This port states the same fact out of band as the
+// `CallFailureKind` (`.Plain` / `.Transport` / `.Unsent`), so the transport death is scripted
+// directly as `.Transport` — and the assertion is the observable one: the call is retried until
+// the budget runs out, and the transport death is never short-circuited.
+//
+// `retry.blood` already carries their handler-level port under the same name; this one drives
+// the WHOLE call layer, so the upstream name is suffixed to keep the two apart.
+test "transport_sourced_cancelled_retried_on_full_budget_through_the_call_layer" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        // The standard test budget: `max_retries: 10`.
+        let conn = crt_connection()
+        let steps: std.Vec<ScriptStep> = [crt_fail(.Cancelled, "connection died", .Transport)]
+        let state = crt_script("GetSystemInfo", steps)
+        defer std.sync.Shared.release_mutex(move state)
+
+        provide { GrpcCaller.Scripted(state.share()) } {
+            let outcome: std.Result<temporal.api.workflowservice.v1.GetSystemInfoResponse, CallFailure> = try {
+                Client.get_system_info(
+                    Client.new(conn, ClientOptions.new("ns")),
+                    temporal.api.workflowservice.v1.GetSystemInfoRequest {},
+                    CallControls.normal(),
+                )?
+            }
+            if outcome is .Err(failure) {
+                // The status the caller sees is the transport death's own status.
+                assert failure.status.code is .Cancelled
+                assert failure.status.message == "connection died"
+                // The transport death is neither short-circuited nor a message-too-large marker.
+                assert !failure.short_circuited
+                assert !failure.message_too_large
+            } else {
+                assert false
+            }
+        }
+        // The full budget was spent: the transport death was retried, never forwarded early.
+        assert crt_calls(state, "GetSystemInfo") == 10u64
+    }
+}
+
+// The same transport death, but the caller asks for no retries: the request is NOT re-sent
+// (its own test in the prior lane covers the received-request rule; this leg pins that a
+// transport death is treated as a retryable failure only when the budget allows it).
+test "a transport death is not retried_when_retries_are_disabled" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let conn = Connection.set_retry_options(crt_connection(), RetryOptions.no_retries())
+        let steps: std.Vec<ScriptStep> = [crt_fail(.Cancelled, "connection died", .Transport)]
+        let state = crt_script("GetSystemInfo", steps)
+        defer std.sync.Shared.release_mutex(move state)
+
+        provide { GrpcCaller.Scripted(state.share()) } {
+            let outcome: std.Result<temporal.api.workflowservice.v1.GetSystemInfoResponse, CallFailure> = try {
+                Client.get_system_info(
+                    Client.new(conn, ClientOptions.new("ns")),
+                    temporal.api.workflowservice.v1.GetSystemInfoRequest {},
+                    CallControls.normal(),
+                )?
+            }
+            if outcome is .Err(failure) {
+                assert failure.status.code is .Cancelled
+            } else {
+                assert false
+            }
+        }
+        assert crt_calls(state, "GetSystemInfo") == 1u64
+    }
+}

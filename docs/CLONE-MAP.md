@@ -2660,6 +2660,130 @@ file touched — the lane adds test files only.
 | the five `interceptors_*` / `custom_client_defaults_to_empty_chain` / `payload_conversion_waits_for_next_future_poll` legs (lib.rs) | the `ClientInterceptor` chain (deferred — see the standing interceptor divergence) |
 | the seven `update_with_start_*` legs (lib.rs) | the `ExecuteMultiOperation` RPC + the `WorkflowUpdateWithStartError` type + the multi-operation protos |
 
+## M6 Lane 5b — more of the client crate's unit tests (2027-01-01, `packages/client`, branch `feat/m6-lane5b`)
+
+Follow-on to Lane 5. Shipped: **25 more client-crate unit tests** ported by name. Oracle:
+temporalio/sdk-rust `crates/client/src` @ `5aee6c9`, the `#[cfg(test)] mod tests` blocks of
+`grpc.rs`, `lib.rs`, `retry.rs`, `workflow_handle.rs` and `async_activity_handle.rs`.
+`blood check` clean, `blood lint` 130 (baseline, 0 new), **600 offline** workspace tests pass
+(was 575 on `origin/main` @ `eb9eafa`, which merged Lane 4). No production file touched — the
+lane adds test files only.
+
+| file | their source | tests |
+|---|---|---|
+| `packages/client/client_rpc_surface_tests.blood` (new) | `crates/client/src/grpc.rs` (`mod tests`) + `crates/client/src/async_activity_handle.rs` | 8 |
+| `packages/client/client_retry_tests.blood` (+2) | `crates/client/src/retry.rs` | 2 |
+| `packages/client/client_lib_tests.blood` (+8) | `crates/client/src/lib.rs` + `crates/client/src/grpc.rs` | 8 |
+| `packages/client/client_grpc_tests.blood` (+4) | `crates/client/src/grpc.rs` | 4 |
+| `packages/client/client_workflow_handle_tests.blood` (+3) | `crates/client/src/workflow_handle.rs` | 3 |
+
+### Divergences
+
+- 2027-01-01 — **the service-membership checks are inverted.** Upstream's
+  `verify_all_*_service_methods_implemented` assert that EVERY RPC in the upstream service proto
+  is implemented by the raw client. This port implements 14 of the 123 `WorkflowService` RPCs
+  (docs/API-AUDIT.md §"RPC surface"), so the assertion cannot hold. The lane ports upstream's
+  `verify_methods` helper **verbatim** — the vendored upstream protos under
+  `packages/protos/protos/` are parsed for their `rpc` lines and compared with the same
+  lowercase-and-strip-underscores key — but the comparison runs the other way: the ported RPC
+  names must be a subset of the proto's, and the proto's RPC count is pinned (123 / 15 / 95 /
+  6 / 2) so a proto bump shows up. The subset direction still protects the invariant upstream's
+  test protects: a typo'd RPC name fails the test.
+- 2027-01-01 — **the upstream protos are read from disk at test time.** Their test embeds the
+  proto with `include_str!`; this port reads `packages/protos/protos/...` through `std.sys.Fs`.
+  The workspace root is not the process CWD when the tests run from a package directory, so the
+  path is resolved by walking up from the CWD.
+- 2027-01-01 — **the health service's RPCs are generated but not wired.** `grpc/health/v1/health.proto`
+  is in the proto closure (`packages/protos/tools/closure.txt`) and the generated
+  `grpc.health.v1.HealthClient` carries `check` and `watch`, but the client's own raw-RPC layer
+  exposes no health client, so both RPCs count as not implemented. **Production gap** (not fixed
+  here — production edits are out of Lane 5b's scope): the raw client should expose the health
+  service next to the workflow service.
+- 2027-01-01 — **the by-id resource-id derivation has no production counterpart.** Upstream's
+  `activity_resource_id` is a private helper of `async_activity_handle.rs`, reached through the
+  `AsyncActivityHandle`. This port has no async-activity handle, so the lane mirrors the
+  derivation as a test-local helper and asserts the property on the by-id requests.
+  **Production gap**: `packages/client` has no `activity_resource_id` equivalent, so a caller
+  building a by-id request has to derive the key themselves.
+- 2027-01-01 — **the eager-start legs are ported without the worker set.** Upstream's
+  `start_workflow_execution` `proxier!` closure reserves a WFT slot before the request goes out
+  and attaches the reservation's `WorkerDeploymentOptions` as
+  `eager_worker_deployment_options`; with a worker set registered but no free slot it also clears
+  `request_eager_execution`. The client-side worker registry is not ported, so the lane ports the
+  observable legs that do not need it: with no worker set the eager-start flag reaches the
+  request untouched and no deployment options are attached, and a start whose reply carries an
+  `eager_workflow_task` still succeeds and yields the server's run id. The dispatch leg is
+  DEFERRED with the worker subsystem.
+- 2027-01-01 — **the identity codec leaves the payloads alone.** Upstream's
+  `workflow_result_details_support_typed_decoding` asserts `assert_ne!(details.raw(), payloads)`
+  — their `XorCodec` rewrites every byte. This port's `PayloadCodec` is a value type with only
+  the identity codec (no trait-object seam), so the raw payloads are the caller's payloads
+  unchanged. The lane asserts the equality and records the property.
+- 2027-01-01 — **the namespace header is written on every RPC, including the non-namespaced
+  ones.** Upstream's `namespaced_request!` macro only touches the RPCs that carry a namespace
+  field, and `get_system_info` has no such closure — so upstream sends no `temporal-namespace`
+  header there. This port's `Connection.call_metadata` always writes the header, and the
+  non-namespaced `get_system_info` passes an empty namespace, so the header goes out with an
+  empty value (and a per-call `temporal-namespace` on that RPC is replaced by the empty string
+  rather than surviving). **Production gap** (not fixed in this lane — production edits are out
+  of its scope): `Connection.call_metadata` should skip the namespace header for a request that
+  carries no namespace, the way upstream's `namespaced_request!` does. The lane's test pins the
+  CURRENT behaviour and names the gap.
+
+### Parity — the 25 ported tests (their name → ours)
+
+| # | their test (module) | ours | status |
+|---|---|---|---|
+| 1 | `verify_all_workflow_service_methods_implemented` (grpc.rs) | `client_rpc_surface_tests.blood::verify_all_workflow_service_methods_implemented` | different (the assertion is inverted — the port implements a subset) |
+| 2 | `verify_all_operator_service_methods_implemented` (grpc.rs) | `client_rpc_surface_tests.blood::verify_all_operator_service_methods_implemented` | different (as above) |
+| 3 | `verify_all_cloud_service_methods_implemented` (grpc.rs) | `client_rpc_surface_tests.blood::verify_all_cloud_service_methods_implemented` | different (as above) |
+| 4 | `verify_all_test_service_methods_implemented` (grpc.rs) | `client_rpc_surface_tests.blood::verify_all_test_service_methods_implemented` | different (as above) |
+| 5 | `verify_all_health_service_methods_implemented` (grpc.rs) | `client_rpc_surface_tests.blood::verify_all_health_service_methods_implemented` | different (as above) |
+| 6 | `can_mock_services` (grpc.rs) | `client_rpc_surface_tests.blood::can_mock_services` | matched (their `list_namespaces` mock is a `WorkflowService` RPC this port does not implement; the mock answers a ported RPC instead) |
+| 7 | `raw_client_retry_compiles` (grpc.rs) | `client_rpc_surface_tests.blood::raw_client_retry_compiles` | different (the operator / cloud / test / health services are not ported, so the compile check covers the workflow service only) |
+| 8 | `by_id_requests_carry_resource_id` (async_activity_handle.rs, rstest 2 cases) | `client_rpc_surface_tests.blood::by_id_requests_carry_resource_id` | different (the derivation has no production counterpart — see the divergence) |
+| 9 | `transport_sourced_cancelled_retried_on_full_budget` (retry.rs) | `client_retry_tests.blood::transport_sourced_cancelled_retried_on_full_budget_through_the_call_layer` | different (the handler-level port already lives in `retry.blood` under the upstream name; this one drives the whole call layer) |
+| 10 | the transport death under a "no retries" budget (retry.rs) | `client_retry_tests.blood::a transport death is not retried_when_retries_are_disabled` | matched |
+| 11 | `count_aggregation_group_gets_typed_value` (lib.rs) | `client_lib_tests.blood::count_aggregation_group_gets_typed_value` | different (the typed `get::<i64>` accessor needs the search-attribute machinery; the raw group values + the count are asserted) |
+| 12 | the same group through the count RPC (lib.rs) | `client_lib_tests.blood::count_aggregation_group_gets_typed_value_through_the_count_rpc` | different (as above) |
+| 13 | `rpc_options_reach_the_request` (lib.rs), third leg | `client_lib_tests.blood::rpc_options_reach_the_request_the_per_call_retry_config_reaches_the_start_request` | matched |
+| 14 | `start_workflow_encodes_user_metadata_with_codec` (lib.rs), decode-back leg | `client_lib_tests.blood::start_workflow_encodes_user_metadata_with_codec_the_summary_and_details_decode_back` | matched (no codec layer) |
+| 15 | `eager_reservations_attach_deployment_options` (grpc.rs) | `client_lib_tests.blood::eager_reservations_attach_deployment_options` | different (the worker-set leg is deferred; the no-worker-set leg is asserted) |
+| 16 | the same, without the eager flag (grpc.rs) | `client_lib_tests.blood::eager_reservations_attach_deployment_options_without_the_eager_flag` | different (as above) |
+| 17 | `connection_eager_start_dispatches_wft` (grpc.rs) | `client_lib_tests.blood::connection_eager_start_dispatches_wft` | different (the dispatch leg is deferred; the response leg is asserted) |
+| 18 | `workflow_description_rejects_negative_history_length` (workflow_handle.rs), error-text leg | `client_workflow_handle_tests.blood::workflow_description_rejects_negative_history_length_the_error_text_names_the_bad_length` | matched (the whole `Encoding error: workflow history_length must be non-negative, got -1` text) |
+| 19 | `workflow_description_accessors_expose_decoded_fields` (workflow_handle.rs), unknown-status leg | `client_workflow_handle_tests.blood::workflow_description_accessors_expose_decoded_fields_the_unknown_status_is_reported_as_unknown` | matched |
+| 20 | `workflow_result_details_support_typed_decoding` (workflow_handle.rs), codec leg | `client_workflow_handle_tests.blood::workflow_result_details_support_typed_decoding_the_identity_codec_leaves_the_payloads_alone` | different (the identity codec leaves the payloads unchanged) |
+| 21 | `namespaced_request!` (grpc.rs) | `client_grpc_tests.blood::every_namespaced_rpc_carries_its_own_namespace` | matched (the request's namespace reaches the header for every namespaced ported RPC) |
+| 22 | `namespaced_request!` (grpc.rs) | `client_grpc_tests.blood::the request's namespace replaces_a_per_call_namespace_header` | matched (upstream `insert`s the header, so the request's namespace wins) |
+| 23 | `namespaced_request!` (grpc.rs) | `client_grpc_tests.blood::a per_call_namespace_header_survives_on_a_non_namespaced_rpc` | different (this port writes the empty namespace instead of leaving the per-call header alone — see the divergence) |
+| 24 | the `proxier!` tags (grpc.rs) | `client_grpc_tests.blood::every_ported_rpc_takes_the_deadline_its_tag_selects` | matched (the whole ported set takes the ordinary deadline except the tagged RPCs) |
+| 25 | `count_aggregation_group_gets_typed_value` (lib.rs), multi-value leg | `client_lib_tests.blood::count_aggregation_group_gets_typed_value_with_several_group_values` | different (the typed accessor is deferred; the raw group values at each index are asserted) |
+
+### Deferred (blocked) — Lane 5b
+
+| their test (module) | blocked on |
+|---|---|
+| `keep_alive_defaults` (lib.rs) | `ClientKeepAliveOptions` — blood's `grpc` has no keep-alive knob (confirmed: no `grpc.*keep*` symbol) |
+| `connect_timeout_bounds_connection_attempt` (lib.rs) | a live socket — it measures the wall clock against a blackholed address; the config leg is not observable either (`grpc.ChannelConfig` has no `connect_timeout_ms` accessor) |
+| `nexus_start_claims_the_request_id_for_starts_and_signals` (lib.rs) | the Nexus request-id machinery (`__internal::scope_nexus_links` / `claim_nexus_request_id`) + the `SignalWithStartWorkflowExecution` RPC |
+| `start_workflow_sends_versioning_override` (lib.rs) | `VersioningOverride` is not on this port's `WorkflowStartOptions` |
+| `signal_with_start_workflow_encodes_memo` (lib.rs) | the `SignalWithStartWorkflowExecution` RPC has no typed client wrapper |
+| the five `interceptors_*` / `custom_client_defaults_to_empty_chain` / `payload_conversion_waits_for_next_future_poll` legs (lib.rs) | the `ClientInterceptor` chain (the standing interceptor divergence) |
+| the seven `update_with_start_*` legs (lib.rs) | the `ExecuteMultiOperation` RPC + the `WorkflowUpdateWithStartError` type + the multi-operation protos |
+| the three `update_with_start_error_*` legs (errors.rs) | the `google.rpc.Status` + `temporal.api.errordetails.v1.*` protos + the `Any` packing helpers (unchanged from Lane 5's ledger) |
+| the ten `tls_custom_verifier_tests` (lib.rs) + `tls_tests.rs` | the TLS surface (`TlsOptions` / `ClientCertResolver` / `ServerCertVerifier`) — unchanged from Lane 5's ledger |
+| the ten `dns.rs` tests | the DNS-load-balancing subsystem — unchanged from Lane 5's ledger |
+| the three `proxy.rs` tests | the HTTP-connect-proxy subsystem — unchanged from Lane 5's ledger |
+| the three `replaceable.rs` tests | `SharedReplaceableClient` — unchanged from Lane 5's ledger |
+| `plugins_follow_target_lifecycles` (plugins.rs) | the `ClientPlugin` trait — unchanged from Lane 5's ledger |
+| the ~19 `envconfig.rs` tests | the `envconfig` subsystem — unchanged from Lane 5's ledger |
+| the ~21 `worker.rs` tests | `ClientWorkerSet` / `NamespaceDescriptionSource` / the slot-reservation registry — unchanged from Lane 5's ledger |
+| the ~43 `schedules.rs` tests | the schedule handle + the `ScheduleDescription` / `ScheduleSummary` types (24 schedule types are absent; the five schedule RPCs have no client wrapper) — unchanged from Lane 5's ledger |
+| `result_decodes_failure_attributes_with_codec` / `describe_decodes_failure_attributes_with_codec` / `describe_leaves_references_to_the_accessor_that_reads_them` (activity/activity_handle.rs) | the `PollActivityExecution` / `DescribeActivityExecution` RPCs + the standalone-activity handle — unchanged from Lane 5's ledger |
+| the seven `nexus/tests.rs` tests | the `#[nexus_rpc::service]` macro + the Nexus client + the interceptor chain — unchanged from Lane 5's ledger |
+| the `start_workflow_execution` slot-reservation leg + the eager-task dispatch leg (grpc.rs) | the client-side worker registry — reported as a production gap above |
+
 ## Gap fixes — call_bytes keeps CallFailureKind (2027-01-01, `feat/gap-fixes`)
 
 - 2027-01-01 — **`call_bytes` forwards the incoming `CallFailure.kind`.** Their

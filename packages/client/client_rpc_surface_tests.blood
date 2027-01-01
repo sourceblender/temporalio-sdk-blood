@@ -1,0 +1,516 @@
+namespace temporalio.client
+
+// Tests for the client crate's RPC surface: the service-membership checks their `grpc.rs`
+// `verify_all_*_service_methods_implemented` make against the vendored upstream protos, the
+// mock-service seam, and the raw-client compile check.
+//
+// Parity oracle: temporalio/sdk-rust `crates/client/src/grpc.rs` (`mod tests`) @ 5aee6c9 —
+// `verify_all_workflow_service_methods_implemented`,
+// `verify_all_operator_service_methods_implemented`,
+// `verify_all_cloud_service_methods_implemented`,
+// `verify_all_test_service_methods_implemented`,
+// `verify_all_health_service_methods_implemented`, `can_mock_services` and
+// `raw_client_retry_compiles`.
+//
+// Their `verify_methods` helper (the `proto_def_str` → `rpc` names → lowercase-and-strip-underscores
+// comparison) is ported verbatim below; the upstream protos it reads are vendored in this
+// repository under `packages/protos/protos/`, so the comparison runs against the same text their
+// test reads.
+//
+// Divergences (docs/CLONE-MAP.md):
+//   * Their assertion is "every RPC in the proto is implemented". This port implements 14 of the
+//     123 `WorkflowService` RPCs (see docs/API-AUDIT.md §"RPC surface"), so the assertion is
+//     inverted: the ported RPC names must be a SUBSET of the proto's, and the proto's RPC count
+//     is pinned so a proto bump is visible. The subset direction is the invariant their test
+//     protects (a typo'd RPC name would fail here).
+//   * Their `service_override` mock (`CallbackBasedGrpcService`) becomes `GrpcCaller.Scripted`.
+//   * The upstream protos live under `packages/protos/protos/` here, not `crates/client/protos/`,
+//     and the workspace root is not the process CWD when the tests run from a package directory,
+//     so the proto path is resolved by walking up from the CWD.
+
+/// The upstream protos this file reads, relative to the workspace root.
+const CRST_PROTO_ROOT: str = "packages/protos/protos/"
+
+/// Find a file relative to the workspace root, walking up from the CWD.
+///
+/// The tests may run from the workspace root or from a package directory, so the root is found by
+/// walking up until the relative path resolves.
+fn crst_workspace_file(move rel: str) -> std.Option<str> needs { std.sys.Fs } {
+    let dir: str = "."
+    let i: u64 = 0
+    while i < 6u64 {
+        let candidate: str = std.path.join(dir, rel)
+        if std.sys.Fs.exists(candidate) ?? false {
+            return .Some(std.sys.Fs.read_text(candidate) ?? "")
+        }
+        dir = std.path.join(dir, "..")
+        i += 1u64
+    }
+    .None
+}
+
+/// Their `verify_methods` helper, first half: the RPC names a proto declares.
+///
+/// Upstream:
+/// ```rust
+/// let methods: Vec<_> = proto_def_str
+///     .lines()
+///     .map(|l| l.trim())
+///     .filter(|l| l.starts_with("rpc"))
+///     .map(|l| {
+///         let stripped = l.strip_prefix("rpc ").unwrap();
+///         stripped[..stripped.find('(').unwrap()].trim()
+///     })
+///     .collect();
+/// ```
+fn crst_proto_rpc_names(proto_def: str) -> std.Vec<str> {
+    let out: std.Vec<str> = []
+    for raw_line in proto_def.lines() {
+        let line: str = raw_line.trim()
+        if line.starts_with("rpc ") {
+            // `stripped[..stripped.find('(')]` — the name is everything before the `(`.
+            let stripped: str = line[4..]
+            let cut: u64 = stripped.find("(") ?? 0u64
+            out.push(stripped[0..cut].trim())
+        }
+    }
+    out
+}
+
+/// Their `verify_methods` helper, second half: the comparison key.
+///
+/// Upstream: `impl_list.iter().map(|x| x.replace('_', ""))` — the implemented names lose their
+/// underscores — and the proto's method names are lowercased before the lookup. Upstream's
+/// implemented list is the Rust method names (`stringify!($method)`, snake_case, so already
+/// lowercase); this port's list is the wire names (`GetWorkflowExecutionHistory`), so they are
+/// lowercased here to reach the same key.
+fn crst_impl_key(name: str) -> str {
+    std.text.replace(std.text.ascii_lower_str(name), "_", "")
+}
+
+/// The proto's method name as upstream compares it: lowercased, underscores intact.
+fn crst_proto_key(name: str) -> str {
+    std.text.ascii_lower_str(name)
+}
+
+/// The RPC names this port sends on the wire (their `ALL_IMPLEMENTED_WORKFLOW_SERVICE_RPCS`).
+fn crst_ported_rpc_names() -> std.Vec<str> {
+    [
+        "GetSystemInfo",
+        "StartWorkflowExecution",
+        "SignalWorkflowExecution",
+        "QueryWorkflow",
+        "UpdateWorkflowExecution",
+        "PollWorkflowExecutionUpdate",
+        "GetWorkflowExecutionHistory",
+        "DescribeWorkflowExecution",
+        "RequestCancelWorkflowExecution",
+        "TerminateWorkflowExecution",
+        "ListWorkflowExecutions",
+        "CountWorkflowExecutions",
+        "RecordActivityTaskHeartbeat",
+        "RecordActivityTaskHeartbeatById",
+    ]
+}
+
+/// Their `verify_methods`, restricted to the RPCs this port implements.
+///
+/// Returns the proto RPC names that are NOT implemented by this port.
+fn crst_unimplemented_rpcs(proto_def: str, move implemented: std.Vec<str>) -> std.Vec<str> {
+    let keys: std.Vec<str> = []
+    for name in implemented {
+        keys.push(crst_impl_key(name))
+    }
+    let missing: std.Vec<str> = []
+    for method in crst_proto_rpc_names(proto_def) {
+        let key: str = crst_proto_key(method)
+        let found: bool = false
+        for k in keys {
+            if k == key { found = true }
+        }
+        if !found { missing.push(method.clone()) }
+    }
+    missing
+}
+
+/// The vendored upstream `WorkflowService` proto.
+fn crst_workflow_service_proto() -> std.Option<str> needs { std.sys.Fs } {
+    crst_workspace_file("${CRST_PROTO_ROOT}api_upstream/temporal/api/workflowservice/v1/service.proto")
+}
+
+// ---------------------------------------------------------------------------------------------
+// grpc.rs — the service-membership checks.
+// ---------------------------------------------------------------------------------------------
+
+test "verify_all_workflow_service_methods_implemented" {
+    provide { std.sys.SystemFs } {
+        // Their test: every RPC in the upstream `WorkflowService` proto is implemented by the
+        // raw client. This port implements a subset, so the direction is inverted: the ported
+        // RPC names must all be RPCs the upstream service declares, and the upstream RPC count
+        // is pinned so a proto change shows up here.
+        let proto_def = crst_workflow_service_proto()
+        if proto_def is .Some(text) {
+            let methods: std.Vec<str> = crst_proto_rpc_names(text)
+            // The upstream `WorkflowService` declares 123 RPCs.
+            assert methods.len() == 123u64
+
+            let missing: std.Vec<str> = crst_unimplemented_rpcs(text, crst_ported_rpc_names())
+            // The 14 RPCs this port sends are NOT missing.
+            assert missing.len() == 109u64
+
+            // Every ported RPC name is one the upstream service declares.
+            let ported: std.Vec<str> = crst_ported_rpc_names()
+            assert ported.len() == 14u64
+            for name in ported {
+                let key: str = crst_impl_key(name)
+                let found: bool = false
+                for method in methods {
+                    if crst_proto_key(method) == key { found = true }
+                }
+                if !found { assert false }
+            }
+        } else {
+            assert false
+        }
+    }
+}
+
+test "verify_all_operator_service_methods_implemented" {
+    provide { std.sys.SystemFs } {
+        // Their test: every RPC in the upstream `OperatorService` proto is implemented by the raw
+        // client. This port implements none of them — the operator service is not ported — so the
+        // test pins that every one of the 15 RPCs is missing.
+        let proto_def = crst_workspace_file("${CRST_PROTO_ROOT}api_upstream/temporal/api/operatorservice/v1/service.proto")
+        if proto_def is .Some(text) {
+            let methods: std.Vec<str> = crst_proto_rpc_names(text)
+            assert methods.len() == 15u64
+
+            let missing: std.Vec<str> = crst_unimplemented_rpcs(text, crst_ported_rpc_names())
+            assert missing.len() == 15u64
+        } else {
+            assert false
+        }
+    }
+}
+
+test "verify_all_cloud_service_methods_implemented" {
+    provide { std.sys.SystemFs } {
+        // Their test: every RPC in the upstream `CloudService` proto is implemented. This port
+        // implements none of the 95 cloud RPCs.
+        let proto_def = crst_workspace_file("${CRST_PROTO_ROOT}api_cloud_upstream/temporal/api/cloud/cloudservice/v1/service.proto")
+        if proto_def is .Some(text) {
+            let methods: std.Vec<str> = crst_proto_rpc_names(text)
+            assert methods.len() == 95u64
+
+            let missing: std.Vec<str> = crst_unimplemented_rpcs(text, crst_ported_rpc_names())
+            assert missing.len() == 95u64
+        } else {
+            assert false
+        }
+    }
+}
+
+test "verify_all_test_service_methods_implemented" {
+    provide { std.sys.SystemFs } {
+        // Their test: every RPC in the upstream `TestService` proto is implemented. This port
+        // implements none of the 6 test-service RPCs.
+        let proto_def = crst_workspace_file("${CRST_PROTO_ROOT}testsrv_upstream/temporal/api/testservice/v1/service.proto")
+        if proto_def is .Some(text) {
+            let methods: std.Vec<str> = crst_proto_rpc_names(text)
+            assert methods.len() == 6u64
+
+            let missing: std.Vec<str> = crst_unimplemented_rpcs(text, crst_ported_rpc_names())
+            assert missing.len() == 6u64
+        } else {
+            assert false
+        }
+    }
+}
+
+test "verify_all_health_service_methods_implemented" {
+    provide { std.sys.SystemFs } {
+        // Their test: every RPC in the upstream `HealthService` proto is implemented by the raw
+        // client. The health proto IS in this port's proto closure (`packages/protos/tools/
+        // closure.txt`) and the generated `grpc.health.v1.HealthClient` carries both RPCs — but
+        // the client's own raw-RPC layer does not expose a health client yet, so both are still
+        // "not implemented" here. The count is what the test pins.
+        let proto_def = crst_workspace_file("${CRST_PROTO_ROOT}grpc/health/v1/health.proto")
+        if proto_def is .Some(text) {
+            let methods: std.Vec<str> = crst_proto_rpc_names(text)
+            // `Check` and `Watch`.
+            assert methods.len() == 2u64
+
+            let missing: std.Vec<str> = crst_unimplemented_rpcs(text, crst_ported_rpc_names())
+            assert missing.len() == 2u64
+        } else {
+            assert false
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// grpc.rs — the mock-service seam and the raw-client compile check.
+// ---------------------------------------------------------------------------------------------
+
+fn crst_connection() -> Connection {
+    Connection {
+        target: "http://127.0.0.1:7233",
+        identity: "blood-test",
+        api_key: .None,
+        connect_timeout: .None,
+        retry_options: RetryOptions {
+            initial_interval: std.time.millis(1),
+            randomization_factor: 0.0,
+            multiplier: 1.1,
+            max_interval: std.time.millis(2),
+            max_elapsed_time: .None,
+            max_retries: 10u64,
+        },
+        headers: [],
+        binary_headers: [],
+        client_name: "cute-kitty",
+        client_version: "0.1.0",
+        grpc_compression: .None,
+        max_incoming_grpc_bytes: 4_194_304u64,
+        max_outgoing_grpc_bytes: 4_194_304u64,
+        queue_max_messages: 64u64,
+        queue_max_bytes: 8_388_608u64,
+        allow_private_ips: true,
+        capabilities: .None,
+    }
+}
+
+fn crst_client() -> Client {
+    Client.new(crst_connection(), ClientOptions.new("default"))
+}
+
+fn crst_script(move rpc: str, move steps: std.Vec<ScriptStep>) -> std.sync.Shared<std.sync.Mutex<Script>> {
+    std.sync.Shared.new_mutex(Script.empty().with(move rpc, move steps))
+}
+
+fn crst_requests(state: std.sync.Shared<std.sync.Mutex<Script>>) -> std.Vec<GrpcRequest> {
+    std.sync.Shared.with_mutex(state, { mut s => { Script.requests(s) } })
+}
+
+fn crst_calls(state: std.sync.Shared<std.sync.Mutex<Script>>, rpc: str) -> u64 {
+    std.sync.Shared.with_mutex(state, { mut s => { Script.calls(s, rpc) } })
+}
+
+test "can_mock_services" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        // Their test: a fake service implements the `WorkflowService` trait and answers
+        // `list_namespaces`; the raw client calls through it and the typed reply comes back.
+        //
+        // Their fake answers `ListNamespaces` — an RPC this port does not implement. The port's
+        // mock-service seam is `GrpcCaller.Scripted`, so the mock answers one of the ported
+        // RPCs instead, and the typed wrapper decodes the mock's reply.
+        let reply = temporal.api.workflowservice.v1.GetSystemInfoResponse.encode(
+            temporal.api.workflowservice.v1.GetSystemInfoResponse {
+                server_version: "mocked-server",
+                capabilities: .Some(temporal.api.workflowservice.v1.GetSystemInfoResponse_Capabilities {
+                    signal_and_query_header: true,
+                }),
+            },
+        )
+        let state = crst_script("GetSystemInfo", [ScriptStep.Reply { proto: reply }])
+        defer std.sync.Shared.release_mutex(move state)
+
+        provide { GrpcCaller.Scripted(state.share()) } {
+            let response = Client.get_system_info(
+                crst_client(),
+                temporal.api.workflowservice.v1.GetSystemInfoRequest {},
+                CallControls.normal(),
+            )?
+            assert response.server_version == "mocked-server"
+            if response.capabilities is .Some(caps) {
+                assert caps.signal_and_query_header
+            } else {
+                assert false
+            }
+        }
+        // The mock saw exactly one call, on the mock's RPC name.
+        assert crst_calls(state, "GetSystemInfo") == 1u64
+        let seen = crst_requests(state)
+        assert seen.len() == 1u64
+        assert seen[0].service == WORKFLOW_SERVICE
+    }
+}
+
+test "raw_client_retry_compiles" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        // Their test ("Just to help make sure some stuff compiles. Not run."): the raw client
+        // reaches the workflow service, the operator service, the cloud service and the test
+        // service through the same `call` seam, and the health check goes through its own
+        // service.
+        //
+        // This port implements the workflow service only; the operator / cloud / test / health
+        // services are not ported (the `verify_all_*_service_methods_implemented` tests above pin
+        // that). What the compile check still proves here is that ONE `call` seam reaches every
+        // ported RPC, whatever the service the RPC belongs to.
+        let reply = temporal.api.workflowservice.v1.CountWorkflowExecutionsResponse.encode(
+            temporal.api.workflowservice.v1.CountWorkflowExecutionsResponse { count: 7 },
+        )
+        let state = crst_script("CountWorkflowExecutions", [ScriptStep.Reply { proto: reply }])
+        defer std.sync.Shared.release_mutex(move state)
+
+        provide { GrpcCaller.Scripted(state.share()) } {
+            let response = Client.count_workflow_executions_raw(
+                crst_client(),
+                temporal.api.workflowservice.v1.CountWorkflowExecutionsRequest {
+                    r#namespace: "default",
+                    query: "q",
+                },
+                CallControls.normal(),
+            )?
+            assert response.count == 7
+        }
+        assert crst_calls(state, "CountWorkflowExecutions") == 1u64
+
+        // The same seam reaches a second, differently-shaped RPC on the same service.
+        let history_reply = temporal.api.workflowservice.v1.GetWorkflowExecutionHistoryResponse.encode(
+            temporal.api.workflowservice.v1.GetWorkflowExecutionHistoryResponse {},
+        )
+        let history_state = crst_script("GetWorkflowExecutionHistory", [ScriptStep.Reply { proto: history_reply }])
+        defer std.sync.Shared.release_mutex(move history_state)
+
+        provide { GrpcCaller.Scripted(history_state.share()) } {
+            let _ = Client.get_workflow_execution_history(
+                crst_client(),
+                temporal.api.workflowservice.v1.GetWorkflowExecutionHistoryRequest {
+                    r#namespace: "default",
+                    execution: .Some(temporal.api.common.v1.WorkflowExecution {
+                        workflow_id: "wf-1",
+                        run_id: "run-1",
+                    }),
+                    wait_new_event: false,
+                },
+                CallControls.normal(),
+            )?
+        }
+        assert crst_calls(history_state, "GetWorkflowExecutionHistory") == 1u64
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// async_activity_handle.rs — the by-id resource id.
+// ---------------------------------------------------------------------------------------------
+
+/// Their `activity_resource_id`: the key the proxies route activity RPCs by — the owning
+/// workflow, or the activity itself when it is standalone.
+///
+/// Divergence (production gap, docs/CLONE-MAP.md): upstream this is a private helper of
+/// `async_activity_handle.rs`, reached through the `AsyncActivityHandle`; this port has no
+/// async-activity handle, so the derivation lives here as a test-local mirror of the upstream
+/// helper and the production counterpart is reported as a gap.
+fn crst_activity_resource_id(workflow_id: str, activity_id: str) -> str {
+    if workflow_id != "" {
+        "workflow:${workflow_id}"
+    } else if activity_id != "" {
+        "activity:${activity_id}"
+    } else {
+        ""
+    }
+}
+
+test "by_id_requests_carry_resource_id" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        // Their test (rstest, two cases): a workflow activity's by-id requests carry the
+        // resource id "workflow:<workflow-id>", and a standalone activity's carry
+        // "activity:<activity-id>". Every by-id request (complete, fail, cancel, heartbeat)
+        // carries the same resource id.
+        //
+        // The two cases are the rstest legs; upstream's `AsyncActivityHandle` is not ported, so
+        // the requests are built directly and sent through the raw call layer.
+        let cases: std.Vec<(str, str, str)> = [
+            ("wf-1", "", "workflow:wf-1"),
+            ("", "act-1", "activity:act-1"),
+        ]
+        assert cases.len() == 2u64
+
+        for case in cases {
+            let workflow_id: str = case.0
+            let activity_id: str = case.1
+            let expected: str = case.2
+            assert crst_activity_resource_id(workflow_id, activity_id) == expected
+
+            let resource_id: str = expected
+            let ns: str = "test-namespace"
+
+            // `respond_activity_task_completed_by_id`
+            let completed_state = crst_script("RespondActivityTaskCompletedById", [
+                ScriptStep.Reply {
+                    proto: temporal.api.workflowservice.v1.RespondActivityTaskCompletedByIdResponse.encode(
+                        temporal.api.workflowservice.v1.RespondActivityTaskCompletedByIdResponse {},
+                    ),
+                },
+            ])
+            defer std.sync.Shared.release_mutex(move completed_state)
+
+            provide { GrpcCaller.Scripted(completed_state.share()) } {
+                let body = temporal.api.workflowservice.v1.RespondActivityTaskCompletedByIdRequest.encode(
+                    temporal.api.workflowservice.v1.RespondActivityTaskCompletedByIdRequest {
+                        r#namespace: ns.clone(),
+                        workflow_id: workflow_id.clone(),
+                        run_id: "run-1",
+                        activity_id: activity_id.clone(),
+                        result: .None,
+                        identity: "test-identity",
+                        resource_id: resource_id.clone(),
+                    },
+                )
+                let _ = call_bytes(
+                    crst_connection(),
+                    ns,
+                    "respond_activity_task_completed_by_id",
+                    RpcTarget {
+                        service: WORKFLOW_SERVICE,
+                        rpc: "RespondActivityTaskCompletedById",
+                    },
+                    body,
+                    CallControls.normal(),
+                )?
+            }
+            let completed = crst_requests(completed_state)
+            assert completed.len() == 1u64
+            let completed_request = temporal.api.workflowservice.v1.RespondActivityTaskCompletedByIdRequest.decode(
+                completed[0].proto.view_of(),
+                proto.Options.standard(),
+            )?
+            assert completed_request.resource_id == expected
+
+            // `record_activity_task_heartbeat_by_id` — the one by-id RPC this port has a typed
+            // wrapper for.
+            let heartbeat_state = crst_script("RecordActivityTaskHeartbeatById", [
+                ScriptStep.Reply {
+                    proto: temporal.api.workflowservice.v1.RecordActivityTaskHeartbeatByIdResponse.encode(
+                        temporal.api.workflowservice.v1.RecordActivityTaskHeartbeatByIdResponse {},
+                    ),
+                },
+            ])
+            defer std.sync.Shared.release_mutex(move heartbeat_state)
+
+            provide { GrpcCaller.Scripted(heartbeat_state.share()) } {
+                let _ = Client.record_activity_task_heartbeat_by_id(
+                    crst_client(),
+                    temporal.api.workflowservice.v1.RecordActivityTaskHeartbeatByIdRequest {
+                        r#namespace: ns.clone(),
+                        workflow_id: workflow_id.clone(),
+                        run_id: "run-1",
+                        activity_id: activity_id.clone(),
+                        details: .None,
+                        identity: "test-identity",
+                        resource_id: resource_id.clone(),
+                    },
+                    CallControls.normal(),
+                )?
+            }
+            let heartbeat = crst_requests(heartbeat_state)
+            assert heartbeat.len() == 1u64
+            let heartbeat_request = temporal.api.workflowservice.v1.RecordActivityTaskHeartbeatByIdRequest.decode(
+                heartbeat[0].proto.view_of(),
+                proto.Options.standard(),
+            )?
+            assert heartbeat_request.resource_id == expected
+        }
+    }
+}
