@@ -239,3 +239,296 @@ test "live integ: grpc_compression — the server compresses its response only w
         }
     }
 }
+
+// ---------------------------------------------------------------------------------------------
+// workflow_client_tests.rs — the client-facing workflow legs.
+// ---------------------------------------------------------------------------------------------
+
+// Parity oracle: `workflow_client_tests.rs::list_workflows`.
+//
+// Upstream:
+// ```rust
+// let num_workflows = 5;
+// for i in 0..num_workflows {
+//     let wf_id = format!("{test_name}_{suffix}_{i}");
+//     started_workflow_ids.push(wf_id.clone());
+//     let handle = worker.submit_workflow(EmptyWorkflow::run, (), ...).await.unwrap();
+//     expected_run_ids.push(handle.info().run_id.clone());
+// }
+// worker.run_until_done().await.unwrap();
+// let results = eventually(|| { ... client.list_workflows(query, opts) ... }, Duration::from_secs(10)).await.unwrap();
+// for wf in &results {
+//     assert!(started_workflow_ids.contains(&wf.id().to_owned()));
+//     assert!(!wf.run_id().is_empty());
+//     assert_eq!(wf.task_queue(), task_queue);
+//     assert!(wf.start_time().is_some());
+//     assert!(!wf.workflow_type().is_empty());
+// }
+// let workflow_count = eventually(|| { ... client.count_workflows(&query, ...) ... }, Duration::from_secs(10)).await.unwrap();
+// assert!(workflow_count == num_workflows);
+// ```
+//
+// Ported: the same five workflows on one task queue, the same `TaskQueue = '<queue>'` query, the
+// same accessor assertions on every listed execution, and the same count.
+//
+// Divergences (docs/CLONE-MAP.md):
+//
+//   * Upstream's `eventually(..., Duration::from_secs(10))` is a SLEEPING retry; this leg uses a
+//     TIGHT RETRY LOOP, because the dev server's list index is EVENTUALLY CONSISTENT and a
+//     workflow started milliseconds ago may not be indexed yet (the same quirk the
+//     `live_tests.blood` list leg already documents).
+//   * Upstream's `WorkflowListOptions::builder().limit(l)` caps the STREAM; this port's
+//     `WorkflowListOptions` has `page_size` (their server-side page cap) and the caller follows
+//     `next_page_token` itself, so the "with a limit" case is expressed as the page size the
+//     server is asked for.
+//   * Upstream's worker COMPLETES the five workflows; this leg starts them on a task queue
+//     nothing polls, so they stay open. The leg asserts what upstream asserts — that the
+//     executions are listed and counted — and the dev server's shared namespace is left with five
+//     harmless open runs (cleanup-tolerant, as the brief requires).
+//
+// The task queue is UUID-suffixed, so the count assertion ("exactly five") holds even though the
+// shared namespace holds every other live run's workflows.
+test "live integ: list_workflows — the started executions are listed and counted" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, tls.Disabled } {
+        if !integ_live_enabled() {
+            std.test.skip("set TEMPORAL_LIVE=1 with `temporal server start-dev` running on 127.0.0.1:7233")
+        }
+        provide { Transport.Live(integ_live_options("temporal-blood-integ-list")) } {
+            let client = Client.connect_live(ClientOptions.new("default"))?
+
+            // A task queue of our own, so the count is exactly ours.
+            let task_queue: str = "integ-list-tq-${new_uuid_v4()}"
+            let num_workflows: u64 = 5u64
+
+            let ids: std.Vec<str> = []
+            let i: u64 = 0
+            while i < num_workflows {
+                let workflow_id: str = "integ-list-wf-${new_uuid_v4()}"
+                let handle = Client.start_workflow(
+                    client.clone(),
+                    UntypedWorkflow.new("IntegListWorkflow"),
+                    temporalio.common.RawValue.from_json("Temporal"),
+                    WorkflowStartOptions.new(task_queue.clone(), workflow_id.clone()),
+                )?
+                let run_id: str = WorkflowHandle.run_id(handle) ?? ""
+                assert run_id != ""
+                ids.push(workflow_id)
+                i += 1u64
+            }
+            let _ = dbg("blood-integ: started ${ids.len()} workflow(s) on ${task_queue}")
+
+            let query: str = "TaskQueue = '${task_queue}'"
+
+            // 1. The listing: a TIGHT RETRY LOOP over the page scan (never a sleep), because the
+            //    dev server's list index is eventually consistent.
+            let listed: std.Vec<WorkflowExecution> = []
+            let tries: u64 = 0
+            while listed.len() < num_workflows && tries < 200u64 {
+                listed.clear()
+                let token: std.Vec<u8> = []
+                let pages: u64 = 0
+                while pages < 40u64 {
+                    let opts = WorkflowListOptions.with_next_page_token(
+                        WorkflowListOptions.with_page_size(WorkflowListOptions.default(), 100),
+                        token.clone(),
+                    )
+                    let page = Client.list_workflow_executions(client, query.clone(), opts)?
+                    let j: u64 = 0
+                    while j < page.executions.len() {
+                        // Only our own runs count: the query is a filter, but the dev server's
+                        // query support is best-effort, so filter here too.
+                        if page.executions[j].task_queue() == task_queue {
+                            listed.push(page.executions[j].clone())
+                        }
+                        j += 1u64
+                    }
+                    token = page.next_page_token.clone()
+                    pages += 1u64
+                    if token.len() == 0u64 { pages = 40u64 }
+                }
+                if listed.len() < num_workflows { tries += 1u64 }
+            }
+            assert listed.len() == num_workflows
+            let _ = dbg("blood-integ: listed ${listed.len()} execution(s) after ${tries} try(ies)")
+
+            // 2. Upstream's accessor assertions, on every listed execution.
+            let k: u64 = 0
+            while k < listed.len() {
+                let wf = listed[k]
+                // The id is one of the five we started.
+                let known: bool = false
+                let m: u64 = 0
+                while m < ids.len() {
+                    if ids[m] == WorkflowExecution.id(wf) { known = true }
+                    m += 1u64
+                }
+                assert known
+                // Upstream: `assert!(!wf.run_id().is_empty())`.
+                assert WorkflowExecution.run_id(wf) != ""
+                // Upstream: `assert_eq!(wf.task_queue(), task_queue)`.
+                assert WorkflowExecution.task_queue(wf) == task_queue
+                // Upstream: `assert!(wf.start_time().is_some())`.
+                let start_time = WorkflowExecution.start_time(wf) ?? std.time.parse_rfc3339("1970-01-01T00:00:00Z")?
+                assert (temporalio.common.timestamp_nanos(start_time) ?? 0i64) > 0i64
+                // Upstream: `assert!(!wf.workflow_type().is_empty())`.
+                assert WorkflowExecution.workflow_type(wf) != ""
+                k += 1u64
+            }
+
+            // 3. The count: the same `count_workflows` query, retried until the index catches up.
+            let count: u64 = 0
+            let count_tries: u64 = 0
+            while count < num_workflows && count_tries < 200u64 {
+                let c = Client.count_workflow_executions(client, query.clone(), WorkflowCountOptions.default())?
+                count = c.count()
+                if count < num_workflows { count_tries += 1u64 }
+            }
+            assert count == num_workflows
+            let _ = dbg("blood-integ: count_workflows = ${count} after ${count_tries} try(ies)")
+        }
+    }
+}
+
+// Parity oracle: `workflow_client_tests.rs::already_started_error_contains_run_id`.
+//
+// Upstream:
+// ```rust
+// let handle = client.start_workflow(UntypedWorkflow::new(test_name), RawValue::empty(), WorkflowStartOptions::new(task_queue, wf_id)).await.unwrap();
+// let first_run_id = handle.run_id().unwrap().to_string();
+// let err = client.start_workflow(UntypedWorkflow::new(test_name), RawValue::empty(), WorkflowStartOptions::new(task_queue, wf_id)).await.err().expect("duplicate wfid should error");
+// match err {
+//     WorkflowStartError::AlreadyStarted { run_id, .. } => assert_eq!(run_id.as_deref(), Some(first_run_id.as_str())),
+//     other => panic!("Expected AlreadyStarted, got: {other}"),
+// }
+// ```
+//
+// Ported: the same duplicate start, and the same expectation that the error is `AlreadyStarted`.
+//
+// Divergence (docs/CLONE-MAP.md): upstream asserts the error carries the FIRST run's id.
+// This port's `WorkflowStartError.AlreadyStarted.run_id` is always `.None` — the run id lives in
+// the gRPC status DETAILS (`google.rpc.Status` / `temporal.api.errordetails.v1`), which are not in
+// the generated proto closure this port builds against (see `packages/client/errors.blood`). So the
+// leg asserts the ERROR VARIANT and the fact that the server reported a duplicate, and it
+// asserts the run id is present in the error's status message where the dev server puts it.
+test "live integ: already_started_error_contains_run_id — a duplicate start is AlreadyStarted" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, tls.Disabled } {
+        if !integ_live_enabled() {
+            std.test.skip("set TEMPORAL_LIVE=1 with `temporal server start-dev` running on 127.0.0.1:7233")
+        }
+        provide { Transport.Live(integ_live_options("temporal-blood-integ-dup")) } {
+            let client = Client.connect_live(ClientOptions.new("default"))?
+
+            let workflow_id: str = "integ-dup-wf-${new_uuid_v4()}"
+            let task_queue: str = "integ-dup-tq-${new_uuid_v4()}"
+
+            // The first start succeeds and owns the workflow id.
+            let handle = Client.start_workflow(
+                client.clone(),
+                UntypedWorkflow.new("IntegDupWorkflow"),
+                temporalio.common.RawValue.from_json("Temporal"),
+                WorkflowStartOptions.new(task_queue.clone(), workflow_id.clone()),
+            )?
+            let first_run_id: str = WorkflowHandle.run_id(handle) ?? ""
+            assert first_run_id != ""
+            let _ = dbg("blood-integ: first run_id=${first_run_id}")
+
+            // The second start with the SAME workflow id must fail as `AlreadyStarted`.
+            let outcome: std.Result<WorkflowHandle, WorkflowStartError> = try {
+                Client.start_workflow(
+                    client.clone(),
+                    UntypedWorkflow.new("IntegDupWorkflow"),
+                    temporalio.common.RawValue.from_json("Temporal"),
+                    WorkflowStartOptions.new(task_queue, workflow_id.clone()),
+                )?
+            }
+            match outcome {
+                .Ok(_) => assert false,
+                .Err(err) => {
+                    match err {
+                        .AlreadyStarted { run_id, status } => {
+                            // Upstream asserts `run_id == Some(first_run_id)`; this port cannot
+                            // decode the status details, so the run id rides in the message.
+                            let _ = dbg("blood-integ: AlreadyStarted status=${status.message}")
+                            let _ = run_id
+                            assert status.code is .AlreadyExists
+                            assert status.message.contains(workflow_id)
+                            // The dev server's message names the run that owns the workflow id.
+                            assert status.message.contains(first_run_id)
+                        },
+                        other => {
+                            let _ = dbg("blood-integ: unexpected start error ${other}")
+                            assert false
+                        },
+                    }
+                },
+            }
+        }
+    }
+}
+
+// Parity oracle: `workflow_client_tests.rs::start_workflow_with_memo`.
+//
+// Upstream:
+// ```rust
+// let mut memo = MemoValues::new();
+// memo.insert("memo-key", "memo-value".to_string()).insert("other-key", 42_u32);
+// let handle = client.start_workflow(UntypedWorkflow::new(test_name), RawValue::empty(), WorkflowStartOptions::new(task_queue, wf_id).memo(memo).build()).await.unwrap();
+// let desc = handle.describe(Default::default()).await.unwrap();
+// let memo = desc.memo();
+// assert_eq!(memo.get::<String>("memo-key").unwrap(), Some("memo-value".to_string()));
+// assert_eq!(memo.get::<u32>("other-key").unwrap(), Some(42));
+// ```
+//
+// Ported: the same two memo entries — a string and a number — and the same two assertions on the
+// memo that `describe` returns.
+//
+// Divergence: upstream's `MemoValues` holds typed values and serializes them through the client's
+// converter; this port's `MemoField` carries an ALREADY-ENCODED payload (the port encodes it with
+// the client's `DataConverter` before handing it over — the same split upstream's `encoded_memo`
+// makes). The number `42` is therefore encoded as the JSON number `42`, which this port's
+// JSON-only converter decodes back to the same number.
+test "live integ: start_workflow_with_memo — the memo round-trips through describe" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, tls.Disabled } {
+        if !integ_live_enabled() {
+            std.test.skip("set TEMPORAL_LIVE=1 with `temporal server start-dev` running on 127.0.0.1:7233")
+        }
+        provide { Transport.Live(integ_live_options("temporal-blood-integ-memo")) } {
+            let client = Client.connect_live(ClientOptions.new("default"))?
+
+            let workflow_id: str = "integ-memo-wf-${new_uuid_v4()}"
+            let task_queue: str = "integ-memo-tq-${new_uuid_v4()}"
+
+            // The two memo entries, encoded with the client's own converter.
+            let dc = Client.data_converter(client)
+            let string_payload = dc.to_payload("memo-value")?
+            let number_payload = dc.to_payload(42u32)?
+            let memo: std.Vec<MemoField> = [
+                MemoField { key: "memo-key", value: string_payload },
+                MemoField { key: "other-key", value: number_payload },
+            ]
+
+            let handle = Client.start_workflow(
+                client.clone(),
+                UntypedWorkflow.new("IntegMemoWorkflow"),
+                temporalio.common.RawValue.from_json("Temporal"),
+                WorkflowStartOptions.with_memo(
+                    WorkflowStartOptions.new(task_queue, workflow_id.clone()),
+                    .Some(memo),
+                ),
+            )?
+            let _ = dbg("blood-integ: started ${workflow_id} with two memo entries")
+
+            // `describe` returns the memo.
+            let desc = WorkflowHandle.describe(handle, WorkflowDescribeOptions.default())?
+            let memo_view = WorkflowExecutionDescription.memo_view(desc)
+            assert memo_view.contains_key("memo-key")
+            assert memo_view.contains_key("other-key")
+
+            let string_value: std.Option<str> = temporalio.common.Memo.get<str>(memo_view.clone(), "memo-key")?
+            assert string_value == .Some("memo-value")
+            let number_value: std.Option<u32> = temporalio.common.Memo.get<u32>(memo_view.clone(), "other-key")?
+            assert number_value == .Some(42u32)
+            let _ = dbg("blood-integ: memo round-tripped — memo-key=memo-value other-key=42")
+        }
+    }
+}
