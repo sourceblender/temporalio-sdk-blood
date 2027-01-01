@@ -653,8 +653,9 @@ pub fn TestHistoryBuilder.add_activity_task_timed_out(
 /// Add a local-activity marker (their `add_local_activity_marker`).
 ///
 /// Their fifth argument is a `FnOnce(&mut LocalActivityMarkerData)` detail mutator. Blood
-/// cannot store a capturing closure, and the only caller that mutates sets `complete_time`,
-/// so that field is an argument here (2027-01-01).
+/// cannot store a capturing closure. Callers that only set `complete_time` use this entry;
+/// callers that also set `activation_index` / `activation_sub_index` use
+/// `add_local_activity_marker_at` (2027-01-01, the L0-i marker-builder gap).
 pub fn TestHistoryBuilder.add_local_activity_marker(
     mut t: TestHistoryBuilder,
     seq: u32,
@@ -662,6 +663,31 @@ pub fn TestHistoryBuilder.add_local_activity_marker(
     move payload: std.Option<temporal.api.common.v1.Payload>,
     move failure: std.Option<temporal.api.failure.v1.Failure>,
     move complete_time: std.Option<google.protobuf.Timestamp>,
+) -> i64 {
+    TestHistoryBuilder.add_local_activity_marker_at(
+        mut t,
+        seq,
+        activity_id,
+        payload,
+        failure,
+        complete_time,
+        .None,
+        .None,
+    )
+}
+
+/// Their `add_local_activity_marker` when the detail mutator sets `activation_index` and
+/// `activation_sub_index` (the positions a resolution was delivered in). The mutator closure
+/// is these two fields plus `complete_time` — the only mutations their callers make.
+pub fn TestHistoryBuilder.add_local_activity_marker_at(
+    mut t: TestHistoryBuilder,
+    seq: u32,
+    move activity_id: str,
+    move payload: std.Option<temporal.api.common.v1.Payload>,
+    move failure: std.Option<temporal.api.failure.v1.Failure>,
+    move complete_time: std.Option<google.protobuf.Timestamp>,
+    move activation_index: std.Option<u64>,
+    move activation_sub_index: std.Option<u32>,
 ) -> i64 {
     let pairs = build_local_activity_marker_details(
         LocalActivityMarkerData {
@@ -673,8 +699,8 @@ pub fn TestHistoryBuilder.add_local_activity_marker(
             complete_time: complete_time,
             backoff: .None,
             original_schedule_time: .None,
-            activation_index: .None,
-            activation_sub_index: .None,
+            activation_index: activation_index,
+            activation_sub_index: activation_sub_index,
         },
         payload,
     )
@@ -1784,6 +1810,377 @@ pub fn canned_unsent_at_cancel_repro() -> TestHistoryBuilder {
     TestHistoryBuilder.add_full_wf_task(mut t2)
     let _ = TestHistoryBuilder.add_activity_task_cancel_requested(mut t2, scheduled_event_id)
     let _ = TestHistoryBuilder.add_timer_started(mut t2, "2")
+    TestHistoryBuilder.add_workflow_task_scheduled_and_started(mut t2)
+    t2
+}
+
+// ---------------------------------------------------------------------------------------------
+// Canned histories — the L0-k tail (their `replay/canned_histories.rs`).
+//
+// The 15 names L0-k left: `single_timer_wf_completes`,
+// `workflow_fails_with_failure_two_different_points`, `single_local_activity`,
+// `lots_of_big_signals`, `timer_then_continue_as_new`, `activity_double_resolve_repro`, the six
+// `single_child_workflow*`, `cancel_child_workflow_before_started_event`, and
+// `two_local_activities_one_wft`. (`write_hist_to_binfile` is file IO — another lane's.)
+//
+// Two `add_*` helpers the fixtures need that their `history_builder.rs` does not have (their
+// canned histories inline the attributes): `add_child_wf_failed` / `add_child_wf_cancelled`.
+// ---------------------------------------------------------------------------------------------
+
+/// Add a child-workflow-execution-failed event (their inline
+/// `ChildWorkflowExecutionFailedEventAttributes { initiated_event_id, started_event_id, .. }` in
+/// `canned_histories::single_child_workflow_fail`).
+pub fn TestHistoryBuilder.add_child_wf_failed(
+    mut t: TestHistoryBuilder,
+    initiated_event_id: i64,
+    started_event_id: i64,
+) -> i64 {
+    let attrs = temporal.api.history.v1.ChildWorkflowExecutionFailedEventAttributes {
+        initiated_event_id: initiated_event_id,
+        started_event_id: started_event_id,
+        retry_state: .Unspecified,
+    }
+    TestHistoryBuilder.push_event(
+        mut t,
+        .ChildWorkflowExecutionFailed,
+        .ChildWorkflowExecutionFailedEventAttributes(attrs),
+    )
+}
+
+/// Add a child-workflow-execution-canceled event (their inline
+/// `ChildWorkflowExecutionCanceledEventAttributes { initiated_event_id, started_event_id, .. }` in
+/// `canned_histories::single_child_workflow_cancelled`).
+pub fn TestHistoryBuilder.add_child_wf_cancelled(
+    mut t: TestHistoryBuilder,
+    initiated_event_id: i64,
+    started_event_id: i64,
+) -> i64 {
+    let attrs = temporal.api.history.v1.ChildWorkflowExecutionCanceledEventAttributes {
+        initiated_event_id: initiated_event_id,
+        started_event_id: started_event_id,
+    }
+    TestHistoryBuilder.push_event(
+        mut t,
+        .ChildWorkflowExecutionCanceled,
+        .ChildWorkflowExecutionCanceledEventAttributes(attrs),
+    )
+}
+
+/// The event time of the most recent `WorkflowTaskStarted` event (their `wft_start_time` — the
+/// event right after the last scheduled one). Theirs panics when unset; ours returns the epoch
+/// when there is no such event.
+pub fn TestHistoryBuilder.wft_start_time(t: TestHistoryBuilder) -> google.protobuf.Timestamp {
+    let idx: u64 = t.workflow_task_scheduled_event_id.to_u64()
+    let ev = t.events.get_cloned(idx) ?? temporal.api.history.v1.HistoryEvent {}
+    match ev.event_time {
+        .Some(ts) => ts,
+        .None => google.protobuf.Timestamp { seconds: 0, nanos: 0 },
+    }
+}
+
+/// Their `canned_histories::single_timer_wf_completes(timer_id)` — `single_timer` plus the
+/// workflow task completed and the workflow execution completed.
+pub fn canned_single_timer_wf_completes(move timer_id: str) -> TestHistoryBuilder {
+    let t = canned_single_timer(timer_id)
+    let _ = TestHistoryBuilder.add_workflow_task_completed(mut t)
+    let _ = TestHistoryBuilder.add_workflow_execution_completed(mut t)
+    t
+}
+
+/// Their `canned_histories::single_local_activity(activity_id)` — a WES, a full workflow task, a
+/// local-activity *result* marker, then a scheduled-and-started workflow task.
+pub fn canned_single_local_activity(move activity_id: str) -> TestHistoryBuilder {
+    let t = TestHistoryBuilder {}
+    let t2 = t
+    let _ = TestHistoryBuilder.add_by_type(mut t2, .WorkflowExecutionStarted)
+    TestHistoryBuilder.add_full_wf_task(mut t2)
+    let _ = TestHistoryBuilder.add_local_activity_result_marker(
+        mut t2,
+        1u32,
+        activity_id,
+        temporal.api.common.v1.Payload { data: std.bytes.of_str(""), metadata: [] },
+    )
+    TestHistoryBuilder.add_workflow_task_scheduled_and_started(mut t2)
+    t2
+}
+
+/// Their `canned_histories::timer_then_continue_as_new(timer_id)` — a WES, a full workflow task,
+/// a timer that fires, a full workflow task, then the continued-as-new event.
+pub fn canned_timer_then_continue_as_new(move timer_id: str) -> TestHistoryBuilder {
+    let t = TestHistoryBuilder {}
+    let t2 = t
+    let _ = TestHistoryBuilder.add_by_type(mut t2, .WorkflowExecutionStarted)
+    TestHistoryBuilder.add_full_wf_task(mut t2)
+    let timer_started_event_id = TestHistoryBuilder.add_timer_started(mut t2, timer_id.clone())
+    let _ = TestHistoryBuilder.add_timer_fired(mut t2, timer_started_event_id, timer_id)
+    TestHistoryBuilder.add_full_wf_task(mut t2)
+    let _ = TestHistoryBuilder.add_continued_as_new(mut t2)
+    t2
+}
+
+/// Their `canned_histories::lots_of_big_signals(num_tasks)` — five ~1 MiB signals per workflow
+/// task, then the workflow execution completed.
+///
+/// Theirs fills each payload with random bytes from a thread-local RNG. We fill it with a
+/// deterministic byte pattern instead (the fixture only needs *large* payloads, and a
+/// deterministic history keeps the tests reproducible). The payload size matches theirs: 1 MiB.
+pub fn canned_lots_of_big_signals(num_tasks: u64) -> TestHistoryBuilder {
+    let t = TestHistoryBuilder {}
+    let t2 = t
+    let _ = TestHistoryBuilder.add_by_type(mut t2, .WorkflowExecutionStarted)
+    TestHistoryBuilder.add_full_wf_task(mut t2)
+    let i: u64 = 1u64
+    while i <= num_tasks {
+        let j: u64 = 1u64
+        while j <= 5u64 {
+            let _ = TestHistoryBuilder.add_we_signaled(
+                mut t2,
+                "bigsig",
+                [temporal.api.common.v1.Payload {
+                    data: canned_big_signal_bytes(j),
+                    metadata: [],
+                }],
+            )
+            j += 1
+        }
+        TestHistoryBuilder.add_full_wf_task(mut t2)
+        i += 1
+    }
+    let _ = TestHistoryBuilder.add_workflow_execution_completed(mut t2)
+    t2
+}
+
+/// The ~1 MiB payload body of one `lots_of_big_signals` signal: a deterministic byte pattern
+/// (the byte value cycles, so the payload differs per signal but is reproducible).
+priv fn canned_big_signal_bytes(seed: u64) -> std.Vec<u8> {
+    let out: std.Vec<u8> = []
+    let i: u64 = 0
+    while i < 1024u64 * 1000u64 {
+        out.push(((i + seed) % 251u64).to_u8())
+        i += 1
+    }
+    out
+}
+
+/// Their `canned_histories::activity_double_resolve_repro()`.
+///
+/// An activity that is cancelled, times out, *and* is signalled around — the "double resolve"
+/// repro: the activity's completion and its timeout both arrive, and the workflow task times out
+/// while the signal is pending.
+pub fn canned_activity_double_resolve_repro() -> TestHistoryBuilder {
+    let t = TestHistoryBuilder {}
+    let t2 = t
+    let _ = TestHistoryBuilder.add_by_type(mut t2, .WorkflowExecutionStarted)
+    TestHistoryBuilder.add_full_wf_task(mut t2)
+    let act_sched_id = TestHistoryBuilder.add_activity_task_scheduled(mut t2, "1")
+    let _ = TestHistoryBuilder.add_we_signaled(mut t2, "sig1", [])
+    TestHistoryBuilder.add_full_wf_task(mut t2)
+    let _ = TestHistoryBuilder.add_activity_task_cancel_requested(mut t2, act_sched_id)
+    let timer_started_event_id = TestHistoryBuilder.add_timer_started(mut t2, "2")
+    let _ = TestHistoryBuilder.add_activity_task_started(mut t2, act_sched_id)
+    let _ = TestHistoryBuilder.add_activity_task_timed_out(mut t2, act_sched_id, 0i64)
+    let _ = TestHistoryBuilder.add_workflow_task_scheduled(mut t2)
+    let _ = TestHistoryBuilder.add_we_signaled(mut t2, "sig2", [])
+    let _ = TestHistoryBuilder.add_workflow_task_started(mut t2)
+    let _ = TestHistoryBuilder.add_workflow_task_timed_out(mut t2)
+    let _ = TestHistoryBuilder.add_timer_fired(mut t2, timer_started_event_id, "2")
+    TestHistoryBuilder.add_full_wf_task(mut t2)
+    let _ = TestHistoryBuilder.add_workflow_execution_completed(mut t2)
+    t2
+}
+
+/// The run id the child-workflow fixtures record on the child's started event.
+///
+/// Their `canned_histories::start_child_wf_preamble` leaves the child's run id empty
+/// (`WorkflowExecution { workflow_id, ..Default::default() }`), but their
+/// `core_tests/child_workflows.rs` builds the *same* child-started shape inline with
+/// `run_id: "child-run"`. The lane's worker-driven legs assert that run id, so the canonical
+/// fixtures carry it (2027-01-01, L0-k tail — see the divergence log in docs/CLONE-MAP.md).
+pub const CANNED_CHILD_RUN_ID: str = "child-run"
+
+/// Their private `start_child_wf_preamble(child_wf_id)` — WES, a full workflow task, the child
+/// initiated, the child started, then a full workflow task. Returns the builder plus the
+/// initiated and started event ids.
+priv fn canned_start_child_wf_preamble(
+    move child_wf_id: str,
+) -> (TestHistoryBuilder, i64, i64) {
+    let t = TestHistoryBuilder {}
+    let t2 = t
+    let _ = TestHistoryBuilder.add_by_type(mut t2, .WorkflowExecutionStarted)
+    TestHistoryBuilder.add_full_wf_task(mut t2)
+    let initiated_event_id = TestHistoryBuilder.add_start_child_wf_initiated(
+        mut t2,
+        child_wf_id.clone(),
+        "child",
+    )
+    let started_event_id = TestHistoryBuilder.add_child_wf_started(
+        mut t2,
+        initiated_event_id,
+        child_wf_id,
+        CANNED_CHILD_RUN_ID.clone(),
+    )
+    TestHistoryBuilder.add_full_wf_task(mut t2)
+    (t2, initiated_event_id, started_event_id)
+}
+
+/// Their `canned_histories::single_child_workflow(child_wf_id)` — the preamble plus a
+/// `ChildWorkflowExecutionCompleted` event, a full workflow task, and the workflow execution
+/// completed.
+pub fn canned_single_child_workflow(move child_wf_id: str) -> TestHistoryBuilder {
+    let (t, initiated_event_id, started_event_id) = canned_start_child_wf_preamble(child_wf_id)
+    let _ = TestHistoryBuilder.add_child_wf_completed(mut t, initiated_event_id, started_event_id)
+    TestHistoryBuilder.add_full_wf_task(mut t)
+    let _ = TestHistoryBuilder.add_workflow_execution_completed(mut t)
+    t
+}
+
+/// Their `canned_histories::single_child_workflow_fail(child_wf_id)` — the preamble plus a
+/// `ChildWorkflowExecutionFailed` event, a full workflow task, and the workflow execution
+/// completed.
+pub fn canned_single_child_workflow_fail(move child_wf_id: str) -> TestHistoryBuilder {
+    let (t, initiated_event_id, started_event_id) = canned_start_child_wf_preamble(child_wf_id)
+    let _ = TestHistoryBuilder.add_child_wf_failed(mut t, initiated_event_id, started_event_id)
+    TestHistoryBuilder.add_full_wf_task(mut t)
+    let _ = TestHistoryBuilder.add_workflow_execution_completed(mut t)
+    t
+}
+
+/// Their `canned_histories::single_child_workflow_signaled(child_wf_id, signame)` — the preamble
+/// plus a signal-external initiated + its acknowledgment, the child's completion, a full workflow
+/// task, and the workflow execution completed.
+pub fn canned_single_child_workflow_signaled(
+    move child_wf_id: str,
+    move signame: str,
+) -> TestHistoryBuilder {
+    let (t, initiated_event_id, started_event_id) = canned_start_child_wf_preamble(child_wf_id)
+    let id = TestHistoryBuilder.add_signal_wf(mut t, signame, "fake_wid", "fake_rid")
+    let _ = TestHistoryBuilder.add_external_signal_completed(mut t, id)
+    let _ = TestHistoryBuilder.add_child_wf_completed(mut t, initiated_event_id, started_event_id)
+    TestHistoryBuilder.add_full_wf_task(mut t)
+    let _ = TestHistoryBuilder.add_workflow_execution_completed(mut t)
+    t
+}
+
+/// Their `canned_histories::single_child_workflow_cancelled(child_wf_id)` — the preamble plus a
+/// cancel-external + its acknowledgment, the child's cancellation, a full workflow task, and the
+/// workflow execution completed.
+pub fn canned_single_child_workflow_cancelled(move child_wf_id: str) -> TestHistoryBuilder {
+    let (t, initiated_event_id, started_event_id) = canned_start_child_wf_preamble(child_wf_id.clone())
+    let id = TestHistoryBuilder.add_cancel_external_wf(
+        mut t,
+        coresdk.common.NamespacedWorkflowExecution {
+            r#namespace: "",
+            workflow_id: child_wf_id,
+            run_id: "",
+        },
+    )
+    let _ = TestHistoryBuilder.add_cancel_external_wf_completed(mut t, id)
+    let _ = TestHistoryBuilder.add_child_wf_cancelled(mut t, initiated_event_id, started_event_id)
+    TestHistoryBuilder.add_full_wf_task(mut t)
+    let _ = TestHistoryBuilder.add_workflow_execution_completed(mut t)
+    t
+}
+
+/// Their `canned_histories::single_child_workflow_abandon_cancelled(child_wf_id)` — the preamble
+/// plus the workflow execution completed (the child is *abandoned*: the parent finishes without
+/// waiting for the child's outcome).
+pub fn canned_single_child_workflow_abandon_cancelled(move child_wf_id: str) -> TestHistoryBuilder {
+    let (t, _initiated_event_id, _started_event_id) = canned_start_child_wf_preamble(child_wf_id)
+    let _ = TestHistoryBuilder.add_workflow_execution_completed(mut t)
+    t
+}
+
+/// Their `canned_histories::single_child_workflow_try_cancelled(child_wf_id)` — the preamble plus a
+/// cancel-external + its acknowledgment, a full workflow task, and the workflow execution
+/// completed (the child's cancellation never arrives — the "try cancel" that timed out).
+pub fn canned_single_child_workflow_try_cancelled(move child_wf_id: str) -> TestHistoryBuilder {
+    let (t, _initiated_event_id, _started_event_id) = canned_start_child_wf_preamble(child_wf_id.clone())
+    let id = TestHistoryBuilder.add_cancel_external_wf(
+        mut t,
+        coresdk.common.NamespacedWorkflowExecution {
+            r#namespace: "",
+            workflow_id: child_wf_id,
+            run_id: "",
+        },
+    )
+    let _ = TestHistoryBuilder.add_cancel_external_wf_completed(mut t, id)
+    TestHistoryBuilder.add_full_wf_task(mut t)
+    let _ = TestHistoryBuilder.add_workflow_execution_completed(mut t)
+    t
+}
+
+/// Their `canned_histories::cancel_child_workflow_before_started_event(child_wf_id)` — the cancel
+/// request arrives *before* the child's started event, so the child is cancelled after it starts.
+pub fn canned_cancel_child_workflow_before_started_event(
+    move child_wf_id: str,
+) -> TestHistoryBuilder {
+    let t = TestHistoryBuilder {}
+    let t2 = t
+    let _ = TestHistoryBuilder.add_by_type(mut t2, .WorkflowExecutionStarted)
+    TestHistoryBuilder.add_full_wf_task(mut t2)
+    let initiated_event_id = TestHistoryBuilder.add_start_child_wf_initiated(
+        mut t2,
+        child_wf_id.clone(),
+        "child",
+    )
+    // The cancel arrives before `ChildWorkflowExecutionStarted`.
+    let _ = TestHistoryBuilder.add_cancel_requested(mut t2)
+    TestHistoryBuilder.add_full_wf_task(mut t2)
+    // Now the child's started event arrives.
+    let started_event_id = TestHistoryBuilder.add_child_wf_started(
+        mut t2,
+        initiated_event_id,
+        child_wf_id.clone(),
+        CANNED_CHILD_RUN_ID.clone(),
+    )
+    let cancel_ext_id = TestHistoryBuilder.add_cancel_external_wf(
+        mut t2,
+        coresdk.common.NamespacedWorkflowExecution {
+            r#namespace: "",
+            workflow_id: child_wf_id,
+            run_id: "",
+        },
+    )
+    let _ = TestHistoryBuilder.add_cancel_external_wf_completed(mut t2, cancel_ext_id)
+    let _ = TestHistoryBuilder.add_child_wf_cancelled(mut t2, initiated_event_id, started_event_id)
+    TestHistoryBuilder.add_full_wf_task(mut t2)
+    let _ = TestHistoryBuilder.add_cancelled(mut t2)
+    t2
+}
+
+/// Their `canned_histories::two_local_activities_one_wft(parallel)` — two local-activity result
+/// markers recorded in a single workflow task.
+///
+/// `parallel` decides the completion times: when parallel, both markers share the same time; when
+/// sequential, the second is a second later.
+pub fn canned_two_local_activities_one_wft(parallel: bool) -> TestHistoryBuilder {
+    let t = TestHistoryBuilder {}
+    let t2 = t
+    let _ = TestHistoryBuilder.add_by_type(mut t2, .WorkflowExecutionStarted)
+    TestHistoryBuilder.add_full_wf_task(mut t2)
+    let start_time = TestHistoryBuilder.wft_start_time(t2)
+    let mut_time_1 = start_time
+    mut_time_1.seconds = mut_time_1.seconds + 1i64
+    // Theirs advances the shared `start_time` only when the two are *not* parallel: the second
+    // marker then lands one second after the first.
+    let mut_time_2 = mut_time_1.clone()
+    if !parallel {
+        mut_time_2.seconds = mut_time_2.seconds + 1i64
+    }
+    let _ = TestHistoryBuilder.add_local_activity_result_marker_with_time(
+        mut t2,
+        1u32,
+        "1",
+        temporal.api.common.v1.Payload { data: std.bytes.of_str("hi"), metadata: [] },
+        mut_time_1,
+    )
+    let _ = TestHistoryBuilder.add_local_activity_result_marker_with_time(
+        mut t2,
+        2u32,
+        "2",
+        temporal.api.common.v1.Payload { data: std.bytes.of_str("hi2"), metadata: [] },
+        mut_time_2,
+    )
     TestHistoryBuilder.add_workflow_task_scheduled_and_started(mut t2)
     t2
 }

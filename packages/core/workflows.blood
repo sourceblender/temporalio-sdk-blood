@@ -218,6 +218,9 @@ pub struct WorkflowsState {
     /// `WorkerConfig::should_fail_workflow(_, Nondeterminism)`; the per-workflow-type map is not
     /// ported. M5b-2a-2.
     pub fail_workflow_on_nondeterminism: bool = false,
+    /// Their `WorkerConfig.evict_cached_workflows_on_shutdown`, copied onto the stream. When set,
+    /// a poll after shutdown has started evicts idle cached runs with `WorkerShutdown`.
+    pub evict_cached_workflows_on_shutdown: bool = false,
     /// Sticky queue name advertised on WFT completions (their `Workflows.sticky_attrs`'s task
     /// queue). `.None` is the no-sticky equivalent: completions omit `sticky_attributes` and do
     /// not ask for a returned task. M6 L0-c.
@@ -263,6 +266,8 @@ pub shareable service Workflows {
     fn retained_workflows() -> u64;
     /// Their `available_wft_permits`.
     fn available_wft_permits() -> u64;
+    /// Their test-only `unused_wft_permits` (`available` + unused claimants). M6 L0-d.
+    fn unused_wft_permits() -> u64;
     /// How many activations this subsystem has handed to lang.
     fn activations_returned() -> u64;
     /// How many completions it has accepted.
@@ -559,6 +564,54 @@ priv fn complete_failed_activation(
     status
 }
 
+/// Their `update_to_acts(Err)` → `AutoFail` → `failed_completion` for a poll whose history will
+/// not apply. The machine error becomes a workflow-task failure (nondeterminism →
+/// `NonDeterministicError`) and the run is evicted; the `RemoveFromCache` activation, when it
+/// can ship immediately, is what the poll returns. Dropping the task would hide the failure
+/// from the server.
+priv fn wf_autofail_history_apply(
+    state: std.sync.Shared<std.sync.Mutex<WorkflowsState>>,
+    move client: WorkerClient,
+    move task: OutstandingWft,
+    move e: WFMachinesError,
+) -> std.Option<coresdk.workflow_activation.WorkflowActivation>
+    needs { SlotDealer, temporalio.client.GrpcCaller, std.sys.Clock, std.sys.Random } {
+    let cause: temporal.api.enums.v1.WorkflowTaskFailedCause = match e {
+        .Nondeterminism { .. } => .NonDeterministicError,
+        .Fatal { .. } => .WorkflowWorkerUnhandledFailure,
+    }
+    let reason: coresdk.workflow_activation.RemoveFromCache_EvictionReason = match e {
+        .Nondeterminism { .. } => .Nondeterminism,
+        .Fatal { .. } => .Fatal,
+    }
+    let msg = wm_error_message(e)
+    let _ = dbg("blood-core: machines failed applying history: ${msg}")
+    let failure = application_failure(move msg, false)
+    let _ = complete_failed_activation(move task, cause, failure, client, state, true, reason)
+    wf_issue_next_eviction(state)
+}
+
+/// Their `Workflows::handle_wft_reporting_errs`: a server error from completing or failing a
+/// workflow task evicts the run instead of surfacing to lang. `InvalidArgument` +
+/// "UnhandledCommand" and `NotFound` are named reasons; anything else is `Fatal`. The completion
+/// itself returns `Ok` — lang polls again and receives the eviction.
+priv fn wf_handle_wft_reporting_errs(
+    state: std.sync.Shared<std.sync.Mutex<WorkflowsState>>,
+    move run_id: str,
+    move err: WorkerRpcError,
+) -> () {
+    let reason: coresdk.workflow_activation.RemoveFromCache_EvictionReason =
+        if err.status.code is .InvalidArgument && err.status.message == "UnhandledCommand" {
+            .UnhandledCommand
+        } else if err.status.code is .NotFound {
+            .TaskNotFound
+        } else {
+            .Fatal
+        }
+    let _ = dbg("blood-core: error reporting WFT to server: ${err.status.message}")
+    let _ = wf_request_eviction(state, run_id, "Error reporting WFT to server", reason, .None)
+}
+
 /// The live `Workflows` — real polling, extraction, chunking and activation building; stubbed
 /// command translation (see the module docs).
 pub layer Workflows.Stub(
@@ -598,6 +651,11 @@ pub layer Workflows.Stub(
                 return a
             }
         }
+        // ---- Their `evict_idle_runs_on_shutdown`: after shutdown starts, and only when the
+        // config asks, idle cached runs (no outstanding workflow task) are evicted with
+        // `WorkerShutdown` before the poll looks for new work. A run still holding a task
+        // finishes that task first — the next poll, after the completion retains it, evicts it.
+        wf_evict_idle_on_shutdown(state)
         // ---- M6 L0-b: eviction issuance (their `update_to_acts`'s None branch + the
         // `LocalActivityCancelProcessed` wake), pulled to the top of the poll. It runs after
         // the pending drain — their comment: "Drain normal activations before cancellation so
@@ -830,11 +888,48 @@ pub layer Workflows.Stub(
                         was_legacy_query,
                     )
                     if applied is .Err(e) {
+                        // Their `_incoming_wft` → `RunUpdateErr` → `AutoFail` for a
+                        // nondeterminism: the task fails with `NonDeterministicError` and the
+                        // run is evicted. A fatal history (no `WorkflowExecutionStarted`) stays
+                        // on the drop path `worker_tests.blood` pins.
+                        let is_nde: bool = match e {
+                            .Nondeterminism { .. } => true,
+                            .Fatal { .. } => false,
+                        }
+                        if is_nde {
+                            let failed_task = OutstandingWft {
+                                task_token: task_token,
+                                permit: permitted.permit,
+                                workflow_id: workflow_id,
+                                run_id: run_id,
+                                attempt: attempt,
+                                started_time: started_time,
+                                workflow_type: workflow_type,
+                                update: permitted.work.update,
+                                paginator: permitted.paginator,
+                                machines: wfm,
+                                pending_queries: pq,
+                                activation_kind: .Normal,
+                                activation_outstanding: false,
+                            }
+                            let evict_act = wf_autofail_history_apply(
+                                state,
+                                WorkerClient.duplicate(client),
+                                move failed_task,
+                                e,
+                            )
+                            if evict_act is .Some(a) {
+                                let _ = std.sync.Shared.with_mutex(state, { mut s => {
+                                    s.activations_returned = s.activations_returned + 1u64
+                                } })
+                                return a
+                            }
+                            continue
+                        }
                         let _ = dbg("blood-core: machines failed on first history: ${wm_error_message(e)}")
                         UsedMeteredSemPermit.release(move permitted.permit)
                         let _ = std.sync.Shared.with_mutex(state, { mut s => {
                             s.dropped_tasks = s.dropped_tasks + 1u64
-                            // The run never materialized — it leaves the cache's LRU. M6 L0-b.
                             s.lru = run_lru_remove(s.lru, run_id.clone())
                         } })
                         continue
@@ -881,8 +976,27 @@ pub layer Workflows.Stub(
                     if !wm_activation_needed(mw) && wm_ready_to_apply_next_wft(mw) {
                         match wm_apply_next_wft_from_history(mut mw) {
                             .Err(e) => {
-                                // Their `_incoming_wft` propagates the error as a `RunUpdateErr`;
-                                // the task drops like the first-history error above. M6 GAP-3.
+                                let is_nde: bool = match e {
+                                    .Nondeterminism { .. } => true,
+                                    .Fatal { .. } => false,
+                                }
+                                if is_nde {
+                                    task.machines = mw
+                                    let evict_act = wf_autofail_history_apply(
+                                        state,
+                                        WorkerClient.duplicate(client),
+                                        move task,
+                                        e,
+                                    )
+                                    if evict_act is .Some(a) {
+                                        let _ = std.sync.Shared.with_mutex(state, { mut s => {
+                                            s.activations_returned = s.activations_returned + 1u64
+                                        } })
+                                        return a
+                                    }
+                                    continue
+                                }
+                                // A fatal lookahead stays on the drop path (see the first-history arm).
                                 let _ = dbg("blood-core: lookahead failed on first history: ${wm_error_message(e)}")
                                 task.machines = mw
                                 let frun: str = task.run_id.clone()
@@ -1099,6 +1213,10 @@ pub layer Workflows.Stub(
         SlotDealer.available(.Workflow)
     }
 
+    fn unused_wft_permits() -> u64 {
+        SlotDealer.unused(.Workflow)
+    }
+
     fn activations_returned() -> u64 {
         std.sync.Shared.with_mutex(state, { s => { s.activations_returned } })
     }
@@ -1226,6 +1344,7 @@ priv fn wf_activation_completed(
             _ => .Unspecified,
         }
         wf_eviction_report_buffered(
+            state,
             WorkerClient.duplicate(client),
             task.machines.clone(),
             copy_task_token(task.task_token),
@@ -1235,7 +1354,7 @@ priv fn wf_activation_completed(
             capabilities.workflow_task_completion_pagination,
             capabilities.workflow_task_completion_size_limit,
             evict_vb,
-        )?
+        )
         wf_finish_outstanding_eviction(state, run_id, task)
         return
     }
@@ -1464,6 +1583,12 @@ priv fn wf_activation_completed(
     // token report rides `replay_reports` (the replay poll source drains them on the next
     // poll). Their hook also fires on the lang-`Failed` and query-only exits above — there the
     // fail/query RPC's token carries the report instead (CLONE-MAP divergence).
+    // The token report can fire here. The eviction cannot: the run was removed from
+    // outstanding at the start of this completion and is not retained yet, so
+    // `wf_request_eviction` would miss it ("eviction requested for unknown run"). Their
+    // post-activate hook runs against the run cache, where the run is still present. The
+    // eviction is requested at each exit that puts the run back.
+    let replay_finished: bool = !wfm.replaying
     wf_replay_post_activate(state, run_id.clone(), copy_task_token(task.task_token), wfm.replaying)
     if applied is .Err(e) {
         // Their `update_to_acts(Err(fail))` → `failed_completion`: a machine error (bad
@@ -1483,6 +1608,7 @@ priv fn wf_activation_completed(
         let failure = application_failure(move msg, false)
         task.machines = wfm
         let _ = complete_failed_activation(move task, cause, failure, WorkerClient.duplicate(client), state, true, reason)
+        wf_replay_evict_if_finished(state, run_id.clone(), replay_finished)
         return
     }
 
@@ -1508,6 +1634,7 @@ priv fn wf_activation_completed(
                 s.outstanding.insert(run_id.clone(), task)
                 s.pending.insert(run_id.clone(), act)
             } })
+            wf_replay_evict_if_finished(state, run_id.clone(), replay_finished)
             return
         }
         if !forced_failure && !wm_ready_to_apply_next_wft(wfm) {
@@ -1537,6 +1664,7 @@ priv fn wf_activation_completed(
                         let failure = application_failure(wm_error_message(e2), false)
                         task.machines = wfm
                         let _ = complete_failed_activation(move task, cause, failure, WorkerClient.duplicate(client), state, true, reason)
+                        wf_replay_evict_if_finished(state, run_id.clone(), replay_finished)
                         return
                     }
                 },
@@ -1557,6 +1685,7 @@ priv fn wf_activation_completed(
                         true,
                         .PaginationOrHistoryFetch,
                     )
+                    wf_replay_evict_if_finished(state, run_id.clone(), replay_finished)
                     return
                 },
                 _ => {
@@ -1609,6 +1738,7 @@ priv fn wf_activation_completed(
                 s.outstanding.insert(run_id.clone(), task)
                 s.pending.insert(run_id.clone(), qact2)
             } })
+            wf_replay_evict_if_finished(state, run_id.clone(), replay_finished)
             return
         }
         // ---- Their `complete_wft`'s saw_final leg (workflow_stream.rs:549): the WFT
@@ -1640,12 +1770,14 @@ priv fn wf_activation_completed(
                     } })
                 },
             }
+            wf_replay_evict_if_finished(state, run_id.clone(), replay_finished)
             return
         }
         // No activation is outstanding to lang — the run waits (local activities, a query
         // playback). An eviction activation may issue from this state. M6 L0-b.
         task.activation_outstanding = false
-        let _ = std.sync.Shared.with_mutex(state, { mut s => { s.outstanding.insert(run_id, task) } })
+        let _ = std.sync.Shared.with_mutex(state, { mut s => { s.outstanding.insert(run_id.clone(), task) } })
+        wf_replay_evict_if_finished(state, run_id, replay_finished)
         return
     }
 
@@ -1684,6 +1816,10 @@ priv fn wf_activation_completed(
     // Their `prepare_complete_resp` drains the protocol-message outbox into the completion
     // (`machines_wft_response.messages()`). The drain happens before the retention clone —
     // the retained machines keep the (now-empty) outbox. M5b-2b.
+    // Their `prepare_complete_resp`'s `only_rejects_updates` — read before the outbox drain.
+    // A first task whose completion only rejects updates may be discarded by the server.
+    let only_rejects_updates: bool = wm_only_rejects_updates(wfm)
+        && task.update.previous_wft_started_id == 0i64
     let messages = wm_drain_messages(mut wfm)
     // Run retention (the harness's stand-in for their `RunCache`): a run whose workflow is
     // unfinished keeps its machines for the next WFT sequence. The clone happens before
@@ -1783,6 +1919,18 @@ priv fn wf_activation_completed(
             } })
         },
     }
+    wf_replay_evict_if_finished(state, run_id.clone(), replay_finished)
+    // Their `evict_after_report`: the activation is done and the run is retained, so the
+    // eviction can be found. A later server rejection overwrites this Unspecified reason.
+    if only_rejects_updates {
+        let _ = wf_request_eviction(
+            state,
+            run_id.clone(),
+            "First workflow task completion only rejected updates, so the server may have discarded it",
+            .Unspecified,
+            .None,
+        )
+    }
     // Their process_post_activation's ending eviction: a finished run whose WFT completion
     // was reported requests the WorkflowExecutionEnding eviction — the run leaves the cache
     // when that activation completes. At 0 the run is simply dropped (the M4c stand-in —
@@ -1791,9 +1939,10 @@ priv fn wf_activation_completed(
         let _ = wf_request_eviction(state, run_id.clone(), "Workflow completed", .WorkflowExecutionEnding, .None)
     }
     if sent is .Err(e) {
-        let reason: str = e.status.message
-        let _ = dbg("blood-core: server rejected the completion: ${reason}")
-        fail .MalformedWorkflowCompletion { reason: reason, run_id: run_id }
+        // Their `handle_wft_reporting_errs`: the rejection evicts the run (NotFound →
+        // TaskNotFound, UnhandledCommand → UnhandledCommand, else Fatal) and lang sees `Ok`.
+        // An unfinished run was retained above, so the request finds it.
+        wf_handle_wft_reporting_errs(state, run_id.clone(), e)
     }
 }
 
@@ -2005,12 +2154,68 @@ priv fn wf_replay_post_activate(
     if !active {
         return
     }
-    if !replaying {
-        let _ = wf_request_eviction(state, run_id, "Always evict workflows after replay", .LangRequested, .None)
-    }
+    // The eviction itself is `wf_replay_evict_if_finished`, called once the run is back in
+    // the outstanding or retained map. Requesting it here races the completion's remove.
+    let _ = replaying
     let _ = std.sync.Shared.with_mutex(state, { mut s => {
         s.replay_reports.push(task_token)
     } })
+}
+
+/// Their post-activate hook's eviction, issued only once the run is findable again.
+priv fn wf_replay_evict_if_finished(
+    state: std.sync.Shared<std.sync.Mutex<WorkflowsState>>,
+    move run_id: str,
+    replay_finished: bool,
+) -> () {
+    if !replay_finished {
+        return
+    }
+    let active: bool = std.sync.Shared.with_mutex(state, { s => { s.replay_only } })
+    if !active {
+        return
+    }
+    let _ = wf_request_eviction(state, run_id, "Always evict workflows after replay", .LangRequested, .None)
+}
+
+/// Their `WFStream::evict_idle_runs_on_shutdown`. A retained run has no workflow task, so it
+/// is idle. An outstanding run still holds its task and is left alone until that task
+/// completes. Runs already evicting are not requested again (`has_any_pending_work` counts
+/// `trying_to_evict`).
+priv fn wf_evict_idle_on_shutdown(
+    state: std.sync.Shared<std.sync.Mutex<WorkflowsState>>,
+) -> () needs { Shutdown } {
+    if !Shutdown.is_triggered() {
+        return
+    }
+    let enabled: bool = std.sync.Shared.with_mutex(state, { s => { s.evict_cached_workflows_on_shutdown } })
+    if !enabled {
+        return
+    }
+    let idle: std.Vec<str> = std.sync.Shared.with_mutex(state, { s => {
+        let out: std.Vec<str> = []
+        for k in s.retained.keys_view() {
+            let already: bool = match s.evictions.lookup(k) {
+                .Some(_) => true,
+                .None => false,
+            }
+            if !already {
+                out.push(k.clone())
+            }
+        }
+        out
+    } })
+    let i: u64 = 0
+    while i < idle.len() {
+        let _ = wf_request_eviction(
+            state,
+            idle[i].clone(),
+            "Worker is shutting down",
+            .WorkerShutdown,
+            .None,
+        )
+        i += 1
+    }
 }
 
 /// Their `update_to_acts`'s None branch + the `LocalActivityCancelProcessed` wake, pulled to
@@ -2326,6 +2531,7 @@ priv fn wf_handle_failed_fetch(
 /// gates are theirs: no report while jobs wait, while replaying, on a query playback, or
 /// past a terminal event. M6 L0-b.
 priv fn wf_eviction_report_buffered(
+    state: std.sync.Shared<std.sync.Mutex<WorkflowsState>>,
     move client: WorkerClient,
     move wfm: WorkflowMachines,
     move task_token: temporalio.common.TaskToken,
@@ -2342,8 +2548,7 @@ priv fn wf_eviction_report_buffered(
     std.sys.Random,
     temporalio.core.Shutdown,
     std.tasks.Tasks,
-}
-    fails { CompleteWfError } {
+} {
     let activation_needed: bool = wm_activation_needed(wfm)
     let replaying: bool = wfm.replaying
     let have_seen_terminal: bool = wfm.have_seen_terminal_event
@@ -2390,8 +2595,9 @@ priv fn wf_eviction_report_buffered(
         WorkerClient.complete_workflow_task(client, move request)?
     }
     if sent is .Err(e) {
-        let reason: str = e.status.message
-        fail .MalformedWorkflowCompletion { reason: reason, run_id: run_id }
+        // Their `handle_wft_reporting_errs` wraps this report too. The run is already evicting;
+        // a rejected report updates the reason and still returns Ok to lang.
+        wf_handle_wft_reporting_errs(state, run_id, e)
     }
 }
 

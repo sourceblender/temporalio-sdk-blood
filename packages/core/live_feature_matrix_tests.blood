@@ -1,0 +1,1571 @@
+namespace temporalio.core
+
+// The LIVE feature matrix — one real-server leg per landed feature, each driven by the
+// established mini-runner shape (`hello_world_live_tests.blood`): the test plays lang, the
+// mini worker loop answers the server's workflow tasks, and every claim is asserted through the
+// recorded HISTORY (the repo convention — the dev server is eventually consistent, so list /
+// status enums and self-signals are not evidence).
+//
+// The gaps this file closes (2027-01-01):
+//
+//   1. CHILD WORKFLOWS — the M5b-1 child machine (52 offline rows) had never run against a
+//      server: a parent starts a child, the child completes, the parent resolves.
+//   2. The EXTERNAL-SIGNAL leg on a SECOND run — the signal-external machine against a
+//      dedicated child-style target (not the M5b-1 receiver/sender pair, which already had a
+//      live leg): a parent signals an EXTERNAL child.
+//   3. The EXTERNAL-CANCEL leg — a parent cancels an external child.
+//   4. A TIMER-heavy multi-WFT flow — start → timer → fire → complete, proving the incremental
+//      history application live.
+//   5. The UPSERT-SEARCH-ATTRIBUTES shape — the patch machinery's search-attribute upsert
+//      landing in the history.
+//
+// Every leg asserts through history events only (`live_count` / `live_has_event` from
+// `live_tests.blood`), never through a status enum. The dev server's transfer-task executor
+// refuses a self-signal ("it does not matter if the run ID is a mismatch" — temporalio/temporal
+// `transfer_queue_active_task_executor.go`, issue #682), so every external target is a
+// genuinely different workflow id.
+//
+// Enabled with `TEMPORAL_LIVE=1`; skipped otherwise so `blood test` stays green without a server.
+
+// ---------------------------------------------------------------------------------------------
+// Leg 1 — CHILD WORKFLOWS: the parent starts the child, the child completes, the parent
+// resolves. Their oracle: `integ_tests/workflow_tests/child_workflow.rs` (a parent that starts
+// a child and awaits its result) + `core_tests/child_workflows.rs` (the machine's command /
+// resolution shapes).
+//
+// The shape: ONE task queue hosts both runs. The parent's WFT #1 issues the
+// `StartChildWorkflowExecution` command; the server starts the child (its own run) and records
+// `StartChildWorkflowExecutionInitiated` + `ChildWorkflowExecutionStarted` in the PARENT's
+// history. The child's own WFT #1 arrives on the same queue and completes the child with a
+// result; the parent then sees `ChildWorkflowExecutionCompleted` and the child's machine
+// resolves lang with `ResolveChildWorkflowExecution`.
+// ---------------------------------------------------------------------------------------------
+
+test "live: child workflow — a parent starts a child, the child completes, the parent resolves" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, tls.Disabled } {
+        if !live_enabled() {
+            std.test.skip("set TEMPORAL_LIVE=1 with `temporal server start-dev` running on 127.0.0.1:7233")
+        }
+
+        let options = temporalio.client.ConnectionOptions.new(live_address())
+        let options = temporalio.client.ConnectionOptions.set_client_name(move options, "temporal-blood-child-wf")
+        let options = temporalio.client.ConnectionOptions.with_compression(move options, .None)
+        let options = temporalio.client.ConnectionOptions.set_identity(move options, "blood-child-wf")
+        let pool_config: temporalio.client.Connection = temporalio.client.Connection.from_options(options.clone())
+
+        provide {
+            temporalio.client.ChannelPool.Live(pool_config),
+            temporalio.client.GrpcCaller.Network,
+            std.sys.Clock.Live,
+            std.sys.Random.Live,
+        } {
+            let conn: temporalio.client.Connection = temporalio.client.Connection.connect(move options)?
+            let client = temporalio.client.Client.new(
+                conn.clone(),
+                temporalio.client.ClientOptions.new("default"),
+            )
+            let task_queue: str = "child-wf-mq-${temporalio.client.new_uuid_v4()}"
+            let parent_id: str = "child-parent-wf-${temporalio.client.new_uuid_v4()}"
+            let parent_handle = temporalio.client.Client.start_workflow(
+                client.clone(),
+                temporalio.client.UntypedWorkflow.new("ChildParentLive"),
+                temporalio.common.RawValue.from_json("Temporal"),
+                temporalio.client.WorkflowStartOptions.new(task_queue.clone(), parent_id.clone()),
+            )?
+            let parent_run_id: str = temporalio.client.WorkflowHandle.run_id(parent_handle) ?? ""
+            assert parent_run_id != ""
+            let _ = dbg("child-wf: started parent workflow_id=${parent_id} run_id=${parent_run_id}")
+
+            // The worker wiring — identical to hello-world.
+            let worker_config = WorkerConfig.new("default", task_queue.clone())
+            let worker = Worker.new(worker_config, conn.clone())
+            let ns_info = Worker.validate(worker)?
+            let capabilities = NamespaceCapabilities.from_namespace_info(ns_info)
+            let poller_behavior = Worker.workflow_poller_behavior(worker)
+            let worker = Worker.with_capabilities(move worker, capabilities)
+            let instance_key: str = Worker.worker_instance_key(worker)
+            let wft_client = WorkerClient.new(conn.clone(), "default", instance_key.clone())
+            let act_client = WorkerClient.new(conn.clone(), "default", instance_key.clone())
+            let wf_client = WorkerClient.new(conn.clone(), "default", instance_key.clone())
+            let mgr_client = WorkerClient.new(conn.clone(), "default", instance_key.clone())
+
+            let counters = std.sync.Shared.new_mutex(dealer_counters(2u64, 2u64))
+            defer std.sync.Shared.release_mutex(move counters)
+            let scaler = std.sync.Shared.new_mutex(
+                new_poll_scaler_state(poller_behavior, capabilities.poller_autoscaling),
+            )
+            defer std.sync.Shared.release_mutex(move scaler)
+            let workflows = new_workflows_state("default", 100u64)
+            defer std.sync.Shared.release_mutex(move workflows)
+            let activities = new_activity_task_manager_state()
+            defer std.sync.Shared.release_mutex(move activities)
+            let act_stream = new_activity_task_poller()
+
+            let wft_ch = std.sync.Channel.unbounded<std.Result<PermittedWft, grpc.Status>>()
+            let wft_sink = std.sync.Channel.sink(wft_ch)
+            defer std.sync.Sink.release(move wft_sink)
+            let wft_buffer = std.sync.Shared.new_mutex(WftBufferState { channel: wft_ch })
+            defer live_free_wft_buffer(move wft_buffer)
+            let wft_started = new_started_cell()
+            let act_ch = std.sync.Channel.unbounded<std.Result<PermittedAct, grpc.Status>>()
+            let act_sink = std.sync.Channel.sink(act_ch)
+            defer std.sync.Sink.release(move act_sink)
+            let act_buffer = std.sync.Shared.new_mutex(ActBufferState { channel: act_ch })
+            defer live_free_act_buffer(move act_buffer)
+            let act_started = new_started_cell()
+
+            // The child's workflow id is derived from the parent's — the child runs on the SAME
+            // task queue, so the mini worker's single poller serves both runs. The child's run
+            // id is learned from the parent's `ResolveChildWorkflowExecutionStart` job — the
+            // machine's `Start` command carries it.
+            let child_id: str = "${parent_id}-child"
+            let child_run_id: str = ""
+
+            provide {
+                Shutdown.Source(new_shutdown_state(), new_shutdown_wake()),
+                SlotDealer.Fixed(counters.share()),
+                PollerCountObserver.None,
+                PollScaler.Fixed(scaler.share()),
+                WorkflowTaskPollSource.Network(wft_client, PollSourceConfig.new(task_queue.clone())),
+                WorkflowTaskPollBuffer.Live(wft_buffer.share(), wft_started),
+                ActivityTaskPollSource.Network(act_client, PollSourceConfig.new(task_queue.clone())),
+                ActivityTaskPollBuffer.Live(act_buffer.share(), act_started),
+                Workflows.Stub(workflows.share(), wf_client, capabilities),
+                ActivityTaskManager.Live(activities.share(), act_stream, mgr_client),
+            } {
+                scope {
+                    let pollers = fork { run_pollers(wft_sink, act_sink, capabilities.graceful_poll_shutdown) }
+                    defer live_stop_pollers(move pollers)
+
+                    // The parent's WFT #1 → `InitializeWorkflow`; lang starts the child.
+                    let activation = Worker.poll_workflow_activation(worker)?
+                    assert activation.run_id == parent_run_id
+                    assert activation.jobs.len() == 1u64
+                    if activation.jobs[0].variant is .Some(.InitializeWorkflow(job)) {
+                        assert job.workflow_id == parent_id
+                        assert job.workflow_type == "ChildParentLive"
+                        let _ = dbg("child-wf: parent WFT #1 delivered InitializeWorkflow; lang starts the child")
+                    } else {
+                        assert false
+                    }
+                    let start_child = coresdk.workflow_commands.WorkflowCommand {
+                        variant: .Some(.StartChildWorkflowExecution(
+                            coresdk.workflow_commands.StartChildWorkflowExecution {
+                                seq: 1u32,
+                                r#namespace: "default",
+                                workflow_id: child_id.clone(),
+                                workflow_type: "ChildLive",
+                                task_queue: task_queue.clone(),
+                                input: [temporalio.common.to_json_payload("Temporal")],
+                                cancellation_type: coresdk.child_workflow.ChildWorkflowCancellationType.WaitCancellationRequested,
+                                ..coresdk.workflow_commands.StartChildWorkflowExecution {}
+                            },
+                        )),
+                    }
+                    Worker.complete_workflow_activation(
+                        worker,
+                        live_wf_completion(parent_run_id.clone(), [start_child]),
+                    )?
+                    let _ = dbg("child-wf: the parent completed WFT #1 with StartChildWorkflowExecution")
+
+                    // The child's own WFT and the parent's follow-up land in either order. The
+                    // parent's WFT #2 carries `ResolveChildWorkflowExecutionStart` (the child's
+                    // run id — the machine's `Start` command); the child's WFT #1 is its own
+                    // `InitializeWorkflow`.
+                    let parent_started = false
+                    let child_done = false
+                    let parent_done = false
+                    while !(parent_done) {
+                        let act2 = Worker.poll_workflow_activation(worker)?
+                        if act2.run_id == parent_run_id {
+                            if parent_started {
+                                // The parent's WFT #3: the child's completion resolves lang.
+                                assert act2.jobs.len() == 1u64
+                                if act2.jobs[0].variant is .Some(.ResolveChildWorkflowExecution(rce)) {
+                                    assert rce.seq == 1u32
+                                    if rce.result is .Some(res) {
+                                        if res.status is .Some(.Completed(success)) {
+                                            if success.result is .Some(p) {
+                                                let child_out: str = temporalio.common.from_json_payload<str>(p)?
+                                                assert child_out == "child done"
+                                                let _ = dbg("child-wf: the parent's WFT #3 delivered ResolveChildWorkflowExecution(Completed \"child done\")")
+                                            } else {
+                                                assert false
+                                            }
+                                        } else {
+                                            assert false
+                                        }
+                                    } else {
+                                        assert false
+                                    }
+                                    Worker.complete_workflow_activation(
+                                        worker,
+                                        live_wf_completion(parent_run_id.clone(), [live_complete_cmd("parent done")]),
+                                    )?
+                                    parent_done = true
+                                } else {
+                                    assert false
+                                }
+                            } else {
+                                // The parent's WFT #2: the child's start resolved.
+                                assert act2.jobs.len() == 1u64
+                                if act2.jobs[0].variant is .Some(.ResolveChildWorkflowExecutionStart(rcs)) {
+                                    if rcs.status is .Some(.Succeeded(success)) {
+                                        assert success.run_id != ""
+                                        child_run_id = success.run_id.clone()
+                                        let _ = dbg("child-wf: the parent's WFT #2 delivered ResolveChildWorkflowExecutionStart(run_id=${success.run_id})")
+                                    } else {
+                                        assert false
+                                    }
+                                    // The parent waits for the child's result — zero commands.
+                                    Worker.complete_workflow_activation(
+                                        worker,
+                                        live_wf_completion(parent_run_id.clone(), []),
+                                    )?
+                                    parent_started = true
+                                } else {
+                                    assert false
+                                }
+                            }
+                        } else {
+                            // The child's WFT #1 → `InitializeWorkflow`; lang completes the child.
+                            assert act2.jobs.len() == 1u64
+                            if act2.jobs[0].variant is .Some(.InitializeWorkflow(job)) {
+                                assert job.workflow_type == "ChildLive"
+                                let _ = dbg("child-wf: the child's WFT #1 delivered InitializeWorkflow; completing the child")
+                            } else {
+                                assert false
+                            }
+                            Worker.complete_workflow_activation(
+                                worker,
+                                live_wf_completion(act2.run_id.clone(), [live_complete_cmd("child done")]),
+                            )?
+                            child_done = true
+                        }
+                    }
+                    assert parent_started
+                    assert child_done
+                    let _ = dbg("child-wf: both runs finished; nothing retained")
+                    assert Workflows.retained_workflows() == 0u64
+
+                    // Clean shutdown: no more polling, every permit back.
+                    Worker.shutdown(worker)
+                    assert Shutdown.is_triggered()
+                    assert AllPermitsTracker.all_done(worker.tracker)
+                    assert SlotDealer.available(.Workflow) == 2u64
+                    assert SlotDealer.available(.Activity) == 2u64
+                    let _ = dbg("child-wf: shutdown complete; all slots returned")
+                }
+
+                // The results.
+                let parent_result = temporalio.client.WorkflowHandle.get_result(
+                    parent_handle,
+                    temporalio.client.WorkflowGetResultOptions.default(),
+                )?
+                let parent_out: str = temporalio.common.RawValue.to_json<str>(move parent_result)?
+                assert parent_out == "parent done"
+                let _ = dbg("child-wf: parent result = ${parent_out}")
+
+                // The parent's history: the child's start, the child's started event and the
+                // child's completion — all recorded in the PARENT's history.
+                let parent_events = temporalio.client.WorkflowHandle.fetch_history_for_run(
+                    parent_handle,
+                    parent_run_id,
+                    temporalio.client.WorkflowFetchHistoryOptions.default(),
+                )?
+                let _ = dbg("child-wf: parent history = ${live_event_summary(parent_events)}")
+                assert live_count(parent_events, .StartChildWorkflowExecutionInitiated) == 1u64
+                assert live_count(parent_events, .ChildWorkflowExecutionStarted) == 1u64
+                assert live_count(parent_events, .ChildWorkflowExecutionCompleted) == 1u64
+                assert live_has_event(parent_events, .WorkflowExecutionCompleted)
+
+                // The child's history — fetched by the raw RPC (the parent's handle carries the
+                // PARENT's workflow id, so `fetch_history_for_run` would look up the wrong run).
+                assert child_run_id != ""
+                let child_history_request = temporal.api.workflowservice.v1.GetWorkflowExecutionHistoryRequest {
+                    r#namespace: "default",
+                    execution: .Some(temporal.api.common.v1.WorkflowExecution {
+                        workflow_id: child_id.clone(),
+                        run_id: child_run_id.clone(),
+                    }),
+                }
+                let child_history: temporal.api.workflowservice.v1.GetWorkflowExecutionHistoryResponse =
+                    temporalio.client.Client.get_workflow_execution_history(
+                        client,
+                        child_history_request,
+                        temporalio.client.CallControls.normal(),
+                    )?
+                let child_events: std.Vec<temporal.api.history.v1.HistoryEvent> = match child_history.history {
+                    .Some(history) => history.events,
+                    .None => [],
+                }
+                let _ = dbg("child-wf: child history = ${live_event_summary(child_events)}")
+                assert live_count(child_events, .WorkflowExecutionStarted) == 1u64
+                assert live_has_event(child_events, .WorkflowExecutionCompleted)
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Leg 2 — the EXTERNAL SIGNAL against a CHILD: the parent signals the child it started, and the
+// child's history shows the signal received.
+//
+// Their oracle: `integ_tests/workflow_tests/signals.rs::sends_signal_to_other_wf` (a sender that
+// signals a receiver) + `core_tests/child_workflows.rs` (the child's start shape). The M5b-1
+// live leg already proved `SignalExternalWorkflowExecution` between two INDEPENDENT workflows;
+// this leg proves it against the CHILD the parent itself started — the child carries the
+// `ParentWorkflow` in its started event, so the signal lands on a run the parent owns.
+//
+// The dev server's transfer-task executor refuses a self-signal, so the target is the child's
+// own workflow id (a genuinely different id from the parent's).
+// ---------------------------------------------------------------------------------------------
+
+test "live: external signal to a child — the parent signals its child, the child's history shows it" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, tls.Disabled } {
+        if !live_enabled() {
+            std.test.skip("set TEMPORAL_LIVE=1 with `temporal server start-dev` running on 127.0.0.1:7233")
+        }
+
+        let options = temporalio.client.ConnectionOptions.new(live_address())
+        let options = temporalio.client.ConnectionOptions.set_client_name(move options, "temporal-blood-child-signal")
+        let options = temporalio.client.ConnectionOptions.with_compression(move options, .None)
+        let options = temporalio.client.ConnectionOptions.set_identity(move options, "blood-child-signal")
+        let pool_config: temporalio.client.Connection = temporalio.client.Connection.from_options(options.clone())
+
+        provide {
+            temporalio.client.ChannelPool.Live(pool_config),
+            temporalio.client.GrpcCaller.Network,
+            std.sys.Clock.Live,
+            std.sys.Random.Live,
+        } {
+            let conn: temporalio.client.Connection = temporalio.client.Connection.connect(move options)?
+            let client = temporalio.client.Client.new(
+                conn.clone(),
+                temporalio.client.ClientOptions.new("default"),
+            )
+            let task_queue: str = "child-signal-mq-${temporalio.client.new_uuid_v4()}"
+            let parent_id: str = "child-signal-parent-${temporalio.client.new_uuid_v4()}"
+            let parent_handle = temporalio.client.Client.start_workflow(
+                client.clone(),
+                temporalio.client.UntypedWorkflow.new("ChildSignalParentLive"),
+                temporalio.common.RawValue.from_json("Temporal"),
+                temporalio.client.WorkflowStartOptions.new(task_queue.clone(), parent_id.clone()),
+            )?
+            let parent_run_id: str = temporalio.client.WorkflowHandle.run_id(parent_handle) ?? ""
+            assert parent_run_id != ""
+            let _ = dbg("child-signal: started parent workflow_id=${parent_id} run_id=${parent_run_id}")
+
+            let worker_config = WorkerConfig.new("default", task_queue.clone())
+            let worker = Worker.new(worker_config, conn.clone())
+            let ns_info = Worker.validate(worker)?
+            let capabilities = NamespaceCapabilities.from_namespace_info(ns_info)
+            let poller_behavior = Worker.workflow_poller_behavior(worker)
+            let worker = Worker.with_capabilities(move worker, capabilities)
+            let instance_key: str = Worker.worker_instance_key(worker)
+            let wft_client = WorkerClient.new(conn.clone(), "default", instance_key.clone())
+            let act_client = WorkerClient.new(conn.clone(), "default", instance_key.clone())
+            let wf_client = WorkerClient.new(conn.clone(), "default", instance_key.clone())
+            let mgr_client = WorkerClient.new(conn.clone(), "default", instance_key.clone())
+
+            let counters = std.sync.Shared.new_mutex(dealer_counters(2u64, 2u64))
+            defer std.sync.Shared.release_mutex(move counters)
+            let scaler = std.sync.Shared.new_mutex(
+                new_poll_scaler_state(poller_behavior, capabilities.poller_autoscaling),
+            )
+            defer std.sync.Shared.release_mutex(move scaler)
+            let workflows = new_workflows_state("default", 100u64)
+            defer std.sync.Shared.release_mutex(move workflows)
+            let activities = new_activity_task_manager_state()
+            defer std.sync.Shared.release_mutex(move activities)
+            let act_stream = new_activity_task_poller()
+
+            let wft_ch = std.sync.Channel.unbounded<std.Result<PermittedWft, grpc.Status>>()
+            let wft_sink = std.sync.Channel.sink(wft_ch)
+            defer std.sync.Sink.release(move wft_sink)
+            let wft_buffer = std.sync.Shared.new_mutex(WftBufferState { channel: wft_ch })
+            defer live_free_wft_buffer(move wft_buffer)
+            let wft_started = new_started_cell()
+            let act_ch = std.sync.Channel.unbounded<std.Result<PermittedAct, grpc.Status>>()
+            let act_sink = std.sync.Channel.sink(act_ch)
+            defer std.sync.Sink.release(move act_sink)
+            let act_buffer = std.sync.Shared.new_mutex(ActBufferState { channel: act_ch })
+            defer live_free_act_buffer(move act_buffer)
+            let act_started = new_started_cell()
+
+            let child_id: str = "${parent_id}-child"
+            let child_run_id: str = ""
+
+            provide {
+                Shutdown.Source(new_shutdown_state(), new_shutdown_wake()),
+                SlotDealer.Fixed(counters.share()),
+                PollerCountObserver.None,
+                PollScaler.Fixed(scaler.share()),
+                WorkflowTaskPollSource.Network(wft_client, PollSourceConfig.new(task_queue.clone())),
+                WorkflowTaskPollBuffer.Live(wft_buffer.share(), wft_started),
+                ActivityTaskPollSource.Network(act_client, PollSourceConfig.new(task_queue.clone())),
+                ActivityTaskPollBuffer.Live(act_buffer.share(), act_started),
+                Workflows.Stub(workflows.share(), wf_client, capabilities),
+                ActivityTaskManager.Live(activities.share(), act_stream, mgr_client),
+            } {
+                scope {
+                    let pollers = fork { run_pollers(wft_sink, act_sink, capabilities.graceful_poll_shutdown) }
+                    defer live_stop_pollers(move pollers)
+
+                    // The parent's WFT #1 → `InitializeWorkflow`; lang starts the child.
+                    let activation = Worker.poll_workflow_activation(worker)?
+                    assert activation.run_id == parent_run_id
+                    assert activation.jobs.len() == 1u64
+                    if activation.jobs[0].variant is .Some(.InitializeWorkflow(job)) {
+                        assert job.workflow_type == "ChildSignalParentLive"
+                        let _ = dbg("child-signal: parent WFT #1 delivered InitializeWorkflow; lang starts the child")
+                    } else {
+                        assert false
+                    }
+                    let start_child = coresdk.workflow_commands.WorkflowCommand {
+                        variant: .Some(.StartChildWorkflowExecution(
+                            coresdk.workflow_commands.StartChildWorkflowExecution {
+                                seq: 1u32,
+                                r#namespace: "default",
+                                workflow_id: child_id.clone(),
+                                workflow_type: "ChildSignalLive",
+                                task_queue: task_queue.clone(),
+                                input: [temporalio.common.to_json_payload("Temporal")],
+                                cancellation_type: coresdk.child_workflow.ChildWorkflowCancellationType.WaitCancellationRequested,
+                                ..coresdk.workflow_commands.StartChildWorkflowExecution {}
+                            },
+                        )),
+                    }
+                    Worker.complete_workflow_activation(
+                        worker,
+                        live_wf_completion(parent_run_id.clone(), [start_child]),
+                    )?
+
+                    // ---- PHASE A: the child is up and waiting. The child's WFT #1 must be
+                    // completed BEFORE the parent issues the external signal: the server
+                    // schedules a NEW workflow task for the child when the external signal
+                    // lands, and a completion for the child's still-pending WFT #1 is then
+                    // rejected as stale ("Workflow task not found") — the server's ordering
+                    // between the child's WFT completion and the parent's transfer task is a
+                    // race. The parent's WFT #2 (the child's start resolution) therefore
+                    // completes with ZERO commands, and the external signal is issued on the
+                    // parent's NEXT workflow task — one the test triggers with a client signal
+                    // after the child is ready.
+                    let child_ready = false
+                    let parent_started = false
+                    while !(child_ready && parent_started) {
+                        let act2 = Worker.poll_workflow_activation(worker)?
+                        if act2.run_id == parent_run_id {
+                            assert act2.jobs.len() == 1u64
+                            if act2.jobs[0].variant is .Some(.ResolveChildWorkflowExecutionStart(rcs)) {
+                                if rcs.status is .Some(.Succeeded(success)) {
+                                    assert success.run_id != ""
+                                    child_run_id = success.run_id.clone()
+                                    let _ = dbg("child-signal: parent WFT #2 delivered ResolveChildWorkflowExecutionStart(run_id=${success.run_id}); the parent waits")
+                                } else {
+                                    assert false
+                                }
+                                Worker.complete_workflow_activation(
+                                    worker,
+                                    live_wf_completion(parent_run_id.clone(), []),
+                                )?
+                                parent_started = true
+                            } else {
+                                assert false
+                            }
+                        } else {
+                            // The child's WFT #1 → `InitializeWorkflow`; the child WAITS (zero
+                            // commands), so it stays open for the signal.
+                            assert act2.jobs.len() == 1u64
+                            if act2.jobs[0].variant is .Some(.InitializeWorkflow(job)) {
+                                assert job.workflow_type == "ChildSignalLive"
+                                let _ = dbg("child-signal: the child's WFT #1 delivered InitializeWorkflow; the child waits")
+                            } else {
+                                assert false
+                            }
+                            Worker.complete_workflow_activation(
+                                worker,
+                                live_wf_completion(act2.run_id.clone(), []),
+                            )?
+                            child_ready = true
+                        }
+                    }
+
+                    // ---- PHASE B: the test triggers the parent's next workflow task with a
+                    // client signal, so the external signal is issued only after the child's
+                    // WFT #1 is safely completed.
+                    temporalio.client.WorkflowHandle.signal(
+                        parent_handle,
+                        temporalio.client.UntypedSignal.new("go"),
+                        temporalio.common.RawValue.from_json("go"),
+                        temporalio.client.WorkflowSignalOptions.default(),
+                    )?
+                    let _ = dbg("child-signal: the test signalled the parent to issue the external signal")
+
+                    // The parent's WFT #3 carries the `SignalWorkflow("go")` job; lang issues
+                    // the external signal at the child.
+                    let signal_sent = false
+                    let child_acknowledged = false
+
+                    // ---- PHASE B1: the parent's WFT #3 (the external signal) and the child's
+                    // WFT #2 (the signal arrived). The child's WFT #2 completes with ZERO
+                    // commands — the child acknowledges the signal but does NOT complete yet.
+                    // That keeps the child's completion (which adds an event to the PARENT's
+                    // history) out of the way until the parent's next workflow task has been
+                    // completed (see PHASE B2).
+                    while !(signal_sent && child_acknowledged) {
+                        let act3 = Worker.poll_workflow_activation(worker)?
+                        if act3.run_id == parent_run_id {
+                            assert act3.jobs.len() == 1u64
+                            if act3.jobs[0].variant is .Some(.SignalWorkflow(go_sig)) {
+                                assert go_sig.signal_name == "go"
+                                let _ = dbg("child-signal: parent WFT #3 delivered SignalWorkflow(go); signalling the child")
+                            } else {
+                                assert false
+                            }
+                            let signal_cmd = coresdk.workflow_commands.WorkflowCommand {
+                                variant: .Some(.SignalExternalWorkflowExecution(
+                                    coresdk.workflow_commands.SignalExternalWorkflowExecution {
+                                        seq: 1u32,
+                                        target: .Some(.WorkflowExecution(coresdk.common.NamespacedWorkflowExecution {
+                                            r#namespace: "default",
+                                            workflow_id: child_id.clone(),
+                                            run_id: child_run_id.clone(),
+                                        })),
+                                        signal_name: "signame",
+                                        args: [temporalio.common.to_json_payload("hi!")],
+                                    },
+                                )),
+                            }
+                            Worker.complete_workflow_activation(
+                                worker,
+                                live_wf_completion(parent_run_id.clone(), [signal_cmd]),
+                            )?
+                            signal_sent = true
+                        } else {
+                            // The child's WFT #2: the signal arrived.
+                            assert act3.jobs.len() == 1u64
+                            if act3.jobs[0].variant is .Some(.SignalWorkflow(signal)) {
+                                assert signal.signal_name == "signame"
+                                assert signal.input.len() == 1u64
+                                let payload = temporalio.common.from_json_payload<str>(signal.input[0])?
+                                assert payload == "hi!"
+                                let _ = dbg("child-signal: the child's WFT #2 delivered SignalWorkflow(signame, \"hi!\"); the child acknowledges it")
+                                Worker.complete_workflow_activation(
+                                    worker,
+                                    live_wf_completion(act3.run_id.clone(), []),
+                                )?
+                                child_acknowledged = true
+                            } else {
+                                assert false
+                            }
+                        }
+                    }
+
+                    // ---- PHASE B2 + C: the parent's remaining workflow tasks and the child's
+                    // completion.
+                    //
+                    // The test signals the parent AGAIN. The RPC returns only after the server
+                    // persisted the parent's WFT #3 completion (with the external signal's
+                    // events), so the parent's next workflow task carries
+                    // `SignalExternalWorkflowExecutionInitiated` in its history — the
+                    // signal-external machine's command is POPPED there and is NOT re-sent.
+                    // Without this, the parent's next workflow task could be scheduled by the
+                    // CHILD's completion instead (its history would then lack the signal's
+                    // events) and the command would be sent twice.
+                    temporalio.client.WorkflowHandle.signal(
+                        parent_handle,
+                        temporalio.client.UntypedSignal.new("go2"),
+                        temporalio.common.RawValue.from_json("go2"),
+                        temporalio.client.WorkflowSignalOptions.default(),
+                    )?
+                    let _ = dbg("child-signal: the test signalled the parent a second time")
+
+                    // The test tells the CHILD to finish. The child's completion adds
+                    // `ChildWorkflowExecutionCompleted` to the PARENT's history, and the server
+                    // schedules the parent's next workflow task — which carries the
+                    // `ResolveChildWorkflowExecution` job. THAT completion closes the parent,
+                    // with the child's terminal event already in the parent's history (the
+                    // server refuses a `CompleteWorkflowExecution` while the workflow still has
+                    // a running child — the child's completion adds an event to the parent's
+                    // history that this workflow task has not seen, and the server answers
+                    // `UnhandledCommand`).
+                    let child_handle = temporalio.client.WorkflowHandle.new(
+                        client.clone(),
+                        temporalio.client.WorkflowExecutionInfo.new(
+                            "default",
+                            child_id.clone(),
+                            .Some(child_run_id.clone()),
+                            .Some(child_run_id.clone()),
+                        ),
+                    )
+                    temporalio.client.WorkflowHandle.signal(
+                        child_handle,
+                        temporalio.client.UntypedSignal.new("bye"),
+                        temporalio.common.RawValue.from_json("bye"),
+                        temporalio.client.WorkflowSignalOptions.default(),
+                    )?
+                    let _ = dbg("child-signal: the test told the child to finish")
+
+                    // The parent's remaining workflow tasks (the second client's signal, the
+                    // signal-external machine's `Signaled` leg and the child's result) and the
+                    // child's last workflow task land in either order. The parent's
+                    // `ResolveChildWorkflowExecution` is the last one.
+                    let signal_resolved = false
+                    let child_done = false
+                    let child_resolved = false
+                    while !(child_resolved) {
+                        let act5 = Worker.poll_workflow_activation(worker)?
+                        if act5.run_id == parent_run_id {
+                            let found_child_resolve = false
+                            let found_signal_resolve = false
+                            let ji: u64 = 0
+                            while ji < act5.jobs.len() {
+                                if act5.jobs[ji].variant is .Some(.ResolveChildWorkflowExecution(rce)) {
+                                    assert rce.seq == 1u32
+                                    if rce.result is .Some(res) {
+                                        if res.status is .Some(.Completed(success)) {
+                                            if success.result is .Some(p) {
+                                                let child_out: str = temporalio.common.from_json_payload<str>(p)?
+                                                assert child_out == "child done"
+                                            } else {
+                                                assert false
+                                            }
+                                        } else {
+                                            assert false
+                                        }
+                                    } else {
+                                        assert false
+                                    }
+                                    found_child_resolve = true
+                                }
+                                if act5.jobs[ji].variant is .Some(.ResolveSignalExternalWorkflow(rse)) {
+                                    // The signal-external machine's `Signaled` leg — no failure.
+                                    assert rse.seq == 1u32
+                                    assert rse.failure is .None
+                                    found_signal_resolve = true
+                                }
+                                ji += 1
+                            }
+                            if found_child_resolve {
+                                let _ = dbg("child-signal: the parent's workflow task delivered ResolveChildWorkflowExecution(Completed \"child done\"); completing the parent")
+                                Worker.complete_workflow_activation(
+                                    worker,
+                                    live_wf_completion(parent_run_id.clone(), [live_complete_cmd("parent done")]),
+                                )?
+                                child_resolved = true
+                            } else {
+                                // The parent's intermediate workflow task (the client's second
+                                // signal and/or the signal-external machine's `Signaled` leg) —
+                                // the parent awaits the child's result, so zero commands.
+                                let _ = dbg("child-signal: the parent's intermediate workflow task (signal_resolve=${found_signal_resolve}); the parent awaits the child's result")
+                                Worker.complete_workflow_activation(
+                                    worker,
+                                    live_wf_completion(parent_run_id.clone(), []),
+                                )?
+                                if found_signal_resolve { signal_resolved = true }
+                            }
+                        } else {
+                            // The child's last workflow task: the "bye" signal — the child
+                            // completes.
+                            assert act5.jobs.len() == 1u64
+                            if act5.jobs[0].variant is .Some(.SignalWorkflow(bye_sig)) {
+                                assert bye_sig.signal_name == "bye"
+                                let _ = dbg("child-signal: the child's workflow task delivered SignalWorkflow(bye); completing the child")
+                            } else {
+                                assert false
+                            }
+                            Worker.complete_workflow_activation(
+                                worker,
+                                live_wf_completion(act5.run_id.clone(), [live_complete_cmd("child done")]),
+                            )?
+                            child_done = true
+                        }
+                    }
+                    assert child_ready
+                    assert parent_started
+                    assert signal_sent
+                    assert signal_resolved
+                    assert child_done
+                    let _ = dbg("child-signal: both runs finished; nothing retained")
+                    assert Workflows.retained_workflows() == 0u64
+
+                    Worker.shutdown(worker)
+                    assert Shutdown.is_triggered()
+                    assert AllPermitsTracker.all_done(worker.tracker)
+                    assert SlotDealer.available(.Workflow) == 2u64
+                    assert SlotDealer.available(.Activity) == 2u64
+                    let _ = dbg("child-signal: shutdown complete; all slots returned")
+                }
+
+                let parent_result = temporalio.client.WorkflowHandle.get_result(
+                    parent_handle,
+                    temporalio.client.WorkflowGetResultOptions.default(),
+                )?
+                let parent_out: str = temporalio.common.RawValue.to_json<str>(move parent_result)?
+                assert parent_out == "parent done"
+                let _ = dbg("child-signal: parent result = ${parent_out}")
+
+                // The parent's history: the external signal was initiated and acknowledged.
+                let parent_events = temporalio.client.WorkflowHandle.fetch_history_for_run(
+                    parent_handle,
+                    parent_run_id,
+                    temporalio.client.WorkflowFetchHistoryOptions.default(),
+                )?
+                let _ = dbg("child-signal: parent history = ${live_event_summary(parent_events)}")
+                assert live_count(parent_events, .SignalExternalWorkflowExecutionInitiated) == 1u64
+                assert live_count(parent_events, .ExternalWorkflowExecutionSignaled) == 1u64
+                assert live_count(parent_events, .SignalExternalWorkflowExecutionFailed) == 0u64
+                assert live_has_event(parent_events, .WorkflowExecutionCompleted)
+
+                // The CHILD's history: the signal was RECEIVED — the proof of the leg. TWO
+                // signals: the parent's external "signame" and the test's "bye".
+                assert child_run_id != ""
+                let child_history_request = temporal.api.workflowservice.v1.GetWorkflowExecutionHistoryRequest {
+                    r#namespace: "default",
+                    execution: .Some(temporal.api.common.v1.WorkflowExecution {
+                        workflow_id: child_id.clone(),
+                        run_id: child_run_id.clone(),
+                    }),
+                }
+                let child_history: temporal.api.workflowservice.v1.GetWorkflowExecutionHistoryResponse =
+                    temporalio.client.Client.get_workflow_execution_history(
+                        client,
+                        child_history_request,
+                        temporalio.client.CallControls.normal(),
+                    )?
+                let child_events: std.Vec<temporal.api.history.v1.HistoryEvent> = match child_history.history {
+                    .Some(history) => history.events,
+                    .None => [],
+                }
+                let _ = dbg("child-signal: child history = ${live_event_summary(child_events)}")
+                assert live_count(child_events, .WorkflowExecutionSignaled) == 2u64
+                assert live_has_event(child_events, .WorkflowExecutionCompleted)
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Leg 3 — the EXTERNAL CANCEL against a CHILD: the parent cancels the child it started, and the
+// child's history shows the cancellation.
+//
+// Their oracle: `integ_tests/workflow_tests/cancel_external.rs::sends_cancel_to_other_wf` (a
+// sender that cancels a receiver) + `core_tests/cancel_external.rs` (the machine's command /
+// resolution shapes). The M5b-1 live leg proved `RequestCancelExternalWorkflowExecution`
+// between two INDEPENDENT workflows; this leg proves it against the CHILD the parent started.
+//
+// The cancel is a REQUEST: the server records `WorkflowExecutionCancelRequested` in the child's
+// history, and the child's own WFT carries the `CancelWorkflow` job — the child then resolves
+// the cancellation itself (its lang completes it), which is what makes the child's history
+// show the cancellation end to end.
+// ---------------------------------------------------------------------------------------------
+
+test "live: external cancel of a child — the parent cancels its child, the child's history shows the cancellation" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, tls.Disabled } {
+        if !live_enabled() {
+            std.test.skip("set TEMPORAL_LIVE=1 with `temporal server start-dev` running on 127.0.0.1:7233")
+        }
+
+        let options = temporalio.client.ConnectionOptions.new(live_address())
+        let options = temporalio.client.ConnectionOptions.set_client_name(move options, "temporal-blood-child-cancel")
+        let options = temporalio.client.ConnectionOptions.with_compression(move options, .None)
+        let options = temporalio.client.ConnectionOptions.set_identity(move options, "blood-child-cancel")
+        let pool_config: temporalio.client.Connection = temporalio.client.Connection.from_options(options.clone())
+
+        provide {
+            temporalio.client.ChannelPool.Live(pool_config),
+            temporalio.client.GrpcCaller.Network,
+            std.sys.Clock.Live,
+            std.sys.Random.Live,
+        } {
+            let conn: temporalio.client.Connection = temporalio.client.Connection.connect(move options)?
+            let client = temporalio.client.Client.new(
+                conn.clone(),
+                temporalio.client.ClientOptions.new("default"),
+            )
+            let task_queue: str = "child-cancel-mq-${temporalio.client.new_uuid_v4()}"
+            let parent_id: str = "child-cancel-parent-${temporalio.client.new_uuid_v4()}"
+            let parent_handle = temporalio.client.Client.start_workflow(
+                client.clone(),
+                temporalio.client.UntypedWorkflow.new("ChildCancelParentLive"),
+                temporalio.common.RawValue.from_json("Temporal"),
+                temporalio.client.WorkflowStartOptions.new(task_queue.clone(), parent_id.clone()),
+            )?
+            let parent_run_id: str = temporalio.client.WorkflowHandle.run_id(parent_handle) ?? ""
+            assert parent_run_id != ""
+            let _ = dbg("child-cancel: started parent workflow_id=${parent_id} run_id=${parent_run_id}")
+
+            let worker_config = WorkerConfig.new("default", task_queue.clone())
+            let worker = Worker.new(worker_config, conn.clone())
+            let ns_info = Worker.validate(worker)?
+            let capabilities = NamespaceCapabilities.from_namespace_info(ns_info)
+            let poller_behavior = Worker.workflow_poller_behavior(worker)
+            let worker = Worker.with_capabilities(move worker, capabilities)
+            let instance_key: str = Worker.worker_instance_key(worker)
+            let wft_client = WorkerClient.new(conn.clone(), "default", instance_key.clone())
+            let act_client = WorkerClient.new(conn.clone(), "default", instance_key.clone())
+            let wf_client = WorkerClient.new(conn.clone(), "default", instance_key.clone())
+            let mgr_client = WorkerClient.new(conn.clone(), "default", instance_key.clone())
+
+            let counters = std.sync.Shared.new_mutex(dealer_counters(2u64, 2u64))
+            defer std.sync.Shared.release_mutex(move counters)
+            let scaler = std.sync.Shared.new_mutex(
+                new_poll_scaler_state(poller_behavior, capabilities.poller_autoscaling),
+            )
+            defer std.sync.Shared.release_mutex(move scaler)
+            let workflows = new_workflows_state("default", 100u64)
+            defer std.sync.Shared.release_mutex(move workflows)
+            let activities = new_activity_task_manager_state()
+            defer std.sync.Shared.release_mutex(move activities)
+            let act_stream = new_activity_task_poller()
+
+            let wft_ch = std.sync.Channel.unbounded<std.Result<PermittedWft, grpc.Status>>()
+            let wft_sink = std.sync.Channel.sink(wft_ch)
+            defer std.sync.Sink.release(move wft_sink)
+            let wft_buffer = std.sync.Shared.new_mutex(WftBufferState { channel: wft_ch })
+            defer live_free_wft_buffer(move wft_buffer)
+            let wft_started = new_started_cell()
+            let act_ch = std.sync.Channel.unbounded<std.Result<PermittedAct, grpc.Status>>()
+            let act_sink = std.sync.Channel.sink(act_ch)
+            defer std.sync.Sink.release(move act_sink)
+            let act_buffer = std.sync.Shared.new_mutex(ActBufferState { channel: act_ch })
+            defer live_free_act_buffer(move act_buffer)
+            let act_started = new_started_cell()
+
+            let child_id: str = "${parent_id}-child"
+            let child_run_id: str = ""
+
+            provide {
+                Shutdown.Source(new_shutdown_state(), new_shutdown_wake()),
+                SlotDealer.Fixed(counters.share()),
+                PollerCountObserver.None,
+                PollScaler.Fixed(scaler.share()),
+                WorkflowTaskPollSource.Network(wft_client, PollSourceConfig.new(task_queue.clone())),
+                WorkflowTaskPollBuffer.Live(wft_buffer.share(), wft_started),
+                ActivityTaskPollSource.Network(act_client, PollSourceConfig.new(task_queue.clone())),
+                ActivityTaskPollBuffer.Live(act_buffer.share(), act_started),
+                Workflows.Stub(workflows.share(), wf_client, capabilities),
+                ActivityTaskManager.Live(activities.share(), act_stream, mgr_client),
+            } {
+                scope {
+                    let pollers = fork { run_pollers(wft_sink, act_sink, capabilities.graceful_poll_shutdown) }
+                    defer live_stop_pollers(move pollers)
+
+                    // The parent's WFT #1 → `InitializeWorkflow`; lang starts the child.
+                    let activation = Worker.poll_workflow_activation(worker)?
+                    assert activation.run_id == parent_run_id
+                    assert activation.jobs.len() == 1u64
+                    if activation.jobs[0].variant is .Some(.InitializeWorkflow(job)) {
+                        assert job.workflow_type == "ChildCancelParentLive"
+                        let _ = dbg("child-cancel: parent WFT #1 delivered InitializeWorkflow; lang starts the child")
+                    } else {
+                        assert false
+                    }
+                    let start_child = coresdk.workflow_commands.WorkflowCommand {
+                        variant: .Some(.StartChildWorkflowExecution(
+                            coresdk.workflow_commands.StartChildWorkflowExecution {
+                                seq: 1u32,
+                                r#namespace: "default",
+                                workflow_id: child_id.clone(),
+                                workflow_type: "ChildCancelLive",
+                                task_queue: task_queue.clone(),
+                                input: [temporalio.common.to_json_payload("Temporal")],
+                                cancellation_type: coresdk.child_workflow.ChildWorkflowCancellationType.WaitCancellationRequested,
+                                ..coresdk.workflow_commands.StartChildWorkflowExecution {}
+                            },
+                        )),
+                    }
+                    Worker.complete_workflow_activation(
+                        worker,
+                        live_wf_completion(parent_run_id.clone(), [start_child]),
+                    )?
+
+                    // ---- PHASE A: the child is up and waiting. The child's WFT #1 must be
+                    // completed BEFORE the parent requests the cancellation: the server
+                    // schedules a NEW workflow task for the child when the cancellation lands,
+                    // and a completion for the child's still-pending WFT #1 is then stale
+                    // ("Workflow task not found") — the server's ordering between the child's
+                    // WFT completion and the parent's transfer task is a race. The parent's
+                    // WFT #2 (the child's start resolution) therefore completes with ZERO
+                    // commands, and the cancellation rides the parent's NEXT workflow task —
+                    // one the test triggers with a client signal after the child is ready.
+                    let child_ready = false
+                    let parent_started = false
+                    while !(child_ready && parent_started) {
+                        let act2 = Worker.poll_workflow_activation(worker)?
+                        if act2.run_id == parent_run_id {
+                            assert act2.jobs.len() == 1u64
+                            if act2.jobs[0].variant is .Some(.ResolveChildWorkflowExecutionStart(rcs)) {
+                                if rcs.status is .Some(.Succeeded(success)) {
+                                    assert success.run_id != ""
+                                    child_run_id = success.run_id.clone()
+                                    let _ = dbg("child-cancel: parent WFT #2 delivered ResolveChildWorkflowExecutionStart(run_id=${success.run_id}); the parent waits")
+                                } else {
+                                    assert false
+                                }
+                                Worker.complete_workflow_activation(
+                                    worker,
+                                    live_wf_completion(parent_run_id.clone(), []),
+                                )?
+                                parent_started = true
+                            } else {
+                                assert false
+                            }
+                        } else {
+                            // The child's WFT #1 → `InitializeWorkflow`; the child WAITS (zero
+                            // commands), so it stays open for the cancellation.
+                            assert act2.jobs.len() == 1u64
+                            if act2.jobs[0].variant is .Some(.InitializeWorkflow(job)) {
+                                assert job.workflow_type == "ChildCancelLive"
+                                let _ = dbg("child-cancel: the child's WFT #1 delivered InitializeWorkflow; the child waits")
+                            } else {
+                                assert false
+                            }
+                            Worker.complete_workflow_activation(
+                                worker,
+                                live_wf_completion(act2.run_id.clone(), []),
+                            )?
+                            child_ready = true
+                        }
+                    }
+
+                    // ---- PHASE B: the test triggers the parent's next workflow task with a
+                    // client signal, so the cancellation is issued only after the child's
+                    // WFT #1 is safely completed.
+                    temporalio.client.WorkflowHandle.signal(
+                        parent_handle,
+                        temporalio.client.UntypedSignal.new("go"),
+                        temporalio.common.RawValue.from_json("go"),
+                        temporalio.client.WorkflowSignalOptions.default(),
+                    )?
+                    let _ = dbg("child-cancel: the test signalled the parent to request the cancellation")
+
+                    // ---- PHASE B1: the parent's WFT #3 (the cancellation request) and the
+                    // child's WFT #2 (the cancellation landed). The child's WFT #2 completes
+                    // with ZERO commands — the child acknowledges the cancellation but does NOT
+                    // complete yet. That keeps the child's completion (which adds an event to
+                    // the PARENT's history) out of the way until the parent's next workflow
+                    // task has been completed (see PHASE B2).
+                    let cancel_sent = false
+                    let child_cancelled = false
+                    let cancel_resolved = false
+                    let child_resolved = false
+                    while !(cancel_sent && child_cancelled) {
+                        let act3 = Worker.poll_workflow_activation(worker)?
+                        if act3.run_id == parent_run_id {
+                            // The parent's WFT #3: the client's "go" signal — lang now requests
+                            // the child's cancellation.
+                            assert act3.jobs.len() == 1u64
+                            if act3.jobs[0].variant is .Some(.SignalWorkflow(go_sig)) {
+                                assert go_sig.signal_name == "go"
+                                let _ = dbg("child-cancel: parent WFT #3 delivered SignalWorkflow(go); cancelling the child")
+                            } else {
+                                assert false
+                            }
+                            let cancel_cmd = coresdk.workflow_commands.WorkflowCommand {
+                                variant: .Some(.RequestCancelExternalWorkflowExecution(
+                                    coresdk.workflow_commands.RequestCancelExternalWorkflowExecution {
+                                        seq: 1u32,
+                                        workflow_execution: .Some(coresdk.common.NamespacedWorkflowExecution {
+                                            r#namespace: "default",
+                                            workflow_id: child_id.clone(),
+                                            run_id: child_run_id.clone(),
+                                        }),
+                                        reason: "cancel-reason",
+                                    },
+                                )),
+                            }
+                            Worker.complete_workflow_activation(
+                                worker,
+                                live_wf_completion(parent_run_id.clone(), [cancel_cmd]),
+                            )?
+                            cancel_sent = true
+                        } else {
+                            // The child's WFT #2: the cancellation landed.
+                            assert act3.jobs.len() == 1u64
+                            if act3.jobs[0].variant is .Some(.CancelWorkflow(cw)) {
+                                // The reason the orchestrator composes for the cancel-external
+                                // machine.
+                                let expected =
+                                    "Cancel requested by workflow with run id ${parent_run_id} with reason: cancel-reason"
+                                assert cw.reason == expected
+                                let _ = dbg("child-cancel: the child's WFT #2 delivered CancelWorkflow(reason=${cw.reason}); the child acknowledges it")
+                                Worker.complete_workflow_activation(
+                                    worker,
+                                    live_wf_completion(act3.run_id.clone(), []),
+                                )?
+                                child_cancelled = true
+                            } else {
+                                assert false
+                            }
+                        }
+                    }
+
+                    // ---- PHASE B2 + C: the parent's remaining workflow tasks and the child's
+                    // completion.
+                    //
+                    // The test signals the parent AGAIN. The RPC returns only after the server
+                    // persisted the parent's WFT #3 completion (with the cancellation's
+                    // events), so the parent's next workflow task carries
+                    // `RequestCancelExternalWorkflowExecutionInitiated` in its history — the
+                    // cancel-external machine's command is POPPED there and is NOT re-sent.
+                    // Without this, the parent's next workflow task could be scheduled by the
+                    // CHILD's completion instead (its history would then lack the
+                    // cancellation's events) and the command would be sent twice.
+                    temporalio.client.WorkflowHandle.signal(
+                        parent_handle,
+                        temporalio.client.UntypedSignal.new("go2"),
+                        temporalio.common.RawValue.from_json("go2"),
+                        temporalio.client.WorkflowSignalOptions.default(),
+                    )?
+                    let _ = dbg("child-cancel: the test signalled the parent a second time")
+
+                    // The test tells the CHILD to finish. The child's completion adds
+                    // `ChildWorkflowExecutionCompleted` to the PARENT's history, and the server
+                    // schedules the parent's next workflow task — which carries the
+                    // `ResolveChildWorkflowExecution` job. THAT completion closes the parent,
+                    // with the child's terminal event already in the parent's history (the
+                    // server refuses a `CompleteWorkflowExecution` while the workflow still has
+                    // a running child — the child's completion adds an event to the parent's
+                    // history that this workflow task has not seen, and the server answers
+                    // `UnhandledCommand`).
+                    let child_handle = temporalio.client.WorkflowHandle.new(
+                        client.clone(),
+                        temporalio.client.WorkflowExecutionInfo.new(
+                            "default",
+                            child_id.clone(),
+                            .Some(child_run_id.clone()),
+                            .Some(child_run_id.clone()),
+                        ),
+                    )
+                    temporalio.client.WorkflowHandle.signal(
+                        child_handle,
+                        temporalio.client.UntypedSignal.new("bye"),
+                        temporalio.common.RawValue.from_json("bye"),
+                        temporalio.client.WorkflowSignalOptions.default(),
+                    )?
+                    let _ = dbg("child-cancel: the test told the child to finish")
+
+                    // The parent's remaining workflow tasks (the second client's signal, the
+                    // cancel-external machine's `CancelRequested` leg and the child's result)
+                    // and the child's last workflow task land in either order. The parent's
+                    // `ResolveChildWorkflowExecution` is the last one.
+                    while !(child_resolved) {
+                        let act4 = Worker.poll_workflow_activation(worker)?
+                        if act4.run_id == parent_run_id {
+                            let found_child_resolve = false
+                            let found_cancel_resolve = false
+                            let ji: u64 = 0
+                            while ji < act4.jobs.len() {
+                                if act4.jobs[ji].variant is .Some(.ResolveChildWorkflowExecution(rce)) {
+                                    assert rce.seq == 1u32
+                                    if rce.result is .Some(res) {
+                                        // The child resolved the cancellation ITSELF: its lang
+                                        // completed the workflow with a result, so the child
+                                        // machine's `ChildWorkflowExecutionCompleted` leg
+                                        // resolves lang with `Completed` — the cancellation was
+                                        // only a REQUEST (the server closed the child as
+                                        // COMPLETED, not CANCELLED).
+                                        if res.status is .Some(.Completed(success)) {
+                                            if success.result is .Some(p) {
+                                                let child_out: str = temporalio.common.from_json_payload<str>(p)?
+                                                assert child_out == "child cancelled"
+                                            } else {
+                                                assert false
+                                            }
+                                        } else {
+                                            assert false
+                                        }
+                                    } else {
+                                        assert false
+                                    }
+                                    found_child_resolve = true
+                                }
+                                if act4.jobs[ji].variant is .Some(.ResolveRequestCancelExternalWorkflow(rce)) {
+                                    // The cancel-external machine's `CancelRequested` leg — no
+                                    // failure.
+                                    assert rce.seq == 1u32
+                                    assert rce.failure is .None
+                                    found_cancel_resolve = true
+                                }
+                                ji += 1
+                            }
+                            if found_child_resolve {
+                                let _ = dbg("child-cancel: the parent's workflow task delivered ResolveChildWorkflowExecution(Completed \"child cancelled\"); completing the parent")
+                                Worker.complete_workflow_activation(
+                                    worker,
+                                    live_wf_completion(parent_run_id.clone(), [live_complete_cmd("parent done")]),
+                                )?
+                                child_resolved = true
+                            } else {
+                                // The parent's intermediate workflow task (the client's second
+                                // signal and/or the cancel-external machine's `CancelRequested`
+                                // leg) — the parent awaits the child's result, so zero commands.
+                                let _ = dbg("child-cancel: the parent's intermediate workflow task (cancel_resolve=${found_cancel_resolve}); the parent awaits the child's result")
+                                Worker.complete_workflow_activation(
+                                    worker,
+                                    live_wf_completion(parent_run_id.clone(), []),
+                                )?
+                                if found_cancel_resolve { cancel_resolved = true }
+                            }
+                        } else {
+                            // The child's last workflow task: the "bye" signal — the child
+                            // completes.
+                            assert act4.jobs.len() == 1u64
+                            if act4.jobs[0].variant is .Some(.SignalWorkflow(bye_sig)) {
+                                assert bye_sig.signal_name == "bye"
+                                let _ = dbg("child-cancel: the child's workflow task delivered SignalWorkflow(bye); completing the child")
+                            } else {
+                                assert false
+                            }
+                            Worker.complete_workflow_activation(
+                                worker,
+                                live_wf_completion(act4.run_id.clone(), [live_complete_cmd("child cancelled")]),
+                            )?
+                        }
+                    }
+                    assert child_ready
+                    assert parent_started
+                    assert cancel_sent
+                    assert child_cancelled
+                    assert cancel_resolved
+                    let _ = dbg("child-cancel: both runs finished; nothing retained")
+                    assert Workflows.retained_workflows() == 0u64
+
+                    Worker.shutdown(worker)
+                    assert Shutdown.is_triggered()
+                    assert AllPermitsTracker.all_done(worker.tracker)
+                    assert SlotDealer.available(.Workflow) == 2u64
+                    assert SlotDealer.available(.Activity) == 2u64
+                    let _ = dbg("child-cancel: shutdown complete; all slots returned")
+                }
+
+                let parent_result = temporalio.client.WorkflowHandle.get_result(
+                    parent_handle,
+                    temporalio.client.WorkflowGetResultOptions.default(),
+                )?
+                let parent_out: str = temporalio.common.RawValue.to_json<str>(move parent_result)?
+                assert parent_out == "parent done"
+                let _ = dbg("child-cancel: parent result = ${parent_out}")
+
+                // The parent's history: the cancel request was initiated and acknowledged.
+                let parent_events = temporalio.client.WorkflowHandle.fetch_history_for_run(
+                    parent_handle,
+                    parent_run_id,
+                    temporalio.client.WorkflowFetchHistoryOptions.default(),
+                )?
+                let _ = dbg("child-cancel: parent history = ${live_event_summary(parent_events)}")
+                assert live_count(parent_events, .RequestCancelExternalWorkflowExecutionInitiated) == 1u64
+                assert live_count(parent_events, .ExternalWorkflowExecutionCancelRequested) == 1u64
+                assert live_count(parent_events, .RequestCancelExternalWorkflowExecutionFailed) == 0u64
+                assert live_has_event(parent_events, .WorkflowExecutionCompleted)
+
+                // The CHILD's history: the cancellation was REQUESTED and the child resolved it.
+                assert child_run_id != ""
+                let child_history_request = temporal.api.workflowservice.v1.GetWorkflowExecutionHistoryRequest {
+                    r#namespace: "default",
+                    execution: .Some(temporal.api.common.v1.WorkflowExecution {
+                        workflow_id: child_id.clone(),
+                        run_id: child_run_id.clone(),
+                    }),
+                }
+                let child_history: temporal.api.workflowservice.v1.GetWorkflowExecutionHistoryResponse =
+                    temporalio.client.Client.get_workflow_execution_history(
+                        client,
+                        child_history_request,
+                        temporalio.client.CallControls.normal(),
+                    )?
+                let child_events: std.Vec<temporal.api.history.v1.HistoryEvent> = match child_history.history {
+                    .Some(history) => history.events,
+                    .None => [],
+                }
+                let _ = dbg("child-cancel: child history = ${live_event_summary(child_events)}")
+                assert live_count(child_events, .WorkflowExecutionCancelRequested) == 1u64
+                assert live_has_event(child_events, .WorkflowExecutionCompleted)
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Leg 4 — the TIMER-heavy multi-WFT flow: start → timer → fire → timer → fire → complete.
+//
+// Their oracle: `integ_tests/workflow_tests/timers.rs` (a workflow that waits on timers) +
+// `core_tests/workflow_tasks.rs` (the timer machine's `StartTimer` / `FireTimer` legs). The
+// M5b-1 live leg proved ONE timer (the timer-driven cancel); this leg proves a CHAIN of timers
+// across three workflow tasks, which is what makes the history grow between the tasks — the
+// incremental history application the sticky/run-cache path depends on.
+//
+// The shape: WFT #1 issues `StartTimer` (1s); the server records `TimerStarted` and fires it —
+// WFT #2 carries the `FireTimer` job and lang issues a SECOND `StartTimer`; WFT #3 carries the
+// second `FireTimer` job and lang completes the workflow. Every workflow task's history is a
+// strict prefix-extension of the previous one's, so the assertions count the timer events.
+// ---------------------------------------------------------------------------------------------
+
+test "live: timer chain — two timers across three workflow tasks, each fire advancing the history" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, tls.Disabled } {
+        if !live_enabled() {
+            std.test.skip("set TEMPORAL_LIVE=1 with `temporal server start-dev` running on 127.0.0.1:7233")
+        }
+
+        let options = temporalio.client.ConnectionOptions.new(live_address())
+        let options = temporalio.client.ConnectionOptions.set_client_name(move options, "temporal-blood-timer-chain")
+        let options = temporalio.client.ConnectionOptions.with_compression(move options, .None)
+        let options = temporalio.client.ConnectionOptions.set_identity(move options, "blood-timer-chain")
+        let pool_config: temporalio.client.Connection = temporalio.client.Connection.from_options(options.clone())
+
+        provide {
+            temporalio.client.ChannelPool.Live(pool_config),
+            temporalio.client.GrpcCaller.Network,
+            std.sys.Clock.Live,
+            std.sys.Random.Live,
+        } {
+            let conn: temporalio.client.Connection = temporalio.client.Connection.connect(move options)?
+            let client = temporalio.client.Client.new(
+                conn.clone(),
+                temporalio.client.ClientOptions.new("default"),
+            )
+            let task_queue: str = "timer-chain-mq-${temporalio.client.new_uuid_v4()}"
+            let workflow_id: str = "timer-chain-wf-${temporalio.client.new_uuid_v4()}"
+            let handle = temporalio.client.Client.start_workflow(
+                client.clone(),
+                temporalio.client.UntypedWorkflow.new("TimerChainLive"),
+                temporalio.common.RawValue.from_json("Temporal"),
+                temporalio.client.WorkflowStartOptions.new(task_queue.clone(), workflow_id.clone()),
+            )?
+            let run_id: str = temporalio.client.WorkflowHandle.run_id(handle) ?? ""
+            assert run_id != ""
+            let _ = dbg("timer-chain: started workflow_id=${workflow_id} run_id=${run_id}")
+
+            let worker_config = WorkerConfig.new("default", task_queue.clone())
+            let worker = Worker.new(worker_config, conn.clone())
+            let ns_info = Worker.validate(worker)?
+            let capabilities = NamespaceCapabilities.from_namespace_info(ns_info)
+            let poller_behavior = Worker.workflow_poller_behavior(worker)
+            let worker = Worker.with_capabilities(move worker, capabilities)
+            let instance_key: str = Worker.worker_instance_key(worker)
+            let wft_client = WorkerClient.new(conn.clone(), "default", instance_key.clone())
+            let act_client = WorkerClient.new(conn.clone(), "default", instance_key.clone())
+            let wf_client = WorkerClient.new(conn.clone(), "default", instance_key.clone())
+            let mgr_client = WorkerClient.new(conn.clone(), "default", instance_key.clone())
+
+            let counters = std.sync.Shared.new_mutex(dealer_counters(2u64, 2u64))
+            defer std.sync.Shared.release_mutex(move counters)
+            let scaler = std.sync.Shared.new_mutex(
+                new_poll_scaler_state(poller_behavior, capabilities.poller_autoscaling),
+            )
+            defer std.sync.Shared.release_mutex(move scaler)
+            let workflows = new_workflows_state("default", 100u64)
+            defer std.sync.Shared.release_mutex(move workflows)
+            let activities = new_activity_task_manager_state()
+            defer std.sync.Shared.release_mutex(move activities)
+            let act_stream = new_activity_task_poller()
+
+            let wft_ch = std.sync.Channel.unbounded<std.Result<PermittedWft, grpc.Status>>()
+            let wft_sink = std.sync.Channel.sink(wft_ch)
+            defer std.sync.Sink.release(move wft_sink)
+            let wft_buffer = std.sync.Shared.new_mutex(WftBufferState { channel: wft_ch })
+            defer live_free_wft_buffer(move wft_buffer)
+            let wft_started = new_started_cell()
+            let act_ch = std.sync.Channel.unbounded<std.Result<PermittedAct, grpc.Status>>()
+            let act_sink = std.sync.Channel.sink(act_ch)
+            defer std.sync.Sink.release(move act_sink)
+            let act_buffer = std.sync.Shared.new_mutex(ActBufferState { channel: act_ch })
+            defer live_free_act_buffer(move act_buffer)
+            let act_started = new_started_cell()
+
+            provide {
+                Shutdown.Source(new_shutdown_state(), new_shutdown_wake()),
+                SlotDealer.Fixed(counters.share()),
+                PollerCountObserver.None,
+                PollScaler.Fixed(scaler.share()),
+                WorkflowTaskPollSource.Network(wft_client, PollSourceConfig.new(task_queue.clone())),
+                WorkflowTaskPollBuffer.Live(wft_buffer.share(), wft_started),
+                ActivityTaskPollSource.Network(act_client, PollSourceConfig.new(task_queue.clone())),
+                ActivityTaskPollBuffer.Live(act_buffer.share(), act_started),
+                Workflows.Stub(workflows.share(), wf_client, capabilities),
+                ActivityTaskManager.Live(activities.share(), act_stream, mgr_client),
+            } {
+                scope {
+                    let pollers = fork { run_pollers(wft_sink, act_sink, capabilities.graceful_poll_shutdown) }
+                    defer live_stop_pollers(move pollers)
+
+                    // WFT #1 → `InitializeWorkflow`; lang starts the FIRST timer.
+                    let activation = Worker.poll_workflow_activation(worker)?
+                    assert activation.run_id == run_id
+                    assert activation.jobs.len() == 1u64
+                    if activation.jobs[0].variant is .Some(.InitializeWorkflow(job)) {
+                        assert job.workflow_type == "TimerChainLive"
+                        let _ = dbg("timer-chain: WFT #1 delivered InitializeWorkflow; lang starts timer #1")
+                    } else {
+                        assert false
+                    }
+                    let timer1 = coresdk.workflow_commands.WorkflowCommand {
+                        variant: .Some(.StartTimer(coresdk.workflow_commands.StartTimer {
+                            seq: 1u32,
+                            start_to_fire_timeout: .Some(google.protobuf.Duration { seconds: 1, nanos: 0 }),
+                        })),
+                    }
+                    Worker.complete_workflow_activation(worker, live_wf_completion(run_id.clone(), [timer1]))?
+                    let history_1: u32 = activation.history_length
+                    let _ = dbg("timer-chain: WFT #1 completed with StartTimer (history_length=${history_1})")
+
+                    // WFT #2: the first timer fired — the `FireTimer` job. The activation's
+                    // history is LONGER than WFT #1's (the server appended `TimerStarted` and
+                    // `TimerFired`): the incremental history application, live.
+                    let activation2 = Worker.poll_workflow_activation(worker)?
+                    assert activation2.run_id == run_id
+                    assert activation2.history_length > history_1
+                    assert activation2.jobs.len() == 1u64
+                    if activation2.jobs[0].variant is .Some(.FireTimer(ft)) {
+                        assert ft.seq == 1u32
+                        let _ = dbg("timer-chain: WFT #2 delivered FireTimer(seq 1); lang starts timer #2")
+                    } else {
+                        assert false
+                    }
+                    let timer2 = coresdk.workflow_commands.WorkflowCommand {
+                        variant: .Some(.StartTimer(coresdk.workflow_commands.StartTimer {
+                            seq: 2u32,
+                            start_to_fire_timeout: .Some(google.protobuf.Duration { seconds: 1, nanos: 0 }),
+                        })),
+                    }
+                    Worker.complete_workflow_activation(worker, live_wf_completion(run_id.clone(), [timer2]))?
+                    let history_2: u32 = activation2.history_length
+                    let _ = dbg("timer-chain: WFT #2 completed with StartTimer (history_length=${history_2})")
+
+                    // WFT #3: the second timer fired — the `FireTimer` job again; lang completes.
+                    let activation3 = Worker.poll_workflow_activation(worker)?
+                    assert activation3.run_id == run_id
+                    assert activation3.history_length > history_2
+                    assert activation3.jobs.len() == 1u64
+                    if activation3.jobs[0].variant is .Some(.FireTimer(ft)) {
+                        assert ft.seq == 2u32
+                        let _ = dbg("timer-chain: WFT #3 delivered FireTimer(seq 2); completing the workflow")
+                    } else {
+                        assert false
+                    }
+                    Worker.complete_workflow_activation(
+                        worker,
+                        live_wf_completion(run_id.clone(), [live_complete_cmd("timers done")]),
+                    )?
+                    let history_3: u32 = activation3.history_length
+                    let _ = dbg("timer-chain: WFT #3 completed the workflow (history_length=${history_3})")
+                    assert Workflows.retained_workflows() == 0u64
+
+                    Worker.shutdown(worker)
+                    assert Shutdown.is_triggered()
+                    assert AllPermitsTracker.all_done(worker.tracker)
+                    assert SlotDealer.available(.Workflow) == 2u64
+                    assert SlotDealer.available(.Activity) == 2u64
+                    let _ = dbg("timer-chain: shutdown complete; all slots returned")
+                }
+
+                let result = temporalio.client.WorkflowHandle.get_result(
+                    handle,
+                    temporalio.client.WorkflowGetResultOptions.default(),
+                )?
+                let out: str = temporalio.common.RawValue.to_json<str>(move result)?
+                assert out == "timers done"
+                let _ = dbg("timer-chain: workflow result = ${out}")
+
+                let events = temporalio.client.WorkflowHandle.fetch_history_for_run(
+                    handle,
+                    run_id,
+                    temporalio.client.WorkflowFetchHistoryOptions.default(),
+                )?
+                let _ = dbg("timer-chain: history = ${live_event_summary(events)}")
+                // Two timers, each started and fired: the chain's whole point.
+                assert live_count(events, .TimerStarted) == 2u64
+                assert live_count(events, .TimerFired) == 2u64
+                // Three workflow tasks: the initial one plus one per fired timer.
+                assert live_count(events, .WorkflowTaskScheduled) == 3u64
+                assert live_count(events, .WorkflowTaskCompleted) == 3u64
+                assert live_has_event(events, .WorkflowExecutionCompleted)
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Leg 5 — the UPSERT-SEARCH-ATTRIBUTES live shape: the completion's
+// `UpsertWorkflowSearchAttributes` event lands in the history.
+//
+// Their oracle: `integ_tests/workflow_tests/upsert_search_attrs.rs::upsert_search_attrs_from_workflow`
+// (a workflow that upserts two keyword attributes) + `core_tests/workflow_tasks.rs` (the upsert
+// machine's command shape) + `integ_tests/workflow_tests/patches.rs::writes_change_markers` (the
+// patch machinery's synthesized upsert).
+//
+// The upsert rides the PATCH machinery's completion: the `SetPatchMarker` command creates the
+// patch machine, which ships the `core_patch` `RecordMarker` AND the `TemporalChangeVersion`
+// upsert alongside it, and the server records the `UpsertWorkflowSearchAttributes` event.
+//
+// The attribute key is `TemporalChangeVersion`: the only search attribute the dev server
+// registers by default. The sdk-rust oracle's custom `SEARCH_ATTR_TXT` / `SEARCH_ATTR_INT`
+// need a cluster-level registration this port's client cannot perform — the operator service
+// is NOT ported (see `client_rpc_surface_tests.blood::verify_all_operator_service_methods_implemented`).
+//
+// FINDING (this leg's design constraint, faithful to sdk-rust): the LANG-issued
+// `UpsertWorkflowSearchAttributes` command cannot be proven live on a stock dev server, and
+// that is sdk-rust's behavior too:
+//
+//   * a lang upsert of a CUSTOM key is rejected by the server ("Namespace default has no
+//     mapping defined for search attribute …") — the registration needs the operator service;
+//   * a lang upsert of `TemporalChangeVersion` takes the machine's `warn!` path (their
+//     `upsert_search_attrs`: a direct version upsert "is not permitted and has no effect"),
+//     which creates the command with an EMPTY `indexed_fields` map — and the server rejects
+//     that too ("BadSearchAttributes: IndexedFields is not set on
+//     UpsertWorkflowSearchAttributesCommand"). sdk-rust sends the same empty map (their
+//     `create_new(Default::default())` wraps it in `Some`), so the port is faithful; the
+//     upstream oracle avoids the case by upserting custom attributes on a provisioned
+//     cluster.
+//
+// The patch machinery's OWN upsert carries a real `TemporalChangeVersion` value, so it is
+// accepted — and that is the shape this leg proves.
+// ---------------------------------------------------------------------------------------------
+
+test "live: upsert-search-attributes — the patch machinery's upsert lands in the history as an event" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, tls.Disabled } {
+        if !live_enabled() {
+            std.test.skip("set TEMPORAL_LIVE=1 with `temporal server start-dev` running on 127.0.0.1:7233")
+        }
+
+        let options = temporalio.client.ConnectionOptions.new(live_address())
+        let options = temporalio.client.ConnectionOptions.set_client_name(move options, "temporal-blood-upsert-sa")
+        let options = temporalio.client.ConnectionOptions.with_compression(move options, .None)
+        let options = temporalio.client.ConnectionOptions.set_identity(move options, "blood-upsert-sa")
+        let pool_config: temporalio.client.Connection = temporalio.client.Connection.from_options(options.clone())
+
+        provide {
+            temporalio.client.ChannelPool.Live(pool_config),
+            temporalio.client.GrpcCaller.Network,
+            std.sys.Clock.Live,
+            std.sys.Random.Live,
+        } {
+            let conn: temporalio.client.Connection = temporalio.client.Connection.connect(move options)?
+            let client = temporalio.client.Client.new(
+                conn.clone(),
+                temporalio.client.ClientOptions.new("default"),
+            )
+            let task_queue: str = "upsert-sa-mq-${temporalio.client.new_uuid_v4()}"
+            let workflow_id: str = "upsert-sa-wf-${temporalio.client.new_uuid_v4()}"
+            let handle = temporalio.client.Client.start_workflow(
+                client.clone(),
+                temporalio.client.UntypedWorkflow.new("UpsertSaLive"),
+                temporalio.common.RawValue.from_json("Temporal"),
+                temporalio.client.WorkflowStartOptions.new(task_queue.clone(), workflow_id.clone()),
+            )?
+            let run_id: str = temporalio.client.WorkflowHandle.run_id(handle) ?? ""
+            assert run_id != ""
+            let _ = dbg("upsert-sa: started workflow_id=${workflow_id} run_id=${run_id}")
+
+            let worker_config = WorkerConfig.new("default", task_queue.clone())
+            let worker = Worker.new(worker_config, conn.clone())
+            let ns_info = Worker.validate(worker)?
+            let capabilities = NamespaceCapabilities.from_namespace_info(ns_info)
+            let poller_behavior = Worker.workflow_poller_behavior(worker)
+            let worker = Worker.with_capabilities(move worker, capabilities)
+            let instance_key: str = Worker.worker_instance_key(worker)
+            let wft_client = WorkerClient.new(conn.clone(), "default", instance_key.clone())
+            let act_client = WorkerClient.new(conn.clone(), "default", instance_key.clone())
+            let wf_client = WorkerClient.new(conn.clone(), "default", instance_key.clone())
+            let mgr_client = WorkerClient.new(conn.clone(), "default", instance_key.clone())
+
+            let counters = std.sync.Shared.new_mutex(dealer_counters(2u64, 2u64))
+            defer std.sync.Shared.release_mutex(move counters)
+            let scaler = std.sync.Shared.new_mutex(
+                new_poll_scaler_state(poller_behavior, capabilities.poller_autoscaling),
+            )
+            defer std.sync.Shared.release_mutex(move scaler)
+            let workflows = new_workflows_state("default", 100u64)
+            defer std.sync.Shared.release_mutex(move workflows)
+            let activities = new_activity_task_manager_state()
+            defer std.sync.Shared.release_mutex(move activities)
+            let act_stream = new_activity_task_poller()
+
+            let wft_ch = std.sync.Channel.unbounded<std.Result<PermittedWft, grpc.Status>>()
+            let wft_sink = std.sync.Channel.sink(wft_ch)
+            defer std.sync.Sink.release(move wft_sink)
+            let wft_buffer = std.sync.Shared.new_mutex(WftBufferState { channel: wft_ch })
+            defer live_free_wft_buffer(move wft_buffer)
+            let wft_started = new_started_cell()
+            let act_ch = std.sync.Channel.unbounded<std.Result<PermittedAct, grpc.Status>>()
+            let act_sink = std.sync.Channel.sink(act_ch)
+            defer std.sync.Sink.release(move act_sink)
+            let act_buffer = std.sync.Shared.new_mutex(ActBufferState { channel: act_ch })
+            defer live_free_act_buffer(move act_buffer)
+            let act_started = new_started_cell()
+
+            provide {
+                Shutdown.Source(new_shutdown_state(), new_shutdown_wake()),
+                SlotDealer.Fixed(counters.share()),
+                PollerCountObserver.None,
+                PollScaler.Fixed(scaler.share()),
+                WorkflowTaskPollSource.Network(wft_client, PollSourceConfig.new(task_queue.clone())),
+                WorkflowTaskPollBuffer.Live(wft_buffer.share(), wft_started),
+                ActivityTaskPollSource.Network(act_client, PollSourceConfig.new(task_queue.clone())),
+                ActivityTaskPollBuffer.Live(act_buffer.share(), act_started),
+                Workflows.Stub(workflows.share(), wf_client, capabilities),
+                ActivityTaskManager.Live(activities.share(), act_stream, mgr_client),
+            } {
+                scope {
+                    let pollers = fork { run_pollers(wft_sink, act_sink, capabilities.graceful_poll_shutdown) }
+                    defer live_stop_pollers(move pollers)
+
+                    // WFT #1 → `InitializeWorkflow`; lang calls `patched("p1")` — the patch
+                    // machinery's own synthesized upsert rides the same completion.
+                    let activation = Worker.poll_workflow_activation(worker)?
+                    assert activation.run_id == run_id
+                    assert activation.jobs.len() == 1u64
+                    if activation.jobs[0].variant is .Some(.InitializeWorkflow(job)) {
+                        assert job.workflow_type == "UpsertSaLive"
+                        let _ = dbg("upsert-sa: WFT #1 delivered InitializeWorkflow; lang upserts and patches")
+                    } else {
+                        assert false
+                    }
+                    let set_patch = coresdk.workflow_commands.WorkflowCommand {
+                        variant: .Some(.SetPatchMarker(coresdk.workflow_commands.SetPatchMarker {
+                            patch_id: "p1",
+                            deprecated: false,
+                        })),
+                    }
+                    Worker.complete_workflow_activation(
+                        worker,
+                        live_wf_completion(run_id.clone(), [set_patch, live_complete_cmd("upserted")]),
+                    )?
+                    assert Workflows.retained_workflows() == 0u64
+                    let _ = dbg("upsert-sa: the workflow completed with the upsert + patch marker; nothing retained")
+
+                    Worker.shutdown(worker)
+                    assert Shutdown.is_triggered()
+                    assert AllPermitsTracker.all_done(worker.tracker)
+                    assert SlotDealer.available(.Workflow) == 2u64
+                    assert SlotDealer.available(.Activity) == 2u64
+                    let _ = dbg("upsert-sa: shutdown complete; all slots returned")
+                }
+
+                let result = temporalio.client.WorkflowHandle.get_result(
+                    handle,
+                    temporalio.client.WorkflowGetResultOptions.default(),
+                )?
+                let out: str = temporalio.common.RawValue.to_json<str>(move result)?
+                assert out == "upserted"
+                let _ = dbg("upsert-sa: workflow result = ${out}")
+
+                let events = temporalio.client.WorkflowHandle.fetch_history_for_run(
+                    handle,
+                    run_id,
+                    temporalio.client.WorkflowFetchHistoryOptions.default(),
+                )?
+                let _ = dbg("upsert-sa: history = ${live_event_summary(events)}")
+                // The patch machinery's `core_patch` marker and the upsert event(s).
+                assert live_count(events, .MarkerRecorded) == 1u64
+                assert live_count_marker(events, "core_patch") == 1u64
+                // The patch machinery's synthesized upsert — the server records the
+                // `UpsertWorkflowSearchAttributes` event (the machine's `Done` leg).
+                assert live_count(events, .UpsertWorkflowSearchAttributes) == 1u64
+                assert live_has_event(events, .WorkflowExecutionCompleted)
+            }
+        }
+    }
+}

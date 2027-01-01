@@ -1,0 +1,123 @@
+namespace temporalio.core
+
+// Slot-provider unit tests.
+//
+// Parity oracle: temporalio/sdk-rust `crates/sdk-core/src/worker/slot_provider.rs` `mod tests`
+// @ 5aee6c9 — `slot_propagates_through_channel`, `channel_closes_when_provider_drops`,
+// `unused_slots_reclaimed`.
+//
+// Their `Drop` is an explicit release (docs/CLONE-MAP.md, 2027-01-01). The channel closes
+// when the last sender share is released, which is what dropping the provider did.
+
+fn sp_valid_response() -> temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse {
+    temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse {
+        task_token: [1u8, 3u8, 3u8, 7u8],
+        workflow_execution_task_queue: .Some(temporal.api.taskqueue.v1.TaskQueue {}),
+        workflow_execution: .Some(temporal.api.common.v1.WorkflowExecution {}),
+        workflow_type: .Some(temporal.api.common.v1.WorkflowType {}),
+        history: .Some(temporal.api.history.v1.History {}),
+    }
+}
+
+test "slot_propagates_through_channel" {
+    provide { std.tasks.PoolTasks } {
+        let counters = std.sync.Shared.new_mutex(dealer_counters(2u64, 2u64))
+        defer std.sync.Shared.release_mutex(move counters)
+        let ch = std.sync.Channel.unbounded<std.Result<PermittedWft, grpc.Status>>()
+        provide {
+            Shutdown.Source(new_shutdown_state(), new_shutdown_wake()),
+            SlotDealer.Fixed(counters.share()),
+        } {
+            let sink = std.sync.Channel.sink(ch)
+            let provider = SlotProvider {
+                r#namespace: "my_namespace",
+                task_queue: "my_queue",
+                sink: sink,
+            }
+            assert SlotProvider.namespace(provider) == "my_namespace"
+            assert SlotProvider.task_queue(provider) == "my_queue"
+            assert !SlotProvider.has_deployment_options(provider)
+            let reserved = SlotProvider.try_reserve_wft_slot(provider)
+            let scheduled: std.Result<(), WftValidationError> = match move reserved {
+                .Some(slot) => try { WftSlot.schedule_wft(move slot, sp_valid_response())? },
+                .None => {
+                    assert false
+                    .Ok(())
+                },
+            }
+            assert scheduled is .Ok(_)
+            let got: std.Result<std.Result<PermittedWft, grpc.Status>, std.sync.ChannelClosed> = try {
+                std.sync.Channel.recv(ch)?
+            }
+            match move got {
+                .Ok(.Ok(item)) => OwnedMeteredSemPermit.release(move item.permit),
+                .Ok(.Err(_)) => assert false,
+                .Err(_) => assert false,
+            }
+            SlotProvider.release(move provider)
+        }
+        std.sync.Channel.release(move ch)
+    }
+}
+
+test "channel_closes_when_provider_drops" {
+    // Their block drops the provider (and the temporary reserved slot, which cloned the
+    // sender). Releasing the reservation's sender share, then the provider, is that drop.
+    provide { std.tasks.PoolTasks } {
+        let counters = std.sync.Shared.new_mutex(dealer_counters(2u64, 2u64))
+        defer std.sync.Shared.release_mutex(move counters)
+        let ch = std.sync.Channel.unbounded<std.Result<PermittedWft, grpc.Status>>()
+        provide {
+            Shutdown.Source(new_shutdown_state(), new_shutdown_wake()),
+            SlotDealer.Fixed(counters.share()),
+        } {
+            let sink = std.sync.Channel.sink(ch)
+            let provider = SlotProvider {
+                r#namespace: "my_namespace",
+                task_queue: "my_queue",
+                sink: sink,
+            }
+            let reserved = SlotProvider.try_reserve_wft_slot(provider)
+            match move reserved {
+                .Some(slot) => WftSlot.release(move slot),
+                .None => assert false,
+            }
+            SlotProvider.release(move provider)
+        }
+        let got: std.Result<std.Result<PermittedWft, grpc.Status>, std.sync.ChannelClosed> = try {
+            std.sync.Channel.recv(ch)?
+        }
+        assert got is .Err(_)
+        std.sync.Channel.release(move ch)
+    }
+}
+
+test "unused_slots_reclaimed" {
+    provide { std.tasks.PoolTasks } {
+        let counters = std.sync.Shared.new_mutex(dealer_counters(2u64, 2u64))
+        defer std.sync.Shared.release_mutex(move counters)
+        let ch = std.sync.Channel.unbounded<std.Result<PermittedWft, grpc.Status>>()
+        provide {
+            Shutdown.Source(new_shutdown_state(), new_shutdown_wake()),
+            SlotDealer.Fixed(counters.share()),
+        } {
+            let sink = std.sync.Channel.sink(ch)
+            let provider = SlotProvider {
+                r#namespace: "my_namespace",
+                task_queue: "my_queue",
+                sink: sink,
+            }
+            let reserved = SlotProvider.try_reserve_wft_slot(provider)
+            match move reserved {
+                .Some(slot) => {
+                    assert SlotDealer.available(.Workflow) == 1u64
+                    WftSlot.release(move slot)
+                },
+                .None => assert false,
+            }
+            assert SlotDealer.available(.Workflow) == 2u64
+            SlotProvider.release(move provider)
+        }
+        std.sync.Channel.release(move ch)
+    }
+}

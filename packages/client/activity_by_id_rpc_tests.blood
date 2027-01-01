@@ -1,0 +1,249 @@
+namespace temporalio.client
+
+// The by-id activity completion RPCs and `PollActivityTaskQueue`. Their `proxier!` tags each
+// `namespaced_request!` only. `activity_resource_id` is the production helper their
+// `AsyncActivityHandle` stamps onto every by-id request.
+
+fn abid_connection() -> Connection {
+    Connection {
+        target: "http://127.0.0.1:7233",
+        identity: "blood-test",
+        api_key: .None,
+        connect_timeout: .None,
+        retry_options: RetryOptions.default(),
+        headers: [],
+        binary_headers: [],
+        client_name: "temporal-blood",
+        client_version: "0.1.0",
+        grpc_compression: .None,
+        max_incoming_grpc_bytes: 4_194_304u64,
+        max_outgoing_grpc_bytes: 4_194_304u64,
+        queue_max_messages: 64u64,
+        queue_max_bytes: 8_388_608u64,
+        allow_private_ips: true,
+        capabilities: .None,
+    }
+}
+
+fn abid_client() -> Client {
+    Client.new(abid_connection(), ClientOptions.new("test-namespace"))
+}
+
+fn abid_script(move rpc: str, move steps: std.Vec<ScriptStep>) -> std.sync.Shared<std.sync.Mutex<Script>> {
+    std.sync.Shared.new_mutex(Script.empty().with(move rpc, move steps))
+}
+
+fn abid_requests(state: std.sync.Shared<std.sync.Mutex<Script>>) -> std.Vec<GrpcRequest> {
+    std.sync.Shared.with_mutex(state, { mut s => { Script.requests(s) } })
+}
+
+fn abid_assert_wire(req: GrpcRequest, rpc: str, timeout_ms: u64) {
+    assert req.service == WORKFLOW_SERVICE
+    assert req.rpc == rpc
+    assert req.timeout_ms == timeout_ms
+    assert (req.metadata.get(TEMPORAL_NAMESPACE_HEADER_KEY) ?? "") == "test-namespace"
+    assert (req.metadata.get(CLIENT_NAME_HEADER_KEY) ?? "") == "temporal-blood"
+    assert (req.metadata.get(CLIENT_VERSION_HEADER_KEY) ?? "") == "0.1.0"
+}
+
+test "respond_activity_task_completed_by_id_carries_the_derived_resource_id" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let reply = temporal.api.workflowservice.v1.RespondActivityTaskCompletedByIdResponse.encode(
+            temporal.api.workflowservice.v1.RespondActivityTaskCompletedByIdResponse {},
+        )
+        let state = abid_script("RespondActivityTaskCompletedById", [ScriptStep.Reply { proto: reply }])
+        defer std.sync.Shared.release_mutex(move state)
+        let resource_id: str = activity_resource_id("wf-1", "act-1")
+        assert resource_id == "workflow:wf-1"
+        let request = temporal.api.workflowservice.v1.RespondActivityTaskCompletedByIdRequest {
+            r#namespace: "test-namespace",
+            workflow_id: "wf-1",
+            run_id: "",
+            activity_id: "act-1",
+            identity: "test-identity",
+            resource_id: resource_id,
+        }
+        let expected = temporal.api.workflowservice.v1.RespondActivityTaskCompletedByIdRequest.encode(request)
+        provide { GrpcCaller.Scripted(state.share()) } {
+            let _ = Client.respond_activity_task_completed_by_id(abid_client(), request, CallControls.normal())?
+        }
+        let seen = abid_requests(state)
+        assert seen.len() == 1u64
+        abid_assert_wire(seen[0], "RespondActivityTaskCompletedById", OTHER_CALL_TIMEOUT_MS)
+        assert seen[0].proto == expected
+        let decoded = temporal.api.workflowservice.v1.RespondActivityTaskCompletedByIdRequest.decode(
+            seen[0].proto.view_of(),
+            proto.Options.standard(),
+        )?
+        assert decoded.resource_id == "workflow:wf-1"
+        assert decoded.activity_id == "act-1"
+    }
+}
+
+test "respond_activity_task_failed_by_id_carries_the_derived_resource_id" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let reply = temporal.api.workflowservice.v1.RespondActivityTaskFailedByIdResponse.encode(
+            temporal.api.workflowservice.v1.RespondActivityTaskFailedByIdResponse {},
+        )
+        let state = abid_script("RespondActivityTaskFailedById", [ScriptStep.Reply { proto: reply }])
+        defer std.sync.Shared.release_mutex(move state)
+        let request = temporal.api.workflowservice.v1.RespondActivityTaskFailedByIdRequest {
+            r#namespace: "test-namespace",
+            workflow_id: "wf-1",
+            run_id: "run-1",
+            activity_id: "act-1",
+            failure: .Some(temporal.api.failure.v1.Failure { message: "boom" }),
+            identity: "test-identity",
+            resource_id: activity_resource_id("wf-1", "act-1"),
+        }
+        let expected = temporal.api.workflowservice.v1.RespondActivityTaskFailedByIdRequest.encode(request)
+        provide { GrpcCaller.Scripted(state.share()) } {
+            let _ = Client.respond_activity_task_failed_by_id(abid_client(), request, CallControls.normal())?
+        }
+        let seen = abid_requests(state)
+        assert seen.len() == 1u64
+        abid_assert_wire(seen[0], "RespondActivityTaskFailedById", OTHER_CALL_TIMEOUT_MS)
+        assert seen[0].proto == expected
+        let decoded = temporal.api.workflowservice.v1.RespondActivityTaskFailedByIdRequest.decode(
+            seen[0].proto.view_of(),
+            proto.Options.standard(),
+        )?
+        assert decoded.resource_id == "workflow:wf-1"
+        if decoded.failure is .Some(f) { assert f.message == "boom" } else { assert false }
+    }
+}
+
+test "respond_activity_task_canceled_by_id_carries_the_derived_resource_id" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let reply = temporal.api.workflowservice.v1.RespondActivityTaskCanceledByIdResponse.encode(
+            temporal.api.workflowservice.v1.RespondActivityTaskCanceledByIdResponse {},
+        )
+        let state = abid_script("RespondActivityTaskCanceledById", [ScriptStep.Reply { proto: reply }])
+        defer std.sync.Shared.release_mutex(move state)
+        let request = temporal.api.workflowservice.v1.RespondActivityTaskCanceledByIdRequest {
+            r#namespace: "test-namespace",
+            workflow_id: "wf-1",
+            activity_id: "act-1",
+            identity: "test-identity",
+            resource_id: activity_resource_id("wf-1", "act-1"),
+        }
+        let expected = temporal.api.workflowservice.v1.RespondActivityTaskCanceledByIdRequest.encode(request)
+        provide { GrpcCaller.Scripted(state.share()) } {
+            let _ = Client.respond_activity_task_canceled_by_id(abid_client(), request, CallControls.normal())?
+        }
+        let seen = abid_requests(state)
+        assert seen.len() == 1u64
+        abid_assert_wire(seen[0], "RespondActivityTaskCanceledById", OTHER_CALL_TIMEOUT_MS)
+        assert seen[0].proto == expected
+    }
+}
+
+test "a_standalone_activity_resource_id_is_the_activity_itself" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        // Their rstest `standalone_activity` case: empty workflow id → `activity:<activity-id>`.
+        // Both ids empty → the empty key (the third branch of `activity_resource_id`).
+        assert activity_resource_id("", "act-1") == "activity:act-1"
+        assert activity_resource_id("", "") == ""
+        let reply = temporal.api.workflowservice.v1.RespondActivityTaskCompletedByIdResponse.encode(
+            temporal.api.workflowservice.v1.RespondActivityTaskCompletedByIdResponse {},
+        )
+        let state = abid_script("RespondActivityTaskCompletedById", [ScriptStep.Reply { proto: reply }])
+        defer std.sync.Shared.release_mutex(move state)
+        let request = temporal.api.workflowservice.v1.RespondActivityTaskCompletedByIdRequest {
+            r#namespace: "test-namespace",
+            workflow_id: "",
+            activity_id: "act-1",
+            identity: "test-identity",
+            resource_id: activity_resource_id("", "act-1"),
+        }
+        provide { GrpcCaller.Scripted(state.share()) } {
+            let _ = Client.respond_activity_task_completed_by_id(abid_client(), request, CallControls.normal())?
+        }
+        let seen = abid_requests(state)
+        let decoded = temporal.api.workflowservice.v1.RespondActivityTaskCompletedByIdRequest.decode(
+            seen[0].proto.view_of(),
+            proto.Options.standard(),
+        )?
+        assert decoded.resource_id == "activity:act-1"
+        assert decoded.workflow_id == ""
+    }
+}
+
+test "poll_activity_task_queue_is_not_a_proxier_long_poll" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let reply = temporal.api.workflowservice.v1.PollActivityTaskQueueResponse.encode(
+            temporal.api.workflowservice.v1.PollActivityTaskQueueResponse {
+                task_token: [3u8, 4u8],
+                activity_id: "act-9",
+            },
+        )
+        let state = abid_script("PollActivityTaskQueue", [ScriptStep.Reply { proto: reply }])
+        defer std.sync.Shared.release_mutex(move state)
+        let request = temporal.api.workflowservice.v1.PollActivityTaskQueueRequest {
+            r#namespace: "test-namespace",
+            task_queue: .Some(temporal.api.taskqueue.v1.TaskQueue { name: "act-tq", kind: .Normal }),
+            identity: "blood-test",
+        }
+        let expected = temporal.api.workflowservice.v1.PollActivityTaskQueueRequest.encode(request)
+        provide { GrpcCaller.Scripted(state.share()) } {
+            let resp = Client.poll_activity_task_queue(abid_client(), request, CallControls.normal())?
+            assert resp.task_token == [3u8, 4u8]
+            assert resp.activity_id == "act-9"
+        }
+        let seen = abid_requests(state)
+        assert seen.len() == 1u64
+        // Their `proxier!` does not insert `IsUserLongPoll`. The 30s deadline is the tag.
+        abid_assert_wire(seen[0], "PollActivityTaskQueue", OTHER_CALL_TIMEOUT_MS)
+        assert seen[0].proto == expected
+    }
+}
+
+test "poll_activity_task_queue_takes_the_caller_task_long_poll_deadline" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        // A worker supplies `CallControls.task_long_poll()`; the proxier does not.
+        let reply = temporal.api.workflowservice.v1.PollActivityTaskQueueResponse.encode(
+            temporal.api.workflowservice.v1.PollActivityTaskQueueResponse {},
+        )
+        let state = abid_script("PollActivityTaskQueue", [ScriptStep.Reply { proto: reply }])
+        defer std.sync.Shared.release_mutex(move state)
+        provide { GrpcCaller.Scripted(state.share()) } {
+            let _ = Client.poll_activity_task_queue(
+                abid_client(),
+                temporal.api.workflowservice.v1.PollActivityTaskQueueRequest {
+                    r#namespace: "test-namespace",
+                    identity: "blood-test",
+                },
+                CallControls.task_long_poll(),
+            )?
+        }
+        let seen = abid_requests(state)
+        assert seen.len() == 1u64
+        assert seen[0].timeout_ms == LONG_POLL_TIMEOUT_MS
+    }
+}
+
+test "respond_activity_task_completed_by_id_rejects_an_invalid_response" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let state = abid_script("RespondActivityTaskCompletedById", [ScriptStep.Reply { proto: [10u8, 5u8] }])
+        defer std.sync.Shared.release_mutex(move state)
+        provide { GrpcCaller.Scripted(state.share()) } {
+            let outcome: std.Result<temporal.api.workflowservice.v1.RespondActivityTaskCompletedByIdResponse, CallFailure> = try {
+                Client.respond_activity_task_completed_by_id(
+                    abid_client(),
+                    temporal.api.workflowservice.v1.RespondActivityTaskCompletedByIdRequest {
+                        r#namespace: "test-namespace",
+                        workflow_id: "wf-1",
+                        activity_id: "act-1",
+                        resource_id: activity_resource_id("wf-1", "act-1"),
+                    },
+                    CallControls.normal(),
+                )?
+            }
+            if outcome is .Err(failure) {
+                assert failure.status.message == "invalid response message"
+            } else {
+                assert false
+            }
+        }
+    }
+}

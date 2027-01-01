@@ -1,0 +1,605 @@
+namespace temporalio.core
+
+// Event-group parity: their `crates/workflow/src/event_groups.rs` unit tests and the
+// worker-driven `crates/sdk-core/src/core_tests/event_groups.rs` legs.
+//
+// Oracle: temporalio/sdk-rust @ 5aee6c9.
+//
+// Lane 3 already matched `cancel_child_workflow_command_is_annotated` at the machine
+// (`cw_cancel_child_workflow_command_is_annotated`). This file does not repeat that. It drives
+// the same leg through the mock harness and asserts on the server command, which is what their
+// test asserts.
+//
+// `cancel_nexus_operation_command_is_annotated` stays deferred: no Nexus machine (Lane 6 / L0-f).
+
+/// Their `annotate(cmd, group)` — a marker and a summary both derived from `group`.
+priv fn eg_annotate(
+    move cmd: coresdk.workflow_commands.WorkflowCommand,
+    move group: str,
+) -> coresdk.workflow_commands.WorkflowCommand {
+    let payload = temporalio.common.to_json_payload(group)
+    cmd.event_group_markers = [
+        temporal.api.sdk.v1.EventGroupMarker {
+            variant: .Some(.Label(temporal.api.sdk.v1.EventGroupMarker_Label {
+                id: group.clone(),
+                label: .Some(payload.clone()),
+            })),
+        },
+    ]
+    cmd.user_metadata = .Some(temporal.api.sdk.v1.UserMetadata {
+        summary: .Some(payload),
+        details: .None,
+    })
+    cmd
+}
+
+priv fn eg_start_timer(seq: u32) -> coresdk.workflow_commands.WorkflowCommand {
+    coresdk.workflow_commands.WorkflowCommand {
+        variant: .Some(.StartTimer(coresdk.workflow_commands.StartTimer {
+            seq: seq,
+            start_to_fire_timeout: .Some(google.protobuf.Duration { seconds: 1, nanos: 0 }),
+        })),
+    }
+}
+
+priv fn eg_cancel_timer(seq: u32) -> coresdk.workflow_commands.WorkflowCommand {
+    coresdk.workflow_commands.WorkflowCommand {
+        variant: .Some(.CancelTimer(coresdk.workflow_commands.CancelTimer { seq: seq })),
+    }
+}
+
+priv fn eg_complete() -> coresdk.workflow_commands.WorkflowCommand {
+    coresdk.workflow_commands.WorkflowCommand {
+        variant: .Some(.CompleteWorkflowExecution(coresdk.workflow_commands.CompleteWorkflowExecution {})),
+    }
+}
+
+priv fn eg_completion(
+    move run_id: str,
+    move commands: std.Vec<coresdk.workflow_commands.WorkflowCommand>,
+) -> coresdk.workflow_completion.WorkflowActivationCompletion {
+    coresdk.workflow_completion.WorkflowActivationCompletion {
+        run_id: run_id,
+        status: .Some(.Successful(coresdk.workflow_completion.Success {
+            commands: commands,
+            used_internal_flags: [],
+            versioning_behavior: .Unspecified,
+        })),
+    }
+}
+
+/// Their `assert_annotated` — the server command carries the group's marker and summary.
+priv fn eg_assert_annotated(cmd: temporal.api.command.v1.Command, group: str) -> () {
+    let expected = eg_annotate(eg_complete(), group.clone())
+    assert cmd.event_group_markers.len() == 1u64
+    assert expected.event_group_markers.len() == 1u64
+    let assert .Some(.Label(got)) = cmd.event_group_markers[0].variant
+    let assert .Some(.Label(want)) = expected.event_group_markers[0].variant
+    assert got.id == want.id
+    assert got.id == group
+    assert got.label == want.label
+    let assert .Some(got_md) = cmd.user_metadata
+    let assert .Some(want_md) = expected.user_metadata
+    let assert .Some(got_sum) = got_md.summary
+    let assert .Some(want_sum) = want_md.summary
+    assert got_sum.data == want_sum.data
+}
+
+priv fn eg_label_data(marker: temporal.api.sdk.v1.EventGroupMarker, id: str) -> std.Option<std.Vec<u8>> {
+    match marker.variant {
+        .Some(.Label(label)) => {
+            if label.id == id {
+                match label.label {
+                    .Some(payload) => .Some(payload.data.clone()),
+                    .None => .Some([]),
+                }
+            } else {
+                .None
+            }
+        },
+        _ => .None,
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Their workflow/src/event_groups.rs unit tests
+// ---------------------------------------------------------------------------------------------
+
+test "user_provided_id_is_used_verbatim" {
+    let group = EventGroup.with_label(EventGroup.new("c-id")?, "ccc")?
+    let marker = EventGroup.to_marker(group)
+    let assert .Some(.Label(label)) = marker.variant
+    assert label.id == "c-id"
+    let assert .Some(payload) = label.label
+    assert temporalio.common.is_json_payload(payload)
+    assert payload.data == std.bytes.of_str("\"ccc\"")
+}
+
+test "omitted_label_emits_no_payload" {
+    let group = EventGroup.new("aaa")?
+    let marker = EventGroup.to_marker(group)
+    let assert .Some(.Label(label)) = marker.variant
+    assert label.id == "aaa"
+    assert label.label is .None
+}
+
+test "merge_collapses_duplicate_ids_and_keeps_direct_label" {
+    let active = ActiveEventGroups.with_explicit(ActiveEventGroups.default(), [
+        EventGroup.with_label(EventGroup.new("a-id")?, "aaa")?,
+        EventGroup.with_label(EventGroup.new("b-id")?, "bbb")?,
+    ])
+    let extra: std.Vec<temporal.api.sdk.v1.EventGroupMarker> = []
+    extra.push(EventGroup.to_marker(EventGroup.with_label(EventGroup.new("a-id")?, "aaa-direct")?))
+    let merged = merge_event_group_markers(active, extra)
+    assert merged.len() == 2u64
+    let from_first = eg_label_data(merged[0].clone(), "a-id")
+    let from_second = eg_label_data(merged[1].clone(), "a-id")
+    let first_bytes = match from_first {
+        .Some(data) => data,
+        .None => [],
+    }
+    let second_bytes = match from_second {
+        .Some(data) => data,
+        .None => [],
+    }
+    let direct = if first_bytes.len() > 0u64 { first_bytes } else { second_bytes }
+    assert direct == std.bytes.of_str("\"aaa-direct\"")
+}
+
+test "empty_label_panics" {
+    // Their `#[should_panic]`. Blood fails instead of trapping (CLONE-MAP, 2027-01-01).
+    let built = EventGroup.new("id")?
+    let rejected: std.Result<EventGroup, EventGroupError> = try { EventGroup.with_label(move built, "")? }
+    assert rejected is .Err(.EmptyLabel)
+}
+
+test "empty_id_panics" {
+    let rejected: std.Result<EventGroup, EventGroupError> = try { EventGroup.new("")? }
+    assert rejected is .Err(.EmptyId)
+}
+
+test "inbound_event_and_update_become_markers" {
+    // Their `inbound_event` / `inbound_update` / `with_implicit` — not a named unit test, but the
+    // constructors Lane 6's handler scope calls. An implicit group replaces the explicit scope.
+    assert EventGroup.inbound_event(0) is .None
+    let assert .Some(ev) = EventGroup.inbound_event(7)
+    let marker = EventGroup.to_marker(ev)
+    let assert .Some(.InboundEvent(event)) = marker.variant
+    assert event.inbound_event_id == 7
+    let scoped = ActiveEventGroups.with_explicit(ActiveEventGroups.default(), [EventGroup.new("keep")?])
+    let active = ActiveEventGroups.with_implicit(scoped, EventGroup.inbound_update("upd-1"))
+    let markers = merge_event_group_markers(active, [])
+    assert markers.len() == 1u64
+    let assert .Some(.InboundUpdate(only)) = markers[0].variant
+    assert only.inbound_update_id == "upd-1"
+}
+
+// ---------------------------------------------------------------------------------------------
+// Marker-builder activation_index (L0-i gap; not the event-group machinery — verified)
+// ---------------------------------------------------------------------------------------------
+
+test "local_activity_marker_records_activation_index" {
+    // Their detail mutator `|marker| marker.activation_index = Some(...)` had no builder sink
+    // (`activation_index` was hard-coded `.None`). `add_local_activity_marker_at` is that sink.
+    // The three replay legs that need it (`each_local_activity_marker_records_its_position` and
+    // the two held-resolution legs) still need the Fanout replay driver — not this substrate.
+    let t = TestHistoryBuilder {}
+    let _ = TestHistoryBuilder.add_by_type(mut t, .WorkflowExecutionStarted)
+    TestHistoryBuilder.add_workflow_task_scheduled_and_started(mut t)
+    let _ = TestHistoryBuilder.add_local_activity_marker_at(
+        mut t,
+        2u32,
+        "la-2",
+        .Some(temporalio.common.to_json_payload("done")),
+        .None,
+        .None,
+        .Some(3u64),
+        .Some(1u32),
+    )
+    let events = TestHistoryBuilder.into_events(move t)
+    let found: std.Option<LocalActivityMarkerData> = .None
+    let i: u64 = 0
+    while i < events.len() {
+        match events[i].attributes {
+            .Some(.MarkerRecordedEventAttributes(attrs)) => {
+                found = extract_local_activity_marker_data(attrs.details)
+            },
+            _ => (),
+        }
+        i += 1
+    }
+    let assert .Some(data) = found
+    assert data.seq == 2u32
+    assert data.activity_id == "la-2"
+    assert data.activation_index is .Some(3u64)
+    assert data.activation_sub_index is .Some(1u32)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Their core_tests/event_groups.rs — worker-driven, through the mock harness
+// ---------------------------------------------------------------------------------------------
+
+/// Drive one mock worker's activations. Caller provides the worker services (a `provide` in a
+/// non-test function cannot install layers).
+priv fn eg_run_steps(
+    h: MocksHolder,
+    move steps: std.Vec<std.Vec<coresdk.workflow_commands.WorkflowCommand>>,
+) -> std.Vec<temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedRequest> needs { Workflows } fails {
+    PollError,
+    CompleteWfError,
+} {
+    while steps.len() > 0u64 {
+        let act = Worker.poll_workflow_activation(h.worker)?
+        let cmds = eg_take_step(mut steps)
+        Worker.complete_workflow_activation(h.worker, eg_completion(act.run_id.clone(), move cmds))?
+        MocksHolder.sync(h)
+    }
+    let decoded = eg_decode_completed(h)
+    let done = MocksHolder.finish(h)
+    assert done.message == ""
+    assert done.ok
+    decoded
+}
+
+priv fn eg_open(move t: TestHistoryBuilder) -> MocksHolder needs { std.sys.Random } {
+    build_mock_pollers(MockPollCfg.from_hist_builder(move t))
+}
+
+/// Pop the next step. The caller loops `steps.len()` times, so a missing row is a test bug.
+priv fn eg_take_step(
+    mut steps: std.Vec<std.Vec<coresdk.workflow_commands.WorkflowCommand>>,
+) -> std.Vec<coresdk.workflow_commands.WorkflowCommand> {
+    match steps.try_remove(0u64) {
+        .Some(cmds) => cmds,
+        .None => [],
+    }
+}
+
+priv fn eg_decode_completed(
+    h: MocksHolder,
+) -> std.Vec<temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedRequest> {
+    MocksHolder.sync(h)
+    let requests = std.sync.Shared.with_mutex(h.script, { s => { temporalio.client.Script.requests(s) } })
+    let out: std.Vec<temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedRequest> = []
+    let i: u64 = 0
+    while i < requests.len() {
+        if requests[i].rpc == "RespondWorkflowTaskCompleted" {
+            let decoded: std.Result<temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedRequest, proto.Error> = try {
+                temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedRequest.decode(
+                    requests[i].proto.view_of(),
+                    proto.Options.standard(),
+                )?
+            }
+            let assert .Ok(req) = decoded
+            out.push(req)
+        }
+        i += 1
+    }
+    out
+}
+
+priv fn eg_command_at(
+    reqs: std.Vec<temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedRequest>,
+    completion: u64,
+    index: u64,
+) -> temporal.api.command.v1.Command {
+    assert reqs.len() > completion
+    assert reqs[completion].commands.len() > index
+    reqs[completion].commands[index].clone()
+}
+
+/// Their `canned_histories::cancel_timer("1", "2")`.
+priv fn eg_cancel_timer_history() -> TestHistoryBuilder {
+    let t = TestHistoryBuilder {}
+    let _ = TestHistoryBuilder.add_by_type(mut t, .WorkflowExecutionStarted)
+    TestHistoryBuilder.add_full_wf_task(mut t)
+    let cancel_started = TestHistoryBuilder.add_by_type(mut t, .TimerStarted)
+    let wait_started = TestHistoryBuilder.add_by_type(mut t, .TimerStarted)
+    let _ = TestHistoryBuilder.add_timer_fired(mut t, wait_started, "1")
+    TestHistoryBuilder.add_full_wf_task(mut t)
+    let _ = TestHistoryBuilder.add_timer_canceled(mut t, cancel_started, "2")
+    let _ = TestHistoryBuilder.add_workflow_execution_completed(mut t)
+    t
+}
+
+test "cancel_timer_command_is_annotated" {
+    // Their rstest `lang_annotates_cancel` ∈ {false, true}. A cancel lang left plain inherits
+    // the timer's group; a cancel lang annotated uses that group instead.
+    provide { std.tasks.PoolTasks, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let cases: std.Vec<bool> = [false, true]
+        assert cases.len() == 2u64
+        let ci: u64 = 0
+        while ci < cases.len() {
+            let lang_annotates_cancel = cases[ci]
+            let expected_group: str = if lang_annotates_cancel { "cancel-group" } else { "timer-group" }
+            let cancel = if lang_annotates_cancel {
+                eg_annotate(eg_cancel_timer(2u32), "cancel-group")
+            } else {
+                eg_cancel_timer(2u32)
+            }
+            let holder = eg_open(eg_cancel_timer_history())
+            defer MocksHolder.release(move holder)
+            provide {
+                Shutdown.Source(new_shutdown_state(), new_shutdown_wake()),
+                SlotDealer.Fixed(holder.counters.share()),
+                PollerCountObserver.None,
+                WorkflowTaskPollSource.MockPoll(holder.poll.share()),
+                WorkflowTaskPollBuffer.Permitted,
+                Workflows.Stub(holder.workflows.share(), WorkerClient.duplicate(holder.client), NamespaceCapabilities {}),
+                temporalio.client.GrpcCaller.Scripted(holder.script.share()),
+            } {
+                let reqs = eg_run_steps(holder, [
+                    [eg_annotate(eg_start_timer(2u32), "timer-group"), eg_start_timer(1u32)],
+                    [cancel, eg_complete()],
+                ])?
+                let cmd = eg_command_at(reqs, 1u64, 0u64)
+                assert cmd.command_type is .CancelTimer
+                eg_assert_annotated(cmd, expected_group)
+            }
+            ci += 1
+        }
+    }
+}
+
+/// Their `canned_histories::cancel_scheduled_activity_with_activity_task_cancel`.
+priv fn eg_cancel_activity_history() -> TestHistoryBuilder {
+    let t = TestHistoryBuilder {}
+    let _ = TestHistoryBuilder.add_by_type(mut t, .WorkflowExecutionStarted)
+    TestHistoryBuilder.add_full_wf_task(mut t)
+    let scheduled = TestHistoryBuilder.add_activity_task_scheduled(mut t, "fake_activity")
+    let _ = TestHistoryBuilder.add_we_signaled(mut t, "signal", [
+        temporal.api.common.v1.Payload { data: std.bytes.of_str("hello ") },
+    ])
+    TestHistoryBuilder.add_full_wf_task(mut t)
+    let _ = TestHistoryBuilder.add_activity_task_cancel_requested(mut t, scheduled)
+    let _ = TestHistoryBuilder.add_activity_task_canceled(mut t, scheduled)
+    TestHistoryBuilder.add_full_wf_task(mut t)
+    let _ = TestHistoryBuilder.add_workflow_execution_completed(mut t)
+    t
+}
+
+priv fn eg_schedule_activity() -> coresdk.workflow_commands.WorkflowCommand {
+    coresdk.workflow_commands.WorkflowCommand {
+        variant: .Some(.ScheduleActivity(coresdk.workflow_commands.ScheduleActivity {
+            seq: 1u32,
+            activity_id: "fake_activity",
+            activity_type: DEFAULT_ACTIVITY_TYPE,
+            cancellation_type: coresdk.workflow_commands.ActivityCancellationType.WaitCancellationCompleted,
+            start_to_close_timeout: .Some(google.protobuf.Duration { seconds: 10, nanos: 0 }),
+        })),
+    }
+}
+
+priv fn eg_cancel_activity() -> coresdk.workflow_commands.WorkflowCommand {
+    coresdk.workflow_commands.WorkflowCommand {
+        variant: .Some(.RequestCancelActivity(coresdk.workflow_commands.RequestCancelActivity { seq: 1u32 })),
+    }
+}
+
+test "cancel_activity_command_is_annotated" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let cases: std.Vec<bool> = [false, true]
+        assert cases.len() == 2u64
+        let ci: u64 = 0
+        while ci < cases.len() {
+            let lang_annotates_cancel = cases[ci]
+            let expected_group: str = if lang_annotates_cancel { "cancel-group" } else { "activity-group" }
+            let cancel = if lang_annotates_cancel {
+                eg_annotate(eg_cancel_activity(), "cancel-group")
+            } else {
+                eg_cancel_activity()
+            }
+            let holder = eg_open(eg_cancel_activity_history())
+            defer MocksHolder.release(move holder)
+            provide {
+                Shutdown.Source(new_shutdown_state(), new_shutdown_wake()),
+                SlotDealer.Fixed(holder.counters.share()),
+                PollerCountObserver.None,
+                WorkflowTaskPollSource.MockPoll(holder.poll.share()),
+                WorkflowTaskPollBuffer.Permitted,
+                Workflows.Stub(holder.workflows.share(), WorkerClient.duplicate(holder.client), NamespaceCapabilities {}),
+                temporalio.client.GrpcCaller.Scripted(holder.script.share()),
+            } {
+                let reqs = eg_run_steps(holder, [
+                    [eg_annotate(eg_schedule_activity(), "activity-group")],
+                    [cancel],
+                    [eg_complete()],
+                ])?
+                let cmd = eg_command_at(reqs, 1u64, 0u64)
+                assert cmd.command_type is .RequestCancelActivityTask
+                eg_assert_annotated(cmd, expected_group)
+            }
+            ci += 1
+        }
+    }
+}
+
+priv fn eg_start_child() -> coresdk.workflow_commands.WorkflowCommand {
+    coresdk.workflow_commands.WorkflowCommand {
+        variant: .Some(.StartChildWorkflowExecution(coresdk.workflow_commands.StartChildWorkflowExecution {
+            seq: 1u32,
+            workflow_id: "child-1",
+            workflow_type: "child",
+            cancellation_type: coresdk.child_workflow.ChildWorkflowCancellationType.TryCancel,
+        })),
+    }
+}
+
+priv fn eg_cancel_child() -> coresdk.workflow_commands.WorkflowCommand {
+    coresdk.workflow_commands.WorkflowCommand {
+        variant: .Some(.CancelChildWorkflowExecution(coresdk.workflow_commands.CancelChildWorkflowExecution {
+            child_workflow_seq: 1u32,
+            reason: "because",
+        })),
+    }
+}
+
+priv fn eg_job_is(
+    act: coresdk.workflow_activation.WorkflowActivation,
+    name: str,
+) -> bool {
+    let found = false
+    let i: u64 = 0
+    while i < act.jobs.len() {
+        let hit = match act.jobs[i].variant {
+            .Some(.InitializeWorkflow(_)) => name == "InitializeWorkflow",
+            .Some(.ResolveChildWorkflowExecutionStart(_)) => name == "ResolveChildWorkflowExecutionStart",
+            .Some(.ResolveChildWorkflowExecution(_)) => name == "ResolveChildWorkflowExecution",
+            _ => false,
+        }
+        if hit { found = true }
+        i += 1
+    }
+    found
+}
+
+test "cancel_child_workflow_command_is_annotated" {
+    // Their worker-driven leg. TryCancel resolves lang the moment the cancel is issued, so the
+    // next activation may be that resolve before the cancel-completed history. The reply follows
+    // the job (start / cancel / complete) rather than a fixed poll index; the assertion is still
+    // theirs: the server command is `RequestCancelExternalWorkflowExecution` and it carries the
+    // inherited or explicit group. The machine-level port stays in
+    // `core_tests_child_workflows.blood` and is not repeated.
+    provide { std.tasks.PoolTasks, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let cases: std.Vec<bool> = [false, true]
+        assert cases.len() == 2u64
+        let ci: u64 = 0
+        while ci < cases.len() {
+            let lang_annotates_cancel = cases[ci]
+            let expected_group: str = if lang_annotates_cancel { "cancel-group" } else { "child-group" }
+            let cancel_cmd = if lang_annotates_cancel {
+                eg_annotate(eg_cancel_child(), "cancel-group")
+            } else {
+                eg_cancel_child()
+            }
+            let holder = eg_open(canned_single_child_workflow_try_cancelled("child-1"))
+            defer MocksHolder.release(move holder)
+            provide {
+                Shutdown.Source(new_shutdown_state(), new_shutdown_wake()),
+                SlotDealer.Fixed(holder.counters.share()),
+                PollerCountObserver.None,
+                WorkflowTaskPollSource.MockPoll(holder.poll.share()),
+                WorkflowTaskPollBuffer.Permitted,
+                Workflows.Stub(holder.workflows.share(), WorkerClient.duplicate(holder.client), NamespaceCapabilities {}),
+                temporalio.client.GrpcCaller.Scripted(holder.script.share()),
+            } {
+                let reqs = eg_drive_child(holder, move cancel_cmd)?
+                let cmd = eg_first_command_of_type(reqs, .RequestCancelExternalWorkflowExecution)
+                eg_assert_annotated(cmd, expected_group)
+            }
+            ci += 1
+        }
+    }
+}
+
+priv fn eg_drive_child(
+    h: MocksHolder,
+    move cancel_cmd: coresdk.workflow_commands.WorkflowCommand,
+) -> std.Vec<temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedRequest> needs { Workflows } fails {
+    CompleteWfError,
+} {
+    let started = false
+    let cancelled = false
+    let resolved = false
+    let completed = false
+    let polls: u64 = 0
+    let shutdown = false
+    while polls < 8u64 && !shutdown {
+        let polled: std.Result<coresdk.workflow_activation.WorkflowActivation, PollError> = try {
+            Worker.poll_workflow_activation(h.worker)?
+        }
+        match polled {
+            .Err(.ShutDown) => shutdown = true,
+            .Err(.TonicError { .. }) => assert false,
+            .Ok(act) => {
+                let cmds: std.Vec<coresdk.workflow_commands.WorkflowCommand> = []
+                if !started && eg_job_is(act, "InitializeWorkflow") {
+                    cmds.push(eg_annotate(eg_start_child(), "child-group"))
+                    started = true
+                } else if !cancelled && eg_job_is(act, "ResolveChildWorkflowExecutionStart") {
+                    cmds.push(cancel_cmd.clone())
+                    cancelled = true
+                } else if cancelled && !resolved && eg_job_is(act, "ResolveChildWorkflowExecution") {
+                    // TryCancel resolves lang immediately. Completing the workflow here
+                    // would drop the cached machines (cache 0 does not retain a finished
+                    // run) before the cancel-external history is applied.
+                    resolved = true
+                } else if cancelled && !completed {
+                    cmds.push(eg_complete())
+                    completed = true
+                }
+                Worker.complete_workflow_activation(
+                    h.worker,
+                    eg_completion(act.run_id.clone(), move cmds),
+                )?
+                MocksHolder.sync(h)
+                polls += 1
+            },
+        }
+    }
+    assert started
+    assert cancelled
+    assert shutdown
+    let decoded = eg_decode_completed(h)
+    let done = MocksHolder.finish(h)
+    assert done.message == ""
+    assert done.ok
+    decoded
+}
+
+priv fn eg_first_command_of_type(
+    reqs: std.Vec<temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedRequest>,
+    kind: temporal.api.enums.v1.CommandType,
+) -> temporal.api.command.v1.Command {
+    let found: std.Option<temporal.api.command.v1.Command> = .None
+    let i: u64 = 0
+    while i < reqs.len() {
+        if reqs[i].commands.len() > 0u64 && found is .None {
+            if reqs[i].commands[0].command_type == kind {
+                found = .Some(reqs[i].commands[0].clone())
+            }
+        }
+        i += 1
+    }
+    let assert .Some(cmd) = found
+    cmd
+}
+
+test "patch_search_attribute_upsert_is_annotated" {
+    // Their test: the `TemporalChangeVersion` upsert belongs to the patch marker's group.
+    provide { std.tasks.PoolTasks, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let t = TestHistoryBuilder {}
+        let _ = TestHistoryBuilder.add_by_type(mut t, .WorkflowExecutionStarted)
+        TestHistoryBuilder.add_full_wf_task(mut t)
+        let _ = TestHistoryBuilder.add_has_change_marker(mut t, "the-patch", false)
+        let _ = TestHistoryBuilder.add_workflow_execution_completed(mut t)
+        let patch = eg_annotate(
+            coresdk.workflow_commands.WorkflowCommand {
+                variant: .Some(.SetPatchMarker(coresdk.workflow_commands.SetPatchMarker {
+                    patch_id: "the-patch",
+                    deprecated: false,
+                })),
+            },
+            "patch-group",
+        )
+        let holder = eg_open(move t)
+        defer MocksHolder.release(move holder)
+        provide {
+            Shutdown.Source(new_shutdown_state(), new_shutdown_wake()),
+            SlotDealer.Fixed(holder.counters.share()),
+            PollerCountObserver.None,
+            WorkflowTaskPollSource.MockPoll(holder.poll.share()),
+            WorkflowTaskPollBuffer.Permitted,
+            Workflows.Stub(holder.workflows.share(), WorkerClient.duplicate(holder.client), NamespaceCapabilities {}),
+            temporalio.client.GrpcCaller.Scripted(holder.script.share()),
+        } {
+            let reqs = eg_run_steps(holder, [[patch, eg_complete()]])?
+            let marker = eg_command_at(reqs, 0u64, 0u64)
+            assert marker.command_type is .RecordMarker
+            eg_assert_annotated(marker, "patch-group")
+            let upsert = eg_command_at(reqs, 0u64, 1u64)
+            assert upsert.command_type is .UpsertWorkflowSearchAttributes
+            eg_assert_annotated(upsert, "patch-group")
+        }
+    }
+}

@@ -1,0 +1,297 @@
+namespace temporalio.client
+
+// Scripted call-layer tests for the schedule RPC proxies. Their `proxier!` tags each
+// `namespaced_request!` only — not `IsUserLongPoll` — so a normal call uses the 30s deadline.
+// The 43 `schedules.rs` tests are the next lane; these pin the request bytes, headers and tag.
+
+fn sr_connection() -> Connection {
+    Connection {
+        target: "http://127.0.0.1:7233",
+        identity: "blood-test",
+        api_key: .None,
+        connect_timeout: .None,
+        retry_options: RetryOptions.default(),
+        headers: [],
+        binary_headers: [],
+        client_name: "temporal-blood",
+        client_version: "0.1.0",
+        grpc_compression: .None,
+        max_incoming_grpc_bytes: 4_194_304u64,
+        max_outgoing_grpc_bytes: 4_194_304u64,
+        queue_max_messages: 64u64,
+        queue_max_bytes: 8_388_608u64,
+        allow_private_ips: true,
+        capabilities: .None,
+    }
+}
+
+fn sr_client() -> Client {
+    Client.new(sr_connection(), ClientOptions.new("default"))
+}
+
+fn sr_script(move rpc: str, move steps: std.Vec<ScriptStep>) -> std.sync.Shared<std.sync.Mutex<Script>> {
+    std.sync.Shared.new_mutex(Script.empty().with(move rpc, move steps))
+}
+
+fn sr_requests(state: std.sync.Shared<std.sync.Mutex<Script>>) -> std.Vec<GrpcRequest> {
+    std.sync.Shared.with_mutex(state, { mut s => { Script.requests(s) } })
+}
+
+fn sr_assert_wire(req: GrpcRequest, ns: str, rpc: str) {
+    assert req.service == WORKFLOW_SERVICE
+    assert req.rpc == rpc
+    assert req.timeout_ms == OTHER_CALL_TIMEOUT_MS
+    assert (req.metadata.get(TEMPORAL_NAMESPACE_HEADER_KEY) ?? "") == ns
+    assert (req.metadata.get(CLIENT_NAME_HEADER_KEY) ?? "") == "temporal-blood"
+    assert (req.metadata.get(CLIENT_VERSION_HEADER_KEY) ?? "") == "0.1.0"
+}
+
+test "create_schedule_carries_request_bytes_headers_and_the_ordinary_deadline" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let reply = temporal.api.workflowservice.v1.CreateScheduleResponse.encode(
+            temporal.api.workflowservice.v1.CreateScheduleResponse { conflict_token: [7u8, 8u8] },
+        )
+        let state = sr_script("CreateSchedule", [ScriptStep.Reply { proto: reply }])
+        defer std.sync.Shared.release_mutex(move state)
+        let request = temporal.api.workflowservice.v1.CreateScheduleRequest {
+            r#namespace: "schedules",
+            schedule_id: "hourly",
+            schedule: .Some(temporal.api.schedule.v1.Schedule {}),
+            identity: "blood-test",
+            request_id: "req-create",
+        }
+        let expected = temporal.api.workflowservice.v1.CreateScheduleRequest.encode(request)
+        provide { GrpcCaller.Scripted(state.share()) } {
+            let resp = Client.create_schedule(sr_client(), request, CallControls.normal())?
+            assert resp.conflict_token == [7u8, 8u8]
+        }
+        let seen = sr_requests(state)
+        assert seen.len() == 1u64
+        sr_assert_wire(seen[0], "schedules", "CreateSchedule")
+        assert seen[0].proto == expected
+        let decoded = temporal.api.workflowservice.v1.CreateScheduleRequest.decode(
+            seen[0].proto.view_of(),
+            proto.Options.standard(),
+        )?
+        assert decoded.schedule_id == "hourly"
+        assert decoded.identity == "blood-test"
+        assert decoded.request_id == "req-create"
+        assert decoded.schedule is .Some(_)
+    }
+}
+
+test "describe_schedule_carries_request_bytes_headers_and_the_ordinary_deadline" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let reply = temporal.api.workflowservice.v1.DescribeScheduleResponse.encode(
+            temporal.api.workflowservice.v1.DescribeScheduleResponse { conflict_token: [1u8] },
+        )
+        let state = sr_script("DescribeSchedule", [ScriptStep.Reply { proto: reply }])
+        defer std.sync.Shared.release_mutex(move state)
+        let request = temporal.api.workflowservice.v1.DescribeScheduleRequest {
+            r#namespace: "schedules",
+            schedule_id: "hourly",
+        }
+        let expected = temporal.api.workflowservice.v1.DescribeScheduleRequest.encode(request)
+        provide { GrpcCaller.Scripted(state.share()) } {
+            let resp = Client.describe_schedule(sr_client(), request, CallControls.normal())?
+            assert resp.conflict_token == [1u8]
+        }
+        let seen = sr_requests(state)
+        assert seen.len() == 1u64
+        sr_assert_wire(seen[0], "schedules", "DescribeSchedule")
+        assert seen[0].proto == expected
+    }
+}
+
+test "update_schedule_carries_the_conflict_token" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let reply = temporal.api.workflowservice.v1.UpdateScheduleResponse.encode(
+            temporal.api.workflowservice.v1.UpdateScheduleResponse {},
+        )
+        let state = sr_script("UpdateSchedule", [ScriptStep.Reply { proto: reply }])
+        defer std.sync.Shared.release_mutex(move state)
+        let request = temporal.api.workflowservice.v1.UpdateScheduleRequest {
+            r#namespace: "schedules",
+            schedule_id: "hourly",
+            schedule: .Some(temporal.api.schedule.v1.Schedule {}),
+            conflict_token: [9u8, 9u8],
+            identity: "blood-test",
+            request_id: "req-update",
+        }
+        let expected = temporal.api.workflowservice.v1.UpdateScheduleRequest.encode(request)
+        provide { GrpcCaller.Scripted(state.share()) } {
+            let _ = Client.update_schedule(sr_client(), request, CallControls.normal())?
+        }
+        let seen = sr_requests(state)
+        assert seen.len() == 1u64
+        sr_assert_wire(seen[0], "schedules", "UpdateSchedule")
+        assert seen[0].proto == expected
+        let decoded = temporal.api.workflowservice.v1.UpdateScheduleRequest.decode(
+            seen[0].proto.view_of(),
+            proto.Options.standard(),
+        )?
+        assert decoded.conflict_token == [9u8, 9u8]
+        assert decoded.request_id == "req-update"
+    }
+}
+
+test "patch_schedule_carries_request_bytes_headers_and_the_ordinary_deadline" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let reply = temporal.api.workflowservice.v1.PatchScheduleResponse.encode(
+            temporal.api.workflowservice.v1.PatchScheduleResponse {},
+        )
+        let state = sr_script("PatchSchedule", [ScriptStep.Reply { proto: reply }])
+        defer std.sync.Shared.release_mutex(move state)
+        let request = temporal.api.workflowservice.v1.PatchScheduleRequest {
+            r#namespace: "schedules",
+            schedule_id: "hourly",
+            patch: .Some(temporal.api.schedule.v1.SchedulePatch {}),
+            identity: "blood-test",
+            request_id: "req-patch",
+        }
+        let expected = temporal.api.workflowservice.v1.PatchScheduleRequest.encode(request)
+        provide { GrpcCaller.Scripted(state.share()) } {
+            let _ = Client.patch_schedule(sr_client(), request, CallControls.normal())?
+        }
+        let seen = sr_requests(state)
+        assert seen.len() == 1u64
+        sr_assert_wire(seen[0], "schedules", "PatchSchedule")
+        assert seen[0].proto == expected
+    }
+}
+
+test "delete_schedule_carries_request_bytes_headers_and_the_ordinary_deadline" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let reply = temporal.api.workflowservice.v1.DeleteScheduleResponse.encode(
+            temporal.api.workflowservice.v1.DeleteScheduleResponse {},
+        )
+        let state = sr_script("DeleteSchedule", [ScriptStep.Reply { proto: reply }])
+        defer std.sync.Shared.release_mutex(move state)
+        let request = temporal.api.workflowservice.v1.DeleteScheduleRequest {
+            r#namespace: "schedules",
+            schedule_id: "hourly",
+            identity: "blood-test",
+        }
+        let expected = temporal.api.workflowservice.v1.DeleteScheduleRequest.encode(request)
+        provide { GrpcCaller.Scripted(state.share()) } {
+            let _ = Client.delete_schedule(sr_client(), request, CallControls.normal())?
+        }
+        let seen = sr_requests(state)
+        assert seen.len() == 1u64
+        sr_assert_wire(seen[0], "schedules", "DeleteSchedule")
+        assert seen[0].proto == expected
+    }
+}
+
+test "list_schedules_carries_the_page_token_and_query" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let reply = temporal.api.workflowservice.v1.ListSchedulesResponse.encode(
+            temporal.api.workflowservice.v1.ListSchedulesResponse {
+                schedules: [temporal.api.schedule.v1.ScheduleListEntry { schedule_id: "hourly" }],
+                next_page_token: [2u8],
+            },
+        )
+        let state = sr_script("ListSchedules", [ScriptStep.Reply { proto: reply }])
+        defer std.sync.Shared.release_mutex(move state)
+        let request = temporal.api.workflowservice.v1.ListSchedulesRequest {
+            r#namespace: "schedules",
+            maximum_page_size: 10,
+            next_page_token: [1u8],
+            query: "ScheduleId = 'hourly'",
+        }
+        let expected = temporal.api.workflowservice.v1.ListSchedulesRequest.encode(request)
+        provide { GrpcCaller.Scripted(state.share()) } {
+            let resp = Client.list_schedules(sr_client(), request, CallControls.normal())?
+            assert resp.schedules.len() == 1u64
+            assert resp.schedules[0].schedule_id == "hourly"
+            assert resp.next_page_token == [2u8]
+        }
+        let seen = sr_requests(state)
+        assert seen.len() == 1u64
+        sr_assert_wire(seen[0], "schedules", "ListSchedules")
+        assert seen[0].proto == expected
+    }
+}
+
+test "list_schedule_matching_times_carries_the_time_window" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let reply = temporal.api.workflowservice.v1.ListScheduleMatchingTimesResponse.encode(
+            temporal.api.workflowservice.v1.ListScheduleMatchingTimesResponse {
+                start_time: [google.protobuf.Timestamp { seconds: 30, nanos: 0 }],
+            },
+        )
+        let state = sr_script("ListScheduleMatchingTimes", [ScriptStep.Reply { proto: reply }])
+        defer std.sync.Shared.release_mutex(move state)
+        let request = temporal.api.workflowservice.v1.ListScheduleMatchingTimesRequest {
+            r#namespace: "schedules",
+            schedule_id: "hourly",
+            start_time: .Some(google.protobuf.Timestamp { seconds: 10, nanos: 1 }),
+            end_time: .Some(google.protobuf.Timestamp { seconds: 20, nanos: 2 }),
+        }
+        let expected = temporal.api.workflowservice.v1.ListScheduleMatchingTimesRequest.encode(request)
+        provide { GrpcCaller.Scripted(state.share()) } {
+            let resp = Client.list_schedule_matching_times(sr_client(), request, CallControls.normal())?
+            assert resp.start_time.len() == 1u64
+            assert resp.start_time[0].seconds == 30
+        }
+        let seen = sr_requests(state)
+        assert seen.len() == 1u64
+        sr_assert_wire(seen[0], "schedules", "ListScheduleMatchingTimes")
+        assert seen[0].proto == expected
+        let decoded = temporal.api.workflowservice.v1.ListScheduleMatchingTimesRequest.decode(
+            seen[0].proto.view_of(),
+            proto.Options.standard(),
+        )?
+        if decoded.start_time is .Some(t) { assert t.seconds == 10 } else { assert false }
+        if decoded.end_time is .Some(t) { assert t.nanos == 2 } else { assert false }
+    }
+}
+
+test "create_schedule_maps_a_bad_response_and_forwards_a_server_status" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        // Truncated length-delimited field: their proxier maps a decode failure to
+        // `Status::internal("invalid response message")`.
+        let bad = sr_script("CreateSchedule", [ScriptStep.Reply { proto: [10u8, 5u8] }])
+        defer std.sync.Shared.release_mutex(move bad)
+        provide { GrpcCaller.Scripted(bad.share()) } {
+            let outcome: std.Result<temporal.api.workflowservice.v1.CreateScheduleResponse, CallFailure> = try {
+                Client.create_schedule(
+                    sr_client(),
+                    temporal.api.workflowservice.v1.CreateScheduleRequest {
+                        r#namespace: "schedules",
+                        schedule_id: "hourly",
+                    },
+                    CallControls.normal(),
+                )?
+            }
+            if outcome is .Err(failure) {
+                assert failure.status.message == "invalid response message"
+                assert failure.kind is .Plain
+            } else {
+                assert false
+            }
+        }
+        let failed = sr_script("CreateSchedule", [
+            ScriptStep.Fail { status: grpc.Status.not_found("schedule missing"), kind: .Plain },
+        ])
+        defer std.sync.Shared.release_mutex(move failed)
+        provide { GrpcCaller.Scripted(failed.share()) } {
+            let outcome: std.Result<temporal.api.workflowservice.v1.CreateScheduleResponse, CallFailure> = try {
+                Client.create_schedule(
+                    sr_client(),
+                    temporal.api.workflowservice.v1.CreateScheduleRequest {
+                        r#namespace: "schedules",
+                        schedule_id: "missing",
+                    },
+                    CallControls.normal(),
+                )?
+            }
+            if outcome is .Err(failure) {
+                assert failure.status.code is .NotFound
+                assert failure.status.message == "schedule missing"
+            } else {
+                assert false
+            }
+        }
+    }
+}
