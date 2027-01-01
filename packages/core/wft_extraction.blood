@@ -45,7 +45,9 @@ pub struct PreparedWFT {
     pub legacy_query: std.Option<temporal.api.query.v1.WorkflowQuery> = .None,
     pub query_requests: std.Vec<coresdk.workflow_activation.QueryWorkflow> = [],
     pub update: HistoryUpdate,
-    pub messages: std.Vec<temporal.api.protocol.v1.Message> = [],
+    /// The poll response's protocol messages, decoded (their `PreparedWFT.messages` is
+    /// `Vec<IncomingProtocolMessage>`). M5b-2b.
+    pub messages: std.Vec<IncomingProtocolMessage> = [],
 }
 
 /// Returns true if the contained history update is incremental (IE: expects to hit a cached
@@ -259,9 +261,21 @@ pub fn report_wft_failure(
     needs { temporalio.client.GrpcCaller, std.sys.Clock, std.sys.Random } {
     match report.kind {
         .LegacyQuery => {
-            // Their `respond_legacy_query(task_token, LegacyQueryResult::Failed(failure))`; the
-            // legacy-query response RPC is deferred with queries, so nothing is reported.
-            .NotReported
+            // Their `respond_legacy_query(task_token, LegacyQueryResult::Failed(failure))` — the
+            // query RPC answers the server's blocked query caller. Their report carries the lang
+            // `workflow_completion::Failure` (force_cause + inner failure); ours keeps the pieces
+            // separate, so the coresdk failure is reassembled here. M5b-2b.
+            respond_legacy_query_wrapped(
+                WorkerClient.duplicate(client),
+                report.task_token,
+                .Failed {
+                    failure: coresdk.workflow_completion.Failure {
+                        failure: .Some(report.failure),
+                        force_cause: report.cause,
+                    },
+                },
+            )
+            .Reported
         },
         .RetryableLegacyQuery => {
             // "Dropping legacy query with retryable failure"
@@ -285,6 +299,51 @@ pub fn report_wft_failure(
                 let _ = dbg("blood-core: failing workflow task errored: ${e.status.message}")
             }
             .Reported
+        },
+    }
+}
+
+/// Their `Workflows::respond_legacy_query` — wraps the `RespondQueryTaskCompleted` RPC: a query
+/// the server no longer knows about is a warning, and a response that exceeded the gRPC message
+/// limit retries once as a failed query. M5b-2b.
+pub fn respond_legacy_query_wrapped(
+    move client: WorkerClient,
+    move task_token: temporalio.common.TaskToken,
+    move result: LegacyQueryResult,
+) -> ()
+    needs { temporalio.client.GrpcCaller, std.sys.Clock, std.sys.Random } {
+    let first: std.Result<temporal.api.workflowservice.v1.RespondQueryTaskCompletedResponse, WorkerRpcError> = try {
+        // Their `respond_legacy_query(tt.clone(), res)` — the retry below keeps the token.
+        .Ok(WorkerClient.respond_legacy_query(client, temporalio.common.TaskToken.duplicate(task_token), result)?)
+    } catch {
+        e => .Err(e),
+    }
+    match move first {
+        .Ok(_) => (),
+        .Err(e) => {
+            if e.status.code is .NotFound {
+                // "Query not found when attempting to respond to it" — not fatal: the query's
+                // caller is gone.
+                let _ = dbg("blood-core: query not found when attempting to respond to it")
+            } else if e.message_too_large {
+                // "Query response too large, responding with failure" — retry once as a failure.
+                let _ = dbg("blood-core: query response too large, responding with failure")
+                let second: std.Result<temporal.api.workflowservice.v1.RespondQueryTaskCompletedResponse, WorkerRpcError> = try {
+                    .Ok(WorkerClient.respond_legacy_query(
+                        client,
+                        task_token,
+                        .Failed { failure: grpc_message_too_large_failure() },
+                    )?)
+                } catch {
+                    e2 => .Err(e2),
+                }
+                if second is .Err(e2) {
+                    let _ = dbg("blood-core: failed to send query failure response after message-too-large: ${e2.status.message}")
+                }
+            } else {
+                // "Network error while responding to legacy query"
+                let _ = dbg("blood-core: network error while responding to legacy query: ${e.status.message}")
+            }
         },
     }
 }

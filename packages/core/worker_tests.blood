@@ -1761,3 +1761,159 @@ test "a_retry_that_core_runs_keeps_the_dispatching_task" {
         }
     }
 }
+
+test "failed_tasks_from_every_history_page_are_named" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        // Their `local_activity_workflow_task.rs` test of the same name: a WES with a 60s WFT
+        // timeout, a full task, timer "1" + its firing, a FAILED task, a full task, timer "2" +
+        // its firing, a task that timed out after starting, a task that timed out before starting
+        // (no started event — it adds no id), and the live task. The poll response carries only
+        // the first page; each history fetch adds one page. The failed tasks' started ids (8, 16)
+        // must be named on the LA task's dispatching-task info, across pages.
+        let t = TestHistoryBuilder {}
+        let _ = TestHistoryBuilder.add_wfe_started_with_wft_timeout(
+            mut t,
+            google.protobuf.Duration { seconds: 60, nanos: 0 },
+        )
+        TestHistoryBuilder.add_full_wf_task(mut t)
+        let timer_started = TestHistoryBuilder.add_by_type(mut t, .TimerStarted)
+        TestHistoryBuilder.add_timer_fired(mut t, timer_started, "1")
+        TestHistoryBuilder.add_workflow_task_scheduled_and_started(mut t)
+        TestHistoryBuilder.add_workflow_task_failed_with_failure(
+            mut t,
+            temporal.api.enums.v1.WorkflowTaskFailedCause.WorkflowWorkerUnhandledFailure,
+            temporal.api.failure.v1.Failure {},
+        )
+        TestHistoryBuilder.add_full_wf_task(mut t)
+        let timer_started2 = TestHistoryBuilder.add_by_type(mut t, .TimerStarted)
+        // Their `second_page_end`: the second timer's started id — the second page truncates there.
+        let second_page_end: u64 = timer_started2.to_u64()
+        TestHistoryBuilder.add_timer_fired(mut t, timer_started2, "2")
+        TestHistoryBuilder.add_workflow_task_scheduled_and_started(mut t)
+        TestHistoryBuilder.add_workflow_task_timed_out(mut t)
+        TestHistoryBuilder.add_workflow_task_scheduled(mut t)
+        TestHistoryBuilder.add_workflow_task_timed_out(mut t)
+        TestHistoryBuilder.add_workflow_task_scheduled_and_started(mut t)
+
+        // The first page: the full history's structural fields, truncated to 6 events with a page
+        // token (their `truncate(6)` + `next_page_token = vec![1]`). The second page truncates at
+        // `second_page_end` with token `[2]`; the last page is the full history.
+        let full = TestHistoryBuilder.full_history_info(t)
+        let all_events = full.events.clone()
+        // Their `completed_time = event_time(&t, 11)` — event 11's time.
+        let ev11 = all_events.get_cloned(10u64) ?? temporal.api.history.v1.HistoryEvent {}
+        let completed_time = ev11.event_time
+        let first_page = HistoryInfo.as_poll_wft_response(full)
+        first_page.task_token = std.bytes.of_str("wft-token")
+        first_page.workflow_execution = .Some(temporal.api.common.v1.WorkflowExecution {
+            workflow_id: "wf-id",
+            run_id: "run-id",
+        })
+        first_page.workflow_execution_task_queue = .Some(temporal.api.taskqueue.v1.TaskQueue { name: "tq" })
+        first_page.attempt = 1
+        first_page.history = .Some(temporal.api.history.v1.History {
+            events: all_events.slice(0u64, 6u64),
+        })
+        first_page.next_page_token = [1u8]
+        let second_page = temporal.api.workflowservice.v1.GetWorkflowExecutionHistoryResponse {
+            history: .Some(temporal.api.history.v1.History {
+                events: all_events.slice(0u64, second_page_end),
+            }),
+            next_page_token: [2u8],
+        }
+        let last_page = temporal.api.workflowservice.v1.GetWorkflowExecutionHistoryResponse {
+            history: .Some(temporal.api.history.v1.History { events: all_events.clone() }),
+            next_page_token: [],
+        }
+
+        let counters = std.sync.Shared.new_mutex(dealer_counters(2u64, 2u64))
+        defer std.sync.Shared.release_mutex(move counters)
+        let manual = std.sync.Shared.new_mutex(ManualPoller {
+            steps: [.Ok { resp: .Workflow(first_page) }],
+        })
+        defer std.sync.Shared.release_mutex(move manual)
+        let complete_reply = temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedResponse.encode(
+            temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedResponse {},
+        )
+        let hist_reply = temporal.api.workflowservice.v1.GetWorkflowExecutionHistoryResponse.encode(second_page)
+        let hist_reply2 = temporal.api.workflowservice.v1.GetWorkflowExecutionHistoryResponse.encode(last_page)
+        let script = std.sync.Shared.new_mutex(
+            temporalio.client.Script.empty()
+                .with("RespondWorkflowTaskCompleted", [.Reply { proto: complete_reply }])
+                .with("GetWorkflowExecutionHistory", [.Reply { proto: hist_reply }, .Reply { proto: hist_reply2 }]),
+        )
+        defer std.sync.Shared.release_mutex(move script)
+        let workflows = new_workflows_state("default", 100u64)
+        defer std.sync.Shared.release_mutex(move workflows)
+        let activities = new_activity_task_manager_state()
+        defer std.sync.Shared.release_mutex(move activities)
+        let act_stream = new_activity_task_poller()
+        let worker = Worker.new(
+            WorkerConfig {
+                r#namespace: "default",
+                task_queue: "tq",
+                task_types: WorkerTaskTypes {
+                    enable_workflows: true,
+                    enable_remote_activities: false,
+                    enable_local_activities: true,
+                    enable_nexus: false,
+                },
+            },
+            wt_connection(),
+        )
+        let client = WorkerClient.new(wt_connection(), "default", "worker-key")
+        let act_client = WorkerClient.new(wt_connection(), "default", "worker-key")
+
+        provide {
+            Shutdown.Source(new_shutdown_state(), new_shutdown_wake()),
+            SlotDealer.Fixed(counters.share()),
+            PollerCountObserver.None,
+            WorkflowTaskPollSource.Manual(manual.share()),
+            WorkflowTaskPollBuffer.Permitted,
+            Workflows.Stub(workflows.share(), client, NamespaceCapabilities {}),
+            ActivityTaskPollSource.Manual(std.sync.Shared.new_mutex(ManualPoller { steps: [.Dead {}] })),
+            ActivityTaskPollBuffer.Permitted,
+            ActivityTaskManager.Live(activities.share(), act_stream, act_client),
+            temporalio.client.GrpcCaller.Scripted(script.share()),
+        } {
+            // 1. The init activation: lang starts timer "1" (their `first`).
+            let _ = Worker.poll_workflow_activation(worker)?
+            Worker.complete_workflow_activation(worker, wt_start_timer_completion(1u32))?
+
+            // 2. Timer "1" fired during replay — the failed task's activation carries the
+            // FireTimer job; lang starts timer "2" (their `fired`, replaying).
+            let fired = Worker.poll_workflow_activation(worker)?
+            assert fired.is_replaying
+            Worker.complete_workflow_activation(worker, wt_start_timer_completion(2u32))?
+
+            // 3. The live task: timer "2" fired; lang schedules the local activity (their
+            // `fired`, not replaying).
+            let live = Worker.poll_workflow_activation(worker)?
+            assert !live.is_replaying
+            Worker.complete_workflow_activation(worker, wt_stamp_la_completion(1u32))?
+
+            // 4. The dispatched LA names the dispatching task (21) and the previous one (11), and
+            // every failed/timed-out task from every history page.
+            let la = Worker.poll_activity_task(worker)?
+            let token = temporalio.common.TaskToken.new(la.task_token.clone())
+            let start = wt_stamp_start_of(move la)
+            assert start.is_local
+            if start.workflow_task is .Some(wt) {
+                assert wt.started_event_id == 21i64
+                assert wt.previous_started_event_id == 11i64
+                assert wt.failed_tasks.len() == 2u64
+                assert wt.failed_tasks[0] == 8i64
+                assert wt.failed_tasks[1] == 16i64
+                assert wt.previous_started_time == completed_time
+            } else {
+                assert false
+            }
+
+            // Their `finish`: complete the LA, let the workflow resolve and complete, shut down.
+            Worker.complete_activity_task(worker, token, wt_stamp_la_ok())?
+            let _ = Worker.poll_workflow_activation(worker)?
+            Worker.complete_workflow_activation(worker, wt_complete_workflow_completion())?
+            Worker.shutdown(worker)
+        }
+    }
+}

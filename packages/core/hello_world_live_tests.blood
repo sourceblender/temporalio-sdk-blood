@@ -1540,3 +1540,317 @@ test "live: patch-driven — a patched()/has_change workflow completes with a pa
         }
     }
 }
+
+// ---------------------------------------------------------------------------------------------
+// M5b-2b acceptance, M4: the UPDATE + LEGACY QUERY — one workflow receives an update and a legacy
+// query, each round-tripping through its OWN activation. Their oracle is `core_tests/updates.rs`
+// (the DoUpdate job + the update machine's message legs) and `core_tests/queries.rs::legacy_query`
+// (the query task's `QueryWorkflow` job + the query RPC's answer). The client's update path is the
+// raw `UpdateWorkflowExecution` RPC (the handle-level `start_update` / `execute_update` /
+// `WorkflowUpdateHandle` stay deferred — a numbered follow-up in the CLONE-MAP); both RPCs block
+// until their event lands, so both ride ONE `all`: branch 1 sends the RPCs in sequence (query,
+// then update), branch 2 drives the activations in sequence (query task, then update task); `all`
+// joins both branches on every exit path.
+// ---------------------------------------------------------------------------------------------
+
+test "live: update + legacy query — a workflow receives an update and a legacy query, each round-tripping through its own activation" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, tls.Disabled } {
+        if !live_enabled() {
+            std.test.skip("set TEMPORAL_LIVE=1 with `temporal server start-dev` running on 127.0.0.1:7233")
+        }
+
+        let options = temporalio.client.ConnectionOptions.new(live_address())
+        let options = temporalio.client.ConnectionOptions.set_client_name(move options, "temporal-blood-update-query")
+        let options = temporalio.client.ConnectionOptions.with_compression(move options, .None)
+        let options = temporalio.client.ConnectionOptions.set_identity(move options, "blood-update-query")
+        let pool_config: temporalio.client.Connection = temporalio.client.Connection.from_options(options.clone())
+
+        provide {
+            temporalio.client.ChannelPool.Live(pool_config),
+            temporalio.client.GrpcCaller.Network,
+            std.sys.Clock.Live,
+            std.sys.Random.Live,
+        } {
+            // 1. The starter side.
+            let conn: temporalio.client.Connection = temporalio.client.Connection.connect(move options)?
+            let client = temporalio.client.Client.new(
+                conn.clone(),
+                temporalio.client.ClientOptions.new("default"),
+            )
+            let task_queue: str = "uq-mq-${temporalio.client.new_uuid_v4()}"
+            let workflow_id: str = "uq-wf-${temporalio.client.new_uuid_v4()}"
+            let handle = temporalio.client.Client.start_workflow_borrowed(
+                client,
+                temporalio.client.UntypedWorkflow.new("UpdateQueryLive"),
+                temporalio.common.RawValue.from_json("Temporal"),
+                temporalio.client.WorkflowStartOptions.new(task_queue.clone(), workflow_id.clone()),
+            )?
+            let run_id: str = temporalio.client.WorkflowHandle.run_id(handle) ?? ""
+            assert run_id != ""
+            let _ = dbg("uq: started workflow_id=${workflow_id} run_id=${run_id}")
+
+            // 2. The worker wiring — identical to the first live test (the default task types:
+            //    workflows + remote activities; this test needs neither activity type).
+            let worker_config = WorkerConfig.new("default", task_queue.clone())
+            let worker = Worker.new(worker_config, conn.clone())
+            let ns_info = Worker.validate(worker)?
+            let capabilities = NamespaceCapabilities.from_namespace_info(ns_info)
+            let poller_behavior = Worker.workflow_poller_behavior(worker)
+            let worker = Worker.with_capabilities(move worker, capabilities)
+            let instance_key: str = Worker.worker_instance_key(worker)
+            let wft_client = WorkerClient.new(conn.clone(), "default", instance_key.clone())
+            let act_client = WorkerClient.new(conn.clone(), "default", instance_key.clone())
+            let wf_client = WorkerClient.new(conn.clone(), "default", instance_key.clone())
+            let mgr_client = WorkerClient.new(conn.clone(), "default", instance_key.clone())
+
+            let counters = std.sync.Shared.new_mutex(dealer_counters(2u64, 2u64))
+            defer std.sync.Shared.release_mutex(move counters)
+            let scaler = std.sync.Shared.new_mutex(
+                new_poll_scaler_state(poller_behavior, capabilities.poller_autoscaling),
+            )
+            defer std.sync.Shared.release_mutex(move scaler)
+            let workflows = new_workflows_state("default", 100u64)
+            defer std.sync.Shared.release_mutex(move workflows)
+            let activities = new_activity_task_manager_state()
+            defer std.sync.Shared.release_mutex(move activities)
+            let act_stream = new_activity_task_poller()
+
+            let wft_ch = std.sync.Channel.unbounded<std.Result<PermittedWft, grpc.Status>>()
+            let wft_sink = std.sync.Channel.sink(wft_ch)
+            defer std.sync.Sink.release(move wft_sink)
+            let wft_buffer = std.sync.Shared.new_mutex(WftBufferState { channel: wft_ch })
+            defer live_free_wft_buffer(move wft_buffer)
+            let wft_started = new_started_cell()
+            let act_ch = std.sync.Channel.unbounded<std.Result<PermittedAct, grpc.Status>>()
+            let act_sink = std.sync.Channel.sink(act_ch)
+            defer std.sync.Sink.release(move act_sink)
+            let act_buffer = std.sync.Shared.new_mutex(ActBufferState { channel: act_ch })
+            defer live_free_act_buffer(move act_buffer)
+            let act_started = new_started_cell()
+
+            provide {
+                Shutdown.Source(new_shutdown_state(), new_shutdown_wake()),
+                SlotDealer.Fixed(counters.share()),
+                PollerCountObserver.None,
+                PollScaler.Fixed(scaler.share()),
+                WorkflowTaskPollSource.Network(wft_client, PollSourceConfig.new(task_queue.clone())),
+                WorkflowTaskPollBuffer.Live(wft_buffer.share(), wft_started),
+                ActivityTaskPollSource.Network(act_client, PollSourceConfig.new(task_queue.clone())),
+                ActivityTaskPollBuffer.Live(act_buffer.share(), act_started),
+                Workflows.Stub(workflows.share(), wf_client, capabilities),
+                ActivityTaskManager.Live(activities.share(), act_stream, mgr_client),
+            } {
+                scope {
+                    let pollers = fork { run_pollers(wft_sink, act_sink, capabilities.graceful_poll_shutdown) }
+                    defer live_stop_pollers(move pollers)
+
+                    // 3. WFT #1 → `InitializeWorkflow`; the run waits — zero commands. The update
+                    //    and the query have not been sent yet, so this task carries no protocol
+                    //    messages (their `legacy_query`'s first WFT has no query either).
+                    let activation = Worker.poll_workflow_activation(worker)?
+                    assert activation.run_id == run_id
+                    assert activation.jobs.len() == 1u64
+                    if activation.jobs[0].variant is .Some(.InitializeWorkflow(job)) {
+                        assert job.workflow_id == workflow_id
+                        assert job.workflow_type == "UpdateQueryLive"
+                        let _ = dbg("uq: WFT #1 delivered InitializeWorkflow(UpdateQueryLive); the run waits (zero commands)")
+                    } else {
+                        assert false
+                    }
+                    Worker.complete_workflow_activation(worker, live_wf_completion(run_id.clone(), []))?
+
+                    // 4+5. The QUERY and UPDATE legs — ONE `all`. Branch 1 sends the two RPCs in
+                    // sequence: the `QueryWorkflow` RPC blocks until the query is answered, and
+                    // only then does the `UpdateWorkflowExecution` RPC (wait stage Completed) go
+                    // out. Branch 2 drives the worker through the two activations in sequence. The
+                    // interlock is deadlock-free: branch 2's second poll blocks until the server
+                    // schedules the update task (which branch 1's update RPC creates), and branch
+                    // 1's update RPC returns only when branch 2 completes the update task.
+                    let query_request = temporal.api.workflowservice.v1.QueryWorkflowRequest {
+                        r#namespace: "default",
+                        execution: .Some(temporal.api.common.v1.WorkflowExecution {
+                            workflow_id: workflow_id.clone(),
+                            run_id: run_id.clone(),
+                        }),
+                        query: .Some(temporal.api.query.v1.WorkflowQuery {
+                            query_type: "query-type",
+                            query_args: .Some(temporal.api.common.v1.Payloads {
+                                payloads: [temporalio.common.to_json_payload("q-in")],
+                            }),
+                            header: .None,
+                        }),
+                        query_reject_condition: temporal.api.enums.v1.QueryRejectCondition.None,
+                    }
+                    let update_id: str = "upd-${temporalio.client.new_uuid_v4()}"
+                    let update_request = temporal.api.workflowservice.v1.UpdateWorkflowExecutionRequest {
+                        r#namespace: "default",
+                        workflow_execution: .Some(temporal.api.common.v1.WorkflowExecution {
+                            workflow_id: workflow_id.clone(),
+                            run_id: run_id.clone(),
+                        }),
+                        first_execution_run_id: "",
+                        wait_policy: .Some(temporal.api.update.v1.WaitPolicy {
+                            lifecycle_stage: temporal.api.enums.v1.UpdateWorkflowExecutionLifecycleStage.Completed,
+                        }),
+                        request: .Some(temporal.api.update.v1.Request {
+                            meta: .Some(temporal.api.update.v1.Meta {
+                                update_id: update_id.clone(),
+                                identity: "blood-update-query",
+                            }),
+                            input: .Some(temporal.api.update.v1.Input {
+                                header: .None,
+                                name: "greet",
+                                args: .Some(temporal.api.common.v1.Payloads {
+                                    payloads: [temporalio.common.to_json_payload("u-in")],
+                                }),
+                            }),
+                        }),
+                    }
+                    let (u_resp, _drive_leg) = all {
+                        {
+                            // The QUERY RPC blocks until the query is answered (their
+                            // `ReadyForQueries` — the answer lands through the legacy query RPC).
+                            let q = temporalio.client.Client.query_workflow(
+                                client.clone(),
+                                query_request,
+                                temporalio.client.CallControls.normal(),
+                            )?
+                            let q_answer: str = temporalio.common.RawValue.to_json<str>(
+                                temporalio.common.RawValue.new(temporalio.common.from_payloads(q.query_result)),
+                            )?
+                            assert q_answer == "query-answered"
+                            let _ = dbg("uq: the query RPC returned ${q_answer}")
+                            // The UPDATE RPC (wait stage Completed) — the server creates a task
+                            // carrying the update request as a protocol message.
+                            temporalio.client.Client.update_workflow_execution(
+                                client.clone(),
+                                update_request,
+                                temporalio.client.CallControls.normal(),
+                            )?
+                        },
+                        {
+                            // Drive the QUERY task: the `QueryWorkflow` job rides its own
+                            // activation (the run has no other pending work).
+                            let activation2 = Worker.poll_workflow_activation(worker)?
+                            assert activation2.run_id == run_id
+                            let found_query = false
+                            let ji: u64 = 0
+                            while ji < activation2.jobs.len() {
+                                if activation2.jobs[ji].variant is .Some(.QueryWorkflow(q)) {
+                                    assert q.query_id == "legacy_query"
+                                    assert q.query_type == "query-type"
+                                    found_query = true
+                                }
+                                ji += 1
+                            }
+                            assert found_query
+                            let _ = dbg("uq: the query task delivered QueryWorkflow(legacy_query, query-type)")
+                            // Lang answers the query — the legacy-only completion answers through
+                            // the query RPC (their `RespondLegacyQuery`).
+                            let query_answer = coresdk.workflow_commands.WorkflowCommand {
+                                variant: .Some(.RespondToQuery(coresdk.workflow_commands.QueryResult {
+                                    query_id: "legacy_query",
+                                    variant: .Some(.Succeeded(coresdk.workflow_commands.QuerySuccess {
+                                        response: .Some(temporalio.common.to_json_payload("query-answered")),
+                                    })),
+                                })),
+                            }
+                            Worker.complete_workflow_activation(
+                                worker,
+                                live_wf_completion(run_id.clone(), [query_answer]),
+                            )?
+                            let _ = dbg("uq: the query was answered through RespondQueryTaskCompleted")
+                            // Drive the UPDATE task: the `DoUpdate` job — the update machine's
+                            // init — ships on its own activation.
+                            let activation3 = Worker.poll_workflow_activation(worker)?
+                            assert activation3.run_id == run_id
+                            let found_update = false
+                            let ui: u64 = 0
+                            while ui < activation3.jobs.len() {
+                                if activation3.jobs[ui].variant is .Some(.DoUpdate(du)) {
+                                    assert du.id == update_id
+                                    assert du.name == "greet"
+                                    found_update = true
+                                }
+                                ui += 1
+                            }
+                            assert found_update
+                            let update_label = "DoUpdate(${update_id}, greet)"
+                            let _ = dbg("uq: the update task delivered ${update_label}")
+                            // Lang accepts the update, completes it with the result, and finishes
+                            // the workflow with the same completion (their
+                            // `preprocess_command_sequence` keeps the terminal at the end; the
+                            // update machine's messages ride the WFT completion).
+                            let accepted = coresdk.workflow_commands.WorkflowCommand {
+                                variant: .Some(.UpdateResponse(coresdk.workflow_commands.UpdateResponse {
+                                    protocol_instance_id: update_id.clone(),
+                                    response: .Some(.Accepted(google.protobuf.Empty {})),
+                                })),
+                            }
+                            let completed = coresdk.workflow_commands.WorkflowCommand {
+                                variant: .Some(.UpdateResponse(coresdk.workflow_commands.UpdateResponse {
+                                    protocol_instance_id: update_id.clone(),
+                                    response: .Some(.Completed(temporalio.common.to_json_payload("update done"))),
+                                })),
+                            }
+                            Worker.complete_workflow_activation(
+                                worker,
+                                live_wf_completion(
+                                    run_id.clone(),
+                                    [accepted, completed, live_complete_cmd("wf done")],
+                                ),
+                            )?
+                            let _ = dbg("uq: the update was accepted and completed on the WFT completion")
+                            0u64
+                        },
+                    }
+                    if u_resp.outcome is .Some(outcome) {
+                        if outcome.value is .Some(.Success(payloads)) {
+                            if payloads.payloads.len() == 1u64 {
+                                let upd_out: str = temporalio.common.from_json_payload<str>(payloads.payloads[0])?
+                                assert upd_out == "update done"
+                                let _ = dbg("uq: the update RPC returned outcome Success(${upd_out})")
+                            } else {
+                                assert false
+                            }
+                        } else {
+                            assert false
+                        }
+                    } else {
+                        assert false
+                    }
+
+                    // 6. Clean shutdown — the workflow finished on the update task's completion.
+                    assert Workflows.retained_workflows() == 0u64
+                    Worker.shutdown(worker)
+                    assert Shutdown.is_triggered()
+                    assert AllPermitsTracker.all_done(worker.tracker)
+                    let _ = dbg("uq: shutdown complete; all slots returned")
+                }
+
+                // 7. The result + the recorded history.
+                let result = temporalio.client.WorkflowHandle.get_result(
+                    handle,
+                    temporalio.client.WorkflowGetResultOptions.default(),
+                )?
+                let out: str = temporalio.common.RawValue.to_json<str>(move result)?
+                assert out == "wf done"
+                let _ = dbg("uq: workflow result = ${out}")
+
+                let events = temporalio.client.WorkflowHandle.fetch_history_for_run(
+                    handle,
+                    run_id,
+                    temporalio.client.WorkflowFetchHistoryOptions.default(),
+                )?
+                let _ = dbg("uq: history = ${live_event_summary(events)}")
+                // Their server writes `WorkflowExecutionUpdateAdmitted` only for DURABLY admitted
+                // updates (reset / replication conflicts); a normally admitted update shows only
+                // Accepted + Completed (observed on server 1.33.0 — dated CLONE-MAP entry).
+                assert live_count(events, .WorkflowExecutionUpdateAdmitted) == 0u64
+                assert live_count(events, .WorkflowExecutionUpdateAccepted) == 1u64
+                assert live_count(events, .WorkflowExecutionUpdateCompleted) == 1u64
+                assert live_has_event(events, .WorkflowExecutionCompleted)
+            }
+        }
+    }
+}

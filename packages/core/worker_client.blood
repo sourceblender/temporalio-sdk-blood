@@ -18,9 +18,10 @@ namespace temporalio.core
 //   a `mockall` mock as the test seam. Blood has no trait objects; the live bag is a plain struct
 //   and the test seam is the client's `GrpcCaller` service (`GrpcCaller.Scripted`), which is
 //   exactly what their `CallbackBasedGrpcService` override already was for the client slice.
-// * **Nine RPCs, not sixteen.** docs/core-evaluation.md §3 item 2. Deferred with their subsystems:
-//   `poll_nexus_task`, `complete_nexus_task`, `fail_nexus_task`, `respond_legacy_query`,
+// * **Ten RPCs, not sixteen.** docs/core-evaluation.md §3 item 2. Deferred with their subsystems:
+//   `poll_nexus_task`, `complete_nexus_task`, `fail_nexus_task`,
 //   `cancel_activity_task`, `shutdown_worker` and `record_worker_heartbeat`.
+//   (`respond_legacy_query` landed with the query machinery, M5b-2b.)
 // * **No worker versioning.** `WorkerVersioningStrategy` is fixed at their
 //   `WorkerVersioningStrategy::None { build_id: "" }` default, so `binary_checksum`,
 //   `worker_version_capabilities`, `deployment_options` and `worker_version_stamp` are empty /
@@ -71,11 +72,19 @@ pub struct WorkerRpcError {
     /// Their `ERROR_RETURNED_DUE_TO_SHORT_CIRCUIT` marker — the retry layer returned the error
     /// without retrying because the call's `NoRetryOnMatching` predicate matched it.
     pub short_circuited: bool = false,
+    /// Their `MESSAGE_TOO_LARGE_KEY` status-metadata marker — a `ResourceExhausted` status whose
+    /// message is the server's "received message larger than max" short circuit.
+    pub message_too_large: bool = false,
 }
 
 /// Wrap a client `CallFailure` as a worker RPC error.
 pub fn WorkerRpcError.from_call(move f: temporalio.client.CallFailure) -> WorkerRpcError {
-    WorkerRpcError { status: f.status, request_too_large: false, short_circuited: f.short_circuited }
+    WorkerRpcError {
+        status: f.status,
+        request_too_large: false,
+        short_circuited: f.short_circuited,
+        message_too_large: f.message_too_large,
+    }
 }
 
 /// Everything a worker needs to interact with the server (their `WorkerClientBag`).
@@ -849,6 +858,71 @@ pub fn WorkerClient.fail_workflow_task(
     )?
     let out: std.Result<temporal.api.workflowservice.v1.RespondWorkflowTaskFailedResponse, proto.Error> = try {
         temporal.api.workflowservice.v1.RespondWorkflowTaskFailedResponse.decode(reply.view_of(), decode_options(c))?
+    }
+    match out {
+        .Ok(v) => v,
+        .Err(_) => fail WorkerRpcError { status: grpc.Status.internal("invalid response message") },
+    }
+}
+
+/// The result of a legacy query sent via `respond_legacy_query` (their `LegacyQueryResult`).
+pub enum LegacyQueryResult {
+    /// The query handler returned a result successfully.
+    Succeeded { result: coresdk.workflow_commands.QueryResult },
+    /// The query handler failed.
+    Failed { failure: coresdk.workflow_completion.Failure },
+}
+
+/// Respond to a legacy query (their `WorkerClient::respond_legacy_query`) — the
+/// `RespondQueryTaskCompleted` RPC. A failed result carries the lang failure's `force_cause` and
+/// the failure itself; the query result is `legacy_query_failure`'s (their `into_components`
+/// splits it into the completed type, the answer payloads and the error message).
+pub fn WorkerClient.respond_legacy_query(
+    c: WorkerClient,
+    move task_token: temporalio.common.TaskToken,
+    move query_result: LegacyQueryResult,
+) -> temporal.api.workflowservice.v1.RespondQueryTaskCompletedResponse
+    needs { temporalio.client.GrpcCaller, std.sys.Clock, std.sys.Random }
+    fails { WorkerRpcError } {
+    let failure: std.Option<temporal.api.failure.v1.Failure> = .None
+    let cause: temporal.api.enums.v1.WorkflowTaskFailedCause = .Unspecified
+    let qr: coresdk.workflow_commands.QueryResult = match query_result {
+        .Succeeded { result } => result,
+        .Failed { failure: f } => {
+            cause = f.force_cause
+            failure = f.failure.clone()
+            let inner = match f.failure {
+                .Some(fi) => fi,
+                .None => temporal.api.failure.v1.Failure {},
+            }
+            legacy_query_failure(inner)
+        },
+    }
+    let (_, completed_type, result_payloads, error_message) = query_result_components(qr)
+    let request = temporal.api.workflowservice.v1.RespondQueryTaskCompletedRequest {
+        task_token: temporalio.common.TaskToken.into_inner(move task_token),
+        completed_type: completed_type,
+        query_result: result_payloads,
+        error_message: error_message,
+        r#namespace: c.r#namespace.clone(),
+        failure: failure,
+        cause: cause,
+        poller_group_id: "",
+    }
+    let body = temporal.api.workflowservice.v1.RespondQueryTaskCompletedRequest.encode(request)
+    let reply = rpc(
+        c,
+        c.r#namespace,
+        "respond_query_task_completed",
+        "RespondQueryTaskCompleted",
+        move body,
+        temporalio.client.CallControls.normal(),
+    )?
+    let out: std.Result<temporal.api.workflowservice.v1.RespondQueryTaskCompletedResponse, proto.Error> = try {
+        temporal.api.workflowservice.v1.RespondQueryTaskCompletedResponse.decode(
+            reply.view_of(),
+            decode_options(c),
+        )?
     }
     match out {
         .Ok(v) => v,

@@ -237,6 +237,9 @@ pub struct WorkflowMachines {
     pub last_history_from_server: HistoryUpdate,
     pub replaying: bool,
     pub preparing_legacy_query: bool,
+    /// Rejection-only tasks can be discarded, so they must not release LAs waiting on replay.
+    /// Their `update_only_task`. M5b-2b.
+    pub update_only_task: bool,
     pub have_seen_terminal_event: bool,
     // Event tracking.
     pub current_started_event_id: i64,
@@ -264,6 +267,11 @@ pub struct WorkflowMachines {
     pub machine_is_core_created: std.Set<i64>,
     pub machines_by_event_id: std.Map<i64, i64>,
     pub id_to_machine: std.Map<CommandID, i64>,
+    /// A mapping for accessing machines that were created as a result of protocol messages. The
+    /// key is the protocol's instance id. M5b-2b.
+    pub machines_by_protocol_instance_id: std.Map<str, i64>,
+    /// Protocol messages that have yet to be processed for the current WFT. M5b-2b.
+    pub protocol_msgs: std.Vec<IncomingProtocolMessage>,
     // Patch lookahead (`note_wft_events`' peek scan): every patch marker seen in the
     // not-yet-applied history, keyed by patch id. M5b-2a-1.
     pub encountered_patch_markers: std.Map<str, ChangeInfo>,
@@ -274,6 +282,9 @@ pub struct WorkflowMachines {
     // Command queues.
     pub commands: std.Vec<CommandAndMachine>,
     pub current_wf_task_commands: std.Vec<CommandAndMachine>,
+    /// Messages generated while processing the current workflow task, which will be sent in the
+    /// next WFT response. Their `message_outbox`. M5b-2b.
+    pub message_outbox: std.Vec<temporal.api.protocol.v1.Message>,
     // The driven workflow (lang job queue).
     pub drive_me: DrivenWorkflow,
 }
@@ -300,6 +311,7 @@ pub fn wm_new(move basics: RunBasics) -> WorkflowMachines {
         last_history_from_server: basics.history,
         replaying: replaying,
         preparing_legacy_query: false,
+        update_only_task: false,
         have_seen_terminal_event: false,
         current_started_event_id: 0i64,
         next_started_event_id: 0i64,
@@ -321,11 +333,14 @@ pub fn wm_new(move basics: RunBasics) -> WorkflowMachines {
         machine_is_core_created: std.Set.new<i64>(),
         machines_by_event_id: std.Map.new<i64, i64>(),
         id_to_machine: std.Map.new<CommandID, i64>(),
+        machines_by_protocol_instance_id: std.Map.new<str, i64>(),
+        protocol_msgs: [],
         encountered_patch_markers: std.Map.new<str, ChangeInfo>(),
         local_activity_data: local_activity_data_default(),
         activation_order: activation_order_default(),
         commands: [],
         current_wf_task_commands: [],
+        message_outbox: [],
         drive_me: driven_workflow_default(),
     }
 }
@@ -421,13 +436,21 @@ pub fn wm_note_failed_wft(mut wfm: WorkflowMachines, scheduled_event_id: i64) ->
     }
 }
 
-/// Their `new_work_from_server`.
+/// Their `new_work_from_server` — a new WFT's history + its protocol messages + whether the task
+/// is a legacy-query replay. Unprocessed protocol messages from a previous task are a core bug
+/// (their `dbg_panic!` → `dbg`). M5b-2b.
 pub fn wm_new_work_from_server(
     mut wfm: WorkflowMachines,
     move update: HistoryUpdate,
+    move protocol_messages: std.Vec<IncomingProtocolMessage>,
     preparing_legacy_query: bool,
 ) -> std.Result<(), WFMachinesError> {
+    if wfm.protocol_msgs.len() > 0u64 {
+        let _ = dbg("blood-core: There are unprocessed protocol messages while receiving new work")
+    }
+    wfm.protocol_msgs = protocol_messages
     wfm.preparing_legacy_query = preparing_legacy_query
+    wfm.update_only_task = false
     wm_new_history_from_server(mut wfm, update)
 }
 
@@ -524,11 +547,12 @@ pub fn wm_error_message(move e: WFMachinesError) -> str {
 /// Their `apply_next_wft_from_history` — apply the next (unapplied) WFT sequence to the machines.
 ///
 /// The WFT-completed flag peek, the replaying transition, the ordering check, the per-event
-/// `handle_event` dispatch and the marker lookahead (patch + local-activity markers in
-/// `peek_next_wft_sequence`, their `DelayedAction` loop) are here — the LA leg arrived with
-/// M5b-2a-2. Still deferred (their lines 1036–1070): the protocol-message / update-admitted
-/// handling, the `update_only_task` computation, the local-activity `encountered_non_replay_wft`
-/// pass and the replay-latency metric.
+/// `handle_event` dispatch, the protocol-message handling (the UpdateAdmitted stash + the
+/// pre-event processable-message filter), the marker lookahead (patch + local-activity markers +
+/// the UpdateAccepted protocol-message leg in `peek_next_wft_sequence`, their `DelayedAction`
+/// loop), the `update_only_task` computation and the LA `encountered_non_replay_wft` pass are
+/// here — the protocol/update legs arrived with M5b-2b. Still deferred: the replay-latency
+/// metric.
 pub fn wm_apply_next_wft_from_history(
     mut wfm: WorkflowMachines,
 ) -> std.Result<u64, WFMachinesError> {
@@ -561,6 +585,11 @@ pub fn wm_apply_next_wft_from_history(
             },
         }
     let num_events_to_process = events.len()
+    // Their `activation_order.start_task()`: a new workflow task restarts the activation count
+    // (query-only activations never advance it). M5b-2b.
+    if num_events_to_process > 0u64 {
+        ao_start_task(mut wfm.activation_order)
+    }
 
     // Process any WFT completed events in the next sequence, and peek ahead to the subsequent one
     // to apply flags (their `apply_wft_complete_data!`; the deployment-version bookkeeping is
@@ -595,6 +624,11 @@ pub fn wm_apply_next_wft_from_history(
         }
     }
 
+    // Their `update_admitted_event_messages` — an UpdateAdmitted event seen while replaying is
+    // stashed for use if the update request is accepted (the lookahead's
+    // `DelayedAction::ProtocolMessage` leg).
+    let update_admitted_event_messages: std.Map<str, IncomingProtocolMessage> =
+        std.Map.new<str, IncomingProtocolMessage>()
     let do_handle_event = true
     let i: u64 = 0
     while i < events.len() {
@@ -615,6 +649,50 @@ pub fn wm_apply_next_wft_from_history(
             && !is_command_event(event)
         {
             wfm.replaying = false
+        }
+
+        // The server has sent a durable update admitted event: create the message that would
+        // have been sent for a non-durable update request message. The event itself has no
+        // machine, so `do_handle_event` goes false for it.
+        if event.event_type is .WorkflowExecutionUpdateAdmitted {
+            let msg = match incoming_protocol_message_from_event(event.clone()) {
+                .Ok(m) => m,
+                .Err(e) => return .Err(e),
+            }
+            if wfm.replaying {
+                // Stash the message for use if the update request is accepted.
+                let _ = update_admitted_event_messages.insert(msg.protocol_instance_id.clone(), msg)
+            } else {
+                // Use the message now.
+                wfm.protocol_msgs.push(msg)
+            }
+            do_handle_event = false
+        }
+
+        // Process any messages that should be processed before the event we're about to handle
+        // (their `drain_filter` replacement: partition, keep the rest, handle the processable).
+        let for_event_id = eid - 1i64
+        let processable_msgs: std.Vec<IncomingProtocolMessage> = []
+        let kept_msgs: std.Vec<IncomingProtocolMessage> = []
+        let pi: u64 = 0
+        while pi < wfm.protocol_msgs.len() {
+            let x = wfm.protocol_msgs[pi].clone()
+            let processable: bool = match incoming_protocol_message_processable_after_event_id(x) {
+                .Some(e) => e <= for_event_id,
+                .None => false,
+            }
+            if processable {
+                processable_msgs.push(x)
+            } else {
+                kept_msgs.push(x)
+            }
+            pi += 1
+        }
+        wfm.protocol_msgs = kept_msgs
+        let mi: u64 = 0
+        while mi < processable_msgs.len() {
+            wm_handle_protocol_message(mut wfm, processable_msgs[mi].clone())?
+            mi += 1
         }
 
         if do_handle_event {
@@ -642,13 +720,15 @@ pub fn wm_apply_next_wft_from_history(
     // Scan through to the next WFT, searching for any patch / local-activity markers, so that we
     // can pre-resolve them (their lookahead). This is necessary because the machines need the
     // markers already resolved in the same activations they would have been resolved in during
-    // initial execution. Their `DelayedAction` also queues protocol messages here — that leg is
-    // deferred with the update machinery.
+    // initial execution. Their `DelayedAction` also queues protocol messages here — an
+    // UpdateAccepted event in the next sequence becomes the message we would have received
+    // under not-replay (from the stashed admitted event if there was one).
     let lookahead: std.Vec<temporal.api.history.v1.HistoryEvent> =
         HistoryUpdate.peek_next_wft_sequence(wfm.last_history_from_server, last_handled_wft_started_id)
-    // Their `DelayedAction::LocalActivityMarker` — collect the peeked LA marker events first
-    // (their deferred mutation of `self`), then queue + apply them after the scan.
-    let peeked_la_events: std.Vec<temporal.api.history.v1.HistoryEvent> = []
+    // Collect the delayed actions in scan order (their single `delayed_actions` vec), applying
+    // them after the scan — the LA leg needs `self` mutated, the protocol-message leg needs the
+    // stashed admitted messages.
+    let delayed_actions: std.Vec<DelayedAction> = []
     let li: u64 = 0
     while li < lookahead.len() {
         let e = lookahead[li]
@@ -673,8 +753,28 @@ pub fn wm_apply_next_wft_from_history(
             .None => {
                 if is_local_activity_marker(lookahead[li]) {
                     match into_local_activity_marker_details(lookahead[li].clone()) {
-                        .Some(_) => peeked_la_events.push(lookahead[li].clone()),
+                        .Some(dat) => delayed_actions.push(.LocalActivityMarker { dat: dat }),
                         .None => return .Err(fatal("Local activity marker was unparsable")),
+                    }
+                } else {
+                    match e.attributes {
+                        .Some(.WorkflowExecutionUpdateAcceptedEventAttributes(atts)) => {
+                            // We've encountered an UpdateAccepted event during replay: pretend
+                            // that we received the message we would have when receiving an
+                            // update request under not-replay. If this event was preceded by an
+                            // UpdateAdmitted event, then use the message that we created when we
+                            // encountered that.
+                            let pm = match update_admitted_event_messages.remove(atts.protocol_instance_id.clone()) {
+                                .Some(stashed) => stashed,
+                                .None => match incoming_protocol_message_from_event(lookahead[li].clone()) {
+                                    .Ok(m) => m,
+                                    .Err(err) => return .Err(err),
+                                },
+                            }
+                            delayed_actions.push(.ProtocolMessage { msg: pm })
+                        },
+                        .None => (),
+                        _ => (),
                     }
                 }
             },
@@ -683,35 +783,79 @@ pub fn wm_apply_next_wft_from_history(
     }
     // Their delayed-action application: a peeked marker is queued when its LA machine will accept
     // it (or does not exist yet — a later command may create it), then peeked resolutions are
-    // applied to the machines.
-    let di: u64 = 0
-    while di < peeked_la_events.len() {
-        let dat: CompleteLocalActivityData = match into_local_activity_marker_details(
-            peeked_la_events[di].clone(),
-        ) {
-            .Some(d) => d,
-            .None => {
-                di += 1u64
-                continue
+    // applied to the machines; a protocol message is handled like any incoming one.
+    let dai: u64 = 0
+    while dai < delayed_actions.len() {
+        match delayed_actions[dai].clone() {
+            .LocalActivityMarker { dat } => {
+                let seq: u32 = dat.marker_dat.seq
+                let should_queue: bool = match wm_get_machine_key(wfm, .LocalActivity { seq: seq }) {
+                    .Ok(mkey) => match wm_machine(wfm, mkey) {
+                        .Ok(.LocalActivity { machine: lam }) => la_will_accept_resolve_marker(lam),
+                        .Ok(_) => false,
+                        .Err(_) => false,
+                    },
+                    .Err(_) => true,
+                }
+                if should_queue {
+                    lad_insert_peeked_marker(mut wfm.local_activity_data, dat)
+                    wm_apply_local_activity_peeked_resolutions(mut wfm, false)?
+                }
             },
+            .ProtocolMessage { msg } => wm_handle_protocol_message(mut wfm, msg)?,
         }
-        let seq: u32 = dat.marker_dat.seq
-        let should_queue: bool = match wm_get_machine_key(wfm, .LocalActivity { seq: seq }) {
-            .Ok(mkey) => match wm_machine(wfm, mkey) {
-                .Ok(.LocalActivity { machine: lam }) => la_will_accept_resolve_marker(lam),
-                .Ok(_) => false,
-                .Err(_) => false,
-            },
-            .Err(_) => true,
-        }
-        if should_queue {
-            lad_insert_peeked_marker(mut wfm.local_activity_data, dat)
-            wm_apply_local_activity_peeked_resolutions(mut wfm, false)?
-        }
-        di += 1u64
+        dai += 1u64
     }
     // Their `release_held_local_activity_resolutions_if_idle` after the delayed actions.
     wm_release_held_local_activity_resolutions_if_idle(mut wfm)?
+
+    // Their `update_only_task` computation: a live task whose queued jobs are ALL update
+    // validations is an update-only task — rejection-only tasks can be discarded, so they must
+    // not release LAs waiting on replay.
+    if !wfm.replaying && driven_workflow_peek_pending_jobs(wfm.drive_me) > 0u64 {
+        wfm.update_only_task = !wf_has_non_update_jobs(wfm.drive_me.outgoing_wf_activation_jobs)
+    }
+    // Wait until marker lookahead is applied before starting LAs without recorded results. This
+    // also covers a live task whose started event was already consumed by a legacy query. Their
+    // `worker_config.replay_only` is a deferred WorkerConfig field (see CLONE-MAP).
+    if !wfm.replaying && !wfm.update_only_task {
+        let la_keys: std.Vec<i64> = []
+        let machine_keys: std.Vec<i64> = []
+        for k in wfm.all_machines.keys_view() {
+            machine_keys.push(k)
+        }
+        let ki: u64 = 0
+        while ki < machine_keys.len() {
+            match wfm.all_machines.lookup(machine_keys[ki]) {
+                .Some(.LocalActivity { .. }) => la_keys.push(machine_keys[ki]),
+                _ => (),
+            }
+            ki += 1
+        }
+        // Their two-pass shape: collect every LA machine's responses first (their `iter_mut`
+        // loop), then process them.
+        let resp_sets: std.Vec<(i64, std.Vec<MachineResponse>)> = []
+        let ri: u64 = 0
+        while ri < la_keys.len() {
+            let k = la_keys[ri]
+            let machine = wm_machine(wfm, k)?
+            let resps: std.Vec<MachineResponse> = match move machine {
+                .LocalActivity { machine: lam } => {
+                    let r = la_encountered_non_replay_wft(mut lam)?
+                    let _ = wfm.all_machines.insert(k, .LocalActivity { machine: lam })
+                    r
+                },
+                _ => [],
+            }
+            resp_sets.push((k, resps))
+            ri += 1
+        }
+        let pi2: u64 = 0
+        while pi2 < resp_sets.len() {
+            wm_process_machine_responses(mut wfm, resp_sets[pi2].0, resp_sets[pi2].1.clone())?
+            pi2 += 1
+        }
+    }
     .Ok(num_events_to_process)
 }
 
@@ -1100,6 +1244,13 @@ pub fn wm_process_machine_responses(
                     command: command.clone(),
                     machine: smk,
                 })
+            },
+            .IssueNewMessage { message } => {
+                // Messages shouldn't be sent back when replaying. This is true for update,
+                // currently the only user of protocol messages. May eventually change.
+                if !wfm.replaying {
+                    wfm.message_outbox.push(message.clone())
+                }
             },
             .NewCoreOriginatedCommand { attrs, annotations } => {
                 // A machine-originated command becomes its own machine. Their match also carries a
@@ -1537,6 +1688,168 @@ pub fn wm_get_machine_key(wfm: view WorkflowMachines, id: CommandID) -> std.Resu
         .Some(k) => .Ok(k),
         .None => .Err(nondeterminism("Missing associated machine")),
     }
+}
+
+/// Their `get_machine_by_msg` — the machine a protocol instance id maps to.
+pub fn wm_get_machine_by_msg(
+    wfm: view WorkflowMachines,
+    protocol_instance_id: str,
+) -> std.Result<i64, WFMachinesError> {
+    match wfm.machines_by_protocol_instance_id.lookup(protocol_instance_id) {
+        .Some(k) => .Ok(k),
+        .None => .Err(fatal("Missing associated machine for protocol message ${protocol_instance_id}")),
+    }
+}
+
+/// Their `add_new_protocol_machine` — a machine created from a protocol message, keyed by the
+/// protocol's instance id (NOT the event id — protocol machines have no initiating event).
+pub fn wm_add_new_protocol_machine(
+    mut wfm: WorkflowMachines,
+    move machine: Machines,
+    move instance_id: str,
+) -> i64 {
+    let key = wfm.next_machine_id
+    wfm.next_machine_id += 1i64
+    let _ = wfm.all_machines.insert(key, machine)
+    let _ = wfm.machines_by_protocol_instance_id.insert(instance_id, key)
+    key
+}
+
+/// Their `handle_protocol_message` — apply one protocol message delivered in a workflow task:
+/// create the update machine for it (keyed by the protocol's instance id) and process its first
+/// response (the `DoUpdate` lang job). On replay, protocol messages may be made up by looking
+/// ahead in history — the lookahead's `DelayedAction::ProtocolMessage` leg does that.
+pub fn wm_handle_protocol_message(
+    mut wfm: WorkflowMachines,
+    move message: IncomingProtocolMessage,
+) -> std.Result<(), WFMachinesError> {
+    // Their `SEQIDERR` — an update request message must carry an event sequencing id.
+    let seq_id = match message.sequencing_id {
+        .Some(.EventId(eid)) => eid,
+        _ =>
+            return .Err(fatal("Update request messages must contain an event sequencing id! This is a server bug.")),
+    }
+    let msg_id = message.id.clone()
+    let instance_id = message.protocol_instance_id.clone()
+    let ur = match move message.body {
+        .UpdateRequest { request } => request,
+    }
+    let um = update_machine_init(msg_id, instance_id.clone(), seq_id, ur, wfm.replaying)
+    let mk = wm_add_new_protocol_machine(mut wfm, um.machine, instance_id)
+    let resps: std.Vec<MachineResponse> = [um.response]
+    wm_process_machine_responses(mut wfm, mk, resps)
+}
+
+/// Their `MachinesWFTResponseContent::has_messages` — the run's protocol-message outbox is
+/// non-empty.
+pub fn wm_has_messages(wfm: view WorkflowMachines) -> bool {
+    wfm.message_outbox.len() > 0u64
+}
+
+/// Their `MachinesWFTResponseContent::only_rejects_updates` — true if the response would have no
+/// commands, and all its messages reject updates. The server may discard such a completion
+/// (first task, start delay) without persisting it, so the cached state can diverge from the
+/// history the server goes on to record.
+pub fn wm_only_rejects_updates(wfm: view WorkflowMachines) -> bool {
+    if wfm.commands.len() > 0u64 {
+        // Their `commands().peek().is_none()` — no non-final-state command would ship.
+        let any_shipping = false
+        let ci: u64 = 0
+        while ci < wfm.commands.len() {
+            let c = wfm.commands[ci]
+            let is_final: bool = match wm_machine(wfm, c.machine) {
+                .Ok(m) => machines_is_final_state(m),
+                .Err(_) => false,
+            }
+            if !is_final {
+                any_shipping = true
+            }
+            ci += 1
+        }
+        if any_shipping {
+            return false
+        }
+    }
+    if wfm.message_outbox.len() == 0u64 {
+        return false
+    }
+    let mi: u64 = 0
+    while mi < wfm.message_outbox.len() {
+        let all_rejections: bool = match wfm.message_outbox[mi].body {
+            .Some(b) => b.type_url == REJECTION_TYPE_URL,
+            .None => false,
+        }
+        if !all_rejections {
+            return false
+        }
+        mi += 1
+    }
+    true
+}
+
+/// Their `MachinesWFTResponseContent::messages` — drain the run's protocol-message outbox.
+pub fn wm_drain_messages(mut wfm: WorkflowMachines) -> std.Vec<temporal.api.protocol.v1.Message> {
+    std.mem.take(mut wfm.message_outbox)
+}
+
+/// Their `reset_last_started_id` — undo a speculative workflow task (an update rejection the
+/// server discarded): reset to a certain WFT Started ID, drop the two events past the last
+/// completed WFT, and remove any machine created for the speculative task.
+pub fn wm_reset_last_started_id(mut wfm: WorkflowMachines, id: i64) -> () {
+    wfm.current_started_event_id = id
+    // We must reset the last event we "processed" to be after the last WFT we really completed
+    // + any command events (since the SDK "processed" those when it emitted the commands). This
+    // is also equal to what we just processed in the speculative task, minus two, since we
+    // would've just handled the most recent WFT started event, and we need to drop that & the
+    // schedule event just before it.
+    wfm.last_processed_event -= 2i64
+    // Then, we have to drop any state machines (which should only be one workflow task machine)
+    // we may have created when servicing the speculative task.
+    let remove_these: std.Vec<i64> = []
+    let event_keys: std.Vec<i64> = []
+    for k in wfm.machines_by_event_id.keys_view() {
+        event_keys.push(k)
+    }
+    let ki: u64 = 0
+    while ki < event_keys.len() {
+        if event_keys[ki] > wfm.last_processed_event {
+            match wfm.machines_by_event_id.lookup(event_keys[ki]) {
+                .Some(mkey) => remove_these.push(mkey),
+                .None => (),
+            }
+        }
+        ki += 1
+    }
+    let ri: u64 = 0
+    while ri < remove_these.len() {
+        let _ = wfm.all_machines.remove(remove_these[ri])
+        ri += 1
+    }
+}
+
+/// Their `has_non_update_jobs` — any queued job that is not an update-validation `DoUpdate`
+/// (a `DoUpdate` with `run_validator`). An activation of only those is an "update-only task":
+/// rejection-only tasks can be discarded, so they must not release LAs waiting on replay.
+pub fn wf_has_non_update_jobs(jobs: std.Vec<OutgoingJob>) -> bool {
+    let i: u64 = 0
+    while i < jobs.len() {
+        let is_update_validator: bool = match jobs[i].variant {
+            .DoUpdate(u) => u.run_validator,
+            _ => false,
+        }
+        if !is_update_validator {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+/// Their `DelayedAction` — the lookahead scan's deferred mutations (a peeked LA marker or a
+/// protocol message made up from the next sequence's `WorkflowExecutionUpdateAccepted` event).
+pub enum DelayedAction {
+    LocalActivityMarker { dat: CompleteLocalActivityData },
+    ProtocolMessage { msg: IncomingProtocolMessage },
 }
 
 /// Their `cancel_machine!` macro for the timer — `TimerMachine::cancel` on the machine the
@@ -1988,6 +2301,28 @@ pub fn wm_handle_driven_results(
                 let slot = wm_next_local_result_slot(wfm)
                 wm_cancel_local_activity(mut wfm, attrs.seq, slot)?
             },
+            .RespondToQuery(_) => {
+                // Their `WFCommandVariant::QueryResponse(_)` arm (the proto variant is
+                // `respond_to_query`): `unimplemented!("Query responses should not make it down
+                // into the machines")` — the completion path strips query responses before
+                // iterating (their `preprocess_command_sequence`).
+                return .Err(fatal("Query responses should not make it down into the machines"))
+            },
+            .UpdateResponse(ur) => {
+                // Their `WFCommandVariant::UpdateResponse(ur)`: find the update machine by the
+                // protocol's instance id and hand it lang's response. M5b-2b.
+                let m_key = wm_get_machine_by_msg(wfm, ur.protocol_instance_id)?
+                let machine = wm_machine(wfm, m_key)?
+                let um = match machine {
+                    .Update { machine: u } => u,
+                    _ => {
+                        return .Err(nondeterminism("Tried to handle an update response for update with instance id ${ur.protocol_instance_id} but it was not found!"))
+                    },
+                }
+                let resps = update_machine_handle_response(mut um, ur.clone())?
+                let _ = wfm.all_machines.insert(m_key, .Update { machine: um })
+                wm_process_machine_responses(mut wfm, m_key, resps)?
+            },
             _ => {
                 return .Err(nondeterminism("Workflow command not yet supported by the M5b-2a-2 machines"))
             },
@@ -2039,13 +2374,49 @@ pub fn wm_prepare_commands(
 
 /// Their `iterate_machines` — apply lang's activation results, then prepare the server commands.
 ///
-/// **M5b-2a-2 scope.** The local-activity command arms create their machines (which need the wall
-/// clock); `update_only_task` and the e2e-latency metric are deferred. Their local-activity leg —
-/// applying peeked (lookahead) resolutions after the commands and releasing held ones — is here.
+/// The update-only gate: an update-only activation (all its jobs were update validations) may
+/// only ACCEPT or REJECT the update — anything else is a nondeterminism (an accept clears the
+/// flag; a rejection keeps the task discardable). The local-activity command arms create their
+/// machines (which need the wall clock); their local-activity leg — applying peeked (lookahead)
+/// resolutions after the commands and releasing held ones — is here. Still deferred: the
+/// e2e-latency metric.
 pub fn wm_iterate_machines(
     mut wfm: WorkflowMachines,
     results: std.Vec<WFCommand>,
 ) -> std.Result<(), WFMachinesError> needs { std.sys.Clock } {
+    if wfm.update_only_task {
+        let accepts_update = false
+        let only_rejects = true
+        let ri: u64 = 0
+        while ri < results.len() {
+            let is_accepted_update: bool = match results[ri].variant {
+                .UpdateResponse(resp) => match resp.response {
+                    .Some(.Accepted(_)) => true,
+                    _ => false,
+                },
+                _ => false,
+            }
+            if is_accepted_update {
+                accepts_update = true
+            }
+            let is_rejected_update: bool = match results[ri].variant {
+                .UpdateResponse(resp) => match resp.response {
+                    .Some(.Rejected(_)) => true,
+                    _ => false,
+                },
+                _ => false,
+            }
+            if !is_rejected_update {
+                only_rejects = false
+            }
+            ri += 1
+        }
+        if accepts_update {
+            wfm.update_only_task = false
+        } else if !only_rejects {
+            return .Err(nondeterminism("Update-only activation produced commands without accepting an update"))
+        }
+    }
     wm_handle_driven_results(mut wfm, results)?
     // A lang command may have created an LA machine that a lookahead marker already resolved:
     // apply those peeked resolutions now, before the commands are prepared.
@@ -2084,9 +2455,29 @@ pub fn wm_get_wf_activation(
 ) -> coresdk.workflow_activation.WorkflowActivation {
     let jobs: std.Vec<OutgoingJob> =
         if wm_activation_needed(wfm) { driven_workflow_drain_jobs(mut wfm.drive_me) } else { [] }
-    // Their `all_query` (every job is a `QueryWorkflow`); no M4a machine emits a query job, so a
-    // non-empty list is never all-query and an empty one is vacuously so.
-    let all_query: bool = jobs.len() == 0u64
+    // Deferred LA results can add ordinary workflow work after history application: an
+    // update-only task stops being one once ordinary jobs are queued. M5b-2b.
+    if wf_has_non_update_jobs(jobs) {
+        wfm.update_only_task = false
+    }
+    // Their `all_query` — "query only activations are always 'replaying' to keep things sane" (an
+    // empty job list is vacuously all-query). Query jobs arrive via the WFT entry's pending
+    // queries (`put_queries_in_act`), not the machines' queue, so in practice this is the empty
+    // case; the faithful check runs anyway. M5b-2b.
+    let all_query: bool = true
+    let ji: u64 = 0
+    while ji < jobs.len() {
+        let is_query: bool = match jobs[ji].variant {
+            .QueryWorkflow(_) => true,
+            _ => false,
+        }
+        if !is_query {
+            all_query = false
+        }
+        ji += 1
+    }
+    // Their `activation_order.activation_emitted(all_query)`. M5b-2b.
+    ao_activation_emitted(mut wfm.activation_order, all_query)
     let is_replaying = wfm.replaying || all_query
     let available_internal_flags = if wfm.replaying && !all_query {
         InternalFlags.all_lang(wfm.observed_internal_flags)

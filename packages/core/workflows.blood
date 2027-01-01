@@ -19,8 +19,16 @@ namespace temporalio.core
 // * Run retention stands in for their `RunCache` / `ManagedRun`: a run whose activation completed
 //   with the workflow unfinished keeps its machines (`WorkflowsState.retained`), and the next WFT
 //   for that run reuses them instead of bootstrapping fresh. Retained entries hold no permit;
-//   `shutdown` drains them. There is no cache eviction, no local activities, no sticky queues, no
-//   queries (a legacy-query task is dropped unanswered — their `WftFailureKind::RetryableLegacyQuery`).
+//   `shutdown` drains them. There is no cache eviction, no sticky queues.
+// * **M5b-2b — the query machinery.** A WFT's pending queries (the poll's `queries` map jobs
+//   and/or its `query`-field legacy query) ride the task (`OutstandingWft.pending_queries`) and
+//   ship as their own activation once the task's other work is done (their `put_queries_in_act`
+//   / `ReadyForQueries`); the WFT's response is held until the query responses arrive (their
+//   `is_query_playback` / `should_respond || has_query_responses`), new-style query responses
+//   ride the WFT completion, and a legacy query is answered through the
+//   `RespondQueryTaskCompleted` RPC (their `RespondLegacyQuery` / `respond_legacy_query`).
+//   Failed activations compute their `WftFailureKind` (Task / LegacyQuery /
+//   RetryableLegacyQuery) from the pending queries, their `failed_completion`.
 // * **M5a-1 — the multi-sequence activation loop.** A chunked poll response can carry more than
 //   one WFT sequence in one `HistoryUpdate`; a completion runs their
 //   `ManagedRun::apply_next_task_if_ready` (`wm_apply_next_task_if_ready`) — applying the next
@@ -77,6 +85,19 @@ pub enum CompleteActivityError {
     ActivityNotEnabled,
 }
 
+/// Their `OutstandingActivation` (minus `Eviction` and `Autocomplete` — the harness has
+/// neither). How the currently-outstanding activation of a task was classified when it shipped
+/// (their `ManagedRun::insert_outstanding_activation`). M5b-2b.
+@derive(Copy)
+pub enum OutstandingActivationKind {
+    /// A normal activation with a joblist.
+    Normal,
+    /// An activation for a legacy query.
+    LegacyQuery,
+    /// Queries whose responses complete the current workflow task.
+    AttachedQueries,
+}
+
 /// One outstanding workflow task (a stand-in for their `ManagedRun`'s outstanding-WFT slot).
 pub struct OutstandingWft {
     pub task_token: temporalio.common.TaskToken,
@@ -102,6 +123,14 @@ pub struct OutstandingWft {
     /// move to `WorkflowsState.retained` (the harness's stand-in for their `RunCache` —
     /// `max_cached_workflows = 0`, no sticky poller).
     pub machines: WorkflowMachines,
+    /// Queries riding this task (their `OutstandingTask.pending_queries`): the new-style query
+    /// jobs from the poll's `queries` map, and/or a legacy-query job built from the poll's `query`
+    /// field. They ship to lang as their own activation once the task's other work is done (their
+    /// `put_queries_in_act`). M5b-2b.
+    pub pending_queries: std.Vec<coresdk.workflow_activation.QueryWorkflow> = [],
+    /// How the outstanding activation was classified when it shipped (their
+    /// `OutstandingActivation`). M5b-2b.
+    pub activation_kind: OutstandingActivationKind = .Normal,
 }
 
 /// `Workflows`' mutable state.
@@ -208,26 +237,195 @@ priv fn free_workflows(move state: std.sync.Shared<std.sync.Mutex<WorkflowsState
     std.sync.Shared.release_mutex(move state)
 }
 
+/// Their `ManagedRun::insert_outstanding_activation`'s classification of a shipped activation.
+/// M5b-2b.
+pub fn classify_activation_kind(
+    act: view coresdk.workflow_activation.WorkflowActivation,
+) -> OutstandingActivationKind {
+    if act.jobs.len() == 1u64 {
+        let is_legacy: bool = match act.jobs[0].variant {
+            .Some(.QueryWorkflow(q)) => q.query_id == LEGACY_QUERY_ID,
+            _ => false,
+        }
+        if is_legacy {
+            return .LegacyQuery
+        }
+    }
+    let i: u64 = 0
+    while i < act.jobs.len() {
+        let is_query: bool = match act.jobs[i].variant {
+            .Some(.QueryWorkflow(_)) => true,
+            _ => false,
+        }
+        if is_query {
+            return .AttachedQueries
+        }
+        i += 1
+    }
+    .Normal
+}
+
+/// Their `OutstandingTask::has_pending_legacy_query` (extended with their
+/// `ManagedRun::pending_work_is_legacy_query`'s activation check — a legacy query activation is
+/// the pending work even after the query was drained off the task). M5b-2b.
+pub fn pending_work_is_legacy_query(t: view OutstandingWft) -> bool {
+    if t.activation_kind is .LegacyQuery {
+        return true
+    }
+    let i: u64 = 0
+    while i < t.pending_queries.len() {
+        if t.pending_queries[i].query_id == LEGACY_QUERY_ID {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+/// Their `put_queries_in_act` — drains a task's pending queries into an activation's jobs. A
+/// legacy query waits while any other job is in the activation (their comment: a local activity
+/// resolving while a legacy query arrives after heartbeating); other queries drain whenever the
+/// activation ships. Returns the (possibly extended) activation and the queries that did NOT
+/// drain — the caller replaces the task's `pending_queries` with them. M5b-2b.
+pub fn put_queries_in_act(
+    move act: coresdk.workflow_activation.WorkflowActivation,
+    move pq: std.Vec<coresdk.workflow_activation.QueryWorkflow>,
+) -> (coresdk.workflow_activation.WorkflowActivation, std.Vec<coresdk.workflow_activation.QueryWorkflow>) {
+    if pq.len() == 0u64 {
+        return (act, [])
+    }
+    let has_legacy: bool = false
+    let pi: u64 = 0
+    while pi < pq.len() {
+        if pq[pi].query_id == LEGACY_QUERY_ID {
+            has_legacy = true
+        }
+        pi += 1
+    }
+    // Cannot dispatch a legacy query while any other job is in the activation.
+    if has_legacy && act.jobs.len() > 0u64 {
+        return (act, pq)
+    }
+    let out = act
+    let qi: u64 = 0
+    while qi < pq.len() {
+        out.jobs.push(coresdk.workflow_activation.WorkflowActivationJob {
+            variant: .Some(.QueryWorkflow(pq[qi].clone())),
+        })
+        qi += 1
+    }
+    (out, [])
+}
+
+/// Their `WFCommandVariant::is_terminal` — a command which ends the workflow. M5b-2b.
+pub fn wf_command_is_terminal(v: view coresdk.workflow_commands.WorkflowCommand_Variant) -> bool {
+    match v {
+        .CompleteWorkflowExecution(_) => true,
+        .FailWorkflowExecution(_) => true,
+        .CancelWorkflowExecution(_) => true,
+        .ContinueAsNewWorkflowExecution(_) => true,
+        _ => false,
+    }
+}
+
+/// Their `preprocess_command_sequence` — a new command sequence with query responses removed, and
+/// any terminal responses removed, except for the first terminal response, which is placed at the
+/// end. Returns the commands and the query results. M5b-2b.
+pub fn preprocess_command_sequence(
+    move commands: std.Vec<WFCommand>,
+) -> (std.Vec<WFCommand>, std.Vec<coresdk.workflow_commands.QueryResult>) {
+    let query_results: std.Vec<coresdk.workflow_commands.QueryResult> = []
+    let first_terminal: std.Option<WFCommand> = .None
+    let kept: std.Vec<WFCommand> = []
+    let i: u64 = 0
+    while i < commands.len() {
+        let c = commands[i].clone()
+        let is_query: bool = match c.variant {
+            .RespondToQuery(_) => true,
+            _ => false,
+        }
+        if is_query {
+            match c.variant {
+                .RespondToQuery(qr) => query_results.push(qr),
+                _ => (),
+            }
+        } else if wf_command_is_terminal(c.variant) {
+            // Later terminals are dropped (their comment: multiple coroutines may have generated
+            // a terminal command).
+            if first_terminal is .None {
+                first_terminal = .Some(c)
+            }
+        } else {
+            kept.push(c)
+        }
+        i += 1
+    }
+    match move first_terminal {
+        .Some(t) => kept.push(t),
+        .None => (),
+    }
+    (kept, query_results)
+}
+
+/// Whether a lang command answers a non-legacy query. M5b-2b.
+pub fn command_is_non_legacy_query(v: view coresdk.workflow_commands.WorkflowCommand_Variant) -> bool {
+    match v {
+        .RespondToQuery(qr) => qr.query_id != LEGACY_QUERY_ID,
+        _ => false,
+    }
+}
+
+/// Whether any of a completion's commands answers a non-legacy query (their
+/// `successful_completion`'s AttachedQueries guard). M5b-2b.
+pub fn has_non_legacy_query_response(commands: view std.Vec<WFCommand>) -> bool {
+    let i: u64 = 0
+    while i < commands.len() {
+        if command_is_non_legacy_query(commands[i].variant) {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
 /// Their `failed_completion` → `handle_activation_failed` → `report_wft_failure`: the single
 /// point through which every workflow task failure passes on its way to the server. The run is
 /// evicted (their `request_eviction`): nothing is retained, the task's permit is released, and
 /// the server retries the task — the first-attempt-only rule lives in `report_wft_failure`.
-/// Their `kind` is always `.Task` here: legacy queries are deferred with the query machinery.
+///
+/// The `kind` computation is theirs: a legacy query's failure is answered through the query RPC
+/// (`LegacyQuery`), an auto-fail whose reason is a page fetch drops the query for a retry
+/// (`RetryableLegacyQuery` — unreachable from this harness's call sites, which never carry an
+/// `Unspecified`/`PaginationOrHistoryFetch` reason; the history-fetch path produces it via
+/// `WftFailureKind.for_history_fetch`), and everything else fails the task. M5b-2b.
 priv fn complete_failed_activation(
     move task: OutstandingWft,
     move cause: temporal.api.enums.v1.WorkflowTaskFailedCause,
     move failure: temporal.api.failure.v1.Failure,
     move client: WorkerClient,
     state: std.sync.Shared<std.sync.Mutex<WorkflowsState>>,
+    is_auto_fail: bool,
+    move reason: coresdk.workflow_activation.RemoveFromCache_EvictionReason,
 ) -> WFTReportStatus
     needs { SlotDealer, temporalio.client.GrpcCaller, std.sys.Clock, std.sys.Random } {
+    let pending_is_legacy: bool = pending_work_is_legacy_query(task)
+    let is_no_report_query_fail: bool = pending_is_legacy
+        && is_auto_fail
+        && (reason is .Unspecified || reason is .PaginationOrHistoryFetch)
+    let kind: WftFailureKind = if !pending_is_legacy {
+        .Task
+    } else if is_no_report_query_fail {
+        .RetryableLegacyQuery
+    } else {
+        .LegacyQuery
+    }
     let report = FailedActivationWFTReport {
         task_token: task.task_token,
         workflow_id: task.workflow_id,
         attempt: task.attempt,
         cause: cause,
         failure: failure,
-        kind: .Task,
+        kind: kind,
     }
     UsedMeteredSemPermit.release(move task.permit)
     let status = report_wft_failure(WorkerClient.duplicate(client), move report)
@@ -317,6 +515,30 @@ pub layer Workflows.Stub(
                     let started_time: std.Option<google.protobuf.Timestamp> = permitted.work.started_time
                     let task_queue: str = permitted.work.task_queue.clone()
                     let task_token = copy_task_token(permitted.work.task_token)
+                    // ---- M5b-2b: the pending-query construction (their
+                    // `ManagedRun::prepare_complete_resp`): new-style query jobs from the poll's
+                    // `queries` map, and/or a legacy-query job from the poll's `query` field.
+                    let legacy_q: std.Option<coresdk.workflow_activation.QueryWorkflow> = .None
+                    let poll_legacy_query: std.Option<temporal.api.query.v1.WorkflowQuery> = permitted.work.legacy_query
+                    let legacy_id: str = LEGACY_QUERY_ID
+                    match poll_legacy_query {
+                        .Some(lq) => legacy_q = .Some(query_to_job(legacy_id, move lq)),
+                        .None => (),
+                    }
+                    let pq: std.Vec<coresdk.workflow_activation.QueryWorkflow> = permitted.work.query_requests
+                    if pq.len() > 0u64 && legacy_q is .Some(_) {
+                        // "Server issued both normal and legacy query. This should not happen."
+                        // Their `RunUpdateErr` arrives before the WFT is set, so the AutoFail
+                        // path has no task to fail — the task is dropped. M5b-2b.
+                        let _ = dbg("blood-core: server issued both normal and legacy query")
+                        UsedMeteredSemPermit.release(move permitted.permit)
+                        let _ = std.sync.Shared.with_mutex(state, { mut s => { s.dropped_tasks = s.dropped_tasks + 1u64 } })
+                        continue
+                    }
+                    let was_legacy_query: bool = legacy_q is .Some(_)
+                    if legacy_q is .Some(lq) {
+                        pq.push(lq)
+                    }
                     // Their `RunCache` → `ManagedRun::new` → `new_work_from_server`: the run's
                     // machines are bootstrapped from the polled history, and the first activation
                     // comes straight out of them (their `get_next_activation`). Run retention (the
@@ -362,17 +584,18 @@ pub layer Workflows.Stub(
                         },
                         .None => wm_new(basics),
                     }
-                    let applied = wm_new_work_from_server(mut wfm, permitted.work.update.clone(), false)
+                    let applied = wm_new_work_from_server(
+                        mut wfm,
+                        permitted.work.update.clone(),
+                        permitted.work.messages.clone(),
+                        was_legacy_query,
+                    )
                     if applied is .Err(e) {
                         let _ = dbg("blood-core: machines failed on first history: ${wm_error_message(e)}")
                         UsedMeteredSemPermit.release(move permitted.permit)
                         let _ = std.sync.Shared.with_mutex(state, { mut s => { s.dropped_tasks = s.dropped_tasks + 1u64 } })
                         continue
                     }
-                    let activation = wm_get_wf_activation(mut wfm)
-                    // Their Workflows stream sorts the jobs before shipping (their
-                    // `prepare_to_ship_activation`) — the Stub is the stream.
-                    wf_prepare_to_ship_activation(mut activation)
                     let task = OutstandingWft {
                         task_token: task_token,
                         permit: permitted.permit,
@@ -384,7 +607,52 @@ pub layer Workflows.Stub(
                         update: permitted.work.update,
                         paginator: permitted.paginator,
                         machines: wfm,
+                        pending_queries: pq,
+                        activation_kind: .Normal,
                     }
+                    // Their `_incoming_wft`'s "Query expired" AutoFail: a legacy query whose
+                    // task the run has already moved past — the query is failed through the
+                    // failure path (`LegacyQuery` kind). M5b-2b.
+                    let expired: bool = was_legacy_query
+                        && task.update.wft_started_id == 0
+                        && task.update.previous_wft_started_id < wm_get_last_wft_started_id(task.machines)
+                    if expired {
+                        let _ = complete_failed_activation(
+                            move task,
+                            .WorkflowWorkerUnhandledFailure,
+                            application_failure("Query expired", false),
+                            WorkerClient.duplicate(client),
+                            state,
+                            true,
+                            .Fatal,
+                        )
+                        continue
+                    }
+                    // Their `get_next_activation`: the first activation comes straight out of
+                    // the machines.
+                    let mw = task.machines
+                    let activation = wm_get_wf_activation(mut mw)
+                    task.machines = mw
+                    if activation.jobs.len() == 0u64 && task.pending_queries.len() > 0u64 {
+                        // Their empty-jobs branch → `Autocomplete` → query playback (DoNothing)
+                        // → `_check_more_activations` → `ReadyForQueries` → `put_queries_in_act`:
+                        // the queries get their own activation while the WFT waits. The harness
+                        // has no Autocomplete, so the query activation is built directly. M5b-2b.
+                        let (qact, remaining) = put_queries_in_act(move activation, move task.pending_queries)
+                        task.pending_queries = remaining
+                        wf_prepare_to_ship_activation(mut qact)
+                        task.activation_kind = classify_activation_kind(qact)
+                        let _ = std.sync.Shared.with_mutex(state, { mut s => {
+                            s.ever_polled = true
+                            s.activations_returned = s.activations_returned + 1u64
+                            s.outstanding.insert(task.run_id.clone(), task)
+                        } })
+                        return qact
+                    }
+                    // Their Workflows stream sorts the jobs before shipping (their
+                    // `prepare_to_ship_activation`) — the Stub is the stream.
+                    wf_prepare_to_ship_activation(mut activation)
+                    task.activation_kind = classify_activation_kind(activation)
                     let _ = std.sync.Shared.with_mutex(state, { mut s => {
                         s.ever_polled = true
                         s.activations_returned = s.activations_returned + 1u64
@@ -484,7 +752,9 @@ pub layer Workflows.Stub(
                 }
                 forced_results = .Some([fail_cmd])
             } else {
-                let _ = complete_failed_activation(move task, lang_cause, lang_failure, WorkerClient.duplicate(client), state)
+                // Their `ValidatedCompletion::Fail`: reason `LangFail`, never an auto-fail (the
+                // harness has no Autocomplete). M5b-2b.
+                let _ = complete_failed_activation(move task, lang_cause, lang_failure, WorkerClient.duplicate(client), state, false, .LangFail)
                 return
             }
         }
@@ -525,7 +795,63 @@ pub layer Workflows.Stub(
                 rs
             },
         }
-        let iterated = wm_iterate_machines(mut wfm, results)
+        // ---- The M5b-2b query legs (their `ManagedRun::successful_completion`).
+        // `has_pending_query` is read here — before anything could drain the task's queries.
+        let has_pending_query: bool = task.pending_queries.len() > 0u64
+
+        // Their AttachedQueries guard: an activation whose queries completed this task must
+        // have produced a (non-legacy) query response.
+        if !forced_failure && task.activation_kind is .AttachedQueries
+            && !has_non_legacy_query_response(results) {
+            task.machines = wfm
+            let _ = complete_failed_activation(
+                move task,
+                .WorkflowWorkerUnhandledFailure,
+                application_failure("Attached query activation completed without a query response", false),
+                WorkerClient.duplicate(client),
+                state,
+                true,
+                .Fatal,
+            )
+            return
+        }
+
+        // Their `preprocess_command_sequence`: query responses come off the command sequence
+        // (and duplicate terminals are dropped); they ride the WFT completion instead.
+        let (prepped_commands, query_responses) = preprocess_command_sequence(move results)
+
+        // Their legacy-only short-circuit: the activation's only command was a legacy query
+        // response — answer through the query RPC and complete the WFT without iterating the
+        // machines. (Post-preprocess that is an empty command list with the single legacy query
+        // result.) M5b-2b.
+        let is_legacy_only: bool = prepped_commands.len() == 0u64
+            && query_responses.len() == 1u64
+            && query_responses[0].query_id == LEGACY_QUERY_ID
+        if is_legacy_only {
+            let retained_machines: std.Option<WorkflowMachines> =
+                if wm_workflow_is_finished(wfm) { .None } else { .Some(wfm.clone()) }
+            task.machines = wfm
+            let legacy_qr = query_responses[0].clone()
+            respond_legacy_query_wrapped(
+                WorkerClient.duplicate(client),
+                copy_task_token(task.task_token),
+                .Succeeded { result: legacy_qr },
+            )
+            // Their `mark_wft_complete`: the WFT is answered through the query RPC; an
+            // unfinished run stays cached with its (uniterated) machines. M5b-2b.
+            UsedMeteredSemPermit.release(move task.permit)
+            match move retained_machines {
+                .Some(m) => {
+                    let _ = std.sync.Shared.with_mutex(state, { mut s => {
+                        s.retained.insert(run_id.clone(), m)
+                    } })
+                },
+                .None => (),
+            }
+            return
+        }
+
+        let iterated = wm_iterate_machines(mut wfm, prepped_commands)
         // Their closure's third step (managed_run.rs:849-851): after `apply_next_task_if_ready`,
         // drain the run's queued local activity requests, stamp the dispatching task on them and
         // sink them into the manager; immediate resolutions apply to the run's machines.
@@ -568,11 +894,16 @@ pub layer Workflows.Stub(
                 .Nondeterminism { .. } => .NonDeterministicError,
                 .Fatal { .. } => .WorkflowWorkerUnhandledFailure,
             }
+            // Their `evict_reason`: Nondeterminism → Nondeterminism, Fatal → Fatal. M5b-2b.
+            let reason: coresdk.workflow_activation.RemoveFromCache_EvictionReason = match e {
+                .Nondeterminism { .. } => .Nondeterminism,
+                .Fatal { .. } => .Fatal,
+            }
             let msg = wm_error_message(e)
             let _ = dbg("blood-core: machines failed on completion: ${msg}")
             let failure = application_failure(move msg, false)
             task.machines = wfm
-            let _ = complete_failed_activation(move task, cause, failure, WorkerClient.duplicate(client), state)
+            let _ = complete_failed_activation(move task, cause, failure, WorkerClient.duplicate(client), state, true, reason)
             return
         }
 
@@ -588,6 +919,9 @@ pub layer Workflows.Stub(
                 let act = wm_get_wf_activation(mut wfm)
                 // Their Workflows stream sorts the jobs before shipping.
                 wf_prepare_to_ship_activation(mut act)
+                // Their `insert_outstanding_activation` classifies every shipped activation.
+                // M5b-2b.
+                task.activation_kind = classify_activation_kind(act)
                 task.machines = wfm
                 let _ = std.sync.Shared.with_mutex(state, { mut s => {
                     s.outstanding.insert(run_id.clone(), task)
@@ -611,9 +945,14 @@ pub layer Workflows.Stub(
                                 .Nondeterminism { .. } => .NonDeterministicError,
                                 .Fatal { .. } => .WorkflowWorkerUnhandledFailure,
                             }
+                            // Their `evict_reason`. M5b-2b.
+                            let reason: coresdk.workflow_activation.RemoveFromCache_EvictionReason = match e2 {
+                                .Nondeterminism { .. } => .Nondeterminism,
+                                .Fatal { .. } => .Fatal,
+                            }
                             let failure = application_failure(wm_error_message(e2), false)
                             task.machines = wfm
-                            let _ = complete_failed_activation(move task, cause, failure, WorkerClient.duplicate(client), state)
+                            let _ = complete_failed_activation(move task, cause, failure, WorkerClient.duplicate(client), state, true, reason)
                             return
                         }
                     },
@@ -642,14 +981,40 @@ pub layer Workflows.Stub(
         // WFT reports nothing; their `DoNothing`) — and no outstanding local activities: their
         // closure's outcome gate holds the WFT's response until the LA resolves
         // (`waiting_on_la`; the resolution arrives through `notify_of_local_result`).
+        //
+        // M5b-2b — query playback: `is_query_playback` (the task had pending queries and this
+        // completion carries no query responses) holds the WFT's response until the queries are
+        // answered; `has_query_responses` is their escape hatch — a completion carrying query
+        // responses responds even when `should_respond` is false (their
+        // `if should_respond || has_query_responses`).
+        let is_query_playback: bool = has_pending_query && query_responses.len() == 0u64
+        let has_query_responses: bool = query_responses.len() > 0u64
         let should_respond: bool =
             !wm_activation_needed(wfm) && !(wfm.replaying && !forced_failure)
+            && !is_query_playback
             && !wfm.have_seen_terminal_event
             && wm_outstanding_local_activity_count(wfm) == 0u64
-        if !should_respond {
+        if !should_respond && !has_query_responses {
             // Their `DoNothing`: the activation is removed, but the run keeps its outstanding
             // WFT — the harness keeps the task outstanding with the updated machines.
             task.machines = wfm
+            if has_pending_query {
+                // Their `process_post_activation` → `check_more_activations` →
+                // `ReadyForQueries` → `put_queries_in_act`: the pending queries ride their own
+                // activation (the WFT waits for the query responses). M5b-2b.
+                let qw = task.machines
+                let qact = wm_get_wf_activation(mut qw)
+                task.machines = qw
+                let (qact2, remaining) = put_queries_in_act(move qact, move task.pending_queries)
+                task.pending_queries = remaining
+                wf_prepare_to_ship_activation(mut qact2)
+                task.activation_kind = classify_activation_kind(qact2)
+                let _ = std.sync.Shared.with_mutex(state, { mut s => {
+                    s.outstanding.insert(run_id.clone(), task)
+                    s.pending.insert(run_id.clone(), qact2)
+                } })
+                return
+            }
             let _ = std.sync.Shared.with_mutex(state, { mut s => { s.outstanding.insert(run_id, task) } })
             return
         }
@@ -675,6 +1040,10 @@ pub layer Workflows.Stub(
                 commands = [keep]
             }
         }
+        // Their `prepare_complete_resp` drains the protocol-message outbox into the completion
+        // (`machines_wft_response.messages()`). The drain happens before the retention clone —
+        // the retained machines keep the (now-empty) outbox. M5b-2b.
+        let messages = wm_drain_messages(mut wfm)
         // Run retention (the harness's stand-in for their `RunCache`): a run whose workflow is
         // unfinished keeps its machines for the next WFT sequence. The clone happens before
         // `wm_metadata_for_wft_complete(move wfm)` consumes the machines; the retained entry
@@ -691,9 +1060,11 @@ pub layer Workflows.Stub(
         let request = WorkflowTaskCompletion {
             task_token: task.task_token,
             commands: commands,
-            messages: [],
+            messages: messages,
             sticky_attributes: .None,
-            query_responses: [],
+            // Their `preprocess_command_sequence`'s query results ride the WFT completion
+            // (`ServerCommandsWithWorkflowInfo.query_responses`). M5b-2b.
+            query_responses: query_responses,
             return_new_workflow_task: false,
             force_create_new_workflow_task: false,
             sdk_metadata: sdk_metadata,
@@ -711,11 +1082,26 @@ pub layer Workflows.Stub(
         // dropped when the `ManagedRun` entry is removed. The extracted history update and paginator
         // go with it — step 4 consumes them before this point.
         UsedMeteredSemPermit.release(move task.permit)
+        // Their `mark_wft_complete`: a server completion response's `reset_history_event_id`
+        // undoes a speculative workflow task (an update rejection the server discarded without
+        // persisting it). The reset lands on the retained machines — an unretained (finished)
+        // run has nothing left to reset. M5b-2b.
+        let reset_to: std.Option<i64> = .None
+        if sent is .Ok(resp) {
+            if resp.reset_history_event_id > 0i64 {
+                reset_to = .Some(resp.reset_history_event_id)
+            }
+        }
         // Retention lands here — outside the outstanding map, so no permit rides with it.
         match move retained_machines {
             .Some(m) => {
+                let m2 = m
+                match reset_to {
+                    .Some(id) => wm_reset_last_started_id(mut m2, id),
+                    .None => (),
+                }
                 let _ = std.sync.Shared.with_mutex(state, { mut s => {
-                    s.retained.insert(run_id.clone(), m)
+                    s.retained.insert(run_id.clone(), m2)
                 } })
             },
             .None => (),
@@ -887,6 +1273,9 @@ priv fn workflows_notify_local_result(
                         if wm_activation_needed(task.machines) {
                             let act = wm_get_wf_activation(mut task.machines)
                             wf_prepare_to_ship_activation(mut act)
+                            // Their `insert_outstanding_activation` classifies every shipped
+                            // activation. M5b-2b.
+                            task.activation_kind = classify_activation_kind(act)
                             let _ = s.pending.insert(task.run_id.clone(), act)
                         }
                     },

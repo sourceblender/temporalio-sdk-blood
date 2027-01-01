@@ -1,0 +1,214 @@
+namespace temporalio.core
+
+// The update protocol's message types: a decoded & verified `Message` that came with a WFT, and
+// the update-request wrapper the protocol carries.
+//
+// Ported from temporalio/sdk-rust
+// `crates/sdk-core/src/protosext/protocol_messages.rs` @ 5aee6c9 — `IncomingProtocolMessage`
+// (+ `processable_after_event_id`, `TryFrom<Message>`, `TryFrom<&HistoryEvent>`),
+// `IncomingProtocolMessageBody` (+ its `TryFrom<Option<Any>>`), `UpdateRequest` (+ `name` /
+// `headers` / `input` / `meta` and `TryFrom<update::v1::Request>`).
+//
+// Divergences (docs/CLONE-MAP.md, 2026-12-31):
+//
+// * **A `fails`-free `Result<WFMachinesError>`, not `anyhow::Error`.** Their `TryFrom`s throw
+//   `anyhow::Error` (with `.context(...)` at the two call sites); here the conversions return
+//   `WFMachinesError` and the call sites compose the context into the message.
+// * **The `Any` body decode is a type-url dispatch.** Their `v.to_msg::<update::v1::Request>()`
+//   resolves the type through prost's registry; Blood's generated protos carry no registry, so
+//   `UPDATE_REQUEST_TYPE_URL` is matched explicitly (the only body Core understands).
+// * **`headers()` returns the proto entry list.** Their `HashMap<String, Payload>` becomes the
+//   wire's `DoUpdate_HeadersEntry` list (the DoUpdate job's own header shape), exactly like
+//   `header_to_signal_headers`.
+// * **The accessors' `expect`s are unreachable-by-construction.** `TryFrom<Request>` validates
+//   `input` + `meta`, so an `UpdateRequest` always has both; the `.None` legs stand in for their
+//   `panic!`s.
+
+/// The `Any` type URL of an update request (their `pack_any` target).
+pub const UPDATE_REQUEST_TYPE_URL: str = "type.googleapis.com/temporal.api.update.v1.Request"
+
+/// Their `protocol_messages::UpdateRequest` — an `update::v1::Request` with its `input` + `meta`
+/// validated (the `TryFrom` rejects a request missing either).
+pub struct UpdateRequest {
+    pub original: temporal.api.update.v1.Request,
+}
+
+/// Their `UpdateRequest::name` — the input's `name`. (Their `&str`; the one caller owns it into
+/// the `DoUpdate` job, so the owned spelling is faithful.)
+pub fn update_request_name(ur: view UpdateRequest) -> str {
+    match ur.original.input {
+        .Some(input) => input.name.clone(),
+        .None => "",
+    }
+}
+
+/// Their `UpdateRequest::headers` — the input's `header` as the DoUpdate job's header entries
+/// (their `HashMap<String, Payload>`; empty headers → empty list).
+pub fn update_request_headers(
+    ur: view UpdateRequest,
+) -> std.Vec<coresdk.workflow_activation.DoUpdate_HeadersEntry> {
+    let out: std.Vec<coresdk.workflow_activation.DoUpdate_HeadersEntry> = []
+    match ur.original.input {
+        .Some(input) => {
+            match input.header {
+                .Some(header) => {
+                    let i: u64 = 0
+                    while i < header.fields.len() {
+                        out.push(coresdk.workflow_activation.DoUpdate_HeadersEntry {
+                            key: header.fields[i].key.clone(),
+                            value: header.fields[i].value.clone(),
+                        })
+                        i += 1
+                    }
+                },
+                .None => (),
+            }
+        },
+        .None => (),
+    }
+    out
+}
+
+/// Their `UpdateRequest::input` — the input's `args` payloads (empty args → empty list).
+pub fn update_request_input(ur: view UpdateRequest) -> std.Vec<temporal.api.common.v1.Payload> {
+    match ur.original.input {
+        .Some(input) => payloads_to_vec(input.args),
+        .None => [],
+    }
+}
+
+/// Their `UpdateRequest::meta` — the request's meta (a clone).
+pub fn update_request_meta(ur: view UpdateRequest) -> temporal.api.update.v1.Meta {
+    match ur.original.meta {
+        .Some(m) => m.clone(),
+        .None => temporal.api.update.v1.Meta {},
+    }
+}
+
+/// Their `TryFrom<update::v1::Request> for UpdateRequest` — `input` + `meta` must be populated.
+pub fn update_request_new(
+    move r: temporal.api.update.v1.Request,
+) -> std.Result<UpdateRequest, WFMachinesError> {
+    if r.input is .None {
+        return .Err(fatal("Update request's `input` field must be populated"))
+    }
+    if r.meta is .None {
+        return .Err(fatal("Update request's `meta` field must be populated"))
+    }
+    .Ok(UpdateRequest { original: r })
+}
+
+/// Their `IncomingProtocolMessageBody` — all the protocol `Message` bodies Core understands that
+/// might come when receiving a new WFT.
+pub enum IncomingProtocolMessageBody {
+    UpdateRequest { request: UpdateRequest },
+}
+
+/// Their `IncomingProtocolMessage` — a decoded & verified `Message` that came with a WFT.
+pub struct IncomingProtocolMessage {
+    pub id: str,
+    pub protocol_instance_id: str,
+    pub sequencing_id: std.Option<temporal.api.protocol.v1.Message_SequencingId>,
+    pub body: IncomingProtocolMessageBody,
+}
+
+/// Their `IncomingProtocolMessage::processable_after_event_id` — `None` sequencing → processable
+/// after event 0; an event-id sequencing → that id; a command-index sequencing → not processable
+/// (the command's index is not an event id).
+pub fn incoming_protocol_message_processable_after_event_id(
+    im: view IncomingProtocolMessage,
+) -> std.Option<i64> {
+    match im.sequencing_id {
+        .None => .Some(0i64),
+        .Some(.EventId(id)) => .Some(id),
+        .Some(.CommandIndex(_)) => .None,
+    }
+}
+
+/// Their `TryFrom<Option<Any>> for IncomingProtocolMessageBody` — the body must be populated and
+/// must be an update request.
+pub fn incoming_body_from_any(
+    any: std.Option<google.protobuf.Any>,
+) -> std.Result<IncomingProtocolMessageBody, WFMachinesError> {
+    let body = match any {
+        .Some(a) => a,
+        .None => return .Err(fatal("Protocol message body must be populated")),
+    }
+    if body.type_url != UPDATE_REQUEST_TYPE_URL {
+        return .Err(fatal("Protocol message body must be a temporal.api.update.v1.Request"))
+    }
+    let decoded: std.Result<temporal.api.update.v1.Request, proto.Error> = try {
+        temporal.api.update.v1.Request.decode(body.value.view_of(), proto.Options.standard())?
+    }
+    let request = match move decoded {
+        .Ok(r) => r,
+        .Err(_) => return .Err(fatal("Failed to decode the update request protocol message body")),
+    }
+    let ur = update_request_new(move request)?
+    .Ok(.UpdateRequest { request: ur })
+}
+
+/// Their `TryFrom<Message> for IncomingProtocolMessage`.
+pub fn incoming_protocol_message_from_message(
+    move m: temporal.api.protocol.v1.Message,
+) -> std.Result<IncomingProtocolMessage, WFMachinesError> {
+    let body = incoming_body_from_any(m.body)?
+    .Ok(IncomingProtocolMessage {
+        id: m.id,
+        protocol_instance_id: m.protocol_instance_id,
+        sequencing_id: m.sequencing_id,
+        body: body,
+    })
+}
+
+/// Their `TryFrom<&HistoryEvent> for IncomingProtocolMessage` — the two update events Core turns
+/// back into the message the server would have sent:
+///
+/// * `WorkflowExecutionUpdateAdmitted` (a durable update request): the message id is
+///   `{protocol_instance_id}/request` and the sequencing event id is the event's own id.
+/// * `WorkflowExecutionUpdateAccepted`: the message id + sequencing come from the event's
+///   attributes (the worker sent them in the accepted message).
+pub fn incoming_protocol_message_from_event(
+    move e: temporal.api.history.v1.HistoryEvent,
+) -> std.Result<IncomingProtocolMessage, WFMachinesError> {
+    match e.attributes {
+        .Some(.WorkflowExecutionUpdateAdmittedEventAttributes(atts)) => {
+            let request = match atts.request {
+                .Some(r) => r,
+                .None =>
+                    return .Err(fatal("Update admitted event must contain request")),
+            }
+            let protocol_instance_id = match request.meta {
+                .Some(m) => m.update_id.clone(),
+                .None => return .Err(fatal("Update request's `meta` field must be populated")),
+            }
+            let ur = update_request_new(move request)?
+            .Ok(IncomingProtocolMessage {
+                id: "${protocol_instance_id}/request",
+                protocol_instance_id: protocol_instance_id,
+                // For an UpdateAdmitted history event (i.e. a "durable update request"), the
+                // sequencing event ID is the event ID itself.
+                sequencing_id: .Some(.EventId(e.event_id)),
+                body: .UpdateRequest { request: ur },
+            })
+        },
+        .Some(.WorkflowExecutionUpdateAcceptedEventAttributes(atts)) => {
+            let accepted_request = match atts.accepted_request {
+                .Some(r) => r,
+                .None => return .Err(fatal("Update accepted event must contain accepted request")),
+            }
+            let ur = update_request_new(move accepted_request)?
+            .Ok(IncomingProtocolMessage {
+                id: atts.accepted_request_message_id.clone(),
+                protocol_instance_id: atts.protocol_instance_id.clone(),
+                // For an UpdateAccepted history event, the sequencing event ID is the sequencing
+                // event ID of the accepted request. This is available as a field on the
+                // UpdateAccepted event (it is sent by the worker in the accepted message).
+                sequencing_id: .Some(.EventId(atts.accepted_request_sequencing_event_id)),
+                body: .UpdateRequest { request: ur },
+            })
+        },
+        _ =>
+            return .Err(fatal("Cannot convert event into protocol message. This is an sdk-core bug.")),
+    }
+}
