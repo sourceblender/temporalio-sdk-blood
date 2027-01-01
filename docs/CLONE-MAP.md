@@ -5723,7 +5723,7 @@ Parity — their tests by name:
 | `modify_workflow_properties_state_machine.rs` (no unit `mod test`) | `modify_workflow_properties_sm` + `modify_workflow_properties_machine_transition_coverage` | matched (the convention for machines without unit tests: coverage + constructor + the `TryFrom` arms) |
 | `transition_coverage.rs`'s `ModifyWorkflowPropertiesMachine` row | `MODIFY_WORKFLOW_PROPERTIES_TRANSITIONS` + the coverage driver | matched |
 | `integ_tests/workflow_tests/modify_wf_properties.rs::workflow_modify_props` | `workflow_machines_tests.blood::workflow_modify_props` | matched (core half: the completion command's `upserted_memo` fields, then the recorded event drives the machine to `Done`) |
-| `integ_tests/workflow_tests/modify_wf_properties.rs::sends_modify_wf_props` | ✓ **LANDED** (`feat/gap-fixes-7`) — `modify_wf_props_live_tests.blood`. Describe shows `cat_name=enchi`, `cute_level=9001`, and no `temporary`. History has `WorkflowPropertiesModified`. The test plays lang; no `packages/workflow` edit |
+| `integ_tests/workflow_tests/modify_wf_properties.rs::sends_modify_wf_props` | `modify_wf_props_live_tests.blood` | matched (`feat/gap-fixes-7`, tree-proven: `test "live: sends_modify_wf_props — describe and history show the upserted memo"`). Describe shows `cat_name=enchi`, `cute_level=9001`, and no `temporary`. History has `WorkflowPropertiesModified`. The test plays lang; no `packages/workflow` edit |
 
 SDK follow-up: **none needed.** `WorkflowContext.upsert_memo_with_options`
 (`packages/sdk/workflows.blood`) already records `ModifyWorkflowProperties`. Core now consumes
@@ -6361,3 +6361,39 @@ Sweep (`git ls-files | rg 'core_tests_|_tests_[^b]'`, plus every non-`*_tests.bl
 whose `test` blocks call a symbol defined only in a `*_tests.blood` file): no other file
 breaks the #77 rule. The remaining seven `core_tests_*.blood` files stay, for the reason
 `d629a25` gave. `start_timer_cmd` hits in those files are comments, not calls.
+
+## The two unclassified parity rows — adjudicated (2027-01-02, branch `feat/parity-ci-gate`)
+
+Two rows the roll-up reported as **unclassified** are adjudicated here. One is a malformed
+table row and its verdict is now knowable from the tree; the other is legitimately **not a
+parity row** and stays unclassified on purpose.
+
+**1. `ModifyWorkflowPropertiesMachine`'s `sends_modify_wf_props` row — the malformed
+2-cell row, now a 3-cell row carrying a verdict.** The row's status cell was `✓ **LANDED**
+(feat/gap-fixes-7)`, which is not one of the three verdict words (`matched` / `different` /
+`deferred`), AND the row had only 2 cells against the table's 3-cell header
+(`their test | the port | status`) — the port cell and the status cell had been merged into
+one. `tools/count-parity.py` therefore read the verdict from the LAST cell, found no verdict
+word, and counted the row **unclassified** while reporting the malformation.
+
+**The row's verdict IS knowable from the tree — it is `matched`, and the evidence type is
+tree-proven.** `packages/core/modify_wf_props_live_tests.blood` carries
+`test "live: sends_modify_wf_props — describe and history show the upserted memo"`, and that
+test asserts the same observables upstream's leg asserts: `cat_name=enchi` and
+`cute_level=9001` in `Describe`, `temporary` **removed** from the memo, and
+`WorkflowPropertiesModified` present in the history. The row is therefore
+`matched (feat/gap-fixes-7, tree-proven: …)` and the `the port` cell names the file — a
+**formatting fix plus a verdict**, made in place on this row only. No prose above was
+rewritten; the judgment is the entry above it.
+
+**2. L0-g's `per_worker_ratelimit` row — legitimately NOT a parity row; it stays
+unclassified.** The row reads `| per_worker_ratelimit | — | not this slice (rate limiter, not
+heartbeats) |`. Its port cell is `—` and its status cell is a **scope pointer**, not a
+verdict: it says the leg is *out of scope for the heartbeat lane*. The leg itself **is**
+ported and **is** a parity row — but in the **"Poll rate limiter"** table above, where
+`per_worker_ratelimit` reads `matched` (`>= 0.5s` and `< 1s` at 2/s with `SimpleMaximum(5)`).
+Marking the L0-g row `matched` or `deferred` would **double-count a leg already counted in
+the table that owns it**, and inventing either verdict would be wrong: it is neither ported
+by this lane nor deferred by it. It stays **unclassified** — a cross-reference, not a
+parity row — and `tools/count-parity.py` reports it as such, which is the correct outcome.
+**Recorded 2027-01-02 so nobody re-litigates it.**

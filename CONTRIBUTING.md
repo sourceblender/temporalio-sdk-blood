@@ -56,6 +56,23 @@ follow-up.
 If you have a dev server running, refresh with it up so the committed block
 says `measured`.
 
+### Refresh the parity roll-up with the table
+
+If your PR adds or edits a parity table in `docs/CLONE-MAP.md`, refresh
+`docs/COUNTS.md`'s totals **in the same commit**:
+
+```sh
+python3 tools/count-parity.py --check     # fail if the totals disagree
+python3 tools/count-parity.py --totals    # print the two scope totals
+```
+
+`docs/COUNTS.md`'s two canonical total lines are the roll-up of every parity
+table, and they drift the moment a table is added without a re-tally — CI
+runs `--check` (and a self-test that proves the check rejects a wrong number),
+so a stale roll-up **fails the build**. Copy the two `--totals` lines into
+`docs/COUNTS.md` verbatim; the check matches the whole string, not a loose
+number. The script needs only Python 3 — no toolchain, no dev server.
+
 Live tests need a local Temporal server:
 
 ```sh
