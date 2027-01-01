@@ -2524,10 +2524,10 @@ file touched — the lane adds test files only.
 
 ## M6 Lane 5b — more of the client crate's unit tests (2027-01-01, `packages/client`, branch `feat/m6-lane5b`)
 
-Follow-on to Lane 5. Shipped: **20 more client-crate unit tests** ported by name. Oracle:
+Follow-on to Lane 5. Shipped: **24 more client-crate unit tests** ported by name. Oracle:
 temporalio/sdk-rust `crates/client/src` @ `5aee6c9`, the `#[cfg(test)] mod tests` blocks of
 `grpc.rs`, `lib.rs`, `retry.rs`, `workflow_handle.rs` and `async_activity_handle.rs`.
-`blood check` clean, `blood lint` 130 (baseline, 0 new), **585 offline** workspace tests pass
+`blood check` clean, `blood lint` 130 (baseline, 0 new), **589 offline** workspace tests pass
 (was 565). No production file touched — the lane adds test files only.
 
 | file | their source | tests |
@@ -2535,6 +2535,7 @@ temporalio/sdk-rust `crates/client/src` @ `5aee6c9`, the `#[cfg(test)] mod tests
 | `packages/client/client_rpc_surface_tests.blood` (new) | `crates/client/src/grpc.rs` (`mod tests`) + `crates/client/src/async_activity_handle.rs` | 8 |
 | `packages/client/client_retry_tests.blood` (+2) | `crates/client/src/retry.rs` | 2 |
 | `packages/client/client_lib_tests.blood` (+7) | `crates/client/src/lib.rs` + `crates/client/src/grpc.rs` | 7 |
+| `packages/client/client_grpc_tests.blood` (+4) | `crates/client/src/grpc.rs` | 4 |
 | `packages/client/client_workflow_handle_tests.blood` (+3) | `crates/client/src/workflow_handle.rs` | 3 |
 
 ### Divergences
@@ -2579,8 +2580,18 @@ temporalio/sdk-rust `crates/client/src` @ `5aee6c9`, the `#[cfg(test)] mod tests
   — their `XorCodec` rewrites every byte. This port's `PayloadCodec` is a value type with only
   the identity codec (no trait-object seam), so the raw payloads are the caller's payloads
   unchanged. The lane asserts the equality and records the property.
+- 2027-01-01 — **the namespace header is written on every RPC, including the non-namespaced
+  ones.** Upstream's `namespaced_request!` macro only touches the RPCs that carry a namespace
+  field, and `get_system_info` has no such closure — so upstream sends no `temporal-namespace`
+  header there. This port's `Connection.call_metadata` always writes the header, and the
+  non-namespaced `get_system_info` passes an empty namespace, so the header goes out with an
+  empty value (and a per-call `temporal-namespace` on that RPC is replaced by the empty string
+  rather than surviving). **Production gap** (not fixed in this lane — production edits are out
+  of its scope): `Connection.call_metadata` should skip the namespace header for a request that
+  carries no namespace, the way upstream's `namespaced_request!` does. The lane's test pins the
+  CURRENT behaviour and names the gap.
 
-### Parity — the 20 ported tests (their name → ours)
+### Parity — the 24 ported tests (their name → ours)
 
 | # | their test (module) | ours | status |
 |---|---|---|---|
@@ -2604,6 +2615,10 @@ temporalio/sdk-rust `crates/client/src` @ `5aee6c9`, the `#[cfg(test)] mod tests
 | 18 | `workflow_description_rejects_negative_history_length` (workflow_handle.rs), error-text leg | `client_workflow_handle_tests.blood::workflow_description_rejects_negative_history_length_the_error_text_names_the_bad_length` | matched (the whole `Encoding error: workflow history_length must be non-negative, got -1` text) |
 | 19 | `workflow_description_accessors_expose_decoded_fields` (workflow_handle.rs), unknown-status leg | `client_workflow_handle_tests.blood::workflow_description_accessors_expose_decoded_fields_the_unknown_status_is_reported_as_unknown` | matched |
 | 20 | `workflow_result_details_support_typed_decoding` (workflow_handle.rs), codec leg | `client_workflow_handle_tests.blood::workflow_result_details_support_typed_decoding_the_identity_codec_leaves_the_payloads_alone` | different (the identity codec leaves the payloads unchanged) |
+| 21 | `namespaced_request!` (grpc.rs) | `client_grpc_tests.blood::every_namespaced_rpc_carries_its_own_namespace` | matched (the request's namespace reaches the header for every namespaced ported RPC) |
+| 22 | `namespaced_request!` (grpc.rs) | `client_grpc_tests.blood::the request's namespace replaces_a_per_call_namespace_header` | matched (upstream `insert`s the header, so the request's namespace wins) |
+| 23 | `namespaced_request!` (grpc.rs) | `client_grpc_tests.blood::a per_call_namespace_header_survives_on_a_non_namespaced_rpc` | different (this port writes the empty namespace instead of leaving the per-call header alone — see the divergence) |
+| 24 | the `proxier!` tags (grpc.rs) | `client_grpc_tests.blood::every_ported_rpc_takes_the_deadline_its_tag_selects` | matched (the whole ported set takes the ordinary deadline except the tagged RPCs) |
 
 ### Deferred (blocked) — Lane 5b
 
