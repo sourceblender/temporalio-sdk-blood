@@ -1,0 +1,251 @@
+namespace temporalio.core
+
+// The run cache + eviction: their `run_cache.rs` (the `RunCache` LRU), the cache decisions of
+// `workflow_stream.rs` (buffer-on-full, `reconcile_buffered`, LRU eviction, the cache-miss
+// history fetch), and the eviction states of `managed_run.rs` (`trying_to_evict`, the
+// `RemoveFromCache` activation, the outstanding-work protection, the cancel-LAs-before-evict
+// hold).
+//
+// Ported from temporalio/sdk-rust @ 5aee6c9 for M6 L0-b.
+//
+// **Their stream is input-driven; this harness is pull-driven.** Their `WFStream` is a single
+// thread over a merged input stream: every input (a new WFT, a completion, an eviction request,
+// an LA notification) mutates the state and yields the activations that result; buffered polls
+// wait for a cache slot and un-buffer when one opens. The harness has no background thread, so
+// the same decisions happen at the harness's two seams — `Workflows.Stub`'s poll loop (the
+// `NewWFT`/`FailedFetch` inputs) and `activation_completed` (the completion / post-activation
+// inputs) — and anything that "ships on the next poll" rides `WorkflowsState.pending` (their
+// activation channel). The observable order is the same: an eviction activation is never
+// overwritten by buffered work, and buffered work re-instantiates only after its eviction
+// completes.
+//
+// **The LRU is an ordered id list, not a value map.** Their `LruCache<String, ManagedRun>` keeps
+// the run inside the cache entry and touches it on `get`/`get_mut`; the harness splits a run
+// between `WorkflowsState.outstanding` (a WFT outstanding) and `WorkflowsState.retained`
+// (idle), so the LRU tracks the union's ids — `run_lru_touch` stands in for their `get_mut`'s
+// position update (a completion or a new WFT moves the run to the MRU end), and the eviction
+// target is the front. Their `push` panics on overflow ("Overflowed run cache! Cache owner is
+// expected to avoid this!") — the harness checks capacity before instantiating, so the insert
+// never overflows.
+//
+// **`max_cached_workflows == 0` keeps the harness's retention, not their zero-size mode.**
+// Their zero-size cache (LRU capacity 1, the run evicted once the workflow task completes) is
+// the M4c divergence's subject: the live tests and the redelivery test depend on retention
+// across WFTs, so 0 stays "no cache, unbounded retention" and the eviction machinery only
+// engages when the config is set. See docs/CLONE-MAP.md.
+
+/// Their `RequestEvictMsg` (worker/workflow/mod.rs) — one eviction request for a run.
+pub struct RequestEvictMsg {
+    pub run_id: str,
+    pub message: str,
+    pub reason: coresdk.workflow_activation.RemoveFromCache_EvictionReason,
+    /// Their `auto_reply_fail`: the eviction was requested because processing a brand-new poll
+    /// task failed before the WFT could be stored, so the task is tracked separately and its
+    /// failure is reported to the server after the eviction goes through.
+    pub auto_reply_fail: std.Option<UnstoredWftFailInfo> = .None,
+    /// Harness-only stand-in for their `ManagedRun.activation.is_some()` while the eviction
+    /// activation is outstanding: once the `RemoveFromCache` activation has shipped, the run is
+    /// not re-issued until lang completes it (their `update_to_acts`'s `activation.is_none()`
+    /// guard). The harness has no single `ManagedRun` to hang it on, so the marker rides the
+    /// request. M6 L0-b.
+    pub activation_outstanding: bool = false,
+}
+
+/// Their `EvictionRequestResult` (worker/workflow/mod.rs), minus the `RunUpdateAct`: the harness
+/// produces activations directly, so `into_run_update_resp` has nothing to convert.
+@derive(Copy, std.Show)
+pub enum EvictionRequestResult {
+    /// The eviction was queued and the run re-checked for work (their `EvictionRequested`).
+    Requested,
+    /// The run was already trying to evict — the most recent request replaces the reason
+    /// (their `EvictionAlreadyRequested`: "Always store the most recent eviction reason").
+    AlreadyRequested,
+    /// No such run (their `NotFound` — "Eviction requested for unknown run").
+    NotFound,
+}
+
+/// Their `WorkflowActivation::is_only_eviction` (crates/protos/src/protos/mod.rs).
+pub fn activation_is_only_eviction(act: view coresdk.workflow_activation.WorkflowActivation) -> bool {
+    if act.jobs.len() != 1u64 {
+        return false
+    }
+    match act.jobs[0].variant {
+        .Some(.RemoveFromCache(_)) => true,
+        _ => false,
+    }
+}
+
+/// Their `WorkflowActivation::eviction_reason`.
+pub fn activation_eviction_reason(
+    act: view coresdk.workflow_activation.WorkflowActivation,
+) -> std.Option<coresdk.workflow_activation.RemoveFromCache_EvictionReason> {
+    let i: u64 = 0
+    while i < act.jobs.len() {
+        match act.jobs[i].variant {
+            .Some(.RemoveFromCache(r)) => return .Some(r.reason),
+            _ => (),
+        }
+        i += 1
+    }
+    .None
+}
+
+/// The eviction activation (their `update_to_acts`'s eviction branch, managed_run.rs): a single
+/// `RemoveFromCache` job carrying the message + reason. `history_length` is the run's most
+/// recently processed event number (their `most_recently_processed_event_number`), which is what
+/// their `RemoveFromCache` activations carry.
+pub fn wf_eviction_activation(
+    move run_id: str,
+    move msg: RequestEvictMsg,
+    history_length: u32,
+) -> coresdk.workflow_activation.WorkflowActivation {
+    coresdk.workflow_activation.WorkflowActivation {
+        run_id: run_id,
+        history_length: history_length,
+        jobs: [coresdk.workflow_activation.WorkflowActivationJob {
+            variant: .Some(.RemoveFromCache(coresdk.workflow_activation.RemoveFromCache {
+                message: msg.message,
+                reason: msg.reason,
+            })),
+        }],
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// The LRU (their `lru::LruCache`'s ordering over the harness's split outstanding/retained state)
+// ---------------------------------------------------------------------------------------------
+
+/// A bounded LRU over run ids: LRU-first, MRU-last. Their `LruCache::push`/`get_mut`/`pop`
+/// ordering, over the ids of the runs the harness holds in `outstanding` + `retained`.
+pub struct RunLru {
+    pub order: std.Vec<str> = [],
+}
+
+/// An empty LRU.
+pub fn run_lru_new() -> RunLru {
+    RunLru {}
+}
+
+/// Their `LruCache::push` — a new entry at the MRU end. An already-present id keeps its position
+/// (their `push` on an existing key replaces the value, not the position); the harness only
+/// inserts ids it does not hold.
+pub fn run_lru_insert(lru: view RunLru, move run_id: str) -> RunLru {
+    let out = RunLru {}
+    let i: u64 = 0
+    while i < lru.order.len() {
+        let id = lru.order[i].clone()
+        out.order.push(id)
+        i += 1
+    }
+    if !run_lru_contains(lru, run_id.clone()) {
+        out.order.push(run_id)
+    }
+    out
+}
+
+/// Their `LruCache::get`/`get_mut`'s position update — an access moves the run to the MRU end.
+pub fn run_lru_touch(lru: view RunLru, move run_id: str) -> RunLru {
+    let out = RunLru {}
+    let seen: bool = false
+    let i: u64 = 0
+    while i < lru.order.len() {
+        let id = lru.order[i].clone()
+        if id == run_id {
+            if !seen {
+                seen = true
+            }
+            // Re-insert at the MRU end below.
+        } else {
+            out.order.push(id)
+        }
+        i += 1
+    }
+    if seen {
+        out.order.push(run_id)
+    }
+    out
+}
+
+/// Their `LruCache::pop` — the run leaves the cache entirely.
+pub fn run_lru_remove(lru: view RunLru, move run_id: str) -> RunLru {
+    let out = RunLru {}
+    let i: u64 = 0
+    while i < lru.order.len() {
+        if lru.order[i] != run_id {
+            let id = lru.order[i].clone()
+            out.order.push(id)
+        }
+        i += 1
+    }
+    out
+}
+
+/// Their `current_lru_run` — the least-recently-used run id (`peek_lru`), the first eviction
+/// target.
+pub fn run_lru_lru_id(lru: view RunLru) -> std.Option<str> {
+    if lru.order.len() == 0u64 {
+        .None
+    } else {
+        .Some(lru.order[0].clone())
+    }
+}
+
+/// Their `LruCache::contains`.
+pub fn run_lru_contains(lru: view RunLru, move run_id: str) -> bool {
+    let i: u64 = 0
+    while i < lru.order.len() {
+        if lru.order[i] == run_id {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+/// Their `LruCache::len` — over the ids.
+pub fn run_lru_len(lru: view RunLru) -> u64 {
+    lru.order.len()
+}
+
+/// Their `runs_lru_order()` — the cached run ids in LRU order (their `iter().rev()`), as a copy.
+pub fn run_lru_ids_lru_order(lru: view RunLru) -> std.Vec<str> {
+    let out: std.Vec<str> = []
+    let i: u64 = 0
+    while i < lru.order.len() {
+        let id = lru.order[i].clone()
+        out.push(id)
+        i += 1
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------------------------
+// The cache decisions (their workflow_stream.rs)
+// ---------------------------------------------------------------------------------------------
+
+/// Their `RunCache::is_full` over the harness's split state: every run the worker holds counts
+/// (their `ManagedRun`s are outstanding or idle — the harness splits them between `outstanding`
+/// and `retained`). `max_cached_workflows == 0` is the harness's no-cache mode — never full.
+pub fn run_cache_is_full(
+    outstanding_len: u64,
+    retained_len: u64,
+    max_cached_workflows: u64,
+) -> bool {
+    max_cached_workflows > 0u64
+        && outstanding_len + retained_len >= max_cached_workflows
+}
+
+/// Their `RunCache::remove`'s forced-eviction tally: a run leaving the cache that is NOT trying
+/// to evict for `WorkflowExecutionEnding` counts as a forced eviction. Their metric has no
+/// harness sink yet (the no-op `MetricsContext`), so this is the predicate their `remove` uses.
+pub fn run_cache_is_forced_eviction(
+    trying_to_evict: std.Option<view RequestEvictMsg>,
+) -> bool {
+    match trying_to_evict {
+        .Some(m) => match m.reason {
+            .WorkflowExecutionEnding => false,
+            _ => true,
+        },
+        .None => true,
+    }
+}

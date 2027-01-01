@@ -1843,3 +1843,123 @@ Divergences:
   Their `canned_histories` use `add_by_type(TimerStarted)` and rely on an empty id. Ours record
   the id the fired/canceled event will carry, which is what the stamp also repairs for the
   remaining `add_by_type` call sites.
+
+## M6 L0-b — run cache + eviction (2027-01-01, `packages/core`)
+
+Shipped: the real run cache (bounded LRU over retained machines) + the faithful eviction
+lifecycle + `max_cached_workflows` `WorkerConfig` plumbing — the lane-0 item that unblocks the
+cache/eviction legs of Lanes 2-3. **21 worker-level legs ported by name** into the new
+`run_cache_tests.blood` (the cache/eviction family + the LA-cancel family from
+`core_tests/workflow_tasks.rs`). `blood check` clean, `blood lint` 130 (baseline, 0 new),
+**446 offline / 463 live** workspace tests pass. Branch: `m6-l0b-run-cache-eviction`.
+
+| file | their source |
+|---|---|
+| `packages/core/run_cache.blood` (new, 251) | `worker/workflow/run_cache.rs` (`RunCache`'s LRU + the `max_cached_workflows` sizing) + `managed_run.rs`'s eviction helpers (`RequestEvictMsg`, `EvictionRequestResult`, `is_only_eviction`) |
+| `packages/core/workflows.blood` | `managed_run.rs`'s cache/eviction lifecycle — issuance (`wf_issue_next_eviction` / `wf_issue_for_run` ← their `update_to_acts`'s None branch + the `LocalActivityCancelProcessed` wake), the completion's cache decisions (their `instantiate_or_update` / `process_post_activation`), the FailedFetch arms (incl. reactive issuance at the poll-level arm), the eviction-activation buffered report (`wf_eviction_report_buffered` ← `prepare_complete_resp`), the local-resolution discard (`workflows_notify_local_result` ← `_local_resolution`), the buffered-task pop (`wf_pop_buffered_for_slot` ← `finish_activation` + `reconcile_buffered`), the shutdown drains |
+| `packages/core/workflow_machines.blood` | `add_terminal_command`'s `indicate_terminating` (workflow_machines.rs:1842 — the missing piece the queued-LA-completion leg exposed) |
+| `packages/core/worker.blood` | `WorkerConfig.validate`'s `max_cached_workflows > 0` lift + `Worker.request_workflow_eviction` |
+| `packages/core/run_cache_tests.blood` (new, ~2.3k) | the 21 `core_tests/workflow_tasks.rs` legs below, through the L0-a mock harness |
+
+### Eviction-state mapping (their `ManagedRun` + `RunCache` → ours)
+
+| theirs | ours |
+|---|---|
+| `RunCache.runs: LruCache<run_id, ManagedRun>` (size `max_cached_workflows`, else 1) | `WorkflowsState.lru: RunLru` + `WorkflowsState.retained: Map<run_id, WorkflowMachines>`; `0` keeps the M4c unbounded retention (divergence below) |
+| `ManagedRun.trying_to_evict: Option<RequestEvictMsg>` | `WorkflowsState.evictions: Map<run_id, RequestEvictMsg>` (the `activation_outstanding` marker rides the message) |
+| `ManagedRun.activation.is_some()` + `activation_is_eviction()` | `OutstandingWft.activation_kind = .Eviction` + `OutstandingWft.activation_outstanding` |
+| their buffered-WFT queue + `runs.remove`'s buffered-task return | `WorkflowsState.buffered: Map<run_id, PermittedWFT>` (FIFO) + `evict_hint` (the evicted run's own task first) |
+| the async issuance stream (the `wf_poll` wake) | the poll-top issuance pull (`wf_issue_next_eviction` at `next_workflow_activation`'s head) |
+| `waiting_on_la` / the undelivered-cancel hold | `la_has_undelivered_cancels` — the hold clears when the cancel is dispatched |
+
+### Divergences
+
+- 2027-01-01 — **`max_cached_workflows == 0` preserves the status quo**: unbounded retention
+  (the M4c stand-in), NO zero-mode auto-eviction. Their `0`-mode evicts each run once its WFT
+  completes (LRU size 1 — run_cache.rs's "0 size mode" comment). Legs that rely on their 0-mode
+  auto-eviction request eviction explicitly via `Worker.request_workflow_eviction`; `> 0` engages
+  the LRU cache + eviction machinery.
+- 2027-01-01 — **the buffered queue is a `std.Map<str, PermittedWFT>`** (FIFO by insertion), not
+  their reconcile-driven collection. "The evicted run's own task first" is the `evict_hint` set
+  at the eviction's completion.
+- 2027-01-01 — **pop-before-reconcile**: `wf_pop_buffered_for_slot` reconciles the buffer and
+  pops one task at the top of each poll iteration, mirroring their call site
+  (workflow_stream.rs:231 + `process_post_activation`).
+- 2027-01-01 — **stale-eviction sweep**: `wf_issue_next_eviction` sweeps eviction entries whose
+  run left both maps at the top of every issuance (their `runs.remove` takes the request with
+  it); `run_lru_remove` on the drop paths.
+- 2027-01-01 — **the completion's pre-apply page-fetch gate has no replaying condition** (their
+  managed_run.rs:563: `!ready_to_apply_next_wft`). The first port gated it on
+  `wfm.replaying && !ready`, which broke `ensure_fetching_fail_during_complete_sends_task_failure`
+  (`previous_started=0` → `replaying=false`). Now `!forced_failure && !wm_ready_to_apply_next_wft`.
+- 2027-01-01 — **eviction completions report buffered WFT output** (their `_process_completion`'s
+  eviction branch → `prepare_complete_resp`): `wf_eviction_report_buffered` — gated on
+  no-jobs-waiting / replaying / query-playback / past-terminal;
+  `force_create_new_workflow_task = eviction_has_output && outstanding_las`.
+- 2027-01-01 — **the local-resolution discard** (their `_local_resolution`'s discard branch,
+  managed_run.rs:~937): a resolution arriving while the run's eviction activation is outstanding
+  — or while the eviction is withheld — is thrown away with the run. Without it the LA-cancel
+  resolution would re-classify the task's activation kind and overwrite the eviction activation.
+- 2027-01-01 — **`add_terminal_command` indicates terminating** (workflow_machines.rs:1842):
+  `wm_add_terminal_command` now calls `lad_indicate_terminating`, so a queued (never-dispatched)
+  LA no longer holds a completing run's WFT response. Exposed by
+  `queued_la_cancelled_by_workflow_completion_does_not_surface`.
+- 2027-01-01 — **the withheld-poll → ShutDown adaptation**: their pending `wf_poll` (issuance
+  withheld, the stream awaiting a cancel delivery) becomes a workflow poll whose top runs the
+  issuance and ends in `PollError::ShutDown` on the dry mock queue. The side effect
+  (`la_workflows_have_shutdown` flag) is harmless to the cancel paths.
+- 2027-01-01 — **`eviction_requested_during_activation_cancels_la_before_evicting` ports only the
+  `before_heartbeat_deadline` case**: `StartHeartbeatTimeout` is deferred (their
+  `tokio::spawn + sleep`); the observable completion is identical.
+- 2027-01-01 — **CompletionExpect checks command TYPES only**: their `completion_mock_fn`'s deep
+  marker asserts (seq/activity_id/activation_index/result/force flag) have no harness sink — the
+  closest is `CompletionExpect { command_types: [...], check_commands: true }`.
+- 2027-01-01 — **`lots_of_workflows` runs at `max_cached_workflows = 10`** (not their 0) with one
+  sequential loop replacing their five fan-out pollers — the 0-mode auto-eviction (first
+  divergence) makes their exact shape unrepresentable; the churn it proves is the same.
+- 2027-01-01 — **`available_wft_permits()` / `unused_wft_permits()` have no harness sink** — the
+  `poll_faster` leg skips that assertion; the `max_outstanding_workflow_tasks` gating leg
+  (`poller_wont_run_ahead_of_task_slots`) stays with Lane 2 (concurrent `join!` + the permits
+  getters).
+
+### Parity — the 21 ported legs (their name → ours; all by name, `workflow_tasks.rs`)
+
+| # | their test | ours (`run_cache_tests.blood`) | rstest cases |
+|---|---|---|---|
+| 1 | `complete_after_eviction` | same name | — |
+| 2 | `new_server_work_while_eviction_outstanding_doesnt_overwrite_activation` | same name | — |
+| 3 | `eviction_waits_until_replay_finished` | same name | — |
+| 4 | `fail_wft_then_recover` | same name | — |
+| 5 | `cache_miss_will_fetch_history` | same name | — |
+| 6 | `poll_faster_than_complete_wont_overflow_cache` | same name | — |
+| 7 | `lots_of_workflows` | same name (divergences above) | — |
+| 8 | `fetching_error_evicts_wf` | same name | — |
+| 9 | `unstored_wft_fetch_failure_doesnt_spam_task_fails` | same name | — |
+| 10 | `cached_run_fetch_failure_doesnt_spam_task_fails` | same name | — |
+| 11 | `uncached_legacy_query_fetch_failure_drops_query` | same name | — |
+| 12 | `ensure_fetching_fail_during_complete_sends_task_failure` | same name | — |
+| 13 | `la_cancel_delivered_before_eviction_activation` | same name | — |
+| 14 | `eviction_requested_during_activation_cancels_la_before_evicting` | same name | 1/2 (`before_heartbeat_deadline`) |
+| 15 | `la_results_during_withheld_eviction_do_not_surface` | same name | 3/3 |
+| 16 | `queued_la_cancelled_by_eviction_does_not_surface` | same name | — |
+| 17 | `la_result_before_its_cancel_is_polled_releases_withheld_eviction` | same name | — |
+| 18 | `la_success_after_its_cancel_is_polled_does_not_surface` | same name | 2/2 |
+| 19 | `backing_off_la_cancelled_by_eviction_does_not_surface` | same name | — |
+| 20 | `queued_la_cancelled_by_workflow_completion_does_not_surface` | same name | — |
+| 21 | `abandoned_la_cancel_delivered_before_workflow_completion_eviction` | same name | — |
+
+### Deferred (blocked)
+
+| their leg | blocked on |
+|---|---|
+| `la_resolution_after_wft_not_found_during_eviction` | the failing-completion seam (their `completion_mock_fn` returns `Status::not_found`) + the concurrently spawned completion + the `Notify` sync — their async shape; the pull harness has no seam for a failing completion RPC |
+| `local_activity_queued_before_eviction_runs_only_for_rebuilt_run` (local_activity_eviction.rs) | the replay worker (L0-i) |
+| `wft_heartbeat_carries_lang_versioning_behavior` | the heartbeat manager (L0-g) |
+| `preserves_queries_buffered_during_same_run_eviction` (query_eviction.rs, 36 rstest combos) | the streaming mock + the buffered-query channel — Lane 3's harness work |
+| `poller_wont_run_ahead_of_task_slots`, `poller_wont_poll_until_lang_polls` | the permits getters + concurrent `join!` — Lane 2 |
+| `sends_appropriate_sticky_task_queue_responses`, `both_normal_and_sticky_pollers_poll_concurrently` | the sticky queues (L0-c) |
+| the tuner legs (`slot_provider_cant_hand_out_more_permits_than_cache_size` and friends) | the worker tuner (L0-d) |
+
+Lane impact: of the ~43 worker legs in M6-PLAN §1.1.1, **21 now ship** (all in
+`run_cache_tests.blood`); the remaining ~22 ride Lane 2 (the replay-flavored ones also want
+L0-i). Lane 3 keeps its `query_eviction.rs` leg until the streaming-mock harness work lands.
