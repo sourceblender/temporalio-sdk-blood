@@ -1407,7 +1407,32 @@ priv fn wf_activation_completed(
         } else {
             // Their `ValidatedCompletion::Fail`: reason `LangFail`, never an auto-fail (the
             // harness has no Autocomplete). M5b-2b.
+            //
+            // M6 Lane 7: their post-activate hook fires on the FAILED completion too —
+            // `finish_activation_completion` runs `get_post_activate_hook` for every
+            // completion (their replay/mod.rs:305-323). Capture the run's replaying state
+            // and the task token before the task moves, then fire after the LangFail
+            // eviction request: `wf_request_eviction` stores the MOST RECENT reason, so a
+            // replay worker's "Always evict workflows after replay" (LangRequested)
+            // overrides the LangFail — the replayer's fail-task leg observes LangRequested
+            // → `None` (their `workflow_replayer_replays_history_with_workflow_task_failure`
+            // expects `Ok`). Their capture point is `reply_to_complete`'s read of
+            // `wfm.machines.replaying` (managed_run.rs:1437) — the same point as here.
+            // Their post-activate hook fires on the FAILED completion too, but the port's
+            // lang-Failed exit carries the completion's task token through the FAIL RPC
+            // (`sync_fail_reports`) instead of `replay_reports` — a history that fails while
+            // replaying never completes an activation after replay — so only the eviction half
+            // of the hook is needed here. A replay worker always evicts a finished run with
+            // LangRequested, and `wf_request_eviction` keeps the MOST RECENT reason, so it
+            // overrides the LangFail `complete_failed_activation` just requested: the replayer's
+            // fail-task leg observes LangRequested -> `None`. This is the failed-completion
+            // leg's version of the success leg's per-exit `wf_replay_evict_if_finished`
+            // (gap-sprint-2 moved the eviction out of `wf_replay_post_activate` to each exit;
+            // the hook here predates that and must ride the same helper). M6 Lane 7.
+            let hook_replaying: bool = task.machines.replaying
+            let hook_run_id: str = run_id.clone()
             let _ = complete_failed_activation(move task, lang_cause, lang_failure, WorkerClient.duplicate(client), state, false, .LangFail)
+            wf_replay_evict_if_finished(state, hook_run_id, !hook_replaying)
             return
         }
     }
