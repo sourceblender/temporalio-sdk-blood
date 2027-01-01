@@ -40,6 +40,10 @@ reason in docs/CLONE-MAP.md.
   erase whole source modules.
 - **Inner loop:** edit → `blood test`. **Finish:** `blood check` + `blood lint`; `blood build`
   for demos.
+- **Format:** before final checks/commits, run `bloodstack-lint --write <files>` on the `.blood`
+  files you changed (the `blood-format` skill; per-file args only, never
+  `packages/protos/gen` or `packages/protos/.work`, re-read a file after formatting before
+  editing it further). Repo-wide formatting belongs in a commit of its own.
 - **Port in vertical slices**: a user-visible behavior end-to-end (e.g. "start-a-workflow via
   client against a dev server"), failing test first, mirroring the sdk-rust test/example that
   proves it (their `hello-world-starter`/`-worker` pairs and `integ_tests` are the parity oracle).
