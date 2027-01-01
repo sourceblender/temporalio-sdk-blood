@@ -4014,3 +4014,58 @@ remaining instance legs are the init-failure / failure-conversion shapes, stage 
 `nexus/tests.rs` + 5 `event_groups.rs` + 1 `options/nexus.rs` → stage 6; the 4
 `workflow_interceptors.rs` → stage 5; the 4 `cancellation.rs` → 2d; the 3 `runtime/mod.rs` +
 1 `runtime/model.rs` → 2d/3 (the model types are the result enums — `TimerResult` DONE in stage 1).
+
+## M6 Lane 8 stage 4 — the fake-sdk harness + the replay.rs legs (2027-01-01, branch `feat/lane8-stage4`)
+
+The timer blocker is gone (stage 1). This stage is the harness those legs were waiting on:
+a lang drive loop over a core worker, reusable by stage 5 and the workflow-context legs.
+`blood check` clean, `blood lint` 130 (baseline, 0 new), the legs offline. No
+`packages/sdk/workflows.blood` hunk (Qwen's stage 2 owns that file). No `packages/core`
+production edit.
+
+| file | their source |
+|---|---|
+| `packages/sdk/fake_sdk.blood` | `crates/sdk-core/tests/common/mod.rs` — `build_fake_sdk_intercepted_with_options`, `replay_sdk_worker_intercepted_with_options`, `init_core_replay_preloaded`, `ActivationAssertionsInterceptor` |
+| `packages/sdk/fake_sdk_tests.blood` | `crates/sdk-core/tests/integ_tests/workflow_tests/replay.rs` |
+| `packages/sdk/histories/*.bin` | their `tests/histories/timer_workflow_history.bin` + `ends_empty_wft_complete.bin` (the two binaries the hand-played legs decode) |
+
+### Harness mapping
+
+| their surface | ours |
+|---|---|
+| `build_fake_sdk_intercepted_with_options` + `worker.run()` | `fake_sdk_run(cfg, defs, icept)` — `build_mock_pollers`, cache forced to 1, `WorkflowTaskPollSource.MockPoll` + `Workflows.Stub`, then the lang drive loop. `MocksHolder.finish` is their stream drop-check |
+| `replay_sdk_worker_intercepted_with_options` + `worker.run()` | `replay_sdk_run(histories, defs, icept)` — `init_replay_worker` on task queue `replay_worker_test`, `WorkflowTaskPollSource.Replay`, the same drive loop |
+| `init_core_replay_preloaded` + hand-played poll/complete | `replay_core_run(task_queue, histories, steps)` — the three legs that never register a workflow |
+| `Worker::new_from_core_options` | not a second `Worker` type. `Worker.run` stays the network hello-world loop; the harness is the provide+drive those constructors wrap. Stage 5 / the 44 context legs call `fake_sdk_run` |
+| `WorkerInterceptor` trait object | **not ported** (no `Box<dyn Fn>`). The legs observe three structs: `ActivationAssertionsInterceptor` (expected `is_replaying` flags, not closures), `UniqueRunsCounter`, `UniqueShutdownWorker`. `FakeSdkInterceptors.fail_on_nondeterminism` is their `FailOnNondeterminismInterceptor` |
+| drive loop | `fs_drive_one`: observer, then eviction-only empty completion (their `is_only_eviction`) or `handle_workflow` (the registered function). Same split as the replayer |
+
+### Parity — the replay.rs legs (their tokio tests; the plan's "12" is 13 names in the file today)
+
+| # | their test | ours | status |
+|---|---|---|---|
+| 1 | `replay_flag_is_correct` | same name | matched — both rstest cases (1 and 5 timers), `AllHistory`, every asserted activation `is_replaying` |
+| 2 | `replay_flag_is_correct_partial_history` | same name | matched — first batch only, first activation not replaying |
+| 3 | `timer_workflow_replay` | same name | matched shape — binary history, `StartTimer` seq 0, eviction, activity poll `ShutDown`, shutdown sticks. Their `join!` is sequential (pull poll; see divergences) |
+| 4 | `workflow_nondeterministic_replay` | same name | matched — `ScheduleActivity` against the timer history, eviction reason `Nondeterminism`, then shutdown |
+| 5 | `replay_using_wf_function` | same name in `timer_tests.blood` | already matched (stage 1, `WorkflowReplayer`). Package fn namespace owns the name; not duplicated |
+| 6 | `replay_ending_wft_complete_with_commands_but_no_scheduled_started` | same name | matched — `TimersWf` input 3 over a 2-timer history that ends on a completed task |
+| 7 | `replay_ok_ending_with_terminated` | same name | matched |
+| 8 | `replay_ok_ending_with_timed_out` | same name | matched |
+| 9 | `replay_shutdown_worker` | same name | matched — `UniqueShutdownWorker` records 1 task queue |
+| 10 | `multiple_histories_replay` | same name | matched assertion (2 unique run ids), both rstest values. The feeder value collects `HistoryFeeder` then preloads (divergence) |
+| 11 | `multiple_histories_can_handle_dupe_run_ids` | same name | matched — three copies of one history, one run id |
+| 12 | `replay_old_patch_format` | — | **deferred to stage 2e** (`ChangesWf` / `ctx.patched` / `NotifyHasPatch`). Not 2b |
+| 13 | `replay_ends_with_empty_wft` | same name | matched — `ends_empty_wft_complete.bin`, schedule activity, empty completion, eviction |
+
+**deferred-to-2b: 0.** No `replay.rs` leg queries. The replayer's `waiting` query stays with stage 2b (in flight); not reimplemented here.
+
+### Divergences
+
+- 2027-01-01 — **no interceptor trait object.** Their `WorkerInterceptor` is a `Box<dyn WorkerInterceptor>` and `ActivationAssertionsInterceptor::then` stores a `FnOnce`. Blood cannot store that. The three structs the legs assert through are data: expected `is_replaying` flags, a set of completion run ids, a set of shutdown task queues. Stage 5 grows this into the chain; the drive loop is the hook point (`fs_note_activation` / `fs_note_completion` / `fs_note_shutdown`).
+- 2027-01-01 — **the flag legs fail if fewer activations arrive than assertions.** Their `Drop` only panics when the interceptor was never used; leftover closures are dropped unrun. We also require `seen >= expected`, so a short run cannot pass. Extras past the list are still ignored, matching their queue.
+- 2027-01-01 — **`timer_workflow_replay`'s race is sequential.** Their `join!` holds an activity poll and an eviction poll in flight while `complete_execution` runs. A pull poll cannot be in flight (L0-a). The completion runs first; the eviction poll then returns the activation it unblocked. The activity poll is `ShutDown` because `replay_worker_config` does not enable activities — the same observable, without the race.
+- 2027-01-01 — **the feeder half of `multiple_histories_replay` is collected, then preloaded.** Their `use_feeder: true` feeds a buffer-1 stream while the worker runs. `init_replay_worker` takes a `Vec`; wiring a live `HistoryFeeder` into `WorkflowTaskPollSource.Replay` is a core edit this stage does not make. The test feeds both histories (buffer 2), drains them, and replays the vec. The assertion — two distinct run ids — holds either way.
+- 2027-01-01 — **two histories need two run ids stamped by the test.** Their builder mints a uuid per instance. Ours stamps `TEST_ORIGINAL_RUN_ID` on every started event (history_builder divergence, already logged). `fs_with_run_id` rewrites the started event so `multiple_histories_replay` observes two runs. The dupe-run leg keeps the shared id.
+- 2027-01-01 — **`replay_old_patch_format` is stage 2e, not this stage.** It registers `ChangesWf`, which calls `ctx.patched`. `apply_jobs` still skips `NotifyHasPatch`. Not reimplemented, not waited on.
+- 2027-01-01 — **no `workflows.blood` hunk.** The harness calls the existing `handle_workflow` / `drive_activation_for` / `timers_wf`. Stage 2's in-flight edit of that file was not touched.
