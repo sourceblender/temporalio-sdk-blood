@@ -1891,7 +1891,7 @@ Lane 4 can now port, against this manager:
 
 - `heartbeats_report_cancels_only_once`, `many_concurrent_heartbeat_cancels`, `can_heartbeat_acts_during_shutdown`, `activity_cancellation_still_flushes_latest_heartbeat`, `heartbeat_response_can_be_paused` — the cancel/pause/reset queue and `hb_evict(should_flush)` are real.
 - `activity_failure_distinguishes_no_heartbeat_from_empty_heartbeat` — a heartbeat always stores `Some`, including an empty vec.
-- The oversized-heartbeat family (`oversized_heartbeat_fails_activity`, `oversized_throttled_heartbeat_failure_is_reported`, `oversized_final_heartbeat_details_replace_reported_failure`, `oversized_activity_result_failure_includes_latest_heartbeat`) still needs the payload-limit layer. The manager warns and continues on a non-`NotFound` heartbeat error; it does not yet self-fail the activity.
+- The oversized-heartbeat family landed with the payload-limit layer (see §"Payload limits"). The manager self-fails on a client-side size rejection; other non-`NotFound` heartbeat errors are still a warn.
 - `worker/heartbeat.rs` (worker heartbeat RPC, worker-command queue) is not this slice. It needs `worker.blood`, which L0-b owns.
 
 Live: skipped. The legs are throttle timing and a failure request; they do not need a long-running activity on 127.0.0.1:7233.
@@ -1905,7 +1905,6 @@ Divergences:
 - 2027-01-01 — **Shutdown poll on `Clock.Test` needs `Shutdown.trigger()`.** `initiate_shutdown` closes the slot dealer. `SlotDealer.acquire` then sleeps until `Shutdown` fires; on `Clock.Test` that sleep never elapses unless the test triggers shutdown. Their cancel token is that signal.
 - 2027-01-01 — **Worker heartbeat (`worker/heartbeat.rs`) is not ported.** Different subsystem, and it would edit `worker.blood` (L0-b's file). The activity path did not need it.
 - 2027-01-01 — **`Worker.record_activity_heartbeat`'s comment was the only `worker.blood` edit.** The function already forwarded to the activity manager. Flagged so L0-b can ignore the comment-only diff.
-||||||| 5a30443
 ## M6 L0-b — run cache + eviction (2027-01-01, `packages/core`)
 
 Shipped: the real run cache (bounded LRU over retained machines) + the faithful eviction
@@ -2018,13 +2017,48 @@ cache/eviction legs of Lanes 2-3. **21 worker-level legs ported by name** into t
 | `local_activity_queued_before_eviction_runs_only_for_rebuilt_run` (local_activity_eviction.rs) | the replay worker (L0-i) |
 | `wft_heartbeat_carries_lang_versioning_behavior` | the heartbeat manager (L0-g) |
 | `preserves_queries_buffered_during_same_run_eviction` (query_eviction.rs, 36 rstest combos) | the streaming mock + the buffered-query channel — Lane 3's harness work |
-| `sends_appropriate_sticky_task_queue_responses`, `both_normal_and_sticky_pollers_poll_concurrently` | the sticky queues (L0-c) |
+| `sends_appropriate_sticky_task_queue_responses` | landed in L0-c (`sticky_tests.blood`) |
+| `both_normal_and_sticky_pollers_poll_concurrently` | still blocked: one poller task per queue, not their concurrent pool (L0-c divergence) |
 | the tuner legs (`slot_provider_cant_hand_out_more_permits_than_cache_size` and friends) | the worker tuner (L0-d) |
 
 Lane impact: of the ~43 worker legs in M6-PLAN §1.1.1, **21 now ship** (all in
 `run_cache_tests.blood`); the remaining ~22 ride Lane 2 (the replay-flavored ones also want
 L0-i). Lane 3 keeps its `query_eviction.rs` leg until the streaming-mock harness work lands.
 
+## Payload limits (2027-01-01, `packages/common` + `packages/client` + `packages/core`)
+
+The missing middle between the existing `message_too_large` markers and the activity self-fail.
+`blood check` clean. Branch: `feat/payload-limits`.
+
+| file | their source |
+|---|---|
+| `packages/common/payload_limits.blood` (new) | `common/src/payload_limits.rs` (`LimitClass`, `LimitSeverity`, `PayloadLimits`, `PayloadLimitViolation`, `classify` / `CollectingSink::check`, the `[TMPRL1103]` display) + `PayloadLimitsOptions` / `PayloadErrorLimits` / the two default warn sizes + `make_payloads_too_large_failure` |
+| `packages/client/connection.blood` | additive `ConnectionOptions.payload_limits` and the resolved `payloads_warn_size` / `memo_warn_size` on `Connection` |
+| `packages/core/worker_client.blood` | `WorkerClient.payload_error_limits` + `guard_activity_blob` (their `validate_request_payload_limits`, before `rpc`) + `WorkerRpcError.payload_limit` (their status-source downcast) |
+| `packages/core/activities.blood` | the completion-time heartbeat-details check and the complete/cancel self-fail |
+| `packages/core/activity_heartbeat.blood` | the heartbeat-RPC self-fail + `Cancelled` cancel |
+
+Parity oracle:
+
+| their test | the port | status |
+|---|---|---|
+| `payload_limits_warn_only_vs_error` | `payload_limits_warn_only_vs_error` | matched (value-level; no tonic `Request`) |
+| `oversized_heartbeat_fails_activity` | same name | matched |
+| `oversized_throttled_heartbeat_failure_is_reported` | same name | matched |
+| `oversized_final_heartbeat_details_replace_reported_failure` | same name | matched |
+| `oversized_activity_result_failure_includes_latest_heartbeat` | same name | matched |
+| `oversized_cancel_details_fails_activity` | same name | matched |
+
+The 4 MiB envelope blocker is unchanged. This layer is the client-side check that runs before `rpc()`; it does not raise `grpc`'s send cap.
+
+Divergences:
+
+- 2027-01-01 — **The generated `PayloadLimitsValidatable` walker is not ported.** Their `build.rs` emits a trait impl per outbound request and `validate_known_payload_limits` downcasts `Any`. Blood has no request-extension `Any`. Callers pass path, class, `encoded_len()` and `enforce_error`. This slice checks the activity blob fields (`details` / `result` error-enforced; a failure request's `failure` and `last_heartbeat_details` stay warn-only, so the manager still does the heartbeat-details check itself). Memo fields and the other request roots wait for the slice that sends them.
+- 2027-01-01 — **Byte counts are `u64`, not `usize`.** Blood sizes are `u64`. The thresholds and the measured size use that.
+- 2027-01-01 — **Warnings are not logged.** Their sink `warn!`/`error!`s. `tracing` → `std.Log` is still deferred on the worker RPC path (same note as `retry.blood`). An error-level hit is still returned; a warning is dropped.
+- 2027-01-01 — **`ActivityTaskManagerState.payload_error_limits` is the mock seam for the completion-time check.** Their `oversized_final_heartbeat_details_replace_reported_failure` uses a mock whose `record_activity_heartbeat` returns `Ok` while `payload_error_limits()` returns `Some`. Blood's `WorkerClient` is a value, so the send-side guard and the completion check share one field. The state override lets that test accept the heartbeat RPC and still replace the lang failure. Production leaves it `.None`.
+- 2027-01-01 — **No `PayloadsTooLarge` activity metric.** Their self-fail records `failure_reason=PayloadsTooLarge`. Activity metrics are still deferred with the rest of the activity metric set.
+- 2027-01-01 — **`Worker::validate` does not yet install namespace error limits.** Their `validate` copies `blob_size_limit_error` / `memo_size_limit_error` onto the client. This slice sets `WorkerClient.payload_error_limits` directly; the describe-namespace install waits for the worker-validation slice (`worker.blood` is not this session's file).
 ## M6 L2 — the worker-lifecycle core_tests (2027-01-01, `packages/core`)
 
 Shipped: **16 worker-level legs** ported by name into the new `core_tests_workers.blood` — the
@@ -2132,3 +2166,121 @@ the shutdown exactly as theirs is.
 Lane impact: the `poller_wont_*` pair leaves the deferred ledger (both shipped);
 `core_tests/workers.rs` is down to its not-found-completion, cached-run-eviction and Nexus legs.
 
+## M6 L0-c — sticky queues (2027-01-01, `packages/core` + `packages/sdk`)
+
+Shipped: the sticky completion protocol and the incremental path a cached run takes when the
+server returns a partial WFT. There is no `no_sticky` field in their `WorkerConfig` — sticky is
+`max_cached_workflows > 0`, which yields a queue name (`sticky_q_name_for_worker`) and
+`StickyExecutionAttributes`. Cache 0 leaves completions non-sticky (`sticky_attributes` unset,
+`return_new_workflow_task` false, because a returned task is always partial).
+
+| file | their source |
+|---|---|
+| `packages/core/sticky.blood` (new) | `pollers/sticky.rs` (`calc_max_nonsticky`, `sticky_poller_behavior`, the `wait_if_needed` allow predicate) + `lib.rs` `sticky_q_name_for_worker` + the `StickyExecutionAttributes` build in `worker/mod.rs` |
+| `packages/core/worker.blood` | `nonsticky_to_sticky_poll_ratio` (default 0.2), `sticky_queue_schedule_to_start_timeout` (default 10s), the SimpleMaximum-below-2 rejection, `Worker.sticky_queue_name` |
+| `packages/core/workflows.blood` | additive: sticky fields on `WorkflowsState` (default `.None`, current completions unchanged), the completion request's sticky attributes + `return_new_workflow_task`, `completion_wfts` drained before the next poll (their `wft_from_complete`), shutdown releases a transferred permit |
+| `packages/sdk/worker.blood` | lifts `StickyQueuesUnsupported`; forks one sticky long-poll beside the normal poller when the name is set |
+
+### What already existed (not duplicated)
+
+- Incremental apply against a retained run is `wm_new_work_from_server` (L0-b retention). A partial poll for a cached run already takes that path.
+- Sticky cache miss (incremental task, run not cached) already refetches full history (`workflows.blood`'s `PreparedWFT.is_incremental` arm, their `HistoryFetchReq::Full`). `cache_miss_will_fetch_history` covers it. No second miss path.
+
+### Divergences
+
+- 2027-01-01 — **No `no_sticky` field was invented.** Their switch is `max_cached_workflows > 0`.
+- 2027-01-01 — **One poller task per queue, not a sized pool.** Their `StickyTaskPoller` is `tokio::select!` over two `LongPollBuffer`s whose `SimpleMaximum` was split by the ratio. A Blood `race` does not cancel an in-flight gRPC long poll (measured, `Worker.initiate_shutdown`). The ratio function is ported and tested; the live worker forks one normal loop and, when sticky is on, one sticky loop. `StickyPollerShared`'s async `watch` wake is not ported; the allow predicate is (`sticky_allow_poll`).
+- 2027-01-01 — **The mock harness does not auto-enable sticky when a test only sets `max_cached_workflows`.** Their `mock_worker` derives a sticky queue name whenever the cache is nonzero. Ours stays non-sticky until `workflows_enable_sticky`, so the L0-b legs and the Lane-1 gap-9 stand-ins keep their completions. Those 7 tests were not given a sticky-mode variant.
+- 2027-01-01 — **Eviction completions do not advertise sticky.** The run is leaving the cache, so the completion does not ask for a partial returned task. Their shared success path sets sticky attributes whenever the worker has them; this eviction builder does not have the workflows state in hand, and threading it through would not be additive.
+
+### Parity
+
+| their test | ours | status |
+|---|---|---|
+| `max_polls_calculated_properly` (`pollers/sticky.rs`) | same name | matched |
+| `sticky_priority_respects_poller_target` (allow predicate only) | `sticky_allow_poll_reserves_a_first_of_each_kind` | different (decision table, not the async wake) |
+| `sends_appropriate_sticky_task_queue_responses` | same name | matched |
+| incremental `wft_from_complete` against a cached run | `sticky_returned_partial_history_applies_to_cached_run` | matched (partial history applied, no second poll, no cache-miss fetch) |
+| `both_normal_and_sticky_pollers_poll_concurrently` | — | deferred (concurrent pool + mock that records `sticky_queue_name`) |
+| `wft_poller.rs` `target_change_wakes_balancer`, `small_cache_does_not_starve_nonsticky_poller` | — | deferred (async watch / permit-starvation race) |
+| `wft_poller.rs` timeout / shutdown / poll-error legs | — | not sticky-specific; the existing poller tests cover the same stream behavior |
+| `stickyness.rs` (3 integ) | — | deferred (needs a real server + lang SDK sticky worker; live hello-world sticky is the acceptance stand-in) |
+
+Lane-1 gap-9 sticky-mode variants: not added. The 7 legs still run against run-retention; assertions unchanged. Follow-up if a caller wants them re-run with `workflows_enable_sticky`.
+
+## M6 Lane 1 — GAP-3/4/5 production fixes + the two-failure-point port (2027-01-01, branch `m6-gap-345-production-fixes`)
+
+The three production gaps that blocked the lane (the §"M6 Lane 1" deferred ledger above), plus
+the test they unblocked. Four commits: `43afc43` (GAP-3), `4f49aef` (GAP-4), `957fd90` (GAP-5),
+`5309504` (the port). Suite: 446 → **448 offline** (447 after GAP-4's oracle), 22 live skips;
+lint 130 — baseline, 0 new.
+
+- 2027-01-01 — **GAP-3 lands.** Their `ManagedRun::get_next_activation` lookahead leg
+  (managed_run.rs:1676): the first activation out of the machines applies the next ready WFT
+  sequence first when the buffered history has lookahead, and a jobless WFT is absorbed as its
+  `Autocomplete` (the task stays outstanding, the completion path runs with an empty success
+  completion, polling continues). The sibling-layer call didn't resolve, so `activation_completed`
+  is hoisted into the priv free fn `wf_activation_completed` — the same pattern as
+  `workflows_notify_local_result` — so the poll path's jobless-WFT arm can run it without
+  shipping. Workarounds removed: `wt_abandoned_activity_ignores_late_events`'s `wt_step_any(0, [])`
+  step passes without it, and `workflows_stub_redelivering_the_same_wft_does_not_double_execute`
+  reshapes to the faithful behavior (auto-completion → a second WFT completion RPC, `.ShutDown`
+  ends the poll).
+- 2027-01-01 — **GAP-4 lands.** Their `ManagedRun::preprocess_command_sequence` wrapper
+  (managed_run.rs:604) takes the old-behavior branch while replaying a run without the
+  MoveTerminalCommands flag recorded: `preprocess_command_sequence_old_behavior`
+  (managed_run.rs:1513) — the first terminal stays in place, every command after it is dropped
+  (queries still extracted). The flag gate ports as `wm_try_use_flag` over the existing
+  `InternalFlags.try_use` with should_record = false. The oracle is the new
+  `wt_post_terminal_commands_are_not_retained_when_replaying_and_flag_not_set` (fails pre-fix,
+  passes post); the flag_set sibling passes because its TimerStarted event consumes the
+  StartTimer command first.
+- 2027-01-01 — **GAP-5 lands.** Their `complete_wft`'s saw_final leg (workflow_stream.rs:549):
+  a WFT completion that was NOT reported still clears the task when the run saw the terminal
+  event; the machines are retained like the reported path (no ending eviction — theirs is gated
+  on a REPORTED completion) and the retained run is the MRU. The leg sits after the
+  has_pending_query leg — their `complete_wft` order. With it all 20 `.SkipOutstanding` call
+  sites pass, so `WtDriveCheck`/`wt_drive_opts` are removed and `wt_drive` always asserts the
+  closing "no outstanding workflow tasks".
+- 2027-01-01 — **Failed completions evict unconditionally** (their `failed_completion` —
+  `fail_wft_then_recover` calls `handle_eviction` even at `max_cached_workflows = 2`). The M4c
+  stand-in ("a zero cache simply drops the run") had kept the failed run out of the eviction
+  machinery; the `RemoveFromCache` activation is what frees a task token a `DropWft` failure
+  never reported. The zero-cache retention now diverges only on the SUCCESS path (their zero-size
+  mode auto-evicts after each WFT completion; ours retains — the live and redelivery tests
+  depend on it).
+- 2027-01-01 — **`wt_drive` gains their `do_release`.** The eviction leg frees the run's mock
+  token (`MocksHolder.release_run` ≈ their `omap.release_run`) and an eviction-only activation's
+  reply ends nothing (their empty completion). `wt_complete_activation_with_failure` reshapes to
+  their 3-action list (the spelled-out rebuild steps ARE the driver's restart now), and the two
+  `worker_tests.blood` `workflows_stub_*` recovery tests gain their `handle_eviction` steps.
+- 2027-01-01 — **`workflow_failures_only_reported_once` ports** with its canned history
+  (`canned_workflow_fails_with_failure_two_different_points`, their canned_histories.rs:163).
+  Their driver `poll_and_reply_clears_outstanding_evicts` restarts the step list on every
+  eviction activation (failed steps skip, replies re-run against rebuilt runs) — with the
+  engine's unconditional eviction the step list is their action list verbatim (R0, F1-F3, R4,
+  F5-F6, R7); their 20 polls (8 queue tasks + 12 pending/eviction activations) collapse into 15
+  driven activations. The dedupe oracle is their `handle_activation_failed`: a task failure
+  reports on the first attempt only (`attempt > 1 → DropWft`) — the mock queue's repeated
+  batches carry attempt numbers 1, 2, 3, ….
+
+### Parity — the newly-unblocked tests
+
+| their test | ours | status |
+|---|---|---|
+| `abandoned_activity_ignores_late_events` | `wt_abandoned_activity_ignores_late_events` | matched (GAP-3; workaround step removed) |
+| `workflows_stub_redelivering_the_same_wft_does_not_double_execute` | same name | matched (GAP-3; reshaped to faithful auto-completion) |
+| `_do_post_terminal_commands_test` (flag-not-set case) | `wt_post_terminal_commands_are_not_retained_when_replaying_and_flag_not_set` | matched (GAP-4; new oracle) |
+| `_do_post_terminal_commands_test` (flag-set / not-replaying cases) | `wt_post_terminal_commands_are_retained_when_replaying_and_flag_set`, `..._when_not_replaying` | matched |
+| the 20 `SkipOutstanding` legs (activity/timer-cancel + timeout + repro families across `core_tests_workflow_tasks.blood` / `core_tests_workflow_cancels.blood`) | same names | matched (GAP-5; every closing outstanding assertion ported) |
+| `workflow_failures_only_reported_once` | `wt_workflow_failures_only_reported_once` | matched (driver restart semantics + attempt-dedup ported; 2 fail RPCs, 15 driven activations) |
+| `complete_activation_with_failure` | `wt_complete_activation_with_failure` | matched (reshapes to their 3-action list) |
+
+### Deferred-by-gap ledger (updated)
+
+Landed this branch: `get_next_activation` lookahead (GAP-3), `preprocess_command_sequence`
+old-behavior branch + `try_use_flag` (GAP-4), `saw_final` (GAP-5), the failed-completion
+eviction + `do_release` driver legs. Still deferred: CancelWorkflow machine (GAP-1 — landed in
+its own section), `fanout_tasks`/interminable stream (GAP-7, `lots_of_workflows`), NDE→fail
+shortcut (3 tests), LA+versioning legs (L0-h), the sticky queues (L0-c), the replay worker
+(L0-i), the worker tuner (L0-d), and the ~22 run-cache legs waiting on them (the table above).

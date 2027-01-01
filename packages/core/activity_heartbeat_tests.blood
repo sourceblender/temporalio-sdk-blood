@@ -627,3 +627,419 @@ test "complete_act_with_fail_includes_latest_heartbeat" {
         }
     }
 }
+
+// ---------------------------------------------------------------------------------------------
+// Oversized payload legs. Their `activity_tasks.rs`:
+// `oversized_heartbeat_fails_activity`, `oversized_throttled_heartbeat_failure_is_reported`,
+// `oversized_final_heartbeat_details_replace_reported_failure`,
+// `oversized_activity_result_failure_includes_latest_heartbeat`,
+// `oversized_cancel_details_fails_activity`.
+// ---------------------------------------------------------------------------------------------
+
+fn hb_client_limited(blob: u64) -> WorkerClient {
+    WorkerClient.with_payload_error_limits(
+        hb_client(),
+        temporalio.common.PayloadErrorLimits { blob: blob, memo: 0 },
+    )
+}
+
+fn hb_bytes(n: u64) -> std.Vec<u8> {
+    std.Vec.filled(n, 0u8)
+}
+
+fn hb_payloads(move data: std.Vec<u8>) -> temporal.api.common.v1.Payloads {
+    temporal.api.common.v1.Payloads {
+        payloads: [temporal.api.common.v1.Payload { data: data }],
+    }
+}
+
+fn hb_completed_reply() -> std.Vec<u8> {
+    temporal.api.workflowservice.v1.RespondActivityTaskCompletedResponse.encode(
+        temporal.api.workflowservice.v1.RespondActivityTaskCompletedResponse {},
+    )
+}
+
+fn hb_canceled_reply() -> std.Vec<u8> {
+    temporal.api.workflowservice.v1.RespondActivityTaskCanceledResponse.encode(
+        temporal.api.workflowservice.v1.RespondActivityTaskCanceledResponse {},
+    )
+}
+
+fn hb_limits_script() -> std.sync.Shared<std.sync.Mutex<temporalio.client.Script>> {
+    std.sync.Shared.new_mutex(
+        temporalio.client.Script.empty()
+            .with("RecordActivityTaskHeartbeat", [.Reply { proto: hb_reply() }])
+            .with("RespondActivityTaskFailed", [.Reply { proto: hb_fail_reply() }])
+            .with("RespondActivityTaskCompleted", [.Reply { proto: hb_completed_reply() }])
+            .with("RespondActivityTaskCanceled", [.Reply { proto: hb_canceled_reply() }]),
+    )
+}
+
+fn hb_rpc_count(
+    script: std.sync.Shared<std.sync.Mutex<temporalio.client.Script>>,
+    rpc: str,
+) -> u64 {
+    std.sync.Shared.with_mutex(script, { s => { temporalio.client.Script.calls(s, rpc) } })
+}
+
+fn hb_requests(
+    script: std.sync.Shared<std.sync.Mutex<temporalio.client.Script>>,
+) -> std.Vec<temporalio.client.GrpcRequest> {
+    std.sync.Shared.with_mutex(script, { s => { temporalio.client.Script.requests(s) } })
+}
+
+fn hb_assert_too_large(failure: std.Option<temporal.api.failure.v1.Failure>) {
+    if failure is .Some(f) {
+        assert f.message == "[TMPRL1103] Attempted to upload payloads with size that exceeded the error limit."
+        if f.failure_info is .Some(.ApplicationFailureInfo(info)) {
+            assert info.r#type == temporalio.common.PAYLOADS_TOO_LARGE_FAILURE_TYPE
+            assert !info.non_retryable
+        } else {
+            assert false
+        }
+    } else {
+        assert false
+    }
+}
+
+fn hb_decode_fail(
+    req: temporalio.client.GrpcRequest,
+) -> temporal.api.workflowservice.v1.RespondActivityTaskFailedRequest {
+    let decoded: std.Result<temporal.api.workflowservice.v1.RespondActivityTaskFailedRequest, proto.Error> = try {
+        temporal.api.workflowservice.v1.RespondActivityTaskFailedRequest.decode(
+            req.proto.view_of(),
+            proto.Options.standard(),
+        )?
+    }
+    if decoded is .Ok(out) { return out }
+    assert false
+    temporal.api.workflowservice.v1.RespondActivityTaskFailedRequest {}
+}
+
+fn hb_first_fail(
+    script: std.sync.Shared<std.sync.Mutex<temporalio.client.Script>>,
+) -> temporal.api.workflowservice.v1.RespondActivityTaskFailedRequest {
+    let requests = hb_requests(script)
+    let i: u64 = 0
+    while i < requests.len() {
+        if requests[i].rpc == "RespondActivityTaskFailed" {
+            return hb_decode_fail(requests[i].clone())
+        }
+        i += 1
+    }
+    assert false
+    temporal.api.workflowservice.v1.RespondActivityTaskFailedRequest {}
+}
+
+/// Their `oversized_heartbeat_fails_activity`. The heartbeat never reaches the script: the client
+/// rejects it before send, the manager fails the activity, and the next poll is a `Cancelled` cancel.
+test "oversized_heartbeat_fails_activity" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Test, std.sys.Random.Fixed } {
+        let counters = std.sync.Shared.new_mutex(dealer_counters(2u64, 2u64))
+        defer std.sync.Shared.release_mutex(move counters)
+        let manual = std.sync.Shared.new_mutex(ManualPoller {
+            steps: [
+                .Ok { resp: .Activity(act_response([1u8], "act1", .Some(std.time.millis(1)), .None)) },
+                .Dead {},
+            ],
+        })
+        defer std.sync.Shared.release_mutex(move manual)
+        let activities = new_activity_task_manager_state()
+        defer std.sync.Shared.release_mutex(move activities)
+        let stream = new_activity_task_poller()
+        let client = hb_client_limited(10u64)
+        let script = hb_limits_script()
+        defer std.sync.Shared.release_mutex(move script)
+        provide {
+            Shutdown.Source(new_shutdown_state(), new_shutdown_wake()),
+            SlotDealer.Fixed(counters.share()),
+            PollerCountObserver.None,
+            ActivityTaskPollSource.Manual(manual.share()),
+            ActivityTaskPollBuffer.Permitted,
+            ActivityTaskManager.Live(activities.share(), stream, client),
+            temporalio.client.GrpcCaller.Scripted(script.share()),
+        } {
+            let task = ActivityTaskManager.poll()?
+            ActivityTaskManager.record_heartbeat(
+                temporalio.common.TaskToken.new(task.task_token.clone()),
+                .Some(hb_payloads(hb_bytes(1024u64))),
+            )?
+            let cancel = ActivityTaskManager.poll()?
+            if cancel.variant is .Some(.Cancel(c)) {
+                assert c.reason is .Cancelled
+            } else {
+                assert false
+            }
+            ActivityTaskManager.complete(
+                temporalio.common.TaskToken.new(cancel.task_token.clone()),
+                .Cancelled(coresdk.activity_result.Cancellation {}),
+            )?
+            assert hb_rpc_count(script, "RecordActivityTaskHeartbeat") == 0u64
+            assert hb_rpc_count(script, "RespondActivityTaskFailed") == 1u64
+            let failed = hb_first_fail(script)
+            assert failed.cause is .PayloadsTooLarge
+            assert failed.resource_id == "activity:act1"
+            assert failed.last_heartbeat_details is .None
+            hb_assert_too_large(failed.failure)
+        }
+    }
+}
+
+/// Their `oversized_throttled_heartbeat_failure_is_reported`. The oversized details never leave as
+/// a heartbeat (still inside the throttle). Completing with a failure replaces that failure and
+/// drops the details.
+test "oversized_throttled_heartbeat_failure_is_reported" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Test, std.sys.Random.Fixed } {
+        let counters = std.sync.Shared.new_mutex(dealer_counters(2u64, 2u64))
+        defer std.sync.Shared.release_mutex(move counters)
+        let manual = std.sync.Shared.new_mutex(ManualPoller {
+            steps: [
+                .Ok { resp: .Activity(act_response([1u8], "act1", .Some(std.time.seconds(10)), .None)) },
+                .Dead {},
+            ],
+        })
+        defer std.sync.Shared.release_mutex(move manual)
+        let activities = new_activity_task_manager_state()
+        defer std.sync.Shared.release_mutex(move activities)
+        let stream = new_activity_task_poller()
+        let client = hb_client_limited(100u64)
+        let script = hb_limits_script()
+        defer std.sync.Shared.release_mutex(move script)
+        provide {
+            Shutdown.Source(new_shutdown_state(), new_shutdown_wake()),
+            SlotDealer.Fixed(counters.share()),
+            PollerCountObserver.None,
+            ActivityTaskPollSource.Manual(manual.share()),
+            ActivityTaskPollBuffer.Permitted,
+            ActivityTaskManager.Live(activities.share(), stream, client),
+            temporalio.client.GrpcCaller.Scripted(script.share()),
+        } {
+            let task = ActivityTaskManager.poll()?
+            let token = task.task_token.clone()
+            ActivityTaskManager.record_heartbeat(
+                temporalio.common.TaskToken.new(token.clone()),
+                .Some(hb_payloads([1u8])),
+            )?
+            ActivityTaskManager.record_heartbeat(
+                temporalio.common.TaskToken.new(token.clone()),
+                .Some(hb_payloads(hb_bytes(1024u64))),
+            )?
+            ActivityTaskManager.complete(
+                temporalio.common.TaskToken.new(token),
+                .Failed(coresdk.activity_result.Failure {
+                    failure: .Some(temporal.api.failure.v1.Failure { message: "original activity failure" }),
+                    cause: .Unspecified,
+                }),
+            )?
+            assert hb_rpc_count(script, "RecordActivityTaskHeartbeat") == 1u64
+            let requests = hb_requests(script)
+            let i: u64 = 0
+            while i < requests.len() {
+                if requests[i].rpc == "RecordActivityTaskHeartbeat" {
+                    let decoded: std.Result<temporal.api.workflowservice.v1.RecordActivityTaskHeartbeatRequest, proto.Error> = try {
+                        temporal.api.workflowservice.v1.RecordActivityTaskHeartbeatRequest.decode(
+                            requests[i].proto.view_of(),
+                            proto.Options.standard(),
+                        )?
+                    }
+                    if decoded is .Ok(req) {
+                        if req.details is .Some(payloads) {
+                            assert payloads.payloads[0].data == [1u8]
+                        } else {
+                            assert false
+                        }
+                    } else {
+                        assert false
+                    }
+                }
+                i += 1
+            }
+            let failed = hb_first_fail(script)
+            assert failed.cause is .PayloadsTooLarge
+            assert failed.last_heartbeat_details is .None
+            hb_assert_too_large(failed.failure)
+        }
+    }
+}
+
+/// Their `oversized_final_heartbeat_details_replace_reported_failure`. The mock accepts the
+/// heartbeat (no send-side limits) and still replaces the lang failure from the completion-time
+/// check. The state field is that mock seam.
+test "oversized_final_heartbeat_details_replace_reported_failure" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Test, std.sys.Random.Fixed } {
+        let counters = std.sync.Shared.new_mutex(dealer_counters(2u64, 2u64))
+        defer std.sync.Shared.release_mutex(move counters)
+        let manual = std.sync.Shared.new_mutex(ManualPoller {
+            steps: [
+                .Ok { resp: .Activity(act_response([1u8], "act1", .Some(std.time.seconds(10)), .None)) },
+                .Dead {},
+            ],
+        })
+        defer std.sync.Shared.release_mutex(move manual)
+        let activities = new_activity_task_manager_state()
+        defer std.sync.Shared.release_mutex(move activities)
+        let _ = std.sync.Shared.with_mutex(activities, { mut s => {
+            s.payload_error_limits = .Some(temporalio.common.PayloadErrorLimits { blob: 10, memo: 10 })
+        } })
+        let stream = new_activity_task_poller()
+        let client = hb_client()
+        let script = hb_limits_script()
+        defer std.sync.Shared.release_mutex(move script)
+        provide {
+            Shutdown.Source(new_shutdown_state(), new_shutdown_wake()),
+            SlotDealer.Fixed(counters.share()),
+            PollerCountObserver.None,
+            ActivityTaskPollSource.Manual(manual.share()),
+            ActivityTaskPollBuffer.Permitted,
+            ActivityTaskManager.Live(activities.share(), stream, client),
+            temporalio.client.GrpcCaller.Scripted(script.share()),
+        } {
+            let task = ActivityTaskManager.poll()?
+            let token = task.task_token.clone()
+            ActivityTaskManager.record_heartbeat(
+                temporalio.common.TaskToken.new(token.clone()),
+                .Some(hb_payloads(hb_bytes(1024u64))),
+            )?
+            ActivityTaskManager.complete(
+                temporalio.common.TaskToken.new(token),
+                .Failed(coresdk.activity_result.Failure {
+                    failure: .Some(temporal.api.failure.v1.Failure {
+                        message: "benign",
+                        failure_info: .Some(.ApplicationFailureInfo(temporal.api.failure.v1.ApplicationFailureInfo {
+                            category: .Benign,
+                        })),
+                    }),
+                    cause: .ActivityWorkerUnhandledFailure,
+                }),
+            )?
+            assert hb_rpc_count(script, "RecordActivityTaskHeartbeat") == 1u64
+            let failed = hb_first_fail(script)
+            assert failed.cause is .PayloadsTooLarge
+            assert failed.last_heartbeat_details is .None
+            hb_assert_too_large(failed.failure)
+        }
+    }
+}
+
+/// Their `oversized_activity_result_failure_includes_latest_heartbeat`. The result is rejected
+/// before send; the failure carries the latest (small) heartbeat details.
+test "oversized_activity_result_failure_includes_latest_heartbeat" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Test, std.sys.Random.Fixed } {
+        let counters = std.sync.Shared.new_mutex(dealer_counters(2u64, 2u64))
+        defer std.sync.Shared.release_mutex(move counters)
+        let manual = std.sync.Shared.new_mutex(ManualPoller {
+            steps: [
+                .Ok { resp: .Activity(act_response([1u8], "act1", .Some(std.time.seconds(10)), .None)) },
+                .Dead {},
+            ],
+        })
+        defer std.sync.Shared.release_mutex(move manual)
+        let activities = new_activity_task_manager_state()
+        defer std.sync.Shared.release_mutex(move activities)
+        let stream = new_activity_task_poller()
+        let client = hb_client_limited(10u64)
+        let script = hb_limits_script()
+        defer std.sync.Shared.release_mutex(move script)
+        provide {
+            Shutdown.Source(new_shutdown_state(), new_shutdown_wake()),
+            SlotDealer.Fixed(counters.share()),
+            PollerCountObserver.None,
+            ActivityTaskPollSource.Manual(manual.share()),
+            ActivityTaskPollBuffer.Permitted,
+            ActivityTaskManager.Live(activities.share(), stream, client),
+            temporalio.client.GrpcCaller.Scripted(script.share()),
+        } {
+            let task = ActivityTaskManager.poll()?
+            let token = task.task_token.clone()
+            ActivityTaskManager.record_heartbeat(
+                temporalio.common.TaskToken.new(token.clone()),
+                .Some(hb_payloads([1u8])),
+            )?
+            ActivityTaskManager.record_heartbeat(
+                temporalio.common.TaskToken.new(token.clone()),
+                .Some(hb_payloads([2u8])),
+            )?
+            ActivityTaskManager.complete(
+                temporalio.common.TaskToken.new(token),
+                .Completed(coresdk.activity_result.Success {
+                    result: .Some(temporal.api.common.v1.Payload { data: hb_bytes(1024u64) }),
+                }),
+            )?
+            assert hb_rpc_count(script, "RespondActivityTaskCompleted") == 0u64
+            assert hb_rpc_count(script, "RecordActivityTaskHeartbeat") == 1u64
+            let failed = hb_first_fail(script)
+            assert failed.cause is .PayloadsTooLarge
+            hb_assert_too_large(failed.failure)
+            if failed.last_heartbeat_details is .Some(payloads) {
+                assert payloads.payloads[0].data == [2u8]
+            } else {
+                assert false
+            }
+        }
+    }
+}
+
+/// Their `oversized_cancel_details_fails_activity`. Cancel details over the error limit are
+/// reported as a retryable failure, carrying the latest heartbeat.
+test "oversized_cancel_details_fails_activity" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Test, std.sys.Random.Fixed } {
+        let counters = std.sync.Shared.new_mutex(dealer_counters(2u64, 2u64))
+        defer std.sync.Shared.release_mutex(move counters)
+        let manual = std.sync.Shared.new_mutex(ManualPoller {
+            steps: [
+                .Ok { resp: .Activity(act_response([1u8], "act1", .Some(std.time.seconds(10)), .None)) },
+                .Dead {},
+            ],
+        })
+        defer std.sync.Shared.release_mutex(move manual)
+        let activities = new_activity_task_manager_state()
+        defer std.sync.Shared.release_mutex(move activities)
+        let stream = new_activity_task_poller()
+        let client = hb_client_limited(10u64)
+        let script = hb_limits_script()
+        defer std.sync.Shared.release_mutex(move script)
+        provide {
+            Shutdown.Source(new_shutdown_state(), new_shutdown_wake()),
+            SlotDealer.Fixed(counters.share()),
+            PollerCountObserver.None,
+            ActivityTaskPollSource.Manual(manual.share()),
+            ActivityTaskPollBuffer.Permitted,
+            ActivityTaskManager.Live(activities.share(), stream, client),
+            temporalio.client.GrpcCaller.Scripted(script.share()),
+        } {
+            let task = ActivityTaskManager.poll()?
+            let token = task.task_token.clone()
+            ActivityTaskManager.record_heartbeat(
+                temporalio.common.TaskToken.new(token.clone()),
+                .Some(hb_payloads([1u8])),
+            )?
+            ActivityTaskManager.record_heartbeat(
+                temporalio.common.TaskToken.new(token.clone()),
+                .Some(hb_payloads([2u8])),
+            )?
+            ActivityTaskManager.complete(
+                temporalio.common.TaskToken.new(token),
+                .Cancelled(coresdk.activity_result.Cancellation {
+                    failure: .Some(temporal.api.failure.v1.Failure {
+                        message: "Activity cancelled",
+                        failure_info: .Some(.CanceledFailureInfo(temporal.api.failure.v1.CanceledFailureInfo {
+                            details: .Some(hb_payloads(hb_bytes(1024u64))),
+                        })),
+                    }),
+                }),
+            )?
+            // First heartbeat is immediate; the second is flushed because a cancellation cannot
+            // carry heartbeat details (their `should_flush`).
+            assert hb_rpc_count(script, "RecordActivityTaskHeartbeat") == 2u64
+            assert hb_rpc_count(script, "RespondActivityTaskCanceled") == 0u64
+            let failed = hb_first_fail(script)
+            assert failed.cause is .PayloadsTooLarge
+            hb_assert_too_large(failed.failure)
+            if failed.last_heartbeat_details is .Some(payloads) {
+                assert payloads.payloads[0].data == [2u8]
+            } else {
+                assert false
+            }
+        }
+    }
+}

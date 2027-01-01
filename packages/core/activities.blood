@@ -13,8 +13,14 @@ namespace temporalio.core
 // turns into a timeout cancel. Still deferred:
 //
 // * eager activities (`eager_activities_tx`), the per-worker activity rate limit, metrics,
-// * payload-limit pre-checks (an oversized heartbeat is not yet turned into `PayloadsTooLarge`),
 // * graceful-shutdown cancellation of outstanding activities (`graceful_shutdown_period`).
+//
+// Payload limits: an oversized heartbeat/result/cancel is rejected by `WorkerClient` before send
+// (`guard_activity_blob`). The manager then fails the activity itself with `PayloadsTooLarge`
+// (their `make_payloads_too_large_failure`) and, for a heartbeat, queues a `Cancelled` cancel.
+// Oversized *final* heartbeat details are dropped before a failure request so the server does not
+// reject the whole report — checked here, against the heartbeat-request shape, because a failure
+// request's `last_heartbeat_details` is warn-only upstream (`BLOB_WARN_FIELDS`).
 //
 // `complete` mirrors their status mapping: `WillCompleteAsync` sends nothing, `Completed` responds
 // completed, `Failed` responds failed (normalizing an unspecified cause to
@@ -64,6 +70,13 @@ pub struct ActivityTaskManagerState {
     pub default_heartbeat_throttle_ns: u64 = 30_000_000_000,
     /// Their `local_timeout_buffer_for_activities` (5s). Tests override this.
     pub local_timeout_buffer_ns: u64 = 5_000_000_000,
+    /// Completion-time payload error limits, overriding `WorkerClient.payload_error_limits`.
+    ///
+    /// Their mock reports limits via `payload_error_limits()` while `record_activity_heartbeat`
+    /// does not go through the gRPC validator. Set this to exercise that split: the heartbeat RPC
+    /// is accepted, and the failure report still replaces oversized final details. Production
+    /// leaves it `.None` and reads the client.
+    pub payload_error_limits: std.Option<temporalio.common.PayloadErrorLimits> = .None,
 }
 
 /// The activity subsystem (their `WorkerActivityTasks`).
@@ -289,45 +302,90 @@ pub layer ActivityTaskManager.Live(
         let should_flush = activity_completion_should_flush(status, info.known_not_found)
         let token_bytes = temporalio.common.TaskToken.bytes(task_token).to_vec()
         let mgr = take_heartbeats(state)
-        hb_evict(mut mgr, token_bytes, should_flush, client)
+        hb_evict(mut mgr, token_bytes.clone(), should_flush, client)
         put_heartbeats(state, move mgr)
-        let task_info = TaskInfo { task_token: task_token, resource_id: info.resource_id.clone() }
+        let resource_id = info.resource_id.clone()
+        let limits = activity_payload_error_limits(state, client)
+        // Oversized final heartbeat details would make the server reject a failure request as a
+        // whole. Drop them and report the violation instead (their check before the status match).
+        let hb_violation = temporalio.common.heartbeat_details_limit_violation(
+            info.last_heartbeat_details.clone(),
+            limits,
+        )
+        let report_details: std.Option<temporal.api.common.v1.Payloads> = if hb_violation is .Some(_) {
+            .None
+        } else {
+            info.last_heartbeat_details.clone()
+        }
+        let too_large: std.Option<temporal.api.failure.v1.Failure> = match hb_violation {
+            .Some(violation) => .Some(temporalio.common.make_payloads_too_large_failure(violation)),
+            .None => .None,
+        }
 
         // A local timeout (and a not-found heartbeat) already told us the server dropped the
         // attempt. Reporting it would be a spurious failure.
         let sent: std.Option<WorkerRpcError> = if info.known_not_found {
             let _ = status
+            let _ = too_large
+            let _ = report_details
             .None
         } else { match move status {
             // Their `aer::Status::WillCompleteAsync(_) => None`.
-            .WillCompleteAsync(_) => .None,
+            .WillCompleteAsync(_) => {
+                let _ = too_large
+                let _ = report_details
+                .None
+            },
             .Completed(success) => {
                 let result: std.Option<temporal.api.common.v1.Payloads> = match move success.result {
                     .Some(payload) => .Some(temporal.api.common.v1.Payloads { payloads: [payload] }),
                     .None => .None,
                 }
                 let out: std.Result<temporal.api.workflowservice.v1.RespondActivityTaskCompletedResponse, WorkerRpcError> = try {
-                    WorkerClient.complete_activity_task(client, move task_info, move result)?
+                    WorkerClient.complete_activity_task(
+                        client,
+                        activity_task_info(token_bytes.view_of(), resource_id.clone()),
+                        move result,
+                    )?
                 }
                 match move out {
-                    .Ok(_) => .None,
-                    .Err(e) => .Some(e),
+                    .Ok(_) => {
+                        let _ = too_large
+                        let _ = report_details
+                        .None
+                    },
+                    .Err(e) => recover_payload_limit(
+                        client,
+                        token_bytes.view_of(),
+                        resource_id.clone(),
+                        move e,
+                        report_details.clone(),
+                    ),
                 }
             },
             .Failed(failure) => {
                 // Their normalization: an SDK that reports no cause gets
-                // `ActivityWorkerUnhandledFailure`.
-                let cause: temporal.api.enums.v1.ActivityTaskFailedCause = match failure.cause {
-                    .Unspecified => .ActivityWorkerUnhandledFailure,
-                    c => c,
+                // `ActivityWorkerUnhandledFailure`. An oversized-details violation replaces both
+                // the cause and the failure, and the details were already dropped above.
+                let cause: temporal.api.enums.v1.ActivityTaskFailedCause = .Unspecified
+                let body: std.Option<temporal.api.failure.v1.Failure> = .None
+                if too_large is .Some(replacement) {
+                    cause = .PayloadsTooLarge
+                    body = .Some(replacement)
+                } else {
+                    cause = match failure.cause {
+                        .Unspecified => .ActivityWorkerUnhandledFailure,
+                        c => c,
+                    }
+                    body = failure.failure
                 }
                 let out: std.Result<temporal.api.workflowservice.v1.RespondActivityTaskFailedResponse, WorkerRpcError> = try {
                     WorkerClient.fail_activity_task(
                         client,
-                        move task_info,
+                        activity_task_info(token_bytes.view_of(), resource_id.clone()),
                         cause,
-                        move failure.failure,
-                        move info.last_heartbeat_details,
+                        move body,
+                        report_details.clone(),
                     )?
                 }
                 match move out {
@@ -336,15 +394,33 @@ pub layer ActivityTaskManager.Live(
                 }
             },
             .Cancelled(cancellation) => {
-                // Their details come from the cancellation failure's `CanceledFailureInfo`; step 1
-                // does not decode failure info, so no details ride along.
-                let _ = cancellation
+                let details = cancellation_payload_details(cancellation.failure)
                 let out: std.Result<temporal.api.workflowservice.v1.RespondActivityTaskCanceledResponse, WorkerRpcError> = try {
-                    WorkerClient.cancel_activity_task(client, move task_info, .None)?
+                    WorkerClient.cancel_activity_task(
+                        client,
+                        activity_task_info(token_bytes.view_of(), resource_id.clone()),
+                        move details,
+                    )?
                 }
                 match move out {
-                    .Ok(_) => .None,
-                    .Err(e) => .Some(e),
+                    .Ok(_) => {
+                        let _ = too_large
+                        let _ = report_details
+                        .None
+                    },
+                    .Err(e) => {
+                        // A worker-shutdown cancel is reported as a failure. That arm is still
+                        // deferred (`graceful_shutdown_period`); an oversized cancel payload is
+                        // not, and follows the success path's self-fail.
+                        let _ = too_large
+                        recover_payload_limit(
+                            client,
+                            token_bytes.view_of(),
+                            resource_id.clone(),
+                            move e,
+                            report_details.clone(),
+                        )
+                    },
                 }
             },
         } }
@@ -461,6 +537,78 @@ struct HeartbeatNote {
     heartbeat_timeout: std.Option<google.protobuf.Duration>,
     default_ns: u64,
     max_ns: u64,
+}
+
+/// Error limits for the completion-time heartbeat-details check. The state field is the mock seam
+/// (set, the client limits are ignored); otherwise the worker client's limits.
+priv fn activity_payload_error_limits(
+    state: std.sync.Shared<std.sync.Mutex<ActivityTaskManagerState>>,
+    client: WorkerClient,
+) -> std.Option<temporalio.common.PayloadErrorLimits> {
+    let over: std.Option<temporalio.common.PayloadErrorLimits> = std.sync.Shared.with_mutex(state, { s => {
+        s.payload_error_limits
+    } })
+    if over is .Some(limits) { return .Some(limits) }
+    client.payload_error_limits
+}
+
+/// A `TaskInfo` from the bytes this completion already copied (the original token was moved into
+/// the heartbeat evict).
+priv fn activity_task_info(token: [u8], move resource_id: str) -> TaskInfo {
+    TaskInfo {
+        task_token: temporalio.common.TaskToken.new(token.to_vec()),
+        resource_id: resource_id,
+    }
+}
+
+/// Their `payload_limit_violation_from` arm: a client-side size rejection becomes a retryable
+/// `PayloadsTooLarge` failure. Any other error is returned unchanged.
+priv fn recover_payload_limit(
+    client: WorkerClient,
+    token: [u8],
+    move resource_id: str,
+    move err: WorkerRpcError,
+    move details: std.Option<temporal.api.common.v1.Payloads>,
+) -> std.Option<WorkerRpcError>
+    needs { temporalio.client.GrpcCaller, std.sys.Clock, std.sys.Random } {
+    if err.payload_limit is .None { return .Some(err) }
+    let .Some(violation) = err.payload_limit else { return .Some(err) }
+    let failure = temporalio.common.make_payloads_too_large_failure(violation)
+    let out: std.Result<temporal.api.workflowservice.v1.RespondActivityTaskFailedResponse, WorkerRpcError> = try {
+        WorkerClient.fail_activity_task(
+            client,
+            activity_task_info(token, resource_id),
+            .PayloadsTooLarge,
+            .Some(failure),
+            move details,
+        )?
+    }
+    match move out {
+        .Ok(_) => .None,
+        .Err(e) => .Some(e),
+    }
+}
+
+/// Details from a cancellation failure's `CanceledFailureInfo` (their match in the `Cancelled`
+/// arm). Any other shape sends no details — their code warns; `tracing` is still deferred.
+priv fn cancellation_payload_details(
+    failure: std.Option<temporal.api.failure.v1.Failure>,
+) -> std.Option<temporal.api.common.v1.Payloads> {
+    if failure is .None { return .None }
+    let .Some(f) = failure else { return .None }
+    match f.failure_info {
+        .Some(.CanceledFailureInfo(info)) => info.details,
+        .Some(.ApplicationFailureInfo(_)) => .None,
+        .Some(.TimeoutFailureInfo(_)) => .None,
+        .Some(.TerminatedFailureInfo(_)) => .None,
+        .Some(.ServerFailureInfo(_)) => .None,
+        .Some(.ResetWorkflowFailureInfo(_)) => .None,
+        .Some(.ActivityFailureInfo(_)) => .None,
+        .Some(.ChildWorkflowExecutionFailureInfo(_)) => .None,
+        .Some(.NexusOperationExecutionFailureInfo(_)) => .None,
+        .Some(.NexusHandlerFailureInfo(_)) => .None,
+        .None => .None,
+    }
 }
 
 /// Their `should_flush`: only a cancellation that is not a worker-shutdown failure flushes.
