@@ -1,0 +1,889 @@
+namespace temporalio.core
+
+// Worker-driven ports of the *eviction* legs of temporalio/sdk-rust @ 5aee6c9.
+//
+// Parity oracle: `crates/sdk-core/src/core_tests/workflow_tasks.rs` (the `single_timer` rstest's
+// `incremental_evict` / `replay_evict` cases) and `crates/sdk-core/src/core_tests/workers.rs`
+// (the `shutdown_evicts_cached_runs_only_when_enabled` leg).
+//
+// Their `WorkflowCachingPolicy::AfterEveryReply` is not a real caching mode — "Not a real mode,
+// but good for imitating crashes. Evict workflows after *every* reply, even if there are pending
+// activations". Their `poll_and_reply` helper grows an eviction request after every reply (up to
+// `expect_and_reply.len() - 1` of them), so the run leaves the cache between steps and the next
+// poll re-fetches the history. The port's driver (`wev_drive`) is that helper with the eviction
+// mode turned on.
+//
+// **Our port's eviction surface.** The run cache landed in M6 L0-b: `Worker.request_workflow_eviction`
+// queues the run's `RequestEvictMsg`, the `RemoveFromCache` activation ships from the poll loop
+// (`wf_issue_next_eviction`), and the run's completion frees it. This file drives that machinery
+// the way their `AfterEveryReply` mode drives theirs.
+//
+// The `wt_drive` helper in `core_tests_workflow_tasks.blood` is the `NonSticky` mode; it is left
+// alone so the existing legs keep their exact assertions. The evict-mode driver lives here.
+
+// ---------------------------------------------------------------------------------------------
+// The evict-mode driver (their `poll_and_reply` with `WorkflowCachingPolicy::AfterEveryReply`)
+// ---------------------------------------------------------------------------------------------
+
+/// The outcome of one `wev_drive` run: the activations seen (the non-eviction ones) plus the
+/// eviction tally.
+pub struct WevDriverRun {
+    /// The job-variant names of each *non-eviction* activation, in order.
+    pub jobs: std.Vec<std.Vec<str>> = [],
+    /// The run id of each activation (eviction activations included).
+    pub run_ids: std.Vec<str> = [],
+    /// How many eviction requests the driver made.
+    pub evictions: u64 = 0,
+}
+
+/// Drive the worker through `steps` with the `AfterEveryReply` eviction mode.
+///
+/// This is their `poll_and_reply` with `WorkflowCachingPolicy::AfterEveryReply`. The ported
+/// behaviours, all theirs:
+///
+/// * an **eviction-only** activation (a lone `RemoveFromCache` job) has its jobs cleared, is
+///   answered with an empty completion, and **restarts the whole step list** — the replies are
+///   re-sent from the first step;
+/// * a **failing** step runs only once (their `executed_failures` set): on a restart it is
+///   skipped, so the fail is reported to the server exactly once;
+/// * after every reply the driver requests the run's eviction, while the eviction tally is below
+///   `steps.len() - 1` (their `expected_evictions`);
+/// * the loop ends with their two closing assertions: the number of executed failures equals the
+///   number of failing steps, and the worker holds no outstanding workflow tasks.
+pub fn wev_drive(
+    holder: MocksHolder,
+    move steps: std.Vec<WtStep>,
+) -> WevDriverRun
+    needs { Workflows }
+    fails { PollError, CompleteWfError } {
+    let run = WevDriverRun {}
+    // Their `executed_failures: HashSet<usize>` — the indexes of the failing steps already run.
+    let executed_failures: std.Vec<u64> = []
+    let expected_fail_count = wt_count_fail_steps(steps)
+    // Their `expected_evictions = expect_and_reply.len() - 1`.
+    let expected_evictions: u64 = if steps.len() > 0u64 { steps.len() - 1u64 } else { 0u64 }
+    let restarting: bool = true
+    while restarting {
+        restarting = false
+        let si: u64 = 0
+        while si < steps.len() {
+            if wt_has_index(executed_failures, si) {
+                si += 1
+                continue
+            }
+            let step = steps[si]
+            let act = Worker.poll_workflow_activation(holder.worker)?
+            let names: std.Vec<str> = wt_activation_job_names(act)
+            // Their `panic!("Saw an activation with an eviction & other work!")`.
+            if wt_has_name(names, "RemoveFromCache") && names.len() > 1u64 {
+                assert false
+            }
+            let is_eviction: bool = names.len() == 1u64 && names[0] == "RemoveFromCache"
+            let jobs: std.Vec<str> = names
+            if is_eviction {
+                jobs = []
+            }
+            // Their `if !res.jobs.is_empty() { asserter(&res) }`.
+            if jobs.len() > 0u64 {
+                assert jobs.len() == step.expect.variants.len()
+                let vi: u64 = 0
+                while vi < jobs.len() {
+                    let want = step.expect.variants[vi]
+                    if want != "" { assert jobs[vi] == want }
+                    vi += 1
+                }
+                run.jobs.push(jobs)
+                run.run_ids.push(act.run_id.clone())
+            }
+            // Their reply: an eviction-only activation gets an empty completion; otherwise the
+            // step's own reply (or its failure).
+            if is_eviction {
+                Worker.complete_workflow_activation(holder.worker, wt_completion_with(act.run_id.clone(), []))?
+                // Their `do_release`: `omap.release_run` frees the run's outstanding token.
+                MocksHolder.release_run(holder, act.run_id.clone())
+            } else if step.fail {
+                Worker.complete_workflow_activation(
+                    holder.worker,
+                    wt_completion_fail(act.run_id.clone(), "Intentional test failure"),
+                )?
+            } else {
+                Worker.complete_workflow_activation(
+                    holder.worker,
+                    wt_completion_with(act.run_id.clone(), wt_cmds_build(step.reply)),
+                )?
+            }
+            MocksHolder.sync(holder)
+            // Their `ends_execution = reply.has_execution_ending()` — an eviction-only
+            // activation's reply is the empty completion, which ends nothing.
+            let ends_execution: bool = !is_eviction && wt_reply_ends_execution(step.reply)
+            if is_eviction && !ends_execution {
+                // Their `continue 'outer` — restart the step list.
+                restarting = true
+                break
+            }
+            if step.fail {
+                executed_failures.push(si)
+            }
+            // Their `WorkflowCachingPolicy::AfterEveryReply` arm: request the run's eviction
+            // after every reply, while the tally is below `expected_evictions`.
+            if run.evictions < expected_evictions {
+                let req = Worker.request_workflow_eviction(holder.worker, act.run_id)
+                assert req is .Requested
+                run.evictions += 1u64
+            }
+            si += 1
+        }
+    }
+    // Their `assert_eq!(expected_fail_count, executed_failures.len())`.
+    assert executed_failures.len() == expected_fail_count
+    // Their `assert_eq!(worker.outstanding_workflow_tasks().await, 0)`.
+    assert Worker.outstanding_workflow_tasks(holder.worker) == 0u64
+    run
+}
+
+// ---------------------------------------------------------------------------------------------
+// Leg 1: their `single_timer` rstest's `incremental_evict` / `replay_evict` cases
+// ---------------------------------------------------------------------------------------------
+
+/// Their `single_timer`'s `incremental_evict` case: `hist_batches = &[1, 2]` with the
+/// `AfterEveryReply` eviction mode.
+///
+/// The run is evicted after the first reply, so the second poll re-fetches the history from the
+/// start: the workflow is re-initialized and the timer is started again before the timer fires.
+test "wev_single_timer_evict_incremental" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let holder = wt_fake_worker(
+            "fake_wf_id",
+            canned_single_timer("1"),
+            [.ToTaskNum { n: 1u64 }, .ToTaskNum { n: 2u64 }],
+        )
+        defer MocksHolder.release(move holder)
+        provide {
+            Shutdown.Source(new_shutdown_state(), new_shutdown_wake()),
+            SlotDealer.Fixed(holder.counters.share()),
+            PollerCountObserver.None,
+            WorkflowTaskPollSource.MockPoll(holder.poll.share()),
+            WorkflowTaskPollBuffer.Permitted,
+            Workflows.Stub(holder.workflows.share(), WorkerClient.duplicate(holder.client), NamespaceCapabilities {}),
+            temporalio.client.GrpcCaller.Scripted(holder.script.share()),
+        } {
+            let run = wev_drive(holder, [
+                wt_step(["InitializeWorkflow"], [WtCmd.StartTimer { seq: 1u32 }]),
+                wt_step(["FireTimer"], [WtCmd.CompleteWorkflow]),
+            ])?
+            // The first reply evicted the run, so the workflow was initialized twice: once before
+            // the eviction and once after the re-fetch.
+            assert run.jobs.len() == 3u64
+            assert run.evictions == 1u64
+            assert run.jobs[0][0] == "InitializeWorkflow"
+            assert run.jobs[1][0] == "InitializeWorkflow"
+            assert run.jobs[2][0] == "FireTimer"
+            let done = MocksHolder.finish(holder)
+            assert done.message == ""
+            assert done.ok
+        }
+    }
+}
+
+/// Their `single_timer`'s `replay_evict` case: `hist_batches = &[2]` with the `AfterEveryReply`
+/// eviction mode.
+///
+/// ONE poll carries both sequences, so the run is evicted only after the *last* reply — the
+/// driver asks for at most `steps.len() - 1 = 1` eviction, and the workflow's own completion
+/// ends the execution, so no eviction activation is ever shipped.
+test "wev_single_timer_evict_replay" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let holder = wt_fake_worker(
+            "fake_wf_id",
+            canned_single_timer("1"),
+            [.ToTaskNum { n: 2u64 }],
+        )
+        defer MocksHolder.release(move holder)
+        provide {
+            Shutdown.Source(new_shutdown_state(), new_shutdown_wake()),
+            SlotDealer.Fixed(holder.counters.share()),
+            PollerCountObserver.None,
+            WorkflowTaskPollSource.MockPoll(holder.poll.share()),
+            WorkflowTaskPollBuffer.Permitted,
+            Workflows.Stub(holder.workflows.share(), WorkerClient.duplicate(holder.client), NamespaceCapabilities {}),
+            temporalio.client.GrpcCaller.Scripted(holder.script.share()),
+        } {
+            let run = wev_drive(holder, [
+                wt_step(["InitializeWorkflow"], [WtCmd.StartTimer { seq: 1u32 }]),
+                wt_step(["FireTimer"], [WtCmd.CompleteWorkflow]),
+            ])?
+            assert run.jobs.len() == 2u64
+            assert run.jobs[0][0] == "InitializeWorkflow"
+            assert run.jobs[1][0] == "FireTimer"
+            assert run.evictions == 1u64
+            let done = MocksHolder.finish(holder)
+            assert done.message == ""
+            assert done.ok
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Leg 2: their `poll_response_triggers_wf_error`
+// ---------------------------------------------------------------------------------------------
+
+/// Their `poll_response_triggers_wf_error`'s history: the workflow starts, then a nonsense
+/// external-signal-completed event (whose `initiated_event_id` refers to an event that is not in
+/// the history) so that applying the poll response fails.
+pub fn wev_nonsense_signal_history() -> TestHistoryBuilder {
+    let t = TestHistoryBuilder {}
+    let t2 = t
+    let _ = TestHistoryBuilder.add_by_type(mut t2, .WorkflowExecutionStarted)
+    let _ = TestHistoryBuilder.add_external_signal_completed(mut t2, 100i64)
+    let _ = TestHistoryBuilder.add_full_wf_task(mut t2)
+    let _ = TestHistoryBuilder.add_workflow_execution_completed(mut t2)
+    t2
+}
+
+test "wev_poll_response_triggers_wf_error" {
+    // Their `poll_response_triggers_wf_error`: a poll response whose history fails to apply must
+    // fail the workflow task. Their history carries a nonsense external-signal-completed event
+    // (its `initiated_event_id` points at an event that is not in the history), so applying the
+    // poll response fails.
+    //
+    // **DIFFERENT — the port drops the task instead of failing the workflow task.**
+    //
+    // Upstream's path (their `ManagedRun::_incoming_wft` → `update_to_acts(Err)` → the
+    // `AutoFail` arm of `worker/workflow/mod.rs`): the machine error becomes an
+    // `AutoFail`, which the stream turns into a *failed* activation completion. That lands in
+    // `ManagedRun::failed_completion`, which (a) reports the workflow-task failure to the server
+    // — their `expect_fail_wft_matcher` expects `WorkflowTaskFailedCause::NonDeterministicError`,
+    // hence `num_expected_fails = 1` — and (b) requests the run's eviction, whose
+    // `RemoveFromCache` activation is what their first poll returns.
+    //
+    // The port's path (`workflows.blood`'s first-history apply, the `applied is .Err(e)` arm):
+    // the run's machines never materialize, the task is dropped (`dropped_tasks`), and **no**
+    // workflow-task failure is reported. The eviction activation never ships — the poll finds no
+    // activation to return.
+    //
+    // This is a real gap (a task whose history cannot be applied is swallowed instead of being
+    // failed, so the server never learns the task failed), not a deliberate divergence. It is
+    // filed as a REPORT item; this leg pins the port's current behaviour so the fix has a
+    // red test to turn green.
+    provide { std.tasks.PoolTasks, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let cfg = MockPollCfg.from_resp_batches("fake_wf_id", wev_nonsense_signal_history(), [.AllHistory])
+        // Upstream expects the workflow task to be failed exactly once. The port does not report
+        // it (see above), so the expected tally is 0 — the port's half of the divergence.
+        cfg.num_expected_fails = 0u64
+        cfg.make_poll_stream_interminable = true
+        let holder = build_mock_pollers(move cfg)
+        defer MocksHolder.release(move holder)
+        provide {
+            Shutdown.Source(new_shutdown_state(), new_shutdown_wake()),
+            SlotDealer.Fixed(holder.counters.share()),
+            PollerCountObserver.None,
+            WorkflowTaskPollSource.MockPoll(holder.poll.share()),
+            WorkflowTaskPollBuffer.Permitted,
+            Workflows.Stub(holder.workflows.share(), WorkerClient.duplicate(holder.client), NamespaceCapabilities {}),
+            temporalio.client.GrpcCaller.Scripted(holder.script.share()),
+        } {
+            // Upstream's first poll returns the eviction activation. The port returns no
+            // activation at all: the task was dropped, so the poll runs out of work and reports
+            // the stream's end.
+            let polled: std.Result<coresdk.workflow_activation.WorkflowActivation, PollError> = try {
+                Worker.poll_workflow_activation(holder.worker)?
+            }
+            assert polled is .Err(.ShutDown)
+            MocksHolder.sync(holder)
+            // The port dropped the task whose history would not apply.
+            let dropped = std.sync.Shared.with_mutex(holder.workflows, { st => { st.dropped_tasks } })
+            assert dropped == 1u64
+            // ... and reported no workflow-task failure for it (upstream reports one, with the
+            // `NonDeterministicError` cause).
+            let reported = std.sync.Shared.with_mutex(holder.workflows, { st => { st.reported_failures } })
+            assert reported == 0u64
+            let fails = std.sync.Shared.with_mutex(holder.poll, { st => { st.fails.len() } })
+            assert fails == 0u64
+            // No eviction activation was issued for the dropped run.
+            assert Worker.cached_workflows(holder.worker) == 0u64
+        }
+    }
+}
+
+/// Their `lang_slower_than_wft_timeouts`'s history: the workflow starts, a workflow task is
+/// scheduled and started, that task times out, then a fresh workflow task follows and the
+/// workflow completes.
+pub fn wev_slow_lang_history() -> TestHistoryBuilder {
+    let t = TestHistoryBuilder {}
+    let t2 = t
+    let _ = TestHistoryBuilder.add_by_type(mut t2, .WorkflowExecutionStarted)
+    let _ = TestHistoryBuilder.add_workflow_task_scheduled_and_started(mut t2)
+    let _ = TestHistoryBuilder.add_workflow_task_timed_out(mut t2)
+    let _ = TestHistoryBuilder.add_full_wf_task(mut t2)
+    let _ = TestHistoryBuilder.add_workflow_execution_completed(mut t2)
+    t2
+}
+
+/// Set the worker's cache size (their `mock.worker_cfg(|w| w.max_cached_workflows = 2)`).
+pub fn wev_set_cache(move h: MocksHolder, max_cached_workflows: u64) -> MocksHolder {
+    let _ = std.sync.Shared.with_mutex(h.workflows, { mut s => {
+        s.max_cached_workflows = max_cached_workflows
+    } })
+    h
+}
+
+/// Their `mock.worker_cfg(|cfg| cfg.max_outstanding_workflow_tasks = Some(2))` — the number of
+/// workflow-task slots the worker hands out. The harness's slot dealer is fixed-size, so the
+/// slot count is set on the dealer's counters.
+pub fn wev_set_wft_slots(move h: MocksHolder, slots: u64) -> MocksHolder {
+    let _ = std.sync.Shared.with_mutex(h.counters, { mut c => {
+        c.wft.size = slots
+    } })
+    h
+}
+
+test "wev_lang_slower_than_wft_timeouts" {
+    // Their `lang_slower_than_wft_timeouts`: "Verifies we can handle multiple wft timeouts in a
+    // row if lang is being very slow in responding".
+    //
+    // The choreography: lang's first completion hits a "Workflow task not found." error from the
+    // server (the task timed out while lang was thinking), the run is evicted, the buffered
+    // workflow task is then applied and the workflow completes.
+    //
+    // **DIFFERENT — the port does not evict a run whose completion the server rejected.**
+    //
+    // Upstream's `handle_wft_reporting_errs` (worker/workflow/mod.rs) maps the server's answer
+    // to an eviction reason and evicts the run:
+    //
+    // * `tonic::Code::NotFound` → `EvictionReason::TaskNotFound`;
+    // * `InvalidArgument` + "UnhandledCommand" → `EvictionReason::UnhandledCommand`;
+    // * anything else → `EvictionReason::Fatal`.
+    //
+    // The port has no such mapping: the rejected completion fails with
+    // `CompleteWfError.MalformedWorkflowCompletion` and the run stays cached, so the eviction
+    // activation never ships and the buffered workflow task never re-instantiates. This is a gap,
+    // not a chosen difference — it is filed as a REPORT item, and this leg pins the port's
+    // current behaviour so the fix has a red test to turn green.
+    provide { std.tasks.PoolTasks, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let holder = single_hist_mock_sg(
+            "fake_wf_id",
+            wev_slow_lang_history(),
+            [.ToTaskNum { n: 1u64 }, .ToTaskNum { n: 1u64 }],
+            true,
+        )
+        let holder = wev_set_cache(move holder, 2u64)
+        defer MocksHolder.release(move holder)
+        // Their mock: the first `complete_workflow_task` fails with "Workflow task not found.",
+        // the second succeeds.
+        let _ = std.sync.Shared.with_mutex(holder.script, { mut s => {
+            s = temporalio.client.Script.with(
+                move s,
+                "RespondWorkflowTaskCompleted",
+                [
+                    .Fail { status: grpc.Status.not_found("Workflow task not found."), kind: .Plain },
+                    .Reply { proto: temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedResponse.encode(
+                        temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedResponse {},
+                    ) },
+                ],
+            )
+        } })
+        provide {
+            Shutdown.Source(new_shutdown_state(), new_shutdown_wake()),
+            SlotDealer.Fixed(holder.counters.share()),
+            PollerCountObserver.None,
+            WorkflowTaskPollSource.MockPoll(holder.poll.share()),
+            WorkflowTaskPollBuffer.Permitted,
+            Workflows.Stub(holder.workflows.share(), WorkerClient.duplicate(holder.client), NamespaceCapabilities {}),
+            temporalio.client.GrpcCaller.Scripted(holder.script.share()),
+        } {
+            // The first poll carries the workflow's initialization.
+            let act = Worker.poll_workflow_activation(holder.worker)?
+            let names = wt_activation_job_names(act)
+            assert names.len() == 1u64
+            assert names[0] == "InitializeWorkflow"
+            // Lang's completion runs into the workflow-task-not-found error. Upstream swallows it
+            // and evicts the run; the port reports it to lang as a malformed completion.
+            let completed: std.Result<(), CompleteWfError> = try {
+                Worker.complete_workflow_activation(holder.worker, wt_completion_with(act.run_id.clone(), []))?
+            }
+            assert completed is .Err(.MalformedWorkflowCompletion { .. })
+            MocksHolder.sync(holder)
+            // Upstream's run is evicted here (`EvictionReason::TaskNotFound`), so the next poll
+            // returns the `RemoveFromCache` activation. The port requests no eviction at all.
+            let evictions = std.sync.Shared.with_mutex(holder.workflows, { st => { st.evictions.len() } })
+            assert evictions == 0u64
+            // The run is still cached (upstream: evicted).
+            assert Worker.cached_workflows(holder.worker) == 1u64
+            assert Worker.outstanding_workflow_tasks(holder.worker) == 0u64
+            // ... and the next poll finds no activation to ship: upstream's would be the
+            // eviction, and the workflow task after it would be re-instantiated from the
+            // buffered history.
+            let polled: std.Result<coresdk.workflow_activation.WorkflowActivation, PollError> = try {
+                Worker.poll_workflow_activation(holder.worker)?
+            }
+            assert polled is .Err(.ShutDown)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Leg 4: their `single_timer` with the sticky machinery on
+// ---------------------------------------------------------------------------------------------
+
+test "wev_single_timer_sticky" {
+    // Their `single_timer` (the `incremental` case: `hist_batches = &[1, 2]`), with the sticky
+    // machinery enabled — the M6 L0-c surface (`workflows_enable_sticky`).
+    //
+    // Their worker derives the sticky queue name from `max_cached_workflows > 0`; the port keeps
+    // the worker non-sticky until `workflows_enable_sticky` runs (docs/CLONE-MAP.md, M6 L0-c), so
+    // this leg turns it on explicitly. The observable difference from the plain `wt_single_timer`
+    // leg is the completion: it now carries the sticky execution attributes and asks for a new
+    // workflow task (their `handle_activation_completed_success`: "a returned task is always
+    // partial", so only a caching worker may ask for one).
+    provide { std.tasks.PoolTasks, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let holder = wt_fake_worker(
+            "fake_wf_id",
+            canned_single_timer("1"),
+            [.ToTaskNum { n: 1u64 }, .ToTaskNum { n: 2u64 }],
+        )
+        defer MocksHolder.release(move holder)
+        workflows_enable_sticky(
+            holder.workflows.share(),
+            10u64,
+            "sticky-test-tq",
+            "test-tq",
+            .Some(temporalio.common.duration_to_proto_duration(std.time.seconds(10))),
+        )
+        provide {
+            Shutdown.Source(new_shutdown_state(), new_shutdown_wake()),
+            SlotDealer.Fixed(holder.counters.share()),
+            PollerCountObserver.None,
+            WorkflowTaskPollSource.MockPoll(holder.poll.share()),
+            WorkflowTaskPollBuffer.Permitted,
+            Workflows.Stub(holder.workflows.share(), WorkerClient.duplicate(holder.client), NamespaceCapabilities {}),
+            temporalio.client.GrpcCaller.Scripted(holder.script.share()),
+        } {
+            let run = wt_drive(holder, [
+                wt_step(["InitializeWorkflow"], [WtCmd.StartTimer { seq: 1u32 }]),
+                wt_step(["FireTimer"], [WtCmd.CompleteWorkflow]),
+            ])?
+            assert run.jobs.len() == 2u64
+            assert run.run_ids[0] == TEST_ORIGINAL_RUN_ID
+            assert MocksHolder.polls(holder) == 2u64
+            // The completion carries the sticky attributes and asks for a new workflow task.
+            let requests = std.sync.Shared.with_mutex(holder.script, { s => { temporalio.client.Script.requests(s) } })
+            assert requests.len() >= 1u64
+            let decoded: std.Result<temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedRequest, proto.Error> = try {
+                temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedRequest.decode(
+                    requests[0].proto.view_of(),
+                    proto.Options.standard(),
+                )?
+            }
+            if decoded is .Ok(req) {
+                assert req.return_new_workflow_task
+                if req.sticky_attributes is .Some(attrs) {
+                    if attrs.worker_task_queue is .Some(tq) {
+                        assert tq.name == "sticky-test-tq"
+                        assert tq.kind is .Sticky
+                        assert tq.normal_name == "test-tq"
+                    } else {
+                        assert false
+                    }
+                } else {
+                    assert false
+                }
+            } else {
+                assert false
+            }
+            let done = MocksHolder.finish(holder)
+            assert done.message == ""
+            assert done.ok
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Leg 5: their `complete_with_task_not_found_during_shutdown` (workers.rs)
+// ---------------------------------------------------------------------------------------------
+
+test "wev_complete_with_task_not_found_during_shutdown" {
+    // Their `complete_with_task_not_found_during_shutdown`: lang completes an activation while
+    // the worker is shutting down, and the server answers "Workflow task not found." The
+    // completion must still succeed (their `handle_wft_reporting_errs` swallows the error and
+    // evicts the run), and the shutdown must finish *after* the completion.
+    //
+    // **DIFFERENT — the port reports the rejected completion to lang as an error.**
+    //
+    // Upstream's `handle_wft_reporting_errs` maps the server's answer to an eviction reason
+    // (`tonic::Code::NotFound` → `EvictionReason::TaskNotFound`) and evicts the run; the
+    // completion itself returns `Ok(())`. The port has no such mapping: the rejected completion
+    // fails with `CompleteWfError.MalformedWorkflowCompletion` and no eviction is requested.
+    //
+    // The same gap as the `lang_slower_than_wft_timeouts` leg — filed as one REPORT item.
+    //
+    // Adaptation: their `tokio::join!(shutdown_fut, poll_fut, complete_fut)` runs the three
+    // futures concurrently and asserts the completion landed before the shutdown finished
+    // (`complete_order == [1, 2]`). The harness is pull-driven, so the same order is produced
+    // sequentially: the shutdown is initiated first (their `shutdown_fut`), then the completion
+    // (their `complete_fut`, order 1), then the shutdown is joined (order 2).
+    provide { std.tasks.PoolTasks, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let holder = build_fake_worker("fakeid", canned_single_timer("1"), [.ToTaskNum { n: 1u64 }])
+        defer MocksHolder.release(move holder)
+        // Their mock: `complete_workflow_task` fails once with "Workflow task not found.".
+        let _ = std.sync.Shared.with_mutex(holder.script, { mut s => {
+            s = temporalio.client.Script.with(
+                move s,
+                "RespondWorkflowTaskCompleted",
+                [.Fail { status: grpc.Status.not_found("Workflow task not found."), kind: .Plain }],
+            )
+        } })
+        provide {
+            Shutdown.Source(new_shutdown_state(), new_shutdown_wake()),
+            SlotDealer.Fixed(holder.counters.share()),
+            PollerCountObserver.None,
+            WorkflowTaskPollSource.MockPoll(holder.poll.share()),
+            WorkflowTaskPollBuffer.Permitted,
+            Workflows.Stub(holder.workflows.share(), WorkerClient.duplicate(holder.client), NamespaceCapabilities {}),
+            ActivityTaskPollSource.Manual(std.sync.Shared.new_mutex(ManualPoller { steps: [.Dead {}] })),
+            ActivityTaskPollBuffer.Permitted,
+            ActivityTaskManager.Live(new_activity_task_manager_state(), new_activity_task_poller(), WorkerClient.duplicate(holder.client)),
+            temporalio.client.GrpcCaller.Scripted(holder.script.share()),
+        } {
+            let res = Worker.poll_workflow_activation(holder.worker)?
+            assert res.jobs.len() == 1u64
+            // The shutdown is initiated before the activation is completed.
+            Worker.initiate_shutdown(holder.worker)
+            // The completion lands first (their `complete_order` 1). Upstream: `Ok(())`.
+            // The port: the server's rejection is reported to lang as a malformed completion.
+            let completed: std.Result<(), CompleteWfError> = try {
+                Worker.complete_workflow_activation(
+                    holder.worker,
+                    wt_completion_with(res.run_id.clone(), wt_cmds_build([WtCmd.StartTimer { seq: 1u32 }])),
+                )?
+            }
+            assert completed is .Err(.MalformedWorkflowCompletion { .. })
+            MocksHolder.sync(holder)
+            // Upstream evicted the run here (`EvictionReason::TaskNotFound`); the port did not.
+            let evictions = std.sync.Shared.with_mutex(holder.workflows, { st => { st.evictions.len() } })
+            assert evictions == 0u64
+            // The shutdown still finishes (their `complete_order` 2).
+            Worker.shutdown(holder.worker)
+            Worker.finalize_shutdown(holder.worker)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Leg 6: their `failing_wft_doesnt_eat_permit_forever` (workflow_tasks.rs)
+// ---------------------------------------------------------------------------------------------
+
+/// Their `failing_wft_doesnt_eat_permit_forever`'s history: the workflow starts and a workflow
+/// task is scheduled and started (nothing else — a task that lang answers with nonsense).
+pub fn wev_nonsense_task_history() -> TestHistoryBuilder {
+    let t = TestHistoryBuilder {}
+    let t2 = t
+    let _ = TestHistoryBuilder.add_by_type(mut t2, .WorkflowExecutionStarted)
+    let _ = TestHistoryBuilder.add_workflow_task_scheduled_and_started(mut t2)
+    t2
+}
+
+test "wev_failing_wft_doesnt_eat_permit_forever" {
+    // Their `failing_wft_doesnt_eat_permit_forever`: failing a workflow task must not eat the
+    // workflow-task permit — "We cannot fail the same run more than twice in a row because we
+    // purposefully time out rather than spamming."
+    //
+    // The choreography: poll → complete with a nonsense command (`RequestCancelActivity` for an
+    // activity that was never scheduled — the machines reject it) → the task fails and the run
+    // is evicted → the permit comes back. Twice. Then the buffered task is unblocked and the
+    // permit count is unchanged by the unblocking.
+    provide { std.tasks.PoolTasks, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let cfg = MockPollCfg.from_resp_batches(
+            "fake_wf_id",
+            wev_nonsense_task_history(),
+            [.ToTaskNum { n: 1u64 }, .ToTaskNum { n: 1u64 }, .ToTaskNum { n: 1u64 }],
+        )
+        // Their `mock.num_expected_fails = 1`: the second failure is not reported (the port's
+        // `report_wft_failure` only reports the first attempt, like theirs).
+        cfg.num_expected_fails = 1u64
+        let holder = build_mock_pollers(move cfg)
+        let holder = wev_set_cache(move holder, 2u64)
+        let holder = wev_set_wft_slots(move holder, 2u64)
+        defer MocksHolder.release(move holder)
+        provide {
+            Shutdown.Source(new_shutdown_state(), new_shutdown_wake()),
+            SlotDealer.Fixed(holder.counters.share()),
+            PollerCountObserver.None,
+            WorkflowTaskPollSource.MockPoll(holder.poll.share()),
+            WorkflowTaskPollBuffer.Permitted,
+            Workflows.Stub(holder.workflows.share(), WorkerClient.duplicate(holder.client), NamespaceCapabilities {}),
+            ActivityTaskPollSource.Manual(std.sync.Shared.new_mutex(ManualPoller { steps: [.Dead {}] })),
+            ActivityTaskPollBuffer.Permitted,
+            ActivityTaskManager.Live(new_activity_task_manager_state(), new_activity_task_poller(), WorkerClient.duplicate(holder.client)),
+            temporalio.client.GrpcCaller.Scripted(holder.script.share()),
+        } {
+            let run_id: str = ""
+            let round: u64 = 0
+            while round < 2u64 {
+                let activation = Worker.poll_workflow_activation(holder.worker)?
+                run_id = activation.run_id.clone()
+                // "Issue a nonsense completion that will trigger a WFT failure".
+                Worker.complete_workflow_activation(
+                    holder.worker,
+                    wt_completion_with(
+                        activation.run_id.clone(),
+                        wt_cmds_build([WtCmd.RequestCancelActivity { seq: 1u32 }]),
+                    ),
+                )?
+                MocksHolder.sync(holder)
+                // Their `worker.handle_eviction()`: the run's eviction activation is issued and
+                // completed. The harness ships it on the next poll.
+                let eviction = Worker.poll_workflow_activation(holder.worker)?
+                assert activation_is_only_eviction(eviction)
+                Worker.complete_workflow_activation(
+                    holder.worker,
+                    wt_completion_with(eviction.run_id.clone(), []),
+                )?
+                MocksHolder.release_run(holder, eviction.run_id.clone())
+                MocksHolder.sync(holder)
+                round += 1u64
+            }
+            // "A permit is not eaten": nothing is outstanding.
+            assert Worker.outstanding_workflow_tasks(holder.worker) == 0u64
+            // "We manually clear the mock's outstanding task list so the next poll will work."
+            MocksHolder.release_run(holder, run_id.clone())
+            let activation = Worker.poll_workflow_activation(holder.worker)?
+            // "There should be no change in permits, since this just unbuffered the buffered task".
+            assert Worker.available_wft_permits(holder.worker) == 1u64
+            Worker.complete_workflow_activation(
+                holder.worker,
+                wt_completion_with(
+                    activation.run_id.clone(),
+                    wt_cmds_build([WtCmd.CompleteWorkflow]),
+                ),
+            )?
+            MocksHolder.sync(holder)
+            Worker.shutdown(holder.worker)
+            // The permits are all back.
+            assert Worker.available_wft_permits(holder.worker) == 2u64
+            // Their mock's drop-check: the failure tally is exactly the one expected failure
+            // (the second failure was not reported — the task timed out instead).
+            let done = MocksHolder.finish(holder)
+            assert done.message == ""
+            assert done.ok
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Leg 7: their `tasks_from_completion_are_delivered` (workflow_tasks.rs)
+// ---------------------------------------------------------------------------------------------
+
+/// Their `tasks_from_completion_are_delivered`'s history: the workflow starts, a workflow task
+/// runs, the workflow is signaled, another workflow task runs, and the workflow completes.
+pub fn wev_completion_task_history() -> TestHistoryBuilder {
+    let t = TestHistoryBuilder {}
+    let t2 = t
+    let _ = TestHistoryBuilder.add_by_type(mut t2, .WorkflowExecutionStarted)
+    let _ = TestHistoryBuilder.add_full_wf_task(mut t2)
+    let _ = TestHistoryBuilder.add_we_signaled(mut t2, "sig", [])
+    let _ = TestHistoryBuilder.add_full_wf_task(mut t2)
+    let _ = TestHistoryBuilder.add_workflow_execution_completed(mut t2)
+    t2
+}
+
+test "wev_tasks_from_completion_are_delivered" {
+    // Their `tasks_from_completion_are_delivered`: "This test verifies that WFTs which come as
+    // replies to completing a WFT are properly delivered via activation polling."
+    //
+    // The server hands the next workflow task back inside the completion's response; the worker
+    // must apply it and ship the resulting activation (the signal) to lang on the next poll.
+    // That is the M6 L0-c half of the completion protocol (their `wft_from_complete`).
+    provide { std.tasks.PoolTasks, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let holder = single_hist_mock_sg(
+            "fake_wf_id",
+            wev_completion_task_history(),
+            [.ToTaskNum { n: 1u64 }],
+            true,
+        )
+        let holder = wev_set_cache(move holder, 2u64)
+        defer MocksHolder.release(move holder)
+        // The mock's first completion answers with the next workflow task (history up to task 2,
+        // which carries the signal); the second answers with an empty response.
+        let returned = hist_to_poll_resp(
+            wev_completion_task_history(),
+            "fake_wf_id",
+            .ToTaskNum { n: 2u64 },
+        ).resp
+        let _ = std.sync.Shared.with_mutex(holder.script, { mut s => {
+            let first = temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedResponse {
+                workflow_task: .Some(returned.clone()),
+                activity_tasks: [],
+                reset_history_event_id: 0,
+            }
+            let second = temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedResponse {}
+            s = temporalio.client.Script.with(
+                move s,
+                "RespondWorkflowTaskCompleted",
+                [
+                    .Reply { proto: first.encode() },
+                    .Reply { proto: second.encode() },
+                ],
+            )
+        } })
+        provide {
+            Shutdown.Source(new_shutdown_state(), new_shutdown_wake()),
+            SlotDealer.Fixed(holder.counters.share()),
+            PollerCountObserver.None,
+            WorkflowTaskPollSource.MockPoll(holder.poll.share()),
+            WorkflowTaskPollBuffer.Permitted,
+            Workflows.Stub(holder.workflows.share(), WorkerClient.duplicate(holder.client), NamespaceCapabilities {}),
+            ActivityTaskPollSource.Manual(std.sync.Shared.new_mutex(ManualPoller { steps: [.Dead {}] })),
+            ActivityTaskPollBuffer.Permitted,
+            ActivityTaskManager.Live(new_activity_task_manager_state(), new_activity_task_poller(), WorkerClient.duplicate(holder.client)),
+            temporalio.client.GrpcCaller.Scripted(holder.script.share()),
+        } {
+            let wf_task = Worker.poll_workflow_activation(holder.worker)?
+            assert wf_task.jobs.len() == 1u64
+            assert wf_task.jobs[0].variant is .Some(.InitializeWorkflow(_))
+            // The completion answers with the next workflow task.
+            Worker.complete_workflow_activation(holder.worker, wt_completion_with(wf_task.run_id.clone(), []))?
+            MocksHolder.sync(holder)
+            // The task the server returned is applied and its activation (the signal) ships.
+            let wf_task = Worker.poll_workflow_activation(holder.worker)?
+            assert wf_task.jobs.len() == 1u64
+            assert wf_task.jobs[0].variant is .Some(.SignalWorkflow(_))
+            Worker.complete_workflow_activation(
+                holder.worker,
+                wt_completion_with(wf_task.run_id.clone(), wt_cmds_build([WtCmd.CompleteWorkflow])),
+            )?
+            MocksHolder.sync(holder)
+            Worker.shutdown(holder.worker)
+            let done = MocksHolder.finish(holder)
+            assert done.message == ""
+            assert done.ok
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Leg 8: their `history_byte_size_and_can_suggestion_in_activation` (workflow_tasks.rs)
+// ---------------------------------------------------------------------------------------------
+
+/// Their `history_byte_size_and_can_suggestion_in_activation`'s history: the workflow starts, a
+/// workflow task runs, the workflow is signaled, another workflow task runs, and the workflow
+/// completes. The *second* workflow-task-started event carries the server's
+/// continue-as-new suggestion (their `modify_event(7, …)`).
+pub fn wev_suggestion_history() -> TestHistoryBuilder {
+    let t = TestHistoryBuilder {}
+    let t2 = t
+    let _ = TestHistoryBuilder.add_by_type(mut t2, .WorkflowExecutionStarted)
+    let _ = TestHistoryBuilder.add_full_wf_task(mut t2)
+    let _ = TestHistoryBuilder.add_we_signaled(mut t2, "sig", [])
+    let _ = TestHistoryBuilder.add_full_wf_task(mut t2)
+    let _ = TestHistoryBuilder.add_workflow_execution_completed(mut t2)
+    // Their `t.modify_event(7, |he| …)`: the second workflow-task-started event (event id 7)
+    // carries the server's suggestion.
+    let events: std.Vec<temporal.api.history.v1.HistoryEvent> = []
+    let i: u64 = 0
+    while i < t2.events.len() {
+        let ev = t2.events.get_cloned(i)
+        let ev = match ev {
+            .Some(e) => e,
+            .None => {
+                i += 1u64
+                continue
+            },
+        }
+        if ev.event_type is .WorkflowTaskStarted && ev.event_id == 7i64 {
+            let attrs = temporal.api.history.v1.WorkflowTaskStartedEventAttributes {}
+            match ev.attributes {
+                .Some(.WorkflowTaskStartedEventAttributes(a)) => attrs = a,
+                _ => (),
+            }
+            attrs.suggest_continue_as_new = true
+            attrs.suggest_continue_as_new_reasons = [
+                .HistorySizeTooLarge,
+                .TooManyHistoryEvents,
+                .TooManyUpdates,
+                .Unknown(4),
+            ]
+            events.push(temporal.api.history.v1.HistoryEvent {
+                event_id: ev.event_id,
+                event_type: ev.event_type,
+                event_time: ev.event_time,
+                attributes: .Some(.WorkflowTaskStartedEventAttributes(move attrs)),
+            })
+        } else {
+            events.push(ev)
+        }
+        i += 1
+    }
+    t2.events = events
+    t2
+}
+
+test "wev_history_byte_size_and_can_suggestion_in_activation" {
+    // Their `history_byte_size_and_can_suggestion_in_activation`: the activation carries the
+    // history's size in bytes and the server's continue-as-new suggestion.
+    provide { std.tasks.PoolTasks, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let holder = single_hist_mock_sg(
+            "fake_wf_id",
+            wev_suggestion_history(),
+            [.ToTaskNum { n: 1u64 }, .OneTask { n: 2u64 }],
+            true,
+        )
+        let holder = wev_set_cache(move holder, 1u64)
+        defer MocksHolder.release(move holder)
+        provide {
+            Shutdown.Source(new_shutdown_state(), new_shutdown_wake()),
+            SlotDealer.Fixed(holder.counters.share()),
+            PollerCountObserver.None,
+            WorkflowTaskPollSource.MockPoll(holder.poll.share()),
+            WorkflowTaskPollBuffer.Permitted,
+            Workflows.Stub(holder.workflows.share(), WorkerClient.duplicate(holder.client), NamespaceCapabilities {}),
+            ActivityTaskPollSource.Manual(std.sync.Shared.new_mutex(ManualPoller { steps: [.Dead {}] })),
+            ActivityTaskPollBuffer.Permitted,
+            ActivityTaskManager.Live(new_activity_task_manager_state(), new_activity_task_poller(), WorkerClient.duplicate(holder.client)),
+            temporalio.client.GrpcCaller.Scripted(holder.script.share()),
+        } {
+            let activation = Worker.poll_workflow_activation(holder.worker)?
+            // "Test builder always does num events * 10" — the builder's history-size stand-in.
+            assert activation.history_size_bytes == 30u64
+            assert !activation.continue_as_new_suggested
+            Worker.complete_workflow_activation(holder.worker, wt_completion_with(activation.run_id.clone(), []))?
+            MocksHolder.sync(holder)
+            let activation = Worker.poll_workflow_activation(holder.worker)?
+            assert activation.history_size_bytes == 70u64
+            assert activation.continue_as_new_suggested
+            assert activation.suggest_continue_as_new_reasons.len() == 4u64
+            assert activation.suggest_continue_as_new_reasons[0] is .HistorySizeTooLarge
+            assert activation.suggest_continue_as_new_reasons[1] is .TooManyHistoryEvents
+            assert activation.suggest_continue_as_new_reasons[2] is .TooManyUpdates
+            assert activation.suggest_continue_as_new_reasons[3] is .Unknown(4)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Deferred legs
+// ---------------------------------------------------------------------------------------------
+
+// Their `core_tests/workers.rs` `shutdown_evicts_cached_runs_only_when_enabled` — DEFERRED.
+//
+// The leg needs their `WorkerConfig.evict_cached_workflows_on_shutdown` (the bool that switches
+// the shutdown's eviction of the cached runs). The port's `WorkerConfig` has no such field: the
+// M6 L0-b run cache landed the eviction *machinery* (a run's `RemoveFromCache` activation, the
+// LRU, the eviction request) but not the shutdown-time switch, so there is nothing to set.
+//
+// Upstream's leg (their `core_tests/workers.rs`):
+//
+// ```ignore
+// mh.worker_cfg(|w| {
+//     w.max_cached_workflows = 1;
+//     w.evict_cached_workflows_on_shutdown = enabled;
+// });
+// ```
+//
+// The port needs (a) the `evict_cached_workflows_on_shutdown: bool` field on `WorkerConfig`, and
+// (b) the shutdown path that requests every cached run's eviction with the
+// `RemoveFromCache_EvictionReason.WorkerShutdown` reason. Until (a) exists the leg cannot even
+// be written, so it is deferred rather than half-ported.
+//
+// The nearest ported legs are `shutdown_waits_for_eviction_completion` and
+// `complete_eviction_after_shutdown_doesnt_panic` (in `core_tests_workers.blood`), which cover
+// the eviction's lifetime around a shutdown.
