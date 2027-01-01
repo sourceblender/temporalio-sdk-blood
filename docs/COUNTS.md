@@ -747,7 +747,7 @@ below is its output verbatim.
 | **The deferred-ledger harvest — the module-level stragglers** | **7** | **7** | **0** | **0** | **0** |
 | **Lane 8 stage 6 — the stage-6 legs (their name → ours)** | **13** | **5** | **8** | **0** | **0** |
 | **Mock streaming — query alongside an outstanding WFT** | **3** | **3** | **0** | **0** | **0** |
-| **ModifyWorkflowPropertiesMachine** | **4** | **3** | **0** | **0** | **1** |
+| **ModifyWorkflowPropertiesMachine** | **4** | **4** | **0** | **0** | **0** |
 
 **The two scopes.** They are NOT merged, for the reason PR #85 documented: the
 reconstructed Lane 1 table was **not contemporaneous** — it did not exist when
@@ -755,10 +755,10 @@ the original rows were counted — so it gets its own line and its own total.
 
 | scope | tables | rows | matched | different | deferred | unclassified |
 |---|---:|---:|---:|---:|---:|---:|
-| **contemporaneous** — every status table except the reconstructed Lane 1 one | 52 | **506** | **405** | **83** | **15** | **3** |
-| **inclusive** — contemporaneous + the reconstructed Lane 1 table | 53 | **546** | **443** | **85** | **15** | **3** |
+| **contemporaneous** — every status table except the reconstructed Lane 1 one | 52 | **506** | **406** | **83** | **15** | **2** |
+| **inclusive** — contemporaneous + the reconstructed Lane 1 table | 53 | **546** | **444** | **85** | **15** | **2** |
 
-506 = 405 + 83 + 15 + 3. 546 = 443 + 85 + 15 + 3. Both are sums of rows, not
+506 = 406 + 83 + 15 + 2. 546 = 444 + 85 + 15 + 2. Both are sums of rows, not
 of unique upstream tests: the same name appears in more than one table (live
 legs re-cite machine-level ports; stage 4's `replay_using_wf_function` row is
 `already matched` from stage 1 and is inside the 12, not a new port).
@@ -840,12 +840,36 @@ Two smaller movements are inside that:
 
 ### Rows that resisted classification
 
-Two rows are **unclassified**, and both are reported rather than dropped.
+**Two rows are unclassified, and both are reported rather than dropped.** One of
+them was adjudicated on 2027-01-02 (the `ModifyWorkflowPropertiesMachine` row);
+the other is unclassified **on purpose** and stays that way.
 
 | table | CLONE-MAP line | the cell | why it is unclassified |
 |---|---:|---|---|
-| M6 L0-g — activity heartbeat machinery | 2103 | `not this slice (rate limiter, not heartbeats)` | an **exclusion note**, not a verdict. It says the row is *out of scope for this lane* — the `per_worker_ratelimit` leg belongs to the rate limiter, which has its own matched row (`max_worker_acts_per_second_respected`). Calling it `deferred` would be inventing a verdict; calling it `matched` would be wrong. |
-| ModifyWorkflowPropertiesMachine | 5499 | `✓ **LANDED** (feat/gap-fixes-7) — modify_wf_props_live_tests.blood. …` | the row is **malformed** (2 cells, 3-cell header) and the cell's verb is `LANDED`, which is not a verdict word. The leg is matched in substance (PR #88 landed it against the dev server), but the cell does not say `matched`, so the script does not assert it. |
+| M6 L0-g — activity heartbeat machinery | 2103 | `not this slice (rate limiter, not heartbeats)` | an **exclusion note**, not a verdict. It says the row is *out of scope for this lane* — the `per_worker_ratelimit` leg belongs to the rate limiter, which has its own matched row (`per_worker_ratelimit` in the **Poll rate limiter** table, at CLONE-MAP:4023). **It is legitimately NOT a parity row** — a cross-reference to a leg another table owns — and it stays unclassified on purpose: marking it `matched` or `deferred` would double-count a leg already counted where it belongs, and inventing either verdict would be wrong. **Judged 2027-01-02; recorded in CLONE-MAP so nobody re-litigates it.** |
+| Fake-sdk + live — the stage-3 live requirement | 4753 | `—` (the port-only live requirement) | a **port-only** row: PR #92 marked it and left the verdict cell empty, because the leg has **no upstream counterpart** to be matched against. It is not a verdict and not a gap — there is nothing upstream to match. Counted unclassified, reported, not dropped. |
+
+**Adjudicated 2027-01-02 — the malformed 2-cell row is now a 3-cell row with a
+verdict.** The `ModifyWorkflowPropertiesMachine` table's last row
+(`sends_modify_wf_props`) had **2 cells against the table's 3-cell header** (the
+port cell and the status cell had been merged into one) and its status cell read
+`✓ **LANDED** (feat/gap-fixes-7)`, which is not one of the three verdict words.
+The script counted it unclassified and reported the malformation. **Its verdict
+is knowable from the tree, so it is now `matched` — tree-proven:**
+`packages/core/modify_wf_props_live_tests.blood` carries
+`test "live: sends_modify_wf_props — describe and history show the upserted memo"`,
+asserting the same observables upstream asserts (`cat_name=enchi`, `cute_level=9001`,
+`temporary` removed, `WorkflowPropertiesModified` in the history). That is the
+**405 → 406 matched / 3 → 2 unclassified** move, and it is the only change the
+totals above carry.
+
+**One malformation is reported but NOT a miscount.** The Lane 8 stage-2c row 4
+(`update_tests.rs::update_fail_sdk`, CLONE-MAP:4437) has a literal `|` inside a
+code span in its `notes` cell (`should_poll_routines \|= update_accepted`), so
+the row splits into 6 cells against a 5-cell header. The verdict is still the
+**last** cell and still reads `matched`, so the row **counts correctly**; the
+script reports the malformation and moves on. It is not one of the two
+unclassified rows above.
 
 One row was **read past a malformation** rather than dropped: the Lane 8
 stage-2c row 4 (`update_tests.rs::update_fail_sdk`) has a literal `|` inside
@@ -991,8 +1015,8 @@ they disagree with the script, the script is right and this document is stale.
 <!-- The two lines below are the MACHINE-CHECKED totals. `tools/count-parity.py
      --check` requires them to match the CLONE-MAP exactly, verbatim. Edit them
      by hand only together with the CLONE-MAP, and re-run the script. -->
-contemporaneous: 52 tables, 506 rows, 405 matched, 83 different, 15 deferred, 3 unclassified
-inclusive: 53 tables, 546 rows, 443 matched, 85 different, 15 deferred, 3 unclassified
+contemporaneous: 52 tables, 506 rows, 406 matched, 83 different, 15 deferred, 2 unclassified
+inclusive: 53 tables, 546 rows, 444 matched, 85 different, 15 deferred, 2 unclassified
 
 ```sh
 # the whole roll-up, as a markdown table (this is what COUNTS.md quotes)
@@ -1029,11 +1053,14 @@ tree.
 
 The script has no dependencies beyond Python 3 (no `blood`, no network, no
 dev server), so it is cheap enough to run on every lane that adds a table.
-It is **not** wired into CI yet — a follow-up can copy the README status job
-in `.github/workflows/ci.yml` (the pattern `tools/status.sh --check` uses);
-this lane left CI alone because the brief says not to, and because a CI gate
-that has never been seen red is not a gate (the same standard
-`tools/status.sh --self-test` holds itself to).
+**It IS wired into CI now** (2027-01-02, branch `feat/parity-ci-gate`): a
+separate `parity` job in `.github/workflows/ci.yml` runs `--check` and
+`--self-test`, and the job installs **no** Blood toolchain — the script reads
+only the two checked-in docs, so the job costs ~0.1s. It is its own job so a
+stale roll-up reports as **`parity` failing**, not as a confusing `test`
+failure. **When you add or edit a parity table, refresh this document's totals
+in the same commit** — `tools/count-parity.py --check` will fail otherwise, and
+that is the point.
 
 **What the script does NOT count**, stated so a reader knows the boundary:
 the 3 excluded surface tables (L0-k helpers, RPC widening, the builder-field
@@ -1048,7 +1075,7 @@ RESOLVED".
 | claim | value | where it comes from |
 |---|---|---|
 | parity rows | **546** across **53** tables | `tools/count-parity.py` |
-| matched / different / deferred | **443 · 85 · 15** (+3 unclassified) | `tools/count-parity.py` |
+| matched / different / deferred | **444 · 85 · 15** (+2 unclassified) | `tools/count-parity.py` |
 | PRs | **89 opened, 88 merged**, #16 closed-unmerged | `gh pr list --state all --limit 300 --json number,state,mergedAt --jq 'length'` (and `--state merged`); the `--limit` is not optional — `gh`'s default page size is 30 |
 | tests | **1003 offline passed / 48 skipped / 0 failed** (1051 declared) · **1046 live passed / 5 skipped / 0 failed** | `blood test` and `TEMPORAL_LIVE=1 blood test`; the README's Status block, which `tools/status.sh` generates and `--check` gates |
 | state machines | **15** of upstream's **16** live; **169** coverage rows | `rg -c 'pub const [A-Z_]+_TRANSITIONS' packages/core/machines.blood` (15) and `rg -c '^\s+covered_transition\(' packages/core/machines.blood` (169 — the looser pattern also matches the `pub fn` definition and reports 170) |
@@ -1082,3 +1109,68 @@ pass recorded the same correction in [CLONE-MAP.md](CLONE-MAP.md) §"the '170
 coverage rows' figure is one too many" and PR #84 fixed the README's row to
 169. `tools/status.sh` now generates the README's row with the anchored
 pattern, so the number cannot drift again.
+
+---
+
+## Roll-up refresh (2027-01-02, `feat/parity-ci-gate`, base `6ac5c3a`)
+
+**The totals moved by exactly one row, and the CI gate moved in.** Everything
+above is a dated snapshot and is left as it was written; what follows is this
+pass's recomputation.
+
+### The totals
+
+```
+contemporaneous: 52 tables, 506 rows, 406 matched, 83 different, 15 deferred, 2 unclassified
+inclusive: 53 tables, 546 rows, 444 matched, 85 different, 15 deferred, 2 unclassified
+```
+
+The **only** movement against PR #92's figures (52/506/405/83/15/3) is
+**405 → 406 matched** and **3 → 2 unclassified**: the `ModifyWorkflowPropertiesMachine`
+table's last row (`sends_modify_wf_props`) was the **malformed 2-cell row** — 2
+cells against the table's 3-cell header, with the status cell reading
+`✓ **LANDED** (feat/gap-fixes-7)`, which is not one of the three verdict words.
+The script counted it unclassified and reported the malformation.
+
+**Its verdict is knowable from the tree, so the row was fixed** — a 3-cell row
+reading `matched`, with the evidence type: **tree-proven**,
+`packages/core/modify_wf_props_live_tests.blood` carries
+`test "live: sends_modify_wf_props — describe and history show the upserted memo"`,
+asserting the same observables upstream asserts (`cat_name=enchi`,
+`cute_level=9001`, `temporary` removed, `WorkflowPropertiesModified` in the
+history). The reasoning is recorded in
+[CLONE-MAP.md](CLONE-MAP.md) §"The two unclassified parity rows — adjudicated".
+
+### The second unclassified row is unclassified ON PURPOSE
+
+L0-g's `per_worker_ratelimit` row is a **cross-reference, not a parity row**: its
+port cell is `—` and its status cell says *"not this slice (rate limiter, not
+heartbeats)"*. The leg **is** ported and **is** a parity row — in the **Poll
+rate limiter** table, where it reads `matched`. Marking the L0-g row `matched`
+or `deferred` would **double-count a leg already counted where it belongs**, and
+inventing either verdict would be wrong: it is neither ported by this lane nor
+deferred by it. It stays unclassified. **Judged 2027-01-02** and recorded in the
+CLONE-MAP so nobody re-litigates it.
+
+### The gate
+
+`tools/count-parity.py` is now **wired into CI**: a separate `parity` job in
+`.github/workflows/ci.yml` runs `--check` and `--self-test`. It installs **no**
+Blood toolchain — the script is stdlib-only Python 3 and reads only the two
+checked-in docs — so the job costs **~0.1s** and needs no dependency fetch. It
+is its own job so a stale roll-up reports as **`parity` failing**, not as a
+confusing `test` failure. The job was **observed failing** on a deliberately
+stale total before it was allowed to pass.
+
+### The tree state at this roll-up
+
+Measured on this branch, `main` @ `6ac5c3a`:
+
+```
+blood check                 # ok: check
+blood test                  # picked=1005 executed=1005 passed=1005 failed=0 skipped=0
+blood lint                  # 3 advice (the baseline; 0 new)
+sh tools/status.sh --check  # green — README's Status block matches the measurement
+tools/count-parity.py --check    # green — the roll-up matches the tree
+tools/count-parity.py --self-test # green — the check rejects every wrong number
+```
