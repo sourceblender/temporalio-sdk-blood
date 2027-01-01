@@ -1,14 +1,14 @@
 namespace temporalio.client
 
 // Workflow handles: the `get_result` history long-poll loop, signal, query, describe, history
-// fetching, cancel and the untyped definitions.
+// fetching, cancel / terminate and the untyped definitions.
 //
 // Ported from temporalio/sdk-rust `crates/client/src/workflow_handle.rs` @ 5aee6c9.
 //
 // Phase-1 subset. Deferred (docs/CLONE-MAP.md): updates (`start_update` / `execute_update` /
-// `WorkflowUpdateHandle`), terminate, `WorkflowHistory`'s lazy `Stream` (this slice fetches every
-// page eagerly), and the typed `WorkflowHandle<ClientT, W>` generic (the untyped handle is what
-// the Phase-1 starter needs; typed handles come with `temporalio-workflow`).
+// `WorkflowUpdateHandle`), `WorkflowHistory`'s lazy `Stream` (this slice fetches every page
+// eagerly), and the typed `WorkflowHandle<ClientT, W>` generic (the untyped handle is what the
+// Phase-1 starter needs; typed handles come with `temporalio-workflow`).
 
 /// Details attached to a cancelled or terminated workflow result (their `WorkflowResultDetails`).
 pub struct WorkflowResultDetails {
@@ -478,6 +478,43 @@ pub fn WorkflowHandle.cancel(
     let controls = CallControls.with_rpc_options(CallControls.normal(), opts.rpc_options)
     try {
         Client.request_cancel_workflow_execution(h.client, request, controls)?
+    } catch {
+        CallFailure { status, .. } => fail WorkflowInteractionError.from_status(status),
+    }
+    ()
+}
+
+/// Terminate this workflow (their `WorkflowHandle::terminate`).
+///
+/// The termination details go through the client's `DataConverter` seam: `opts.details` holds
+/// already-encoded payloads, and `WorkflowTerminateOptions.with_details_json` encodes a value
+/// with the client's converter for you.
+pub fn WorkflowHandle.terminate(
+    h: WorkflowHandle,
+    move opts: WorkflowTerminateOptions,
+) -> ()
+    needs { GrpcCaller, std.sys.Clock, std.sys.Random }
+    fails { WorkflowInteractionError } {
+    let run_id: str = h.info.run_id.clone() ?? ""
+    let workflow_id: str = h.info.workflow_id.clone()
+    let first_execution_run_id: str = h.info.first_execution_run_id.clone() ?? ""
+    let ns: str = h.client.options.r#namespace.clone()
+    let identity: str = h.client.connection.identity.clone()
+    let request = temporal.api.workflowservice.v1.TerminateWorkflowExecutionRequest {
+        r#namespace: ns,
+        workflow_execution: .Some(temporal.api.common.v1.WorkflowExecution {
+            workflow_id: workflow_id,
+            run_id: run_id,
+        }),
+        reason: opts.reason,
+        details: opts.details,
+        identity: identity,
+        first_execution_run_id: first_execution_run_id,
+        links: [],
+    }
+    let controls = CallControls.with_rpc_options(CallControls.normal(), opts.rpc_options)
+    try {
+        Client.terminate_workflow_execution(h.client, request, controls)?
     } catch {
         CallFailure { status, .. } => fail WorkflowInteractionError.from_status(status),
     }

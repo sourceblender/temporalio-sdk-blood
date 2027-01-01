@@ -1,10 +1,11 @@
 namespace temporalio.client
 
-// Tests for the cancel slice: the RPC wrapper, the request shape it builds and the option struct
-// it carries.
+// Tests for the cancel / terminate slice: the RPC wrappers, the request shapes they build
+// and the option structs they carry.
 //
-// Parity oracle: temporalio/sdk-rust `crates/client/src/workflow_handle.rs` (`cancel` at :1144)
-// and `crates/client/src/options_structs.rs` (`WorkflowCancelOptions` at :848) @ 5aee6c9.
+// Parity oracle: temporalio/sdk-rust `crates/client/src/workflow_handle.rs` (`cancel` at :1144,
+// `terminate` at :1197) and `crates/client/src/options_structs.rs` (`WorkflowCancelOptions` at
+// :848, `WorkflowTerminateOptions` at :863) @ 5aee6c9.
 
 fn wr_connection() -> Connection {
     Connection {
@@ -152,6 +153,117 @@ test "cancel_reports_an_rpc_error" {
             }
             if outcome is .Err(.Rpc { status }) {
                 assert status.code == .Internal
+            } else {
+                assert false
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// terminate
+// ---------------------------------------------------------------------------------------------
+
+test "terminate_builds_the_expected_request" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let reply = temporal.api.workflowservice.v1.TerminateWorkflowExecutionResponse.encode(
+            temporal.api.workflowservice.v1.TerminateWorkflowExecutionResponse {},
+        )
+        let state = wr_script("TerminateWorkflowExecution", [ScriptStep.Reply { proto: reply }])
+        defer std.sync.Shared.release_mutex(move state)
+
+        let opts = WorkflowTerminateOptions.with_reason(WorkflowTerminateOptions.default(), "shutting down")
+        let opts = WorkflowTerminateOptions.with_details(
+            move opts,
+            .Some(temporal.api.common.v1.Payloads {
+                payloads: [temporalio.common.to_json_payload("because")],
+            }),
+        )
+
+        provide { GrpcCaller.Scripted(state.share()) } {
+            WorkflowHandle.terminate(wr_handle("run-1", "first-run-1"), move opts)?
+        }
+
+        let seen = wr_requests(state)
+        assert seen.len() == 1
+        assert seen[0].rpc == "TerminateWorkflowExecution"
+        let request = temporal.api.workflowservice.v1.TerminateWorkflowExecutionRequest.decode(
+            seen[0].proto.view_of(),
+            proto.Options.standard(),
+        )?
+        assert request.r#namespace == "default"
+        assert request.identity == "blood-test"
+        assert request.reason == "shutting down"
+        assert request.first_execution_run_id == "first-run-1"
+        if request.workflow_execution is .Some(execution) {
+            assert execution.workflow_id == "wf-1"
+            assert execution.run_id == "run-1"
+        } else {
+            assert false
+        }
+        if request.details is .Some(details) {
+            assert details.payloads.len() == 1
+            assert temporalio.common.is_json_payload(details.payloads[0])
+        } else {
+            assert false
+        }
+    }
+}
+
+test "terminate_encodes_its_details_through_the_data_converter" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let reply = temporal.api.workflowservice.v1.TerminateWorkflowExecutionResponse.encode(
+            temporal.api.workflowservice.v1.TerminateWorkflowExecutionResponse {},
+        )
+        let state = wr_script("TerminateWorkflowExecution", [ScriptStep.Reply { proto: reply }])
+        defer std.sync.Shared.release_mutex(move state)
+
+        let dc = temporalio.common.DataConverter.default()
+        let opts = WorkflowTerminateOptions.with_details_json(
+            WorkflowTerminateOptions.default(),
+            "because",
+            dc,
+        )?
+
+        provide { GrpcCaller.Scripted(state.share()) } {
+            WorkflowHandle.terminate(wr_handle("run-1", "first-run-1"), move opts)?
+        }
+
+        let seen = wr_requests(state)
+        let request = temporal.api.workflowservice.v1.TerminateWorkflowExecutionRequest.decode(
+            seen[0].proto.view_of(),
+            proto.Options.standard(),
+        )?
+        if request.details is .Some(details) {
+            assert details.payloads.len() == 1
+            assert temporalio.common.is_json_payload(details.payloads[0])
+            // The converter's bytes: the JSON encoding of the string.
+            assert details.payloads[0].data == std.bytes.of_str("\"because\"")
+            // And they decode back through the same converter.
+            let decoded: str = dc.from_payload(details.payloads[0].clone())?
+            assert decoded == "because"
+        } else {
+            assert false
+        }
+    }
+}
+
+test "terminate_reports_a_not_found_workflow" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let state = wr_script("TerminateWorkflowExecution", [
+            ScriptStep.Fail {
+                status: grpc.Status.not_found("workflow not found"),
+                kind: .Plain,
+            },
+        ])
+        defer std.sync.Shared.release_mutex(move state)
+
+        provide { GrpcCaller.Scripted(state.share()) } {
+            let outcome: std.Result<(), WorkflowInteractionError> = try {
+                WorkflowHandle.terminate(wr_handle("run-1", "first-run-1"), WorkflowTerminateOptions.default())?
+            }
+            if outcome is .Err(.NotFound { status }) {
+                assert status.code == .NotFound
             } else {
                 assert false
             }
