@@ -40,3 +40,8 @@ when actually changed. Ordered by submission impact.
 Live proof achieved 2026-12-31: Blood starter → real Rust `hello-world-worker` →
 `Workflow result: Hello, Temporal!` (identical to their binary's output; transcript in
 examples/README.md + git history of PR landing examples/).
+2027-01-01: **#1, #3, #4 CLOSED** (M3 lane, land/client-polish): `Client.connect_live` +
+`Transport.Live` (one provide, ordering trap impossible), `get_result_json<T>()`,
+`start_workflow_borrowed`. Live proof: transport → connect_live → borrowed start →
+`get_result_json=Hello, Temporal!` in 16 ms against the real Rust worker. Divergences logged
+above. Remaining open: #2 done (#7), #5/#6 partial (#15), #7–#10 phase-scoped.
