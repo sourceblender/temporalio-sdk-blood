@@ -5018,12 +5018,12 @@ was missing when the ledger was written.
 | `core_tests/queries.rs::legacy_query_after_complete` | ✓ **LANDED** (`feat/mock-streaming`, `full_history = true`) — `core_tests_query_stream.blood`. The `full_history = false` value was not re-run this pass |
 | `core_tests/queries.rs::build_id_set_properly_on_query_on_first_task` | `deployment_version_for_current_task` is hard-coded `.None` in `workflow_machines.blood` — the port never fills it |
 | `core_tests/queries.rs::queries_arent_lost_in_buffer_void` | ✓ **LANDED** (`feat/mock-streaming`, `buffered_because_cache = false`) — the pump takes the two legacy queries while WFT 1 is outstanding. The cache-full value is still blocked: the cache-slot buffer holds one task per run, and the pump will not skip a non-query head |
-| `core_tests/query_eviction.rs::preserves_queries_buffered_during_same_run_eviction` | ✓ **LANDED partial** — 12 of 36 still (counts 1–3 × cache 1 and 10 × both fetch flags). Re-checked `feat/gap-fixes-6`: cache 0 still drops a finished run without `RemoveFromCache` (`workflows.blood` retains a finished run only when `max_cached > 0`). Their cache-0 cases expect that eviction, so they stay unwired. Shutdown-during-eviction: `ActivityTaskManager` exists, but `Worker.initiate_shutdown` always `needs` it and closes the slot dealer before buffered queries are delivered — not proven safe, not wired |
+| `core_tests/query_eviction.rs::preserves_queries_buffered_during_same_run_eviction` | ✓ **LANDED** — 36 of 36 (counts 1–3 × cache 0, 1, 10 × both fetch flags × shutdown). Cache 0 is `evict_finished_at_zero`. Shutdown: their `initiate_shutdown` (`worker/mod.rs:1656`) does not close the WFT semaphore; this port closes the dealer, so the query's permit is taken at enqueue (`InboxQuery`) — their pull buffer's order — and delivery does not re-acquire |
 | `core_tests/activity_tasks.rs::worker_shutdown_awaits_activity_completion_flushing_result`, `activities_must_be_flushed_to_server_on_shutdown` | ✓ **LANDED** (`feat/gap-fixes-4`) — `gap_hung_rpc_tests.blood`. `GrpcCaller.Parked` holds one RPC until release (one sleeper, no racing recv). Shutdown waits on `completions_in_flight` and a checked-out heartbeat manager. Grace cancellation is still deferred, so both grace values pin the flush-wait |
 | `core_tests/activity_tasks.rs::graceful_shutdown` | `graceful_shutdown_period` is on `WorkerConfig` but the outstanding activities are NOT cancelled on shutdown (`activities.blood` lists it) |
 | `core_tests/activity_tasks.rs::retryable_net_error_exhaustion_is_nonfatal` | the port's retryable `Internal` on an activity completion is retried by the CLIENT's retry layer; the leg needs the exhaustion (no retries left) to be non-fatal |
 | `core_tests/activity_tasks.rs::no_eager_activities_requested_when_worker_options_disable_it`, `activity_tasks_from_completion_are_delivered` | ✓ **LANDED (PR #70, `d15798b`)** — `packages/core/eager_activities_tests.blood` (the eager-activity delivery + the client worker registry) |
-| `core_tests/queries.rs::query_replay_with_continue_as_new_doesnt_reply_empty_command`, `legacy_query_combined_with_timer_fire_repro`, `a_cached_run_takes_the_next_task_after_a_legacy_query_fails_to_catch_up` | **residual re-checked, not narrowed** (`feat/gap-fixes-6`). `complete_failed_activation` still matches their `failed_completion`: a legacy query auto-fail is `RetryableLegacyQuery` (no RPC) only for `Unspecified` / `PaginationOrHistoryFetch`; `Fatal` (Query expired, `workflows.blood`) and `Nondeterminism` still answer via `report_wft_failure`'s `LegacyQuery` arm. Narrowing that arm would diverge from their code. The test's zero query RPCs are the catch-up path that never reports: heartbeat `force_create`, then a query whose history the cache cannot apply, then WFT 3 fails as `NonDeterministicError`. Missing capability: a poll stream the test extends after that heartbeat (their unbounded channel + `Notify`). Pre-scripted batches and `pump_query_alongside` cannot wait on the heartbeat before injecting the un-applicable history |
+| `core_tests/queries.rs::query_replay_with_continue_as_new_doesnt_reply_empty_command`, `legacy_query_combined_with_timer_fire_repro`, `a_cached_run_takes_the_next_task_after_a_legacy_query_fails_to_catch_up` | **narrowed** (`feat/gap-fixes-7`). The poll-stream gap was stale: `MocksHolder.push_poll` appends to a live scripted queue (`test_help.blood`) and clears `all_work_delivered`, so a leg can inject after the LA heartbeat. Drove the catch-up leg that way. Activations were `start, eviction, start, eviction` and WFT 3 failed `NonDeterministicError` — their two asserts. The third (zero query RPCs) did not: the query history fails to apply (`No command scheduled for event`, `workflows.blood` `wf_autofail_history_apply`) and `failed_completion`'s `LegacyQuery` arm answers it, the same arm `qx_query_failure_because_nondeterminism_legacy` pins. Suppressing that arm would diverge from their `failed_completion` (`managed_run.rs:698`). Not a missing stream |
 | `core_tests/nexus_operations.rs` (4 legs) + `core_tests/workers.rs`'s 13 Nexus legs | the Nexus machinery (not ported) |
 | `core_tests/workers.rs::test_task_type_combinations_unified` | the four task types' combinations (Nexus + local activities) |
 | `core_tests/workflow_tasks.rs::both_normal_and_sticky_pollers_poll_concurrently` | ✓ **different** (`feat/gap-fixes-5`) — both queues polled with two slots outstanding. Not their ratio balancer; one task per queue |
@@ -5349,10 +5349,10 @@ Landed in `packages/core/core_tests_query_stream.blood`:
 | leg | status |
 |---|---|
 | `queries_arent_lost_in_buffer_void` | matched for `buffered_because_cache = false` |
-| `preserves_queries_buffered_during_same_run_eviction` | matched for 12 of 36 (counts 1–3 × cache 1, 10 × both fetch flags) |
+| `preserves_queries_buffered_during_same_run_eviction` | matched for 36 of 36 |
 | `legacy_query_after_complete` | matched for `full_history = true` |
 
-Not re-ported this pass (checked, blocker restated above): `query_replay_with_continue_as_new_doesnt_reply_empty_command`, `legacy_query_combined_with_timer_fire_repro`, `a_cached_run_takes_the_next_task_after_a_legacy_query_fails_to_catch_up`, the cache-full value of `queries_arent_lost`, `legacy_query_after_complete(false)`, cache 0 and shutdown-during-eviction of `preserves_queries`.
+Not re-ported this pass (checked, blocker restated above): `query_replay_with_continue_as_new_doesnt_reply_empty_command`, `legacy_query_combined_with_timer_fire_repro`, `a_cached_run_takes_the_next_task_after_a_legacy_query_fails_to_catch_up`, the cache-full value of `queries_arent_lost`, `legacy_query_after_complete(false)`, Cache 0 and shutdown-during-eviction of `preserves_queries` landed in gap-fixes-7.
 
 ## Mock streaming — 50-task shutdown drain (2027-01-01, still blocked)
 
@@ -5496,7 +5496,7 @@ Parity — their tests by name:
 | `modify_workflow_properties_state_machine.rs` (no unit `mod test`) | `modify_workflow_properties_sm` + `modify_workflow_properties_machine_transition_coverage` | matched (the convention for machines without unit tests: coverage + constructor + the `TryFrom` arms) |
 | `transition_coverage.rs`'s `ModifyWorkflowPropertiesMachine` row | `MODIFY_WORKFLOW_PROPERTIES_TRANSITIONS` + the coverage driver | matched |
 | `integ_tests/workflow_tests/modify_wf_properties.rs::workflow_modify_props` | `workflow_machines_tests.blood::workflow_modify_props` | matched (core half: the completion command's `upserted_memo` fields, then the recorded event drives the machine to `Done`) |
-| `integ_tests/workflow_tests/modify_wf_properties.rs::sends_modify_wf_props` | not ported | the live describe-API memo. Needs the server and a lang worker. The command surface already emits it — no `packages/sdk` edit |
+| `integ_tests/workflow_tests/modify_wf_properties.rs::sends_modify_wf_props` | ✓ **LANDED** (`feat/gap-fixes-7`) — `modify_wf_props_live_tests.blood`. Describe shows `cat_name=enchi`, `cute_level=9001`, and no `temporary`. History has `WorkflowPropertiesModified`. The test plays lang; no `packages/workflow` edit |
 
 SDK follow-up: **none needed.** `WorkflowContext.upsert_memo_with_options`
 (`packages/sdk/workflows.blood`) already records `ModifyWorkflowProperties`. Core now consumes
@@ -5822,3 +5822,83 @@ The drift pass's other doc-only findings, recorded here because this file is
   while the two others agree. Re-derived at `bb24de2`: the verdict split is 48 / 15,
   unchanged. *(This was already flagged by the ledger-audit pass at
   `docs/LEDGER-AUDIT.md` §2 C9; the prose was not edited then.)*
+
+## Gap-fixes-7 — cache-0 ending eviction (2027-01-01)
+
+Their `process_post_activation` (`workflow_stream.rs`) requests `WorkflowExecutionEnding`
+whenever a finished run's WFT was reported. The cache size is not part of that check. The
+zero-size *auto*-eviction (`request_eviction_of_lru_run`, reason `CacheFull`, after every WFT
+with no pending work) is a different path and stays off: hello-world and the redelivery legs
+retain an unfinished run across WFTs at the default `max_cached_workflows = 0`.
+
+`WorkflowsState.evict_finished_at_zero` is the ending-eviction check alone. `qs_set_cache(0)`
+sets it. A finished run is retained until lang completes `RemoveFromCache`, which is what
+`preserves_queries_buffered_during_same_run_eviction`'s cache-0 rows need. The default stays
+the M4c drop (`retained == 0` the moment the completion returns).
+
+Combo after this commit: **18 of 36** (counts 1–3 × cache 0, 1, 10 × both fetch flags). The
+shutdown half is the next item.
+
+## Gap-fixes-7 — shutdown does not strand buffered queries (2027-01-01)
+
+Their `Worker::initiate_shutdown` (`crates/sdk-core/src/worker/mod.rs:1656`) cancels the
+shutdown token, unregisters the eager slot provider, bumps the workflow stream, and tells
+the activity manager to stop polling. It does **not** close the workflow-task semaphore.
+Buffered queries already hold the permits the pull buffer took before the task entered the
+stream, so closing nothing cannot strand them.
+
+This port's `initiate_shutdown` does close the workflow dealer (the pull harness has no
+background poller to stop otherwise), and `SlotDealer.acquire` returns `None` once
+`Shutdown` is triggered. A query that waited until delivery to take a slot was stranded.
+The fix is their order, not removing the close: `workflows_enqueue_query_alongside` takes
+the permit with `try_acquire` and stores it on `InboxQuery`. Delivery uses that permit.
+`Workflows.shutdown` releases any inbox permit that was never applied.
+
+`preserves_queries_buffered_during_same_run_eviction` is now **36 of 36**. The activity
+manager is provided in the leg (`initiate_shutdown` `needs` it even when the body only
+calls it for remote activities). Their `ShutdownWorker` RPC's `Unimplemented` is swallowed,
+matching their spawned task.
+
+## Gap-fixes-7 — legacy-query catch-up stream (2027-01-01)
+
+**The stream gap was stale.** `MocksHolder.push_poll` (`packages/core/test_help.blood`) appends
+to a live scripted queue and clears `all_work_delivered`. A leg can inject tasks after it has
+observed the LA heartbeat (`force_create_new_workflow_task` on `RespondWorkflowTaskCompleted`).
+That is their unbounded channel + `Notify`. No new seam was required.
+
+**The leg was driven that way and is not landed.** After the heartbeat, the injected legacy
+query's history fails to apply (`No command scheduled for event`). `wf_autofail_history_apply`
+reports that through `failed_completion`'s `LegacyQuery` arm — one query RPC. Their test
+asserts zero. The other two asserts matched: activations `start, eviction, start, eviction`,
+and one `NonDeterministicError` on workflow task 3.
+
+Suppressing the query RPC would diverge from their `failed_completion`
+(`managed_run.rs`, the `LegacyQuery` arm for `Nondeterminism` / `Fatal`) and from the landed
+`qx_query_failure_because_nondeterminism_legacy`, which pins that same message on the query
+RPC. The zero-RPC observable is not a missing poll stream.
+
+## Gap-fixes-7 — sends_modify_wf_props live (2027-01-01)
+
+Their `sends_modify_wf_props` (`integ_tests/workflow_tests/modify_wf_properties.rs`) starts
+`can_upsert_memo`, upserts `cat_name` / `cute_level` / `temporary`, removes `temporary`, and
+asserts describe. The port plays lang against `127.0.0.1:7233` (`TEMPORAL_LIVE=1`): one
+completion carries both `ModifyWorkflowProperties` commands and `CompleteWorkflowExecution`.
+`get_result` is the wait. Describe returns `enchi` / `9001` and does not contain `temporary`.
+History contains `WorkflowPropertiesModified` and `WorkflowExecutionCompleted`. Removal is
+`binary/null`, the same sentinel `WorkflowContext.upsert_memo_with_options` writes for `None`.
+No `packages/workflow` edit.
+
+## Gap-fixes-7 — tuner rows are not closed by a data-shaped supplier (2027-01-01)
+
+Checked, not changed. The two Nexus-report rows are not Nexus:
+
+- `tuner_holder_options_nexus_resource_based` builds a resource-based supplier and calls
+  `nexus_task_slot_supplier()`. A data tag could make `build_tuner_holder` return instead of
+  `ResourceBasedNotImplemented`, which is all their test asserts. It would not close the row:
+  `SlotProvider.try_reserve_wft_slot` (`slot_provider.blood`) calls `SlotDealer.try_acquire`,
+  not a supplier `reserve_slot`. The ramp / min / sysinfo behavior their supplier implements
+  has nowhere to run, and `resource_based_supplier_is_not_implemented` pins the refusal.
+- `tuner_holder_options_nexus_custom` passes `Arc<dyn SlotSupplier>` (`TestSlotSupplier` with
+  `reserve_slot` / `try_reserve_slot` / `mark_slot_used` / `release_slot`). Blood has no trait
+  objects. A named data variant cannot accept that impl, and the slot provider would still
+  ignore it. Still deferred.
