@@ -73,6 +73,30 @@ so a stale roll-up **fails the build**. Copy the two `--totals` lines into
 `docs/COUNTS.md` verbatim; the check matches the whole string, not a loose
 number. The script needs only Python 3 — no toolchain, no dev server.
 
+### Refresh the API-audit coverage figures
+
+`docs/API-AUDIT.md`'s headline coverage is measured too, by
+`tools/api-audit-count.py`:
+
+```sh
+python3 tools/api-audit-count.py             # the tables, as markdown
+python3 tools/api-audit-count.py --json      # machine-readable
+python3 tools/api-audit-count.py --self-test # prove the method has not drifted
+```
+
+**When your PR grows the public surface** (adds a `pub` type, a `pub fn`, a
+`pub const`), refresh the affected figures in `docs/API-AUDIT.md` and say
+**"verified at `<SHA>` on `<date>`"** — the convention the 2027-01-01 refresh
+established, which ages better than a bare count. Keep the old numbers
+visible as a dated snapshot rather than deleting them.
+
+The script needs the Blood toolchain (`blood map --sig`) **and** a local
+checkout of `temporalio/sdk-rust` (READ-ONLY; point `API_AUDIT_UPSTREAM_ROOT`
+at it if it is not at `~/Projects/sdk-rust`). CI's `api-audit` job runs
+`--self-test`, which asserts the method still reproduces PR #85's published
+upstream figures exactly — so a change to the counting regexes fails the
+build instead of silently restating the coverage percentage.
+
 Live tests need a local Temporal server:
 
 ```sh

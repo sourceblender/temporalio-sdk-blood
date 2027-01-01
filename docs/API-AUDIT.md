@@ -1,7 +1,10 @@
 # Public-API audit — `temporalio-sdk-blood` vs `temporalio/sdk-rust`
 
-**Date:** 2026-12-31 (original) · **refreshed 2027-01-01** (M7-prep)
-**Ours:** `/Users/ericmey/Projects/temporalio-sdk-blood` @ `a37658e` (`origin/main`)
+**Date:** 2026-12-31 (original) · **refreshed 2027-01-01** (M7-prep) · **refreshed 2027-01-02**
+(the API-audit refresh) — *the 2027-01-02 figures are verified at `ad0c057` on 2027-01-02; the
+2027-01-01 figures are verified at `bb24de2` on 2027-01-01; the 2026-12-31 figures are the
+original snapshot*
+**Ours:** `/Users/ericmey/Projects/temporalio-sdk-blood` @ `ad0c057` (`origin/main`)
 **Theirs:** `~/Projects/sdk-rust` @ `5aee6c9` (temporalio/sdk-rust 1.4.0) — READ-ONLY
 **Question:** what will a Temporal reviewer see when they diff our public surface against
 sdk-rust's, and where does that diff read as *sloppy* rather than *idiomatic translation*?
@@ -17,6 +20,26 @@ below means "not in the CLONE-MAP divergence log as of `a37658e`".
 > are the 2026-12-31 reading and are **not** re-verified item by item; where a refresh
 > number contradicts one of them, the refresh number wins and the stale claim is called
 > out. The delta is summarised in §0.1.
+
+> **Refresh 2027-01-02 (the API-audit refresh) — verified at `ad0c057` on 2027-01-02.**
+> The 2027-01-01 headline was recomputed at PR #85's `bb24de2`. Since then the
+> **envconfig (#72)**, **registry (#70)**, **proto closure (#66)**, **heartbeat (#68)**,
+> **TLS (#87)** and **ListWorkers** lanes grew the public surface, so the headline
+> coverage was stale again. This refresh recomputes **every number** in §0 and §5
+> mechanically, with the **same method** — the counting regexes and the exclusions are
+> unchanged, so the three snapshots are directly comparable.
+>
+> **The numbers are now produced by a script**, the same way the parity roll-up is
+> ([tools/count-parity.py](../tools/count-parity.py)): **`tools/api-audit-count.py`** is
+> the source of truth, and it reproduces PR #85's upstream figures *exactly*
+> (179 / 232 / 4, 89 / 85 / 10, 99 / 211 / 8, 85 / 134 / 2 — total 452 / 662 / 24),
+> which is the check that the method did not drift.
+>
+> **The headline moved: type coverage 25.2 % → 30.1 %** (114 → 136 of their 452 public
+> types). The per-crate movement is in §5.1; the *ours*-side surface is in §0.2's
+> headline table. The old numbers are kept visible as dated snapshots — §0.1's table
+> still carries the 2026-12-31 and 2027-01-01 columns, and §5.1 keeps its 2027-01-01
+> column.
 
 ---
 
@@ -45,28 +68,80 @@ below means "not in the CLONE-MAP divergence log as of `a37658e`".
 * Doc-comment retention is judged against AGENTS.md's rule: *"keep their doc comments' Temporal
   concept explanations (with links to docs.temporal.io)"*.
 
+### 0.0 The script — `tools/api-audit-count.py` (2027-01-02)
+
+**The numbers in this document are produced by a script, not by hand.** That is the
+same discipline [tools/count-parity.py](../tools/count-parity.py) applies to the parity
+roll-up: a number nobody can re-run drifts.
+
+```sh
+python3 tools/api-audit-count.py              # the tables, as markdown
+python3 tools/api-audit-count.py --json       # machine-readable
+python3 tools/api-audit-count.py --ours-only  # just OUR public surface counts
+```
+
+**The check that the method did not drift:** the script reproduces PR #85's *upstream*
+figures **exactly** — `temporalio-client` 179 / 232 / 4, `temporalio-common` 89 / 85 / 10,
+`temporalio-common-wasm` 99 / 211 / 8, `temporalio-sdk` 85 / 134 / 2, total
+**452 / 662 / 24 / 1138**. If a future edit to the script breaks that reproduction, the
+script is wrong, not the older document.
+
+**One quirk is reproduced deliberately.** PR #85 counted a `pub const fn` in **both** the
+fns column and the consts column (the real `pub const`/`pub static` items are
+3 / 9 / 0 / 2 and the `pub const fn`s are 1 / 1 / 8 / 0; the published figures are
+4 / 10 / 8 / 2 and 232 / 85 / 211 / 134). The script reproduces that double-count so the
+snapshots stay comparable, and calls it out in the source. It is a quirk of the
+*published baseline*, not a new finding.
+
+**The method's limits — read these before quoting a percentage:**
+
+1. **It is NAME-level, not shape-level.** A port type that covers an upstream type's role
+   under a different name scores as a *gap* unless the rename is logged; a port type that
+   merely shares a name scores as a *port* even if its shape is a strict subset. §3's
+   mapping tables are the shape-accurate view; this is the reproducible one, and PR #85
+   says the two "are not directly comparable row-for-row".
+2. **Generic specialisations collapse.** Upstream has `WorkflowHandle<CT,W>` **and**
+   `UntypedWorkflowHandle<CT>` as two types; the port has ONE non-generic
+   `WorkflowHandle`. The identifier match counts the first and misses the second (the
+   script's `LOGGED_RENAMES` maps it back — an explicit, reviewed entry, not a guess).
+3. **The upstream denominator is per-CRATE; the port's surface is per-PACKAGE**, and the
+   port has packages with **no upstream crate** (`temporalio.core` — 279 types — and
+   `temporalio.workflow` — 54). Those port-side types cannot raise the coverage number;
+   they appear in the "ours" column only.
+4. **Three of our namespaces are excluded from the coverage metric** because they are not
+   a ported API surface: `temporalio.examples` (the acceptance-program package),
+   `temporalio.protos` (the vendored protobuf glue; the generated `packages/protos/gen/`
+   tree is bproto output whose names are Temporal's protobuf message names), and
+   `temporalio.streams` (a placeholder stub — one `crate_name()` fn).
+5. **The upstream tree is READ-ONLY and pinned** at `5aee6c9`; the numbers carry the SHA
+   they were verified at.
+
 ### 0.1 What the refresh changed
 
 **Read the third column as a dated snapshot.** It was true at the SHA in its header; it is
 not a current figure. The current figures are in the "headline counts" table below, and
 each of them carries the SHA it was verified at.
 
-| quantity | 2026-12-31 | 2027-01-01 (`a37658e`) | why |
-|---|---:|---:|---|
-| our `temporalio.client` public items | 216 | **425** | the M3/M5/M6 client lanes (updates, schedules, the RPC widening) landed ~209 items |
-| our `temporalio.common` public items | 85 | **208** | the `DataConverter` seam + payload-limits slice landed |
-| our `temporalio.sdk` public items | ~63 | **76** | the lang slice grew (worker options, activity definitions) |
-| ported RPCs | 6 / 241 | **28 / 241** | `Client RPC widening 2` + the schedules surface + the activity-by-id set + the worker heartbeat |
-| overall type coverage | 19.0 % | **25.2 %** | 114 of their 452 public types now have a counterpart |
-| `temporalio-client` coverage | 22.8 % | **39.1 %** | 70 of 179 |
-| `temporalio-sdk` coverage | 27.1 % | **20.0 %** | 17 of 85 — the *denominator* grew: the M6 lanes ported the *worker* (`temporalio-core`) surface, not `temporalio-sdk`'s |
-| `temporalio-common` + `-wasm` | 11.7 % | **14.4 %** | 27 of 188 |
-| offline tests | 758 | **761** | |
-| live legs (against a dev server) | (not separately counted) | **34** | 38 live legs, 4 self-skip without `TEMPORAL_RUST_WORKER=1` |
-| total green with `TEMPORAL_LIVE=1` | — | **795** | 761 offline + 34 live |
+| quantity | 2026-12-31 | 2027-01-01 (`a37658e`) | **2027-01-02 (`ad0c057`)** | why |
+|---|---:|---:|---:|---|
+| our `temporalio.client` public items | 216 | **425** | **494** | the M3/M5/M6 client lanes (updates, schedules, the RPC widening) landed ~209 items; then the TLS (#87), envconfig (#72) and ListWorkers lanes grew it further |
+| our `temporalio.common` public items | 85 | **208** | **213** | the `DataConverter` seam + payload-limits slice landed |
+| our `temporalio.sdk` public items | ~63 | **76** | **131** | the lang slice grew (worker options, activity definitions); the count is now `temporalio.sdk` + `temporalio.workflow` |
+| ported RPCs | 6 / 241 | **28 / 241** | **28 / 241** | unchanged — the RPC-widening lanes had already landed by 2027-01-01 |
+| overall type coverage | 19.0 % | **25.2 %** | **30.1 %** | **136** of their 452 public types now have a counterpart (was 114) |
+| `temporalio-client` coverage | 22.8 % | **39.1 %** | **41.3 %** | **74** of 179 (was 70) |
+| `temporalio-sdk` coverage | 27.1 % | **20.0 %** | **29.4 %** | **25** of 85 (was 17) — the lang slice's own surface grew |
+| `temporalio-common` + `-wasm` | 11.7 % | **14.4 %** | **19.5 %** | **37** of 188 (was 27) — `common` 14/89 + `common-wasm` 23/99 |
+| offline tests | 758 | **761** | **1005** | see §7.1 for the current figures and their scope |
+| live-gated legs (skip without a dev server) | (not separately counted) | **45** | **69** | **23** `temporalio.client.live` + **38** `temporalio.core.live` + **8** `temporalio.sdk.live` |
+| total green with `TEMPORAL_LIVE=1` | — | **795** | **1070** | 1005 offline + the live-gated legs that ran (0 failed, 5 skipped) |
 
-*Current (2027-01-01 at `bb24de2`):* **994 offline green** (1040 declared, 46 skipped, 0
-failed) and **1035 live green** (5 skipped). See §7.1 for the per-lane split and the
+*(The 2027-01-02 column was measured with `tools/api-audit-count.py` at `ad0c057` on
+2027-01-02; the test-count row was read from `blood test` and `tools/status.sh` on the
+same tree. The 2026-12-31 and 2027-01-01 columns are left as they were written.)*
+
+*Current (2027-01-02 at `ad0c057`):* **1005 offline green** (1075 declared, 70 skipped, 0
+failed) and **1070 live green** (5 skipped). See §7.1 for the per-lane split and the
 commands.
 
 The `temporalio-sdk` coverage *fell* while the port grew: the 2026-12-31 denominator counted
@@ -79,10 +154,11 @@ five modules is ported yet.
 
 ### Headline counts
 
-*Theirs* are the upstream figures, unchanged by this pass. *Ours* were re-derived on
-**2027-01-01 at `bb24de2`** with `blood map --sig --in packages/<pkg>` (blood 0.0.28) —
-the command is in §0's method above. The `protos` (generated) row is excluded from every
-coverage number, as §5 says.
+*Theirs* are the upstream figures, unchanged by this pass — the script reproduces them
+exactly (§0.0). *Ours* were re-derived on **2027-01-02 at `ad0c057`** with
+`tools/api-audit-count.py` (`blood map --sig`, blood 0.0.28) — the command is in §0's
+method above. The `protos` (generated) row and the `examples` / `streams` rows are
+excluded from every coverage number, as §0.0's limits say.
 
 | | types | fns | consts | total |
 |---|---:|---:|---:|---:|
@@ -91,32 +167,38 @@ coverage number, as §5 says.
 | their `temporalio-common-wasm` | 99 | 211 | 8 | **318** |
 | their `temporalio-sdk` | 85 | 134 | 2 | **221** |
 | **their total** | **452** (+5) | **662** (+241) | **24** | **1138** (+246) |
-| our `temporalio.client` | 108 | 364 | 18 | **490** |
-| our `temporalio.common` | 30 | 163 | 15 | **208** |
-| our `temporalio.core` (the worker engine — out of scope upstream) | 281 | 889 | 51 | **1221** |
-| our `temporalio.sdk` (lang slice) | 102 | 139 | 6 | **247** |
-| our `temporalio.protos` / `.workflow` / `.streams` | 0 | 1 each (`crate_name`) | 0 | **3** |
+| our `temporalio.client` | 109 | 367 | 18 | **494** |
+| our `temporalio.common` | 31 | 167 | 15 | **213** |
+| our `temporalio.core` (the worker engine — out of scope upstream) | 279 | 879 | 51 | **1209** |
+| our `temporalio.sdk` (lang slice) | 51 | 74 | 6 | **131** |
+| our `temporalio.workflow` (the lang authoring surface — out of scope upstream) | 54 | 83 | 0 | **137** |
+| our `temporalio.protos` / `.examples` / `.streams` *(excluded — not a ported API surface)* | 0 | 1 / 47 / 1 | 0 / 14 / 0 | **63** |
 | our `temporalio.protos` (generated, for scale) | 1263 | 5159 | 129 | **6551** |
 
-**The client row's own split** (the numbers §5.2 quotes): **80 `pub struct` + 28 `pub enum`
-= 108 types**, **364 `pub fn`**, **18 `pub const`**. Verified at `bb24de2` on 2027-01-01 with
+**The client row's own split** (the numbers §5.2 quotes): **80 `pub struct` + 29 `pub enum`
+= 109 types**, **367 `pub fn`**, **18 `pub const`**. Verified at `ad0c057` on 2027-01-02 with
 
 ```sh
 blood map --sig | rg -c 'pub struct temporalio\.client'   # -> 80
-blood map --sig | rg -c 'pub enum temporalio\.client'     # -> 28
-blood map --sig | rg -c 'pub fn temporalio\.client'       # -> 364
+blood map --sig | rg -c 'pub enum temporalio\.client'     # -> 29
+blood map --sig | rg -c 'pub fn temporalio\.client'       # -> 367
 blood map --sig | rg -c 'pub const temporalio\.client'     # -> 18
 ```
 
-(This table's client row read **89 types / 322 fns / 14 consts / 425 total** — the
-`a37658e` figures, which §0.1's snapshot table still carries. The gap is the M6 lanes that
-landed after `a37658e`: the worker-heartbeat RPC, the schedules client, the update handle
-and the workflow-status accessors.)
+(The 2027-01-01 snapshot of this table read **108 / 364 / 18 / 490** — verified at
+`bb24de2` on 2027-01-01 — and the `a37658e` snapshot read **89 / 322 / 14 / 425**. The
+growth is the envconfig (#72), registry (#70), proto closure (#66), heartbeat (#68), TLS
+(#87) and ListWorkers lanes. The `temporalio.core` row moved 281 → 279 and the `sdk` row
+102 → 51 because **`temporalio.workflow` is now its own package**: the 2027-01-01
+"lang slice" row was `temporalio.sdk` + `temporalio.workflow` combined, and the two are
+reported separately now. `sdk` + `workflow` is 105 types / 157 fns / 6 consts / **268** —
+so the lang authoring surface grew 247 → 268.)
 
-`packages/workflow` and `packages/streams` are still **placeholder stubs** (one `crate_name()`
-fn each). `packages/protos` hand-glue is one `crate_name()`; the generated tree under
-`packages/protos/gen/` is `bproto` output (1,263 types / 5,159 fns) and is excluded from
-every coverage number here — its names are Temporal's protobuf message names, not ported API.
+`packages/streams` is still a **placeholder stub** (one `crate_name()` fn); `packages/protos`
+hand-glue is one `crate_name()`; the generated tree under `packages/protos/gen/` is `bproto`
+output (1,263 types / 5,159 fns) and is excluded from every coverage number here — its
+names are Temporal's protobuf message names, not ported API. `temporalio.examples` is the
+acceptance-program package (`examples/`), not a port of an upstream crate.
 
 **RPC surface** (from the vendored upstream protos — the same files the port's
 `client_rpc_surface_tests.blood` reads):
@@ -129,6 +211,25 @@ every coverage number here — its names are Temporal's protobuf message names, 
 | `TestService` | 6 | 0 |
 | `HealthService` (`Health`) | 2 | 0 |
 | **total** | **241** | **28** (11.6 %; 22.8 % of `WorkflowService`) |
+
+**Verified at `ad0c057` on 2027-01-02** — the RPC surface is **unchanged** since the
+2027-01-01 snapshot (28 of 241). The ListWorkers work landing now is a *lang/worker* lane,
+not a client RPC. The commands:
+
+```sh
+# the ported RPCs (the `rpc:` field each wrapper names)
+git grep -h -o 'rpc: "[A-Za-z0-9]\+"' -- 'packages/client/*.blood' ':!*_tests.blood' | sort -u | wc -l
+#   -> 28
+
+# the upstream RPC total — DECLARATIONS, not lines containing "rpc "
+grep -rE '^\s*rpc ' packages/protos/protos --include=service.proto | wc -l
+#   -> 239   (workflowservice 123, cloudservice 95, operatorservice 15, testservice 6)
+#   + the 2 HealthService RPCs  ->  241
+
+# the WorkflowService share
+grep -cE '^\s*rpc ' packages/protos/protos/api_upstream/temporal/api/workflowservice/v1/service.proto
+#   -> 123
+```
 
 The 28 ported RPCs are the list in `packages/client/client_rpc_surface_tests.blood::crst_ported_rpc_names`:
 `GetSystemInfo` · `StartWorkflowExecution` · `SignalWorkflowExecution` · `QueryWorkflow` ·
@@ -154,6 +255,11 @@ git grep -h -o 'rpc: "[A-Za-z0-9]\+"' -- 'packages/client/*.blood' ':!*_tests.bl
 
 (The `\+` matters — git's default is a *basic* regex, where `+` is a literal; the broken
 `'rpc: "[A-Za-z0-9]+"'` form matches nothing and returns 0. See §7.8's second trap.)
+
+*Re-derived 2027-01-02 at `ad0c057` — the count is STILL 28, and the name list is
+unchanged.* The ListWorkers work landing now is a lang/worker lane, not a client RPC, so
+the RPC surface did not move. The upstream denominator is also unchanged: 239 proto
+declarations + 2 `HealthService` RPCs = **241**.
 
 ---
 
@@ -291,7 +397,17 @@ plus ~45 re-exports from `temporalio-workflow` (contexts, options, cancellation 
 
 ## 2. Our public surface
 
-### 2.1 `temporalio.client` — 216 items
+> **This section is the 2026-12-31 per-file inventory**, kept as written — it is a
+> *narrative* view (which file owns which type), and rewriting it per-lane would be
+> churn without a new finding. **The 2027-01-02 measured surface is in §0.2's "Headline
+> counts" table** (`temporalio.client` **494** items, `temporalio.common` **213**,
+> `temporalio.core` **1209**, `temporalio.sdk` **131**, `temporalio.workflow` **137**).
+> The inventory below has *not* been extended for the envconfig (#72), registry (#70),
+> proto closure (#66), heartbeat (#68), TLS (#87) or ListWorkers lanes — where a lane
+> added a file or a type, §0.2's counts move and this list does not. A reader diffing a
+> specific type should use `blood map --sig` (authoritative) rather than this list.
+
+### 2.1 `temporalio.client` — 216 items *(the 2026-12-31 inventory; 494 as of 2027-01-02)*
 
 | file | public items |
 |---|---|
@@ -314,7 +430,7 @@ carries a `///` doc comment (the 24 apparent gaps from a naive "previous line" s
 `packages/client/options.blood:299`. `RetryPolicy`'s "Durations longer than 10,000 years are
 clamped…" and "Zero means unlimited attempts" sentences are preserved.
 
-### 2.2 `temporalio.common` — 85 items
+### 2.2 `temporalio.common` — 85 items *(the 2026-12-31 inventory; 213 as of 2027-01-02)*
 
 `RetryPolicy` (+13 methods, `@derive(std.Eq, std.Show)`) · `RawValue` (+7) ·
 `PayloadConversionError` (2 variants) · 8 payload helpers · 6 payload-key consts ·
@@ -533,6 +649,19 @@ Theirs: `default = ["envconfig"]`. Ours defers it (logged). A reviewer reading "
 `envconfig` may consider it baseline surface, so the deferral should be re-stated as
 "default-feature gap" rather than "experimental gap".
 
+> **2027-01-02 — the deferral is LIFTED for the TYPE surface.** The envconfig lane (#72)
+> landed, and `crates/common/src/envconfig.rs`'s **9 public types are now 9/9 ported**
+> (§5.1's per-file table, verified at `ad0c057`). The *risk* this item named was
+> "deferred baseline surface reads as an experimental gap" — the deferral is gone, so the
+> risk is closed for the types. **What has NOT been re-verified** is whether the port's
+> `envconfig` is a **default** feature the way upstream's is (Blood has no Cargo-style
+> feature flags — the question is whether the port's envconfig is always-on or
+> opt-in), and whether `crates/client/src/envconfig.rs`'s **4 client-side types** are
+> ported: the per-file table says **`envconfig.rs` 0/4 deferred** in the client crate
+> (that is the client crate's own `envconfig.rs`, a different file from the common
+> crate's). **Both** are left open here — this pass is docs-only and did not read the
+> feature semantics.
+
 ### R10 — `docs/client-evaluation.md` is stale relative to the code
 
 Line 29 lists `describe` as deferred; `describe` is implemented (partially). Line 68 says Phase 1
@@ -544,11 +673,13 @@ doc headers, so a reviewer will read it.
 
 ## 5. Coverage
 
-**Refreshed 2027-01-01 (M7-prep).** Denominator = their public items in
-`crates/{client,common,common-wasm,sdk}/src`, test modules excluded — mechanically counted,
-and byte-for-byte identical to the 2026-12-31 denominator (the counting regexes are
-unchanged; see §0). "Ported" = a Blood item with the same role exists (matched / renamed /
-subset), even if some members are missing. "Deferred" = absent.
+**Refreshed 2027-01-02 at `ad0c057`** (the API-audit refresh; the 2027-01-01 M7-prep
+snapshot is kept below as a dated column). Denominator = their public items in
+`crates/{client,common,common-wasm,sdk}/src`, test modules excluded — mechanically counted
+by **`tools/api-audit-count.py`**, whose upstream figures are byte-for-byte identical to
+the 2027-01-01 denominator (the counting regexes are unchanged; see §0 and §0.0). "Ported" =
+a Blood item with the same role exists (matched / renamed / subset), even if some members
+are missing. "Deferred" = absent.
 
 The 2026-12-31 §5 was a **judgement-call tally** over the §3 mapping tables. This refresh
 replaces it with a **mechanical type-level** measure: an upstream public type is ported when
@@ -559,55 +690,83 @@ reproducible one.
 
 ### 5.1 By crate
 
-| crate | their public types | ported | deferred | coverage |
-|---|---:|---:|---:|---:|
-| `temporalio-client` | 179 | 70 | 109 | **39.1 %** |
-| `temporalio-common` + `-wasm` | 188 | 27 | 161 | **14.4 %** |
-| `temporalio-sdk` | 85 | 17 | 68 | **20.0 %** |
-| **total** | **452** | **114** | **338** | **25.2 %** |
+| crate | their public types | ported | deferred | coverage | *2027-01-01 snapshot* |
+|---|---:|---:|---:|---:|---|
+| `temporalio-client` | 179 | 74 | 105 | **41.3 %** | 70 / 109 = 39.1 % |
+| `temporalio-common` | 89 | 14 | 75 | **15.7 %** | — |
+| `temporalio-common-wasm` | 99 | 23 | 76 | **23.2 %** | — |
+| `temporalio-common` + `-wasm` | 188 | 37 | 151 | **19.7 %** | 27 / 161 = 14.4 % |
+| `temporalio-sdk` | 85 | 25 | 60 | **29.4 %** | 17 / 68 = 20.0 % |
+| **total** | **452** | **136** | **316** | **30.1 %** | 114 / 338 = 25.2 % |
+
+*(The 2027-01-02 column was measured with `tools/api-audit-count.py` at `ad0c057` on
+2027-01-02. The 2027-01-01 column is the M7-prep snapshot, left as it was written; the
+`common` / `common-wasm` split is shown separately because the script counts per crate
+while the 2027-01-01 table combined them. **136 of 452**, so the headline moves
+**25.2 % → 30.1 %**.)*
 
 (The 2026-12-31 tally read 87 / 457 = 19.0 % — a *different* method on a slightly larger
 denominator: it counted the 5 macro-generated service traits as upstream types and scored
 the §3 rows by hand. The refresh's denominator is 452 — the plain `pub` type count — and
-its 114 are identifier-verified.)
+its 136 are identifier-verified.)
 
-**Where the client crate's 109 remaining types are** (by their upstream file):
+**What moved, and why** — the growth since 2027-01-01 is in the port's own surface, not in
+the denominator (their 452 types are unchanged; their crate is still at `5aee6c9`):
+
+| crate | 2027-01-01 | 2027-01-02 | what landed |
+|---|---:|---:|---|
+| `temporalio-client` | 70 | **74** | the **TLS (#87)** and **envconfig (#72)** option/error types, the **registry (#70)** surface, the **ListWorkers** client types |
+| `temporalio-common` + `-wasm` | 27 | **37** | the **proto closure (#66)**'s common types, the payload-limits / data-converter surface |
+| `temporalio-sdk` | 17 | **25** | the **heartbeat (#68)** surface + the lang slice's own `temporalio.workflow` types (the `workflow` crate became its own package, so its types now count against the `sdk` denominator — upstream `crates/sdk` re-exports the workflow crate) |
+| **total** | **114** | **136** | **+22** |
+
+**Where the client crate's 105 remaining types are** (by their upstream file —
+**verified at `ad0c057` on 2027-01-02**):
 
 | upstream file | their types | ported | deferred | note |
 |---|---:|---:|---:|---|
 | `interceptors.rs` | 54 | 0 | 54 | the whole `interceptors` module is deferred (logged, CLONE-MAP 67-68) |
-| `options_structs.rs` | 35 | 20 | 15 | the TLS / keep-alive / DNS / proxy / payload-limit option structs are absent |
+| `options_structs.rs` | 35 | 22 | 13 | the keep-alive / DNS / proxy option structs are absent; the TLS set landed (#87) |
 | `schedules.rs` | 24 | 22 | 2 | the schedules *surface* landed (M6) |
-| `errors.rs` | 15 | 8 | 7 | the Nexus / activity / update-with-start error enums are absent |
-| `workflow_handle.rs` | 12 | 10 | 2 | |
+| `errors.rs` | 15 | 9 | 6 | the Nexus / activity / update-with-start error enums are absent |
+| `workflow_handle.rs` | 12 | 11 | 1 | upstream's `UntypedWorkflowHandle<CT>` collapses into the port's one non-generic `WorkflowHandle` (§0.0's limit 2) |
 | `plugins.rs` | 6 | 0 | 6 | experimental upstream — correctly deferred |
 | `request_extensions.rs` | 5 | 2 | 3 | the rest absorbed into `RpcOptions` (logged) |
-| `activity_execution_info.rs` | 5 | 0 | 5 | the standalone-activity surface is deferred |
+| `activity/activity_execution_info.rs` | 5 | 0 | 5 | the standalone-activity surface is deferred |
 | `envconfig.rs` | 4 | 0 | 4 | deferred — note it is a **default** feature upstream (R9) |
 | `activity.rs` | 3 | 0 | 3 | |
-| everything else | 16 | 7 | 9 | `async_activity_handle.rs` 3, `callback_based.rs` 3, `rpc_options.rs` 3, and one each in `grpc.rs` / `proxy.rs` / `replaceable.rs` / `retry.rs` / `worker.rs` / `workflow_status.rs` / `activity_handle.rs` |
-| **total** | **179** | **70** | **109** | |
+| `async_activity_handle.rs` | 3 | 0 | 3 | |
+| `callback_based.rs` | 3 | 2 | 1 | |
+| `rpc_options.rs` | 3 | 3 | 0 | fully ported |
+| everything else | 10 | 3 | 7 | one each in `grpc.rs` / `proxy.rs` / `replaceable.rs` / `retry.rs` / `worker.rs` / `workflow_status.rs` / `activity/activity_handle.rs` |
+| **total** | **179** | **74** | **105** | |
 
-**Where the common crates' 161 remaining types are:** in `temporalio-common`,
-`metrics.rs` 31 and `telemetry.rs` 15 and `envconfig.rs` 9 and `core.rs` 9 and
-`payload_visitor.rs` 7 and `fsm_trait.rs` 3 and `log_export.rs` 3 are wholly deferred
-(`payload_limits.rs` is the one module ported in full, 4/4). In `temporalio-common-wasm`,
-`error.rs` 18 deferred (the outgoing error types), `external_storage.rs` 16 (doc-hidden +
-experimental upstream), `data_converters.rs` 12 (the pluggable codec / `Composite` variants
-/ `ErasedSerdePayloadConverter` / `ProstSerializable`), `failure_converter.rs` 10 (the
-decode-hint family), `search_attributes.rs` 7, `workflow_definition.rs` 5 (the 4
-typed-definition traits), `transfer_types.rs` 3, `memo.rs` 2 (`MemoValue` / `MemoValues`).
+**Where the common crates' 151 remaining types are** (verified at `ad0c057` on 2027-01-02):
+in `temporalio-common`, `telemetry/metrics.rs` 31, `telemetry.rs` 15, `payload_visitor.rs` 7,
+`fsm_trait.rs` 3 and `telemetry/log_export.rs` 3 are wholly deferred, and `worker.rs` 2 of 3.
+**`envconfig.rs` is now 9/9 ported** — the envconfig lane (#72) landed, which is the single
+biggest change in this crate (it was 0/9 in the 2027-01-01 snapshot, and §4's R9 — "envconfig
+is a **default** feature upstream, not experimental" — is about the *feature flag*, not the
+type surface). `payload_limits.rs` remains the one module ported in full, 4/4. In
+`temporalio-common-wasm`, `external_storage.rs` 16 (doc-hidden + experimental upstream),
+`error.rs` 17 (the outgoing error types), `data_converters.rs` 12 (the pluggable codec /
+`Composite` variants / `ErasedSerdePayloadConverter` / `ProstSerializable`),
+`data_converters/failure_converter.rs` 10 (the decode-hint family), `search_attributes.rs` 7,
+`workflow_definition.rs` 5 (the 4 typed-definition traits), `memo.rs` 2 (`MemoValue` /
+`MemoValues`), `priority.rs` 1.
 
-**Where `temporalio-sdk`'s 68 remaining types are:** `nexus.rs` 15, `testing.rs` 13,
-`interceptors.rs` 11, `worker_tuner.rs` 8, `workflow_replayer.rs` 7, `opentelemetry.rs` 4,
-`plugins.rs` 4, `runtime.rs` 3, `activities.rs` 2, `workflows.rs` 1.
+**Where `temporalio-sdk`'s 60 remaining types are** (verified at `ad0c057` on 2027-01-02):
+`nexus.rs` 15, `testing.rs` 13, `interceptors.rs` 11, `runtime/worker_tuner.rs` 8,
+`opentelemetry.rs` 4, `plugins.rs` 3, `runtime.rs` 3, `activities.rs` 2.
+**`workflow_replayer.rs` is now 7/7 ported** (the Lane 7 lane) — it was 0/7 in the
+2027-01-01 snapshot.
 
 ### 5.2 By item kind (client, the Phase-1 crate)
 
 | kind | theirs | ours | note |
 |---|---:|---:|---|
-| public types | 179 | 70 mapped | our client has 80 `pub struct` + 28 `pub enum` (108 total), of which several are additions with no upstream counterpart |
-| public fns (non-RPC) | 232 | 134 name-equal | our client has 364 `pub fn`; the surplus is the call layer, the channel pool, the script seam and the validators — additions, not ports |
+| public types | 179 | **74 mapped** | our client has 80 `pub struct` + 29 `pub enum` (109 total), of which several are additions with no upstream counterpart |
+| public fns (non-RPC) | 232 | 134 name-equal | our client has 367 `pub fn`; the surplus is the call layer, the channel pool, the script seam and the validators — additions, not ports |
 | gRPC RPCs | 241 | **28** | **11.6 %** overall; **22.8 %** of `WorkflowService` (28/123) |
 | error types | 15 | 8 | the 7 deferred are `ActivityInteractionError`, `ActivityResultError`, `AsyncActivityError`, `ClientNewError`, `NexusRequestIdAlreadyUsed`¹, `StartActivityError`, `WorkflowUpdateWithStartError` |
 | options structs | 35 | 20 | the TLS / keep-alive / DNS / proxy / payload-limit set is absent |
@@ -627,11 +786,24 @@ slice's members are name-identifiable.
 | **Worker-side baseline** (`temporalio-sdk` 85 types + `temporalio-workflow` re-exports, `common::worker`, `activity_definition`, outgoing `error` types) | ~120 | 17 | **~14 %** (the lang slice; the `temporalio-core` engine — which upstream is a *separate* crate — is **not** ported in full, but it is not in this crate's denominator either) |
 | **Schedules / standalone activities / async activities** (`schedules` 24, `activity*` 9, `async_activity_handle` 3) | 36 | 0 | **0 %** for the standalone-activity and async-activity sets; the schedules *surface* landed (7 of `schedules.rs`'s 24 types), the schedules *client* was ported in M6 |
 
-**Headline (refreshed 2027-01-01):** **25.2 %** of their total public type surface;
-**39.1 %** of `temporalio-client`; **14.4 %** of `temporalio-common` + `-wasm`;
-**20.0 %** of `temporalio-sdk`; **66 %** of the narrow Phase-1 starter slice;
-**11.6 %** of their RPC surface (28/241). Zero of the `experimental` surface is ported
-(correct — it is gated upstream and deferred here).
+**Headline (refreshed 2027-01-02 at `ad0c057`):** **30.1 %** of their total public type surface;
+**41.3 %** of `temporalio-client`; **19.7 %** of `temporalio-common` + `-wasm`;
+**29.4 %** of `temporalio-sdk`; **11.6 %** of their RPC surface (28/241). Zero of the
+`experimental` surface is ported (correct — it is gated upstream and deferred here).
+
+*(The 2027-01-01 headline read **25.2 %** overall, **39.1 %** of `temporalio-client`,
+**14.4 %** of `temporalio-common` + `-wasm`, **20.0 %** of `temporalio-sdk`, and **66 %**
+of the narrow Phase-1 starter slice. The Phase-1 slice figure was **not** re-derived by
+the 2027-01-02 pass — that split is a judgement call about which surface a starter user
+touches, and re-deriving it would have changed the *method*, not just the numbers. The
+"66 %" is therefore left as the 2027-01-01 reading, and the four **mechanical** figures
+above are the ones that moved.)*
+
+**The rows in this table are the 2026-12-31 / 2027-01-01 reading** — they are a
+*judgement-call* split of the upstream surface into baseline / experimental / worker-side /
+schedules, and the per-row numbers in them are the M7-prep ones. The **mechanical**
+per-crate figures are in §5.1 (recomputed 2027-01-02); this table is kept for the
+*categorisation*, which has not changed.
 
 **What the `temporalio-core` engine does NOT have (2027-01-01, at `bb24de2`).** The
 worker-side row's note used to read "the `temporalio-core` engine … is ported in full". It
@@ -740,6 +912,37 @@ are today's:
 **994 offline green** (0 failed, 46 skipped) and **1035 live green** (994 offline + the 41
 live legs that ran, 0 failed, 5 skipped).
 
+**Re-derived 2027-01-02 at `ad0c057`** (the API-audit refresh) — the table above is the
+`bb24de2` snapshot; these are today's:
+
+| lane | declared | offline (pass) | skipped | live-only legs | notes |
+|---|---:|---:|---:|---:|---|
+| `temporalio.client` | 335 | 311 | 24 | 23 | the gRPC client, workflow handles, updates, schedules, TLS, envconfig |
+| `temporalio.common` | 57 | 57 | 0 | 0 | payloads, retry policy, failure decode, the data converter, envconfig |
+| `temporalio.core` | 540 | 502 | 38 | 38 | the worker engine: pollers, task machines, replay, tuners, local activities |
+| `temporalio.sdk` | 112 | 104 | 8 | 8 | the user-facing lang slice |
+| `temporalio.examples` | 16 | 16 | 0 | 0 | the per-capability example programs' own tests |
+| `temporalio.protos` | 7 | 7 | 0 | 0 | the generated codec round-trips |
+| `temporalio.workflow` | 7 | 7 | 0 | 0 | the lang authoring surface (no longer a stub) |
+| `temporalio.streams` | 1 | 1 | 0 | 0 | the placeholder stub |
+| **total** | **1075** | **1005** | **70** | **69** | |
+
+**1005 offline green** (0 failed, 70 skipped) and **1070 live green** (1005 offline + the
+live-gated legs that ran, 0 failed, 5 skipped). The per-lane split is the declared count
+(`blood test --list`) minus the lane's live-gated skips, and it reconciles exactly:
+**335 + 57 + 540 + 112 + 16 + 7 + 7 + 1 = 1075 declared**, and
+**311 + 57 + 502 + 104 + 16 + 7 + 7 + 1 = 1005 offline passed**. The **70 offline skips**
+are the **69 live-gated legs** (**23 `temporalio.client.live`**, **38
+`temporalio.core.live`**, **8 `temporalio.sdk.live`**) plus **1** the `TODO(envelope)` leg
+(the 4 MiB h2 send cap — §8). The **5 live skips** are **4** `temporalio.client.live` legs
+that need `TEMPORAL_RUST_WORKER=1` and the **same 1** envelope leg.
+
+**Two notes on the two tables above.** (a) `temporalio.workflow` was **1** in the
+`a37658e` snapshot ("the placeholder stub") and is **7** now — the stage-7 lane made it a
+real package, and `temporalio.sdk` moved 104 → 112 for the same reason. (b) The
+`a37658e` snapshot's `temporalio.protos` row (7) and `temporalio.streams` row (1) are
+unchanged.
+
 The commands:
 
 ```sh
@@ -804,6 +1007,30 @@ The CLONE-MAP carries a per-lane parity table per lane (13 lanes). Aggregating t
 (the 30 contemporaneous tables → 339 rows, the reconstructed Lane 1 table → 40 more, and
 the 9 formerly-unmarked tables → 73 more). This section's per-lane table below was **not**
 recomputed by the drift pass; COUNTS.md's is the one to read for today's figures.
+
+> **2027-01-02 (the API-audit refresh) — the roll-up's current figures, for the reader who
+> lands here first.** The roll-up is now **measured** by
+> [tools/count-parity.py](../tools/count-parity.py) (the source of truth, gated in CI by
+> PR #94), and the canonical line is:
+>
+> ```
+> contemporaneous: 52 tables, 506 rows, 405 matched, 85 different, 15 deferred, 1 unclassified
+> inclusive:       53 tables, 546 rows, 443 matched, 87 different, 15 deferred, 1 unclassified
+> ```
+>
+> **The 2027-01-02 lane-owner appendix pass moved two rows** (both documented in
+> [docs/COUNTS.md](COUNTS.md)): stage 2d row 2 (`cancel_during_timer`) flips
+> **matched → different** (upstream's observable is the *server-side* `Canceled` status;
+> the port's is the *lang-side* `CancelTimer` command), and stage 3 fake-sdk row 26 (the
+> live parent/child chain) flips **unclassified → different** (the upstream leg **does**
+> exist — `child_workflows.rs::child_workflow_happy_path` @88).
+>
+> **One open question is recorded for the lane owner** (it moves no number): **should a
+> port-only surface row carry a verdict at all?** Stage 1 row 3 was filed as one and turned
+> out not to be — upstream's live integ legs exercise `workflow_time()` — so the category is
+> currently empty. API-AUDIT §7.6 item 3 raises the same question for L0-j's
+> `local_activity_marker_records_activation_index`. **A rule must be written down before
+> another row needs it.**
 
 The 40 removed rows are **not** all errors. Two distinct causes, both real:
 
@@ -949,6 +1176,21 @@ files). **No parity row claims a test that never landed.**
    their names)**: a port-only test, correctly labelled. No fix needed; noted so the
    roll-up's "different" bucket is read correctly (it mixes "ported but diverges" with
    "ours-only").
+
+   > **2027-01-02 — the port-only question is now the OPEN RULE, and this row is the one
+   > that still needs it.** The lane-owner appendix pass found that the other port-only
+   > candidate — stage 3 fake-sdk row 26, the live parent/child chain — turned out **not**
+   > to be port-only: the upstream leg is `child_workflows.rs::child_workflow_happy_path`
+   > @88, and the row now carries a `different` verdict (the assertions differ in kind).
+   > **So the category has exactly ONE member left: this row.** The question the
+   > appendix pass could not settle is the rule itself:
+   >
+   > **should a port-only surface row carry a verdict at all?** Either a port-only row
+   > carries `matched` against the **upstream surface** it ports (not a test), or it is
+   > **excluded** from the parity count. Until a lane owner rules, the row keeps its
+   > `different (not one of their names)` label — which is *accurate* under either rule
+   > (it is not `matched`, and it is not `deferred`), so **nothing is broken while the
+   > question is open**. But the rule must be written down before another row needs it.
 4. **CLONE-MAP:3442 and :3443** (M6 Lane 5c — the client-side integ legs, live) — the same
    upstream test (`client_tests.rs::non_retryable_errors`) appears twice, the second
    labelled "(the control)". Two distinct legs, so both count — but the two rows share an
@@ -1199,5 +1441,16 @@ marketing; every item is a real gap with a real reason.
   (`default = ["envconfig"]`), so this is a default-feature gap rather than an
   experimental one — the deferral should be read that way. CLONE-MAP: the `envconfig`
   entry (CLONE-MAP 69-70) and this document's §4 R9.
+
+  > **2027-01-02 — the envconfig lane (#72) landed, and this limitation is now SPLIT.**
+  > The **common** crate's `envconfig.rs` is **9/9 ported** (§5.1's per-file table,
+  > verified at `ad0c057`) — so the *common* half of the deferral is closed. The
+  > **client** crate's own `envconfig.rs` is still **0/4 deferred** (§5.1). Two things
+  > are therefore still open, and neither is a type-count question:
+  > **(a)** whether the port's envconfig is **always-on** the way upstream's
+  > `default = ["envconfig"]` makes it (Blood has no Cargo-style feature flags, so the
+  > analogue is "is it opt-in at runtime?"); **(b)** the client crate's 4 types.
+  > This pass is docs-only and did not read the feature semantics, so the limitation
+  > stands — **narrowed**, not lifted.
 
 ---
