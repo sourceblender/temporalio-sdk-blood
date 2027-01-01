@@ -1,0 +1,91 @@
+namespace temporalio.sdk
+
+// The `WorkerOptions` / `Worker` construction legs, moved out of `worker.blood` so the
+// production file carries no `test` blocks.
+//
+// They were inline in `worker.blood` until 2027-01-01, which meant `blood build` refused
+// the package: a `test` block may use a helper from a `*_tests.blood` file, but the reverse
+// (a non-test file naming a `*_tests.blood` helper) is unbound in a build, because the test
+// files are excluded from the build. `greet_activity` lives in `hello_world_tests.blood`, so
+// `worker.blood`'s three tests could never build. Blood allows ONE `pub fn main` per package
+// and excludes `*_tests.blood` from builds; the convention is "put tests in a sibling
+// `foo_tests.blood`" (the guide), so these legs live here now.
+//
+// The legs themselves are unchanged: the builder fields the core consumes, the tuner's slot
+// counts and its `max_outstanding` rejection, and the build-boundary rejection of a
+// non-positive `max_worker_activities_per_second`.
+
+fn worker_create_message(move e: WorkerCreateError) -> str {
+    match move e {
+        .InvalidConfig { message } => message,
+        .Initialization { message } => message,
+        .NoHandlers => "no handlers",
+        .StickyQueuesUnsupported => "sticky",
+    }
+}
+
+fn offline_client() -> temporalio.client.Client needs { std.sys.Env } {
+    let options = temporalio.client.ConnectionOptions.new("http://127.0.0.1:7233")
+    let conn = temporalio.client.Connection.from_options(move options)
+    temporalio.client.Client.new(move conn, temporalio.client.ClientOptions.new("default"))
+}
+
+test "worker options forward the builder fields core consumes" {
+    provide { std.sys.Env.Empty, std.sys.Random.Fixed } {
+        let opts = WorkerOptions.register_activity(WorkerOptions.new("tq"), greet_activity())
+        opts.max_worker_activities_per_second = .Some(3.0)
+        opts.max_outstanding_local_activities = .Some(4u64)
+        opts.evict_cached_workflows_on_shutdown = true
+        opts.versioning_build_id = "build-5"
+        let worker = Worker.new(Runtime.from_current(), offline_client(), move opts)?
+        let paced: f64 = match worker.core.config.max_worker_activities_per_second {
+            .Some(rate) => rate,
+            .None => 0.0,
+        }
+        assert paced == 3.0
+        assert worker.core.config.max_outstanding_local_activities is .Some(4u64)
+        assert worker.core.config.evict_cached_workflows_on_shutdown
+        assert temporalio.core.WorkerVersioningStrategy.build_id(worker.core.config.versioning_strategy.clone()) == "build-5"
+        assert worker.max_wft == DEFAULT_WORKFLOW_SLOTS
+        assert !worker.core.config.task_types.enable_local_activities
+    }
+}
+
+test "a tuner replaces the default slot counts and rejects max_outstanding" {
+    provide { std.sys.Env.Empty, std.sys.Random.Fixed } {
+        let tuned = WorkerOptions.register_activity(WorkerOptions.new("tq"), greet_activity())
+        tuned.tuner = .Some(temporalio.core.TunerHolder.fixed_size(7u64, 8u64, 9u64, 1u64))
+        let worker = Worker.new(Runtime.from_current(), offline_client(), move tuned)?
+        assert worker.max_wft == 7u64
+        assert worker.max_act == 8u64
+        let tuner_slots: u64 = match worker.core.config.tuner {
+            .Some(held) => held.local_activity_slots,
+            .None => 0u64,
+        }
+        assert tuner_slots == 9u64
+        let both = WorkerOptions.register_activity(WorkerOptions.new("tq"), greet_activity())
+        both.tuner = .Some(temporalio.core.TunerHolder.fixed_size(7u64, 8u64, 9u64, 1u64))
+        both.max_outstanding_activities = .Some(2u64)
+        let created: std.Result<Worker, WorkerCreateError> = try {
+            Worker.new(Runtime.from_current(), offline_client(), move both)?
+        }
+        match move created {
+            .Ok(_) => assert false,
+            .Err(e) => assert worker_create_message(move e).contains("mutually exclusive"),
+        }
+    }
+}
+
+test "a non-positive max_worker_activities_per_second fails at build" {
+    provide { std.sys.Env.Empty, std.sys.Random.Fixed } {
+        let opts = WorkerOptions.register_activity(WorkerOptions.new("tq"), greet_activity())
+        opts.max_worker_activities_per_second = .Some(0.0)
+        let created: std.Result<Worker, WorkerCreateError> = try {
+            Worker.new(Runtime.from_current(), offline_client(), move opts)?
+        }
+        match move created {
+            .Ok(_) => assert false,
+            .Err(e) => assert worker_create_message(move e).contains("max_worker_activities_per_second"),
+        }
+    }
+}

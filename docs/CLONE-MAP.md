@@ -2623,7 +2623,7 @@ edits — `workflows.blood` / `workflow_machines.blood` / `run_cache.blood` were
 
 | file | their source |
 |---|---|
-| `packages/core/core_tests_activity_tasks.blood` (new, ~820) | the 10 legs below, through `ActivityTaskManager` + `Manual` poll source + `Clock.Test` / `activity_heartbeat_pump` (their spawned heartbeat task) |
+| `packages/core/core_activity_tasks_tests.blood` (new, ~820) | the 10 legs below, through `ActivityTaskManager` + `Manual` poll source + `Clock.Test` / `activity_heartbeat_pump` (their spawned heartbeat task) |
 
 ### Divergences
 
@@ -2656,7 +2656,7 @@ edits — `workflows.blood` / `workflow_machines.blood` / `run_cache.blood` were
 
 ### Parity — the 11 ported legs (their name → ours; all by name)
 
-| # | their test | ours (`core_tests_activity_tasks.blood`) | rstest cases | status |
+| # | their test | ours (`core_activity_tasks_tests.blood`) | rstest cases | status |
 |---|---|---|---|---|
 | 1 | `heartbeats_report_cancels_only_once` | same name | — | matched |
 | 2 | `many_concurrent_heartbeat_cancels` | same name | — | matched |
@@ -3194,7 +3194,7 @@ the completion carries. No production edits — `workflows.blood` / `workflow_ma
 
 | file | their source |
 |---|---|
-| `packages/core/core_tests_updates.blood` (new, ~1750) | the 17 legs below, through the `MockPoll` harness (`ResponseType.Raw` carries the update-request message) + the `ReplayManager` / replay worker for the replay legs |
+| `packages/core/core_updates_tests.blood` (new, ~1750) | the 17 legs below, through the `MockPoll` harness (`ResponseType.Raw` carries the update-request message) + the `ReplayManager` / replay worker for the replay legs |
 
 ### Local helpers (the Lane-1 convention)
 
@@ -3232,7 +3232,7 @@ the completion carries. No production edits — `workflows.blood` / `workflow_ma
 
 ### Parity — the 17 ported legs (their name → ours; all by name)
 
-| # | their test | ours (`core_tests_updates.blood`) | cases | status |
+| # | their test | ours (`core_updates_tests.blood`) | cases | status |
 |---|---|---|---|---|
 | 1 | `initial_request_sent_back` | `ux_initial_request_sent_back` | 2/2 | matched (the wire: the acceptance / rejection message + the `ProtocolMessage` command) |
 | 2 | `update_activation_has_update_id` | `ux_update_activation_has_update_id` | — | matched |
@@ -4021,7 +4021,7 @@ A first-task rejection-only completion still writes the legacy core flags (`wm_g
 
 - 2027-01-01 — **No `workflows.blood` / `workflow_machines.blood` / `run_cache.blood` edit.** Lane 7's
   fail-path hook and `wm_metadata_for_wft_complete` chunking `try_use` are untouched. The proof is
-  the three legs, in `core_tests_updates.blood`.
+  the three legs, in `core_updates_tests.blood`.
 
 ## Gap fixes 3 — failing-completion seam (2027-01-01, `packages/core`, branch `feat/gap-fixes-3`)
 
@@ -4944,7 +4944,7 @@ New files:
 | file | legs | oracle |
 |---|---|---|
 | `packages/core/core_tests_module_legs.blood` (new) | 3 | their `crates/sdk-core/src/core_tests/mod.rs` — the module-level worker tests that are NOT in any per-feature file |
-| `packages/core/core_tests_workflow_tasks_ledger.blood` (new) | 4 | their `crates/sdk-core/src/core_tests/workflow_tasks.rs` — the stragglers the lanes never named |
+| `packages/core/core_workflow_tasks_ledger_tests.blood` (new) | 4 | their `crates/sdk-core/src/core_tests/workflow_tasks.rs` — the stragglers the lanes never named |
 
 | leg | their oracle | status |
 |---|---|---|
@@ -5068,3 +5068,43 @@ completes, then assert the page produces no activation and requests no further p
 park seam (`GrpcCaller.Parked`) can hold `GetWorkflowExecutionHistory`; the discard of a late
 successful reload is the missing production path, and it is not a one-line check on the
 failed-fetch arm.
+---
+
+## M7 submission-prep — `blood build` unblocked (2027-01-01, branch `feat/m7-verify`)
+
+- 2027-01-01 — **`blood build` was broken on `main` and now builds.** The README's quickstart
+  says `blood build temporalio.examples.main -o ./hello-world-starter`; on `main` @ `791a27f` that
+  command produced **no binary** and printed 27 `unbound_name` rejections. The cause is Blood's
+  file-naming convention: a `*_tests.blood` file is **excluded from a build**, so a helper
+  defined in one is not in the build's scope. Four `packages/core` files and one `packages/sdk`
+  file broke that rule in the *other* direction — they were named `core_tests_*.blood`
+  (NOT `*_tests.blood`, so they ARE built) and carried `test` blocks that call helpers defined
+  in a real `*_tests.blood` file. `blood check` passed because `check` includes the test files;
+  `blood build` failed because it does not.
+
+  The rejected references, with the file each helper lived in:
+
+  | reference | defined in | used by |
+  |---|---|---|
+  | `act_response`, `hb_reply`, `hb_client`, `hb_canceled_reply` | `packages/core/activity_heartbeat_tests.blood` | `packages/core/core_tests_activity_tasks.blood` |
+  | `wt_connection`, `wt_nondeterminism_response` | `packages/core/worker_tests.blood` | `packages/core/core_tests_queries.blood`, `packages/core/core_tests_workflow_tasks_ledger.blood` |
+  | `rd_manager` | `packages/core/replay_tests.blood` | `packages/core/core_tests_updates.blood` |
+  | `greet_activity` | `packages/sdk/hello_world_tests.blood` | `packages/sdk/worker.blood` |
+
+  The fix is the convention the guide states ("Put tests in a sibling `foo_tests.blood`"): the
+  four `core_tests_*.blood` files were renamed to `core_*_tests.blood`, and `worker.blood`'s
+  three inline `test` blocks moved to a new `packages/sdk/worker_tests.blood`. **No test body
+  changed** — this is a file-move plus a relocation, not a re-port. The CLONE-MAP's own
+  references to the four old names were updated to the new ones.
+
+  The other `core_tests_*.blood` files (`core_tests_child_workflows.blood`,
+  `core_tests_local_activity.blood`, `core_tests_module_legs.blood`,
+  `core_tests_worker_evictions.blood`, `core_tests_workers.blood`,
+  `core_tests_workflow_cancels.blood`, `core_tests_workflow_tasks.blood`) do NOT break the
+  build — they reference only helpers that live in files with the same (non-test) name, so
+  they are left as they are. Renaming them is cosmetic and would churn the CLONE-MAP's
+  tables for no build benefit.
+
+  Gate: `blood build temporalio.examples.main` and all five new example programs build;
+  `blood check` clean; 962 offline passed (947 + the 15 new example tests); `blood lint` 3
+  (baseline, 0 new).
