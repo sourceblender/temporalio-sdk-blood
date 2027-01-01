@@ -96,6 +96,30 @@ fn ux_add_update_admitted(
     )
 }
 
+/// The update-request protocol message as the machines see it — their
+/// `IncomingProtocolMessage::try_from(Message)`. The local counterpart of the M5b-2b
+/// orchestrator-level helper (that one is file-private).
+fn ux_update_request_message(move update_id: str, after_event_id: i64) -> IncomingProtocolMessage {
+    let request = temporal.api.update.v1.Request {
+        meta: .Some(temporal.api.update.v1.Meta {
+            update_id: update_id.clone(),
+            identity: "agent_id",
+        }),
+        input: .Some(temporal.api.update.v1.Input { name: "update_fn" }),
+    }
+    let message = temporal.api.protocol.v1.Message {
+        id: "update-${update_id}",
+        protocol_instance_id: update_id,
+        body: .Some(google.protobuf.Any {
+            type_url: UPDATE_REQUEST_TYPE_URL,
+            value: temporal.api.update.v1.Request.encode(request),
+        }),
+        sequencing_id: .Some(.EventId(after_event_id)),
+    }
+    let .Ok(im) = incoming_protocol_message_from_message(message) else { assert false }
+    im
+}
+
 /// Their `UpdateResponse { protocol_instance_id, response }.into()` — lang's answer to an update.
 fn ux_update_response_cmd(
     move instance_id: str,
@@ -659,6 +683,111 @@ test "ux_speculative_wft_with_command_event" {
                 assert false
             }
         }
+    }
+}
+
+/// Their `rejected_update_with_deferred_la_result` (their `managed_run.rs` unit test) — the
+/// L0-i deferral this lane unblocks: an update rejected while a local activity's result is
+/// deferred. The `DoUpdate` job and the `ResolveActivity` job share the activation, and the
+/// deferred LA resolution lands in the next activation.
+priv fn ux_deferred_la_update_case(before_task: bool) -> ()
+    needs { std.sys.Clock }
+    fails { WFMachinesError } {
+    let history = TestHistoryBuilder {}
+    let _ = TestHistoryBuilder.add_by_type(mut history, .WorkflowExecutionStarted)
+    TestHistoryBuilder.add_workflow_task_scheduled_and_started(mut history)
+    let live = rd_manager(history.clone())
+    let _ = ReplayManager.get_next_activation(mut live)?
+    let _ = ReplayManager.push_commands_and_iterate(
+        mut live,
+        [rd_schedule_la(1u32, "local", coresdk.workflow_commands.ActivityCancellationType.TryCancel, 10u64)],
+    )?
+    let _ = ReplayManager.drain_queued_local_activities(mut live)
+    ReplayManager.hold_local_resolutions_until_next_wft(mut live)
+    let resolution = LocalResolution.LocalActivity(LocalActivityResolution {
+        seq: 1u32,
+        result: LocalActivityExecutionResult.Completed(coresdk.activity_result.Success {
+            result: .Some(temporalio.common.to_json_payload("done")),
+        }),
+        runtime: std.time.nanos(0u64),
+        attempt: 1u32,
+        backoff: .None,
+        original_schedule_time: .None,
+    })
+    if before_task {
+        let _ = ReplayManager.notify_of_local_result(mut live, resolution)?
+    }
+    let _ = TestHistoryBuilder.add_workflow_task_completed(mut history)
+    TestHistoryBuilder.add_workflow_task_scheduled_and_started(mut history)
+    let info = TestHistoryBuilder.full_history_info(history)
+    let update = HistoryUpdate.new_from_events(
+        info.events.clone(),
+        info.previous_started_event_id,
+        info.workflow_task_started_event_id,
+    )
+    // Their `task.add_update_request("update", task.started_event_id - 1)`.
+    let msg = ux_update_request_message("update", info.workflow_task_started_event_id - 1i64)
+    let activation = ReplayManager.new_work_from_server(mut live, update, [msg], false)?
+    // "assert!(activation.jobs.iter().any(|job| … DoUpdate(update) if update.run_validator))".
+    let saw_update = false
+    let ji: u64 = 0
+    while ji < activation.jobs.len() {
+        if activation.jobs[ji].variant is .Some(.DoUpdate(du)) {
+            assert du.run_validator
+            saw_update = true
+        }
+        ji += 1
+    }
+    assert saw_update
+    let reject_cmd = rd_wf_command(.UpdateResponse(coresdk.workflow_commands.UpdateResponse {
+        protocol_instance_id: "update",
+        response: .Some(.Rejected(temporal.api.failure.v1.Failure {})),
+    }))
+    if before_task {
+        // The deferred resolution rode the task's activation: the `ResolveActivity` job is there.
+        let saw_resolve = false
+        let ri: u64 = 0
+        while ri < activation.jobs.len() {
+            if activation.jobs[ri].variant is .Some(.ResolveActivity(res)) {
+                assert res.is_local
+                saw_resolve = true
+            }
+            ri += 1
+        }
+        assert saw_resolve
+        let _ = ReplayManager.push_commands_and_iterate(mut live, [reject_cmd])?
+    } else {
+        // The resolution was deferred until after the task: the activation carries only the
+        // update job.
+        assert activation.jobs.len() == 1u64
+        let resolution2 = LocalResolution.LocalActivity(LocalActivityResolution {
+            seq: 1u32,
+            result: LocalActivityExecutionResult.Completed(coresdk.activity_result.Success {
+                result: .Some(temporalio.common.to_json_payload("done")),
+            }),
+            runtime: std.time.nanos(0u64),
+            attempt: 1u32,
+            backoff: .None,
+            original_schedule_time: .None,
+        })
+        let _ = ReplayManager.notify_of_local_result(mut live, resolution2)?
+        let _ = ReplayManager.push_commands_and_iterate(mut live, [reject_cmd])?
+        let activation2 = ReplayManager.get_next_activation(mut live)?
+        assert activation2.jobs.len() == 1u64
+        if activation2.jobs[0].variant is .Some(.ResolveActivity(_)) { () } else { assert false }
+    }
+    let _ = ReplayManager.push_commands_and_iterate(
+        mut live,
+        [rd_wf_command(.CompleteWorkflowExecution(coresdk.workflow_commands.CompleteWorkflowExecution {}))],
+    )?
+}
+
+test "ux_rejected_update_with_deferred_la_result" {
+    // Their `rejected_update_with_deferred_la_result` — the two `rstest` cases
+    // (`before_task` ∈ {false, true}).
+    provide { std.sys.Clock.Fixed } {
+        ux_deferred_la_update_case(false)?
+        ux_deferred_la_update_case(true)?
     }
 }
 
