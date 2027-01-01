@@ -1339,3 +1339,43 @@ Divergences:
   (`is_message_too_large`): the production path copies the marker from `CallFailure` (the retry
   layer's short-circuit), the test path synthesizes it, so the too-large port can script the
   first attempt's `ResourceExhausted`.
+
+## Phase-2 step 5, M5b-2b M3 — the paging carry-over test (2027-01-01, `packages/core`)
+
+Shipped in M3: `TestHistoryBuilder.add_wfe_started_with_wft_timeout` + the port of
+`core_tests/local_activity_workflow_task.rs::failed_tasks_from_every_history_page_are_named` —
+the sole coverage of `failed_wft_started_ids` across history pages. `blood check` clean,
+`blood lint` 129 (baseline, 0 new), **355 workspace tests pass** (up from 354), with the 17
+gated skips. Branch: `phase2-step5-update-queries`.
+
+| file | their source |
+|---|---|
+| `history_builder.blood` | `add_wfe_started_with_wft_timeout` — the WES with a `workflow_task_timeout` |
+| `worker_tests.blood` | the test port + the first worker-level use of paged `GetWorkflowExecutionHistory` replies |
+
+Parity oracle — their test by name:
+
+| their test | the port | status |
+|---|---|---|
+| `local_activity_workflow_task.rs::failed_tasks_from_every_history_page_are_named` | `worker_tests.blood::failed_tasks_from_every_history_page_are_named` | matched |
+
+The ported assertions: the LA task's dispatching-task info names `(started_event_id,
+previous_started_event_id) == (21, 11)`, `failed_tasks == [8, 16]` (the failed task's started id
+and the timed-out-after-starting task's; the task that timed out before starting adds no id), and
+`previous_started_time == event 11's time`. The three-activation replay flow (init → StartTimer;
+replaying FireTimer → StartTimer; live FireTimer → ScheduleLocalActivity) mirrors theirs.
+
+Divergences:
+
+- 2027-01-01 — **The paging is driven by the harness's inline fetches**: their mock client's two
+  `expect_get_workflow_execution_history().times(1)` replies are scripted `GetWorkflowExecutionHistory`
+  steps — the second page is fetched during `from_poll`'s extraction, the last page inline during
+  the second activation's completion (`extract_next_page` → `wm_add_history_page`, the
+  `feed_history_from_new_page` leg). Their poll response carries the first page truncated to 6
+  events with `next_page_token = [1]`; the second truncates at the second timer's started id with
+  token `[2]`; the last is the full history.
+- 2027-01-01 — **Their `max_cached_workflows = 1` config is dropped** — the harness has no cache
+  eviction (the same drop the stamp test's port carries; CLONE-MAP's harness-eviction deferral).
+- 2027-01-01 — **Their `finish`'s `complete_execution` + `drain_pollers_and_shutdown` become the
+  stamp test's completion sequence** (complete the LA → poll the resolution activation →
+  CompleteWorkflow → `Worker.shutdown`) — the harness's Worker has no drain-and-shutdown helper.
