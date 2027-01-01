@@ -759,3 +759,102 @@ test "wev_tasks_from_completion_are_delivered" {
         }
     }
 }
+
+// ---------------------------------------------------------------------------------------------
+// Leg 8: their `history_byte_size_and_can_suggestion_in_activation` (workflow_tasks.rs)
+// ---------------------------------------------------------------------------------------------
+
+/// Their `history_byte_size_and_can_suggestion_in_activation`'s history: the workflow starts, a
+/// workflow task runs, the workflow is signaled, another workflow task runs, and the workflow
+/// completes. The *second* workflow-task-started event carries the server's
+/// continue-as-new suggestion (their `modify_event(7, …)`).
+pub fn wev_suggestion_history() -> TestHistoryBuilder {
+    let t = TestHistoryBuilder {}
+    let t2 = t
+    let _ = TestHistoryBuilder.add_by_type(mut t2, .WorkflowExecutionStarted)
+    let _ = TestHistoryBuilder.add_full_wf_task(mut t2)
+    let _ = TestHistoryBuilder.add_we_signaled(mut t2, "sig", [])
+    let _ = TestHistoryBuilder.add_full_wf_task(mut t2)
+    let _ = TestHistoryBuilder.add_workflow_execution_completed(mut t2)
+    // Their `t.modify_event(7, |he| …)`: the second workflow-task-started event (event id 7)
+    // carries the server's suggestion.
+    let events: std.Vec<temporal.api.history.v1.HistoryEvent> = []
+    let i: u64 = 0
+    while i < t2.events.len() {
+        let ev = t2.events.get_cloned(i)
+        let ev = match ev {
+            .Some(e) => e,
+            .None => {
+                i += 1u64
+                continue
+            },
+        }
+        if ev.event_type is .WorkflowTaskStarted && ev.event_id == 7i64 {
+            let attrs = temporal.api.history.v1.WorkflowTaskStartedEventAttributes {}
+            match ev.attributes {
+                .Some(.WorkflowTaskStartedEventAttributes(a)) => attrs = a,
+                _ => (),
+            }
+            attrs.suggest_continue_as_new = true
+            attrs.suggest_continue_as_new_reasons = [
+                .HistorySizeTooLarge,
+                .TooManyHistoryEvents,
+                .TooManyUpdates,
+                .Unknown(4),
+            ]
+            events.push(temporal.api.history.v1.HistoryEvent {
+                event_id: ev.event_id,
+                event_type: ev.event_type,
+                event_time: ev.event_time,
+                attributes: .Some(.WorkflowTaskStartedEventAttributes(move attrs)),
+            })
+        } else {
+            events.push(ev)
+        }
+        i += 1
+    }
+    t2.events = events
+    t2
+}
+
+test "wev_history_byte_size_and_can_suggestion_in_activation" {
+    // Their `history_byte_size_and_can_suggestion_in_activation`: the activation carries the
+    // history's size in bytes and the server's continue-as-new suggestion.
+    provide { std.tasks.PoolTasks, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let holder = single_hist_mock_sg(
+            "fake_wf_id",
+            wev_suggestion_history(),
+            [.ToTaskNum { n: 1u64 }, .OneTask { n: 2u64 }],
+            true,
+        )
+        let holder = wev_set_cache(move holder, 1u64)
+        defer MocksHolder.release(move holder)
+        provide {
+            Shutdown.Source(new_shutdown_state(), new_shutdown_wake()),
+            SlotDealer.Fixed(holder.counters.share()),
+            PollerCountObserver.None,
+            WorkflowTaskPollSource.MockPoll(holder.poll.share()),
+            WorkflowTaskPollBuffer.Permitted,
+            Workflows.Stub(holder.workflows.share(), WorkerClient.duplicate(holder.client), NamespaceCapabilities {}),
+            ActivityTaskPollSource.Manual(std.sync.Shared.new_mutex(ManualPoller { steps: [.Dead {}] })),
+            ActivityTaskPollBuffer.Permitted,
+            ActivityTaskManager.Live(new_activity_task_manager_state(), new_activity_task_poller(), WorkerClient.duplicate(holder.client)),
+            temporalio.client.GrpcCaller.Scripted(holder.script.share()),
+        } {
+            let activation = Worker.poll_workflow_activation(holder.worker)?
+            // "Test builder always does num events * 10" — the builder's history-size stand-in.
+            assert activation.history_size_bytes == 30u64
+            assert !activation.continue_as_new_suggested
+            Worker.complete_workflow_activation(holder.worker, wt_completion_with(activation.run_id.clone(), []))?
+            MocksHolder.sync(holder)
+            let activation = Worker.poll_workflow_activation(holder.worker)?
+            assert activation.history_size_bytes == 70u64
+            assert activation.continue_as_new_suggested
+            assert activation.suggest_continue_as_new_reasons.len() == 4u64
+            assert activation.suggest_continue_as_new_reasons[0] is .HistorySizeTooLarge
+            assert activation.suggest_continue_as_new_reasons[1] is .TooManyHistoryEvents
+            assert activation.suggest_continue_as_new_reasons[2] is .TooManyUpdates
+            assert activation.suggest_continue_as_new_reasons[3] is .Unknown(4)
+        }
+    }
+}
