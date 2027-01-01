@@ -110,10 +110,15 @@ pub fn ActivityOptions.schedule_to_close_timeout(d: std.time.Duration) -> Activi
 /// The handle a workflow function receives (their `WorkflowContext`, non-generic subset).
 ///
 /// Their context is generic over the workflow type and exposes timers, signals, child workflows,
-/// patches and queries. This slice can `execute_activity` and read the run's identity. The
-/// command log and the replay cursor are fields, not a service: a stored workflow function cannot
-/// declare `needs`, and a `Result` return (rather than `fails`) is what a stored `fn(...)` can
-/// carry.
+/// patches and queries. This slice can `execute_activity`, wait on `timer`s, read the run's
+/// identity and the workflow-time clock. The command log and the replay cursor are fields, not a
+/// service: a stored workflow function cannot declare `needs`, and a `Result` return (rather than
+/// `fails`) is what a stored `fn(...)` can carry.
+///
+/// M6 Lane 8: the deterministic-context fields (`next_timer_seq`, `randomness_seed`, `timestamp`,
+/// `random`, `fired_timers`) are the `WorkflowContext` slice of their `BaseWorkflowContext` /
+/// `WfCtxProtectedDat` — the workflow-time clock, the randomness seed and the timer sequence
+/// counter.
 pub struct WorkflowContext {
     /// Workflow type name from `InitializeWorkflow`.
     pub workflow_type: str,
@@ -125,8 +130,27 @@ pub struct WorkflowContext {
     pub task_queue: str,
     /// Their activation `is_replaying` flag, passed through unchanged.
     pub is_replaying: bool,
-    /// Next command sequence. Starts at 1 on every re-execution, so replay assigns the same ids.
-    pub next_seq: u32 = 1u32,
+    /// Next activity command sequence (their `WfCtxProtectedDat.next_activity_sequence_number`).
+    /// Starts at 1 on every re-execution, so replay assigns the same ids. Independent of the
+    /// timer counter below — both start at 1, as their two `RefCell` counters do.
+    pub next_activity_seq: u32 = 1u32,
+    /// Next timer command sequence (their `WfCtxProtectedDat.next_timer_sequence_number`).
+    /// Starts at 1 on every re-execution.
+    pub next_timer_seq: u32 = 1u32,
+    /// The run's randomness seed (their `WorkflowRandomState.randomness_seed`), from
+    /// `InitializeWorkflow.randomness_seed` and updated by `UpdateRandomSeed` jobs. Seeds the
+    /// deterministic `random` stream below.
+    pub randomness_seed: u64 = 0u64,
+    /// The activation's `timestamp` — the workflow-time clock their `workflow_time()` reads, set
+    /// by the workflow task started events. `.None` before the first WFT start.
+    pub timestamp: std.Option<google.protobuf.Timestamp> = .None,
+    /// The deterministic random stream (their `WorkflowRandomState::random`), seeded from
+    /// `randomness_seed`. A replay-from-the-start workflow function restarts it on every
+    /// re-execution, which is replay-deterministic: the whole call sequence replays from the top.
+    pub random: std.rand.Rng = std.rand.seeded(0u64),
+    /// Timer sequences this run has already seen fire, copied in by the runner before the call —
+    /// the timer counterpart of `resolved`. A `FireTimer` job pushes the sequence here.
+    pub fired_timers: std.Vec<u32> = [],
     /// Resolutions this run has already seen, copied in by the runner before the call.
     pub resolved: std.Vec<ResolvedActivity> = [],
     /// Commands recorded by this execution. The runner reads them after the function returns.
@@ -144,8 +168,8 @@ pub fn WorkflowContext.execute_activity<In: std.Json, Out: std.Json>(
     input: In,
     move options: ActivityOptions,
 ) -> std.Result<Out, WorkflowYield> {
-    let seq: u32 = ctx.next_seq
-    ctx.next_seq = ctx.next_seq + 1u32
+    let seq: u32 = ctx.next_activity_seq
+    ctx.next_activity_seq = ctx.next_activity_seq + 1u32
     let found: std.Option<ResolvedActivity> = take_resolved(mut ctx, seq)
     if found is .Some(resolved) {
         return resolved_to_value<Out>(move resolved)
@@ -187,6 +211,79 @@ pub fn WorkflowContext.execute_activity<In: std.Json, Out: std.Json>(
         })),
     })
     .Err(.Pending)
+}
+
+/// The result of awaiting a timer (their `TimerResult`, `crates/workflow/src/runtime/model.rs`).
+///
+/// `Cancelled` is unreachable in this slice — timer cancellation (`TimerOptions.cancellation_token`
+/// and the `CancelTimer` command) is deferred with the cancellation slice.
+@derive(Copy, std.Eq, std.Show)
+pub enum TimerResult {
+    /// The timer was cancelled.
+    Cancelled,
+    /// The timer elapsed and fired.
+    Fired,
+}
+
+/// Wait for a timer (their `WorkflowContext::timer` + `TimerOptions` via `From<Duration>`).
+///
+/// On the first execution the `StartTimer` command is recorded on `ctx` (their
+/// `TimerOptions::into_command`) and this returns `WorkflowYield.Pending`; the core's timer
+/// machine records the timer and, when the server fires it, the next activation's `FireTimer`
+/// job resolves it. On replay, a timer sequence that already fired returns `TimerResult.Fired`
+/// without a command — the replay-from-the-start equivalent of their unblocked future.
+///
+/// Their `timer<T: Into<TimerOptions>>` takes options (a cancellation token, a summary); the
+/// `Duration` spelling — the one every oracle leg uses — is this slice's surface.
+pub fn WorkflowContext.timer(
+    mut ctx: WorkflowContext,
+    move duration: std.time.Duration,
+) -> std.Result<TimerResult, WorkflowYield> {
+    let seq: u32 = ctx.next_timer_seq
+    ctx.next_timer_seq = ctx.next_timer_seq + 1u32
+    let fired: bool = contains_fired_timer(ctx, seq)
+    if fired {
+        return .Ok(.Fired)
+    }
+    ctx.commands.push(coresdk.workflow_commands.WorkflowCommand {
+        variant: .Some(.StartTimer(coresdk.workflow_commands.StartTimer {
+            seq: seq,
+            start_to_fire_timeout: .Some(temporalio.common.duration_to_proto_duration(duration)),
+        })),
+    })
+    .Err(.Pending)
+}
+
+/// The current time according to the workflow (their `WorkflowContext::workflow_time`) — the
+/// activation's `timestamp`, which the workflow task started events set. NOT wall-clock time: it
+/// is the deterministic workflow clock, and it is `.None` before the first WFT start.
+pub fn WorkflowContext.workflow_time(ctx: WorkflowContext) -> std.Option<std.time.Timestamp> {
+    match ctx.timestamp {
+        .Some(ts) => temporalio.common.proto_ts_to_system_time(ts),
+        .None => .None,
+    }
+}
+
+/// The next value from the workflow's deterministic random stream (their
+/// `WorkflowContext::random`). Their `random<T>` is generic over a sealed `WorkflowRandomValue`
+/// trait (u8..u128, f32, f64); this slice reduces it to `u64` draws from `std.rand` — the stream
+/// algorithm differs (theirs is PCG), but the seed is the run's `randomness_seed`, so replays
+/// draw the same values.
+pub fn WorkflowContext.random(mut ctx: WorkflowContext) -> u64 {
+    ctx.random.next()
+}
+
+/// Whether this run has already seen the timer's `FireTimer` job (their unblocker lookup — the
+/// timer counterpart of `take_resolved`).
+fn contains_fired_timer(ctx: WorkflowContext, seq: u32) -> bool {
+    let i: u64 = 0
+    while i < ctx.fired_timers.len() {
+        if ctx.fired_timers[i] == seq {
+            return true
+        }
+        i += 1
+    }
+    false
 }
 
 /// One registered workflow (their `RegisteredWorkflow`, with a function pointer instead of an
@@ -330,6 +427,12 @@ pub struct WorkflowRunState {
     pub arguments: std.Vec<StoredPayload> = [],
     /// Activity resolutions seen so far, in arrival order.
     pub resolved: std.Vec<ResolvedActivity> = [],
+    /// Timer sequences that have fired (`FireTimer` jobs), in arrival order — the timer
+    /// counterpart of `resolved`. M6 Lane 8.
+    pub fired_timers: std.Vec<u32> = [],
+    /// The run's randomness seed, from `InitializeWorkflow.randomness_seed` and updated by
+    /// `UpdateRandomSeed` jobs. M6 Lane 8.
+    pub randomness_seed: u64 = 0u64,
     /// True once `InitializeWorkflow` has been applied.
     pub seen_init: bool = false,
 }
@@ -355,6 +458,13 @@ pub struct DriveOutcome {
 }
 
 /// Drive one activation (their `WorkflowExecutor` driving one activation into the workflow).
+///
+/// The dispatch (their `translate_activation` + `WorkflowInstance::activate`): every job is
+/// applied to the run state FIRST (`apply_jobs`), then the workflow function re-executes from
+/// the top against that state. Their proto's job-ordering guarantee (init → patches →
+/// random-seed → signals/updates → others → LA resolutions → queries → evictions) is core's to
+/// make; the lang side only needs the apply-then-drive split the proto's comment describes.
+/// M6 Lane 8.
 pub fn drive_activation_for(
     defs: WorkflowDefinitions,
     move state: WorkflowRunState,
@@ -363,6 +473,9 @@ pub fn drive_activation_for(
 ) -> DriveOutcome {
     let run_id: str = activation.run_id.clone()
     let replaying: bool = activation.is_replaying
+    // Their `workflow_time()` reads the activation timestamp; the activation is consumed by
+    // `apply_jobs`, so the clock rides into the context before the jobs are applied. M6 Lane 8.
+    let timestamp: std.Option<google.protobuf.Timestamp> = activation.timestamp.clone()
     let applied = apply_jobs(move state, move activation)
     if !applied.seen_init {
         return DriveOutcome { state: applied, missing_init: true }
@@ -379,7 +492,12 @@ pub fn drive_activation_for(
         run_id: run_id,
         task_queue: task_queue,
         is_replaying: replaying,
-        next_seq: 1u32,
+        next_activity_seq: 1u32,
+        next_timer_seq: 1u32,
+        randomness_seed: applied.randomness_seed,
+        timestamp: timestamp,
+        random: std.rand.seeded(applied.randomness_seed),
+        fired_timers: applied.fired_timers.clone(),
         resolved: copy_resolved(applied.resolved),
         commands: [],
     }
@@ -441,10 +559,25 @@ fn apply_jobs(
             for p in init.arguments {
                 state.arguments.push(store_payload(p))
             }
+            // The randomness seed rides the init job (their `start_workflow_from_attribs` →
+            // `WorkflowRandomState::new`). M6 Lane 8.
+            state.randomness_seed = init.randomness_seed
             state.seen_init = true
         } else if activation.jobs[i].variant is .Some(.ResolveActivity(ra)) {
             state.resolved.push(resolution_from_job(ra))
+        } else if activation.jobs[i].variant is .Some(.FireTimer(ft)) {
+            // The timer fired: unblock the workflow's wait on that timer sequence (their
+            // `UnblockEvent::Timer(seq, TimerResult::Fired)`). M6 Lane 8.
+            state.fired_timers.push(ft.seq)
+        } else if activation.jobs[i].variant is .Some(.UpdateRandomSeed(seed)) {
+            // The run was reset (or continued-as-new): reseed the deterministic random stream
+            // (their `WorkflowRandomState::reseed`). M6 Lane 8.
+            state.randomness_seed = seed.randomness_seed
         }
+        // Deferred job kinds (their `ActivationJobContext` arms with no lang handler yet):
+        // SignalWorkflow, QueryWorkflow, DoUpdate, CancelWorkflow, NotifyHasPatch and the
+        // child-workflow / external / nexus resolves. They arrive in the activation and are
+        // skipped — the handlers they dispatch to land with the signals/queries/updates slice.
         i += 1
     }
     state
