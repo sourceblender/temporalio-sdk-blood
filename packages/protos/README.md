@@ -13,8 +13,8 @@ WorkflowService closure, the Phase-2 `coresdk` closure (core↔lang messages) an
 | `protos/` | 103 `.proto` files from `sdk-rust/crates/protos/protos`, **byte-identical** (six trees: `api_upstream`, `api_cloud_upstream`, `local`, `testsrv_upstream`, `grpc`, `google`, `protoc-gen-openapiv2`), plus the two upstream `LICENSE`/`README.md` files |
 | `patches/` | 3 shadowed annotation schemas + 1 added `field_mask.proto` — see [patches/README.md](patches/README.md) |
 | `tools/generate.sh` | stages a merged `--proto-path` root, overlays `patches/`, runs `bproto` into a work root, applies the namespace rewrite, installs/diffs `gen/` |
-| `tools/closure.txt` | the 66 schemas `bproto` is asked to emit (WorkflowService closure + `coresdk` + `grpc.health.v1`). **One relative path per line, no comments** — it is passed to `bproto` verbatim |
-| `gen/` | **generated, DO NOT EDIT** — 66 `.pb.blood` + 2 `.grpc.blood` + `bproto.manifest` |
+| `tools/closure.txt` | the 68 schemas `bproto` is asked to emit (WorkflowService closure + `coresdk` + `grpc.health.v1` + `google.rpc.Status` + `temporal.api.errordetails.v1`). **One relative path per line, no comments** — it is passed to `bproto` verbatim |
+| `gen/` | **generated, DO NOT EDIT** — 68 `.pb.blood` + 2 `.grpc.blood` + `bproto.manifest` |
 | `protos.blood` | hand-written glue for this package. Phase 1 WKT bridges, `TaskToken`, and payload-key constants currently live in `temporalio.common`; proto-JSON, oneof constructors, and `sdk_helpers` are still to land here |
 | `protos_tests.blood` | smoke tests over the generated types |
 
@@ -49,11 +49,13 @@ Two things changed in the script versus the first pipeline, both forced by Blood
 
 ## What is generated
 
-* Closure: 66 schemas = 57 (the WorkflowService closure: 58 vendored minus
+* Closure: 68 schemas = 57 (the WorkflowService closure: 58 vendored minus
   `google/protobuf/descriptor.proto` and `google/api/http.proto`, which are unreachable once the
   `extend` blocks are shadowed, plus the added `google/protobuf/field_mask.proto`) **+ 8 `coresdk`
-  schemas + `grpc/health/v1/health.proto`**.
-* **98,416 LOC**: 79,344 `.pb.blood` + 19,072 `.grpc.blood`, 5.0 MB, 68 manifest rows.
+  schemas + `grpc/health/v1/health.proto` + `google/rpc/status.proto` +
+  `temporal/api/errordetails/v1/message.proto`** (both were already vendored; added to the closure
+  2027-01-01).
+* **99,449 LOC**: 80,377 `.pb.blood` + 19,072 `.grpc.blood`, 70 manifest rows.
 * 1,107 `pub struct` / 154 `pub enum` / 1,228 distinct type names / 40 namespaces / 5,158 `pub fn`.
 * `WorkflowService`: 123 RPCs → `WORKFLOW_SERVICE_METHODS: [proto.MethodDesc; 123]`,
   495 `WorkflowServiceClient.*` functions (`<m>`, `<m>_with`, `<m>_reply`, `<m>_reply_with`,
