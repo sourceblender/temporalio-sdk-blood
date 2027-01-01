@@ -3842,6 +3842,45 @@ deterministic (each leg was run 5+ times live):
 - 2027-01-01 — **The child's history is fetched by the raw `GetWorkflowExecutionHistory` RPC**,
   not by `WorkflowHandle.fetch_history_for_run` — the parent's handle carries the PARENT's
   workflow id, so the handle-level fetch would look up the wrong run.
+
+### The live legs WAIT FOR THE OBSERVABLE (2027-01-01, `feat/m3-hard-harvest`)
+
+The external-signal and external-cancel legs failed at the MERGE GATE three times since PR #57
+(`a37658e`) — the `assert false` sites at `live_feature_matrix_tests.blood:524` (the signal leg)
+and `:964` (the cancel leg): the leg asserted that a SPECIFIC poll carried a SPECIFIC job at
+job index 0, and the dev server's task ordering does not promise that.
+
+**The root cause** is ordering 2 above ("the parent's next workflow task can be scheduled by the
+CHILD's completion instead of the parent's own"): the activation carrying the parent's
+`SignalWorkflow("go")` job can arrive at ANY poll — after another activation that carries
+something else — and the resolution job (`ResolveSignalExternalWorkflow` /
+`ResolveRequestCancelExternalWorkflow`) can land in a DIFFERENT activation than the one that
+carried the command.
+
+**The fix** (the repo's "no sleeps" convention — `std.time.sleep` trips the `sleep_in_test`
+lint, so the legs loop on the observable, never on a clock):
+
+- New file `packages/core/live_job_helpers.blood`: the job-scanning helpers
+  (`live_find_signal_job`, `live_find_cancel_job`, `live_find_initialize_job`,
+  `live_find_child_start_job`, `live_find_child_resolve_job`,
+  `live_find_signal_resolve_job`, `live_find_cancel_resolve_job`,
+  `live_find_fire_timer_job`) + `live_job_summary` (the diagnostic a failed leg prints — the
+  activation's job names) + `LIVE_JOB_POLL_BUDGET` (the poll budget that turns a hang into a
+  legible assertion failure; each poll is already paced by the server's long poll).
+- Every live leg now SCANS the activation's jobs for the one it is waiting for. An activation
+  that carries neither is completed with ZERO commands (the parent awaits its child anyway) and
+  the loop continues.
+- The resolution jobs are recorded WHEREVER they appear — including in the SAME activation that
+  carries the child's result (the closing one) — so the leg does not depend on which task
+  carried them. (Before the fix, the `signal_resolved` / `cancel_resolved` flags were set only
+  in the "intermediate task" branch, so a resolution that landed in the closing activation was
+  lost — a latent bug the scan exposed.)
+- The timer-chain leg got the same treatment (`FireTimer` for a SPECIFIC timer sequence).
+
+**Proof:** six CONSECUTIVE full `TEMPORAL_LIVE=1 blood test packages/core` runs, 487 passed /
+0 failed each (against `temporal server start-dev` 1.33.0 on 127.0.0.1:7233). Offline stays at
+858 green; `blood lint` stays at the 3-finding baseline (0 new).
+
 ## Poll rate limiter — `PollRateLimiter` (2027-01-01, `packages/core`, branch `feat/rate-limiter`)
 
 Un-deferred from L0-d / Lane 4 / L0-g. Their `PollRateLimiter` in `pollers/poll_buffer.rs` is the

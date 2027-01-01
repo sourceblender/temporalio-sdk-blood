@@ -172,31 +172,45 @@ test "live: child workflow — a parent starts a child, the child completes, the
                     // parent's WFT #2 carries `ResolveChildWorkflowExecutionStart` (the child's
                     // run id — the machine's `Start` command); the child's WFT #1 is its own
                     // `InitializeWorkflow`.
+                    //
+                    // The loop WAITS FOR THE OBSERVABLE: it scans each activation for the job it
+                    // is waiting for instead of asserting a job at a fixed poll index. An
+                    // activation that carries neither is completed with zero commands and the
+                    // loop continues — the server's task ordering is not deterministic (the
+                    // CLONE-MAP's "three dev-server orderings"), so the leg must not assume
+                    // WHICH poll carries which job.
                     let parent_started = false
                     let child_done = false
                     let parent_done = false
+                    let child_polls: u64 = 0
                     while !(parent_done) {
+                        child_polls += 1
+                        if child_polls > LIVE_JOB_POLL_BUDGET {
+                            assert false
+                        }
                         let act2 = Worker.poll_workflow_activation(worker)?
                         if act2.run_id == parent_run_id {
                             if parent_started {
-                                // The parent's WFT #3: the child's completion resolves lang.
-                                assert act2.jobs.len() == 1u64
-                                if act2.jobs[0].variant is .Some(.ResolveChildWorkflowExecution(rce)) {
-                                    assert rce.seq == 1u32
-                                    if rce.result is .Some(res) {
-                                        if res.status is .Some(.Completed(success)) {
-                                            if success.result is .Some(p) {
-                                                let child_out: str = temporalio.common.from_json_payload<str>(p)?
-                                                assert child_out == "child done"
-                                                let _ = dbg("child-wf: the parent's WFT #3 delivered ResolveChildWorkflowExecution(Completed \"child done\")")
+                                // The parent's closing workflow task: the child's completion
+                                // resolves lang.
+                                if live_find_child_resolve_job(act2) is .Some(ji) {
+                                    if act2.jobs[ji].variant is .Some(.ResolveChildWorkflowExecution(rce)) {
+                                        assert rce.seq == 1u32
+                                        if rce.result is .Some(res) {
+                                            if res.status is .Some(.Completed(success)) {
+                                                if success.result is .Some(p) {
+                                                    let child_out: str = temporalio.common.from_json_payload<str>(p)?
+                                                    assert child_out == "child done"
+                                                    let _ = dbg("child-wf: the parent's workflow task delivered ResolveChildWorkflowExecution(Completed \"child done\")")
+                                                } else {
+                                                    assert false
+                                                }
                                             } else {
                                                 assert false
                                             }
                                         } else {
                                             assert false
                                         }
-                                    } else {
-                                        assert false
                                     }
                                     Worker.complete_workflow_activation(
                                         worker,
@@ -204,18 +218,25 @@ test "live: child workflow — a parent starts a child, the child completes, the
                                     )?
                                     parent_done = true
                                 } else {
-                                    assert false
+                                    // The parent's intermediate workflow task — the parent awaits
+                                    // the child's result, so zero commands.
+                                    let _ = dbg("child-wf: the parent's intermediate workflow task carried [${live_job_summary(act2)}]; the parent waits")
+                                    Worker.complete_workflow_activation(
+                                        worker,
+                                        live_wf_completion(parent_run_id.clone(), []),
+                                    )?
                                 }
                             } else {
-                                // The parent's WFT #2: the child's start resolved.
-                                assert act2.jobs.len() == 1u64
-                                if act2.jobs[0].variant is .Some(.ResolveChildWorkflowExecutionStart(rcs)) {
-                                    if rcs.status is .Some(.Succeeded(success)) {
-                                        assert success.run_id != ""
-                                        child_run_id = success.run_id.clone()
-                                        let _ = dbg("child-wf: the parent's WFT #2 delivered ResolveChildWorkflowExecutionStart(run_id=${success.run_id})")
-                                    } else {
-                                        assert false
+                                // The parent's workflow task: the child's start resolved.
+                                if live_find_child_start_job(act2) is .Some(ji) {
+                                    if act2.jobs[ji].variant is .Some(.ResolveChildWorkflowExecutionStart(rcs)) {
+                                        if rcs.status is .Some(.Succeeded(success)) {
+                                            assert success.run_id != ""
+                                            child_run_id = success.run_id.clone()
+                                            let _ = dbg("child-wf: the parent's workflow task delivered ResolveChildWorkflowExecutionStart(run_id=${success.run_id})")
+                                        } else {
+                                            assert false
+                                        }
                                     }
                                     // The parent waits for the child's result — zero commands.
                                     Worker.complete_workflow_activation(
@@ -224,23 +245,34 @@ test "live: child workflow — a parent starts a child, the child completes, the
                                     )?
                                     parent_started = true
                                 } else {
-                                    assert false
+                                    let _ = dbg("child-wf: the parent's workflow task carried [${live_job_summary(act2)}]; the parent waits")
+                                    Worker.complete_workflow_activation(
+                                        worker,
+                                        live_wf_completion(parent_run_id.clone(), []),
+                                    )?
                                 }
                             }
                         } else {
                             // The child's WFT #1 → `InitializeWorkflow`; lang completes the child.
-                            assert act2.jobs.len() == 1u64
-                            if act2.jobs[0].variant is .Some(.InitializeWorkflow(job)) {
-                                assert job.workflow_type == "ChildLive"
-                                let _ = dbg("child-wf: the child's WFT #1 delivered InitializeWorkflow; completing the child")
+                            if live_find_initialize_job(act2, "ChildLive") is .Some(ji) {
+                                if act2.jobs[ji].variant is .Some(.InitializeWorkflow(job)) {
+                                    assert job.workflow_type == "ChildLive"
+                                    let _ = dbg("child-wf: the child's workflow task delivered InitializeWorkflow; completing the child")
+                                } else {
+                                    assert false
+                                }
+                                Worker.complete_workflow_activation(
+                                    worker,
+                                    live_wf_completion(act2.run_id.clone(), [live_complete_cmd("child done")]),
+                                )?
+                                child_done = true
                             } else {
-                                assert false
+                                let _ = dbg("child-wf: the child's workflow task carried [${live_job_summary(act2)}]; the child waits")
+                                Worker.complete_workflow_activation(
+                                    worker,
+                                    live_wf_completion(act2.run_id.clone(), []),
+                                )?
                             }
-                            Worker.complete_workflow_activation(
-                                worker,
-                                live_wf_completion(act2.run_id.clone(), [live_complete_cmd("child done")]),
-                            )?
-                            child_done = true
                         }
                     }
                     assert parent_started
@@ -451,19 +483,33 @@ test "live: external signal to a child — the parent signals its child, the chi
                     // completes with ZERO commands, and the external signal is issued on the
                     // parent's NEXT workflow task — one the test triggers with a client signal
                     // after the child is ready.
+                    //
+                    // The loop WAITS FOR THE OBSERVABLE: it scans each activation for the job it
+                    // is waiting for (`ResolveChildWorkflowExecutionStart` on the parent,
+                    // `InitializeWorkflow` on the child) instead of asserting a job at a fixed
+                    // poll index. An activation that carries neither is completed with zero
+                    // commands and the loop continues — the server's task ordering is not
+                    // deterministic (the CLONE-MAP's "three dev-server orderings"), so the leg
+                    // must not assume WHICH poll carries which job.
                     let child_ready = false
                     let parent_started = false
+                    let phase_a_polls: u64 = 0
                     while !(child_ready && parent_started) {
+                        phase_a_polls += 1
+                        if phase_a_polls > LIVE_JOB_POLL_BUDGET {
+                            assert false
+                        }
                         let act2 = Worker.poll_workflow_activation(worker)?
                         if act2.run_id == parent_run_id {
-                            assert act2.jobs.len() == 1u64
-                            if act2.jobs[0].variant is .Some(.ResolveChildWorkflowExecutionStart(rcs)) {
-                                if rcs.status is .Some(.Succeeded(success)) {
-                                    assert success.run_id != ""
-                                    child_run_id = success.run_id.clone()
-                                    let _ = dbg("child-signal: parent WFT #2 delivered ResolveChildWorkflowExecutionStart(run_id=${success.run_id}); the parent waits")
-                                } else {
-                                    assert false
+                            if live_find_child_start_job(act2) is .Some(ji) {
+                                if act2.jobs[ji].variant is .Some(.ResolveChildWorkflowExecutionStart(rcs)) {
+                                    if rcs.status is .Some(.Succeeded(success)) {
+                                        assert success.run_id != ""
+                                        child_run_id = success.run_id.clone()
+                                        let _ = dbg("child-signal: the parent's workflow task delivered ResolveChildWorkflowExecutionStart(run_id=${success.run_id}); the parent waits")
+                                    } else {
+                                        assert false
+                                    }
                                 }
                                 Worker.complete_workflow_activation(
                                     worker,
@@ -471,23 +517,37 @@ test "live: external signal to a child — the parent signals its child, the chi
                                 )?
                                 parent_started = true
                             } else {
-                                assert false
+                                // The parent's workflow task carries neither the child's start
+                                // resolution nor anything the leg acts on: the parent awaits the
+                                // child, so zero commands.
+                                let _ = dbg("child-signal: the parent's workflow task carried [${live_job_summary(act2)}]; the parent waits")
+                                Worker.complete_workflow_activation(
+                                    worker,
+                                    live_wf_completion(parent_run_id.clone(), []),
+                                )?
                             }
                         } else {
                             // The child's WFT #1 → `InitializeWorkflow`; the child WAITS (zero
                             // commands), so it stays open for the signal.
-                            assert act2.jobs.len() == 1u64
-                            if act2.jobs[0].variant is .Some(.InitializeWorkflow(job)) {
-                                assert job.workflow_type == "ChildSignalLive"
-                                let _ = dbg("child-signal: the child's WFT #1 delivered InitializeWorkflow; the child waits")
+                            if live_find_initialize_job(act2, "ChildSignalLive") is .Some(ji) {
+                                if act2.jobs[ji].variant is .Some(.InitializeWorkflow(job)) {
+                                    assert job.workflow_type == "ChildSignalLive"
+                                    let _ = dbg("child-signal: the child's workflow task delivered InitializeWorkflow; the child waits")
+                                } else {
+                                    assert false
+                                }
+                                Worker.complete_workflow_activation(
+                                    worker,
+                                    live_wf_completion(act2.run_id.clone(), []),
+                                )?
+                                child_ready = true
                             } else {
-                                assert false
+                                let _ = dbg("child-signal: the child's workflow task carried [${live_job_summary(act2)}]; the child waits")
+                                Worker.complete_workflow_activation(
+                                    worker,
+                                    live_wf_completion(act2.run_id.clone(), []),
+                                )?
                             }
-                            Worker.complete_workflow_activation(
-                                worker,
-                                live_wf_completion(act2.run_id.clone(), []),
-                            )?
-                            child_ready = true
                         }
                     }
 
@@ -502,62 +562,110 @@ test "live: external signal to a child — the parent signals its child, the chi
                     )?
                     let _ = dbg("child-signal: the test signalled the parent to issue the external signal")
 
-                    // The parent's WFT #3 carries the `SignalWorkflow("go")` job; lang issues
-                    // the external signal at the child.
+                    // The parent's workflow task carrying the `SignalWorkflow("go")` job; lang
+                    // issues the external signal at the child.
                     let signal_sent = false
                     let child_acknowledged = false
+                    // The signal-external machine's `Signaled` leg — it can land in ANY of the
+                    // parent's workflow tasks, so the flag is set wherever the job appears.
+                    let signal_resolved = false
 
-                    // ---- PHASE B1: the parent's WFT #3 (the external signal) and the child's
-                    // WFT #2 (the signal arrived). The child's WFT #2 completes with ZERO
-                    // commands — the child acknowledges the signal but does NOT complete yet.
-                    // That keeps the child's completion (which adds an event to the PARENT's
-                    // history) out of the way until the parent's next workflow task has been
-                    // completed (see PHASE B2).
+                    // ---- PHASE B1: the parent's workflow task carrying the external signal and
+                    // the child's workflow task carrying the signal's arrival. The child's task
+                    // completes with ZERO commands — the child acknowledges the signal but does
+                    // NOT complete yet. That keeps the child's completion (which adds an event to
+                    // the PARENT's history) out of the way until the parent's next workflow task
+                    // has been completed (see PHASE B2).
+                    //
+                    // The loop WAITS FOR THE OBSERVABLE: it scans each activation for the job it
+                    // is waiting for — `SignalWorkflow("go")` on the parent,
+                    // `SignalWorkflow("signame")` on the child — instead of asserting a job at a
+                    // fixed poll index. The parent's next workflow task can be scheduled by the
+                    // CHILD's completion instead of the parent's own, so the "go" signal's
+                    // activation can arrive at ANY poll (and after another activation that
+                    // carries something else). An activation that carries neither is completed
+                    // with zero commands and the loop continues.
+                    let phase_b1_polls: u64 = 0
                     while !(signal_sent && child_acknowledged) {
+                        phase_b1_polls += 1
+                        if phase_b1_polls > LIVE_JOB_POLL_BUDGET {
+                            assert false
+                        }
                         let act3 = Worker.poll_workflow_activation(worker)?
                         if act3.run_id == parent_run_id {
-                            assert act3.jobs.len() == 1u64
-                            if act3.jobs[0].variant is .Some(.SignalWorkflow(go_sig)) {
-                                assert go_sig.signal_name == "go"
-                                let _ = dbg("child-signal: parent WFT #3 delivered SignalWorkflow(go); signalling the child")
+                            // The signal-external machine's `Signaled` leg can land in ANY of
+                            // the parent's workflow tasks — the one that carries the "go"
+                            // signal, or a later one. It is recorded wherever it appears, so
+                            // the leg does not depend on WHICH task carried it.
+                            if live_find_signal_resolve_job(act3) is .Some(rji) {
+                                if act3.jobs[rji].variant is .Some(.ResolveSignalExternalWorkflow(rse)) {
+                                    // The signal-external machine's `Signaled` leg — no failure.
+                                    assert rse.seq == 1u32
+                                    assert rse.failure is .None
+                                    signal_resolved = true
+                                    let _ = dbg("child-signal: the parent's workflow task delivered ResolveSignalExternalWorkflow; the parent waits")
+                                } else {
+                                    assert false
+                                }
+                            }
+                            if live_find_signal_job(act3, "go") is .Some(ji) {
+                                if act3.jobs[ji].variant is .Some(.SignalWorkflow(go_sig)) {
+                                    assert go_sig.signal_name == "go"
+                                    let _ = dbg("child-signal: the parent's workflow task delivered SignalWorkflow(go); signalling the child")
+                                } else {
+                                    assert false
+                                }
+                                let signal_cmd = coresdk.workflow_commands.WorkflowCommand {
+                                    variant: .Some(.SignalExternalWorkflowExecution(
+                                        coresdk.workflow_commands.SignalExternalWorkflowExecution {
+                                            seq: 1u32,
+                                            target: .Some(.WorkflowExecution(coresdk.common.NamespacedWorkflowExecution {
+                                                r#namespace: "default",
+                                                workflow_id: child_id.clone(),
+                                                run_id: child_run_id.clone(),
+                                            })),
+                                            signal_name: "signame",
+                                            args: [temporalio.common.to_json_payload("hi!")],
+                                        },
+                                    )),
+                                }
+                                Worker.complete_workflow_activation(
+                                    worker,
+                                    live_wf_completion(parent_run_id.clone(), [signal_cmd]),
+                                )?
+                                signal_sent = true
                             } else {
-                                assert false
+                                // The parent's workflow task carries no "go" signal: the parent
+                                // awaits the child's result, so zero commands.
+                                let _ = dbg("child-signal: the parent's workflow task carried [${live_job_summary(act3)}]; the parent waits")
+                                Worker.complete_workflow_activation(
+                                    worker,
+                                    live_wf_completion(parent_run_id.clone(), []),
+                                )?
                             }
-                            let signal_cmd = coresdk.workflow_commands.WorkflowCommand {
-                                variant: .Some(.SignalExternalWorkflowExecution(
-                                    coresdk.workflow_commands.SignalExternalWorkflowExecution {
-                                        seq: 1u32,
-                                        target: .Some(.WorkflowExecution(coresdk.common.NamespacedWorkflowExecution {
-                                            r#namespace: "default",
-                                            workflow_id: child_id.clone(),
-                                            run_id: child_run_id.clone(),
-                                        })),
-                                        signal_name: "signame",
-                                        args: [temporalio.common.to_json_payload("hi!")],
-                                    },
-                                )),
-                            }
-                            Worker.complete_workflow_activation(
-                                worker,
-                                live_wf_completion(parent_run_id.clone(), [signal_cmd]),
-                            )?
-                            signal_sent = true
                         } else {
-                            // The child's WFT #2: the signal arrived.
-                            assert act3.jobs.len() == 1u64
-                            if act3.jobs[0].variant is .Some(.SignalWorkflow(signal)) {
-                                assert signal.signal_name == "signame"
-                                assert signal.input.len() == 1u64
-                                let payload = temporalio.common.from_json_payload<str>(signal.input[0])?
-                                assert payload == "hi!"
-                                let _ = dbg("child-signal: the child's WFT #2 delivered SignalWorkflow(signame, \"hi!\"); the child acknowledges it")
+                            // The child's workflow task: the signal arrived.
+                            if live_find_signal_job(act3, "signame") is .Some(ji) {
+                                if act3.jobs[ji].variant is .Some(.SignalWorkflow(signal)) {
+                                    assert signal.signal_name == "signame"
+                                    assert signal.input.len() == 1u64
+                                    let payload = temporalio.common.from_json_payload<str>(signal.input[0])?
+                                    assert payload == "hi!"
+                                    let _ = dbg("child-signal: the child's workflow task delivered SignalWorkflow(signame, \"hi!\"); the child acknowledges it")
+                                    Worker.complete_workflow_activation(
+                                        worker,
+                                        live_wf_completion(act3.run_id.clone(), []),
+                                    )?
+                                    child_acknowledged = true
+                                } else {
+                                    assert false
+                                }
+                            } else {
+                                let _ = dbg("child-signal: the child's workflow task carried [${live_job_summary(act3)}]; the child waits")
                                 Worker.complete_workflow_activation(
                                     worker,
                                     live_wf_completion(act3.run_id.clone(), []),
                                 )?
-                                child_acknowledged = true
-                            } else {
-                                assert false
                             }
                         }
                     }
@@ -611,10 +719,19 @@ test "live: external signal to a child — the parent signals its child, the chi
                     // signal-external machine's `Signaled` leg and the child's result) and the
                     // child's last workflow task land in either order. The parent's
                     // `ResolveChildWorkflowExecution` is the last one.
-                    let signal_resolved = false
+                    //
+                    // The loop WAITS FOR THE OBSERVABLE: the child's "bye" signal is SCANNED for
+                    // (it can arrive on a later poll than the one that carries it), and the
+                    // parent's closing task is the one that carries
+                    // `ResolveChildWorkflowExecution`.
                     let child_done = false
                     let child_resolved = false
+                    let phase_b2_polls: u64 = 0
                     while !(child_resolved) {
+                        phase_b2_polls += 1
+                        if phase_b2_polls > LIVE_JOB_POLL_BUDGET {
+                            assert false
+                        }
                         let act5 = Worker.poll_workflow_activation(worker)?
                         if act5.run_id == parent_run_id {
                             let found_child_resolve = false
@@ -647,6 +764,11 @@ test "live: external signal to a child — the parent signals its child, the chi
                                 }
                                 ji += 1
                             }
+                            // The signal-external machine's `Signaled` leg is recorded
+                            // WHENEVER it is seen: it can land in the SAME workflow task that
+                            // carries the child's result (the closing one), so setting the flag
+                            // only in the "intermediate task" branch would lose it.
+                            if found_signal_resolve { signal_resolved = true }
                             if found_child_resolve {
                                 let _ = dbg("child-signal: the parent's workflow task delivered ResolveChildWorkflowExecution(Completed \"child done\"); completing the parent")
                                 Worker.complete_workflow_activation(
@@ -663,23 +785,29 @@ test "live: external signal to a child — the parent signals its child, the chi
                                     worker,
                                     live_wf_completion(parent_run_id.clone(), []),
                                 )?
-                                if found_signal_resolve { signal_resolved = true }
                             }
                         } else {
                             // The child's last workflow task: the "bye" signal — the child
                             // completes.
-                            assert act5.jobs.len() == 1u64
-                            if act5.jobs[0].variant is .Some(.SignalWorkflow(bye_sig)) {
-                                assert bye_sig.signal_name == "bye"
-                                let _ = dbg("child-signal: the child's workflow task delivered SignalWorkflow(bye); completing the child")
+                            if live_find_signal_job(act5, "bye") is .Some(ji) {
+                                if act5.jobs[ji].variant is .Some(.SignalWorkflow(bye_sig)) {
+                                    assert bye_sig.signal_name == "bye"
+                                    let _ = dbg("child-signal: the child's workflow task delivered SignalWorkflow(bye); completing the child")
+                                } else {
+                                    assert false
+                                }
+                                Worker.complete_workflow_activation(
+                                    worker,
+                                    live_wf_completion(act5.run_id.clone(), [live_complete_cmd("child done")]),
+                                )?
+                                child_done = true
                             } else {
-                                assert false
+                                let _ = dbg("child-signal: the child's workflow task carried [${live_job_summary(act5)}]; the child waits")
+                                Worker.complete_workflow_activation(
+                                    worker,
+                                    live_wf_completion(act5.run_id.clone(), []),
+                                )?
                             }
-                            Worker.complete_workflow_activation(
-                                worker,
-                                live_wf_completion(act5.run_id.clone(), [live_complete_cmd("child done")]),
-                            )?
-                            child_done = true
                         }
                     }
                     assert child_ready
@@ -890,19 +1018,33 @@ test "live: external cancel of a child — the parent cancels its child, the chi
                     // WFT #2 (the child's start resolution) therefore completes with ZERO
                     // commands, and the cancellation rides the parent's NEXT workflow task —
                     // one the test triggers with a client signal after the child is ready.
+                    //
+                    // The loop WAITS FOR THE OBSERVABLE: it scans each activation for the job it
+                    // is waiting for (`ResolveChildWorkflowExecutionStart` on the parent,
+                    // `InitializeWorkflow` on the child) instead of asserting a job at a fixed
+                    // poll index. An activation that carries neither is completed with zero
+                    // commands and the loop continues — the server's task ordering is not
+                    // deterministic (the CLONE-MAP's "three dev-server orderings"), so the leg
+                    // must not assume WHICH poll carries which job.
                     let child_ready = false
                     let parent_started = false
+                    let phase_a_polls: u64 = 0
                     while !(child_ready && parent_started) {
+                        phase_a_polls += 1
+                        if phase_a_polls > LIVE_JOB_POLL_BUDGET {
+                            assert false
+                        }
                         let act2 = Worker.poll_workflow_activation(worker)?
                         if act2.run_id == parent_run_id {
-                            assert act2.jobs.len() == 1u64
-                            if act2.jobs[0].variant is .Some(.ResolveChildWorkflowExecutionStart(rcs)) {
-                                if rcs.status is .Some(.Succeeded(success)) {
-                                    assert success.run_id != ""
-                                    child_run_id = success.run_id.clone()
-                                    let _ = dbg("child-cancel: parent WFT #2 delivered ResolveChildWorkflowExecutionStart(run_id=${success.run_id}); the parent waits")
-                                } else {
-                                    assert false
+                            if live_find_child_start_job(act2) is .Some(ji) {
+                                if act2.jobs[ji].variant is .Some(.ResolveChildWorkflowExecutionStart(rcs)) {
+                                    if rcs.status is .Some(.Succeeded(success)) {
+                                        assert success.run_id != ""
+                                        child_run_id = success.run_id.clone()
+                                        let _ = dbg("child-cancel: the parent's workflow task delivered ResolveChildWorkflowExecutionStart(run_id=${success.run_id}); the parent waits")
+                                    } else {
+                                        assert false
+                                    }
                                 }
                                 Worker.complete_workflow_activation(
                                     worker,
@@ -910,23 +1052,37 @@ test "live: external cancel of a child — the parent cancels its child, the chi
                                 )?
                                 parent_started = true
                             } else {
-                                assert false
+                                // The parent's workflow task carries neither the child's start
+                                // resolution nor anything the leg acts on: the parent awaits the
+                                // child, so zero commands.
+                                let _ = dbg("child-cancel: the parent's workflow task carried [${live_job_summary(act2)}]; the parent waits")
+                                Worker.complete_workflow_activation(
+                                    worker,
+                                    live_wf_completion(parent_run_id.clone(), []),
+                                )?
                             }
                         } else {
                             // The child's WFT #1 → `InitializeWorkflow`; the child WAITS (zero
                             // commands), so it stays open for the cancellation.
-                            assert act2.jobs.len() == 1u64
-                            if act2.jobs[0].variant is .Some(.InitializeWorkflow(job)) {
-                                assert job.workflow_type == "ChildCancelLive"
-                                let _ = dbg("child-cancel: the child's WFT #1 delivered InitializeWorkflow; the child waits")
+                            if live_find_initialize_job(act2, "ChildCancelLive") is .Some(ji) {
+                                if act2.jobs[ji].variant is .Some(.InitializeWorkflow(job)) {
+                                    assert job.workflow_type == "ChildCancelLive"
+                                    let _ = dbg("child-cancel: the child's workflow task delivered InitializeWorkflow; the child waits")
+                                } else {
+                                    assert false
+                                }
+                                Worker.complete_workflow_activation(
+                                    worker,
+                                    live_wf_completion(act2.run_id.clone(), []),
+                                )?
+                                child_ready = true
                             } else {
-                                assert false
+                                let _ = dbg("child-cancel: the child's workflow task carried [${live_job_summary(act2)}]; the child waits")
+                                Worker.complete_workflow_activation(
+                                    worker,
+                                    live_wf_completion(act2.run_id.clone(), []),
+                                )?
                             }
-                            Worker.complete_workflow_activation(
-                                worker,
-                                live_wf_completion(act2.run_id.clone(), []),
-                            )?
-                            child_ready = true
                         }
                     }
 
@@ -941,63 +1097,109 @@ test "live: external cancel of a child — the parent cancels its child, the chi
                     )?
                     let _ = dbg("child-cancel: the test signalled the parent to request the cancellation")
 
-                    // ---- PHASE B1: the parent's WFT #3 (the cancellation request) and the
-                    // child's WFT #2 (the cancellation landed). The child's WFT #2 completes
-                    // with ZERO commands — the child acknowledges the cancellation but does NOT
-                    // complete yet. That keeps the child's completion (which adds an event to
-                    // the PARENT's history) out of the way until the parent's next workflow
-                    // task has been completed (see PHASE B2).
+                    // ---- PHASE B1: the parent's workflow task carrying the "go" signal (the
+                    // cancellation request) and the child's workflow task carrying the
+                    // cancellation. The child's task completes with ZERO commands — the child
+                    // acknowledges the cancellation but does NOT complete yet. That keeps the
+                    // child's completion (which adds an event to the PARENT's history) out of
+                    // the way until the parent's next workflow task has been completed (see
+                    // PHASE B2).
+                    //
+                    // The loop WAITS FOR THE OBSERVABLE: it scans each activation for the job it
+                    // is waiting for — `SignalWorkflow("go")` on the parent, `CancelWorkflow` on
+                    // the child — instead of asserting a job at a fixed poll index. The parent's
+                    // next workflow task can be scheduled by the CHILD's completion instead of
+                    // the parent's own, so the "go" signal's activation can arrive at ANY poll
+                    // (and after another activation that carries something else). An activation
+                    // that carries neither is completed with zero commands and the loop
+                    // continues.
                     let cancel_sent = false
                     let child_cancelled = false
                     let cancel_resolved = false
                     let child_resolved = false
+                    let phase_b1_polls: u64 = 0
                     while !(cancel_sent && child_cancelled) {
+                        phase_b1_polls += 1
+                        if phase_b1_polls > LIVE_JOB_POLL_BUDGET {
+                            assert false
+                        }
                         let act3 = Worker.poll_workflow_activation(worker)?
                         if act3.run_id == parent_run_id {
-                            // The parent's WFT #3: the client's "go" signal — lang now requests
-                            // the child's cancellation.
-                            assert act3.jobs.len() == 1u64
-                            if act3.jobs[0].variant is .Some(.SignalWorkflow(go_sig)) {
-                                assert go_sig.signal_name == "go"
-                                let _ = dbg("child-cancel: parent WFT #3 delivered SignalWorkflow(go); cancelling the child")
+                            // The cancel-external machine's `CancelRequested` leg can land in ANY
+                            // of the parent's workflow tasks — the one that carries the "go"
+                            // signal, or a later one. It is recorded wherever it appears, so the
+                            // leg does not depend on WHICH task carried it.
+                            if live_find_cancel_resolve_job(act3) is .Some(rji) {
+                                if act3.jobs[rji].variant is .Some(.ResolveRequestCancelExternalWorkflow(rce)) {
+                                    // The cancel-external machine's `CancelRequested` leg — no
+                                    // failure.
+                                    assert rce.seq == 1u32
+                                    assert rce.failure is .None
+                                    cancel_resolved = true
+                                    let _ = dbg("child-cancel: the parent's workflow task delivered ResolveRequestCancelExternalWorkflow; the parent waits")
+                                } else {
+                                    assert false
+                                }
+                            }
+                            // The parent's workflow task carrying the client's "go" signal — lang
+                            // now requests the child's cancellation.
+                            if live_find_signal_job(act3, "go") is .Some(ji) {
+                                if act3.jobs[ji].variant is .Some(.SignalWorkflow(go_sig)) {
+                                    assert go_sig.signal_name == "go"
+                                    let _ = dbg("child-cancel: the parent's workflow task delivered SignalWorkflow(go); cancelling the child")
+                                } else {
+                                    assert false
+                                }
+                                let cancel_cmd = coresdk.workflow_commands.WorkflowCommand {
+                                    variant: .Some(.RequestCancelExternalWorkflowExecution(
+                                        coresdk.workflow_commands.RequestCancelExternalWorkflowExecution {
+                                            seq: 1u32,
+                                            workflow_execution: .Some(coresdk.common.NamespacedWorkflowExecution {
+                                                r#namespace: "default",
+                                                workflow_id: child_id.clone(),
+                                                run_id: child_run_id.clone(),
+                                            }),
+                                            reason: "cancel-reason",
+                                        },
+                                    )),
+                                }
+                                Worker.complete_workflow_activation(
+                                    worker,
+                                    live_wf_completion(parent_run_id.clone(), [cancel_cmd]),
+                                )?
+                                cancel_sent = true
                             } else {
-                                assert false
+                                // The parent's workflow task carries no "go" signal: the parent
+                                // awaits the child's result, so zero commands.
+                                let _ = dbg("child-cancel: the parent's workflow task carried [${live_job_summary(act3)}]; the parent waits")
+                                Worker.complete_workflow_activation(
+                                    worker,
+                                    live_wf_completion(parent_run_id.clone(), []),
+                                )?
                             }
-                            let cancel_cmd = coresdk.workflow_commands.WorkflowCommand {
-                                variant: .Some(.RequestCancelExternalWorkflowExecution(
-                                    coresdk.workflow_commands.RequestCancelExternalWorkflowExecution {
-                                        seq: 1u32,
-                                        workflow_execution: .Some(coresdk.common.NamespacedWorkflowExecution {
-                                            r#namespace: "default",
-                                            workflow_id: child_id.clone(),
-                                            run_id: child_run_id.clone(),
-                                        }),
-                                        reason: "cancel-reason",
-                                    },
-                                )),
-                            }
-                            Worker.complete_workflow_activation(
-                                worker,
-                                live_wf_completion(parent_run_id.clone(), [cancel_cmd]),
-                            )?
-                            cancel_sent = true
                         } else {
-                            // The child's WFT #2: the cancellation landed.
-                            assert act3.jobs.len() == 1u64
-                            if act3.jobs[0].variant is .Some(.CancelWorkflow(cw)) {
-                                // The reason the orchestrator composes for the cancel-external
-                                // machine.
-                                let expected =
-                                    "Cancel requested by workflow with run id ${parent_run_id} with reason: cancel-reason"
-                                assert cw.reason == expected
-                                let _ = dbg("child-cancel: the child's WFT #2 delivered CancelWorkflow(reason=${cw.reason}); the child acknowledges it")
+                            if live_find_cancel_job(act3) is .Some(ji) {
+                                if act3.jobs[ji].variant is .Some(.CancelWorkflow(cw)) {
+                                    // The reason the orchestrator composes for the cancel-external
+                                    // machine.
+                                    let expected =
+                                        "Cancel requested by workflow with run id ${parent_run_id} with reason: cancel-reason"
+                                    assert cw.reason == expected
+                                    let _ = dbg("child-cancel: the child's workflow task delivered CancelWorkflow(reason=${cw.reason}); the child acknowledges it")
+                                    Worker.complete_workflow_activation(
+                                        worker,
+                                        live_wf_completion(act3.run_id.clone(), []),
+                                    )?
+                                    child_cancelled = true
+                                } else {
+                                    assert false
+                                }
+                            } else {
+                                let _ = dbg("child-cancel: the child's workflow task carried [${live_job_summary(act3)}]; the child waits")
                                 Worker.complete_workflow_activation(
                                     worker,
                                     live_wf_completion(act3.run_id.clone(), []),
                                 )?
-                                child_cancelled = true
-                            } else {
-                                assert false
                             }
                         }
                     }
@@ -1051,7 +1253,17 @@ test "live: external cancel of a child — the parent cancels its child, the chi
                     // cancel-external machine's `CancelRequested` leg and the child's result)
                     // and the child's last workflow task land in either order. The parent's
                     // `ResolveChildWorkflowExecution` is the last one.
+                    //
+                    // The loop WAITS FOR THE OBSERVABLE: the child's "bye" signal is SCANNED for
+                    // (it can arrive on a later poll than the one that carries it), and the
+                    // parent's closing task is the one that carries
+                    // `ResolveChildWorkflowExecution`.
+                    let phase_b2_polls: u64 = 0
                     while !(child_resolved) {
+                        phase_b2_polls += 1
+                        if phase_b2_polls > LIVE_JOB_POLL_BUDGET {
+                            assert false
+                        }
                         let act4 = Worker.poll_workflow_activation(worker)?
                         if act4.run_id == parent_run_id {
                             let found_child_resolve = false
@@ -1091,6 +1303,11 @@ test "live: external cancel of a child — the parent cancels its child, the chi
                                 }
                                 ji += 1
                             }
+                            // The cancel-external machine's `CancelRequested` leg is recorded
+                            // WHENEVER it is seen: it can land in the SAME workflow task that
+                            // carries the child's result (the closing one), so setting the flag
+                            // only in the "intermediate task" branch would lose it.
+                            if found_cancel_resolve { cancel_resolved = true }
                             if found_child_resolve {
                                 let _ = dbg("child-cancel: the parent's workflow task delivered ResolveChildWorkflowExecution(Completed \"child cancelled\"); completing the parent")
                                 Worker.complete_workflow_activation(
@@ -1107,22 +1324,28 @@ test "live: external cancel of a child — the parent cancels its child, the chi
                                     worker,
                                     live_wf_completion(parent_run_id.clone(), []),
                                 )?
-                                if found_cancel_resolve { cancel_resolved = true }
                             }
                         } else {
                             // The child's last workflow task: the "bye" signal — the child
                             // completes.
-                            assert act4.jobs.len() == 1u64
-                            if act4.jobs[0].variant is .Some(.SignalWorkflow(bye_sig)) {
-                                assert bye_sig.signal_name == "bye"
-                                let _ = dbg("child-cancel: the child's workflow task delivered SignalWorkflow(bye); completing the child")
+                            if live_find_signal_job(act4, "bye") is .Some(ji) {
+                                if act4.jobs[ji].variant is .Some(.SignalWorkflow(bye_sig)) {
+                                    assert bye_sig.signal_name == "bye"
+                                    let _ = dbg("child-cancel: the child's workflow task delivered SignalWorkflow(bye); completing the child")
+                                } else {
+                                    assert false
+                                }
+                                Worker.complete_workflow_activation(
+                                    worker,
+                                    live_wf_completion(act4.run_id.clone(), [live_complete_cmd("child cancelled")]),
+                                )?
                             } else {
-                                assert false
+                                let _ = dbg("child-cancel: the child's workflow task carried [${live_job_summary(act4)}]; the child waits")
+                                Worker.complete_workflow_activation(
+                                    worker,
+                                    live_wf_completion(act4.run_id.clone(), []),
+                                )?
                             }
-                            Worker.complete_workflow_activation(
-                                worker,
-                                live_wf_completion(act4.run_id.clone(), [live_complete_cmd("child cancelled")]),
-                            )?
                         }
                     }
                     assert child_ready
@@ -1314,42 +1537,75 @@ test "live: timer chain — two timers across three workflow tasks, each fire ad
                     // WFT #2: the first timer fired — the `FireTimer` job. The activation's
                     // history is LONGER than WFT #1's (the server appended `TimerStarted` and
                     // `TimerFired`): the incremental history application, live.
-                    let activation2 = Worker.poll_workflow_activation(worker)?
-                    assert activation2.run_id == run_id
-                    assert activation2.history_length > history_1
-                    assert activation2.jobs.len() == 1u64
-                    if activation2.jobs[0].variant is .Some(.FireTimer(ft)) {
-                        assert ft.seq == 1u32
-                        let _ = dbg("timer-chain: WFT #2 delivered FireTimer(seq 1); lang starts timer #2")
-                    } else {
-                        assert false
+                    //
+                    // The loop WAITS FOR THE OBSERVABLE: it scans each activation for the
+                    // `FireTimer` job with the sequence it is waiting for, so the timer fire's
+                    // task can land at ANY poll. An activation that carries no such job is
+                    // completed with zero commands and the loop continues.
+                    let history_2: u32 = 0
+                    let timer2_polls: u64 = 0
+                    let timer2_fired = false
+                    while !(timer2_fired) {
+                        timer2_polls += 1
+                        if timer2_polls > LIVE_JOB_POLL_BUDGET {
+                            assert false
+                        }
+                        let activation2 = Worker.poll_workflow_activation(worker)?
+                        assert activation2.run_id == run_id
+                        if live_find_fire_timer_job(activation2, 1u32) is .Some(ji) {
+                            assert activation2.history_length > history_1
+                            if activation2.jobs[ji].variant is .Some(.FireTimer(ft)) {
+                                assert ft.seq == 1u32
+                                let _ = dbg("timer-chain: WFT #2 delivered FireTimer(seq 1); lang starts timer #2")
+                            } else {
+                                assert false
+                            }
+                            let timer2 = coresdk.workflow_commands.WorkflowCommand {
+                                variant: .Some(.StartTimer(coresdk.workflow_commands.StartTimer {
+                                    seq: 2u32,
+                                    start_to_fire_timeout: .Some(google.protobuf.Duration { seconds: 1, nanos: 0 }),
+                                })),
+                            }
+                            Worker.complete_workflow_activation(worker, live_wf_completion(run_id.clone(), [timer2]))?
+                            history_2 = activation2.history_length
+                            timer2_fired = true
+                        } else {
+                            let _ = dbg("timer-chain: an intermediate workflow task carried [${live_job_summary(activation2)}]; the workflow waits")
+                            Worker.complete_workflow_activation(worker, live_wf_completion(run_id.clone(), []))?
+                        }
                     }
-                    let timer2 = coresdk.workflow_commands.WorkflowCommand {
-                        variant: .Some(.StartTimer(coresdk.workflow_commands.StartTimer {
-                            seq: 2u32,
-                            start_to_fire_timeout: .Some(google.protobuf.Duration { seconds: 1, nanos: 0 }),
-                        })),
-                    }
-                    Worker.complete_workflow_activation(worker, live_wf_completion(run_id.clone(), [timer2]))?
-                    let history_2: u32 = activation2.history_length
                     let _ = dbg("timer-chain: WFT #2 completed with StartTimer (history_length=${history_2})")
 
                     // WFT #3: the second timer fired — the `FireTimer` job again; lang completes.
-                    let activation3 = Worker.poll_workflow_activation(worker)?
-                    assert activation3.run_id == run_id
-                    assert activation3.history_length > history_2
-                    assert activation3.jobs.len() == 1u64
-                    if activation3.jobs[0].variant is .Some(.FireTimer(ft)) {
-                        assert ft.seq == 2u32
-                        let _ = dbg("timer-chain: WFT #3 delivered FireTimer(seq 2); completing the workflow")
-                    } else {
-                        assert false
+                    let history_3: u32 = 0
+                    let timer3_polls: u64 = 0
+                    let timer3_fired = false
+                    while !(timer3_fired) {
+                        timer3_polls += 1
+                        if timer3_polls > LIVE_JOB_POLL_BUDGET {
+                            assert false
+                        }
+                        let activation3 = Worker.poll_workflow_activation(worker)?
+                        assert activation3.run_id == run_id
+                        if live_find_fire_timer_job(activation3, 2u32) is .Some(ji) {
+                            assert activation3.history_length > history_2
+                            if activation3.jobs[ji].variant is .Some(.FireTimer(ft)) {
+                                assert ft.seq == 2u32
+                                let _ = dbg("timer-chain: WFT #3 delivered FireTimer(seq 2); completing the workflow")
+                            } else {
+                                assert false
+                            }
+                            Worker.complete_workflow_activation(
+                                worker,
+                                live_wf_completion(run_id.clone(), [live_complete_cmd("timers done")]),
+                            )?
+                            history_3 = activation3.history_length
+                            timer3_fired = true
+                        } else {
+                            let _ = dbg("timer-chain: an intermediate workflow task carried [${live_job_summary(activation3)}]; the workflow waits")
+                            Worker.complete_workflow_activation(worker, live_wf_completion(run_id.clone(), []))?
+                        }
                     }
-                    Worker.complete_workflow_activation(
-                        worker,
-                        live_wf_completion(run_id.clone(), [live_complete_cmd("timers done")]),
-                    )?
-                    let history_3: u32 = activation3.history_length
                     let _ = dbg("timer-chain: WFT #3 completed the workflow (history_length=${history_3})")
                     assert Workflows.retained_workflows() == 0u64
 
