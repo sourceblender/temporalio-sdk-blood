@@ -74,28 +74,6 @@ fn qx_query_cmd(move query_id: str) -> coresdk.workflow_commands.WorkflowCommand
     }
 }
 
-/// The job-variant names of an activation, in order.
-fn qx_job_names(act: coresdk.workflow_activation.WorkflowActivation) -> std.Vec<str> {
-    let names: std.Vec<str> = []
-    let i: u64 = 0
-    while i < act.jobs.len() {
-        let name: str = match act.jobs[i].variant {
-            .Some(.InitializeWorkflow(_)) => "InitializeWorkflow",
-            .Some(.FireTimer(_)) => "FireTimer",
-            .Some(.QueryWorkflow(_)) => "QueryWorkflow",
-            .Some(.CancelWorkflow(_)) => "CancelWorkflow",
-            .Some(.SignalWorkflow(_)) => "SignalWorkflow",
-            .Some(.ResolveActivity(_)) => "ResolveActivity",
-            .Some(.NotifyHasPatch(_)) => "NotifyHasPatch",
-            .Some(.RemoveFromCache(_)) => "RemoveFromCache",
-            _ => "other",
-        }
-        names.push(name)
-        i += 1
-    }
-    names
-}
-
 /// A poll response for the single_timer history with its last event dropped (their
 /// `pr.history.as_mut().unwrap().events.pop().unwrap()` on an `AllHistory` response), so the
 /// replay's recorded timer has no command to match — and carrying a legacy query (their
@@ -252,6 +230,21 @@ priv fn qx_wft_failed_calls(
 /// The scripted replies a mock worker's completions, fails and legacy queries need.
 fn qx_script() -> temporalio.client.Script {
     mock_completion_script()
+}
+
+/// A poll response carrying the whole history (their `ResponseType::AllHistory`).
+priv fn qx_all_history_response(
+    t: TestHistoryBuilder,
+) -> temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse {
+    let info = TestHistoryBuilder.full_history_info(t)
+    let resp = HistoryInfo.as_poll_wft_response(info)
+    resp.task_token = std.bytes.of_str("wft-token")
+    resp.workflow_execution = .Some(temporal.api.common.v1.WorkflowExecution {
+        workflow_id: "wf-id",
+        run_id: "run-id",
+    })
+    resp.workflow_execution_task_queue = .Some(temporal.api.taskqueue.v1.TaskQueue { name: "tq" })
+    resp
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -497,6 +490,259 @@ test "qx_query_failure_because_nondeterminism_new" {
             // The task-failure RPC carries the nondeterminism; the query RPC does not.
             assert qx_query_calls(script) == 0u64
             assert qx_wft_failed_calls(script) == 1u64
+        }
+    }
+}
+
+priv fn qx_full_history_fetch_reply() -> temporalio.client.ScriptStep {
+    let info = TestHistoryBuilder.full_history_info(canned_single_timer("1"))
+    let resp = HistoryInfo.into_get_history_response(info)
+    .Reply { proto: temporal.api.workflowservice.v1.GetWorkflowExecutionHistoryResponse.encode(resp) }
+}
+
+test "qx_query_cache_miss_causes_page_fetch" {
+    // Their `query_cache_miss_causes_page_fetch_dont_reply_wft_too_early(hist_type = Partial)`:
+    // a task whose history is only PARTIAL (the incremental WFT #2) carries a new-style query.
+    // The worker must not answer the query before it has caught up on the replay: the first
+    // activation only starts the workflow (the query must not be in it — that was the bug), the
+    // replay catches up (the timer fires), and only then does the query arrive.
+    //
+    // The history fetch is the cache-miss leg: the run is unseen, so the partial history is
+    // refetched from the start (`GetWorkflowExecutionHistory`).
+    provide { std.tasks.PoolTasks, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let t = canned_single_timer("1")
+        // The partial task: the incremental WFT #2 plus the query.
+        let resp = qx_one_task_response(t, 2u64)
+        resp.queries = [
+            temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse_QueriesEntry {
+                key: "the-query",
+                value: .Some(qx_legacy_query("query-type")),
+            },
+        ]
+        let holder = wt_fake_worker("fake_wf_id", t, [.Raw { resp: resp }])
+        defer MocksHolder.release(move holder)
+        let _ = std.sync.Shared.with_mutex(holder.script, { mut s => {
+            s = temporalio.client.Script.with(
+                move s,
+                "GetWorkflowExecutionHistory",
+                [qx_full_history_fetch_reply()],
+            )
+        } })
+        provide {
+            Shutdown.Source(new_shutdown_state(), new_shutdown_wake()),
+            SlotDealer.Fixed(holder.counters.share()),
+            PollerCountObserver.None,
+            WorkflowTaskPollSource.MockPoll(holder.poll.share()),
+            WorkflowTaskPollBuffer.Permitted,
+            Workflows.Stub(holder.workflows.share(), WorkerClient.duplicate(holder.client), NamespaceCapabilities {}),
+            temporalio.client.GrpcCaller.Scripted(holder.script.share()),
+        } {
+            // 1. The first activation only starts the workflow — the query must NOT be in it.
+            let act1 = Worker.poll_workflow_activation(holder.worker)?
+            assert act1.run_id == "run-id"
+            assert act1.jobs.len() == 1u64
+            if act1.jobs[0].variant is .Some(.InitializeWorkflow(_)) { () } else { assert false }
+            Worker.complete_workflow_activation(holder.worker, start_timer_completion(act1.run_id.clone(), 1u32))?
+            MocksHolder.sync(holder)
+
+            // 2. The replay catches up: the timer fires.
+            let act2 = Worker.poll_workflow_activation(holder.worker)?
+            assert act2.jobs.len() == 1u64
+            if act2.jobs[0].variant is .Some(.FireTimer(_)) { () } else { assert false }
+            Worker.complete_workflow_activation(holder.worker, complete_workflow_completion(act2.run_id.clone()))?
+            MocksHolder.sync(holder)
+
+            // 3. Now the query arrives.
+            let act3 = Worker.poll_workflow_activation(holder.worker)?
+            assert act3.jobs.len() == 1u64
+            if act3.jobs[0].variant is .Some(.QueryWorkflow(q)) {
+                assert q.query_id == "the-query"
+            } else {
+                assert false
+            }
+            Worker.complete_workflow_activation(holder.worker, qx_query_ok(act3.run_id.clone(), "the-query"))?
+            MocksHolder.sync(holder)
+
+            // The completion carries both the lang command and the query response (their
+            // `assert_eq!(resp.commands.len(), 1); assert_eq!(resp.query_responses.len(), 1)`).
+            let req = qx_wft_request(holder.script, 0u64)
+            assert req.commands.len() == 1u64
+            assert req.query_results.len() == 1u64
+            assert req.query_results[0].key == "the-query"
+            let done = MocksHolder.finish(holder)
+            assert done.ok
+        }
+    }
+}
+
+test "qx_legacy_query_query_only_task" {
+    // Their `legacy_query(include_history = false)`: the query task carries NO history at all
+    // (their `pr.history = Some(History { events: vec![] })`). The query ships query-only (the
+    // harness's `all_query` divergence — a query-only activation is always "replaying"), the
+    // answer goes out through the query-response RPC, and the workflow task completes
+    // afterwards as normal.
+    //
+    // This is the worker-driven (mock harness) variant of the M5b-2b port in
+    // `queries_tests.blood`.
+    provide { std.tasks.PoolTasks, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let counters = std.sync.Shared.new_mutex(dealer_counters(2u64, 2u64))
+        defer std.sync.Shared.release_mutex(move counters)
+        let t = canned_single_timer("1")
+        // The first task: the history up to WFT #1.
+        let wft1 = qx_to_task_num_response(t, 1u64)
+        // The query-only task: no history, just the query.
+        let wft2 = qx_to_task_num_response(t, 1u64)
+        wft2.history = .Some(temporal.api.history.v1.History { events: [] })
+        wft2.query = .Some(qx_legacy_query("query-type"))
+        // The third task: the history up to WFT #2 (the timer fired).
+        let wft3 = qx_to_task_num_response(t, 2u64)
+        let manual = std.sync.Shared.new_mutex(ManualPoller {
+            steps: [.Ok { resp: .Workflow(wft1) }, .Ok { resp: .Workflow(wft2) }, .Ok { resp: .Workflow(wft3) }],
+        })
+        defer std.sync.Shared.release_mutex(move manual)
+        let script = std.sync.Shared.new_mutex(qx_script())
+        defer std.sync.Shared.release_mutex(move script)
+        let workflows = new_workflows_state("default", 100u64)
+        defer std.sync.Shared.release_mutex(move workflows)
+
+        let worker = Worker.new(WorkerConfig.new("default", "tq"), wt_connection())
+        let client = WorkerClient.new(wt_connection(), "default", "worker-key")
+        provide {
+            Shutdown.Source(new_shutdown_state(), new_shutdown_wake()),
+            SlotDealer.Fixed(counters.share()),
+            PollerCountObserver.None,
+            WorkflowTaskPollSource.Manual(manual.share()),
+            WorkflowTaskPollBuffer.Permitted,
+            Workflows.Stub(workflows.share(), client, NamespaceCapabilities {}),
+            temporalio.client.GrpcCaller.Scripted(script.share()),
+        } {
+            // 1. WFT1: the first activation replays the workflow; lang starts the timer.
+            let activation = Worker.poll_workflow_activation(worker)?
+            assert activation.jobs.len() == 1u64
+            if activation.jobs[0].variant is .Some(.InitializeWorkflow(_)) { () } else { assert false }
+            Worker.complete_workflow_activation(worker, wt_start_timer_completion(1u32))?
+            assert qx_wft_calls(script) == 1u64
+
+            // 2. The query-only task: the query is the only job.
+            let activation2 = Worker.poll_workflow_activation(worker)?
+            assert activation2.jobs.len() == 1u64
+            assert activation2.is_replaying
+            if activation2.jobs[0].variant is .Some(.QueryWorkflow(q)) {
+                assert q.query_id == "legacy_query"
+                assert q.query_type == "query-type"
+            } else {
+                assert false
+            }
+
+            // 3. Answering the query goes out through the query-response RPC — the workflow task
+            //    is not completed with it.
+            Worker.complete_workflow_activation(worker, qx_query_ok("run-id", "legacy_query"))?
+            assert qx_query_calls(script) == 1u64
+            assert qx_wft_calls(script) == 1u64
+            let qreq = qx_query_request(script, 0u64)
+            assert qreq.completed_type is .Answered
+
+            // 4. The next workflow task: the timer fires.
+            let activation3 = Worker.poll_workflow_activation(worker)?
+            assert activation3.jobs.len() == 1u64
+            if activation3.jobs[0].variant is .Some(.FireTimer(_)) { () } else { assert false }
+            Worker.complete_workflow_activation(worker, wt_complete_workflow_completion())?
+            let req2 = qx_wft_request(script, 1u64)
+            assert req2.commands.len() == 1u64
+            assert req2.commands[0].command_type is .CompleteWorkflowExecution
+        }
+    }
+}
+
+test "qx_new_queries_three" {
+    // Their `new_queries(num_queries = 3)`: three new-style queries ride the task while its
+    // other work runs; the workflow task's response is held (`is_query_playback`) until the
+    // query answers arrive, and the ONE workflow-task completion then carries the lang commands
+    // and all three query results.
+    provide { std.tasks.PoolTasks, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let counters = std.sync.Shared.new_mutex(dealer_counters(2u64, 2u64))
+        defer std.sync.Shared.release_mutex(move counters)
+        let t = canned_single_timer("1")
+        let wft1 = qx_to_task_num_response(t, 1u64)
+        // The second task: the incremental history for WFT #2 (the timer fired) plus three
+        // new-style queries.
+        let wft2 = qx_one_task_response(t, 2u64)
+        wft2.queries = [
+            temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse_QueriesEntry {
+                key: "q1",
+                value: .Some(qx_legacy_query("query-type")),
+            },
+            temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse_QueriesEntry {
+                key: "q2",
+                value: .Some(qx_legacy_query("query-type")),
+            },
+            temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse_QueriesEntry {
+                key: "q3",
+                value: .Some(qx_legacy_query("query-type")),
+            },
+        ]
+        let manual = std.sync.Shared.new_mutex(ManualPoller {
+            steps: [.Ok { resp: .Workflow(wft1) }, .Ok { resp: .Workflow(wft2) }],
+        })
+        defer std.sync.Shared.release_mutex(move manual)
+        let script = std.sync.Shared.new_mutex(qx_script())
+        defer std.sync.Shared.release_mutex(move script)
+        let workflows = new_workflows_state("default", 100u64)
+        defer std.sync.Shared.release_mutex(move workflows)
+
+        let worker = Worker.new(WorkerConfig.new("default", "tq"), wt_connection())
+        let client = WorkerClient.new(wt_connection(), "default", "worker-key")
+        provide {
+            Shutdown.Source(new_shutdown_state(), new_shutdown_wake()),
+            SlotDealer.Fixed(counters.share()),
+            PollerCountObserver.None,
+            WorkflowTaskPollSource.Manual(manual.share()),
+            WorkflowTaskPollBuffer.Permitted,
+            Workflows.Stub(workflows.share(), client, NamespaceCapabilities {}),
+            temporalio.client.GrpcCaller.Scripted(script.share()),
+        } {
+            // 1. WFT1: InitializeWorkflow; lang starts the timer.
+            let activation = Worker.poll_workflow_activation(worker)?
+            assert activation.jobs.len() == 1u64
+            if activation.jobs[0].variant is .Some(.InitializeWorkflow(_)) { () } else { assert false }
+            Worker.complete_workflow_activation(worker, wt_start_timer_completion(1u32))?
+            assert qx_wft_calls(script) == 1u64
+
+            // 2. WFT2: the timer fires. The task's response is *held* — the pending queries must
+            //    be answered first (their `is_query_playback`).
+            let activation2 = Worker.poll_workflow_activation(worker)?
+            assert activation2.jobs.len() == 1u64
+            if activation2.jobs[0].variant is .Some(.FireTimer(_)) { () } else { assert false }
+            Worker.complete_workflow_activation(worker, wt_complete_workflow_completion())?
+            assert qx_wft_calls(script) == 1u64
+
+            // 3. The queries' own activation — all three ride it.
+            let activation3 = Worker.poll_workflow_activation(worker)?
+            assert activation3.jobs.len() == 3u64
+            let qi: u64 = 0
+            while qi < activation3.jobs.len() {
+                if activation3.jobs[qi].variant is .Some(.QueryWorkflow(_)) { () } else { assert false }
+                qi += 1
+            }
+
+            // 4. Answering the queries completes the held task: the ONE workflow-task completion
+            //    carries the lang commands and the three query results.
+            Worker.complete_workflow_activation(
+                worker,
+                qx_completion_with(
+                    "run-id",
+                    [qx_query_cmd("q1"), qx_query_cmd("q2"), qx_query_cmd("q3")],
+                ),
+            )?
+            assert qx_query_calls(script) == 0u64
+            assert qx_wft_calls(script) == 2u64
+            let req = qx_wft_request(script, 1u64)
+            assert req.commands.len() == 1u64
+            assert req.commands[0].command_type is .CompleteWorkflowExecution
+            assert req.query_results.len() == 3u64
+            assert req.query_results[0].key == "q1"
+            assert req.query_results[1].key == "q2"
+            assert req.query_results[2].key == "q3"
         }
     }
 }

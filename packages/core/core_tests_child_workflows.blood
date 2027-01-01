@@ -485,3 +485,97 @@ test "cw_child_cancel_wait_requested_acknowledged_before_start" {
         }
     }
 }
+
+test "cw_use_compatible_version_flag_child_wf" {
+    // Their `core_tests/workflow_tasks.rs::use_compatible_version_flag` with
+    // `command_type = "child_wf"`: a `StartChildWorkflowExecution` command's
+    // `inherit_build_id` attribute says whether the child should stay in the compatible
+    // version set — `Compatible` always, `Default` never, and `Unspecified` when the target
+    // task queue is the worker's own (or empty).
+    //
+    // Their rstest enumerates three intents × two task queues; the repo convention is a
+    // looping test. The existing port (`core_tests_workflow_tasks.blood`'s
+    // `wt_use_compatible_version_flag`) shipped only the *activity* leg — it deferred the child
+    // leg with "not supported by our machines yet", but the child-workflow machine has since
+    // landed (M5b-1), so the leg is portable now.
+    provide { std.tasks.PoolTasks, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let intents: std.Vec<coresdk.common.VersioningIntent> = [.Unspecified, .Compatible, .Default]
+        let task_queues: std.Vec<str> = ["", "enchi cat!"]
+        let ran: u64 = 0u64
+        let ii: u64 = 0
+        while ii < intents.len() {
+            let intent = intents[ii]
+            let ti: u64 = 0
+            while ti < task_queues.len() {
+                let task_queue = task_queues[ti]
+                let different_tq: bool = task_queue != ""
+                let compat_flag_expected: bool = match intent {
+                    .Unspecified => !different_tq,
+                    .Compatible => true,
+                    .Default => false,
+                    .Unknown(_) => false,
+                }
+
+                let t = TestHistoryBuilder {}
+                let _ = TestHistoryBuilder.add_by_type(mut t, .WorkflowExecutionStarted)
+                TestHistoryBuilder.add_full_wf_task(mut t)
+
+                let cfg = MockPollCfg.from_resp_batches("fake_wf_id", move t, [.AllHistory])
+                cfg.num_expected_completions = .Some(1u64)
+                let holder = build_mock_pollers(move cfg)
+                defer MocksHolder.release(move holder)
+                provide {
+                    Shutdown.Source(new_shutdown_state(), new_shutdown_wake()),
+                    SlotDealer.Fixed(holder.counters.share()),
+                    PollerCountObserver.None,
+                    WorkflowTaskPollSource.MockPoll(holder.poll.share()),
+                    WorkflowTaskPollBuffer.Permitted,
+                    Workflows.Stub(holder.workflows.share(), WorkerClient.duplicate(holder.client), NamespaceCapabilities {}),
+                    temporalio.client.GrpcCaller.Scripted(holder.script.share()),
+                } {
+                    let act = Worker.poll_workflow_activation(holder.worker)?
+                    let cmd = coresdk.workflow_commands.WorkflowCommand {
+                        variant: .Some(.StartChildWorkflowExecution(coresdk.workflow_commands.StartChildWorkflowExecution {
+                            seq: 1u32,
+                            workflow_id: "child-1",
+                            workflow_type: "child",
+                            task_queue: task_queue.clone(),
+                            versioning_intent: intent,
+                        })),
+                    }
+                    Worker.complete_workflow_activation(
+                        holder.worker,
+                        wt_completion_with(act.run_id.clone(), [cmd]),
+                    )?
+                    MocksHolder.sync(holder)
+
+                    let requests = std.sync.Shared.with_mutex(holder.script, { s => { temporalio.client.Script.requests(s) } })
+                    assert requests.len() == 1u64
+                    let decoded: std.Result<temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedRequest, proto.Error> = try {
+                        temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedRequest.decode(
+                            requests[0].proto.view_of(),
+                            proto.Options.standard(),
+                        )?
+                    }
+                    if decoded is .Ok(req) {
+                        assert req.commands.len() == 1u64
+                        if req.commands[0].attributes is .Some(.StartChildWorkflowExecutionCommandAttributes(a)) {
+                            assert a.inherit_build_id == compat_flag_expected
+                        } else {
+                            assert false
+                        }
+                    } else {
+                        assert false
+                    }
+                    let done = MocksHolder.finish(holder)
+                    assert done.message == ""
+                    assert done.ok
+                }
+                ran += 1u64
+                ti += 1
+            }
+            ii += 1
+        }
+        assert ran == 6u64
+    }
+}
