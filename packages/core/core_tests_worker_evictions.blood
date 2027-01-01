@@ -1,0 +1,224 @@
+namespace temporalio.core
+
+// Worker-driven ports of the *eviction* legs of temporalio/sdk-rust @ 5aee6c9.
+//
+// Parity oracle: `crates/sdk-core/src/core_tests/workflow_tasks.rs` (the `single_timer` rstest's
+// `incremental_evict` / `replay_evict` cases) and `crates/sdk-core/src/core_tests/workers.rs`
+// (the `shutdown_evicts_cached_runs_only_when_enabled` leg).
+//
+// Their `WorkflowCachingPolicy::AfterEveryReply` is not a real caching mode — "Not a real mode,
+// but good for imitating crashes. Evict workflows after *every* reply, even if there are pending
+// activations". Their `poll_and_reply` helper grows an eviction request after every reply (up to
+// `expect_and_reply.len() - 1` of them), so the run leaves the cache between steps and the next
+// poll re-fetches the history. The port's driver (`wev_drive`) is that helper with the eviction
+// mode turned on.
+//
+// **Our port's eviction surface.** The run cache landed in M6 L0-b: `Worker.request_workflow_eviction`
+// queues the run's `RequestEvictMsg`, the `RemoveFromCache` activation ships from the poll loop
+// (`wf_issue_next_eviction`), and the run's completion frees it. This file drives that machinery
+// the way their `AfterEveryReply` mode drives theirs.
+//
+// The `wt_drive` helper in `core_tests_workflow_tasks.blood` is the `NonSticky` mode; it is left
+// alone so the existing legs keep their exact assertions. The evict-mode driver lives here.
+
+// ---------------------------------------------------------------------------------------------
+// The evict-mode driver (their `poll_and_reply` with `WorkflowCachingPolicy::AfterEveryReply`)
+// ---------------------------------------------------------------------------------------------
+
+/// The outcome of one `wev_drive` run: the activations seen (the non-eviction ones) plus the
+/// eviction tally.
+pub struct WevDriverRun {
+    /// The job-variant names of each *non-eviction* activation, in order.
+    pub jobs: std.Vec<std.Vec<str>> = [],
+    /// The run id of each activation (eviction activations included).
+    pub run_ids: std.Vec<str> = [],
+    /// How many eviction requests the driver made.
+    pub evictions: u64 = 0,
+}
+
+/// Drive the worker through `steps` with the `AfterEveryReply` eviction mode.
+///
+/// This is their `poll_and_reply` with `WorkflowCachingPolicy::AfterEveryReply`. The ported
+/// behaviours, all theirs:
+///
+/// * an **eviction-only** activation (a lone `RemoveFromCache` job) has its jobs cleared, is
+///   answered with an empty completion, and **restarts the whole step list** — the replies are
+///   re-sent from the first step;
+/// * a **failing** step runs only once (their `executed_failures` set): on a restart it is
+///   skipped, so the fail is reported to the server exactly once;
+/// * after every reply the driver requests the run's eviction, while the eviction tally is below
+///   `steps.len() - 1` (their `expected_evictions`);
+/// * the loop ends with their two closing assertions: the number of executed failures equals the
+///   number of failing steps, and the worker holds no outstanding workflow tasks.
+pub fn wev_drive(
+    holder: MocksHolder,
+    move steps: std.Vec<WtStep>,
+) -> WevDriverRun
+    needs { Workflows }
+    fails { PollError, CompleteWfError } {
+    let run = WevDriverRun {}
+    // Their `executed_failures: HashSet<usize>` — the indexes of the failing steps already run.
+    let executed_failures: std.Vec<u64> = []
+    let expected_fail_count = wt_count_fail_steps(steps)
+    // Their `expected_evictions = expect_and_reply.len() - 1`.
+    let expected_evictions: u64 = if steps.len() > 0u64 { steps.len() - 1u64 } else { 0u64 }
+    let restarting: bool = true
+    while restarting {
+        restarting = false
+        let si: u64 = 0
+        while si < steps.len() {
+            if wt_has_index(executed_failures, si) {
+                si += 1
+                continue
+            }
+            let step = steps[si]
+            let act = Worker.poll_workflow_activation(holder.worker)?
+            let names: std.Vec<str> = wt_activation_job_names(act)
+            // Their `panic!("Saw an activation with an eviction & other work!")`.
+            if wt_has_name(names, "RemoveFromCache") && names.len() > 1u64 {
+                assert false
+            }
+            let is_eviction: bool = names.len() == 1u64 && names[0] == "RemoveFromCache"
+            let jobs: std.Vec<str> = names
+            if is_eviction {
+                jobs = []
+            }
+            // Their `if !res.jobs.is_empty() { asserter(&res) }`.
+            if jobs.len() > 0u64 {
+                assert jobs.len() == step.expect.variants.len()
+                let vi: u64 = 0
+                while vi < jobs.len() {
+                    let want = step.expect.variants[vi]
+                    if want != "" { assert jobs[vi] == want }
+                    vi += 1
+                }
+                run.jobs.push(jobs)
+                run.run_ids.push(act.run_id.clone())
+            }
+            // Their reply: an eviction-only activation gets an empty completion; otherwise the
+            // step's own reply (or its failure).
+            if is_eviction {
+                Worker.complete_workflow_activation(holder.worker, wt_completion_with(act.run_id.clone(), []))?
+                // Their `do_release`: `omap.release_run` frees the run's outstanding token.
+                MocksHolder.release_run(holder, act.run_id.clone())
+            } else if step.fail {
+                Worker.complete_workflow_activation(
+                    holder.worker,
+                    wt_completion_fail(act.run_id.clone(), "Intentional test failure"),
+                )?
+            } else {
+                Worker.complete_workflow_activation(
+                    holder.worker,
+                    wt_completion_with(act.run_id.clone(), wt_cmds_build(step.reply)),
+                )?
+            }
+            MocksHolder.sync(holder)
+            // Their `ends_execution = reply.has_execution_ending()` — an eviction-only
+            // activation's reply is the empty completion, which ends nothing.
+            let ends_execution: bool = !is_eviction && wt_reply_ends_execution(step.reply)
+            if is_eviction && !ends_execution {
+                // Their `continue 'outer` — restart the step list.
+                restarting = true
+                break
+            }
+            if step.fail {
+                executed_failures.push(si)
+            }
+            // Their `WorkflowCachingPolicy::AfterEveryReply` arm: request the run's eviction
+            // after every reply, while the tally is below `expected_evictions`.
+            if run.evictions < expected_evictions {
+                let req = Worker.request_workflow_eviction(holder.worker, act.run_id)
+                assert req is .Requested
+                run.evictions += 1u64
+            }
+            si += 1
+        }
+    }
+    // Their `assert_eq!(expected_fail_count, executed_failures.len())`.
+    assert executed_failures.len() == expected_fail_count
+    // Their `assert_eq!(worker.outstanding_workflow_tasks().await, 0)`.
+    assert Worker.outstanding_workflow_tasks(holder.worker) == 0u64
+    run
+}
+
+// ---------------------------------------------------------------------------------------------
+// Leg 1: their `single_timer` rstest's `incremental_evict` / `replay_evict` cases
+// ---------------------------------------------------------------------------------------------
+
+/// Their `single_timer`'s `incremental_evict` case: `hist_batches = &[1, 2]` with the
+/// `AfterEveryReply` eviction mode.
+///
+/// The run is evicted after the first reply, so the second poll re-fetches the history from the
+/// start: the workflow is re-initialized and the timer is started again before the timer fires.
+test "wev_single_timer_evict_incremental" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let holder = wt_fake_worker(
+            "fake_wf_id",
+            canned_single_timer("1"),
+            [.ToTaskNum { n: 1u64 }, .ToTaskNum { n: 2u64 }],
+        )
+        defer MocksHolder.release(move holder)
+        provide {
+            Shutdown.Source(new_shutdown_state(), new_shutdown_wake()),
+            SlotDealer.Fixed(holder.counters.share()),
+            PollerCountObserver.None,
+            WorkflowTaskPollSource.MockPoll(holder.poll.share()),
+            WorkflowTaskPollBuffer.Permitted,
+            Workflows.Stub(holder.workflows.share(), WorkerClient.duplicate(holder.client), NamespaceCapabilities {}),
+            temporalio.client.GrpcCaller.Scripted(holder.script.share()),
+        } {
+            let run = wev_drive(holder, [
+                wt_step(["InitializeWorkflow"], [WtCmd.StartTimer { seq: 1u32 }]),
+                wt_step(["FireTimer"], [WtCmd.CompleteWorkflow]),
+            ])?
+            // The first reply evicted the run, so the workflow was initialized twice: once before
+            // the eviction and once after the re-fetch.
+            assert run.jobs.len() == 3u64
+            assert run.evictions == 1u64
+            assert run.jobs[0][0] == "InitializeWorkflow"
+            assert run.jobs[1][0] == "InitializeWorkflow"
+            assert run.jobs[2][0] == "FireTimer"
+            let done = MocksHolder.finish(holder)
+            assert done.message == ""
+            assert done.ok
+        }
+    }
+}
+
+/// Their `single_timer`'s `replay_evict` case: `hist_batches = &[2]` with the `AfterEveryReply`
+/// eviction mode.
+///
+/// ONE poll carries both sequences, so the run is evicted only after the *last* reply — the
+/// driver asks for at most `steps.len() - 1 = 1` eviction, and the workflow's own completion
+/// ends the execution, so no eviction activation is ever shipped.
+test "wev_single_timer_evict_replay" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let holder = wt_fake_worker(
+            "fake_wf_id",
+            canned_single_timer("1"),
+            [.ToTaskNum { n: 2u64 }],
+        )
+        defer MocksHolder.release(move holder)
+        provide {
+            Shutdown.Source(new_shutdown_state(), new_shutdown_wake()),
+            SlotDealer.Fixed(holder.counters.share()),
+            PollerCountObserver.None,
+            WorkflowTaskPollSource.MockPoll(holder.poll.share()),
+            WorkflowTaskPollBuffer.Permitted,
+            Workflows.Stub(holder.workflows.share(), WorkerClient.duplicate(holder.client), NamespaceCapabilities {}),
+            temporalio.client.GrpcCaller.Scripted(holder.script.share()),
+        } {
+            let run = wev_drive(holder, [
+                wt_step(["InitializeWorkflow"], [WtCmd.StartTimer { seq: 1u32 }]),
+                wt_step(["FireTimer"], [WtCmd.CompleteWorkflow]),
+            ])?
+            assert run.jobs.len() == 2u64
+            assert run.jobs[0][0] == "InitializeWorkflow"
+            assert run.jobs[1][0] == "FireTimer"
+            assert run.evictions == 1u64
+            let done = MocksHolder.finish(holder)
+            assert done.message == ""
+            assert done.ok
+        }
+    }
+}
