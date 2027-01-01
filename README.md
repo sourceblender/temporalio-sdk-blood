@@ -13,18 +13,19 @@ and depend on the workspace packages.
 
 ## Status
 
-Verified 2027-01-01 on `main` (`8d05f05` + this machine), Blood 0.0.28:
+Verified 2027-01-01 on `main` (`bb24de2` + this lane's three continue-as-new legs), Blood 0.0.28:
 
 | | count | how |
 |---|---|---|
-| Offline tests | **991 passed**, 46 skipped, 0 failed (1037 declared) | `blood test` |
-| Live tests | **1032 passed**, 5 skipped, 0 failed | `TEMPORAL_LIVE=1 blood test` (needs `temporal server start-dev`) |
-| WorkflowService RPCs | **28** of 123 | `git grep -h -o 'rpc: "[A-Za-z0-9]\+"' -- 'packages/client/*.blood' ':!*_tests.blood' \| sort -u`; proto `rpc ` lines in `service.proto` |
-| State machines | **15** `pub const *_TRANSITIONS` tables · **170** coverage rows | `rg -c 'pub const [A-Z_]+_TRANSITIONS' packages/core/machines.blood` · `rg -c 'covered_transition\(' packages/core/machines.blood` |
+| Offline tests | **994 passed**, 46 skipped, 0 failed (1040 declared) | `blood test` |
+| Live tests | **1035 passed**, 5 skipped, 0 failed | `TEMPORAL_LIVE=1 blood test` (needs `temporal server start-dev`) |
+| WorkflowService RPCs | **28** of 123 | `git grep -h -o 'rpc: "[A-Za-z0-9]\+"' -- 'packages/client/*.blood' ':!*_tests.blood' \| sort -u`; proto `rpc ` **declarations** in `service.proto` (the `grep -c` form over-counts — see [docs/API-AUDIT.md](docs/API-AUDIT.md) §7.8 item 5) |
+| State machines | **15** `pub const *_TRANSITIONS` tables · **169** coverage rows | `rg -c 'pub const [A-Z_]+_TRANSITIONS' packages/core/machines.blood` · `rg -c '^\s+covered_transition\(' packages/core/machines.blood` — the looser `covered_transition\(` matches the `pub fn` definition at `machines.blood:569` too and reports 170 |
 
-The 46 offline skips are live-gated; the 5 live skips are the sdk-rust
-`hello-world-worker` interop legs (they need `TEMPORAL_RUST_WORKER=1`). The parity
-roll-up is [docs/COUNTS.md](docs/COUNTS.md).
+The 46 offline skips are live-gated (45 live legs + the `TODO(envelope)` leg, which is
+capped by grpc 0.0.28's 4 MiB h2 send limit); the 5 live skips are the sdk-rust
+`hello-world-worker` interop legs (they need `TEMPORAL_RUST_WORKER=1`) plus that same
+envelope leg. The parity roll-up is [docs/COUNTS.md](docs/COUNTS.md).
 
 ## Packages
 
@@ -34,7 +35,7 @@ roll-up is [docs/COUNTS.md](docs/COUNTS.md).
 | [`packages/common`](packages/common) | Shared types: payloads, retry policy, task tokens, failure decode |
 | [`packages/client`](packages/client) | gRPC client, workflow handles, the 28 ported RPCs |
 | [`packages/core`](packages/core) | Worker engine: pollers, the 15 task machines, replay |
-| [`packages/workflow`](packages/workflow) | Workflow determinism and the workflow-task runner |
+| [`packages/workflow`](packages/workflow) | The typed workflow authoring surface: context, options, cancellation, event groups (their `temporalio-workflow` crate) |
 | [`packages/sdk`](packages/sdk) | User-facing SDK layer (worker, lang executor, replayer) |
 | [`packages/streams`](packages/streams) | Experimental Temporal Streams protocol (deferred) |
 

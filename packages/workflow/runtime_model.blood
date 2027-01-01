@@ -1,0 +1,270 @@
+namespace temporalio.workflow
+
+// The workflow-runtime model types: what awaiting a command RESOLVES to, and the yield a
+// workflow function carries back when it stops.
+//
+// Ported from temporalio/sdk-rust `crates/workflow` @ 5aee6c9 (MIT, © Temporal Technologies):
+//   * `TimerResult` + the resolution family — their `runtime/model.rs` (`UnblockEvent`'s
+//     payload types: `TimerResult`, the activity/child/signal-external/cancel-external
+//     resolutions) plus the `workflow_context.rs` exports the port folds in here
+//     (`StartedChildWorkflow`, `ChildWorkflowRef`, `SignalWorkflowTarget`, the three
+//     call-error enums);
+//   * `StoredPayload` — the port's payload remembered across activations (their
+//     `workflow_future.rs`'s stored resolution inputs);
+//   * `WorkflowYield` — the Blood stand-in for their suspended workflow future: their
+//     `WorkflowResult` + `WorkflowTermination` (`runtime/model.rs`) merge into the port's
+//     yield enum. It MOVED here from `packages/sdk/error.blood` in stage 7 — the context's
+//     methods return it, so it lives with the workflow crate (their `WorkflowTermination`
+//     does); `error.blood` keeps the sdk-crate errors (their `error.rs`);
+//   * `ActivityRef` + `activity_ref` — the typed activity handle, MOVED here from
+//     `packages/sdk/activities.blood` in stage 7: `execute_activity` consumes it, and their
+//     `ActivityDefinition` marker sits below the workflow crate (common-wasm). Divergence:
+//     theirs is a TRAIT (`ActivityDefinition`); the port's is a struct (no proc-macro impls).
+//
+// The resolution ACCESSORS (`take_resolved` & co.) and `resolved_to_value` stay with the
+// context in `workflow_context.blood` — they read the context's resolution records.
+/// The result of awaiting a timer (their `TimerResult`, `crates/workflow/src/runtime/model.rs`).
+///
+/// M6 Lane 8 stage 2d: `Cancelled` is REACHABLE — the `CancelWorkflow` job cancels the run's
+/// root token and a pending timer resolves `.Cancelled` with a `CancelTimer` command (their
+/// `CancellableID::Timer` cancel path). Stage 1's divergence note ("Cancelled is unreachable in
+/// this slice") is resolved.
+@derive(Copy, std.Eq, std.Show)
+pub enum TimerResult {
+    /// The timer was cancelled.
+    Cancelled,
+    /// The timer elapsed and fired.
+    Fired,
+}
+
+/// A payload remembered across activations without requiring `Payload` to be `Clone`.
+pub struct StoredPayload {
+    /// `json/plain` or `binary/null`.
+    pub encoding: str,
+    /// The payload's `data` bytes.
+    pub data: std.Vec<u8>,
+}
+
+/// One activity resolution accumulated for a run.
+pub struct ResolvedActivity {
+    /// Command sequence, assigned by `execute_activity` (`1` for hello-world's single activity).
+    pub seq: u32,
+    /// How the activity resolved.
+    pub outcome: ResolvedOutcome,
+}
+
+/// The activity's outcome, as the workflow runner needs it.
+pub enum ResolvedOutcome {
+    /// Completed. `encoding` + `data` rebuild the result payload.
+    Completed { encoding: str, data: std.Vec<u8> },
+    /// Failed. `message` is the failure proto's message.
+    Failed { message: str },
+    /// Cancelled.
+    Cancelled { message: str },
+    /// Backoff (their `activity_resolution::Status::Backoff(DoBackoff)`) — the LA machine
+    /// asked the workflow to back off before the retry. The `execute_local_activity` LA path
+    /// turns it into the timer-backoff chain (their `LATimerBackoffFut`); a PLAIN activity
+    /// never resolves Backoff (the machine retries inline), so `resolved_to_value` folds it
+    /// like the old mapping. M6 Lane 8 stage 6.
+    Backoff {
+        attempt: u32,
+        backoff_duration: std.Option<std.time.Duration>,
+        original_schedule_time: std.Option<google.protobuf.Timestamp>,
+        origin: std.Option<coresdk.common.LocalActivityOrigin>,
+    },
+}
+
+// ---------------------------------------------------------------------------------------------
+// M6 Lane 8 stage 3 — the child / external resolution records + the handles (their
+// `ChildWorkflowStartStatus` / `ChildWorkflowResult` / `SignalExternalWfResult` /
+// `CancelExternalWfResult` unblock payloads + `StartedChildWorkflow` / `ExternalWorkflowHandle` /
+// `SignalWorkflowTarget`).
+// ---------------------------------------------------------------------------------------------
+
+/// A child-workflow reference (their `WD: WorkflowDefinition` — the child's type name; the
+/// registration the drive looks up by type). Their `start_child_workflow` takes the workflow's
+/// definition; the port's registration data carries the type name (the `ActivityRef` shape).
+pub struct ChildWorkflowRef {
+    /// The child workflow type name.
+    pub type_name: str,
+}
+
+/// Build a child-workflow handle. M6 Lane 8 stage 3.
+pub fn child_workflow_ref(move type_name: str) -> ChildWorkflowRef {
+    ChildWorkflowRef { type_name: type_name }
+}
+
+/// A started child workflow (their `StartedChildWorkflow`) — the handle `start_child_workflow`
+/// resolves to once the child's START resolves. Carries the child's run id + workflow id + the
+/// child seq the resolve jobs key on; `await_child_result` / `cancel_child` / `signal_child`
+/// read it.
+pub struct StartedChildWorkflow {
+    /// The child's run id (their `StartedChildWorkflow.run_id`).
+    pub run_id: str,
+    /// The child's workflow id.
+    pub workflow_id: str,
+    /// The child's command sequence (their `child_seq`) — the resolve jobs' key.
+    pub child_seq: u32,
+}
+
+/// A child START resolution (their `ResolveChildWorkflowExecutionStart` →
+/// `ChildWorkflowStartStatus`).
+pub struct ResolvedChildStart {
+    /// The child's command sequence.
+    pub seq: u32,
+    /// How the start resolved.
+    pub status: ChildStartStatus,
+}
+
+/// Their `ChildWorkflowStartStatus` — the start handshake's outcome.
+pub enum ChildStartStatus {
+    /// The child started. `run_id` is the child's run.
+    Started { run_id: str },
+    /// The start failed (their `ChildWorkflowStartError::StartFailed`).
+    StartFailed {
+        workflow_id: str,
+        workflow_type: str,
+        cause: coresdk.child_workflow.StartChildWorkflowExecutionFailedCause,
+    },
+    /// The start was cancelled (their `ChildWorkflowStartError::Cancelled`).
+    StartCancelled { message: str },
+}
+
+/// A child RESULT resolution (their `ResolveChildWorkflowExecution` → `ChildWorkflowResult`).
+pub struct ResolvedChild {
+    /// The child's command sequence.
+    pub seq: u32,
+    /// How the child resolved.
+    pub result: ChildResultOutcome,
+}
+
+/// The child's outcome, as the waiting workflow needs it (their `ChildWorkflowResult_Status`).
+pub enum ChildResultOutcome {
+    /// Completed. `encoding` + `data` rebuild the result payload.
+    Completed { encoding: str, data: std.Vec<u8> },
+    /// Failed. `message` is the failure proto's message.
+    Failed { message: str },
+    /// Cancelled.
+    Cancelled { message: str },
+}
+
+/// A signal-external resolution (their `ResolveSignalExternalWorkflow` →
+/// `SignalExternalWfResult`).
+pub struct ResolvedSignalExternal {
+    /// The signal's command sequence.
+    pub seq: u32,
+    /// The failure, when the target refused the signal (their `SignalExternalWfFailure.failure`).
+    pub failure: std.Option<temporal.api.failure.v1.Failure>,
+    /// The failure's cause (their `SignalExternalWfFailure.cause`).
+    pub cause: temporal.api.enums.v1.SignalExternalWorkflowExecutionFailedCause,
+}
+
+/// A cancel-external resolution (their `ResolveRequestCancelExternalWorkflow` →
+/// `CancelExternalWfResult`).
+pub struct ResolvedCancelExternal {
+    /// The cancel's command sequence.
+    pub seq: u32,
+    /// The failure, when the target refused the cancel.
+    pub failure: std.Option<temporal.api.failure.v1.Failure>,
+    /// The failure's cause.
+    pub cause: temporal.api.enums.v1.CancelExternalWorkflowExecutionFailedCause,
+}
+
+/// The target of an outbound signal (their `SignalWorkflowTarget`).
+pub enum SignalWorkflowTarget {
+    /// A child workflow, by id (their `StartedChildWorkflow::signal`).
+    Child { workflow_id: str },
+    /// An external workflow (their `ExternalWorkflowHandle`).
+    External { r#namespace: str, workflow_id: str, run_id: std.Option<str> },
+}
+
+/// The start-call error side (their `ChildWorkflowStartError` + the unresolved future's leg).
+///
+/// Their `start_child_workflow` future resolves to `Result<StartedChildWorkflow,
+/// ChildWorkflowStartError>`; `now_or_never() == None` (the unresolved leg) becomes `.Pending`
+/// here — the house `execute_activity` yield convention. M6 Lane 8 stage 3.
+pub enum ChildWorkflowStartError {
+    /// The start has not resolved yet — the workflow function yields `.Pending`.
+    Pending,
+    /// Their `ChildWorkflowStartError::StartFailed` — the server's cause (including the
+    /// `Unknown(i32)` passthrough their `child_start_failure_preserves_server_cause` asserts).
+    StartFailed {
+        workflow_id: str,
+        workflow_type: str,
+        cause: coresdk.child_workflow.StartChildWorkflowExecutionFailedCause,
+    },
+    /// Their `ChildWorkflowStartError::Cancelled` — the start was cancelled before it landed.
+    Cancelled { message: str },
+}
+
+/// The result-call error side (their `ChildWorkflowExecutionError` + the unresolved leg). M6
+/// Lane 8 stage 3.
+pub enum ChildResultError {
+    /// The child has not resolved yet — the workflow function yields `.Pending`.
+    Pending,
+    /// The child failed (their `Failed` resolution → the workflow's `?` on the child future).
+    Failed { message: str },
+    /// The child was cancelled.
+    Cancelled { message: str },
+}
+
+/// The signal/cancel-external call error side (their `WorkflowSignalError` /
+/// `WorkflowCancelExternalError` + the unresolved leg). M6 Lane 8 stage 3.
+pub enum SignalExternalError {
+    /// The request has not resolved yet — the workflow function yields `.Pending`.
+    Pending,
+    /// The target refused the signal/cancel (the resolve job's failure message).
+    Failed { message: str },
+    /// The request was cancelled (the token's cancel — the dated PULL divergence's immediate
+    /// cancel leg).
+    Cancelled { message: str },
+}
+
+/// A workflow function stopped because it recorded commands, or because it failed.
+///
+/// This is the Blood stand-in for their suspended workflow future. `Pending` must propagate out
+/// of the workflow function (`?`); catching it and continuing records a command the next replay
+/// will not expect. `Failed` is what an activity failure becomes when the workflow does not
+/// catch it — their `?` on `execute_activity(...).await`.
+pub enum WorkflowYield {
+    /// Commands were recorded. The runner completes the activation and waits for the next one.
+    Pending,
+    /// The workflow function failed. The runner emits `FailWorkflowExecution`.
+    Failed { message: str },
+    /// The workflow function panicked while processing the task (their `panic!`). The runner
+    /// fails the workflow TASK — the WFT reports the failure and the run evicts or is retried
+    /// (their `fail_wft` from `catch_unwind`, workflow_future.rs). Their `Failed` is the
+    /// workflow failing; this is the task failing. M6 Lane 7.
+    FailedTask { message: str },
+    /// The workflow continued as a new execution (their `WorkflowTermination::continue_as_new`
+    /// → `ContinueAsNewRequest`). The runner emits `ContinueAsNewWorkflowExecution` — a terminal
+    /// command (their `wf_command_is_terminal` includes it) — and the run is finished; the server
+    /// starts the continued run. The merged event-group markers (their
+    /// `ContinueAsNewRequest.event_group_markers`) landed in stage 6. M6 Lane 8 stage 3.
+    ContinueAsNew {
+        attributes: coresdk.workflow_commands.ContinueAsNewWorkflowExecution,
+        event_group_markers: std.Vec<temporal.api.sdk.v1.EventGroupMarker> = [],
+    },
+}
+
+/// A typed activity handle (their `ActivityDefinition` marker, minus the proc macro).
+///
+/// `In` and `Out` are the JSON argument and result. The workflow calls
+/// `WorkflowContext.execute_activity` with this handle; the worker registers a function of the
+/// same `type_name`. That is what hides the stringly activity type and the `RawValue` turbofish
+/// at the authoring site.
+pub struct ActivityRef<In, Out> {
+    /// The activity type name recorded on `ScheduleActivity` (their `ActivityDefinition::name`).
+    pub type_name: str,
+}
+
+/// Build a typed activity handle. `In` and `Out` are named so a call site is checked against
+/// the function the worker registered under `type_name`.
+pub fn activity_ref<In, Out>(move type_name: str) -> ActivityRef<In, Out> {
+    ActivityRef { type_name: type_name }
+}
+
+/// The activity type name (their `ActivityDefinition::name`).
+pub fn ActivityRef.type_name<In, Out>(r: ActivityRef<In, Out>) -> str {
+    r.type_name.clone()
+}

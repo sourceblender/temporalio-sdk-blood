@@ -1,0 +1,189 @@
+namespace temporalio.workflow
+
+// The deterministic cancellation token (their `crates/workflow/src/cancellation.rs`).
+//
+// Ported from temporalio/sdk-rust @ 5aee6c9 (MIT, © Temporal Technologies). STAGE-7 MOVE:
+// the token + its clones ride the workflow crate — the command options parameterise on it
+// and the context derives from it, and their `WorkflowCancellationToken` is a
+// `cancellation.rs` export. The port's PULL-link divergence (the parent link is a SHARE
+// read on demand, not their PUSH callbacks — a stored `fn` cannot capture) is documented
+// on the token itself.
+/// Their `token.clone()` — another handle over the SAME cancellation cell (their `Rc` clone;
+/// the port's cell is an atomic-RC share). The custom-token legs issue an operation and cancel
+/// the same token from two handles. The parameter is a VIEW (mirroring `child_token`/
+/// `is_cancelled` — the callee only reads the cell); the CALLER releases its own handle after
+/// cloning. M6 Lane 8 stage 6.
+pub fn WorkflowCancellationToken.clone_token(t: WorkflowCancellationToken) -> WorkflowCancellationToken {
+    WorkflowCancellationToken { cell: std.sync.Shared.share(t.cell) }
+}
+
+/// Two clones of a cancellation token — the timer's handle + the retry recursion's SPARE (their
+/// `self.cancellation_token.clone()` on every `LATimerBackoffFut` poll). `.None` → both `.None`
+/// (the timer inherits root; the recursion's timer inherits root too — the same observable:
+/// both cancel when the root cancels). The struct (not a tuple) lets the caller move each field
+/// separately — `handles.timer` into the `TimerOptions`, `handles.spare` into the retry — so
+/// `handles` itself is never moved whole. M6 Lane 8 stage 6.
+pub struct TokenHandles {
+    /// The backoff timer's handle (rides the `TimerOptions.cancellation_token`).
+    pub timer: std.Option<WorkflowCancellationToken> = .None,
+    /// The retry recursion's spare handle (rides the chain into `la_run_retry`).
+    pub spare: std.Option<WorkflowCancellationToken> = .None,
+}
+
+/// Clone both handles out of an optional token (the caller's handle is released inside — every
+/// exit path consumes it). M6 Lane 8 stage 6.
+pub fn WorkflowCancellationToken.clone_token_handles(
+    move t: std.Option<WorkflowCancellationToken>,
+) -> TokenHandles {
+    match move t {
+        .Some(x) => {
+            let timer_h: WorkflowCancellationToken = WorkflowCancellationToken.clone_token(x)
+            let spare_h: WorkflowCancellationToken = WorkflowCancellationToken.clone_token(x)
+            WorkflowCancellationToken.release(move x)
+            TokenHandles { timer: .Some(timer_h), spare: .Some(spare_h) }
+        },
+        .None => TokenHandles { timer: .None, spare: .None },
+    }
+}
+
+/// One cancellation state cell (their `WorkflowCancellationState` — `cancelled: AtomicBool` +
+/// `reason: RefCell<Option<String>>` + the push callbacks). The port stores the state in an
+/// inline atomic-RC cell; the parent link is a SHARE of the parent's own cell (the pull link).
+pub struct TokenState {
+    /// Their `AtomicBool` — cancelled once, first reason wins.
+    cancelled: bool,
+    /// Their `RefCell<Option<String>>` — the first reason.
+    reason: std.Option<str>,
+    /// The lazy parent link — a share of the parent's own cell (the pull link below).
+    parent: std.Option<std.sync.Shared<std.sync.Mutex<TokenState>>>,
+}
+
+/// A deterministic cancellation token (their `WorkflowCancellationToken`,
+/// `crates/workflow/src/cancellation.rs` — an `Rc` handle over the shared state).
+///
+/// Propagation is DOWNWARD (a child follows its parent; cancelling a child leaves the parent
+/// alone) and FIRST-REASON-WINS (their `cancel` is idempotent — `if self.cancelled.replace(true)
+/// { return }`). Divergence: their `child_token` registers PUSH callbacks on the parent (a
+/// `BTreeMap<u64, Rc<dyn Fn>>` with a `Weak` child upgrade) — cancelling the parent WRITES the
+/// child's state. Blood stores no capturing closure, so the child holds a PULL link — a share of
+/// the parent's cell — and propagation is observed on read (`is_cancelled` / `reason` walk the
+/// chain; the first cancelled cell's reason is the observable their push model writes into the
+/// child's cell). The chain covers arbitrary depth: every link is a share of the live parent
+/// cell, so a cancel AFTER `child_token` propagates. M6 Lane 8 stage 2d.
+pub struct WorkflowCancellationToken {
+    cell: std.sync.Shared<std.sync.Mutex<TokenState>>,
+}
+
+/// A detached token (their `WorkflowCancellationToken::new`) — cancelled only by an explicit
+/// `cancel`, never by a parent.
+pub fn WorkflowCancellationToken.new() -> WorkflowCancellationToken {
+    WorkflowCancellationToken {
+        cell: std.sync.Shared.new_mutex(TokenState { cancelled: false, reason: .None, parent: .None }),
+    }
+}
+
+/// Their `child_token(&self)` — a token cancelled when its parent is cancelled. The child's cell
+/// links the parent's LIVE cell (the pull link above): the caller keeps using its own parent, and
+/// a parent cancel after this call still reaches the child.
+pub fn WorkflowCancellationToken.child_token(parent: WorkflowCancellationToken) -> WorkflowCancellationToken {
+    WorkflowCancellationToken {
+        cell: std.sync.Shared.new_mutex(TokenState {
+            cancelled: false,
+            reason: .None,
+            parent: .Some(std.sync.Shared.share(parent.cell)),
+        }),
+    }
+}
+
+/// Their `cancel` — idempotent; the first reason wins.
+pub fn WorkflowCancellationToken.cancel(mut t: WorkflowCancellationToken) -> () {
+    WorkflowCancellationToken.cancel_with_reason(mut t, "")
+}
+
+/// Their `cancel_with_reason` — `if self.cancelled.replace(true) { return }`, then the reason.
+pub fn WorkflowCancellationToken.cancel_with_reason(mut t: WorkflowCancellationToken, move reason: str) -> () {
+    let new_reason: std.Option<str> = if reason.len() == 0u64 { .None } else { .Some(reason) }
+    let _ = std.sync.Shared.with_mutex(t.cell, { mut s => { k_token_cancel(mut s, new_reason) } })
+}
+
+priv fn k_token_cancel(mut s: TokenState, move reason: std.Option<str>) -> () {
+    if s.cancelled {
+        return
+    }
+    s.cancelled = true
+    s.reason = reason
+}
+
+/// Release a token (and, optionally, an `.None`/`.Some` Option of one — the timer's
+/// `TimerOptions.cancellation_token` slot consumes it on every timer exit).
+pub fn WorkflowCancellationToken.release(move t: WorkflowCancellationToken) -> () {
+    k_release_token_cell(move t.cell)
+}
+
+/// Release an optional token.
+pub fn WorkflowCancellationToken.release_opt(move t: std.Option<WorkflowCancellationToken>) -> () {
+    match move t {
+        .Some(x) => WorkflowCancellationToken.release(move x),
+        .None => (),
+    }
+}
+
+/// Release a cell — `TokenState` is not `Discard` (its `parent` link is a linear handle), so the
+/// release walks the state's parent link with `release_mutex_with`.
+priv fn k_release_token_cell(move cell: std.sync.Shared<std.sync.Mutex<TokenState>>) -> () {
+    std.sync.Shared.release_mutex_with(move cell, k_token_state_discard)
+}
+
+priv fn k_token_state_discard(move v: TokenState) -> () {
+    match move v.parent {
+        .Some(p) => k_release_token_cell(move p),
+        .None => (),
+    }
+}
+
+/// Whether this token is cancelled — its own cell's flag, or (the pull link) the first
+/// cancelled cell up the chain.
+pub fn WorkflowCancellationToken.is_cancelled(t: WorkflowCancellationToken) -> bool {
+    token_chain_cancelled(std.sync.Shared.share(t.cell))
+}
+
+priv fn token_chain_cancelled(move cell: std.sync.Shared<std.sync.Mutex<TokenState>>) -> bool {
+    let own: bool = std.sync.Shared.with_mutex(cell, { mut s => { s.cancelled } })
+    let parent: std.Option<std.sync.Shared<std.sync.Mutex<TokenState>>> =
+        if own { .None } else { token_parent(cell) }
+    k_release_token_cell(move cell)
+    match move parent {
+        .Some(p) => token_chain_cancelled(move p),
+        .None => own,
+    }
+}
+
+priv fn token_parent(
+    cell: std.sync.Shared<std.sync.Mutex<TokenState>>,
+) -> std.Option<std.sync.Shared<std.sync.Mutex<TokenState>>> {
+    std.sync.Shared.with_mutex(cell, { mut s => {
+        match s.parent {
+            .Some(p) => .Some(std.sync.Shared.share(p)),
+            .None => .None,
+        }
+    } })
+}
+
+/// The first cancellation reason — this token's own cell's, else (the pull link) the first
+/// cancelled cell up the chain. Their push model writes the parent's reason into the child's
+/// cell; the walk reads the same observable.
+pub fn WorkflowCancellationToken.reason(t: WorkflowCancellationToken) -> std.Option<str> {
+    token_chain_reason(std.sync.Shared.share(t.cell))
+}
+
+priv fn token_chain_reason(move cell: std.sync.Shared<std.sync.Mutex<TokenState>>) -> std.Option<str> {
+    let own_cancelled: bool = std.sync.Shared.with_mutex(cell, { mut s => { s.cancelled } })
+    let own_reason: std.Option<str> = std.sync.Shared.with_mutex(cell, { mut s => { s.reason.clone() } })
+    let parent: std.Option<std.sync.Shared<std.sync.Mutex<TokenState>>> =
+        if own_cancelled { .None } else { token_parent(cell) }
+    k_release_token_cell(move cell)
+    match move parent {
+        .Some(p) => token_chain_reason(move p),
+        .None => own_reason,
+    }
+}

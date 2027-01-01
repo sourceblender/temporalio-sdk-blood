@@ -5523,6 +5523,72 @@ Not this slice: Nexus (`NexusOperationMachine`, still phased). The sprint-5 resi
 `a_cached_run_takes_the_next_task_after_a_legacy_query_fails_to_catch_up` was not re-opened —
 `complete_failed_activation`'s `LegacyQuery` arm is unchanged.
 
+## Ledger integrity sweep — the overstatement corrections (2027-01-01, branch `feat/ledger-audit`, docs-only)
+
+A verification pass over this map's completion claims — the same class of stale
+overstatement as the Nexus one above, swept systematically. Every claim was checked against
+the tree with `rg` / `git grep` / `blood map --sig`; the full method, the 43 claim sites,
+the verdicts and the reproduction commands live in
+**[docs/LEDGER-AUDIT.md](LEDGER-AUDIT.md)**. The machine inventory that anchors it is
+**[docs/MACHINE-INV.md](MACHINE-INV.md)**.
+
+**This section is append-only.** No prose above was rewritten; each entry below points at
+the line it corrects.
+
+- **2027-01-01 — `docs/CLONE-MAP.md:4973`'s blocker for `continue_as_new_preserves_some_values`
+  is stale: the ContinueAsNew machine IS in `origin/main`.** The row says the machine "is on
+  the Lane 8 branch (`c537734`), **NOT in `origin/main`**", and that "the port's workflow
+  machines still answer 'Workflow command not yet supported by the M5b-2a-2 machines' for
+  `ContinueAsNewWorkflowExecution`". Neither is true today:
+  `git merge-base --is-ancestor c537734 origin/main` succeeds; `c537734` is the commit
+  "M6 Lane 8 stage 3 — the ContinueAsNew machine + its dispatch arms";
+  `packages/core/machines.blood:593` carries `CONTINUE_AS_NEW_TRANSITIONS`; and the
+  `augment_continue_as_new_with_current_values` helper is at
+  `packages/core/workflow_machines.blood:535-560`. **The row's verdict (deferred) still
+  stands** — the upstream leg (`crates/sdk-core/src/core_tests/workflow_tasks.rs:3474`) is
+  not ported and no test of that name exists in our tree — but its *reason* names a
+  blocker that a merge already removed. **What is actually missing** is a test leg only: the
+  memo / search-attributes / retry-policy preservation assertions on the ContinueAsNew
+  command. The seam it needs (`augment_continue_as_new_with_current_values`) is already
+  ported, so this is a `packages/core` test slice with no production change. Owner: the
+  core lane.
+- **2027-01-01 — `docs/CLONE-MAP.md:4146` (the Nexus overstatement) is scoped here.** The
+  PR #80 entry above already corrects it; this entry adds what the correction did not say.
+  The missing machine is **one**, not two, and it is **43 upstream legs**
+  (`crates/sdk-core/src/worker/workflow/machines/nexus_operation_state_machine.rs`, 877 LOC) —
+  a 5-lane / 2,650–4,200 LOC core slice per `docs/NEXUS-SCOPE.md` §4. The inventory of
+  all 17 upstream machines (16 live, `cancel_nexus_op_state_machine.rs` commented out at
+  `machines/mod.rs:7`) and the 15 tables we do have is in `docs/MACHINE-INV.md`; the 15
+  match upstream leg for leg. The prose at `:4146` is still unedited, so the contradiction
+  is still visible to a reader of the table — a **docs** fix, not a code one. Owner: the
+  Nexus core slice (Lane 6).
+- **2027-01-01 — `docs/CLONE-MAP.md:2757`'s heading count is behind.** The heading reads
+  "### Parity — the 55 ported tests" but the table under it has **63** rows (numbered
+  1–59 plus `41a`–`41d`, one upstream test split into four legs), all carrying a verdict
+  (48 matched + 15 different). The heading was accurate at `6d89862` ("55 client-crate
+  unit tests"); later lanes appended rows 56–59 and the `41a`–`41d` split without
+  re-reading it. `docs/COUNTS.md` counts this table as 48 matched + 15 different = 63
+  rows, which **agrees with the table** and disagrees with the heading. The work is real;
+  the number is behind. (The other eight "the N ported" headings — `:2175`, `:2325`,
+  `:2570`, `:2657`, `:2923`, `:3101`, `:3233`, `:3433` — were checked and **match** their
+  tables exactly.)
+- **2027-01-01 — the "170 coverage rows" figure is one too many.** `rg -c 'covered_transition('
+  packages/core/machines.blood` returns **170**, but `rg -c` counts *lines that match*, and
+  `packages/core/machines.blood:569` is the helper **definition**
+  (`pub fn covered_transition(...)`). The true row count is **169**, across **15** tables.
+  All 15 tables match their upstream machine leg for leg; see `docs/MACHINE-INV.md` §2 and
+  §4a for the count that reproduces. (The same artefact is in the §"ModifyWorkflowPropertiesMachine"
+  entry above — "**170** `covered_transition(` lines … The `170` includes the
+  `covered_transition` function definition" — which is accurate about *why* the number is
+  170, but the row count it should be reporting is 169.)
+- **2027-01-01 — the machine inventory itself is now recorded.** Upstream has **17**
+  `*_state_machine.rs` files, **16 live** (214 transitions written, 212 live); we have
+  **15** tables / **169** rows, and all 15 match upstream leg for leg. The **one** live
+  machine we do not have is `nexus_operation_state_machine.rs` (43 legs, deferred — see the
+  Nexus entries above). (`modify_workflow_properties_state_machine.rs` was the second gap
+  when this inventory was first written; PR #82 landed it, and it is now the 15th table.)
+
+
 ## Scope decision — Nexus is PHASED for the submission (2027-01-01)
 
 Decided by the maintainer on the numbers in [NEXUS-SCOPE.md](NEXUS-SCOPE.md), not on vibes. This is a **chosen difference**, not a port bug: a future session finding
@@ -5548,3 +5614,211 @@ Nexus absent should stop here, not start porting.
 
 The other missing machine, `ModifyWorkflowPropertiesMachine`, was NOT part of this decision and landed
 immediately after it (PR #82, 15th transition table).
+
+## M6 Lane 8 stage 7 — the crate boundary: `packages/workflow` (2027-01-01, branch `feat/m6-lane8-stage7-crate-boundary`)
+
+The last stage of the Lane 8 split: the workflow-authoring declarations MOVE out of
+`packages/sdk/workflows.blood` (4634 lines, the repo's largest file) into `packages/workflow`,
+mirroring their crate boundary. A MOVE, not a rewrite — names, docs, attribution and behavior
+unchanged; only the declarations' home and the call-site qualification change. Suite **991/0/46**
+offline and **1032/0/5** live — UNCHANGED from the de178c5 baseline; `blood lint` 3 (baseline,
+0 NEW); `sh tools/build-examples.sh` 6/6.
+
+Commits (in order): `dc8590d` wiring (package.blood Dep edges) · `8abc9ef` event-group state
+core → workflow · `82acc4a` runtime_model · `11ce71b` cancellation · `a7fc8ba` options ·
+`cabb002` workflow_context · (docs).
+
+### Files moved (cluster by cluster)
+
+| ours (packages/workflow/) | LOC | their source (crates/workflow/src/) | their LOC |
+|---|---|---|---|
+| `workflow_context.blood` | 1967 | `workflow_context.rs` (context + API) + the port's stage-1..6 context surface | 5918 |
+| `options.blood` | 771 | `workflow_context/options.rs` (+ the port's `ActivityCloseTimeouts` from sdk) | 1227 |
+| `cancellation.blood` | 189 | `cancellation.rs` | 220 |
+| `event_groups.blood` | 290 | `event_groups.rs` (moved from `packages/core` in this stage) | 308 |
+| `runtime_model.blood` | 271 | `runtime/model.rs` (TimerResult/WorkflowResult/WorkflowTermination family) + the port's resolution types | 330 |
+| `event_groups_tests.blood` | 98 | the 6 unit legs + `eg_label_data` split out of `packages/core/event_groups_tests.blood` | — |
+
+`packages/sdk/workflows.blood` 4634 → 1562 lines: what stays is the **sdk-crate side** — their
+`workflow_registry.rs` + `workflow_future.rs` (HANDLER_SEQ_BASE, merge_execution_state/merge_u32_list/
+issued_op_seq, the handler structs, RegisteredWorkflow, WorkflowFinish, WorkflowDefinitions, the
+json_* adapters, WorkflowRunState, DriveOutcome, drive_activation_for, apply_jobs and the
+dispatch/find/copy/restore helpers). `packages/core` loses no production edge (its consumers
+read the proto-level `EventGroupMarker`s only — `machines.blood:120`, `protosext.blood:966`;
+their sdk-core does the same, `crates/sdk-core/src/worker/workflow/mod.rs:1657`'s
+`CommandAnnotations` holding `Vec<EventGroupMarker>`s).
+
+### The boundary, verified against their Cargo.tomls (read-only `~/Projects/sdk-rust`)
+
+| their edge | citation | our edge |
+|---|---|---|
+| `workflow` → `common-wasm` + `macros` ONLY | `crates/workflow/Cargo.toml:46,50` | `workflow` → `temporalio.common` + `temporalio.protos` (`packages/workflow/package.blood`; caps mirror temporalio.common) |
+| `sdk` → `workflow` | `crates/sdk/Cargo.toml:59` | `sdk` → `workflow` (C1's Dep) + 5 example packages (C1) |
+| `client` → `workflow` is DEV-only | `crates/client/Cargo.toml:89` (inside `[dev-dependencies]` @ :77) | no edge — `packages/client` needed no edits |
+| `sdk-core` → `workflow` is DEV-only | `crates/sdk-core/Cargo.toml:177` (inside `[dev-dependencies]` @ :144) | no edge — core keeps its proto-marker consumption |
+
+**Dependency-direction finding:** there is NO `workflow-common` crate (the Lane 8 plan's
+assumption) — their `crates/workflow` depends on `common-wasm` + `macros` only, and the
+client/sdk-core workflow deps are dev-only test legs. Our direction mirrors theirs exactly:
+`workflow` sits below `sdk` and depends only on `common` + `protos`; nothing in `workflow`
+points back at `sdk`. Their `pub use temporalio_workflow::{...}` re-export wall
+(`crates/sdk/src/lib.rs:104-122`) becomes call-site qualification — Blood has no imports and
+no re-exports (language.md), so the sdk's executor and the examples name the moved types
+`temporalio.workflow.X` (the POLISH #5 convention; the divergence their re-export hid is now
+visible at every call site, which is the honest shape).
+
+The re-export list is also the boundary oracle: of the 33+12 types their sdk re-exports, the
+port's slices ride — options + enums + the six experimental option types → `options.blood`;
+`WorkflowCancellationToken` → `cancellation.blood`; `EventGroup` → `event_groups.blood`;
+`ExternalWorkflowHandle` → `workflow_context.blood`; `TimerResult`/`WorkflowResult`/
+`WorkflowTermination`/`StartedChildWorkflow` → `runtime_model.blood` (their two result enums
+merge into the port's `WorkflowYield`). The rest is their wasm/async surface
+(`WorkflowContextFuture`/`WorkflowContextKey`/`WorkflowContextView`/`CancellableFuture*`/
+`SyncWorkflowContext`/`BaseWorkflowContext`/`WorkflowRandomValue`/`WaitConditionOptions`/
+`MemoValue`/`StartChildWorkflowOutput` — generic-over-WD futures and view machinery) the port
+deliberately does not carry (the plain-value context divergence, dated below).
+
+### Divergences (dated)
+
+- 2027-01-01 — **`ActivityCloseTimeouts` home.** Theirs sits in `common-wasm` (re-exported by
+  the workflow crate); the port keeps it next to the options it parameterises
+  (`options.blood`). It parameterises `ActivityOptions`/`LocalActivityOptions` at every call
+  site, so co-location reads better than a phantom `common` crate the port does not have.
+- 2027-01-01 — **`ActivityRef` is a struct, not a trait.** Theirs is a trait in `common-wasm`;
+  the port's is a struct (`runtime_model.blood`) because a stored `fn(...)` cannot be generic
+  over the trait's associated types. `UntypedActivity` stays in `packages/sdk/activities.blood`
+  (its only callers are sdk-side).
+- 2027-01-01 — **`WorkflowYield` merges their result family.** Their `WorkflowResult` +
+  `WorkflowTermination` + `UnblockEvent` (runtime/model.rs) become one `WorkflowYield` enum in
+  `runtime_model.blood`; `packages/sdk/error.blood` keeps the sdk-crate errors only.
+- 2027-01-01 — **Visibility crossings (priv → pub), all for cross-package callers:**
+  `contains_issued_op` + `put_la_backoff` (the sdk-side `merge_execution_state` calls them),
+  `copy_one_resolved` (the sdk's `copy_resolved` calls it), and the proto-bridge helpers
+  (`proto_timeout`, `split_close_timeouts`, `cancellation_to_proto`, `versioning_to_proto`) +
+  `release_child_token` — their PRIVATE `From<Options> for Proto` impls / builder helpers, pub
+  here because the context methods ride the boundary with them. Everything else keeps its
+  visibility; same-package callers stay bare.
+- 2027-01-01 — **Event-group state home fix.** Their `event_groups.rs` is workflow-crate
+  material (`ActiveEventGroups` is `pub(crate)` inside it, `event_groups.rs:50`); the port's
+  pre-stage-7 tree had the state in `packages/core` (a Lane 8 split artifact). The move back is
+  a layout fix, not a behavior change — core's worker-driven test legs stay in core.
+- 2027-01-01 — **The context is a plain value, not `WorkflowContext<WD>` with cached futures.**
+  Carried from stage 6, restated at the new home: Blood has no async and a stored `fn(...)`
+  cannot declare `needs`/`fails`, so the replay-from-the-start executor owns the context and
+  the workflow function mutably borrows it; derivation is consuming
+  (`with_event_group(move ctx, g) -> WorkflowContext`), not their `&self` clone.
+
+### Proc-macro decision — the declarative equivalent is already in the tree (deferred, dated)
+
+Their `crates/macros` (3893 LOC; `workflow_definitions.rs` 1424) expands `#[workflow]` /
+`#[workflow_methods]` + `#[init]`/`#[run]` / `#[signal]` / `#[query]` / `#[update]` /
+`#[update_validator]` into `WorkflowDefinition` + `HasWorkflowDefinition` +
+`SignalDefinition`/`QueryDefinition`/`UpdateDefinition` + the `Executable*` impls
+(`workflow_definitions.rs:654-925`); the descriptor carries `Vec<String>` of handler NAMES and
+the macro generates the name-based dispatch.
+
+Blood has no proc macros. The declarative equivalent ALREADY EXISTS on the sdk side
+(`packages/sdk/workflows.blood`): `RegisteredWorkflow` (workflow_type + run fn),
+`SignalHandler`/`QueryHandler`/`UpdateHandler` (name + fn — "the registration data IS the
+handler"), `WorkflowDefinitions.register/find/all`, the name-based dispatch
+(`find_signal_handler`/`find_query_handler`/`find_update_handler`), and the payload-decoding
+adapters (`json_workflow_call`/`json_signal_call`/`json_signal_call0`/`json_query_call0`/
+`json_update_call`/`json_update_validate_call`/`json_update_validate_call0` +
+`unit_finish_value`) — the Executable-impl equivalents. **Decision: defer the macro surface
+with the dated reasoning** — their macro derives the descriptor from the TYPE; the port's
+examples/tests hand-write the `RegisteredWorkflow` literal with the type name as a string
+literal. Same call as the stage-5 plugins deferral: the shape is declarative in both, only the
+name-derivation is manual. Nothing further to port.
+
+### Proof
+
+- `blood test`: **991 passed / 0 failed / 46 skipped** (1037 executed) — the de178c5 baseline,
+  count-for-count; `TEMPORAL_LIVE=1`: **1032 / 0 / 5** (the 5 skips are the
+  `TEMPORAL_RUST_WORKER=1` interop legs); with the worker also up
+  (`TEMPORAL_RUST_WORKER=1`): **1036 / 0 / 1** — the one remaining skip is the documented
+  ENVELOPE BLOCKER. The interop re-proof post-move: the Blood starter against the freshly
+  built sdk-rust `hello-world-worker` returns `get_result=Hello, Temporal!` in 32 ms
+  (`workflow_type=HelloWorldWorkflow`, `task_queue=hello-world`, 11-event history,
+  describe=Completed — transcript in the test's `--show-output`).
+- `blood check` clean; `blood lint` **3** (baseline: history_update.blood:148/:491 +
+  update_handle.blood:33, 0 NEW); `sh tools/build-examples.sh` **6/6**.
+- POLISH #6 updated below; `packages/sdk/sdk.blood`'s divergence-list note ("Workflow-context
+  types live in this package until packages/workflow is ported") retired — it was the pre-move
+  state.
+
+## ContinueAsNew preservation legs — the false blocker, closed (2027-01-01, branch `feat/drift-fixes`)
+
+**The upstream leg.** `crates/sdk-core/src/core_tests/workflow_tasks.rs:3474`
+`continue_as_new_preserves_some_values` — the WES event carries the run's memo, search
+attributes and retry policy; lang answers with a bare
+`ContinueAsNewWorkflowExecution { workflow_type: "meow" }`; the shipped
+`ContinueAsNewWorkflowExecutionCommandAttributes` must carry the workflow type AND all three
+of the run's values.
+
+**The blocker was false.** `docs/CLONE-MAP.md:4973`'s deferred-ledger row named the blocker
+"the ContinueAsNew machine is on the Lane 8 branch (`c537734`), NOT in `origin/main`". The
+ledger-audit pass proved that wrong (`docs/LEDGER-AUDIT.md` §2 C1):
+`git merge-base --is-ancestor c537734 origin/main` succeeds. The machine, its dispatch arm
+and the augment were all in the tree. What was missing was a **test leg only** — so the row
+sat behind a blocker that a merge had already removed.
+
+**Landed, for real.** `packages/core/continue_as_new_legs_tests.blood` — three legs, all
+offline, all in `packages/core` (a test-only slice; **no production change**):
+
+**The ledger row's VERDICT is now stale too.** When the audit checked it, the row said
+"deferred" and that verdict was right — only its *reason* was false. It is no longer right:
+the leg is ported. `docs/CLONE-MAP.md:4973`'s blocker cell should now read
+**✓ LANDED** — `packages/core/continue_as_new_legs_tests.blood` — like the other landed
+rows in that same table (`✓ **LANDED**` at `:4975` and the rest). **This file is
+append-only for this lane, so the row was not edited here**; two sibling lanes are
+appending to it concurrently. The entry below is the record.
+
+| leg | what it pins |
+|---|---|
+| `continue_as_new_preserves_some_values` | the shipped server command carries the run's memo, search attributes and retry policy, plus the lang command's workflow type |
+| `continue_as_new_preserves_some_values_on_the_augmented_lang_command` | the AUGMENTED lang command (`wm_augment_continue_as_new`) carries them too — so a divergence in the projection cannot hide one in the augment |
+| `continue_as_new_explicit_values_win_over_the_runs` | the augment is CONDITIONAL: a lang command that sets its own values keeps them (their `if attrs.memo.is_empty()` / `if attrs.retry_policy.is_none()` / `if attrs.search_attributes.is_none()`) |
+
+**The path the leg drives** (upstream drives it through the worker; the port drives the
+orchestrator, which is the same value one step earlier — the server command is
+`continue_as_new_cmd_to_api(augmented)`, a pure projection, and the leg asserts BOTH sides):
+
+```
+WES event (memo / search_attributes / retry_policy)
+  → driven_workflow_start           (packages/core/machines.blood:214)
+  → DrivenWorkflow.started_attrs
+  → wm_augment_continue_as_new       (packages/core/workflow_machines.blood:540)
+  → ContinueAsNewWorkflowExecutionCommandAttributes
+```
+
+**No `packages/sdk` work was needed.** The lang surface was already complete:
+`packages/sdk/workflows.blood`'s `ContinueAsNewOptions.into_request` (`:494`) carries `memo`
+/ `search_attributes` / `retry_policy`, and `packages/core/workflow_machines.blood:2186`'s
+`.ContinueAsNewWorkflowExecution` dispatch arm calls the augment before the machine is
+created. The upstream leg's lang command sets none of the three, so the preservation is
+entirely the core's work — which is why the leg lives in `packages/core` and not in the lang
+slice.
+
+**The verdict.** Their leg asserts `assert_eq!(a.memo, wes_attrs.memo)` — equality of the
+whole map. The port asserts the same three values field-by-field, because the Blood proto's
+memo is a `Vec<MemoEntry>` on the lang side and a `Memo` on the server-command side (their
+`HashMap<String, Payload>` is both at once). Their map holds one entry each, so ordering is
+not a difference. **matched** — the preserved set is the same three values, read from the
+same source (the run's start attributes).
+
+## Heading-count corrections — the parity table's own rows vs its heading (2027-01-01, branch `feat/drift-fixes`)
+
+The drift pass's other doc-only findings, recorded here because this file is
+**append-only** — the headings themselves are not rewritten.
+
+- **2027-01-01 — `docs/CLONE-MAP.md:2757`'s heading count is behind.** The heading reads
+  *"### Parity — the 55 ported tests"* but the table under it has **63** rows (numbered
+  1–59 plus `41a`–`41d`, one upstream test split into four legs). Every one of the 63
+  carries a verdict: **48 matched + 15 different**. The heading was accurate at `6d89862`
+  ("55 client-crate unit tests", which added rows up to 55) and was never updated when
+  later lanes appended rows 56–59 and the `41a`–`41d` split. `docs/COUNTS.md` counts this
+  same table as "M6 Lane 5 client unit tests | 48 | 15 | 0 | 0" — 63 rows — so **the
+  heading is the odd one out**: it disagrees with the table under it AND with COUNTS.md,
+  while the two others agree. Re-derived at `bb24de2`: the verdict split is 48 / 15,
+  unchanged. *(This was already flagged by the ledger-audit pass at
+  `docs/LEDGER-AUDIT.md` §2 C9; the prose was not edited then.)*
