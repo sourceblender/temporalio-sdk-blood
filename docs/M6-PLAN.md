@@ -290,7 +290,7 @@ their production code, and each is a prerequisite for a whole test group.
 | **L0-h** | **`packages/workflow` — the lang SDK** (workflow context, futures, determinism, interceptors, event groups, `WorkflowContext`) | `crates/workflow/**` (14.7k LOC, 94 tests) | ~14700 | **~300 of the 525 `integ_tests`** | The single biggest blocker in the repo. `packages/workflow` is an 11-LOC placeholder. Their lang is `async` + macro-generated; Blood has no async — the CLONE-MAP's answer is the "replay-from-the-start function with a command log" pattern already used by `packages/sdk/workflows.blood`. |
 | **L0-i** | **The replayer** — `WorkflowReplayer`, `WorkflowReplayerOptions`, `WorkflowReplayResult`, `WorkflowReplayFailure`, `HistoryForReplay`, the replay worker | `crates/sdk/src/workflow_replayer.rs` (542) + `crates/sdk-core/src/replay/mod.rs` (361) | ~900 | `workflow_replayer_tests.rs` (8), `integ_tests/workflow_tests/replay.rs` (12) | See §4. |
 | **L0-j** | **Event groups** | `crates/sdk-core/src/core_tests/event_groups.rs` (5) + `crates/workflow/src/event_groups.rs` (5) + `core-history` | ~400 | `core_tests/event_groups.rs` (5), `integ_tests/workflow_tests/event_groups.rs` (19) | Their event-group markers ride `core-history` (the crate we deferred). 24 tests. |
-| **L0-k** | **`history_builder.blood` completion** — 22 missing `add_*` helpers + 30 missing `canned_histories` | their `replay/history_builder.rs` (713, 58 pub fns) + `replay/canned_histories.rs` (1411, 44 fns) | ~2100 | most of `core_tests` + all replay | **We have 12 `add_*` + 8 `canned_*` of their 58 + 44.** The builder is the fixture substrate; every lane needs more of it. |
+| **L0-k** | **`history_builder.blood` completion** — 9 missing `add_*` names + 33 missing `canned_*` | their `replay/history_builder.rs` (713, 39 `add_*`) + `replay/canned_histories.rs` (1411, 42 `canned_*`) | ~1400 | most `core_tests` + all replay | **Gatekeeper-verified counts (exact-name diff vs `origin/main`): we have 35/39 `add_*` + 9/42 `canned_*`.** The add_* gap is: `add_activity_task_cancel_requested`, `add_cancelled`, `add_continued_as_new`, `add_local_activity_cancel_marker`, `add_local_activity_fail_marker`, `add_local_activity_marker`, `add_local_activity_result_marker_with_time`, `add_wfe_started_with_wft_timeout`, `add_workflow_execution_timed_out` (several exist under near-equivalent names — check before adding). The real gap is `canned_*`, which grows per-lane as fixtures are ported — not a lane-0 blocker. The builder is otherwise the fixture substrate; every lane needs more of it. |
 
 **Verified infra we DO have (no lane-0 needed):**
 
@@ -299,16 +299,10 @@ their production code, and each is a prerequisite for a whole test group.
   `add_timer_*`, `add_workflow_*`, `add_local_activity_*`, `add_has_change_marker`,
   `add_upsert_search_attrs_for_patch`, `add_update_accepted`, `add_update_completed`,
   `set_flags_*`, `set_wf_input/type`, `modify_event`, `get_full_history_info`, `get_history_info`,
-  `get_one_wft`, `current_event_id`, `last_event`, `wft_start_time`, `from_history`.
-  **Missing**: `add_by_type`, `add_activity_task_cancel_requested`, `add_cancelled` (present),
-  `add_full_wf_task`, `add_local_activity_cancel_marker` (present),
-  `add_local_activity_fail_marker`, `add_local_activity_result_marker_with_time`,
-  `add_we_signaled`, `add_wfe_started_with_wft_timeout` (deferred, named in CLONE-MAP),
-  `add_workflow_task_failed_new_id`, `add_workflow_task_failed_with_failure`,
-  `add_workflow_task_scheduled_and_started`, `add_workflow_task_timed_out`,
-  `add_workflow_execution_terminated`, `add_workflow_execution_timed_out`,
-  `add_workflow_execution_completed` (present), `get_orig_run_id`.
-  **And 30 of their 44 `canned_histories`** are missing: `activity_double_resolve_repro`,
+  `get_one_wft`, `current_event_id`, `last_event`, `wft_start_time`, `from_history` —
+  35 of their 39 `add_*` exist (exact-name diff, gatekeeper-verified; the 9 gaps are named in
+  L0-k above).
+  **And 33 of their 42 `canned_histories`** are missing: `activity_double_resolve_repro`,
   `cancel_child_workflow_before_started_event`, `cancel_not_sent_when_also_complete_repro`,
   `cancel_scheduled_activity*` (4), `cancel_started_activity*` (4), `immediate_wf_cancel`,
   `lots_of_big_signals`, `scheduled_activity_timeout`,
