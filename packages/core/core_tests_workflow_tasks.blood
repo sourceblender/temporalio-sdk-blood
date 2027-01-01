@@ -212,6 +212,23 @@ pub fn wt_completion_with(
     }
 }
 
+/// A completion that also reports the lang internal flags lang used (their
+/// `completion.add_internal_flags(n)`).
+pub fn wt_completion_with_flags(
+    move run_id: str,
+    move commands: std.Vec<coresdk.workflow_commands.WorkflowCommand>,
+    move used_internal_flags: std.Vec<u32>,
+) -> coresdk.workflow_completion.WorkflowActivationCompletion {
+    coresdk.workflow_completion.WorkflowActivationCompletion {
+        run_id: run_id,
+        status: .Some(.Successful(coresdk.workflow_completion.Success {
+            commands: commands,
+            used_internal_flags: used_internal_flags,
+            versioning_behavior: .Unspecified,
+        })),
+    }
+}
+
 /// Lang's failed reply (their `gen_assert_and_fail`).
 pub fn wt_completion_fail(
     move run_id: str,
@@ -2050,6 +2067,287 @@ test "wt_jobs_are_in_appropriate_order" {
             assert names2[0] == "NotifyHasPatch"
             assert names2[1] == "SignalWorkflow"
             assert names2[2] == "FireTimer"
+        }
+    }
+}
+
+/// Their `modify_event(id, f)` — replace one event of the history.
+///
+/// `history_builder.blood` has only the narrow `modify_wft_scheduled_attempt`, so the lane's own
+/// test file carries the general form.
+pub fn wt_modify_event(mut t: TestHistoryBuilder, event_id: i64, attribs_unset: bool) -> () {
+    let idx: u64 = (event_id - 1i64).to_u64()
+    let ev = t.events.get_cloned(idx) ?? temporal.api.history.v1.HistoryEvent {}
+    let attributes: std.Option<temporal.api.history.v1.HistoryEvent_Attributes> =
+        if attribs_unset { .None } else { ev.attributes }
+    let event_type: temporal.api.enums.v1.EventType =
+        if attribs_unset { ev.event_type } else { .Unspecified }
+    let event = temporal.api.history.v1.HistoryEvent {
+        event_id: ev.event_id,
+        event_time: ev.event_time,
+        event_type: event_type,
+        version: ev.version,
+        task_id: ev.task_id,
+        // "Ignorable events are ignored if we can't interpret the proto of either the event attribs
+        // or proto - otherwise (this is the _may_ part of may ignore), we'll still try to process
+        // it."
+        worker_may_ignore: true,
+        user_metadata: ev.user_metadata,
+        links: ev.links,
+        principal: ev.principal,
+        event_group_markers: ev.event_group_markers,
+        attributes: attributes,
+        unknown: ev.unknown,
+    }
+    let out: std.Vec<temporal.api.history.v1.HistoryEvent> = []
+    let i: u64 = 0
+    while i < t.events.len() {
+        if i == idx {
+            out.push(event.clone())
+        } else {
+            out.push(t.events.get_cloned(i) ?? temporal.api.history.v1.HistoryEvent {})
+        }
+        i += 1
+    }
+    t.events = out
+}
+
+test "wt_ignorable_events_are_ok" {
+    // Their `ignorable_events_are_ok`: an event the worker "may ignore" (here a
+    // `WorkflowPropertiesModifiedExternally`) is ignored — either because its attributes cannot
+    // be interpreted, or because its type is unspecified. The workflow still initializes.
+    //
+    // Their `rstest` has two cases (the attributes unset / the type unspecified); the repo
+    // convention is a looping test, so this loops them.
+    provide { std.tasks.PoolTasks, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let cases: std.Vec<bool> = [true, false]
+        let ran: u64 = 0u64
+        let ci: u64 = 0
+        while ci < cases.len() {
+            let attribs_unset = cases[ci]
+            let t = TestHistoryBuilder {}
+            let _ = TestHistoryBuilder.add_by_type(mut t, .WorkflowExecutionStarted)
+            let id = TestHistoryBuilder.push_event(
+                mut t,
+                .WorkflowPropertiesModifiedExternally,
+                .WorkflowPropertiesModifiedExternallyEventAttributes(
+                    temporal.api.history.v1.WorkflowPropertiesModifiedExternallyEventAttributes {},
+                ),
+            )
+            wt_modify_event(mut t, id, attribs_unset)
+            TestHistoryBuilder.add_workflow_task_scheduled_and_started(mut t)
+
+            let holder = wt_fake_worker("wheee", t, [.AllHistory])
+            defer MocksHolder.release(move holder)
+            provide {
+                Shutdown.Source(new_shutdown_state(), new_shutdown_wake()),
+                SlotDealer.Fixed(holder.counters.share()),
+                PollerCountObserver.None,
+                WorkflowTaskPollSource.MockPoll(holder.poll.share()),
+                WorkflowTaskPollBuffer.Permitted,
+                Workflows.Stub(holder.workflows.share(), WorkerClient.duplicate(holder.client), NamespaceCapabilities {}),
+                temporalio.client.GrpcCaller.Scripted(holder.script.share()),
+            } {
+                let act = Worker.poll_workflow_activation(holder.worker)?
+                let names = wt_activation_job_names(act)
+                assert names.len() == 1u64
+                assert names[0] == "InitializeWorkflow"
+            }
+            ran += 1u64
+            ci += 1
+        }
+        assert ran == 2u64
+    }
+}
+
+test "wt_lang_internal_flags" {
+    // Their `lang_internal_flags`: the first workflow task's completion recorded the lang flag 1,
+    // so the second activation offers it (`available_internal_flags == [1]`); lang then reports
+    // flag 2 as used, and the third activation offers both (`[1, 2]`).
+    provide { std.tasks.PoolTasks, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let t = TestHistoryBuilder {}
+        let _ = TestHistoryBuilder.add_by_type(mut t, .WorkflowExecutionStarted)
+        TestHistoryBuilder.add_full_wf_task(mut t)
+        TestHistoryBuilder.set_flags_first_wft(mut t, [], [1u32])
+        let no_payloads: std.Vec<temporal.api.common.v1.Payload> = []
+        let _ = TestHistoryBuilder.add_we_signaled(mut t, "sig1", no_payloads.clone())
+        TestHistoryBuilder.add_full_wf_task(mut t)
+        TestHistoryBuilder.set_flags_last_wft(mut t, [], [2u32])
+        let _ = TestHistoryBuilder.add_we_signaled(mut t, "sig2", no_payloads)
+        TestHistoryBuilder.add_full_wf_task(mut t)
+        let _ = TestHistoryBuilder.add_workflow_execution_completed(mut t)
+
+        let holder = wt_fake_worker("fake_wf_id", t, [.ToTaskNum { n: 2u64 }, .AllHistory])
+        defer MocksHolder.release(move holder)
+        provide {
+            Shutdown.Source(new_shutdown_state(), new_shutdown_wake()),
+            SlotDealer.Fixed(holder.counters.share()),
+            PollerCountObserver.None,
+            WorkflowTaskPollSource.MockPoll(holder.poll.share()),
+            WorkflowTaskPollBuffer.Permitted,
+            Workflows.Stub(holder.workflows.share(), WorkerClient.duplicate(holder.client), NamespaceCapabilities {}),
+            temporalio.client.GrpcCaller.Scripted(holder.script.share()),
+        } {
+            let act1 = Worker.poll_workflow_activation(holder.worker)?
+            assert act1.available_internal_flags.len() == 1u64
+            assert act1.available_internal_flags[0] == 1u32
+            Worker.complete_workflow_activation(holder.worker, wt_completion_with(act1.run_id.clone(), []))?
+            MocksHolder.sync(holder)
+
+            let act2 = Worker.poll_workflow_activation(holder.worker)?
+            Worker.complete_workflow_activation(
+                holder.worker,
+                wt_completion_with_flags(act2.run_id.clone(), [], [2u32]),
+            )?
+            MocksHolder.sync(holder)
+
+            let act3 = Worker.poll_workflow_activation(holder.worker)?
+            assert act3.available_internal_flags.len() == 2u64
+            assert act3.available_internal_flags[0] == 1u32
+            assert act3.available_internal_flags[1] == 2u32
+            Worker.complete_workflow_activation(holder.worker, wt_completion_with(act3.run_id.clone(), []))?
+        }
+    }
+}
+
+test "wt_core_internal_flags" {
+    // Their `core_internal_flags`: the completion the worker sends reports the core internal
+    // flags it used — the four legacy flags are recorded eagerly, and chunking mode is selected
+    // on the first completion.
+    provide { std.tasks.PoolTasks, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let t = TestHistoryBuilder {}
+        let _ = TestHistoryBuilder.add_by_type(mut t, .WorkflowExecutionStarted)
+        TestHistoryBuilder.add_workflow_task_scheduled_and_started(mut t)
+
+        let holder = wt_fake_worker("fake_wf_id", t, [.ToTaskNum { n: 1u64 }])
+        defer MocksHolder.release(move holder)
+        provide {
+            Shutdown.Source(new_shutdown_state(), new_shutdown_wake()),
+            SlotDealer.Fixed(holder.counters.share()),
+            PollerCountObserver.None,
+            WorkflowTaskPollSource.MockPoll(holder.poll.share()),
+            WorkflowTaskPollBuffer.Permitted,
+            Workflows.Stub(holder.workflows.share(), WorkerClient.duplicate(holder.client), NamespaceCapabilities {}),
+            temporalio.client.GrpcCaller.Scripted(holder.script.share()),
+        } {
+            let act = Worker.poll_workflow_activation(holder.worker)?
+            Worker.complete_workflow_activation(holder.worker, wt_completion_with(act.run_id.clone(), []))?
+            MocksHolder.sync(holder)
+
+            let requests = std.sync.Shared.with_mutex(holder.script, { s => { temporalio.client.Script.requests(s) } })
+            assert requests.len() == 1u64
+            assert requests[0].rpc == "RespondWorkflowTaskCompleted"
+            let decoded: std.Result<temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedRequest, proto.Error> = try {
+                temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedRequest.decode(
+                    requests[0].proto.view_of(),
+                    proto.Options.standard(),
+                )?
+            }
+            if decoded is .Ok(req) {
+                let meta = req.sdk_metadata ?? temporal.api.sdk.v1.WorkflowTaskCompletedMetadata {}
+                let flags = meta.core_used_flags
+                assert flags.len() == 4u64
+                let saw_id_check: bool = false
+                let saw_upsert: bool = false
+                let saw_move_terminal: bool = false
+                let saw_nexus: bool = false
+                let i: u64 = 0
+                while i < flags.len() {
+                    if flags[i] == 1u32 { saw_id_check = true }
+                    if flags[i] == 2u32 { saw_upsert = true }
+                    if flags[i] == 3u32 { saw_move_terminal = true }
+                    if flags[i] == 4u32 { saw_nexus = true }
+                    i += 1
+                }
+                assert saw_id_check
+                assert saw_upsert
+                assert saw_move_terminal
+                assert saw_nexus
+            } else {
+                assert false
+            }
+        }
+    }
+}
+
+/// Their `_do_post_terminal_commands_test` — the shared driver of the post-terminal-commands
+/// family.
+///
+/// `expected_command_types` is the command-type list the completion must carry (their
+/// `completion_mock_fn`); `check_completion` says whether a completion is expected at all
+/// (their `num_expected_completions`).
+pub fn wt_do_post_terminal_commands_test(
+    holder: MocksHolder,
+    move commands_sent_by_lang: std.Vec<WtCmd>,
+) -> ()
+    needs { Workflows }
+    fails { PollError, CompleteWfError } {
+    let act = Worker.poll_workflow_activation(holder.worker)?
+    Worker.complete_workflow_activation(
+        holder.worker,
+        wt_completion_with(act.run_id.clone(), wt_cmds_build(commands_sent_by_lang)),
+    )?
+    MocksHolder.sync(holder)
+    let done = MocksHolder.finish(holder)
+    assert done.message == ""
+    assert done.ok
+}
+
+test "wt_post_terminal_commands_are_retained_when_not_replaying" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let t = TestHistoryBuilder {}
+        let _ = TestHistoryBuilder.add_by_type(mut t, .WorkflowExecutionStarted)
+        TestHistoryBuilder.add_full_wf_task(mut t)
+        let _ = TestHistoryBuilder.add_timer_started(mut t, "1")
+        let _ = TestHistoryBuilder.add_workflow_execution_completed(mut t)
+
+        let cfg = MockPollCfg.from_resp_batches("fake_wf_id", move t, [.ToTaskNum { n: 1u64 }])
+        cfg.num_expected_completions = .Some(1u64)
+        let holder = build_mock_pollers(move cfg)
+        defer MocksHolder.release(move holder)
+        provide {
+            Shutdown.Source(new_shutdown_state(), new_shutdown_wake()),
+            SlotDealer.Fixed(holder.counters.share()),
+            PollerCountObserver.None,
+            WorkflowTaskPollSource.MockPoll(holder.poll.share()),
+            WorkflowTaskPollBuffer.Permitted,
+            Workflows.Stub(holder.workflows.share(), WorkerClient.duplicate(holder.client), NamespaceCapabilities {}),
+            temporalio.client.GrpcCaller.Scripted(holder.script.share()),
+        } {
+            wt_do_post_terminal_commands_test(
+                holder,
+                [WtCmd.CompleteWorkflow, WtCmd.StartTimer { seq: 1u32 }],
+            )?
+        }
+    }
+}
+
+test "wt_post_terminal_commands_are_retained_when_replaying_and_flag_set" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let t = TestHistoryBuilder {}
+        let _ = TestHistoryBuilder.add_by_type(mut t, .WorkflowExecutionStarted)
+        TestHistoryBuilder.add_full_wf_task(mut t)
+        let _ = TestHistoryBuilder.add_timer_started(mut t, "1")
+        let _ = TestHistoryBuilder.add_workflow_execution_completed(mut t)
+        TestHistoryBuilder.set_flags_last_wft(mut t, [3u32], [])
+
+        let cfg = MockPollCfg.from_resp_batches("fake_wf_id", move t, [.AllHistory])
+        cfg.num_expected_completions = .Some(0u64)
+        let holder = build_mock_pollers(move cfg)
+        defer MocksHolder.release(move holder)
+        provide {
+            Shutdown.Source(new_shutdown_state(), new_shutdown_wake()),
+            SlotDealer.Fixed(holder.counters.share()),
+            PollerCountObserver.None,
+            WorkflowTaskPollSource.MockPoll(holder.poll.share()),
+            WorkflowTaskPollBuffer.Permitted,
+            Workflows.Stub(holder.workflows.share(), WorkerClient.duplicate(holder.client), NamespaceCapabilities {}),
+            temporalio.client.GrpcCaller.Scripted(holder.script.share()),
+        } {
+            wt_do_post_terminal_commands_test(
+                holder,
+                [WtCmd.CompleteWorkflow, WtCmd.StartTimer { seq: 1u32 }],
+            )?
         }
     }
 }
