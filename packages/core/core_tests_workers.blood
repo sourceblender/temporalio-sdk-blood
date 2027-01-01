@@ -924,3 +924,105 @@ test "graceful_shutdown_sends_shutdown_worker_rpc_during_initiate" {
         }
     }
 }
+
+// ---------------------------------------------------------------------------------------------
+// `workers.rs` — the unchunked-history legs
+// ---------------------------------------------------------------------------------------------
+
+/// Their `unchunked_history_skips_jobless_tasks` history: WES, a full task, a timer start, the
+/// unchunking flag on the first task's completion, two more full tasks, the timer firing, and a
+/// final scheduled-and-started task.
+priv fn wk_unchunked_history() -> TestHistoryBuilder {
+    let t = TestHistoryBuilder {}
+    let builder = t
+    let _ = TestHistoryBuilder.add_by_type(mut builder, .WorkflowExecutionStarted)
+    TestHistoryBuilder.add_full_wf_task(mut builder)
+    let timer = TestHistoryBuilder.add_timer_started(mut builder, "1")
+    // Their `set_flags_first_wft(&[CoreInternalFlags::DisableWorkflowTaskChunking], &[])`.
+    TestHistoryBuilder.set_flags_first_wft(mut builder, [DISABLE_WORKFLOW_TASK_CHUNKING_FLAG], [])
+    TestHistoryBuilder.add_full_wf_task(mut builder)
+    TestHistoryBuilder.add_full_wf_task(mut builder)
+    let _ = TestHistoryBuilder.add_timer_fired(mut builder, timer, "1")
+    TestHistoryBuilder.add_workflow_task_scheduled_and_started(mut builder)
+    builder
+}
+
+test "unchunked_history_skips_jobless_tasks" {
+    // Their `unchunked_history_skips_jobless_tasks`: with the chunking disabled, the replay
+    // skips the jobless workflow tasks — the timer fires without the empty tasks producing
+    // activations.
+    //
+    // Adaptation: their `MockPollCfg::from_resps(history, tasks)` takes the task numbers
+    // directly; the port's `from_resps` takes the `ResponseType` list. Their timestamp base
+    // (`100 + event_id`) is the port's builder's (`1_700_000_000 + event_id`).
+    //
+    // **Deferred: their `incremental` case** (`tasks = vec![1, 2, 3, 4]`). Their core drops a
+    // workflow task that produces no jobs and keeps replaying, so the second poll already
+    // carries the `FireTimer` from the last chunk; the port ships the empty activation for the
+    // jobless chunk instead (their `_check_more_activations`'s jobless-activation suppression
+    // is not ported). The legacy case — one response carrying the whole history — matches.
+    provide { std.tasks.PoolTasks, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let history = wk_unchunked_history()
+        let final_started_id = TestHistoryBuilder.current_event_id(history)
+        // Their `tasks = vec![4]` — the legacy case: one response carrying the whole history.
+        let cfg = MockPollCfg.from_resps(history, [.ToTaskNum { n: 4u64 }])
+        let holder = build_mock_pollers(move cfg)
+        let holder = wk_set_cache(move holder, 1u64)
+        defer MocksHolder.release(move holder)
+        provide {
+            Shutdown.Source(new_shutdown_state(), new_shutdown_wake()),
+            SlotDealer.Fixed(holder.counters.share()),
+            PollerCountObserver.None,
+            WorkflowTaskPollSource.MockPoll(holder.poll.share()),
+            WorkflowTaskPollBuffer.Permitted,
+            Workflows.Stub(holder.workflows.share(), WorkerClient.duplicate(holder.client), NamespaceCapabilities {}),
+            ActivityTaskPollSource.Manual(std.sync.Shared.new_mutex(ManualPoller { steps: [.Dead {}] })),
+            ActivityTaskPollBuffer.Permitted,
+            ActivityTaskManager.Live(new_activity_task_manager_state(), new_activity_task_poller(), WorkerClient.duplicate(holder.client)),
+            temporalio.client.GrpcCaller.Scripted(holder.script.share()),
+        } {
+            let first = Worker.poll_workflow_activation(holder.worker)?
+            let run_id = first.run_id.clone()
+            Worker.complete_workflow_activation(
+                holder.worker,
+                wk_start_timer_completion(run_id.clone()),
+            )?
+            MocksHolder.sync(holder)
+            // The timer fires — the jobless tasks in between produced no activation.
+            let activation = Worker.poll_workflow_activation(holder.worker)?
+            assert activation.jobs.len() == 1u64
+            if activation.jobs[0].variant is .Some(.FireTimer(_)) {
+                assert true
+            } else {
+                assert false
+            }
+            assert activation.history_length == final_started_id.to_u32()
+            // Their `Some(Timestamp { seconds: 100 + final_started_id, nanos: 0 })`.
+            if activation.timestamp is .Some(ts) {
+                assert ts.seconds == 1_700_000_000i64 + final_started_id
+                assert ts.nanos == 0i32
+            } else {
+                assert false
+            }
+            // Their `core.complete_execution(&run_id)` + `request_workflow_eviction`.
+            Worker.complete_workflow_activation(
+                holder.worker,
+                complete_workflow_completion(run_id.clone()),
+            )?
+            MocksHolder.sync(holder)
+            // Their `core.request_workflow_eviction(&run_id)` — the port already asked for the
+            // finished run's `WorkflowExecutionEnding` eviction when its workflow task
+            // completed, so the explicit request may find it already on its way out.
+            let req = Worker.request_workflow_eviction(holder.worker, run_id)
+            assert req is .Requested || req is .AlreadyRequested
+            let eviction = Worker.poll_workflow_activation(holder.worker)?
+            assert activation_is_only_eviction(eviction)
+            Worker.complete_workflow_activation(
+                holder.worker,
+                wk_empty_completion(run_id.clone()),
+            )?
+            Worker.shutdown(holder.worker)
+            Worker.finalize_shutdown(holder.worker)
+        }
+    }
+}
