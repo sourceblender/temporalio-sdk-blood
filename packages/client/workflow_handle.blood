@@ -186,7 +186,8 @@ pub fn WorkflowHandle.client(h: WorkflowHandle) -> Client {
 ///
 /// Divergence from sdk-rust (docs/CLONE-MAP.md): the lazy `Stream` described above is not ported —
 /// this slice fetches every page eagerly and hands back the events, so the two sentences above
-/// document their type, not this one.
+/// document their type, not this one. `from_json` / `to_json` are ported for the event types
+/// their history-JSON legs use; other attribute variants fail rather than being dropped.
 pub struct WorkflowHistory {
     pub events: std.Vec<temporal.api.history.v1.HistoryEvent>,
     pub workflow_id: std.Option<str>,
@@ -200,6 +201,50 @@ pub fn WorkflowHistory.workflow_id(h: WorkflowHistory) -> std.Option<str> {
 /// Fetch all history events (their `WorkflowHistory::into_events`).
 pub fn WorkflowHistory.into_events(move h: WorkflowHistory) -> std.Vec<temporal.api.history.v1.HistoryEvent> {
     h.events
+}
+
+/// Error fetching or converting a workflow history (their `WorkflowHistoryError`).
+pub enum WorkflowHistoryError {
+    /// Fetching the workflow history failed (their `WorkflowHistoryError::Fetch`).
+    Fetch { error: WorkflowInteractionError },
+    /// Converting the workflow history JSON failed (their `WorkflowHistoryError::Json`).
+    Json { message: str },
+}
+
+impl std.Show for WorkflowHistoryError {
+    fn show(e: WorkflowHistoryError, mut s: str) {
+        match e {
+            .Fetch { error } => s.push("failed to fetch workflow history: ${std.text.show(error)}"),
+            .Json { message } => s.push("failed to convert workflow history JSON: ${message}"),
+        }
+    }
+}
+
+/// Decode a workflow history from JSON text (their `WorkflowHistory::from_json`).
+///
+/// Their argument is `&[u8]` of UTF-8 JSON. This takes the text directly. `workflow_id` is
+/// filled from the first `WorkflowExecutionStarted` event, the same as
+/// `From<History> for WorkflowHistory` (`workflow_handle.rs:364`).
+pub fn WorkflowHistory.from_json(text: str) -> WorkflowHistory fails { WorkflowHistoryError } {
+    let history = try {
+        temporalio.common.history_from_json(text)?
+    } catch {
+        temporalio.common.HistoryJsonError.Json { message } => fail .Json { message: message },
+    }
+    let workflow_id = history_workflow_id(history.events)
+    WorkflowHistory { events: history.events, workflow_id: workflow_id }
+}
+
+/// Encode this workflow history as JSON text (their `WorkflowHistory::to_json`).
+///
+/// Theirs is async because it drains the lazy event stream. This history is already eager, so
+/// the encode is synchronous and returns text rather than `Vec<u8>`.
+pub fn WorkflowHistory.to_json(move h: WorkflowHistory) -> str fails { WorkflowHistoryError } {
+    try {
+        temporalio.common.history_to_json(temporal.api.history.v1.History { events: h.events })?
+    } catch {
+        temporalio.common.HistoryJsonError.Json { message } => fail .Json { message: message },
+    }
 }
 
 /// The workflow ID recorded by the first `WorkflowExecutionStarted` event, if any (their
