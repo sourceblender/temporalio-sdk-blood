@@ -13,16 +13,21 @@ and depend on the workspace packages.
 
 ## Status
 
-Verified 2027-01-01 on `main` (`f7a7bcc` + this lane's TLS + heartbeat legs), Blood 0.0.28:
-
+<!-- BEGIN generated-status -->
 | | count | how |
 |---|---|---|
 | Offline tests | **1003 passed**, 47 skipped, 0 failed (1050 declared) | `blood test` |
 | Live tests | **1045 passed**, 5 skipped, 0 failed | `TEMPORAL_LIVE=1 blood test` (needs `temporal server start-dev`) |
 | WorkflowService RPCs | **28** of 123 | `git grep -h -o 'rpc: "[A-Za-z0-9]\+"' -- 'packages/client/*.blood' ':!*_tests.blood' \| sort -u`; proto `rpc ` **declarations** in `service.proto` (the `grep -c` form over-counts — see [docs/API-AUDIT.md](docs/API-AUDIT.md) §7.8 item 5) |
 | State machines | **15** `pub const *_TRANSITIONS` tables · **169** coverage rows | `rg -c 'pub const [A-Z_]+_TRANSITIONS' packages/core/machines.blood` · `rg -c '^\s+covered_transition\(' packages/core/machines.blood` — the looser `covered_transition\(` matches the `pub fn` definition at `machines.blood:569` too and reports 170 |
+<!-- live numbers: measured -->
+<!-- END generated-status -->
 
-The 46 offline skips are live-gated (45 live legs + the `TODO(envelope)` leg, which is
+The numbers above are **generated** — `tools/status.sh` measures them and rewrites
+this block; CI fails if the block and the measurement disagree. Refresh it with
+`sh tools/status.sh --write` before opening a PR (see [CONTRIBUTING.md](CONTRIBUTING.md)).
+
+The 47 offline skips are live-gated (46 live legs + the `TODO(envelope)` leg, which is
 capped by grpc 0.0.28's 4 MiB h2 send limit); the 5 live skips are the sdk-rust
 `hello-world-worker` interop legs (they need `TEMPORAL_RUST_WORKER=1`) plus that same
 envelope leg. The parity roll-up is [docs/COUNTS.md](docs/COUNTS.md).

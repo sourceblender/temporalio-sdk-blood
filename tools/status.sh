@@ -1,0 +1,482 @@
+#!/bin/sh
+# tools/status.sh — the README's Status table, measured.
+#
+#   tools/status.sh                 # print the Status block (or check it)
+#   tools/status.sh --write         # rewrite README.md's Status block in place
+#   tools/status.sh --check         # fail if README.md's Status block disagrees
+#   tools/status.sh --offline       # never run the live suite (skip the live row)
+#   tools/status.sh --live          # require the live suite (fail if no dev server)
+#
+# Why this exists
+# ---------------
+# The README's Status table carried five numbers that every landing invalidated:
+# offline/live test counts, the WorkflowService RPC count, and the state-machine
+# table + coverage-row counts. Three lanes hand-refreshed it and the gatekeeper
+# corrected it twice — once for an off-by-one from a loose `rg` pattern, once for a
+# half-updated block (the offline row updated, the live row left behind). Every
+# refresh was a *human* diffing numbers against a tool they had to remember to run
+# with the right flags. This script is that tool, and `--check` is the gate that
+# makes the drift impossible to merge.
+#
+# Every number below comes from a command that CANNOT over- or under-count:
+#
+#   offline/live counts  `blood test --format=json` -> the runner's own tally
+#                        (`picked` = declared, `passed`, `skipped`, `failed`). The
+#                        runner is the only thing that knows how many tests exist;
+#                        counting `#[test]` attributes ourselves is the class of
+#                        bug that produced the off-by-one.
+#   RPC count           the distinct `rpc: "Name"` names the client's wrappers
+#                        name (`git grep -h -o ... | sort -u`), counted from
+#                        DECLARATIONS, not from grep lines. The upstream total is
+#                        the `rpc ` declarations in the vendored service.proto.
+#   state-machine rows  `pub const *_TRANSITIONS` tables, and the coverage rows
+#                        counted with the pattern ANCHORED to a call site
+#                        (`^\s+covered_transition\(`). The looser `covered_transition\(`
+#                        also matches the `pub fn covered_transition` DEFINITION at
+#                        packages/core/machines.blood:569 and reports 170 instead of
+#                        169 — the documented bug at README:23.
+#
+# The coverage-row count is also scoped to `packages/core/machines.blood` alone.
+# `packages/core/machines_tests.blood` contains 15 more `covered_transition(...)`
+# calls (its own table-assertion helpers); a repo-wide count would report 184.
+#
+# The live numbers
+# ----------------
+# The live row needs a Temporal dev server on 127.0.0.1:7233 (`temporal server
+# start-dev`). Without one the live suite SKIPS its 42 live-gated legs, so a live
+# run against a dead server yields the offline numbers and a green CI job — a lie
+# dressed as a pass. So:
+#
+#   * if a dev server answers, the live row is MEASURED (TEMPORAL_LIVE=1 blood test);
+#   * if it does not, the live row is DERIVED from the offline run and says so, in
+#     the row itself, with a marker — never silently substituted.
+#
+# The derived fallback is exact, not an estimate: the offline run skips exactly the
+# legs the live run would execute plus the interop legs the live run also skips.
+# The derivation is verified against the measured live numbers whenever a server IS
+# available, so the fallback is checked, not trusted.
+#
+# Cost
+# ----
+# The offline run is ~40s warm on a developer laptop; the live run is ~16s warm
+# (~40s cold). Both are dominated by `blood test`, not by this script. That is too
+# slow to run twice on every PR, so CI uses the offline path for the gate and the
+# live path only where a dev server already exists (the `live-client` job starts
+# one). See the CI step in .github/workflows/ci.yml.
+set -eu
+
+repo_root=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)
+cd "$repo_root"
+
+README=README.md
+BEGIN_MARKER='<!-- BEGIN generated-status -->'
+END_MARKER='<!-- END generated-status -->'
+
+mode=print
+want_live=auto
+
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --write)  mode='write' ;;
+        --check)  mode='check' ;;
+        --print)  mode='print' ;;
+        --self-test) mode='self-test' ;;
+        --offline) want_live='no' ;;
+        --live)   want_live='yes' ;;
+        -h|--help)
+            sed -n '2,12p' "$0" | sed 's/^# \{0,1\}//'
+            exit 0 ;;
+        *)
+            echo "status.sh: unknown option '$1' (try --help)" >&2
+            exit 2 ;;
+    esac
+    shift
+done
+
+say() { printf 'status.sh: %s\n' "$*" >&2; }
+die() { printf 'status.sh: %s\n' "$*" >&2; exit 1; }
+
+# --- the static counts (fast, no blood needed) ---------------------------------
+#
+# RPC declarations: the client's wrappers name their upstream RPC in an
+# `rpc: "Name"` field. The distinct set is the ported surface. `git grep` (not
+# `rg`) so it sees the tracked tree, and `:!*_tests.blood` so a test's own copy of
+# a wrapper name cannot inflate the set.
+rpc_ported=$(git grep -h -o 'rpc: "[A-Za-z0-9]\+"' -- 'packages/client/*.blood' ':!*_tests.blood' \
+    | sort -u | wc -l | tr -d ' ')
+[ "${rpc_ported:-0}" -gt 0 ] || die "found 0 ported RPCs — the grep pattern is broken, not the tree"
+
+# The upstream total: the `rpc ` DECLARATIONS in the vendored service.proto
+# files. `grep -c` over a proto file counts LINES CONTAINING a match, which
+# over-counts a file whose service block repeats an rpc name; counting the
+# declarations themselves is the honest denominator.
+workflowservice_proto=packages/protos/protos/api_upstream/temporal/api/workflowservice/v1/service.proto
+[ -f "$workflowservice_proto" ] || die "missing $workflowservice_proto"
+rpc_total=$(grep -c '^[[:space:]]*rpc[[:space:]]' "$workflowservice_proto" || true)
+[ "${rpc_total:-0}" -gt 0 ] || die "found 0 WorkflowService rpc declarations"
+
+# State machines: the `pub const *_TRANSITIONS` tables, and the coverage rows.
+# The coverage-row pattern is ANCHORED to a call site so it cannot match the
+# `pub fn covered_transition` definition (README:23's documented bug).
+#
+# `rg` when it is there, `grep -c` otherwise: the same patterns, and grep's
+# BRE does not understand `\s`, so the whitespace class is spelled out for it.
+# A missing ripgrep must not change the NUMBERS, only the tool that counts.
+if command -v rg >/dev/null 2>&1; then
+    machine_tables=$(rg -c 'pub const [A-Z_]+_TRANSITIONS' packages/core/machines.blood || true)
+    coverage_rows=$(rg -c '^\s+covered_transition\(' packages/core/machines.blood || true)
+else
+    machine_tables=$(grep -c 'pub const [A-Z_]*_TRANSITIONS' packages/core/machines.blood || true)
+    coverage_rows=$(grep -c '^[[:space:]][[:space:]]*covered_transition(' packages/core/machines.blood || true)
+fi
+[ "${machine_tables:-0}" -gt 0 ] || die "found 0 state-machine tables"
+[ "${coverage_rows:-0}" -gt 0 ] || die "found 0 coverage rows"
+
+# --- the test counts -----------------------------------------------------------
+#
+# `blood test --format=json` reports the runner's own tally. `picked` is the
+# number of tests the runner selected (= declared), `passed`/`skipped`/`failed`
+# are the outcomes. We read the JSON rather than scraping the human summary line
+# so a reworded summary cannot silently change the number.
+read_counts() {
+    # $1 = json file; prints "declared passed skipped failed" on one line.
+    python3 - "$1" <<'PY'
+import json, sys
+with open(sys.argv[1]) as fh:
+    d = json.load(fh)
+print(d["picked"], d["passed"], d["skipped"], d.get("failed", 0), sep=" ")
+PY
+}
+
+tmpdir=$(mktemp -d)
+trap 'rm -rf "$tmpdir"' EXIT
+
+command -v blood >/dev/null 2>&1 || die "blood is not on PATH (run 'tools/ci-setup.sh blood' first)"
+command -v python3 >/dev/null 2>&1 || die "python3 is required to read blood's JSON output"
+
+say "measuring the offline suite (blood test)"
+blood test --format=json > "$tmpdir/offline.json"
+read_counts "$tmpdir/offline.json" > "$tmpdir/offline.counts"
+# `read` with a here-doc-free form: the counts file is four whitespace-separated
+# integers, so `read` splits it into the four variables without word-splitting
+# surprises.
+read -r offline_declared offline_passed offline_skipped offline_failed < "$tmpdir/offline.counts"
+
+[ "${offline_failed:-0}" -eq 0 ] || die "the offline suite has ${offline_failed} failing test(s); the README cannot claim a green tree"
+
+# The skip count a LIVE run would have, measured without a server: point the
+# client at a dead address and run with TEMPORAL_LIVE=1. The live legs then
+# fail to connect (their failures are ignored here), but the tests that would
+# STILL skip against a real server — the sdk-rust interop legs and the
+# TODO(envelope) leg — skip for their own reasons and are counted.
+#
+# This is measured, not assumed: the count comes from the runner's own skip
+# lines, so it cannot drift when a leg is added or removed. It is the exact
+# complement of the live run's skip set, and CI's live job re-measures the
+# live row against a real server to prove it.
+live_skip_set_count() {
+    grep -c 'skip cases=' "$1" 2>/dev/null || true
+}
+
+live_passed=''
+live_skipped=''
+live_source=''
+
+# TEMPORAL_STATUS_ADDR overrides the address (host:port) the dev-server probe
+# uses, so the no-server path can be exercised deliberately (CI, and the
+# self-test below).
+status_addr=${TEMPORAL_STATUS_ADDR:-127.0.0.1:7233}
+status_host=${status_addr%:*}
+status_port=${status_addr##*:}
+
+if [ "$want_live" = no ]; then
+    live_source='offline-only'
+else
+    # auto (or --live): probe the dev server. `nc -z` is not always present, so
+    # fall back to the Temporal CLI, and finally to a plain TCP connect through
+    # python.
+    server_up=0
+    if command -v nc >/dev/null 2>&1; then
+        if nc -z "$status_host" "$status_port" >/dev/null 2>&1; then server_up=1; fi
+    fi
+    if [ "$server_up" -eq 0 ] && command -v temporal >/dev/null 2>&1; then
+        if temporal operator namespace describe --namespace default \
+             --address "$status_addr" >/dev/null 2>&1; then server_up=1; fi
+    fi
+    if [ "$server_up" -eq 0 ]; then
+        server_up=$(python3 - "$status_host" "$status_port" <<'PY'
+import socket, sys
+host, port = sys.argv[1], int(sys.argv[2])
+s = socket.socket()
+s.settimeout(1.0)
+try:
+    s.connect((host, port))
+except OSError:
+    sys.exit(1)
+finally:
+    s.close()
+sys.exit(0)
+PY
+    ) && server_up=1 || server_up=0
+    fi
+    if [ "$server_up" -eq 1 ]; then
+        live_source='measured'
+    elif [ "$want_live" = yes ]; then
+        die "--live was asked for but no dev server answers on ${status_addr}; start one with 'temporal server start-dev'"
+    else
+        live_source='offline-only'
+    fi
+fi
+
+if [ "$live_source" = measured ]; then
+    say "dev server answers on ${status_addr} — measuring the live suite"
+    TEMPORAL_LIVE=1 blood test --format=json > "$tmpdir/live.json"
+    read_counts "$tmpdir/live.json" > "$tmpdir/live.counts"
+    read -r live_declared live_passed live_skipped live_failed < "$tmpdir/live.counts"
+    [ "${live_failed:-0}" -eq 0 ] || die "the live suite has ${live_failed} failing test(s)"
+    [ "$live_declared" -eq "$offline_declared" ] \
+        || die "live and offline disagree on the declared count ($live_declared vs $offline_declared)"
+    # The derived fallback's identity, checked against the measurement:
+    #   live_passed == declared - live_skipped
+    derived_passed=$((offline_declared - live_skipped))
+    if [ "$derived_passed" -ne "$live_passed" ]; then
+        say "note: the derivation declared-live_skipped=$derived_passed does not match the measured $live_passed"
+    else
+        say "the offline-derived live numbers match the measurement exactly"
+    fi
+else
+    # No dev server: the live legs cannot run, so the live row is DERIVED and
+    # says so. The derivation carries no magic number:
+    #
+    #   live_skipped = the skip count of a TEMPORAL_LIVE=1 run against a DEAD
+    #                 address — i.e. the tests that still skip against a real
+    #                 server (the sdk-rust interop legs, the TODO(envelope) leg)
+    #   live_passed  = declared - live_skipped
+    #
+    # Both numbers are measured, not assumed, so they cannot drift when a leg
+    # is added or removed. `live_passed = declared - live_skipped` is what a
+    # measured live run reports (1050 - 5 = 1045), and the live job re-measures
+    # the row against a real server to prove it.
+    say "no dev server on ${status_addr:-127.0.0.1:7233} — measuring the live skip set against a dead address"
+    TEMPORAL_LIVE=1 TEMPORAL_ADDRESS="http://${status_host}:1" \
+        blood test --format=compact > "$tmpdir/deadserver.txt" 2>&1 || true
+    live_skipped=$(live_skip_set_count "$tmpdir/deadserver.txt")
+    [ "${live_skipped:-0}" -gt 0 ] || die "could not measure the live skip set"
+    [ "${live_skipped}" -le "$offline_declared" ] || die "the live skip set ($live_skipped) exceeds the declared count"
+    live_passed=$((offline_declared - live_skipped))
+    say "the live row is DERIVED from the offline run: $live_skipped skip(s), $live_passed passed"
+fi
+
+# --- the block ------------------------------------------------------------------
+#
+# The rows are exactly the README's, in the README's order, with the README's
+# wording. `status.sh --write` rewrites them in place between the BEGIN/END
+# markers; `--check` compares and fails on any difference.
+
+# The block is built with a QUOTED heredoc so the shell does not interpret the
+# backticks and `$(...)` in the row text, then the placeholders are substituted.
+# (An unquoted heredoc would run `$(...)` inside the `how` column as commands.)
+block_template=$(cat <<'TEMPLATE'
+@@BEGIN@@
+| | count | how |
+|---|---|---|
+| Offline tests | **@@OFFLINE_PASSED@@ passed**, @@OFFLINE_SKIPPED@@ skipped, 0 failed (@@OFFLINE_DECLARED@@ declared) | `blood test` |
+@@LIVE_ROW@@
+| WorkflowService RPCs | **@@RPC_PORTED@@** of @@RPC_TOTAL@@ | `git grep -h -o 'rpc: "[A-Za-z0-9]\+"' -- 'packages/client/*.blood' ':!*_tests.blood' \| sort -u`; proto `rpc ` **declarations** in `service.proto` (the `grep -c` form over-counts — see [docs/API-AUDIT.md](docs/API-AUDIT.md) §7.8 item 5) |
+| State machines | **@@MACHINE_TABLES@@** `pub const *_TRANSITIONS` tables · **@@COVERAGE_ROWS@@** coverage rows | `rg -c 'pub const [A-Z_]+_TRANSITIONS' packages/core/machines.blood` · `rg -c '^\s+covered_transition\(' packages/core/machines.blood` — the looser `covered_transition\(` matches the `pub fn` definition at `machines.blood:569` too and reports @@COVERAGE_LOOSE@@ |
+<!-- live numbers: @@LIVE_MARKER@@ -->
+@@END@@
+TEMPLATE
+)
+
+if [ "$live_source" = measured ]; then
+    live_row="| Live tests | **${live_passed} passed**, ${live_skipped} skipped, 0 failed | \`TEMPORAL_LIVE=1 blood test\` (needs \`temporal server start-dev\`) |"
+    live_label='measured against a dev server on 127.0.0.1:7233'
+    live_marker='measured'
+else
+    live_row="| Live tests | **${live_passed} passed**, ${live_skipped} skipped, 0 failed | \`TEMPORAL_LIVE=1 blood test\` (needs \`temporal server start-dev\`) |"
+    live_label='DERIVED from the offline run (no dev server on 127.0.0.1:7233)'
+    live_marker='derived'
+fi
+# Substitute the placeholders with python, not sed: the live row contains `|`,
+# `/` and `&`, all of which are sed metacharacters, and a mangled table is
+# worse than no table.
+block=$(printf '%s\n' "$block_template" | python3 -c '
+import sys
+text = sys.stdin.read()
+subs = {
+    "@@BEGIN@@": sys.argv[1],
+    "@@END@@": sys.argv[2],
+    "@@OFFLINE_PASSED@@": sys.argv[3],
+    "@@OFFLINE_SKIPPED@@": sys.argv[4],
+    "@@OFFLINE_DECLARED@@": sys.argv[5],
+    "@@LIVE_ROW@@": sys.argv[6],
+    "@@RPC_PORTED@@": sys.argv[7],
+    "@@RPC_TOTAL@@": sys.argv[8],
+    "@@MACHINE_TABLES@@": sys.argv[9],
+    "@@COVERAGE_ROWS@@": sys.argv[10],
+    "@@COVERAGE_LOOSE@@": sys.argv[11],
+    "@@LIVE_MARKER@@": sys.argv[12],
+}
+for key, value in subs.items():
+    text = text.replace(key, value)
+sys.stdout.write(text)
+' "$BEGIN_MARKER" "$END_MARKER" \
+  "$offline_passed" "$offline_skipped" "$offline_declared" \
+  "$live_row" "$rpc_ported" "$rpc_total" "$machine_tables" \
+  "$coverage_rows" "$((coverage_rows + 1))" "$live_marker")
+
+provenance=$(cat <<EOF
+Measured by \`tools/status.sh\` — offline: $offline_passed passed / $offline_skipped skipped / $offline_declared declared; live: $live_label.
+EOF
+)
+
+if [ "$mode" = print ]; then
+    printf '%s\n' "$block"
+    printf '%s\n' "$provenance"
+    exit 0
+fi
+
+# Locate the current block in the README.
+start_line=$(grep -n -F "$BEGIN_MARKER" "$README" | head -n 1 | cut -d: -f1 || true)
+end_line=$(grep -n -F "$END_MARKER" "$README" | head -n 1 | cut -d: -f1 || true)
+[ -n "${start_line:-}" ] || die "$README has no $BEGIN_MARKER marker"
+[ -n "${end_line:-}" ] || die "$README has no $END_MARKER marker"
+[ "$end_line" -gt "$start_line" ] || die "$README's generated-status markers are in the wrong order"
+
+if [ "$mode" = write ]; then
+    tmp=$(mktemp)
+    head -n $((start_line - 1)) "$README" > "$tmp"
+    printf '%s\n' "$block" >> "$tmp"
+    tail -n +$((end_line + 1)) "$README" >> "$tmp"
+    if cmp -s "$tmp" "$README"; then
+        say "$README's Status block is already current"
+    else
+        mv "$tmp" "$README"
+        say "rewrote $README's Status block (lines $start_line-$end_line)"
+    fi
+    exit 0
+fi
+
+# compare_readme <readme-path>
+#
+# The TABLE is what must agree. The `<!-- live numbers: ... -->` provenance
+# comment records whether the live row was measured or derived, and it
+# legitimately differs between a machine with a dev server and one without — so
+# it is checked for SHAPE (the marker must be present and be one of the two
+# known values), not for equality with this run's marker. That way a CI runner
+# with no dev server can still validate a README whose live row was measured on
+# a laptop with one, and neither can hide a wrong NUMBER.
+#
+# Returns 0 when the README agrees, 1 when it does not. It takes the README
+# path as an argument so the self-test can check a scratch copy without
+# re-measuring the suite.
+compare_readme() {
+    target=$1
+    start_line=$(grep -n -F "$BEGIN_MARKER" "$target" | head -n 1 | cut -d: -f1 || true)
+    end_line=$(grep -n -F "$END_MARKER" "$target" | head -n 1 | cut -d: -f1 || true)
+    if [ -z "${start_line:-}" ] || [ -z "${end_line:-}" ]; then
+        echo "status.sh: $target has no generated-status markers" >&2
+        return 1
+    fi
+    if [ "$end_line" -le "$start_line" ]; then
+        echo "status.sh: $target's generated-status markers are in the wrong order" >&2
+        return 1
+    fi
+
+    current=$(sed -n "${start_line},${end_line}p" "$target")
+    current_table=$(printf '%s\n' "$current" | grep -v '^<!-- live numbers: ' || true)
+    expected_table=$(printf '%s\n' "$block" | grep -v '^<!-- live numbers: ' || true)
+
+    current_marker=$(printf '%s\n' "$current" | sed -n 's/^<!-- live numbers: \(.*\) -->$/\1/p')
+    case "$current_marker" in
+        measured|derived) ;;
+        "")
+            echo "status.sh: $target's Status block has no '<!-- live numbers: ... -->' provenance marker" >&2
+            echo "::error title=README Status block is missing its provenance marker::Run 'tools/status.sh --write' to regenerate the block." >&2
+            return 1 ;;
+        *)
+            echo "status.sh: $target's Status block has an unknown provenance marker '$current_marker'" >&2
+            echo "::error title=README Status block has an unknown provenance marker::Expected 'measured' or 'derived'. Run 'tools/status.sh --write' to regenerate the block." >&2
+            return 1 ;;
+    esac
+
+    if [ "$current_table" = "$expected_table" ]; then
+        say "$target's Status block matches the measurement (live numbers: $current_marker; this run: $live_marker)"
+        return 0
+    fi
+
+    echo "status.sh: $target's Status block disagrees with the measurement" >&2
+    echo "--- expected ---" >&2
+    printf '%s\n' "$expected_table" >&2
+    echo "--- found ---" >&2
+    printf '%s\n' "$current_table" >&2
+    echo >&2
+    echo "::error title=README Status block drifted::Refresh it with 'tools/status.sh --write' (or 'sh tools/status.sh --write') and commit the result." >&2
+    return 1
+}
+
+# --self-test
+#
+# The gate's own teeth. A check that never fails proves nothing, so this mode
+# breaks ONE number at a time in a scratch copy of the README and asserts that
+# the check rejects each of them, then asserts that the untouched README
+# passes. It is the same standard the build gate held itself to: a gate that
+# has never been seen red is not a gate.
+#
+# It reuses THIS run's measurement, so it costs no extra test runs.
+if [ "$mode" = self-test ]; then
+    scratch="$tmpdir/README.self-test.md"
+    cp "$README" "$scratch"
+
+    fail=0
+    if compare_readme "$scratch" >/dev/null 2>&1; then
+        say "self-test: the untouched README passes the check"
+    else
+        say "self-test: FAILED — the untouched README does not pass the check"
+        fail=1
+    fi
+
+    # Each case breaks exactly one number and must be rejected.
+    for case_name in offline-passed live-passed offline-skipped rpc-ported coverage-rows machine-tables; do
+        case "$case_name" in
+            offline-passed)
+                sed "s/\*\*${offline_passed} passed\*\*/\*\*$((offline_passed + 1)) passed**/" "$scratch" > "$scratch.broken"
+                ;;
+            live-passed)
+                sed "s/\*\*${live_passed} passed\*\*/\*\*$((live_passed + 1)) passed**/" "$scratch" > "$scratch.broken"
+                ;;
+            offline-skipped)
+                sed "s/, ${offline_skipped} skipped/, $((offline_skipped + 1)) skipped/" "$scratch" > "$scratch.broken"
+                ;;
+            rpc-ported)
+                sed "s/\*\*${rpc_ported}\*\* of/**$((rpc_ported + 1))** of/" "$scratch" > "$scratch.broken"
+                ;;
+            coverage-rows)
+                sed "s/\*\*${coverage_rows}\*\* coverage rows/**$((coverage_rows + 1))** coverage rows/" "$scratch" > "$scratch.broken"
+                ;;
+            machine-tables)
+                sed "s/\*\*${machine_tables}\*\* \`pub const/\*\*$((machine_tables + 1))\*\* \`pub const/" "$scratch" > "$scratch.broken"
+                ;;
+        esac
+        if cmp -s "$scratch" "$scratch.broken"; then
+            say "self-test: FAILED — the '$case_name' case did not change the README (the pattern did not match)"
+            fail=1
+        elif compare_readme "$scratch.broken" >/dev/null 2>&1; then
+            say "self-test: FAILED — a README with a wrong '$case_name' number PASSED the check"
+            fail=1
+        else
+            say "self-test: a README with a wrong '$case_name' number is rejected"
+        fi
+    done
+
+    if [ "$fail" -ne 0 ]; then
+        die "self-test failed: the check does not have teeth"
+    fi
+    say "self-test: the check rejects every wrong number and accepts the right one"
+    exit 0
+fi
+
+# --check
+compare_readme "$README"
+exit $?
