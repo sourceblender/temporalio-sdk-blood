@@ -108,7 +108,7 @@ pub struct ActivityOptions {
     pub versioning_intent: VersioningIntent = .Unspecified,
     /// Their `ActivityOptions.cancellation_token` — `.None` inherits the workflow's root
     /// cancellation. M6 Lane 8 stage 6.
-    pub cancellation_token: std.Option<WorkflowCancellationToken> = .None,
+    pub cancellation_token: std.Option<temporalio.workflow.WorkflowCancellationToken> = .None,
     /// Their experimental `ActivityOptions.event_groups` — markers attached to the
     /// `ScheduleActivity` command in addition to the enclosing scope's groups. M6 Lane 8 stage 6.
     pub event_groups: std.Vec<temporalio.workflow.EventGroup> = [],
@@ -142,7 +142,7 @@ pub fn ActivityOptions.into_command(
     // The cancellation token never rides the command (the cached future holds it) — consume the
     // linear handle (their `.take()` happens in `execute_activity`, not in `into_command`). M6
     // Lane 8 stage 6.
-    WorkflowCancellationToken.release_opt(move opts.cancellation_token)
+    temporalio.workflow.WorkflowCancellationToken.release_opt(move opts.cancellation_token)
     let activity_id: str = match opts.activity_id {
         .Some(id) => id.clone(),
         .None => std.text.show(seq),
@@ -300,7 +300,7 @@ pub struct ChildWorkflowOptions {
     pub cancel_type: ChildWorkflowCancellationType = .WaitCancellationCompleted,
     /// Their `ChildWorkflowOptions.cancellation_token` — `.None` inherits the workflow's root
     /// cancellation (their `unwrap_or_else(|| base_ctx.cancellation_token())`).
-    pub cancellation_token: std.Option<WorkflowCancellationToken> = .None,
+    pub cancellation_token: std.Option<temporalio.workflow.WorkflowCancellationToken> = .None,
     /// How to respond to the parent workflow ending.
     pub parent_close_policy: ParentClosePolicy = .Unspecified,
     /// Static summary of the child workflow (the command's user metadata).
@@ -340,8 +340,8 @@ pub fn ChildWorkflowOptions.default() -> ChildWorkflowOptions {
 /// resolution-found exit path of `start_child_workflow` (their `.take()` leaves no token on the
 /// command). M6 Lane 8 stage 3.
 priv fn release_child_token(move opts: ChildWorkflowOptions) -> () {
-    let token: std.Option<WorkflowCancellationToken> = opts.cancellation_token
-    WorkflowCancellationToken.release_opt(move token)
+    let token: std.Option<temporalio.workflow.WorkflowCancellationToken> = opts.cancellation_token
+    temporalio.workflow.WorkflowCancellationToken.release_opt(move token)
 }
 
 /// Their `ChildWorkflowOptions::into_command` — the `StartChildWorkflowExecution` command.
@@ -361,8 +361,8 @@ pub fn ChildWorkflowOptions.into_command(
     // Their `start_child_workflow` takes the token OFF the options before `into_command`
     // (`opts.cancellation_token.take()`) and wires it to the child's result future; the command
     // never carries it. The port consumes it here so `opts` is fully consumed.
-    let token: std.Option<WorkflowCancellationToken> = opts.cancellation_token
-    WorkflowCancellationToken.release_opt(move token)
+    let token: std.Option<temporalio.workflow.WorkflowCancellationToken> = opts.cancellation_token
+    temporalio.workflow.WorkflowCancellationToken.release_opt(move token)
     let markers: std.Vec<temporal.api.sdk.v1.EventGroupMarker> =
         temporalio.workflow.EventGroup.to_markers(opts.event_groups)
     let task_queue: str = match opts.task_queue {
@@ -549,7 +549,7 @@ pub fn ContinueAsNewOptions.into_request(
 /// Deferred: `summary` (the command's user metadata). The `event_groups` field LANDED in stage 6.
 pub struct SignalWorkflowOptions {
     /// Cancellation token for this signal. `.None` inherits the workflow's root cancellation.
-    pub cancellation_token: std.Option<WorkflowCancellationToken> = .None,
+    pub cancellation_token: std.Option<temporalio.workflow.WorkflowCancellationToken> = .None,
     /// Their experimental `SignalWorkflowOptions.event_groups` — markers attached to the
     /// `SignalExternalWorkflowExecution` command IN ADDITION to the enclosing scope's groups. M6
     /// Lane 8 stage 6.
@@ -598,7 +598,7 @@ pub struct LocalActivityOptions {
     pub timer_backoff_threshold: std.Option<std.time.Duration> = .None,
     /// Cancellation token for this LA. `.None` inherits the workflow's root cancellation. M6
     /// Lane 8 stage 6.
-    pub cancellation_token: std.Option<WorkflowCancellationToken> = .None,
+    pub cancellation_token: std.Option<temporalio.workflow.WorkflowCancellationToken> = .None,
     /// Their experimental `LocalActivityOptions.event_groups` — markers attached to the
     /// `ScheduleLocalActivity` command IN ADDITION to the enclosing scope's groups. The
     /// `LATimerBackoffFut` clones them onto the backoff timer. M6 Lane 8 stage 6.
@@ -624,7 +624,7 @@ pub fn LocalActivityOptions.into_command(
 ) -> coresdk.workflow_commands.WorkflowCommand {
     // Their `into_command` never carries the cancellation token (the fut holds it) — the port
     // releases the linear handle. M6 Lane 8 stage 6.
-    WorkflowCancellationToken.release_opt(move opts.cancellation_token)
+    temporalio.workflow.WorkflowCancellationToken.release_opt(move opts.cancellation_token)
     let activity_id: str = match opts.activity_id {
         .Some(id) => id.clone(),
         .None => std.text.show(seq),
@@ -943,45 +943,6 @@ pub fn WorkflowContext.with_implicit_inbound_update(
     ctx
 }
 
-/// Their `token.clone()` — another handle over the SAME cancellation cell (their `Rc` clone;
-/// the port's cell is an atomic-RC share). The custom-token legs issue an operation and cancel
-/// the same token from two handles. The parameter is a VIEW (mirroring `child_token`/
-/// `is_cancelled` — the callee only reads the cell); the CALLER releases its own handle after
-/// cloning. M6 Lane 8 stage 6.
-pub fn WorkflowCancellationToken.clone_token(t: WorkflowCancellationToken) -> WorkflowCancellationToken {
-    WorkflowCancellationToken { cell: std.sync.Shared.share(t.cell) }
-}
-
-/// Two clones of a cancellation token — the timer's handle + the retry recursion's SPARE (their
-/// `self.cancellation_token.clone()` on every `LATimerBackoffFut` poll). `.None` → both `.None`
-/// (the timer inherits root; the recursion's timer inherits root too — the same observable:
-/// both cancel when the root cancels). The struct (not a tuple) lets the caller move each field
-/// separately — `handles.timer` into the `TimerOptions`, `handles.spare` into the retry — so
-/// `handles` itself is never moved whole. M6 Lane 8 stage 6.
-pub struct TokenHandles {
-    /// The backoff timer's handle (rides the `TimerOptions.cancellation_token`).
-    pub timer: std.Option<WorkflowCancellationToken> = .None,
-    /// The retry recursion's spare handle (rides the chain into `la_run_retry`).
-    pub spare: std.Option<WorkflowCancellationToken> = .None,
-}
-
-/// Clone both handles out of an optional token (the caller's handle is released inside — every
-/// exit path consumes it). M6 Lane 8 stage 6.
-pub fn WorkflowCancellationToken.clone_token_handles(
-    move t: std.Option<WorkflowCancellationToken>,
-) -> TokenHandles {
-    match move t {
-        .Some(x) => {
-            let timer_h: WorkflowCancellationToken = WorkflowCancellationToken.clone_token(x)
-            let spare_h: WorkflowCancellationToken = WorkflowCancellationToken.clone_token(x)
-            WorkflowCancellationToken.release(move x)
-            TokenHandles { timer: .Some(timer_h), spare: .Some(spare_h) }
-        },
-        .None => TokenHandles { timer: .None, spare: .None },
-    }
-}
-
-/// Whether the execution already issued the (kind, seq) operation.
 priv fn contains_issued_op(issued: std.Vec<IssuedOp>, kind: IssuedOp) -> bool {
     let i: u64 = 0
     while i < issued.len() {
@@ -1134,11 +1095,11 @@ pub fn WorkflowContext.execute_activity<In: std.Json, Out: std.Json>(
     // (the found path below discards the options — their cached future never consults it).
     // The plain field read (the `timer` method's pattern) consumes the field; `options` is
     // never moved whole here, so the partial move is legal.
-    let token: std.Option<WorkflowCancellationToken> = options.cancellation_token
+    let token: std.Option<temporalio.workflow.WorkflowCancellationToken> = options.cancellation_token
     let token_cancelled: bool = match token {
         .Some(t) => {
-            let cancelled: bool = WorkflowCancellationToken.is_cancelled(t)
-            WorkflowCancellationToken.release(move t)
+            let cancelled: bool = temporalio.workflow.WorkflowCancellationToken.is_cancelled(t)
+            temporalio.workflow.WorkflowCancellationToken.release(move t)
             cancelled
         },
         .None => ctx.cancelled,
@@ -1235,9 +1196,9 @@ pub struct TimerOptions {
     pub duration: std.time.Duration,
     /// Their `TimerOptions.cancellation_token` — `.None` inherits the workflow's root
     /// cancellation (their `unwrap_or_else(|| base_ctx.cancellation_token())`): a detached
-    /// token (`WorkflowCancellationToken.new()`) shields the timer from the workflow's
+    /// token (`temporalio.workflow.WorkflowCancellationToken.new()`) shields the timer from the workflow's
     /// cancellation (their `ShieldedCancellationWf`).
-    pub cancellation_token: std.Option<WorkflowCancellationToken> = .None,
+    pub cancellation_token: std.Option<temporalio.workflow.WorkflowCancellationToken> = .None,
     /// Their experimental `TimerOptions.event_groups` — markers attached to the `StartTimer`
     /// command IN ADDITION to the enclosing scope's groups. M6 Lane 8 stage 6.
     pub event_groups: std.Vec<temporalio.workflow.EventGroup> = [],
@@ -1247,148 +1208,6 @@ pub struct TimerOptions {
 /// every stage-1 oracle leg used).
 pub fn TimerOptions.from_duration(d: std.time.Duration) -> TimerOptions {
     TimerOptions { duration: d }
-}
-
-/// One cancellation state cell (their `WorkflowCancellationState` — `cancelled: AtomicBool` +
-/// `reason: RefCell<Option<String>>` + the push callbacks). The port stores the state in an
-/// inline atomic-RC cell; the parent link is a SHARE of the parent's own cell (the pull link).
-pub struct TokenState {
-    /// Their `AtomicBool` — cancelled once, first reason wins.
-    cancelled: bool,
-    /// Their `RefCell<Option<String>>` — the first reason.
-    reason: std.Option<str>,
-    /// The lazy parent link — a share of the parent's own cell (the pull link below).
-    parent: std.Option<std.sync.Shared<std.sync.Mutex<TokenState>>>,
-}
-
-/// A deterministic cancellation token (their `WorkflowCancellationToken`,
-/// `crates/workflow/src/cancellation.rs` — an `Rc` handle over the shared state).
-///
-/// Propagation is DOWNWARD (a child follows its parent; cancelling a child leaves the parent
-/// alone) and FIRST-REASON-WINS (their `cancel` is idempotent — `if self.cancelled.replace(true)
-/// { return }`). Divergence: their `child_token` registers PUSH callbacks on the parent (a
-/// `BTreeMap<u64, Rc<dyn Fn>>` with a `Weak` child upgrade) — cancelling the parent WRITES the
-/// child's state. Blood stores no capturing closure, so the child holds a PULL link — a share of
-/// the parent's cell — and propagation is observed on read (`is_cancelled` / `reason` walk the
-/// chain; the first cancelled cell's reason is the observable their push model writes into the
-/// child's cell). The chain covers arbitrary depth: every link is a share of the live parent
-/// cell, so a cancel AFTER `child_token` propagates. M6 Lane 8 stage 2d.
-pub struct WorkflowCancellationToken {
-    cell: std.sync.Shared<std.sync.Mutex<TokenState>>,
-}
-
-/// A detached token (their `WorkflowCancellationToken::new`) — cancelled only by an explicit
-/// `cancel`, never by a parent.
-pub fn WorkflowCancellationToken.new() -> WorkflowCancellationToken {
-    WorkflowCancellationToken {
-        cell: std.sync.Shared.new_mutex(TokenState { cancelled: false, reason: .None, parent: .None }),
-    }
-}
-
-/// Their `child_token(&self)` — a token cancelled when its parent is cancelled. The child's cell
-/// links the parent's LIVE cell (the pull link above): the caller keeps using its own parent, and
-/// a parent cancel after this call still reaches the child.
-pub fn WorkflowCancellationToken.child_token(parent: WorkflowCancellationToken) -> WorkflowCancellationToken {
-    WorkflowCancellationToken {
-        cell: std.sync.Shared.new_mutex(TokenState {
-            cancelled: false,
-            reason: .None,
-            parent: .Some(std.sync.Shared.share(parent.cell)),
-        }),
-    }
-}
-
-/// Their `cancel` — idempotent; the first reason wins.
-pub fn WorkflowCancellationToken.cancel(mut t: WorkflowCancellationToken) -> () {
-    WorkflowCancellationToken.cancel_with_reason(mut t, "")
-}
-
-/// Their `cancel_with_reason` — `if self.cancelled.replace(true) { return }`, then the reason.
-pub fn WorkflowCancellationToken.cancel_with_reason(mut t: WorkflowCancellationToken, move reason: str) -> () {
-    let new_reason: std.Option<str> = if reason.len() == 0u64 { .None } else { .Some(reason) }
-    let _ = std.sync.Shared.with_mutex(t.cell, { mut s => { k_token_cancel(mut s, new_reason) } })
-}
-
-priv fn k_token_cancel(mut s: TokenState, move reason: std.Option<str>) -> () {
-    if s.cancelled {
-        return
-    }
-    s.cancelled = true
-    s.reason = reason
-}
-
-/// Release a token (and, optionally, an `.None`/`.Some` Option of one — the timer's
-/// `TimerOptions.cancellation_token` slot consumes it on every timer exit).
-pub fn WorkflowCancellationToken.release(move t: WorkflowCancellationToken) -> () {
-    k_release_token_cell(move t.cell)
-}
-
-/// Release an optional token.
-pub fn WorkflowCancellationToken.release_opt(move t: std.Option<WorkflowCancellationToken>) -> () {
-    match move t {
-        .Some(x) => WorkflowCancellationToken.release(move x),
-        .None => (),
-    }
-}
-
-/// Release a cell — `TokenState` is not `Discard` (its `parent` link is a linear handle), so the
-/// release walks the state's parent link with `release_mutex_with`.
-priv fn k_release_token_cell(move cell: std.sync.Shared<std.sync.Mutex<TokenState>>) -> () {
-    std.sync.Shared.release_mutex_with(move cell, k_token_state_discard)
-}
-
-priv fn k_token_state_discard(move v: TokenState) -> () {
-    match move v.parent {
-        .Some(p) => k_release_token_cell(move p),
-        .None => (),
-    }
-}
-
-/// Whether this token is cancelled — its own cell's flag, or (the pull link) the first
-/// cancelled cell up the chain.
-pub fn WorkflowCancellationToken.is_cancelled(t: WorkflowCancellationToken) -> bool {
-    token_chain_cancelled(std.sync.Shared.share(t.cell))
-}
-
-priv fn token_chain_cancelled(move cell: std.sync.Shared<std.sync.Mutex<TokenState>>) -> bool {
-    let own: bool = std.sync.Shared.with_mutex(cell, { mut s => { s.cancelled } })
-    let parent: std.Option<std.sync.Shared<std.sync.Mutex<TokenState>>> =
-        if own { .None } else { token_parent(cell) }
-    k_release_token_cell(move cell)
-    match move parent {
-        .Some(p) => token_chain_cancelled(move p),
-        .None => own,
-    }
-}
-
-priv fn token_parent(
-    cell: std.sync.Shared<std.sync.Mutex<TokenState>>,
-) -> std.Option<std.sync.Shared<std.sync.Mutex<TokenState>>> {
-    std.sync.Shared.with_mutex(cell, { mut s => {
-        match s.parent {
-            .Some(p) => .Some(std.sync.Shared.share(p)),
-            .None => .None,
-        }
-    } })
-}
-
-/// The first cancellation reason — this token's own cell's, else (the pull link) the first
-/// cancelled cell up the chain. Their push model writes the parent's reason into the child's
-/// cell; the walk reads the same observable.
-pub fn WorkflowCancellationToken.reason(t: WorkflowCancellationToken) -> std.Option<str> {
-    token_chain_reason(std.sync.Shared.share(t.cell))
-}
-
-priv fn token_chain_reason(move cell: std.sync.Shared<std.sync.Mutex<TokenState>>) -> std.Option<str> {
-    let own_cancelled: bool = std.sync.Shared.with_mutex(cell, { mut s => { s.cancelled } })
-    let own_reason: std.Option<str> = std.sync.Shared.with_mutex(cell, { mut s => { s.reason.clone() } })
-    let parent: std.Option<std.sync.Shared<std.sync.Mutex<TokenState>>> =
-        if own_cancelled { .None } else { token_parent(cell) }
-    k_release_token_cell(move cell)
-    match move parent {
-        .Some(p) => token_chain_reason(move p),
-        .None => own_reason,
-    }
 }
 
 /// Wait for a timer (their `WorkflowContext::timer` + `TimerOptions`).
@@ -1427,12 +1246,12 @@ pub fn WorkflowContext.timer(
     let duration = opts.duration
     let direct_markers: std.Vec<temporal.api.sdk.v1.EventGroupMarker> =
         temporalio.workflow.EventGroup.to_markers(opts.event_groups)
-    let token: std.Option<WorkflowCancellationToken> = opts.cancellation_token
+    let token: std.Option<temporalio.workflow.WorkflowCancellationToken> = opts.cancellation_token
     let inherits_root: bool = token is .None
     let token_cancelled: bool = match token {
         .Some(t) => {
-            let cancelled: bool = WorkflowCancellationToken.is_cancelled(t)
-            WorkflowCancellationToken.release(move t)
+            let cancelled: bool = temporalio.workflow.WorkflowCancellationToken.is_cancelled(t)
+            temporalio.workflow.WorkflowCancellationToken.release(move t)
             cancelled
         },
         .None => ctx.cancelled,
@@ -1552,7 +1371,7 @@ pub fn WorkflowContext.start_child_workflow(
     }
     // Their `opts.cancellation_token.take().unwrap_or_else(|| base_ctx.cancellation_token())` —
     // the token leaves the options before `into_command` (`std.mem.take` keeps `opts` whole).
-    let token: std.Option<WorkflowCancellationToken> = std.mem.take(mut opts.cancellation_token)
+    let token: std.Option<temporalio.workflow.WorkflowCancellationToken> = std.mem.take(mut opts.cancellation_token)
     let token_cancelled: bool = false
     // The cancel reason for the immediate-cancel leg below: their push model writes the token's
     // reason into the child's cancel (`custom_token_cancels_command_backed_operations` asserts
@@ -1560,11 +1379,11 @@ pub fn WorkflowContext.start_child_workflow(
     let cancel_reason: std.Option<str> = .None
     match token {
         .Some(t) => {
-            token_cancelled = WorkflowCancellationToken.is_cancelled(t)
+            token_cancelled = temporalio.workflow.WorkflowCancellationToken.is_cancelled(t)
             if token_cancelled {
-                cancel_reason = WorkflowCancellationToken.reason(t)
+                cancel_reason = temporalio.workflow.WorkflowCancellationToken.reason(t)
             }
-            WorkflowCancellationToken.release(move t)
+            temporalio.workflow.WorkflowCancellationToken.release(move t)
         },
         .None => {
             token_cancelled = ctx.cancelled
@@ -1734,11 +1553,11 @@ pub fn WorkflowContext.signal_workflow(
     // Their `options.cancellation_token.take().unwrap_or_else(|| base_ctx.cancellation_token())`
     // — the token leaves the options before the command (the `timer` method's field-read
     // pattern consumes it on every exit path, including the resolution-found one below).
-    let token: std.Option<WorkflowCancellationToken> = opts.cancellation_token
+    let token: std.Option<temporalio.workflow.WorkflowCancellationToken> = opts.cancellation_token
     let token_cancelled: bool = match token {
         .Some(t) => {
-            let cancelled: bool = WorkflowCancellationToken.is_cancelled(t)
-            WorkflowCancellationToken.release(move t)
+            let cancelled: bool = temporalio.workflow.WorkflowCancellationToken.is_cancelled(t)
+            temporalio.workflow.WorkflowCancellationToken.release(move t)
             cancelled
         },
         .None => ctx.cancelled,
@@ -2298,13 +2117,13 @@ pub fn WorkflowContext.execute_local_activity<In: std.Json, Out: std.Json>(
                 // The LA's own token + groups ride the backoff timer (their fut clones both
                 // onto the `TimerOptions`); the options stay for the retry command. `mem.take`
                 // keeps `options` WHOLE so the whole-struct move into the chain is legal.
-                let la_token: std.Option<WorkflowCancellationToken> = std.mem.take(mut options.cancellation_token)
+                let la_token: std.Option<temporalio.workflow.WorkflowCancellationToken> = std.mem.take(mut options.cancellation_token)
                 let la_groups: std.Vec<temporalio.workflow.EventGroup> = std.mem.take(mut options.event_groups)
                 la_backoff_chain(mut ctx, seq, move data, activity, move input, move options, move la_token, move la_groups)
             },
             _ => {
                 // The spare token + groups are dead on this path — consume the linear token.
-                WorkflowCancellationToken.release_opt(move options.cancellation_token)
+                temporalio.workflow.WorkflowCancellationToken.release_opt(move options.cancellation_token)
                 let rebuilt: temporalio.workflow.ResolvedActivity = temporalio.workflow.ResolvedActivity { seq: seq, outcome: outcome }
                 resolved_to_value<Out>(move rebuilt)
             },
@@ -2321,7 +2140,7 @@ pub fn WorkflowContext.execute_local_activity<In: std.Json, Out: std.Json>(
             original_schedule_time: link.original_schedule_time.clone(),
             origin: link.origin.clone(),
         }
-        let la_token: std.Option<WorkflowCancellationToken> = std.mem.take(mut options.cancellation_token)
+        let la_token: std.Option<temporalio.workflow.WorkflowCancellationToken> = std.mem.take(mut options.cancellation_token)
         let la_groups: std.Vec<temporalio.workflow.EventGroup> = std.mem.take(mut options.event_groups)
         return la_backoff_chain(mut ctx, seq, move data, activity, move input, move options, move la_token, move la_groups)
     }
@@ -2331,11 +2150,11 @@ pub fn WorkflowContext.execute_local_activity<In: std.Json, Out: std.Json>(
     // Their `opts.cancellation_token.take().unwrap_or_else(root)` — the token leaves the
     // options before the command (the `timer` method's plain-field-read pattern consumes the
     // linear field on every exit path; `options` is never moved whole on this side).
-    let token: std.Option<WorkflowCancellationToken> = options.cancellation_token
+    let token: std.Option<temporalio.workflow.WorkflowCancellationToken> = options.cancellation_token
     let token_cancelled: bool = match token {
         .Some(t) => {
-            let cancelled: bool = WorkflowCancellationToken.is_cancelled(t)
-            WorkflowCancellationToken.release(move t)
+            let cancelled: bool = temporalio.workflow.WorkflowCancellationToken.is_cancelled(t)
+            temporalio.workflow.WorkflowCancellationToken.release(move t)
             cancelled
         },
         .None => ctx.cancelled,
@@ -2420,7 +2239,7 @@ priv fn la_backoff_chain<In2: std.Json, Out: std.Json>(
     activity: temporalio.workflow.ActivityRef<In2, Out>,
     move input: In2,
     move options: LocalActivityOptions,
-    move la_token: std.Option<WorkflowCancellationToken>,
+    move la_token: std.Option<temporalio.workflow.WorkflowCancellationToken>,
     move la_groups: std.Vec<temporalio.workflow.EventGroup>,
 ) -> std.Result<Out, temporalio.workflow.WorkflowYield> {
     // The chain link: create on the FIRST reach (the Backoff resolution), reuse after. The
@@ -2449,7 +2268,7 @@ priv fn la_backoff_chain<In2: std.Json, Out: std.Json>(
     // carries (their `self.cancellation_token.clone()` on every poll). The groups spare mirrors
     // it (their `la_opts` clone keeps the groups for every retry level). The `handles` struct
     // lets each field move separately — `handles` itself is never moved whole.
-    let handles: TokenHandles = WorkflowCancellationToken.clone_token_handles(move la_token)
+    let handles: temporalio.workflow.TokenHandles = temporalio.workflow.WorkflowCancellationToken.clone_token_handles(move la_token)
     let groups_for_retry: std.Vec<temporalio.workflow.EventGroup> = la_groups.clone()
     let backoff_opts = TimerOptions {
         duration: match data.backoff_duration {
@@ -2467,16 +2286,16 @@ priv fn la_backoff_chain<In2: std.Json, Out: std.Json>(
         // would hold them — the next execution re-derives from the wf body) — consume them.
         .Err(_) => {
             put_la_backoff(mut ctx.la_backoffs, link)
-            WorkflowCancellationToken.release_opt(move handles.spare)
-            WorkflowCancellationToken.release_opt(move options.cancellation_token)
+            temporalio.workflow.WorkflowCancellationToken.release_opt(move handles.spare)
+            temporalio.workflow.WorkflowCancellationToken.release_opt(move options.cancellation_token)
             .Err(.Pending)
         },
         .Ok(.Cancelled) => {
             // Their `temporalio.workflow.TimerResult::Cancelled` arm: the LA resolves cancelled (the house fold
             // of their "Activity cancelled" Cancellation).
             put_la_backoff(mut ctx.la_backoffs, link)
-            WorkflowCancellationToken.release_opt(move handles.spare)
-            WorkflowCancellationToken.release_opt(move options.cancellation_token)
+            temporalio.workflow.WorkflowCancellationToken.release_opt(move handles.spare)
+            temporalio.workflow.WorkflowCancellationToken.release_opt(move options.cancellation_token)
             .Err(.Failed { message: "Activity cancelled" })
         },
         .Ok(.Fired) => {
@@ -2534,7 +2353,7 @@ priv fn la_run_retry<In2: std.Json, Out: std.Json>(
     activity: temporalio.workflow.ActivityRef<In2, Out>,
     move input: In2,
     move options: LocalActivityOptions,
-    move spare_token: std.Option<WorkflowCancellationToken>,
+    move spare_token: std.Option<temporalio.workflow.WorkflowCancellationToken>,
     move la_groups: std.Vec<temporalio.workflow.EventGroup>,
 ) -> std.Result<Out, temporalio.workflow.WorkflowYield> {
     // ---- The retry's RESOLUTION: value it; a retry BACKOFF recurses the chain.
@@ -2576,8 +2395,8 @@ priv fn la_run_retry<In2: std.Json, Out: std.Json>(
                     ctx.next_activity_seq = retry_seq + 1u32
                 }
                 // The spare token + the options are dead on this path — consume them (linear).
-                WorkflowCancellationToken.release_opt(move spare_token)
-                WorkflowCancellationToken.release_opt(move options.cancellation_token)
+                temporalio.workflow.WorkflowCancellationToken.release_opt(move spare_token)
+                temporalio.workflow.WorkflowCancellationToken.release_opt(move options.cancellation_token)
                 let rebuilt: temporalio.workflow.ResolvedActivity = temporalio.workflow.ResolvedActivity { seq: retry_seq, outcome: outcome }
                 resolved_to_value<Out>(move rebuilt)
             },
@@ -2585,11 +2404,11 @@ priv fn la_run_retry<In2: std.Json, Out: std.Json>(
     }
     // ---- The retry's ISSUE side — at the link's reserved seq. The options' token field is
     // dead (the token rides `spare_token`) — consume it (linear) before the field reads.
-    WorkflowCancellationToken.release_opt(move options.cancellation_token)
+    temporalio.workflow.WorkflowCancellationToken.release_opt(move options.cancellation_token)
     let la_cancelled: bool = match move spare_token {
         .Some(t) => {
-            let cancelled: bool = WorkflowCancellationToken.is_cancelled(t)
-            WorkflowCancellationToken.release(move t)
+            let cancelled: bool = temporalio.workflow.WorkflowCancellationToken.is_cancelled(t)
+            temporalio.workflow.WorkflowCancellationToken.release(move t)
             cancelled
         },
         .None => ctx.cancelled,
