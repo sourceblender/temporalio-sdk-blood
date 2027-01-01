@@ -145,6 +145,10 @@ pub struct OutstandingWft {
     /// Their `completing_la_heartbeat`: this entry is the heartbeat autocomplete, so the completion
     /// reports even though local activities are still outstanding (`due_to_heartbeat_timeout`).
     pub heartbeat_autocomplete: bool = false,
+    /// Their `lang_versioning_behavior`. Core completes a WFT heartbeat without lang, so the
+    /// heartbeat must reuse the behavior lang last reported — otherwise a pinned workflow runs
+    /// under the worker default.
+    pub lang_versioning_behavior: temporal.api.enums.v1.VersioningBehavior = .Unspecified,
 }
 
 /// `Workflows`' mutable state.
@@ -2117,6 +2121,13 @@ priv fn wf_activation_completed(
         // No activation is outstanding to lang — the run waits (local activities, a query
         // playback). An eviction activation may issue from this state. M6 L0-b.
         task.activation_outstanding = false
+        // Remember what lang reported, so a later heartbeat autocomplete can carry it.
+        if !heartbeat_autocomplete {
+            task.lang_versioning_behavior = match completion.status {
+                .Some(.Successful(success)) => success.versioning_behavior,
+                _ => task.lang_versioning_behavior,
+            }
+        }
         // Their `sink_heartbeat_timeout_start`: a completion held for outstanding local
         // activities arms a heartbeat at 80% of the WFT timeout. The next poll fires it
         // (their spawned sleep) and reports the completion. Gap-fixes-3.
@@ -2189,9 +2200,16 @@ priv fn wf_activation_completed(
         if !workflow_finished || max_cached > 0u64 { .Some(wfm.clone()) } else { .None }
     let sdk_metadata = wm_metadata_for_wft_complete(move wfm)
 
-    let versioning_behavior: temporal.api.enums.v1.VersioningBehavior = match completion.status {
-        .Some(.Successful(success)) => success.versioning_behavior,
-        _ => .Unspecified,
+    // Their autocomplete arm: a heartbeat core sends without lang reuses the behavior lang
+    // last reported, not the synthetic completion's Unspecified (which the worker default
+    // would otherwise fill in).
+    let versioning_behavior: temporal.api.enums.v1.VersioningBehavior = if heartbeat_autocomplete {
+        task.lang_versioning_behavior
+    } else {
+        match completion.status {
+            .Some(.Successful(success)) => success.versioning_behavior,
+            _ => .Unspecified,
+        }
     }
     // Copied before the request consumes the token. A size rejection reports a task failure
     // with these (their `FailedActivationWFTReport` built from the completion's task info).

@@ -4893,7 +4893,7 @@ was missing when the ledger was written.
 | `core_tests/nexus_operations.rs` (4 legs) + `core_tests/workers.rs`'s 13 Nexus legs | the Nexus machinery (not ported) |
 | `core_tests/workers.rs::test_task_type_combinations_unified` | the four task types' combinations (Nexus + local activities) |
 | `core_tests/workflow_tasks.rs::both_normal_and_sticky_pollers_poll_concurrently` | the sticky divergence stands — one poller task per queue, not their concurrent pool |
-| `core_tests/workflow_tasks.rs::wft_heartbeat_carries_lang_versioning_behavior` | the WFT-heartbeat manager (`RecordWorkflowTaskHeartbeat` is not ported) |
+| `core_tests/workflow_tasks.rs::wft_heartbeat_carries_lang_versioning_behavior` | ✓ **LANDED** (`feat/gap-fixes-4`) — `gap_wft_heartbeat_tests.blood`. The heartbeat is the held completion with `force_create_new_workflow_task` (their mock reads that flag, not a separate RPC). It carries `lang_versioning_behavior`, not Unspecified |
 | `core_tests/workflow_tasks.rs::la_resolution_after_wft_not_found_during_eviction` | the `Notify` sync + the concurrently spawned completion (the failing-completion seam now exists — `core_tests_worker_evictions.blood` uses it — but the leg's concurrent shape does not) |
 | `core_tests/local_activity_workflow_task.rs::failed_tasks_from_every_history_page_are_named` | the paged mock client (the `Script` returns the LAST entry per RPC name, so a second + a last page cannot be scripted) |
 | the `StartHeartbeatTimeout` (LA heartbeat) legs | the LA heartbeat timeout (`LocalActivityNotification::HeartbeatTimeout` is deferred — `local_activities.blood` accepts the request and ignores it) |
@@ -4932,3 +4932,14 @@ evict waits for that, matching their "evict returns after the in-flight report".
 - 2027-01-01 — **Grace does not cancel outstanding activities.** Both values of
   `activities_must_be_flushed_to_server_on_shutdown` pin the flush-wait. Their short grace
   still lets the client call finish; we have no grace cancellation to abort it.
+
+## Gap sprint 4 — WFT heartbeat versioning (2027-01-01, `feat/gap-fixes-4`)
+
+A completion held for an outstanding local activity stores `lang_versioning_behavior`.
+The timeout heartbeat (`heartbeat_autocomplete`) reports that behavior on the completion
+instead of the synthetic Unspecified. Their test's mock reads `force_create_new_workflow_task`
+on `RespondWorkflowTaskCompleted`; there is no separate `RecordWorkflowTaskHeartbeat` call
+in the completion path they assert. The RPC is not added.
+
+- 2027-01-01 — **The heartbeat is pull-fired.** Their spawned sleep becomes a clock advance
+  plus the next workflow poll, the same adaptation as the LA heartbeat pump.
