@@ -1418,11 +1418,21 @@ priv fn wf_activation_completed(
             // → `None` (their `workflow_replayer_replays_history_with_workflow_task_failure`
             // expects `Ok`). Their capture point is `reply_to_complete`'s read of
             // `wfm.machines.replaying` (managed_run.rs:1437) — the same point as here.
+            // Their post-activate hook fires on the FAILED completion too, but the port's
+            // lang-Failed exit carries the completion's task token through the FAIL RPC
+            // (`sync_fail_reports`) instead of `replay_reports` — a history that fails while
+            // replaying never completes an activation after replay — so only the eviction half
+            // of the hook is needed here. A replay worker always evicts a finished run with
+            // LangRequested, and `wf_request_eviction` keeps the MOST RECENT reason, so it
+            // overrides the LangFail `complete_failed_activation` just requested: the replayer's
+            // fail-task leg observes LangRequested -> `None`. This is the failed-completion
+            // leg's version of the success leg's per-exit `wf_replay_evict_if_finished`
+            // (gap-sprint-2 moved the eviction out of `wf_replay_post_activate` to each exit;
+            // the hook here predates that and must ride the same helper). M6 Lane 7.
             let hook_replaying: bool = task.machines.replaying
-            let hook_token: temporalio.common.TaskToken = copy_task_token(task.task_token)
             let hook_run_id: str = run_id.clone()
             let _ = complete_failed_activation(move task, lang_cause, lang_failure, WorkerClient.duplicate(client), state, false, .LangFail)
-            wf_replay_post_activate(state, hook_run_id, hook_token, hook_replaying)
+            wf_replay_evict_if_finished(state, hook_run_id, !hook_replaying)
             return
         }
     }
@@ -2081,12 +2091,7 @@ priv fn wf_request_eviction(
                 .Some(_) => true,
                 .None => match s.evictions.lookup(run_id) {
                     .Some(_) => true,
-                    // The replay post-activate hook fires mid-completion — after the task left
-                    // `outstanding` but before a finished run is re-cached — so a run the LRU
-                    // still knows is not "unknown": register the eviction for it (the LRU scan
-                    // ships it once the run is cached). Their hook runs after the completion is
-                    // processed, where the run is still cached. M6 Lane 7.
-                    .None => run_lru_contains(s.lru, run_id.clone()),
+                    .None => false,
                 },
             },
         }
