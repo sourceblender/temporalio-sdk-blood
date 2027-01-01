@@ -5496,7 +5496,7 @@ Parity — their tests by name:
 | `modify_workflow_properties_state_machine.rs` (no unit `mod test`) | `modify_workflow_properties_sm` + `modify_workflow_properties_machine_transition_coverage` | matched (the convention for machines without unit tests: coverage + constructor + the `TryFrom` arms) |
 | `transition_coverage.rs`'s `ModifyWorkflowPropertiesMachine` row | `MODIFY_WORKFLOW_PROPERTIES_TRANSITIONS` + the coverage driver | matched |
 | `integ_tests/workflow_tests/modify_wf_properties.rs::workflow_modify_props` | `workflow_machines_tests.blood::workflow_modify_props` | matched (core half: the completion command's `upserted_memo` fields, then the recorded event drives the machine to `Done`) |
-| `integ_tests/workflow_tests/modify_wf_properties.rs::sends_modify_wf_props` | not ported | the live describe-API memo. Needs the server and a lang worker. The command surface already emits it — no `packages/sdk` edit |
+| `integ_tests/workflow_tests/modify_wf_properties.rs::sends_modify_wf_props` | ✓ **LANDED** (`feat/gap-fixes-7`) — `modify_wf_props_live_tests.blood`. Describe shows `cat_name=enchi`, `cute_level=9001`, and no `temporary`. History has `WorkflowPropertiesModified`. The test plays lang; no `packages/workflow` edit |
 
 SDK follow-up: **none needed.** `WorkflowContext.upsert_memo_with_options`
 (`packages/sdk/workflows.blood`) already records `ModifyWorkflowProperties`. Core now consumes
@@ -5876,3 +5876,14 @@ Suppressing the query RPC would diverge from their `failed_completion`
 (`managed_run.rs`, the `LegacyQuery` arm for `Nondeterminism` / `Fatal`) and from the landed
 `qx_query_failure_because_nondeterminism_legacy`, which pins that same message on the query
 RPC. The zero-RPC observable is not a missing poll stream.
+
+## Gap-fixes-7 — sends_modify_wf_props live (2027-01-01)
+
+Their `sends_modify_wf_props` (`integ_tests/workflow_tests/modify_wf_properties.rs`) starts
+`can_upsert_memo`, upserts `cat_name` / `cute_level` / `temporary`, removes `temporary`, and
+asserts describe. The port plays lang against `127.0.0.1:7233` (`TEMPORAL_LIVE=1`): one
+completion carries both `ModifyWorkflowProperties` commands and `CompleteWorkflowExecution`.
+`get_result` is the wait. Describe returns `enchi` / `9001` and does not contain `temporary`.
+History contains `WorkflowPropertiesModified` and `WorkflowExecutionCompleted`. Removal is
+`binary/null`, the same sentinel `WorkflowContext.upsert_memo_with_options` writes for `None`.
+No `packages/workflow` edit.
