@@ -1,0 +1,210 @@
+namespace temporalio.core
+
+// Helpers for the LIVE legs' job-scanning loops.
+//
+// The live legs play lang and answer the dev server's workflow tasks. The server's ORDERING of
+// those tasks is not fully deterministic (the CLONE-MAP's "three dev-server orderings" section
+// names them): the parent's next workflow task can be scheduled by the CHILD's completion
+// instead of the parent's own, so an activation that "should" carry `SignalWorkflow("go")` can
+// arrive carrying something else — and it can arrive AFTER the one that carried it. A leg that
+// ASSERTS the job at a fixed poll index therefore fails on a race that has nothing to do with
+// the machine under test.
+//
+// The convention these helpers encode: WAIT FOR THE OBSERVABLE. A leg scans an activation's
+// jobs for the one it is waiting for; an activation that carries something else is completed
+// with zero commands (the parent awaits its child anyway) and the loop continues.
+//
+// The loops are bounded by a POLL BUDGET, not by a wall-clock sleep: the repo convention is
+// "no sleeps" (the `sleep_in_test` lint), so a leg that waits for an observable spins on the
+// poll. The budget is generous — it exists to turn a hang into a legible assertion failure,
+// not to pace the test.
+
+/// How many polls a job-scanning loop may spend before it gives up and fails the leg.
+///
+/// A live leg's poll blocks on the server's long poll, so each iteration is already paced by
+/// the server's response time. The budget therefore counts *server round trips*, not busy
+/// spins — a leg that waits for a job which never arrives fails after this many round trips.
+pub const LIVE_JOB_POLL_BUDGET: u64 = 64u64
+
+/// The names of an activation's jobs, comma-separated — the diagnostic a failed leg prints so
+/// the reader can see WHAT arrived instead of what was expected.
+///
+/// Their `Debug` for `WorkflowActivationJob` (sdk-rust prints the whole activation on a
+/// failure); this is the Blood-shaped equivalent: the variant names, in order.
+pub fn live_job_summary(act: view coresdk.workflow_activation.WorkflowActivation) -> str {
+    let out: str = ""
+    let i: u64 = 0
+    while i < act.jobs.len() {
+        if i > 0u64 { out.push(", ") }
+        out.push(live_job_name(act.jobs[i]))
+        i += 1
+    }
+    out
+}
+
+/// One job's variant name (`"SignalWorkflow"`, `"CancelWorkflow"`, …) — the `Show`-free
+/// spelling of the variant, since the generated enum has no `Show` impl.
+pub fn live_job_name(job: view coresdk.workflow_activation.WorkflowActivationJob) -> str {
+    match job.variant {
+        .Some(.InitializeWorkflow(_)) => "InitializeWorkflow",
+        .Some(.FireTimer(_)) => "FireTimer",
+        .Some(.UpdateRandomSeed(_)) => "UpdateRandomSeed",
+        .Some(.QueryWorkflow(_)) => "QueryWorkflow",
+        .Some(.CancelWorkflow(_)) => "CancelWorkflow",
+        .Some(.SignalWorkflow(_)) => "SignalWorkflow",
+        .Some(.ResolveActivity(_)) => "ResolveActivity",
+        .Some(.NotifyHasPatch(_)) => "NotifyHasPatch",
+        .Some(.ResolveChildWorkflowExecutionStart(_)) => "ResolveChildWorkflowExecutionStart",
+        .Some(.ResolveChildWorkflowExecution(_)) => "ResolveChildWorkflowExecution",
+        .Some(.ResolveSignalExternalWorkflow(_)) => "ResolveSignalExternalWorkflow",
+        .Some(.ResolveRequestCancelExternalWorkflow(_)) => "ResolveRequestCancelExternalWorkflow",
+        .Some(.DoUpdate(_)) => "DoUpdate",
+        .Some(.ResolveNexusOperationStart(_)) => "ResolveNexusOperationStart",
+        .Some(.ResolveNexusOperation(_)) => "ResolveNexusOperation",
+        .Some(.RemoveFromCache(_)) => "RemoveFromCache",
+        .None => "None",
+    }
+}
+
+/// The index of the activation's job carrying the signal `name`, if any.
+///
+/// The legs wait for a NAMED signal (`"go"`, `"go2"`, `"bye"`, `"signame"`) — a signal with a
+/// different name is a different observable and does not satisfy the wait.
+pub fn live_find_signal_job(
+    act: view coresdk.workflow_activation.WorkflowActivation,
+    move name: str,
+) -> std.Option<u64> {
+    let i: u64 = 0
+    while i < act.jobs.len() {
+        if act.jobs[i].variant is .Some(.SignalWorkflow(sig)) {
+            if sig.signal_name == name { return .Some(i) }
+        }
+        i += 1
+    }
+    .None
+}
+
+/// The index of the activation's job carrying a `CancelWorkflow`, if any.
+pub fn live_find_cancel_job(
+    act: view coresdk.workflow_activation.WorkflowActivation,
+) -> std.Option<u64> {
+    let i: u64 = 0
+    while i < act.jobs.len() {
+        if act.jobs[i].variant is .Some(.CancelWorkflow(_)) { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+/// The index of the activation's job carrying `InitializeWorkflow` for `workflow_type`, if any.
+///
+/// The legs wait for the CHILD's first workflow task — the child's own `InitializeWorkflow` job
+/// — and the job's workflow type is what tells the child apart from the parent.
+pub fn live_find_initialize_job(
+    act: view coresdk.workflow_activation.WorkflowActivation,
+    move workflow_type: str,
+) -> std.Option<u64> {
+    let i: u64 = 0
+    while i < act.jobs.len() {
+        if act.jobs[i].variant is .Some(.InitializeWorkflow(job)) {
+            if job.workflow_type == workflow_type { return .Some(i) }
+        }
+        i += 1
+    }
+    .None
+}
+
+/// The index of the activation's job carrying `ResolveChildWorkflowExecutionStart`, if any.
+pub fn live_find_child_start_job(
+    act: view coresdk.workflow_activation.WorkflowActivation,
+) -> std.Option<u64> {
+    let i: u64 = 0
+    while i < act.jobs.len() {
+        if act.jobs[i].variant is .Some(.ResolveChildWorkflowExecutionStart(_)) { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+/// The index of the activation's job carrying the `FireTimer` for `seq`, if any.
+///
+/// The timer-chain leg waits for a SPECIFIC timer's fire — the second timer's fire is a
+/// different observable from the first one's.
+pub fn live_find_fire_timer_job(
+    act: view coresdk.workflow_activation.WorkflowActivation,
+    move seq: u32,
+) -> std.Option<u64> {
+    let i: u64 = 0
+    while i < act.jobs.len() {
+        if act.jobs[i].variant is .Some(.FireTimer(ft)) {
+            if ft.seq == seq { return .Some(i) }
+        }
+        i += 1
+    }
+    .None
+}
+
+/// The index of the activation's job carrying `ResolveChildWorkflowExecution`, if any.
+pub fn live_find_child_resolve_job(
+    act: view coresdk.workflow_activation.WorkflowActivation,
+) -> std.Option<u64> {
+    let i: u64 = 0
+    while i < act.jobs.len() {
+        if act.jobs[i].variant is .Some(.ResolveChildWorkflowExecution(_)) { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+/// The index of the activation's job carrying `ResolveSignalExternalWorkflow`, if any.
+pub fn live_find_signal_resolve_job(
+    act: view coresdk.workflow_activation.WorkflowActivation,
+) -> std.Option<u64> {
+    let i: u64 = 0
+    while i < act.jobs.len() {
+        if act.jobs[i].variant is .Some(.ResolveSignalExternalWorkflow(_)) { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+/// The index of the activation's job carrying `ResolveRequestCancelExternalWorkflow`, if any.
+pub fn live_find_cancel_resolve_job(
+    act: view coresdk.workflow_activation.WorkflowActivation,
+) -> std.Option<u64> {
+    let i: u64 = 0
+    while i < act.jobs.len() {
+        if act.jobs[i].variant is .Some(.ResolveRequestCancelExternalWorkflow(_)) { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+/// The reason carried by the activation's `CancelWorkflow` job, if it carries one.
+///
+/// The cancel-external leg asserts the reason the server composed for the cancellation
+/// (`"Cancel requested by workflow with run id … with reason: …"`).
+pub fn live_cancel_reason(
+    act: view coresdk.workflow_activation.WorkflowActivation,
+) -> std.Option<str> {
+    let i: u64 = 0
+    while i < act.jobs.len() {
+        if act.jobs[i].variant is .Some(.CancelWorkflow(cw)) { return .Some(cw.reason.clone()) }
+        i += 1
+    }
+    .None
+}
+
+/// The run id the activation's `ResolveChildWorkflowExecutionStart` job carries, if any.
+pub fn live_child_start_run_id(
+    act: view coresdk.workflow_activation.WorkflowActivation,
+) -> std.Option<str> {
+    let i: u64 = 0
+    while i < act.jobs.len() {
+        if act.jobs[i].variant is .Some(.ResolveChildWorkflowExecutionStart(rcs)) {
+            if rcs.status is .Some(.Succeeded(success)) { return .Some(success.run_id.clone()) }
+        }
+        i += 1
+    }
+    .None
+}

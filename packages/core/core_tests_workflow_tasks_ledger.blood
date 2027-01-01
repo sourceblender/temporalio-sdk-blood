@@ -1,0 +1,540 @@
+namespace temporalio.core
+
+// The deferred-ledger harvest — the `core_tests/workflow_tasks.rs` legs that no lane ever named.
+//
+// Parity oracle: temporalio/sdk-rust @ 5aee6c9,
+//   `crates/sdk-core/src/core_tests/workflow_tasks.rs`.
+//
+// The CLONE-MAP's ledgers swept `workflow_tasks.rs` by NAME for the lanes that had a use for it
+// (the run cache's 21 legs, the post-terminal-commands family, the activity-cancellation family,
+// the job-ordering leg, …). The legs in this file were never on any lane's list — they are the
+// module-level stragglers — and the machinery they need has since landed (the activity machine's
+// `Abandon` leg, the run cache's buffered-task path, the replay worker's continue-as-new).
+//
+// **Pull-harness adaptations.** Their tests drive a tokio stream and interleave a poll with a
+// completion via `tokio::join!`. This harness is pull-driven: the mock poller hands out the next
+// task whose run has no outstanding task, and the driver in `core_tests_workflow_tasks.blood`
+// (`wt_drive`) walks the (expectation, reply) list. Names and the asserted observables are kept;
+// the step order is adapted.
+
+// ---------------------------------------------------------------------------------------------
+// Leg 1 — `autocompletes_wft_no_work` (their `core_tests/workflow_tasks.rs`).
+//
+// A workflow task with NOTHING to do AUTOCOMPLETES: the worker completes it itself rather than
+// handing lang an empty activation. The leg's shape: lang schedules an activity with the
+// `Abandon` cancellation type, cancels it, and the run's remaining tasks are empty — so the
+// worker autocompletes them and the poll finally answers `ShutDown`.
+//
+// The claim: the activation sequence is `InitializeWorkflow` → `SignalWorkflow` → (the
+// autocompleted task), and the poll ends in `PollError.ShutDown` rather than handing lang an
+// empty activation.
+// ---------------------------------------------------------------------------------------------
+
+test "wt_autocompletes_wft_no_work" {
+    // Their `autocompletes_wft_no_work`: a workflow task with no work left is autocompleted by
+    // the worker, and the poll ends in `ShutDown`.
+    provide { std.tasks.PoolTasks, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let activity_id = "1"
+        // Their history: started, a full workflow task, the activity scheduled, a full workflow
+        // task, a signal, a full workflow task, the activity started + completed, a full
+        // workflow task.
+        let t = TestHistoryBuilder {}
+        let _ = TestHistoryBuilder.add_by_type(mut t, .WorkflowExecutionStarted)
+        TestHistoryBuilder.add_full_wf_task(mut t)
+        let scheduled_event_id = TestHistoryBuilder.add_activity_task_scheduled(mut t, activity_id.clone())
+        TestHistoryBuilder.add_full_wf_task(mut t)
+        let no_payloads: std.Vec<temporal.api.common.v1.Payload> = []
+        let _ = TestHistoryBuilder.add_we_signaled(mut t, "sig1", no_payloads)
+        TestHistoryBuilder.add_full_wf_task(mut t)
+        let started_event_id = TestHistoryBuilder.add_activity_task_started(mut t, scheduled_event_id)
+        let _ = TestHistoryBuilder.add_activity_task_completed(mut t, scheduled_event_id, started_event_id)
+        TestHistoryBuilder.add_full_wf_task(mut t)
+
+        let holder = wt_fake_worker("fake_wf_id", t, [.ToTaskNum { n: 1u64 }, .ToTaskNum { n: 2u64 }, .ToTaskNum { n: 3u64 }, .ToTaskNum { n: 4u64 }])
+        defer MocksHolder.release(move holder)
+        provide {
+            Shutdown.Source(new_shutdown_state(), new_shutdown_wake()),
+            SlotDealer.Fixed(holder.counters.share()),
+            PollerCountObserver.None,
+            WorkflowTaskPollSource.MockPoll(holder.poll.share()),
+            WorkflowTaskPollBuffer.Permitted,
+            Workflows.Stub(holder.workflows.share(), WorkerClient.duplicate(holder.client), NamespaceCapabilities {}),
+            temporalio.client.GrpcCaller.Scripted(holder.script.share()),
+        } {
+            // 1. The workflow starts: lang schedules the activity with the `Abandon`
+            //    cancellation type.
+            let act1 = Worker.poll_workflow_activation(holder.worker)?
+            assert act1.jobs.len() == 1u64
+            if act1.jobs[0].variant is .Some(.InitializeWorkflow(_)) { () } else { assert false }
+            Worker.complete_workflow_activation(
+                holder.worker,
+                wt_completion_with(
+                    act1.run_id.clone(),
+                    wt_cmds_build([
+                        WtCmd.ScheduleActivityWithCancelType {
+                            seq: 1u32,
+                            activity_id: activity_id.clone(),
+                            cancel_type: .Abandon,
+                        },
+                    ]),
+                ),
+            )?
+            MocksHolder.sync(holder)
+
+            // 2. The signal's workflow task: lang cancels the activity.
+            let act2 = Worker.poll_workflow_activation(holder.worker)?
+            assert act2.jobs.len() == 1u64
+            if act2.jobs[0].variant is .Some(.SignalWorkflow(_)) { () } else { assert false }
+            Worker.complete_workflow_activation(
+                holder.worker,
+                wt_completion_with(
+                    act2.run_id.clone(),
+                    wt_cmds_build([WtCmd.RequestCancelActivity { seq: 1u32 }]),
+                ),
+            )?
+            MocksHolder.sync(holder)
+
+            // 3. The activity's completion resolves lang.
+            let act3 = Worker.poll_workflow_activation(holder.worker)?
+            assert act3.jobs.len() == 1u64
+            if act3.jobs[0].variant is .Some(.ResolveActivity(_)) { () } else { assert false }
+            Worker.complete_workflow_activation(
+                holder.worker,
+                wt_completion_with(act3.run_id.clone(), []),
+            )?
+            MocksHolder.sync(holder)
+
+            // 4. The last task has NOTHING to do: the worker AUTOCOMPLETES it, so no
+            //    activation reaches lang — the poll answers `ShutDown`.
+            let res: std.Result<coresdk.workflow_activation.WorkflowActivation, PollError> = try {
+                Worker.poll_workflow_activation(holder.worker)?
+            }
+            match move res {
+                .Ok(a) => {
+                    let _ = dbg("autocomplete: the poll answered [${wt_activation_job_names(a)}]")
+                    assert false
+                },
+                .Err(e) => assert e is .ShutDown,
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Leg 2 — `a_nondeterminism_failure_in_a_later_activation_of_a_live_task_keeps_its_commands`
+// (their `core_tests/workflow_tasks.rs`).
+//
+// The LIVE sibling of the replayed-task leg: lang's failure comes in a LATER activation of a
+// LIVE task, and the conversion (their `fail_workflow_on_nondeterminism`) must still drive the
+// failure through the machines — so the completion carries the live task's `StartTimer` AND the
+// `FailWorkflowExecution` with lang's error. The live task's commands are KEPT: the workflow is
+// failed, not silently replaced.
+//
+// The port's `a_nondeterminism_failure_in_a_later_activation_of_a_replayed_task_sends_one_command`
+// covers the REPLAYED sibling; this leg is the live one.
+// ---------------------------------------------------------------------------------------------
+
+test "wt_a_nondeterminism_failure_in_a_later_activation_of_a_live_task_keeps_its_commands" {
+    // Their `a_nondeterminism_failure_in_a_later_activation_of_a_live_task_keeps_its_commands`:
+    // "Expected exactly one completion, containing the live task's StartTimer followed by a
+    // FailWorkflowExecution with lang's error".
+    provide { std.tasks.PoolTasks, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        // Their history: started + a scheduled-and-started workflow task — the live task.
+        let t = TestHistoryBuilder {}
+        let _ = TestHistoryBuilder.add_by_type(mut t, .WorkflowExecutionStarted)
+        TestHistoryBuilder.add_workflow_task_scheduled_and_started(mut t)
+
+        let resp = wt_nondeterminism_response(t)
+        let counters = std.sync.Shared.new_mutex(dealer_counters(2u64, 2u64))
+        defer std.sync.Shared.release_mutex(move counters)
+        let manual = std.sync.Shared.new_mutex(ManualPoller {
+            steps: [.Ok { resp: .Workflow(resp) }],
+        })
+        defer std.sync.Shared.release_mutex(move manual)
+        let complete_reply = temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedResponse.encode(
+            temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedResponse {},
+        )
+        let script = std.sync.Shared.new_mutex(
+            temporalio.client.Script.empty()
+                .with("RespondWorkflowTaskCompleted", [.Reply { proto: complete_reply }]),
+        )
+        defer std.sync.Shared.release_mutex(move script)
+        let workflows = new_workflows_state("default", 100u64)
+        defer std.sync.Shared.release_mutex(move workflows)
+        std.sync.Shared.with_mutex(workflows, { mut s => { s.fail_workflow_on_nondeterminism = true } })
+
+        let worker = Worker.new(WorkerConfig.new("default", "tq"), wt_connection())
+        let client = WorkerClient.new(wt_connection(), "default", "worker-key")
+
+        provide {
+            Shutdown.Source(new_shutdown_state(), new_shutdown_wake()),
+            SlotDealer.Fixed(counters.share()),
+            PollerCountObserver.None,
+            WorkflowTaskPollSource.Manual(manual.share()),
+            WorkflowTaskPollBuffer.Permitted,
+            Workflows.Stub(workflows.share(), client, NamespaceCapabilities {}),
+            temporalio.client.GrpcCaller.Scripted(script.share()),
+        } {
+            // 1. The first activation: the live task starts. Lang schedules an activity with
+            //    the `TryCancel` type and immediately cancels it — the cancel of an activity
+            //    Core never sent resolves at once, in a SECOND activation.
+            let act1 = Worker.poll_workflow_activation(worker)?
+            assert act1.jobs.len() == 1u64
+            if act1.jobs[0].variant is .Some(.InitializeWorkflow(_)) { () } else { assert false }
+            Worker.complete_workflow_activation(
+                worker,
+                wt_completion_with(
+                    act1.run_id.clone(),
+                    [
+                        wt_cmd_build(WtCmd.StartTimer { seq: 1u32 }),
+                        wt_cmd_build(WtCmd.ScheduleActivityWithCancelType {
+                            seq: 2u32,
+                            activity_id: "2",
+                            cancel_type: .TryCancel,
+                        }),
+                        wt_cmd_build(WtCmd.RequestCancelActivity { seq: 2u32 }),
+                    ],
+                ),
+            )?
+
+            // 2. The second activation: the activity's cancellation resolved. Lang fails it
+            //    with the nondeterminism error.
+            let act2 = Worker.poll_workflow_activation(worker)?
+            assert act2.run_id == "run-id"
+            Worker.complete_workflow_activation(worker, wt_nondeterminism_failure())?
+
+            // 3. EXACTLY ONE completion reached the server — and it carries the live task's
+            //    `StartTimer` FOLLOWED BY the `FailWorkflowExecution` with lang's error.
+            assert Workflows.reported_failures() == 0u64
+            let requests = std.sync.Shared.with_mutex(script, { s => { temporalio.client.Script.requests(s) } })
+            assert requests.len() == 1u64
+            let decoded: std.Result<temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedRequest, proto.Error> = try {
+                temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedRequest.decode(
+                    requests[0].proto.view_of(),
+                    proto.Options.standard(),
+                )?
+            }
+            if decoded is .Ok(req) {
+                assert req.commands.len() == 2u64
+                assert req.commands[0].command_type == .StartTimer
+                assert req.commands[1].command_type == .FailWorkflowExecution
+                if req.commands[1].attributes is .Some(.FailWorkflowExecutionCommandAttributes(a)) {
+                    if a.failure is .Some(f) {
+                        assert f.message == "changed"
+                    } else {
+                        assert false
+                    }
+                } else {
+                    assert false
+                }
+            } else {
+                assert false
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Leg 3 — `fetching_to_continue_replay_works` (their `core_tests/workflow_tasks.rs`).
+//
+// A replay that runs OUT OF HISTORY fetches the next page and CONTINUES — the run does not stall
+// and the lang activation that follows carries the signal (then the timer fire).
+//
+// Their shape: the first task is the history up to WFT #1; the second task's history ends with a
+// `next_page_token`, so the worker fetches the rest and the replay continues past it.
+//
+// **Adaptation.** Their paginator walks the pages one `GetWorkflowExecutionHistory` at a time;
+// the port's `WorkflowHistory` is EAGER (the standing divergence — the port fetches every page
+// before handing back the events), so the leg's observable is the same: the fetch happened, the
+// replay continued, and the signal (then the timer fire) reached lang.
+// ---------------------------------------------------------------------------------------------
+
+test "wt_fetching_to_continue_replay_works" {
+    // Their `fetching_to_continue_replay_works`: a replay that runs out of history fetches the
+    // next page and continues.
+    provide { std.tasks.PoolTasks, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let t = TestHistoryBuilder {}
+        let _ = TestHistoryBuilder.add_by_type(mut t, .WorkflowExecutionStarted)
+        TestHistoryBuilder.add_full_wf_task(mut t)
+        TestHistoryBuilder.add_full_wf_task(mut t)
+        // The history the first task carries stops at WFT #2 and says "more is coming".
+        let need_fetch = wt_ledger_task_response(t, 2u64)
+        let need_fetch = wt_ledger_with_page_token(move need_fetch, [1u8])
+        TestHistoryBuilder.add_full_wf_task(mut t)
+        let no_payloads: std.Vec<temporal.api.common.v1.Payload> = []
+        let _ = TestHistoryBuilder.add_we_signaled(mut t, "hi", no_payloads)
+        TestHistoryBuilder.add_full_wf_task(mut t)
+        let timer_started_event_id = TestHistoryBuilder.add_timer_started(mut t, "1")
+        let _ = TestHistoryBuilder.add_timer_fired(mut t, timer_started_event_id, "1")
+        TestHistoryBuilder.add_full_wf_task(mut t)
+
+        // The fetch: the rest of the history, in two pages (the first says "more is coming").
+        let fetch1 = wt_ledger_page_reply(t, 3u64, [2u8])
+        let fetch2 = wt_ledger_page_reply(t, 99u64, [])
+        let holder = wt_fake_worker("wfid", t, [.ToTaskNum { n: 1u64 }, .Raw { resp: need_fetch }])
+        // Their `mock.worker_cfg(|wc| wc.max_cached_workflows = 10)` — the run stays cached, so
+        // the replay continues on the SAME run rather than re-instantiating.
+        let holder = wt_ledger_set_cache(holder, 10u64)
+        defer MocksHolder.release(move holder)
+        let _ = std.sync.Shared.with_mutex(holder.script, { mut s => {
+            s = temporalio.client.Script.with(
+                move s,
+                "GetWorkflowExecutionHistory",
+                [fetch1, fetch2],
+            )
+        } })
+        provide {
+            Shutdown.Source(new_shutdown_state(), new_shutdown_wake()),
+            SlotDealer.Fixed(holder.counters.share()),
+            PollerCountObserver.None,
+            WorkflowTaskPollSource.MockPoll(holder.poll.share()),
+            WorkflowTaskPollBuffer.Permitted,
+            Workflows.Stub(holder.workflows.share(), WorkerClient.duplicate(holder.client), NamespaceCapabilities {}),
+            temporalio.client.GrpcCaller.Scripted(holder.script.share()),
+        } {
+            // 1. The first activation: the run starts.
+            let act1 = Worker.poll_workflow_activation(holder.worker)?
+            assert act1.jobs.len() == 1u64
+            if act1.jobs[0].variant is .Some(.InitializeWorkflow(_)) { () } else { assert false }
+            Worker.complete_workflow_activation(
+                holder.worker,
+                wt_completion_with(act1.run_id.clone(), []),
+            )?
+            MocksHolder.sync(holder)
+
+            // 2. The replay CONTINUED past the fetch: the signal reached lang.
+            let act2 = Worker.poll_workflow_activation(holder.worker)?
+            assert act2.jobs.len() == 1u64
+            if act2.jobs[0].variant is .Some(.SignalWorkflow(_)) { () } else { assert false }
+            Worker.complete_workflow_activation(
+                holder.worker,
+                wt_completion_with(act2.run_id.clone(), wt_cmds_build([WtCmd.StartTimer { seq: 1u32 }])),
+            )?
+            MocksHolder.sync(holder)
+
+            // 3. The timer fires — the replay reached the end of the history.
+            let act3 = Worker.poll_workflow_activation(holder.worker)?
+            assert act3.jobs.len() == 1u64
+            if act3.jobs[0].variant is .Some(.FireTimer(_)) { () } else { assert false }
+
+            // The fetch happened (the port's eager paginator walked the pages).
+            let calls = std.sync.Shared.with_mutex(holder.script, { s => {
+                temporalio.client.Script.calls(s, "GetWorkflowExecutionHistory")
+            } })
+            assert calls >= 1u64
+        }
+    }
+}
+
+/// Their `mock.worker_cfg(|wc| wc.max_cached_workflows = N)` — the holder builds the worker with
+/// the zero-cache config, so the capacity is set on the `Workflows` state the test provides.
+fn wt_ledger_set_cache(move h: MocksHolder, max_cached_workflows: u64) -> MocksHolder {
+    let _ = std.sync.Shared.with_mutex(h.workflows, { mut s => {
+        s.max_cached_workflows = max_cached_workflows
+    } })
+    h
+}
+
+/// A poll response for the history up to workflow task #n (their `ResponseType::ToTaskNum(n)`).
+fn wt_ledger_task_response(
+    t: TestHistoryBuilder,
+    to_wf_task_num: u64,
+) -> temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse {
+    let info = TestHistoryBuilder.history_info(t, to_wf_task_num)
+    let resp = HistoryInfo.as_poll_wft_response(info)
+    resp.task_token = std.bytes.of_str("wft-token")
+    resp.workflow_execution = .Some(temporal.api.common.v1.WorkflowExecution {
+        workflow_id: "wf-id",
+        run_id: TEST_ORIGINAL_RUN_ID,
+    })
+    resp.workflow_execution_task_queue = .Some(temporal.api.taskqueue.v1.TaskQueue { name: "tq" })
+    resp
+}
+
+/// A poll response that says "more history is coming" (their `need_fetch_resp.next_page_token`).
+fn wt_ledger_with_page_token(
+    move resp: temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse,
+    move token: std.Vec<u8>,
+) -> temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse {
+    resp.next_page_token = token
+    resp
+}
+
+/// One scripted `GetWorkflowExecutionHistory` reply: the history up to workflow task #n, plus a
+/// next-page token.
+fn wt_ledger_page_reply(
+    t: TestHistoryBuilder,
+    to_wf_task_num: u64,
+    move token: std.Vec<u8>,
+) -> temporalio.client.ScriptStep {
+    let info = TestHistoryBuilder.history_info(t, to_wf_task_num)
+    let resp = temporal.api.workflowservice.v1.GetWorkflowExecutionHistoryResponse {
+        history: .Some(temporal.api.history.v1.History { events: info.events.clone() }),
+        next_page_token: token,
+    }
+    .Reply { proto: temporal.api.workflowservice.v1.GetWorkflowExecutionHistoryResponse.encode(resp) }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Leg 4 — `paginated_replay_runs_cancellation_activation_before_advancing` (their
+// `core_tests/workflow_tasks.rs`).
+//
+// A PAGINATED replay (the history arrives in two pages) that carries an activity cancellation
+// must run the cancellation activation BEFORE advancing past it — the cancellation is not lost
+// because the replay crossed a page boundary.
+//
+// **Adaptation.** Their paginator walks the pages one `GetWorkflowExecutionHistory` at a time;
+// the port's `WorkflowHistory` is EAGER (the standing divergence), so the two pages are fetched
+// back to back. The leg's observable is the same: the cancellation activation ran, and the
+// replay advanced past it.
+// ---------------------------------------------------------------------------------------------
+
+test "wt_paginated_replay_runs_cancellation_activation_before_advancing" {
+    // Their `paginated_replay_runs_cancellation_activation_before_advancing`: the cancellation
+    // activation runs before the replay advances.
+    provide { std.tasks.PoolTasks, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let t = TestHistoryBuilder {}
+        let _ = TestHistoryBuilder.add_by_type(mut t, .WorkflowExecutionStarted)
+        TestHistoryBuilder.add_full_wf_task(mut t)
+        let scheduled = TestHistoryBuilder.add_activity_task_scheduled(mut t, "1")
+        let _ = TestHistoryBuilder.add_activity_task_started(mut t, scheduled)
+        let no_payloads: std.Vec<temporal.api.common.v1.Payload> = []
+        let _ = TestHistoryBuilder.add_we_signaled(mut t, "stale", no_payloads.clone())
+        TestHistoryBuilder.add_workflow_task_scheduled_and_started(mut t)
+        // The STALE task: the incremental history up to WFT #2 (it carries the activity's start
+        // but not its cancellation).
+        let stale = wt_ledger_one_task_response(t, 2u64)
+        let _ = TestHistoryBuilder.add_workflow_task_timed_out(mut t)
+        let _ = TestHistoryBuilder.add_we_signaled(mut t, "cancel", no_payloads.clone())
+        TestHistoryBuilder.add_full_wf_task(mut t)
+        let _ = TestHistoryBuilder.add_activity_task_cancel_requested(mut t, scheduled)
+        let _ = TestHistoryBuilder.add_timer_started(mut t, "1")
+        let _ = TestHistoryBuilder.add_we_signaled(mut t, "after", no_payloads)
+        TestHistoryBuilder.add_full_wf_task(mut t)
+        let page_end = TestHistoryBuilder.add_timer_started(mut t, "2")
+        TestHistoryBuilder.add_workflow_task_scheduled_and_started(mut t)
+
+        // The two pages: the first ends at `page_end` and says "more is coming"; the second is
+        // the rest.
+        let page1 = wt_ledger_split_page(t.clone(), page_end, [1u8])
+        let page2 = wt_ledger_rest_page(t.clone(), page_end)
+        let holder = wt_fake_worker("wfid", t, [.Raw { resp: stale }])
+        let holder = wt_ledger_set_cache(holder, 10u64)
+        defer MocksHolder.release(move holder)
+        let _ = std.sync.Shared.with_mutex(holder.script, { mut s => {
+            s = temporalio.client.Script.with(
+                move s,
+                "GetWorkflowExecutionHistory",
+                [page1, page2],
+            )
+        } })
+        provide {
+            Shutdown.Source(new_shutdown_state(), new_shutdown_wake()),
+            SlotDealer.Fixed(holder.counters.share()),
+            PollerCountObserver.None,
+            WorkflowTaskPollSource.MockPoll(holder.poll.share()),
+            WorkflowTaskPollBuffer.Permitted,
+            Workflows.Stub(holder.workflows.share(), WorkerClient.duplicate(holder.client), NamespaceCapabilities {}),
+            temporalio.client.GrpcCaller.Scripted(holder.script.share()),
+        } {
+            // 1. The replay starts: lang schedules the activity.
+            let act1 = Worker.poll_workflow_activation(holder.worker)?
+            assert act1.jobs.len() == 1u64
+            if act1.jobs[0].variant is .Some(.InitializeWorkflow(_)) { () } else { assert false }
+            Worker.complete_workflow_activation(
+                holder.worker,
+                wt_completion_with(
+                    act1.run_id.clone(),
+                    wt_cmds_build([WtCmd.ScheduleActivityWithCancelType {
+                        seq: 1u32,
+                        activity_id: "1",
+                        cancel_type: .TryCancel,
+                    }]),
+                ),
+            )?
+            MocksHolder.sync(holder)
+
+            // 2. The "cancel" signal's workflow task: the replay advanced past the page
+            //    boundary and reached it.
+            let act2 = Worker.poll_workflow_activation(holder.worker)?
+            // Their assertion: the activation carries a `SignalWorkflow` named "cancel" (the
+            // stale signal rides along — the replay reached the page boundary and the signals
+            // that came after it).
+            let saw_cancel_signal = false
+            let i: u64 = 0
+            while i < act2.jobs.len() {
+                if act2.jobs[i].variant is .Some(.SignalWorkflow(sig)) {
+                    if sig.signal_name == "cancel" { saw_cancel_signal = true }
+                }
+                i += 1
+            }
+            assert saw_cancel_signal
+            Worker.complete_workflow_activation(
+                holder.worker,
+                wt_completion_with(act2.run_id.clone(), wt_cmds_build([WtCmd.RequestCancelActivity { seq: 1u32 }])),
+            )?
+            MocksHolder.sync(holder)
+
+            // 3. The cancellation RESOLVED: the activation carries the activity's resolution —
+            //    the cancellation ran BEFORE the replay advanced past it.
+            let act3 = Worker.poll_workflow_activation(holder.worker)?
+            assert act3.jobs.len() == 1u64
+            if act3.jobs[0].variant is .Some(.ResolveActivity(_)) { () } else { assert false }
+        }
+    }
+}
+
+/// A poll response for one incremental WFT's history (their `ResponseType::OneTask(n)`).
+fn wt_ledger_one_task_response(
+    t: TestHistoryBuilder,
+    from_wft_number: u64,
+) -> temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse {
+    let info = TestHistoryBuilder.one_wft(t, from_wft_number)
+    let resp = HistoryInfo.as_poll_wft_response(info)
+    resp.task_token = std.bytes.of_str("wft-token")
+    resp.workflow_execution = .Some(temporal.api.common.v1.WorkflowExecution {
+        workflow_id: "wf-id",
+        run_id: TEST_ORIGINAL_RUN_ID,
+    })
+    resp.workflow_execution_task_queue = .Some(temporal.api.taskqueue.v1.TaskQueue { name: "tq" })
+    resp
+}
+
+/// The first page of the two-page history: the events up to `page_end`, plus a next-page token.
+fn wt_ledger_split_page(
+    move t: TestHistoryBuilder,
+    page_end: i64,
+    move token: std.Vec<u8>,
+) -> temporalio.client.ScriptStep {
+    let events = TestHistoryBuilder.into_events(t)
+    let kept: std.Vec<temporal.api.history.v1.HistoryEvent> = []
+    let i: u64 = 0
+    while i < events.len() {
+        if events[i].event_id <= page_end { kept.push(events[i].clone()) }
+        i += 1
+    }
+    let resp = temporal.api.workflowservice.v1.GetWorkflowExecutionHistoryResponse {
+        history: .Some(temporal.api.history.v1.History { events: kept }),
+        next_page_token: token,
+    }
+    .Reply { proto: temporal.api.workflowservice.v1.GetWorkflowExecutionHistoryResponse.encode(resp) }
+}
+
+/// The second page: the events AFTER `page_end`.
+fn wt_ledger_rest_page(
+    move t: TestHistoryBuilder,
+    page_end: i64,
+) -> temporalio.client.ScriptStep {
+    let events = TestHistoryBuilder.into_events(t)
+    let rest: std.Vec<temporal.api.history.v1.HistoryEvent> = []
+    let i: u64 = 0
+    while i < events.len() {
+        if events[i].event_id > page_end { rest.push(events[i].clone()) }
+        i += 1
+    }
+    let resp = temporal.api.workflowservice.v1.GetWorkflowExecutionHistoryResponse {
+        history: .Some(temporal.api.history.v1.History { events: rest }),
+        next_page_token: [],
+    }
+    .Reply { proto: temporal.api.workflowservice.v1.GetWorkflowExecutionHistoryResponse.encode(resp) }
+}
