@@ -73,8 +73,10 @@ Not folded into that total:
   `deferred`). It is a field inventory, not a test table. 5 landed (one of
   them `landed subset` — build-id only), 6 deferred.
 - Tables headed "Parity" that have **no status cell** (notes column, or no
-  status column at all). Listed under "Unmarked parity tables". Calling them
-  matched would be smoothing.
+  status column at all). **None are left**: the 9 marked by the M7 bookkeeping
+  (2027-01-01) and the 6 marked by the M3 marking lane (2027-01-02). Listed
+  under "Unmarked parity tables" / "Parity tables that were NOT counted".
+  Calling them matched would be smoothing.
 
 Deferred **ledgers** (`their leg | blocked on`) are a third list. A cell that
 a later sprint rewrote to `closed` / `LANDED` is a flip, not a current
@@ -202,6 +204,10 @@ Lane 4's heading says "the 11 ported legs". The table has 11 rows (10 matched
 These sections call the table parity and port by name, but the last cell was not
 a verdict. **All 9 tables now carry a `status` column** (added 2027-01-01 in the
 CLONE-MAP). **73 rows: 59 matched · 13 different · 1 deferred · 0 unmarked.**
+
+*(A SECOND wave landed on 2027-01-02: the 6 remaining parity tables with no
+`status` column — 39 rows — were marked by the M3 marking lane. See
+§"Parity tables that were NOT counted — RESOLVED 2027-01-02".)*
 
 **Why they were unmarked — two distinct causes, and they need different fixes:**
 
@@ -617,10 +623,10 @@ delta than a dozen new lanes would suggest.
 
 ### The headline
 
-> **485 parity rows across 45 parity tables: 398 matched · 71 different · 14
-> deferred · 2 unclassified.** The **contemporaneous** scope — the 44 tables
-> that are not the reconstructed Lane 1 table — is **445 rows: 360 matched ·
-> 69 different · 14 deferred · 2 unclassified**; the **inclusive** scope adds
+> **546 parity rows across 53 parity tables: 443 matched · 85 different · 15
+> deferred · 3 unclassified.** The **contemporaneous** scope — the 52 tables
+> that are not the reconstructed Lane 1 table — is **506 rows: 405 matched ·
+> 83 different · 15 deferred · 3 unclassified**; the **inclusive** scope adds
 > the reconstructed table's 40 rows (38 matched · 2 different). 88 PRs merged
 > (89 opened, #16 closed-unmerged). The suite is **1003 offline passed / 48
 > skipped** and **1046 live passed / 5 skipped**, 0 failed in both. The port
@@ -638,6 +644,15 @@ delta than a dozen new lanes would suggest.
 Every number in that paragraph is measured; the reproduction commands are in
 §"How to recompute" below, and the script is the source of truth.
 
+**The delta since the previous roll-up (445 → 506 rows) is two lanes, not one.**
+PR #91 (the live-integration sweep) added **2 tables / 22 rows** to the
+CLONE-MAP and did **not** re-tally this document — that drift was already
+there when this lane started, and the `--check` gate was failing on `main`
+because of it. The M3 marking lane (this one) added the **6 tables / 39 rows**
+that had no `status` column. Together: **+8 tables / +61 rows**
+(445 → 506; 360 → 405 matched, 69 → 83 different, 14 → 15 deferred, 2 → 3
+unclassified). The two are kept apart here so a reader can see which is which.
+
 ### Deliverable 1 — the recomputation
 
 **The parsing method, stated so it can be checked.**
@@ -648,9 +663,13 @@ Every number in that paragraph is measured; the reproduction commands are in
    The headings are enumerated with `rg -n '^#{2,4} ' docs/CLONE-MAP.md`
    (**236** headings in the current tree).
 2. **A table is a *status table* iff its header row contains a `status`
-   column.** That single rule finds **48** tables with a `status` column;
-   **3** are excluded by an explicit, named rule (below), leaving **45** —
-   **44 contemporaneous + 1 reconstructed**.
+   column.** That single rule finds **56** tables with a `status` column;
+   **3** are excluded by an explicit, named rule (below), leaving **53** —
+   **52 contemporaneous + 1 reconstructed**. (The 6 tables the M3 marking
+   lane marked on 2027-01-02 joined that population: they had no `status`
+   column before, so at `origin/main` this count was 50 / 47 / 46 + 1 —
+   which already includes the 2 tables PR #91's live-integration sweep
+   added.)
 3. **A row's verdict is that table's `status` cell**, normalized:
    - leading `**`, `✓`, `` ` ``, bullets are stripped;
    - the verdict is the first verdict word (`matched` / `different` /
@@ -717,10 +736,16 @@ below is its output verbatim.
 | Lane 8 stage 2d — the cancellation machinery | 9 | 3 | 6 | 0 | 0 |
 | Lane 8 stage 2e — the patch dispatch | 5 | 5 | 0 | 0 | 0 |
 | Lane 8 stage 2c — replay + live | 2 | 2 | 0 | 0 | 0 |
+| **Lane 8 stage 3 — the options.rs legs (10 of 11 by name)** | **11** | **10** | **0** | **1** | **0** |
+| **Lane 8 stage 3 — the child-workflow legs** | **7** | **5** | **2** | **0** | **0** |
+| **Lane 8 stage 3 — the signal / cancel-external legs** | **4** | **4** | **0** | **0** | **0** |
+| **Lane 8 stage 3 — the continue-as-new legs (sdk side)** | **2** | **0** | **2** | **0** | **0** |
+| **Lane 8 stage 3 — fake-sdk + live** | **2** | **0** | **1** | **0** | **1** |
 | Worker heartbeat (`heartbeat.rs` `mod tests`) | 5 | 2 | 1 | 2 | 0 |
 | **Worker registry + eager activities** | **6** | **6** | **0** | **0** | **0** |
 | **envconfig — client `mod tests`** | **13** | **12** | **1** | **0** | **0** |
 | **The deferred-ledger harvest — the module-level stragglers** | **7** | **7** | **0** | **0** | **0** |
+| **Lane 8 stage 6 — the stage-6 legs (their name → ours)** | **13** | **5** | **8** | **0** | **0** |
 | **Mock streaming — query alongside an outstanding WFT** | **3** | **3** | **0** | **0** | **0** |
 | **ModifyWorkflowPropertiesMachine** | **4** | **3** | **0** | **0** | **1** |
 
@@ -730,10 +755,10 @@ the original rows were counted — so it gets its own line and its own total.
 
 | scope | tables | rows | matched | different | deferred | unclassified |
 |---|---:|---:|---:|---:|---:|---:|
-| **contemporaneous** — every status table except the reconstructed Lane 1 one | 44 | **445** | **360** | **69** | **14** | **2** |
-| **inclusive** — contemporaneous + the reconstructed Lane 1 table | 45 | **485** | **398** | **71** | **14** | **2** |
+| **contemporaneous** — every status table except the reconstructed Lane 1 one | 52 | **506** | **405** | **83** | **15** | **3** |
+| **inclusive** — contemporaneous + the reconstructed Lane 1 table | 53 | **546** | **443** | **85** | **15** | **3** |
 
-445 = 360 + 69 + 14 + 2. 485 = 398 + 71 + 14 + 2. Both are sums of rows, not
+506 = 405 + 83 + 15 + 3. 546 = 443 + 85 + 15 + 3. Both are sums of rows, not
 of unique upstream tests: the same name appears in more than one table (live
 legs re-cite machine-level ports; stage 4's `replay_using_wf_function` row is
 `already matched` from stage 1 and is inside the 12, not a new port).
@@ -829,29 +854,86 @@ splits into 6 cells against a 5-cell header. The verdict cell is still the last
 cell and still reads `matched`, so it counts as matched; the script reports
 the malformation.
 
-### Parity tables that are NOT counted — the unmarked ones
+### Parity tables that were NOT counted — RESOLVED 2027-01-02 (the M3 marking lane)
 
-**Six** parity tables in the CLONE-MAP have **no `status` column**, so they
-are not status tables and contribute **0 rows** to the totals above. They are
-listed so the gap is visible rather than silent:
+**Six** parity tables in the CLONE-MAP had **no `status` column**, so they were
+not status tables and contributed **0 rows** to the totals above. **All six now
+carry a `status` column** (added 2027-01-02 in the CLONE-MAP by the M3 marking
+lane) and are folded into the totals: **39 rows — 24 matched · 13 different ·
+1 deferred · 1 unclassified.**
 
-| table | CLONE-MAP line | rows | what its verdict is today |
-|---|---:|---:|---|
-| Lane 8 stage 3 — the options.rs legs (10 of 11 by name) | 4598 | 11 | stated in prose (the `ours` cell says `same name`; row 11 says `**DEFERRED**`). **No `status` column.** |
-| Lane 8 stage 3 — the child-workflow legs | 4614 | 7 | stated in prose. **No `status` column.** |
-| Lane 8 stage 3 — the signal / cancel-external legs | 4626 | 4 | stated in prose. **No `status` column.** |
-| Lane 8 stage 3 — the continue-as-new legs (sdk side) | 4635 | 2 | stated in prose. **No `status` column.** |
-| Lane 8 stage 3 — fake-sdk + live | 4642 | 2 | stated in prose. **No `status` column.** |
-| Lane 8 stage 6 — the stage-6 legs | 5130 | 13 | stated in prose (the `notes` column). **No `status` column.** |
-| **total (6 tables)** | | **39** | **not counted** |
+The sibling roll-up that found these (PR #90) left them UNCOUNTED because its
+own rule was append-only: adding a column to an existing table is a rewrite,
+not an append. This lane's whole job was to make that rewrite.
 
-**These are the next marking job**, and the discipline is the M7 bookkeeping
-pass's: give each table a `status` column, take each verdict from the
-section's own text, and list in an appendix the rows whose marking rests on an
-inference. This lane did **not** mark them, because
-[CLONE-MAP.md](CLONE-MAP.md) is **append-only** here (two sibling lanes append
-to it concurrently) and adding a column to an existing table is a rewrite, not
-an append. The rows are reported, not folded in.
+| table | CLONE-MAP line (2027-01-02) | rows | unmarked because | marked |
+|---|---:|---:|---|---|
+| Lane 8 stage 3 — the options.rs legs (10 of 11 by name) | 4598 | 11 | prose `notes` column | 10 matched, 1 deferred |
+| Lane 8 stage 3 — the child-workflow legs | 4614 | 7 | prose `notes` column | 5 matched, 2 different |
+| Lane 8 stage 3 — the signal / cancel-external legs | 4626 | 4 | prose `notes` column | 4 matched |
+| Lane 8 stage 3 — the continue-as-new legs (sdk side) | 4635 | 2 | prose `notes` column | 2 different |
+| Lane 8 stage 3 — fake-sdk + live | 4642 | 2 | prose `notes` column | 1 different, 1 **unclassified** |
+| Lane 8 stage 6 — the stage-6 legs | 5130 | 13 | prose `notes` column | 5 matched, 8 different |
+| **total (6 tables)** | | **39** | | **24 matched · 13 different · 1 deferred · 1 unclassified** |
+
+**The rule the M3 marking lane applied** (the M7 bookkeeping's discipline, kept):
+
+| verdict | the evidence it rests on |
+|---|---|
+| `matched` | the TREE declares the leg (`test "<name>"` in `packages/`) AND the upstream leg/surface it ports is identified — by the same name, or by the tree's own doc comment naming it. The observable must be the one upstream asserts. |
+| `different` | a **dated divergence entry** in that section names the leg, or the assertion level / scenario / name differs — and the difference is visible in the tree or in the upstream source. |
+| `deferred` | the tree has NO declaration for the leg AND the section's own "Deferred-with-reason" list names it. |
+| *appendix* | the verdict would rest on an **inference** — the row is NOT counted, and it is listed below for the lane owner. |
+
+**One row is in the appendix** (the fake-sdk table's live row): a port-only LIVE
+requirement with **no upstream leg at all**, so there is nothing to be matched
+TO. It carries no status cell, and the roll-up reports it as `unclassified`
+rather than dropping it.
+
+**The 13 `different` rows and why** — each rests on a dated divergence the
+CLONE-MAP already records, or on a difference the tree/upstream source shows:
+
+| table | row | why it is `different` |
+|---|---|---|
+| stage 3 child-workflow | 17 `random_is_deterministic_for_supported_numeric_types`'s `uuid4` | "the uuid4 draw is two `u64`s" (2027-01-01) — upstream draws ONE `u128` and builds a UUID from it (`workflow_context.rs` @493); the port draws two `u64`s |
+| stage 3 child-workflow | 18 `custom_token_cancels_command_backed_operations` | "an ALREADY-CANCELLED token reads as an immediate cancel (the stage-2c PULL divergence's child/signal legs)" (2027-01-01) — the divergence NAMES this leg; the SCENARIO differs (upstream starts the child with a LIVE token and cancels it AFTER, @4421; ours cancels BEFORE) |
+| stage 3 continue-as-new | 23 `WorkflowContext::continue_as_new` | "continue-as-new is a YIELD" (2027-01-01) — upstream always returns `Err(WorkflowTermination::continue_as_new)`; the port folds it into `WorkflowYield.ContinueAsNew { attributes }` |
+| stage 3 continue-as-new | 24 the runner's terminal-command arm | the same dated divergence names the port side: "`drive_activation_for`'s arm emits the terminal `ContinueAsNewWorkflowExecution` command + `finished: true`" |
+| stage 3 fake-sdk | 25 `child_workflows.rs::single_child_workflow` | the port is NARROWER: upstream's `single_child_workflow_until_completion` (`child_workflows.rs` @1125) is an `#[rstest]` with TWO cases (success + failure) and asserts PER-WFT command counts; ours drives one path and asserts three replaying activations. Same observable, different assertion strategy + a narrower case set — the call the M7 bookkeeping made for stage 1 row 2 |
+| stage 6 | 1–4 `pass_event_group_markers_on_*` | **name**: upstream's legs are `pass_event_group_markers_on_schedule_activity` (and three siblings); ours are `event_groups_markers_on_*` (`packages/sdk/event_groups_tests.blood` @205, @287, @357, @430) — the `pass_` prefix is dropped, and the file's own header says so. The Lane 1 table already records this shape as `different (name)` |
+| stage 6 | 5 `event_groups_labels_scopes_and_aggregation`'s scoped/explicit family | **assertion level**: upstream asserts on HISTORY (the label ids and the label payload BYTES); ours asserts MARKER IDS on the COMMAND (the tree's own comment says "COMMAND-LEVEL"). The table's note claimed the history-level legs "stay matched at the CORE" — that does NOT hold in the tree: the core's file covers `crates/workflow/src/event_groups.rs`'s UNIT tests plus the `core_tests/event_groups.rs` worker-driven legs (the cancel/annotate family), and the SDK integ labels/scopes/aggregation/codec legs are not ported by name anywhere in `packages/` |
+| stage 6 | 11 `local_activity_token_cancels_retry_backoff_timer` | TWO dated divergences name it: "the LA backoff timer's command shape" (their leg asserts BOTH `StartTimer` and `CancelTimer`; ours records ONE) and "the per-call LA token does not survive activations" (upstream holds the resolved token across the chain; ours cancels via the `CancelWorkflow` job) |
+| stage 6 | 12 `event_groups_implicit_signal_and_update_handlers`'s signal half | **assertion level**: upstream asserts on HISTORY (the scheduled activity's `inbound_event_id` and the scoped activity's label set); ours asserts the marker ids on the COMMAND |
+| stage 6 | 13 `event_group_markers_persist_to_history_events`'s activity half | the dated "the label codec" divergence (upstream asserts the FULL marker equality including the label bytes; ours decodes the label as one-JSON) + the leg's own scope — the LA half is not live-ported (this section's "submission boundary" item 2) |
+
+**The 1 `deferred` row**: stage 3 options.rs row 11 —
+`child_versioning_overrides_map_to_command`. The tree has no declaration for it
+(the file's own header: "10 legs ported BY NAME; `child_versioning_overrides_map_to_command`
+is deferred"), and the section's "Deferred-with-reason" list names it
+explicitly ("experimental — the `WorkerDeploymentVersion` type has no analogue
+(the standing deferral)"). The row's own cell already said **DEFERRED**; the
+column now says it in the parser's vocabulary.
+
+### Appendix — the M3 marking lane's rows needing lane-owner confirmation
+
+**38 of the 39 rows carry a status cell.** The one that does not is listed here
+so a lane owner can confirm or correct it without re-reading the whole table.
+
+| table | row | why it needs confirmation |
+|---|---|---|
+| Lane 8 stage 3 — fake-sdk + live | 26 (`live: a parent workflow starts a child and proves the chain`) | **A port-only LIVE requirement with no upstream leg.** The row names "the stage-3 live requirement"; upstream's tree has no LIVE counterpart (`rg "parent saw child says hi"` over `~/Projects/sdk-rust` finds nothing). The tree DOES declare the leg (`packages/sdk/command_surface_tests.blood:1063`, gated on `TEMPORAL_LIVE=1`), but a port-only live row has no upstream test to be matched TO, so any verdict would rest on an inference. **Not counted** — the roll-up reports it as `unclassified`. API-AUDIT §7.6 item 3 raises the same question for port-only surface rows. |
+
+### The 6 tables' per-table counts (the roll-up's output, verbatim)
+
+| lane (CLONE-MAP heading) | rows | matched | different | deferred | unclassified |
+|---|---:|---:|---:|---:|---:|
+| The options.rs legs (10 of 11 by name) | 11 | 10 | 0 | 1 | 0 |
+| The child-workflow legs | 7 | 5 | 2 | 0 | 0 |
+| The signal / cancel-external legs | 4 | 4 | 0 | 0 | 0 |
+| The continue-as-new legs (sdk side) | 2 | 0 | 2 | 0 | 0 |
+| Fake-sdk + live | 2 | 0 | 1 | 0 | 1 |
+| Parity — the stage-6 legs (their name → ours) | 13 | 5 | 8 | 0 | 0 |
+| **Total (6 tables)** | **39** | **24** | **13** | **1** | **1** |
 
 **Also not counted**: deferred **ledgers** (`their leg | blocked on`). A cell a
 later sprint rewrote to `closed` / `LANDED` is a flip, not a current
@@ -909,8 +991,8 @@ they disagree with the script, the script is right and this document is stale.
 <!-- The two lines below are the MACHINE-CHECKED totals. `tools/count-parity.py
      --check` requires them to match the CLONE-MAP exactly, verbatim. Edit them
      by hand only together with the CLONE-MAP, and re-run the script. -->
-contemporaneous: 44 tables, 445 rows, 360 matched, 69 different, 14 deferred, 2 unclassified
-inclusive: 45 tables, 485 rows, 398 matched, 71 different, 14 deferred, 2 unclassified
+contemporaneous: 52 tables, 506 rows, 405 matched, 83 different, 15 deferred, 3 unclassified
+inclusive: 53 tables, 546 rows, 443 matched, 85 different, 15 deferred, 3 unclassified
 
 ```sh
 # the whole roll-up, as a markdown table (this is what COUNTS.md quotes)
@@ -955,16 +1037,18 @@ that has never been seen red is not a gate (the same standard
 
 **What the script does NOT count**, stated so a reader knows the boundary:
 the 3 excluded surface tables (L0-k helpers, RPC widening, the builder-field
-inventory); the deferred **ledgers**; the **6** parity tables with no `status`
-column (39 rows, listed above); and the file-mapping tables
-(`file | their source`).
+inventory); the deferred **ledgers**; and the file-mapping tables
+(`file | their source`). **The 6 parity tables that had no `status` column
+(39 rows) were marked on 2027-01-02 by the M3 marking lane and ARE counted
+now** — they are the ones listed in §"Parity tables that were NOT counted —
+RESOLVED".
 
 ### Deliverable 4 — the headline, restated with its sources
 
 | claim | value | where it comes from |
 |---|---|---|
-| parity rows | **485** across **45** tables | `tools/count-parity.py` |
-| matched / different / deferred | **398 · 71 · 14** (+2 unclassified) | `tools/count-parity.py` |
+| parity rows | **546** across **53** tables | `tools/count-parity.py` |
+| matched / different / deferred | **443 · 85 · 15** (+3 unclassified) | `tools/count-parity.py` |
 | PRs | **89 opened, 88 merged**, #16 closed-unmerged | `gh pr list --state all --limit 300 --json number,state,mergedAt --jq 'length'` (and `--state merged`); the `--limit` is not optional — `gh`'s default page size is 30 |
 | tests | **1003 offline passed / 48 skipped / 0 failed** (1051 declared) · **1046 live passed / 5 skipped / 0 failed** | `blood test` and `TEMPORAL_LIVE=1 blood test`; the README's Status block, which `tools/status.sh` generates and `--check` gates |
 | state machines | **15** of upstream's **16** live; **169** coverage rows | `rg -c 'pub const [A-Z_]+_TRANSITIONS' packages/core/machines.blood` (15) and `rg -c '^\s+covered_transition\(' packages/core/machines.blood` (169 — the looser pattern also matches the `pub fn` definition and reports 170) |
