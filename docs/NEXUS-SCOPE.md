@@ -9,7 +9,7 @@
 ("phase it")? The answer needs numbers, not vibes. Every claim below is cited to a
 `file:line` in the reference repo or in this tree.
 
-**Executive summary:** the *core* Nexus surface (2 machines, 11 RPCs, 2 activation
+**Executive summary:** the *core* Nexus surface (**one** live machine, 11 RPCs, 2 activation
 jobs, 2 commands) is roughly **3–4 bounded lanes / ~1,500–2,500 LOC** and is the
 part that unblocks our deferred parity rows. The *typed SDK* surface (the
 `nexus-rpc` proc-macro ecosystem, the workflow client, the standalone client, the
@@ -17,16 +17,29 @@ worker handler API) is roughly **8–10 more lanes / ~6,000–9,000 LOC** and is
 upstream itself gates behind an `experimental` Cargo feature. Phasing the second
 half while shipping the first is the cheap split.
 
+> *(Re-verified 2027-01-01 at `bb24de2`.)* This summary used to say "**2 machines**".
+> Upstream has **two** machine *files* but only **one** live machine:
+> `// mod cancel_nexus_op_state_machine;` is **commented out** at
+> `crates/sdk-core/src/worker/workflow/machines/mod.rs:7` ("This machine is kept
+> commented out until cancelling externally started nexus operations is supported",
+> `mod.rs:5-6`), and the file would not compile as-is — it implements
+> `impl Cancellable for CancelNexusOpMachine` but **no `trait Cancellable` exists in
+> `crates/sdk-core`**. The cancel path is folded into `NexusOperationMachine` instead.
+> §1a, §"Budget one machine, not two" and the ledger row at the tail of this doc already
+> said **one**; the headline was the odd one out. The Nexus **phasing decision** itself
+> is recorded in [docs/CLONE-MAP.md](CLONE-MAP.md) ("Scope decision — Nexus is PHASED for
+> the submission").
+
 ---
 
 ## 1. Their Nexus surface, complete
 
-### 1a. The two state machines
+### 1a. The two state-machine files — ONE of them live
 
 | machine | file | LOC | states | events | transitions | live? |
 |---|---|---|---|---|---|---|
 | `NexusOperationMachine` | `crates/sdk-core/src/worker/workflow/machines/nexus_operation_state_machine.rs` | 877 | 7 | 12 | 43 raw clauses → 39 merged arms | **yes** |
-| `CancelNexusOpMachine` | `crates/sdk-core/src/worker/workflow/machines/cancel_nexus_op_state_machine.rs` | 119 | 2 | 2 | 2 | **NO — dead code** |
+| `CancelNexusOpMachine` | `crates/sdk-core/src/worker/workflow/machines/cancel_nexus_op_state_machine.rs` | 119 | 2 | 2 | 2 | **NO — dead code** (`// mod cancel_nexus_op_state_machine;` at `machines/mod.rs:7`) |
 
 **`NexusOperationMachine` (live).** The transition table is a declarative `fsm!`
 proc-macro block, not hand-written `match` arms —
@@ -473,7 +486,7 @@ surface is a thin wrapper over them — no codegen work.
 |---|---|
 | **`NexusOperationMachine`** | `packages/core/` has 19 `*machine*.blood` files; **none is a nexus machine** (`ls packages/core/ \| rg -i nexus` → empty) |
 | **`Machines::NexusOperation` variant** | `packages/core/machines.blood:114` has `NexusOperation { seq: u32 }` only as a **command id**; there is no machine variant |
-| nexus transition-coverage table | `packages/core/machines.blood` has const tables for 12 machines; none for nexus |
+| nexus transition-coverage table | `packages/core/machines.blood` has const tables for **15** machines; none for nexus |
 | any Nexus client RPC wrapper | `packages/client/` — no `poll_nexus_task_queue` / `start_nexus_operation_execution` wrapper |
 | `poll_nexus_task` / `complete_nexus_task` / `fail_nexus_task` on `WorkerClient` | `packages/core/worker_client.blood:22` names them as deferred; the struct has 23 RPC methods, none of them these |
 | lang nexus dispatch | `packages/sdk/workflows.blood:2984-2986` — the two resolves are silently skipped |

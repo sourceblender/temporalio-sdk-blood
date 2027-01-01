@@ -32,6 +32,29 @@ or explained. What changed and what did not:
 
 See each section for the detail. The original numbers were not rewritten.
 
+**Drift pass (2027-01-01, `bb24de2`, branch `feat/drift-fixes`).** The
+[ledger-audit](../docs/LEDGER-AUDIT.md) (§2 C8, §6a, §6e) flagged four numbers in this
+document that read as current but were not. All four were re-derived and fixed here; no
+code changed.
+
+- **The status-table total row** (§"Status tables") said **339 rows / 270 / 55 / 13 / 1**
+  while the 31 visible body rows summed to **379 / 308 / 57 / 13 / 1** — an internal
+  arithmetic contradiction. Both figures were legitimate at their own scope, and the
+  document already drew that distinction: the **339** is the **contemporaneous** total
+  (the 30 tables that existed at `ecfcc1b`), the **379** is the **inclusive** total (those
+  30 plus the reconstructed Lane 1 table). The reconstructed row sat *inside* the 30-row
+  body, so the body did not sum to the total. It now has **its own block below the
+  total**, and each total sums the rows above it. The two scopes are labelled inline
+  and in a table of their own.
+- **"924 declarations at HEAD"** (§"Suite arithmetic") → **1037** at `bb24de2`, with
+  `blood test` giving **991 passed / 46 skipped / 0 failed**. The `51d0245` figures are
+  kept as the dated snapshot they are.
+- **"48 `std.test.skip` call sites"** → **50** (the skips are 46 today).
+- **"73 PRs, 72 merged, 1 closed-unmerged"** → **84 PRs, 83 merged, 1 closed-unmerged
+  (#16)** at `bb24de2`. The *structure* is unchanged. A note now records the **`gh`
+  paging trap** — the naive `gh pr list --state merged --json number --jq length`
+  returns **30**, not 83, because `--jq length` counts the *page*, not the result set.
+
 ## How a row was counted
 
 A **status table** is a CLONE-MAP markdown table whose last cell is
@@ -75,7 +98,6 @@ Neither is added on top of the status-table total.
 | Payload limits | 6 | 0 | 0 | 0 |
 | M6 L2 worker-lifecycle | 15 | 1 | 0 | 0 |
 | M6 L0-c sticky queues | 3 | 2 | 3 | 0 |
-| M6 Lane 1 — worker-driven core_tests (RECONSTRUCTED 2027-01-01) | 38 | 2 | 0 | 0 |
 | M6 Lane 1 GAP-3/4/5 | 7 | 0 | 0 | 0 |
 | M6 Lane 4 activity-task core_tests | 10 | 1 | 0 | 0 |
 | M6 Lane 5 client unit tests | 48 | 15 | 0 | 0 |
@@ -93,12 +115,39 @@ Neither is added on top of the status-table total.
 | Lane 8 stage 4 replay.rs | 12 | 0 | 1 | 0 |
 | Lane 8 stage 5 interceptor tests | 7 | 0 | 0 | 0 |
 | Worker heartbeat | 2 | 1 | 2 | 0 |
-| **Total (30 tables, 339 rows)** | **270** | **55** | **13** | **1** |
+| **Total — the 30 CONTEMPORANEOUS tables** | **270** | **55** | **13** | **1** |
+| *(30 tables · 339 rows — the sum of the 30 rows above)* | | | | |
 
-**Total including the reconstructed Lane 1 table (31 tables, 379 rows): 308 matched ·
-57 different · 13 deferred · 1 unclassified.** The reconstruction is listed in the
-table above with a `RECONSTRUCTED` marker so it can never be read as contemporaneous;
-this total is the only place the two are added together.
+**Plus the reconstructed Lane 1 table** — 1 more table, 40 more rows:
+
+| lane (CLONE-MAP heading) | matched | different | deferred | unclassified |
+|---|---:|---:|---:|---:|
+| M6 Lane 1 — worker-driven core_tests (RECONSTRUCTED 2027-01-01) | 38 | 2 | 0 | 0 |
+
+**Total — all 31 tables (contemporaneous + reconstructed): 379 rows — 308 matched ·
+57 different · 13 deferred · 1 unclassified.**
+
+**Why there are two totals, and which is which.** The two numbers are **both correct
+at their own scope**, and neither is a smoothing of the other:
+
+| scope | tables | rows | matched | different | deferred | unclassified |
+|---|---:|---:|---:|---:|---:|---:|
+| **contemporaneous** — the 30 tables that existed at `ecfcc1b` | 30 | **339** | **270** | **55** | **13** | **1** |
+| **inclusive** — those 30 plus the reconstructed Lane 1 table | 31 | **379** | **308** | **57** | **13** | **1** |
+
+The reconstructed Lane 1 table was **added on 2027-01-01** by the M7 bookkeeping pass
+(reconstructed from PR #31's own commits + the CLONE-MAP sections the lane's work landed
+in). It is **not contemporaneous** — it did not exist when the 339 rows were counted —
+so it is kept in its own block, with its own line, and the 30 contemporaneous rows sum
+to the contemporaneous total. The difference between the two totals is exactly that
+one table: **+40 rows (38 matched + 2 different)**.
+
+*(Re-derived 2027-01-01 at `bb24de2`: the 30 body rows sum to 339 / 270 / 55 / 13 / 1
+and the 31 rows sum to 379 / 308 / 57 / 13 / 1 — so the two totals above are the two
+scopes' own sums, and each is arithmetically exact. Before this pass the reconstructed
+row sat INSIDE the 30-row body, so summing the visible body gave 379 while the total
+row said 339 — an internal contradiction, not two scopes. The row has been moved out
+of the body so each total row sums the rows above it.)*
 
 **The L0-c row's verdict changed on 2027-01-01** (docs/API-AUDIT.md §7.8 item 2): the
 `wft_poller.rs` timeout / shutdown / poll-error row's status cell was a prose note
@@ -311,10 +360,18 @@ executed test, in both directions. The 44 skips are the live gates
 (`TEMPORAL_LIVE`, and for the Rust-worker interop also `TEMPORAL_RUST_WORKER`).
 This pass did not re-run live.
 
+*Re-measured 2027-01-01 at `bb24de2`:* **`blood test` gives 991 passed, 46 skipped,
+0 failed, 1037 executed** (1037 declarations; `blood test --list` lists 1037). The 46
+skips are the live gates — **45 live-gated legs** (23 `temporalio.client.live` /
+.live integ, 15 `temporalio.core.live`, 8 `temporalio.sdk.live`) plus the **1**
+`TODO(envelope)` leg (the 4 MiB h2 send cap). With `TEMPORAL_LIVE=1` against a dev
+server: **1035 passed, 5 skipped** (4 Rust-worker-gated + the same envelope leg), 0
+failed.
+
 The numbers this section originally quoted — **858 passed, 43 skipped, 901
 executed** — were the tree at `ecfcc1b` (PR #68), not at HEAD. They are correct
 for `ecfcc1b` and are left in place; the 924 / 880 / 44 above is the `51d0245`
-figure.
+figure, and the 1037 / 991 / 46 is the `bb24de2` one.
 
 ### The `~378` vs `386` plan discrepancy — RESOLVED 2027-01-01
 
@@ -431,6 +488,22 @@ blood test                           # picked=924 executed=924 passed=880 skippe
 924 = 880 + 44. There are 48 `std.test.skip` call sites in the tree against 44
 skipped tests, for the same reason as at `22f5733`.
 
+*Re-derived 2027-01-01 at `bb24de2`.* The block above is the `51d0245` measurement; the
+identity still holds, with new figures:
+
+```
+git grep -c '^test "' -- '*.blood'   # 1037 declarations
+blood test --list                    # listed=1037 picked=1037 executed=0
+blood test                           # picked=1037 executed=1037 passed=991 skipped=46
+```
+
+1037 = 991 + 46. There are **50** `std.test.skip` call sites in the tree against the 46
+skipped tests, for the same reason as at `22f5733` (a site can gate several cases, and a
+looping test can gate one case for several upstream cases).
+
+*(This branch — `feat/drift-fixes` — adds the three ContinueAsNew preservation legs, so
+its own tree is **1040 declarations / 994 passed / 46 skipped**.)*
+
 ## Git cross-check — RE-VERIFIED 2027-01-01 against `gh`
 
 **PR #16 is closed and was never merged.** `gh pr view 16` reports
@@ -446,7 +519,8 @@ as PR #17 and merged** 51 seconds later (`mergedAt: 2027-01-01T02:37:21Z`) — s
 |---|---:|---|
 | `ecfcc1b` (PR #68) — what the original text measured | **67** | 1–68 except #16 |
 | `51d0245` (PR #71) — this branch's base | **70** | 1–71 except #16 |
-| `9536927` (PR #73) — `origin/main` as of this pass | **72** | 1–73 except #16 |
+| `9536927` (PR #73) — `origin/main` as of that pass | **72** | 1–73 except #16 |
+| `bb24de2` (PR #84) — `origin/main` as of 2027-01-01 | **83** | 1–84 except #16 |
 
 The "67" in the original text was correct for `ecfcc1b`; PRs #69–#71 landed
 since, and #72–#73 after that. **At every one of those trees the PR numbers run
@@ -454,7 +528,26 @@ since, and #72–#73 after that. **At every one of those trees the PR numbers ru
 the number of merges** — that sentence in the original text is right and is kept.
 
 `gh pr list --state all` confirms it: **#16 is the only PR in the repository that
-is not merged** (73 PRs, 72 merged, 1 closed-unmerged).
+is not merged**.
+
+**The current count (re-verified 2027-01-01 at `bb24de2`): 84 PRs, 83 merged, 1
+closed-unmerged (#16).** The *structure* has held at every tree — the PR numbers run
+1..N with exactly one gap, #16 — so only the total moves.
+
+```sh
+gh pr list --state all --limit 300 --json number,state,mergedAt --jq 'length'   # -> 84
+gh pr list --state merged --limit 300 --json number --jq 'length'                 # -> 83
+gh pr list --state closed --limit 300 --json number,mergedAt \
+  --jq '[.[] | select(.mergedAt == null)]'                                       # -> [#16]
+```
+
+> **A paging trap worth a footnote.** The naive `gh pr list --state merged --json number
+> --jq length` returns **30**, not 83. `gh`'s default page size is 30 and `--jq length`
+> counts the rows of the **page**, not of the whole result set. Passing `--limit 300`
+> fixes it. A "30 merged PRs" figure read off the default call is an artifact of paging,
+> not a count — and it is easy to mistake for one because 30 is a plausible-looking
+> number. The same trap applies to `--state all` (the default call returns 30 there
+> too). Always check `--limit`.
 
 **The root README carries no PR count.** It was checked: `README.md` and
 `docs/README.md` mention no PR number and no merge count, so there is no
