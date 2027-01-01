@@ -1,0 +1,401 @@
+namespace temporalio.client
+
+// Client-side worker registry for eager workflow start.
+//
+// Ported from temporalio/sdk-rust `crates/client/src/worker.rs` (`ClientWorkerSet`,
+// `try_reserve_wft_slot`, `register` / `unregister_slot_provider` / `finalize_unregister`)
+// and the `start_workflow_execution` proxier closures in `crates/client/src/grpc.rs`
+// @ 5aee6c9.
+//
+// Their set is multi-worker: a map of (namespace, task queue) → workers, shuffled selection,
+// heartbeat callbacks, and a per-namespace `NamespaceDescriptionSource`. This port keeps one
+// worker (docs/CLONE-MAP.md, 2027-01-01). Blood workers are not registered on the client today
+// — `Worker.new` consumes a `Client` value — so the set is a value the caller passes into
+// `Client.start_workflow_execution_with_workers`, not a field of `Client` (a `Shared` on
+// `Client` has no `Drop` to release).
+
+/// Why a worker could not be registered or unregistered (their `anyhow::bail` strings).
+pub enum ClientWorkerSetError {
+    /// No task type is enabled.
+    NoCapability,
+    /// Local activities without workflows.
+    LocalActivitiesWithoutWorkflows,
+    /// A second worker. Their set would keep it when task types do not overlap; this port holds one.
+    SingleWorker { message: str },
+    /// `unregister` / `finalize` of a key that is not registered.
+    NotRegistered,
+    /// `finalize_unregister` before `unregister_slot_provider`.
+    StillInSlotProviders,
+}
+
+/// Deployment options copied onto `eager_worker_deployment_options` (their
+/// `WorkerDeploymentOptions`, reduced to the three fields the start request carries).
+pub struct RegisteredDeployment {
+    pub deployment_name: str,
+    pub build_id: str,
+    pub use_worker_versioning: bool,
+}
+
+/// One registered worker (their `ClientWorker` + the slot it reserves, as data).
+pub struct RegisteredClientWorker {
+    pub worker_instance_key: str,
+    pub r#namespace: str,
+    pub task_queue: str,
+    pub enable_workflows: bool = false,
+    pub enable_local_activities: bool = false,
+    pub enable_remote_activities: bool = false,
+    pub enable_nexus: bool = false,
+    pub deployment: std.Option<RegisteredDeployment> = .None,
+    /// Workflow-task slots this worker will still grant (their `try_reserve_wft_slot`).
+    pub wft_slots: u64 = 0,
+    /// `schedule_wft` fails and the slot is released (their mock slot that returns Err).
+    pub reject_schedule: bool = false,
+    /// Eager workflow tasks `schedule_wft` accepted.
+    pub dispatched: std.Vec<temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse> = [],
+    /// Reservations not yet finished or released.
+    pub outstanding_reservations: u64 = 0,
+}
+
+/// A workflow worker with `slots` free WFT reservations and no deployment options.
+pub fn RegisteredClientWorker.workflow(
+    move r#namespace: str,
+    move task_queue: str,
+    move worker_instance_key: str,
+    slots: u64,
+) -> RegisteredClientWorker {
+    RegisteredClientWorker {
+        worker_instance_key: worker_instance_key,
+        r#namespace: r#namespace,
+        task_queue: task_queue,
+        enable_workflows: true,
+        wft_slots: slots,
+    }
+}
+
+/// The reserved slot plus the worker's deployment options (their `SlotReservation`).
+pub struct SlotReservation {
+    pub deployment: std.Option<RegisteredDeployment>,
+}
+
+priv struct ClientWorkerSetImpl {
+    grouping_key: str,
+    worker: std.Option<RegisteredClientWorker> = .None,
+    /// Their `unregister_slot_provider` removed the slot provider; the worker stays until finalize.
+    slot_unregistered: bool = false,
+}
+
+/// The result of the start-workflow proxier closure (their slot `Option`).
+pub struct PreparedEagerStart {
+    pub request: temporal.api.workflowservice.v1.StartWorkflowExecutionRequest,
+    pub reserved: bool,
+}
+
+/// A connection-scoped registry of workers that can take an eager workflow task.
+///
+/// Their `ClientWorkerSet` is `Arc`-shared on the client. This is a `Shared` the caller owns
+/// and passes into the start path. `share` is their `Arc::clone`.
+pub struct ClientWorkerSet {
+    inner: std.sync.Shared<std.sync.Mutex<ClientWorkerSetImpl>>,
+}
+
+/// An empty set (their `ClientWorkerSet::new`). The grouping key is their `Uuid::new_v4`.
+pub fn ClientWorkerSet.new() -> ClientWorkerSet needs { std.sys.Random } {
+    ClientWorkerSet.with_key(new_uuid_v4())
+}
+
+/// An empty set with a caller-chosen grouping key (tests).
+pub fn ClientWorkerSet.with_key(move grouping_key: str) -> ClientWorkerSet {
+    ClientWorkerSet {
+        inner: std.sync.Shared.new_mutex(ClientWorkerSetImpl { grouping_key: grouping_key }),
+    }
+}
+
+/// Another handle to the same set (their `Arc::clone`).
+pub fn ClientWorkerSet.share(set: ClientWorkerSet) -> ClientWorkerSet {
+    ClientWorkerSet { inner: set.inner.share() }
+}
+
+/// Release this handle. The last release frees the set.
+pub fn ClientWorkerSet.release(move set: ClientWorkerSet) -> () {
+    std.sync.Shared.release_mutex(move set.inner)
+}
+
+/// Their `worker_grouping_key`.
+pub fn ClientWorkerSet.worker_grouping_key(set: ClientWorkerSet) -> str {
+    std.sync.Shared.with_mutex(set.inner, { impl => { impl.grouping_key.clone() } })
+}
+
+/// Workers still offering eager slots (their test-only `num_providers`).
+pub fn ClientWorkerSet.num_providers(set: ClientWorkerSet) -> u64 {
+    std.sync.Shared.with_mutex(set.inner, { impl => {
+        if impl.worker is .Some(_) && !impl.slot_unregistered { 1u64 } else { 0u64 }
+    } })
+}
+
+/// Eager workflow tasks this set has dispatched.
+pub fn ClientWorkerSet.dispatched(
+    set: ClientWorkerSet,
+) -> std.Vec<temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse> {
+    std.sync.Shared.with_mutex(set.inner, { impl => {
+        match impl.worker {
+            .Some(w) => w.dispatched.clone(),
+            .None => [],
+        }
+    } })
+}
+
+/// Slots the registered worker will still grant. `0` when nobody is registered.
+pub fn ClientWorkerSet.slots_left(set: ClientWorkerSet) -> u64 {
+    std.sync.Shared.with_mutex(set.inner, { impl => {
+        match impl.worker {
+            .Some(w) => w.wft_slots,
+            .None => 0u64,
+        }
+    } })
+}
+
+priv fn has_capability(w: RegisteredClientWorker) -> bool {
+    w.enable_workflows || w.enable_local_activities || w.enable_remote_activities || w.enable_nexus
+}
+
+/// Register one worker (their `register_worker`).
+///
+/// `skip_client_worker_set_check` is accepted for the signature. A second worker still fails:
+/// this port stores one worker, not their map (docs/CLONE-MAP.md, 2027-01-01).
+pub fn ClientWorkerSet.register(
+    set: ClientWorkerSet,
+    move worker: RegisteredClientWorker,
+    skip_client_worker_set_check: bool,
+) -> () fails { ClientWorkerSetError } {
+    if !has_capability(worker) {
+        fail .NoCapability
+    }
+    if !worker.enable_workflows && worker.enable_local_activities {
+        fail .LocalActivitiesWithoutWorkflows
+    }
+    let rejected: std.Option<str> = std.sync.Shared.with_mutex(set.inner, { mut impl => {
+        if impl.worker is .Some(_) {
+            let _ = skip_client_worker_set_check
+            .Some(
+                "Registration of multiple workers with overlapping worker task types is not supported in the single-worker port",
+            )
+        } else {
+            impl.worker = .Some(worker)
+            impl.slot_unregistered = false
+            .None
+        }
+    } })
+    if rejected is .Some(message) {
+        fail .SingleWorker { message: message }
+    }
+}
+
+/// Stop offering eager slots (their `unregister_slot_provider`). The worker stays until finalize.
+pub fn ClientWorkerSet.unregister_slot_provider(
+    set: ClientWorkerSet,
+    worker_instance_key: str,
+) -> () fails { ClientWorkerSetError } {
+    let missing: bool = std.sync.Shared.with_mutex(set.inner, { mut impl => {
+        match impl.worker {
+            .Some(w) => {
+                if w.worker_instance_key != worker_instance_key {
+                    true
+                } else {
+                    impl.slot_unregistered = true
+                    false
+                }
+            },
+            .None => true,
+        }
+    } })
+    if missing {
+        fail .NotRegistered
+    }
+}
+
+/// Drop the worker after its slot provider is gone (their `finalize_unregister`).
+pub fn ClientWorkerSet.finalize_unregister(
+    set: ClientWorkerSet,
+    worker_instance_key: str,
+) -> () fails { ClientWorkerSetError } {
+    let err: std.Option<ClientWorkerSetError> = std.sync.Shared.with_mutex(set.inner, { mut impl => {
+        match impl.worker {
+            .None => .Some(.NotRegistered),
+            .Some(w) => {
+                if w.worker_instance_key != worker_instance_key {
+                    .Some(.NotRegistered)
+                } else if !impl.slot_unregistered {
+                    .Some(.StillInSlotProviders)
+                } else {
+                    impl.worker = .None
+                    impl.slot_unregistered = false
+                    .None
+                }
+            },
+        }
+    } })
+    if err is .Some(e) {
+        match e {
+            .NotRegistered => fail .NotRegistered,
+            .StillInSlotProviders => fail .StillInSlotProviders,
+            .NoCapability => fail .NoCapability,
+            .LocalActivitiesWithoutWorkflows => fail .LocalActivitiesWithoutWorkflows,
+            .SingleWorker { message } => fail .SingleWorker { message: message },
+        }
+    }
+}
+
+priv fn impl_try_reserve(
+    mut impl: ClientWorkerSetImpl,
+    r#namespace: str,
+    task_queue: str,
+) -> std.Option<SlotReservation> {
+    if impl.slot_unregistered {
+        return .None
+    }
+    let taken = impl.worker
+    impl.worker = .None
+    let worker = match move taken {
+        .Some(w) => w,
+        .None => return .None,
+    }
+    if worker.r#namespace != r#namespace || worker.task_queue != task_queue {
+        impl.worker = .Some(worker)
+        return .None
+    }
+    if !worker.enable_workflows || worker.wft_slots == 0u64 {
+        impl.worker = .Some(worker)
+        return .None
+    }
+    worker.wft_slots = worker.wft_slots - 1u64
+    worker.outstanding_reservations = worker.outstanding_reservations + 1u64
+    let deployment: std.Option<RegisteredDeployment> = match worker.deployment {
+        .Some(d) => std.Option<RegisteredDeployment>.Some(RegisteredDeployment {
+            deployment_name: d.deployment_name.clone(),
+            build_id: d.build_id.clone(),
+            use_worker_versioning: d.use_worker_versioning,
+        }),
+        .None => .None,
+    }
+    impl.worker = .Some(worker)
+    .Some(SlotReservation { deployment: deployment })
+}
+
+/// Reserve one workflow-task slot (their `try_reserve_wft_slot`). `.None` clears eager start.
+pub fn ClientWorkerSet.try_reserve_wft_slot(
+    set: ClientWorkerSet,
+    move r#namespace: str,
+    move task_queue: str,
+) -> std.Option<SlotReservation> {
+    std.sync.Shared.with_mutex(set.inner, { mut impl => {
+        impl_try_reserve(mut impl, r#namespace, task_queue)
+    } })
+}
+
+priv fn deployment_to_proto(
+    move d: RegisteredDeployment,
+) -> temporal.api.deployment.v1.WorkerDeploymentOptions {
+    let mode: temporal.api.enums.v1.WorkerVersioningMode = if d.use_worker_versioning {
+        .Versioned
+    } else {
+        .Unversioned
+    }
+    temporal.api.deployment.v1.WorkerDeploymentOptions {
+        deployment_name: d.deployment_name,
+        build_id: d.build_id,
+        worker_versioning_mode: mode,
+    }
+}
+
+/// Their `start_workflow_execution` reserve closure.
+///
+/// A set with no free slot clears `request_eager_execution`. A set is not consulted when the
+/// flag is already false. Callers with no set at all must not call this — their closure is a
+/// no-op in that case, and `Client.start_workflow_execution` is that path.
+pub fn ClientWorkerSet.prepare_start(
+    set: ClientWorkerSet,
+    move request: temporal.api.workflowservice.v1.StartWorkflowExecutionRequest,
+) -> PreparedEagerStart {
+    if !request.request_eager_execution {
+        return PreparedEagerStart { request: request, reserved: false }
+    }
+    let task_queue: str = match request.task_queue {
+        .Some(q) => q.name.clone(),
+        .None => "",
+    }
+    let r#namespace: str = request.r#namespace.clone()
+    let reservation = ClientWorkerSet.try_reserve_wft_slot(set, r#namespace, task_queue)
+    match move reservation {
+        .None => {
+            request.request_eager_execution = false
+            PreparedEagerStart { request: request, reserved: false }
+        },
+        .Some(slot) => {
+            if slot.deployment is .Some(d) {
+                request.eager_worker_deployment_options = .Some(deployment_to_proto(move d))
+            }
+            PreparedEagerStart { request: request, reserved: true }
+        },
+    }
+}
+
+priv fn impl_release_one(mut impl: ClientWorkerSetImpl) -> () {
+    let taken = impl.worker
+    impl.worker = .None
+    match move taken {
+        .Some(w) => {
+            if w.outstanding_reservations > 0u64 {
+                w.outstanding_reservations = w.outstanding_reservations - 1u64
+                w.wft_slots = w.wft_slots + 1u64
+            }
+            impl.worker = .Some(w)
+        },
+        .None => (),
+    }
+}
+
+/// Give a reserved slot back (their `Drop` for `Slot` when the RPC fails or the response has no task).
+pub fn ClientWorkerSet.release_reservation(set: ClientWorkerSet) -> () {
+    let _ = std.sync.Shared.with_mutex(set.inner, { mut impl => { impl_release_one(mut impl) } })
+}
+
+/// Their response closure: dispatch `eager_workflow_task`, or release the slot.
+///
+/// A `schedule_wft` error is not returned. Their comment: the WFT will be retried after a timeout.
+pub fn ClientWorkerSet.finish_start(
+    set: ClientWorkerSet,
+    reserved: bool,
+    response: temporal.api.workflowservice.v1.StartWorkflowExecutionResponse,
+) -> () {
+    if !reserved {
+        return
+    }
+    let task: std.Option<temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse> = response.eager_workflow_task.clone()
+    let _ = std.sync.Shared.with_mutex(set.inner, { mut impl => {
+        match move task {
+            .None => impl_release_one(mut impl),
+            .Some(wft) => {
+                let taken = impl.worker
+                impl.worker = .None
+                match move taken {
+                    .None => (),
+                    .Some(w) => {
+                        if w.reject_schedule {
+                            let _ = dbg("blood-client: eager workflow task rejected by worker")
+                            if w.outstanding_reservations > 0u64 {
+                                w.outstanding_reservations = w.outstanding_reservations - 1u64
+                                w.wft_slots = w.wft_slots + 1u64
+                            }
+                        } else {
+                            if w.outstanding_reservations > 0u64 {
+                                w.outstanding_reservations = w.outstanding_reservations - 1u64
+                            }
+                            w.dispatched.push(wft)
+                        }
+                        impl.worker = .Some(w)
+                    },
+                }
+            },
+        }
+    } })
+}

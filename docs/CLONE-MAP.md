@@ -3842,7 +3842,6 @@ deterministic (each leg was run 5+ times live):
 - 2027-01-01 — **The child's history is fetched by the raw `GetWorkflowExecutionHistory` RPC**,
   not by `WorkflowHandle.fetch_history_for_run` — the parent's handle carries the PARENT's
   workflow id, so the handle-level fetch would look up the wrong run.
-
 ### The live legs WAIT FOR THE OBSERVABLE (2027-01-01, `feat/m3-hard-harvest`)
 
 The external-signal and external-cancel legs failed at the MERGE GATE three times since PR #57
@@ -4509,6 +4508,56 @@ Live, `TEMPORAL_LIVE=1`, 127.0.0.1:7233, twice:
   legs. They do not need a worker. External payload store, interceptor hook counts, `XorCodec`,
   `MultiArgs2`, typed search attributes, and conflict-token retry stay as the schedules ledger
   left them.
+
+## Client worker registry + eager activities (2027-01-01, `packages/client` + `packages/core`, branch `feat/worker-registry`)
+
+Their eager path is two machines, not one.
+
+`ClientWorkerSet` (`crates/client/src/worker.rs`) is a multi-worker registry on the client,
+keyed by namespace + task queue. `StartWorkflowExecution`'s proxier closure reserves a
+workflow-task slot, attaches `eager_worker_deployment_options`, and clears
+`request_eager_execution` when no slot is free. The response's `eager_workflow_task` is
+`schedule_wft`'d onto that slot. A missing worker set leaves the flag alone.
+
+Eager *activities* are not that registry. `Workflows::reserve_activity_slots_for_outgoing_commands`
+turns `request_eager_execution` off on schedule commands unless the activity is on this
+worker's queue, under `max_eager_activity_reservations_per_workflow_task` (default 3), and an
+activity slot was reserved. The handle is absent when remote activities are off or
+`max_task_queue_activities_per_second > 0`. `RespondWorkflowTaskCompletedResponse.activity_tasks`
+is zipped with those permits and pushed on `eager_activities_tx` — a channel into the activity
+poller, not a poll RPC. Start responses do not carry activity tasks.
+
+This port's workers are not registered on the client. `Worker.new` consumes a `Client` value;
+core `Worker` is configuration. There is no multi-worker-per-client map.
+
+- 2027-01-01 — **`ClientWorkerSet` holds one worker.** Their set is a map, shuffled in
+  production, deterministic in tests, with heartbeat callbacks and a per-namespace
+  `NamespaceDescriptionSource`. A second `register` fails even when task types would not
+  overlap and even when `skip_client_worker_set_check` is set. The set is a `Shared` the
+  caller passes to `Client.start_workflow_execution_with_workers`. It is not a field of
+  `Client`: Blood has no `Drop`, and a `Shared` on every client would leak in the existing
+  tests. `Client.start_workflow` stays the no-worker-set path (flag unchanged). SDK
+  `Worker.run` does not register yet (`packages/sdk` is another session).
+- 2027-01-01 — **eager activities are installed explicitly.** `install_eager_activities` is
+  their `at_task_mgr.and_then` (remote activities on, task-queue rate not positive, cap > 0).
+  Until that call, the stream has no handle and clears `request_eager_execution`, which is
+  what their code does when the handle is `None`. Completions stash returned activity tasks;
+  `Worker.poll_activity_task` issues them before the next poll RPC. The rate-limit check
+  their `reserve_slot` TODO names is still open. SDK `Worker.run` does not call install yet.
+
+### Parity
+
+| their test | ours | status |
+|---|---|---|
+| `eager_reservations_attach_deployment_options` (no worker set) | `client_lib_tests.blood` same name | matched (unchanged) |
+| the same, with a worker set (both versioning modes) | `worker_registry_tests.blood::eager_reservations_attach_deployment_options_when_a_worker_is_registered` | matched (single worker) |
+| no slot clears the flag | `eager_reservations_clear_the_flag_when_the_worker_has_no_slot` | matched |
+| `connection_eager_start_dispatches_wft` | `connection_eager_start_dispatches_wft_to_the_registered_worker` | matched (dispatch is a vec on the worker, not a trait object) |
+| `no_eager_activities_requested_when_worker_options_disable_it` | same name, both rstest reasons | matched |
+| `activity_tasks_from_completion_are_delivered` | same name | matched (cap 2, different queue cleared, two tasks polled without an activity poll) |
+
+Deferred with the multi-worker set: the ~21 `worker.rs` tests that need a second worker,
+heartbeat callbacks, or `NamespaceDescriptionSource`; shuffle order; SDK auto-registration.
 
 ## The deferred-ledger harvest — the module-level stragglers (2027-01-01, `packages/core`, branch `feat/m3-hard-harvest`)
 
