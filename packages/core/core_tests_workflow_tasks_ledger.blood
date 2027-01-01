@@ -233,3 +233,144 @@ test "wt_a_nondeterminism_failure_in_a_later_activation_of_a_live_task_keeps_its
         }
     }
 }
+
+// ---------------------------------------------------------------------------------------------
+// Leg 3 — `fetching_to_continue_replay_works` (their `core_tests/workflow_tasks.rs`).
+//
+// A replay that runs OUT OF HISTORY fetches the next page and CONTINUES — the run does not stall
+// and the lang activation that follows carries the signal (then the timer fire).
+//
+// Their shape: the first task is the history up to WFT #1; the second task's history ends with a
+// `next_page_token`, so the worker fetches the rest and the replay continues past it.
+//
+// **Adaptation.** Their paginator walks the pages one `GetWorkflowExecutionHistory` at a time;
+// the port's `WorkflowHistory` is EAGER (the standing divergence — the port fetches every page
+// before handing back the events), so the leg's observable is the same: the fetch happened, the
+// replay continued, and the signal (then the timer fire) reached lang.
+// ---------------------------------------------------------------------------------------------
+
+test "wt_fetching_to_continue_replay_works" {
+    // Their `fetching_to_continue_replay_works`: a replay that runs out of history fetches the
+    // next page and continues.
+    provide { std.tasks.PoolTasks, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let t = TestHistoryBuilder {}
+        let _ = TestHistoryBuilder.add_by_type(mut t, .WorkflowExecutionStarted)
+        TestHistoryBuilder.add_full_wf_task(mut t)
+        TestHistoryBuilder.add_full_wf_task(mut t)
+        // The history the first task carries stops at WFT #2 and says "more is coming".
+        let need_fetch = wt_ledger_task_response(t, 2u64)
+        let need_fetch = wt_ledger_with_page_token(move need_fetch, [1u8])
+        TestHistoryBuilder.add_full_wf_task(mut t)
+        let no_payloads: std.Vec<temporal.api.common.v1.Payload> = []
+        let _ = TestHistoryBuilder.add_we_signaled(mut t, "hi", no_payloads)
+        TestHistoryBuilder.add_full_wf_task(mut t)
+        let timer_started_event_id = TestHistoryBuilder.add_timer_started(mut t, "1")
+        let _ = TestHistoryBuilder.add_timer_fired(mut t, timer_started_event_id, "1")
+        TestHistoryBuilder.add_full_wf_task(mut t)
+
+        // The fetch: the rest of the history, in two pages (the first says "more is coming").
+        let fetch1 = wt_ledger_page_reply(t, 3u64, [2u8])
+        let fetch2 = wt_ledger_page_reply(t, 99u64, [])
+        let holder = wt_fake_worker("wfid", t, [.ToTaskNum { n: 1u64 }, .Raw { resp: need_fetch }])
+        // Their `mock.worker_cfg(|wc| wc.max_cached_workflows = 10)` — the run stays cached, so
+        // the replay continues on the SAME run rather than re-instantiating.
+        let holder = wt_ledger_set_cache(holder, 10u64)
+        defer MocksHolder.release(move holder)
+        let _ = std.sync.Shared.with_mutex(holder.script, { mut s => {
+            s = temporalio.client.Script.with(
+                move s,
+                "GetWorkflowExecutionHistory",
+                [fetch1, fetch2],
+            )
+        } })
+        provide {
+            Shutdown.Source(new_shutdown_state(), new_shutdown_wake()),
+            SlotDealer.Fixed(holder.counters.share()),
+            PollerCountObserver.None,
+            WorkflowTaskPollSource.MockPoll(holder.poll.share()),
+            WorkflowTaskPollBuffer.Permitted,
+            Workflows.Stub(holder.workflows.share(), WorkerClient.duplicate(holder.client), NamespaceCapabilities {}),
+            temporalio.client.GrpcCaller.Scripted(holder.script.share()),
+        } {
+            // 1. The first activation: the run starts.
+            let act1 = Worker.poll_workflow_activation(holder.worker)?
+            assert act1.jobs.len() == 1u64
+            if act1.jobs[0].variant is .Some(.InitializeWorkflow(_)) { () } else { assert false }
+            Worker.complete_workflow_activation(
+                holder.worker,
+                wt_completion_with(act1.run_id.clone(), []),
+            )?
+            MocksHolder.sync(holder)
+
+            // 2. The replay CONTINUED past the fetch: the signal reached lang.
+            let act2 = Worker.poll_workflow_activation(holder.worker)?
+            assert act2.jobs.len() == 1u64
+            if act2.jobs[0].variant is .Some(.SignalWorkflow(_)) { () } else { assert false }
+            Worker.complete_workflow_activation(
+                holder.worker,
+                wt_completion_with(act2.run_id.clone(), wt_cmds_build([WtCmd.StartTimer { seq: 1u32 }])),
+            )?
+            MocksHolder.sync(holder)
+
+            // 3. The timer fires — the replay reached the end of the history.
+            let act3 = Worker.poll_workflow_activation(holder.worker)?
+            assert act3.jobs.len() == 1u64
+            if act3.jobs[0].variant is .Some(.FireTimer(_)) { () } else { assert false }
+
+            // The fetch happened (the port's eager paginator walked the pages).
+            let calls = std.sync.Shared.with_mutex(holder.script, { s => {
+                temporalio.client.Script.calls(s, "GetWorkflowExecutionHistory")
+            } })
+            assert calls >= 1u64
+        }
+    }
+}
+
+/// Their `mock.worker_cfg(|wc| wc.max_cached_workflows = N)` — the holder builds the worker with
+/// the zero-cache config, so the capacity is set on the `Workflows` state the test provides.
+fn wt_ledger_set_cache(move h: MocksHolder, max_cached_workflows: u64) -> MocksHolder {
+    let _ = std.sync.Shared.with_mutex(h.workflows, { mut s => {
+        s.max_cached_workflows = max_cached_workflows
+    } })
+    h
+}
+
+/// A poll response for the history up to workflow task #n (their `ResponseType::ToTaskNum(n)`).
+fn wt_ledger_task_response(
+    t: TestHistoryBuilder,
+    to_wf_task_num: u64,
+) -> temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse {
+    let info = TestHistoryBuilder.history_info(t, to_wf_task_num)
+    let resp = HistoryInfo.as_poll_wft_response(info)
+    resp.task_token = std.bytes.of_str("wft-token")
+    resp.workflow_execution = .Some(temporal.api.common.v1.WorkflowExecution {
+        workflow_id: "wf-id",
+        run_id: TEST_ORIGINAL_RUN_ID,
+    })
+    resp.workflow_execution_task_queue = .Some(temporal.api.taskqueue.v1.TaskQueue { name: "tq" })
+    resp
+}
+
+/// A poll response that says "more history is coming" (their `need_fetch_resp.next_page_token`).
+fn wt_ledger_with_page_token(
+    move resp: temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse,
+    move token: std.Vec<u8>,
+) -> temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse {
+    resp.next_page_token = token
+    resp
+}
+
+/// One scripted `GetWorkflowExecutionHistory` reply: the history up to workflow task #n, plus a
+/// next-page token.
+fn wt_ledger_page_reply(
+    t: TestHistoryBuilder,
+    to_wf_task_num: u64,
+    move token: std.Vec<u8>,
+) -> temporalio.client.ScriptStep {
+    let info = TestHistoryBuilder.history_info(t, to_wf_task_num)
+    let resp = temporal.api.workflowservice.v1.GetWorkflowExecutionHistoryResponse {
+        history: .Some(temporal.api.history.v1.History { events: info.events.clone() }),
+        next_page_token: token,
+    }
+    .Reply { proto: temporal.api.workflowservice.v1.GetWorkflowExecutionHistoryResponse.encode(resp) }
+}
