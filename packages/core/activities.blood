@@ -6,16 +6,15 @@ namespace temporalio.core
 // `new`, `poll`, `complete`, `record_heartbeat`, `initiate_shutdown`, `shutdown`,
 // `RemoteInFlightActInfo::new`) @ 5aee6c9.
 //
-// This is the step-1 skeleton: the poll/complete plumbing is real (a real activity task comes off
-// the wire, its slot permit is held while it is outstanding and returned on completion, and the
-// result goes back through the worker's client), while everything around it is deferred:
+// The poll/complete plumbing is real, and so is the heartbeat path (L0-g): a heartbeat is
+// throttled by `ActivityHeartbeatManager` (first report immediate, later ones aggregated until
+// 80% of `heartbeat_timeout`), the latest lang details ride a failure request even when they
+// were not flushed, and local heartbeat / start-to-close timers are deadlines the next `poll`
+// turns into a timeout cancel. Still deferred:
 //
-// * no eager activities (`eager_activities_tx`), no local activities, no `ActivityHeartbeatManager`
-//   throttling (a heartbeat goes straight to `RecordActivityTaskHeartbeat`),
-// * no cancellation delivery to lang (`PendingActivityCancel` / `ActivityTaskStream`'s cancel
-//   source), no local timeout tasks, no `known_not_found` bookkeeping, no payload-limit
-//   pre-checks, no metrics,
-// * no graceful-shutdown cancellation of outstanding activities (`graceful_shutdown_period`).
+// * eager activities (`eager_activities_tx`), the per-worker activity rate limit, metrics,
+// * payload-limit pre-checks (an oversized heartbeat is not yet turned into `PayloadsTooLarge`),
+// * graceful-shutdown cancellation of outstanding activities (`graceful_shutdown_period`).
 //
 // `complete` mirrors their status mapping: `WillCompleteAsync` sends nothing, `Completed` responds
 // completed, `Failed` responds failed (normalizing an unspecified cause to
@@ -31,8 +30,19 @@ pub struct OutstandingActivity {
     pub workflow_type: str,
     pub workflow_id: str,
     pub workflow_run_id: str,
-    /// The most recent heartbeat details lang reported, sent with a failure.
+    /// The most recent heartbeat details lang reported, sent with a failure. Independent of
+    /// whether the throttle has flushed them (their `last_heartbeat_details`).
     pub last_heartbeat_details: std.Option<temporal.api.common.v1.Payloads> = .None,
+    /// The poll's `heartbeat_timeout`, used to compute the throttle interval. `None` is the
+    /// server's unset/zero bug and uses the default interval.
+    pub heartbeat_timeout: std.Option<google.protobuf.Duration> = .None,
+    /// Local heartbeat / start-to-close deadlines. `None` when both timeouts were unset or zero.
+    pub local_timers: std.Option<ActivityLocalTimers> = .None,
+    /// A cancel (timeout, heartbeat response, not-found) has already been handed to lang.
+    pub issued_cancel: bool = false,
+    /// The server no longer has this attempt (not-found, or a local timeout which their stream
+    /// marks `is_not_found`). Completion must not report it.
+    pub known_not_found: bool = false,
 }
 
 /// `WorkerActivityTasks`' mutable state.
@@ -44,6 +54,16 @@ pub struct ActivityTaskManagerState {
     pub tasks_completed: u64 = 0,
     /// Completions for a token this worker was not tracking (their "we were not tracking it" warning).
     pub unknown_completions: u64 = 0,
+    /// Heartbeat throttle state (their `ActivityHeartbeatManager`).
+    pub heartbeats: ActivityHeartbeatManager = ActivityHeartbeatManager {},
+    /// Cancels waiting for the next `poll` (heartbeat responses and any not yet issued).
+    pub pending_cancels: std.Vec<PendingActivityCancel> = [],
+    /// Their `max_heartbeat_throttle_interval` (60s).
+    pub max_heartbeat_throttle_ns: u64 = 60_000_000_000,
+    /// Their `default_heartbeat_throttle_interval` (30s).
+    pub default_heartbeat_throttle_ns: u64 = 30_000_000_000,
+    /// Their `local_timeout_buffer_for_activities` (5s). Tests override this.
+    pub local_timeout_buffer_ns: u64 = 5_000_000_000,
 }
 
 /// The activity subsystem (their `WorkerActivityTasks`).
@@ -55,7 +75,7 @@ pub shareable service ActivityTaskManager {
         move task_token: temporalio.common.TaskToken,
         move status: coresdk.activity_result.ActivityExecutionResult_Status,
     ) -> () fails { CompleteActivityError };
-    /// Their `record_heartbeat`, without the heartbeat manager's throttling.
+    /// Their `record_heartbeat`: store the latest details, throttle, and report when due.
     fn record_heartbeat(
         move task_token: temporalio.common.TaskToken,
         move details: std.Option<temporal.api.common.v1.Payloads>,
@@ -183,6 +203,13 @@ pub layer ActivityTaskManager.Live(
     defer ActPollStream.close(move stream)
 
     fn poll() -> coresdk.activity_task.ActivityTask fails { PollError } {
+        // Their heartbeat sleep fires on its own. A poll is one of the points we pump deadlines,
+        // so a due throttle flushes before a local timeout is issued.
+        activity_heartbeat_pump(state, client)
+        // Cancels (heartbeat responses, local timeouts) beat a new server poll — their stream
+        // prefers the cancel source.
+        let early = take_due_activity_task(state, std.sys.Clock.now())
+        if early is .Some(task) { return task }
         let got = ActPollStream.next(stream)
         let item = match move got {
             .None => fail .ShutDown,
@@ -207,6 +234,15 @@ pub layer ActivityTaskManager.Live(
             .None => "",
         }
         let resource_id = activity_resource_id(item.resp)
+        let now_ns = std.sys.Clock.now()
+        let buffer_ns: u64 = std.sync.Shared.with_mutex(state, { s => { s.local_timeout_buffer_ns } })
+        let timers = activity_local_timers_arm(
+            item.resp.heartbeat_timeout,
+            item.resp.start_to_close_timeout,
+            buffer_ns,
+            now_ns,
+        )
+        let heartbeat_timeout = item.resp.heartbeat_timeout
         // Their `into_used(ActivitySlotInfo { … })`.
         let permit = OwnedMeteredSemPermit.into_used(
             move item.permit,
@@ -225,6 +261,8 @@ pub layer ActivityTaskManager.Live(
                     workflow_type: workflow_type,
                     workflow_id: workflow_id,
                     workflow_run_id: run_id,
+                    heartbeat_timeout: heartbeat_timeout,
+                    local_timers: timers,
                 },
             )
         } })
@@ -246,9 +284,21 @@ pub layer ActivityTaskManager.Live(
             fail .MalformedActivityCompletion { reason: "activity task was not being tracked" }
         }
         let .Some(info) = outstanding else { return }
+        // Cancellation cannot carry heartbeat details, so flush them first. Failure and success
+        // do not — the failure request carries `last_heartbeat_details` itself.
+        let should_flush = activity_completion_should_flush(status, info.known_not_found)
+        let token_bytes = temporalio.common.TaskToken.bytes(task_token).to_vec()
+        let mgr = take_heartbeats(state)
+        hb_evict(mut mgr, token_bytes, should_flush, client)
+        put_heartbeats(state, move mgr)
         let task_info = TaskInfo { task_token: task_token, resource_id: info.resource_id.clone() }
 
-        let sent: std.Option<WorkerRpcError> = match move status {
+        // A local timeout (and a not-found heartbeat) already told us the server dropped the
+        // attempt. Reporting it would be a spurious failure.
+        let sent: std.Option<WorkerRpcError> = if info.known_not_found {
+            let _ = status
+            .None
+        } else { match move status {
             // Their `aer::Status::WillCompleteAsync(_) => None`.
             .WillCompleteAsync(_) => .None,
             .Completed(success) => {
@@ -297,7 +347,7 @@ pub layer ActivityTaskManager.Live(
                     .Err(e) => .Some(e),
                 }
             },
-        }
+        } }
 
         // Their permit drops when the task leaves the outstanding map.
         UsedMeteredSemPermit.release(move info.permit)
@@ -313,48 +363,42 @@ pub layer ActivityTaskManager.Live(
         move task_token: temporalio.common.TaskToken,
         move details: std.Option<temporal.api.common.v1.Payloads>,
     ) -> () fails { CompleteActivityError } {
-        let key = temporalio.common.format_task_token(temporalio.common.TaskToken.bytes(task_token))
-        let resource_id: str = std.sync.Shared.with_mutex(state, { s => {
-            if s.outstanding.get_view(key) is .Some(info) {
-                info.resource_id.clone()
-            } else {
-                ""
-            }
-        } })
-        // Their heartbeat manager records the latest details for a later failure report.
-        let _ = std.sync.Shared.with_mutex(state, { mut s => {
-            let keys: std.Vec<str> = []
-            for k in s.outstanding.keys_view() { keys.push(k.clone()) }
-            for k in keys {
-                if k == key {
-                    if s.outstanding.remove(k.clone()) is .Some(info) {
-                        s.outstanding.insert(
-                            k.clone(),
-                            OutstandingActivity {
-                                task_token: info.task_token,
-                                permit: info.permit,
-                                resource_id: info.resource_id,
-                                activity_type: info.activity_type,
-                                workflow_type: info.workflow_type,
-                                workflow_id: info.workflow_id,
-                                workflow_run_id: info.workflow_run_id,
-                                last_heartbeat_details: details.clone(),
-                            },
-                        )
-                    }
-                }
-            }
-        } })
-        let out: std.Result<temporal.api.workflowservice.v1.RecordActivityTaskHeartbeatResponse, WorkerRpcError> = try {
-            WorkerClient.record_activity_heartbeat(
-                client,
-                TaskInfo { task_token: task_token, resource_id: resource_id },
-                move details,
-            )?
+        let token_bytes = temporalio.common.TaskToken.bytes(task_token).to_vec()
+        let key = temporalio.common.format_task_token(token_bytes.view_of())
+        // A heartbeat always records Some, even when lang sent an empty vec — their
+        // `last_heartbeat_details = Some(details.clone())`, which a later failure distinguishes
+        // from "never heartbeated".
+        let stored = match details {
+            .Some(payloads) => payloads,
+            .None => temporal.api.common.v1.Payloads {},
         }
-        if out is .Err(e) {
-            fail .MalformedActivityCompletion { reason: e.status.message }
+        let prep = note_heartbeat(state, key.clone(), stored.clone())
+        if prep is .None {
+            fail .MalformedActivityCompletion {
+                reason: "Heartbeat has been sent for activity that either completed or never started on this worker.",
+            }
         }
+        let .Some(noted) = prep else { return }
+        let throttle: u64 = heartbeat_throttle_ns(
+            noted.heartbeat_timeout,
+            noted.default_ns,
+            noted.max_ns,
+        ) catch {
+            ActivityHeartbeatError.InvalidHeartbeatTimeout => fail .MalformedActivityCompletion {
+                reason: "Unable to parse activity heartbeat timeout.",
+            },
+            ActivityHeartbeatError.UnknownActivity => fail .MalformedActivityCompletion {
+                reason: "Heartbeat has been sent for activity that either completed or never started on this worker.",
+            },
+        }
+        let mgr = take_heartbeats(state)
+        hb_record(mut mgr, token_bytes, stored.payloads, throttle, noted.resource_id)
+        hb_pump(mut mgr, client)
+        let resets = hb_take_resets(mut mgr)
+        let cancels = hb_take_cancels(mut mgr)
+        put_heartbeats(state, move mgr)
+        apply_heartbeat_resets(state, resets, std.sys.Clock.now())
+        append_pending_cancels(state, move cancels)
     }
 
     fn initiate_shutdown() -> () {
@@ -366,6 +410,10 @@ pub layer ActivityTaskManager.Live(
         // Their `initiate_shutdown` (inlined: a layer cannot call its own service).
         let _ = std.sync.Shared.with_mutex(state, { mut s => { s.shutdown_initiated = true } })
         SlotDealer.close(.Activity)
+        // In-flight heartbeat RPCs finish; throttled details are not flushed.
+        let mgr = take_heartbeats(state)
+        hb_shutdown(mut mgr, client)
+        put_heartbeats(state, move mgr)
         // Their `shutdown` also drains outstanding tasks; here every permit is returned so the
         // worker's `all_done` wait can finish.
         let drained: std.Vec<OutstandingActivity> = std.sync.Shared.with_mutex(state, { mut s => {
@@ -405,4 +453,224 @@ pub layer ActivityTaskManager.Live(
 /// A fresh activity manager state.
 pub fn new_activity_task_manager_state() -> std.sync.Shared<std.sync.Mutex<ActivityTaskManagerState>> {
     std.sync.Shared.new_mutex(ActivityTaskManagerState {})
+}
+
+/// What `record_heartbeat` needs from the outstanding map (their lock scope).
+struct HeartbeatNote {
+    resource_id: str,
+    heartbeat_timeout: std.Option<google.protobuf.Duration>,
+    default_ns: u64,
+    max_ns: u64,
+}
+
+/// Their `should_flush`: only a cancellation that is not a worker-shutdown failure flushes.
+/// Worker-shutdown cancels are not issued yet, so every `Cancelled` completion flushes.
+fn activity_completion_should_flush(
+    status: coresdk.activity_result.ActivityExecutionResult_Status,
+    known_not_found: bool,
+) -> bool {
+    if known_not_found { return false }
+    if status is .Cancelled(_) { true } else { false }
+}
+
+/// Pump heartbeat throttle deadlines (their spawned sleep). Tests advance `Clock.Test` and call
+/// this where their runtime would have polled the heartbeat task; `poll` calls it too.
+pub fn activity_heartbeat_pump(
+    state: std.sync.Shared<std.sync.Mutex<ActivityTaskManagerState>>,
+    client: WorkerClient,
+) -> () needs { temporalio.client.GrpcCaller, std.sys.Clock, std.sys.Random } {
+    let mgr = take_heartbeats(state)
+    hb_pump(mut mgr, client)
+    let resets = hb_take_resets(mut mgr)
+    let cancels = hb_take_cancels(mut mgr)
+    put_heartbeats(state, move mgr)
+    apply_heartbeat_resets(state, resets, std.sys.Clock.now())
+    append_pending_cancels(state, move cancels)
+}
+
+priv fn take_heartbeats(
+    state: std.sync.Shared<std.sync.Mutex<ActivityTaskManagerState>>,
+) -> ActivityHeartbeatManager {
+    std.sync.Shared.with_mutex(state, { mut s => {
+        let mgr = s.heartbeats
+        s.heartbeats = ActivityHeartbeatManager {}
+        mgr
+    } })
+}
+
+priv fn put_heartbeats(
+    state: std.sync.Shared<std.sync.Mutex<ActivityTaskManagerState>>,
+    move mgr: ActivityHeartbeatManager,
+) -> () {
+    let _ = std.sync.Shared.with_mutex(state, { mut s => { s.heartbeats = mgr } })
+}
+
+/// Store the latest lang details and return the throttle inputs. `None` when the token is unknown.
+priv fn note_heartbeat(
+    state: std.sync.Shared<std.sync.Mutex<ActivityTaskManagerState>>,
+    move key: str,
+    move details: temporal.api.common.v1.Payloads,
+) -> std.Option<HeartbeatNote> {
+    std.sync.Shared.with_mutex(state, { mut s => {
+        let removed = s.outstanding.remove(key.clone())
+        if removed is .None { return .None }
+        let .Some(info) = removed else { return .None }
+        let timeout = info.heartbeat_timeout.clone()
+        let note = HeartbeatNote {
+            resource_id: info.resource_id.clone(),
+            heartbeat_timeout: timeout,
+            default_ns: s.default_heartbeat_throttle_ns,
+            max_ns: s.max_heartbeat_throttle_ns,
+        }
+        info.last_heartbeat_details = .Some(details)
+        s.outstanding.insert(key, info)
+        .Some(note)
+    } })
+}
+
+priv fn apply_heartbeat_resets(
+    state: std.sync.Shared<std.sync.Mutex<ActivityTaskManagerState>>,
+    move keys: std.Vec<str>,
+    now_ns: u64,
+) -> () {
+    let _ = std.sync.Shared.with_mutex(state, { mut s => {
+        let i: u64 = 0
+        while i < keys.len() {
+            let removed = s.outstanding.remove(keys[i].clone())
+            if removed is .Some(info) {
+                if info.local_timers is .Some(copied) {
+                    let timers = copied
+                    activity_local_timers_reset(mut timers, now_ns)
+                    info.local_timers = .Some(timers)
+                }
+                s.outstanding.insert(keys[i].clone(), info)
+            }
+            i += 1
+        }
+    } })
+}
+
+priv fn append_pending_cancels(
+    state: std.sync.Shared<std.sync.Mutex<ActivityTaskManagerState>>,
+    move cancels: std.Vec<PendingActivityCancel>,
+) -> () {
+    let _ = std.sync.Shared.with_mutex(state, { mut s => {
+        let i: u64 = 0
+        while i < cancels.len() {
+            s.pending_cancels.push(cancels[i].clone())
+            i += 1
+        }
+    } })
+}
+
+/// The next cancel lang should see, if a heartbeat response or a local timer is already due.
+/// Their stream yields cancels before it polls the server.
+priv fn take_due_activity_task(
+    state: std.sync.Shared<std.sync.Mutex<ActivityTaskManagerState>>,
+    now_ns: u64,
+) -> std.Option<coresdk.activity_task.ActivityTask> {
+    std.sync.Shared.with_mutex(state, { mut s => {
+        let from_queue = take_queued_cancel(mut s)
+        if from_queue is .Some(task) { return .Some(task) }
+        take_local_timeout(mut s, now_ns)
+    } })
+}
+
+priv fn take_queued_cancel(
+    mut s: ActivityTaskManagerState,
+) -> std.Option<coresdk.activity_task.ActivityTask> {
+    if s.pending_cancels.len() == 0 { return .None }
+    let rest: std.Vec<PendingActivityCancel> = []
+    let first: std.Option<PendingActivityCancel> = .None
+    let i: u64 = 0
+    while i < s.pending_cancels.len() {
+        if i == 0 {
+            first = .Some(s.pending_cancels[i].clone())
+        } else {
+            rest.push(s.pending_cancels[i].clone())
+        }
+        i += 1
+    }
+    s.pending_cancels = rest
+    if first is .None { return .None }
+    let .Some(cancel) = first else { return .None }
+    let key = temporalio.common.format_task_token(cancel.task_token.view_of())
+    let removed = s.outstanding.remove(key.clone())
+    if removed is .None { return .None }
+    let .Some(info) = removed else { return .None }
+    if info.issued_cancel {
+        s.outstanding.insert(key, info)
+        return .None
+    }
+    info.issued_cancel = true
+    if cancel.reason is .NotFound || cancel.details.is_not_found {
+        info.known_not_found = true
+    }
+    let task = cancel_activity_task(info, cancel.reason, cancel.details)
+    s.outstanding.insert(key, info)
+    .Some(task)
+}
+
+priv fn take_local_timeout(
+    mut s: ActivityTaskManagerState,
+    now_ns: u64,
+) -> std.Option<coresdk.activity_task.ActivityTask> {
+    let keys: std.Vec<str> = []
+    for k in s.outstanding.keys_view() { keys.push(k.clone()) }
+    let i: u64 = 0
+    while i < keys.len() {
+        let key = keys[i].clone()
+        let removed = s.outstanding.remove(key.clone())
+        if removed is .None {
+            i += 1
+            continue
+        }
+        // `let .Some` owns the value. An `is` binding is a copy, and writing its fields does not
+        // stick — completion would then report a timeout the server already dropped, and the
+        // scripted retry would sleep forever on Clock.Test.
+        let .Some(info) = removed else {
+            i += 1
+            continue
+        }
+        let due: bool = if info.issued_cancel {
+            false
+        } else if info.local_timers is .Some(timers) {
+            activity_local_timers_due(timers, now_ns) is .Some(_)
+        } else {
+            false
+        }
+        if due {
+            info.issued_cancel = true
+            // Their local-timeout cancel sets `is_not_found`, which marks the attempt
+            // known-not-found so completion does not report it.
+            info.known_not_found = true
+            let task = cancel_activity_task(
+                info,
+                .TimedOut,
+                coresdk.activity_task.ActivityCancellationDetails {
+                    is_not_found: true,
+                    is_timed_out: true,
+                },
+            )
+            s.outstanding.insert(key, info)
+            return .Some(task)
+        }
+        s.outstanding.insert(key, info)
+        i += 1
+    }
+    .None
+}
+
+priv fn cancel_activity_task(
+    info: OutstandingActivity,
+    reason: coresdk.activity_task.ActivityCancelReason,
+    move details: coresdk.activity_task.ActivityCancellationDetails,
+) -> coresdk.activity_task.ActivityTask {
+    coresdk.activity_task.ActivityTask {
+        task_token: temporalio.common.TaskToken.bytes(info.task_token).to_vec(),
+        variant: .Some(.Cancel(coresdk.activity_task.Cancel {
+            reason: reason,
+            details: .Some(details),
+        })),
+    }
 }
