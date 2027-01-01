@@ -2524,10 +2524,10 @@ file touched — the lane adds test files only.
 
 ## M6 Lane 5b — more of the client crate's unit tests (2027-01-01, `packages/client`, branch `feat/m6-lane5b`)
 
-Follow-on to Lane 5. Shipped: **24 more client-crate unit tests** ported by name. Oracle:
+Follow-on to Lane 5. Shipped: **25 more client-crate unit tests** ported by name. Oracle:
 temporalio/sdk-rust `crates/client/src` @ `5aee6c9`, the `#[cfg(test)] mod tests` blocks of
 `grpc.rs`, `lib.rs`, `retry.rs`, `workflow_handle.rs` and `async_activity_handle.rs`.
-`blood check` clean, `blood lint` 130 (baseline, 0 new), **599 offline** workspace tests pass
+`blood check` clean, `blood lint` 130 (baseline, 0 new), **600 offline** workspace tests pass
 (was 575 on `origin/main` @ `eb9eafa`, which merged Lane 4). No production file touched — the
 lane adds test files only.
 
@@ -2535,7 +2535,7 @@ lane adds test files only.
 |---|---|---|
 | `packages/client/client_rpc_surface_tests.blood` (new) | `crates/client/src/grpc.rs` (`mod tests`) + `crates/client/src/async_activity_handle.rs` | 8 |
 | `packages/client/client_retry_tests.blood` (+2) | `crates/client/src/retry.rs` | 2 |
-| `packages/client/client_lib_tests.blood` (+7) | `crates/client/src/lib.rs` + `crates/client/src/grpc.rs` | 7 |
+| `packages/client/client_lib_tests.blood` (+8) | `crates/client/src/lib.rs` + `crates/client/src/grpc.rs` | 8 |
 | `packages/client/client_grpc_tests.blood` (+4) | `crates/client/src/grpc.rs` | 4 |
 | `packages/client/client_workflow_handle_tests.blood` (+3) | `crates/client/src/workflow_handle.rs` | 3 |
 
@@ -2592,7 +2592,7 @@ lane adds test files only.
   carries no namespace, the way upstream's `namespaced_request!` does. The lane's test pins the
   CURRENT behaviour and names the gap.
 
-### Parity — the 24 ported tests (their name → ours)
+### Parity — the 25 ported tests (their name → ours)
 
 | # | their test (module) | ours | status |
 |---|---|---|---|
@@ -2620,6 +2620,7 @@ lane adds test files only.
 | 22 | `namespaced_request!` (grpc.rs) | `client_grpc_tests.blood::the request's namespace replaces_a_per_call_namespace_header` | matched (upstream `insert`s the header, so the request's namespace wins) |
 | 23 | `namespaced_request!` (grpc.rs) | `client_grpc_tests.blood::a per_call_namespace_header_survives_on_a_non_namespaced_rpc` | different (this port writes the empty namespace instead of leaving the per-call header alone — see the divergence) |
 | 24 | the `proxier!` tags (grpc.rs) | `client_grpc_tests.blood::every_ported_rpc_takes_the_deadline_its_tag_selects` | matched (the whole ported set takes the ordinary deadline except the tagged RPCs) |
+| 25 | `count_aggregation_group_gets_typed_value` (lib.rs), multi-value leg | `client_lib_tests.blood::count_aggregation_group_gets_typed_value_with_several_group_values` | different (the typed accessor is deferred; the raw group values at each index are asserted) |
 
 ### Deferred (blocked) — Lane 5b
 
