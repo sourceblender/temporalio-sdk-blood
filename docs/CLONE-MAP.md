@@ -2580,3 +2580,16 @@ file touched — the lane adds test files only.
   `PollSourceConfig.new(task_queue)` and dropped the rate. `activity_poll_config` is that copy;
   `Worker.run_for` uses it. `max_tq_acts_set_passed_to_poll_properly` is **matched** (rate 9.28
   on the decoded poll request).
+
+## Gap fixes — unset activity success payload is rejected (2027-01-01, `feat/gap-fixes`)
+
+- 2027-01-01 — **A successful completion with an unset result is not sent.** Their
+  `validate_activity_completion` rejects `Completed { result: None }` as
+  `MalformedActivityCompletion` ("Activity completions must contain a `result` payload (which may
+  be empty)") before any RPC. The port forwarded `None` as an empty `Payloads`.
+  `reject_unset_activity_result` runs at the start of `ActivityTaskManager.complete`, before the
+  outstanding-map removal, so a rejection keeps the slot. `cant_complete_activity_with_unset_result_payload`
+  is **matched**. Their check also covers local activities (it sits on `Worker::complete_activity_task`
+  before the local/remote split); this port's local-activity completions still accept an unset
+  result, because the stamp tests complete local activities with `Success {}` and that path does
+  not send a result RPC.

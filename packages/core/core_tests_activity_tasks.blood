@@ -918,3 +918,55 @@ test "max_tq_acts_set_passed_to_poll_properly" {
         }
     }
 }
+
+test "cant_complete_activity_with_unset_result_payload" {
+    // Their `cant_complete_activity_with_unset_result_payload`: a success whose `result` is unset
+    // is `MalformedActivityCompletion` and no completion RPC is sent. An empty payload would be
+    // fine; `None` is not.
+    provide { std.tasks.PoolTasks, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let counters = std.sync.Shared.new_mutex(dealer_counters(2u64, 2u64))
+        defer std.sync.Shared.release_mutex(move counters)
+        let manual = std.sync.Shared.new_mutex(ManualPoller {
+            steps: [
+                .Ok { resp: .Activity(act_response([1u8], "act1", .None, .None)) },
+                .Dead {},
+            ],
+        })
+        defer std.sync.Shared.release_mutex(move manual)
+        let activities = new_activity_task_manager_state()
+        defer std.sync.Shared.release_mutex(move activities)
+        let stream = new_activity_task_poller()
+        let client = hb_client()
+        let script = std.sync.Shared.new_mutex(temporalio.client.Script.empty())
+        defer std.sync.Shared.release_mutex(move script)
+        provide {
+            Shutdown.Source(new_shutdown_state(), new_shutdown_wake()),
+            SlotDealer.Fixed(counters.share()),
+            PollerCountObserver.None,
+            ActivityTaskPollSource.Manual(manual.share()),
+            ActivityTaskPollBuffer.Permitted,
+            ActivityTaskManager.Live(activities.share(), stream, client),
+            temporalio.client.GrpcCaller.Scripted(script.share()),
+        } {
+            let task = ActivityTaskManager.poll()?
+            let out: std.Result<(), CompleteActivityError> = try {
+                ActivityTaskManager.complete(
+                    at_token(task),
+                    .Completed(coresdk.activity_result.Success { result: .None }),
+                )?
+            }
+            if out is .Err(e) {
+                if e is .MalformedActivityCompletion { reason } {
+                    assert reason.contains("result")
+                } else {
+                    assert false
+                }
+            } else {
+                assert false
+            }
+            // Rejected before the map removal, so the slot and the tracking entry stay.
+            assert ActivityTaskManager.outstanding_tasks() == 1u64
+        }
+        assert std.sync.Shared.with_mutex(script, { s => { temporalio.client.Script.requests(s).len() } }) == 0u64
+    }
+}

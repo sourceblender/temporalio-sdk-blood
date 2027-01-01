@@ -107,6 +107,26 @@ pub shareable service ActivityTaskManager {
     fn unused_permits() -> u64;
 }
 
+/// Their `validate_activity_completion`: a successful completion must carry a result payload.
+///
+/// The payload may be empty. `None` is rejected as `MalformedActivityCompletion` before any RPC.
+/// Their check lives in `Worker::complete_activity_task` and also covers local activities; this
+/// port's remote path is the one that was forwarding the unset payload.
+pub fn reject_unset_activity_result(
+    status: coresdk.activity_result.ActivityExecutionResult_Status,
+) -> () fails { CompleteActivityError } {
+    match status {
+        .Completed(success) => {
+            if success.result is .None {
+                fail .MalformedActivityCompletion {
+                    reason: "Activity completions must contain a `result` payload (which may be empty)",
+                }
+            }
+        },
+        _ => (),
+    }
+}
+
 /// The `resource_id` a task's RPCs carry (their `RemoteInFlightActInfo::new`).
 pub fn activity_resource_id(resp: temporal.api.workflowservice.v1.PollActivityTaskQueueResponse) -> str {
     let workflow_id: str = match resp.workflow_execution {
@@ -296,6 +316,10 @@ pub layer ActivityTaskManager.Live(
         move task_token: temporalio.common.TaskToken,
         move status: coresdk.activity_result.ActivityExecutionResult_Status,
     ) -> () fails { CompleteActivityError } {
+        // Their `validate_activity_completion`, before the outstanding-map removal and before any
+        // RPC. An empty payload is allowed; an unset one is not. Checked here so a rejection does
+        // not drop the slot or the tracking entry.
+        reject_unset_activity_result(status)?
         let key = temporalio.common.format_task_token(temporalio.common.TaskToken.bytes(task_token))
         let outstanding: std.Option<OutstandingActivity> =
             std.sync.Shared.with_mutex(state, { mut s => { s.outstanding.remove(key) } })
