@@ -1,0 +1,174 @@
+namespace temporalio.core
+
+// The modify-workflow-properties state machine: created alongside a `ModifyWorkflowProperties`
+// command (lang's memo upsert), issued to the server with that command, and terminal once the
+// server records `WorkflowPropertiesModified` in history.
+//
+// Ported from temporalio/sdk-rust
+// `crates/sdk-core/src/worker/workflow/machines/modify_workflow_properties_state_machine.rs` @
+// 5aee6c9 — the `fsm!` block (3 states / 2 events / 2 transitions), empty `SharedState`,
+// `modify_workflow_properties`, both `TryFrom` conversions and `WFMachinesAdapter::adapt_response`.
+// Their file has no `mod test`; the coverage row is `transition_coverage.rs`'s
+// `ModifyWorkflowPropertiesMachine`, and the command assertion is
+// `integ_tests/workflow_tests/modify_wf_properties.rs::workflow_modify_props`.
+//
+// Divergences (docs/CLONE-MAP.md, 2027-01-01):
+//
+// * **The `fsm!` block is hand-rolled** (core-evaluation §5): a
+//   `ModifyWorkflowPropertiesState`/`ModifyWorkflowPropertiesEvent` enum, one
+//   `match (state, event)` in `modify_workflow_properties_on_event`, and the
+//   `MODIFY_WORKFLOW_PROPERTIES_TRANSITIONS` const table.
+// * **Their command enum is empty** (the machine emits its only command during construction and
+//   `adapt_response` returns `Err(Nondeterminism("ModifyWorkflowProperties does not use state
+//   machine commands"))` — unreachable), so `ModifyWorkflowPropertiesTransition` carries no
+//   `commands` field and `*_handle_event` / `*_handle_command` return empty response lists.
+// * **Their `SharedState {}` is empty** — kept as an empty struct for template symmetry.
+// * **`upserted_memo` is copied through.** Their `From<ModifyWorkflowProperties>` does
+//   `s.upserted_memo.map(Into::into)`; both sides are `temporal.api.common.v1.Memo` here, so the
+//   conversion is the memo itself.
+
+/// Their `ModifyWorkflowPropertiesMachine` states. `Created` is the instantiation state;
+/// `CommandIssued` means the command reached the higher-level machinery; `Done` is terminal.
+@derive(Copy)
+pub enum ModifyWorkflowPropertiesState {
+    Created,
+    CommandIssued,
+    Done,
+}
+
+/// Their `ModifyWorkflowPropertiesMachine` events. `CommandScheduled` comes from the machine's own
+/// `CommandType::ModifyWorkflowProperties` (looping back the command packaged with
+/// `NewMachineWithCommand`); `CommandRecorded` from the `WorkflowPropertiesModified` history event.
+@derive(Copy)
+pub enum ModifyWorkflowPropertiesEvent {
+    CommandScheduled,
+    CommandRecorded,
+}
+
+/// The transition a modify-workflow-properties event produces (their `TransitionResult`). Their
+/// command enum is empty (see the file header), so there is no `commands` field.
+@derive(Copy)
+pub struct ModifyWorkflowPropertiesTransition {
+    pub next: ModifyWorkflowPropertiesState,
+}
+
+/// Their `ModifyWorkflowPropertiesMachine`'s `SharedState {}` — empty.
+@derive(Copy)
+pub struct ModifyWorkflowPropertiesSharedState {}
+
+/// Their `ModifyWorkflowPropertiesMachine` — state + shared state. `Copy`: both halves are.
+@derive(Copy)
+pub struct ModifyWorkflowPropertiesMachine {
+    pub state: ModifyWorkflowPropertiesState,
+    pub shared: ModifyWorkflowPropertiesSharedState,
+}
+
+/// Their `ModifyWorkflowPropertiesMachine`'s name (the visualizer / coverage key).
+pub fn modify_workflow_properties_machine_name() -> str {
+    "ModifyWorkflowPropertiesMachine"
+}
+
+pub fn modify_workflow_properties_state_name(s: view ModifyWorkflowPropertiesState) -> str {
+    match s {
+        .Created => "Created",
+        .CommandIssued => "CommandIssued",
+        .Done => "Done",
+    }
+}
+
+pub fn modify_workflow_properties_event_name(ev: view ModifyWorkflowPropertiesEvent) -> str {
+    match ev {
+        .CommandScheduled => "CommandScheduled",
+        .CommandRecorded => "CommandRecorded",
+    }
+}
+
+/// Their `is_final_state` — only `Done` has no outgoing transitions.
+pub fn modify_workflow_properties_machine_is_final_state(m: view ModifyWorkflowPropertiesMachine) -> bool {
+    m.state is .Done
+}
+
+/// The single `match (state, event)` — their generated `on_event` plus the `From` state conversions.
+pub fn modify_workflow_properties_on_event(
+    mut m: ModifyWorkflowPropertiesMachine,
+    ev: ModifyWorkflowPropertiesEvent,
+) -> std.Result<ModifyWorkflowPropertiesTransition, WFMachinesError> {
+    match (m.state, ev) {
+        // Created --(CommandScheduled)--> CommandIssued
+        (.Created, .CommandScheduled) => {
+            .Ok(ModifyWorkflowPropertiesTransition { next: .CommandIssued })
+        },
+        // CommandIssued --(CommandRecorded)--> Done
+        (.CommandIssued, .CommandRecorded) => {
+            .Ok(ModifyWorkflowPropertiesTransition { next: .Done })
+        },
+        _ => .Err(nondeterminism("ModifyWorkflowPropertiesMachine does not handle this event")),
+    }
+}
+
+/// Their `TryFrom<HistEventData> for ModifyWorkflowPropertiesMachineEvents` — a
+/// `WorkflowPropertiesModified` history event is the `CommandRecorded` event.
+pub fn modify_workflow_properties_event_from_history(
+    ev: HistEventData,
+) -> std.Result<ModifyWorkflowPropertiesEvent, WFMachinesError> {
+    match ev.event.attributes {
+        .Some(.WorkflowPropertiesModifiedEventAttributes(_)) => {
+            .Ok(.CommandRecorded)
+        },
+        _ => .Err(nondeterminism("ModifyWorkflowPropertiesMachine does not handle this event")),
+    }
+}
+
+/// Their `TryFrom<CommandType> for ModifyWorkflowPropertiesMachineEvents`.
+pub fn modify_workflow_properties_event_from_command(
+    ct: temporal.api.enums.v1.CommandType,
+) -> std.Result<ModifyWorkflowPropertiesEvent, WFMachinesError> {
+    match ct {
+        .ModifyWorkflowProperties => .Ok(.CommandScheduled),
+        _ => .Err(nondeterminism("ModifyWorkflowPropertiesMachine does not handle this command type")),
+    }
+}
+
+/// Their `TemporalStateMachine::handle_event` for the modify-workflow-properties machine. No
+/// transition produces a command, so the response list is always empty (their `adapt_response`
+/// returns `Err(Nondeterminism("ModifyWorkflowProperties does not use state machine commands"))`
+/// — unreachable).
+pub fn modify_workflow_properties_machine_handle_event(
+    mut m: ModifyWorkflowPropertiesMachine,
+    event_dat: HistEventData,
+) -> std.Result<std.Vec<MachineResponse>, WFMachinesError> {
+    let ev = modify_workflow_properties_event_from_history(event_dat)?
+    let tr = modify_workflow_properties_on_event(mut m, ev)?
+    m.state = tr.next
+    .Ok([])
+}
+
+/// Their `TemporalStateMachine::handle_command` for the modify-workflow-properties machine.
+pub fn modify_workflow_properties_machine_handle_command(
+    mut m: ModifyWorkflowPropertiesMachine,
+    command_type: temporal.api.enums.v1.CommandType,
+) -> std.Result<std.Vec<MachineResponse>, WFMachinesError> {
+    let ev = modify_workflow_properties_event_from_command(command_type)?
+    let tr = modify_workflow_properties_on_event(mut m, ev)?
+    m.state = tr.next
+    .Ok([])
+}
+
+/// Their `modify_workflow_properties(lang_cmd)` — the machine in `Created` packed with the
+/// `ModifyWorkflowProperties` command (the upserted memo copied straight through).
+pub fn modify_workflow_properties(
+    move lang_cmd: coresdk.workflow_commands.ModifyWorkflowProperties,
+) -> NewMachineWithCommand {
+    let sm = ModifyWorkflowPropertiesMachine {
+        state: .Created,
+        shared: ModifyWorkflowPropertiesSharedState {},
+    }
+    NewMachineWithCommand {
+        command: .ModifyWorkflowPropertiesCommandAttributes(
+            temporal.api.command.v1.ModifyWorkflowPropertiesCommandAttributes {
+                upserted_memo: lang_cmd.upserted_memo,
+            },
+        ),
+        machine: .ModifyWorkflowProperties { machine: sm },
+    }
+}

@@ -13,16 +13,16 @@ and depend on the workspace packages.
 
 ## Status
 
-Verified 2027-01-01 on `main` (`9ad41b7`), Blood 0.0.28:
+Verified 2027-01-01 on `main` (`8d05f05` + this machine), Blood 0.0.28:
 
 | | count | how |
 |---|---|---|
-| Offline tests | **971 passed**, 45 skipped, 0 failed (1016 declared) | `blood test` |
-| Live tests | **1011 passed**, 5 skipped, 0 failed | `TEMPORAL_LIVE=1 blood test` (needs `temporal server start-dev`) |
+| Offline tests | **991 passed**, 46 skipped, 0 failed (1037 declared) | `blood test` |
+| Live tests | **1032 passed**, 5 skipped, 0 failed | `TEMPORAL_LIVE=1 blood test` (needs `temporal server start-dev`) |
 | WorkflowService RPCs | **28** of 123 | `git grep -h -o 'rpc: "[A-Za-z0-9]\+"' -- 'packages/client/*.blood' ':!*_tests.blood' \| sort -u`; proto `rpc ` lines in `service.proto` |
-| State machines | **14** `pub const *_TRANSITIONS` tables · **168** coverage rows | `rg -c 'pub const [A-Z_]+_TRANSITIONS' packages/core/machines.blood` · `rg -c 'covered_transition\(' packages/core/machines.blood` |
+| State machines | **15** `pub const *_TRANSITIONS` tables · **170** coverage rows | `rg -c 'pub const [A-Z_]+_TRANSITIONS' packages/core/machines.blood` · `rg -c 'covered_transition\(' packages/core/machines.blood` |
 
-The 45 offline skips are live-gated; the 5 live skips are the sdk-rust
+The 46 offline skips are live-gated; the 5 live skips are the sdk-rust
 `hello-world-worker` interop legs (they need `TEMPORAL_RUST_WORKER=1`). The parity
 roll-up is [docs/COUNTS.md](docs/COUNTS.md).
 
@@ -33,7 +33,7 @@ roll-up is [docs/COUNTS.md](docs/COUNTS.md).
 | [`packages/protos`](packages/protos) | Vendored Temporal schemas and checked-in `bproto` output |
 | [`packages/common`](packages/common) | Shared types: payloads, retry policy, task tokens, failure decode |
 | [`packages/client`](packages/client) | gRPC client, workflow handles, the 28 ported RPCs |
-| [`packages/core`](packages/core) | Worker engine: pollers, the 14 task machines, replay |
+| [`packages/core`](packages/core) | Worker engine: pollers, the 15 task machines, replay |
 | [`packages/workflow`](packages/workflow) | Workflow determinism and the workflow-task runner |
 | [`packages/sdk`](packages/sdk) | User-facing SDK layer (worker, lang executor, replayer) |
 | [`packages/streams`](packages/streams) | Experimental Temporal Streams protocol (deferred) |
