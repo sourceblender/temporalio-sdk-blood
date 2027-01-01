@@ -5221,3 +5221,36 @@ client. Checked before adding one: `worker_tests.blood` already ports the leg, a
 `GetWorkflowExecutionHistory` with two `.Reply` steps (page token `[2]`, then the last
 page). `Script.next` walks those steps by call count and only repeats the last step once
 they are exhausted. No new seam.
+
+## Nexus scope — the sizing report (2027-01-01, branch `feat/nexus-scope`, docs-only)
+
+**Nexus is deferred; this entry points at the numbers.** The port surface, the already-present
+substrate, the effort decomposition, and the phasing recommendation live in
+**[docs/NEXUS-SCOPE.md](NEXUS-SCOPE.md)**. Summary: one live machine (not two), 11 RPCs, 2 activation
+jobs, 2 commands, 54 nexus-named tests; 4,027 LOC of Nexus protos and all 11 typed gRPC stubs are
+**already generated** in `packages/protos/gen`, so the core slice is ~4–5 bounded lanes / ~2,650–4,200
+LOC, while the typed SDK half (`nexus-rpc`'s proc-macro ecosystem) is ~4,000–7,000 LOC behind an
+`experimental` feature upstream.
+
+Facts this entry corrects in the map above:
+
+- **2027-01-01 — `docs/CLONE-MAP.md:4146` overstates the landed state.** It says the core side is
+  "LANDED: L0-j event groups, **the nexus machines**, Lane 6". There is **no Nexus machine** in
+  `packages/core/` (`ls packages/core/ | rg -i nexus` is empty); `docs/CLONE-MAP.md:3326` gets it
+  right ("deferred (no Nexus machine; Lane 6 / L0-f)"). The event-groups half is landed; the
+  nexus-machine half is not. See docs/NEXUS-SCOPE.md §3d.
+- **2027-01-01 — the "two machines" is one.** `cancel_nexus_op_state_machine.rs` (119 LOC) is
+  commented out at `crates/sdk-core/src/worker/workflow/machines/mod.rs:5-7` and would not compile
+  (no `trait Cancellable` exists in the workspace). The cancel path lives inside
+  `NexusOperationMachine` (`Cancel` event, `Started::on_issue_cancel`).
+- **2027-01-01 — there is no Nexus endpoint registry API to port.** The endpoint is a plain
+  string (`crates/client/src/nexus.rs:274`); the only bindings are raw `OperatorService`
+  (`crates/client/src/grpc.rs:1939-1943`) and `CloudService` (`:1986-1990`) gRPC stubs.
+- **2027-01-01 — a non-Nexus feature is blocked on the Nexus poller.**
+  `worker_command_cancel_activity` (`docs/CLONE-MAP.md:4754`) delivers **server-initiated activity
+  cancellation** over the nexus task queue (`crates/sdk-core/src/worker/heartbeat.rs:310-326`).
+  That is why the worker-command lane belongs in the core slice, not the deferred half.
+- **2027-01-01 — the "17 harvest legs + 9 context legs" framing does not verify.** "Harvest" is our
+  term for the deferred-ledger harvest (`docs/CLONE-MAP.md:4934`), not an upstream Nexus file. The
+  context-side file `crates/workflow/src/nexus/tests.rs` has 9 tests; the workspace has 54
+  nexus-named test functions.
