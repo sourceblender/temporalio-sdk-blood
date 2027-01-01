@@ -59,6 +59,10 @@ follow theirs; see AGENTS.md.
 
 ## Divergence log
 
+- 2027-01-01 — **`a_cached_run` was not narrowed.** Their `failed_completion` answers a
+  legacy query on `Nondeterminism` / `Fatal`; the test's zero query RPCs are a different
+  path (heartbeat, then a history the cache cannot apply, then a non-query NDE). The
+  missing seam is a poll stream extended after `force_create_new_workflow_task`.
 - 2027-01-01 — **No local-activity `payloads_too_large` sibling.** Checked `complete_local_act`
   (`crates/sdk-core/src/worker/mod.rs`) and `local_activities.rs`: a local completion is a
   resolution, not a `RespondActivityTask*` RPC. Size rejection of the marker rides the WFT
@@ -5015,7 +5019,7 @@ was missing when the ledger was written.
 | `core_tests/activity_tasks.rs::graceful_shutdown` | `graceful_shutdown_period` is on `WorkerConfig` but the outstanding activities are NOT cancelled on shutdown (`activities.blood` lists it) |
 | `core_tests/activity_tasks.rs::retryable_net_error_exhaustion_is_nonfatal` | the port's retryable `Internal` on an activity completion is retried by the CLIENT's retry layer; the leg needs the exhaustion (no retries left) to be non-fatal |
 | `core_tests/activity_tasks.rs::no_eager_activities_requested_when_worker_options_disable_it`, `activity_tasks_from_completion_are_delivered` | ✓ **LANDED (PR #70, `d15798b`)** — `packages/core/eager_activities_tests.blood` (the eager-activity delivery + the client worker registry) |
-| `core_tests/queries.rs::query_replay_with_continue_as_new_doesnt_reply_empty_command`, `legacy_query_combined_with_timer_fire_repro`, `a_cached_run_takes_the_next_task_after_a_legacy_query_fails_to_catch_up` | **sub-blockers dissolved** (`feat/gap-fixes-5`, checked, not re-ported). ContinueAsNew + same-completion cancel resolution exist (`workflow_machines.blood` terminal arm, `activity_machine.blood` `cancelled_before_sent`). `put_queries_in_act` already refuses a legacy query on a non-empty activation. The heartbeat is pull-fired (`wf_fire_due_la_heartbeats`) before the same poll takes a task — no `Notify`/`join`. Residual for `a_cached_run`: `complete_failed_activation` may answer a legacy query (`report_wft_failure`'s LegacyQuery arm) where the test expects zero query RPCs |
+| `core_tests/queries.rs::query_replay_with_continue_as_new_doesnt_reply_empty_command`, `legacy_query_combined_with_timer_fire_repro`, `a_cached_run_takes_the_next_task_after_a_legacy_query_fails_to_catch_up` | **residual re-checked, not narrowed** (`feat/gap-fixes-6`). `complete_failed_activation` still matches their `failed_completion`: a legacy query auto-fail is `RetryableLegacyQuery` (no RPC) only for `Unspecified` / `PaginationOrHistoryFetch`; `Fatal` (Query expired, `workflows.blood`) and `Nondeterminism` still answer via `report_wft_failure`'s `LegacyQuery` arm. Narrowing that arm would diverge from their code. The test's zero query RPCs are the catch-up path that never reports: heartbeat `force_create`, then a query whose history the cache cannot apply, then WFT 3 fails as `NonDeterministicError`. Missing capability: a poll stream the test extends after that heartbeat (their unbounded channel + `Notify`). Pre-scripted batches and `pump_query_alongside` cannot wait on the heartbeat before injecting the un-applicable history |
 | `core_tests/nexus_operations.rs` (4 legs) + `core_tests/workers.rs`'s 13 Nexus legs | the Nexus machinery (not ported) |
 | `core_tests/workers.rs::test_task_type_combinations_unified` | the four task types' combinations (Nexus + local activities) |
 | `core_tests/workflow_tasks.rs::both_normal_and_sticky_pollers_poll_concurrently` | ✓ **different** (`feat/gap-fixes-5`) — both queues polled with two slots outstanding. Not their ratio balancer; one task per queue |
