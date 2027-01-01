@@ -1,0 +1,954 @@
+namespace temporalio.client
+
+// Schedule definitions, descriptions and updates.
+//
+// Ported from temporalio/sdk-rust `crates/client/src/schedules.rs` @ 5aee6c9.
+//
+// Reductions (docs/CLONE-MAP.md): workflow input is a `RawValue` rather than
+// `Arc<dyn SerializableScheduleInput>`; `ScheduleOverlapPolicy` is a value enum whose `to_proto`
+// returns the generated enum rather than an `i32`; search attributes are a thin emptiness wrapper
+// because their `SearchAttributes` type is still deferred; there is no Nexus schedule action —
+// the proto oneof and their enum both have only `StartWorkflow`.
+
+/// The note `pause` sends when the caller passes `.None` (their `"Paused via Rust SDK"`).
+pub const SCHEDULE_PAUSE_NOTE: str = "Paused via Rust SDK"
+
+/// The note `unpause` sends when the caller passes `.None` (their `"Unpaused via Rust SDK"`).
+pub const SCHEDULE_UNPAUSE_NOTE: str = "Unpaused via Rust SDK"
+
+/// Controls what happens when a scheduled workflow would overlap with a running one
+/// (their `ScheduleOverlapPolicy`).
+@derive(std.Eq, std.Show, Copy)
+pub enum ScheduleOverlapPolicy {
+    /// Use the server default (currently Skip).
+    Unspecified,
+    /// Don't start a new workflow if one is already running.
+    Skip,
+    /// Buffer one workflow start, to run after the current one completes.
+    BufferOne,
+    /// Buffer all workflow starts, to run sequentially.
+    BufferAll,
+    /// Cancel the running workflow and start a new one.
+    CancelOther,
+    /// Terminate the running workflow and start a new one.
+    TerminateOther,
+    /// Start any number of concurrent workflows.
+    AllowAll,
+}
+
+/// Their `ScheduleOverlapPolicy::default` (`Unspecified`).
+pub fn ScheduleOverlapPolicy.default() -> ScheduleOverlapPolicy {
+    .Unspecified
+}
+
+/// Their `ScheduleOverlapPolicy::to_proto`. The generated field is the enum, not an `i32`.
+pub fn ScheduleOverlapPolicy.to_proto(p: ScheduleOverlapPolicy) -> temporal.api.enums.v1.ScheduleOverlapPolicy {
+    match p {
+        .Unspecified => .Unspecified,
+        .Skip => .Skip,
+        .BufferOne => .BufferOne,
+        .BufferAll => .BufferAll,
+        .CancelOther => .CancelOther,
+        .TerminateOther => .TerminateOther,
+        .AllowAll => .AllowAll,
+    }
+}
+
+/// The action a schedule should perform on each trigger (their `ScheduleAction`).
+///
+/// Their `start_workflow` stores the input unencoded behind a trait object. This port stores a
+/// `RawValue` and encodes it when the schedule is created or the action is replaced.
+pub enum ScheduleAction {
+    /// Start a workflow execution.
+    StartWorkflow {
+        /// The workflow type name.
+        workflow_type: str,
+        /// The task queue to run the workflow on.
+        task_queue: str,
+        /// The workflow ID prefix. The server may append a timestamp.
+        workflow_id: str,
+        /// Workflow input to pass on each execution. `.None` means no input.
+        input: std.Option<temporalio.common.RawValue>,
+    },
+}
+
+/// Create a start-workflow action (their `ScheduleAction::start_workflow`).
+///
+/// Their first argument is a `HasWorkflowDefinition`. This port takes `UntypedWorkflow`, the same
+/// reduction `Client.start_workflow` uses.
+pub fn ScheduleAction.start_workflow(
+    workflow: UntypedWorkflow,
+    move input: temporalio.common.RawValue,
+    move task_queue: str,
+    move workflow_id: str,
+) -> ScheduleAction {
+    .StartWorkflow {
+        workflow_type: workflow.name.clone(),
+        task_queue: task_queue,
+        workflow_id: workflow_id,
+        input: .Some(input),
+    }
+}
+
+/// Encode the action (their `ScheduleAction::into_proto`).
+///
+/// A retained action is not passed through here: `send_update` only encodes `pending_action`, so
+/// a described action's payloads, header and memo go back untouched.
+pub fn ScheduleAction.into_proto(
+    move action: ScheduleAction,
+    dc: temporalio.common.DataConverter,
+) -> temporal.api.schedule.v1.ScheduleAction fails { temporalio.common.PayloadConversionError } {
+    match move action {
+        .StartWorkflow { workflow_type, task_queue, workflow_id, input } => {
+            let encoded: std.Option<temporal.api.common.v1.Payloads> = match input {
+                .None => .None,
+                .Some(raw) => {
+                    let payloads = dc.codec.try_encode(temporalio.common.RawValue.to_payloads(move raw))?
+                    temporalio.common.into_payloads(payloads)
+                },
+            }
+            temporal.api.schedule.v1.ScheduleAction {
+                action: .Some(.StartWorkflow(temporal.api.workflow.v1.NewWorkflowExecutionInfo {
+                    workflow_id: workflow_id,
+                    workflow_type: .Some(temporal.api.common.v1.WorkflowType { name: workflow_type }),
+                    task_queue: .Some(temporal.api.taskqueue.v1.TaskQueue {
+                        name: task_queue,
+                        kind: .Unspecified,
+                        normal_name: "",
+                    }),
+                    input: encoded,
+                })),
+            }
+        },
+    }
+}
+
+/// Defines when a schedule should trigger (their `ScheduleSpec`).
+///
+/// `set_spec` replaces the entire spec. Fields not set here use their proto defaults on the server.
+pub struct ScheduleSpec {
+    /// Interval-based triggers (e.g., every 1 hour).
+    pub intervals: std.Vec<ScheduleIntervalSpec> = [],
+    /// Calendar-based triggers using range strings.
+    pub calendars: std.Vec<ScheduleCalendarSpec> = [],
+    /// Calendar-based exclusions. Matching times are skipped.
+    pub exclude_calendars: std.Vec<ScheduleCalendarSpec> = [],
+    /// Cron expression triggers (e.g., `"0 12 * * MON-FRI"`).
+    pub cron_strings: std.Vec<str> = [],
+    /// IANA timezone name (e.g., `"US/Eastern"`). Empty uses UTC.
+    pub timezone_name: str = "",
+    /// Earliest time the schedule is active.
+    pub start_time: std.Option<std.time.Timestamp> = .None,
+    /// Latest time the schedule is active.
+    pub end_time: std.Option<std.time.Timestamp> = .None,
+    /// Random jitter applied to each action time.
+    pub jitter: std.Option<std.time.Duration> = .None,
+}
+
+/// Their `ScheduleSpec::default`.
+pub fn ScheduleSpec.default() -> ScheduleSpec {
+    ScheduleSpec {}
+}
+
+/// Create a spec that triggers on a single interval (their `ScheduleSpec::from_interval`).
+pub fn ScheduleSpec.from_interval(every: std.time.Duration) -> ScheduleSpec {
+    ScheduleSpec { intervals: [ScheduleIntervalSpec.from_duration(every)] }
+}
+
+/// Create a spec that triggers on a single calendar schedule (their `ScheduleSpec::from_calendar`).
+pub fn ScheduleSpec.from_calendar(move calendar: ScheduleCalendarSpec) -> ScheduleSpec {
+    ScheduleSpec { calendars: [calendar] }
+}
+
+/// Their `ScheduleSpec::into_proto`.
+pub fn ScheduleSpec.into_proto(move spec: ScheduleSpec) -> temporal.api.schedule.v1.ScheduleSpec {
+    let intervals: std.Vec<temporal.api.schedule.v1.IntervalSpec> = []
+    for item in spec.intervals {
+        intervals.push(ScheduleIntervalSpec.into_proto(item))
+    }
+    let calendars: std.Vec<temporal.api.schedule.v1.CalendarSpec> = []
+    for item in spec.calendars {
+        calendars.push(ScheduleCalendarSpec.into_proto(item))
+    }
+    let excluded: std.Vec<temporal.api.schedule.v1.CalendarSpec> = []
+    for item in spec.exclude_calendars {
+        excluded.push(ScheduleCalendarSpec.into_proto(item))
+    }
+    temporal.api.schedule.v1.ScheduleSpec {
+        interval: intervals,
+        calendar: calendars,
+        exclude_calendar: excluded,
+        cron_string: spec.cron_strings,
+        timezone_name: spec.timezone_name,
+        start_time: timestamp_opt(spec.start_time),
+        end_time: timestamp_opt(spec.end_time),
+        jitter: duration_opt(spec.jitter),
+    }
+}
+
+/// An interval-based schedule trigger (their `ScheduleIntervalSpec`).
+@derive(Copy)
+pub struct ScheduleIntervalSpec {
+    /// How often the action should repeat.
+    pub every: std.time.Duration,
+    /// Fixed offset added to each interval.
+    pub offset: std.Option<std.time.Duration>,
+}
+
+/// Create an interval with an optional offset (their `ScheduleIntervalSpec::new`).
+pub fn ScheduleIntervalSpec.new(every: std.time.Duration, offset: std.Option<std.time.Duration>) -> ScheduleIntervalSpec {
+    ScheduleIntervalSpec { every: every, offset: offset }
+}
+
+/// Their `From<Duration> for ScheduleIntervalSpec`.
+pub fn ScheduleIntervalSpec.from_duration(every: std.time.Duration) -> ScheduleIntervalSpec {
+    ScheduleIntervalSpec { every: every, offset: .None }
+}
+
+/// Their `From<ScheduleIntervalSpec> for IntervalSpec`.
+///
+/// Their `try_into().unwrap_or_default()` / `.ok()` become `duration_to_proto_duration`, which
+/// clamps an unrepresentable span instead of yielding a zero duration. Ordinary intervals fit.
+pub fn ScheduleIntervalSpec.into_proto(s: ScheduleIntervalSpec) -> temporal.api.schedule.v1.IntervalSpec {
+    temporal.api.schedule.v1.IntervalSpec {
+        interval: .Some(temporalio.common.duration_to_proto_duration(s.every)),
+        phase: duration_opt(s.offset),
+    }
+}
+
+/// A calendar-based schedule trigger using range strings (their `ScheduleCalendarSpec`).
+///
+/// Empty strings use server defaults (typically `"*"` for most fields, `"0"` for seconds/minutes).
+pub struct ScheduleCalendarSpec {
+    /// Second within the minute. Default: `"0"`.
+    pub second: str = "",
+    /// Minute within the hour. Default: `"0"`.
+    pub minute: str = "",
+    /// Hour of the day. Default: `"0"`.
+    pub hour: str = "",
+    /// Day of the month. Default: `"*"`.
+    pub day_of_month: str = "",
+    /// Month of the year. Default: `"*"`.
+    pub month: str = "",
+    /// Day of the week. Default: `"*"`.
+    pub day_of_week: str = "",
+    /// Year. Default: `"*"`.
+    pub year: str = "",
+    /// Free-form comment.
+    pub comment: str = "",
+}
+
+/// Their `From<ScheduleCalendarSpec> for CalendarSpec`.
+pub fn ScheduleCalendarSpec.into_proto(s: ScheduleCalendarSpec) -> temporal.api.schedule.v1.CalendarSpec {
+    temporal.api.schedule.v1.CalendarSpec {
+        second: s.second.clone(),
+        minute: s.minute.clone(),
+        hour: s.hour.clone(),
+        day_of_month: s.day_of_month.clone(),
+        month: s.month.clone(),
+        day_of_week: s.day_of_week.clone(),
+        year: s.year.clone(),
+        comment: s.comment.clone(),
+    }
+}
+
+/// Options for creating a schedule (their `CreateScheduleOptions`).
+pub struct CreateScheduleOptions {
+    /// The action the schedule should perform on each trigger.
+    pub action: ScheduleAction,
+    /// Defines when the schedule should trigger.
+    pub spec: ScheduleSpec,
+    /// Whether to trigger the schedule immediately upon creation.
+    pub trigger_immediately: bool = false,
+    /// Overlap policy for the schedule. The initial trigger, when `trigger_immediately` is set,
+    /// uses `AllowAll` — that is what their `create_schedule` writes, not this field.
+    pub overlap_policy: ScheduleOverlapPolicy = .Unspecified,
+    /// Whether the schedule starts in a paused state.
+    pub paused: bool = false,
+    /// A note to attach to the schedule state (e.g., reason for pausing).
+    pub note: str = "",
+    /// Controls for the create RPC.
+    pub rpc_options: RpcOptions,
+}
+
+/// Build create options with their builder defaults.
+pub fn CreateScheduleOptions.new(move action: ScheduleAction, move spec: ScheduleSpec) -> CreateScheduleOptions {
+    CreateScheduleOptions {
+        action: action,
+        spec: spec,
+        rpc_options: RpcOptions.default(),
+    }
+}
+
+/// Options for listing schedules (their `ListSchedulesOptions`).
+pub struct ListSchedulesOptions {
+    /// Maximum number of results per page (server-side hint).
+    pub maximum_page_size: i32 = 0,
+    /// Query filter string.
+    pub query: str = "",
+    /// Controls for each list page RPC.
+    pub rpc_options: RpcOptions,
+}
+
+/// Their `ListSchedulesOptions::default`.
+pub fn ListSchedulesOptions.default() -> ListSchedulesOptions {
+    ListSchedulesOptions { rpc_options: RpcOptions.default() }
+}
+
+/// Options for deleting a schedule (their `DeleteScheduleOptions`).
+pub struct DeleteScheduleOptions {
+    /// Controls for the delete RPC.
+    pub rpc_options: RpcOptions,
+}
+
+/// Their `DeleteScheduleOptions::default`.
+pub fn DeleteScheduleOptions.default() -> DeleteScheduleOptions {
+    DeleteScheduleOptions { rpc_options: RpcOptions.default() }
+}
+
+/// Options for pausing a schedule (their `PauseScheduleOptions`).
+pub struct PauseScheduleOptions {
+    /// Controls for the pause RPC.
+    pub rpc_options: RpcOptions,
+}
+
+/// Their `PauseScheduleOptions::default`.
+pub fn PauseScheduleOptions.default() -> PauseScheduleOptions {
+    PauseScheduleOptions { rpc_options: RpcOptions.default() }
+}
+
+/// Options for unpausing a schedule (their `UnpauseScheduleOptions`).
+pub struct UnpauseScheduleOptions {
+    /// Controls for the unpause RPC.
+    pub rpc_options: RpcOptions,
+}
+
+/// Their `UnpauseScheduleOptions::default`.
+pub fn UnpauseScheduleOptions.default() -> UnpauseScheduleOptions {
+    UnpauseScheduleOptions { rpc_options: RpcOptions.default() }
+}
+
+/// Options for triggering a schedule (their `TriggerScheduleOptions`).
+pub struct TriggerScheduleOptions {
+    /// Controls for the trigger RPC.
+    pub rpc_options: RpcOptions,
+}
+
+/// Their `TriggerScheduleOptions::default`.
+pub fn TriggerScheduleOptions.default() -> TriggerScheduleOptions {
+    TriggerScheduleOptions { rpc_options: RpcOptions.default() }
+}
+
+/// Options for backfilling a schedule (their `BackfillScheduleOptions`).
+pub struct BackfillScheduleOptions {
+    /// Controls for the backfill RPC.
+    pub rpc_options: RpcOptions,
+}
+
+/// Their `BackfillScheduleOptions::default`.
+pub fn BackfillScheduleOptions.default() -> BackfillScheduleOptions {
+    BackfillScheduleOptions { rpc_options: RpcOptions.default() }
+}
+
+/// A backfill request for a schedule, specifying a time range of missed runs
+/// (their `ScheduleBackfill`).
+@derive(Copy)
+pub struct ScheduleBackfill {
+    /// Start of the time range to backfill.
+    pub start_time: std.time.Timestamp,
+    /// End of the time range to backfill.
+    pub end_time: std.time.Timestamp,
+    /// How overlapping runs are handled during backfill.
+    pub overlap_policy: ScheduleOverlapPolicy = .Unspecified,
+}
+
+/// Their `ScheduleBackfill::new(start, end)` builder start.
+pub fn ScheduleBackfill.new(start_time: std.time.Timestamp, end_time: std.time.Timestamp) -> ScheduleBackfill {
+    ScheduleBackfill { start_time: start_time, end_time: end_time }
+}
+
+/// Their builder `.overlap_policy(...)`.
+pub fn ScheduleBackfill.with_overlap_policy(move b: ScheduleBackfill, policy: ScheduleOverlapPolicy) -> ScheduleBackfill {
+    b.overlap_policy = policy
+    b
+}
+
+/// A recent action taken by a schedule (their `ScheduleRecentAction`).
+@derive(std.Eq, std.Show)
+pub struct ScheduleRecentAction {
+    /// When this action was scheduled to occur (including jitter).
+    pub schedule_time: std.Option<std.time.Timestamp>,
+    /// When this action actually occurred.
+    pub actual_time: std.Option<std.time.Timestamp>,
+    /// Workflow ID of the started workflow.
+    pub workflow_id: str,
+    /// Run ID of the started workflow.
+    pub run_id: str,
+}
+
+/// Their `From<&ScheduleActionResult> for ScheduleRecentAction`.
+///
+/// Their impl `expect`s a start-workflow result and panics. Blood fails with that same message
+/// instead of trapping (docs/CLONE-MAP.md).
+pub fn ScheduleRecentAction.from_proto(
+    a: temporal.api.schedule.v1.ScheduleActionResult,
+) -> ScheduleRecentAction fails { ScheduleError } {
+    let workflow = match a.start_workflow_result {
+        .Some(w) => w,
+        .None => fail .MalformedDescription {
+            schedule_id: "",
+            reason: "unsupported schedule action: start_workflow_result should be present",
+        },
+    }
+    let schedule_time: std.Option<std.time.Timestamp> = match a.schedule_time {
+        .Some(ts) => temporalio.common.proto_ts_to_system_time(ts),
+        .None => .None,
+    }
+    let actual_time: std.Option<std.time.Timestamp> = match a.actual_time {
+        .Some(ts) => temporalio.common.proto_ts_to_system_time(ts),
+        .None => .None,
+    }
+    ScheduleRecentAction {
+        schedule_time: schedule_time,
+        actual_time: actual_time,
+        workflow_id: workflow.workflow_id.clone(),
+        run_id: workflow.run_id.clone(),
+    }
+}
+
+/// A currently-running workflow started by a schedule (their `ScheduleRunningAction`).
+@derive(std.Eq, std.Show)
+pub struct ScheduleRunningAction {
+    /// Workflow ID of the running workflow.
+    pub workflow_id: str,
+    /// Run ID of the running workflow.
+    pub run_id: str,
+}
+
+/// The action configured on a described schedule (their `ScheduleDescriptionAction`).
+pub enum ScheduleDescriptionAction {
+    /// Start a workflow execution.
+    StartWorkflow(ScheduleDescriptionStartWorkflowAction),
+}
+
+/// Start-workflow action details returned by a schedule description
+/// (their `ScheduleDescriptionStartWorkflowAction`).
+pub struct ScheduleDescriptionStartWorkflowAction {
+    workflow_type: str,
+    task_queue: str,
+    workflow_id: str,
+    input: std.Option<temporal.api.common.v1.Payloads>,
+    data_converter: temporalio.common.DataConverter,
+}
+
+/// Their `ScheduleDescriptionStartWorkflowAction::from_proto`.
+pub fn ScheduleDescriptionStartWorkflowAction.from_proto(
+    move info: temporal.api.workflow.v1.NewWorkflowExecutionInfo,
+    data_converter: temporalio.common.DataConverter,
+) -> ScheduleDescriptionStartWorkflowAction {
+    let workflow_type: str = match info.workflow_type {
+        .Some(t) => t.name.clone(),
+        .None => "",
+    }
+    let task_queue: str = match info.task_queue {
+        .Some(t) => t.name.clone(),
+        .None => "",
+    }
+    ScheduleDescriptionStartWorkflowAction {
+        workflow_type: workflow_type,
+        task_queue: task_queue,
+        workflow_id: info.workflow_id.clone(),
+        input: info.input,
+        data_converter: data_converter,
+    }
+}
+
+/// The workflow type name (their `workflow_type`).
+pub fn ScheduleDescriptionStartWorkflowAction.workflow_type(a: ScheduleDescriptionStartWorkflowAction) -> str {
+    a.workflow_type.clone()
+}
+
+/// The task queue to run the workflow on (their `task_queue`).
+pub fn ScheduleDescriptionStartWorkflowAction.task_queue(a: ScheduleDescriptionStartWorkflowAction) -> str {
+    a.task_queue.clone()
+}
+
+/// The workflow ID configured on the schedule action (their `workflow_id`).
+pub fn ScheduleDescriptionStartWorkflowAction.workflow_id(a: ScheduleDescriptionStartWorkflowAction) -> str {
+    a.workflow_id.clone()
+}
+
+/// Returns the workflow arguments deserialized as `T`, if present (their `args`).
+///
+/// Multi-argument tuples (`MultiArgs2`) are deferred with the converter trait. A single JSON
+/// value round-trips. A failing codec (`PayloadCodec.fail_encode`) stands in for their
+/// `FailingCodec` on this decode path, because `PayloadCodec.decode` cannot fail.
+pub fn ScheduleDescriptionStartWorkflowAction.args<T: std.Json>(
+    a: ScheduleDescriptionStartWorkflowAction,
+) -> std.Option<T> fails { temporalio.common.PayloadConversionError } {
+    match a.input {
+        .None => .None,
+        .Some(input) => {
+            if a.data_converter.codec.fail_encode {
+                fail .EncodingError { message: temporalio.common.CODEC_ENCODE_ERROR }
+            }
+            .Some(a.data_converter.from_payloads<T>(input.payloads.clone())?)
+        },
+    }
+}
+
+/// Returns the raw workflow argument payloads, if present (their `raw_args`).
+///
+/// Theirs borrows the description. This copies the payload list; generated payloads have a
+/// `.clone()` the rest of the client already uses.
+pub fn ScheduleDescriptionStartWorkflowAction.raw_args(
+    a: ScheduleDescriptionStartWorkflowAction,
+) -> std.Option<std.Vec<temporal.api.common.v1.Payload>> {
+    match a.input {
+        .None => .None,
+        .Some(input) => .Some(input.payloads.clone()),
+    }
+}
+
+/// Search attributes on a schedule.
+///
+/// Their `SearchAttributes` wrapper (typed updates, indexable-key rules) is deferred. This view
+/// exists so `search_attributes().is_empty()` has the same answer: missing or an empty map.
+pub struct ScheduleSearchAttributes {
+    /// The raw proto, if the server sent one.
+    pub raw: std.Option<temporal.api.common.v1.SearchAttributes>,
+}
+
+/// Build the view from a describe or list proto.
+pub fn ScheduleSearchAttributes.from_proto(
+    move raw: std.Option<temporal.api.common.v1.SearchAttributes>,
+) -> ScheduleSearchAttributes {
+    ScheduleSearchAttributes { raw: raw }
+}
+
+/// Their `SearchAttributes::is_empty` for a missing or empty indexed-field map.
+pub fn ScheduleSearchAttributes.is_empty(s: ScheduleSearchAttributes) -> bool {
+    match s.raw {
+        .None => true,
+        .Some(attrs) => attrs.indexed_fields.len() == 0,
+    }
+}
+
+/// Description of a schedule returned by `describe` (their `ScheduleDescription`).
+pub struct ScheduleDescription {
+    raw: temporal.api.workflowservice.v1.DescribeScheduleResponse,
+    data_converter: temporalio.common.DataConverter,
+}
+
+/// Their `ScheduleDescription::new`. Rejects a response that cannot be described.
+pub fn ScheduleDescription.new(
+    move raw: temporal.api.workflowservice.v1.DescribeScheduleResponse,
+    move data_converter: temporalio.common.DataConverter,
+    move schedule_id: str,
+) -> ScheduleDescription fails { ScheduleError } {
+    if raw.schedule is .None {
+        fail .MalformedDescription { schedule_id: schedule_id.clone(), reason: "missing schedule" }
+    }
+    if raw.schedule is .Some(schedule) {
+        if schedule.action is .None {
+            fail .MalformedDescription { schedule_id: schedule_id.clone(), reason: "missing schedule action" }
+        }
+        if schedule.action is .Some(action) {
+            if action.action is .None {
+                fail .MalformedDescription {
+                    schedule_id: schedule_id.clone(),
+                    reason: "missing schedule action variant",
+                }
+            }
+        }
+    }
+    ScheduleDescription { raw: raw, data_converter: data_converter }
+}
+
+/// Token used for optimistic concurrency on updates (their `conflict_token`).
+pub fn ScheduleDescription.conflict_token(d: ScheduleDescription) -> std.Vec<u8> {
+    d.raw.conflict_token.clone()
+}
+
+/// The action configured on this schedule (their `action`).
+///
+/// `new` already rejected a missing variant, so the `.None` arm is unreachable in practice.
+pub fn ScheduleDescription.action(d: ScheduleDescription) -> ScheduleDescriptionAction {
+    let schedule = d.raw.schedule.clone() ?? temporal.api.schedule.v1.Schedule {}
+    let action = schedule.action.clone() ?? temporal.api.schedule.v1.ScheduleAction {}
+    match action.action {
+        .Some(.StartWorkflow(info)) => .StartWorkflow(
+            ScheduleDescriptionStartWorkflowAction.from_proto(move info, d.data_converter),
+        ),
+        .None => .StartWorkflow(
+            ScheduleDescriptionStartWorkflowAction.from_proto(
+                temporal.api.workflow.v1.NewWorkflowExecutionInfo {},
+                d.data_converter,
+            ),
+        ),
+    }
+}
+
+/// Whether the schedule is paused (their `paused`).
+pub fn ScheduleDescription.paused(d: ScheduleDescription) -> bool {
+    match d.raw.schedule {
+        .Some(schedule) => match schedule.state {
+            .Some(state) => state.paused,
+            .None => false,
+        },
+        .None => false,
+    }
+}
+
+/// Note on the schedule state. `.None` if no note is set or the note is empty (their `note`).
+pub fn ScheduleDescription.note(d: ScheduleDescription) -> std.Option<str> {
+    let notes: str = match d.raw.schedule {
+        .Some(schedule) => match schedule.state {
+            .Some(state) => state.notes.clone(),
+            .None => "",
+        },
+        .None => "",
+    }
+    if notes.len() == 0 { .None } else { .Some(notes) }
+}
+
+/// Total number of actions taken by this schedule (their `action_count`).
+pub fn ScheduleDescription.action_count(d: ScheduleDescription) -> i64 {
+    match d.raw.info {
+        .Some(info) => info.action_count,
+        .None => 0,
+    }
+}
+
+/// Number of times a scheduled action was skipped due to missing the catchup window
+/// (their `missed_catchup_window`).
+pub fn ScheduleDescription.missed_catchup_window(d: ScheduleDescription) -> i64 {
+    match d.raw.info {
+        .Some(info) => info.missed_catchup_window,
+        .None => 0,
+    }
+}
+
+/// Number of skipped actions due to overlap (their `overlap_skipped`).
+pub fn ScheduleDescription.overlap_skipped(d: ScheduleDescription) -> i64 {
+    match d.raw.info {
+        .Some(info) => info.overlap_skipped,
+        .None => 0,
+    }
+}
+
+/// Most recent action results, up to 10 (their `recent_actions`).
+pub fn ScheduleDescription.recent_actions(d: ScheduleDescription) -> std.Vec<ScheduleRecentAction> fails { ScheduleError } {
+    let out: std.Vec<ScheduleRecentAction> = []
+    match d.raw.info {
+        .None => out,
+        .Some(info) => {
+            for item in info.recent_actions {
+                out.push(ScheduleRecentAction.from_proto(item)?)
+            }
+            out
+        },
+    }
+}
+
+/// Currently-running workflows started by this schedule (their `running_actions`).
+pub fn ScheduleDescription.running_actions(d: ScheduleDescription) -> std.Vec<ScheduleRunningAction> {
+    let out: std.Vec<ScheduleRunningAction> = []
+    match d.raw.info {
+        .None => out,
+        .Some(info) => {
+            for item in info.running_workflows {
+                out.push(ScheduleRunningAction {
+                    workflow_id: item.workflow_id.clone(),
+                    run_id: item.run_id.clone(),
+                })
+            }
+            out
+        },
+    }
+}
+
+/// Next scheduled action times (their `future_action_times`).
+pub fn ScheduleDescription.future_action_times(d: ScheduleDescription) -> std.Vec<std.time.Timestamp> {
+    let out: std.Vec<std.time.Timestamp> = []
+    match d.raw.info {
+        .None => out,
+        .Some(info) => {
+            for ts in info.future_action_times {
+                if temporalio.common.proto_ts_to_system_time(ts) is .Some(t) {
+                    out.push(t)
+                }
+            }
+            out
+        },
+    }
+}
+
+/// When the schedule was created (their `create_time`).
+pub fn ScheduleDescription.create_time(d: ScheduleDescription) -> std.Option<std.time.Timestamp> {
+    match d.raw.info {
+        .Some(info) => match info.create_time {
+            .Some(ts) => temporalio.common.proto_ts_to_system_time(ts),
+            .None => .None,
+        },
+        .None => .None,
+    }
+}
+
+/// When the schedule was last updated (their `update_time`).
+pub fn ScheduleDescription.update_time(d: ScheduleDescription) -> std.Option<std.time.Timestamp> {
+    match d.raw.info {
+        .Some(info) => match info.update_time {
+            .Some(ts) => temporalio.common.proto_ts_to_system_time(ts),
+            .None => .None,
+        },
+        .None => .None,
+    }
+}
+
+/// Memo attached to the schedule, decoded with the client's data converter (their `memo`).
+pub fn ScheduleDescription.memo(d: ScheduleDescription) -> temporalio.common.Memo {
+    temporalio.common.Memo.from_raw(d.raw.memo.clone(), d.data_converter)
+}
+
+/// Search attributes on the schedule (their `search_attributes`).
+pub fn ScheduleDescription.search_attributes(d: ScheduleDescription) -> ScheduleSearchAttributes {
+    ScheduleSearchAttributes.from_proto(d.raw.search_attributes.clone())
+}
+
+/// Access the raw proto (their `raw`).
+pub fn ScheduleDescription.raw(d: ScheduleDescription) -> temporal.api.workflowservice.v1.DescribeScheduleResponse {
+    d.raw.clone()
+}
+
+/// Consume the wrapper and return the raw proto (their `into_raw`).
+pub fn ScheduleDescription.into_raw(move d: ScheduleDescription) -> temporal.api.workflowservice.v1.DescribeScheduleResponse {
+    d.raw
+}
+
+/// Convert this description into a `ScheduleUpdate` (their `into_update`).
+pub fn ScheduleDescription.into_update(move d: ScheduleDescription) -> ScheduleUpdate {
+    let schedule = d.raw.schedule.clone() ?? temporal.api.schedule.v1.Schedule {}
+    ScheduleUpdate { schedule: schedule, pending_action: .None }
+}
+
+/// An update to apply to a schedule definition (their `ScheduleUpdate`).
+///
+/// Obtain from `ScheduleDescription.into_update`, modify with the setters, then pass to
+/// `ScheduleHandle.update` or `send_update`. A replacement action stays in `pending_action` until
+/// send, so a retained action is not encoded again.
+pub struct ScheduleUpdate {
+    schedule: temporal.api.schedule.v1.Schedule,
+    pending_action: std.Option<ScheduleAction>,
+}
+
+/// Replace the schedule spec (their `set_spec`). Returns the update so setters chain.
+pub fn ScheduleUpdate.set_spec(move u: ScheduleUpdate, move spec: ScheduleSpec) -> ScheduleUpdate {
+    u.schedule.spec = .Some(ScheduleSpec.into_proto(move spec))
+    u
+}
+
+/// Replace the schedule action (their `set_action`). Encoded when the update is sent, not here.
+pub fn ScheduleUpdate.set_action(move u: ScheduleUpdate, move action: ScheduleAction) -> ScheduleUpdate {
+    u.pending_action = .Some(action)
+    u
+}
+
+/// Set whether the schedule is paused (their `set_paused`).
+pub fn ScheduleUpdate.set_paused(move u: ScheduleUpdate, paused: bool) -> ScheduleUpdate {
+    let state = u.schedule.state.clone() ?? temporal.api.schedule.v1.ScheduleState {}
+    state.paused = paused
+    u.schedule.state = .Some(state)
+    u
+}
+
+/// Set the note on the schedule state (their `set_note`).
+pub fn ScheduleUpdate.set_note(move u: ScheduleUpdate, move note: str) -> ScheduleUpdate {
+    let state = u.schedule.state.clone() ?? temporal.api.schedule.v1.ScheduleState {}
+    state.notes = note
+    u.schedule.state = .Some(state)
+    u
+}
+
+/// Set the overlap policy (their `set_overlap_policy`).
+pub fn ScheduleUpdate.set_overlap_policy(move u: ScheduleUpdate, policy: ScheduleOverlapPolicy) -> ScheduleUpdate {
+    let policies = u.schedule.policies.clone() ?? temporal.api.schedule.v1.SchedulePolicies {}
+    policies.overlap_policy = ScheduleOverlapPolicy.to_proto(policy)
+    u.schedule.policies = .Some(policies)
+    u
+}
+
+/// Set the catchup window (their `set_catchup_window`).
+pub fn ScheduleUpdate.set_catchup_window(move u: ScheduleUpdate, window: std.time.Duration) -> ScheduleUpdate {
+    let policies = u.schedule.policies.clone() ?? temporal.api.schedule.v1.SchedulePolicies {}
+    policies.catchup_window = .Some(temporalio.common.duration_to_proto_duration(window))
+    u.schedule.policies = .Some(policies)
+    u
+}
+
+/// Set whether to pause the schedule when a workflow run fails or times out (their
+/// `set_pause_on_failure`).
+pub fn ScheduleUpdate.set_pause_on_failure(move u: ScheduleUpdate, pause_on_failure: bool) -> ScheduleUpdate {
+    let policies = u.schedule.policies.clone() ?? temporal.api.schedule.v1.SchedulePolicies {}
+    policies.pause_on_failure = pause_on_failure
+    u.schedule.policies = .Some(policies)
+    u
+}
+
+/// This policy was never implemented by the server and has no effect (their
+/// `set_keep_original_workflow_id`, deprecated upstream).
+pub fn ScheduleUpdate.set_keep_original_workflow_id(move u: ScheduleUpdate, keep: bool) -> ScheduleUpdate {
+    let policies = u.schedule.policies.clone() ?? temporal.api.schedule.v1.SchedulePolicies {}
+    policies.keep_original_workflow_id = keep
+    u.schedule.policies = .Some(policies)
+    u
+}
+
+/// Limit the schedule to a fixed number of remaining actions (their `set_remaining_actions`).
+/// `.None` removes the limit.
+pub fn ScheduleUpdate.set_remaining_actions(move u: ScheduleUpdate, count: std.Option<i64>) -> ScheduleUpdate {
+    let state = u.schedule.state.clone() ?? temporal.api.schedule.v1.ScheduleState {}
+    match count {
+        .Some(n) => {
+            state.limited_actions = true
+            state.remaining_actions = n
+        },
+        .None => {
+            state.limited_actions = false
+            state.remaining_actions = 0
+        },
+    }
+    u.schedule.state = .Some(state)
+    u
+}
+
+/// Access the raw schedule proto (their `raw`). The pending replacement action is not applied.
+pub fn ScheduleUpdate.raw(u: ScheduleUpdate) -> temporal.api.schedule.v1.Schedule {
+    u.schedule.clone()
+}
+
+/// Consume and return the raw schedule proto (their `into_raw`).
+pub fn ScheduleUpdate.into_raw(move u: ScheduleUpdate) -> temporal.api.schedule.v1.Schedule {
+    u.schedule
+}
+
+/// Whether a replacement action is waiting to be encoded on send.
+pub fn ScheduleUpdate.has_pending_action(u: ScheduleUpdate) -> bool {
+    u.pending_action is .Some(_)
+}
+
+/// Summary of a schedule returned in list operations (their `ScheduleSummary`).
+pub struct ScheduleSummary {
+    raw: temporal.api.schedule.v1.ScheduleListEntry,
+    data_converter: temporalio.common.DataConverter,
+}
+
+/// Their `ScheduleSummary::new`.
+pub fn ScheduleSummary.new(
+    move raw: temporal.api.schedule.v1.ScheduleListEntry,
+    move data_converter: temporalio.common.DataConverter,
+) -> ScheduleSummary {
+    ScheduleSummary { raw: raw, data_converter: data_converter }
+}
+
+/// Their `From<ScheduleListEntry> for ScheduleSummary` (default converter).
+pub fn ScheduleSummary.from_entry(move raw: temporal.api.schedule.v1.ScheduleListEntry) -> ScheduleSummary {
+    ScheduleSummary.new(move raw, temporalio.common.DataConverter.default())
+}
+
+/// The schedule ID (their `schedule_id`).
+pub fn ScheduleSummary.schedule_id(s: ScheduleSummary) -> str {
+    s.raw.schedule_id.clone()
+}
+
+/// The workflow type name for start-workflow actions (their `workflow_type`).
+pub fn ScheduleSummary.workflow_type(s: ScheduleSummary) -> std.Option<str> {
+    match s.raw.info {
+        .Some(info) => match info.workflow_type {
+            .Some(wt) => .Some(wt.name.clone()),
+            .None => .None,
+        },
+        .None => .None,
+    }
+}
+
+/// Note on the schedule state. `.None` if no note is set or the note is empty (their `note`).
+pub fn ScheduleSummary.note(s: ScheduleSummary) -> std.Option<str> {
+    let notes: str = match s.raw.info {
+        .Some(info) => info.notes.clone(),
+        .None => "",
+    }
+    if notes.len() == 0 { .None } else { .Some(notes) }
+}
+
+/// Whether the schedule is paused (their `paused`).
+pub fn ScheduleSummary.paused(s: ScheduleSummary) -> bool {
+    match s.raw.info {
+        .Some(info) => info.paused,
+        .None => false,
+    }
+}
+
+/// Most recent action results (their `recent_actions`).
+pub fn ScheduleSummary.recent_actions(s: ScheduleSummary) -> std.Vec<ScheduleRecentAction> fails { ScheduleError } {
+    let out: std.Vec<ScheduleRecentAction> = []
+    match s.raw.info {
+        .None => out,
+        .Some(info) => {
+            for item in info.recent_actions {
+                out.push(ScheduleRecentAction.from_proto(item)?)
+            }
+            out
+        },
+    }
+}
+
+/// Next scheduled action times (their `future_action_times`).
+pub fn ScheduleSummary.future_action_times(s: ScheduleSummary) -> std.Vec<std.time.Timestamp> {
+    let out: std.Vec<std.time.Timestamp> = []
+    match s.raw.info {
+        .None => out,
+        .Some(info) => {
+            for ts in info.future_action_times {
+                if temporalio.common.proto_ts_to_system_time(ts) is .Some(t) {
+                    out.push(t)
+                }
+            }
+            out
+        },
+    }
+}
+
+/// Memo attached to the schedule (their `memo`).
+pub fn ScheduleSummary.memo(s: ScheduleSummary) -> temporalio.common.Memo {
+    temporalio.common.Memo.from_raw(s.raw.memo.clone(), s.data_converter)
+}
+
+/// Search attributes on the schedule (their `search_attributes`).
+pub fn ScheduleSummary.search_attributes(s: ScheduleSummary) -> ScheduleSearchAttributes {
+    ScheduleSearchAttributes.from_proto(s.raw.search_attributes.clone())
+}
+
+/// Access the raw proto (their `raw`).
+pub fn ScheduleSummary.raw(s: ScheduleSummary) -> temporal.api.schedule.v1.ScheduleListEntry {
+    s.raw.clone()
+}
+
+/// Consume the wrapper and return the raw proto (their `into_raw`).
+pub fn ScheduleSummary.into_raw(move s: ScheduleSummary) -> temporal.api.schedule.v1.ScheduleListEntry {
+    s.raw
+}
+
+priv fn timestamp_opt(t: std.Option<std.time.Timestamp>) -> std.Option<google.protobuf.Timestamp> {
+    match t {
+        .None => .None,
+        .Some(v) => .Some(temporalio.common.system_time_to_proto_ts(v)),
+    }
+}
+
+priv fn duration_opt(d: std.Option<std.time.Duration>) -> std.Option<google.protobuf.Duration> {
+    match d {
+        .None => .None,
+        .Some(v) => .Some(temporalio.common.duration_to_proto_duration(v)),
+    }
+}

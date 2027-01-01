@@ -1,0 +1,396 @@
+namespace temporalio.client
+
+// Schedule handle and the user-facing create / list entries.
+//
+// Ported from temporalio/sdk-rust `crates/client/src/schedules.rs` (`ScheduleHandle`,
+// `Client::create_schedule`, `Client::get_schedule_handle`, `Client::list_schedules`) @ 5aee6c9.
+//
+// The typed RPCs already occupy `Client.create_schedule` and `Client.list_schedules` (the proxier
+// names). Their high-level methods of those names are `Client.create_schedule_handle` and
+// `Client.list_schedule_summaries` here. Interceptors are not wrapped — the standing divergence.
+// External payload store/retrieve is not ported; a described action's payloads are left as the
+// server holds them so an update can send them back untouched, which is the client-side half of
+// that behavior. `PayloadCodec.fail_encode` stands in for a codec whose decode fails.
+
+/// Handle to an existing schedule (their `ScheduleHandle`).
+///
+/// Obtained from `Client.create_schedule_handle` or `Client.get_schedule_handle`. Their handle is
+/// generic over the client. This one holds a `Client` by value, the same way `WorkflowHandle` does.
+pub struct ScheduleHandle {
+    client: Client,
+    r#namespace: str,
+    schedule_id: str,
+}
+
+/// Their `ScheduleHandle::new`.
+pub fn ScheduleHandle.new(move client: Client, move r#namespace: str, move schedule_id: str) -> ScheduleHandle {
+    ScheduleHandle { client: client, r#namespace: r#namespace, schedule_id: schedule_id }
+}
+
+/// The namespace the schedule belongs to (their `namespace`).
+pub fn ScheduleHandle.namespace(h: ScheduleHandle) -> str {
+    h.r#namespace.clone()
+}
+
+/// The schedule ID (their `schedule_id`).
+pub fn ScheduleHandle.schedule_id(h: ScheduleHandle) -> str {
+    h.schedule_id.clone()
+}
+
+/// The client this handle calls through.
+pub fn ScheduleHandle.client(h: ScheduleHandle) -> Client {
+    h.client.clone()
+}
+
+/// Describe this schedule (their `ScheduleHandle::describe`).
+pub fn ScheduleHandle.describe(
+    h: ScheduleHandle,
+    move rpc_options: RpcOptions,
+) -> ScheduleDescription
+    needs { GrpcCaller, std.sys.Clock, std.sys.Random }
+    fails { ScheduleError } {
+    let response = ScheduleHandle.describe_raw(h, h.schedule_id.clone(), move rpc_options)?
+    ScheduleHandle.description_from_response(h, move response)?
+}
+
+/// Update the schedule definition (their `ScheduleHandle::update`).
+///
+/// Describes the current schedule, applies `updater`, and sends the update. The closure returns
+/// the update (their `FnOnce(&mut ScheduleUpdate)` writes through a mutable borrow; Blood setters
+/// return the value). `rpc_options` is applied to both the describe and the update, matching
+/// their shared `RpcOptions` argument. Argument order puts the closure last so it can be trailing.
+///
+/// Their TODO — retry on a mismatched conflict token — is not implemented. `send_update_raw` also
+/// does not set `conflict_token`; their request leaves it default.
+pub fn ScheduleHandle.update(
+    h: ScheduleHandle,
+    move rpc_options: RpcOptions,
+    updater: (move ScheduleUpdate) -> ScheduleUpdate,
+) -> ()
+    needs { GrpcCaller, std.sys.Clock, std.sys.Random }
+    fails { ScheduleError } {
+    let described = ScheduleHandle.describe_raw(h, h.schedule_id.clone(), rpc_options.clone())?
+    let description = ScheduleHandle.description_from_response(h, move described)?
+    let update = updater(ScheduleDescription.into_update(move description))
+    ScheduleHandle.send_update_raw(h, move update, move rpc_options)?
+}
+
+/// Send a pre-built `ScheduleUpdate` (their `ScheduleHandle::send_update`).
+pub fn ScheduleHandle.send_update(
+    h: ScheduleHandle,
+    move update: ScheduleUpdate,
+    move rpc_options: RpcOptions,
+) -> ()
+    needs { GrpcCaller, std.sys.Clock, std.sys.Random }
+    fails { ScheduleError } {
+    ScheduleHandle.send_update_raw(h, move update, move rpc_options)?
+}
+
+/// Delete this schedule (their `ScheduleHandle::delete`).
+pub fn ScheduleHandle.delete(
+    h: ScheduleHandle,
+    move options: DeleteScheduleOptions,
+) -> ()
+    needs { GrpcCaller, std.sys.Clock, std.sys.Random }
+    fails { ScheduleError } {
+    let request = temporal.api.workflowservice.v1.DeleteScheduleRequest {
+        r#namespace: h.r#namespace.clone(),
+        schedule_id: h.schedule_id.clone(),
+        identity: Client.identity(h.client),
+    }
+    let controls = CallControls.with_rpc_options(CallControls.normal(), move options.rpc_options)
+    let _response = try {
+        Client.delete_schedule(h.client, request, move controls)?
+    } catch {
+        CallFailure { status, .. } => fail .Rpc { status: status },
+    }
+}
+
+/// Pause the schedule with an optional note (their `ScheduleHandle::pause`).
+///
+/// `.None` uses `SCHEDULE_PAUSE_NOTE` (`"Paused via Rust SDK"`).
+pub fn ScheduleHandle.pause(
+    h: ScheduleHandle,
+    move note: std.Option<str>,
+    move options: PauseScheduleOptions,
+) -> ()
+    needs { GrpcCaller, std.sys.Clock, std.sys.Random }
+    fails { ScheduleError } {
+    let text: str = match note {
+        .Some(s) => s,
+        .None => SCHEDULE_PAUSE_NOTE,
+    }
+    ScheduleHandle.patch(h, temporal.api.schedule.v1.SchedulePatch { pause: text }, move options.rpc_options)?
+}
+
+/// Unpause the schedule with an optional note (their `ScheduleHandle::unpause`).
+///
+/// `.None` uses `SCHEDULE_UNPAUSE_NOTE` (`"Unpaused via Rust SDK"`).
+pub fn ScheduleHandle.unpause(
+    h: ScheduleHandle,
+    move note: std.Option<str>,
+    move options: UnpauseScheduleOptions,
+) -> ()
+    needs { GrpcCaller, std.sys.Clock, std.sys.Random }
+    fails { ScheduleError } {
+    let text: str = match note {
+        .Some(s) => s,
+        .None => SCHEDULE_UNPAUSE_NOTE,
+    }
+    ScheduleHandle.patch(h, temporal.api.schedule.v1.SchedulePatch { unpause: text }, move options.rpc_options)?
+}
+
+/// Trigger the schedule to run immediately (their `ScheduleHandle::trigger`).
+pub fn ScheduleHandle.trigger(
+    h: ScheduleHandle,
+    overlap_policy: ScheduleOverlapPolicy,
+    move options: TriggerScheduleOptions,
+) -> ()
+    needs { GrpcCaller, std.sys.Clock, std.sys.Random }
+    fails { ScheduleError } {
+    let patch = temporal.api.schedule.v1.SchedulePatch {
+        trigger_immediately: .Some(temporal.api.schedule.v1.TriggerImmediatelyRequest {
+            overlap_policy: ScheduleOverlapPolicy.to_proto(overlap_policy),
+        }),
+    }
+    ScheduleHandle.patch(h, patch, move options.rpc_options)?
+}
+
+/// Request backfill of missed runs (their `ScheduleHandle::backfill`).
+pub fn ScheduleHandle.backfill(
+    h: ScheduleHandle,
+    move backfills: std.Vec<ScheduleBackfill>,
+    move options: BackfillScheduleOptions,
+) -> ()
+    needs { GrpcCaller, std.sys.Clock, std.sys.Random }
+    fails { ScheduleError } {
+    let requests: std.Vec<temporal.api.schedule.v1.BackfillRequest> = []
+    for item in backfills {
+        requests.push(temporal.api.schedule.v1.BackfillRequest {
+            start_time: .Some(temporalio.common.system_time_to_proto_ts(item.start_time)),
+            end_time: .Some(temporalio.common.system_time_to_proto_ts(item.end_time)),
+            overlap_policy: ScheduleOverlapPolicy.to_proto(item.overlap_policy),
+        })
+    }
+    let patch = temporal.api.schedule.v1.SchedulePatch { backfill_request: requests }
+    ScheduleHandle.patch(h, patch, move options.rpc_options)?
+}
+
+/// Create a schedule and return a handle to it (their `Client::create_schedule`).
+///
+/// Named `create_schedule_handle` because `Client.create_schedule` is the typed `CreateSchedule`
+/// RPC from the previous lane. Their initial trigger, when `trigger_immediately` is set, uses
+/// `AllowAll` rather than `opts.overlap_policy`. Policies are omitted when the overlap policy is
+/// `Unspecified`. Memo and search attributes are not fields of their `CreateScheduleOptions`, so
+/// the request leaves them unset.
+pub fn Client.create_schedule_handle(
+    c: Client,
+    move schedule_id: str,
+    move opts: CreateScheduleOptions,
+) -> ScheduleHandle
+    needs { GrpcCaller, std.sys.Clock, std.sys.Random }
+    fails { ScheduleError } {
+    let ns: str = Client.namespace(c)
+    let rpc_options = opts.rpc_options
+    let action = try {
+        ScheduleAction.into_proto(move opts.action, Client.data_converter(c))?
+    } catch {
+        e => fail .PayloadConversion { error: e },
+    }
+    let policies: std.Option<temporal.api.schedule.v1.SchedulePolicies> = if opts.overlap_policy != .Unspecified {
+        .Some(temporal.api.schedule.v1.SchedulePolicies {
+            overlap_policy: ScheduleOverlapPolicy.to_proto(opts.overlap_policy),
+        })
+    } else {
+        .None
+    }
+    let initial_patch: std.Option<temporal.api.schedule.v1.SchedulePatch> = if opts.trigger_immediately {
+        .Some(temporal.api.schedule.v1.SchedulePatch {
+            trigger_immediately: .Some(temporal.api.schedule.v1.TriggerImmediatelyRequest {
+                overlap_policy: .AllowAll,
+            }),
+        })
+    } else {
+        .None
+    }
+    let schedule = temporal.api.schedule.v1.Schedule {
+        spec: .Some(ScheduleSpec.into_proto(move opts.spec)),
+        action: .Some(action),
+        policies: policies,
+        state: .Some(temporal.api.schedule.v1.ScheduleState {
+            paused: opts.paused,
+            notes: opts.note.clone(),
+        }),
+    }
+    let request = temporal.api.workflowservice.v1.CreateScheduleRequest {
+        r#namespace: ns.clone(),
+        schedule_id: schedule_id.clone(),
+        schedule: .Some(schedule),
+        initial_patch: initial_patch,
+        identity: Client.identity(c),
+        request_id: new_uuid_v4(),
+    }
+    let controls = CallControls.with_rpc_options(CallControls.normal(), move rpc_options)
+    let _response = try {
+        Client.create_schedule(c, request, move controls)?
+    } catch {
+        CallFailure { status, .. } => fail .Rpc { status: status },
+    }
+    ScheduleHandle.new(c.clone(), ns, schedule_id)
+}
+
+/// Get a handle to an existing schedule by ID (their `Client::get_schedule_handle`).
+pub fn Client.get_schedule_handle(c: Client, move schedule_id: str) -> ScheduleHandle {
+    ScheduleHandle.new(c.clone(), Client.namespace(c), move schedule_id)
+}
+
+/// List schedules, following pages until the server returns an empty token
+/// (their `Client::list_schedules` stream, collected).
+///
+/// Named `list_schedule_summaries` because `Client.list_schedules` is the typed `ListSchedules`
+/// RPC. An empty page with a non-empty token is followed, matching their stream. A codec rejection
+/// fails the call and does not fetch another page (their stream yields the error, then ends).
+pub fn Client.list_schedule_summaries(
+    c: Client,
+    move opts: ListSchedulesOptions,
+) -> std.Vec<ScheduleSummary>
+    needs { GrpcCaller, std.sys.Clock, std.sys.Random }
+    fails { ScheduleError } {
+    let initial_token: std.Vec<u8> = []
+    let initial: std.Vec<ScheduleSummary> = []
+    loop (token: std.Vec<u8> = initial_token, exhausted: bool = false, out: std.Vec<ScheduleSummary> = initial) {
+        if exhausted { break(out) }
+        let request = temporal.api.workflowservice.v1.ListSchedulesRequest {
+            r#namespace: Client.namespace(c),
+            maximum_page_size: opts.maximum_page_size,
+            next_page_token: token,
+            query: opts.query.clone(),
+        }
+        let controls = CallControls.with_rpc_options(CallControls.normal(), opts.rpc_options.clone())
+        let response = try {
+            Client.list_schedules(c, request, controls)?
+        } catch {
+            CallFailure { status, .. } => fail .Rpc { status: status },
+        }
+        let dc = Client.data_converter(c)
+        for entry in response.schedules {
+            let memo = try {
+                memo_after_codec(dc, entry.memo.clone())?
+            } catch {
+                e => fail .PayloadConversion { error: e },
+            }
+            let raw = entry.clone()
+            raw.memo = memo
+            out.push(ScheduleSummary.new(move raw, dc))
+        }
+        continue(response.next_page_token.clone(), response.next_page_token.len() == 0, out)
+    }
+}
+
+priv fn ScheduleHandle.describe_raw(
+    h: ScheduleHandle,
+    move schedule_id: str,
+    move rpc_options: RpcOptions,
+) -> temporal.api.workflowservice.v1.DescribeScheduleResponse
+    needs { GrpcCaller, std.sys.Clock, std.sys.Random }
+    fails { ScheduleError } {
+    let request = temporal.api.workflowservice.v1.DescribeScheduleRequest {
+        r#namespace: h.r#namespace.clone(),
+        schedule_id: schedule_id,
+    }
+    let controls = CallControls.with_rpc_options(CallControls.normal(), move rpc_options)
+    try {
+        Client.describe_schedule(h.client, request, move controls)?
+    } catch {
+        CallFailure { status, .. } => fail .Rpc { status: status },
+    }
+}
+
+/// Leave action payloads as the server holds them. Decode the memo so `memo().get` sees converter
+/// output. A failing codec rejects the memo here, the way their `decode_payloads` does.
+priv fn ScheduleHandle.description_from_response(
+    h: ScheduleHandle,
+    move response: temporal.api.workflowservice.v1.DescribeScheduleResponse,
+) -> ScheduleDescription fails { ScheduleError } {
+    let dc = Client.data_converter(h.client)
+    let memo = try {
+        memo_after_codec(dc, response.memo.clone())?
+    } catch {
+        e => fail .PayloadConversion { error: e },
+    }
+    response.memo = memo
+    ScheduleDescription.new(move response, dc, h.schedule_id.clone())?
+}
+
+priv fn ScheduleHandle.send_update_raw(
+    h: ScheduleHandle,
+    move update: ScheduleUpdate,
+    move rpc_options: RpcOptions,
+) -> ()
+    needs { GrpcCaller, std.sys.Clock, std.sys.Random }
+    fails { ScheduleError } {
+    let pending = update.pending_action
+    let schedule = update.schedule
+    if pending is .Some(action) {
+        let encoded = try {
+            ScheduleAction.into_proto(move action, Client.data_converter(h.client))?
+        } catch {
+            e => fail .PayloadConversion { error: e },
+        }
+        schedule.action = .Some(encoded)
+    }
+    let request = temporal.api.workflowservice.v1.UpdateScheduleRequest {
+        r#namespace: h.r#namespace.clone(),
+        schedule_id: h.schedule_id.clone(),
+        schedule: .Some(schedule),
+        identity: Client.identity(h.client),
+        request_id: new_uuid_v4(),
+    }
+    let controls = CallControls.with_rpc_options(CallControls.normal(), move rpc_options)
+    let _response = try {
+        Client.update_schedule(h.client, request, move controls)?
+    } catch {
+        CallFailure { status, .. } => fail .Rpc { status: status },
+    }
+}
+
+priv fn ScheduleHandle.patch(
+    h: ScheduleHandle,
+    move patch: temporal.api.schedule.v1.SchedulePatch,
+    move rpc_options: RpcOptions,
+) -> ()
+    needs { GrpcCaller, std.sys.Clock, std.sys.Random }
+    fails { ScheduleError } {
+    let request = temporal.api.workflowservice.v1.PatchScheduleRequest {
+        r#namespace: h.r#namespace.clone(),
+        schedule_id: h.schedule_id.clone(),
+        patch: .Some(patch),
+        identity: Client.identity(h.client),
+        request_id: new_uuid_v4(),
+    }
+    let controls = CallControls.with_rpc_options(CallControls.normal(), move rpc_options)
+    let _response = try {
+        Client.patch_schedule(h.client, request, move controls)?
+    } catch {
+        CallFailure { status, .. } => fail .Rpc { status: status },
+    }
+}
+
+/// Their `decode_payloads` on a schedule memo, reduced to the value codec.
+///
+/// Identity decode is a no-op. `fail_encode` is the stand-in for a codec whose `decode` returns
+/// `Err` (`PayloadCodec.decode` cannot fail; see docs/CLONE-MAP.md).
+priv fn memo_after_codec(
+    dc: temporalio.common.DataConverter,
+    move memo: std.Option<temporal.api.common.v1.Memo>,
+) -> std.Option<temporal.api.common.v1.Memo> fails { temporalio.common.PayloadConversionError } {
+    match memo {
+        .None => .None,
+        .Some(m) => {
+            if dc.codec.fail_encode {
+                fail .EncodingError { message: temporalio.common.CODEC_ENCODE_ERROR }
+            }
+            .Some(m)
+        },
+    }
+}
