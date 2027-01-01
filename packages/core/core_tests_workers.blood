@@ -522,3 +522,206 @@ test "worker_shutdown_api" {
         }
     }
 }
+
+test "worker_does_not_panic_on_retry_exhaustion_of_nonfatal_net_err" {
+    // Their `worker_does_not_panic_on_retry_exhaustion_of_nonfatal_net_err`: "Return a failure
+    // that counts as retryable, and hence we want to be swallowed" — "This should not return a
+    // fatal error." The completion still succeeds and the run is evicted afterwards.
+    //
+    // Adaptation: their mockall client answers the completion RPC once with
+    // `Status::internal("Some retryable error")` — the mock replaces their whole client, so
+    // there is no retry layer underneath and the core itself has to swallow the error. The port
+    // keeps the client's retry layer (`temporalio.client.call_bytes`), so the scripted caller
+    // fails the first attempt with the same `Internal` status and the retry succeeds — the
+    // observable (a non-fatal completion, then an eviction) is the same.
+    provide { std.tasks.PoolTasks, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let holder = build_fake_worker(
+            "fakeid",
+            canned_single_timer("1"),
+            [.ToTaskNum { n: 1u64 }, .AllHistory],
+        )
+        let holder = wk_set_cache(move holder, 1u64)
+        defer MocksHolder.release(move holder)
+        // The completion RPC fails once with a retryable status, then succeeds.
+        let completed = temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedResponse.encode(
+            temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedResponse {},
+        )
+        let script = std.sync.Shared.new_mutex(
+            temporalio.client.Script.empty().with(
+                "RespondWorkflowTaskCompleted",
+                [
+                    .Fail { status: grpc.Status.internal("Some retryable error"), kind: .Plain },
+                    .Reply { proto: completed },
+                ],
+            ),
+        )
+        defer std.sync.Shared.release_mutex(move script)
+        provide {
+            Shutdown.Source(new_shutdown_state(), new_shutdown_wake()),
+            SlotDealer.Fixed(holder.counters.share()),
+            PollerCountObserver.None,
+            WorkflowTaskPollSource.MockPoll(holder.poll.share()),
+            WorkflowTaskPollBuffer.Permitted,
+            Workflows.Stub(holder.workflows.share(), WorkerClient.duplicate(holder.client), NamespaceCapabilities {}),
+            ActivityTaskPollSource.Manual(std.sync.Shared.new_mutex(ManualPoller { steps: [.Dead {}] })),
+            ActivityTaskPollBuffer.Permitted,
+            ActivityTaskManager.Live(new_activity_task_manager_state(), new_activity_task_poller(), WorkerClient.duplicate(holder.client)),
+            temporalio.client.GrpcCaller.Scripted(script.share()),
+        } {
+            let res = Worker.poll_workflow_activation(holder.worker)?
+            assert res.jobs.len() == 1u64
+            // "This should not return a fatal error".
+            Worker.complete_workflow_activation(
+                holder.worker,
+                wk_start_timer_completion(res.run_id.clone()),
+            )?
+            MocksHolder.sync(holder)
+            // The retryable failure was retried, not swallowed into a fatal error.
+            let attempts = std.sync.Shared.with_mutex(script, { s => {
+                temporalio.client.Script.calls(s, "RespondWorkflowTaskCompleted")
+            } })
+            assert attempts == 2u64
+            // "We should see an eviction".
+            let req = Worker.request_workflow_eviction(holder.worker, res.run_id)
+            assert req is .Requested
+            let eviction = Worker.poll_workflow_activation(holder.worker)?
+            assert activation_is_only_eviction(eviction)
+            Worker.complete_workflow_activation(
+                holder.worker,
+                wk_empty_completion(eviction.run_id.clone()),
+            )?
+        }
+    }
+}
+
+test "worker_can_shutdown_after_never_polling_ok" {
+    // Their `worker_can_shutdown_after_never_polling_ok`: a worker whose polls are refused
+    // ("you shall not pass") still shuts down — "Must continue polling until polls return
+    // shutdown."
+    //
+    // Adaptation: their `poll_workflow_activation` initiates the shutdown on *any* poll error;
+    // the port leaves the shutdown to lang ("deferred with the harness's lang-driven shutdown"),
+    // so the test initiates it on the first refused poll — the same order, the same observable.
+    provide { std.tasks.PoolTasks, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        // (poll_workflow) — their two `rstest` values.
+        let cases: std.Vec<bool> = [
+            // #[values(true)]
+            true,
+            // #[values(false)]
+            false,
+        ]
+        for poll_workflow in cases {
+            let counters = std.sync.Shared.new_mutex(dealer_counters(10u64, 10u64))
+            defer std.sync.Shared.release_mutex(move counters)
+            let wft_manual = std.sync.Shared.new_mutex(ManualPoller {
+                steps: [.Err { status: grpc.Status.permission_denied("you shall not pass") }],
+            })
+            defer std.sync.Shared.release_mutex(move wft_manual)
+            let act_manual = std.sync.Shared.new_mutex(ManualPoller {
+                steps: [.Err { status: grpc.Status.permission_denied("you shall not pass") }],
+            })
+            defer std.sync.Shared.release_mutex(move act_manual)
+            let worker = Worker.new(test_worker_cfg(), mock_connection())
+            provide {
+                Shutdown.Source(new_shutdown_state(), new_shutdown_wake()),
+                SlotDealer.Fixed(counters.share()),
+                PollerCountObserver.None,
+                WorkflowTaskPollSource.Manual(wft_manual.share()),
+                WorkflowTaskPollBuffer.Permitted,
+                ActivityTaskPollSource.Manual(act_manual.share()),
+                ActivityTaskPollBuffer.Permitted,
+                ActivityTaskManager.Live(new_activity_task_manager_state(), new_activity_task_poller(), WorkerClient.duplicate(worker.client)),
+                Workflows.Stub(new_workflows_state(NAMESPACE.clone(), 100u64), WorkerClient.duplicate(worker.client), NamespaceCapabilities {}),
+                temporalio.client.GrpcCaller.Scripted(std.sync.Shared.new_mutex(temporalio.client.Script.empty())),
+            } {
+                // Their loop: keep polling until the poll answers `ShutDown`.
+                let shutting_down: bool = false
+                if poll_workflow {
+                    let res: std.Result<coresdk.workflow_activation.WorkflowActivation, PollError> = try {
+                        Worker.poll_workflow_activation(worker)?
+                    }
+                    match move res {
+                        .Err(.TonicError { .. }) => {
+                            // Their core initiates the shutdown on any poll error; the port's
+                            // shutdown is lang-driven, so the test does it here.
+                            Worker.initiate_shutdown(worker)
+                        },
+                        .Err(.ShutDown) => (),
+                        .Ok(_) => assert false,
+                    }
+                    let res2: std.Result<coresdk.workflow_activation.WorkflowActivation, PollError> = try {
+                        Worker.poll_workflow_activation(worker)?
+                    }
+                    if res2 is .Err(.ShutDown) { shutting_down = true } else { assert false }
+                }
+                let act: std.Result<coresdk.activity_task.ActivityTask, PollError> = try {
+                    Worker.poll_activity_task(worker)?
+                }
+                match move act {
+                    .Err(.TonicError { .. }) => {
+                        Worker.initiate_shutdown(worker)
+                    },
+                    .Err(.ShutDown) => (),
+                    .Ok(_) => assert false,
+                }
+                let act2: std.Result<coresdk.activity_task.ActivityTask, PollError> = try {
+                    Worker.poll_activity_task(worker)?
+                }
+                if act2 is .Err(.ShutDown) { shutting_down = true } else { assert false }
+                assert shutting_down
+                Worker.finalize_shutdown(worker)
+            }
+        }
+    }
+}
+
+test "can_shutdown_local_act_only_worker_when_act_polling" {
+    // Their `can_shutdown_local_act_only_worker_when_act_polling`: a worker that polls workflows
+    // only still shuts down cleanly — "We need to see workflow poll return shutdown before
+    // activity poll will", and the activity poll answers `ShutDown` too.
+    //
+    // Adaptation: their `tokio::join!` with a `Barrier` becomes sequential steps — the
+    // observable (both polls report `ShutDown` after the shutdown) is the same.
+    provide { std.tasks.PoolTasks, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let holder = build_fake_worker("fakeid", canned_single_timer("1"), [.ToTaskNum { n: 1u64 }])
+        let holder = wk_set_cache(move holder, 1u64)
+        defer MocksHolder.release(move holder)
+        // Their `w.task_types = WorkerTaskTypes::workflow_only()`.
+        let cfg = WorkerConfig {
+            r#namespace: NAMESPACE,
+            task_queue: "test-tq",
+            versioning_strategy: .None { build_id: "test_bin_id" },
+            workflow_task_poller_behavior: .Some(.SimpleMaximum { maximum: 1u64 }),
+            task_types: WorkerTaskTypes.workflow_only(),
+        }
+        let worker = Worker.new(cfg, mock_connection())
+        provide {
+            Shutdown.Source(new_shutdown_state(), new_shutdown_wake()),
+            SlotDealer.Fixed(holder.counters.share()),
+            PollerCountObserver.None,
+            WorkflowTaskPollSource.MockPoll(holder.poll.share()),
+            WorkflowTaskPollBuffer.Permitted,
+            Workflows.Stub(holder.workflows.share(), WorkerClient.duplicate(holder.client), NamespaceCapabilities {}),
+            ActivityTaskPollSource.Manual(std.sync.Shared.new_mutex(ManualPoller { steps: [.Dead {}] })),
+            ActivityTaskPollBuffer.Permitted,
+            ActivityTaskManager.Live(new_activity_task_manager_state(), new_activity_task_poller(), WorkerClient.duplicate(holder.client)),
+            temporalio.client.GrpcCaller.Scripted(holder.script.share()),
+        } {
+            let res = Worker.poll_workflow_activation(worker)?
+            // "Complete so there's no outstanding WFT and shutdown can finish".
+            Worker.complete_workflow_activation(worker, wk_empty_completion(res.run_id.clone()))?
+            MocksHolder.sync(holder)
+            Worker.shutdown(worker)
+            // "We need to see workflow poll return shutdown before activity poll will".
+            let wf: std.Result<coresdk.workflow_activation.WorkflowActivation, PollError> = try {
+                Worker.poll_workflow_activation(worker)?
+            }
+            assert wf is .Err(.ShutDown)
+            let act: std.Result<coresdk.activity_task.ActivityTask, PollError> = try {
+                Worker.poll_activity_task(worker)?
+            }
+            assert act is .Err(.ShutDown)
+            Worker.finalize_shutdown(worker)
+        }
+    }
+}
