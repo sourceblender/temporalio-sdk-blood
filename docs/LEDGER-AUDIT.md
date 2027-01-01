@@ -508,3 +508,56 @@ is visible.** To re-enumerate the claims (a one-liner beats a script — the voc
 rg -n -i -e 'no upstream' -e 'no counterpart' -e 'port-only' -e 'no dedicated' -e 'not in their suite' \
    -e 'upstream has no' -e 'no such test' -e 'does not exist upstream' -e 'their suite lacks' docs/
 ```
+
+---
+
+## 10. The absence-claim sweep, classified (2027-01-03)
+
+**The population.** The one-liner above returns **59 hits** in the docs at this commit
+(`CLONE-MAP.md` 16 · `API-AUDIT.md` 21 · `COUNTS.md` 13 · `LEDGER-AUDIT.md` 7 · `MACHINE-INV.md` 1 ·
+`POLISH.md` 1). **They are not 59 claims.** Filtering out the *definitional* hits (the status
+vocabulary at `API-AUDIT.md:67`; the phrase "no upstream counterpart" at `POLISH.md:34` used as an
+instruction, not a claim), the *restatements* of a claim already corrected in §9, and the *port-side*
+phrases ("not ported", "no production counterpart", "has no lang-side oracle leg" — those are **our**
+gaps, and a port gap is never evidence about upstream), leaves **9 distinct absence claims about
+upstream**. They classify as:
+
+| # | the claim | location | verdict | the search that settles it |
+|---|---|---|---|---|
+| 1 | "there is NO upstream leg at all" (stage 3 fake-sdk row 26) | `COUNTS.md:1059`, `CLONE-MAP.md:4774` | **FALSE** (already fixed by PR #96) | `rg -n 'start_child_workflow\|started\.result' …/child_workflows.rs` → `child_workflow_happy_path` @88 |
+| 2 | "`workflow_context.rs`'s `workflow_time()` API (no dedicated test)" | `CLONE-MAP.md:4121` | **FALSE** — fixed 2027-01-03 | `rg -n 'activation\.timestamp' …/sdk-core/{src/core_tests,tests}` → `core_tests/workers.rs:118,191` + `local_activities.rs:3106,3132,3160` |
+| 3 | "`local_activity_marker_records_activation_index` … not one of their names" (a port-only test) | `CLONE-MAP.md:3359`, `API-AUDIT.md:1175` | **FALSE** — fixed 2027-01-03 | `rg -n 'activation_index' …/sdk-core/src` → `managed_run.rs::each_local_activity_marker_records_its_position` @3275 |
+| 4 | "The stage-6 context/options API (no dedicated legs — exercised by the above)" | `CLONE-MAP.md:5474` | **FALSE** — fixed 2027-01-03 | `rg -n 'upsert_memo_with_options\|patched_with_options' …/event_groups.rs` → `event_groups_cancel_external_upsert_and_patch_commands` @1222 |
+| 5 | "the CORE machine family is matched in `packages/core/event_groups_tests.blood`" (the remaining `event_groups.rs` legs) | `CLONE-MAP.md:5469-5472` | **FALSE** — fixed 2027-01-03; it contradicted the M3 note **in the same section** | `rg -n '^test "' packages/core/event_groups_tests.blood` → 5 declarations, none of them the SDK integ labels/scopes/aggregation/codec legs |
+| 6 | "the lane brief named `crates/sdk-core/src/core_tests/local_activity.rs` … **That file does not exist upstream.**" | `CLONE-MAP.md:3750` | **CONFIRMED** | `ls ~/Projects/sdk-rust/crates/sdk-core/src/core_tests/` → `local_activity_workflow_task.rs` + `local_activity_eviction.rs`; `find … -name 'local_activity*.rs'` → no `local_activity.rs`. A **file-path** claim, so the scenario rule does not apply — and it holds. |
+| 7 | "**Added (no counterpart):** `max_incoming_grpc_bytes`, `max_outgoing_grpc_bytes`, `queue_max_messages`, `queue_max_bytes`, `allow_private_ips`" | `API-AUDIT.md:453`, `:622` | **CONFIRMED** | `rg -n 'max_incoming_grpc_bytes\|max_outgoing_grpc_bytes\|queue_max_messages\|queue_max_bytes\|allow_private_ips' ~/Projects/sdk-rust/crates` → **no hits**. These are the port's *own* additions; upstream genuinely has no counterpart. |
+| 8 | "`WorkflowStartOptions.memo: Option<Vec<MemoField>>` + `MemoField` … new type with no upstream counterpart" | `API-AUDIT.md:588`, `:620` | **CONFIRMED** | `rg -n 'struct MemoField' ~/Projects/sdk-rust/crates` → no hits; upstream has `MemoValue`/`MemoValues` (`common-wasm/src/memo.rs:112,138`) and `WorkflowStartOptions.memo: Option<MemoValues>` (`client/src/options_structs.rs:556`) — which the row already says. |
+| 9 | "Upstream's `crates/sdk-core/src/` carries surfaces with no counterpart in our `packages/core/`" (the Nexus machine, `worker/nexus.rs`, `resource_based.rs`, `ephemeral_server/`) | `API-AUDIT.md:810-818`, `LEDGER-AUDIT.md:164` | **CONFIRMED** | `ls` each of the four upstream paths → all four exist; the port has none (`ls packages/core/ \| rg -i nexus` → empty). The Nexus half is a **scope** decision (`docs/NEXUS-SCOPE.md`), not an oversight. |
+
+**No verdict moved, so no number moved.** Claims 2, 3, 4 and 5 are **annotation** corrections: the
+rows they annotate keep their verdicts (`matched` / `different` / `different`). The **port-only
+category is empty** — it had one member (claim 3) and that member was a false absence. The counts
+are therefore unchanged from `origin/main` (53 tables / 515 rows contemporaneous; 54 / 555
+inclusive), and `docs/COUNTS.md`'s canonical lines are untouched.
+
+**Two NEW gaps the sweep found** (neither is a missing work item the docs disclosed):
+
+- `crates/sdk-core/tests/integ_tests/workflow_tests/local_activities.rs::legacy_query_must_not_execute_local_activity`
+  @3026 (4 rstest cases) — asserts the activation's timestamp is the **history's** last-event time
+  and that it survives a legacy-query activation. **Ported nowhere, in no deferred list.** Named in
+  `CLONE-MAP.md`'s stage-1 divergences (2027-01-03).
+- `crates/sdk-core/tests/integ_tests/workflow_tests/event_groups.rs::event_groups_cancel_external_upsert_and_patch_commands`
+  @1222 — the one upstream leg that exercises the whole stage-6 context/options surface. Named as
+  the follow-up in `CLONE-MAP.md`'s stage-6 section (2027-01-03).
+
+**UNDECIDABLE from the docs alone — one item.** `API-AUDIT.md:619` ("ours has
+`NexusOperationFailureError.operation_id`, upstream has `operation_token()` … upstream has no
+`operation_id`"). The **absence half** is confirmed (`rg -n 'operation_id\|operation_token'
+~/Projects/sdk-rust/crates/common-wasm/src/error.rs` → the struct `NexusOperationFailureError`
+@1032 has only `failure` + `cause`; `operation_token()` @1103 reads it out of the *retained proto*),
+but the **row itself is stale**: the port's `NexusOperationFailureError` (`packages/common/failure.blood:107`)
+has a `detail` field and an `operation_token()` **method** (:680) — it has no `operation_id` field
+at all. The row describes a pre-rename state (the rename landed; `LEDGER-AUDIT.md` §3 confirms it).
+This is a **stale row**, not an absence error, and it belongs to the API-AUDIT's owner, not to this
+lane — flagged here, **not edited**.
+
