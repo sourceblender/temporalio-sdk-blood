@@ -1549,6 +1549,86 @@ test "upserting_change_version_directly" {
     }
 }
 
+test "workflow_modify_props" {
+    provide { std.sys.Clock.Fixed } {
+        // Their `integ_tests/workflow_tests/modify_wf_properties.rs::workflow_modify_props`: lang's
+        // `ModifyWorkflowProperties` (memo keys `foo`/`bar`, JSON 1 and 2) is the first completion
+        // command, and its attributes are `ModifyWorkflowPropertiesCommandAttributes` carrying
+        // those two fields. Their `..` allows a following terminal command; this leg also completes
+        // the workflow so the recorded `WorkflowPropertiesModified` event can be fed back (their
+        // machine's `CommandRecorded` leg — the history-event arm). Their u8 JSON numbers encode
+        // as the same `"1"` / `"2"` an i64 does.
+        let foo = temporalio.common.to_json_payload(1i64)
+        let bar = temporalio.common.to_json_payload(2i64)
+        let memo = temporal.api.common.v1.Memo {
+            fields: [
+                temporal.api.common.v1.Memo_FieldsEntry { key: "foo", value: .Some(foo) },
+                temporal.api.common.v1.Memo_FieldsEntry { key: "bar", value: .Some(bar) },
+            ],
+        }
+        let t = TestHistoryBuilder {}
+        let _ = TestHistoryBuilder.add_by_type(mut t, .WorkflowExecutionStarted)
+        TestHistoryBuilder.add_full_wf_task(mut t)
+        let _ = TestHistoryBuilder.add_workflow_properties_modified(mut t, memo.clone())
+        let _ = TestHistoryBuilder.add_workflow_execution_completed(mut t)
+        let hist = wm_test_update(t)
+        let wfm = wm_new(wm_test_basics(hist.clone()))
+        let applied = wm_new_work_from_server(mut wfm, hist.clone(), [], false)
+        assert applied is .Ok(_)
+        let act = wm_get_wf_activation(mut wfm)
+        wf_prepare_to_ship_activation(mut act)
+        assert_init_job(act)
+
+        let upsert = WFCommand {
+            variant: .ModifyWorkflowProperties(coresdk.workflow_commands.ModifyWorkflowProperties {
+                upserted_memo: .Some(memo.clone()),
+            }),
+            annotations: empty_annotations(),
+        }
+        let iterated = wm_iterate_machines(mut wfm, [upsert, complete_workflow_cmd()])
+        assert iterated is .Ok(_)
+        let sent = wm_get_commands(mut wfm)
+        assert sent.len() >= 1u64
+        assert sent[0].command_type is .ModifyWorkflowProperties
+        if sent[0].attributes is .Some(.ModifyWorkflowPropertiesCommandAttributes(msg)) {
+            match msg.upserted_memo {
+                .Some(fields_memo) => {
+                    assert fields_memo.fields.len() == 2u64
+                    assert fields_memo.fields[0].key == "foo"
+                    assert fields_memo.fields[1].key == "bar"
+                    if fields_memo.fields[0].value is .Some(p1) {
+                        let decoded = try temporalio.common.from_json_payload<i64>(p1)
+                        assert decoded is .Ok(1i64)
+                    } else {
+                        assert false
+                    }
+                    if fields_memo.fields[1].value is .Some(p2) {
+                        let decoded = try temporalio.common.from_json_payload<i64>(p2)
+                        assert decoded is .Ok(2i64)
+                    } else {
+                        assert false
+                    }
+                },
+                .None => assert false,
+            }
+        } else {
+            assert false
+        }
+        // The history event consumes the machine (`CommandIssued --CommandRecorded--> Done`).
+        let mkey = wfm.commands[0].machine
+        let replayed = wm_new_work_from_server(mut wfm, hist.clone(), [], false)
+        assert replayed is .Ok(_)
+        assert wfm.have_seen_terminal_event == true
+        let after = wm_machine(wfm, mkey)
+        if after is .Ok(.ModifyWorkflowProperties { machine: mm }) {
+            assert mm.state is .Done
+            assert modify_workflow_properties_machine_is_final_state(mm)
+        } else {
+            assert false
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------------------------
 // Updates (M5b-2b) — the `core_tests/updates.rs` ports
 // ---------------------------------------------------------------------------------------------

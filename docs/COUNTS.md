@@ -499,3 +499,11 @@ Stale ledgers (verdict moved, cell not):
   above as blocked.
 - L0-i's heading is still "Deferred (blocked)" after four cells were rewritten
   LANDED.
+
+## Machine count — 15 tables / 170 rows (2027-01-01, `feat/modify-workflow-properties`)
+
+`ModifyWorkflowPropertiesMachine` is the 15th live machine (Nexus still phased). The README
+how-commands reproduce the new numbers: `rg -c 'pub const [A-Z_]+_TRANSITIONS'
+packages/core/machines.blood` → 15, `rg -c 'covered_transition\(' packages/core/machines.blood`
+→ 170 (the function definition is included, the same way 168 included it). The historical
+tables above are not rewritten.

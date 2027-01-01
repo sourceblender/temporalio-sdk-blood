@@ -2670,6 +2670,136 @@ test "upsert_search_attrs_constructor_flag_and_version_key" {
 }
 
 // ---------------------------------------------------------------------------------------------
+// ModifyWorkflowPropertiesMachine — 3 states / 2 events / 2 transitions
+// ---------------------------------------------------------------------------------------------
+//
+// Their `modify_workflow_properties_state_machine.rs` has no `mod test`. The coverage row is
+// `transition_coverage.rs`'s `ModifyWorkflowPropertiesMachine`. The command-attribute assertion
+// is `integ_tests/workflow_tests/modify_wf_properties.rs::workflow_modify_props` (the orchestrator
+// leg, in `workflow_machines_tests.blood`).
+
+fn mwp_apply(
+    mut machine: ModifyWorkflowPropertiesMachine,
+    ev: ModifyWorkflowPropertiesEvent,
+    mut observed: std.Vec<CoveredTransition>,
+) -> () {
+    let from_name = modify_workflow_properties_state_name(machine.state)
+    let event_name = modify_workflow_properties_event_name(ev)
+    let tr = modify_workflow_properties_on_event(mut machine, ev)
+    if tr is .Ok(t) {
+        let to_name = modify_workflow_properties_state_name(t.next)
+        machine.state = t.next
+        observed.push(covered_transition(from_name, to_name, event_name))
+    }
+}
+
+test "modify_workflow_properties_machine_transition_coverage" {
+    let observed: std.Vec<CoveredTransition> = []
+    let m = ModifyWorkflowPropertiesMachine {
+        state: .Created,
+        shared: ModifyWorkflowPropertiesSharedState {},
+    }
+    mwp_apply(mut m, .CommandScheduled, mut observed)
+    assert m.state is .CommandIssued
+    mwp_apply(mut m, .CommandRecorded, mut observed)
+    assert m.state is .Done
+    assert modify_workflow_properties_machine_is_final_state(m)
+
+    // Every table row was exercised, and nothing extra was observed.
+    let i: u64 = 0
+    while i < MODIFY_WORKFLOW_PROPERTIES_TRANSITIONS.len() {
+        let row = MODIFY_WORKFLOW_PROPERTIES_TRANSITIONS[i]
+        assert ct_has(observed, row.from_state, row.to_state, row.event)
+        i += 1
+    }
+    let j: u64 = 0
+    while j < observed.len() {
+        let o = observed[j]
+        assert ct_has(MODIFY_WORKFLOW_PROPERTIES_TRANSITIONS, o.from_state, o.to_state, o.event)
+        j += 1
+    }
+}
+
+test "modify_workflow_properties_sm" {
+    // Their `TryFrom` conversions, driven the way `upsert_search_attrs_sm` drives the sibling
+    // machine (this file has no unit `mod test`): `Created --CommandScheduled--> CommandIssued
+    // --CommandRecorded--> Done`. A non-matching command type and a non-matching history event
+    // are the `TryFrom` error arms.
+    let sm = ModifyWorkflowPropertiesMachine {
+        state: .Created,
+        shared: ModifyWorkflowPropertiesSharedState {},
+    }
+    let memo = temporal.api.common.v1.Memo {
+        fields: [temporal.api.common.v1.Memo_FieldsEntry {
+            key: "foo",
+            value: .Some(temporalio.common.to_json_payload(1i64)),
+        }],
+    }
+    let recorded = temporal.api.history.v1.HistoryEvent {
+        event_type: .WorkflowPropertiesModified,
+        attributes: .Some(.WorkflowPropertiesModifiedEventAttributes(
+            temporal.api.history.v1.WorkflowPropertiesModifiedEventAttributes {
+                workflow_task_completed_event_id: 0i64,
+                upserted_memo: .Some(memo.clone()),
+            },
+        )),
+    }
+    let cmd_recorded = HistEventData {
+        event: recorded,
+        replaying: false,
+        current_task_is_last_in_history: true,
+    }
+    let .Ok(r1) = modify_workflow_properties_machine_handle_command(mut sm, .ModifyWorkflowProperties) else { assert false }
+    assert r1.len() == 0u64
+    assert sm.state is .CommandIssued
+    let .Ok(r2) = modify_workflow_properties_machine_handle_event(mut sm, cmd_recorded) else { assert false }
+    assert r2.len() == 0u64
+    assert sm.state is .Done
+    assert modify_workflow_properties_machine_is_final_state(sm)
+
+    // Their `TryFrom<CommandType>` / `TryFrom<HistEventData>` error arms.
+    let fresh = ModifyWorkflowPropertiesMachine {
+        state: .Created,
+        shared: ModifyWorkflowPropertiesSharedState {},
+    }
+    let bad_cmd = modify_workflow_properties_machine_handle_command(mut fresh, .StartTimer)
+    assert bad_cmd is .Err(_)
+    let bad_event = HistEventData {
+        event: temporal.api.history.v1.HistoryEvent {
+            event_type: .TimerStarted,
+            attributes: .Some(.TimerStartedEventAttributes(
+                temporal.api.history.v1.TimerStartedEventAttributes {},
+            )),
+        },
+        replaying: false,
+        current_task_is_last_in_history: true,
+    }
+    let bad_hist = modify_workflow_properties_machine_handle_event(mut fresh, bad_event)
+    assert bad_hist is .Err(_)
+
+    // Their `modify_workflow_properties`: the lang memo is the command's `upserted_memo`.
+    let built = modify_workflow_properties(coresdk.workflow_commands.ModifyWorkflowProperties {
+        upserted_memo: .Some(memo.clone()),
+    })
+    if built.command is .ModifyWorkflowPropertiesCommandAttributes(attrs) {
+        match attrs.upserted_memo {
+            .Some(m) => {
+                assert m.fields.len() == 1u64
+                assert m.fields[0].key == "foo"
+            },
+            .None => assert false,
+        }
+    } else {
+        assert false
+    }
+    if built.machine is .ModifyWorkflowProperties { machine: bm } {
+        assert bm.state is .Created
+    } else {
+        assert false
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
 // LocalActivityMachine — 8 states / 8 events / 19 transitions (M5b-2a-2)
 // ---------------------------------------------------------------------------------------------
 

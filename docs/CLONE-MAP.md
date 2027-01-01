@@ -5254,3 +5254,56 @@ Facts this entry corrects in the map above:
   term for the deferred-ledger harvest (`docs/CLONE-MAP.md:4934`), not an upstream Nexus file. The
   context-side file `crates/workflow/src/nexus/tests.rs` has 9 tests; the workspace has 54
   nexus-named test functions.
+
+## ModifyWorkflowPropertiesMachine (2027-01-01, `feat/modify-workflow-properties`)
+
+The 15th live machine. Upstream has 16 live machines (17 files minus
+`cancel_nexus_op_state_machine.rs`, commented out at `machines/mod.rs:7` — see
+docs/NEXUS-SCOPE.md). We had 14; Nexus stays phased. This one was not Nexus-gated — it was
+simply never noticed. Not a dissolve into the upsert-search-attributes path: that machine
+drives `UpsertWorkflowSearchAttributes` / `UpsertWorkflowSearchAttributes` history events;
+this one drives `ModifyWorkflowProperties` (the upserted memo) /
+`WorkflowPropertiesModified`. `is_command_event` already listed the history event; nothing
+created the machine, so a lang memo upsert fell through `wm_handle_driven_results`'s
+catch-all.
+
+| file | their source |
+|---|---|
+| `modify_workflow_properties_machine.blood` (new) | `machines/modify_workflow_properties_state_machine.rs` — the `fsm!` block (3/2/2), empty `SharedState`, `modify_workflow_properties`, both `TryFrom` conversions, `adapt_response` |
+| `machines.blood` | `Machines::ModifyWorkflowProperties` + the five dispatch arms; `MODIFY_WORKFLOW_PROPERTIES_TRANSITIONS` (2 rows) |
+| `workflow_machines.blood` | the `ModifyWorkflowProperties` arm of `wm_handle_driven_results` (`CommandIdKind::NeverResolves`). No separate history-event arm: `WorkflowPropertiesModified` is already a command event, so `wm_handle_command_event` feeds it to the machine |
+| `history_builder.blood` | `add_workflow_properties_modified` |
+
+Parity — their tests by name:
+
+| their test | the port | status |
+|---|---|---|
+| `modify_workflow_properties_state_machine.rs` (no unit `mod test`) | `modify_workflow_properties_sm` + `modify_workflow_properties_machine_transition_coverage` | matched (the convention for machines without unit tests: coverage + constructor + the `TryFrom` arms) |
+| `transition_coverage.rs`'s `ModifyWorkflowPropertiesMachine` row | `MODIFY_WORKFLOW_PROPERTIES_TRANSITIONS` + the coverage driver | matched |
+| `integ_tests/workflow_tests/modify_wf_properties.rs::workflow_modify_props` | `workflow_machines_tests.blood::workflow_modify_props` | matched (core half: the completion command's `upserted_memo` fields, then the recorded event drives the machine to `Done`) |
+| `integ_tests/workflow_tests/modify_wf_properties.rs::sends_modify_wf_props` | not ported | the live describe-API memo. Needs the server and a lang worker. The command surface already emits it — no `packages/sdk` edit |
+
+SDK follow-up: **none needed.** `WorkflowContext.upsert_memo_with_options`
+(`packages/sdk/workflows.blood`) already records `ModifyWorkflowProperties`. Core now consumes
+it. The unported live proof is `sends_modify_wf_props`.
+
+Counts: **15** `pub const *_TRANSITIONS` tables, **170** `covered_transition(` lines. The
+README how-commands still reproduce those numbers
+(`rg -c 'pub const [A-Z_]+_TRANSITIONS' packages/core/machines.blood` ·
+`rg -c 'covered_transition\(' packages/core/machines.blood`). The `170` includes the
+`covered_transition` function definition, the same way `168` did.
+
+Divergences:
+
+- 2027-01-01 — **The `fsm!` block is hand-rolled** (core-evaluation §5): state/event enums, one
+  `match (state, event)`, the const table, a coverage driver for every row.
+- 2027-01-01 — **Their command enum is empty**, so the transition carries no `commands` field
+  and the handlers return empty response lists. Their `adapt_response` returns
+  `Err(Nondeterminism("ModifyWorkflowProperties does not use state machine commands"))` and is
+  unreachable.
+- 2027-01-01 — **`upserted_memo.map(Into::into)` is a copy.** Both sides are
+  `temporal.api.common.v1.Memo`.
+
+Not this slice: Nexus (`NexusOperationMachine`, still phased). The sprint-5 residual
+`a_cached_run_takes_the_next_task_after_a_legacy_query_fails_to_catch_up` was not re-opened —
+`complete_failed_activation`'s `LegacyQuery` arm is unchanged.
