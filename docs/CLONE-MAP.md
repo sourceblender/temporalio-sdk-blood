@@ -5154,6 +5154,20 @@ query-alongside seam and against a repeat-count:
 Not landed. The missing piece is a poll loop that keeps pulling while an activation is
 outstanding — their stream, not a script row.
 
+## Gap sprint 5 — graceful activity shutdown (2027-01-01, `feat/gap-fixes-5`)
+
+`ActivityTaskManagerState.grace_period_ns` is their `ActivityTaskStream.grace_period`.
+`initiate_shutdown` stamps `now + period`. The next poll after that deadline enqueues a
+`WorkerShutdown` cancel for every outstanding activity (`pump_grace_cancels`). A start that
+arrives after the flag is set is still returned, and a shutdown cancel is queued for the
+following poll. Completing that cancel reports `fail_activity_task` with
+`worker_shutdown_failure`, not `cancel_activity_task`. `None` (the default) cancels nothing.
+
+- 2027-01-01 — **The SDK worker does not copy `WorkerConfig.graceful_shutdown_period` onto
+  the activity state.** The field is public; tests set it. The one-line copy sits next to
+  the `evict_cached_workflows_on_shutdown` assignment in `packages/sdk/worker.blood`, which
+  this sprint does not touch. Nexus has no grace path.
+
 ## Gap sprint 5 — query before ending eviction (2027-01-01, `feat/gap-fixes-5`)
 
 A finished run at a nonzero cache used to request `WorkflowExecutionEnding` in the same
