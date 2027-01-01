@@ -6426,15 +6426,15 @@ worker data.
 
 | their test | status |
 |---|---|
-| `docker_worker_heartbeat_basic` | blocked on `WorkerHeartbeat.current_sticky_cache_size` / `total_sticky_cache_hit` (`WorkerHeartbeatMetrics`); also `PluginInfo`, `StorageDriverInfo`, docker OTEL |
-| `worker_heartbeat_without_exporter` | blocked on the same sticky-cache counters, plus `WorkerSlotsInfo.total_processed_tasks` |
-| `docker_worker_heartbeat_tuner` | blocked on `ResourceBasedSlotSupplier` / `TunerError.ResourceBasedNotImplemented` |
-| `worker_heartbeat_sticky_cache_miss` | blocked on `WorkerHeartbeat.total_sticky_cache_miss` |
+| `docker_worker_heartbeat_basic` | deferred — blocked on `WorkerHeartbeat.current_sticky_cache_size` / `total_sticky_cache_hit` (`WorkerHeartbeatMetrics`); also `PluginInfo`, `StorageDriverInfo`, docker OTEL |
+| `worker_heartbeat_without_exporter` | deferred — blocked on the same sticky-cache counters, plus `WorkerSlotsInfo.total_processed_tasks` |
+| `docker_worker_heartbeat_tuner` | deferred — blocked on `ResourceBasedSlotSupplier` / `TunerError.ResourceBasedNotImplemented` |
+| `worker_heartbeat_sticky_cache_miss` | deferred — blocked on `WorkerHeartbeat.total_sticky_cache_miss` |
 | `worker_heartbeat_multiple_workers` | matched (environment, shared grouping key, key filter, describe vs list, `ShuttingDown`) |
-| `worker_heartbeat_failure_metrics` | blocked on `WorkerSlotsInfo.last_interval_failure_tasks` / `total_failed_tasks` |
+| `worker_heartbeat_failure_metrics` | deferred — blocked on `WorkerSlotsInfo.last_interval_failure_tasks` / `total_failed_tasks` |
 | `worker_heartbeat_no_runtime_heartbeat` | matched |
 | `worker_heartbeat_skip_client_worker_set_check` | matched (environment absent; slot kind `Fixed` and the workflow poller reading echoed) |
-| `worker_heartbeat_reports_storage_driver_types` | blocked on `WorkerConfig.storage_drivers` / `StorageDriverInfo` |
+| `worker_heartbeat_reports_storage_driver_types` | deferred — blocked on `WorkerConfig.storage_drivers` / `StorageDriverInfo` |
 
 Live, `TEMPORAL_LIVE=1`, 127.0.0.1:7233, the three matched legs green twice (second with
 `BLOOD_NO_VERDICT_CACHE=1`). The six blocked legs skip with the symbol above even when the

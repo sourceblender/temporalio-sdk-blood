@@ -741,13 +741,13 @@ delta than a dozen new lanes would suggest.
 
 ### The headline
 
-> **546 parity rows across 53 parity tables: 443 matched · 87 different · 15
-> deferred · 1 unclassified.** The **contemporaneous** scope — the 52 tables
-> that are not the reconstructed Lane 1 table — is **506 rows: 405 matched ·
-> 85 different · 15 deferred · 1 unclassified**; the **inclusive** scope adds
-> the reconstructed table's 40 rows (38 matched · 2 different). 88 PRs merged
-> (89 opened, #16 closed-unmerged). The suite is **1003 offline passed / 48
-> skipped** and **1046 live passed / 5 skipped**, 0 failed in both. The port
+> **555 parity rows across 54 parity tables: 446 matched · 87 different · 21
+> deferred · 1 unclassified.** The **contemporaneous** scope — the 53 tables
+> that are not the reconstructed Lane 1 table — is **515 rows: 408 matched ·
+> 85 different · 21 deferred · 1 unclassified**; the **inclusive** scope adds
+> the reconstructed table's 40 rows (38 matched · 2 different). 94 PRs merged
+> (95 opened, #16 closed-unmerged). The suite is **1008 offline passed / 79
+> skipped** and **1076 live passed / 11 skipped**, 0 failed in both. The port
 > has **15 of upstream's 16 live state machines** (169 coverage rows); the 16th
 > is the Nexus machine, which is **phased** for the submission
 > ([docs/NEXUS-SCOPE.md](NEXUS-SCOPE.md), and the scope decision in
@@ -893,10 +893,10 @@ the original rows were counted — so it gets its own line and its own total.
 
 | scope | tables | rows | matched | different | deferred | unclassified |
 |---|---:|---:|---:|---:|---:|---:|
-| **contemporaneous** — every status table except the reconstructed Lane 1 one | 52 | **506** | **406** | **83** | **15** | **2** |
-| **inclusive** — contemporaneous + the reconstructed Lane 1 table | 53 | **546** | **444** | **85** | **15** | **2** |
+| **contemporaneous** — every status table except the reconstructed Lane 1 one | 53 | **515** | **408** | **85** | **21** | **1** |
+| **inclusive** — contemporaneous + the reconstructed Lane 1 table | 54 | **555** | **446** | **87** | **21** | **1** |
 
-506 = 406 + 83 + 15 + 2. 546 = 444 + 85 + 15 + 2. Both are sums of rows, not
+515 = 408 + 85 + 21 + 1. 555 = 446 + 87 + 21 + 1. Both are sums of rows, not
 of unique upstream tests: the same name appears in more than one table (live
 legs re-cite machine-level ports; stage 4's `replay_using_wf_function` row is
 `already matched` from stage 1 and is inside the 12, not a new port).
@@ -1224,8 +1224,8 @@ they disagree with the script, the script is right and this document is stale.
 <!-- The two lines below are the MACHINE-CHECKED totals. `tools/count-parity.py
      --check` requires them to match the CLONE-MAP exactly, verbatim. Edit them
      by hand only together with the CLONE-MAP, and re-run the script. -->
-contemporaneous: 52 tables, 506 rows, 405 matched, 85 different, 15 deferred, 1 unclassified
-inclusive: 53 tables, 546 rows, 443 matched, 87 different, 15 deferred, 1 unclassified
+contemporaneous: 53 tables, 515 rows, 408 matched, 85 different, 21 deferred, 1 unclassified
+inclusive: 54 tables, 555 rows, 446 matched, 87 different, 21 deferred, 1 unclassified
 
 ```sh
 # the whole roll-up, as a markdown table (this is what COUNTS.md quotes)
@@ -1386,3 +1386,25 @@ sh tools/status.sh --check  # green — README's Status block matches the measur
 tools/count-parity.py --check    # green — the roll-up matches the tree
 tools/count-parity.py --self-test # green — the check rejects every wrong number
 ```
+
+### Refresh 2027-01-02 (gatekeeper, at the merge of `feat/appendix-close`)
+
+Three things moved the totals since the paragraph above was written, and one
+internal contradiction was found while doing it:
+
+1. **This lane's appendix work** resolved 12 inference-based rows (see the
+   `Net:` block), flipping two verdicts.
+2. **PR #95** added a 9-row parity table (the worker-descriptor heartbeat legs),
+   which is why the table count is 53/54 rather than 52/53.
+3. **Vocabulary fix.** Six of those nine rows read `blocked on <symbol>` in the
+   `status` cell. The parser reads the first *verdict word*, so they counted as
+   **unclassified** — six rows of drift created by prose, not by missing work.
+   They are now `deferred — blocked on <symbol>`, which is what they are: legs
+   with a named blocker, not rows without a verdict. Unclassified is back to 1
+   (the L0-g `per_worker_ratelimit` exclusion note that PR #94 judged as not a
+   parity row).
+4. **The contradiction:** this document's own headline said `405 matched / 1
+   unclassified` while its summary table said `406 / 2` — both were stale
+   snapshots of different commits. The canonical `tools/count-parity.py
+   --totals` line binds, as PR #92's note already said; the prose and the table
+   now agree with it at `ccc8550` + this lane.
