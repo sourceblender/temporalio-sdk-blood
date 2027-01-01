@@ -347,23 +347,59 @@ Lane 8 is outside that figure ("94 + ~300 unblocked").
   makes it larger. Neither is the main reason 858 exceeds ~378. The main reason
   is machinery plus the lanes the plan did not put in the 378.
 
-## Git cross-check
+## Git cross-check — RE-VERIFIED 2027-01-01 against `gh`
 
-First-parent history has **67** `Merge pull request #N` commits, numbers 1–68
-except **#16**. #16 was closed unmerged ("Docs: lang-slice divergences + audit
-refresh"). A "68 PRs" count is the highest number, not the number of merges.
+**PR #16 is closed and was never merged.** `gh pr view 16` reports
+`state: CLOSED`, `mergedAt: null`, `closedAt: 2027-01-01T02:36:30Z`, title
+"Docs: lang-slice divergences + audit refresh". The same title was **re-submitted
+as PR #17 and merged** 51 seconds later (`mergedAt: 2027-01-01T02:37:21Z`) — so
+#16's work IS in the tree, under a different PR number.
 
-PR numbers the map cites match the merge subjects: #7 `fix/api-surface-hardening`,
-#15 `phase2-sdk-lang`, #31 `feat/m6-lane1`, #64 `feat/lane8-stage4`, #65
-`feat/lane8-stage5`.
+**The merge count, restated.** The counts below are **per tree**, because
+`origin/main` moves:
+
+| tree | first-parent `Merge pull request #N` commits | PR numbers |
+|---|---:|---|
+| `ecfcc1b` (PR #68) — what the original text measured | **67** | 1–68 except #16 |
+| `51d0245` (PR #71) — this branch's base | **70** | 1–71 except #16 |
+| `9536927` (PR #73) — `origin/main` as of this pass | **72** | 1–73 except #16 |
+
+The "67" in the original text was correct for `ecfcc1b`; PRs #69–#71 landed
+since, and #72–#73 after that. **At every one of those trees the PR numbers run
+1..N with exactly one gap, #16.** **A "68 PRs" count is the highest number, not
+the number of merges** — that sentence in the original text is right and is kept.
+
+`gh pr list --state all` confirms it: **#16 is the only PR in the repository that
+is not merged** (73 PRs, 72 merged, 1 closed-unmerged).
+
+**The root README carries no PR count.** It was checked: `README.md` and
+`docs/README.md` mention no PR number and no merge count, so there is no
+"68 PRs" claim to correct there. The claim this item refers to lives in this
+document's "Git cross-check" section, and it is corrected above.
+
+**PR numbers the map cites — re-verified against `gh`, all match:**
+
+| cited | `gh` state | `gh` title |
+|---|---|---|
+| #7 | MERGED | Harden the client/common public surface (API-AUDIT polish pass) |
+| #15 | MERGED | Lang SDK: temporalio.sdk hello-world slice (their crates/sdk) |
+| #31 | MERGED | M6 Lane 1: 38 worker-driven core_tests through the mock harness |
+| #45 | MERGED | Gap-fix sprint: all 6 production gaps fixed, 6 deferred tests matched |
+| #58 | MERGED | PollRateLimiter: both rate paths, 3 legs un-deferred (769 tests) |
+| #62 | MERGED | Gap sprint 3: completion seams — 4 legs, 1 dissolved finding (792 tests) |
+| #64 | MERGED | Lane 8 stage 4: fake-sdk harness — 11 replay.rs legs, reusable drive (811 tests) |
+| #65 | MERGED | Lane 8 stage 5: builder breadth + interceptors-as-data — 821 tests |
+| #66 | MERGED | Proto closure: google.rpc + errordetails — 8 legs, 2 named gaps closed (829) |
+| #67 | MERGED | Lane 8 stages 2c-2e: lang updates, cancellation, patches — 21 legs (849 tests) |
+| #68 | MERGED | Worker heartbeat + schedules LIVE proof — 858 tests, executor question closed |
 
 Suite sentences that do not match the tree they were committed with:
 
-- Lane 8 stage 2c (PR #67, `21724d0`) says **841 offline / 42 skipped**.
-  That commit has 891 `test "` declarations. 891 − 42 = 849, not 841. Off by 8.
-  HEAD is 901 declarations and `blood test` is 858 + 43, which does add up.
-  The 10 declarations added in PR #68 (heartbeat + the schedule live leg, one
-  of them a skip) explain 849 → 858. They do not explain 841.
+- Lane 8 stage 2c (PR #67, `21724d0`) says **841 offline / 42 skipped** —
+  **explained in the "Suite arithmetic" section above**: 841 is `dc870e1`'s
+  declaration count (before the proof legs), not a pass count, and 42 is
+  `22f5733`'s skip count; the two halves of the sentence come from two
+  different commits.
 - Worker-heartbeat divergence says "the 849 suite does not grow an RPC."
   The suite on that commit is 901 declarations / 858 passes. The sentence is
   about poll paths not sending the new RPC, which is still true; the number
