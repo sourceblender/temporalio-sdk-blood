@@ -510,11 +510,6 @@ priv fn complete_failed_activation(
         failure: failure,
         kind: kind,
     }
-    // Their `failed_completion`'s eviction request (M6 L0-b): a failed completion leaves the
-    // cache through a `RemoveFromCache` activation — the run keeps its machines until that
-    // activation completes. The retryable-legacy-query case keeps the run for the server's
-    // retry instead (their `rur = None`). At `max_cached_workflows = 0` the run is simply
-    // dropped (the M4c stand-in).
     let failed_run_id: str = task.run_id.clone()
     let failed_machines: WorkflowMachines = task.machines.clone()
     let fail_message: str = report.failure.message.clone()
@@ -525,23 +520,20 @@ priv fn complete_failed_activation(
             s.reported_failures = s.reported_failures + 1u64
         } })
     }
-    let max_cached: u64 = std.sync.Shared.with_mutex(state, { s => { s.max_cached_workflows } })
-    if max_cached > 0u64 {
-        let _ = std.sync.Shared.with_mutex(state, { mut s => {
-            s.retained.insert(failed_run_id.clone(), failed_machines)
-            s.lru = run_lru_touch(s.lru, failed_run_id.clone())
-        } })
-        match kind {
-            .RetryableLegacyQuery => (),
-            _ => {
-                let msg: str = "Workflow activation completion failed: ${fail_message}"
-                let _ = wf_request_eviction(state, failed_run_id, msg, reason, .None)
-            },
-        }
-    } else {
-        let _ = std.sync.Shared.with_mutex(state, { mut s => {
-            s.lru = run_lru_remove(s.lru, failed_run_id)
-        } })
+    // Their `failed_completion` requests the eviction unconditionally — at a zero cache too
+    // (their zero-size mode evicts the run once the workflow task completes, and the driver's
+    // `release_run` on the eviction activation is what frees a task token a `DropWft` failure
+    // never reported). The run keeps its machines until that activation completes. M6 GAP-5.
+    let _ = std.sync.Shared.with_mutex(state, { mut s => {
+        s.retained.insert(failed_run_id.clone(), failed_machines)
+        s.lru = run_lru_touch(s.lru, failed_run_id.clone())
+    } })
+    match kind {
+        .RetryableLegacyQuery => (),
+        _ => {
+            let msg: str = "Workflow activation completion failed: ${fail_message}"
+            let _ = wf_request_eviction(state, failed_run_id, msg, reason, .None)
+        },
     }
     status
 }
