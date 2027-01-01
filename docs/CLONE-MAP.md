@@ -5019,7 +5019,7 @@ was missing when the ledger was written.
 | `core_tests/workflow_tasks.rs::ignores_reload_for_timed_out_task_after_retry_advances_cache` | **dissolved** (`feat/gap-fixes-4`). `reload_is_superseded` drops a *failed* fetch the run has moved past; a *successful* stale page is still applied. The leg parks that page until the retry advances the cache. The park seam exists (`GrpcCaller.Parked`); the discard of a late successful reload does not |
 | `core_tests/workflow_tasks.rs::replay_persisted_update_completion` | the persisted-update completion's replay shape (their `managed_run.rs` unit harness) |
 | `core_tests/workflow_tasks.rs::slot_provider_cant_hand_out_more_permits_than_cache_size` | ✓ **LANDED** (`feat/gap-fixes-4`) — `gap_cache_cap_tests.blood`. No trait object, so EndlessSupplier is a fixed supplier of 50; `dealer_counters_for_config` still caps at `max(2, cache)` and the 11th poll does not take a task |
-| `core_tests/queries.rs::legacy_query_after_complete` | ✓ **LANDED** (`feat/mock-streaming`, `full_history = true`) — `core_tests_query_stream.blood`. The `full_history = false` value was not re-run this pass |
+| `core_tests/queries.rs::legacy_query_after_complete` | ✓ **LANDED** (`feat/mock-streaming`, `full_history = true`) — `core_query_stream_tests.blood` (renamed from `core_tests_query_stream.blood`, 2027-01-01). The `full_history = false` value was not re-run this pass |
 | `core_tests/queries.rs::build_id_set_properly_on_query_on_first_task` | `deployment_version_for_current_task` is hard-coded `.None` in `workflow_machines.blood` — the port never fills it |
 | `core_tests/queries.rs::queries_arent_lost_in_buffer_void` | ✓ **LANDED** (`feat/mock-streaming`, `buffered_because_cache = false`) — the pump takes the two legacy queries while WFT 1 is outstanding. The cache-full value is still blocked: the cache-slot buffer holds one task per run, and the pump will not skip a non-query head |
 | `core_tests/query_eviction.rs::preserves_queries_buffered_during_same_run_eviction` | ✓ **LANDED** — 36 of 36 (counts 1–3 × cache 0, 1, 10 × both fetch flags × shutdown). Cache 0 is `evict_finished_at_zero`. Shutdown: their `initiate_shutdown` (`worker/mod.rs:1656`) does not close the WFT semaphore; this port closes the dealer, so the query's permit is taken at enqueue (`InboxQuery`) — their pull buffer's order — and delivery does not re-acquire |
@@ -5348,7 +5348,7 @@ Pull adaptation: the test pumps after the run is outstanding and before the evic
 acknowledged. Their background poller has already buffered by then; the observables (query
 types, order, legacy-query tally) are the same.
 
-Landed in `packages/core/core_tests_query_stream.blood`:
+Landed in `packages/core/core_query_stream_tests.blood` (was `core_tests_query_stream.blood`):
 
 | leg | status |
 |---|---|
@@ -6117,3 +6117,24 @@ Divergence: `from_json` takes `str` (their `&[u8]` of UTF-8 JSON); `to_json` is 
 returns `str` (theirs is async `Vec<u8>` because it drains the lazy stream). `WorkflowHistoryError`
 has `Fetch` and `Json`, matching `workflow_handle.rs:396-402`; only `Json` is produced by the
 codec.
+
+## Naming — `core_tests_query_stream` (2027-01-01, branch `feat/history-json`)
+
+`d629a25` (#77) renamed four `core_tests_*.blood` files to `core_*_tests.blood` because they
+are not `*_tests.blood`, so `blood build` compiles them, and their `test` blocks called
+helpers that live only in an excluded `*_tests.blood` file (`unbound_name`). The commit
+explicitly left the other seven: they reference only helpers in files the build includes
+(`test_help.blood` and the like), and renaming them would churn this file for no build benefit.
+
+`core_tests_query_stream.blood` is one of those seven. It does not call a `*_tests.blood`-only
+helper (`hist_to_poll_resp` / `build_mock_pollers` / `complete_workflow_completion` live in
+`test_help.blood`; `LEGACY_QUERY_ID` is in `protosext.blood`). Its tests were never silently
+excluded from `blood build` — the `core_tests_*` name is what *includes* them. The four
+siblings were renamed the other way, so the build would *stop* compiling tests that called
+excluded helpers; those tests still run under `blood test`. This rename is the same
+destination convention, applied to the file sprint 7 flagged, with no body change.
+
+Sweep (`git ls-files | rg 'core_tests_|_tests_[^b]'`, plus every non-`*_tests.blood` file
+whose `test` blocks call a symbol defined only in a `*_tests.blood` file): no other file
+breaks the #77 rule. The remaining seven `core_tests_*.blood` files stay, for the reason
+`d629a25` gave. `start_timer_cmd` hits in those files are comments, not calls.
