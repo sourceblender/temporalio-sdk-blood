@@ -3574,3 +3574,36 @@ legs).
 | `core_tests/local_activity_workflow_task.rs::failed_tasks_from_every_history_page_are_named` | the paged mock client (the `Script` returns the *last* entry per RPC name, so a second + a last page cannot be scripted) — already deferred in M5b-2a-2 |
 | `core_tests/workflow_tasks.rs::la_resolution_after_wft_not_found_during_eviction` | the failing-completion seam (`Status::not_found`) — already deferred in L0-b |
 | the `StartHeartbeatTimeout` (LA heartbeat) leg | the WFT-timeout heartbeat — deferred since L0-b |
+
+## Poll rate limiter — `PollRateLimiter` (2027-01-01, `packages/core`, branch `feat/rate-limiter`)
+
+Un-deferred from L0-d / Lane 4 / L0-g. Their `PollRateLimiter` in `pollers/poll_buffer.rs` is the
+local activity-poll pace, not the tuner. The L0-d note that left
+`max_worker_acts_per_second_respected` off `WorkerConfig` is superseded here.
+
+| their surface | ours |
+|---|---|
+| `PollRateLimiter { interval, next_allowed_at }` | `PollRateLimiter { interval_ns, next_allowed_at_ns }` |
+| `new(1/rate)` | `PollRateLimiter.new` / `poll_rate_interval_ns` (`1e9/rate`, truncating; exact for 1.0 and 2.0) |
+| `wait` lock section, then `sleep_until`, before the permit | `take_rate_limit_delay_ns` + `poll_rate_sleep` in `act_poll_step`, before `SlotDealer.acquire` |
+| `max_worker_acts_per_second` | `WorkerConfig.max_worker_activities_per_second` → `activity_poll_config` → `PollSourceConfig.rate_interval_ns` |
+| `max_tps` (server rate) | already `max_task_queue_activities_per_second` → `max_tasks_per_sec` on the poll |
+| shared across SimpleMaximum / autoscaling pollers | one poller loop; `next_allowed_at` is on the activity buffer's started-cell mutex (not the channel mutex — `poll()` holds that across `recv`). The scaler target is not touched |
+
+### Parity
+
+| their test | ours | status |
+|---|---|---|
+| `max_worker_acts_per_second_respected` | same name | matched (2 polls while the test clock is `< 900ms` at 1/s; measured `>= 1s` and `< 2s`) |
+| `per_worker_ratelimit` | same name | matched (`>= 0.5s` and `< 1s` at 2/s with `SimpleMaximum(5)`; their `>` includes scheduler overhead, `Clock.Test` sleep is exact) |
+| schedule gate (unnamed in their suite) | `poll_rate_limiter_gate_opens_only_after_the_interval` | matched via `Clock.Test.advance` + `PollRateLimiter.pump` (900ms shut, 1000ms open) |
+| both rates on `new_activity_task` | `both_activity_rates_reach_the_poller` | matched (interval 0.5s at 2/s; `max_tasks_per_second` 9.28 on the poll) |
+| autoscaling still paced | `autoscaling_poller_is_still_paced_by_the_rate_limiter` | matched (target stays 3, second poll waits 0.5s) |
+| shutdown during the pre-permit wait | `shutdown_during_the_rate_wait_does_not_take_a_slot` | matched (no slot, no poll) |
+
+### Divergences
+
+- 2027-01-01 — **the wait is `std.sys.Clock.sleep`, raced with shutdown.** Their `tokio::time::sleep_until` is cancelled by `select!`. `std.tasks.sleep` does not move `Clock.Test`, so a test loop would spin the window with the clock stuck at 0 (measured). `Clock.sleep` advances `Clock.Test` by the delay at once and blocks on `Clock.Live`.
+- 2027-01-01 — **one poller loop, so the shared cell is the buffer started-cell rate mutex, not an `Arc` cloned into N spawned pollers.** `SimpleMaximum(n)` and autoscaling still pass through the same pre-permit delay. A layer method cannot mutate `PollSourceConfig`, and the channel mutex is held across `recv`, so `next_allowed_at` cannot live in either.
+- 2027-01-01 — **`from_secs_f64` truncates via `f64.to_u64`.** Exact for the rates their tests use. `worker_acts_rate_ok` is their `is_normal && !is_sign_negative`.
+- 2027-01-01 — **SDK `WorkerOptions` does not yet copy `max_worker_activities_per_second`.** Core `activity_poll_config` does, and `packages/sdk` already calls it. The lang option is another lane's file. A core `WorkerConfig` that sets the field is paced.

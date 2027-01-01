@@ -1,0 +1,379 @@
+namespace temporalio.core
+
+// Poll-buffer rate limiter.
+//
+// Parity oracle: temporalio/sdk-rust `crates/sdk-core/src/pollers/poll_buffer.rs`
+// (`PollRateLimiter`) @ 5aee6c9, plus the two legs that drive it:
+// `core_tests/activity_tasks.rs::max_worker_acts_per_second_respected` and
+// `worker/activities.rs::per_worker_ratelimit`.
+//
+// Their `tokio::time::sleep_until` is `poll_rate_sleep` (`std.tasks.sleep`). Under
+// `Clock.Test` that sleep advances the clock by the delay at once and returns, so a
+// forked poller would fill its slot cap before the test could observe the gate. These
+// legs therefore drive the same two calls `act_poll_step` makes — `rate_interval_ns` and
+// `take_rate_limit_delay_ns`, then `poll_rate_sleep` — on the test task, and measure
+// `Clock.Test.reading()`. The schedule gate itself is `Clock.Test.advance` plus
+// `PollRateLimiter.pump` (the heartbeat pump precedent).
+
+fn rl_ns(ms: i64) -> u64 {
+    let ns: i64 = temporalio.common.duration_nanos(std.time.millis(ms)) ?? 0
+    if ns < 0 { 0u64 } else { ns.to_u64() }
+}
+
+fn rl_act() -> ManualStep {
+    .Ok {
+        resp: .Activity(temporal.api.workflowservice.v1.PollActivityTaskQueueResponse {
+            task_token: [1u8],
+            activity_id: "some-id",
+        }),
+    }
+}
+
+/// One paced poll through the live buffer cell the poller loop uses.
+/// Returns the sleep the limiter demanded.
+fn rl_paced_poll() -> u64
+    needs {
+    ActivityTaskPollSource,
+    ActivityTaskPollBuffer,
+    Shutdown,
+    std.sys.Clock,
+    std.tasks.Tasks,
+} {
+    let interval: u64 = ActivityTaskPollSource.rate_interval_ns()
+    let delay: u64 = ActivityTaskPollBuffer.take_rate_limit_delay_ns(interval, std.sys.Clock.now())
+    let slept: bool = poll_rate_sleep(delay)
+    assert slept
+    let got = ActivityTaskPollSource.poll()
+    assert got is .Some(.Ok(_))
+    delay
+}
+
+// ---------------------------------------------------------------------------------------------
+// Interval and the schedule gate (their `PollRateLimiter::new` / `wait` lock section)
+// ---------------------------------------------------------------------------------------------
+
+test "poll_rate_interval_is_the_reciprocal" {
+    // Their `Duration::from_secs_f64(polls_per_second.recip())`.
+    assert poll_rate_interval_ns(1.0) == 1_000_000_000u64
+    assert poll_rate_interval_ns(2.0) == 500_000_000u64
+    assert poll_rate_interval_ns(4.0) == 250_000_000u64
+    // Their build() rejects non-positive and non-normal rates. The interval helper
+    // returns 0 for those so a bad config cannot pace at an infinite rate.
+    assert !worker_acts_rate_ok(0.0)
+    assert !worker_acts_rate_ok(0.0 - 1.0)
+    assert poll_rate_interval_ns(0.0) == 0u64
+    assert poll_rate_interval_ns(0.0 - 1.0) == 0u64
+}
+
+test "poll_rate_limiter_gate_opens_only_after_the_interval" {
+    // Their `wait`: the first schedule is immediate (`next_allowed_at` starts at now),
+    // and the next poll is not due until one interval later. 900ms is still shut;
+    // 1000ms opens it. Measured with `Clock.Test.advance` + `pump`, not a wall clock.
+    provide { std.sys.Clock.Test } {
+        let rl = PollRateLimiter.new(1.0)
+        assert rl.interval_ns == 1_000_000_000u64
+        let start: u64 = std.sys.Clock.now()
+        assert PollRateLimiter.pump(rl, start)
+        let taken: (PollRateLimiter, u64) = PollRateLimiter.take_delay(move rl, start)
+        let (rl, delay) = taken
+        assert delay == 0u64
+        assert rl.next_allowed_at_ns == start + 1_000_000_000u64
+        // 900ms: their loop is still inside the window, and the second poll is not due.
+        std.sys.Clock.TestControl.advance(std.time.millis(900))
+        let at_900: u64 = std.sys.Clock.now()
+        assert at_900 - start == rl_ns(900)
+        assert !PollRateLimiter.pump(rl, at_900)
+        assert at_900 < rl.next_allowed_at_ns
+        // The remaining 100ms opens the gate. Their second poll returns at 1s.
+        std.sys.Clock.TestControl.advance(std.time.millis(100))
+        let at_1000: u64 = std.sys.Clock.now()
+        assert PollRateLimiter.pump(rl, at_1000)
+        assert at_1000 >= rl.next_allowed_at_ns
+        assert at_1000 - start == 1_000_000_000u64
+    }
+}
+
+test "worker_config_rejects_a_non_positive_activity_rate" {
+    // Their `WorkerConfigBuilder::build`: "`max_worker_activities_per_second` must be
+    // positive and nonzero".
+    let zero = WorkerConfig.new("default", "tq")
+    zero.max_worker_activities_per_second = .Some(0.0)
+    let zero_out: std.Result<(), WorkerConfigError> = try { WorkerConfig.validate(zero)? }
+    assert zero_out is .Err(_)
+    let neg = WorkerConfig.new("default", "tq")
+    neg.max_worker_activities_per_second = .Some(0.0 - 1.0)
+    let neg_out: std.Result<(), WorkerConfigError> = try { WorkerConfig.validate(neg)? }
+    assert neg_out is .Err(_)
+    let ok = WorkerConfig.new("default", "tq")
+    ok.max_worker_activities_per_second = .Some(1.0)
+    let ok_out: std.Result<(), WorkerConfigError> = try { WorkerConfig.validate(ok)? }
+    assert ok_out is .Ok(_)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Both rates, wired where their `new_activity_task` wires them
+// ---------------------------------------------------------------------------------------------
+
+test "both_activity_rates_reach_the_poller" {
+    // Worker rate → local `PollRateLimiter` interval (1/rate). Task-queue rate →
+    // `PollActivityOptions.max_tasks_per_sec`, encoded as `task_queue_metadata.max_tasks_per_second`.
+    provide { std.tasks.PoolTasks, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let worker_rate: f64 = 2.0
+        let tq_rate: f64 = 9.28
+        let config = WorkerConfig.new("default", "test-tq")
+        config.max_worker_activities_per_second = .Some(worker_rate)
+        config.max_task_queue_activities_per_second = .Some(tq_rate)
+        config.activity_task_poller_behavior = .Some(.SimpleMaximum { maximum: 1u64 })
+        WorkerConfig.validate(config)?
+        let poll_config = activity_poll_config(config)
+        assert poll_config.rate_interval_ns == 500_000_000u64
+        if poll_config.max_tasks_per_sec is .Some(seen) {
+            assert seen == tq_rate
+        } else {
+            assert false
+        }
+
+        let reply = temporal.api.workflowservice.v1.PollActivityTaskQueueResponse.encode(
+            temporal.api.workflowservice.v1.PollActivityTaskQueueResponse { task_token: [1u8] },
+        )
+        let script = std.sync.Shared.new_mutex(
+            temporalio.client.Script.empty().with("PollActivityTaskQueue", [.Reply { proto: reply }]),
+        )
+        defer std.sync.Shared.release_mutex(move script)
+        let scaler = std.sync.Shared.new_mutex(new_poll_scaler_state(.SimpleMaximum { maximum: 1u64 }, false))
+        defer std.sync.Shared.release_mutex(move scaler)
+        let conn = temporalio.client.Connection {
+            target: "http://127.0.0.1:7233",
+            identity: "blood-test-identity",
+            api_key: .None,
+            connect_timeout: .None,
+            retry_options: temporalio.client.RetryOptions.default(),
+            headers: [],
+            binary_headers: [],
+            client_name: "temporal-blood",
+            client_version: "0.1.0",
+            grpc_compression: .None,
+            max_incoming_grpc_bytes: 4_194_304u64,
+            max_outgoing_grpc_bytes: 4_194_304u64,
+            queue_max_messages: 64u64,
+            queue_max_bytes: 8_388_608u64,
+            allow_private_ips: true,
+            capabilities: .None,
+        }
+        let client = WorkerClient.new(conn, "default", "worker-key")
+        provide {
+            Shutdown.Source(new_shutdown_state(), new_shutdown_wake()),
+            PollerCountObserver.None,
+            PollScaler.Fixed(scaler.share()),
+            temporalio.client.GrpcCaller.Scripted(script.share()),
+            ActivityTaskPollSource.Network(client, poll_config),
+        } {
+            assert ActivityTaskPollSource.rate_interval_ns() == 500_000_000u64
+            let out = ActivityTaskPollSource.poll()
+            assert out is .Some(.Ok(_))
+        }
+        let requests = std.sync.Shared.with_mutex(script, { s => { temporalio.client.Script.requests(s) } })
+        assert requests.len() == 1u64
+        let decoded: std.Result<temporal.api.workflowservice.v1.PollActivityTaskQueueRequest, proto.Error> = try {
+            temporal.api.workflowservice.v1.PollActivityTaskQueueRequest.decode(
+                requests[0].proto.view_of(),
+                proto.Options.standard(),
+            )?
+        }
+        if decoded is .Ok(req) {
+            if req.task_queue_metadata is .Some(meta) {
+                if meta.max_tasks_per_second is .Some(tps) {
+                    assert tps.value == tq_rate
+                } else {
+                    assert false
+                }
+            } else {
+                assert false
+            }
+        } else {
+            assert false
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Their named legs
+// ---------------------------------------------------------------------------------------------
+
+test "max_worker_acts_per_second_respected" {
+    // Their `max_worker_acts_per_second_respected`: rate 1.0, SimpleMaximum(1), outstanding
+    // cap 10. Poll+complete while elapsed < 900ms. Exactly two tasks — the initial request
+    // plus the one the limiter releases at 1s, which lands outside the window. Without the
+    // limiter the mock would answer as fast as the loop could spin.
+    //
+    // The loop calls the live buffer's `take_rate_limit_delay_ns` and `poll_rate_sleep`, which
+    // is what `act_poll_step` does before `SlotDealer.acquire`. `Clock.Test` sleep advances
+    // the clock by the delay, so the 900ms check is the test clock, not a hand-waved count.
+    provide { std.tasks.PoolTasks, std.sys.Clock.Test, std.sys.Random.Fixed } {
+        let manual = std.sync.Shared.new_mutex(ManualPoller {
+            steps: [rl_act()],
+            rate_interval_ns: poll_rate_interval_ns(1.0),
+        })
+        defer std.sync.Shared.release_mutex(move manual)
+        let ch = std.sync.Channel.unbounded<std.Result<PermittedAct, grpc.Status>>()
+        let sink = std.sync.Channel.sink(ch)
+        defer std.sync.Sink.release(move sink)
+        let buffer = std.sync.Shared.new_mutex(ActBufferState { channel: ch })
+        let started = new_started_cell()
+        let scaler = std.sync.Shared.new_mutex(new_poll_scaler_state(.SimpleMaximum { maximum: 1u64 }, false))
+        defer std.sync.Shared.release_mutex(move scaler)
+        let counters = std.sync.Shared.new_mutex(dealer_counters(2u64, 10u64))
+        defer std.sync.Shared.release_mutex(move counters)
+        provide {
+            Shutdown.Source(new_shutdown_state(), new_shutdown_wake()),
+            SlotDealer.Fixed(counters.share()),
+            PollerCountObserver.None,
+            PollScaler.Fixed(scaler.share()),
+            ActivityTaskPollSource.Manual(manual.share()),
+            ActivityTaskPollBuffer.Live(buffer.share(), started),
+        } {
+            let start: u64 = std.sys.Clock.Test.reading()
+            let received: u64 = 0
+            while std.sys.Clock.Test.reading() - start < rl_ns(900) && received < 8u64 {
+                let _delay: u64 = rl_paced_poll()
+                received += 1
+            }
+            // Their `assert_eq!(received, 2)`.
+            assert received == 2u64
+            // The second wait slept the full second, which is why the loop stopped.
+            let elapsed: u64 = std.sys.Clock.Test.reading() - start
+            assert elapsed >= 1_000_000_000u64
+            assert elapsed < 2_000_000_000u64
+            assert std.sync.Shared.with_mutex(manual, { m => { m.calls } }) == 2u64
+            // The limiter does not touch the scaler. SimpleMaximum(1) stays 1, and no slot
+            // was taken — their wait is before the permit.
+            assert PollScaler.target_pollers() == 1
+            assert PollScaler.active_pollers() == 0u64
+            assert SlotDealer.used_slots(.Activity) == 0u64
+        }
+        std.sync.Shared.release_mutex_with(move buffer) { move s => std.sync.Channel.release(move s.channel) }
+    }
+}
+
+test "per_worker_ratelimit" {
+    // Their `per_worker_ratelimit`: `max_worker_acts_per_second: Some(2.0)`, SimpleMaximum(5)
+    // "to ensure we don't poll too much when that's the case". Two polls. At least half a
+    // second elapses. Their `>` includes scheduler overhead; `Clock.Test` sleep is exact, so
+    // the measured interval is `>= 0.5s` and `< 1s` (one interval, not a burst of five).
+    provide { std.tasks.PoolTasks, std.sys.Clock.Test, std.sys.Random.Fixed } {
+        let manual = std.sync.Shared.new_mutex(ManualPoller {
+            steps: [
+                .Ok {
+                    resp: .Activity(temporal.api.workflowservice.v1.PollActivityTaskQueueResponse {
+                        task_token: [1u8],
+                        activity_id: "act1",
+                    }),
+                },
+                .Ok {
+                    resp: .Activity(temporal.api.workflowservice.v1.PollActivityTaskQueueResponse {
+                        task_token: [2u8],
+                        activity_id: "act2",
+                    }),
+                },
+            ],
+            rate_interval_ns: poll_rate_interval_ns(2.0),
+        })
+        defer std.sync.Shared.release_mutex(move manual)
+        let ch = std.sync.Channel.unbounded<std.Result<PermittedAct, grpc.Status>>()
+        let sink = std.sync.Channel.sink(ch)
+        defer std.sync.Sink.release(move sink)
+        let buffer = std.sync.Shared.new_mutex(ActBufferState { channel: ch })
+        let started = new_started_cell()
+        let scaler = std.sync.Shared.new_mutex(new_poll_scaler_state(.SimpleMaximum { maximum: 5u64 }, false))
+        defer std.sync.Shared.release_mutex(move scaler)
+        let counters = std.sync.Shared.new_mutex(dealer_counters(2u64, 10u64))
+        defer std.sync.Shared.release_mutex(move counters)
+        provide {
+            Shutdown.Source(new_shutdown_state(), new_shutdown_wake()),
+            SlotDealer.Fixed(counters.share()),
+            PollerCountObserver.None,
+            PollScaler.Fixed(scaler.share()),
+            ActivityTaskPollSource.Manual(manual.share()),
+            ActivityTaskPollBuffer.Live(buffer.share(), started),
+        } {
+            let start: u64 = std.sys.Clock.Test.reading()
+            let d1: u64 = rl_paced_poll()
+            assert d1 == 0u64
+            let d2: u64 = rl_paced_poll()
+            assert d2 == 500_000_000u64
+            let elapsed: u64 = std.sys.Clock.Test.reading() - start
+            assert elapsed >= 500_000_000u64
+            assert elapsed < 1_000_000_000u64
+            // Five pollers would all have fired without the shared cell. Two calls, target stays 5.
+            assert std.sync.Shared.with_mutex(manual, { m => { m.calls } }) == 2u64
+            assert PollScaler.target_pollers() == 5
+            assert PollScaler.active_pollers() == 0u64
+        }
+        std.sync.Shared.release_mutex_with(move buffer) { move s => std.sync.Channel.release(move s.channel) }
+    }
+}
+
+test "autoscaling_poller_is_still_paced_by_the_rate_limiter" {
+    // Their `pre_permit_delay` runs for every activity poller behavior, before
+    // `wait_until_allowed`. Autoscaling does not bypass the local rate, and the rate does
+    // not change the scaler target.
+    provide { std.tasks.PoolTasks, std.sys.Clock.Test, std.sys.Random.Fixed } {
+        let manual = std.sync.Shared.new_mutex(ManualPoller {
+            steps: [rl_act()],
+            rate_interval_ns: poll_rate_interval_ns(2.0),
+        })
+        defer std.sync.Shared.release_mutex(move manual)
+        let ch = std.sync.Channel.unbounded<std.Result<PermittedAct, grpc.Status>>()
+        let sink = std.sync.Channel.sink(ch)
+        defer std.sync.Sink.release(move sink)
+        let buffer = std.sync.Shared.new_mutex(ActBufferState { channel: ch })
+        let started = new_started_cell()
+        let scaler = std.sync.Shared.new_mutex(
+            new_poll_scaler_state(.Autoscaling { minimum: 1u64, maximum: 5u64, initial: 3u64 }, true),
+        )
+        defer std.sync.Shared.release_mutex(move scaler)
+        provide {
+            Shutdown.Source(new_shutdown_state(), new_shutdown_wake()),
+            PollerCountObserver.None,
+            PollScaler.Fixed(scaler.share()),
+            ActivityTaskPollSource.Manual(manual.share()),
+            ActivityTaskPollBuffer.Live(buffer.share(), started),
+        } {
+            assert PollScaler.target_pollers() == 3
+            assert PollScaler.is_autoscaling()
+            let _d1: u64 = rl_paced_poll()
+            let d2: u64 = rl_paced_poll()
+            assert d2 == 500_000_000u64
+            assert std.sys.Clock.Test.reading() >= 500_000_000u64
+            assert PollScaler.target_pollers() == 3
+            assert PollScaler.active_pollers() == 0u64
+            assert std.sync.Shared.with_mutex(manual, { m => { m.calls } }) == 2u64
+        }
+        std.sync.Shared.release_mutex_with(move buffer) { move s => std.sync.Channel.release(move s.channel) }
+    }
+}
+
+test "shutdown_during_the_rate_wait_does_not_take_a_slot" {
+    // Their `select!` on the pre-permit delay breaks the poller loop. The slot is not
+    // acquired, and the scripted poller is not called.
+    provide { std.tasks.PoolTasks, std.sys.Clock.Test, std.sys.Random.Fixed } {
+        let manual = std.sync.Shared.new_mutex(ManualPoller {
+            steps: [rl_act()],
+            rate_interval_ns: poll_rate_interval_ns(1.0),
+        })
+        defer std.sync.Shared.release_mutex(move manual)
+        let counters = std.sync.Shared.new_mutex(dealer_counters(2u64, 10u64))
+        defer std.sync.Shared.release_mutex(move counters)
+        provide {
+            Shutdown.Source(new_shutdown_state(), new_shutdown_wake()),
+            SlotDealer.Fixed(counters.share()),
+            ActivityTaskPollSource.Manual(manual.share()),
+        } {
+            Shutdown.trigger()
+            let slept: bool = poll_rate_sleep(1_000_000_000u64)
+            assert !slept
+            assert SlotDealer.used_slots(.Activity) == 0u64
+            assert std.sync.Shared.with_mutex(manual, { m => { m.calls } }) == 0u64
+        }
+    }
+}
