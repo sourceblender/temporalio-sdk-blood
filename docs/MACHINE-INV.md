@@ -1,6 +1,7 @@
 # Machine inventory — upstream state machines ↔ ours
 
-**Counted 2027-01-01 on `main` @ `7fb4557` (the `feat/ledger-audit` branch base), Blood 0.0.28.**
+**Counted 2027-01-01 on `main` @ `8d05f05` (PR #81 — the rebased `feat/ledger-audit`
+base), Blood 0.0.28.**
 
 Upstream reference: `~/Projects/sdk-rust/crates/sdk-core/src/worker/workflow/machines/`
 (read-only; **never edited**). Ours: `packages/core/machines.blood` — the single file that
@@ -102,7 +103,7 @@ event name. That normalisation is the only concession in the comparison.
 - Ours: **no Nexus machine at all.** `ls packages/core/ | rg -i nexus` is empty; there is
   no `NEXUS_*_TRANSITIONS` table and no `packages/core/nexus*` file.
 - This is a **decision**, not an oversight: `docs/NEXUS-SCOPE.md` sizes the port and
-  `docs/CLONE-MAP.md:5237` records the deferral.
+  `docs/CLONE-MAP.md:5415` records the deferral.
 - **Owner:** the Nexus core slice (Lane 6) — not this lane, not the ledger audit.
 - `cancel_nexus_op` (row 3) is **not** a second missing machine: upstream does not compile
   it either. The Nexus cancel path is a `Cancel` event inside `NexusOperationMachine`.

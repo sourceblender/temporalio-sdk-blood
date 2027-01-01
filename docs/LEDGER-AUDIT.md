@@ -1,11 +1,19 @@
 # Ledger audit — the overstatement sweep
 
-**Run 2027-01-01 on `main` @ `7fb4557` (branch `feat/ledger-audit`), Blood 0.0.28.**
+**Run 2027-01-01 on `main` @ `8d05f05` (PR #81, the event-groups lane), rebased onto
+`feat/ledger-audit`, Blood 0.0.28.**
+
+> **Base note.** The sweep first ran on `main` @ `7fb4557`; PR #81 merged while it was in
+> flight and the branch was rebased onto `8d05f05`. **Every number below was re-derived on
+> the rebased base** — the machine tables (14 / 167), the RPC count (28) and the public
+> surface (80 / 28 / 364) are **unchanged** by PR #81; the **test counts** moved
+> (976 → **988** offline, 1021 → **1034** declared), and those rows below reflect the
+> rebased base.
 
 This is a **verification pass**, not a rewrite. It exists because a stale overstatement
 (`docs/CLONE-MAP.md:4146` claiming the Nexus machines are "LANDED", while
 `docs/CLONE-MAP.md:3326` says "deferred (no Nexus machine)") sat in the oracle we use to
-make scope decisions. The PR #80 correction entry (`:5237`) named it but left the prose in
+make scope decisions. The PR #80 correction entry (`:5415`) named it but left the prose in
 place. That is one instance; this document asks **how many others there are**, and answers
 with a verdict and a citation per claim.
 
@@ -115,7 +123,7 @@ ls packages/core/ | rg -i 'nexus'       # -> (empty)
 There is no Nexus machine, no Nexus table, no `packages/core/nexus*.blood`. The **event-groups**
 half of that claim *is* landed (`packages/core/event_groups.blood` + `event_groups_tests.blood`).
 
-**Already recorded.** `docs/CLONE-MAP.md:5237` (PR #80) already carries a dated correction
+**Already recorded.** `docs/CLONE-MAP.md:5415` (PR #80) already carries a dated correction
 for this exact line, and `docs/NEXUS-SCOPE.md:661` repeats it. **The prose at `:4146` was
 never edited**, so the contradiction is still visible to anyone reading the table.
 
@@ -354,15 +362,16 @@ blood map --sig | rg -c 'pub enum temporalio\.client'     # -> 28
 blood map --sig | rg -c 'pub fn temporalio\.client'       # -> 364
 
 # the suite
-blood test                       # -> picked=1021 executed=717 passed=976 skipped=45
-TEMPORAL_LIVE=1 blood test       # -> picked=1021 executed=717 passed=1016 skipped=5
+blood test                       # -> picked=1034 executed=769 passed=988 skipped=46
+TEMPORAL_LIVE=1 blood test       # -> picked=1034 executed=735 passed=1029 skipped=5
 ```
 
 ---
 
 ## 6. Cross-doc consistency — the headline numbers, doc by doc
 
-Every number below was re-derived on `main` @ `7fb4557`. **Drift is flagged, not fixed** —
+Every number below was re-derived on `main` @ `8d05f05` (the rebased base). **Drift is
+flagged, not fixed** —
 `README.md`, `docs/COUNTS.md`, `docs/POLISH.md` and `docs/NEXUS-SCOPE.md` are other lanes'
 files, and this lane's remit is docs it owns plus append-only corrections.
 
@@ -370,13 +379,13 @@ files, and this lane's remit is docs it owns plus append-only corrections.
 
 | doc | number asserted | reproduces? | command | drift |
 |---|---|---|---|---|
-| `README.md:20` | offline: **971 passed**, 45 skipped, 0 failed (**1016 declared**) | **NO** | `blood test` → `picked=1021 executed=717 passed=976 skipped=45` | **+5 passed, +5 declared.** README's own `how` column (`blood test`) does not produce its own number. |
-| `README.md:21` | live: **1011 passed**, 5 skipped, 0 failed | **NO** | `TEMPORAL_LIVE=1 blood test` → `passed=1016 skipped=5` | **+5 passed** (the skip count is right). |
-| `docs/COUNTS.md:308` | 880 passed, 44 skipped, **924** executed | **NO** | `blood test` → 976 / 45 / 1021 | **+96 passed, +1 skipped, +97 declarations.** The doc says this figure is "the `51d0245` figure" — it is a dated snapshot, and it says so. |
-| `docs/COUNTS.md:426` | "924 declarations" at HEAD | **NO** | `git grep -c '^test "' -- '*.blood'` → **1021** | **+97.** Same "at HEAD" framing problem — the block was written when HEAD *was* `51d0245`. |
-| `docs/COUNTS.md:391` | "48 `std.test.skip` call sites … 44 skipped tests" | **NO** | `rg -c 'std.test.skip' --glob '*.blood'` → **49 sites** | **+1 site** (the skips are 45 today). |
-| `docs/CLONE-MAP.md:4998` | "880 pass offline, up from 858 at `c77fd7b`" | **NO** | 976 today | dated snapshot, self-labelled. |
-| `docs/API-AUDIT.md:60` | offline tests 758 → **761** | **NO** | 976 today | dated snapshot, self-labelled (`a37658e`). |
+| `README.md:20` | offline: **971 passed**, 45 skipped, 0 failed (**1016 declared**) | **NO** | `blood test` → `picked=1034 executed=769 passed=988 skipped=46` | **+17 passed, +18 declared.** README's own `how` column (`blood test`) does not produce its own number. |
+| `README.md:21` | live: **1011 passed**, 5 skipped, 0 failed | **NO** | `TEMPORAL_LIVE=1 blood test` → `passed=1029 skipped=5` | **+18 passed** (the skip count is right). |
+| `docs/COUNTS.md:308` | 880 passed, 44 skipped, **924** executed | **NO** | `blood test` → 988 / 46 / 1034 | **+108 passed, +2 skipped, +110 declarations.** The doc says this figure is "the `51d0245` figure" — it is a dated snapshot, and it says so. |
+| `docs/COUNTS.md:426` | "924 declarations" at HEAD | **NO** | `git grep -c '^test "' -- '*.blood'` → **1034** | **+110.** Same "at HEAD" framing problem — the block was written when HEAD *was* `51d0245`. |
+| `docs/COUNTS.md:391` | "48 `std.test.skip` call sites … 44 skipped tests" | **NO** | `rg -c 'std.test.skip' --glob '*.blood'` → **50 sites** | **+2 sites** (the skips are 46 today). |
+| `docs/CLONE-MAP.md:4998` | "880 pass offline, up from 858 at `c77fd7b`" | **NO** | 988 today | dated snapshot, self-labelled. |
+| `docs/API-AUDIT.md:60` | offline tests 758 → **761** | **NO** | 988 today | dated snapshot, self-labelled (`a37658e`). |
 
 ### 6b. RPC counts
 
@@ -441,7 +450,7 @@ sub-total (contradicted by its own rows), and the `docs/CLONE-MAP.md:2757` headi
 
 Appended at the end of the file, dated 2027-01-01, in the PR #80 pattern (a new dated
 entry that points at the line it corrects; no existing prose was rewritten). The entry for
-**C2** is *not* duplicated — PR #80 already carries it at `:5237`, and this pass adds the
+**C2** is *not* duplicated — PR #80 already carries it at `:5415`, and this pass adds the
 missing *scope* note (the machine is 43 upstream legs and it is a 5-lane core slice) and the
 pointer to `docs/MACHINE-INV.md`.
 
