@@ -3181,7 +3181,10 @@ fixtures) landed in the three commits before this lane's SDK + test commits.
   and no ported leg reads them back.
 - 2027-01-01 — **the `WorkflowHistory` JSON round-trip is deferred.** Their legs serialize +
   re-parse the history (`to_json` / `from_json`); the port's `WorkflowHistory` carries no `Json`
-  derive, so the legs feed the constructed history directly.
+  derive, so the legs feed the constructed history directly. **Closed 2027-01-01** — the
+  "no `Json` derive" reason was stale (`@derive(std.Json)` exists); the generated history types
+  still cannot take it. A hand-written prost-compatible codec landed for the event types those
+  legs use. See "WorkflowHistory JSON round-trip".
 - 2027-01-01 — **the 12 `integ_tests/workflow_tests/replay.rs` legs are deferred** — they need
   the fake-sdk harness + timer lang support the replay worker's `replay.rs` suite uses, which the
   lang slice does not have yet.
@@ -3205,9 +3208,10 @@ tree that reads a fixture off disk; the pattern is reusable for any future file-
   harness).
 - **The gold/fanout/chunking/history_info family** is DONE at the core level (`0167ed4`); a lane
   needing them reads the fixtures via the `rd_gold_histories` pattern above.
-- **Still blocked:** the 12 `replay.rs` legs (fake-sdk harness + timer lang support), the
-  `WorkflowHistory` JSON round-trip (no `Json` derive), and the marker `activation_index`
-  extension (the L0-i deferred rows that ride it).
+- **Still blocked:** the 12 `replay.rs` legs (fake-sdk harness + timer lang support), and the
+  marker `activation_index` extension (the L0-i deferred rows that ride it). The
+  `WorkflowHistory` JSON round-trip is no longer on this list — see "WorkflowHistory JSON
+  round-trip".
 ## M6 Lane 3b — the update-protocol core_tests (2027-01-01, `packages/core`, branch `feat/m6-lane3b`)
 
 Shipped: **17** worker-level legs of `crates/sdk-core/src/core_tests/updates.rs` (plus their
@@ -5148,7 +5152,7 @@ was missing when the ledger was written.
 | `core_tests/workflow_tasks.rs::ignores_reload_for_timed_out_task_after_retry_advances_cache` | **dissolved** (`feat/gap-fixes-4`). `reload_is_superseded` drops a *failed* fetch the run has moved past; a *successful* stale page is still applied. The leg parks that page until the retry advances the cache. The park seam exists (`GrpcCaller.Parked`); the discard of a late successful reload does not |
 | `core_tests/workflow_tasks.rs::replay_persisted_update_completion` | the persisted-update completion's replay shape (their `managed_run.rs` unit harness) |
 | `core_tests/workflow_tasks.rs::slot_provider_cant_hand_out_more_permits_than_cache_size` | ✓ **LANDED** (`feat/gap-fixes-4`) — `gap_cache_cap_tests.blood`. No trait object, so EndlessSupplier is a fixed supplier of 50; `dealer_counters_for_config` still caps at `max(2, cache)` and the 11th poll does not take a task |
-| `core_tests/queries.rs::legacy_query_after_complete` | ✓ **LANDED** (`feat/mock-streaming`, `full_history = true`) — `core_tests_query_stream.blood`. The `full_history = false` value was not re-run this pass |
+| `core_tests/queries.rs::legacy_query_after_complete` | ✓ **LANDED** (`feat/mock-streaming`, `full_history = true`) — `core_query_stream_tests.blood` (renamed from `core_tests_query_stream.blood`, 2027-01-01). The `full_history = false` value was not re-run this pass |
 | `core_tests/queries.rs::build_id_set_properly_on_query_on_first_task` | `deployment_version_for_current_task` is hard-coded `.None` in `workflow_machines.blood` — the port never fills it |
 | `core_tests/queries.rs::queries_arent_lost_in_buffer_void` | ✓ **LANDED** (`feat/mock-streaming`, `buffered_because_cache = false`) — the pump takes the two legacy queries while WFT 1 is outstanding. The cache-full value is still blocked: the cache-slot buffer holds one task per run, and the pump will not skip a non-query head |
 | `core_tests/query_eviction.rs::preserves_queries_buffered_during_same_run_eviction` | ✓ **LANDED** — 36 of 36 (counts 1–3 × cache 0, 1, 10 × both fetch flags × shutdown). Cache 0 is `evict_finished_at_zero`. Shutdown: their `initiate_shutdown` (`worker/mod.rs:1656`) does not close the WFT semaphore; this port closes the dealer, so the query's permit is taken at enqueue (`InboxQuery`) — their pull buffer's order — and delivery does not re-acquire |
@@ -5567,7 +5571,7 @@ Pull adaptation: the test pumps after the run is outstanding and before the evic
 acknowledged. Their background poller has already buffered by then; the observables (query
 types, order, legacy-query tally) are the same.
 
-Landed in `packages/core/core_tests_query_stream.blood`:
+Landed in `packages/core/core_query_stream_tests.blood` (was `core_tests_query_stream.blood`):
 
 | leg | status |
 |---|---|
@@ -6293,3 +6297,67 @@ Two **stale cells** were found by diffing this file cell-by-cell between PR #85'
   `matched`; the parenthetical is stale.
 
 The roll-up's own numbers are in `docs/COUNTS.md` §"Roll-up refresh (2027-01-01)".
+
+## WorkflowHistory JSON round-trip (2027-01-01, branch `feat/history-json`)
+
+The ledger line "no `Json` derive" was stale. `std.json` has `@derive(std.Json)` (rename, alias,
+`raw`, `deny_unknown_fields`). What is still true, at the symbol: generated
+`temporal.api.history.v1.History` / `HistoryEvent` cannot take that derive.
+`proto.UnknownFields`, `google.protobuf.Timestamp` and `google.protobuf.Duration` have no
+`std.Json` impl, bytes on the wire are base64 rather than a JSON array of `u8`, and Blood's
+externally tagged newtype enum encodes as `{"Variant":{"0":...}}` while prost encodes
+`{"Variant":{fields}}` (`workflow_handle.rs:407-416` is `serde_json` of prost's derived serde,
+not protojson). A derive on the generated struct was never the viable path.
+
+Landed a hand-written codec (`packages/common/history_json.blood`) and
+`WorkflowHistory.from_json` / `to_json` (`packages/client/workflow_handle.blood`). Mirrored:
+
+| their leg | where | ours |
+|---|---|---|
+| `workflow_history_workflow_id_roundtrips` | `crates/client/src/workflow_handle.rs:1605-1626` | `client_workflow_handle_tests.blood` — id equality plus encoded-event equality |
+| `from_json(include_bytes!(opentelemetry_replay_history.json))` | `crates/sdk-core/tests/integ_tests/plugin_tests.rs:606-610` | `core/history_json_tests.blood` decodes the vendored fixture (5 events) and round-trips the encoded events |
+| `to_json` then `from_json`, workflow id | `crates/sdk-core/tests/integ_tests/workflow_replayer_tests.rs:150-152` | the same core test |
+
+Supported attribute variants (the ones those fixtures and the unit test use):
+`WorkflowExecutionStarted`, `WorkflowTaskScheduled`, `WorkflowTaskStarted`,
+`WorkflowTaskCompleted`, `WorkflowExecutionCompleted`, including the nested
+`WorkflowType` / `TaskQueue` / `Payloads` / `Header` / `WorkerVersionStamp` (`buildId`) /
+`WorkflowTaskCompletedMetadata` / `MeteringMetadata` / `Priority` / RFC 3339 timestamps /
+prost-wkt durations (`"10.000000000s"`). Any other attribute variant fails
+`HistoryJsonError.Json` naming the variant — it is not dropped. Also refused when populated:
+`links`, `event_group_markers`, `user_metadata`, `principal`, `Payload.external_payloads`, and
+the started-event messages that are null in the fixture (`Failure`, `RetryPolicy`, `Memo`,
+`SearchAttributes`, `ResetPoints`, `Callback`, deployment / session / time-skipping / Nexus
+context). Timestamp encode is `Z` only (no numeric offset). Negative timestamps are refused.
+
+Not this slice: the sdk replayer call that consumes the decoded history
+(`packages/sdk/replay_tests.blood:30` still says the round-trip is deferred — left untouched;
+that comment is now stale). `WorkflowHistoryIterator` is not a symbol in sdk-rust; paginated
+history remains the existing eager-fetch divergence. `history_builder.blood` does not write
+JSON fixtures today — making canned histories human-editable JSON is a follow-up, not done here.
+
+Divergence: `from_json` takes `str` (their `&[u8]` of UTF-8 JSON); `to_json` is synchronous and
+returns `str` (theirs is async `Vec<u8>` because it drains the lazy stream). `WorkflowHistoryError`
+has `Fetch` and `Json`, matching `workflow_handle.rs:396-402`; only `Json` is produced by the
+codec.
+
+## Naming — `core_tests_query_stream` (2027-01-01, branch `feat/history-json`)
+
+`d629a25` (#77) renamed four `core_tests_*.blood` files to `core_*_tests.blood` because they
+are not `*_tests.blood`, so `blood build` compiles them, and their `test` blocks called
+helpers that live only in an excluded `*_tests.blood` file (`unbound_name`). The commit
+explicitly left the other seven: they reference only helpers in files the build includes
+(`test_help.blood` and the like), and renaming them would churn this file for no build benefit.
+
+`core_tests_query_stream.blood` is one of those seven. It does not call a `*_tests.blood`-only
+helper (`hist_to_poll_resp` / `build_mock_pollers` / `complete_workflow_completion` live in
+`test_help.blood`; `LEGACY_QUERY_ID` is in `protosext.blood`). Its tests were never silently
+excluded from `blood build` — the `core_tests_*` name is what *includes* them. The four
+siblings were renamed the other way, so the build would *stop* compiling tests that called
+excluded helpers; those tests still run under `blood test`. This rename is the same
+destination convention, applied to the file sprint 7 flagged, with no body change.
+
+Sweep (`git ls-files | rg 'core_tests_|_tests_[^b]'`, plus every non-`*_tests.blood` file
+whose `test` blocks call a symbol defined only in a `*_tests.blood` file): no other file
+breaks the #77 rule. The remaining seven `core_tests_*.blood` files stay, for the reason
+`d629a25` gave. `start_timer_cmd` hits in those files are comments, not calls.
