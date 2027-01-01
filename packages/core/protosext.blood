@@ -332,3 +332,666 @@ pub fn legacy_query_failure(move fail: temporal.api.failure.v1.Failure) -> cores
         variant: .Some(.Failed(fail)),
     }
 }
+
+// ---------------------------------------------------------------------------------------------
+// Local-activity marker data, the validated schedule, and the retry policy (M5b-2a-2)
+// ---------------------------------------------------------------------------------------------
+//
+// Ported from temporalio/sdk-rust @ 5aee6c9:
+//   * `crates/protos/src/protos/mod.rs` (`sdk_helpers`) — `LOCAL_ACTIVITY_MARKER_NAME`,
+//     `build_local_activity_marker_details`, `extract_local_activity_marker_data`,
+//     `extract_local_activity_marker_details`.
+//   * `crates/protos/src/protos/constants.rs` — the marker name.
+//   * `crates/sdk-core/src/protosext/mod.rs` — `CompleteLocalActivityData`,
+//     `HistoryEventExt::{is_local_activity_marker, extract_local_activity_marker_data,
+//     into_local_activity_marker_details}`, `ValidScheduleLA`, `LACloseTimeouts`,
+//     `TryFrom<Status> for LocalActivityExecutionResult`.
+//   * `crates/sdk-core/src/retry_logic.rs` — `ValidatedRetryPolicy` + `should_retry`.
+//
+// Divergences (docs/CLONE-MAP.md, 2026-12-31):
+//
+// * **`LocalActivityMarkerData` is hand-rolled JSON** (the `external_data` protos were skipped
+//   in our codegen, and `proto.UnknownFields` / `google.protobuf.Timestamp` have no `std.Json`
+//   impl): a `LocalActivityMarkerDataJson` mirror with primitive fields (`LaJsonTimestamp` /
+//   `LaJsonDuration` are `{seconds, nanos}`, exactly their serde `TimestampDef` / `DurationDef`),
+//   converted at build / extract time.
+// * **`ValidScheduleLA` keeps the wire shapes**: `headers` stays the proto
+//   `ScheduleLocalActivity_HeadersEntry` list (their `HashMap<String, Payload>`; the ActivityTask
+//   encoder sorts by key anyway), and the times stay `google.protobuf` values (their `SystemTime`
+//   / `Duration`) — the orchestrator carries proto timestamps throughout.
+// * **`should_retry` takes `Option<ApplicationFailureInfo>`** — their
+//   `Option<&ApplicationFailureInfo>`; `maybe_application_failure` extracts it from the failure.
+
+/// Their `constants::LOCAL_ACTIVITY_MARKER_NAME` — the marker name every local-activity machine
+/// writes. (The history builder's earlier `"core_local_activity_result"` placeholder was wrong —
+/// their constant is `"core_local_activity"`.)
+pub const LOCAL_ACTIVITY_MARKER_NAME: str = "core_local_activity"
+
+/// Their `external_data::LocalActivityMarkerData` — the in-memory marker data (proto shapes).
+pub struct LocalActivityMarkerData {
+    pub seq: u32,
+    /// The number of attempts at execution before this result was recorded. Typically starts at
+    /// 1, but can start higher when backing off using a timer.
+    pub attempt: u32,
+    pub activity_id: str,
+    pub activity_type: str,
+    /// "Perceived completion time" — the WFT start time + the LA's runtime.
+    pub complete_time: std.Option<google.protobuf.Timestamp>,
+    /// If set, this local activity conceptually is retrying after the specified backoff.
+    pub backoff: std.Option<google.protobuf.Duration>,
+    /// The time the LA was originally scheduled (wall clock).
+    pub original_schedule_time: std.Option<google.protobuf.Timestamp>,
+    /// The activation index within the workflow task this resolution was delivered in. Absent in
+    /// markers written by older Core versions.
+    pub activation_index: std.Option<u64>,
+    /// A retry's original scheduling identity.
+    pub local_activity_origin: std.Option<coresdk.common.LocalActivityOrigin>,
+    /// The position of this resolution among its activation's resolutions, counted from 0.
+    pub activation_sub_index: std.Option<u32>,
+}
+
+/// Their serde `TimestampDef` / `DurationDef` — `{seconds, nanos}`.
+@derive(std.Json)
+pub struct LaJsonTimestamp {
+    pub seconds: i64,
+    pub nanos: i32,
+}
+
+/// Their serde `DurationDef` — `{seconds, nanos}`.
+@derive(std.Json)
+pub struct LaJsonDuration {
+    pub seconds: i64,
+    pub nanos: i32,
+}
+
+/// Their serde shape of `coresdk.common.LocalActivityOrigin`.
+@derive(std.Json)
+pub struct LaJsonOrigin {
+    pub seq: u32,
+    pub activity_id: str,
+}
+
+/// The JSON mirror of `LocalActivityMarkerData` — `proto.UnknownFields` and the google.protobuf
+/// scalars have no `std.Json` impl, so the marker data converts through this struct.
+@derive(std.Json)
+pub struct LocalActivityMarkerDataJson {
+    pub seq: u32,
+    pub attempt: u32,
+    pub activity_id: str,
+    pub activity_type: str,
+    pub complete_time: std.Option<LaJsonTimestamp>,
+    pub backoff: std.Option<LaJsonDuration>,
+    pub original_schedule_time: std.Option<LaJsonTimestamp>,
+    pub activation_index: std.Option<u64>,
+    pub local_activity_origin: std.Option<LaJsonOrigin>,
+    pub activation_sub_index: std.Option<u32>,
+}
+
+pub fn la_marker_data_to_json(move d: LocalActivityMarkerData) -> LocalActivityMarkerDataJson {
+    LocalActivityMarkerDataJson {
+        seq: d.seq,
+        attempt: d.attempt,
+        activity_id: d.activity_id.clone(),
+        activity_type: d.activity_type.clone(),
+        complete_time: match d.complete_time {
+            .Some(t) => .Some(LaJsonTimestamp { seconds: t.seconds, nanos: t.nanos }),
+            .None => .None,
+        },
+        backoff: match d.backoff {
+            .Some(t) => .Some(LaJsonDuration { seconds: t.seconds, nanos: t.nanos }),
+            .None => .None,
+        },
+        original_schedule_time: match d.original_schedule_time {
+            .Some(t) => .Some(LaJsonTimestamp { seconds: t.seconds, nanos: t.nanos }),
+            .None => .None,
+        },
+        activation_index: d.activation_index,
+        local_activity_origin: match d.local_activity_origin {
+            .Some(o) => .Some(LaJsonOrigin { seq: o.seq, activity_id: o.activity_id.clone() }),
+            .None => .None,
+        },
+        activation_sub_index: d.activation_sub_index,
+    }
+}
+
+pub fn la_marker_data_from_json(move j: LocalActivityMarkerDataJson) -> LocalActivityMarkerData {
+    LocalActivityMarkerData {
+        seq: j.seq,
+        attempt: j.attempt,
+        activity_id: j.activity_id,
+        activity_type: j.activity_type,
+        complete_time: match j.complete_time {
+            .Some(t) => .Some(google.protobuf.Timestamp { seconds: t.seconds, nanos: t.nanos }),
+            .None => .None,
+        },
+        backoff: match j.backoff {
+            .Some(t) => .Some(google.protobuf.Duration { seconds: t.seconds, nanos: t.nanos }),
+            .None => .None,
+        },
+        original_schedule_time: match j.original_schedule_time {
+            .Some(t) => .Some(google.protobuf.Timestamp { seconds: t.seconds, nanos: t.nanos }),
+            .None => .None,
+        },
+        activation_index: j.activation_index,
+        local_activity_origin: match j.local_activity_origin {
+            .Some(o) => .Some(coresdk.common.LocalActivityOrigin {
+                seq: o.seq,
+                activity_id: o.activity_id,
+            }),
+            .None => .None,
+        },
+        activation_sub_index: j.activation_sub_index,
+    }
+}
+
+/// Their `build_local_activity_marker_details(metadata, result)` — the `data` (JSON) and `result`
+/// details entries, as ordered pairs (their `HashMap<String, Payloads>`; the two proto details
+/// entry types differ, so the caller wraps each pair under its key).
+pub fn build_local_activity_marker_details(
+    move metadata: LocalActivityMarkerData,
+    move result: std.Option<temporal.api.common.v1.Payload>,
+) -> std.Vec<(str, temporal.api.common.v1.Payloads)> {
+    let out: std.Vec<(str, temporal.api.common.v1.Payloads)> = []
+    // "It would be more efficient for this to be proto binary, but then it shows up as meaningless
+    // in the Temporal UI..."
+    out.push((
+        "data".clone(),
+        temporal.api.common.v1.Payloads {
+            payloads: [temporalio.common.to_json_payload(la_marker_data_to_json(metadata))],
+        },
+    ))
+    match move result {
+        .Some(r) => out.push(("result".clone(), temporal.api.common.v1.Payloads { payloads: [r] })),
+        .None => (),
+    }
+    out
+}
+
+/// The `value` of the details entry under `key` (the `find_details_payloads` shape from
+/// `patch_machine.blood`, over the history details type).
+priv fn la_find_details(
+    details: std.Vec<temporal.api.history.v1.MarkerRecordedEventAttributes_DetailsEntry>,
+    key: str,
+) -> std.Option<view temporal.api.common.v1.Payloads> from { details } {
+    let i: u64 = 0
+    while i < details.len() {
+        if details[i].key == key {
+            return match details[i].value {
+                .Some(v) => .Some(v),
+                .None => .None,
+            }
+        }
+        i += 1
+    }
+    .None
+}
+
+/// Their `extract_local_activity_marker_data(details)` — just the local activity info, without
+/// the result payload.
+pub fn extract_local_activity_marker_data(
+    details: std.Vec<temporal.api.history.v1.MarkerRecordedEventAttributes_DetailsEntry>,
+) -> std.Option<LocalActivityMarkerData> {
+    match la_find_details(details, "data") {
+        .Some(p) => {
+            if p.payloads.len() == 0u64 {
+                return .None
+            }
+            let decoded: std.Option<LocalActivityMarkerDataJson> = try {
+                .Some(temporalio.common.from_json_payload<LocalActivityMarkerDataJson>(p.payloads[0])?)
+            } catch {
+                temporalio.common.PayloadConversionError.WrongEncoding => .None,
+                temporalio.common.PayloadConversionError.EncodingError { .. } => .None,
+            }
+            match decoded {
+                .Some(j) => .Some(la_marker_data_from_json(j)),
+                .None => .None,
+            }
+        },
+        .None => .None,
+    }
+}
+
+/// Their `extract_local_activity_marker_details(details)` — the marker data and the result payload
+/// (the `result` entry removed from the map).
+pub fn extract_local_activity_marker_details(
+    details: std.Vec<temporal.api.history.v1.MarkerRecordedEventAttributes_DetailsEntry>,
+) -> (std.Option<LocalActivityMarkerData>, std.Option<temporal.api.common.v1.Payload>) {
+    let data = extract_local_activity_marker_data(details)
+    let result: std.Option<temporal.api.common.v1.Payload> = match la_find_details(details, "result") {
+        .Some(p) => {
+            if p.payloads.len() == 0u64 { .None } else { .Some(p.payloads[0].clone()) }
+        },
+        .None => .None,
+    }
+    (data, result)
+}
+
+/// Their `HistoryEventExt::is_local_activity_marker`.
+pub fn is_local_activity_marker(e: view temporal.api.history.v1.HistoryEvent) -> bool {
+    if e.event_type != .MarkerRecorded {
+        return false
+    }
+    match e.attributes {
+        .Some(.MarkerRecordedEventAttributes(attrs)) => attrs.marker_name == LOCAL_ACTIVITY_MARKER_NAME,
+        _ => false,
+    }
+}
+
+/// Their `HistoryEventExt::extract_local_activity_marker_data` — the marker's data, if this event
+/// is a local-activity marker.
+pub fn event_local_activity_marker_data(
+    e: view temporal.api.history.v1.HistoryEvent,
+) -> std.Option<LocalActivityMarkerData> {
+    if e.event_type != .MarkerRecorded {
+        return .None
+    }
+    match e.attributes {
+        .Some(.MarkerRecordedEventAttributes(attrs)) => {
+            if attrs.marker_name != LOCAL_ACTIVITY_MARKER_NAME {
+                return .None
+            }
+            extract_local_activity_marker_data(attrs.details)
+        },
+        _ => .None,
+    }
+}
+
+/// Their `CompleteLocalActivityData` — the marker data plus the marker's result (the `result`
+/// details entry, or the event's failure).
+pub struct CompleteLocalActivityData {
+    pub marker_dat: LocalActivityMarkerData,
+    pub result: std.Result<temporal.api.common.v1.Payload, temporal.api.failure.v1.Failure>,
+}
+
+/// Their `HistoryEventExt::into_local_activity_marker_details` — the full marker data for a
+/// `core_local_activity` marker event.
+pub fn into_local_activity_marker_details(
+    e: temporal.api.history.v1.HistoryEvent,
+) -> std.Option<CompleteLocalActivityData> {
+    if e.event_type != .MarkerRecorded {
+        return .None
+    }
+    match e.attributes {
+        .Some(.MarkerRecordedEventAttributes(attrs)) => {
+            if attrs.marker_name != LOCAL_ACTIVITY_MARKER_NAME {
+                return .None
+            }
+            let (data, ok_res) = extract_local_activity_marker_details(attrs.details.clone())
+            match move data {
+                .Some(d) => {
+                    let failure: std.Option<temporal.api.failure.v1.Failure> = attrs.failure.clone()
+                    let result: std.Result<temporal.api.common.v1.Payload, temporal.api.failure.v1.Failure> =
+                        match (ok_res, failure) {
+                            (.Some(r), .None) => .Ok(r),
+                            (_, .Some(f)) => .Err(f),
+                            (.None, .None) => .Ok(temporal.api.common.v1.Payload {}),
+                        }
+                    .Some(CompleteLocalActivityData { marker_dat: d, result: result })
+                },
+                .None => .None,
+            }
+        },
+        _ => .None,
+    }
+}
+
+/// Their `LocalActivityExecutionResult` (in `worker/activities/local_activities.rs`).
+pub enum LocalActivityExecutionResult {
+    Completed(coresdk.activity_result.Success),
+    Failed(coresdk.activity_result.Failure),
+    TimedOut(coresdk.activity_result.Failure),
+    Cancelled(coresdk.activity_result.Cancellation),
+}
+
+/// Their `LocalActivityExecutionResult::empty_cancel` — a cancellation with no failure details.
+pub fn la_empty_cancel() -> LocalActivityExecutionResult {
+    // Their `Cancellation::from_details(None)`.
+    LocalActivityExecutionResult.Cancelled(coresdk.activity_result.Cancellation {
+        failure: .Some(temporal.api.failure.v1.Failure {
+            message: "Activity cancelled",
+            failure_info: .Some(.CanceledFailureInfo(
+                temporal.api.failure.v1.CanceledFailureInfo { details: .None, identity: "" },
+            )),
+            ..temporal.api.failure.v1.Failure {}
+        }),
+    })
+}
+
+/// Their `LocalActivityExecutionResult::timeout(tt)`.
+pub fn la_timeout(tt: temporal.api.enums.v1.TimeoutType) -> LocalActivityExecutionResult {
+    LocalActivityExecutionResult.TimedOut(coresdk.activity_result.Failure {
+        failure: .Some(temporal.api.failure.v1.Failure {
+            message: "Activity timed out",
+            failure_info: .Some(.TimeoutFailureInfo(
+                temporal.api.failure.v1.TimeoutFailureInfo {
+                    timeout_type: tt,
+                    last_heartbeat_details: .None,
+                },
+            )),
+            ..temporal.api.failure.v1.Failure {}
+        }),
+        ..coresdk.activity_result.Failure {}
+    })
+}
+
+/// Their `LocalActivityExecutionResult::get_timeout_type`.
+pub fn la_get_timeout_type(r: view LocalActivityExecutionResult) -> std.Option<temporal.api.enums.v1.TimeoutType> {
+    match r {
+        .TimedOut(f) => {
+            match f.failure {
+                .Some(fail) => {
+                    match fail.failure_info {
+                        .Some(.TimeoutFailureInfo(info)) => {
+                            .Some(info.timeout_type)
+                        },
+                        _ => .None,
+                    }
+                },
+                .None => .None,
+            }
+        },
+        _ => .None,
+    }
+}
+
+/// Their `TryFrom<activity_execution_result::Status> for LocalActivityExecutionResult`.
+pub fn la_result_from_status(
+    move s: coresdk.activity_result.ActivityExecutionResult_Status,
+) -> std.Result<LocalActivityExecutionResult, CompleteActivityError> {
+    match move s {
+        .Completed(c) => .Ok(LocalActivityExecutionResult.Completed(c)),
+        .Failed(f) => {
+            let is_to: bool = match f.failure {
+                .Some(fail) => {
+                    match fail.failure_info {
+                        .Some(.TimeoutFailureInfo(_)) => true,
+                        _ => false,
+                    }
+                },
+                .None => false,
+            }
+            if is_to { .Ok(LocalActivityExecutionResult.TimedOut(f)) } else { .Ok(LocalActivityExecutionResult.Failed(f)) }
+        },
+        .Cancelled(c) => .Ok(LocalActivityExecutionResult.Cancelled(c)),
+        .WillCompleteAsync(_) => {
+            .Err(CompleteActivityError.MalformedActivityCompletion {
+                reason: "Local activities cannot be completed async",
+            })
+        },
+    }
+}
+
+/// Their `Failure::maybe_application_failure`.
+pub fn maybe_application_failure(
+    f: view temporal.api.failure.v1.Failure,
+) -> std.Option<temporal.api.failure.v1.ApplicationFailureInfo> {
+    match f.failure_info {
+        .Some(.ApplicationFailureInfo(info)) => .Some(info.clone()),
+        _ => .None,
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// The retry policy (their `retry_logic.rs`)
+// ---------------------------------------------------------------------------------------------
+
+/// Their `ValidatedRetryPolicy` — a retry policy whose fields all hold valid values. Invariants:
+/// `maximum_interval >= initial_interval`, `backoff_coefficient >= 1`, `maximum_attempts >= 0`.
+pub struct ValidatedRetryPolicy {
+    pub initial_interval: std.time.Duration,
+    pub backoff_coefficient: f64,
+    pub maximum_interval: std.time.Duration,
+    pub maximum_attempts: u32,
+    pub non_retryable_error_types: std.Vec<str>,
+}
+
+/// Their `ValidatedRetryPolicy::from_proto_with_defaults` — an invalid field is replaced with its
+/// default (`initial_interval`: 1s; `backoff_coefficient`: 2.0; `maximum_interval`: 100x the
+/// initial interval, or the initial interval when that would overflow; `maximum_attempts`: 0).
+pub fn validated_retry_policy_from_proto(
+    move raw: temporal.api.common.v1.RetryPolicy,
+) -> ValidatedRetryPolicy {
+    let initial_interval: std.time.Duration = match raw.initial_interval {
+        .Some(d) => temporalio.common.proto_duration_to_duration(d) ?? std.time.seconds(1),
+        .None => std.time.seconds(1),
+    }
+    let backoff_coefficient: f64 = if raw.backoff_coefficient >= 1.0 {
+        raw.backoff_coefficient
+    } else {
+        2.0
+    }
+    // Their `maximum_interval.max(initial_interval)`, else `initial * 100` (saturated; the proto
+    // conversion fallback collapses to the initial interval).
+    let maximum_interval: std.time.Duration = match raw.maximum_interval {
+        .Some(d) => {
+            let m = temporalio.common.proto_duration_to_duration(d) ?? initial_interval
+            if m < initial_interval { initial_interval } else { m }
+        },
+        .None => {
+            let init_ns: i64 = temporalio.common.duration_nanos(initial_interval) ?? 0
+            let grown: i64 = if init_ns > std.i64.MAX / 100i64 {
+                std.i64.MAX
+            } else {
+                init_ns * 100i64
+            }
+            // "Verifying that serialization to proto will work" — the saturated value is the
+            // 10,000-year maximum, which converts; keep it.
+            std.time.Duration { ns: grown }
+        },
+    }
+    ValidatedRetryPolicy {
+        initial_interval: initial_interval,
+        backoff_coefficient: backoff_coefficient,
+        maximum_interval: maximum_interval,
+        maximum_attempts: if raw.maximum_attempts < 0 { 0u32 } else { raw.maximum_attempts.to_u32() },
+        non_retryable_error_types: {
+            let out: std.Vec<str> = []
+            for t in raw.non_retryable_error_types {
+                out.push(t.clone())
+            }
+            out
+        },
+    }
+}
+
+/// Their `From<ValidatedRetryPolicy> for RetryPolicy` (retry_logic.rs:124) — every field was
+/// validated at construction, so the proto conversions here are infallible (the `unwrap`s collapse
+/// into Blood's clamping conversion).
+pub fn validated_retry_policy_to_proto(p: view ValidatedRetryPolicy) -> temporal.api.common.v1.RetryPolicy {
+    temporal.api.common.v1.RetryPolicy {
+        initial_interval: .Some(temporalio.common.duration_to_proto_duration(p.initial_interval)),
+        backoff_coefficient: p.backoff_coefficient,
+        maximum_interval: .Some(temporalio.common.duration_to_proto_duration(p.maximum_interval)),
+        maximum_attempts: p.maximum_attempts.to_i32(),
+        non_retryable_error_types: {
+            let out: std.Vec<str> = []
+            for t in p.non_retryable_error_types {
+                out.push(t.clone())
+            }
+            out
+        },
+        unknown: proto.UnknownFields.empty(),
+    }
+}
+
+/// Their `ValidatedRetryPolicy::should_retry` — `None` when it should not retry, else the delay
+/// before the next attempt. `attempt_number` starts at 1.
+pub fn validated_retry_policy_should_retry(
+    p: view ValidatedRetryPolicy,
+    attempt_number: u32,
+    application_failure: std.Option<temporal.api.failure.v1.ApplicationFailureInfo>,
+) -> std.Option<std.time.Duration> {
+    if p.maximum_attempts > 0u32 && attempt_number >= p.maximum_attempts {
+        return .None
+    }
+    let non_retryable: bool = match application_failure {
+        .Some(f) => f.non_retryable,
+        .None => false,
+    }
+    if non_retryable {
+        return .None
+    }
+    let err_type_str: str = match application_failure {
+        .Some(f) => f.r#type.clone(),
+        .None => "".clone(),
+    }
+    let lower = std.text.ascii_lower_str(err_type_str)
+    for pat in p.non_retryable_error_types {
+        if lower == std.text.ascii_lower_str(pat.clone()) {
+            return .None
+        }
+    }
+    // An explicit `next_retry_delay` on the application failure wins; an unconvertible one
+    // falls through to the normal calculation (their `error!` + fallthrough).
+    match application_failure {
+        .Some(f) => {
+            match f.next_retry_delay {
+                .Some(d) => {
+                    match temporalio.common.proto_duration_to_duration(d) {
+                        .Some(delay) => return .Some(delay),
+                        .None => (),
+                    }
+                },
+                .None => (),
+            }
+        },
+        .None => (),
+    }
+    if attempt_number == 1u32 {
+        return .Some(p.initial_interval)
+    }
+    // Their `backoff_coefficient.powi(attempt - 1) * initial_interval`, capped at the maximum.
+    let factor: f64 = 1.0
+    let e: u32 = attempt_number - 1u32
+    while e > 0u32 {
+        factor *= p.backoff_coefficient
+        e -= 1u32
+    }
+    let delay_ns: f64 = factor * (temporalio.common.duration_nanos(p.initial_interval) ?? 0).to_f64()
+    let max_ns: f64 = (temporalio.common.duration_nanos(p.maximum_interval) ?? 0).to_f64()
+    let delay_ns: f64 = if delay_ns > max_ns { max_ns } else { delay_ns }
+    .Some(std.time.nanos(if delay_ns > 0.0 { delay_ns.to_u64() } else { 0u64 }))
+}
+
+// ---------------------------------------------------------------------------------------------
+// The validated local-activity schedule (their `ValidScheduleLA`)
+// ---------------------------------------------------------------------------------------------
+
+/// Their `LACloseTimeouts` — one or both close timeouts, validated.
+pub enum LACloseTimeouts {
+    ScheduleOnly(std.time.Duration),
+    StartOnly(std.time.Duration),
+    Both { sched: std.time.Duration, start: std.time.Duration },
+}
+
+/// Their `LACloseTimeouts::into_sched_and_start` — splits into `(schedule_to_close,
+/// start_to_close)` options; one or both is guaranteed populated.
+pub fn la_close_timeouts_into_sched_and_start(
+    c: LACloseTimeouts,
+) -> (std.Option<std.time.Duration>, std.Option<std.time.Duration>) {
+    match c {
+        .ScheduleOnly(x) => (.Some(x), .None),
+        .StartOnly(x) => (.None, .Some(x)),
+        .Both { sched, start } => (.Some(sched), .Some(start)),
+    }
+}
+
+/// Their `ValidScheduleLA` — the validated version of `ScheduleLocalActivity`. One or both of
+/// `schedule_to_close_timeout` and `start_to_close_timeout` is guaranteed to exist.
+pub struct ValidScheduleLA {
+    pub local_activity_origin: std.Option<coresdk.common.LocalActivityOrigin>,
+    pub seq: u32,
+    pub activity_id: str,
+    pub activity_type: str,
+    pub attempt: u32,
+    pub original_schedule_time: std.Option<google.protobuf.Timestamp>,
+    pub headers: std.Vec<coresdk.workflow_commands.ScheduleLocalActivity_HeadersEntry>,
+    pub arguments: std.Vec<temporal.api.common.v1.Payload>,
+    pub schedule_to_start_timeout: std.Option<std.time.Duration>,
+    pub close_timeouts: LACloseTimeouts,
+    pub retry_policy: ValidatedRetryPolicy,
+    pub local_retry_threshold: std.time.Duration,
+    pub cancellation_type: coresdk.workflow_commands.ActivityCancellationType,
+    pub include_arguments_in_marker: bool,
+    pub user_metadata: std.Option<temporal.api.sdk.v1.UserMetadata>,
+    pub event_group_markers: std.Vec<temporal.api.sdk.v1.EventGroupMarker>,
+}
+
+/// Their `ValidScheduleLA::from_schedule_la` — validate the lang command. Fails when neither
+/// close timeout is set.
+pub fn valid_schedule_la_from_proto(
+    move v: coresdk.workflow_commands.ScheduleLocalActivity,
+    move user_metadata: std.Option<temporal.api.sdk.v1.UserMetadata>,
+    move event_group_markers: std.Vec<temporal.api.sdk.v1.EventGroupMarker>,
+) -> std.Result<ValidScheduleLA, str> {
+    let original_schedule_time = v.original_schedule_time
+    let sched_to_close: std.Option<std.time.Duration> = match v.schedule_to_close_timeout {
+        .Some(d) => .Some(temporalio.common.proto_duration_to_duration(d) ?? std.time.seconds(0)),
+        .None => .None,
+    }
+    // Clamp schedule-to-start if larger than schedule-to-close.
+    let schedule_to_start_timeout: std.Option<std.time.Duration> =
+        match v.schedule_to_start_timeout {
+            .Some(d) => .Some(temporalio.common.proto_duration_to_duration(d) ?? std.time.seconds(0)),
+            .None => .None,
+        }
+    match (schedule_to_start_timeout, sched_to_close) {
+        (.Some(st), .Some(sc)) => {
+            if st > sc {
+                schedule_to_start_timeout = .Some(sc)
+            }
+        },
+        _ => (),
+    }
+    let start_to_close: std.Option<std.time.Duration> = match v.start_to_close_timeout {
+        .Some(d) => .Some(temporalio.common.proto_duration_to_duration(d) ?? std.time.seconds(0)),
+        .None => .None,
+    }
+    let close_timeouts: LACloseTimeouts = match (sched_to_close, start_to_close) {
+        (.Some(sch), .None) => LACloseTimeouts.ScheduleOnly(sch),
+        (.None, .Some(start)) => LACloseTimeouts.StartOnly(start),
+        (.Some(sched), .Some(start)) => {
+            // Clamp start-to-close if larger than schedule-to-close.
+            let clamped: std.time.Duration = if start > sched { sched } else { start }
+            LACloseTimeouts.Both { sched: sched, start: clamped }
+        },
+        (.None, .None) => {
+            return .Err("One or both of schedule_to_close or start_to_close timeouts must be set for local activities".clone())
+        },
+    }
+    let retry_raw: temporal.api.common.v1.RetryPolicy = match v.retry_policy {
+        .Some(rp) => rp.clone(),
+        .None => temporal.api.common.v1.RetryPolicy {},
+    }
+    let retry_policy = validated_retry_policy_from_proto(retry_raw)
+    let local_retry_threshold: std.time.Duration = match v.local_retry_threshold {
+        .Some(d) => temporalio.common.proto_duration_to_duration(d) ?? std.time.seconds(60),
+        .None => std.time.seconds(60),
+    }
+    let headers: std.Vec<coresdk.workflow_commands.ScheduleLocalActivity_HeadersEntry> = []
+    for h in v.headers {
+        headers.push(h.clone())
+    }
+    let arguments: std.Vec<temporal.api.common.v1.Payload> = []
+    for a in v.arguments {
+        arguments.push(a.clone())
+    }
+    .Ok(ValidScheduleLA {
+        local_activity_origin: v.local_activity_origin,
+        seq: v.seq,
+        activity_id: v.activity_id,
+        activity_type: v.activity_type,
+        attempt: v.attempt,
+        original_schedule_time: original_schedule_time,
+        headers: headers,
+        arguments: arguments,
+        schedule_to_start_timeout: schedule_to_start_timeout,
+        close_timeouts: close_timeouts,
+        retry_policy: retry_policy,
+        local_retry_threshold: local_retry_threshold,
+        cancellation_type: v.cancellation_type,
+        include_arguments_in_marker: v.include_arguments_in_marker,
+        user_metadata: user_metadata,
+        event_group_markers: event_group_markers,
+    })
+}

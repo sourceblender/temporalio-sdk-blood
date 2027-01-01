@@ -1,0 +1,942 @@
+namespace temporalio.core
+
+// The local-activity state machine: an activity the worker executes **in process** (no server
+// round trip). The machine is created in `Executing` or `Replaying` (referring to whether the
+// workflow is replaying), then immediately scheduled — either requesting that lang execute it
+// (`RequestSent`) or waiting for the marker from the lookahead history
+// (`WaitingResolveFromMarkerLookAhead`). A live result resolves to `MarkerCommandCreated` (the
+// `core_local_activity` marker command); on replay the recorded marker verifies it.
+//
+// Ported from temporalio/sdk-rust
+// `crates/sdk-core/src/worker/workflow/machines/local_activity_state_machine.rs` @ 5aee6c9 — the
+// `fsm!` block (8 states / 8 events / 19 transitions), `ResolveDat` + its
+// `From<CompleteLocalActivityData>`, `new_local_activity`, `try_resolve` /
+// `try_resolve_with_dat` / `cancel`, `marker_should_get_special_handling`,
+// `will_accept_resolve_marker`, `encountered_non_replay_wft`, `verify_marker_data_matches`, the
+// two `TryFrom` conversions and `WFMachinesAdapter::adapt_response`. The marker-data JSON lives in
+// `protosext.blood` (their `protos/mod.rs` sdk_helpers + `external_data` protos).
+//
+// Divergences (docs/CLONE-MAP.md, 2026-12-31):
+//
+// * **The `fsm!` block is hand-rolled** (core-evaluation §5, as for the other machines): a
+//   `LocalActivityState`/`LocalActivityEvent` enum, one `match (state, event)` in `la_on_event`,
+//   and the `LA_TRANSITIONS` const table. The two states that carry a `result_type`
+//   (`MarkerCommandCreated`, `ResultNotified`) carry it as an enum payload.
+// * **`SharedState.internal_flags` is an owned `InternalFlags`** (their shared
+//   `Rc<RefCell<InternalFlags>>`): `verify_marker_data_matches` writes the machine's own copy —
+//   the same divergence the activity machine made (its `IdAndTypeDeterminismChecks` adoption
+//   stays inside the machine).
+// * **`new_local_activity`'s `SystemTime::now()` is `std.sys.Clock.wall()`** converted to a proto
+//   timestamp; the orchestrator carries proto timestamps throughout.
+// * **Their `verify_marker_data_matches` reads `dat.marker_dat` by reference**; the marker data
+//   here is cloned out of the event (Blood has no in-place map/struct value writes).
+
+// ---------------------------------------------------------------------------------------------
+// ResolveDat + the marker-data conversion
+// ---------------------------------------------------------------------------------------------
+
+/// Their `ResolveDat` — everything a resolution carries.
+pub struct ResolveDat {
+    pub local_activity_origin: std.Option<coresdk.common.LocalActivityOrigin>,
+    pub result: LocalActivityExecutionResult,
+    pub complete_time: std.Option<google.protobuf.Timestamp>,
+    pub attempt: u32,
+    pub backoff: std.Option<google.protobuf.Duration>,
+    pub original_schedule_time: std.Option<google.protobuf.Timestamp>,
+    pub activation_index: std.Option<u64>,
+    pub activation_sub_index: std.Option<u32>,
+}
+
+/// Their `Failure::is_timeout` — a `TimeoutFailureInfo` failure info.
+pub fn la_failure_is_timeout(f: view temporal.api.failure.v1.Failure) -> bool {
+    match f.failure_info {
+        .Some(.TimeoutFailureInfo(_)) => true,
+        _ => false,
+    }
+}
+
+/// Their `From<CompleteLocalActivityData> for ResolveDat` — the marker's result becomes an
+/// execution result: a success, a cancellation (a `CanceledFailureInfo` failure, or one whose
+/// cause is), or a timeout / plain failure.
+pub fn resolve_dat_from_complete(
+    move d: CompleteLocalActivityData,
+) -> ResolveDat {
+    let result: LocalActivityExecutionResult = match d.result {
+        .Ok(res) => LocalActivityExecutionResult.Completed(coresdk.activity_result.Success {
+            result: .Some(res),
+        }),
+        .Err(fail) => {
+            // Their `matches!(fail.failure_info, Some(CanceledFailureInfo(_))) ||
+            // matches!(fail.cause...CanceledFailureInfo(_))`.
+            let cancelled: bool = match fail.failure_info {
+                .Some(.CanceledFailureInfo(_)) => true,
+                _ => false,
+            }
+            let cause_cancelled: bool = match fail.cause {
+                .Some(c) => {
+                    let cf = std.Box.get(c)
+                    match cf.failure_info {
+                        .Some(.CanceledFailureInfo(_)) => true,
+                        _ => false,
+                    }
+                },
+                .None => false,
+            }
+            if cancelled || cause_cancelled {
+                LocalActivityExecutionResult.Cancelled(coresdk.activity_result.Cancellation {
+                    failure: .Some(fail),
+                })
+            } else {
+                let timeout = la_failure_is_timeout(fail)
+                let failure = coresdk.activity_result.Failure {
+                    failure: .Some(fail),
+                    ..coresdk.activity_result.Failure {}
+                }
+                if timeout {
+                    LocalActivityExecutionResult.TimedOut(failure)
+                } else {
+                    LocalActivityExecutionResult.Failed(failure)
+                }
+            }
+        },
+    }
+    ResolveDat {
+        local_activity_origin: d.marker_dat.local_activity_origin,
+        result: result,
+        complete_time: d.marker_dat.complete_time,
+        attempt: d.marker_dat.attempt,
+        backoff: d.marker_dat.backoff,
+        original_schedule_time: d.marker_dat.original_schedule_time,
+        activation_index: d.marker_dat.activation_index,
+        activation_sub_index: d.marker_dat.activation_sub_index,
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// The machine
+// ---------------------------------------------------------------------------------------------
+
+/// Their `MarkerCommandCreated` / `ResultNotified` payload — which kind of result the machine
+/// recorded, so the replayed marker can be cross-checked against it.
+@derive(Copy, std.Eq)
+pub enum LaResultType {
+    Completed,
+    Cancelled,
+    Failed,
+}
+
+/// Their `LocalActivityMachine` states. `Executing` / `Replaying` are the two creation states
+/// (the machine is created in one and immediately scheduled); `MarkerCommandCreated` /
+/// `ResultNotified` carry the recorded `result_type`; `MarkerCommandRecorded` is terminal (its
+/// outgoing transitions are self-loops that only re-issue cancels).
+pub enum LocalActivityState {
+    Executing,
+    Replaying,
+    RequestSent,
+    MarkerCommandCreated(LaResultType),
+    ResultNotified(LaResultType),
+    WaitingResolveFromMarkerLookAhead,
+    ResolvedFromMarkerLookAheadWaitingMarkerEvent,
+    MarkerCommandRecorded,
+}
+
+/// Their `LocalActivityMachineEvents`. `Schedule` is core-internal (fired once at construction);
+/// `HandleResult` / `HandleKnownResult` carry a `ResolveDat` (a live result vs one already known
+/// from the marker); `NoWaitCancel` carries lang's cancellation type; `MarkerRecorded` carries
+/// the marker's data; `StartedNonReplayWFT` is core-internal.
+pub enum LocalActivityEvent {
+    Schedule,
+    HandleResult(ResolveDat),
+    HandleKnownResult(ResolveDat),
+    Cancel,
+    NoWaitCancel(coresdk.workflow_commands.ActivityCancellationType),
+    CommandRecordMarker,
+    MarkerRecorded(CompleteLocalActivityData),
+    StartedNonReplayWFT,
+}
+
+/// Their `LocalActivityCommand` — what a transition asks the orchestrator to do.
+pub enum LocalActivityCommand {
+    RequestActivityExecution(ValidScheduleLA),
+    Resolved(ResolveDat),
+    /// Indicate we want to cancel an LA that is currently executing, or look up if we have
+    /// processed a marker with resolution data since the machine was constructed.
+    RequestCancel,
+}
+
+/// The transition a local-activity event produces (their `TransitionResult`): the next state
+/// plus the commands the transition emits.
+pub struct LocalActivityTransition {
+    pub next: LocalActivityState,
+    pub commands: std.Vec<LocalActivityCommand>,
+}
+
+/// Their `LocalActivityMachine`'s `SharedState`.
+pub struct LocalActivitySharedState {
+    pub attrs: ValidScheduleLA,
+    pub replaying_when_invoked: bool,
+    pub wf_time_when_started: std.Option<google.protobuf.Timestamp>,
+    pub internal_flags: InternalFlags,
+}
+
+/// Their `LocalActivitySharedState::produce_no_wait_cancel_resolve_dat` — the resolution a
+/// try-cancel / abandon produces without waiting for the LA to report: no complete time (so the
+/// cancel does not advance the clock), the machine's own attempt + original schedule time.
+pub fn la_produce_no_wait_cancel_resolve_dat(
+    shared: view LocalActivitySharedState,
+) -> ResolveDat {
+    ResolveDat {
+        result: la_empty_cancel(),
+        complete_time: .None,
+        local_activity_origin: shared.attrs.local_activity_origin.clone(),
+        attempt: shared.attrs.attempt,
+        backoff: .None,
+        original_schedule_time: shared.attrs.original_schedule_time.clone(),
+        activation_index: .None,
+        activation_sub_index: .None,
+    }
+}
+
+/// Their `LocalActivityMachine` — state + shared state (their `FromParts`).
+pub struct LocalActivityMachine {
+    pub state: LocalActivityState,
+    pub shared: LocalActivitySharedState,
+}
+
+/// Their `LocalActivityMachine`'s name (the visualizer / coverage key).
+pub fn la_machine_name() -> str {
+    "LocalActivityMachine"
+}
+
+pub fn la_state_name(s: view LocalActivityState) -> str {
+    match s {
+        .Executing => "Executing",
+        .Replaying => "Replaying",
+        .RequestSent => "RequestSent",
+        .MarkerCommandCreated(_) => "MarkerCommandCreated",
+        .ResultNotified(_) => "ResultNotified",
+        .WaitingResolveFromMarkerLookAhead => "WaitingResolveFromMarkerLookAhead",
+        .ResolvedFromMarkerLookAheadWaitingMarkerEvent => "ResolvedFromMarkerLookAheadWaitingMarkerEvent",
+        .MarkerCommandRecorded => "MarkerCommandRecorded",
+    }
+}
+
+pub fn la_event_name(ev: view LocalActivityEvent) -> str {
+    match ev {
+        .Schedule => "Schedule",
+        .HandleResult(_) => "HandleResult",
+        .HandleKnownResult(_) => "HandleKnownResult",
+        .Cancel => "Cancel",
+        .NoWaitCancel(_) => "NoWaitCancel",
+        .CommandRecordMarker => "CommandRecordMarker",
+        .MarkerRecorded(_) => "MarkerRecorded",
+        .StartedNonReplayWFT => "StartedNonReplayWFT",
+    }
+}
+
+/// Their `is_final_state` — the `fsm!` macro's rule is "a state with no outgoing transitions";
+/// `MarkerCommandRecorded`'s outgoing transitions are self-loops (they only re-issue cancels or
+/// ignore a late result), so it is the final state.
+pub fn la_machine_is_final_state(m: view LocalActivityMachine) -> bool {
+    m.state is .MarkerCommandRecorded
+}
+
+/// Their `was_cancelled_before_sent_to_server` — always false: "for the situation where we
+/// cancel in the same WFT, no command of any kind is created and no LA request is queued.
+/// Otherwise, the command we create to record a cancel marker *needs* to be sent to the server
+/// still, which returning true here would prevent."
+pub fn la_was_cancelled_before_sent(m: view LocalActivityMachine) -> bool {
+    let _ = m
+    false
+}
+
+/// The `result_type` a live result maps to (their `RequestSent::on_handle_result`).
+pub fn la_result_type_of(r: view LocalActivityExecutionResult) -> LaResultType {
+    match r {
+        .Completed(_) => LaResultType.Completed,
+        .Failed(_) => LaResultType.Failed,
+        .TimedOut(_) => LaResultType.Failed,
+        .Cancelled { .. } => LaResultType.Cancelled,
+    }
+}
+
+/// The single `match (state, event)` — their generated `on_event` plus the transition helpers.
+/// The two `MarkerRecorded` transitions double-check the recorded marker against the shared
+/// state (their `shared on_marker_recorded` + `verify_marker_data_matches`); the
+/// `StartedNonReplayWFT` transition clears `replaying_when_invoked` (their
+/// `on_started_non_replay_wft`).
+pub fn la_on_event(
+    mut m: LocalActivityMachine,
+    move ev: LocalActivityEvent,
+) -> std.Result<LocalActivityTransition, WFMachinesError> {
+    match (m.state, ev) {
+        // Execution path =========================================================================
+        // Executing --(Schedule, shared on_schedule)--> RequestSent
+        (.Executing, .Schedule) => .Ok(LocalActivityTransition {
+            next: .RequestSent,
+            commands: [LocalActivityCommand.RequestActivityExecution(
+                m.shared.attrs.clone(),
+            )],
+        }),
+        // RequestSent --(HandleResult(dat), on_handle_result)--> MarkerCommandCreated — the LA
+        // needs to report its result, so the machine loops back through the resolved command.
+        (.RequestSent, .HandleResult(dat)) => {
+            let rt = la_result_type_of(dat.result)
+            .Ok(LocalActivityTransition {
+                next: .MarkerCommandCreated(rt),
+                commands: [LocalActivityCommand.Resolved(dat)],
+            })
+        },
+        // RequestSent --(Cancel, on_cancel_requested)--> RequestSent
+        (.RequestSent, .Cancel) => .Ok(LocalActivityTransition {
+            next: .RequestSent,
+            commands: [LocalActivityCommand.RequestCancel],
+        }),
+        // RequestSent --(NoWaitCancel(ct), shared on_no_wait_cancel)--> MarkerCommandCreated —
+        // no-wait cancels skip waiting for the LA to report, but do generate a command to record
+        // the cancel marker. For try-cancels also request the cancel.
+        (.RequestSent, .NoWaitCancel(ct)) => {
+            let cmds: std.Vec<LocalActivityCommand> = []
+            if ct is .TryCancel {
+                cmds.push(LocalActivityCommand.RequestCancel)
+            }
+            cmds.push(LocalActivityCommand.Resolved(la_produce_no_wait_cancel_resolve_dat(m.shared)))
+            .Ok(LocalActivityTransition {
+                next: .MarkerCommandCreated(LaResultType.Cancelled),
+                commands: cmds,
+            })
+        },
+        // MarkerCommandCreated --(CommandRecordMarker, on_command_record_marker)--> ResultNotified
+        // (the `result_type` carries over — their `TransitionResult::from(self)`).
+        (.MarkerCommandCreated(rt), .CommandRecordMarker) => .Ok(LocalActivityTransition {
+            next: .ResultNotified(rt),
+            commands: [],
+        }),
+        // ResultNotified --(MarkerRecorded(dat), shared on_marker_recorded)--> MarkerCommandRecorded
+        // — a success that history says failed (or vice versa) is a nondeterminism.
+        (.ResultNotified(rt), .MarkerRecorded(dat)) => {
+            let dat_ok: bool = dat.result is .Ok(_)
+            if rt is .Completed && !dat_ok {
+                return .Err(nondeterminism("Local activity (seq ${m.shared.attrs.seq}) completed successfully locally, but history said it failed!"))
+            }
+            if rt is .Failed && dat_ok {
+                return .Err(nondeterminism("Local activity (seq ${m.shared.attrs.seq}) failed locally, but history said it completed!"))
+            }
+            la_verify_marker_data_matches(mut m.shared, dat)?
+            .Ok(LocalActivityTransition { next: .MarkerCommandRecorded, commands: [] })
+        },
+        // Replay path ===========================================================================
+        // Replaying --(Schedule, on_schedule)--> WaitingResolveFromMarkerLookAhead
+        (.Replaying, .Schedule) => .Ok(LocalActivityTransition {
+            next: .WaitingResolveFromMarkerLookAhead,
+            commands: [],
+        }),
+        // WaitingResolveFromMarkerLookAhead --(HandleKnownResult(dat), on_handle_result)-->
+        // ResolvedFromMarkerLookAheadWaitingMarkerEvent
+        (.WaitingResolveFromMarkerLookAhead, .HandleKnownResult(dat)) => .Ok(LocalActivityTransition {
+            next: .ResolvedFromMarkerLookAheadWaitingMarkerEvent,
+            commands: [LocalActivityCommand.Resolved(dat)],
+        }),
+        // WaitingResolveFromMarkerLookAhead --(Cancel, on_cancel_requested)--> itself — we still
+        // "request a cancel" even though we know the local activity should not be running because
+        // the data might be in the pre-resolved list.
+        (.WaitingResolveFromMarkerLookAhead, .Cancel) => .Ok(LocalActivityTransition {
+            next: .WaitingResolveFromMarkerLookAhead,
+            commands: [LocalActivityCommand.RequestCancel],
+        }),
+        // ResolvedFromMarkerLookAheadWaitingMarkerEvent --(Cancel)--> itself
+        (.ResolvedFromMarkerLookAheadWaitingMarkerEvent, .Cancel) => .Ok(LocalActivityTransition {
+            next: .ResolvedFromMarkerLookAheadWaitingMarkerEvent,
+            commands: [LocalActivityCommand.RequestCancel],
+        }),
+        // Because there could be non-heartbeat WFTs between scheduling the LA and the marker
+        // being recorded, peekahead might not always resolve the LA *before* scheduling it — a
+        // no-wait cancel on the replay path is the same as a normal cancel (markers are always
+        // recorded when cancelling).
+        (.WaitingResolveFromMarkerLookAhead, .NoWaitCancel(_)) => .Ok(LocalActivityTransition {
+            next: .WaitingResolveFromMarkerLookAhead,
+            commands: [LocalActivityCommand.RequestCancel],
+        }),
+        (.ResolvedFromMarkerLookAheadWaitingMarkerEvent, .NoWaitCancel(_)) => .Ok(LocalActivityTransition {
+            next: .ResolvedFromMarkerLookAheadWaitingMarkerEvent,
+            commands: [LocalActivityCommand.RequestCancel],
+        }),
+        // LAs on the replay path always need to eventually see the marker.
+        (.ResolvedFromMarkerLookAheadWaitingMarkerEvent, .MarkerRecorded(dat)) => {
+            la_verify_marker_data_matches(mut m.shared, dat)?
+            .Ok(LocalActivityTransition { next: .MarkerCommandRecorded, commands: [] })
+        },
+        // WaitingResolveFromMarkerLookAhead --(StartedNonReplayWFT, shared
+        // on_started_non_replay_wft)--> RequestSent — it is entirely possible to have started the
+        // LA while replaying, only to find that we have reached a new WFT and there still was no
+        // marker. We aren't really "replaying" anymore for our purposes.
+        (.WaitingResolveFromMarkerLookAhead, .StartedNonReplayWFT) => {
+            m.shared.replaying_when_invoked = false
+            .Ok(LocalActivityTransition {
+                next: .RequestSent,
+                commands: [LocalActivityCommand.RequestActivityExecution(
+                    m.shared.attrs.clone(),
+                )],
+            })
+        },
+        // MarkerCommandRecorded --(Cancel, on_cancel_requested)--> itself — we still must issue
+        // a cancel request even if this command is resolved, because if it failed and we are
+        // backing off locally, we must tell the LA dispatcher to quit retrying.
+        (.MarkerCommandRecorded, .Cancel) => .Ok(LocalActivityTransition {
+            next: .MarkerCommandRecorded,
+            commands: [LocalActivityCommand.RequestCancel],
+        }),
+        // MarkerCommandRecorded --(NoWaitCancel(ct))--> itself — the same, but only a
+        // try-cancel re-issues the request (an abandon is done).
+        (.MarkerCommandRecorded, .NoWaitCancel(ct)) => {
+            let cmds: std.Vec<LocalActivityCommand> = []
+            if ct is .TryCancel {
+                cmds.push(LocalActivityCommand.RequestCancel)
+            }
+            .Ok(LocalActivityTransition { next: .MarkerCommandRecorded, commands: cmds })
+        },
+        // LAs reporting status after they've handled their result can simply be ignored. We could
+        // optimize this away higher up but that feels very overkill. (The three no-handler edges:
+        // the state carries over, no commands.)
+        (.MarkerCommandCreated(rt), .HandleResult(_)) => .Ok(LocalActivityTransition {
+            next: .MarkerCommandCreated(rt),
+            commands: [],
+        }),
+        (.ResultNotified(rt), .HandleResult(_)) => .Ok(LocalActivityTransition {
+            next: .ResultNotified(rt),
+            commands: [],
+        }),
+        (.MarkerCommandRecorded, .HandleResult(_)) => .Ok(LocalActivityTransition {
+            next: .MarkerCommandRecorded,
+            commands: [],
+        }),
+        _ => .Err(nondeterminism("Local activity machine does not handle this event")),
+    }
+}
+
+/// Their `verify_marker_data_matches` — the recorded marker's seq / activity id / activity type
+/// must match the command's. The id/type check gates on `IdAndTypeDeterminismChecks` (their
+/// `internal_flags.borrow_mut().try_use(…)`, recorded when the machine was NOT replaying — "we
+/// are always replaying when we see the marker recorded event, and that would make this check a
+/// bit pointless").
+pub fn la_verify_marker_data_matches(
+    mut shared: LocalActivitySharedState,
+    move dat: CompleteLocalActivityData,
+) -> std.Result<(), WFMachinesError> {
+    if shared.attrs.seq != dat.marker_dat.seq {
+        return .Err(nondeterminism(
+            "Local activity marker data has sequence number ${dat.marker_dat.seq} but matched against LA command with sequence number ${shared.attrs.seq}",
+        ))
+    }
+    let use_checks = InternalFlags.try_use(
+        mut shared.internal_flags,
+        .IdAndTypeDeterminismChecks,
+        !shared.replaying_when_invoked,
+    )
+    if use_checks {
+        if dat.marker_dat.activity_id != shared.attrs.activity_id {
+            return .Err(nondeterminism(
+                "Activity id of recorded marker '${dat.marker_dat.activity_id}' does not match activity id of local activity command '${shared.attrs.activity_id}'",
+            ))
+        }
+        if dat.marker_dat.activity_type != shared.attrs.activity_type {
+            return .Err(nondeterminism(
+                "Activity type of recorded marker '${dat.marker_dat.activity_type}' does not match activity type of local activity command '${shared.attrs.activity_type}'",
+            ))
+        }
+    }
+    .Ok(())
+}
+
+// ---------------------------------------------------------------------------------------------
+// Adaptation + the machine's public surface
+// ---------------------------------------------------------------------------------------------
+
+/// Their `wrap_fail!` macro — a timeout / cancellation failure gets wrapped: the original
+/// failure becomes the `cause`, and the wrapper carries an `ActivityFailureInfo` in
+/// `CancelRequested` (the LA's own type / id).
+priv fn la_wrap_fail(
+    move fail_opt: std.Option<temporal.api.failure.v1.Failure>,
+    move msg: str,
+    move act_type: str,
+    move act_id: str,
+    match_timeout: bool,
+) -> std.Option<temporal.api.failure.v1.Failure> {
+    match fail_opt {
+        .Some(f) => {
+            let matches_info: bool = match f.failure_info {
+                .Some(.TimeoutFailureInfo(_)) => match_timeout,
+                .Some(.CanceledFailureInfo(_)) => !match_timeout,
+                _ => false,
+            }
+            if matches_info {
+                let cause: std.Option<std.Box<temporal.api.failure.v1.Failure>> = .Some(std.Box.new(f))
+                .Some(temporal.api.failure.v1.Failure {
+                    message: msg,
+                    cause: cause,
+                    failure_info: .Some(activity_failure_info(act_type, act_id, "".clone(), .CancelRequested, 0, 0)),
+                })
+            } else {
+                .Some(f)
+            }
+        },
+        .None => .None,
+    }
+}
+
+/// Their `WFMachinesAdapter::adapt_response` — turn a transition's command into orchestrator
+/// responses: queue the LA for execution, resolve lang with the result (+ the marker command
+/// when the machine was created live), or request the cancel.
+pub fn la_adapt_response(
+    shared: view LocalActivitySharedState,
+    move cmd: LocalActivityCommand,
+) -> std.Vec<MachineResponse> {
+    match move cmd {
+        .RequestActivityExecution(act) => {
+            [MachineResponse.QueueLocalActivity { act: act }]
+        },
+        .Resolved(dat) => {
+            let maybe_ok_result: std.Option<temporal.api.common.v1.Payload> = .None
+            let maybe_failure: std.Option<temporal.api.failure.v1.Failure> = .None
+            // Only issue record marker commands if we weren't replaying.
+            let record_marker = !shared.replaying_when_invoked
+            let will_not_run_again = false
+            // Their first `match result.clone()` — the marker's failure / result fields.
+            match dat.result {
+                .Completed(suc) => {
+                    maybe_ok_result = suc.result.clone()
+                },
+                .Failed(f) => {
+                    maybe_failure = f.failure.clone()
+                },
+                .Cancelled(c) => {
+                    will_not_run_again = true
+                    maybe_failure = c.failure.clone()
+                },
+                .TimedOut(f) => {
+                    will_not_run_again = true
+                    maybe_failure = f.failure.clone()
+                },
+            }
+            // Their second `match result` — the lang resolution. Cancels and timeouts are to be
+            // wrapped with an activity failure. The backoff is cloned out first so the `DoBackoff`
+            // holds an owned duration (the resolution escapes this arm into the returned responses).
+            let backoff_owned: std.Option<google.protobuf.Duration> = dat.backoff.clone()
+            let resolution: coresdk.activity_result.ActivityResolution = match backoff_owned {
+                .Some(b) => coresdk.activity_result.ActivityResolution {
+                    status: .Some(.Backoff(coresdk.activity_result.DoBackoff {
+                        local_activity_origin: dat.local_activity_origin.clone(),
+                        attempt: dat.attempt + 1u32,
+                        backoff_duration: .Some(b),
+                        original_schedule_time: dat.original_schedule_time.clone(),
+                    })),
+                },
+                .None => {
+                    match dat.result {
+                        .Completed(c) => coresdk.activity_result.ActivityResolution {
+                            status: .Some(.Completed(c)),
+                        },
+                        .Failed(f) => coresdk.activity_result.ActivityResolution {
+                            status: .Some(.Failed(f)),
+                        },
+                        .TimedOut(f) => {
+                            let wrapped = la_wrap_fail(
+                                f.failure.clone(),
+                                "Local Activity timed out",
+                                shared.attrs.activity_type.clone(),
+                                shared.attrs.activity_id.clone(),
+                                true,
+                            )
+                            coresdk.activity_result.ActivityResolution {
+                                status: .Some(.Failed(coresdk.activity_result.Failure {
+                                    failure: wrapped,
+                                    ..coresdk.activity_result.Failure {}
+                                })),
+                            }
+                        },
+                        .Cancelled(c) => {
+                            let wrapped = la_wrap_fail(
+                                c.failure.clone(),
+                                "Local Activity cancelled",
+                                shared.attrs.activity_type.clone(),
+                                shared.attrs.activity_id.clone(),
+                                false,
+                            )
+                            coresdk.activity_result.ActivityResolution {
+                                status: .Some(.Cancelled(coresdk.activity_result.Cancellation {
+                                    failure: wrapped,
+                                })),
+                            }
+                        },
+                    }
+                },
+            }
+            let responses: std.Vec<MachineResponse> = []
+            responses.push(MachineResponse.PushWFJob {
+                job: outgoing_job(
+                    coresdk.workflow_activation.WorkflowActivationJob_Variant.ResolveActivity(
+                        coresdk.workflow_activation.ResolveActivity {
+                            seq: shared.attrs.seq,
+                            result: .Some(resolution),
+                            is_local: true,
+                        },
+                    ),
+                ),
+            })
+            responses.push(MachineResponse.UpdateWFTime { time: dat.complete_time.clone() })
+            // Cancel-resolves of abandoned activities must be explicitly dropped from tracking
+            // to avoid unnecessary WFT heartbeating.
+            if will_not_run_again && shared.attrs.cancellation_type is .Abandon {
+                responses.push(MachineResponse.AbandonLocalActivity { seq: shared.attrs.seq })
+            }
+            if record_marker {
+                // A retry's marker carries the original scheduling identity only when it is
+                // backing off (their `backoff.as_ref().and(local_activity_origin)`).
+                let origin_for_marker: std.Option<coresdk.common.LocalActivityOrigin> =
+                    match dat.backoff {
+                        .Some(_) => dat.local_activity_origin.clone(),
+                        .None => .None,
+                    }
+                let pairs = build_local_activity_marker_details(
+                    LocalActivityMarkerData {
+                        local_activity_origin: origin_for_marker,
+                        seq: shared.attrs.seq,
+                        attempt: dat.attempt,
+                        activity_id: shared.attrs.activity_id.clone(),
+                        activity_type: shared.attrs.activity_type.clone(),
+                        complete_time: dat.complete_time.clone(),
+                        backoff: dat.backoff.clone(),
+                        original_schedule_time: dat.original_schedule_time.clone(),
+                        activation_index: dat.activation_index,
+                        activation_sub_index: dat.activation_sub_index,
+                    },
+                    maybe_ok_result,
+                )
+                let details: std.Vec<temporal.api.command.v1.RecordMarkerCommandAttributes_DetailsEntry> = []
+                let pi: u64 = 0
+                while pi < pairs.len() {
+                    details.push(
+                        temporal.api.command.v1.RecordMarkerCommandAttributes_DetailsEntry {
+                            key: pairs[pi].0.clone(),
+                            value: .Some(pairs[pi].1.clone()),
+                        },
+                    )
+                    pi += 1
+                }
+                if shared.attrs.include_arguments_in_marker {
+                    details.push(
+                        temporal.api.command.v1.RecordMarkerCommandAttributes_DetailsEntry {
+                            key: "input".clone(),
+                            value: .Some(temporal.api.common.v1.Payloads {
+                                payloads: shared.attrs.arguments.clone(),
+                            }),
+                        },
+                    )
+                }
+                let annotations = CommandAnnotations {
+                    metadata: shared.attrs.user_metadata.clone(),
+                    event_group_markers: shared.attrs.event_group_markers.clone(),
+                }
+                let command = proto_command(
+                    .RecordMarkerCommandAttributes(
+                        temporal.api.command.v1.RecordMarkerCommandAttributes {
+                            marker_name: LOCAL_ACTIVITY_MARKER_NAME,
+                            details: details,
+                            header: .None,
+                            failure: maybe_failure,
+                        },
+                    ),
+                    annotations,
+                )
+                responses.push(MachineResponse.IssueNewCommand { command: command })
+            }
+            responses
+        },
+        .RequestCancel => {
+            [MachineResponse.RequestCancelLocalActivity { seq: shared.attrs.seq }]
+        },
+    }
+}
+
+/// Their `new_local_activity` — create the machine (in `Executing` or `Replaying`) and immediately
+/// schedule it. No command is produced for the server (the LA must resolve before a record-marker
+/// command); a `MachineResponse` may be produced, to queue the LA for execution.
+pub fn la_new_local_activity(
+    move attrs: ValidScheduleLA,
+    replaying_when_invoked: bool,
+    move wf_time: std.Option<google.protobuf.Timestamp>,
+    move internal_flags: InternalFlags,
+) -> (LocalActivityMachine, std.Vec<MachineResponse>) needs { std.sys.Clock } {
+    let initial_state: LocalActivityState = if replaying_when_invoked { .Replaying } else { .Executing }
+    // If the scheduled LA doesn't already have an "original" schedule time, assign one.
+    let original: std.Option<google.protobuf.Timestamp> = match attrs.original_schedule_time {
+        .Some(t) => .Some(t),
+        .None => .Some(temporalio.common.system_time_to_proto_ts(std.sys.Clock.wall())),
+    }
+    let with_original = ValidScheduleLA {
+        local_activity_origin: attrs.local_activity_origin,
+        seq: attrs.seq,
+        activity_id: attrs.activity_id,
+        activity_type: attrs.activity_type,
+        attempt: attrs.attempt,
+        original_schedule_time: original,
+        headers: attrs.headers,
+        arguments: attrs.arguments,
+        schedule_to_start_timeout: attrs.schedule_to_start_timeout,
+        close_timeouts: attrs.close_timeouts,
+        retry_policy: attrs.retry_policy,
+        local_retry_threshold: attrs.local_retry_threshold,
+        cancellation_type: attrs.cancellation_type,
+        include_arguments_in_marker: attrs.include_arguments_in_marker,
+        user_metadata: attrs.user_metadata,
+        event_group_markers: attrs.event_group_markers,
+    }
+    let machine = LocalActivityMachine {
+        state: initial_state,
+        shared: LocalActivitySharedState {
+            attrs: with_original,
+            replaying_when_invoked: replaying_when_invoked,
+            wf_time_when_started: wf_time,
+            internal_flags: internal_flags,
+        },
+    }
+    // Their `.expect("Scheduling local activities doesn't fail")` + `adapt_response`.
+    let tr = match la_on_event(mut machine, .Schedule) {
+        .Ok(t) => t,
+        .Err(_) => LocalActivityTransition { next: .RequestSent, commands: [] },
+    }
+    machine.state = tr.next
+    let resps: std.Vec<MachineResponse> = []
+    let ci: u64 = 0
+    while ci < tr.commands.len() {
+        let adapted = la_adapt_response(machine.shared, tr.commands[ci].clone())
+        let ai: u64 = 0
+        while ai < adapted.len() {
+            resps.push(adapted[ai].clone())
+            ai += 1
+        }
+        ci += 1
+    }
+    (machine, resps)
+}
+
+/// Their `try_resolve` — resolve the machine with a result from execution (not from history).
+/// The complete time is the workflow time when the machine started + the LA's runtime.
+pub fn la_try_resolve(
+    mut m: LocalActivityMachine,
+    move result: LocalActivityExecutionResult,
+    runtime: std.time.Duration,
+    attempt: u32,
+    move backoff: std.Option<google.protobuf.Duration>,
+    move original_schedule_time: std.Option<google.protobuf.Timestamp>,
+    move slot: LocalActivityResultSlot,
+) -> std.Result<std.Vec<MachineResponse>, WFMachinesError> {
+    let complete_time: std.Option<google.protobuf.Timestamp> = match m.shared.wf_time_when_started {
+        .Some(t) => {
+            // Their `wf_time_when_started.map(|t| t + runtime)` — a SystemTime add; an overflow
+            // keeps the original time.
+            match temporalio.common.proto_ts_to_system_time(t) {
+                .Some(st) => {
+                    let nt: std.time.Timestamp = std.time.add(st, runtime) ?? st
+                    .Some(temporalio.common.system_time_to_proto_ts(nt))
+                },
+                .None => .Some(t.clone()),
+            }
+        },
+        .None => .None,
+    }
+    let dat = ResolveDat {
+        result: result,
+        local_activity_origin: m.shared.attrs.local_activity_origin.clone(),
+        complete_time: complete_time,
+        attempt: attempt,
+        backoff: backoff,
+        original_schedule_time: original_schedule_time,
+        activation_index: .Some(slot.activation_index),
+        activation_sub_index: .Some(slot.sub_index),
+    }
+    la_try_resolve_with_dat(mut m, dat, false)
+}
+
+/// Their `try_resolve_with_dat` — resolve with already known data, ex pre-resolved data.
+pub fn la_try_resolve_with_dat(
+    mut m: LocalActivityMachine,
+    move dat: ResolveDat,
+    from_marker: bool,
+) -> std.Result<std.Vec<MachineResponse>, WFMachinesError> {
+    let evt: LocalActivityEvent = if from_marker { .HandleKnownResult(dat) } else { .HandleResult(dat) }
+    let tr = la_on_event(mut m, evt)?
+    m.state = tr.next
+    let resps: std.Vec<MachineResponse> = []
+    let ci: u64 = 0
+    while ci < tr.commands.len() {
+        let adapted = la_adapt_response(m.shared, tr.commands[ci].clone())
+        let ai: u64 = 0
+        while ai < adapted.len() {
+            resps.push(adapted[ai].clone())
+            ai += 1
+        }
+        ci += 1
+    }
+    .Ok(resps)
+}
+
+/// Their `LocalActivityMachine::cancel` — lang's cancel command: a try-cancel / abandon is a
+/// no-wait cancel (it resolves the machine immediately), anything else waits for the marker.
+pub fn la_machine_cancel(
+    mut m: LocalActivityMachine,
+    move slot: LocalActivityResultSlot,
+) -> std.Result<std.Vec<MachineResponse>, WFMachinesError> {
+    let ct = m.shared.attrs.cancellation_type
+    let event: LocalActivityEvent = match ct {
+        .TryCancel => .NoWaitCancel(.TryCancel),
+        .Abandon => .NoWaitCancel(.Abandon),
+        _ => .Cancel,
+    }
+    let tr = la_on_event(mut m, event)?
+    m.state = tr.next
+    let resps: std.Vec<MachineResponse> = []
+    let ci: u64 = 0
+    while ci < tr.commands.len() {
+        let cmd = tr.commands[ci].clone()
+        // A resolved command carries the delivery slot (their `dat.activation_index = Some(..)`).
+        let cmd = match cmd {
+            .Resolved(dat) => LocalActivityCommand.Resolved(ResolveDat {
+                local_activity_origin: dat.local_activity_origin,
+                result: dat.result,
+                complete_time: dat.complete_time,
+                attempt: dat.attempt,
+                backoff: dat.backoff,
+                original_schedule_time: dat.original_schedule_time,
+                activation_index: .Some(slot.activation_index),
+                activation_sub_index: .Some(slot.sub_index),
+            }),
+            other => other,
+        }
+        let adapted = la_adapt_response(m.shared, cmd)
+        let ai: u64 = 0
+        while ai < adapted.len() {
+            resps.push(adapted[ai].clone())
+            ai += 1
+        }
+        ci += 1
+    }
+    .Ok(resps)
+}
+
+/// Their `marker_should_get_special_handling` — while handling the LA marker event, should the
+/// normal command-event processing be avoided (the event applied to this machine, the rest
+/// skipped)? `ResultNotified` proceeds normally (the command needs matching);
+/// `ResolvedFromMarkerLookAheadWaitingMarkerEvent` gets special handling.
+pub fn la_marker_should_get_special_handling(
+    m: view LocalActivityMachine,
+) -> std.Result<bool, WFMachinesError> {
+    match m.state {
+        .ResultNotified(_) => .Ok(false),
+        .ResolvedFromMarkerLookAheadWaitingMarkerEvent => .Ok(true),
+        _ => .Err(fatal("Attempted to check for LA marker handling in invalid state ${la_state_name(m.state)}")),
+    }
+}
+
+/// Their `will_accept_resolve_marker` — true if the machine will willingly accept data from a
+/// marker in its current state (i.e. `try_resolve_with_dat` makes sense).
+pub fn la_will_accept_resolve_marker(m: view LocalActivityMachine) -> bool {
+    m.state is .WaitingResolveFromMarkerLookAhead
+}
+
+/// Their `encountered_non_replay_wft` — must be called if the workflow encounters a non-replay
+/// workflow task. Only the waiting-for-marker state applies; it safely ignores the others.
+pub fn la_encountered_non_replay_wft(
+    mut m: LocalActivityMachine,
+) -> std.Result<std.Vec<MachineResponse>, WFMachinesError> {
+    if !(m.state is .WaitingResolveFromMarkerLookAhead) {
+        return .Ok([])
+    }
+    let tr = la_on_event(mut m, .StartedNonReplayWFT)?
+    m.state = tr.next
+    // Their `.pop().expect("Always produces one response")`.
+    let resps: std.Vec<MachineResponse> = []
+    let ci: u64 = 0
+    while ci < tr.commands.len() {
+        let adapted = la_adapt_response(m.shared, tr.commands[ci].clone())
+        let ai: u64 = 0
+        while ai < adapted.len() {
+            resps.push(adapted[ai].clone())
+            ai += 1
+        }
+        ci += 1
+    }
+    .Ok(resps)
+}
+
+/// Their `TryFrom<HistEventData> for LocalActivityMachineEvents` — a history event is a
+/// `MarkerRecorded` event carrying LA marker details.
+pub fn la_event_from_history(ev: HistEventData) -> std.Result<LocalActivityEvent, WFMachinesError> {
+    let e = ev.event
+    if e.event_type != .MarkerRecorded {
+        return .Err(nondeterminism("Local activity machine cannot handle this event"))
+    }
+    match into_local_activity_marker_details(e) {
+        .Some(dat) => .Ok(.MarkerRecorded(dat)),
+        .None => .Err(nondeterminism("Local activity machine encountered an unparsable marker")),
+    }
+}
+
+/// Their `TryFrom<CommandType> for LocalActivityMachineEvents` — only `RecordMarker` maps.
+pub fn la_event_from_command(
+    ct: temporal.api.enums.v1.CommandType,
+) -> std.Result<LocalActivityEvent, ()> {
+    match ct {
+        .RecordMarker => .Ok(.CommandRecordMarker),
+        _ => .Err(()),
+    }
+}
+
+/// Their `TemporalStateMachine::handle_event` for the LA machine.
+pub fn la_machine_handle_event(
+    mut m: LocalActivityMachine,
+    event_dat: HistEventData,
+) -> std.Result<std.Vec<MachineResponse>, WFMachinesError> {
+    let ev = la_event_from_history(event_dat)?
+    let tr = la_on_event(mut m, ev)?
+    m.state = tr.next
+    let resps: std.Vec<MachineResponse> = []
+    let ci: u64 = 0
+    while ci < tr.commands.len() {
+        let adapted = la_adapt_response(m.shared, tr.commands[ci].clone())
+        let ai: u64 = 0
+        while ai < adapted.len() {
+            resps.push(adapted[ai].clone())
+            ai += 1
+        }
+        ci += 1
+    }
+    .Ok(resps)
+}
+
+/// Their `TemporalStateMachine::handle_command` for the LA machine.
+pub fn la_machine_handle_command(
+    mut m: LocalActivityMachine,
+    command_type: temporal.api.enums.v1.CommandType,
+) -> std.Result<std.Vec<MachineResponse>, WFMachinesError> {
+    let ev = match la_event_from_command(command_type) {
+        .Ok(ev) => ev,
+        .Err(()) => {
+            return .Err(nondeterminism("Unexpected command produced an invalid transition in LocalActivityMachine"))
+        },
+    }
+    let tr = la_on_event(mut m, ev)?
+    m.state = tr.next
+    let resps: std.Vec<MachineResponse> = []
+    let ci: u64 = 0
+    while ci < tr.commands.len() {
+        let adapted = la_adapt_response(m.shared, tr.commands[ci].clone())
+        let ai: u64 = 0
+        while ai < adapted.len() {
+            resps.push(adapted[ai].clone())
+            ai += 1
+        }
+        ci += 1
+    }
+    .Ok(resps)
+}

@@ -1,0 +1,976 @@
+// Tests for the local-activity manager — parity oracle:
+// `crates/sdk-core/src/worker/activities/local_activities.rs` `mod tests` (L1168-2116) @ 5aee6c9,
+// ported by name.
+//
+// Divergences (dated 2026-12-31, docs/CLONE-MAP.md):
+// * their `tokio::time` sleeps become `std.sys.Clock.Test.advance` (the manager is lazy:
+//   deadlines instead of `JoinHandle`s).
+// * `dbg_panic!` (debug builds panic, release skips) is a `dbg` — `duplicate_local_activity_
+//   queue_panics` asserts the skip instead of the panic.
+// * `no_work_doesnt_deadlock_with_complete`'s `select!` race has no synchronous analogue; the
+//   port asserts complete resolves and the queue drains without a spin.
+// * the rstest case enumerations (`cancelled_attempt_is_not_retried_locally`,
+//   `local_x_to_close_timeout`, `queued_request_does_not_survive_eviction`) run as one test
+//   looping over the cases, per this repo's rstest convention.
+
+namespace temporalio.core
+
+// ---------------------------------------------------------------------------------------------
+// Test scaffolding mirroring the oracle's
+// ---------------------------------------------------------------------------------------------
+
+/// Their `LocalActivityManager::test(n)` — `test_with_notifications(n).0`, namespace "fake_ns".
+fn la_test_manager(slot_size: u64) -> LaManagerState {
+    la_new_manager_state("fake_ns".clone(), slot_size)
+}
+
+/// Their test-only `LACloseTimeouts::default()` — `ScheduleOnly(100s)`.
+fn la_test_close_timeouts() -> LACloseTimeouts {
+    LACloseTimeouts.ScheduleOnly(std.time.seconds(100))
+}
+
+/// Their test-only `ValidatedRetryPolicy::default()` (derived: all zeros).
+fn la_test_retry_policy_zero() -> ValidatedRetryPolicy {
+    ValidatedRetryPolicy {
+        initial_interval: std.time.nanos(0u64),
+        backoff_coefficient: 0.0,
+        maximum_interval: std.time.nanos(0u64),
+        maximum_attempts: 0u32,
+        non_retryable_error_types: [],
+    }
+}
+
+/// Their `ValidScheduleLA { ..Default::default() }` with the two overrides the tests pass.
+fn la_test_valid_schedule(seq: u32, move activity_id: str) -> ValidScheduleLA {
+    ValidScheduleLA {
+        local_activity_origin: .None,
+        seq: seq,
+        activity_id: activity_id,
+        activity_type: "".clone(),
+        attempt: 0u32,
+        original_schedule_time: .None,
+        headers: [],
+        arguments: [],
+        schedule_to_start_timeout: .None,
+        close_timeouts: la_test_close_timeouts(),
+        retry_policy: la_test_retry_policy_zero(),
+        local_retry_threshold: std.time.nanos(0u64),
+        cancellation_type: coresdk.workflow_commands.ActivityCancellationType.TryCancel,
+        include_arguments_in_marker: false,
+        user_metadata: .None,
+        event_group_markers: [],
+    }
+}
+
+/// Their `NewLocalAct { schedule_cmd: ValidScheduleLA { seq, activity_id, .. },
+/// workflow_type: "", workflow_exec_info: <run_id>, schedule_time: SystemTime::now(), .. }`.
+/// The port's `schedule_time`/`schedule_mono_ns` are the clock's readings (their `SystemTime`
+/// carries both).
+fn la_test_new_act(seq: u32, move activity_id: str, move run_id: str) -> NewLocalAct
+    needs { std.sys.Clock } {
+    NewLocalAct {
+        schedule_cmd: la_test_valid_schedule(seq, activity_id),
+        workflow_type: "".clone(),
+        workflow_exec_info: temporal.api.common.v1.WorkflowExecution {
+            workflow_id: "".clone(),
+            run_id: run_id,
+        },
+        schedule_time: std.sys.Clock.wall(),
+        schedule_mono_ns: std.sys.Clock.now(),
+        workflow_task: .None,
+    }
+}
+
+/// Their `la_in_wft(run_id, started_event_id)` — always seq 1, activity id "1".
+fn la_test_in_wft(move run_id: str, started_event_id: i64) -> NewLocalAct
+    needs { std.sys.Clock } {
+    let wta = coresdk.activity_task.WorkflowTaskAttempt {
+        started_event_id: started_event_id,
+    }
+    NewLocalAct {
+        schedule_cmd: la_test_valid_schedule(1u32, "1".clone()),
+        workflow_type: "".clone(),
+        workflow_exec_info: temporal.api.common.v1.WorkflowExecution {
+            workflow_id: "".clone(),
+            run_id: run_id,
+        },
+        schedule_time: std.sys.Clock.wall(),
+        schedule_mono_ns: std.sys.Clock.now(),
+        workflow_task: .Some(wta),
+    }
+}
+
+/// Their `retryable_la_in_wft` — `la_in_wft` plus a retry policy that stays under the
+/// 500s local-retry threshold (so failures retry immediately, via `WillBeRetried`).
+fn la_test_retryable_in_wft(move run_id: str, started_event_id: i64) -> NewLocalAct
+    needs { std.sys.Clock } {
+    let la = la_test_in_wft(run_id, started_event_id)
+    la.schedule_cmd.retry_policy = validated_retry_policy_from_proto(
+        temporal.api.common.v1.RetryPolicy {
+            initial_interval: .Some(
+                temporalio.common.duration_to_proto_duration(std.time.millis(10)),
+            ),
+            backoff_coefficient: 1.0,
+        },
+    )
+    la.schedule_cmd.local_retry_threshold = std.time.seconds(500)
+    la
+}
+
+/// Their `LocalActivityExecutionResult::Completed(Default::default())`.
+fn la_test_completed() -> LocalActivityExecutionResult {
+    LocalActivityExecutionResult.Completed(coresdk.activity_result.Success {})
+}
+
+/// Their `LocalActivityExecutionResult::Failed(Default::default())`.
+fn la_test_failed() -> LocalActivityExecutionResult {
+    LocalActivityExecutionResult.Failed(coresdk.activity_result.Failure {})
+}
+
+/// Their `Failed(ActFail { failure: Some(Failure { failure_info: Some(ApplicationFailureInfo {
+/// type, .. }) }), .. })`.
+fn la_test_failed_of_type(move err_type: str) -> LocalActivityExecutionResult {
+    LocalActivityExecutionResult.Failed(coresdk.activity_result.Failure {
+        failure: .Some(temporal.api.failure.v1.Failure {
+            failure_info: .Some(.ApplicationFailureInfo(
+                temporal.api.failure.v1.ApplicationFailureInfo {
+                    r#type: err_type,
+                    non_retryable: false,
+                },
+            )),
+        }),
+    })
+}
+
+/// Their `NextPendingLAAction::unwrap` — the double `Option`-then-action unwrap of the oracle's
+/// `lam.next_pending().await.unwrap().unwrap()`; `assert false` keeps the signature total.
+fn la_test_unwrap(move action: std.Option<NextPendingLAAction>) -> coresdk.activity_task.ActivityTask {
+    match action {
+        .Some(.Dispatch(t)) => t,
+        _ => {
+            // Their `panic!("Non-dispatched action returned")` / `unwrap` on `None`.
+            assert false
+            la_test_dummy_task()
+        },
+    }
+}
+
+fn la_test_dummy_task() -> coresdk.activity_task.ActivityTask {
+    coresdk.activity_task.ActivityTask {
+        task_token: [],
+        variant: .None,
+    }
+}
+
+/// Their `next_start(&lam)` — the dispatched start task, panicking when nothing is pending.
+fn la_test_next_start(mut s: LaManagerState) -> coresdk.activity_task.ActivityTask
+    needs { std.sys.Clock } {
+    la_test_unwrap(la_next_pending(mut s))
+}
+
+/// Their `NextPendingLAAction::is_timeout(with_task)`.
+fn la_test_is_timeout(action: NextPendingLAAction, with_task: bool) -> bool {
+    match action {
+        .Autocomplete(.Report { task, resolution, .. }) => {
+            let timed_out: bool = resolution.result is .TimedOut(_)
+            timed_out && ((task is .Some(_)) == with_task)
+        },
+        _ => false,
+    }
+}
+
+/// Their `start_origin(&task)` — (run id, requesting WFT's started event id, attempt).
+fn la_test_start_origin(t: view coresdk.activity_task.ActivityTask) -> (str, i64, u32) {
+    match t.variant {
+        .Some(.Start(start)) => {
+            let run_id: str = match start.workflow_execution {
+                .Some(we) => we.run_id.clone(),
+                .None => "".clone(),
+            }
+            let evt: i64 = match start.workflow_task {
+                .Some(wta) => wta.started_event_id,
+                .None => 0i64,
+            }
+            (run_id, evt, start.attempt)
+        },
+        _ => {
+            // Their `panic!("Expected a local activity start")`.
+            assert false
+            ("".clone(), 0i64, 0u32)
+        },
+    }
+}
+
+/// Their `registered_token(&lam, run_id)` — the run's seq-1 entry's task token.
+fn la_test_registered_token(s: LaManagerState, move run_id: str) -> temporalio.common.TaskToken {
+    let id = ExecutingLAId { run_id: run_id, seq_num: 1u32 }
+    match s.la_info.get_cloned(id) {
+        .Some(lai) => lai.task_token,
+        .None => {
+            assert false
+            temporalio.common.TaskToken.new([])
+        },
+    }
+}
+
+/// Their `spinfail` closure — ten dispatch-and-fail rounds. Each round lets the 1ms local-backoff
+/// timer fire first (their real-time sleep; the port's lazy deadline).
+fn la_test_spinfail(mut s: LaManagerState)
+    needs { std.sys.Clock, std.sys.Clock.TestControl } {
+    let n: u64 = 0
+    while n < 10u64 {
+        std.sys.Clock.TestControl.advance(std.time.millis(1))
+        let task = la_test_unwrap(la_next_pending(mut s))
+        let tt = temporalio.common.TaskToken.new(task.task_token)
+        let _ = la_complete(mut s, tt, la_test_failed())
+        n += 1u64
+    }
+}
+
+/// Their `u64::to_le_bytes()`.
+fn la_test_le_bytes(x: u64) -> std.Vec<u8> {
+    let bytes: std.Vec<u8> = []
+    let v = x
+    let i = 0u64
+    while i < 8u64 {
+        bytes.push_byte((v & 0xffu64).to_u8())
+        v = v >> 8u64
+        i += 1u64
+    }
+    bytes
+}
+
+// ---------------------------------------------------------------------------------------------
+// The manager tests, by name
+// ---------------------------------------------------------------------------------------------
+
+test "max_concurrent_respected" {
+    provide { std.sys.Clock.Test } {
+        let s = la_test_manager(1u64)
+        let reqs: std.Vec<LocalActRequest> = []
+        let i: u64 = 1
+        while i <= 50u64 {
+            reqs.push(.New(la_test_new_act(i.to_u32(), "${i}", "".clone())))
+            i += 1u64
+        }
+        let _ = la_enqueue(mut s, reqs)
+        // Their `tokio::select!`: the next `next_pending` must not resolve until the current
+        // attempt completes — the port is synchronous, so completing each attempt before the
+        // next dispatch is the only (and the enforced) order.
+        let n: u64 = 1
+        while n <= 50u64 {
+            let task = la_test_next_start(mut s)
+            let tt = temporalio.common.TaskToken.new(task.task_token)
+            match task.variant {
+                .Some(.Start(start)) => assert start.activity_id == "${n}",
+                _ => assert false,
+            }
+            let _ = la_complete(mut s, tt, la_test_completed())
+            n += 1u64
+        }
+    }
+}
+
+test "queued_activity_is_dispatched_after_workflows_shutdown" {
+    provide { std.sys.Clock.Test } {
+        let s = la_test_manager(1u64)
+        let _ = la_enqueue(mut s, [.New(la_test_new_act(1u32, "1".clone(), "".clone()))])
+        la_workflows_have_shutdown(mut s)
+        // Shutdown must not drop work already requested: the queued activity still dispatches.
+        let task = la_test_next_start(mut s)
+        let tt = temporalio.common.TaskToken.new(task.task_token)
+        let _ = la_complete(mut s, tt, la_test_completed())
+        assert la_next_pending(mut s) is .None
+    }
+}
+
+test "no_work_doesnt_deadlock_with_complete" {
+    provide { std.sys.Clock.Test } {
+        let s = la_test_manager(5u64)
+        let _ = la_enqueue(mut s, [.New(la_test_new_act(1u32, "1".clone(), "".clone()))])
+        let task = la_test_next_start(mut s)
+        let tt = temporalio.common.TaskToken.new(task.task_token)
+        let _ = la_complete(mut s, tt, la_test_completed())
+        // Their biased `select!` (complete wins the race with `next_pending`'s stream recv) has
+        // no synchronous analogue; the deadlock-free property is that a second `next_pending`
+        // answers `None` at once instead of spinning.
+        assert la_next_pending(mut s) is .None
+    }
+}
+
+test "invalidate_drops_queued_activity" {
+    provide { std.sys.Clock.Test } {
+        let s = la_test_manager(5u64)
+        let _ = la_enqueue(mut s, [
+            .New(la_test_new_act(1u32, "1".clone(), "run_id".clone())),
+            .New(la_test_new_act(1u32, "2".clone(), "other_run_id".clone())),
+        ])
+        let _ = la_enqueue(mut s, [.InvalidateRun("run_id".clone())])
+        let task = la_test_next_start(mut s)
+        match task.variant {
+            .Some(.Start(start)) => {
+                assert start.activity_id == "2"
+                match start.workflow_execution {
+                    .Some(we) => assert we.run_id == "other_run_id",
+                    .None => assert false,
+                }
+            },
+            _ => assert false,
+        }
+        assert la_num_outstanding(s) == 1u64
+    }
+}
+
+test "can_cancel_in_flight" {
+    provide { std.sys.Clock.Test } {
+        let s = la_test_manager(5u64)
+        let _ = la_enqueue(mut s, [.New(la_test_new_act(1u32, "1".clone(), "run_id".clone()))])
+        let _ = la_test_next_start(mut s)
+        let _ = la_enqueue(
+            mut s,
+            [.Cancel(ExecutingLAId { run_id: "run_id".clone(), seq_num: 1u32 })],
+        )
+        let next = la_next_pending(mut s)
+        assert next is .Some(_)
+        match next {
+            .Some(.Dispatch(task)) => match task.variant {
+                .Some(.Cancel(_)) => (),
+                _ => assert false,
+            },
+            _ => assert false,
+        }
+    }
+}
+
+test "duplicate_cancel_requests_queue_one_cancel_and_report_delivery" {
+    provide { std.sys.Clock.Test } {
+        let s = la_test_manager(5u64)
+        let _ = la_enqueue(mut s, [.New(la_test_new_act(1u32, "1".clone(), "run_id".clone()))])
+        let start = la_test_next_start(mut s)
+        assert !la_has_undelivered_cancels(s, "run_id".clone())
+
+        let immediate = la_enqueue(mut s, [
+            .CancelAllInRun("run_id".clone()),
+            .CancelAllInRun("run_id".clone()),
+            .Cancel(ExecutingLAId { run_id: "run_id".clone(), seq_num: 1u32 }),
+        ])
+        assert immediate.len() == 0u64
+        assert la_has_undelivered_cancels(s, "run_id".clone())
+        // The cancel notification rides the WF stream; nothing is delivered until the cancel
+        // task is polled (their `notify_rx.try_recv().is_err()`).
+        assert s.notifications.len() == 0u64
+
+        let cancel = la_next_pending(mut s)
+        assert cancel is .Some(_)
+        match cancel {
+            .Some(.Dispatch(ctask)) => {
+                // Their `assert_eq!(cancel.task_token, start.task_token)`.
+                assert ctask.task_token == start.task_token
+                match ctask.variant {
+                    .Some(.Cancel(_)) => (),
+                    _ => assert false,
+                }
+            },
+            _ => assert false,
+        }
+        assert !la_has_undelivered_cancels(s, "run_id".clone())
+        // The `CancelProcessed` notification for the run (their `notify_rx.try_recv()`).
+        let drained = la_drain_notifications(mut s)
+        assert drained.len() == 1u64
+        match drained[0] {
+            .CancelProcessed(rid) => assert rid == "run_id",
+            _ => assert false,
+        }
+        // Three cancel requests must have produced exactly one cancel task.
+        assert la_next_pending(mut s) is .None
+
+        let _ = la_enqueue(mut s, [.InvalidateRun("run_id".clone())])
+        assert la_num_outstanding(s) == 0u64
+    }
+}
+
+test "cancel_all_in_run_drops_la_not_yet_dispatched" {
+    provide { std.sys.Clock.Test } {
+        let s = la_test_manager(1u64)
+        let _ = la_enqueue(mut s, [
+            .New(la_test_new_act(1u32, "1".clone(), "run_id".clone())),
+            .New(la_test_new_act(2u32, "2".clone(), "run_id".clone())),
+        ])
+        // Holds the only slot, so the second LA stays queued behind it.
+        let start = la_test_next_start(mut s)
+        match start.variant {
+            .Some(.Start(st)) => assert st.activity_id == "1",
+            _ => assert false,
+        }
+
+        let immediate = la_enqueue(mut s, [.CancelAllInRun("run_id".clone())])
+        assert immediate.len() == 0u64
+        // The never-dispatched LA is forgotten outright rather than resolved.
+        assert s.la_info.len() == 1u64
+        let cancel = la_next_pending(mut s)
+        assert cancel is .Some(_)
+        match cancel {
+            .Some(.Dispatch(ctask)) => {
+                assert ctask.task_token == start.task_token
+                match ctask.variant {
+                    .Some(.Cancel(_)) => (),
+                    _ => assert false,
+                }
+            },
+            _ => assert false,
+        }
+        let res = la_complete(mut s, temporalio.common.TaskToken.new(start.task_token), la_empty_cancel())
+        match res {
+            .Report { .. } => (),
+            _ => assert false,
+        }
+
+        // The queued start for seq 2 is discarded when popped, so the next dispatch is the
+        // other run's LA enqueued behind it.
+        let _ = la_enqueue(mut s, [.New(la_test_new_act(1u32, "1".clone(), "other_run".clone()))])
+        let task = la_test_next_start(mut s)
+        match task.variant {
+            .Some(.Start(st)) => match st.workflow_execution {
+                .Some(we) => assert we.run_id == "other_run",
+                .None => assert false,
+            },
+            _ => assert false,
+        }
+        assert la_num_outstanding(s) == 1u64
+        assert s.la_info.len() == 1u64
+    }
+}
+
+test "cancelled_attempt_is_not_retried_locally" {
+    // Their rstest cases: `ordinary_cancel(false)` / `eviction(true)` × `poll_cancel` ×
+    // {Failed, timeout(StartToClose)}.
+    provide { std.sys.Clock.Test } {
+        let ev: u64 = 0
+        while ev < 2u64 {
+            let evicting: bool = ev == 1u64
+            let pc: u64 = 0
+            while pc < 2u64 {
+                let poll_cancel: bool = pc == 1u64
+                let rs: u64 = 0
+                while rs < 2u64 {
+                    let result: LocalActivityExecutionResult = if rs == 0u64 {
+                        la_test_failed()
+                    } else {
+                        la_timeout(temporal.api.enums.v1.TimeoutType.StartToClose)
+                    }
+                    let s = la_test_manager(1u64)
+                    let act = la_test_new_act(1u32, "1".clone(), "run_id".clone())
+                    act.schedule_cmd.retry_policy = validated_retry_policy_from_proto(
+                        temporal.api.common.v1.RetryPolicy {
+                            initial_interval: .Some(
+                                temporalio.common.duration_to_proto_duration(std.time.millis(1)),
+                            ),
+                            backoff_coefficient: 1.0,
+                            maximum_attempts: 10i32,
+                        },
+                    )
+                    act.schedule_cmd.local_retry_threshold = std.time.seconds(500)
+                    let _ = la_enqueue(mut s, [.New(act)])
+                    let start = la_test_next_start(mut s)
+                    let start_tt = temporalio.common.TaskToken.new(start.task_token)
+                    let cancel_request = if evicting {
+                        LocalActRequest.CancelAllInRun("run_id".clone())
+                    } else {
+                        LocalActRequest.Cancel(ExecutingLAId {
+                            run_id: "run_id".clone(),
+                            seq_num: 1u32,
+                        })
+                    }
+                    let _ = la_enqueue(mut s, [cancel_request])
+                    if poll_cancel {
+                        let cancel = la_next_pending(mut s)
+                        assert cancel is .Some(_)
+                        match cancel {
+                            .Some(.Dispatch(ctask)) => match ctask.variant {
+                                .Some(.Cancel(_)) => (),
+                                _ => assert false,
+                            },
+                            _ => assert false,
+                        }
+                    }
+
+                    // Without the cancel this result would be retried after a local backoff.
+                    let res = la_complete(mut s, start_tt, result.clone())
+                    match res {
+                        .Report { resolution, .. } => {
+                            // Their `discriminant` equality between the passed and reported
+                            // results.
+                            let same: bool = match (resolution.result, result) {
+                                (.Completed(_), .Completed(_)) => true,
+                                (.Failed(_), .Failed(_)) => true,
+                                (.TimedOut(_), .TimedOut(_)) => true,
+                                (.Cancelled(_), .Cancelled(_)) => true,
+                                _ => false,
+                            }
+                            assert same
+                            assert resolution.backoff is .None
+                        },
+                        _ => assert false,
+                    }
+                    assert la_num_in_backoff(s) == 0u64
+                    assert la_num_outstanding(s) == 0u64
+                    rs += 1u64
+                }
+                pc += 1u64
+            }
+            ev += 1u64
+        }
+    }
+}
+
+test "respects_timer_backoff_threshold" {
+    provide { std.sys.Clock.Test } {
+        let s = la_test_manager(1u64)
+        let act = la_test_new_act(1u32, "1".clone(), "".clone())
+        act.schedule_cmd.attempt = 5u32
+        act.schedule_cmd.retry_policy = validated_retry_policy_from_proto(
+            temporal.api.common.v1.RetryPolicy {
+                initial_interval: .Some(
+                    temporalio.common.duration_to_proto_duration(std.time.seconds(1)),
+                ),
+                backoff_coefficient: 10.0,
+                maximum_interval: .Some(
+                    temporalio.common.duration_to_proto_duration(std.time.seconds(10)),
+                ),
+                maximum_attempts: 10i32,
+                non_retryable_error_types: [],
+            },
+        )
+        act.schedule_cmd.local_retry_threshold = std.time.seconds(5)
+        let _ = la_enqueue(mut s, [.New(act)])
+
+        let task = la_test_next_start(mut s)
+        let tt = temporalio.common.TaskToken.new(task.task_token)
+        // The computed backoff (1s x 10^4, capped at 10s) exceeds the 5s threshold, so the
+        // failure is reported with the backoff attached (lang writes the failure marker and
+        // schedules the timer) instead of retried locally.
+        let res = la_complete(mut s, tt, la_test_failed())
+        match res {
+            .Report { resolution, .. } => {
+                match resolution.backoff {
+                    .Some(d) => assert d.seconds == 10i64,
+                    .None => assert false,
+                }
+                assert resolution.attempt == 5u32
+            },
+            _ => assert false,
+        }
+    }
+}
+
+test "respects_non_retryable_error_types" {
+    provide { std.sys.Clock.Test } {
+        let s = la_test_manager(1u64)
+        let act = la_test_new_act(1u32, "1".clone(), "".clone())
+        act.schedule_cmd.attempt = 1u32
+        act.schedule_cmd.retry_policy = validated_retry_policy_from_proto(
+            temporal.api.common.v1.RetryPolicy {
+                initial_interval: .Some(
+                    temporalio.common.duration_to_proto_duration(std.time.seconds(1)),
+                ),
+                backoff_coefficient: 10.0,
+                maximum_interval: .Some(
+                    temporalio.common.duration_to_proto_duration(std.time.seconds(10)),
+                ),
+                maximum_attempts: 10i32,
+                non_retryable_error_types: ["TestError".clone()],
+            },
+        )
+        act.schedule_cmd.local_retry_threshold = std.time.seconds(5)
+        let _ = la_enqueue(mut s, [.New(act)])
+
+        let task = la_test_next_start(mut s)
+        let tt = temporalio.common.TaskToken.new(task.task_token)
+        // "TestError" is in the non-retryable list: reported, not retried.
+        let res = la_complete(mut s, tt, la_test_failed_of_type("TestError".clone()))
+        match res {
+            .Report { .. } => (),
+            _ => assert false,
+        }
+    }
+}
+
+test "can_cancel_during_local_backoff" {
+    provide { std.sys.Clock.Test } {
+        let s = la_test_manager(1u64)
+        let act = la_test_new_act(1u32, "1".clone(), "run_id".clone())
+        act.schedule_cmd.attempt = 5u32
+        act.schedule_cmd.retry_policy = validated_retry_policy_from_proto(
+            temporal.api.common.v1.RetryPolicy {
+                initial_interval: .Some(
+                    temporalio.common.duration_to_proto_duration(std.time.seconds(10)),
+                ),
+                backoff_coefficient: 1.0,
+                maximum_interval: .Some(
+                    temporalio.common.duration_to_proto_duration(std.time.seconds(10)),
+                ),
+                maximum_attempts: 10i32,
+                non_retryable_error_types: [],
+            },
+        )
+        act.schedule_cmd.local_retry_threshold = std.time.seconds(500)
+        let _ = la_enqueue(mut s, [.New(act)])
+
+        let task = la_test_next_start(mut s)
+        let tt = temporalio.common.TaskToken.new(task.task_token)
+        // 10s <= 500s threshold: the failure retries locally (a lazy `LaBackoff`).
+        let _ = la_complete(mut s, tt, la_test_failed())
+        assert la_num_in_backoff(s) == 1u64
+
+        // Cancel the activity, which is performing local backoff.
+        let immediate = la_enqueue(
+            mut s,
+            [.Cancel(ExecutingLAId { run_id: "run_id".clone(), seq_num: 1u32 })],
+        )
+        // It should not be present in the backoff tasks.
+        assert la_num_in_backoff(s) == 0u64
+        assert la_num_outstanding(s) == 0u64
+        // It should return a resolution to cancel.
+        assert immediate.len() == 1u64
+        assert immediate[0].result is .Cancelled(_)
+        // Removing the entry is what makes a retry request already sent by the backoff get
+        // dropped instead of dispatched.
+        assert s.la_info.is_empty()
+    }
+}
+
+test "local_backoff_clears_handle_map_when_started" {
+    provide { std.sys.Clock.Test } {
+        let s = la_test_manager(1u64)
+        let act = la_test_new_act(1u32, "1".clone(), "run_id".clone())
+        act.schedule_cmd.attempt = 5u32
+        act.schedule_cmd.retry_policy = validated_retry_policy_from_proto(
+            temporal.api.common.v1.RetryPolicy {
+                initial_interval: .Some(
+                    temporalio.common.duration_to_proto_duration(std.time.millis(10)),
+                ),
+                backoff_coefficient: 1.0,
+            },
+        )
+        act.schedule_cmd.local_retry_threshold = std.time.seconds(500)
+        let _ = la_enqueue(mut s, [.New(act)])
+
+        let task = la_test_next_start(mut s)
+        let tt = temporalio.common.TaskToken.new(task.task_token)
+        let _ = la_complete(mut s, tt, la_test_failed())
+        // Let the 10ms backoff fire (their real-time sleep), then dispatch the retry — the
+        // entry leaves the backoff map.
+        std.sys.Clock.TestControl.advance(std.time.millis(10))
+        let _ = la_test_next_start(mut s)
+        assert la_num_in_backoff(s) == 0u64
+        assert la_num_outstanding(s) == 1u64
+    }
+}
+
+test "sched_to_start_timeout" {
+    provide { std.sys.Clock.Test } {
+        let s = la_test_manager(1u64)
+        let timeout = std.time.millis(100)
+        let act = la_test_new_act(1u32, "1".clone(), "run_id".clone())
+        act.schedule_cmd.attempt = 5u32
+        act.schedule_cmd.retry_policy = validated_retry_policy_from_proto(
+            temporal.api.common.v1.RetryPolicy {
+                initial_interval: .Some(
+                    temporalio.common.duration_to_proto_duration(std.time.millis(10)),
+                ),
+                backoff_coefficient: 1.0,
+            },
+        )
+        act.schedule_cmd.local_retry_threshold = std.time.seconds(500)
+        act.schedule_cmd.schedule_to_start_timeout = .Some(timeout)
+        let _ = la_enqueue(mut s, [.New(act)])
+
+        // Wait more than the timeout before grabbing the task.
+        std.sys.Clock.TestControl.advance(std.time.millis(110))
+        let next = la_next_pending(mut s)
+        assert next is .Some(_)
+        match next {
+            .Some(a) => assert la_test_is_timeout(a, false),
+            .None => assert false,
+        }
+        assert la_num_in_backoff(s) == 0u64
+        assert la_num_outstanding(s) == 0u64
+    }
+}
+
+test "local_x_to_close_timeout" {
+    // Their rstest cases: `schedule(true)` / `start(false)`.
+    provide { std.sys.Clock.Test } {
+        let isched: u64 = 0
+        while isched < 2u64 {
+            let is_schedule: bool = isched == 0u64
+            let s = la_test_manager(1u64)
+            let timeout = std.time.millis(100)
+            let act = la_test_new_act(1u32, "1".clone(), "run_id".clone())
+            act.schedule_cmd.attempt = 5u32
+            act.schedule_cmd.retry_policy = validated_retry_policy_from_proto(
+                temporal.api.common.v1.RetryPolicy {
+                    initial_interval: .Some(
+                        temporalio.common.duration_to_proto_duration(std.time.millis(10)),
+                    ),
+                    backoff_coefficient: 1.0,
+                    maximum_attempts: 1i32,
+                },
+            )
+            act.schedule_cmd.local_retry_threshold = std.time.seconds(500)
+            act.schedule_cmd.close_timeouts = if is_schedule {
+                LACloseTimeouts.ScheduleOnly(timeout)
+            } else {
+                LACloseTimeouts.StartOnly(timeout)
+            }
+            let _ = la_enqueue(mut s, [.New(act)])
+
+            let task = la_test_next_start(mut s)
+            assert la_num_in_backoff(s) == 0u64
+            assert la_num_outstanding(s) == 1u64
+
+            // Validate that the timeouts reported to lang match what the server would have
+            // provided for a normal activity with the same timeout configuration.
+            match task.variant {
+                .Some(.Start(start)) => {
+                    if is_schedule {
+                        match start.schedule_to_close_timeout {
+                            .Some(d) => assert d.seconds == 0i64 && d.nanos == 100_000_000i32,
+                            .None => assert false,
+                        }
+                        match start.start_to_close_timeout {
+                            .Some(d) => assert d.seconds == 0i64 && d.nanos == 100_000_000i32,
+                            .None => assert false,
+                        }
+                    } else {
+                        match start.schedule_to_close_timeout {
+                            .Some(d) => assert d.seconds == 0i64 && d.nanos == 0i32,
+                            .None => assert false,
+                        }
+                        match start.start_to_close_timeout {
+                            .Some(d) => assert d.seconds == 0i64 && d.nanos == 100_000_000i32,
+                            .None => assert false,
+                        }
+                    }
+                },
+                _ => assert false,
+            }
+
+            std.sys.Clock.TestControl.advance(std.time.millis(110))
+            let next = la_next_pending(mut s)
+            assert next is .Some(_)
+            match next {
+                .Some(a) => assert la_test_is_timeout(a, true),
+                .None => assert false,
+            }
+            assert la_num_outstanding(s) == 0u64
+            isched += 1u64
+        }
+    }
+}
+
+test "duplicate_local_activity_queue_panics" {
+    provide { std.sys.Clock.Test } {
+        let s = la_test_manager(10u64)
+        let act = la_test_new_act(1u32, "1".clone(), "run_id".clone())
+        // Their `dbg_panic!("Tried to queue already-executing local activity")` panics in debug
+        // builds and skips in release; the port's `dbg` always skips (dated divergence). The
+        // ported test asserts the skip: exactly one entry, exactly one queued request.
+        let _ = la_enqueue(mut s, [.New(act.clone()), .New(act)])
+        assert s.la_info.len() == 1u64
+        assert s.act_reqs.len() == 1u64
+    }
+}
+
+test "nonfirst_la_attempt_count_is_accurate" {
+    provide { std.sys.Clock.Test } {
+        let run_id = "run_id"
+        let s = la_test_manager(10u64)
+        let act = la_test_new_act(1u32, "1".clone(), run_id.clone())
+        act.schedule_cmd.retry_policy = validated_retry_policy_from_proto(
+            temporal.api.common.v1.RetryPolicy {
+                initial_interval: .Some(
+                    temporalio.common.duration_to_proto_duration(std.time.millis(1)),
+                ),
+                backoff_coefficient: 1.0,
+            },
+        )
+        act.schedule_cmd.local_retry_threshold = std.time.seconds(500)
+        let _ = la_enqueue(mut s, [.New(act)])
+
+        // Fail a bunch of times.
+        la_test_spinfail(mut s)
+        // Nonfirst attempt count should still be zero.
+        assert la_get_nonfirst_attempt_count(s, run_id.clone()) == 0u64
+
+        let round: u64 = 0
+        while round < 2u64 {
+            // This should work over multiple WFTs — say the first wft was completed.
+            let _ = la_enqueue(mut s, [.IndicateWorkflowTaskCompleted(run_id.clone())])
+            // Do some more attempts.
+            la_test_spinfail(mut s)
+            assert la_get_nonfirst_attempt_count(s, run_id.clone()) == 10u64
+            round += 1u64
+        }
+    }
+}
+
+test "queued_request_does_not_survive_eviction" {
+    // Their rstest cases: `start(false, false)`, `retry(true, false)`,
+    // `retry_across_old_token_limit(true, true)`.
+    provide { std.sys.Clock.Test } {
+        let ci: u64 = 0
+        while ci < 3u64 {
+            let retry: bool = ci >= 1u64
+            let cross_u32: bool = ci == 2u64
+            let s = la_test_manager(1u64)
+            if retry {
+                let _ = la_enqueue(mut s, [.New(la_test_retryable_in_wft("run_id".clone(), 8i64))])
+                let failed = la_test_next_start(mut s)
+                let act = la_complete(
+                    mut s,
+                    temporalio.common.TaskToken.new(failed.task_token),
+                    la_test_failed(),
+                )
+                match act {
+                    .WillBeRetried(t) => assert t is .None,
+                    _ => assert false,
+                }
+            }
+            if cross_u32 {
+                // With a wrapping u32 counter the next three allocations would be 0, 1, and 2,
+                // giving the rebuilt run the same token as the retry.
+                s.next_tt_num = 4294967295u64
+                let _ = la_enqueue(mut s, [.New(la_test_in_wft("unrelated".clone(), 3i64))])
+                let unrelated = la_test_next_start(mut s)
+                let _ = la_complete(
+                    mut s,
+                    temporalio.common.TaskToken.new(unrelated.task_token),
+                    la_test_completed(),
+                )
+            }
+            let _ = la_enqueue(mut s, [.New(la_test_in_wft("other_run".clone(), 3i64))])
+            let slot_holder = la_test_next_start(mut s)
+            let slot_holder_tt = temporalio.common.TaskToken.new(slot_holder.task_token)
+            if retry {
+                // Wait until the retry has been sent; otherwise eviction just aborts the
+                // backoff. Their `JoinHandle` spin becomes: fire the lazy deadline, then let
+                // the scan park the retry behind the occupied slot.
+                std.sys.Clock.TestControl.advance(std.time.millis(10))
+                let _ = la_next_pending(mut s)
+            } else {
+                let _ = la_enqueue(mut s, [.New(la_test_in_wft("run_id".clone(), 8i64))])
+            }
+            let evicted_token = la_test_registered_token(s, "run_id".clone())
+            let _ = la_enqueue(mut s, [
+                .CancelAllInRun("run_id".clone()),
+                .InvalidateRun("run_id".clone()),
+            ])
+            let _ = la_enqueue(mut s, [.New(la_test_in_wft("run_id".clone(), 13i64))])
+            let token = la_test_registered_token(s, "run_id".clone())
+            assert evicted_token != token
+
+            let _ = la_complete(mut s, slot_holder_tt, la_test_completed())
+            let start = la_test_next_start(mut s)
+            let (rid, evt, att) = la_test_start_origin(start)
+            assert rid == "run_id"
+            assert evt == 13i64
+            assert att == 1u32
+            assert temporalio.common.TaskToken.new(start.task_token) == token
+            assert la_num_outstanding(s) == 1u64
+            let res = la_complete(mut s, token, la_test_completed())
+            match res {
+                .Report { run_id, resolution, .. } => {
+                    assert run_id == "run_id"
+                    assert resolution.seq == 1u32
+                    assert resolution.attempt == 1u32
+                },
+                _ => assert false,
+            }
+            assert s.la_info.is_empty()
+
+            // A discarded request must not leave the only slot occupied.
+            let _ = la_enqueue(mut s, [.New(la_test_in_wft("later_run".clone(), 21i64))])
+            let later = la_test_next_start(mut s)
+            let (lrid, levt, latt) = la_test_start_origin(later)
+            assert lrid == "later_run"
+            assert levt == 21i64
+            assert latt == 1u32
+            ci += 1u64
+        }
+    }
+}
+
+test "local_retry_is_dispatched_under_the_token_issued_for_it" {
+    provide { std.sys.Clock.Test } {
+        let s = la_test_manager(1u64)
+        let _ = la_enqueue(mut s, [.New(la_test_retryable_in_wft("run_id".clone(), 8i64))])
+        let failed = la_test_next_start(mut s)
+        let failed_token = temporalio.common.TaskToken.new(failed.task_token)
+        let act = la_complete(mut s, failed_token.clone(), la_test_failed())
+        match act {
+            .WillBeRetried(t) => assert t is .None,
+            _ => assert false,
+        }
+        let retry_token = la_test_registered_token(s, "run_id".clone())
+        assert retry_token != failed_token
+
+        // Let the 10ms backoff fire (their `start_paused` clock), then dispatch the retry.
+        std.sys.Clock.TestControl.advance(std.time.millis(10))
+        let retry = la_test_next_start(mut s)
+        let (rid, evt, att) = la_test_start_origin(retry)
+        assert rid == "run_id"
+        assert evt == 8i64
+        assert att == 2u32
+        assert temporalio.common.TaskToken.new(retry.task_token) == retry_token
+        let res = la_complete(mut s, retry_token, la_test_completed())
+        match res {
+            .Report { resolution, .. } => assert resolution.attempt == 2u32,
+            _ => assert false,
+        }
+        assert la_num_outstanding(s) == 0u64
+    }
+}
+
+test "local_activity_tokens_stay_unique_past_u32_max" {
+    // Queued requests are told apart from their replacements by token alone, so crossing what
+    // used to be the 32-bit limit must neither repeat an earlier token nor change how tokens
+    // encode.
+    provide { std.sys.Clock.Test } {
+        let s = la_test_manager(1u64)
+        let early = la_gen_next_token(mut s)
+        assert temporalio.common.TaskToken.is_local_activity_task(early.clone())
+        let early_bytes = la_test_le_bytes(1u64)
+        assert early == temporalio.common.TaskToken.new_local_activity_token(early_bytes.view_of())
+        s.next_tt_num = 4294967294u64
+        let old_max: u64 = 4294967295u64
+        let n: u64 = old_max
+        while n <= old_max + 2u64 {
+            let token = la_gen_next_token(mut s)
+            assert temporalio.common.TaskToken.is_local_activity_task(token.clone())
+            assert token != early
+            let nb = la_test_le_bytes(n)
+            assert token == temporalio.common.TaskToken.new_local_activity_token(nb.view_of())
+            n += 1u64
+        }
+    }
+}
+
+test "local_activity_token_allocation_stops_at_exhaustion_instead_of_wrapping" {
+    provide { std.sys.Clock.Test } {
+        let s = la_test_manager(1u64)
+        let first = la_gen_next_token(mut s)
+        s.next_tt_num = std.u64.MAX - 1u64
+        let last = la_gen_next_token(mut s)
+        let last_bytes = la_test_le_bytes(std.u64.MAX)
+        assert last == temporalio.common.TaskToken.new_local_activity_token(last_bytes.view_of())
+        assert first != last
+        // Their `checked_add` panic becomes the port's `dbg` that stops at the last token.
+        let k: u64 = 0
+        while k < 2u64 {
+            let _ = la_gen_next_token(mut s)
+            assert s.next_tt_num == std.u64.MAX
+            k += 1u64
+        }
+    }
+}

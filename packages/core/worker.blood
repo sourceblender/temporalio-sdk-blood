@@ -122,6 +122,11 @@ pub struct WorkerConfig {
     pub max_outstanding_workflow_tasks: std.Option<u64> = .None,
     /// The maximum number of activity tasks that will ever be given to this worker concurrently.
     pub max_outstanding_activities: std.Option<u64> = .None,
+    /// The maximum number of local activities that will ever be given to this worker
+    /// concurrently. Their tuner defaults an unset value to 100 fixed slots (their
+    /// `TunerBuilder::from_config` — "Any supplier which is not provided will default to a
+    /// [FixedSizeSlotSupplier] with a capacity of 100"). M5b-2a-2.
+    pub max_outstanding_local_activities: std.Option<u64> = .None,
     /// A versioning strategy for this worker.
     pub versioning_strategy: WorkerVersioningStrategy = .None { build_id: "" },
 }
@@ -143,9 +148,6 @@ pub fn WorkerConfig.validate(c: WorkerConfig) -> () fails { WorkerConfigError } 
     }
     if !c.task_types.enable_workflows && c.task_types.enable_local_activities {
         fail .Invalid { message: "`task_types` cannot enable local activities without workflows" }
-    }
-    if c.task_types.enable_local_activities {
-        fail .Invalid { message: "local activities are not implemented in this slice" }
     }
     if c.task_types.enable_nexus {
         fail .Invalid { message: "Nexus is not implemented in this slice" }
@@ -175,6 +177,9 @@ pub fn WorkerConfig.validate(c: WorkerConfig) -> () fails { WorkerConfigError } 
     }
     if c.max_outstanding_activities is .Some(v) {
         if v == 0u64 { fail .Invalid { message: "`max_outstanding_activities` must be > 0" } }
+    }
+    if c.max_outstanding_local_activities is .Some(v) {
+        if v == 0u64 { fail .Invalid { message: "`max_outstanding_local_activities` must be > 0" } }
     }
     if c.max_cached_workflows > 0u64 {
         if c.max_outstanding_workflow_tasks is .Some(max_wft) {
@@ -307,7 +312,19 @@ pub fn Worker.poll_workflow_activation(w: Worker) -> coresdk.workflow_activation
     needs { Workflows }
     fails { PollError } {
     if !w.config.task_types.enable_workflows { fail .ShutDown }
-    Workflows.next_workflow_activation()?
+    let r: std.Result<coresdk.workflow_activation.WorkflowActivation, PollError> = try {
+        Workflows.next_workflow_activation()?
+    }
+    if r is .Err(.ShutDown) {
+        // Their `poll_workflow_activation`: once the workflow stream is shut down, tell the
+        // local-activity manager, so that it can know to cancel any remaining outstanding LAs
+        // and shutdown. (Their version also `initiate_shutdown`s on *any* poll error — deferred
+        // with the harness's lang-driven shutdown.)
+        if w.config.task_types.enable_local_activities {
+            Workflows.la_workflows_have_shutdown()
+        }
+    }
+    r?
 }
 
 /// Tell the worker that a workflow activation has completed. May (and should) be freely called
@@ -329,22 +346,57 @@ pub fn Worker.complete_workflow_activation(
 /// indefinitely until such work is available or `Worker.shutdown` is called.
 ///
 /// Do not call poll concurrently. It handles polling the server concurrently internally.
+///
+/// Their `poll_activity_task` loops over `activity_poll` — a *biased* select that serves local
+/// activities first, then the remote poll. Blood's remote poll blocks, so the LA side is checked
+/// before falling through; an `Autocomplete` that produces no task is their `Ok(None)` round,
+/// re-tried here (the LA side may have produced a task — ex: a timed-out activity's cancel —
+/// while the completion was processed).
 pub fn Worker.poll_activity_task(w: Worker) -> coresdk.activity_task.ActivityTask
-    needs { ActivityTaskManager }
+    needs { ActivityTaskManager, Workflows }
     fails { PollError } {
-    if !w.config.task_types.enable_remote_activities { fail .ShutDown }
-    ActivityTaskManager.poll()?
+    loop {
+        if w.config.task_types.enable_local_activities {
+            let pending = Workflows.la_next_pending()
+            match move pending {
+                .Some(.Dispatch(task)) => return task,
+                .Some(.Autocomplete(action)) => {
+                    let maybe_task = Workflows.handle_la_complete_action(move action)
+                    match move maybe_task {
+                        .Some(task) => return task,
+                        .None => (),
+                    }
+                },
+                .None => (),
+            }
+        }
+        if !w.config.task_types.enable_remote_activities { fail .ShutDown }
+        ActivityTaskManager.poll()?
+    }
 }
 
 /// Tell the worker that an activity has finished executing. May (and should) be freely called
 /// concurrently.
+///
+/// Their `complete_activity_task`: a local-activity task token routes to the LA manager, even on
+/// a worker without remote activities.
 pub fn Worker.complete_activity_task(
     w: Worker,
     move task_token: temporalio.common.TaskToken,
     move status: coresdk.activity_result.ActivityExecutionResult_Status,
 ) -> ()
-    needs { ActivityTaskManager }
+    needs { ActivityTaskManager, Workflows }
     fails { CompleteActivityError } {
+    if temporalio.common.TaskToken.is_local_activity_task(copy_task_token(task_token)) {
+        let la_res = la_result_from_status(move status)?
+        let action = Workflows.la_complete(task_token, la_res)
+        let maybe_task = Workflows.handle_la_complete_action(move action)
+        if maybe_task is .Some(_) {
+            // Their `dbg_panic!("Should never be a task from direct completion")`.
+            let _ = dbg("blood-core: should never be a task from direct completion")
+        }
+        return
+    }
     if !w.config.task_types.enable_remote_activities { fail .ActivityNotEnabled }
     ActivityTaskManager.complete(move task_token, move status)?
 }
@@ -441,6 +493,25 @@ pub fn Worker.shutdown(w: Worker)
         std.tasks.Tasks,
     } {
     Worker.initiate_shutdown(w)
+    // Their `Worker::shutdown`: "Wait for all local activities to finish so no more workflow
+    // task heartbeats will be generated" — tell the LA manager that workflows are shut down
+    // (its queued cancels stop dispatching new work) and give the outstanding ones the same
+    // bounded wait the permits get. In this harness lang's poll loop has already drained the
+    // manager by the time shutdown runs, so the spin exits at once in practice.
+    if w.config.task_types.enable_local_activities {
+        Workflows.la_workflows_have_shutdown()
+        let la_spins: u64 = 0
+        while la_spins < (SHUTDOWN_PERMIT_WAIT_MS / 10u64) {
+            if Workflows.la_num_outstanding() == 0u64 { break }
+            let _slept: bool = try {
+                std.tasks.sleep(std.time.millis(10))?
+                true
+            } catch {
+                std.tasks.Cancelled { .. } => false,
+            }
+            la_spins += 1
+        }
+    }
     if w.config.task_types.enable_workflows { Workflows.shutdown() }
     if w.config.task_types.enable_remote_activities { ActivityTaskManager.shutdown() }
 

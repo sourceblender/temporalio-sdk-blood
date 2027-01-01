@@ -1,0 +1,257 @@
+namespace temporalio.core
+
+// The per-run local-activity bridge + the activation index.
+//
+// Ported from temporalio/sdk-rust
+// `crates/sdk-core/src/worker/workflow/machines/workflow_machines/local_acts.rs`
+// (`LocalActivityData`) and `.../workflow/activation_order.rs` (`ActivationOrder`,
+// `LocalResultSlot`) @ 5aee6c9.
+//
+// `LocalActivityData` is the *per-run* buffer that bridges the workflow machines to the
+// worker-level `LaManagerState` (local_activities.blood): the orchestrator enqueues requests /
+// cancels into it as machines produce them, and `drain_queued_local_activities` →
+// `take_all_reqs` hands them to the manager (stamped with the dispatching workflow task). The
+// `preresolutions` queue holds marker resolutions found by the next-WFT lookahead during replay.
+//
+// `ActivationOrder` counts the activations of the current workflow task from 0; a held LA
+// resolution records the index it was delivered in, and replay holds each result until the
+// activation with that index.
+//
+// Divergence (docs/CLONE-MAP.md, 2026-12-31): their `VecDeque` preresolutions is a `std.Vec`
+// (insert at the back, find-by-seq + remove — the queue is short); their `HashSet<u32>` executing
+// set is a `std.Set<u32>`; `schedule_time: SystemTime::now()` splits into `Clock.wall()` +
+// `Clock.now()` (the standing SystemTime/Instant divergence).
+
+// ---------------------------------------------------------------------------------------------
+// `ActivationOrder` (activation_order.rs)
+// ---------------------------------------------------------------------------------------------
+
+/// Their `ActivationOrder` — counts the activations of the current workflow task from 0. Query-only
+/// activations are never recorded in history, so replay can't count them and they don't advance the
+/// index. The count restarts at each workflow task.
+pub struct ActivationOrder {
+    pub index: u64,
+}
+
+pub fn activation_order_default() -> ActivationOrder {
+    ActivationOrder { index: 0u64 }
+}
+
+/// Their `ActivationOrder::start_task` — a new workflow task restarts the count.
+pub fn ao_start_task(mut a: ActivationOrder) -> () {
+    a.index = 0u64
+}
+
+/// Their `ActivationOrder::current_index`.
+pub fn ao_current_index(a: view ActivationOrder) -> u64 {
+    a.index
+}
+
+/// Their `ActivationOrder::activation_emitted` — a recorded (non-query-only) activation advances the
+/// index.
+pub fn ao_activation_emitted(mut a: ActivationOrder, all_query: bool) -> () {
+    if !all_query {
+        a.index += 1u64
+    }
+}
+
+/// Their `ActivationOrder::advance_to_next_result` — raises the index to the activation of the next
+/// recorded result, so core doesn't send an empty activation before it.
+pub fn ao_advance_to_next_result(mut a: ActivationOrder, local: std.Option<u64>) -> () {
+    match local {
+        .Some(next) => {
+            if next > a.index {
+                a.index = next
+            }
+        },
+        .None => (),
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// `LocalActivityData` (local_acts.rs)
+// ---------------------------------------------------------------------------------------------
+
+/// Their `LocalActivityData` — the per-run buffer of local-activity requests, cancels and peeked
+/// (pre-)resolutions, plus the terminating flag.
+pub struct LocalActivityData {
+    /// Queued local activity requests which need to be executed.
+    pub new_requests: std.Vec<ValidScheduleLA>,
+    /// Queued cancels that need to be dispatched.
+    pub cancel_requests: std.Vec<ExecutingLAId>,
+    /// Seq #s of local activities which we have sent to be executed but have not yet resolved.
+    pub executing: std.Set<u32>,
+    /// Local activity resolutions in the order their markers were found while looking ahead at the
+    /// next WFT.
+    pub preresolutions: std.Vec<CompleteLocalActivityData>,
+    /// Set true if the workflow is terminating.
+    pub am_terminating: bool,
+}
+
+pub fn local_activity_data_default() -> LocalActivityData {
+    LocalActivityData {
+        new_requests: [],
+        cancel_requests: [],
+        executing: std.Set.new<u32>(),
+        preresolutions: [],
+        am_terminating: false,
+    }
+}
+
+/// Their `LocalActivityData::enqueue` — queue a request to execute.
+pub fn lad_enqueue(mut d: LocalActivityData, move act: ValidScheduleLA) -> () {
+    d.new_requests.push(act)
+}
+
+/// Their `LocalActivityData::enqueue_cancel` — queue a cancel to dispatch.
+pub fn lad_enqueue_cancel(mut d: LocalActivityData, move cancel: ExecutingLAId) -> () {
+    d.cancel_requests.push(cancel)
+}
+
+/// Their `LocalActivityData::done_executing` — "this seems nonsense, but can happen during
+/// abandonment": drop any still-queued request for `seq` and clear the executing mark.
+pub fn lad_done_executing(mut d: LocalActivityData, seq: u32) -> () {
+    let kept: std.Vec<ValidScheduleLA> = []
+    let i: u64 = 0
+    while i < d.new_requests.len() {
+        let r = d.new_requests[i]
+        if r.seq != seq {
+            kept.push(r.clone())
+        }
+        i += 1u64
+    }
+    d.new_requests = kept
+    let _ = std.Set.remove(mut d.executing, seq)
+}
+
+/// Their `LocalActivityData::take_all_reqs` — drain the queued cancels and new requests into
+/// `LocalActRequest`s for the worker-level manager. A terminating run contributes a single
+/// `CancelAllInRun` (no new requests are processed, and executing LAs must not hold shutdown back).
+pub fn lad_take_all_reqs(
+    mut d: LocalActivityData,
+    move wf_type: str,
+    move wf_id: str,
+    move run_id: str,
+) -> std.Vec<LocalActRequest> needs { std.sys.Clock } {
+    if d.am_terminating {
+        return [.CancelAllInRun(run_id)]
+    }
+    let out: std.Vec<LocalActRequest> = []
+    // Cancels first, then the new requests (their `.chain`).
+    let cancels = std.mem.take(mut d.cancel_requests)
+    let ci: u64 = 0
+    while ci < cancels.len() {
+        out.push(.Cancel(cancels[ci].clone()))
+        ci += 1u64
+    }
+    let news = std.mem.take(mut d.new_requests)
+    let ni: u64 = 0
+    while ni < news.len() {
+        let sa = news[ni].clone()
+        let seq = sa.seq
+        let _ = std.Set.insert(mut d.executing, seq)
+        out.push(.New(NewLocalAct {
+            schedule_cmd: sa,
+            workflow_type: wf_type.clone(),
+            workflow_exec_info: temporal.api.common.v1.WorkflowExecution {
+                workflow_id: wf_id.clone(),
+                run_id: run_id.clone(),
+            },
+            // Their `schedule_time: SystemTime::now()` — split into wall + monotonic.
+            schedule_time: std.sys.Clock.wall(),
+            schedule_mono_ns: std.sys.Clock.now(),
+            // `ManagedRun` sets this when it dispatches the request (`stamp_dispatching_task`).
+            workflow_task: .None,
+        }))
+        ni += 1u64
+    }
+    out
+}
+
+/// Their `LocalActivityData::outstanding_la_count` — every LA we know we need to execute but have
+/// not yet finished (executing or queued). A terminating run has none.
+pub fn lad_outstanding_la_count(d: view LocalActivityData) -> u64 {
+    if d.am_terminating {
+        return 0u64
+    }
+    d.executing.len() + d.new_requests.len()
+}
+
+/// Their `LocalActivityData::insert_peeked_marker` — record a resolution found by the next-WFT
+/// lookahead.
+pub fn lad_insert_peeked_marker(mut d: LocalActivityData, move dat: CompleteLocalActivityData) -> () {
+    d.preresolutions.push(dat)
+}
+
+/// Their `LocalActivityData::take_preresolution` — remove the held resolution for `seq`, if any,
+/// as a `ResolveDat`.
+pub fn lad_take_preresolution(mut d: LocalActivityData, seq: u32) -> std.Option<ResolveDat> {
+    let i: u64 = 0
+    while i < d.preresolutions.len() {
+        if d.preresolutions[i].marker_dat.seq == seq {
+            let out: std.Option<ResolveDat> = try {
+                let item: CompleteLocalActivityData = std.Vec.remove(mut d.preresolutions, i)?
+                .Some(resolve_dat_from_complete(item))
+            } catch {
+                std.NotFound => .None,
+            }
+            return out
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Their `LocalActivityData::next_resolution` — the front held resolution's marker data.
+pub fn lad_next_resolution(d: view LocalActivityData) -> std.Option<LocalActivityMarkerData> {
+    if d.preresolutions.len() == 0u64 {
+        return .None
+    }
+    .Some(d.preresolutions[0].marker_dat.clone())
+}
+
+/// Their `LocalActivityData::has_held_preresolution` — true if History has a result for `seq` that
+/// belongs to an activation after `activation`.
+pub fn lad_has_held_preresolution(d: view LocalActivityData, seq: u32, activation: u64) -> bool {
+    let i: u64 = 0
+    while i < d.preresolutions.len() {
+        let pr = d.preresolutions[i]
+        if pr.marker_dat.seq == seq {
+            match pr.marker_dat.activation_index {
+                .Some(at) => {
+                    if at > activation {
+                        return true
+                    }
+                },
+                .None => (),
+            }
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Their `LocalActivityData::remove_from_queue` — rip a still-queued (not yet dispatched) request
+/// for `seq` out of the queue.
+pub fn lad_remove_from_queue(mut d: LocalActivityData, seq: u32) -> std.Option<ValidScheduleLA> {
+    let i: u64 = 0
+    while i < d.new_requests.len() {
+        if d.new_requests[i].seq == seq {
+            let out: std.Option<ValidScheduleLA> = try {
+                let item: ValidScheduleLA = std.Vec.remove(mut d.new_requests, i)?
+                .Some(item)
+            } catch {
+                std.NotFound => .None,
+            }
+            return out
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Their `LocalActivityData::indicate_terminating` — no new LA requests need processing, and any
+/// executing LAs should not prevent shutdown.
+pub fn lad_indicate_terminating(mut d: LocalActivityData) -> () {
+    d.am_terminating = true
+}

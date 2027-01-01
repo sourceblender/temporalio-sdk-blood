@@ -85,6 +85,10 @@ pub struct OutstandingWft {
     pub run_id: str,
     /// The task's attempt (their `WorkflowTaskInfo.attempt`).
     pub attempt: u32 = 0,
+    /// The `WorkflowTaskStarted` event's time (their `WorkflowTaskInfo.started_time`) — the
+    /// `WorkflowTaskAttempt.started_time` stamped onto the local activities this task dispatches.
+    /// Captured from the prepared WFT at construction (their `ManagedRun`'s WFT info). M5b-2a-2.
+    pub started_time: std.Option<google.protobuf.Timestamp> = .None,
     pub workflow_type: str = "",
     /// The history update extracted for this task (their `ManagedRun`'s outstanding
     /// `HistoryUpdate`). The machines consume it; this copy is what `outstanding_update_events`
@@ -126,6 +130,18 @@ pub struct WorkflowsState {
     /// poll, and the run's task stays outstanding with the same token meanwhile. `shutdown`
     /// drains them.
     pub pending: std.Map<str, coresdk.workflow_activation.WorkflowActivation> = std.Map.new<str, coresdk.workflow_activation.WorkflowActivation>(),
+    /// The worker's local-activity manager (their `LocalActivityManager`): plain queues behind
+    /// this mutex — the ops are pure functions in `local_activities.blood`, and the `Workflows.Stub`
+    /// layer wraps them. `la_slot_size` is the fixed-slot dispatch gate (their
+    /// `max_outstanding_local_activities`, defaulting to their tuner's 100 slots). M5b-2a-2.
+    pub la: LaManagerState = la_new_manager_state("", 100u64),
+    /// Fail-on-nondeterminism conversion stand-in for their deferred `workflow_failure_errors`
+    /// WorkerConfig: when set, a lang `Failed` completion whose cause is `NonDeterministicError`
+    /// on the first attempt fails the *workflow* (drives `FailWorkflowExecution` through the
+    /// machines as a forced failure) instead of failing the workflow task. Their
+    /// `WorkerConfig::should_fail_workflow(_, Nondeterminism)`; the per-workflow-type map is not
+    /// ported. M5b-2a-2.
+    pub fail_workflow_on_nondeterminism: bool = false,
 }
 
 /// The workflow subsystem (their `Workflows`).
@@ -162,6 +178,30 @@ pub shareable service Workflows {
     /// The events of the history update extracted for `run_id`'s outstanding task — the input step
     /// 4's machines receive (their `RunBasics.history`).
     fn outstanding_update_events(run_id: str) -> std.Vec<temporal.api.history.v1.HistoryEvent>;
+    /// Their `local_act_mgr.next_pending` — the worker's LA-first activity poll (see
+    /// `Worker.poll_activity_task`). M5b-2a-2.
+    fn la_next_pending() -> std.Option<NextPendingLAAction>;
+    /// Their `local_act_mgr.complete`. M5b-2a-2.
+    fn la_complete(
+        move token: temporalio.common.TaskToken,
+        move status: LocalActivityExecutionResult,
+    ) -> LACompleteAction;
+    /// Their `handle_la_complete_action` — a `Report` applies its resolution to the run's machines
+    /// (their `notify_local_result`); every variant hands back any task lang must still run.
+    /// M5b-2a-2.
+    fn handle_la_complete_action(move action: LACompleteAction) -> std.Option<coresdk.activity_task.ActivityTask>;
+    /// Whether the run has a queued-but-undelivered local-activity cancel (their
+    /// `LocalActivityManager::has_undelivered_cancels`). M5b-2a-2.
+    fn la_has_undelivered_cancels(run_id: str) -> bool;
+    /// Their `Workflows::notify_of_local_result` — tell the run's machines a local activity
+    /// resolved. M5b-2a-2.
+    fn notify_of_local_result(run_id: str, move res: LocalResolution);
+    /// Their `local_act_mgr.workflows_have_shutdown`. M5b-2a-2.
+    fn la_workflows_have_shutdown();
+    /// Their `num_outstanding` (test-visible there). M5b-2a-2.
+    fn la_num_outstanding() -> u64;
+    /// Their `num_in_backoff` (test-visible there). M5b-2a-2.
+    fn la_num_in_backoff() -> u64;
 }
 
 priv fn free_workflows(move state: std.sync.Shared<std.sync.Mutex<WorkflowsState>>) -> () {
@@ -272,6 +312,9 @@ pub layer Workflows.Stub(
                     let workflow_id: str = permitted.work.execution.workflow_id.clone()
                     let workflow_type: str = permitted.work.workflow_type.clone()
                     let attempt: u32 = permitted.work.attempt
+                    // The WFT's started time (their `WorkflowTaskInfo.started_time`) — stamped
+                    // onto the local activities this task dispatches. M5b-2a-2.
+                    let started_time: std.Option<google.protobuf.Timestamp> = permitted.work.started_time
                     let task_queue: str = permitted.work.task_queue.clone()
                     let task_token = copy_task_token(permitted.work.task_token)
                     // Their `RunCache` → `ManagedRun::new` → `new_work_from_server`: the run's
@@ -336,6 +379,7 @@ pub layer Workflows.Stub(
                         workflow_id: workflow_id,
                         run_id: run_id,
                         attempt: attempt,
+                        started_time: started_time,
                         workflow_type: workflow_type,
                         update: permitted.work.update,
                         paginator: permitted.paginator,
@@ -408,17 +452,41 @@ pub layer Workflows.Stub(
 
         // ---- The failed leg (their `failed_completion`): lang's `Failed` status reports the
         // WFT failure and evicts the run — no machines are iterated and nothing is retained.
+        // Their `failed_completion`'s conversion (managed_run.rs): on the first attempt a
+        // `NonDeterministicError` cause with the fail-on-nondeterminism config drives a
+        // `FailWorkflowExecution` through the machines instead — a *forced* failure that fails the
+        // workflow with lang's error rather than failing the task.
+        let forced_failure: bool = false
+        let forced_results: std.Option<std.Vec<WFCommand>> = .None
         if completion.status is .Some(.Failed(_)) {
             let lang_cause: temporal.api.enums.v1.WorkflowTaskFailedCause = match completion.status {
                 .Some(.Failed(f)) => if f.force_cause is .Unspecified { .WorkflowWorkerUnhandledFailure } else { f.force_cause },
                 _ => .WorkflowWorkerUnhandledFailure,
             }
             let lang_failure: temporal.api.failure.v1.Failure = match completion.status {
-                .Some(.Failed(f)) => f.failure ?? temporal.api.failure.v1.Failure {},
+                .Some(.Failed(f)) => match f.failure {
+                    .Some(inner) => inner.clone(),
+                    .None => temporal.api.failure.v1.Failure {},
+                },
                 _ => temporal.api.failure.v1.Failure {},
             }
-            let _ = complete_failed_activation(move task, lang_cause, lang_failure, WorkerClient.duplicate(client), state)
-            return
+            let convert: bool = task.attempt <= 1u32
+                && lang_cause is .NonDeterministicError
+                && std.sync.Shared.with_mutex(state, { s => { s.fail_workflow_on_nondeterminism } })
+            if convert {
+                forced_failure = true
+                // Their `successful_completion(vec![FailWorkflow(failure)], vec![], Unspecified, _, true)`.
+                let fail_cmd = WFCommand {
+                    variant: .FailWorkflowExecution(coresdk.workflow_commands.FailWorkflowExecution {
+                        failure: .Some(lang_failure),
+                    }),
+                    annotations: empty_annotations(),
+                }
+                forced_results = .Some([fail_cmd])
+            } else {
+                let _ = complete_failed_activation(move task, lang_cause, lang_failure, WorkerClient.duplicate(client), state)
+                return
+            }
         }
 
         // ---- The success leg. Their `_process_completion` → `push_commands_and_iterate`:
@@ -428,29 +496,69 @@ pub layer Workflows.Stub(
         // response can carry more than one sequence; each ships its own activation and the WFT
         // is completed only when the machines are caught up).
         let wfm = task.machines
-        let used_flags: std.Vec<u32> = match completion.status {
-            .Some(.Successful(success)) => success.used_internal_flags.clone(),
-            _ => [],
+        let used_flags: std.Vec<u32> = if forced_failure {
+            []
+        } else {
+            match completion.status {
+                .Some(.Successful(success)) => success.used_internal_flags.clone(),
+                _ => [],
+            }
         }
         wm_add_lang_used_flags(mut wfm, used_flags)
-        let results: std.Vec<WFCommand> = []
-        match completion.status {
-            .Some(.Successful(success)) => {
-                let ci: u64 = 0
-                while ci < success.commands.len() {
-                    match wf_command(success.commands[ci].clone()) {
-                        .Some(c) => results.push(c),
-                        .None => (),
-                    }
-                    ci += 1
+        let results: std.Vec<WFCommand> = match forced_results {
+            .Some(rs) => rs,
+            .None => {
+                let rs: std.Vec<WFCommand> = []
+                match completion.status {
+                    .Some(.Successful(success)) => {
+                        let ci: u64 = 0
+                        while ci < success.commands.len() {
+                            match wf_command(success.commands[ci].clone()) {
+                                .Some(c) => rs.push(c),
+                                .None => (),
+                            }
+                            ci += 1
+                        }
+                    },
+                    _ => (),
                 }
+                rs
             },
-            _ => (),
         }
         let iterated = wm_iterate_machines(mut wfm, results)
+        // Their closure's third step (managed_run.rs:849-851): after `apply_next_task_if_ready`,
+        // drain the run's queued local activity requests, stamp the dispatching task on them and
+        // sink them into the manager; immediate resolutions apply to the run's machines.
         let applied: std.Result<(), WFMachinesError> = match iterated {
             .Err(e) => .Err(e),
-            .Ok(()) => wm_apply_next_task_if_ready(mut wfm),
+            .Ok(()) => {
+                if forced_failure {
+                    // Their `process_completion`: a forced failure skips
+                    // `apply_next_task_if_ready` — lang sent none of the next task's history
+                    // commands, so applying that sequence would fail the workflow again.
+                    complete_la_drain_stamp_sink(
+                        mut wfm,
+                        task.update.wft_started_id,
+                        task.update.previous_wft_started_id,
+                        task.attempt,
+                        task.started_time.clone(),
+                        state,
+                    )
+                } else {
+                    let ar = wm_apply_next_task_if_ready(mut wfm)
+                    match ar {
+                        .Err(e) => .Err(e),
+                        .Ok(()) => complete_la_drain_stamp_sink(
+                            mut wfm,
+                            task.update.wft_started_id,
+                            task.update.previous_wft_started_id,
+                            task.attempt,
+                            task.started_time.clone(),
+                            state,
+                        ),
+                    }
+                }
+            },
         }
         if applied is .Err(e) {
             // Their `update_to_acts(Err(fail))` → `failed_completion`: a machine error (bad
@@ -530,10 +638,14 @@ pub layer Workflows.Stub(
         }
 
         // ---- Their `prepare_complete_resp` → `should_respond`: respond only when caught up —
-        // no pending activation, replay finished, and no terminal event seen (a replayed final
-        // WFT reports nothing; their `DoNothing`).
+        // no pending activation, replay finished, no terminal event seen (a replayed final
+        // WFT reports nothing; their `DoNothing`) — and no outstanding local activities: their
+        // closure's outcome gate holds the WFT's response until the LA resolves
+        // (`waiting_on_la`; the resolution arrives through `notify_of_local_result`).
         let should_respond: bool =
-            !wm_activation_needed(wfm) && !wfm.replaying && !wfm.have_seen_terminal_event
+            !wm_activation_needed(wfm) && !(wfm.replaying && !forced_failure)
+            && !wfm.have_seen_terminal_event
+            && wm_outstanding_local_activity_count(wfm) == 0u64
         if !should_respond {
             // Their `DoNothing`: the activation is removed, but the run keeps its outstanding
             // WFT — the harness keeps the task outstanding with the updated machines.
@@ -542,7 +654,27 @@ pub layer Workflows.Stub(
             return
         }
 
+        let was_replaying: bool = wfm.replaying
         let commands = wm_get_commands(mut wfm)
+        // Their `prepare_complete_resp`: the server already has the replayed task lang's queued
+        // commands came from, so a forced failure sends only its `FailWorkflowExecution` — not the
+        // replayed commands again (that would repeat or contradict the recorded history).
+        if forced_failure && was_replaying {
+            let fail_ix: u64 = 0u64
+            let found: bool = false
+            let i: u64 = 0
+            while i < commands.len() {
+                if commands[i].command_type is .FailWorkflowExecution {
+                    fail_ix = i
+                    found = true
+                }
+                i += 1
+            }
+            if found {
+                let keep = commands[fail_ix].clone()
+                commands = [keep]
+            }
+        }
         // Run retention (the harness's stand-in for their `RunCache`): a run whose workflow is
         // unfinished keeps its machines for the next WFT sequence. The clone happens before
         // `wm_metadata_for_wft_complete(move wfm)` consumes the machines; the retained entry
@@ -686,9 +818,148 @@ pub layer Workflows.Stub(
             out
         } })
     }
+
+    // ---- Local activities (their `LocalActivityManager` lives in this state). M5b-2a-2.
+
+    fn la_next_pending() -> std.Option<NextPendingLAAction> {
+        std.sync.Shared.with_mutex(state, { mut s => { la_next_pending(mut s.la) } })
+    }
+
+    fn la_complete(
+        move token: temporalio.common.TaskToken,
+        move status: LocalActivityExecutionResult,
+    ) -> LACompleteAction {
+        std.sync.Shared.with_mutex(state, { mut s => { la_complete(mut s.la, token, status) } })
+    }
+
+    fn handle_la_complete_action(move action: LACompleteAction) -> std.Option<coresdk.activity_task.ActivityTask> {
+        match move action {
+            .Report { run_id, resolution, task } => {
+                workflows_notify_local_result(state, run_id, .LocalActivity(resolution))
+                task
+            },
+            .WillBeRetried(t) => t,
+            .Untracked => .None,
+        }
+    }
+
+    fn la_has_undelivered_cancels(run_id: str) -> bool {
+        std.sync.Shared.with_mutex(state, { s => { la_has_undelivered_cancels(s.la, run_id.clone()) } })
+    }
+
+    fn notify_of_local_result(run_id: str, move res: LocalResolution) {
+        workflows_notify_local_result(state, run_id, res)
+    }
+
+    fn la_workflows_have_shutdown() {
+        let _ = std.sync.Shared.with_mutex(state, { mut s => { la_workflows_have_shutdown(mut s.la) } })
+    }
+
+    fn la_num_outstanding() -> u64 {
+        std.sync.Shared.with_mutex(state, { s => { la_num_outstanding(s.la) } })
+    }
+
+    fn la_num_in_backoff() -> u64 {
+        std.sync.Shared.with_mutex(state, { s => { la_num_in_backoff(s.la) } })
+    }
 }
 
-/// A fresh `Workflows` state.
-pub fn new_workflows_state() -> std.sync.Shared<std.sync.Mutex<WorkflowsState>> {
-    std.sync.Shared.new_mutex(WorkflowsState {})
+/// Their WFStream's `local_resolution` + `ManagedRun::notify_of_local_result`: an outstanding
+/// run's machines take the resolution right away — their `awaiting_activation_completion`
+/// deferral collapses into this, because the resolution's jobs ride the run's next activation
+/// (lang cannot poll another activation until it completes the current one) — and so does a
+/// retained run's (their `awaiting_next_wft` deferral — the jobs ride the run's next WFT). "It
+/// isn't an explicit error if the machine is missing when a local activity resolves."
+priv fn workflows_notify_local_result(
+    state: std.sync.Shared<std.sync.Mutex<WorkflowsState>>,
+    run_id: str,
+    move res: LocalResolution,
+) {
+    let _ = std.sync.Shared.with_mutex(state, { mut s => {
+        match s.outstanding.remove(run_id.clone()) {
+            .Some(task) => {
+                let r = wm_local_resolution(mut task.machines, res)
+                match r {
+                    .Ok(_) => {
+                        // Their `update_to_acts` generates the activation the resolution's jobs
+                        // produced, right here (a `LangActivation` shipping on the run's next
+                        // poll).
+                        if wm_activation_needed(task.machines) {
+                            let act = wm_get_wf_activation(mut task.machines)
+                            wf_prepare_to_ship_activation(mut act)
+                            let _ = s.pending.insert(task.run_id.clone(), act)
+                        }
+                    },
+                    .Err(e) => {
+                        // Their `RunUpdateErr` marks the run broken and reports the failure;
+                        // the port logs it (the `local_resolution` error paths are not
+                        // exercised by the tests).
+                        let _ = dbg("blood-core: local resolution failed: ${wm_error_message(e)}")
+                    },
+                }
+                let _ = s.outstanding.insert(task.run_id.clone(), task)
+            },
+            .None => {
+                match s.retained.lookup(run_id.clone()) {
+                    .Some(m) => {
+                        let r = wm_local_resolution(mut m, res)
+                        match r {
+                            .Ok(_) => (),
+                            .Err(e) => {
+                                let _ = dbg("blood-core: local resolution failed: ${wm_error_message(e)}")
+                            },
+                        }
+                        let _ = s.retained.insert(run_id.clone(), m)
+                    },
+                    .None => {
+                        // Their debug!: "Tried to resolve a local activity for a run we are no
+                        // longer tracking".
+                        let _ = dbg("blood-core: tried to resolve a local activity for a run we are no longer tracking")
+                    },
+                }
+            },
+        }
+    } })
+}
+
+/// Their `ManagedRun`'s drain → stamp → sink (managed_run.rs:849-851): the run's queued local
+/// activity requests leave the machines, get the dispatching task stamped on them, and pump into
+/// the worker's LA manager. Any immediate resolutions apply to the run's machines right away
+/// (their `sink_la_requests` → `notify_of_local_result` — which is no longer deferred at this
+/// point: `push_commands_and_iterate` cleared `awaiting_activation_completion`).
+priv fn complete_la_drain_stamp_sink(
+    mut wfm: WorkflowMachines,
+    wft_started_id: i64,
+    previous_wft_started_id: i64,
+    attempt: u32,
+    move started_time: std.Option<google.protobuf.Timestamp>,
+    state: std.sync.Shared<std.sync.Mutex<WorkflowsState>>,
+) -> std.Result<(), WFMachinesError> needs { std.sys.Clock } {
+    let new_local_acts = wm_drain_queued_local_activities(mut wfm)
+    let stamped = wm_stamp_dispatching_task(
+        wfm,
+        new_local_acts,
+        wft_started_id,
+        attempt,
+        started_time,
+        previous_wft_started_id,
+    )
+    let immediate = std.sync.Shared.with_mutex(state, { mut s => {
+        la_enqueue(mut s.la, stamped)
+    } })
+    let ii: u64 = 0
+    while ii < immediate.len() {
+        wm_local_resolution(mut wfm, .LocalActivity(immediate[ii].clone()))?
+        ii += 1u64
+    }
+    .Ok(())
+}
+
+/// A fresh `Workflows` state. Their `Worker` builds the LA manager from `config.namespace` +
+/// `max_outstanding_local_activities` (their tuner defaults to 100 fixed slots). M5b-2a-2.
+pub fn new_workflows_state(
+    move r#namespace: str,
+    la_slot_size: u64,
+) -> std.sync.Shared<std.sync.Mutex<WorkflowsState>> {
+    std.sync.Shared.new_mutex(WorkflowsState { la: la_new_manager_state(r#namespace, la_slot_size) })
 }

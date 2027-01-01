@@ -267,6 +267,10 @@ pub struct WorkflowMachines {
     // Patch lookahead (`note_wft_events`' peek scan): every patch marker seen in the
     // not-yet-applied history, keyed by patch id. M5b-2a-1.
     pub encountered_patch_markers: std.Map<str, ChangeInfo>,
+    // Local activities: the per-run bridge to the worker-level LA manager, and the activation index
+    // that holds a replayed LA resolution until its activation. M5b-2a-2.
+    pub local_activity_data: LocalActivityData,
+    pub activation_order: ActivationOrder,
     // Command queues.
     pub commands: std.Vec<CommandAndMachine>,
     pub current_wf_task_commands: std.Vec<CommandAndMachine>,
@@ -318,6 +322,8 @@ pub fn wm_new(move basics: RunBasics) -> WorkflowMachines {
         machines_by_event_id: std.Map.new<i64, i64>(),
         id_to_machine: std.Map.new<CommandID, i64>(),
         encountered_patch_markers: std.Map.new<str, ChangeInfo>(),
+        local_activity_data: local_activity_data_default(),
+        activation_order: activation_order_default(),
         commands: [],
         current_wf_task_commands: [],
         drive_me: driven_workflow_default(),
@@ -517,11 +523,12 @@ pub fn wm_error_message(move e: WFMachinesError) -> str {
 
 /// Their `apply_next_wft_from_history` — apply the next (unapplied) WFT sequence to the machines.
 ///
-/// **M4a scope.** The WFT-completed flag peek, the replaying transition, the ordering check and the
-/// per-event `handle_event` dispatch are here. The deferred lookahead (patch / local-activity
-/// markers in `peek_next_wft_sequence`), the protocol-message / update-admitted handling, the
-/// `update_only_task` computation, the local-activity `encountered_non_replay_wft` pass and the
-/// replay-latency metric are their lines 960–1070 and arrive with M4b/M4c.
+/// The WFT-completed flag peek, the replaying transition, the ordering check, the per-event
+/// `handle_event` dispatch and the marker lookahead (patch + local-activity markers in
+/// `peek_next_wft_sequence`, their `DelayedAction` loop) are here — the LA leg arrived with
+/// M5b-2a-2. Still deferred (their lines 1036–1070): the protocol-message / update-admitted
+/// handling, the `update_only_task` computation, the local-activity `encountered_non_replay_wft`
+/// pass and the replay-latency metric.
 pub fn wm_apply_next_wft_from_history(
     mut wfm: WorkflowMachines,
 ) -> std.Result<u64, WFMachinesError> {
@@ -632,13 +639,16 @@ pub fn wm_apply_next_wft_from_history(
         i += 1
     }
 
-    // Scan through to the next WFT, searching for any patch markers, so that we can pre-resolve
-    // them (their lookahead). This is necessary because the machines need the markers already
-    // resolved in the same activations they would have been resolved in during initial execution.
-    // Their `DelayedAction` also queues local-activity markers and protocol messages here — the
-    // local-activity leg arrives with M5b-2a-2.
+    // Scan through to the next WFT, searching for any patch / local-activity markers, so that we
+    // can pre-resolve them (their lookahead). This is necessary because the machines need the
+    // markers already resolved in the same activations they would have been resolved in during
+    // initial execution. Their `DelayedAction` also queues protocol messages here — that leg is
+    // deferred with the update machinery.
     let lookahead: std.Vec<temporal.api.history.v1.HistoryEvent> =
         HistoryUpdate.peek_next_wft_sequence(wfm.last_history_from_server, last_handled_wft_started_id)
+    // Their `DelayedAction::LocalActivityMarker` — collect the peeked LA marker events first
+    // (their deferred mutation of `self`), then queue + apply them after the scan.
+    let peeked_la_events: std.Vec<temporal.api.history.v1.HistoryEvent> = []
     let li: u64 = 0
     while li < lookahead.len() {
         let e = lookahead[li]
@@ -660,10 +670,48 @@ pub fn wm_apply_next_wft_from_history(
                     ),
                 )
             },
-            .None => (),
+            .None => {
+                if is_local_activity_marker(lookahead[li]) {
+                    match into_local_activity_marker_details(lookahead[li].clone()) {
+                        .Some(_) => peeked_la_events.push(lookahead[li].clone()),
+                        .None => return .Err(fatal("Local activity marker was unparsable")),
+                    }
+                }
+            },
         }
         li += 1
     }
+    // Their delayed-action application: a peeked marker is queued when its LA machine will accept
+    // it (or does not exist yet — a later command may create it), then peeked resolutions are
+    // applied to the machines.
+    let di: u64 = 0
+    while di < peeked_la_events.len() {
+        let dat: CompleteLocalActivityData = match into_local_activity_marker_details(
+            peeked_la_events[di].clone(),
+        ) {
+            .Some(d) => d,
+            .None => {
+                di += 1u64
+                continue
+            },
+        }
+        let seq: u32 = dat.marker_dat.seq
+        let should_queue: bool = match wm_get_machine_key(wfm, .LocalActivity { seq: seq }) {
+            .Ok(mkey) => match wm_machine(wfm, mkey) {
+                .Ok(.LocalActivity { machine: lam }) => la_will_accept_resolve_marker(lam),
+                .Ok(_) => false,
+                .Err(_) => false,
+            },
+            .Err(_) => true,
+        }
+        if should_queue {
+            lad_insert_peeked_marker(mut wfm.local_activity_data, dat)
+            wm_apply_local_activity_peeked_resolutions(mut wfm, false)?
+        }
+        di += 1u64
+    }
+    // Their `release_held_local_activity_resolutions_if_idle` after the delayed actions.
+    wm_release_held_local_activity_resolutions_if_idle(mut wfm)?
     .Ok(num_events_to_process)
 }
 
@@ -850,13 +898,44 @@ pub fn patch_marker_handling(
 /// *front* command's machine before the pop (`SkipCommand` drops the stale command and retries,
 /// `SkipEvent` returns so the caller skips the following upsert event too).
 ///
-/// **M5b-2a-1 scope.** The local-activity marker special handling (their
-/// `is_local_activity_marker` prologue) arrives with the local-activity machines.
+/// The local-activity marker prologue (their `is_local_activity_marker` special handling) is here —
+/// it arrived with the local-activity machines (M5b-2a-2).
 pub fn wm_handle_command_event(
     mut wfm: WorkflowMachines,
     event_dat: HistEventData,
     next_event: std.Option<temporal.api.history.v1.HistoryEvent>,
 ) -> std.Result<EventHandlingOutcome, WFMachinesError> {
+    // Their `handle_command_event`'s local-activity-marker prologue: an LA marker is applied to
+    // its LA machine directly — the LA command is never queued (the record-marker command only
+    // exists once the LA has a result), so the normal command-pop below would find none. When the
+    // machine is waiting for the lookahead's marker event, feed it the marker and stop; otherwise
+    // (the marker was already notified) fall through to the normal matching.
+    if is_local_activity_marker(event_dat.event) {
+        let deets = match event_local_activity_marker_data(event_dat.event) {
+            .Some(d) => d,
+            .None => return .Err(fatal("Local activity marker was unparsable")),
+        }
+        let la_seq = deets.seq
+        let mkey = match wm_get_machine_key(wfm, .LocalActivity { seq: la_seq }) {
+            .Ok(k) => k,
+            .Err(e) => return .Err(e),
+        }
+        match wm_machine(wfm, mkey) {
+            .Ok(.LocalActivity { machine: lam }) => {
+                let special = match la_marker_should_get_special_handling(lam) {
+                    .Ok(b) => b,
+                    .Err(e) => return .Err(e),
+                }
+                if special {
+                    wm_submachine_handle_event(mut wfm, mkey, event_dat)?
+                    return .Ok(.Normal)
+                }
+            },
+            .Ok(_) =>
+                return .Err(fatal("Encountered local activity marker but the associated machine was of the wrong type")),
+            .Err(e) => return .Err(e),
+        }
+    }
     let event_id = event_dat.event.event_id
     let fed = false
     while !fed {
@@ -1051,8 +1130,345 @@ pub fn wm_process_machine_responses(
                     .None => (),
                 }
             },
+            .QueueLocalActivity { act } => {
+                // Their `self.local_activity_data.enqueue(act)`. `act` is a view of the response
+                // being processed, and the manager outlives this loop — clone it (as the
+                // `PushWFJob` arm clones its job).
+                lad_enqueue(mut wfm.local_activity_data, act.clone())
+            },
+            .AbandonLocalActivity { seq } => {
+                // Their `self.local_activity_data.done_executing(seq)`.
+                lad_done_executing(mut wfm.local_activity_data, seq)
+            },
+            .RequestCancelLocalActivity { seq } => {
+                // Their `RequestCancelLocalActivity` arm. A resolution recorded for a later
+                // activation must wait for it, even when lang cancels during an earlier one.
+                let held: bool = lad_has_held_preresolution(
+                    wfm.local_activity_data,
+                    seq,
+                    ao_current_index(wfm.activation_order),
+                )
+                if !held {
+                    // We might already know the status from a pre-resolution. Apply it if so —
+                    // otherwise a replay may need extra activations that execution didn't.
+                    match lad_take_preresolution(mut wfm.local_activity_data, seq) {
+                        .Some(dat) => {
+                            let machine = wm_machine(wfm, smk)?
+                            let responses: std.Vec<MachineResponse> = match machine {
+                                .LocalActivity { machine: lam } => {
+                                    let r = la_try_resolve_with_dat(mut lam, dat, true)?
+                                    let _ = wfm.all_machines.insert(smk, .LocalActivity { machine: lam })
+                                    r
+                                },
+                                _ => {
+                                    return .Err(nondeterminism("A non local-activity machine returned a request cancel LA response"))
+                                },
+                            }
+                            wm_process_machine_responses(mut wfm, smk, responses)?
+                        },
+                        .None => {
+                            // If it's still in the request queue, rip it out and resolve the
+                            // machine with an empty cancel.
+                            match lad_remove_from_queue(mut wfm.local_activity_data, seq) {
+                                .Some(removed_act) => {
+                                    let slot: LocalActivityResultSlot = wm_next_local_result_slot(wfm)
+                                    let machine = wm_machine(wfm, smk)?
+                                    let responses: std.Vec<MachineResponse> = match machine {
+                                        .LocalActivity { machine: lam } => {
+                                            let r = la_try_resolve(
+                                                mut lam,
+                                                la_empty_cancel(),
+                                                std.time.nanos(0u64),
+                                                removed_act.attempt,
+                                                .None,
+                                                removed_act.original_schedule_time.clone(),
+                                                slot,
+                                            )?
+                                            let _ = wfm.all_machines.insert(smk, .LocalActivity { machine: lam })
+                                            r
+                                        },
+                                        _ => {
+                                            return .Err(nondeterminism("A non local-activity machine returned a request cancel LA response"))
+                                        },
+                                    }
+                                    wm_process_machine_responses(mut wfm, smk, responses)?
+                                },
+                                .None => {
+                                    // Finally, if we know about the LA at all, it's currently
+                                    // running, so queue the cancel for the LA manager.
+                                    lad_enqueue_cancel(
+                                        mut wfm.local_activity_data,
+                                        ExecutingLAId { run_id: wfm.run_id.clone(), seq_num: seq },
+                                    )
+                                },
+                            }
+                        },
+                    }
+                }
+            },
         }
         i += 1
+    }
+    .Ok(())
+}
+
+// ---------------------------------------------------------------------------------------------
+// Local activities: the orchestrator side (their `WorkflowMachines`' LA methods)
+// ---------------------------------------------------------------------------------------------
+
+/// Their `LocalResolution` — a resolution the worker hands back to a run's machines. Single-variant
+/// here (their enum has only `LocalActivity`).
+pub enum LocalResolution {
+    LocalActivity(LocalActivityResolution),
+}
+
+/// Their `OutgoingJob::is_local_result` — a `ResolveActivity` job for a local activity.
+pub fn la_job_is_local_result(variant: view coresdk.workflow_activation.WorkflowActivationJob_Variant) -> bool {
+    match variant {
+        .ResolveActivity(r) => r.is_local,
+        _ => false,
+    }
+}
+
+/// Their `next_result_position` — the number of local-activity resolutions already queued for the
+/// next activation; a live result's position among them.
+pub fn wm_next_result_position(wfm: view WorkflowMachines) -> u32 {
+    let jobs = wfm.drive_me.outgoing_wf_activation_jobs
+    let i: u64 = 0
+    let count: u32 = 0u32
+    while i < jobs.len() {
+        if la_job_is_local_result(jobs[i].variant) {
+            count += 1u32
+        }
+        i += 1u64
+    }
+    count
+}
+
+/// Their `next_local_result_slot` — the activation index + position of a local-activity resolution.
+pub fn wm_next_local_result_slot(wfm: view WorkflowMachines) -> LocalActivityResultSlot {
+    LocalActivityResultSlot {
+        activation_index: ao_current_index(wfm.activation_order),
+        sub_index: wm_next_result_position(wfm),
+    }
+}
+
+/// Their `WorkflowMachines::local_resolution` — apply a local resolution to the run's machines.
+/// Returns whether the resolution did anything (a cancel-resolve of an abandoned activity is
+/// uninteresting).
+pub fn wm_local_resolution(
+    mut wfm: WorkflowMachines,
+    move resolution: LocalResolution,
+) -> std.Result<bool, WFMachinesError> {
+    let result_important: bool = true
+    match move resolution {
+        .LocalActivity(lar) => {
+            let seq: u32 = lar.seq
+            let result: LocalActivityExecutionResult = lar.result
+            let runtime: std.time.Duration = lar.runtime
+            let attempt: u32 = lar.attempt
+            let backoff: std.Option<google.protobuf.Duration> = lar.backoff
+            let original_schedule_time: std.Option<google.protobuf.Timestamp> = lar.original_schedule_time
+            let mk: i64 = wm_get_machine_key(wfm, .LocalActivity { seq: seq })?
+            let slot: LocalActivityResultSlot = wm_next_local_result_slot(wfm)
+            let machine = wm_machine(wfm, mk)?
+            let responses: std.Vec<MachineResponse> = match machine {
+                .LocalActivity { machine: lam } => {
+                    let r = la_try_resolve(
+                        mut lam,
+                        result,
+                        runtime,
+                        attempt,
+                        backoff,
+                        original_schedule_time,
+                        slot,
+                    )?
+                    let _ = wfm.all_machines.insert(mk, .LocalActivity { machine: lam })
+                    r
+                },
+                _ => {
+                    return .Err(nondeterminism("Command matching activity with seq num ${seq} existed but was not a local activity!"))
+                },
+            }
+            if responses.len() == 0u64 {
+                result_important = false
+            }
+            wm_process_machine_responses(mut wfm, mk, responses)?
+            lad_done_executing(mut wfm.local_activity_data, seq)
+        },
+    }
+    .Ok(result_important)
+}
+
+/// Their `WorkflowMachines::drain_queued_local_activities` — remove and return all queued local
+/// activities; once called they need dispatching.
+pub fn wm_drain_queued_local_activities(mut wfm: WorkflowMachines) -> std.Vec<LocalActRequest>
+    needs { std.sys.Clock }
+{
+    lad_take_all_reqs(
+        mut wfm.local_activity_data,
+        wfm.workflow_type.clone(),
+        wfm.workflow_id.clone(),
+        wfm.run_id.clone(),
+    )
+}
+
+/// Their `WorkflowMachines::outstanding_local_activity_count`.
+pub fn wm_outstanding_local_activity_count(wfm: view WorkflowMachines) -> u64 {
+    lad_outstanding_la_count(wfm.local_activity_data)
+}
+
+/// Their `ManagedRun::stamp_dispatching_task` — name each queued `New` request with the
+/// `WorkflowTaskAttempt` of the workflow task that dispatched it. The WFT info (started id /
+/// attempt / started time / previous started id) comes from the dispatching task; the failed ids +
+/// the previous attempt / time come from the run's machines.
+pub fn wm_stamp_dispatching_task(
+    wfm: view WorkflowMachines,
+    requests: std.Vec<LocalActRequest>,
+    started_event_id: i64,
+    attempt: u32,
+    move started_time: std.Option<google.protobuf.Timestamp>,
+    previous_started_event_id: i64,
+) -> std.Vec<LocalActRequest> {
+    // Their `completed_wft().filter(|c| c.started_event_id == previous_started_event_id)`.
+    let completed: std.Option<WftAttempt> = match wfm.completed_wft {
+        .Some(c) => {
+            if c.started_event_id == previous_started_event_id {
+                .Some(c.clone())
+            } else {
+                .None
+            }
+        },
+        .None => .None,
+    }
+    // Their `failed_wft_started_ids()` — a BTreeSet's sorted ids.
+    let items = wfm.failed_wft_started_ids.items_view()
+    let failed_tasks: std.Vec<i64> = []
+    let fi: u64 = 0
+    while fi < items.len() {
+        failed_tasks.push(items[fi])
+        fi += 1u64
+    }
+    failed_tasks.sort()
+    let previous_attempt: u32 = match completed {
+        .Some(c) => c.attempt.to_u32(),
+        .None => 0u32,
+    }
+    let previous_started_time: std.Option<google.protobuf.Timestamp> = match completed {
+        .Some(c) => c.started_time.clone(),
+        .None => .None,
+    }
+    let task = coresdk.activity_task.WorkflowTaskAttempt {
+        started_event_id: started_event_id,
+        attempt: attempt,
+        started_time: started_time,
+        previous_started_event_id: previous_started_event_id,
+        failed_tasks: failed_tasks,
+        previous_attempt: previous_attempt,
+        previous_started_time: previous_started_time,
+    }
+    let out: std.Vec<LocalActRequest> = []
+    let ri: u64 = 0
+    while ri < requests.len() {
+        let item: LocalActRequest = requests[ri].clone()
+        match move item {
+            .New(new_la) => {
+                let stamped = NewLocalAct {
+                    schedule_cmd: new_la.schedule_cmd,
+                    workflow_type: new_la.workflow_type,
+                    workflow_exec_info: new_la.workflow_exec_info,
+                    schedule_time: new_la.schedule_time,
+                    schedule_mono_ns: new_la.schedule_mono_ns,
+                    workflow_task: .Some(task.clone()),
+                }
+                out.push(.New(stamped))
+            },
+            .Cancel(c) => out.push(.Cancel(c)),
+            .CancelAllInRun(r) => out.push(.CancelAllInRun(r)),
+            .InvalidateRun(r) => out.push(.InvalidateRun(r)),
+            .StartHeartbeatTimeout(r) => out.push(.StartHeartbeatTimeout(r)),
+            .IndicateWorkflowTaskCompleted(r) => out.push(.IndicateWorkflowTaskCompleted(r)),
+        }
+        ri += 1u64
+    }
+    out
+}
+
+/// Their `WorkflowMachines::apply_local_activity_peeked_resolutions` — apply peeked LA resolutions
+/// until the next marker belongs to an activity the workflow has not scheduled yet, or (unless
+/// `include_held`) was recorded for a later activation in this WFT.
+pub fn wm_apply_local_activity_peeked_resolutions(
+    mut wfm: WorkflowMachines,
+    include_held: bool,
+) -> std.Result<(), WFMachinesError> {
+    let activation: u64 = ao_current_index(wfm.activation_order)
+    let go: bool = true
+    while go {
+        go = false
+        match lad_next_resolution(wfm.local_activity_data) {
+            .Some(marker) => {
+                let held: bool = match marker.activation_index {
+                    .Some(idx) => idx > activation,
+                    .None => false,
+                }
+                if held && !include_held {
+                    return .Ok(())
+                }
+                let seq: u32 = marker.seq
+                match wm_get_machine_key(wfm, .LocalActivity { seq: seq }) {
+                    .Err(_) => return .Ok(()),
+                    .Ok(mkey) => {
+                        match lad_take_preresolution(mut wfm.local_activity_data, seq) {
+                            .Some(dat) => {
+                                let machine = wm_machine(wfm, mkey)?
+                                let responses: std.Vec<MachineResponse> = match machine {
+                                    .LocalActivity { machine: lam } => {
+                                        let r = la_try_resolve_with_dat(mut lam, dat, true)?
+                                        let _ = wfm.all_machines.insert(mkey, .LocalActivity { machine: lam })
+                                        r
+                                    },
+                                    _ => {
+                                        return .Err(nondeterminism("Peeked local activity marker but the associated machine was of the wrong type"))
+                                    },
+                                }
+                                wm_process_machine_responses(mut wfm, mkey, responses)?
+                                go = true
+                            },
+                            .None => return .Ok(()),
+                        }
+                    },
+                }
+            },
+            .None => return .Ok(()),
+        }
+    }
+    .Ok(())
+}
+
+/// Their `WorkflowMachines::release_held_local_activity_resolutions_if_idle` — held LA resolutions
+/// can have a recorded activation index beyond the current one; if replay has no other jobs, release
+/// the next recorded resolutions so the task can make progress.
+pub fn wm_release_held_local_activity_resolutions_if_idle(
+    mut wfm: WorkflowMachines,
+) -> std.Result<(), WFMachinesError> {
+    if !wm_activation_needed(wfm) {
+        if wfm.last_history_from_server.chunking_disabled {
+            match lad_next_resolution(wfm.local_activity_data) {
+                .Some(next) => {
+                    let key_ok: bool = match wm_get_machine_key(wfm, .LocalActivity { seq: next.seq }) {
+                        .Ok(_) => true,
+                        .Err(_) => false,
+                    }
+                    if key_ok {
+                        ao_advance_to_next_result(mut wfm.activation_order, next.activation_index)
+                        wm_apply_local_activity_peeked_resolutions(mut wfm, false)?
+                    }
+                },
+                .None => (),
+            }
+        } else {
+            wm_apply_local_activity_peeked_resolutions(mut wfm, true)?
+        }
     }
     .Ok(())
 }
@@ -1227,6 +1643,30 @@ pub fn wm_cancel_child_workflow(
     wm_process_machine_responses(mut wfm, mkey, responses)
 }
 
+/// Their `cancel_machine!` macro for the local activity — `LocalActivityMachine::cancel(slot)` on
+/// the machine the command id maps to, then `process_machine_responses` with its responses (same
+/// shape as `wm_cancel_timer`). Their macro passes *no* annotations; the "slot" is the run's next
+/// local result slot, which a no-wait cancel resolution is delivered under. M5b-2a-2.
+pub fn wm_cancel_local_activity(
+    mut wfm: WorkflowMachines,
+    seq: u32,
+    move slot: LocalActivityResultSlot,
+) -> std.Result<(), WFMachinesError> {
+    let mkey = wm_get_machine_key(wfm, .LocalActivity { seq: seq })?
+    let machine = wm_machine(wfm, mkey)?
+    let lam = match machine {
+        .LocalActivity { machine: l } => l,
+        _ => {
+            return .Err(nondeterminism(
+                "Machine was not a LocalActivityMachine when it should have been during cancellation",
+            ))
+        },
+    }
+    let responses = la_machine_cancel(mut lam, slot)?
+    let _ = wfm.all_machines.insert(mkey, .LocalActivity { machine: lam })
+    wm_process_machine_responses(mut wfm, mkey, responses)
+}
+
 /// Their `determine_use_compatible_flag` — whether a command should set the flag for attempting
 /// to stick within the compatible version set. `Compatible` always, `Default` never, and
 /// `Unspecified` (plus unknown wire values — their enum has no such variant) when the target TQ
@@ -1245,15 +1685,18 @@ pub fn wf_determine_use_compatible_flag(
 
 /// Their `handle_driven_results` — apply lang's workflow commands to the machines.
 ///
-/// **M5b-1 scope.** The timer (AddTimer/CancelTimer), activity (AddActivity/
+/// **M5b-2a-2 scope.** The timer (AddTimer/CancelTimer), activity (AddActivity/
 /// RequestCancelActivity), signal-external (SignalExternalWorkflow/CancelSignalWorkflow),
-/// cancel-external (RequestCancelExternalWorkflow) and complete/fail terminal commands map to
-/// machines that exist. Local activities, child workflows, patches, updates and Nexus are their
-/// lines 1588–1800 and return a nondeterminism error until their machines land.
+/// cancel-external (RequestCancelExternalWorkflow), child workflow, patch-marker, upsert-search
+/// and local-activity (AddLocalActivity/RequestCancelLocalActivity) commands map to machines that
+/// exist. Updates, ContinueAsNew, CancelWorkflow, queries and Nexus are their lines 1588–1800 and
+/// return a nondeterminism error until their machines land. The local-activity arm creates its
+/// machine via `la_new_local_activity`, which reads the wall clock for the original schedule
+/// time — hence the `std.sys.Clock` need (their `SystemTime::now()`).
 pub fn wm_handle_driven_results(
     mut wfm: WorkflowMachines,
     results: std.Vec<WFCommand>,
-) -> std.Result<(), WFMachinesError> {
+) -> std.Result<(), WFMachinesError> needs { std.sys.Clock } {
     let i: u64 = 0
     while i < results.len() {
         let cmd = results[i]
@@ -1495,8 +1938,58 @@ pub fn wm_handle_driven_results(
                     .NeverResolves,
                 )
             },
+            .ScheduleLocalActivity(attrs) => {
+                // Their `WFCommandVariant::AddLocalActivity(attrs)`: validate the lang command
+                // into a `ValidScheduleLA`, give the first schedule its origin, then create the
+                // machine and insert it into the arena *directly* (their `all_machines.insert` —
+                // NOT `add_cmd_to_wf_task`: an LA resolves in-process, and its record-marker
+                // command only exists once it has a result). M5b-2a-2.
+                let seq = attrs.seq
+                let annotations = cmd.annotations.clone()
+                let la_attrs = match valid_schedule_la_from_proto(
+                    attrs.clone(),
+                    annotations.metadata.clone(),
+                    annotations.event_group_markers.clone(),
+                ) {
+                    .Ok(v) => v,
+                    .Err(e) => {
+                        return .Err(fatal("Invalid schedule local activity request (seq ${seq}): ${e}"))
+                    },
+                }
+                // Their comment: "The first schedule gives a Local Activity its origin, also on
+                // replay. A retry after a backoff timer has the origin that lang passed on."
+                if la_attrs.local_activity_origin.is_none() && la_attrs.original_schedule_time.is_none() {
+                    la_attrs.local_activity_origin = .Some(coresdk.common.LocalActivityOrigin {
+                        seq: seq,
+                        activity_id: la_attrs.activity_id.clone(),
+                    })
+                }
+                // Their comment: "Replay Workers replay Local Activities even in a trailing
+                // Workflow Task that never completed." Their `replaying ||
+                // worker_config.replay_only` — `replay_only` is a deferred WorkerConfig field
+                // (see CLONE-MAP), so only `replaying` feeds the machine here.
+                let (lam, mach_resp) = la_new_local_activity(
+                    la_attrs,
+                    wfm.replaying,
+                    wfm.current_wf_time.clone(),
+                    wfm.observed_internal_flags.clone(),
+                )
+                let mkey = wfm.next_machine_id
+                wfm.next_machine_id += 1i64
+                let _ = wfm.all_machines.insert(mkey, .LocalActivity { machine: lam })
+                let _ = wfm.id_to_machine.insert(.LocalActivity { seq: seq }, mkey)
+                wm_process_machine_responses(mut wfm, mkey, mach_resp)?
+            },
+            .RequestCancelLocalActivity(attrs) => {
+                // Their `WFCommandVariant::RequestCancelLocalActivity(attrs)`: `cancel_machine!(
+                // self, CommandID::LocalActivity(attrs.seq), LocalActivityMachine, cancel,
+                // slot)` — the "slot" is the run's next local result slot (a no-wait cancel
+                // resolution is delivered under it). M5b-2a-2.
+                let slot = wm_next_local_result_slot(wfm)
+                wm_cancel_local_activity(mut wfm, attrs.seq, slot)?
+            },
             _ => {
-                return .Err(nondeterminism("Workflow command not yet supported by the M5b-2a-1 machines"))
+                return .Err(nondeterminism("Workflow command not yet supported by the M5b-2a-2 machines"))
             },
         }
         i += 1
@@ -1546,13 +2039,18 @@ pub fn wm_prepare_commands(
 
 /// Their `iterate_machines` — apply lang's activation results, then prepare the server commands.
 ///
-/// **M4a scope.** The local-activity peeked resolutions, `update_only_task` and the e2e-latency
-/// metric are deferred.
+/// **M5b-2a-2 scope.** The local-activity command arms create their machines (which need the wall
+/// clock); `update_only_task` and the e2e-latency metric are deferred. Their local-activity leg —
+/// applying peeked (lookahead) resolutions after the commands and releasing held ones — is here.
 pub fn wm_iterate_machines(
     mut wfm: WorkflowMachines,
     results: std.Vec<WFCommand>,
-) -> std.Result<(), WFMachinesError> {
+) -> std.Result<(), WFMachinesError> needs { std.sys.Clock } {
     wm_handle_driven_results(mut wfm, results)?
+    // A lang command may have created an LA machine that a lookahead marker already resolved:
+    // apply those peeked resolutions now, before the commands are prepared.
+    wm_apply_local_activity_peeked_resolutions(mut wfm, false)?
+    wm_release_held_local_activity_resolutions_if_idle(mut wfm)?
     wm_prepare_commands(mut wfm)
 }
 

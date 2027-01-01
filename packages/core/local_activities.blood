@@ -1,0 +1,1407 @@
+namespace temporalio.core
+
+// The local-activity manager: the worker-side dispatcher for activities that run **in process**.
+//
+// Ported from temporalio/sdk-rust
+// `crates/sdk-core/src/worker/activities/local_activities.rs` @ 5aee6c9 — the request/result
+// types, `LAMData` (their `la_info` + `outstanding_activity_tasks` + token allocation),
+// `enqueue` / `next_pending` / `complete` / `cancel_one_la` / `TimeoutBag`, the shutdown helpers
+// and the `ActivityTask` construction for a dispatched LA. Their 20 manager tests are the parity
+// oracle (ported by name in `local_activities_tests.blood`).
+//
+// Divergences (docs/CLONE-MAP.md, 2026-12-31):
+//
+// * **Lazy tokio mechanics.** Their manager is async: two unbounded channels merged into a biased
+//   stream (`RcvChans`), `JoinHandle` timers for the close timeouts and the local backoff, and a
+//   `Notify` for shutdown. Blood's worker drives this synchronously, so every timer becomes a
+//   **deadline checked by `la_next_pending`** (`LaTimeoutBag.s2c_deadline` / `stc_deadline`,
+//   `LaBackoff.retry_at_mono_ns`), every channel becomes a `std.Vec` queue, and "the stream woke"
+//   becomes "the caller polls again". A due deadline is pushed into the cancels queue, so the
+//   observable order (cancels/timeouts before dispatches) matches their merged stream.
+// * **Permits are a slot gate.** Their `RcvChans` zips each new request with a
+//   `MeteredPermitDealer<LocalActivitySlotKind>` permit; the permit lives in the in-flight entry
+//   and drops when it completes. Here the gate is `outstanding.len() < la_slot_size` (the
+//   `FixedSizeSlotSupplier` their tests use), and a dequeued-but-gated request is held in
+//   `held_request` — the same "wait for the slot" behavior without the dealer metrics.
+// * **`SystemTime` / `Instant` split.** Blood separates wall time (`std.sys.Clock.wall()`, a
+//   `std.time.Timestamp`) from monotonic time (`std.sys.Clock.now()`, u64 ns). `NewLocalAct`
+//   carries both (`schedule_time` for the proto fields, `schedule_mono_ns` for `elapsed()`);
+//   runtimes and deadlines are monotonic.
+// * **`dbg_panic!` is `dbg`** (the repo's standing divergence).
+// * **`LocalActivityNotification::HeartbeatTimeout` is deferred** with the WFT-timeout heartbeat;
+//   the `StartHeartbeatTimeout` request variant is accepted and ignored.
+// * **The manager lives in `WorkflowsState.la`** (one per worker, like their worker-level
+//   `local_act_mgr`), so every operation is a plain function over `LaManagerState`; the `Workflows`
+//   service exposes them to the worker and the orchestrator.
+
+// ---------------------------------------------------------------------------------------------
+// Result delivery slot (their `activation_order::LocalResultSlot`)
+// ---------------------------------------------------------------------------------------------
+
+/// Where a live resolution is delivered: the activation index, and the position among that
+/// activation's local-activity resolutions.
+pub struct LocalActivityResultSlot {
+    pub activation_index: u64,
+    pub sub_index: u32,
+}
+
+// ---------------------------------------------------------------------------------------------
+// The request/result types
+// ---------------------------------------------------------------------------------------------
+
+/// Their `CancelDelivery`.
+pub enum CancelDelivery {
+    NotRequested,
+    Queued,
+    Delivered,
+}
+
+/// Their `ExecutingLAId` — a map key, so it derives the map traits.
+@derive(std.Eq, std.Hash)
+pub struct ExecutingLAId {
+    pub run_id: str,
+    pub seq_num: u32,
+}
+
+/// Their `NewLocalAct` — one workflow's request to execute a local activity.
+pub struct NewLocalAct {
+    pub schedule_cmd: ValidScheduleLA,
+    pub workflow_type: str,
+    pub workflow_exec_info: temporal.api.common.v1.WorkflowExecution,
+    /// Their `schedule_time: SystemTime` — the wall time (proto fields of a dispatched task).
+    pub schedule_time: std.time.Timestamp,
+    /// The monotonic instant captured with it (their `Instant` side of `SystemTime::now()`), for
+    /// the schedule-to-start elapsed check.
+    pub schedule_mono_ns: u64,
+    /// The workflow task in which the run dispatched this request. Retries reuse it.
+    pub workflow_task: std.Option<coresdk.activity_task.WorkflowTaskAttempt>,
+}
+
+/// Their `LocalActivityResolution`.
+pub struct LocalActivityResolution {
+    pub seq: u32,
+    pub result: LocalActivityExecutionResult,
+    pub runtime: std.time.Duration,
+    pub attempt: u32,
+    pub backoff: std.Option<google.protobuf.Duration>,
+    /// Their `Option<SystemTime>` — a proto timestamp here (the step-3 standing divergence).
+    pub original_schedule_time: std.Option<google.protobuf.Timestamp>,
+}
+
+/// Their `LocalActRequest`. `StartHeartbeatTimeout` carries only the run id (their
+/// `HeartbeatTimeoutMsg { run_id, span }`; the span and the abort registration are deferred).
+pub enum LocalActRequest {
+    New(NewLocalAct),
+    Cancel(ExecutingLAId),
+    /// Cancel every local activity of a run that is terminating or being evicted. Unlike `Cancel`,
+    /// this never yields an immediate resolution: the run cannot use one, and applying it would
+    /// activate lang with a cancellation the eviction or completion itself caused.
+    CancelAllInRun(str),
+    InvalidateRun(str),
+    StartHeartbeatTimeout(str),
+    /// Tell the LA manager that a workflow task was responded to (completed or failed) for a
+    /// certain run id.
+    IndicateWorkflowTaskCompleted(str),
+}
+
+/// Their `LACompleteAction`.
+pub enum LACompleteAction {
+    /// Caller should report the status to the workflow machines — which may resolve the activity
+    /// or might result in scheduling a backoff timer.
+    Report {
+        run_id: str,
+        resolution: LocalActivityResolution,
+        /// May be set if a task also needs to be dispatched to lang. EX: Cancelling a timed-out
+        /// activity.
+        task: std.Option<coresdk.activity_task.ActivityTask>,
+    },
+    /// The activity will be re-enqueued for another attempt (and so status should not be reported
+    /// to the workflow).
+    WillBeRetried(std.Option<coresdk.activity_task.ActivityTask>),
+    /// The activity was unknown.
+    Untracked,
+}
+
+/// Their `NextPendingLAAction`.
+pub enum NextPendingLAAction {
+    /// Send the activity task to lang.
+    Dispatch(coresdk.activity_task.ActivityTask),
+    /// The worker must re-feed this completion back through the machines. Includes timeouts.
+    Autocomplete(LACompleteAction),
+}
+
+/// Their `LocalActivityNotification` — messages the manager pushes into the workflow stream.
+pub enum LocalActivityNotification {
+    /// Deferred with the WFT-timeout heartbeat.
+    HeartbeatTimeout(str),
+    /// A queued local activity cancel was handed to lang. Recheck whether the run can evict.
+    CancelProcessed(str),
+}
+
+// ---------------------------------------------------------------------------------------------
+// The internal request enums (their `NewOrRetry` / `CancelOrTimeout`)
+// ---------------------------------------------------------------------------------------------
+
+pub enum NewOrRetry {
+    New {
+        act: NewLocalAct,
+        task_token: temporalio.common.TaskToken,
+    },
+    Retry {
+        in_flight: NewLocalAct,
+        attempt: u32,
+        task_token: temporalio.common.TaskToken,
+    },
+}
+
+pub enum CancelOrTimeout {
+    Cancel(coresdk.activity_task.ActivityTask),
+    Timeout {
+        run_id: str,
+        resolution: LocalActivityResolution,
+    },
+}
+
+// ---------------------------------------------------------------------------------------------
+// The lazy timer state (their `TimeoutBag` + the backoff `JoinHandle`)
+// ---------------------------------------------------------------------------------------------
+
+/// Their `TimeoutBag` — lazily: deadlines instead of `JoinHandle`s. `run_id` / `seq` / `attempt` /
+/// `original_schedule_time` are the `CancelOrTimeout::Timeout` resolution's fixed parts (their
+/// `timeout_dat` built once in `TimeoutBag::new`); the stc timer overwrites the result and runtime
+/// when it fires (their mutation of `dat`).
+pub struct LaTimeoutBag {
+    pub run_id: str,
+    pub seq: u32,
+    pub attempt: u32,
+    pub original_schedule_time: std.Option<google.protobuf.Timestamp>,
+    /// The schedule-to-close deadline (monotonic ns), `.None` when no s2c timeout is set.
+    pub s2c_deadline: std.Option<u64>,
+    pub s2c_fired: bool,
+    /// The start-to-close duration, armed by `la_bag_mark_started`.
+    pub stc_dur: std.Option<std.time.Duration>,
+    pub started_mono_ns: std.Option<u64>,
+    pub stc_deadline: std.Option<u64>,
+    pub stc_fired: bool,
+}
+
+/// Their local-backoff `JoinHandle` — lazily: when `retry_at_mono_ns` passes, `la_scan_deadlines`
+/// pushes the `Retry` into the act queue; `retry_sent` keeps it one-shot. The entry itself stays
+/// (like their finished-but-not-taken `JoinHandle`) until the dispatch clears it, so
+/// `num_in_backoff` counts it until then.
+pub struct LaBackoff {
+    pub retry_at_mono_ns: u64,
+    pub retry_sent: bool,
+    pub in_flight: NewLocalAct,
+    pub attempt: u32,
+    pub task_token: temporalio.common.TaskToken,
+}
+
+/// Their `LocalActivityInfo`.
+pub struct LocalActivityInfo {
+    pub task_token: temporalio.common.TaskToken,
+    /// Prevents shutdown from dropping work already requested by a workflow while allowing retry
+    /// backoffs to be abandoned after workflows stop.
+    pub queued_for_dispatch: bool,
+    pub backing_off: std.Option<LaBackoff>,
+    pub timeout_bag: std.Option<LaTimeoutBag>,
+    /// True once the first workflow task this LA started in has elapsed.
+    pub first_wft_has_ended: bool,
+    /// Attempts at executing this LA during the current WFT.
+    pub attempts_in_wft: u64,
+}
+
+/// Their `LocalInFlightActInfo` — the `_permit` is the slot gate itself (the entry's presence).
+pub struct LocalInFlightActInfo {
+    pub la_info: NewLocalAct,
+    /// Their `dispatch_time: Instant`.
+    pub dispatch_time_mono_ns: u64,
+    pub attempt: u32,
+    pub cancel: CancelDelivery,
+}
+
+/// Their `LocalInFlightActInfo::has_undelivered_cancel`.
+pub fn la_info_has_undelivered_cancel(info: view LocalInFlightActInfo, run_id: str) -> bool {
+    info.la_info.workflow_exec_info.run_id == run_id && info.cancel is .Queued
+}
+
+// ---------------------------------------------------------------------------------------------
+// The manager state (their `LocalActivityManager`'s fields, minus the tokio plumbing)
+// ---------------------------------------------------------------------------------------------
+
+/// One worker's local-activity manager. Their `dat: Mutex<LAMData>` plus the two request channels
+/// (as queues), the notification channel (as a queue) and the shutdown flags.
+pub struct LaManagerState {
+    /// Just so we can provide activity tasks the same namespace as the worker.
+    pub r#namespace: str = "",
+    /// The `FixedSizeSlotSupplier<LocalActivitySlotKind>` size — the dispatch gate.
+    pub la_slot_size: u64 = 0u64,
+    /// Maps local activity identifiers to information about them.
+    pub la_info: std.Map<ExecutingLAId, LocalActivityInfo> =
+        std.Map.new<ExecutingLAId, LocalActivityInfo>(),
+    /// Activities that have been issued to lang but not yet completed, by task token.
+    pub outstanding: std.Map<temporalio.common.TaskToken, LocalInFlightActInfo> =
+        std.Map.new<temporalio.common.TaskToken, LocalInFlightActInfo>(),
+    pub next_tt_num: u64 = 0u64,
+    /// Their `act_req_tx/rx` (new + retry requests).
+    pub act_reqs: std.Vec<NewOrRetry> = [],
+    /// Their `cancels_req_tx/rx` — cancels are taken first and don't take a slot.
+    pub cancel_reqs: std.Vec<CancelOrTimeout> = [],
+    /// Their `workflow_notify_tx` — drained by the workflow stream.
+    pub notifications: std.Vec<LocalActivityNotification> = [],
+    /// A dequeued request waiting for a free slot (their stream's permit `acquire_owned`).
+    pub held_request: std.Option<NewOrRetry> = .None,
+    /// Their `workflows_have_shut_down` cancellation token.
+    pub workflows_have_shut_down: bool = false,
+    /// Their `shutdown_complete_tok`.
+    pub shutdown_complete: bool = false,
+}
+
+/// A fresh manager (their `LocalActivityManager::test(max_concurrent)` / `::new(namespace, …)`).
+pub fn la_new_manager_state(move r#namespace: str, la_slot_size: u64) -> LaManagerState {
+    LaManagerState {
+        r#namespace: r#namespace,
+        la_slot_size: la_slot_size,
+        la_info: std.Map.new<ExecutingLAId, LocalActivityInfo>(),
+        outstanding: std.Map.new<temporalio.common.TaskToken, LocalInFlightActInfo>(),
+        next_tt_num: 0u64,
+        act_reqs: [],
+        cancel_reqs: [],
+        notifications: [],
+        held_request: .None,
+        workflows_have_shut_down: false,
+        shutdown_complete: false,
+    }
+}
+
+/// Their `LAMData::gen_next_token` — "a stale queued request can survive eviction, so a task
+/// token must never be reused". Their `checked_add` panic becomes a `dbg` that stops at the last
+/// token (the ported test asserts the stop).
+pub fn la_gen_next_token(mut s: LaManagerState) -> temporalio.common.TaskToken {
+    let next: u64 = if s.next_tt_num == std.u64.MAX {
+        let _ = dbg("blood-core: Local activity task tokens exhausted")
+        s.next_tt_num
+    } else {
+        s.next_tt_num + 1u64
+    }
+    s.next_tt_num = next
+    // Their `next_tt_num.to_le_bytes()`.
+    let bytes: std.Vec<u8> = []
+    let x = next
+    let i = 0u64
+    while i < 8u64 {
+        bytes.push_byte((x & 0xffu64).to_u8())
+        x = x >> 8u64
+        i += 1u64
+    }
+    temporalio.common.TaskToken.new_local_activity_token(bytes.view_of())
+}
+
+/// Take the front of a queue (their channel `recv`, non-blocking).
+priv fn la_take_front<T: ?Discard>(mut q: std.Vec<T>) -> std.Option<T> {
+    let out: std.Option<T> = try {
+        let item: T = std.Vec.remove(mut q, 0u64)?
+        .Some(item)
+    } catch {
+        std.NotFound => .None,
+    }
+    out
+}
+
+/// Their `num_outstanding` (test-only there).
+pub fn la_num_outstanding(s: view LaManagerState) -> u64 {
+    s.outstanding.len()
+}
+
+/// Their `num_in_backoff` (test-only there).
+pub fn la_num_in_backoff(s: view LaManagerState) -> u64 {
+    let n: u64 = 0u64
+    let keys: std.Vec<ExecutingLAId> = []
+    for k in s.la_info.keys_view() { keys.push(k.clone()) }
+    let i: u64 = 0
+    while i < keys.len() {
+        let k = keys[i].clone()
+        match s.la_info.get_view(k) {
+            .Some(lai) => {
+                if lai.backing_off is .Some(_) {
+                    n += 1u64
+                }
+            },
+            .None => (),
+        }
+        i += 1u64
+    }
+    n
+}
+
+/// Their `get_nonfirst_attempt_count`.
+pub fn la_get_nonfirst_attempt_count(s: view LaManagerState, move run_id: str) -> u64 {
+    let total: u64 = 0u64
+    let keys: std.Vec<ExecutingLAId> = []
+    for k in s.la_info.keys_view() { keys.push(k.clone()) }
+    let i: u64 = 0
+    while i < keys.len() {
+        let k = keys[i].clone()
+        match s.la_info.get_view(k) {
+            .Some(lai) => {
+                if k.run_id == run_id && lai.first_wft_has_ended {
+                    total += lai.attempts_in_wft
+                }
+            },
+            .None => (),
+        }
+        i += 1u64
+    }
+    total
+}
+
+/// Their `has_undelivered_cancels`.
+pub fn la_has_undelivered_cancels(s: view LaManagerState, move run_id: str) -> bool {
+    for v in s.outstanding.values_view() {
+        if la_info_has_undelivered_cancel(v, run_id) {
+            return true
+        }
+    }
+    false
+}
+
+/// Their `complete_notify.notify_one()` + the WF-stream side: drain the notification queue.
+pub fn la_drain_notifications(mut s: LaManagerState) -> std.Vec<LocalActivityNotification> {
+    let out: std.Vec<LocalActivityNotification> = s.notifications.clone()
+    s.notifications = []
+    out
+}
+
+/// Their `workflows_have_shutdown`.
+pub fn la_workflows_have_shutdown(mut s: LaManagerState) -> () {
+    s.workflows_have_shut_down = true
+    let _ = la_set_shutdown_complete_if_ready(mut s)
+}
+
+/// Their `set_shutdown_complete_if_ready`.
+pub fn la_set_shutdown_complete_if_ready(mut s: LaManagerState) -> bool {
+    let nothing_pending: bool = s.outstanding.len() == 0u64
+    if nothing_pending {
+        let keys: std.Vec<ExecutingLAId> = []
+        for k in s.la_info.keys_view() { keys.push(k.clone()) }
+        let i: u64 = 0
+        while i < keys.len() {
+            let k = keys[i].clone()
+            match s.la_info.get_view(k) {
+                .Some(lai) => {
+                    if lai.queued_for_dispatch {
+                        nothing_pending = false
+                    }
+                },
+                .None => (),
+            }
+            i += 1u64
+        }
+    }
+    if nothing_pending && s.workflows_have_shut_down {
+        s.shutdown_complete = true
+    }
+    nothing_pending
+}
+
+// ---------------------------------------------------------------------------------------------
+// The cancel task helpers (their `ActivityTask::cancel_from_ids` +
+// `primary_reason_to_cancellation_details`)
+// ---------------------------------------------------------------------------------------------
+
+pub fn la_cancel_details(
+    reason: coresdk.activity_task.ActivityCancelReason,
+) -> coresdk.activity_task.ActivityCancellationDetails {
+    coresdk.activity_task.ActivityCancellationDetails {
+        is_not_found: reason is .NotFound,
+        is_cancelled: reason is .Cancelled,
+        is_paused: reason is .Paused,
+        is_timed_out: reason is .TimedOut,
+        is_worker_shutdown: reason is .WorkerShutdown,
+        is_reset: reason is .Reset,
+    }
+}
+
+pub fn la_cancel_task(
+    move tt: temporalio.common.TaskToken,
+    reason: coresdk.activity_task.ActivityCancelReason,
+) -> coresdk.activity_task.ActivityTask {
+    coresdk.activity_task.ActivityTask {
+        task_token: temporalio.common.TaskToken.into_inner(tt),
+        variant: .Some(.Cancel(coresdk.activity_task.Cancel {
+            reason: reason,
+            details: .Some(la_cancel_details(reason)),
+        })),
+    }
+}
+
+/// Their `ActivityTask::is_timeout`.
+pub fn la_task_is_timeout(t: view coresdk.activity_task.ActivityTask) -> bool {
+    match t.variant {
+        .Some(.Cancel(c)) => {
+            c.reason is .TimedOut
+                || match c.details {
+                    .Some(d) => d.is_timed_out,
+                    .None => false,
+                }
+        },
+        _ => false,
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// The dispatched task (their `next_pending`'s `ActivityTask` construction)
+// ---------------------------------------------------------------------------------------------
+
+/// The `Start` task lang receives for a dispatched LA. Their timeouts-to-server equivalence:
+/// `schedule_to_close_timeout` is the s2c timeout **or zero** (never `.None`), and
+/// `start_to_close_timeout` is the stc timeout falling back to the s2c one.
+priv fn la_build_start_task(
+    move r#namespace: str,
+    move new_la: NewLocalAct,
+    attempt: u32,
+    move tt: temporalio.common.TaskToken,
+) -> coresdk.activity_task.ActivityTask needs { std.sys.Clock } {
+    let sa = new_la.schedule_cmd.clone()
+    let (schedule_to_close, start_to_close) =
+        la_close_timeouts_into_sched_and_start(sa.close_timeouts.clone())
+    let header_fields: std.Vec<coresdk.activity_task.Start_HeaderFieldsEntry> = []
+    let hi: u64 = 0
+    while hi < sa.headers.len() {
+        let h = sa.headers[hi].clone()
+        header_fields.push(coresdk.activity_task.Start_HeaderFieldsEntry {
+            key: h.key,
+            value: h.value,
+        })
+        hi += 1u64
+    }
+    let stc_final: std.Option<std.time.Duration> = match start_to_close {
+        .Some(d) => .Some(d),
+        .None => schedule_to_close,
+    }
+    coresdk.activity_task.ActivityTask {
+        task_token: temporalio.common.TaskToken.into_inner(tt),
+        variant: .Some(.Start(coresdk.activity_task.Start {
+            workflow_namespace: r#namespace,
+            workflow_type: new_la.workflow_type.clone(),
+            workflow_execution: .Some(new_la.workflow_exec_info.clone()),
+            activity_id: sa.activity_id.clone(),
+            activity_type: sa.activity_type.clone(),
+            header_fields: header_fields,
+            input: sa.arguments.clone(),
+            heartbeat_details: [],
+            scheduled_time: .Some(temporalio.common.system_time_to_proto_ts(new_la.schedule_time)),
+            current_attempt_scheduled_time: .Some(temporalio.common.system_time_to_proto_ts(
+                new_la.schedule_time,
+            )),
+            started_time: .Some(temporalio.common.system_time_to_proto_ts(std.sys.Clock.wall())),
+            attempt: attempt,
+            schedule_to_close_timeout: .Some(temporalio.common.duration_to_proto_duration(
+                schedule_to_close ?? std.time.nanos(0u64),
+            )),
+            start_to_close_timeout: match stc_final {
+                .Some(d) => .Some(temporalio.common.duration_to_proto_duration(d)),
+                .None => .None,
+            },
+            heartbeat_timeout: .None,
+            retry_policy: .Some(validated_retry_policy_to_proto(sa.retry_policy)),
+            priority: .Some(temporal.api.common.v1.Priority {}),
+            is_local: true,
+            run_id: "",
+            propagated_nexus_serialization_context: .None,
+            workflow_task: new_la.workflow_task.clone(),
+            scheduled_event_id: 0i64,
+            local_activity_origin: sa.local_activity_origin.clone(),
+        })),
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// The lazy `TimeoutBag`
+// ---------------------------------------------------------------------------------------------
+
+/// Their `TimeoutBag::new` — `.Err(resolution)` when the activity is *already* timed out (the
+/// schedule-to-close timeout elapsed before the request was even dequeued).
+pub fn la_timeout_bag_new(
+    move act: NewLocalAct,
+) -> std.Result<LaTimeoutBag, LocalActivityResolution> needs { std.sys.Clock } {
+    let (schedule_to_close, start_to_close) =
+        la_close_timeouts_into_sched_and_start(act.schedule_cmd.close_timeouts.clone())
+    let resolution = LocalActivityResolution {
+        seq: act.schedule_cmd.seq,
+        result: la_timeout(temporal.api.enums.v1.TimeoutType.ScheduleToClose),
+        runtime: std.time.nanos(0u64),
+        attempt: act.schedule_cmd.attempt,
+        backoff: .None,
+        original_schedule_time: act.schedule_cmd.original_schedule_time.clone(),
+    }
+    // "Remove any time already elapsed since the scheduling time" — their
+    // `sched_time.elapsed()`, wall-based here (the original schedule time is a proto timestamp).
+    let wall_now_ns: i64 = temporalio.common.timestamp_nanos(std.sys.Clock.wall()) ?? 0i64
+    let sched_ns: i64 = match act.schedule_cmd.original_schedule_time {
+        .Some(ts) => match temporalio.common.proto_ts_to_system_time(ts) {
+            .Some(t) => temporalio.common.timestamp_nanos(t) ?? wall_now_ns,
+            .None => wall_now_ns,
+        },
+        .None => temporalio.common.timestamp_nanos(act.schedule_time) ?? wall_now_ns,
+    }
+    let elapsed_ns: i64 = if wall_now_ns > sched_ns { wall_now_ns - sched_ns } else { 0i64 }
+    let s2c_adj: std.Option<std.time.Duration> = match schedule_to_close {
+        .Some(s) => {
+            let s_ns: i64 = temporalio.common.duration_nanos(s) ?? 0i64
+            // `saturating_sub`.
+            let adj: i64 = if s_ns > elapsed_ns { s_ns - elapsed_ns } else { 0i64 }
+            .Some(std.time.nanos(if adj > 0i64 { adj.to_u64() } else { 0u64 }))
+        },
+        .None => .None,
+    }
+    let already: bool = match s2c_adj {
+        .Some(adj) => (temporalio.common.duration_nanos(adj) ?? 0i64) <= 0i64,
+        .None => false,
+    }
+    if already {
+        return .Err(resolution)
+    }
+    let s2c_deadline: std.Option<u64> = match s2c_adj {
+        .Some(adj) => .Some(std.sys.Clock.now() + (temporalio.common.duration_nanos(adj) ?? 0i64).to_u64()),
+        .None => .None,
+    }
+    .Ok(LaTimeoutBag {
+        run_id: act.workflow_exec_info.run_id.clone(),
+        seq: act.schedule_cmd.seq,
+        attempt: act.schedule_cmd.attempt,
+        original_schedule_time: act.schedule_cmd.original_schedule_time.clone(),
+        s2c_deadline: s2c_deadline,
+        s2c_fired: false,
+        stc_dur: start_to_close,
+        started_mono_ns: .None,
+        stc_deadline: .None,
+        stc_fired: false,
+    })
+}
+
+/// Their `TimeoutBag::mark_started` — arms the start-to-close timer.
+pub fn la_bag_mark_started(move b: LaTimeoutBag) -> LaTimeoutBag needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    let started: LaTimeoutBag = LaTimeoutBag {
+        run_id: b.run_id,
+        seq: b.seq,
+        attempt: b.attempt,
+        original_schedule_time: b.original_schedule_time,
+        s2c_deadline: b.s2c_deadline,
+        s2c_fired: b.s2c_fired,
+        stc_dur: b.stc_dur.clone(),
+        started_mono_ns: .Some(now),
+        stc_deadline: match b.stc_dur {
+            .Some(d) => .Some(now + (temporalio.common.duration_nanos(d) ?? 0i64).to_u64()),
+            .None => .None,
+        },
+        stc_fired: b.stc_fired,
+    }
+    started
+}
+
+// ---------------------------------------------------------------------------------------------
+// `cancel_one_la`
+// ---------------------------------------------------------------------------------------------
+
+/// Their `cancel_one_la` — returns whether the `la_info` entry must be removed, and a resolution
+/// to apply right away when lang is not holding an attempt that could report one. Operates on the
+/// entry keyed by `(run_id, seq)`.
+pub fn la_cancel_one_la(
+    mut s: LaManagerState,
+    seq: u32,
+    move run_id: str,
+) -> (bool, std.Option<LocalActivityResolution>) needs { std.sys.Clock } {
+    let id = ExecutingLAId { run_id: run_id, seq_num: seq }
+    let cancelled_now = LocalActivityResolution {
+        seq: seq,
+        result: la_empty_cancel(),
+        runtime: std.time.nanos(0u64),
+        attempt: 0u32,
+        backoff: .None,
+        original_schedule_time: .None,
+    }
+    let lai_opt: std.Option<LocalActivityInfo> = s.la_info.get_cloned(id.clone())
+    match move lai_opt {
+        .None => (true, .None),
+        .Some(lai) => {
+            if lai.backing_off is .Some(_) {
+                // Their `backing_off_task.take()` + abort. Dropping the entry makes the scan
+                // discard a retry request the backoff may already have sent.
+                let cur = s.la_info.remove(id.clone())
+                match move cur {
+                    .Some(old) => {
+                        let replaced = LocalActivityInfo {
+                            task_token: old.task_token.clone(),
+                            queued_for_dispatch: old.queued_for_dispatch,
+                            backing_off: .None,
+                            timeout_bag: old.timeout_bag,
+                            first_wft_has_ended: old.first_wft_has_ended,
+                            attempts_in_wft: old.attempts_in_wft,
+                        }
+                        s.la_info.insert(id, replaced)
+                    },
+                    .None => (),
+                }
+                (true, .Some(cancelled_now))
+            } else {
+                match s.outstanding.get_view(lai.task_token.clone()) {
+                    .Some(in_flight) => {
+                        // Lang reports the result of an attempt it holds, and one cancel task per
+                        // attempt is enough: re-queueing a Queued cancel would hold an eviction
+                        // back indefinitely.
+                        if in_flight.cancel is .NotRequested {
+                            let cur = s.outstanding.remove(lai.task_token.clone())
+                            match move cur {
+                                .Some(info) => {
+                                    let updated = LocalInFlightActInfo {
+                                        la_info: info.la_info,
+                                        dispatch_time_mono_ns: info.dispatch_time_mono_ns,
+                                        attempt: info.attempt,
+                                        cancel: .Queued,
+                                    }
+                                    s.outstanding.insert(lai.task_token.clone(), updated)
+                                    s.cancel_reqs.push(CancelOrTimeout.Cancel(la_cancel_task(
+                                        lai.task_token.clone(),
+                                        coresdk.activity_task.ActivityCancelReason.Cancelled,
+                                    )))
+                                },
+                                .None => (),
+                            }
+                        }
+                        (false, .None)
+                    },
+                    .None => {
+                        if lai.queued_for_dispatch {
+                            // The start request is still in the dispatch queue: drop the entry,
+                            // which makes the dispatch discard the start when it reaches it.
+                            (true, .Some(cancelled_now))
+                        } else {
+                            // Anything else already resolved without lang's involvement (ex: a
+                            // schedule-to-start timeout) and merely left its entry behind.
+                            (true, .None)
+                        }
+                    },
+                }
+            }
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// `enqueue`
+// ---------------------------------------------------------------------------------------------
+
+/// Their `enqueue` — returns the immediate resolutions (a timeout at enqueue, or a cancel that
+/// resolved without lang's involvement).
+pub fn la_enqueue(
+    mut s: LaManagerState,
+    move reqs: std.Vec<LocalActRequest>,
+) -> std.Vec<LocalActivityResolution> needs { std.sys.Clock } {
+    if s.workflows_have_shut_down {
+        let _ = dbg("blood-core: Tried to enqueue local activity after workflows were shut down")
+        return []
+    }
+    let immediate: std.Vec<LocalActivityResolution> = []
+    let ri: u64 = 0
+    while ri < reqs.len() {
+        let req = reqs[ri].clone()
+        match move req {
+            .New(act) => {
+                let id = ExecutingLAId {
+                    run_id: act.workflow_exec_info.run_id.clone(),
+                    seq_num: act.schedule_cmd.seq,
+                }
+                // "Insert the task token now, before we may or may not dispatch the activity, so
+                // we can enforce idempotency."
+                let tt = la_gen_next_token(mut s)
+                if s.la_info.contains(id.clone()) {
+                    let _ = dbg("blood-core: Tried to queue already-executing local activity")
+                } else {
+                    match la_timeout_bag_new(act.clone()) {
+                        .Ok(tb) => {
+                            s.la_info.insert(
+                                id,
+                                LocalActivityInfo {
+                                    task_token: tt.clone(),
+                                    queued_for_dispatch: true,
+                                    backing_off: .None,
+                                    timeout_bag: .Some(tb),
+                                    first_wft_has_ended: false,
+                                    attempts_in_wft: 0u64,
+                                },
+                            )
+                            s.act_reqs.push(NewOrRetry.New { act: act, task_token: tt })
+                        },
+                        .Err(res) => {
+                            s.la_info.insert(
+                                id,
+                                LocalActivityInfo {
+                                    task_token: tt,
+                                    queued_for_dispatch: false,
+                                    backing_off: .None,
+                                    timeout_bag: .None,
+                                    first_wft_has_ended: false,
+                                    attempts_in_wft: 0u64,
+                                },
+                            )
+                            immediate.push(res)
+                        },
+                    }
+                }
+            },
+            .Cancel(id) => {
+                if s.la_info.contains(id.clone()) {
+                    let (remove, res) = la_cancel_one_la(mut s, id.seq_num, id.run_id.clone())
+                    match move res {
+                        .Some(r) => immediate.push(r),
+                        .None => (),
+                    }
+                    if remove {
+                        let cur = s.la_info.remove(id.clone())
+                        let _ = cur
+                        let _ = la_set_shutdown_complete_if_ready(mut s)
+                    }
+                }
+            },
+            .CancelAllInRun(run_id) => {
+                // "Even if we've got 100k+ LAs this should only take a ms or two."
+                let before: u64 = s.la_info.len()
+                let keys: std.Vec<ExecutingLAId> = []
+                for k in s.la_info.keys_view() { keys.push(k.clone()) }
+                let ki: u64 = 0
+                while ki < keys.len() {
+                    let k = keys[ki].clone()
+                    if k.run_id == run_id {
+                        // Resolutions for attempts that were backing off or never dispatched are
+                        // dropped here (the variant's docs).
+                        let (remove, _res) = la_cancel_one_la(mut s, k.seq_num, k.run_id.clone())
+                        if remove {
+                            let cur = s.la_info.remove(k.clone())
+                            let _ = cur
+                        }
+                    }
+                    ki += 1u64
+                }
+                if s.la_info.len() != before {
+                    let _ = la_set_shutdown_complete_if_ready(mut s)
+                }
+            },
+            .InvalidateRun(run_id) => {
+                // "Evictions are withheld until every queued cancel for the run has been polled."
+                for v in s.outstanding.values_view() {
+                    if la_info_has_undelivered_cancel(v, run_id) {
+                        let _ = dbg("blood-core: run invalidated while a local activity cancel for it was still queued")
+                    }
+                }
+                let okeys: std.Vec<temporalio.common.TaskToken> = []
+                for k in s.outstanding.keys_view() { okeys.push(k.clone()) }
+                let oi: u64 = 0
+                while oi < okeys.len() {
+                    let k = okeys[oi].clone()
+                    let drop_it: bool = match s.outstanding.get_view(k) {
+                        .Some(info) => info.la_info.workflow_exec_info.run_id == run_id,
+                        .None => false,
+                    }
+                    if drop_it {
+                        let cur = s.outstanding.remove(k)
+                        let _ = cur
+                    }
+                    oi += 1u64
+                }
+                let ikeys: std.Vec<ExecutingLAId> = []
+                for k in s.la_info.keys_view() { ikeys.push(k.clone()) }
+                let ii: u64 = 0
+                while ii < ikeys.len() {
+                    let k = ikeys[ii].clone()
+                    if k.run_id == run_id {
+                        // Their `backoff_task.abort()` — lazily, dropping the entry is the abort.
+                        let cur = s.la_info.remove(k)
+                        let _ = cur
+                    }
+                    ii += 1u64
+                }
+                let _ = la_set_shutdown_complete_if_ready(mut s)
+            },
+            .StartHeartbeatTimeout(run_id) => {
+                // Deferred with the WFT-timeout heartbeat: their `tokio::spawn` + sleep.
+                let _ = run_id
+            },
+            .IndicateWorkflowTaskCompleted(run_id) => {
+                let keys: std.Vec<ExecutingLAId> = []
+                for k in s.la_info.keys_view() { keys.push(k.clone()) }
+                let ki: u64 = 0
+                while ki < keys.len() {
+                    let k = keys[ki].clone()
+                    if k.run_id == run_id {
+                        let cur = s.la_info.remove(k.clone())
+                        match move cur {
+                            .Some(lai) => {
+                                s.la_info.insert(
+                                    k,
+                                    LocalActivityInfo {
+                                        task_token: lai.task_token,
+                                        queued_for_dispatch: lai.queued_for_dispatch,
+                                        backing_off: lai.backing_off,
+                                        timeout_bag: lai.timeout_bag,
+                                        first_wft_has_ended: true,
+                                        attempts_in_wft: 0u64,
+                                    },
+                                )
+                            },
+                            .None => (),
+                        }
+                    }
+                    ki += 1u64
+                }
+            },
+        }
+        ri += 1u64
+    }
+    immediate
+}
+
+// ---------------------------------------------------------------------------------------------
+// The deadline scan (their timers firing into the cancels stream / the backoff task's send)
+// ---------------------------------------------------------------------------------------------
+
+/// Check every lazy timer: a due close timeout is pushed into the cancels queue (as their
+/// `CancelOrTimeout::Timeout` send), a due backoff into the act queue (as their `JoinHandle`'s
+/// `NewOrRetry::Retry` send). Returns whether a cancel-side item was pushed.
+priv fn la_scan_deadlines(mut s: LaManagerState) -> bool needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    let pushed: bool = false
+    let keys: std.Vec<ExecutingLAId> = []
+    for k in s.la_info.keys_view() { keys.push(k.clone()) }
+    let ki: u64 = 0
+    while ki < keys.len() {
+        let k = keys[ki].clone()
+        let lai_opt: std.Option<LocalActivityInfo> = s.la_info.get_cloned(k.clone())
+        match move lai_opt {
+            .None => (),
+            .Some(lai) => {
+                // The schedule-to-close timeout.
+                let s2c_due: bool = match lai.timeout_bag {
+                    .Some(tb) => match tb.s2c_deadline {
+                        .Some(d) => !tb.s2c_fired && d <= now,
+                        .None => false,
+                    },
+                    .None => false,
+                }
+                // The start-to-close timeout (armed at dispatch).
+                let stc_due: bool = match lai.timeout_bag {
+                    .Some(tb) => match tb.stc_deadline {
+                        .Some(d) => tb.started_mono_ns is .Some(_) && !tb.stc_fired && d <= now,
+                        .None => false,
+                    },
+                    .None => false,
+                }
+                if s2c_due || stc_due {
+                    // The fired bag + the timeout resolution (their one-shot `CancelOrTimeout::
+                    // Timeout` send). The stc timer overwrites the result and the runtime
+                    // (their mutation of `dat`).
+                    let (run_id, full_res, fired_bag): (str, LocalActivityResolution, LaTimeoutBag) =
+                        match lai.timeout_bag {
+                            .Some(tb) => {
+                                let started_ns: u64 = match tb.started_mono_ns {
+                                    .Some(n) => n,
+                                    .None => now,
+                                }
+                                let runtime: std.time.Duration = if s2c_due {
+                                    std.time.nanos(0u64)
+                                } else {
+                                    std.time.nanos(if now > started_ns { now - started_ns } else { 0u64 })
+                                }
+                                let full = LocalActivityResolution {
+                                    seq: tb.seq,
+                                    result: if s2c_due {
+                                        la_timeout(temporal.api.enums.v1.TimeoutType.ScheduleToClose)
+                                    } else {
+                                        la_timeout(temporal.api.enums.v1.TimeoutType.StartToClose)
+                                    },
+                                    runtime: runtime,
+                                    attempt: tb.attempt,
+                                    backoff: .None,
+                                    original_schedule_time: tb.original_schedule_time.clone(),
+                                }
+                                let fired = LaTimeoutBag {
+                                    run_id: tb.run_id.clone(),
+                                    seq: tb.seq,
+                                    attempt: tb.attempt,
+                                    original_schedule_time: tb.original_schedule_time.clone(),
+                                    s2c_deadline: tb.s2c_deadline,
+                                    s2c_fired: tb.s2c_fired || s2c_due,
+                                    stc_dur: tb.stc_dur.clone(),
+                                    started_mono_ns: tb.started_mono_ns,
+                                    stc_deadline: tb.stc_deadline,
+                                    stc_fired: tb.stc_fired || stc_due,
+                                }
+                                (tb.run_id.clone(), full, fired)
+                            },
+                            // Unreachable: a due timer implies a bag.
+                            .None => ("".clone(), full_res_dummy(), lai_timeout_bag_dummy()),
+                        }
+                    s.cancel_reqs.push(CancelOrTimeout.Timeout {
+                        run_id: run_id,
+                        resolution: full_res,
+                    })
+                    pushed = true
+                    let cur = s.la_info.remove(k.clone())
+                    match move cur {
+                        .Some(old) => {
+                            let replaced = LocalActivityInfo {
+                                task_token: old.task_token.clone(),
+                                queued_for_dispatch: old.queued_for_dispatch,
+                                backing_off: old.backing_off,
+                                timeout_bag: .Some(fired_bag),
+                                first_wft_has_ended: old.first_wft_has_ended,
+                                attempts_in_wft: old.attempts_in_wft,
+                            }
+                            s.la_info.insert(k.clone(), replaced)
+                        },
+                        .None => (),
+                    }
+                }
+                // The local-backoff retry.
+                match lai.backing_off {
+                    .Some(b) => {
+                        if !b.retry_sent && b.retry_at_mono_ns <= now {
+                            s.act_reqs.push(NewOrRetry.Retry {
+                                in_flight: b.in_flight.clone(),
+                                attempt: b.attempt,
+                                task_token: b.task_token.clone(),
+                            })
+                            let cur = s.la_info.remove(k.clone())
+                            match move cur {
+                                .Some(old) => {
+                                    let nb = LaBackoff {
+                                        retry_at_mono_ns: b.retry_at_mono_ns,
+                                        retry_sent: true,
+                                        in_flight: b.in_flight.clone(),
+                                        attempt: b.attempt,
+                                        task_token: b.task_token.clone(),
+                                    }
+                                    let replaced = LocalActivityInfo {
+                                        task_token: old.task_token.clone(),
+                                        queued_for_dispatch: old.queued_for_dispatch,
+                                        backing_off: .Some(nb),
+                                        timeout_bag: old.timeout_bag,
+                                        first_wft_has_ended: old.first_wft_has_ended,
+                                        attempts_in_wft: old.attempts_in_wft,
+                                    }
+                                    s.la_info.insert(k.clone(), replaced)
+                                },
+                                .None => (),
+                            }
+                        }
+                    },
+                    .None => (),
+                }
+            },
+        }
+        ki += 1u64
+    }
+    pushed
+}
+
+/// An unreachable resolution (the `.None` arm of a match that always has a bag).
+priv fn full_res_dummy() -> LocalActivityResolution {
+    LocalActivityResolution {
+        seq: 0u32,
+        result: la_empty_cancel(),
+        runtime: std.time.nanos(0u64),
+        attempt: 0u32,
+        backoff: .None,
+        original_schedule_time: .None,
+    }
+}
+
+/// An unreachable bag (the `.None` arm of a match that always has one).
+priv fn lai_timeout_bag_dummy() -> LaTimeoutBag {
+    LaTimeoutBag {
+        run_id: "",
+        seq: 0u32,
+        attempt: 0u32,
+        original_schedule_time: .None,
+        s2c_deadline: .None,
+        s2c_fired: false,
+        stc_dur: .None,
+        started_mono_ns: .None,
+        stc_deadline: .None,
+        stc_fired: false,
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// `next_pending`
+// ---------------------------------------------------------------------------------------------
+
+/// Their `next_pending` — lazily: the merged stream's cancel side first (queued cancels/timeouts,
+/// then due lazy timers), then the dispatch side behind the slot gate. `.None` when nothing is
+/// pending (their `None` on a closed stream; the caller falls through to the remote poll or the
+/// shutdown error).
+pub fn la_next_pending(
+    mut s: LaManagerState,
+) -> std.Option<NextPendingLAAction> needs { std.sys.Clock } {
+    // (1) The cancel side: queued cancels and timeouts, plus every due lazy timer.
+    let scanning: bool = true
+    while scanning {
+        let c_opt = la_take_front(mut s.cancel_reqs)
+        let handled: bool = match move c_opt {
+            .None => false,
+            .Some(c) => match move c {
+                .Cancel(task) => {
+                    // Mark the in-flight entry's cancel delivered; an untracked one is dropped.
+                    let key = temporalio.common.TaskToken.new(task.task_token.clone())
+                    let info_opt = s.outstanding.remove(key.clone())
+                    match move info_opt {
+                        .Some(info) => {
+                            let rid = info.la_info.workflow_exec_info.run_id.clone()
+                            let updated = LocalInFlightActInfo {
+                                la_info: info.la_info,
+                                dispatch_time_mono_ns: info.dispatch_time_mono_ns,
+                                attempt: info.attempt,
+                                cancel: .Delivered,
+                            }
+                            s.outstanding.insert(key, updated)
+                            s.notifications
+                                .push(LocalActivityNotification.CancelProcessed(rid))
+                            return .Some(NextPendingLAAction.Dispatch(task))
+                        },
+                        .None => false,
+                    }
+                },
+                .Timeout { run_id, resolution } => {
+                    let id = ExecutingLAId { run_id: run_id, seq_num: resolution.seq }
+                    let tt: std.Option<temporalio.common.TaskToken> = match s.la_info.get_view(id) {
+                        .Some(lai) => .Some(lai.task_token.clone()),
+                        .None => .None,
+                    }
+                    match move tt {
+                        .Some(token) => {
+                            // "This timeout is for a no-longer-tracked activity, so, whatever."
+                            let action = la_complete(mut s, token, resolution.result)
+                            return .Some(NextPendingLAAction.Autocomplete(action))
+                        },
+                        .None => false,
+                    }
+                },
+            },
+        }
+        // Nothing taken (or a dropped one): check the lazy timers, then rescan.
+        if !handled {
+            if la_scan_deadlines(mut s) {
+                // A timer pushed a timeout — keep scanning the cancel side.
+                continue
+            }
+            break
+        }
+    }
+    // (2) The dispatch side: a held request first, then the queue, behind the slot gate.
+    let act_loop: bool = true
+    while act_loop {
+        act_loop = false
+        // Take the held request (leaving `.None` behind) so `s` is never left moved-out on a
+        // return path. Their stream holds the request across the permit `acquire_owned`.
+        let held: std.Option<NewOrRetry> = s.held_request.clone()
+        s.held_request = .None
+        let item: std.Option<NewOrRetry> = match held {
+            .Some(h) => .Some(h),
+            .None => la_take_front(mut s.act_reqs),
+        }
+        match move item {
+            .None => (),
+            .Some(item) => {
+                if s.outstanding.len() >= s.la_slot_size {
+                    // Their stream's `acquire_owned` parking: hold the request for a free slot.
+                    s.held_request = .Some(item)
+                } else {
+                    let (new_la, attempt, queued_for_token): (
+                        NewLocalAct,
+                        u32,
+                        temporalio.common.TaskToken,
+                    ) = match move item {
+                        .New { act, task_token } => {
+                            let explicit_attempt: u32 =
+                                if act.schedule_cmd.attempt > 1u32 { act.schedule_cmd.attempt } else { 1u32 }
+                            (act, explicit_attempt, task_token)
+                        },
+                        .Retry { in_flight, attempt, task_token } => (in_flight, attempt, task_token),
+                    }
+                    let id = ExecutingLAId {
+                        run_id: new_la.workflow_exec_info.run_id.clone(),
+                        seq_num: new_la.schedule_cmd.seq,
+                    }
+                    let orig_sched_time = new_la.schedule_cmd.original_schedule_time.clone()
+                    // "An evicted run's registration can be replaced by its rebuilt run's while
+                    // the request is still queued. Matching on the token keeps such a request
+                    // from being dispatched as the rebuilt run's activity."
+                    let matches: bool = match s.la_info.get_view(id.clone()) {
+                        .Some(lai) => lai.task_token == queued_for_token,
+                        .None => false,
+                    }
+                    if matches {
+                        let lai_opt = s.la_info.remove(id.clone())
+                        match move lai_opt {
+                            .Some(lai) => {
+                                // `queued_for_dispatch = false` + `backing_off_task.take()`. The
+                                // bag stays as-is: their `mark_started` only happens on an actual
+                                // dispatch, i.e. after the schedule-to-start check below.
+                                s.la_info.insert(
+                                    id.clone(),
+                                    LocalActivityInfo {
+                                        task_token: lai.task_token.clone(),
+                                        queued_for_dispatch: false,
+                                        backing_off: .None,
+                                        timeout_bag: lai.timeout_bag,
+                                        first_wft_has_ended: lai.first_wft_has_ended,
+                                        attempts_in_wft: lai.attempts_in_wft,
+                                    },
+                                )
+                                // "If this task sat in the queue for too long, return a timeout
+                                // for it instead."
+                                let now_mono = std.sys.Clock.now()
+                                let sat_for_ns: u64 = if now_mono > new_la.schedule_mono_ns {
+                                    now_mono - new_la.schedule_mono_ns
+                                } else {
+                                    0u64
+                                }
+                                let s2s_hit: bool = match new_la.schedule_cmd.schedule_to_start_timeout {
+                                    .Some(s2s) => sat_for_ns > (temporalio.common.duration_nanos(s2s) ?? 0i64).to_u64(),
+                                    .None => false,
+                                }
+                                if s2s_hit {
+                                    let _ = la_set_shutdown_complete_if_ready(mut s)
+                                    let resolution = LocalActivityResolution {
+                                        seq: new_la.schedule_cmd.seq,
+                                        result: la_timeout(temporal.api.enums.v1.TimeoutType.ScheduleToStart),
+                                        runtime: std.time.nanos(sat_for_ns),
+                                        attempt: attempt,
+                                        backoff: .None,
+                                        original_schedule_time: orig_sched_time,
+                                    }
+                                    return .Some(NextPendingLAAction.Autocomplete(
+                                        LACompleteAction.Report {
+                                            run_id: new_la.workflow_exec_info.run_id.clone(),
+                                            resolution: resolution,
+                                            task: .None,
+                                        },
+                                    ))
+                                }
+                                // Their `TimeoutBag::mark_started` — arms the start-to-close timer.
+                                let cur = s.la_info.remove(id.clone())
+                                match move cur {
+                                    .Some(lai2) => {
+                                        let bag: std.Option<LaTimeoutBag> = match lai2.timeout_bag {
+                                            .Some(tb) => .Some(la_bag_mark_started(tb)),
+                                            .None => .None,
+                                        }
+                                        s.la_info.insert(
+                                            id.clone(),
+                                            LocalActivityInfo {
+                                                task_token: lai2.task_token.clone(),
+                                                queued_for_dispatch: false,
+                                                backing_off: .None,
+                                                timeout_bag: bag,
+                                                first_wft_has_ended: lai2.first_wft_has_ended,
+                                                attempts_in_wft: lai2.attempts_in_wft,
+                                            },
+                                        )
+                                    },
+                                    .None => (),
+                                }
+                                s.outstanding.insert(
+                                    queued_for_token.clone(),
+                                    LocalInFlightActInfo {
+                                        la_info: new_la.clone(),
+                                        dispatch_time_mono_ns: std.sys.Clock.now(),
+                                        attempt: attempt,
+                                        cancel: .NotRequested,
+                                    },
+                                )
+                                return .Some(NextPendingLAAction.Dispatch(la_build_start_task(
+                                    s.r#namespace.clone(),
+                                    new_la,
+                                    attempt,
+                                    queued_for_token,
+                                )))
+                            },
+                            .None => (),
+                        }
+                    } else {
+                        // "Dropping invalidated local activity request" — try the next one.
+                        act_loop = true
+                    }
+                }
+            },
+        }
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------------------------
+// `complete`
+// ---------------------------------------------------------------------------------------------
+
+/// Their `complete` — mark a local activity as having completed. The local-retry decision
+/// (`should_retry` vs the timer threshold) lives here, exactly as theirs.
+pub fn la_complete(
+    mut s: LaManagerState,
+    move token: temporalio.common.TaskToken,
+    move status: LocalActivityExecutionResult,
+) -> LACompleteAction needs { std.sys.Clock } {
+    let info_opt = s.outstanding.remove(token.clone())
+    match move info_opt {
+        .None => {
+            let silent: bool = match status {
+                .TimedOut(_) => true,
+                .Cancelled(_) => true,
+                _ => false,
+            }
+            if !silent {
+                let _ = dbg("blood-core: Tried to complete untracked local activity")
+            }
+            LACompleteAction.Untracked
+        },
+        .Some(in_flight) => {
+            if s.workflows_have_shut_down {
+                // "If workflows are already shut down, the results of all this don't matter. Just
+                // say we're done if there's nothing outstanding any more." (The processing below
+                // still runs, exactly as theirs does.)
+                let _ = la_set_shutdown_complete_if_ready(mut s)
+            }
+            let run_id: str = in_flight.la_info.workflow_exec_info.run_id.clone()
+            let exec_id = ExecutingLAId {
+                run_id: run_id.clone(),
+                seq_num: in_flight.la_info.schedule_cmd.seq,
+            }
+            let maybe_old_lai = s.la_info.remove(exec_id.clone())
+            // Their `dbg_panic!("Just-resolved LA should not have backoff task")` + abort —
+            // lazily, the old entry's backoff is simply dropped.
+            let (old_f, old_a, old_b): (bool, std.Option<u64>, std.Option<LaTimeoutBag>) =
+                match move maybe_old_lai {
+                    .Some(o) => (o.first_wft_has_ended, .Some(o.attempts_in_wft), o.timeout_bag),
+                    .None => (false, .None, .None),
+                }
+            // "Like the server's RETRY_STATE_CANCEL_REQUESTED, cancellation stops retries
+            // without replacing the result the activity reports."
+            let cancel_requested: bool = match in_flight.cancel {
+                .NotRequested => false,
+                _ => true,
+            }
+            let now_ns = std.sys.Clock.now()
+            let runtime_ns: u64 =
+                if now_ns > in_flight.dispatch_time_mono_ns { now_ns - in_flight.dispatch_time_mono_ns } else { 0u64 }
+            let runtime = std.time.nanos(runtime_ns)
+            let is_timeout: bool = match status {
+                .TimedOut(_) => true,
+                _ => false,
+            }
+            let to_is_start_to_close: bool = match la_get_timeout_type(status) {
+                .Some(t) => t is .StartToClose,
+                .None => false,
+            }
+            // The outcome: a failure path retries (unless a cancel beat it); a timeout only
+            // retries on a start-to-close timeout.
+            let failure_path: bool = match status {
+                .Failed(_) => !cancel_requested,
+                .TimedOut(_) => to_is_start_to_close && !cancel_requested,
+                _ => false,
+            }
+            let app_failure: std.Option<temporal.api.failure.v1.ApplicationFailureInfo> =
+                match status {
+                    .Failed(f) => match f.failure {
+                        .Some(fail) => maybe_application_failure(fail),
+                        .None => .None,
+                    },
+                    .TimedOut(f) => match f.failure {
+                        .Some(fail) => maybe_application_failure(fail),
+                        .None => .None,
+                    },
+                    _ => .None,
+                }
+            // "We want to generate a cancel task if the reason for failure was a timeout."
+            let task: std.Option<coresdk.activity_task.ActivityTask> = if is_timeout {
+                .Some(la_cancel_task(token.clone(), coresdk.activity_task.ActivityCancelReason.TimedOut))
+            } else {
+                .None
+            }
+            let attempt_number: u32 = if in_flight.attempt > 0u32 { in_flight.attempt } else { 1u32 }
+            let backoff: std.Option<std.time.Duration> = if failure_path {
+                validated_retry_policy_should_retry(
+                    in_flight.la_info.schedule_cmd.retry_policy,
+                    attempt_number,
+                    app_failure,
+                )
+            } else {
+                .None
+            }
+            let threshold = in_flight.la_info.schedule_cmd.local_retry_threshold
+            match backoff {
+                .Some(dur) => {
+                    // "This la needs to write a failure marker, and then we will tell lang how
+                    // long of a timer to schedule to back off for."
+                    let will_use_timer: bool = dur > threshold
+                    if will_use_timer {
+                        let resolution = LocalActivityResolution {
+                            seq: in_flight.la_info.schedule_cmd.seq,
+                            result: status,
+                            runtime: runtime,
+                            attempt: in_flight.attempt,
+                            backoff: .Some(temporalio.common.duration_to_proto_duration(dur)),
+                            original_schedule_time: in_flight.la_info.schedule_cmd.original_schedule_time.clone(),
+                        }
+                        LACompleteAction.Report {
+                            run_id: run_id,
+                            resolution: resolution,
+                            task: task,
+                        }
+                    } else {
+                        // "Immediately create a new task token for the to-be-retried LA" — their
+                        // `sleep(backoff).send(Retry)` becomes the lazy `LaBackoff`.
+                        let tt = la_gen_next_token(mut s)
+                        let dur_ns: u64 = (temporalio.common.duration_nanos(dur) ?? 0i64).to_u64()
+                        let attempts_in_wft: u64 = match old_a {
+                            .Some(a) => a + 1u64,
+                            .None => 1u64,
+                        }
+                        s.la_info.insert(
+                            exec_id,
+                            LocalActivityInfo {
+                                task_token: tt.clone(),
+                                queued_for_dispatch: false,
+                                backing_off: .Some(LaBackoff {
+                                    retry_at_mono_ns: std.sys.Clock.now() + dur_ns,
+                                    retry_sent: false,
+                                    in_flight: in_flight.la_info.clone(),
+                                    attempt: in_flight.attempt + 1u32,
+                                    task_token: tt,
+                                }),
+                                first_wft_has_ended: old_f,
+                                attempts_in_wft: attempts_in_wft,
+                                timeout_bag: old_b,
+                            },
+                        )
+                        LACompleteAction.WillBeRetried(task)
+                    }
+                },
+                .None => {
+                    let resolution = LocalActivityResolution {
+                        seq: in_flight.la_info.schedule_cmd.seq,
+                        result: status,
+                        runtime: runtime,
+                        attempt: in_flight.attempt,
+                        backoff: .None,
+                        original_schedule_time: in_flight.la_info.schedule_cmd.original_schedule_time.clone(),
+                    }
+                    LACompleteAction.Report {
+                        run_id: run_id,
+                        resolution: resolution,
+                        task: task,
+                    }
+                },
+            }
+        },
+    }
+}

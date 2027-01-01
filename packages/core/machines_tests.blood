@@ -2491,3 +2491,190 @@ test "upsert_search_attrs_constructor_flag_and_version_key" {
         assert false
     }
 }
+
+// ---------------------------------------------------------------------------------------------
+// LocalActivityMachine — 8 states / 8 events / 19 transitions (M5b-2a-2)
+// ---------------------------------------------------------------------------------------------
+
+fn la_test_machine(move state: LocalActivityState, seq: u32) -> LocalActivityMachine {
+    LocalActivityMachine {
+        state: state,
+        shared: LocalActivitySharedState {
+            attrs: ValidScheduleLA {
+                local_activity_origin: .None,
+                seq: seq,
+                activity_id: "1".clone(),
+                activity_type: "".clone(),
+                attempt: 0u32,
+                original_schedule_time: .None,
+                headers: [],
+                arguments: [],
+                schedule_to_start_timeout: .None,
+                close_timeouts: LACloseTimeouts.ScheduleOnly(std.time.seconds(100)),
+                retry_policy: ValidatedRetryPolicy {
+                    initial_interval: std.time.nanos(0u64),
+                    backoff_coefficient: 0.0,
+                    maximum_interval: std.time.nanos(0u64),
+                    maximum_attempts: 0u32,
+                    non_retryable_error_types: [],
+                },
+                local_retry_threshold: std.time.nanos(0u64),
+                cancellation_type: coresdk.workflow_commands.ActivityCancellationType.TryCancel,
+                include_arguments_in_marker: false,
+                user_metadata: .None,
+                event_group_markers: [],
+            },
+            replaying_when_invoked: false,
+            wf_time_when_started: .None,
+            internal_flags: InternalFlags.new(.None, "blood", "0.0.0"),
+        },
+    }
+}
+
+fn la_test_resolve_dat(move r: LocalActivityExecutionResult) -> ResolveDat {
+    ResolveDat {
+        local_activity_origin: .None,
+        result: r,
+        complete_time: .None,
+        attempt: 1u32,
+        backoff: .None,
+        original_schedule_time: .None,
+        activation_index: .None,
+        activation_sub_index: .None,
+    }
+}
+
+/// A `.MarkerRecorded` payload whose marker data matches `la_test_machine`'s attrs (seq / id /
+/// type) and whose result succeeds — the matching leg the coverage driver sees.
+fn la_test_marker_recorded(seq: u32) -> CompleteLocalActivityData {
+    CompleteLocalActivityData {
+        marker_dat: LocalActivityMarkerData {
+            seq: seq,
+            attempt: 1u32,
+            activity_id: "1".clone(),
+            activity_type: "".clone(),
+            complete_time: .None,
+            backoff: .None,
+            original_schedule_time: .None,
+            activation_index: .None,
+            local_activity_origin: .None,
+            activation_sub_index: .None,
+        },
+        result: .Ok(temporal.api.common.v1.Payload {}),
+    }
+}
+
+fn la_test_completed_result() -> LocalActivityExecutionResult {
+    LocalActivityExecutionResult.Completed(coresdk.activity_result.Success {})
+}
+
+/// The coverage driver's step (their `OnEventWrapper::on_event_mut`, which records coverage on
+/// every successful transition).
+fn la_apply(
+    mut machine: LocalActivityMachine,
+    move ev: LocalActivityEvent,
+    mut observed: std.Vec<CoveredTransition>,
+) -> () {
+    let from_name = la_state_name(machine.state)
+    let event_name = la_event_name(ev)
+    let tr = la_on_event(mut machine, ev)
+    if tr is .Ok(t) {
+        let to_name = la_state_name(t.next)
+        machine.state = t.next
+        observed.push(covered_transition(from_name, to_name, event_name))
+    }
+}
+
+test "local_activity_machine_transition_coverage" {
+    let observed: std.Vec<CoveredTransition> = []
+
+    // Leg A: the machine is created live (`Executing`) — schedule queues the LA for execution,
+    // the live result produces the record-marker command, its issuance notifies, and the
+    // recorded marker verifies it.
+    let ma = la_test_machine(.Executing, 1u32)
+    la_apply(mut ma, .Schedule, mut observed)
+    assert ma.state is .RequestSent
+    la_apply(mut ma, .HandleResult(la_test_resolve_dat(la_test_completed_result())), mut observed)
+    assert ma.state is .MarkerCommandCreated(_)
+    la_apply(mut ma, .CommandRecordMarker, mut observed)
+    assert ma.state is .ResultNotified(_)
+    la_apply(mut ma, .MarkerRecorded(la_test_marker_recorded(1u32)), mut observed)
+    assert ma.state is .MarkerCommandRecorded
+
+    // Leg B: the machine is created during replay (`Replaying`) — schedule waits for the marker
+    // look-ahead; a known result resolves it, and the marker event closes it out.
+    let mb = la_test_machine(.Replaying, 1u32)
+    la_apply(mut mb, .Schedule, mut observed)
+    assert mb.state is .WaitingResolveFromMarkerLookAhead
+    la_apply(mut mb, .HandleKnownResult(la_test_resolve_dat(la_test_completed_result())), mut observed)
+    assert mb.state is .ResolvedFromMarkerLookAheadWaitingMarkerEvent
+    la_apply(mut mb, .MarkerRecorded(la_test_marker_recorded(1u32)), mut observed)
+    assert mb.state is .MarkerCommandRecorded
+
+    // Leg C: the execution path's cancels, the replay path's cancels, the late non-replay WFT,
+    // and the three no-handler self-loops.
+    // RequestSent: a cancel re-requests; a no-wait cancel resolves with a cancel marker.
+    let mc = la_test_machine(.RequestSent, 1u32)
+    la_apply(mut mc, .Cancel, mut observed)
+    assert mc.state is .RequestSent
+    la_apply(
+        mut mc,
+        .NoWaitCancel(coresdk.workflow_commands.ActivityCancellationType.TryCancel),
+        mut observed,
+    )
+    assert mc.state is .MarkerCommandCreated(_)
+    // The three no-handler edges: the state carries over, no commands.
+    let md = la_test_machine(.MarkerCommandCreated(LaResultType.Completed), 1u32)
+    la_apply(mut md, .HandleResult(la_test_resolve_dat(la_test_completed_result())), mut observed)
+    assert md.state is .MarkerCommandCreated(_)
+    let me = la_test_machine(.ResultNotified(LaResultType.Completed), 1u32)
+    la_apply(mut me, .HandleResult(la_test_resolve_dat(la_test_completed_result())), mut observed)
+    assert me.state is .ResultNotified(_)
+    // The replay path's cancels and the late non-replay WFT.
+    let mf = la_test_machine(.WaitingResolveFromMarkerLookAhead, 1u32)
+    la_apply(mut mf, .Cancel, mut observed)
+    assert mf.state is .WaitingResolveFromMarkerLookAhead
+    la_apply(
+        mut mf,
+        .NoWaitCancel(coresdk.workflow_commands.ActivityCancellationType.Abandon),
+        mut observed,
+    )
+    assert mf.state is .WaitingResolveFromMarkerLookAhead
+    la_apply(mut mf, .StartedNonReplayWFT, mut observed)
+    assert mf.state is .RequestSent
+    let mg = la_test_machine(.ResolvedFromMarkerLookAheadWaitingMarkerEvent, 1u32)
+    la_apply(mut mg, .Cancel, mut observed)
+    assert mg.state is .ResolvedFromMarkerLookAheadWaitingMarkerEvent
+    la_apply(
+        mut mg,
+        .NoWaitCancel(coresdk.workflow_commands.ActivityCancellationType.Abandon),
+        mut observed,
+    )
+    assert mg.state is .ResolvedFromMarkerLookAheadWaitingMarkerEvent
+    // The terminal state's self-loops (they only re-issue cancels or ignore a late result).
+    let mh = la_test_machine(.MarkerCommandRecorded, 1u32)
+    la_apply(mut mh, .Cancel, mut observed)
+    assert mh.state is .MarkerCommandRecorded
+    la_apply(
+        mut mh,
+        .NoWaitCancel(coresdk.workflow_commands.ActivityCancellationType.TryCancel),
+        mut observed,
+    )
+    assert mh.state is .MarkerCommandRecorded
+    la_apply(mut mh, .HandleResult(la_test_resolve_dat(la_test_completed_result())), mut observed)
+    assert mh.state is .MarkerCommandRecorded
+
+    // Every table row was exercised, and nothing extra was observed.
+    let i: u64 = 0
+    while i < LA_TRANSITIONS.len() {
+        let row = LA_TRANSITIONS[i]
+        assert ct_has(observed, row.from_state, row.to_state, row.event)
+        i += 1
+    }
+    let j: u64 = 0
+    while j < observed.len() {
+        let o = observed[j]
+        assert ct_has(LA_TRANSITIONS, o.from_state, o.to_state, o.event)
+        j += 1
+    }
+}

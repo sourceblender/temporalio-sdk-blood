@@ -35,8 +35,9 @@ pub const DEFAULT_WORKFLOW_TYPE: str = "default_wf_type"
 /// The activity type name used by default in test histories (their `DEFAULT_ACTIVITY_TYPE`).
 pub const DEFAULT_ACTIVITY_TYPE: str = "default_act_type"
 
-/// The local-activity marker name (their `LOCAL_ACTIVITY_MARKER_NAME`).
-pub const LOCAL_ACTIVITY_MARKER_NAME: str = "core_local_activity_result"
+// `LOCAL_ACTIVITY_MARKER_NAME` lives in `protosext.blood` (their `constants.rs`) — M5b-2a-2 moved
+// it there and corrected its value: theirs is `"core_local_activity"`, not this slice's earlier
+// `"core_local_activity_result"` placeholder.
 
 /// The original run id every builder history uses (their `default_wes_attribs` uses a random uuid).
 pub const TEST_ORIGINAL_RUN_ID: str = "test-original-run-id"
@@ -499,19 +500,46 @@ pub fn TestHistoryBuilder.add_activity_task_failed(
     TestHistoryBuilder.push_event(mut t, .ActivityTaskFailed, .ActivityTaskFailedEventAttributes(attrs))
 }
 
-/// Add a local-activity result marker (their `add_local_activity_result_marker`).
+/// Add a local-activity result marker (their `add_local_activity_result_marker` →
+/// `add_local_activity_marker(seq, activity_id, Some(payload), None, |_| {})`): the `data` (JSON)
+/// + `result` details entries the LA machines decode on replay. M5b-2a-2.
 pub fn TestHistoryBuilder.add_local_activity_result_marker(
     mut t: TestHistoryBuilder,
     seq: u32,
     move activity_id: str,
+    move payload: temporal.api.common.v1.Payload,
 ) -> i64 {
+    let pairs = build_local_activity_marker_details(
+        LocalActivityMarkerData {
+            local_activity_origin: .None,
+            seq: seq,
+            attempt: 1u32,
+            activity_id: activity_id,
+            activity_type: DEFAULT_ACTIVITY_TYPE.clone(),
+            complete_time: .None,
+            backoff: .None,
+            original_schedule_time: .None,
+            activation_index: .None,
+            activation_sub_index: .None,
+        },
+        .Some(payload),
+    )
+    let details: std.Vec<temporal.api.history.v1.MarkerRecordedEventAttributes_DetailsEntry> = []
+    let pi: u64 = 0
+    while pi < pairs.len() {
+        details.push(temporal.api.history.v1.MarkerRecordedEventAttributes_DetailsEntry {
+            key: pairs[pi].0.clone(),
+            value: .Some(pairs[pi].1.clone()),
+        })
+        pi += 1u64
+    }
     let attrs = temporal.api.history.v1.MarkerRecordedEventAttributes {
         marker_name: LOCAL_ACTIVITY_MARKER_NAME,
         workflow_task_completed_event_id: t.previous_task_completed_id,
-        details: [temporal.api.history.v1.MarkerRecordedEventAttributes_DetailsEntry { key: "seq" }],
+        details: details,
+        header: .None,
+        failure: .None,
     }
-    let _ = activity_id
-    let _ = seq
     TestHistoryBuilder.push_event(mut t, .MarkerRecorded, .MarkerRecordedEventAttributes(attrs))
 }
 
@@ -788,6 +816,44 @@ priv fn TestHistoryBuilder.patch_started(
                 unknown: first.unknown,
             }
             t.events = replace_event_at(move t.events, 0u64, event)
+        },
+        _ => (),
+    }
+}
+
+/// Set the `attempt` on a `WorkflowTaskScheduled` event (their
+/// `modify_event(id, |e| if let Some(WorkflowTaskScheduledEventAttributes(a)) = &mut e { a.attempt = n })`).
+pub fn TestHistoryBuilder.modify_wft_scheduled_attempt(
+    mut t: TestHistoryBuilder,
+    event_id: i64,
+    attempt: i32,
+) -> () {
+    let idx: u64 = (event_id - 1i64).to_u64()
+    let ev = t.events.get_cloned(idx) ?? temporal.api.history.v1.HistoryEvent {}
+    match ev.attributes {
+        .Some(.WorkflowTaskScheduledEventAttributes(a)) => {
+            let event = temporal.api.history.v1.HistoryEvent {
+                event_id: ev.event_id,
+                event_time: ev.event_time,
+                event_type: ev.event_type,
+                version: ev.version,
+                task_id: ev.task_id,
+                worker_may_ignore: ev.worker_may_ignore,
+                user_metadata: ev.user_metadata,
+                links: ev.links,
+                principal: ev.principal,
+                event_group_markers: ev.event_group_markers,
+                attributes: .Some(.WorkflowTaskScheduledEventAttributes(
+                    temporal.api.history.v1.WorkflowTaskScheduledEventAttributes {
+                        task_queue: a.task_queue,
+                        start_to_close_timeout: a.start_to_close_timeout,
+                        attempt: attempt,
+                        unknown: a.unknown,
+                    },
+                )),
+                unknown: ev.unknown,
+            }
+            t.events = replace_event_at(move t.events, idx, event)
         },
         _ => (),
     }
