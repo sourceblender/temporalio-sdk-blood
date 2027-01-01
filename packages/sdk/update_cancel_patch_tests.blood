@@ -779,6 +779,94 @@ test "a fired timer does not accept a cancel" {
 }
 
 // ---------------------------------------------------------------------------------------------
+// The shielded-token workflow (their `ShieldedCancellationWf`, cancel_wf.rs)
+// ---------------------------------------------------------------------------------------------
+
+/// Their `ShieldedCancellationWf` (cancel_wf.rs): the run awaits the workflow cancellation, then
+/// a timer whose `TimerOptions.cancellation_token` is a DETACHED token — the workflow's
+/// cancellation does NOT resolve it (the explicit token replaces the root inheritance), so the
+/// timer still FIRES and the run completes `"shielded after shield me"`.
+pub fn shielded_wf_run(mut ctx: WorkflowContext, _input: str) -> std.Result<str, WorkflowYield> {
+    if !ctx.cancelled {
+        return .Err(.Pending)
+    }
+    let shield: WorkflowCancellationToken = WorkflowCancellationToken.new()
+    let opts = TimerOptions {
+        duration: std.time.millis(10),
+        cancellation_token: .Some(shield),
+    }
+    let result = WorkflowContext.timer(mut ctx, opts)?
+    match result {
+        .Fired => .Ok("shielded after shield me"),
+        .Cancelled => .Err(.Failed { message: "the shield failed" }),
+    }
+}
+
+pub fn shielded_wf_erased(
+    move ctx: WorkflowContext,
+    move args: std.Vec<temporal.api.common.v1.Payload>,
+) -> WorkflowFinish {
+    let value = json_workflow_call(shielded_wf_run, mut ctx, args)
+    WorkflowFinish {
+        commands: std.mem.take(mut ctx.commands),
+        cancelled_timers: std.mem.take(mut ctx.cancelled_timers),
+        value: value,
+    }
+}
+
+pub fn shielded_wf() -> RegisteredWorkflow {
+    RegisteredWorkflow { workflow_type: "ShieldedWf", run: shielded_wf_erased }
+}
+
+/// Their `detached_token_shields_work_after_workflow_cancellation`: the cancel job cancels the
+/// run, the run schedules the shielded timer (the detached token replaces the root inheritance —
+/// the timer is NOT cancelled), and the `FireTimer` job resolves it `.Fired` — the shield holds.
+test "a detached cancellation token shields the timer from the workflow cancellation" {
+    {
+        let defs = WorkflowDefinitions.register(WorkflowDefinitions.new(), shielded_wf())?
+        let first = drive_activation_for(
+            defs,
+            WorkflowRunState {},
+            move ucp_activation("run-shield", false, move ucp_init_job("ShieldedWf", "wf-shield", "x")),
+            "cancel-tq",
+        )
+        assert !first.finished
+        // The cancellation: the run re-executes, sees the cancellation, and schedules the
+        // shielded timer — the workflow's cancellation does NOT resolve it.
+        let cancelled = drive_activation_for(
+            defs,
+            first.state,
+            move ucp_activation("run-shield", true, move ucp_cancel_job("shield me")),
+            "cancel-tq",
+        )
+        assert !cancelled.finished
+        assert cancelled.state.cancelled
+        if cancelled.state.cancel_reason is .Some(r) {
+            assert r == "shield me"
+        } else {
+            assert false
+        }
+        assert cancelled.commands.len() == 1u64
+        if cancelled.commands[0].variant is .Some(.StartTimer(st)) {
+            assert st.seq == 1u32
+        } else {
+            assert false
+        }
+        // The timer fires — the shield held (no CancelTimer shipped at the cancel).
+        let fired = drive_activation_for(
+            defs,
+            cancelled.state,
+            move ucp_activation("run-shield", true, move ucp_fire_timer_job(1u32)),
+            "cancel-tq",
+        )
+        assert fired.finished
+        assert !fired.failed_task
+        assert ucp_result_str(fired) == "shielded after shield me"
+        assert fired.state.cancelled_timers.len() == 0u64
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
 // The cancellation-token legs (their `cancellation.rs`'s four)
 // ---------------------------------------------------------------------------------------------
 
