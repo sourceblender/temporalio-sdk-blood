@@ -1554,6 +1554,37 @@ priv fn wf_activation_completed(
             } })
             return
         }
+        // ---- Their `complete_wft`'s saw_final leg (workflow_stream.rs:549): the WFT
+        // completion was NOT reported (DoNothing), but the run saw the workflow's terminal
+        // event — clear the task anyway ("This can really only happen in replay testing, where
+        // we will generate poll responses with complete history but no attached query"). The
+        // machines are retained like the reported path — an unfinished run keeps them, and at
+        // a nonzero cache a finished one stays cached — but no ending eviction is requested:
+        // theirs is gated on a REPORTED completion, and `finish_activation` finds no
+        // outstanding activation to evict with here. M6 GAP-5.
+        if task.machines.have_seen_terminal_event {
+            let wfm2: WorkflowMachines = task.machines
+            let workflow_finished: bool = wm_workflow_is_finished(wfm2)
+            let retained_machines: std.Option<WorkflowMachines> =
+                if !workflow_finished || max_cached > 0u64 { .Some(wfm2.clone()) } else { .None }
+            UsedMeteredSemPermit.release(move task.permit)
+            match move retained_machines {
+                .Some(m) => {
+                    let _ = std.sync.Shared.with_mutex(state, { mut s => {
+                        s.retained.insert(run_id.clone(), m)
+                        // Their `complete_wft`'s `runs.get_mut` touched the run — it is the MRU
+                        // now. M6 L0-b.
+                        s.lru = run_lru_touch(s.lru, run_id.clone())
+                    } })
+                },
+                .None => {
+                    let _ = std.sync.Shared.with_mutex(state, { mut s => {
+                        s.lru = run_lru_remove(s.lru, run_id.clone())
+                    } })
+                },
+            }
+            return
+        }
         // No activation is outstanding to lang — the run waits (local activities, a query
         // playback). An eviction activation may issue from this state. M6 L0-b.
         task.activation_outstanding = false

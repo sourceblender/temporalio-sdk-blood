@@ -259,42 +259,15 @@ pub fn wt_completion_fail(
 /// * the loop ends with their two closing assertions: the number of executed failures equals the
 ///   number of failing steps, and the worker holds no outstanding workflow tasks.
 ///
+/// The closing "no outstanding tasks" assertion was once skippable (`WtDriveCheck`) for the
+/// tests whose histories end in a terminal event — our `complete_wft` lacked their `saw_final`
+/// branch (workflow_stream.rs:549) then. GAP-5 landed: every test asserts it now.
+///
 /// The `AfterEveryReply` eviction mode is *not* ported: it needs `Worker.request_workflow_eviction`
 /// and the eviction job, which are L0-b (the run cache).
 pub fn wt_drive(
     holder: MocksHolder,
     move steps: std.Vec<WtStep>,
-) -> WtDriverRun
-    needs { Workflows }
-    fails { PollError, CompleteWfError } {
-    wt_drive_opts(holder, move steps, .CheckOutstanding)?
-}
-
-/// What the driver checks at the end of the run.
-@derive(Copy)
-pub enum WtDriveCheck {
-    /// Their closing assertions: the executed-failure count matches, and the worker holds no
-    /// outstanding workflow tasks.
-    CheckOutstanding,
-    /// Their executed-failure count only. The "no outstanding tasks" assertion is skipped —
-    /// see the note on `wt_drive_opts`.
-    SkipOutstanding,
-}
-
-/// Drive the worker through `steps` with an explicit end-of-run check.
-///
-/// **The "no outstanding workflow tasks" assertion is not always portable.** Their
-/// `Workflows::complete_wft` clears the run's workflow task even when the completion was *not*
-/// reported, as long as the run saw the workflow's terminal event ("If the WFT completion wasn't
-/// sent to the server, but we did see the final event, we still want to clear the workflow task.
-/// This can really only happen in replay testing"). Our `Workflows.Stub` keeps the task
-/// outstanding on that path, so a history that ends in a terminal event leaves one outstanding
-/// task where the reference leaves none. The tests that hit this use `SkipOutstanding` and say so;
-/// the gap is filed in the lane report.
-pub fn wt_drive_opts(
-    holder: MocksHolder,
-    move steps: std.Vec<WtStep>,
-    move check: WtDriveCheck,
 ) -> WtDriverRun
     needs { Workflows }
     fails { PollError, CompleteWfError } {
@@ -372,9 +345,7 @@ pub fn wt_drive_opts(
     // Their `assert_eq!(expected_fail_count, executed_failures.len())`.
     assert executed_failures.len() == expected_fail_count
     // Their `assert_eq!(worker.outstanding_workflow_tasks().await, 0)`.
-    if check is .CheckOutstanding {
-        assert Worker.outstanding_workflow_tasks(holder.worker) == 0u64
-    }
+    assert Worker.outstanding_workflow_tasks(holder.worker) == 0u64
     run
 }
 
@@ -793,12 +764,10 @@ test "wt_signal_activation_has_origining_event_id" {
             Workflows.Stub(holder.workflows.share(), WorkerClient.duplicate(holder.client), NamespaceCapabilities {}),
             temporalio.client.GrpcCaller.Scripted(holder.script.share()),
         } {
-            // The history ends in `WorkflowExecutionCompleted`, so our engine keeps the task
-            // outstanding where the reference clears it — see `wt_drive_opts`.
-            let run = wt_drive_opts(holder, [
+            let run = wt_drive(holder, [
                 wt_step(["InitializeWorkflow"], []),
                 wt_step(["SignalWorkflow"], [WtCmd.CompleteWorkflow]),
-            ], .SkipOutstanding)?
+            ])?
             assert run.jobs.len() == 2u64
             let done = MocksHolder.finish(holder)
             assert done.message == ""
@@ -924,7 +893,7 @@ test "wt_scheduled_activity_cancellation_try_cancel" {
             Workflows.Stub(holder.workflows.share(), WorkerClient.duplicate(holder.client), NamespaceCapabilities {}),
             temporalio.client.GrpcCaller.Scripted(holder.script.share()),
         } {
-            let run = wt_drive_opts(holder, [
+            let run = wt_drive(holder, [
                 wt_step(
                     ["InitializeWorkflow"],
                     [WtCmd.ScheduleActivityWithCancelType {
@@ -935,7 +904,7 @@ test "wt_scheduled_activity_cancellation_try_cancel" {
                 ),
                 wt_step(["SignalWorkflow"], [WtCmd.RequestCancelActivity { seq: 1u32 }]),
                 wt_step(["ResolveActivity"], [WtCmd.CompleteWorkflow]),
-            ], .SkipOutstanding)?
+            ])?
             assert run.jobs.len() == 3u64
             let done = MocksHolder.finish(holder)
             assert done.message == ""
@@ -963,7 +932,7 @@ test "wt_scheduled_activity_cancellation_abandon" {
             Workflows.Stub(holder.workflows.share(), WorkerClient.duplicate(holder.client), NamespaceCapabilities {}),
             temporalio.client.GrpcCaller.Scripted(holder.script.share()),
         } {
-            let run = wt_drive_opts(holder, [
+            let run = wt_drive(holder, [
                 wt_step(
                     ["InitializeWorkflow"],
                     [WtCmd.ScheduleActivityWithCancelType {
@@ -974,7 +943,7 @@ test "wt_scheduled_activity_cancellation_abandon" {
                 ),
                 wt_step(["SignalWorkflow"], [WtCmd.RequestCancelActivity { seq: 1u32 }]),
                 wt_step(["ResolveActivity"], [WtCmd.CompleteWorkflow]),
-            ], .SkipOutstanding)?
+            ])?
             assert run.jobs.len() == 3u64
             let done = MocksHolder.finish(holder)
             assert done.message == ""
@@ -1002,7 +971,7 @@ test "wt_started_activity_cancellation_abandon" {
             Workflows.Stub(holder.workflows.share(), WorkerClient.duplicate(holder.client), NamespaceCapabilities {}),
             temporalio.client.GrpcCaller.Scripted(holder.script.share()),
         } {
-            let run = wt_drive_opts(holder, [
+            let run = wt_drive(holder, [
                 wt_step(
                     ["InitializeWorkflow"],
                     [WtCmd.ScheduleActivityWithCancelType {
@@ -1013,7 +982,7 @@ test "wt_started_activity_cancellation_abandon" {
                 ),
                 wt_step(["SignalWorkflow"], [WtCmd.RequestCancelActivity { seq: 1u32 }]),
                 wt_step(["ResolveActivity"], [WtCmd.CompleteWorkflow]),
-            ], .SkipOutstanding)?
+            ])?
             assert run.jobs.len() == 3u64
             let done = MocksHolder.finish(holder)
             assert done.message == ""
@@ -1041,10 +1010,10 @@ test "wt_scheduled_activity_timeout" {
             Workflows.Stub(holder.workflows.share(), WorkerClient.duplicate(holder.client), NamespaceCapabilities {}),
             temporalio.client.GrpcCaller.Scripted(holder.script.share()),
         } {
-            let run = wt_drive_opts(holder, [
+            let run = wt_drive(holder, [
                 wt_step(["InitializeWorkflow"], [WtCmd.ScheduleActivity { activity_id: "fake_activity" }]),
                 wt_step(["ResolveActivity"], [WtCmd.CompleteWorkflow]),
-            ], .SkipOutstanding)?
+            ])?
             assert run.jobs.len() == 2u64
             let done = MocksHolder.finish(holder)
             assert done.message == ""
@@ -1071,10 +1040,10 @@ test "wt_started_activity_timeout" {
             Workflows.Stub(holder.workflows.share(), WorkerClient.duplicate(holder.client), NamespaceCapabilities {}),
             temporalio.client.GrpcCaller.Scripted(holder.script.share()),
         } {
-            let run = wt_drive_opts(holder, [
+            let run = wt_drive(holder, [
                 wt_step(["InitializeWorkflow"], [WtCmd.ScheduleActivity { activity_id: "1" }]),
                 wt_step(["ResolveActivity"], [WtCmd.CompleteWorkflow]),
-            ], .SkipOutstanding)?
+            ])?
             assert run.jobs.len() == 2u64
             let done = MocksHolder.finish(holder)
             assert done.message == ""
@@ -1102,14 +1071,14 @@ test "wt_cancelled_activity_timeout" {
             Workflows.Stub(holder.workflows.share(), WorkerClient.duplicate(holder.client), NamespaceCapabilities {}),
             temporalio.client.GrpcCaller.Scripted(holder.script.share()),
         } {
-            let run = wt_drive_opts(holder, [
+            let run = wt_drive(holder, [
                 wt_step(
                     ["InitializeWorkflow"],
                     [WtCmd.ScheduleActivityWithSeq { seq: 0u32, activity_id: "fake_activity" }],
                 ),
                 wt_step(["SignalWorkflow"], [WtCmd.RequestCancelActivity { seq: 0u32 }]),
                 wt_step(["ResolveActivity"], [WtCmd.CompleteWorkflow]),
-            ], .SkipOutstanding)?
+            ])?
             assert run.jobs.len() == 3u64
             let done = MocksHolder.finish(holder)
             assert done.message == ""
@@ -1138,7 +1107,7 @@ test "wt_scheduled_activity_cancellation_try_cancel_task_canceled" {
             Workflows.Stub(holder.workflows.share(), WorkerClient.duplicate(holder.client), NamespaceCapabilities {}),
             temporalio.client.GrpcCaller.Scripted(holder.script.share()),
         } {
-            let run = wt_drive_opts(holder, [
+            let run = wt_drive(holder, [
                 wt_step(
                     ["InitializeWorkflow"],
                     [WtCmd.ScheduleActivityWithCancelType {
@@ -1149,7 +1118,7 @@ test "wt_scheduled_activity_cancellation_try_cancel_task_canceled" {
                 ),
                 wt_step(["SignalWorkflow"], [WtCmd.RequestCancelActivity { seq: 1u32 }]),
                 wt_step(["ResolveActivity"], [WtCmd.CompleteWorkflow]),
-            ], .SkipOutstanding)?
+            ])?
             assert run.jobs.len() == 3u64
             let done = MocksHolder.finish(holder)
             assert done.message == ""
@@ -1177,7 +1146,7 @@ test "wt_started_activity_cancellation_try_cancel_task_canceled" {
             Workflows.Stub(holder.workflows.share(), WorkerClient.duplicate(holder.client), NamespaceCapabilities {}),
             temporalio.client.GrpcCaller.Scripted(holder.script.share()),
         } {
-            let run = wt_drive_opts(holder, [
+            let run = wt_drive(holder, [
                 wt_step(
                     ["InitializeWorkflow"],
                     [WtCmd.ScheduleActivityWithCancelType {
@@ -1188,7 +1157,7 @@ test "wt_started_activity_cancellation_try_cancel_task_canceled" {
                 ),
                 wt_step(["SignalWorkflow"], [WtCmd.RequestCancelActivity { seq: 1u32 }]),
                 wt_step(["ResolveActivity"], [WtCmd.CompleteWorkflow]),
-            ], .SkipOutstanding)?
+            ])?
             assert run.jobs.len() == 3u64
             let done = MocksHolder.finish(holder)
             assert done.message == ""
@@ -1218,7 +1187,7 @@ test "wt_scheduled_activity_cancellation_wait_for_cancellation" {
             Workflows.Stub(holder.workflows.share(), WorkerClient.duplicate(holder.client), NamespaceCapabilities {}),
             temporalio.client.GrpcCaller.Scripted(holder.script.share()),
         } {
-            let run = wt_drive_opts(holder, [
+            let run = wt_drive(holder, [
                 wt_step(
                     ["InitializeWorkflow"],
                     [WtCmd.ScheduleActivityWithCancelType {
@@ -1232,7 +1201,7 @@ test "wt_scheduled_activity_cancellation_wait_for_cancellation" {
                 wt_step(["SignalWorkflow"], []),
                 // Now the cancellation has been processed and the activity resolves.
                 wt_step(["ResolveActivity"], [WtCmd.CompleteWorkflow]),
-            ], .SkipOutstanding)?
+            ])?
             assert run.jobs.len() == 4u64
             let done = MocksHolder.finish(holder)
             assert done.message == ""
@@ -1260,7 +1229,7 @@ test "wt_started_activity_cancellation_wait_for_cancellation" {
             Workflows.Stub(holder.workflows.share(), WorkerClient.duplicate(holder.client), NamespaceCapabilities {}),
             temporalio.client.GrpcCaller.Scripted(holder.script.share()),
         } {
-            let run = wt_drive_opts(holder, [
+            let run = wt_drive(holder, [
                 wt_step(
                     ["InitializeWorkflow"],
                     [WtCmd.ScheduleActivityWithCancelType {
@@ -1272,7 +1241,7 @@ test "wt_started_activity_cancellation_wait_for_cancellation" {
                 wt_step(["SignalWorkflow"], [WtCmd.RequestCancelActivity { seq: 1u32 }]),
                 wt_step(["SignalWorkflow"], []),
                 wt_step(["ResolveActivity"], [WtCmd.CompleteWorkflow]),
-            ], .SkipOutstanding)?
+            ])?
             assert run.jobs.len() == 4u64
             let done = MocksHolder.finish(holder)
             assert done.message == ""
@@ -1425,7 +1394,7 @@ test "wt_abandoned_activity_ignores_late_events" {
                     Workflows.Stub(holder.workflows.share(), WorkerClient.duplicate(holder.client), NamespaceCapabilities {}),
                     temporalio.client.GrpcCaller.Scripted(holder.script.share()),
                 } {
-                    let run = wt_drive_opts(holder, [
+                    let run = wt_drive(holder, [
                         wt_step(
                             ["InitializeWorkflow"],
                             [WtCmd.ScheduleActivityWithCancelType {
@@ -1437,7 +1406,7 @@ test "wt_abandoned_activity_ignores_late_events" {
                         wt_step(["SignalWorkflow"], [WtCmd.RequestCancelActivity { seq: 1u32 }]),
                         wt_step(["ResolveActivity"], [WtCmd.StartTimer { seq: 1u32 }]),
                         wt_step(["FireTimer"], [WtCmd.CompleteWorkflow]),
-                    ], .SkipOutstanding)?
+                    ])?
                     assert run.jobs.len() == 4u64
                     let done = MocksHolder.finish(holder)
                     assert done.message == ""
@@ -1476,7 +1445,7 @@ test "wt_activity_not_canceled_when_also_completed_repro" {
             Workflows.Stub(holder.workflows.share(), WorkerClient.duplicate(holder.client), NamespaceCapabilities {}),
             temporalio.client.GrpcCaller.Scripted(holder.script.share()),
         } {
-            let run = wt_drive_opts(holder, [
+            let run = wt_drive(holder, [
                 wt_step(
                     ["InitializeWorkflow"],
                     [WtCmd.ScheduleActivityWithCancelType {
@@ -1490,7 +1459,7 @@ test "wt_activity_not_canceled_when_also_completed_repro" {
                     [WtCmd.RequestCancelActivity { seq: 1u32 }, WtCmd.StartTimer { seq: 2u32 }],
                 ),
                 wt_step(["ResolveActivity"], [WtCmd.CompleteWorkflow]),
-            ], .SkipOutstanding)?
+            ])?
             assert run.jobs.len() == 3u64
             let done = MocksHolder.finish(holder)
             assert done.message == ""
@@ -1519,7 +1488,7 @@ test "wt_activity_not_canceled_on_replay_repro" {
             Workflows.Stub(holder.workflows.share(), WorkerClient.duplicate(holder.client), NamespaceCapabilities {}),
             temporalio.client.GrpcCaller.Scripted(holder.script.share()),
         } {
-            let run = wt_drive_opts(holder, [
+            let run = wt_drive(holder, [
                 wt_step(
                     ["InitializeWorkflow"],
                     [
@@ -1533,7 +1502,7 @@ test "wt_activity_not_canceled_on_replay_repro" {
                 ),
                 wt_step(["FireTimer"], [WtCmd.RequestCancelActivity { seq: 1u32 }]),
                 wt_step(["ResolveActivity"], [WtCmd.StartTimer { seq: 2u32 }]),
-            ], .SkipOutstanding)?
+            ])?
             assert run.jobs.len() == 3u64
             let done = MocksHolder.finish(holder)
             assert done.message == ""
@@ -1573,13 +1542,13 @@ test "wt_tries_cancel_of_completed_activity" {
             Workflows.Stub(holder.workflows.share(), WorkerClient.duplicate(holder.client), NamespaceCapabilities {}),
             temporalio.client.GrpcCaller.Scripted(holder.script.share()),
         } {
-            let run = wt_drive_opts(holder, [
+            let run = wt_drive(holder, [
                 wt_step(["InitializeWorkflow"], [WtCmd.ScheduleActivityWithSeq { seq: 1u32, activity_id: "1" }]),
                 wt_step(
                     ["SignalWorkflow", "ResolveActivity"],
                     [WtCmd.RequestCancelActivity { seq: 1u32 }, WtCmd.CompleteWorkflow],
                 ),
-            ], .SkipOutstanding)?
+            ])?
             assert run.jobs.len() == 2u64
             let done = MocksHolder.finish(holder)
             assert done.message == ""
@@ -2044,7 +2013,7 @@ test "wt_wft_timeout_repro" {
             Workflows.Stub(holder.workflows.share(), WorkerClient.duplicate(holder.client), NamespaceCapabilities {}),
             temporalio.client.GrpcCaller.Scripted(holder.script.share()),
         } {
-            let run = wt_drive_opts(holder, [
+            let run = wt_drive(holder, [
                 wt_step(
                     ["InitializeWorkflow"],
                     [WtCmd.ScheduleActivityWithCancelType {
@@ -2057,7 +2026,7 @@ test "wt_wft_timeout_repro" {
                     ["SignalWorkflow", "SignalWorkflow", "ResolveActivity"],
                     [WtCmd.CompleteWorkflow],
                 ),
-            ], .SkipOutstanding)?
+            ])?
             assert run.jobs.len() == 2u64
             assert run.jobs[1].len() == 3u64
             let done = MocksHolder.finish(holder)
@@ -2128,10 +2097,10 @@ test "wt_completions_carry_workflow_resource_id" {
             Workflows.Stub(holder.workflows.share(), WorkerClient.duplicate(holder.client), NamespaceCapabilities {}),
             temporalio.client.GrpcCaller.Scripted(holder.script.share()),
         } {
-            let run = wt_drive_opts(holder, [
+            let run = wt_drive(holder, [
                 wt_step(["InitializeWorkflow"], [WtCmd.StartTimer { seq: 1u32 }]),
                 wt_step(["FireTimer"], [WtCmd.CompleteWorkflow]),
-            ], .SkipOutstanding)?
+            ])?
             assert run.jobs.len() == 2u64
             let done = MocksHolder.finish(holder)
             assert done.message == ""
