@@ -2018,7 +2018,6 @@ cache/eviction legs of Lanes 2-3. **21 worker-level legs ported by name** into t
 | `local_activity_queued_before_eviction_runs_only_for_rebuilt_run` (local_activity_eviction.rs) | the replay worker (L0-i) |
 | `wft_heartbeat_carries_lang_versioning_behavior` | the heartbeat manager (L0-g) |
 | `preserves_queries_buffered_during_same_run_eviction` (query_eviction.rs, 36 rstest combos) | the streaming mock + the buffered-query channel — Lane 3's harness work |
-| `poller_wont_run_ahead_of_task_slots`, `poller_wont_poll_until_lang_polls` | the permits getters + concurrent `join!` — Lane 2 |
 | `sends_appropriate_sticky_task_queue_responses`, `both_normal_and_sticky_pollers_poll_concurrently` | the sticky queues (L0-c) |
 | the tuner legs (`slot_provider_cant_hand_out_more_permits_than_cache_size` and friends) | the worker tuner (L0-d) |
 
@@ -2060,3 +2059,111 @@ Divergences:
 - 2027-01-01 — **`ActivityTaskManagerState.payload_error_limits` is the mock seam for the completion-time check.** Their `oversized_final_heartbeat_details_replace_reported_failure` uses a mock whose `record_activity_heartbeat` returns `Ok` while `payload_error_limits()` returns `Some`. Blood's `WorkerClient` is a value, so the send-side guard and the completion check share one field. The state override lets that test accept the heartbeat RPC and still replace the lang failure. Production leaves it `.None`.
 - 2027-01-01 — **No `PayloadsTooLarge` activity metric.** Their self-fail records `failure_reason=PayloadsTooLarge`. Activity metrics are still deferred with the rest of the activity metric set.
 - 2027-01-01 — **`Worker::validate` does not yet install namespace error limits.** Their `validate` copies `blob_size_limit_error` / `memo_size_limit_error` onto the client. This slice sets `WorkerClient.payload_error_limits` directly; the describe-namespace install waits for the worker-validation slice (`worker.blood` is not this session's file).
+||||||| eda597a
+## M6 L2 — the worker-lifecycle core_tests (2027-01-01, `packages/core`)
+
+Shipped: **16 worker-level legs** ported by name into the new `core_tests_workers.blood` — the
+`core_tests/workers.rs` worker-shutdown family plus the `poller_wont_*` legs of
+`core_tests/workflow_tasks.rs` that the L0-a mock harness can now reach. `blood check` clean,
+`blood lint` 130 (baseline, 0 new), **462 offline** workspace tests pass (was 446). Branch:
+`feat/m6-lane2`.
+
+| file | their source |
+|---|---|
+| `packages/core/core_tests_workers.blood` (new, ~1.3k) | the 16 legs below, through the L0-a mock harness + the `Manual` poll source + the live poll buffer's `did_start` handshake |
+
+### Concurrency adaptations
+
+Their legs drive a tokio stream: `join!(poll_fut, completer)` interleavings, `join!(shutdown_fut,
+poll_fut, complete_fut)`, a `Barrier`, and a `futures_util::poll!` on a pending shutdown future.
+Blood's concurrency is structured, and the mock harness is pull-driven: a poll with nothing to
+ship returns `.None`, which `Workflows.Stub` turns into `PollError.ShutDown`. The ports therefore
+run the same operations in the order the `join!` produced and assert the same surviving
+observable (which error a poll returns, how many tasks the poller took, how many runs the cache
+holds). Where the interleaving itself is the subject — `poller_wont_run_ahead_of_task_slots`,
+`worker_shutdown_during_poll_doesnt_deadlock`,
+`graceful_shutdown_sends_shutdown_worker_rpc_during_initiate` — the port uses Blood's
+`scope` + `fork` (structured concurrency, the same `join!`), and the parked poll is released by
+the shutdown exactly as theirs is.
+
+### Divergences
+
+- 2027-01-01 — **the zero-mode auto-eviction is an explicit request.** Their
+  `max_cached_workflows = 0` evicts a run once its workflow task completes; the port's zero cache
+  keeps the run (the M6 L0-b divergence). The legs that rely on their zero-mode
+  (`complete_eviction_after_shutdown_doesnt_panic`, `shutdown_waits_for_eviction_completion`,
+  `worker_does_not_panic_on_retry_exhaustion_of_nonfatal_net_err`) request the eviction with
+  `Worker.request_workflow_eviction` — the same `RequestEvictMsg` the auto-eviction produces.
+- 2027-01-01 — **a late empty completion for an unknown run is rejected, not ignored.**
+  Their core ignores an empty completion whose run it does not know ("Empty complete which is
+  likely an evict reply, we can just ignore") and answers `Ok(())`. The port rejects it with
+  `CompleteWfError::MalformedWorkflowCompletion` — the same rejection
+  `worker_tests.blood::workflows_stub_rejects_a_completion_for_an_unknown_run` pins. The property
+  `complete_eviction_after_shutdown_doesnt_panic` is named for (no panic) holds either way.
+- 2027-01-01 — **the retryable completion error is retried, not swallowed.** Their mockall client
+  replaces their whole client, so there is no retry layer under it and the core itself swallows a
+  retryable completion failure. The port keeps the client's retry layer, so the scripted caller
+  fails the first attempt with the same `Internal` status and the retry succeeds; the observable
+  (a non-fatal completion, then an eviction) is the same.
+- 2027-01-01 — **the shutdown is lang-driven.** Their `poll_workflow_activation` initiates the
+  shutdown on *any* poll error; the port's shutdown is lang-driven (`worker.blood`'s standing
+  divergence), so `worker_can_shutdown_after_never_polling_ok` initiates it on the first refused
+  poll — the same order, the same observable.
+- 2027-01-01 — **`Worker.validate` returns the namespace info; the caller installs the
+  capabilities.** Their `worker.validate()` stores them on the worker; the port's `validate`
+  returns the `NamespaceInfo` and the caller applies it with `Worker.with_capabilities` — the
+  same two steps.
+- 2027-01-01 — **the `ShutdownWorker` RPC is scripted from the test's own call layer.** Their
+  `worker_shutdown_api` builds a `MockWorkerClient` by hand "because we want to specify the
+  expected number of calls for shutdown_worker"; the port's scripted call layer plays that role
+  (the step list is the expectation, `Script.calls` counts the calls). The mock holder keeps its
+  own script for the completion bookkeeping.
+- 2027-01-01 — **`poller_wont_run_ahead_of_task_slots` asserts the slot limit, not the
+  `unused_wft_permits` getter.** Their `unused_wft_permits()` counts the permits that were
+  claimed but never marked used; the port's workflow-task permit is never marked used (only the
+  activity one is), so the getter would report 10 where theirs reports 0. The leg's property —
+  the poller does not take more tasks than the slot limit allows, and the eleventh poll parks
+  until the shutdown — is asserted through `outstanding_workflow_tasks` /
+  `available_wft_permits` and the mock's poll count.
+- 2027-01-01 — **`unchunked_history_skips_jobless_tasks` ports the legacy case only.** Their
+  `incremental` case relies on their core dropping a workflow task that produces no jobs and
+  keeping the replay going, so the second poll already carries the `FireTimer` from the last
+  chunk. The port ships the empty activation for the jobless chunk instead (their
+  `_check_more_activations`'s jobless-activation suppression is not ported). The legacy case — one
+  response carrying the whole history — matches.
+- 2027-01-01 — **the timestamp base differs.** Their fixture stamps `100 + event_id`; the port's
+  history builder stamps `1_700_000_000 + event_id`. The assertions use the port's base.
+
+### Parity — the 16 ported legs (their name → ours; all by name)
+
+| # | their test | ours (`core_tests_workers.blood`) | rstest cases | status |
+|---|---|---|---|---|
+| 1 | `after_shutdown_of_worker_get_shutdown_err` | same name | — | matched |
+| 2 | `shutdown_worker_can_complete_pending_activation` | same name | — | matched |
+| 3 | `complete_eviction_after_shutdown_doesnt_panic` | same name | — | different |
+| 4 | `shutdown_waits_for_eviction_completion` | same name | — | matched |
+| 5 | `worker_shutdown_api` | same name | 3/3 | matched |
+| 6 | `worker_does_not_panic_on_retry_exhaustion_of_nonfatal_net_err` | same name | — | matched |
+| 7 | `worker_can_shutdown_after_never_polling_ok` | same name | 2/2 | matched |
+| 8 | `can_shutdown_local_act_only_worker_when_act_polling` | same name | — | matched |
+| 9 | `worker_shutdown_during_poll_doesnt_deadlock` | same name | — | matched |
+| 10 | `graceful_shutdown_sends_shutdown_worker_rpc_during_initiate` | same name | — | matched |
+| 11 | `validate_enables_auto_enroll_capability` | same name | — | matched |
+| 12 | `validate_without_auto_enroll_leaves_capabilities_off` | same name | — | matched |
+| 13 | `unchunked_history_skips_jobless_tasks` | same name | 1/2 (legacy) | matched |
+| 14 | `signals_in_separate_heartbeat_tasks_preserve_live_clocks` | same name | 2/2 | matched |
+| 15 | `poller_wont_run_ahead_of_task_slots` (workflow_tasks.rs) | same name | — | matched |
+| 16 | `poller_wont_poll_until_lang_polls` (workflow_tasks.rs) | same name | — | matched |
+
+### Deferred (blocked)
+
+| their leg | blocked on |
+|---|---|
+| `complete_with_task_not_found_during_shutdown` | the port rejects a rejected completion (`MalformedWorkflowCompletion`) where their core swallows a not-found completion error and completes anyway; the leg's subject is that ordering |
+| `shutdown_evicts_cached_runs_only_when_enabled` | `evict_cached_workflows_on_shutdown` is absent from the port's `WorkerConfig` (their subsystem) |
+| the eight Nexus legs of `workers.rs` | the Nexus machinery (not ported) |
+| `test_task_type_combinations_unified` | the four task types' combinations (Nexus + local activities) |
+
+Lane impact: the `poller_wont_*` pair leaves the deferred ledger (both shipped);
+`core_tests/workers.rs` is down to its not-found-completion, cached-run-eviction and Nexus legs.
+
