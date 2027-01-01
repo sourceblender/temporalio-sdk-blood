@@ -1,0 +1,412 @@
+namespace temporalio.core
+
+// The patch state machine: a `has_change` / `deprecate_patch` call resolved through a
+// `RecordMarker` command (the `core_patch` marker) plus a synthesized search-attribute upsert
+// that records the change version for visibility. The machine is created in `Executing` or
+// `Replaying` (depending on whether the workflow is replaying when lang makes the call), is
+// scheduled immediately (creating the marker command), resolves to `Notified` once the command
+// is issued, and verifies the recorded marker on replay.
+//
+// Ported from temporalio/sdk-rust
+// `crates/sdk-core/src/worker/workflow/machines/patch_state_machine.rs` @ 5aee6c9 — the `fsm!`
+// block (6 states / 3 events / 5 transitions), `SharedState`, `has_change`,
+// `PatchMachine::matches_patch`, the `TryFrom<HistEventData>` / `TryFrom<CommandType>`
+// conversions and `WFMachinesAdapter::adapt_response` (a `panic!` — the machine produces no
+// commands). The `patch-data` marker JSON helpers live in temporalio/sdk-rust
+// `crates/protos/src/protos/mod.rs` (`build_has_change_marker_details` /
+// `decode_change_marker_details`).
+//
+// Divergences (docs/CLONE-MAP.md, 2026-12-31):
+//
+// * **The `fsm!` block is hand-rolled** (core-evaluation §5, as for the other machines): a
+//   `PatchState`/`PatchEvent` enum, one `match (state, event)` in `patch_on_event`, and the
+//   `PATCH_TRANSITIONS` const table.
+// * **Their `PatchCommand` enum is empty** — the machine never produces a command (its
+//   `adapt_response` is a `panic!`, unreachable because no transition yields a command).
+//   `PatchTransition` therefore carries no `commands` field and `patch_machine_handle_event` /
+//   `patch_machine_handle_command` return an empty response list.
+// * **`PatchedMarkerData` is hand-rolled JSON** (the `external_data` protos were skipped in our
+//   codegen): `{"id": "...", "deprecated": false}` under the `patch-data` details key, with
+//   their legacy raw-bytes fallback (`patch_id` / `deprecated` keys) on decode.
+// * **Their `BTreeSet<String>` search-attribute value is a sorted `Vec<str>`** — the JSON array
+//   is byte-identical, `std.Vec.sort` stands in for the ordered set.
+// * **Their `warn!` on an over-max upsert payload is dropped** (no tracing in this slice).
+
+/// Their `constants::PATCH_MARKER_NAME` — the marker name every patch machine writes.
+pub const PATCH_MARKER_NAME: str = "core_patch"
+
+/// Their `external_data::PatchedMarkerData` — hand-rolled JSON (see the file header).
+@derive(std.Json)
+pub struct PatchedMarkerData {
+    pub id: str,
+    pub deprecated: bool,
+}
+
+/// Their `build_has_change_marker_details(patch_id, deprecated)` — the `patch-data` JSON payload
+/// the marker commands' `details` maps carry. (Their helper returns the whole
+/// `HashMap<String, Payloads>`; our two proto details types differ, so the caller wraps this
+/// payload under the key.)
+pub fn build_has_change_marker_details(
+    move patch_id: str,
+    deprecated: bool,
+) -> temporal.api.common.v1.Payloads {
+    let payload = temporalio.common.to_json_payload(
+        PatchedMarkerData { id: patch_id, deprecated: deprecated },
+    )
+    temporal.api.common.v1.Payloads { payloads: [payload] }
+}
+
+/// The `value` of the details entry under `key`, if any (their `details.get(key)`).
+priv fn find_details_payloads(
+    details: std.Vec<temporal.api.history.v1.MarkerRecordedEventAttributes_DetailsEntry>,
+    key: str,
+) -> std.Option<view temporal.api.common.v1.Payloads> from { details } {
+    let i: u64 = 0
+    while i < details.len() {
+        if details[i].key == key {
+            return match details[i].value {
+                .Some(v) => .Some(v),
+                .None => .None,
+            }
+        }
+        i += 1
+    }
+    .None
+}
+
+/// Their `decode_change_marker_details(details)` — first the `patch-data` JSON entry, then the
+/// legacy raw-bytes `patch_id` / `deprecated` entries (older Core wrote plain bytes).
+pub fn decode_change_marker_details(
+    details: std.Vec<temporal.api.history.v1.MarkerRecordedEventAttributes_DetailsEntry>,
+) -> std.Option<(str, bool)> {
+    match find_details_payloads(details, temporalio.common.PATCHED_MARKER_DETAILS_KEY) {
+        .Some(p) => {
+            // A `patch-data` entry is present: its decode decides (no legacy fallback), as
+            // their `details.get(...)` short-circuits. Their `.ok()?` — a failed decode is
+            // `None`.
+            if p.payloads.len() == 0u64 {
+                return .None
+            }
+            let decoded: std.Option<PatchedMarkerData> = try {
+                .Some(temporalio.common.from_json_payload<PatchedMarkerData>(p.payloads[0])?)
+            } catch {
+                temporalio.common.PayloadConversionError.WrongEncoding => .None,
+                temporalio.common.PayloadConversionError.EncodingError { .. } => .None,
+            }
+            match decoded {
+                .Some(d) => .Some((d.id, d.deprecated)),
+                .None => .None,
+            }
+        },
+        .None => {
+            // Legacy fallback: `patch_id` + `deprecated` as raw bytes.
+            let id_payloads = find_details_payloads(details, "patch_id")
+            let dep_payloads = find_details_payloads(details, "deprecated")
+            match (id_payloads, dep_payloads) {
+                (.Some(id_p), .Some(dep_p)) => {
+                    if id_p.payloads.len() == 0u64 || dep_p.payloads.len() == 0u64 {
+                        return .None
+                    }
+                    // Their `std::str::from_utf8(&id_entry.data).ok()?` — a malformed id is
+                    // `None`.
+                    let id_text: std.Option<str> = try {
+                        .Some(std.text.from_utf8(id_p.payloads[0].data.clone())?)
+                    } catch {
+                        std.Malformed { .. } => .None,
+                    }
+                    match id_text {
+                        .Some(name) => {
+                            let dep_data = dep_p.payloads[0].data
+                            let deprecated = dep_data.len() > 0u64 && dep_data[0] != 0u8
+                            .Some((name, deprecated))
+                        },
+                        .None => .None,
+                    }
+                },
+                _ => .None,
+            }
+        },
+    }
+}
+
+/// Their `HistoryEventExt::get_patch_marker_details` — `(patch id, deprecated)` for a
+/// `core_patch` marker event, `None` for anything else.
+pub fn get_patch_marker_details(
+    e: view temporal.api.history.v1.HistoryEvent,
+) -> std.Option<(str, bool)> {
+    if e.event_type != .MarkerRecorded {
+        return .None
+    }
+    match e.attributes {
+        .Some(.MarkerRecordedEventAttributes(attrs)) => {
+            if attrs.marker_name != PATCH_MARKER_NAME {
+                return .None
+            }
+            decode_change_marker_details(attrs.details)
+        },
+        _ => .None,
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// The machine
+// ---------------------------------------------------------------------------------------------
+
+/// Their `PatchMachine` states. `Executing` / `Replaying` are the two creation states (the
+/// machine is created in one and immediately scheduled); `MarkerCommandCreated` /
+/// `MarkerCommandCreatedReplaying` hold the issued marker command; `Notified` waits for the
+/// recorded marker; `MarkerCommandRecorded` is terminal.
+@derive(Copy)
+pub enum PatchState {
+    Executing,
+    Replaying,
+    MarkerCommandCreated,
+    MarkerCommandCreatedReplaying,
+    Notified,
+    MarkerCommandRecorded,
+}
+
+/// Their `PatchMachine` events. `Schedule` is core-internal (fired once at construction);
+/// `CommandRecordMarker` comes from the command's own `CommandType::RecordMarker`;
+/// `MarkerRecorded(id)` from the history marker event. Not `Copy` — the event carries the id.
+pub enum PatchEvent {
+    Schedule,
+    CommandRecordMarker,
+    MarkerRecorded(str),
+}
+
+/// The transition a patch event produces (their `TransitionResult`). Their command enum is
+/// empty (the machine produces no commands), so there is no `commands` field — see the file
+/// header.
+@derive(Copy)
+pub struct PatchTransition {
+    pub next: PatchState,
+}
+
+/// Their `PatchMachine`'s `SharedState { patch_id }`. Not `Copy` — it holds the id.
+pub struct PatchSharedState {
+    pub patch_id: str,
+}
+
+/// Their `PatchMachine` — state + shared state (their `FromParts`).
+pub struct PatchMachine {
+    pub state: PatchState,
+    pub shared: PatchSharedState,
+}
+
+/// Their `PatchMachine`'s name (the visualizer / coverage key).
+pub fn patch_machine_name() -> str {
+    "PatchMachine"
+}
+
+pub fn patch_state_name(s: view PatchState) -> str {
+    match s {
+        .Executing => "Executing",
+        .Replaying => "Replaying",
+        .MarkerCommandCreated => "MarkerCommandCreated",
+        .MarkerCommandCreatedReplaying => "MarkerCommandCreatedReplaying",
+        .Notified => "Notified",
+        .MarkerCommandRecorded => "MarkerCommandRecorded",
+    }
+}
+
+pub fn patch_event_name(ev: view PatchEvent) -> str {
+    match ev {
+        .Schedule => "Schedule",
+        .CommandRecordMarker => "CommandRecordMarker",
+        .MarkerRecorded(_) => "MarkerRecorded",
+    }
+}
+
+/// Their `is_final_state` — the `fsm!` macro's rule is "a state with no outgoing transitions";
+/// only `MarkerCommandRecorded` has none.
+pub fn patch_machine_is_final_state(m: view PatchMachine) -> bool {
+    m.state is .MarkerCommandRecorded
+}
+
+/// Their `PatchMachine::matches_patch` — true if this machine's patch id is the one provided.
+pub fn patch_machine_matches(m: view PatchMachine, id: str) -> bool {
+    m.shared.patch_id == id
+}
+
+/// The single `match (state, event)` — their generated `on_event` plus the transition helpers
+/// (`on_schedule`, `on_command_record_marker`, `on_marker_recorded`). The `MarkerRecorded`
+/// transition double-checks the recorded marker's id against the shared state (their
+/// `shared on_marker_recorded`).
+pub fn patch_on_event(
+    mut m: PatchMachine,
+    ev: PatchEvent,
+) -> std.Result<PatchTransition, WFMachinesError> {
+    match (m.state, ev) {
+        // Executing --(Schedule, on_schedule)--> MarkerCommandCreated
+        (.Executing, .Schedule) => {
+            .Ok(PatchTransition { next: .MarkerCommandCreated })
+        },
+        // Replaying --(Schedule, on_schedule)--> MarkerCommandCreatedReplaying
+        (.Replaying, .Schedule) => {
+            .Ok(PatchTransition { next: .MarkerCommandCreatedReplaying })
+        },
+        // MarkerCommandCreated --(CommandRecordMarker, on_command_record_marker)--> Notified
+        (.MarkerCommandCreated, .CommandRecordMarker) => {
+            .Ok(PatchTransition { next: .Notified })
+        },
+        // MarkerCommandCreatedReplaying --(CommandRecordMarker)--> Notified
+        (.MarkerCommandCreatedReplaying, .CommandRecordMarker) => {
+            .Ok(PatchTransition { next: .Notified })
+        },
+        // Notified --(MarkerRecorded(id), shared on_marker_recorded)--> MarkerCommandRecorded —
+        // the recorded marker must match the machine's patch id.
+        (.Notified, .MarkerRecorded(id)) => {
+            if id != m.shared.patch_id {
+                return .Err(nondeterminism("Change id ${id} does not match expected id ${m.shared.patch_id}"))
+            }
+            .Ok(PatchTransition { next: .MarkerCommandRecorded })
+        },
+        _ => .Err(nondeterminism("Patch machine does not handle this event")),
+    }
+}
+
+/// Their `TryFrom<HistEventData> for PatchMachineEvents` — a history event is a `MarkerRecorded`
+/// event iff it carries patch marker details.
+pub fn patch_event_from_history(ev: HistEventData) -> std.Result<PatchEvent, WFMachinesError> {
+    match get_patch_marker_details(ev.event) {
+        .Some((id, _)) => .Ok(.MarkerRecorded(id)),
+        .None => .Err(nondeterminism("Patch machine cannot handle this event")),
+    }
+}
+
+/// Their `TryFrom<CommandType> for PatchMachineEvents` — only `RecordMarker` maps.
+pub fn patch_event_from_command(
+    ct: temporal.api.enums.v1.CommandType,
+) -> std.Result<PatchEvent, ()> {
+    match ct {
+        .RecordMarker => .Ok(.CommandRecordMarker),
+        _ => .Err(()),
+    }
+}
+
+/// Their `TemporalStateMachine::handle_event` for the patch machine. No transition produces a
+/// command, so the response list is always empty (their `adapt_response` panics — unreachable).
+pub fn patch_machine_handle_event(
+    mut m: PatchMachine,
+    event_dat: HistEventData,
+) -> std.Result<std.Vec<MachineResponse>, WFMachinesError> {
+    let ev = patch_event_from_history(event_dat)?
+    let tr = patch_on_event(mut m, ev)?
+    m.state = tr.next
+    .Ok([])
+}
+
+/// Their `TemporalStateMachine::handle_command` for the patch machine.
+pub fn patch_machine_handle_command(
+    mut m: PatchMachine,
+    command_type: temporal.api.enums.v1.CommandType,
+) -> std.Result<std.Vec<MachineResponse>, WFMachinesError> {
+    let ev = match patch_event_from_command(command_type) {
+        .Ok(ev) => ev,
+        .Err(()) => {
+            return .Err(nondeterminism("Unexpected command produced an invalid transition in PatchMachine"))
+        },
+    }
+    let tr = patch_on_event(mut m, ev)?
+    m.state = tr.next
+    .Ok([])
+}
+
+/// Their `has_change` — build the patch machine (in `Executing` or `Replaying`), fire its
+/// `Schedule` event (creating the `RecordMarker` command), and synthesize the search-attribute
+/// upsert command alongside it unless the machine is replaying a patch that was not in the
+/// peeked-ahead history or the `UpsertSearchAttributeOnPatch` flag is unavailable.
+///
+/// `patch_id`: identifier of a particular change. `replaying_when_invoked`: true if the
+/// workflow is replaying when this invocation occurs. `deprecated`: the `deprecate_patch`
+/// variant. `seen_in_peekahead`: whether the lookahead scan found this patch's marker.
+/// `existing_patch_ids`: the change ids that already have a created command (their
+/// `BTreeSet<String>` — a sorted `Vec<str>` here). `internal_flags`: the orchestrator's flags
+/// (their `InternalFlagsRef`; see the child-machine refresh note in `wm_cancel_child_workflow`
+/// — the patch machine reads flags only at creation, so the call site hands it the orchestrator's
+/// current flags; a machine-side adoption write would be lost, as there).
+priv fn has_change(
+    move patch_id: str,
+    replaying_when_invoked: bool,
+    deprecated: bool,
+    seen_in_peekahead: bool,
+    move existing_patch_ids: std.Vec<str>,
+    mut internal_flags: InternalFlags,
+    move annotations: CommandAnnotations,
+) -> std.Result<(NewMachineWithCommand, std.Vec<MachineResponse>), WFMachinesError> {
+    let shared_state = PatchSharedState { patch_id: patch_id.clone() }
+    let initial_state: PatchState = if replaying_when_invoked { .Replaying } else { .Executing }
+    let command: temporal.api.command.v1.Command_Attributes =
+        .RecordMarkerCommandAttributes(
+            temporal.api.command.v1.RecordMarkerCommandAttributes {
+                marker_name: PATCH_MARKER_NAME,
+                details: [temporal.api.command.v1.RecordMarkerCommandAttributes_DetailsEntry {
+                    key: temporalio.common.PATCHED_MARKER_DETAILS_KEY,
+                    value: .Some(build_has_change_marker_details(patch_id.clone(), deprecated)),
+                }],
+                header: .None,
+                failure: .None,
+            },
+        )
+    let machine = PatchMachine { state: initial_state, shared: shared_state }
+    let tr = patch_on_event(mut machine, .Schedule)
+    // Their `.expect("Patch machine scheduling doesn't fail")` — the `Schedule` transition never
+    // fails and produces no commands.
+    let next_state: PatchState = match tr {
+        .Ok(t) => t.next,
+        .Err(_) => .MarkerCommandCreated,
+    }
+    machine.state = next_state
+
+    // If we're replaying but this patch isn't in the peekahead, then we wouldn't have upserted
+    // either, and thus should not create the machine's upsert command.
+    let replaying_and_not_in_history = replaying_when_invoked && !seen_in_peekahead
+    let cannot_use_flag = !internal_flags.try_use(
+        .UpsertSearchAttributeOnPatch,
+        !replaying_when_invoked,
+    )
+    let maybe_upsert_cmd: std.Vec<MachineResponse> = []
+    if !(replaying_and_not_in_history || cannot_use_flag) {
+        // Produce an upsert SA command for this patch: every created change id, as a sorted JSON
+        // array under `TemporalChangeVersion`.
+        let all_ids: std.Vec<str> = existing_patch_ids
+        all_ids.push(patch_id.clone())
+        all_ids.sort()
+        let serialized = temporalio.common.to_json_payload(all_ids)
+        if serialized.data.len() >= MAX_SEARCH_ATTR_PAYLOAD_SIZE {
+            // Their `warn!` (no tracing in this slice): the visibility records lose this patch.
+            ()
+        } else {
+            // "type" is the expected metadata for this search attribute (their `KeywordList`).
+            serialized.metadata.push(temporal.api.common.v1.Payload_MetadataEntry {
+                key: "type",
+                value: std.bytes.of_str("KeywordList"),
+            })
+            let indexed: std.Vec<temporal.api.common.v1.SearchAttributes_IndexedFieldsEntry> = [
+                temporal.api.common.v1.SearchAttributes_IndexedFieldsEntry {
+                    key: temporalio.common.VERSION_SEARCH_ATTR_KEY,
+                    value: .Some(serialized),
+                },
+            ]
+            maybe_upsert_cmd.push(.NewCoreOriginatedCommand {
+                attrs: .UpsertWorkflowSearchAttributesCommandAttributes(
+                    temporal.api.command.v1.UpsertWorkflowSearchAttributesCommandAttributes {
+                        search_attributes: .Some(temporal.api.common.v1.SearchAttributes {
+                            indexed_fields: indexed,
+                        }),
+                    },
+                ),
+                annotations: annotations,
+            })
+        }
+    }
+
+    .Ok((
+        NewMachineWithCommand {
+            command: command,
+            machine: .Patch { machine: machine },
+        },
+        maybe_upsert_cmd,
+    ))
+}

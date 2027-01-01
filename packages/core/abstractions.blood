@@ -40,13 +40,15 @@ pub enum SlotKindType {
     Nexus,
 }
 
-/// The slot kinds this slice deals permits for (their `WorkflowSlotKind` / `ActivitySlotKind`).
+/// The slot kinds this slice deals permits for (their `WorkflowSlotKind` / `ActivitySlotKind` /
+/// `LocalActivitySlotKind`).
 ///
-/// Local-activity and Nexus slots are deferred with their subsystems.
+/// The Nexus slot is deferred with the Nexus subsystem.
 @derive(std.Eq, std.Hash, std.Show, Copy)
 pub enum SlotKind {
     Workflow,
     Activity,
+    LocalActivity,
 }
 
 /// The slot kind's type tag (their `SlotKind::kind`).
@@ -54,6 +56,7 @@ pub fn SlotKind.kind(k: SlotKind) -> SlotKindType {
     match k {
         .Workflow => .Workflow,
         .Activity => .Activity,
+        .LocalActivity => .LocalActivity,
     }
 }
 
@@ -62,6 +65,7 @@ pub fn SlotKind.task_name(k: SlotKind) -> str {
     match k {
         .Workflow => "workflow",
         .Activity => "activity",
+        .LocalActivity => "local_activity",
     }
 }
 
@@ -76,10 +80,17 @@ pub struct ActivitySlotInfo {
     pub activity_type: str = "",
 }
 
+/// What a local-activity slot is being used for (their `LocalActivitySlotInfo`,
+/// `core_interface.proto`).
+pub struct LocalActivitySlotInfo {
+    pub activity_type: str = "",
+}
+
 /// The `SlotKind::Info` associated type, as a value (their `SlotInfo<'_>`).
 pub enum SlotInfo {
     Workflow(WorkflowSlotInfo),
     Activity(ActivitySlotInfo),
+    LocalActivity(LocalActivitySlotInfo),
 }
 
 /// Which supplier produced a permit (their `SlotSupplierKind`).
@@ -151,6 +162,7 @@ pub struct KindCounters {
 pub struct DealerCounters {
     pub wft: KindCounters = KindCounters {},
     pub act: KindCounters = KindCounters {},
+    pub la: KindCounters = KindCounters {},
     pub context: PermitDealerContextData = PermitDealerContextData {},
     pub supplier_kind: SlotSupplierKind = .Fixed,
 }
@@ -159,6 +171,7 @@ priv fn k_size(c: DealerCounters, kind: SlotKind) -> u64 {
     match kind {
         .Workflow => c.wft.size,
         .Activity => c.act.size,
+        .LocalActivity => c.la.size,
     }
 }
 
@@ -166,6 +179,7 @@ priv fn k_extant(c: DealerCounters, kind: SlotKind) -> u64 {
     match kind {
         .Workflow => c.wft.extant,
         .Activity => c.act.extant,
+        .LocalActivity => c.la.extant,
     }
 }
 
@@ -173,6 +187,7 @@ priv fn k_unused(c: DealerCounters, kind: SlotKind) -> u64 {
     match kind {
         .Workflow => c.wft.unused_claimants,
         .Activity => c.act.unused_claimants,
+        .LocalActivity => c.la.unused_claimants,
     }
 }
 
@@ -180,6 +195,7 @@ priv fn k_max(c: DealerCounters, kind: SlotKind) -> std.Option<u64> {
     match kind {
         .Workflow => c.wft.max_permits,
         .Activity => c.act.max_permits,
+        .LocalActivity => c.la.max_permits,
     }
 }
 
@@ -187,6 +203,7 @@ priv fn k_outstanding(c: DealerCounters, kind: SlotKind) -> u64 {
     match kind {
         .Workflow => c.wft.outstanding,
         .Activity => c.act.outstanding,
+        .LocalActivity => c.la.outstanding,
     }
 }
 
@@ -194,6 +211,7 @@ priv fn k_close_requested(c: DealerCounters, kind: SlotKind) -> bool {
     match kind {
         .Workflow => c.wft.close_requested,
         .Activity => c.act.close_requested,
+        .LocalActivity => c.la.close_requested,
     }
 }
 
@@ -201,6 +219,7 @@ priv fn k_held(c: DealerCounters, kind: SlotKind, slot: u64) -> bool {
     match kind {
         .Workflow => c.wft.held.contains(slot),
         .Activity => c.act.held.contains(slot),
+        .LocalActivity => c.la.held.contains(slot),
     }
 }
 
@@ -208,6 +227,7 @@ priv fn k_released_total(c: DealerCounters, kind: SlotKind) -> u64 {
     match kind {
         .Workflow => c.wft.released_total,
         .Activity => c.act.released_total,
+        .LocalActivity => c.la.released_total,
     }
 }
 
@@ -215,6 +235,7 @@ priv fn k_used_total(c: DealerCounters, kind: SlotKind) -> u64 {
     match kind {
         .Workflow => c.wft.used_total,
         .Activity => c.act.used_total,
+        .LocalActivity => c.la.used_total,
     }
 }
 
@@ -256,6 +277,15 @@ priv fn k_take(mut c: DealerCounters, kind: SlotKind) -> std.Option<u64> {
             c.act.held.insert(s)
             s
         },
+        .LocalActivity => {
+            let s = c.la.next_slot
+            c.la.next_slot = s + 1u64
+            c.la.extant = c.la.extant + 1u64
+            c.la.outstanding = c.la.outstanding + 1u64
+            c.la.unused_claimants = c.la.unused_claimants + 1u64
+            c.la.held.insert(s)
+            s
+        },
     }
     .Some(slot)
 }
@@ -275,6 +305,12 @@ priv fn k_mark_used(mut c: DealerCounters, kind: SlotKind, slot: u64) -> () {
             c.act.marked_used.insert(slot)
             if c.act.unused_claimants > 0u64 { c.act.unused_claimants = c.act.unused_claimants - 1u64 }
             c.act.used_total = c.act.used_total + 1u64
+        },
+        .LocalActivity => {
+            if c.la.marked_used.contains(slot) { return }
+            c.la.marked_used.insert(slot)
+            if c.la.unused_claimants > 0u64 { c.la.unused_claimants = c.la.unused_claimants - 1u64 }
+            c.la.used_total = c.la.used_total + 1u64
         },
     }
 }
@@ -306,6 +342,17 @@ priv fn k_free(mut c: DealerCounters, kind: SlotKind, slot: u64) -> bool {
             if c.act.outstanding > 0u64 { c.act.outstanding = c.act.outstanding - 1u64 }
             c.act.released_total = c.act.released_total + 1u64
         },
+        .LocalActivity => {
+            c.la.held.remove(slot)
+            let was_used: bool = c.la.marked_used.contains(slot)
+            if was_used { c.la.marked_used.remove(slot) }
+            if !was_used && c.la.unused_claimants > 0u64 {
+                c.la.unused_claimants = c.la.unused_claimants - 1u64
+            }
+            if c.la.extant > 0u64 { c.la.extant = c.la.extant - 1u64 }
+            if c.la.outstanding > 0u64 { c.la.outstanding = c.la.outstanding - 1u64 }
+            c.la.released_total = c.la.released_total + 1u64
+        },
     }
     true
 }
@@ -314,6 +361,7 @@ priv fn k_close(mut c: DealerCounters, kind: SlotKind) -> () {
     match kind {
         .Workflow => { c.wft.close_requested = true },
         .Activity => { c.act.close_requested = true },
+        .LocalActivity => { c.la.close_requested = true },
     }
 }
 
@@ -321,6 +369,7 @@ priv fn k_set_max(mut c: DealerCounters, kind: SlotKind, max: std.Option<u64>) -
     match kind {
         .Workflow => { c.wft.max_permits = max },
         .Activity => { c.act.max_permits = max },
+        .LocalActivity => { c.la.max_permits = max },
     }
 }
 
@@ -475,6 +524,16 @@ pub fn dealer_counters(wft: u64, act: u64) -> DealerCounters {
     DealerCounters {
         wft: KindCounters { size: wft },
         act: KindCounters { size: act },
+    }
+}
+
+/// Counters with local-activity slots too (their `max_outstanding_local_activities` feeding a
+/// `FixedSizeSlotSupplier<LocalActivitySlotKind>`).
+pub fn dealer_counters_with_la(wft: u64, act: u64, la: u64) -> DealerCounters {
+    DealerCounters {
+        wft: KindCounters { size: wft },
+        act: KindCounters { size: act },
+        la: KindCounters { size: la },
     }
 }
 
