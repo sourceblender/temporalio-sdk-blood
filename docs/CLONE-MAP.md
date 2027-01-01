@@ -4383,3 +4383,45 @@ update-with-start acceptance loop on the existing `ExecuteMultiOperation` RPC.
   `start_update_with_start_workflow` takes the workflow, both inputs, options, and a wait stage
   as separate parameters. The call struct keeps the swappable-`str` lint off the new entry. The
   wait stage stays a parameter so `execute_update_with_start_workflow` can force `Completed`.
+
+## Worker heartbeat loop (2027-01-01, `packages/core` + `packages/client`, branch `feat/worker-heartbeat`)
+
+The L0-g deferral of `worker/heartbeat.rs`. Verified against their source: the loop is
+**not** deployment-gated. `SharedNamespaceWorker::new` describes the namespace and returns
+only when `worker_heartbeats` is not advertised, describe fails, `RecordWorkerHeartbeat`
+answers `Unimplemented`, or the last worker unregisters. A deployment version is a field
+on the payload (`WorkerConfig::computed_deployment_version`), not a gate. `RecordWorkerHeartbeat`
+was not in our client; it is now, with their `proxier!` tag (`namespaced_request!` only,
+30s deadline, not `IsUserLongPoll`).
+
+| file | their source |
+|---|---|
+| `packages/client/worker_heartbeat_rpc.blood` | `grpc.rs` `proxier!` entry `record_worker_heartbeat` |
+| `packages/client/worker_heartbeat_rpc_tests.blood` | the tag: not `IsUserLongPoll` |
+| `packages/core/worker_client.blood` | `WorkerClient::record_worker_heartbeat` (`resource_id = worker:{grouping_key}`) |
+| `packages/core/worker_heartbeat.blood` | `SharedNamespaceWorker` + `tick_heartbeat` + `computed_deployment_version` + `worker_control_task_queue` |
+| `packages/core/worker_heartbeat_tests.blood` | `heartbeat.rs` `mod tests`, by name where the machinery exists |
+
+### Parity — `heartbeat.rs` `mod tests`
+
+| their test | the port | status |
+|---|---|---|
+| `heartbeat_only_includes_started_workers` | same name | matched |
+| `worker_heartbeat_basic` | same name | different (host/pid are the slot snapshot, not `gethostname` / `process::id`; no in-memory meter fields; environment is a presence flag, not `environment::detect`) |
+| `heartbeat_reports_auto_enroll_after_worker_starts` | — | deferred (their `activity_poller_info` is filled only when an in-memory meter exists; we have no meter) |
+| `worker_commands_not_polled_when_capability_disabled` | same name | matched (control queue stays disabled; no `PollNexusTaskQueue`) |
+| `worker_command_cancel_activity` | — | deferred (nexus command poller; `WorkerConfig.validate` still rejects `enable_nexus`) |
+
+Extra pins, not in their `mod tests`: `worker_heartbeat_cadence_follows_the_interval` (Clock.Test: inside the interval does not send, the boundary does), `heartbeat_deployment_version_follows_build_id` (their `None { build_id }` arm), `worker_heartbeat_does_not_start_without_the_capability`, `worker_heartbeat_stops_on_unimplemented`, `heartbeat_interval_must_be_between_1s_and_60s` (their `RuntimeOptionsBuilder::build`, 1s..=60s; the loop itself does not enforce it, matching `SharedNamespaceWorker::new`).
+
+`worker_heartbeat_tests.rs` (9 integ legs) stays blocked: it needs a live worker that heartbeats on its own, plus `ListWorkers` / metrics exporters. Not this slice.
+
+### Divergences
+
+- 2027-01-01 — **The loop is a pump, not a spawned task.** Their `tokio::spawn` + `tokio::time::interval` is `SharedNamespaceWorker.pump` on `std.sys.Clock`. The first pump describes and ticks immediately (their interval's first tick). A pump inside the interval is a no-op. One pump fires one tick, even if the clock jumped several intervals. Same precedent as the activity heartbeat manager.
+- 2027-01-01 — **Not wired into `Worker.poll`.** Their loop is owned by the client worker set, not by each poll. `Worker` still does not start it. A caller registers slots and pumps. Existing poll paths do not send `RecordWorkerHeartbeat`, so the 849 suite does not grow an RPC.
+- 2027-01-01 — **`WorkerDeploymentBased` is still absent.** `computed_deployment_version` implements their `None { build_id }` arm only: a non-empty build id is a version with an empty deployment name; an empty build id is `None`. A deployment name never appears until that variant lands. The loop still runs without it.
+- 2027-01-01 — **Nexus worker-command polling is not started.** When `worker_commands` is advertised, their spawn builds a nexus-only worker on `temporal-sys/worker-commands/{namespace}/{grouping_key}`. We record the capability and leave `worker_control_task_queue_enabled` false. `worker_control_task_queue` is ported so the name is ready.
+- 2027-01-01 — **No in-memory heartbeat metrics.** Slot info, poller info, sticky-cache counters, cpu/mem, plugins, and drivers stay unset. `environment` is a one-shot presence flag cleared on the first successful send (their success callback), not `environment::detect()`.
+- 2027-01-01 — **Host name and process id are caller-supplied.** No `gethostname` in std. The slot carries the snapshot the payload copies. Grouping key lives on the shared loop, not on `Connection` (their `worker_grouping_key()`).
+- 2027-01-01 — **`RecordWorkerHeartbeat` is RPC 28 of 123.** The surface pins moved from 27/96 missing to 28/95 missing.

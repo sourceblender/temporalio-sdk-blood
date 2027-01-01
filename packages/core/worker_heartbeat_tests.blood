@@ -1,0 +1,353 @@
+namespace temporalio.core
+
+// Worker-heartbeat loop tests.
+//
+// Parity oracle: temporalio/sdk-rust `crates/sdk-core/src/worker/heartbeat.rs` `mod tests`
+// @ 5aee6c9 — `heartbeat_only_includes_started_workers`, `worker_heartbeat_basic`,
+// `worker_commands_not_polled_when_capability_disabled`.
+//
+// `heartbeat_reports_auto_enroll_after_worker_starts` needs in-memory poller metrics (their
+// `activity_poller_info` is filled only when an in-memory meter exists). `worker_command_cancel_activity`
+// needs the nexus command poller. Both stay deferred — see docs/CLONE-MAP.md.
+//
+// Their spawned `tokio::time::interval` is `std.sys.Clock.Test` plus `pump`. The mock
+// `WorkerClient::record_worker_heartbeat` sits above gRPC retry; the test connection uses
+// `RetryOptions.no_retries()` so one scripted `Unavailable` is one loop error, not a retry.
+
+fn wh_connection() -> temporalio.client.Connection {
+    temporalio.client.Connection {
+        target: "http://127.0.0.1:7233",
+        identity: "test-identity",
+        api_key: .None,
+        connect_timeout: .None,
+        retry_options: temporalio.client.RetryOptions.no_retries(),
+        headers: [],
+        binary_headers: [],
+        client_name: "test-core",
+        client_version: "0.0.0",
+        grpc_compression: .None,
+        max_incoming_grpc_bytes: 4_194_304u64,
+        max_outgoing_grpc_bytes: 4_194_304u64,
+        queue_max_messages: 64u64,
+        queue_max_bytes: 8_388_608u64,
+        allow_private_ips: true,
+        capabilities: .None,
+    }
+}
+
+priv fn wh_describe(heartbeats: bool, commands: bool) -> std.Vec<u8> {
+    temporal.api.workflowservice.v1.DescribeNamespaceResponse.encode(
+        temporal.api.workflowservice.v1.DescribeNamespaceResponse {
+            namespace_info: .Some(temporal.api.r#namespace.v1.NamespaceInfo {
+                capabilities: .Some(temporal.api.r#namespace.v1.NamespaceInfo_Capabilities {
+                    worker_heartbeats: heartbeats,
+                    worker_commands: commands,
+                }),
+            }),
+        },
+    )
+}
+
+fn wh_hb_reply() -> std.Vec<u8> {
+    temporal.api.workflowservice.v1.RecordWorkerHeartbeatResponse.encode(
+        temporal.api.workflowservice.v1.RecordWorkerHeartbeatResponse {},
+    )
+}
+
+fn wh_advance(ms: i64) -> () needs { std.sys.Clock.TestControl } {
+    std.sys.Clock.TestControl.advance(std.time.millis(ms))
+}
+
+fn wh_requests(state: std.sync.Shared<std.sync.Mutex<temporalio.client.Script>>) -> std.Vec<temporalio.client.GrpcRequest> {
+    std.sync.Shared.with_mutex(state, { mut s => { temporalio.client.Script.requests(s) } })
+}
+
+fn wh_hb_calls(reqs: std.Vec<temporalio.client.GrpcRequest>) -> std.Vec<temporalio.client.GrpcRequest> {
+    let out: std.Vec<temporalio.client.GrpcRequest> = []
+    let i: u64 = 0
+    while i < reqs.len() {
+        if reqs[i].rpc == "RecordWorkerHeartbeat" { out.push(reqs[i].clone()) }
+        i += 1
+    }
+    out
+}
+
+fn wh_decode(req: temporalio.client.GrpcRequest) -> temporal.api.workflowservice.v1.RecordWorkerHeartbeatRequest {
+    temporal.api.workflowservice.v1.RecordWorkerHeartbeatRequest.decode(
+        req.proto.view_of(),
+        proto.Options.standard(),
+    ) ?? temporal.api.workflowservice.v1.RecordWorkerHeartbeatRequest {}
+}
+
+/// Their `heartbeat_only_includes_started_workers`.
+test "heartbeat_only_includes_started_workers" {
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed } {
+        let state = std.sync.Shared.new_mutex(
+            temporalio.client.Script.empty()
+                .with("DescribeNamespace", [.Reply { proto: wh_describe(true, false) }])
+                .with("RecordWorkerHeartbeat", [.Reply { proto: wh_hb_reply() }]),
+        )
+        defer std.sync.Shared.release_mutex(move state)
+        provide { temporalio.client.GrpcCaller.Scripted(state.share()) } {
+            let client = WorkerClient.new(wh_connection(), "test-namespace", "ignored")
+            let loop_ = SharedNamespaceWorker.new(client, "test-namespace", 100_000_000u64, "group-1")
+            let idle = WorkerHeartbeatSlot.new("idle-worker", "tq")
+            let started = WorkerHeartbeatSlot.new("started-worker", "tq")
+            SharedNamespaceWorker.register(mut loop_, move idle)
+            SharedNamespaceWorker.register(mut loop_, move started)
+            SharedNamespaceWorker.mark_started(mut loop_, "started-worker")
+            let stop = SharedNamespaceWorker.pump(mut loop_)
+            assert !stop
+            assert SharedNamespaceWorker.invocations(loop_, "idle-worker") == .Some(1u64)
+            assert SharedNamespaceWorker.invocations(loop_, "started-worker") == .Some(1u64)
+        }
+        let sent = wh_hb_calls(wh_requests(state))
+        assert sent.len() == 1u64
+        let request = wh_decode(sent[0])
+        assert request.r#namespace == "test-namespace"
+        assert request.identity == "test-identity"
+        assert request.resource_id == "worker:group-1"
+        assert request.worker_heartbeat.len() == 1u64
+        assert request.worker_heartbeat[0].worker_instance_key == "started-worker"
+    }
+}
+
+/// Their `worker_heartbeat_basic`, minus the in-memory meter fields.
+///
+/// First send is `Unavailable` (their "heartbeat retry"); the loop continues. Environment is
+/// present until a send succeeds, then the success callback clears it.
+test "worker_heartbeat_basic" {
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed } {
+        wh_advance(1)
+        let state = std.sync.Shared.new_mutex(
+            temporalio.client.Script.empty()
+                .with("DescribeNamespace", [.Reply { proto: wh_describe(true, false) }])
+                .with("RecordWorkerHeartbeat", [
+                    .Fail { status: grpc.Status.unavailable("heartbeat retry"), kind: .Plain },
+                    .Reply { proto: wh_hb_reply() },
+                ]),
+        )
+        defer std.sync.Shared.release_mutex(move state)
+        provide { temporalio.client.GrpcCaller.Scripted(state.share()) } {
+            let client = WorkerClient.new(wh_connection(), "test-namespace", "wk")
+            let loop_ = SharedNamespaceWorker.new(client, "test-namespace", 100_000_000u64, "group-1")
+            let slot = WorkerHeartbeatSlot {
+                worker_instance_key: "wk",
+                task_queue: "tq",
+                build_id: "",
+                host_name: "test-host",
+                process_id: "4242",
+                environment_pending: true,
+                status: .Running,
+            }
+            SharedNamespaceWorker.register(mut loop_, move slot)
+            // Their callback returns None until mark_started. Pumping now would consume the
+            // interval's immediate first tick; the exclusion is `heartbeat_only_includes_started_workers`.
+            SharedNamespaceWorker.mark_started(mut loop_, "wk")
+            let stop = SharedNamespaceWorker.pump(mut loop_)
+            assert !stop
+            wh_advance(100)
+            let stop2 = SharedNamespaceWorker.pump(mut loop_)
+            assert !stop2
+            wh_advance(100)
+            let stop3 = SharedNamespaceWorker.pump(mut loop_)
+            assert !stop3
+        }
+        let sent = wh_hb_calls(wh_requests(state))
+        assert sent.len() == 3u64
+        let i: u64 = 0
+        while i < sent.len() {
+            let request = wh_decode(sent[i])
+            assert request.worker_heartbeat.len() == 1u64
+            let heartbeat = request.worker_heartbeat[0]
+            assert heartbeat.worker_identity == "test-identity"
+            assert heartbeat.worker_instance_key == "wk"
+            assert heartbeat.sdk_name == "test-core"
+            assert heartbeat.sdk_version == "0.0.0"
+            assert heartbeat.heartbeat_time is .Some(_)
+            assert heartbeat.start_time is .Some(_)
+            assert heartbeat.task_queue == "tq"
+            assert heartbeat.status == .Running
+            // Empty build id: their `computed_deployment_version` returns None.
+            assert heartbeat.deployment_version is .None
+            if heartbeat.host_info is .Some(host) {
+                assert host.host_name == "test-host"
+                assert host.process_id == "4242"
+                assert host.worker_grouping_key == "group-1"
+            } else {
+                assert false
+            }
+            // Present on the failed send and the first success; cleared after that success.
+            if i < 2u64 {
+                assert heartbeat.environment is .Some(_)
+            } else {
+                assert heartbeat.environment is .None
+            }
+            i += 1
+        }
+    }
+}
+
+/// Deployment version is a payload field, not a gate. Their `None { build_id }` arm.
+test "heartbeat_deployment_version_follows_build_id" {
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed } {
+        wh_advance(1)
+        let state = std.sync.Shared.new_mutex(
+            temporalio.client.Script.empty()
+                .with("DescribeNamespace", [.Reply { proto: wh_describe(true, false) }])
+                .with("RecordWorkerHeartbeat", [.Reply { proto: wh_hb_reply() }]),
+        )
+        defer std.sync.Shared.release_mutex(move state)
+        provide { temporalio.client.GrpcCaller.Scripted(state.share()) } {
+            let client = WorkerClient.new(wh_connection(), "test-namespace", "wk")
+            let loop_ = SharedNamespaceWorker.new(client, "test-namespace", 100_000_000u64, "group-1")
+            let slot = WorkerHeartbeatSlot {
+                worker_instance_key: "wk",
+                task_queue: "tq",
+                build_id: "build-9",
+            }
+            SharedNamespaceWorker.register(mut loop_, move slot)
+            SharedNamespaceWorker.mark_started(mut loop_, "wk")
+            let stop = SharedNamespaceWorker.pump(mut loop_)
+            assert !stop
+        }
+        let sent = wh_hb_calls(wh_requests(state))
+        assert sent.len() == 1u64
+        let heartbeat = wh_decode(sent[0]).worker_heartbeat[0]
+        if heartbeat.deployment_version is .Some(version) {
+            assert version.build_id == "build-9"
+            // Their `WorkerDeploymentBased` arm is the one that sets a deployment name.
+            assert version.deployment_name == ""
+        } else {
+            assert false
+        }
+    }
+}
+
+/// Clock.Test cadence: a pump inside the interval does not send; the next interval does.
+test "worker_heartbeat_cadence_follows_the_interval" {
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed } {
+        wh_advance(1)
+        let state = std.sync.Shared.new_mutex(
+            temporalio.client.Script.empty()
+                .with("DescribeNamespace", [.Reply { proto: wh_describe(true, false) }])
+                .with("RecordWorkerHeartbeat", [.Reply { proto: wh_hb_reply() }]),
+        )
+        defer std.sync.Shared.release_mutex(move state)
+        provide { temporalio.client.GrpcCaller.Scripted(state.share()) } {
+            let client = WorkerClient.new(wh_connection(), "test-namespace", "wk")
+            let loop_ = SharedNamespaceWorker.new(client, "test-namespace", 100_000_000u64, "group-1")
+            let slot = WorkerHeartbeatSlot.new("wk", "tq")
+            SharedNamespaceWorker.register(mut loop_, move slot)
+            SharedNamespaceWorker.mark_started(mut loop_, "wk")
+            assert !SharedNamespaceWorker.pump(mut loop_)
+            assert wh_hb_calls(wh_requests(state)).len() == 1u64
+            wh_advance(99)
+            assert !SharedNamespaceWorker.pump(mut loop_)
+            assert wh_hb_calls(wh_requests(state)).len() == 1u64
+            wh_advance(1)
+            assert !SharedNamespaceWorker.pump(mut loop_)
+            assert wh_hb_calls(wh_requests(state)).len() == 2u64
+            wh_advance(100)
+            assert !SharedNamespaceWorker.pump(mut loop_)
+            assert wh_hb_calls(wh_requests(state)).len() == 3u64
+        }
+    }
+}
+
+/// Their `worker_commands_not_polled_when_capability_disabled`.
+test "worker_commands_not_polled_when_capability_disabled" {
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed } {
+        let state = std.sync.Shared.new_mutex(
+            temporalio.client.Script.empty()
+                .with("DescribeNamespace", [.Reply { proto: wh_describe(true, false) }])
+                .with("RecordWorkerHeartbeat", [.Reply { proto: wh_hb_reply() }]),
+        )
+        defer std.sync.Shared.release_mutex(move state)
+        provide { temporalio.client.GrpcCaller.Scripted(state.share()) } {
+            let client = WorkerClient.new(wh_connection(), "test-namespace", "wk")
+            let loop_ = SharedNamespaceWorker.new(client, "ns-1", 100_000_000u64, "group-1")
+            // Their callback returns None (not started) and still runs.
+            let slot = WorkerHeartbeatSlot.new("wk", "tq")
+            SharedNamespaceWorker.register(mut loop_, move slot)
+            assert !SharedNamespaceWorker.pump(mut loop_)
+            assert SharedNamespaceWorker.invocations(loop_, "wk") == .Some(1u64)
+            assert !SharedNamespaceWorker.worker_commands_supported(loop_)
+            assert !SharedNamespaceWorker.worker_control_task_queue_enabled(loop_)
+            assert worker_control_task_queue("ns-1", "group-1") == "temporal-sys/worker-commands/ns-1/group-1"
+        }
+        assert wh_hb_calls(wh_requests(state)).len() == 0u64
+        let seen = wh_requests(state)
+        let polled_nexus: bool = false
+        let i: u64 = 0
+        while i < seen.len() {
+            if seen[i].rpc == "PollNexusTaskQueue" { polled_nexus = true }
+            i += 1
+        }
+        assert !polled_nexus
+    }
+}
+
+test "worker_heartbeat_does_not_start_without_the_capability" {
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed } {
+        let state = std.sync.Shared.new_mutex(
+            temporalio.client.Script.empty()
+                .with("DescribeNamespace", [.Reply { proto: wh_describe(false, false) }])
+                .with("RecordWorkerHeartbeat", [.Reply { proto: wh_hb_reply() }]),
+        )
+        defer std.sync.Shared.release_mutex(move state)
+        provide { temporalio.client.GrpcCaller.Scripted(state.share()) } {
+            let client = WorkerClient.new(wh_connection(), "test-namespace", "wk")
+            let loop_ = SharedNamespaceWorker.new(client, "test-namespace", 100_000_000u64, "group-1")
+            let slot = WorkerHeartbeatSlot.new("wk", "tq")
+            SharedNamespaceWorker.register(mut loop_, move slot)
+            SharedNamespaceWorker.mark_started(mut loop_, "wk")
+            assert SharedNamespaceWorker.pump(mut loop_)
+            assert SharedNamespaceWorker.stopped(loop_)
+            assert SharedNamespaceWorker.invocations(loop_, "wk") == .Some(0u64)
+        }
+        assert wh_hb_calls(wh_requests(state)).len() == 0u64
+    }
+}
+
+test "worker_heartbeat_stops_on_unimplemented" {
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed } {
+        wh_advance(1)
+        let state = std.sync.Shared.new_mutex(
+            temporalio.client.Script.empty()
+                .with("DescribeNamespace", [.Reply { proto: wh_describe(true, true) }])
+                .with("RecordWorkerHeartbeat", [
+                    .Fail { status: grpc.Status.unimplemented("unknown method"), kind: .Plain },
+                ]),
+        )
+        defer std.sync.Shared.release_mutex(move state)
+        provide { temporalio.client.GrpcCaller.Scripted(state.share()) } {
+            let client = WorkerClient.new(wh_connection(), "test-namespace", "wk")
+            let loop_ = SharedNamespaceWorker.new(client, "test-namespace", 100_000_000u64, "group-1")
+            let slot = WorkerHeartbeatSlot.new("wk", "tq")
+            SharedNamespaceWorker.register(mut loop_, move slot)
+            SharedNamespaceWorker.mark_started(mut loop_, "wk")
+            assert SharedNamespaceWorker.pump(mut loop_)
+            assert SharedNamespaceWorker.stopped(loop_)
+            // Capability was recorded; the poller still did not start.
+            assert SharedNamespaceWorker.worker_commands_supported(loop_)
+            assert !SharedNamespaceWorker.worker_control_task_queue_enabled(loop_)
+            wh_advance(100)
+            assert SharedNamespaceWorker.pump(mut loop_)
+        }
+        assert wh_hb_calls(wh_requests(state)).len() == 1u64
+    }
+}
+
+test "heartbeat_interval_must_be_between_1s_and_60s" {
+    let ok: std.Result<(), WorkerHeartbeatError> = try { validate_worker_heartbeat_interval(DEFAULT_WORKER_HEARTBEAT_INTERVAL_NS)? }
+    assert ok is .Ok(_)
+    let too_small: std.Result<(), WorkerHeartbeatError> = try { validate_worker_heartbeat_interval(999_999_999u64)? }
+    assert too_small is .Err(_)
+    let too_big: std.Result<(), WorkerHeartbeatError> = try { validate_worker_heartbeat_interval(60_000_000_001u64)? }
+    assert too_big is .Err(_)
+    let min_ok: std.Result<(), WorkerHeartbeatError> = try { validate_worker_heartbeat_interval(WORKER_HEARTBEAT_MIN_INTERVAL_NS)? }
+    assert min_ok is .Ok(_)
+    let max_ok: std.Result<(), WorkerHeartbeatError> = try { validate_worker_heartbeat_interval(WORKER_HEARTBEAT_MAX_INTERVAL_NS)? }
+    assert max_ok is .Ok(_)
+}

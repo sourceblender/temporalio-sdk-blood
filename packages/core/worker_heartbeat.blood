@@ -1,0 +1,399 @@
+namespace temporalio.core
+
+// The worker-level heartbeat loop.
+//
+// Ported from temporalio/sdk-rust `crates/sdk-core/src/worker/heartbeat.rs`
+// (`SharedNamespaceWorker`, `tick_heartbeat`) and `worker/mod.rs`
+// (`WorkerHeartbeatManager`, `computed_deployment_version`, `worker_control_task_queue`)
+// @ 5aee6c9.
+//
+// Their loop is a `tokio::spawn` + `tokio::time::interval`. This port is a deadline on
+// `std.sys.Clock`, pumped by `SharedNamespaceWorker.pump` — the same shape as the activity
+// heartbeat manager. It is NOT deployment-gated: their spawn returns only when
+// `describe_namespace` fails, the namespace does not advertise `worker_heartbeats`, the RPC
+// answers `Unimplemented`, or the worker set is cancelled. A deployment version is a field on
+// the payload (`computed_deployment_version`), not a gate.
+//
+// The nexus worker-command poller their spawn starts when `worker_commands` is set is not
+// ported (no nexus worker). `worker_control_task_queue_enabled` stays false. See
+// docs/CLONE-MAP.md.
+
+/// Their `RuntimeOptions` default heartbeat interval (60s).
+pub const DEFAULT_WORKER_HEARTBEAT_INTERVAL_NS: u64 = 60_000_000_000u64
+
+/// Inclusive lower bound of their `RuntimeOptionsBuilder::build` check.
+pub const WORKER_HEARTBEAT_MIN_INTERVAL_NS: u64 = 1_000_000_000u64
+
+/// Inclusive upper bound of their `RuntimeOptionsBuilder::build` check.
+pub const WORKER_HEARTBEAT_MAX_INTERVAL_NS: u64 = 60_000_000_000u64
+
+/// Why a runtime heartbeat interval was rejected (their `build()`'s `Err(String)`).
+pub enum WorkerHeartbeatError {
+    InvalidInterval { message: str },
+}
+
+/// Their `RuntimeOptionsBuilder::build` interval check. `SharedNamespaceWorker.new` does not
+/// call this — their unit tests pass 100ms straight to the loop.
+pub fn validate_worker_heartbeat_interval(interval_ns: u64) -> () fails { WorkerHeartbeatError } {
+    if interval_ns < WORKER_HEARTBEAT_MIN_INTERVAL_NS || interval_ns > WORKER_HEARTBEAT_MAX_INTERVAL_NS {
+        fail .InvalidInterval { message: "heartbeat_interval must be between 1s and 60s" }
+    }
+}
+
+/// Their `worker_control_task_queue`. The command poller that would use it is deferred.
+pub fn worker_control_task_queue(r#namespace: str, grouping_key: str) -> str {
+    "temporal-sys/worker-commands/${r#namespace}/${grouping_key}"
+}
+
+/// Their `WorkerConfig::computed_deployment_version` for the variants this port has.
+///
+/// `WorkerVersioningStrategy` is only `None { build_id }` (the deployment variant is deferred
+/// with stage 5). A non-empty build id still becomes a version with an empty deployment name —
+/// that is their `None` arm. An empty build id is `None` (`wdv.is_empty()`).
+pub fn computed_deployment_version(
+    move s: WorkerVersioningStrategy,
+) -> std.Option<temporal.api.deployment.v1.WorkerDeploymentVersion> {
+    let build_id = WorkerVersioningStrategy.build_id(move s)
+    if build_id == "" {
+        .None
+    } else {
+        .Some(temporal.api.deployment.v1.WorkerDeploymentVersion {
+            build_id: build_id,
+            deployment_name: "",
+        })
+    }
+}
+
+/// One worker registered with the shared-namespace heartbeat loop (their `WorkerCallbacks`
+/// heartbeat half, plus the fields `WorkerHeartbeatManager` closes over).
+pub struct WorkerHeartbeatSlot {
+    pub worker_instance_key: str,
+    pub task_queue: str,
+    pub build_id: str = "",
+    pub host_name: str = "",
+    pub process_id: str = "",
+    /// Their `start_time` `OnceLock`: the callback returns `None` until this is set.
+    pub started: bool = false,
+    pub start_time_seconds: i64 = 0,
+    pub start_time_nanos: i32 = 0,
+    pub has_start_time: bool = false,
+    /// Their `environment_info` mutex: taken (cleared) on the first successful send.
+    pub environment_pending: bool = false,
+    pub status: temporal.api.enums.v1.WorkerStatus = .Running,
+    /// How many times the heartbeat callback has been invoked. Their closure always runs;
+    /// a not-started worker still counts and contributes nothing.
+    pub invocations: u64 = 0,
+    /// Cleared by `unregister`. A vec has no index-remove, so a dead slot stays in place.
+    pub live: bool = true,
+    pub last_heartbeat_ns: i64 = 0,
+    pub has_last_heartbeat: bool = false,
+}
+
+/// Build a not-yet-started slot (their `WorkerCallbacks::new` before `mark_started`).
+pub fn WorkerHeartbeatSlot.new(move worker_instance_key: str, move task_queue: str) -> WorkerHeartbeatSlot {
+    WorkerHeartbeatSlot {
+        worker_instance_key: worker_instance_key,
+        task_queue: task_queue,
+    }
+}
+
+/// The shared-namespace heartbeat loop (their `SharedNamespaceWorker`).
+///
+/// One loop per namespace. Callers register slots, mark the ones that have started, and
+/// `pump`. The first pump describes the namespace; later pumps send on the interval.
+pub struct SharedNamespaceWorker {
+    pub r#namespace: str,
+    pub grouping_key: str,
+    pub interval_ns: u64,
+    pub client: WorkerClient,
+    priv slots: std.Vec<WorkerHeartbeatSlot>,
+    priv capabilities_resolved: bool,
+    priv worker_heartbeats: bool,
+    priv worker_commands: bool,
+    priv stopped: bool,
+    /// Their `worker_control_task_queue_enabled`. Stays false: the nexus command poller is deferred.
+    priv control_task_queue_enabled: bool,
+    priv next_due_ns: u64,
+}
+
+/// Their `SharedNamespaceWorker::new`, without the spawned task. `interval_ns` is their
+/// `heartbeat_interval`. The loop does not validate it (their constructor does not either).
+pub fn SharedNamespaceWorker.new(
+    move client: WorkerClient,
+    move r#namespace: str,
+    interval_ns: u64,
+    move grouping_key: str,
+) -> SharedNamespaceWorker {
+    SharedNamespaceWorker {
+        r#namespace: r#namespace,
+        grouping_key: grouping_key,
+        interval_ns: interval_ns,
+        client: client,
+        slots: [],
+        capabilities_resolved: false,
+        worker_heartbeats: false,
+        worker_commands: false,
+        stopped: false,
+        control_task_queue_enabled: false,
+        next_due_ns: 0u64,
+    }
+}
+
+/// Their `namespace()`.
+pub fn SharedNamespaceWorker.namespace(w: SharedNamespaceWorker) -> str {
+    w.r#namespace.clone()
+}
+
+/// Their `register_callback`.
+pub fn SharedNamespaceWorker.register(mut w: SharedNamespaceWorker, move slot: WorkerHeartbeatSlot) -> () {
+    w.slots.push(move slot)
+}
+
+/// Their `unregister_callback`. Returns whether the map is now empty — their cancel.
+pub fn SharedNamespaceWorker.unregister(mut w: SharedNamespaceWorker, key: str) -> bool {
+    let i: u64 = 0
+    while i < w.slots.len() {
+        if w.slots[i].live && w.slots[i].worker_instance_key == key {
+            w.slots[i].live = false
+        }
+        i += 1
+    }
+    if SharedNamespaceWorker.num_workers(w) == 0u64 {
+        w.stopped = true
+        true
+    } else {
+        false
+    }
+}
+
+/// How many workers are registered (their `num_workers`).
+pub fn SharedNamespaceWorker.num_workers(w: SharedNamespaceWorker) -> u64 {
+    let n: u64 = 0
+    let i: u64 = 0
+    while i < w.slots.len() {
+        if w.slots[i].live { n += 1 }
+        i += 1
+    }
+    n
+}
+
+/// Their `worker_control_task_queue_enabled`. Stays false: the nexus command poller is deferred.
+pub fn SharedNamespaceWorker.worker_control_task_queue_enabled(w: SharedNamespaceWorker) -> bool {
+    w.control_task_queue_enabled
+}
+
+/// Whether `describe_namespace` advertised `worker_commands`. Recorded, not acted on.
+pub fn SharedNamespaceWorker.worker_commands_supported(w: SharedNamespaceWorker) -> bool {
+    w.worker_commands
+}
+
+/// Whether the loop has stopped (capability missing, describe failed, `Unimplemented`, or cancel).
+pub fn SharedNamespaceWorker.stopped(w: SharedNamespaceWorker) -> bool {
+    w.stopped
+}
+
+/// Their `WorkerHeartbeatManager::mark_started`: the slot's callback starts returning a heartbeat.
+pub fn SharedNamespaceWorker.mark_started(mut w: SharedNamespaceWorker, key: str) -> () needs { std.sys.Clock } {
+    let at = find_live_slot(w, key)
+    if at is .Some(i) {
+        let now = worker_heartbeat_now()
+        w.slots[i].started = true
+        w.slots[i].has_start_time = true
+        w.slots[i].start_time_seconds = now.seconds
+        w.slots[i].start_time_nanos = now.nanos
+    }
+}
+
+/// How many times `key`'s callback has run. `.None` if it was never registered.
+pub fn SharedNamespaceWorker.invocations(w: SharedNamespaceWorker, key: str) -> std.Option<u64> {
+    let at = find_live_slot(w, key)
+    match at {
+        .Some(i) => .Some(w.slots[i].invocations),
+        .None => .None,
+    }
+}
+
+/// One turn of their spawned task.
+///
+/// Returns true when the loop should stop (their `tick_heartbeat` / the early `return`s).
+/// A pump before the interval elapses is a no-op and returns false. The first pump after
+/// construction describes the namespace and, when heartbeats are supported, ticks immediately
+/// — their `tokio::time::interval` fires its first tick at once.
+pub fn SharedNamespaceWorker.pump(mut w: SharedNamespaceWorker) -> bool
+    needs { temporalio.client.GrpcCaller, std.sys.Clock, std.sys.Random } {
+    if w.stopped { return true }
+    if !w.capabilities_resolved {
+        if !resolve_heartbeat_capabilities(mut w) { return true }
+    }
+    let now = std.sys.Clock.now()
+    if w.next_due_ns != 0u64 && now < w.next_due_ns { return false }
+    let stop = tick_heartbeat(mut w)
+    if stop {
+        w.stopped = true
+        return true
+    }
+    w.next_due_ns = std.sys.Clock.now() + w.interval_ns
+    false
+}
+
+priv fn find_live_slot(w: SharedNamespaceWorker, key: str) -> std.Option<u64> {
+    let i: u64 = 0
+    while i < w.slots.len() {
+        if w.slots[i].live && w.slots[i].worker_instance_key == key { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+priv fn resolve_heartbeat_capabilities(mut w: SharedNamespaceWorker) -> bool
+    needs { temporalio.client.GrpcCaller, std.sys.Clock, std.sys.Random } {
+    let described: std.Result<temporal.api.workflowservice.v1.DescribeNamespaceResponse, WorkerRpcError> = try {
+        WorkerClient.describe_namespace(w.client)?
+    }
+    match move described {
+        .Err(_) => {
+            // Their `warn!` + `return` on a describe failure.
+            w.stopped = true
+            w.capabilities_resolved = true
+            false
+        },
+        .Ok(resp) => {
+            let caps: std.Option<temporal.api.r#namespace.v1.NamespaceInfo_Capabilities> = match resp.namespace_info {
+                .Some(info) => info.capabilities,
+                .None => .None,
+            }
+            let heartbeats: bool = match caps {
+                .Some(c) => c.worker_heartbeats,
+                .None => false,
+            }
+            let commands: bool = match caps {
+                .Some(c) => c.worker_commands,
+                .None => false,
+            }
+            w.worker_heartbeats = heartbeats
+            w.worker_commands = commands
+            w.capabilities_resolved = true
+            if !heartbeats {
+                // Their "server version does not support it" early return.
+                w.stopped = true
+                false
+            } else {
+                // `worker_commands` would start the nexus command poller. Deferred — the
+                // control task queue stays disabled either way.
+                true
+            }
+        },
+    }
+}
+
+/// Their `tick_heartbeat`. Returns true when the loop should stop (`Unimplemented`).
+priv fn tick_heartbeat(mut w: SharedNamespaceWorker) -> bool
+    needs { temporalio.client.GrpcCaller, std.sys.Clock, std.sys.Random } {
+    let heartbeats: std.Vec<temporal.api.worker.v1.WorkerHeartbeat> = []
+    let sent: std.Vec<u64> = []
+    let i: u64 = 0
+    while i < w.slots.len() {
+        if w.slots[i].live {
+            w.slots[i].invocations = w.slots[i].invocations + 1u64
+            if w.slots[i].started {
+                heartbeats.push(build_worker_heartbeat(w, i))
+                sent.push(i)
+            }
+        }
+        i += 1
+    }
+    if heartbeats.len() == 0u64 { return false }
+    let reply: std.Result<temporal.api.workflowservice.v1.RecordWorkerHeartbeatResponse, WorkerRpcError> = try {
+        WorkerClient.record_worker_heartbeat(
+            w.client,
+            w.r#namespace.clone(),
+            heartbeats,
+            w.grouping_key.clone(),
+        )?
+    }
+    match move reply {
+        .Err(e) => {
+            if e.status.code is .Unimplemented { return true }
+            // Their `warn!` on any other network error; the loop continues.
+            false
+        },
+        .Ok(_) => {
+            let now = worker_heartbeat_wall_ns()
+            let j: u64 = 0
+            while j < sent.len() {
+                let at = sent[j]
+                // Their `heartbeat_success` callback: environment is sent once.
+                w.slots[at].environment_pending = false
+                w.slots[at].has_last_heartbeat = true
+                w.slots[at].last_heartbeat_ns = now
+                j += 1
+            }
+            false
+        },
+    }
+}
+
+priv fn build_worker_heartbeat(
+    w: SharedNamespaceWorker,
+    at: u64,
+) -> temporal.api.worker.v1.WorkerHeartbeat needs { std.sys.Clock } {
+    let now = worker_heartbeat_wall_ns()
+    let elapsed: std.Option<google.protobuf.Duration> = if w.slots[at].has_last_heartbeat {
+        let delta: i64 = now - w.slots[at].last_heartbeat_ns
+        if delta <= 0 {
+            .Some(google.protobuf.Duration { seconds: 0, nanos: 0 })
+        } else {
+            let parts = temporalio.common.split_nanos(delta)
+            .Some(google.protobuf.Duration { seconds: parts.0, nanos: parts.1 })
+        }
+    } else {
+        .None
+    }
+    let sdk = WorkerClient.sdk_name_and_version(w.client)
+    let environment: std.Option<temporal.api.worker.v1.EnvironmentInfo> = if w.slots[at].environment_pending {
+        .Some(temporal.api.worker.v1.EnvironmentInfo {})
+    } else {
+        .None
+    }
+    let start_time: std.Option<google.protobuf.Timestamp> = if w.slots[at].has_start_time {
+        .Some(google.protobuf.Timestamp {
+            seconds: w.slots[at].start_time_seconds,
+            nanos: w.slots[at].start_time_nanos,
+        })
+    } else {
+        .None
+    }
+    temporal.api.worker.v1.WorkerHeartbeat {
+        worker_instance_key: w.slots[at].worker_instance_key.clone(),
+        worker_identity: WorkerClient.identity(w.client),
+        host_info: .Some(temporal.api.worker.v1.WorkerHostInfo {
+            host_name: w.slots[at].host_name.clone(),
+            worker_grouping_key: w.grouping_key.clone(),
+            process_id: w.slots[at].process_id.clone(),
+        }),
+        task_queue: w.slots[at].task_queue.clone(),
+        deployment_version: computed_deployment_version(.None { build_id: w.slots[at].build_id.clone() }),
+        sdk_name: sdk.0,
+        sdk_version: sdk.1,
+        status: w.slots[at].status,
+        start_time: start_time,
+        heartbeat_time: .Some(worker_heartbeat_now()),
+        elapsed_since_last_heartbeat: elapsed,
+        environment: environment,
+    }
+}
+
+priv fn worker_heartbeat_wall_ns() -> i64 needs { std.sys.Clock } {
+    std.time.wall_ns()
+}
+
+priv fn worker_heartbeat_now() -> google.protobuf.Timestamp needs { std.sys.Clock } {
+    let parts = temporalio.common.split_nanos(worker_heartbeat_wall_ns())
+    // A zero timestamp is omitted on the wire (`encoded_len` skips 0). Their `SystemTime::now`
+    // is never the epoch. Nudge a test-clock epoch so the field survives a round trip.
+    if parts.0 == 0 && parts.1 == 0 {
+        google.protobuf.Timestamp { seconds: 0, nanos: 1 }
+    } else {
+        google.protobuf.Timestamp { seconds: parts.0, nanos: parts.1 }
+    }
+}

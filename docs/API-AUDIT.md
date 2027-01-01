@@ -763,7 +763,7 @@ Two items deserve a note because they are *not* flips and could be mistaken for 
   are counted, once each.
 * `verify_all_workflow_service_methods_implemented` — **different** in both Lane 5 and
   Lane 5b. It is the same upstream test described twice, and it stays **different**: the
-  port implements 27 of the 123 `WorkflowService` RPCs, so upstream's "every RPC is
+  port implements 28 of the 123 `WorkflowService` RPCs, so upstream's "every RPC is"
   implemented" assertion is inverted in the port (the ported names must be a *subset* of the
   proto's). One item, one count.
 
