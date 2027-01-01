@@ -600,3 +600,401 @@ how-commands reproduce the new numbers: `rg -c 'pub const [A-Z_]+_TRANSITIONS'
 packages/core/machines.blood` → 15, `rg -c 'covered_transition\(' packages/core/machines.blood`
 → 170 (the function definition is included, the same way 168 included it). The historical
 tables above are not rewritten.
+
+---
+
+## Roll-up refresh (2027-01-01, `feat/counts-refresh`, base `68694f4`)
+
+This section is the **current** roll-up. It supersedes nothing above: every
+historical figure in this document is left as it was written, because each is
+correct *at its own scope and date*. What follows is the recomputation.
+
+**The previous roll-up was not stale because lanes landed. It was stale because
+it never counted 5 of the 45 parity tables that were already in the tree.** The
+arithmetic in the "40 tables, 452 rows" line above was exactly right; the
+*population* was 5 tables short. That is the whole delta, and it is a smaller
+delta than a dozen new lanes would suggest.
+
+### The headline
+
+> **485 parity rows across 45 parity tables: 398 matched · 71 different · 14
+> deferred · 2 unclassified.** The **contemporaneous** scope — the 44 tables
+> that are not the reconstructed Lane 1 table — is **445 rows: 360 matched ·
+> 69 different · 14 deferred · 2 unclassified**; the **inclusive** scope adds
+> the reconstructed table's 40 rows (38 matched · 2 different). 88 PRs merged
+> (89 opened, #16 closed-unmerged). The suite is **1003 offline passed / 48
+> skipped** and **1046 live passed / 5 skipped**, 0 failed in both. The port
+> has **15 of upstream's 16 live state machines** (169 coverage rows); the 16th
+> is the Nexus machine, which is **phased** for the submission
+> ([docs/NEXUS-SCOPE.md](NEXUS-SCOPE.md), and the scope decision in
+> [CLONE-MAP.md](CLONE-MAP.md) §"Scope decision — Nexus is PHASED for the
+> submission"). Two capabilities upstream has and this port does not:
+> **client mTLS** (no client-cert slot in Blood's channel) and **a SNI that
+> differs from the connect host** (the channel always verifies `url.host`).
+> One blocker bounds payload work: **grpc's 4 MiB hardcoded send cap**, against
+> Temporal's 128 MiB decode limit, so any payload over 4 MiB cannot be sent
+> end-to-end.
+
+Every number in that paragraph is measured; the reproduction commands are in
+§"How to recompute" below, and the script is the source of truth.
+
+### Deliverable 1 — the recomputation
+
+**The parsing method, stated so it can be checked.**
+
+1. **Enumerate the tables mechanically.** The CLONE-MAP's markdown tables are
+   found by scanning for contiguous runs of lines beginning with `|`. The
+   second line of a block is the `|---|---|` separator; the rows are the rest.
+   The headings are enumerated with `rg -n '^#{2,4} ' docs/CLONE-MAP.md`
+   (**236** headings in the current tree).
+2. **A table is a *status table* iff its header row contains a `status`
+   column.** That single rule finds **48** tables with a `status` column;
+   **3** are excluded by an explicit, named rule (below), leaving **45** —
+   **44 contemporaneous + 1 reconstructed**.
+3. **A row's verdict is that table's `status` cell**, normalized:
+   - leading `**`, `✓`, `` ` ``, bullets are stripped;
+   - the verdict is the first verdict word (`matched` / `different` /
+     `deferred`) at the front of the cell, with an optional `already` /
+     `still` / `not yet` / `now` qualifier in front of it — so
+     `already matched (stage 1, …)` counts as **matched**;
+   - `ported` / `already-had` / `already ported` name a **port surface**, not a
+     verdict, and do not count;
+   - a cell whose prose explains an **exclusion** (`not this slice (rate
+     limiter, not heartbeats)`) is **unclassified**, not a verdict.
+4. **Rows that resist classification are reported, never dropped.** Two rows
+   do; both are listed below.
+
+**The three excluded tables** (each has a `status` column but is not a test
+table; the rule is named so a reader can check it):
+
+| table | why it is excluded |
+|---|---|
+| L0-k history-fixture builder helpers (`name \| status`) | a **surface inventory** — the helper names, not upstream tests |
+| Client RPC widening (`RPC \| status \| proxier tag`) | an **RPC surface** — the 6 widened RPCs, already in the README's 28 |
+| Lane 8 stage 5 builder fields (`field \| status`) | a **field inventory** — 5 landed (one a subset), 6 deferred |
+
+**The per-table counts.** Reproduce with `tools/count-parity.py`; the table
+below is its output verbatim.
+
+| lane (CLONE-MAP heading) | rows | matched | different | deferred | unclassified |
+|---|---:|---:|---:|---:|---:|
+| Phase-2 step 5, M5b-2a-1 — the patch + upsert-search-attributes machines | 5 | 5 | 0 | 0 | 0 |
+| Phase-2 step 5, M5b-2a-2 — the local-activity machine + manager | 7 | 6 | 0 | 1 | 0 |
+| Phase-2 step 5, M5b-2b — the update protocol + legacy queries | 9 | 9 | 0 | 0 | 0 |
+| Phase-2 step 5, M5b-2b M2 — the query machinery + the queries.rs ports | 7 | 7 | 0 | 0 | 0 |
+| Phase-2 step 5, M5b-2b M3 — the paging carry-over test | 1 | 1 | 0 | 0 | 0 |
+| Phase-2 step 5, M5b-2b M4 — LIVE acceptance: the update + legacy-query round-trip | 2 | 2 | 0 | 0 | 0 |
+| Phase-2 step 5, M5b-2b Follow-up #1 — the handle-level update API | 5 | 4 | 1 | 0 | 0 |
+| M6 L0-a — mock poll harness | 3 | 3 | 0 | 0 | 0 |
+| **M6 Lane 1 — worker-driven core_tests (RECONSTRUCTED 2027-01-01)** | **40** | **38** | **2** | **0** | **0** |
+| M6 — the cancel-workflow command machine | 4 | 4 | 0 | 0 | 0 |
+| M6 L0-g — activity heartbeat machinery | 14 | 13 | 0 | 0 | 1 |
+| M6 L0-b — run cache + eviction (the 21 ported legs) | 21 | 20 | 1 | 0 | 0 |
+| Payload limits | 6 | 6 | 0 | 0 | 0 |
+| M6 L2 — the worker-lifecycle core_tests (the 16 ported legs) | 16 | 15 | 1 | 0 | 0 |
+| M6 L0-c — sticky queues | 8 | 3 | 2 | 3 | 0 |
+| M6 Lane 1 — GAP-3/4/5 (the newly-unblocked tests) | 7 | 7 | 0 | 0 | 0 |
+| M6 L0-i — the replay worker machinery (the 8 ported legs) | 8 | 6 | 2 | 0 | 0 |
+| M6 Lane 4 — activity heartbeat core_tests (the 11 ported legs) | 11 | 10 | 1 | 0 | 0 |
+| M6 Lane 5 — the client crate's unit tests (the 55 ported tests) | 63 | 48 | 15 | 0 | 0 |
+| M6 Lane 5b — more of the client crate's unit tests (the 25 ported tests) | 25 | 9 | 16 | 0 | 0 |
+| M6 Lane 7 — the lang-level `WorkflowReplayer` (the 8 ported legs) | 8 | 7 | 1 | 0 | 0 |
+| M6 Lane 3b — the update-protocol core_tests (the 17 ported legs) | 17 | 16 | 1 | 0 | 0 |
+| M6 L0-j — event groups | 10 | 7 | 2 | 1 | 0 |
+| M6 L0-d — worker tuner / slot suppliers | 9 | 4 | 2 | 3 | 0 |
+| M6 Lane 5c — the client-side integ legs, live (the 10 ported legs) | 10 | 4 | 6 | 0 | 0 |
+| Schedules client surface (`schedules.rs` `mod tests`) | 43 | 34 | 7 | 2 | 0 |
+| M6 Lane 3 — the local-activity core_tests (the 14 legs) | 17 | 17 | 0 | 0 | 0 |
+| M6 Lane 8 — the LIVE feature matrix | 5 | 5 | 0 | 0 | 0 |
+| Poll rate limiter | 6 | 6 | 0 | 0 | 0 |
+| Gap fixes 3 — dropped-completion metadata | 3 | 3 | 0 | 0 | 0 |
+| Gap fixes 3 — failing-completion seam | 1 | 1 | 0 | 0 | 0 |
+| Lane 8 stage 1 — timer lang support | 6 | 4 | 2 | 0 | 0 |
+| Lane 8 stage 4 — the replay.rs legs | 13 | 12 | 0 | 1 | 0 |
+| Lane 8 stage 2a+2b — signals + queries | 9 | 7 | 1 | 1 | 0 |
+| Lane 8 stage 5 — interceptor surfaces (the 7 legs) | 7 | 7 | 0 | 0 | 0 |
+| Lane 8 stage 2c — the update dispatch | 5 | 5 | 0 | 0 | 0 |
+| Lane 8 stage 2d — the cancellation machinery | 9 | 3 | 6 | 0 | 0 |
+| Lane 8 stage 2e — the patch dispatch | 5 | 5 | 0 | 0 | 0 |
+| Lane 8 stage 2c — replay + live | 2 | 2 | 0 | 0 | 0 |
+| Worker heartbeat (`heartbeat.rs` `mod tests`) | 5 | 2 | 1 | 2 | 0 |
+| **Worker registry + eager activities** | **6** | **6** | **0** | **0** | **0** |
+| **envconfig — client `mod tests`** | **13** | **12** | **1** | **0** | **0** |
+| **The deferred-ledger harvest — the module-level stragglers** | **7** | **7** | **0** | **0** | **0** |
+| **Mock streaming — query alongside an outstanding WFT** | **3** | **3** | **0** | **0** | **0** |
+| **ModifyWorkflowPropertiesMachine** | **4** | **3** | **0** | **0** | **1** |
+
+**The two scopes.** They are NOT merged, for the reason PR #85 documented: the
+reconstructed Lane 1 table was **not contemporaneous** — it did not exist when
+the original rows were counted — so it gets its own line and its own total.
+
+| scope | tables | rows | matched | different | deferred | unclassified |
+|---|---:|---:|---:|---:|---:|---:|
+| **contemporaneous** — every status table except the reconstructed Lane 1 one | 44 | **445** | **360** | **69** | **14** | **2** |
+| **inclusive** — contemporaneous + the reconstructed Lane 1 table | 45 | **485** | **398** | **71** | **14** | **2** |
+
+445 = 360 + 69 + 14 + 2. 485 = 398 + 71 + 14 + 2. Both are sums of rows, not
+of unique upstream tests: the same name appears in more than one table (live
+legs re-cite machine-level ports; stage 4's `replay_using_wf_function` row is
+`already matched` from stage 1 and is inside the 12, not a new port).
+
+### Three tables verified by hand against their lane's own text
+
+The parser is only trustworthy if it agrees with the prose on the same page.
+Three were checked by reading the table and the section that introduces it.
+
+1. **Schedules client surface** — 43 rows, **34 matched · 7 different · 2
+   deferred**. The section's own sentence is *"**41 / 43 by name. 34 matched, 7
+   different, 2 deferred.**"* — an exact match on all three verdict counts.
+2. **Worker heartbeat** (`heartbeat.rs` `mod tests`) — 5 rows, **2 matched · 1
+   different · 2 deferred**. Read row by row: `heartbeat_only_includes_started_workers`
+   matched, `worker_heartbeat_basic` different (host/pid are the slot
+   snapshot), `heartbeat_reports_auto_enroll_after_worker_starts` deferred
+   (no in-memory meter), `worker_commands_not_polled_when_capability_disabled`
+   matched, `worker_command_cancel_activity` deferred (no nexus command
+   poller). The parser's split equals the table's.
+3. **M6 L0-c — sticky queues** — 8 rows, **3 matched · 2 different · 3
+   deferred**. Read row by row: `max_polls_calculated_properly` matched,
+   `sticky_priority_respects_poller_target` different, `sends_appropriate_sticky_task_queue_responses`
+   matched, `incremental wft_from_complete` matched, then `both_normal_and_sticky_pollers_poll_concurrently`
+   deferred, `target_change_wakes_balancer` deferred, the `wft_poller.rs`
+   timeout/shutdown/poll-error legs **different** (the API-AUDIT §7.8 item-2
+   reclassification), `stickyness.rs` deferred. 3 / 2 / 3.
+
+**The parser reproduces the published baseline.** Run against the CLONE-MAP at
+`ecfcc1b` (the commit the previous roll-up measured), `tools/count-parity.py`
+reports **30 tables / 339 rows** — the published contemporaneous figure — and
+against the CLONE-MAP at `bb24de2` (PR #84) it reports **44 tables / 445 rows
+/ 360 matched / 69 different / 14 deferred / 2 unclassified**, which is
+**identical** to the current tree. The parser does not lie about the history
+it was checked against.
+
+### The delta vs the previous roll-up — and what caused it
+
+| scope | previous roll-up | this roll-up | delta |
+|---|---:|---:|---|
+| tables | 40 | 45 | **+5** |
+| rows | 452 | 485 | **+33** |
+| matched | 367 | 398 | **+31** |
+| different | 70 | 71 | **+1** |
+| deferred | 14 | 14 | **0** |
+| unclassified | 1 | 2 | **+1** |
+
+**The cause is not new lanes. It is 5 tables that were already in the tree and
+were never counted.** Machine-checked: the previous roll-up's 40 tables are
+still present, at the same CLONE-MAP line numbers, with the same row counts and
+the same verdicts. The five that were missed:
+
+| table | CLONE-MAP line | rows | matched | different | deferred | unclassified | landed in |
+|---|---:|---:|---:|---:|---:|---:|---|
+| Worker registry + eager activities | 4865 | 6 | 6 | 0 | 0 | 0 | PR #70 (`feat/worker-registry`) |
+| envconfig — client `mod tests` | 4936 | 13 | 12 | 1 | 0 | 0 | PR #72 (`feat/envconfig`) |
+| The deferred-ledger harvest — the module-level stragglers | 4985 | 7 | 7 | 0 | 0 | 0 | PR #71 (`feat/m3-hard-harvest`) |
+| Mock streaming — query alongside an outstanding WFT | 5349 | 3 | 3 | 0 | 0 | 0 | PR #76 (`feat/mock-streaming`) |
+| ModifyWorkflowPropertiesMachine | 5494 | 4 | 3 | 0 | 0 | 1 | PR #82 (`feat/modify-workflow-properties`) |
+| **total** | | **33** | **31** | **1** | **0** | **1** | |
+
+Two smaller movements are inside that:
+
+- The **Lane 8 stage 4 `replay.rs`** table's `already matched (stage 1,
+  WorkflowReplayer)` row was counted **unclassified** by the previous roll-up
+  (it read the `already` prefix as carrying no verdict). It is **matched** —
+  the leg was matched by stage 1 and the row says so. That is the **1
+  unclassified → 0** move inside the stage-4 table, and the stage-4 table's
+  split is now **12 matched · 0 different · 1 deferred · 0 unclassified**
+  (13 rows), where the previous roll-up had 11 matched · 1 deferred · 1
+  unclassified.
+- The **ModifyWorkflowPropertiesMachine** table's last row
+  (`sends_modify_wf_props`) is a **malformed markdown row** (2 cells against a
+  3-cell header — the `port` cell is missing), and its verdict cell reads
+  `✓ **LANDED** (feat/gap-fixes-7) — …`. The script counts it as
+  **unclassified** and reports it, because `LANDED` is not one of the three
+  verdict words. Its status *is* matched — the section's own table cell says
+  LANDED — but the cell does not carry a verdict word, so the script does not
+  guess. The row is the one `unclassified` row the delta adds.
+
+### Rows that resisted classification
+
+Two rows are **unclassified**, and both are reported rather than dropped.
+
+| table | CLONE-MAP line | the cell | why it is unclassified |
+|---|---:|---|---|
+| M6 L0-g — activity heartbeat machinery | 2103 | `not this slice (rate limiter, not heartbeats)` | an **exclusion note**, not a verdict. It says the row is *out of scope for this lane* — the `per_worker_ratelimit` leg belongs to the rate limiter, which has its own matched row (`max_worker_acts_per_second_respected`). Calling it `deferred` would be inventing a verdict; calling it `matched` would be wrong. |
+| ModifyWorkflowPropertiesMachine | 5499 | `✓ **LANDED** (feat/gap-fixes-7) — modify_wf_props_live_tests.blood. …` | the row is **malformed** (2 cells, 3-cell header) and the cell's verb is `LANDED`, which is not a verdict word. The leg is matched in substance (PR #88 landed it against the dev server), but the cell does not say `matched`, so the script does not assert it. |
+
+One row was **read past a malformation** rather than dropped: the Lane 8
+stage-2c row 4 (`update_tests.rs::update_fail_sdk`) has a literal `|` inside
+its `notes` cell (`should_poll_routines |= update_accepted`), so the row
+splits into 6 cells against a 5-cell header. The verdict cell is still the last
+cell and still reads `matched`, so it counts as matched; the script reports
+the malformation.
+
+### Parity tables that are NOT counted — the unmarked ones
+
+**Six** parity tables in the CLONE-MAP have **no `status` column**, so they
+are not status tables and contribute **0 rows** to the totals above. They are
+listed so the gap is visible rather than silent:
+
+| table | CLONE-MAP line | rows | what its verdict is today |
+|---|---:|---:|---|
+| Lane 8 stage 3 — the options.rs legs (10 of 11 by name) | 4598 | 11 | stated in prose (the `ours` cell says `same name`; row 11 says `**DEFERRED**`). **No `status` column.** |
+| Lane 8 stage 3 — the child-workflow legs | 4614 | 7 | stated in prose. **No `status` column.** |
+| Lane 8 stage 3 — the signal / cancel-external legs | 4626 | 4 | stated in prose. **No `status` column.** |
+| Lane 8 stage 3 — the continue-as-new legs (sdk side) | 4635 | 2 | stated in prose. **No `status` column.** |
+| Lane 8 stage 3 — fake-sdk + live | 4642 | 2 | stated in prose. **No `status` column.** |
+| Lane 8 stage 6 — the stage-6 legs | 5130 | 13 | stated in prose (the `notes` column). **No `status` column.** |
+| **total (6 tables)** | | **39** | **not counted** |
+
+**These are the next marking job**, and the discipline is the M7 bookkeeping
+pass's: give each table a `status` column, take each verdict from the
+section's own text, and list in an appendix the rows whose marking rests on an
+inference. This lane did **not** mark them, because
+[CLONE-MAP.md](CLONE-MAP.md) is **append-only** here (two sibling lanes append
+to it concurrently) and adding a column to an existing table is a rewrite, not
+an append. The rows are reported, not folded in.
+
+**Also not counted**: deferred **ledgers** (`their leg | blocked on`). A cell a
+later sprint rewrote to `closed` / `LANDED` is a flip, not a current
+deferral; a cell a later sprint contradicted without editing is a stale cell.
+Neither is added on top of the status-table total.
+
+### Deliverable 2 — the flip ledger, continued
+
+The ledger above ("different → matched flips", 18 rows) is the state as of the
+M7 bookkeeping pass. The flips below were found by **diffing the CLONE-MAP
+cell-by-cell between the previous roll-up's baseline (`d99e089`, PR #85) and
+this tree** — a mechanical diff of every table row's last cell, plus a
+`git log -L` trace of each candidate row's history. Each is counted **once**.
+
+| upstream name | was | fixing sprint | the assertion that changed | earlier cell updated? |
+|---|---|---|---|---|
+| `workflow_client_tests.rs::already_started_error_contains_run_id` | **different** (Lane 5c live integ, CLONE-MAP:3469) | **PR #66** (proto status-details, `ec9d04c`) | the assertion changed from *"the run id rides in the message"* (`assert status.message.contains(first_run_id)`) to upstream's own assertion: `if run_id is .Some(id) { assert id == first_run_id } else { assert false }`. `WorkflowStartError.from_status` now reads the id out of the `WorkflowExecutionAlreadyStartedFailure` detail, so the port asserts the **same thing upstream asserts**. | **no** — the Lane 5c cell still reads `different` (added with it in `326f375`, never edited) |
+| `core_tests/query_eviction.rs::preserves_queries_buffered_during_same_run_eviction` | **different / LANDED partial** — *"12 of 36: counts 1–3 × cache 1 and 10 × both fetch flags"* | **PR #88** (gap-fixes-7, `bd79666`) | 12/36 → **36 of 36**. Two production changes closed it: `WorkflowsState.evict_finished_at_zero` retains a finished run at cache 0 so the ending-eviction path is expressible, and `workflows_enqueue_query_alongside` takes the slot permit **at enqueue** (`InboxQuery`) instead of at delivery, matching upstream's `initiate_shutdown` (which does **not** close the WFT semaphore). The mock-streaming table's cell went from *"matched for 12 of 36"* to *"matched for 36 of 36"*. | **yes** — the cell was rewritten in both places (the ledger row and the mock-streaming parity table) |
+| `integ_tests/workflow_tests/modify_wf_properties.rs::sends_modify_wf_props` | **not ported** (the cell read *"the live describe-API memo. Needs the server and a lang worker."*) | **PR #88** (gap-fixes-7, `bd79666`) | the leg now runs **against the dev server**: `modify_wf_props_live_tests.blood` asserts Describe shows `cat_name=enchi`, `cute_level=9001`, no `temporary`, and that the history carries `WorkflowPropertiesModified`. The test plays lang; no `packages/workflow` edit was needed. | **yes** — the cell was rewritten to `✓ **LANDED** (feat/gap-fixes-7)` |
+| `unchunked_local_activity_heartbeats_do_not_activate_lang` | **deferred** (*"the LA heartbeat timeout … + the Fanout driver"*) | **PR #87** (gap-fixes-6, `cf2a0fe`) | the deferral was **stale**: the Fanout driver (`RdFanoutWorkflow`) and `ReplayManager` were already in the tree (Lane 7). Both `legacy_query_before_heartbeat` values now run; the leg is matched. | **yes** — the cell was rewritten to `✓ **LANDED** (feat/gap-fixes-6)` |
+| the `StartHeartbeatTimeout` (LA heartbeat) legs | **deferred** | **PR #85** (gap-fixes-5) | the manager records the deadline and emits `HeartbeatTimeout`; an eviction boundary aborts it; `after_heartbeat_deadline` does not report. | **yes** — rewritten to `✓ **LANDED** (feat/gap-fixes-5)` |
+
+**Stale cells found by the same diff — a flip whose cell was not updated.**
+These are *not* counted as matched rows (the cell still says otherwise), but
+they are the ones a reader should not quote:
+
+| upstream name | the stale cell says | the current verdict | fixing sprint |
+|---|---|---|---|
+| `core_tests/workflow_tasks.rs::both_normal_and_sticky_pollers_poll_concurrently` | `deferred (concurrent pool + mock that records sticky_queue_name)` (CLONE-MAP:2421, and the L0-c ledger at :2238 says *"still blocked"*) | **different** — *"both queues polled with two slots outstanding. Not their ratio balancer; one task per queue"* (CLONE-MAP:5029, PR #85's gap-fixes-5) | **PR #85** (`feat/gap-fixes-5`) |
+| `envconfig`'s `tls_enablement` | `matched (on the carried field; **connect does not apply it**)` (CLONE-MAP:4944) | the verdict is still `matched`, but the **note is stale**: PR #87 applied `tls_options` at channel open (`https` scheme or `tls_options` present → `tls_url`; the server CA is consumed as a trust store). | **PR #87** (`feat/gap-fixes-6`) |
+| `core_tests/queries.rs::query_replay_with_continue_as_new_doesnt_reply_empty_command`, `legacy_query_combined_with_timer_fire_repro`, `a_cached_run_takes_the_next_task_after_a_legacy_query_fails_to_catch_up` | *"**sub-blockers dissolved** (feat/gap-fixes-5, checked, not re-ported)"* | *"**narrowed** (feat/gap-fixes-7)"* — the poll-stream gap was stale; the catch-up leg now drives and its two asserts match. The **third** assert (zero query RPCs) does not, and the CLONE-MAP documents why rather than diverging from upstream. | **PR #88** (`feat/gap-fixes-7`) |
+| the LA `payloads_too_large` sibling | *"the LA heartbeat timeout … + the Fanout driver"* (a blocker) | **DISSOLVED** — *"their `complete_local_act` only records a resolution; `local_activities.rs` has no `PayloadsTooLarge` check"*. There is no local-activity completion analogue to port. | **PR #87** (`feat/gap-fixes-6`) |
+
+**The L0-c poller row's verdict change** — the one the previous roll-up
+already documented in prose but did not put in the ledger — is here for
+completeness, because it is a **verdict change** even though it is not a
+different→matched flip: the `wft_poller.rs` timeout / shutdown / poll-error
+row's cell was a prose note (*"not sticky-specific; the existing poller tests
+cover the same stream behavior"*), so the roll-up counted it **unclassified**.
+It now carries the verdict **different** (PR #84's ledger audit, recorded in
+[docs/API-AUDIT.md](API-AUDIT.md) §7.8 item 2 and §7.8's resolution table):
+the three behaviours are covered by named port tests
+(`parked empty buffer poll returns promptly when the sink closes`,
+`empty_response_after_shutdown_terminates_stream`,
+`parked buffer poll keeps a task when shutdown closes the sink`), but
+upstream's `new_wft_poller` **stream wrapper** is not ported. The cell was
+edited; the roll-up's own prose already explained it.
+
+### Deliverable 3 — how to recompute (the script is the source of truth)
+
+**`tools/count-parity.py` is the source of truth for these totals from now
+on.** `docs/COUNTS.md`'s numbers are a rendering of the script's output; if
+they disagree with the script, the script is right and this document is stale.
+
+<!-- The two lines below are the MACHINE-CHECKED totals. `tools/count-parity.py
+     --check` requires them to match the CLONE-MAP exactly, verbatim. Edit them
+     by hand only together with the CLONE-MAP, and re-run the script. -->
+contemporaneous: 44 tables, 445 rows, 360 matched, 69 different, 14 deferred, 2 unclassified
+inclusive: 45 tables, 485 rows, 398 matched, 71 different, 14 deferred, 2 unclassified
+
+```sh
+# the whole roll-up, as a markdown table (this is what COUNTS.md quotes)
+tools/count-parity.py
+
+# just the two scope totals, one per line
+tools/count-parity.py --totals
+
+# machine-readable
+tools/count-parity.py --json
+
+# every row with its verdict cell — for auditing a single table by hand
+tools/count-parity.py --verbose
+
+# fail if this document's stated totals disagree with the measurement
+tools/count-parity.py --check
+
+# prove the --check gate has teeth: break one number at a time and assert
+# the check rejects each one (the standard tools/status.sh --self-test holds
+# itself to)
+tools/count-parity.py --self-test
+
+# count a different CLONE-MAP (e.g. to reproduce a historical figure)
+git show ecfcc1b:docs/CLONE-MAP.md > /tmp/cm.md
+tools/count-parity.py --clone-map /tmp/cm.md
+```
+
+`--check` matches the two canonical total lines **verbatim** — it does not
+accept "the number 99 appears somewhere", because a loose match would pass on
+a doc that says 399, which is the drift the gate exists to catch.
+`--self-test` breaks each of the 12 numbers in turn and asserts the check
+rejects every one, then asserts the untouched doc passes; it passes on this
+tree.
+
+The script has no dependencies beyond Python 3 (no `blood`, no network, no
+dev server), so it is cheap enough to run on every lane that adds a table.
+It is **not** wired into CI yet — a follow-up can copy the README status job
+in `.github/workflows/ci.yml` (the pattern `tools/status.sh --check` uses);
+this lane left CI alone because the brief says not to, and because a CI gate
+that has never been seen red is not a gate (the same standard
+`tools/status.sh --self-test` holds itself to).
+
+**What the script does NOT count**, stated so a reader knows the boundary:
+the 3 excluded surface tables (L0-k helpers, RPC widening, the builder-field
+inventory); the deferred **ledgers**; the **6** parity tables with no `status`
+column (39 rows, listed above); and the file-mapping tables
+(`file | their source`).
+
+### Deliverable 4 — the headline, restated with its sources
+
+| claim | value | where it comes from |
+|---|---|---|
+| parity rows | **485** across **45** tables | `tools/count-parity.py` |
+| matched / different / deferred | **398 · 71 · 14** (+2 unclassified) | `tools/count-parity.py` |
+| PRs | **89 opened, 88 merged**, #16 closed-unmerged | `gh pr list --state all --limit 300 --json number,state,mergedAt --jq 'length'` (and `--state merged`); the `--limit` is not optional — `gh`'s default page size is 30 |
+| tests | **1003 offline passed / 48 skipped / 0 failed** (1051 declared) · **1046 live passed / 5 skipped / 0 failed** | `blood test` and `TEMPORAL_LIVE=1 blood test`; the README's Status block, which `tools/status.sh` generates and `--check` gates |
+| state machines | **15** of upstream's **16** live; **169** coverage rows | `rg -c 'pub const [A-Z_]+_TRANSITIONS' packages/core/machines.blood` (15) and `rg -c '^\s+covered_transition\(' packages/core/machines.blood` (169 — the looser pattern also matches the `pub fn` definition and reports 170) |
+| the 16th machine | the **Nexus** machine — **phased** for the submission | [docs/NEXUS-SCOPE.md](NEXUS-SCOPE.md) (the sizing report) and [CLONE-MAP.md](CLONE-MAP.md) §"Scope decision — Nexus is PHASED for the submission" (the decision record) |
+| the >4 MiB blocker | grpc hardcodes `max_send_body` at **4 MiB**; Temporal's decode cap is 128 MiB, so the port cannot send a payload over 4 MiB end-to-end | [CLONE-MAP.md](CLONE-MAP.md) spike results / "ENVELOPE BLOCKER"; README's Limitations |
+| capability gap 1 | **client mTLS** — Blood's channel has no client-cert slot, so `client_tls_options.client_cert` / `client_private_key` are **refused at channel open** rather than silently dropped | [CLONE-MAP.md](CLONE-MAP.md) §"TLS fields (POLISH #8)"; README's Limitations |
+| capability gap 2 | **a SNI that differs from the connect host** — `tls_options.domain` is consumed only when it equals the connect host; `tls_url` always verifies `url.host` | same |
+
+### The tree state at this roll-up
+
+Measured on this branch, `main` @ `68694f4` (PR #89):
+
+```
+blood check                 # ok: check
+blood test                  # picked=1051 executed=1051 passed=1003 failed=0 skipped=48
+blood lint                  # 3 advice (the baseline; 0 new)
+sh tools/status.sh --check  # green — README's Status block matches the measurement
+```
+
+The live row was **measured**, not derived: a dev server answered on
+127.0.0.1:7233 during this pass.
+
+### Machine count — correction (2027-01-01, `feat/counts-refresh`)
+
+The section above says **170** coverage rows. The current tree has **169**:
+`rg -c '^\s+covered_transition\(' packages/core/machines.blood` → 169. The
+looser `rg -c 'covered_transition('` reports **170** because it also matches
+the `pub fn covered_transition` **definition** at `packages/core/machines.blood:569`.
+The 170 was correct for its own commit and is left in place; the ledger-audit
+pass recorded the same correction in [CLONE-MAP.md](CLONE-MAP.md) §"the '170
+coverage rows' figure is one too many" and PR #84 fixed the README's row to
+169. `tools/status.sh` now generates the README's row with the anchored
+pattern, so the number cannot drift again.

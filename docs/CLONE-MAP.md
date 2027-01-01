@@ -5902,3 +5902,45 @@ Checked, not changed. The two Nexus-report rows are not Nexus:
   `reserve_slot` / `try_reserve_slot` / `mark_slot_used` / `release_slot`). Blood has no trait
   objects. A named data variant cannot accept that impl, and the slot provider would still
   ignore it. Still deferred.
+
+## The parity roll-up is now measured, not tallied (2027-01-01, `feat/counts-refresh`)
+
+`docs/COUNTS.md` was a hand-tallied roll-up of every parity table in this file. It went stale
+because a lane that added a table had to remember to re-tally, and because the previous
+roll-up's 40-table population never counted **5 of the 45** status tables that were already in
+this file. The lesson is the same one `tools/status.sh` (PR #89) taught the README's Status
+block: a number nobody can re-run drifts, so the number is now produced by a tool.
+
+**`tools/count-parity.py` is the source of truth for the roll-up from now on.** It walks this
+file's markdown tables mechanically, finds every table with a `status` column, classifies each
+row's verdict cell, and prints the totals — in the two scopes `docs/COUNTS.md` has always
+kept (the **contemporaneous** tables, and the **inclusive** scope that adds the reconstructed
+M6 Lane 1 table). PR #85 documented why both scopes are legitimate; they are not merged.
+
+The rule is one sentence: **a table is a status table iff its header row contains a `status`
+column**, and a row's verdict is that cell's first verdict word (`matched` / `different` /
+`deferred`). Three tables carry a `status` column but are **not** test tables and are excluded
+by name — the L0-k builder-helper inventory, the client RPC-widening surface, and the Lane 8
+stage 5 builder-field inventory. Rows whose cell is an **exclusion note** rather than a verdict
+are **unclassified**, and are reported rather than dropped; there are **2** of them today.
+
+**What this file is NOT edited for.** The parity tables that still have **no** `status`
+column — the Lane 8 stage 3 leg tables (26 rows) and the Lane 8 stage 6 legs (13 rows),
+39 rows in all — are the next marking job, and marking them means ADDING a column to an
+existing table, which is a rewrite, not an append. This file is append-only on this branch
+(two sibling lanes append to it concurrently), so they are **reported in `docs/COUNTS.md` as
+uncounted** rather than folded in. Their rows contribute **0** to the totals until a lane
+owns the marking.
+
+Two **stale cells** were found by diffing this file cell-by-cell between PR #85's tree and
+`main` @ `68694f4`; they are recorded in `docs/COUNTS.md`'s flip ledger and are NOT edits here:
+
+- `core_tests/workflow_tasks.rs::both_normal_and_sticky_pollers_poll_concurrently` — the L0-c
+  status cell at `:2421` still reads `deferred`, but the ledger at `:5029` has carried
+  **different** since `feat/gap-fixes-5` (PR #85): both queues are polled with two slots
+  outstanding; it is not upstream's ratio balancer.
+- `envconfig`'s `tls_enablement` — the cell at `:4944` still says *"connect does not apply it"*,
+  but `feat/gap-fixes-6` (PR #87) applied `tls_options` at channel open. The verdict is still
+  `matched`; the parenthetical is stale.
+
+The roll-up's own numbers are in `docs/COUNTS.md` §"Roll-up refresh (2027-01-01)".
