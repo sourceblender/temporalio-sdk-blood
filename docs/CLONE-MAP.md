@@ -2617,9 +2617,9 @@ two `replay_flag.rs` legs ported below pin the same behavior end to end.
 | `rejected_update_with_deferred_la_result` | the `add_update_request` protocol-message helper on the poll response + the `Rejected` `UpdateResponse` path (the `DoUpdate`/`run_validator` + held-resolution machinery is ported) |
 | `chunking_mode_is_chosen_only_on_first_completion` | ✓ **LANDED (Lane 7, `b533a55` + `0167ed4`)** — the `WM_DISABLE_WORKFLOW_TASK_CHUNKING` feature pin + the chunked history delivery (`HistoryFeeder`/`HistoryFeederStream`) |
 | `unchunked_local_activity_heartbeats_do_not_activate_lang` | ✓ **LANDED** (`feat/gap-fixes-6`) — the Fanout driver (`RdFanoutWorkflow`) and `ReplayManager` were already in-tree (Lane 7). Both `legacy_query_before_heartbeat` values. The "still needs Fanout" note was stale |
-| `unchunked_held_la_resolutions_preserve_separate_activations` | the marker's `activation_index` (the builder's mutator closure was replaced by `complete_time`; `activation_index` is `.None`) |
-| `cancel_does_not_pull_resolution_from_later_activation` | the marker's `activation_index` + the Fanout driver |
-| `each_local_activity_marker_records_its_position` | the marker's `activation_index` + the closure responders |
+| `unchunked_held_la_resolutions_preserve_separate_activations` | **CORRECTED 2027-01-03:** the marker's `activation_index` is **NO LONGER the blocker** — L0-j shipped the sink (`add_local_activity_marker_at`, `history_builder.blood:682`), the machine stamps the index (`local_activity_machine.blood:756,812`), and `lad_has_held_preresolution` (`local_activity_data.blood:216`) reads it. What remains is the **branching responder** (`RdReplayMode` needs a job-name-matching variant) |
+| `cancel_does_not_pull_resolution_from_later_activation` | **CORRECTED 2027-01-03:** as above — the index blocker is GONE; the Fanout driver landed (Lane 7) and the remaining blocker is the branching responder |
+| `each_local_activity_marker_records_its_position` | **CORRECTED 2027-01-03:** as above — the index blocker is GONE; the remaining blocker is the **branching responder** (upstream's `respond` closure matches on the activation's job names; the port's `RdReplayMode::Respond { on_first }` is a fixed three-variant enum) |
 | `HistoryFeeder`/`HistoryFeederStream` | ✓ **LANDED (Lane 7, `3783a3d` + `0167ed4`)** — the lang-side feed with the `WorkflowReplayer` (`history_feeder_streams_until_dropped`) |
 
 ### The L0-c conflict shape (merge note)
@@ -3356,9 +3356,54 @@ builder's mutator closure had been replaced by `complete_time`, so the index sta
 | `cancel_child_workflow_command_is_annotated` | same name (worker-driven) | matched (2/2). Machine-level `cw_cancel_child_workflow_command_is_annotated` not duplicated |
 | `patch_search_attribute_upsert_is_annotated` | same name | matched (marker + `TemporalChangeVersion` upsert) |
 | `cancel_nexus_operation_command_is_annotated` | — | deferred (no Nexus machine; Lane 6 / L0-f) |
-| `local_activity_marker_records_activation_index` | new, pins the builder sink | different (not one of their names) |
+| `local_activity_marker_records_activation_index` | new, pins the builder sink | different (not one of their names) — **CORRECTED 2027-01-03: the "not one of their names" was a FALSE absence**; the upstream leg EXISTS (`managed_run.rs::each_local_activity_marker_records_its_position` @3275) and is tracked as **deferred** at CLONE-MAP:2622. See the dated note below |
 
 ### Divergences
+
+- 2027-01-03 (the counterpart-harvest lane) — **the row's "not one of their names" was a FALSE
+  absence, and the deferred row's blocker is STALE.** The row said the port's
+  `local_activity_marker_records_activation_index` matches no upstream leg. Searching upstream by
+  the **scenario** — "a local activity marker records the position it was delivered in" — finds the
+  leg:
+
+  | | upstream | port |
+  |---|---|---|
+  | leg | `crates/sdk-core/src/worker/workflow/managed_run.rs::each_local_activity_marker_records_its_position` @3275 | `packages/core/event_groups_tests.blood:92` `test "local_activity_marker_records_activation_index"` |
+  | the observable | each LA marker's `(seq, activation_index, activation_sub_index)` — the assert @3345-3353 pins `[(1, Some(2), Some(0)), (2, Some(1), Some(0)), (3, Some(1), Some(1)), (4, Some(2), Some(1))]` | the port's leg pins `seq == 2`, `activity_id == "la-2"`, `activation_index == Some(3)`, `activation_sub_index == Some(1)` — **on the BUILDER SINK**, not on a worker-driven marker |
+  | the level | the machine's behaviour: core records the position at **each site that resolves one** (a result, the cancel of a running LA, the cancel of a queued one), then a replay reproduces the same activations | the history builder's ability to *carry* the index — the substrate the machine leg needs |
+
+  So the upstream leg **exists**, it is already **tracked as deferred** at `CLONE-MAP.md:2622`
+  (L0-i), and the port's leg is the **substrate** it needs, not a port-only test. **The verdict
+  does not move** (`different`); what moves is the *label* — "not one of their names" implied
+  "no upstream counterpart", and there is one.
+
+  **The deferred row's stated blocker is stale.** `CLONE-MAP.md:2620-2622` says these three legs are
+  blocked on *"the marker's `activation_index` (the builder's mutator closure was replaced by
+  `complete_time`; `activation_index` is `.None`)"*. That is **no longer true** — this very lane
+  (L0-j) shipped the sink:
+
+  - `packages/core/history_builder.blood:682` `add_local_activity_marker_at(…, activation_index,
+    activation_sub_index)` writes both fields into the marker details;
+  - `packages/core/local_activity_machine.blood:756,812` the machine stamps
+    `activation_index: .Some(slot.activation_index)` / `activation_sub_index: .Some(slot.sub_index)`
+    onto the marker it emits — upstream's `local_activity_state_machine.rs:280-281,339-340`;
+  - `packages/core/local_activity_data.blood:216` `lad_has_held_preresolution` is a faithful port
+    of upstream's `has_held_preresolution` (`local_acts.rs:105-110`) — it **reads** the marker's
+    `activation_index` and compares it to the activation.
+
+  **What still blocks the three L0-i legs is the BRANCHING RESPONDER, not the index.** Upstream's
+  leg drives a `respond` closure that matches on the activation's **job names** (`["init"]` →
+  schedule three LAs; `["la-2","la-3"]` → cancel 1, schedule 4, cancel 4). The port's replay
+  driver offers `RdReplayMode::Fanout` and `RdReplayMode::Respond { on_first: RdOnFirstResult }`
+  (`packages/core/replay_tests.blood:472-475`), and `RdOnFirstResult` is a **three-variant enum**
+  (`.Nothing` / `.CancelActivity` / `.CancelLaThenActivity`) — a fixed responder, not a
+  job-name-matching closure. **The three L0-i legs therefore need a new responder mode**, and that
+  is the real, named follow-up: `RdReplayMode` gains a job-name-branching variant, then
+  `each_local_activity_marker_records_its_position`,
+  `unchunked_held_la_resolutions_preserve_separate_activations` and
+  `cancel_does_not_pull_resolution_from_later_activation` become writable. The searches that
+  produced this are recorded in [docs/LEDGER-AUDIT.md](LEDGER-AUDIT.md) §"Absence claims must be
+  searched by scenario, not by our strings" (2027-01-03).
 
 - 2027-01-01 — **Empty id / label fails instead of panicking.** Their `EventGroup::new` /
   `with_label` assert. Blood has no panic-and-catch; the constructors fail `EventGroupError`.
@@ -3376,6 +3421,13 @@ builder's mutator closure had been replaced by `complete_time`, so the index sta
   `cancel_does_not_pull_resolution_from_later_activation` need the Fanout replay driver in
   `replay_tests.blood` (Qwen's file). The builder can now record the index; the drivers are not
   cheap and are not this lane's.
+  > **2027-01-03 (the counterpart-harvest lane) — the Fanout half of this blocker is also GONE.**
+  > The Fanout driver landed with Lane 7 (`RdFanoutWorkflow`, `replay_tests.blood:535`; the
+  > L0-i deferred table's `local_activity_fanout_replay` row is marked `✓ LANDED (Lane 7)`). The
+  > **remaining** blocker for the three legs is the **branching responder** — upstream's `respond`
+  > closure matches on the activation's JOB NAMES, and the port's `RdReplayMode::Respond { on_first }`
+  > is a fixed three-variant enum. See the 2027-01-03 entry at the top of this section's
+  > Divergences for the full citation set, and the L0-i deferred table's three corrected rows.
 - 2027-01-01 — **`stickyness.rs` is unrelated.** Those three integ legs still need a real server
   and the lang SDK sticky worker (L0-c). Event groups do not unblock them.
 
