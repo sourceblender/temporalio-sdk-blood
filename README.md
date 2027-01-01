@@ -34,7 +34,7 @@ roll-up is [docs/COUNTS.md](docs/COUNTS.md).
 | [`packages/common`](packages/common) | Shared types: payloads, retry policy, task tokens, failure decode |
 | [`packages/client`](packages/client) | gRPC client, workflow handles, the 28 ported RPCs |
 | [`packages/core`](packages/core) | Worker engine: pollers, the 15 task machines, replay |
-| [`packages/workflow`](packages/workflow) | Workflow determinism and the workflow-task runner |
+| [`packages/workflow`](packages/workflow) | The typed workflow authoring surface: context, options, cancellation, event groups (their `temporalio-workflow` crate) |
 | [`packages/sdk`](packages/sdk) | User-facing SDK layer (worker, lang executor, replayer) |
 | [`packages/streams`](packages/streams) | Experimental Temporal Streams protocol (deferred) |
 
