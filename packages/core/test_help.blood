@@ -47,6 +47,20 @@ pub struct QueueResponse {
     pub resp: temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse,
 }
 
+/// One completion that fails at the server (their `completion_mock_fn` returning `Err(Status)`).
+///
+/// **Harness gap, additive.** L0-b deferred `la_resolution_after_wft_not_found_during_eviction`
+/// because the pull harness had no failing-completion seam. This row is that seam: the nth
+/// `RespondWorkflowTaskCompleted` (0-based) returns `status`; every other completion stays the
+/// empty success. Flagged for the harness owner — expectations-as-data, same precedent as
+/// `CompletionExpect`. A trailing success is appended so the script's last-step repeat does not
+/// keep failing after the listed nth.
+pub struct CompletionFail {
+    /// 0-based completion index.
+    pub nth: u64,
+    pub status: grpc.Status,
+}
+
 /// One expected completion, in order (their `CompletionAssertsBuilder::then` closure, as data).
 pub struct CompletionExpect {
     /// When `check_commands`, the completion's command types must equal this list, in order.
@@ -212,6 +226,8 @@ pub struct MockPollCfg {
     /// `pending()` and blocks). See docs/CLONE-MAP.md.
     pub make_poll_stream_interminable: bool = false,
     pub activity_responses: std.Option<std.Vec<temporal.api.workflowservice.v1.PollActivityTaskQueueResponse>> = .None,
+    /// Completions that fail at the server, by 0-based index. Empty keeps the open-ended success.
+    pub completion_fails: std.Vec<CompletionFail> = [],
 }
 
 /// A fresh config (their `MockPollCfg::new`).
@@ -392,6 +408,50 @@ pub fn mock_completion_script() -> temporalio.client.Script {
         .with("DescribeNamespace", [.Reply { proto: described }])
 }
 
+/// `mock_completion_script`, with `fails` overriding the nth completion (last matching entry wins).
+///
+/// Empty `fails` is the open-ended success. Otherwise the listed indexes are `Fail` steps and a
+/// trailing success is appended so the script's last-step repeat does not keep failing.
+fn mock_completion_script_with_fails(
+    move fails: std.Vec<CompletionFail>,
+) -> temporalio.client.Script {
+    let base = mock_completion_script()
+    if fails.len() == 0u64 {
+        return base
+    }
+    let max_nth: u64 = 0
+    let i: u64 = 0
+    while i < fails.len() {
+        if fails[i].nth > max_nth { max_nth = fails[i].nth }
+        i += 1
+    }
+    let ok = temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedResponse.encode(
+        temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedResponse {},
+    )
+    let steps: std.Vec<temporalio.client.ScriptStep> = []
+    let n: u64 = 0
+    while n <= max_nth {
+        let fail_at = false
+        let status = grpc.Status.not_found("")
+        let j: u64 = 0
+        while j < fails.len() {
+            if fails[j].nth == n {
+                fail_at = true
+                status = fails[j].status.clone()
+            }
+            j += 1
+        }
+        if fail_at {
+            steps.push(.Fail { status: status, kind: .Plain })
+        } else {
+            steps.push(.Reply { proto: ok.clone() })
+        }
+        n += 1
+    }
+    steps.push(.Reply { proto: ok })
+    temporalio.client.Script.with(base, "RespondWorkflowTaskCompleted", steps)
+}
+
 /// Build the mocks for one history (their `build_fake_worker`).
 pub fn build_fake_worker(
     move wf_id: str,
@@ -468,7 +528,7 @@ pub fn build_mock_pollers(move cfg: MockPollCfg) -> MocksHolder needs { std.sys.
         queues.push(MockWfQueue { wf_id: cfg.hists[hi].wf_id.clone(), tasks: move tasks })
         hi += 1
     }
-    let script = std.sync.Shared.new_mutex(mock_completion_script())
+    let script = std.sync.Shared.new_mutex(mock_completion_script_with_fails(cfg.completion_fails))
     let state = MockPollState {
         queues: queues,
         expects: cfg.expects,

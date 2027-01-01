@@ -3855,6 +3855,54 @@ local activity-poll pace, not the tuner. The L0-d note that left
 - 2027-01-01 — **`from_secs_f64` truncates via `f64.to_u64`.** Exact for the rates their tests use. `worker_acts_rate_ok` is their `is_normal && !is_sign_negative`.
 - 2027-01-01 — **SDK `WorkerOptions` does not yet copy `max_worker_activities_per_second`.** Core `activity_poll_config` does, and `packages/sdk` already calls it. The lang option is another lane's file. A core `WorkerConfig` that sets the field is paced.
 
+## Gap fixes 3 — dropped-completion metadata (2027-01-01, `packages/core`, branch `feat/gap-fixes-3`)
+
+The three full legs gap-sprint-2 left on "dropped-completion metadata capture". No new production
+edit: gap-sprint-2's `evict_after_report` plus the already-ported flag rules are the machinery.
+Flags count as recorded only once `add_from_complete` sees them in history (`gather_for_wft_complete`
+keeps re-sending anything still in `*_since_last_complete`). A replay activation offers
+`all_lang()` only, so a flag sent with a discarded rejection does not leak into a cached replay.
+A first-task rejection-only completion still writes the legacy core flags (`wm_get_commands` →
+`write_legacy_flags`) before the metadata is gathered, so the dropped completion carries
+`UpsertSearchAttributeOnPatch`. The legs capture that metadata off the scripted completion RPC
+(their `completion_mock_fn`) and rebuild the persisted history from it.
+
+| their test | ours | status |
+|---|---|---|
+| `patch_after_discarded_first_task_rejection_replays` | same name | matched |
+| `lang_flag_selection_after_discarded_first_task_rejection_matches_replay` | same name | matched |
+| `cached_replay_of_other_workers_task_ignores_discarded_lang_flags` | same name | matched |
+
+- 2027-01-01 — **No `workflows.blood` / `workflow_machines.blood` / `run_cache.blood` edit.** Lane 7's
+  fail-path hook and `wm_metadata_for_wft_complete` chunking `try_use` are untouched. The proof is
+  the three legs, in `core_tests_updates.blood`.
+
+## Gap fixes 3 — failing-completion seam (2027-01-01, `packages/core`, branch `feat/gap-fixes-3`)
+
+L0-b deferred `la_resolution_after_wft_not_found_during_eviction` on the failing-completion seam.
+Two additive pieces:
+
+1. **`CompletionFail` on `MockPollCfg`** (`test_help.blood`). A row `{ nth, status }` makes that
+   completion return the status; a trailing success is appended so the script's last-step repeat
+   does not keep failing. Flagged for the harness owner — expectations-as-data, same precedent as
+   `CompletionExpect`. Empty list keeps the open-ended success.
+2. **The WFT-timeout heartbeat reports a held completion.** Their first `complete` with an
+   outstanding LA is `DoNothing`; the completion RPC is the heartbeat at 80% of the WFT timeout
+   (`due_to_heartbeat_timeout`), which is what returns NotFound. The port arms
+   `la_heartbeat_deadline_ns` on that hold and `wf_fire_due_la_heartbeats` reports it on the next
+   poll once `Clock` has passed the deadline. `force_create_new_workflow_task` is set, matching
+   their heartbeat report. Eviction stays withheld until the LA cancel is delivered.
+
+| their test | ours | status |
+|---|---|---|
+| `la_resolution_after_wft_not_found_during_eviction` | same name | matched (pull: `Clock.Test` advance stands in for their spawned sleep + `Notify`; a withheld poll is `ShutDown`) |
+
+- 2027-01-01 — **`workflows.blood` hunks, disjoint from lane 7's fail-path hook.** (1) two defaulted
+  fields on `OutstandingWft` (`la_heartbeat_deadline_ns`, `heartbeat_autocomplete`); (2) the
+  DoNothing tail arms the deadline; (3) `should_respond`'s gate gains `&& !heartbeat_autocomplete`
+  and `force_new_wft` ors the heartbeat; (4) `next_workflow_activation` calls
+  `wf_fire_due_la_heartbeats` before eviction issuance; (5) the two new `priv` helpers. Lane 7's
+  edit is the lang-Failed exit around `complete_failed_activation` — not these lines.
 ## M6 Lane 8 stage 1 — the lang SDK: the workflow executor core + TIMER lang support (2027-01-01, branch `feat/m6-lane8-lang-sdk`)
 
 Lane 8 is the plan's declared critical path (M6-PLAN §Lane 8 — "not a parity sweep, a separate

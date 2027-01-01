@@ -2266,3 +2266,128 @@ test "lots_of_workflows" {
         }
     }
 }
+
+test "la_resolution_after_wft_not_found_during_eviction" {
+    // Their `la_resolution_after_wft_not_found_during_eviction`: the first completion returns
+    // NotFound while an LA is in flight. Eviction is withheld until the LA cancel is delivered;
+    // completing the eviction drops the run, so the stale LA completion must not surface.
+    //
+    // Pull adaptation of their spawned completion + `Notify`: the completion is held while the
+    // LA is outstanding; the WFT-timeout heartbeat (80% of the 1s timeout) is what sends it.
+    // The test advances `Clock.Test` past that deadline, then polls — the heartbeat report
+    // returns NotFound, eviction is withheld until the cancel is delivered. A withheld poll is
+    // `PollError.ShutDown`, their timeout's stand-in.
+    provide { std.tasks.PoolTasks, std.sys.Clock.Test, std.sys.Random.Fixed } {
+        let first_hist = TestHistoryBuilder {}
+        let _ = TestHistoryBuilder.add_wfe_started_with_wft_timeout(
+            mut first_hist,
+            google.protobuf.Duration { seconds: 1, nanos: 0 },
+        )
+        TestHistoryBuilder.add_workflow_task_scheduled_and_started(mut first_hist)
+        let first_wft = hist_to_poll_resp(first_hist, "fake_wf_id", .AllHistory).resp
+        let second_hist = first_hist.clone()
+        let _ = TestHistoryBuilder.add_workflow_task_timed_out(mut second_hist)
+        TestHistoryBuilder.add_workflow_task_scheduled_and_started(mut second_hist)
+        let second_wft = hist_to_poll_resp(second_hist, "fake_wf_id", .AllHistory).resp
+        let cfg = MockPollCfg.from_resp_batches(
+            "fake_wf_id",
+            second_hist,
+            [.Raw { resp: first_wft }, .Raw { resp: second_wft }],
+        )
+        cfg.completion_fails = [
+            CompletionFail {
+                nth: 0u64,
+                status: grpc.Status.not_found("Workflow task not found."),
+            },
+        ]
+        cfg.enforce_correct_number_of_polls = false
+        let holder = build_mock_pollers(move cfg)
+        let holder = rc_set_cache(move holder, 1u64)
+        let holder = rc_set_la(move holder)
+        defer MocksHolder.release(move holder)
+        provide {
+            Shutdown.Source(new_shutdown_state(), new_shutdown_wake()),
+            SlotDealer.Fixed(holder.counters.share()),
+            PollerCountObserver.None,
+            WorkflowTaskPollSource.MockPoll(holder.poll.share()),
+            WorkflowTaskPollBuffer.Permitted,
+            Workflows.Stub(holder.workflows.share(), WorkerClient.duplicate(holder.client), NamespaceCapabilities {}),
+            ActivityTaskPollSource.Manual(std.sync.Shared.new_mutex(ManualPoller { steps: [.Dead {}] })),
+            ActivityTaskPollBuffer.Permitted,
+            ActivityTaskManager.Live(new_activity_task_manager_state(), new_activity_task_poller(), WorkerClient.duplicate(holder.client)),
+            temporalio.client.GrpcCaller.Scripted(holder.script.share()),
+        } {
+            let activation = Worker.poll_workflow_activation(holder.worker)?
+            assert activation.jobs.len() == 1u64
+            if activation.jobs[0].variant is .Some(.InitializeWorkflow(_)) { () } else { assert false }
+            Worker.complete_workflow_activation(
+                holder.worker,
+                coresdk.workflow_completion.WorkflowActivationCompletion {
+                    run_id: activation.run_id.clone(),
+                    status: .Some(.Successful(coresdk.workflow_completion.Success {
+                        commands: [
+                            coresdk.workflow_commands.WorkflowCommand {
+                                variant: .Some(.ScheduleLocalActivity(coresdk.workflow_commands.ScheduleLocalActivity {
+                                    seq: 1u32,
+                                    activity_id: "1",
+                                    activity_type: DEFAULT_ACTIVITY_TYPE,
+                                    schedule_to_start_timeout: .Some(google.protobuf.Duration { seconds: 30, nanos: 0 }),
+                                    start_to_close_timeout: .Some(google.protobuf.Duration { seconds: 30, nanos: 0 }),
+                                    schedule_to_close_timeout: .Some(google.protobuf.Duration { seconds: 30, nanos: 0 }),
+                                    cancellation_type: .WaitCancellationCompleted,
+                                })),
+                            },
+                            coresdk.workflow_commands.WorkflowCommand {
+                                variant: .Some(.StartTimer(coresdk.workflow_commands.StartTimer {
+                                    seq: 1u32,
+                                    start_to_fire_timeout: .Some(google.protobuf.Duration { seconds: 0, nanos: 10000000 }),
+                                })),
+                            },
+                        ],
+                        used_internal_flags: [],
+                        versioning_behavior: .Unspecified,
+                    })),
+                },
+            )?
+            let act_task = Worker.poll_activity_task(holder.worker)?
+            if act_task.variant is .Some(.Start(start)) {
+                assert start.is_local
+            } else {
+                assert false
+            }
+            // Their heartbeat fires at 80% of the 1s WFT timeout. Advance past it, then poll:
+            // the heartbeat report returns NotFound and the eviction is withheld until the cancel
+            // is delivered.
+            std.sys.Clock.TestControl.advance(std.time.millis(801))
+            let withheld: std.Result<coresdk.workflow_activation.WorkflowActivation, PollError> = try {
+                Worker.poll_workflow_activation(holder.worker)?
+            }
+            if withheld is .Err(.ShutDown) { () } else { assert false }
+            let cancel = Worker.poll_activity_task(holder.worker)?
+            assert cancel.task_token == act_task.task_token
+            if cancel.variant is .Some(.Cancel(_)) { () } else { assert false }
+            let eviction = Worker.poll_workflow_activation(holder.worker)?
+            assert activation_is_only_eviction(eviction)
+            if eviction.jobs[0].variant is .Some(.RemoveFromCache(r)) {
+                assert r.reason is .TaskNotFound
+            } else {
+                assert false
+            }
+            Worker.complete_workflow_activation(holder.worker, rc_empty_completion(eviction.run_id.clone()))?
+            let replay = Worker.poll_workflow_activation(holder.worker)?
+            assert replay.jobs.len() >= 1u64
+            if replay.jobs[0].variant is .Some(.InitializeWorkflow(_)) { () } else { assert false }
+            Worker.complete_activity_task(
+                holder.worker,
+                temporalio.common.TaskToken.new(act_task.task_token.clone()),
+                .Cancelled(coresdk.activity_result.Cancellation {}),
+            )?
+            // The stale LA completion was dropped with the evicted run.
+            let stale: std.Result<coresdk.workflow_activation.WorkflowActivation, PollError> = try {
+                Worker.poll_workflow_activation(holder.worker)?
+            }
+            if stale is .Err(.ShutDown) { () } else { assert false }
+            Worker.complete_workflow_activation(holder.worker, rc_empty_completion(replay.run_id.clone()))?
+        }
+    }
+}
