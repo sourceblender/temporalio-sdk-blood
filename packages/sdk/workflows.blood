@@ -157,6 +157,44 @@ pub struct WorkflowContext {
     /// `wait_condition(|s| s.received)` analogue the workflow function + signal/query handlers
     /// read. A `SignalWorkflow` job's handler records a delivery. M6 Lane 8 stage 2a.
     pub signals: std.Vec<ReceivedSignal> = [],
+    /// Updates delivered to this run, copied in by the runner before the call — the
+    /// `wait_condition(|s| s.done)` analogue (their `ConditionEvaluationWf::finish` sets
+    /// `done`; the delivery record IS the state change, the stage-2a divergence's SET slot).
+    /// A `DoUpdate` job's handler records a delivery on `.Ok`. M6 Lane 8 stage 2c.
+    pub updates: std.Vec<ReceivedUpdate> = [],
+    /// The run's cancellation state (their `BaseWorkflowContext.inner.cancellation_token` —
+    /// the `CancelWorkflow` job cancels the root token). Copied in by the runner before each
+    /// execution; the `timer` cancel path reads `cancelled` for the default (root) token.
+    /// M6 Lane 8 stage 2d.
+    pub cancelled: bool = false,
+    /// The cancellation reason (their `WorkflowCancellationError::reason`), `.None` when the
+    /// cancel carried no reason (their `notify_cancel`'s empty-reason leg → `token.cancel()`).
+    pub cancel_reason: std.Option<str> = .None,
+    /// Timer sequences this run has locally cancelled (their `locally_cancelled_timers`) —
+    /// copied in by the runner, appended by the `timer` cancel path, and carried back through
+    /// `WorkflowFinish.cancelled_timers` so the next activation sees them. M6 Lane 8 stage 2d.
+    pub cancelled_timers: std.Vec<u32> = [],
+    /// Patches this run has been notified of (their `notified_patches`) — the `NotifyHasPatch`
+    /// jobs recorded by `apply_jobs`, copied in before each execution. `patched` consults them
+    /// on replay. M6 Lane 8 stage 2e.
+    pub notified_patches: std.Vec<str> = [],
+    /// This run's memoized patch results (their `WorkflowContextSharedData.changes`) —
+    /// `patched` / `deprecate_patch` memo here (no second callback consult, no duplicate marker).
+    /// Divergence: theirs persists on the workflow instance across activations; ours is the
+    /// per-execution memo — the cross-activation state is re-derived (notified_patches + the
+    /// replaying flag decide identically), so the memo needs no run-state counterpart.
+    /// M6 Lane 8 stage 2e.
+    pub patch_changes: std.Vec<PatchChange> = [],
+    /// Their `PatchActivationCallback` — the worker's rolling-deployment rollout policy for
+    /// NEW patches (`.None` = the default: a fresh patch activates). The worker-options
+    /// threading (their `WorkerOptions.patch_activation_callback` → the context build) is
+    /// deferred-with-name: the context API + the `NotifyHasPatch` dispatch land here; the four
+    /// oracle legs build the context directly (their `patch_test_context`), and the executor
+    /// paths (replay / notified / default) never consult the callback. M6 Lane 8 stage 2e.
+    pub patch_activation_callback: std.Option<fn(PatchActivationInput) -> bool> = .None,
+    /// The patch callback's invocation counter (their `AtomicUsize`) — the legs read it
+    /// through the context that carries the callback. M6 Lane 8 stage 2e.
+    pub patch_callback_calls: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64),
     /// Commands recorded by this execution. The runner reads them after the function returns.
     pub commands: std.Vec<coresdk.workflow_commands.WorkflowCommand> = [],
 }
@@ -219,8 +257,10 @@ pub fn WorkflowContext.execute_activity<In: std.Json, Out: std.Json>(
 
 /// The result of awaiting a timer (their `TimerResult`, `crates/workflow/src/runtime/model.rs`).
 ///
-/// `Cancelled` is unreachable in this slice — timer cancellation (`TimerOptions.cancellation_token`
-/// and the `CancelTimer` command) is deferred with the cancellation slice.
+/// M6 Lane 8 stage 2d: `Cancelled` is REACHABLE — the `CancelWorkflow` job cancels the run's
+/// root token and a pending timer resolves `.Cancelled` with a `CancelTimer` command (their
+/// `CancellableID::Timer` cancel path). Stage 1's divergence note ("Cancelled is unreachable in
+/// this slice") is resolved.
 @derive(Copy, std.Eq, std.Show)
 pub enum TimerResult {
     /// The timer was cancelled.
@@ -229,7 +269,94 @@ pub enum TimerResult {
     Fired,
 }
 
-/// Wait for a timer (their `WorkflowContext::timer` + `TimerOptions` via `From<Duration>`).
+/// Options for a timer (their `TimerOptions`, `crates/workflow/src/workflow_context/options.rs`).
+///
+/// Deferred: `summary` and the experimental `event_groups` (no oracle leg reads them).
+pub struct TimerOptions {
+    /// The timer's duration.
+    pub duration: std.time.Duration,
+    /// Their `TimerOptions.cancellation_token` — `.None` inherits the workflow's root
+    /// cancellation (their `unwrap_or_else(|| base_ctx.cancellation_token())`): a detached
+    /// token (`WorkflowCancellationToken.new()`) shields the timer from the workflow's
+    /// cancellation (their `ShieldedCancellationWf`).
+    pub cancellation_token: std.Option<WorkflowCancellationToken> = .None,
+}
+
+/// Options with only the duration set (their `From<Duration> for TimerOptions` — the spelling
+/// every stage-1 oracle leg used).
+pub fn TimerOptions.from_duration(d: std.time.Duration) -> TimerOptions {
+    TimerOptions { duration: d }
+}
+
+/// A deterministic cancellation token (their `WorkflowCancellationToken`,
+/// `crates/workflow/src/cancellation.rs`).
+///
+/// Propagation is DOWNWARD (a child follows its parent; cancelling a child leaves the parent
+/// alone) and FIRST-REASON-WINS (their `cancel` is idempotent — `if self.cancelled.replace(true)
+/// { return }`). Divergence: their parent holds PUSH callbacks (`BTreeMap<u64, Rc<dyn Fn>>`) with
+/// a `Weak` child upgrade; Blood stores no capturing closure, so the child holds a PULL link to a
+/// clone of its parent and propagation is observed on read (`is_cancelled` / `reason` walk up).
+/// M6 Lane 8 stage 2d.
+pub struct WorkflowCancellationToken {
+    cancelled: bool,
+    reason: std.Option<str>,
+    /// The lazy parent link — `child_token` clones the parent into the child.
+    parent: std.Option<std.Box<WorkflowCancellationToken>>,
+}
+
+/// A detached token (their `WorkflowCancellationToken::new`) — cancelled only by an explicit
+/// `cancel`, never by a parent.
+pub fn WorkflowCancellationToken.new() -> WorkflowCancellationToken {
+    WorkflowCancellationToken { cancelled: false, reason: .None, parent: .None }
+}
+
+/// Their `child_token(&self)` — a token cancelled when its parent is cancelled. The child holds
+/// a clone of the parent (the pull link above); the caller keeps using its own parent.
+pub fn WorkflowCancellationToken.child_token(parent: WorkflowCancellationToken) -> WorkflowCancellationToken {
+    WorkflowCancellationToken {
+        cancelled: false,
+        reason: .None,
+        parent: .Some(std.Box.new(parent.clone())),
+    }
+}
+
+/// Their `cancel` — idempotent; the first reason wins.
+pub fn WorkflowCancellationToken.cancel(mut t: WorkflowCancellationToken) -> () {
+    WorkflowCancellationToken.cancel_with_reason(mut t, "")
+}
+
+/// Their `cancel_with_reason`.
+pub fn WorkflowCancellationToken.cancel_with_reason(mut t: WorkflowCancellationToken, move reason: str) -> () {
+    if t.cancelled {
+        return
+    }
+    t.cancelled = true
+    t.reason = if reason.len() == 0u64 { .None } else { .Some(reason) }
+}
+
+/// Whether this token is cancelled — its own flag, or (the pull link) its parent's.
+pub fn WorkflowCancellationToken.is_cancelled(t: WorkflowCancellationToken) -> bool {
+    if t.cancelled {
+        return true
+    }
+    match t.parent {
+        .Some(p) => WorkflowCancellationToken.is_cancelled(p.view()),
+        .None => false,
+    }
+}
+
+/// The first cancellation reason — this token's own, else (the pull link) its parent's.
+pub fn WorkflowCancellationToken.reason(t: WorkflowCancellationToken) -> std.Option<str> {
+    match t.reason {
+        .Some(r) => .Some(r.clone()),
+        .None => match t.parent {
+            .Some(p) => WorkflowCancellationToken.reason(p.view()),
+            .None => .None,
+        },
+    }
+}
+
+/// Wait for a timer (their `WorkflowContext::timer` + `TimerOptions`).
 ///
 /// On the first execution the `StartTimer` command is recorded on `ctx` (their
 /// `TimerOptions::into_command`) and this returns `WorkflowYield.Pending`; the core's timer
@@ -237,11 +364,19 @@ pub enum TimerResult {
 /// job resolves it. On replay, a timer sequence that already fired returns `TimerResult.Fired`
 /// without a command — the replay-from-the-start equivalent of their unblocked future.
 ///
-/// Their `timer<T: Into<TimerOptions>>` takes options (a cancellation token, a summary); the
-/// `Duration` spelling — the one every oracle leg uses — is this slice's surface.
+/// Stage 2d — the cancellation shape (their `cancel` → `CancellableID::Timer(seq)`):
+/// * a token whose `is_cancelled` (an explicit `TimerOptions.cancellation_token`, else the
+///   run's root cancellation from the `CancelWorkflow` job) resolves the pending timer
+///   `.Cancelled` and records a `CancelTimer` command;
+/// * a FIRED timer never re-resolves (their `fired_timer_does_not_accept_another_fire_after_
+///   cancel` — the fired check precedes the cancel path);
+/// * a locally-cancelled timer stays cancelled — a late `FireTimer` job is swallowed by
+///   `apply_jobs` (their `unblock`'s `locally_cancelled_timers` leg —
+///   `cancelled_timer_accepts_only_one_late_fire`), and the cancelled record suppresses a
+///   duplicate `CancelTimer` on re-execution.
 pub fn WorkflowContext.timer(
     mut ctx: WorkflowContext,
-    move duration: std.time.Duration,
+    move opts: TimerOptions,
 ) -> std.Result<TimerResult, WorkflowYield> {
     let seq: u32 = ctx.next_timer_seq
     ctx.next_timer_seq = ctx.next_timer_seq + 1u32
@@ -249,10 +384,24 @@ pub fn WorkflowContext.timer(
     if fired {
         return .Ok(.Fired)
     }
+    if contains_cancelled_timer(ctx, seq) {
+        return .Ok(.Cancelled)
+    }
+    let token_cancelled: bool = match opts.cancellation_token {
+        .Some(t) => WorkflowCancellationToken.is_cancelled(t),
+        .None => ctx.cancelled,
+    }
+    if token_cancelled {
+        ctx.cancelled_timers.push(seq)
+        ctx.commands.push(coresdk.workflow_commands.WorkflowCommand {
+            variant: .Some(.CancelTimer(coresdk.workflow_commands.CancelTimer { seq: seq })),
+        })
+        return .Ok(.Cancelled)
+    }
     ctx.commands.push(coresdk.workflow_commands.WorkflowCommand {
         variant: .Some(.StartTimer(coresdk.workflow_commands.StartTimer {
             seq: seq,
-            start_to_fire_timeout: .Some(temporalio.common.duration_to_proto_duration(duration)),
+            start_to_fire_timeout: .Some(temporalio.common.duration_to_proto_duration(opts.duration)),
         })),
     })
     .Err(.Pending)
@@ -310,12 +459,127 @@ pub fn WorkflowContext.delivered_signal(ctx: WorkflowContext, name: str) -> std.
     .None
 }
 
+/// Whether this run has seen the named update's delivery (their `wait_condition(|s| s.done)` —
+/// the `done = true` the `#[update]` handler set). The delivery is recorded by the runner after
+/// the update's handler returns `.Ok`. M6 Lane 8 stage 2c.
+pub fn WorkflowContext.has_delivered_update(ctx: WorkflowContext, name: str) -> bool {
+    let i: u64 = 0
+    while i < ctx.updates.len() {
+        if ctx.updates[i].name == name {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+/// This run's FIRST delivery of the named update (their `#[update]` handler's effect on the
+/// workflow struct — the delivery record IS the state change). `.None` when the update has not
+/// been delivered. M6 Lane 8 stage 2c.
+pub fn WorkflowContext.delivered_update(ctx: WorkflowContext, name: str) -> std.Option<ReceivedUpdate> {
+    let i: u64 = 0
+    while i < ctx.updates.len() {
+        if ctx.updates[i].name == name {
+            return .Some(ctx.updates[i].clone())
+        }
+        i += 1
+    }
+    .None
+}
+
+/// Check (or record) that this workflow history was created with the provided patch (their
+/// `WorkflowContext::patched` → `patch_impl(patch_id, false, Vec::new())`).
+///
+/// Their memo (`changes`) short-circuits the second call — no callback consult, no duplicate
+/// marker; replay and notified patches follow history; a NEW patch consults the worker's
+/// `patch_activation_callback` (the rolling-deployment rollout policy), defaulting to active.
+/// M6 Lane 8 stage 2e.
+pub fn WorkflowContext.patched(mut ctx: WorkflowContext, patch_id: str) -> bool {
+    patch_impl(mut ctx, patch_id, false)
+}
+
+/// Record that this workflow history was created with the provided patch, and it is being phased
+/// out (their `deprecate_patch`) — a deprecation always activates (their `deprecated ||` leg).
+/// M6 Lane 8 stage 2e.
+pub fn WorkflowContext.deprecate_patch(mut ctx: WorkflowContext, patch_id: str) -> bool {
+    patch_impl(mut ctx, patch_id, true)
+}
+
+/// Their `patch_impl` — the patch decision + the `SetPatchMarker` command + the memo.
+///
+/// Divergence: their command carries the scope's Event Group markers (`patched_with_options`);
+/// this slice ships the bare marker (no event groups yet — their experimental surface).
+fn patch_impl(mut ctx: WorkflowContext, patch_id: str, deprecated: bool) -> bool {
+    // Their memo: `changes.get(patch_id)` — the second call returns without consulting the
+    // callback or recording a second marker.
+    let i: u64 = 0
+    while i < ctx.patch_changes.len() {
+        if ctx.patch_changes[i].patch_id == patch_id {
+            return ctx.patch_changes[i].present
+        }
+        i += 1
+    }
+    let replaying: bool = ctx.is_replaying
+    let notified: bool = contains_str(ctx.notified_patches, patch_id)
+    // Replay and deprecation must follow history; only a fresh patch consults rollout policy.
+    let present: bool = if deprecated || replaying || notified {
+        !replaying || notified
+    } else {
+        match ctx.patch_activation_callback {
+            .Some(cb) => {
+                let _ = std.sync.Atomic.fetch_add(ctx.patch_callback_calls, 1u64, std.sync.Ordering.Relaxed)
+                cb(PatchActivationInput {
+                    workflow_id: ctx.workflow_id.clone(),
+                    run_id: ctx.run_id.clone(),
+                    patch_id: patch_id.clone(),
+                })
+            },
+            .None => true,
+        }
+    }
+    if present {
+        ctx.commands.push(coresdk.workflow_commands.WorkflowCommand {
+            variant: .Some(.SetPatchMarker(coresdk.workflow_commands.SetPatchMarker {
+                patch_id: patch_id.clone(),
+                deprecated: deprecated,
+            })),
+        })
+    }
+    ctx.patch_changes.push(PatchChange { patch_id: patch_id.clone(), present: present })
+    present
+}
+
+/// Whether `needle` is in `haystack` (their `HashSet::contains` on the notified-patches set).
+fn contains_str(haystack: std.Vec<str>, needle: str) -> bool {
+    let i: u64 = 0
+    while i < haystack.len() {
+        if haystack[i] == needle {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
 /// Whether this run has already seen the timer's `FireTimer` job (their unblocker lookup — the
 /// timer counterpart of `take_resolved`).
 fn contains_fired_timer(ctx: WorkflowContext, seq: u32) -> bool {
     let i: u64 = 0
     while i < ctx.fired_timers.len() {
         if ctx.fired_timers[i] == seq {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+/// Whether this run has locally cancelled the timer (their `locally_cancelled_timers` — the
+/// cancel resolved it and a late `FireTimer` must not re-resolve it). M6 Lane 8 stage 2d.
+fn contains_cancelled_timer(ctx: WorkflowContext, seq: u32) -> bool {
+    let i: u64 = 0
+    while i < ctx.cancelled_timers.len() {
+        if ctx.cancelled_timers[i] == seq {
             return true
         }
         i += 1
@@ -347,6 +611,84 @@ pub struct QueryHandler {
     pub run: fn(move WorkflowContext, move std.Vec<temporal.api.common.v1.Payload>) -> std.Result<temporal.api.common.v1.Payload, WorkflowYield>,
 }
 
+/// One registered update handler (their `#[update]` method + its optional
+/// `#[update_validator]` — the `WorkflowDefinitionDescriptor.updates` list entry's
+/// `UpdateDefinitionDescriptor { name, has_validator }` paired with both fns).
+///
+/// Their validator is a `&self` + `&WorkflowContextView` method (read-only); the port's erased
+/// fn gets a full `WorkflowContext` and the runner DROPS its recorded commands (their
+/// `enter_read_only` — the same shape as the query handler's dropped commands). M6 Lane 8
+/// stage 2c.
+pub struct UpdateHandler {
+    /// The update name — the `DoUpdate` job's `name` (their `#[update]` method name).
+    pub name: str,
+    /// Their `#[update_validator(name)]` — `.None` is `has_validator: false`. Runs only when
+    /// the job's `run_validator` is set (false during replay — validation is not re-run on
+    /// replay); a validator `.Err` rejects the update (their `UpdateRejected`) without starting
+    /// the handler.
+    pub validate: std.Option<fn(move WorkflowContext, move std.Vec<temporal.api.common.v1.Payload>) -> std.Result<(), WorkflowYield>> = .None,
+    /// Erased handler: returns the serialized result payload (their `#[update]` method's
+    /// `Result<Out, Error>` — `Ok` completes the update, `Err` rejects it after acceptance).
+    pub run: fn(move WorkflowContext, move std.Vec<temporal.api.common.v1.Payload>) -> std.Result<temporal.api.common.v1.Payload, WorkflowYield>,
+}
+
+/// A `DoUpdate` job buffered by `apply_jobs` awaiting its handler dispatch (their
+/// `ActivationJobContext::Update`) — the dispatch (their `start_update_routine`) needs the
+/// registered workflow, which the drive resolves after the init job has set the workflow type,
+/// so the job is buffered here first and drained by `drive_activation_for`. M6 Lane 8 stage 2c.
+pub struct PendingUpdate {
+    /// The update name.
+    pub name: str,
+    /// Their `DoUpdate.id` — the workflow-unique update identifier.
+    pub update_id: str,
+    /// Their `DoUpdate.protocol_instance_id` — the `UpdateResponse` command's key.
+    pub protocol_instance_id: str,
+    /// The update's input payloads.
+    pub input: std.Vec<StoredPayload>,
+    /// Their `DoUpdate.run_validator` — true unless replaying.
+    pub run_validator: bool,
+}
+
+/// One update delivered to a run (their `#[update]` handler's effect on the workflow struct —
+/// the `ConditionEvaluationWf::finish` `self.done = true` analogue). The runner records it after
+/// the handler returns `.Ok`; the re-executed workflow function observes it through
+/// `WorkflowContext.updates` (the stage-2a divergence's SET slot — the delivery record IS the
+/// state change). M6 Lane 8 stage 2c.
+pub struct ReceivedUpdate {
+    /// The update name.
+    pub name: str,
+    /// Their `DoUpdate.id`.
+    pub update_id: str,
+    /// The update's input payloads, stored for the handler decode and the workflow's read.
+    pub input: std.Vec<StoredPayload>,
+    /// The handler's completed payload (their `UpdateRoutineCompletion::Completed` result).
+    pub result: std.Option<StoredPayload> = .None,
+}
+
+/// A memoized patch result (their `WorkflowContextSharedData.changes` entry —
+/// `BTreeMap<String, bool>`). M6 Lane 8 stage 2e.
+pub struct PatchChange {
+    /// The patch id.
+    pub patch_id: str,
+    /// Whether the patch is present (their `changes.get(patch_id)`).
+    pub present: bool,
+}
+
+/// Input provided to a worker's patch activation callback (their `PatchActivationInput`).
+///
+/// Divergence: theirs carries `workflow_info: WorkflowContextView` (the callback's leg reads
+/// `workflow_info.random_stream("plugin").source`); the port carries the identity triple — the
+/// named-random-stream assertion has no analogue until the named random streams land.
+/// M6 Lane 8 stage 2e.
+pub struct PatchActivationInput {
+    /// The workflow id.
+    pub workflow_id: str,
+    /// The run id.
+    pub run_id: str,
+    /// The patch id passed to `patched`.
+    pub patch_id: str,
+}
+
 /// One signal delivered to a run (their `#[signal]` handler's effect on the workflow struct — the
 /// `received = true` analogue). The runner records it after the handler returns `.Ok`; the
 /// re-executed workflow function observes it through `WorkflowContext.signals` (their
@@ -374,6 +716,9 @@ pub struct RegisteredWorkflow {
     /// The query handlers this workflow accepts (their `WorkflowDefinitionDescriptor.queries`).
     /// M6 Lane 8 stage 2b.
     pub queries: std.Vec<QueryHandler> = [],
+    /// The update handlers this workflow accepts (their `WorkflowDefinitionDescriptor.updates` —
+    /// the `UpdateDefinitionDescriptor { name, has_validator }` list). M6 Lane 8 stage 2c.
+    pub updates: std.Vec<UpdateHandler> = [],
 }
 
 /// What one workflow execution produced. The context is consumed by the call, so the commands
@@ -381,6 +726,10 @@ pub struct RegisteredWorkflow {
 pub struct WorkflowFinish {
     /// Commands recorded by `execute_activity` during this execution.
     pub commands: std.Vec<coresdk.workflow_commands.WorkflowCommand>,
+    /// Timer sequences this execution locally cancelled (their `locally_cancelled_timers`) —
+    /// the runner merges them into the run state so the next activation's re-execution sees
+    /// them (the cancelled-timer record + the late-fire swallow). M6 Lane 8 stage 2d.
+    pub cancelled_timers: std.Vec<u32> = [],
     /// `.Ok` is a completed workflow result. `.Err(.Pending)` means `commands` should be sent
     /// and the run kept. `.Err(.Failed)` fails the workflow.
     pub value: std.Result<temporal.api.common.v1.Payload, WorkflowYield>,
@@ -433,6 +782,7 @@ pub fn WorkflowDefinitions.find(d: WorkflowDefinitions, workflow_type: str) -> s
                 run: d.workflows[i].run,
                 signals: d.workflows[i].signals.clone(),
                 queries: d.workflows[i].queries.clone(),
+                updates: d.workflows[i].updates.clone(),
             })
         }
         i += 1
@@ -514,6 +864,74 @@ pub fn json_query_call0<Out: std.Json>(
     .Ok(temporalio.common.to_json_payload(value))
 }
 
+/// Decode one JSON argument and call an update validator (their `#[update_validator]` method —
+/// the read-only `&WorkflowContextView` + `&self` shape; the runner drops the validator's
+/// recorded commands, their `enter_read_only`). See `json_signal_call` for the shared adapter
+/// shape. M6 Lane 8 stage 2c.
+pub fn json_update_validate_call<In: std.Json>(
+    f: fn(mut WorkflowContext, In) -> std.Result<(), WorkflowYield>,
+    mut ctx: WorkflowContext,
+    payloads: std.Vec<temporal.api.common.v1.Payload>,
+) -> std.Result<(), WorkflowYield> {
+    if payloads.len() == 0u64 {
+        return .Err(.Failed { message: "update validator expected a JSON argument" })
+    }
+    let decoded: std.Result<In, temporalio.common.PayloadConversionError> = try {
+        temporalio.common.from_json_payload<In>(payloads[0])?
+    }
+    let input: In = match move decoded {
+        .Ok(v) => v,
+        .Err(_) => return .Err(.Failed { message: "update validator argument was not the expected JSON type" }),
+    }
+    f(mut ctx, input)
+}
+
+/// Call an update validator that takes NO input (their `#[update_validator]` method with no
+/// argument, e.g. `UpdateRejectionSdkWf::validate_do_update`). M6 Lane 8 stage 2c.
+pub fn json_update_validate_call0(
+    f: fn(mut WorkflowContext) -> std.Result<(), WorkflowYield>,
+    mut ctx: WorkflowContext,
+) -> std.Result<(), WorkflowYield> {
+    f(mut ctx)
+}
+
+/// Decode one JSON argument, call an update handler, and encode its result (their `#[update]`
+/// method's `Result<Out, Error>`). M6 Lane 8 stage 2c.
+pub fn json_update_call<In: std.Json, Out: std.Json>(
+    f: fn(mut WorkflowContext, In) -> std.Result<Out, WorkflowYield>,
+    mut ctx: WorkflowContext,
+    payloads: std.Vec<temporal.api.common.v1.Payload>,
+) -> std.Result<temporal.api.common.v1.Payload, WorkflowYield> {
+    if payloads.len() == 0u64 {
+        return .Err(.Failed { message: "update handler expected a JSON argument" })
+    }
+    let decoded: std.Result<In, temporalio.common.PayloadConversionError> = try {
+        temporalio.common.from_json_payload<In>(payloads[0])?
+    }
+    let input: In = match move decoded {
+        .Ok(v) => v,
+        .Err(_) => return .Err(.Failed { message: "update argument was not the expected JSON type" }),
+    }
+    let value: Out = match f(mut ctx, input) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    .Ok(temporalio.common.to_json_payload(value))
+}
+
+/// Call an update handler that takes NO input (their `#[update]` method with no argument, e.g.
+/// `UpdateRejectionSdkWf::do_update`), and encode its result. M6 Lane 8 stage 2c.
+pub fn json_update_call0<Out: std.Json>(
+    f: fn(mut WorkflowContext) -> std.Result<Out, WorkflowYield>,
+    mut ctx: WorkflowContext,
+) -> std.Result<temporal.api.common.v1.Payload, WorkflowYield> {
+    let value: Out = match f(mut ctx) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    .Ok(temporalio.common.to_json_payload(value))
+}
+
 /// A payload remembered across activations without requiring `Payload` to be `Clone`.
 pub struct StoredPayload {
     /// `json/plain` or `binary/null`.
@@ -559,6 +977,27 @@ pub struct WorkflowRunState {
     /// the init job has set the workflow type — so the job is buffered here first and drained (a
     /// delivery recorded per successful handler) by `drive_activation_for`. M6 Lane 8 stage 2a.
     pub pending_signals: std.Vec<ReceivedSignal> = [],
+    /// `DoUpdate` jobs buffered by `apply_jobs` awaiting their handler dispatch (their
+    /// `ActivationJobContext::Update` — the same resolve-after-init shape as `pending_signals`).
+    /// M6 Lane 8 stage 2c.
+    pub pending_updates: std.Vec<PendingUpdate> = [],
+    /// Updates delivered to this run, in arrival order (their `#[update]` handlers' effects — the
+    /// `done = true` analogue). Copied into `WorkflowContext.updates` before each execution.
+    /// M6 Lane 8 stage 2c.
+    pub updates: std.Vec<ReceivedUpdate> = [],
+    /// The run's cancellation state (their `BaseWorkflowContext.inner.cancellation_token`) —
+    /// set by the `CancelWorkflow` job (their `notify_cancel`): first reason wins, idempotent.
+    /// M6 Lane 8 stage 2d.
+    pub cancelled: bool = false,
+    /// The cancellation reason (their `WorkflowCancellationError::reason`), `.None` when the
+    /// cancel carried no reason.
+    pub cancel_reason: std.Option<str> = .None,
+    /// Timer sequences this run has locally cancelled (their `locally_cancelled_timers`) —
+    /// merged from `WorkflowFinish.cancelled_timers` after each execution. M6 Lane 8 stage 2d.
+    pub cancelled_timers: std.Vec<u32> = [],
+    /// Patches this run has been notified of (their `notified_patches`) — the `NotifyHasPatch`
+    /// jobs recorded by `apply_jobs` (their `base_ctx.notify_patch`). M6 Lane 8 stage 2e.
+    pub notified_patches: std.Vec<str> = [],
     /// Timer sequences that have fired (`FireTimer` jobs), in arrival order — the timer
     /// counterpart of `resolved`. M6 Lane 8.
     pub fired_timers: std.Vec<u32> = [],
@@ -599,9 +1038,15 @@ pub struct DriveOutcome {
 /// M6 Lane 8.
 ///
 /// Stage 2a adds the SIGNAL dispatch (the buffered `SignalWorkflow` jobs run their registered
-/// handlers, recording a delivery each) and stage 2b the QUERY dispatch — including their
+/// handlers, recording a delivery each), stage 2b the QUERY dispatch — including their
 /// `should_poll_routines` query-only activation shape, where the queries are answered against the
-/// retained state and the workflow's routines are NOT re-polled. M6 Lane 8.
+/// retained state and the workflow's routines are NOT re-polled — stage 2c the UPDATE dispatch
+/// (the buffered `DoUpdate` jobs run their handlers through the `UpdateResponse` protocol, and an
+/// accepted update polls the routines — their `should_poll_routines |= update_accepted`), stage
+/// 2d the CANCELLATION dispatch (the `CancelWorkflow` job cancels the run; a pending timer
+/// resolves `TimerResult.Cancelled` with a `CancelTimer` command), and stage 2e the PATCH
+/// dispatch (the `NotifyHasPatch` job records the notified patch for a replaying `patched`).
+/// M6 Lane 8.
 pub fn drive_activation_for(
     defs: WorkflowDefinitions,
     move state: WorkflowRunState,
@@ -618,6 +1063,7 @@ pub fn drive_activation_for(
     // workflow's routines) and the `ActivationJobContext::Query` jobs. M6 Lane 8.
     let should_poll_routines: bool = activation_should_poll_routines(activation)
     let query_jobs: std.Vec<coresdk.workflow_activation.QueryWorkflow> = collect_query_jobs(activation)
+    let update_jobs: std.Vec<coresdk.workflow_activation.DoUpdate> = collect_update_jobs(activation)
     let applied = apply_jobs(move state, move activation)
     if !applied.seen_init {
         return DriveOutcome { state: applied, missing_init: true }
@@ -629,15 +1075,42 @@ pub fn drive_activation_for(
         return DriveOutcome { state: applied, unknown_workflow: true }
     }
 
-    // ---- The query-only activation (their `should_poll_routines` false): the queries are
-    // answered against the retained state and the workflow's routines are NOT re-polled — a
-    // query-only activation must not complete the workflow (their
-    // `query_only_activation_should_not_advance_workflow`). M6 Lane 8 stage 2b.
-    if !should_poll_routines && query_jobs.len() > 0u64 {
-        let commands: std.Vec<coresdk.workflow_commands.WorkflowCommand> = dispatch_queries(
-            registered, applied, run_id, replaying, timestamp, task_queue, query_jobs,
-        )
-        return DriveOutcome { state: applied, commands: commands, finished: false }
+    // ---- The update dispatch (their `start_update_routine`): the buffered updates run their
+    // registered handlers BEFORE the run advances (the same order as the signal dispatch — their
+    // activate processes the DoUpdate jobs, then the routines are polled). M6 Lane 8 stage 2c.
+    let dispatched_updates = dispatch_updates(registered, applied, run_id, replaying, timestamp, task_queue)
+    let applied = dispatched_updates.0
+    // The `UpdateResponse` commands always ride the completion (their process_activation_results
+    // pushes them for every job result, accepted or rejected).
+    let ride: std.Vec<coresdk.workflow_commands.WorkflowCommand> = dispatched_updates.1
+    let update_accepted: bool = dispatched_updates.2
+    let update_failure: std.Option<str> = dispatched_updates.3
+    if update_failure is .Some(message) {
+        return DriveOutcome {
+            state: applied,
+            finished: false,
+            failed_task: true,
+            task_failure_message: message,
+        }
+    }
+
+    // ---- The query/update-only activation (their `should_poll_routines` false): the queries are
+    // answered and the updates' responses sent against the retained state; the workflow's
+    // routines are NOT re-polled UNLESS an update was accepted (their
+    // `should_poll_routines |= update_accepted` — a rejected update leaves nothing in history,
+    // an accepted one lets the workflow code it let run execute). M6 Lane 8 stage 2c.
+    if !should_poll_routines && (query_jobs.len() > 0u64 || update_jobs.len() > 0u64) {
+        if query_jobs.len() > 0u64 {
+            append_commands(mut ride, move dispatch_queries(
+                registered, applied, run_id, replaying, timestamp, task_queue, query_jobs.clone(),
+            ))
+        }
+        if !update_accepted {
+            return DriveOutcome { state: applied, commands: ride, finished: false }
+        }
+        // An accepted update falls through to the routine polling; the query responses already
+        // dispatched ride the completion via `ride` (their process_activation_results answers
+        // the queries BEFORE drive_routines polls).
     }
 
     // ---- The signal dispatch (their `start_signal_routine`): the buffered signals run their
@@ -661,30 +1134,39 @@ pub fn drive_activation_for(
     let run = registered.run
     let finish: WorkflowFinish = run(move ctx, move args)
     let commands: std.Vec<coresdk.workflow_commands.WorkflowCommand> = finish.commands
+    // Their `locally_cancelled_timers` persists on the runtime; ours is the run state — the
+    // execution's cancelled timers merge back in so the next activation's re-execution sees
+    // them (the cancelled record + the late-fire swallow). M6 Lane 8 stage 2d.
+    for t in move finish.cancelled_timers {
+        applied.cancelled_timers.push(t)
+    }
 
     // ---- A mixed activation (queries alongside other jobs): the queries are answered AFTER the
     // run advances, so they observe the post-advance state (their
     // `non_legacy_query_should_see_state_after_workflow_advances`). The current core ships
-    // non-legacy queries in their own activation, so this leg is their fallback. M6 Lane 8 stage 2b.
-    let extra: std.Vec<coresdk.workflow_commands.WorkflowCommand> = []
-    if query_jobs.len() > 0u64 {
-        extra = dispatch_queries(registered, applied, run_id, replaying, timestamp, task_queue, query_jobs)
+    // non-legacy queries in their own activation, so this leg is their fallback. M6 Lane 8
+    // stage 2b. (A query/update-only fall-through answered its queries BEFORE the run — the
+    // `should_poll_routines` guard keeps this fallback from re-dispatching them.)
+    if should_poll_routines && query_jobs.len() > 0u64 {
+        append_commands(mut ride, move dispatch_queries(
+            registered, applied, run_id, replaying, timestamp, task_queue, query_jobs,
+        ))
     }
 
     match move finish.value {
         .Ok(payload) => {
             let cmds: std.Vec<coresdk.workflow_commands.WorkflowCommand> = [complete_command(move payload)]
-            append_commands(mut cmds, move extra)
+            append_commands(mut cmds, move ride)
             DriveOutcome { state: applied, commands: cmds, finished: true }
         },
         .Err(.Pending) => {
             let cmds = commands
-            append_commands(mut cmds, move extra)
+            append_commands(mut cmds, move ride)
             DriveOutcome { state: applied, commands: cmds, finished: false }
         },
         .Err(.Failed { message }) => {
             let cmds: std.Vec<coresdk.workflow_commands.WorkflowCommand> = [fail_command(move message)]
-            append_commands(mut cmds, move extra)
+            append_commands(mut cmds, move ride)
             DriveOutcome { state: applied, commands: cmds, finished: true }
         },
         // Their `catch_unwind` leg (workflow_future.rs): the panic fails the workflow TASK —
@@ -692,7 +1174,7 @@ pub fn drive_activation_for(
         // dropped, and the run is retried or evicted by the worker. M6 Lane 7.
         .Err(.FailedTask { message }) => {
             let cmds = commands
-            append_commands(mut cmds, move extra)
+            append_commands(mut cmds, move ride)
             DriveOutcome {
                 state: applied,
                 commands: cmds,
@@ -734,6 +1216,20 @@ fn collect_query_jobs(activation: coresdk.workflow_activation.WorkflowActivation
     out
 }
 
+/// The activation's `DoUpdate` jobs (their `ActivationJobContext::Update { protocol_instance_id }`),
+/// in arrival order. M6 Lane 8 stage 2c.
+fn collect_update_jobs(activation: coresdk.workflow_activation.WorkflowActivation) -> std.Vec<coresdk.workflow_activation.DoUpdate> {
+    let out: std.Vec<coresdk.workflow_activation.DoUpdate> = []
+    let i: u64 = 0
+    while i < activation.jobs.len() {
+        if activation.jobs[i].variant is .Some(.DoUpdate(u)) {
+            out.push(u.clone())
+        }
+        i += 1
+    }
+    out
+}
+
 /// Build the `WorkflowContext` the runner hands the workflow function (and the signal/query
 /// handlers) for one execution. The deterministic fields are copied from the run state; the
 /// sequence counters restart at 1 (replay determinism). M6 Lane 8.
@@ -758,6 +1254,16 @@ fn workflow_context_from(
         fired_timers: applied.fired_timers.clone(),
         resolved: copy_resolved(applied.resolved),
         signals: applied.signals.clone(),
+        updates: applied.updates.clone(),
+        cancelled: applied.cancelled,
+        cancel_reason: match applied.cancel_reason {
+            .Some(r) => .Some(r.clone()),
+            .None => .None,
+        },
+        cancelled_timers: applied.cancelled_timers.clone(),
+        notified_patches: applied.notified_patches.clone(),
+        patch_changes: [],
+        patch_activation_callback: .None,
         commands: [],
     }
 }
@@ -885,6 +1391,143 @@ fn query_failure_command(
     }
 }
 
+/// Their `start_update_routine` + the `UpdateResponse` protocol, for one activation's buffered
+/// updates. Each update runs in arrival order:
+/// * no registered handler → `Rejected` — their `rejection_for_missing_update_handler`
+///   ("No update handler registered for update name {name}");
+/// * `run_validator` and the handler has a validator → the validator runs (read-only — its
+///   recorded commands are dropped, their `enter_read_only`); `.Err` → `Rejected` (their
+///   `ActivationJobResult::UpdateRejected`) and the handler does NOT run;
+/// * otherwise the update is ACCEPTED and the handler runs: `.Ok(payload)` → `Completed(payload)`
+///   + a delivery record; `.Err` → `Rejected` (their `UpdateRoutineCompletion::Rejected`).
+///
+/// Their protocol sends `Accepted` when the routine STARTS (process_activation_results) — before
+/// the handler's outcome — so even a synchronously-failing handler ships `Accepted` then
+/// `Rejected` (the core's update machine models exactly that: `CompletedImmediately` via the
+/// Accept → Complete/Fail transitions). A handler/validator `.FailedTask` (panic) fails the
+/// workflow task (their ForcedFailure → `fail_wft`); a `.Pending` yield fails the dispatch (the
+/// erased handlers are synchronous — the stage-2a divergence).
+///
+/// Returns (state, response commands, any_accepted, failure message). M6 Lane 8 stage 2c.
+fn dispatch_updates(
+    registered: RegisteredWorkflow,
+    move applied: WorkflowRunState,
+    run_id: str,
+    replaying: bool,
+    timestamp: std.Option<google.protobuf.Timestamp>,
+    task_queue: str,
+) -> (WorkflowRunState, std.Vec<coresdk.workflow_commands.WorkflowCommand>, bool, std.Option<str>) {
+    let state = applied
+    let commands: std.Vec<coresdk.workflow_commands.WorkflowCommand> = []
+    let any_accepted: bool = false
+    let failure: std.Option<str> = .None
+    let pending: std.Vec<PendingUpdate> = std.mem.take(mut state.pending_updates)
+    let ji: u64 = 0
+    while ji < pending.len() {
+        let job = pending[ji].clone()
+        let pid: str = job.protocol_instance_id.clone()
+        let handler: std.Option<UpdateHandler> = find_update_handler(registered, job.name.clone())
+        if handler is .None {
+            // Their `rejection_for_missing_update_handler` — no routine starts, nothing accepted.
+            commands.push(update_rejected_command(pid.clone(), "No update handler registered for update name ${job.name}"))
+            ji += 1u64
+            continue
+        }
+        let h: UpdateHandler = match move handler {
+            .Some(x) => x,
+            .None => continue,
+        }
+        // ---- The validator (their `run_validator && has_validator` leg — the validator is
+        // read-only: its recorded commands are dropped).
+        if job.run_validator && h.validate is .Some(_) {
+            let v: fn(move WorkflowContext, move std.Vec<temporal.api.common.v1.Payload>) -> std.Result<(), WorkflowYield> = match h.validate {
+                .Some(x) => x,
+                .None => continue,
+            }
+            let vctx = workflow_context_from(state, run_id, replaying, timestamp, task_queue)
+            let v_payloads: std.Vec<temporal.api.common.v1.Payload> = restore_payloads(job.input.clone())
+            let vresult: std.Result<(), WorkflowYield> = v(move vctx, move v_payloads)
+            match move vresult {
+                .Ok(()) => (),
+                .Err(.Failed { message }) => {
+                    commands.push(update_rejected_command(pid.clone(), message))
+                    ji += 1u64
+                    continue
+                },
+                .Err(.FailedTask { message }) => { failure = .Some(message); ji += 1u64; continue },
+                .Err(.Pending) => { failure = .Some("an update validator yielded pending"); ji += 1u64; continue },
+            }
+        }
+        // ---- Accepted — their process_activation_results pushes `Accepted` when the routine
+        // starts, regardless of the handler's later outcome.
+        commands.push(update_accepted_command(pid.clone()))
+        any_accepted = true
+        let hctx = workflow_context_from(state, run_id, replaying, timestamp, task_queue)
+        let payloads: std.Vec<temporal.api.common.v1.Payload> = restore_payloads(job.input.clone())
+        let handler_run = h.run
+        let result: std.Result<temporal.api.common.v1.Payload, WorkflowYield> = handler_run(move hctx, move payloads)
+        match move result {
+            .Ok(payload) => {
+                let stored: StoredPayload = store_payload(payload.clone())
+                commands.push(update_completed_command(pid.clone(), payload))
+                // The delivery record IS the state change (their `done = true`).
+                state.updates.push(ReceivedUpdate {
+                    name: job.name.clone(),
+                    update_id: job.update_id.clone(),
+                    input: job.input.clone(),
+                    result: .Some(stored),
+                })
+            },
+            .Err(.Failed { message }) => commands.push(update_rejected_command(pid.clone(), message)),
+            .Err(.FailedTask { message }) => failure = .Some(message),
+            .Err(.Pending) => failure = .Some("an update handler yielded pending"),
+        }
+        ji += 1u64
+    }
+    (state, commands, any_accepted, failure)
+}
+
+/// An `UpdateResponse` command accepting an update (their `update_response::Response::Accepted`
+/// — `google.protobuf.Empty`). M6 Lane 8 stage 2c.
+fn update_accepted_command(
+    move protocol_instance_id: str,
+) -> coresdk.workflow_commands.WorkflowCommand {
+    coresdk.workflow_commands.WorkflowCommand {
+        variant: .Some(.UpdateResponse(coresdk.workflow_commands.UpdateResponse {
+            protocol_instance_id: protocol_instance_id,
+            response: .Some(.Accepted(google.protobuf.Empty {})),
+        })),
+    }
+}
+
+/// An `UpdateResponse` command completing an update with the handler's result payload (their
+/// `update_response::Response::Completed`). M6 Lane 8 stage 2c.
+fn update_completed_command(
+    move protocol_instance_id: str,
+    move payload: temporal.api.common.v1.Payload,
+) -> coresdk.workflow_commands.WorkflowCommand {
+    coresdk.workflow_commands.WorkflowCommand {
+        variant: .Some(.UpdateResponse(coresdk.workflow_commands.UpdateResponse {
+            protocol_instance_id: protocol_instance_id,
+            response: .Some(.Completed(payload)),
+        })),
+    }
+}
+
+/// An `UpdateResponse` command rejecting an update (their `update_response::Response::Rejected`
+/// — the failure proto). M6 Lane 8 stage 2c.
+fn update_rejected_command(
+    move protocol_instance_id: str,
+    move message: str,
+) -> coresdk.workflow_commands.WorkflowCommand {
+    coresdk.workflow_commands.WorkflowCommand {
+        variant: .Some(.UpdateResponse(coresdk.workflow_commands.UpdateResponse {
+            protocol_instance_id: protocol_instance_id,
+            response: .Some(.Rejected(application_failure(move message, "UpdateRejected", false))),
+        })),
+    }
+}
+
 /// The registered signal handler for `name`, if any (their name-based signal dispatch). M6 Lane 8.
 fn find_signal_handler(registered: RegisteredWorkflow, name: str) -> std.Option<SignalHandler> {
     let i: u64 = 0
@@ -903,6 +1546,19 @@ fn find_query_handler(registered: RegisteredWorkflow, name: str) -> std.Option<Q
     while i < registered.queries.len() {
         if registered.queries[i].name == name {
             return .Some(registered.queries[i].clone())
+        }
+        i += 1
+    }
+    .None
+}
+
+/// The registered update handler for `name`, if any (their name-based update dispatch — their
+/// `W::definition().updates.find(|u| u.name == name)`). M6 Lane 8 stage 2c.
+fn find_update_handler(registered: RegisteredWorkflow, name: str) -> std.Option<UpdateHandler> {
+    let i: u64 = 0
+    while i < registered.updates.len() {
+        if registered.updates[i].name == name {
+            return .Some(registered.updates[i].clone())
         }
         i += 1
     }
@@ -971,12 +1627,49 @@ fn apply_jobs(
                 input.push(store_payload(p))
             }
             state.pending_signals.push(ReceivedSignal { name: name, input: input })
+        } else if activation.jobs[i].variant is .Some(.DoUpdate(u)) {
+            // Their `ActivationJobContext::Update` — the update is BUFFERED here (the same
+            // resolve-after-init shape as the signal): `drive_activation_for` drains
+            // `pending_updates` through `dispatch_updates` (their `start_update_routine`), which
+            // answers the `UpdateResponse` protocol and records a delivery per successful
+            // handler. M6 Lane 8 stage 2c.
+            let name: str = u.name.clone()
+            let update_id: str = u.id.clone()
+            let pid: str = u.protocol_instance_id.clone()
+            let run_validator: bool = u.run_validator
+            let input: std.Vec<StoredPayload> = []
+            for p in u.input {
+                input.push(store_payload(p))
+            }
+            state.pending_updates.push(PendingUpdate {
+                name: name,
+                update_id: update_id,
+                protocol_instance_id: pid,
+                input: input,
+                run_validator: run_validator,
+            })
+        } else if activation.jobs[i].variant is .Some(.CancelWorkflow(cw)) {
+            // Their `notify_cancel`: the root cancellation token — `reason.is_empty()` →
+            // `token.cancel()`, else `cancel_with_reason`; first reason wins, idempotent.
+            // M6 Lane 8 stage 2d.
+            if !state.cancelled {
+                state.cancelled = true
+                state.cancel_reason = if cw.reason.len() == 0u64 {
+                    .None
+                } else {
+                    .Some(cw.reason.clone())
+                }
+            }
+        } else if activation.jobs[i].variant is .Some(.NotifyHasPatch(np)) {
+            // Their `base_ctx.notify_patch(patch_id)` — the patch is recorded as notified; a
+            // replaying `patched` consult reads it (their `notified_patches`). M6 Lane 8
+            // stage 2e.
+            state.notified_patches.push(np.patch_id.clone())
         }
-        // Remaining deferred job kinds (their `ActivationJobContext` arms with no lang handler
-        // yet): QueryWorkflow is dispatched by `drive_activation_for` (the query-only activation
-        // shape — stage 2b), while DoUpdate, CancelWorkflow, NotifyHasPatch and the child-workflow
-        // / external / nexus resolves arrive and are skipped — their handlers land with the
-        // updates / cancellation / patches slices.
+        // Remaining skipped job kinds (their `ActivationJobContext` arms with no lang handler
+        // yet): the child-workflow / external-workflow / nexus resolves arrive and are skipped —
+        // they land with stage 3 (the command surface). QueryWorkflow, DoUpdate, CancelWorkflow
+        // and NotifyHasPatch are all handled now (stages 2b–2e).
         i += 1
     }
     state
