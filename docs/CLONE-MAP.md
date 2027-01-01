@@ -4399,7 +4399,7 @@ synchronously-failing handler; the core's update machine models Accept→Complet
 | 1 | `update_tests.rs::handle_update` / `update_workflow` (the accept→complete protocol) | `an accepted update answers accepted then completed and the delivery unblocks the workflow` | `Accepted` THEN `Completed` ride the drive; the handler's payload rides the completion; the delivery record unblocks the run | matched |
 | 2 | `update_tests.rs::update_rejection_sdk` | `an update whose validator rejects is rejected without running the handler` | the validator is read-only (its ctx commands dropped); the rejection ships WITHOUT an acceptance and the update-only activation does not poll the routines | matched |
 | 3 | `update_tests.rs::unknown_update_rejected_sdk` | `an update with no registered handler is rejected` | `No update handler registered for update name {name}` | matched |
-| 4 | `update_tests.rs::update_fail_sdk` | `an update handler failure is rejected after acceptance` | `Accepted` then `Rejected` — the acceptance still polls the routines (`should_poll_routines | = update_accepted`), but the run has no delivery and keeps waiting | matched |
+| 4 | `update_tests.rs::update_fail_sdk` | `an update handler failure is rejected after acceptance` | `Accepted` then `Rejected` — the acceptance still polls the routines (`should_poll_routines \|= update_accepted`), but the run has no delivery and keeps waiting | matched |
 | 5 | `update_tests.rs::rejected_update_does_not_evaluate_conditions_sdk` (`ConditionEvaluationWf` gate) | `a rejected update does not advance the workflow and an accepted one does` | the rejected `finish(false)` leaves the run waiting; the accepted `finish(true)` delivers and completes it | matched |
 
 ### Stage 2d — the cancellation machinery
