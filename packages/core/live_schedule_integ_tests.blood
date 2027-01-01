@@ -1,0 +1,764 @@
+namespace temporalio.core
+
+// The SCHEDULE integ legs — the full by-name port of temporalio/sdk-rust
+// `crates/sdk-core/tests/integ_tests/schedule_tests.rs` (13 legs) against the dev server.
+//
+// Oracle: `schedule_tests.rs` @ 5aee6c9. These are CLIENT-side legs (no worker): a schedule is a
+// server-side construct, and every observable here is a `DescribeSchedule` / `ListSchedules`
+// answer. The established live-schedule leg (`packages/client/schedule_live_tests.blood`) was a
+// consolidated single leg; this file ports each of their named legs so the ledger row "the
+// calendar / list / input integ legs" closes by name.
+//
+// Conventions (the repo's): unique ids per leg (`new_uuid_v4`), NO sleeps — the two legs that
+// wait for an eventual server observable (`create_schedule_with_trigger_immediately`,
+// `trigger_schedule`, `list_schedules`) scan with a bounded retry loop
+// (`livei_wait_action_count` / the inline list scan), the same shape as the `list_workflows`
+// leg's eventually-consistent rescan. Every leg deletes its schedule; the workflows a trigger
+// starts stay open on the shared `my-task-queue` with unique ids (cleanup-tolerant, as the
+// `list_workflows` leg established).
+//
+// Enabled with `TEMPORAL_LIVE=1`; skipped otherwise so `blood test` stays green without a server.
+
+// ---------------------------------------------------------------------------------------------
+// Shared helpers
+// ---------------------------------------------------------------------------------------------
+
+/// The standard action every leg creates with — their `ScheduleAction::start_workflow(
+/// ScheduleInputWorkflow::run, String::new(), "my-task-queue", wf_id)`: the workflow type is the
+/// macro type name (`ScheduleInputWorkflow`), the input the empty `String`, the task queue and
+/// workflow id as given.
+priv fn livei_sched_action(move workflow_id: str) -> temporalio.client.ScheduleAction {
+    temporalio.client.ScheduleAction.start_workflow(
+        temporalio.client.UntypedWorkflow.new("ScheduleInputWorkflow"),
+        temporalio.common.RawValue.from_json<str>(""),
+        "my-task-queue",
+        move workflow_id,
+    )
+}
+
+/// The bounded scan for their `eventually(..., Duration::from_secs(10))`: re-describe until
+/// `info.action_count >= min_count`. Each iteration is a server round trip, so the loop is paced
+/// by the server — the budget turns a hang into a legible assertion failure (the caller's
+/// `action_count` assert) instead of a stall. No sleep (the `sleep_in_test` convention).
+priv fn livei_wait_action_count(
+    move client: temporalio.client.Client,
+    move schedule_id: str,
+    min_count: i64,
+) -> temporalio.client.ScheduleDescription
+    needs { temporalio.client.GrpcCaller, std.sys.Clock, std.sys.Random }
+    fails { temporalio.client.ScheduleError } {
+    let handle = temporalio.client.Client.get_schedule_handle(client, schedule_id.clone())
+    let desc = temporalio.client.ScheduleHandle.describe(handle, temporalio.client.RpcOptions.default())?
+    let attempts: u64 = 0
+    while temporalio.client.ScheduleDescription.action_count(desc) < min_count && attempts < 100u64 {
+        attempts = attempts + 1u64
+        desc = temporalio.client.ScheduleHandle.describe(
+            temporalio.client.Client.get_schedule_handle(client, schedule_id.clone()),
+            temporalio.client.RpcOptions.default(),
+        )?
+    }
+    desc
+}
+
+// ---------------------------------------------------------------------------------------------
+// Leg 1 — `create_and_describe_schedule`: create paused with a note; the handle names the
+// schedule, the description carries the paused state, the note and a non-empty conflict token;
+// delete succeeds.
+// ---------------------------------------------------------------------------------------------
+
+test "live integ: create_and_describe_schedule — a paused schedule describes its note and conflict token" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, tls.Disabled } {
+        if !live_enabled() {
+            std.test.skip("set TEMPORAL_LIVE=1 with `temporal server start-dev` running on 127.0.0.1:7233")
+        }
+        let options = temporalio.client.ConnectionOptions.new(live_address())
+        let options = temporalio.client.ConnectionOptions.set_client_name(move options, "temporal-blood-integ-sched")
+        let options = temporalio.client.ConnectionOptions.with_compression(move options, .None)
+        let options = temporalio.client.ConnectionOptions.set_identity(move options, "blood-integ-sched")
+        let pool_config: temporalio.client.Connection = temporalio.client.Connection.from_options(options.clone())
+        provide {
+            temporalio.client.ChannelPool.Live(pool_config),
+            temporalio.client.GrpcCaller.Network,
+            std.sys.Clock.Live,
+            std.sys.Random.Live,
+        } {
+            let conn: temporalio.client.Connection = temporalio.client.Connection.connect(move options)?
+            let client = temporalio.client.Client.new(conn, temporalio.client.ClientOptions.new("default"))
+
+            let schedule_id: str = "sched-create-${temporalio.client.new_uuid_v4()}"
+            let workflow_id: str = "wf-${temporalio.client.new_uuid_v4()}"
+            let opts = temporalio.client.CreateScheduleOptions.new(
+                livei_sched_action(workflow_id),
+                temporalio.client.ScheduleSpec.from_interval(std.time.seconds(3600)),
+            )
+            opts.paused = true
+            opts.note = "created paused for testing"
+            let handle = temporalio.client.Client.create_schedule_handle(client, schedule_id.clone(), move opts)?
+
+            assert temporalio.client.ScheduleHandle.schedule_id(handle) == schedule_id
+            let desc = temporalio.client.ScheduleHandle.describe(handle, temporalio.client.RpcOptions.default())?
+            assert temporalio.client.ScheduleDescription.paused(desc)
+            assert temporalio.client.ScheduleDescription.note(desc) == .Some("created paused for testing")
+            assert temporalio.client.ScheduleDescription.conflict_token(desc).len() > 0u64
+            let _ = dbg("sched-create: ${schedule_id} described paused with note + conflict token")
+            temporalio.client.ScheduleHandle.delete(handle, temporalio.client.DeleteScheduleOptions.default())?
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Leg 2 — `create_schedule_with_calendar_spec`: a calendar spec (`hour: "2-7"`) round-trips
+// through the server as ONE structured calendar entry (the server normalizes the deprecated
+// `CalendarSpec` into `StructuredCalendarSpec` on read — the same assertion their test makes).
+// ---------------------------------------------------------------------------------------------
+
+test "live integ: create_schedule_with_calendar_spec — the server normalizes the calendar into structured_calendar" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, tls.Disabled } {
+        if !live_enabled() {
+            std.test.skip("set TEMPORAL_LIVE=1 with `temporal server start-dev` running on 127.0.0.1:7233")
+        }
+        let options = temporalio.client.ConnectionOptions.new(live_address())
+        let options = temporalio.client.ConnectionOptions.set_client_name(move options, "temporal-blood-integ-sched")
+        let options = temporalio.client.ConnectionOptions.with_compression(move options, .None)
+        let options = temporalio.client.ConnectionOptions.set_identity(move options, "blood-integ-sched")
+        let pool_config: temporalio.client.Connection = temporalio.client.Connection.from_options(options.clone())
+        provide {
+            temporalio.client.ChannelPool.Live(pool_config),
+            temporalio.client.GrpcCaller.Network,
+            std.sys.Clock.Live,
+            std.sys.Random.Live,
+        } {
+            let conn: temporalio.client.Connection = temporalio.client.Connection.connect(move options)?
+            let client = temporalio.client.Client.new(conn, temporalio.client.ClientOptions.new("default"))
+
+            let schedule_id: str = "sched-calendar-${temporalio.client.new_uuid_v4()}"
+            let workflow_id: str = "wf-${temporalio.client.new_uuid_v4()}"
+            let calendar = temporalio.client.ScheduleCalendarSpec {
+                hour: "2-7",
+                ..temporalio.client.ScheduleCalendarSpec {}
+            }
+            let opts = temporalio.client.CreateScheduleOptions.new(
+                livei_sched_action(workflow_id),
+                temporalio.client.ScheduleSpec.from_calendar(calendar),
+            )
+            opts.paused = true
+            let handle = temporalio.client.Client.create_schedule_handle(client, schedule_id.clone(), move opts)?
+
+            let desc = temporalio.client.ScheduleHandle.describe(handle, temporalio.client.RpcOptions.default())?
+            let raw = temporalio.client.ScheduleDescription.raw(desc)
+            let sched = raw.schedule ?? temporal.api.schedule.v1.Schedule {}
+            let spec = sched.spec ?? temporal.api.schedule.v1.ScheduleSpec {}
+            assert spec.structured_calendar.len() == 1u64
+            let _ = dbg("sched-calendar: ${schedule_id} describes one structured calendar entry")
+            temporalio.client.ScheduleHandle.delete(handle, temporalio.client.DeleteScheduleOptions.default())?
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Leg 3 — `create_schedule_with_trigger_immediately`: the create carries an initial trigger
+// patch, so the server fires the action immediately — `action_count` reaches 1 without any
+// `trigger` call. Their `eventually(10s)` becomes the bounded scan.
+// ---------------------------------------------------------------------------------------------
+
+test "live integ: create_schedule_with_trigger_immediately — the initial patch fires the action at create" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, tls.Disabled } {
+        if !live_enabled() {
+            std.test.skip("set TEMPORAL_LIVE=1 with `temporal server start-dev` running on 127.0.0.1:7233")
+        }
+        let options = temporalio.client.ConnectionOptions.new(live_address())
+        let options = temporalio.client.ConnectionOptions.set_client_name(move options, "temporal-blood-integ-sched")
+        let options = temporalio.client.ConnectionOptions.with_compression(move options, .None)
+        let options = temporalio.client.ConnectionOptions.set_identity(move options, "blood-integ-sched")
+        let pool_config: temporalio.client.Connection = temporalio.client.Connection.from_options(options.clone())
+        provide {
+            temporalio.client.ChannelPool.Live(pool_config),
+            temporalio.client.GrpcCaller.Network,
+            std.sys.Clock.Live,
+            std.sys.Random.Live,
+        } {
+            let conn: temporalio.client.Connection = temporalio.client.Connection.connect(move options)?
+            let client = temporalio.client.Client.new(conn, temporalio.client.ClientOptions.new("default"))
+
+            let schedule_id: str = "sched-trigimm-${temporalio.client.new_uuid_v4()}"
+            let workflow_id: str = "wf-${temporalio.client.new_uuid_v4()}"
+            let opts = temporalio.client.CreateScheduleOptions.new(
+                livei_sched_action(workflow_id),
+                temporalio.client.ScheduleSpec.from_interval(std.time.seconds(86400)),
+            )
+            opts.trigger_immediately = true
+            let handle = temporalio.client.Client.create_schedule_handle(client, schedule_id.clone(), move opts)?
+
+            let desc = livei_wait_action_count(client, schedule_id.clone(), 1i64)?
+            let fired: i64 = temporalio.client.ScheduleDescription.action_count(desc)
+            assert fired >= 1i64
+            let _ = dbg("sched-trigimm: ${schedule_id} fired ${fired} action(s) at create")
+            temporalio.client.ScheduleHandle.delete(handle, temporalio.client.DeleteScheduleOptions.default())?
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Leg 4 — `pause_and_unpause_schedule`: the patch RPCs flip the state and carry the note;
+// `.None` uses the SDK's default pause note (`"Paused via Rust SDK"`).
+// ---------------------------------------------------------------------------------------------
+
+test "live integ: pause_and_unpause_schedule — the patch RPCs flip the state and carry the note" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, tls.Disabled } {
+        if !live_enabled() {
+            std.test.skip("set TEMPORAL_LIVE=1 with `temporal server start-dev` running on 127.0.0.1:7233")
+        }
+        let options = temporalio.client.ConnectionOptions.new(live_address())
+        let options = temporalio.client.ConnectionOptions.set_client_name(move options, "temporal-blood-integ-sched")
+        let options = temporalio.client.ConnectionOptions.with_compression(move options, .None)
+        let options = temporalio.client.ConnectionOptions.set_identity(move options, "blood-integ-sched")
+        let pool_config: temporalio.client.Connection = temporalio.client.Connection.from_options(options.clone())
+        provide {
+            temporalio.client.ChannelPool.Live(pool_config),
+            temporalio.client.GrpcCaller.Network,
+            std.sys.Clock.Live,
+            std.sys.Random.Live,
+        } {
+            let conn: temporalio.client.Connection = temporalio.client.Connection.connect(move options)?
+            let client = temporalio.client.Client.new(conn, temporalio.client.ClientOptions.new("default"))
+
+            let schedule_id: str = "sched-pause-${temporalio.client.new_uuid_v4()}"
+            let workflow_id: str = "wf-${temporalio.client.new_uuid_v4()}"
+            let opts = temporalio.client.CreateScheduleOptions.new(
+                livei_sched_action(workflow_id),
+                temporalio.client.ScheduleSpec.from_interval(std.time.seconds(3600)),
+            )
+            let handle = temporalio.client.Client.create_schedule_handle(client, schedule_id.clone(), move opts)?
+
+            let desc0 = temporalio.client.ScheduleHandle.describe(handle, temporalio.client.RpcOptions.default())?
+            assert !temporalio.client.ScheduleDescription.paused(desc0)
+
+            temporalio.client.ScheduleHandle.pause(
+                handle,
+                .Some("pausing for maintenance"),
+                temporalio.client.PauseScheduleOptions.default(),
+            )?
+            let desc1 = temporalio.client.ScheduleHandle.describe(handle, temporalio.client.RpcOptions.default())?
+            assert temporalio.client.ScheduleDescription.paused(desc1)
+            assert temporalio.client.ScheduleDescription.note(desc1) == .Some("pausing for maintenance")
+
+            temporalio.client.ScheduleHandle.unpause(
+                handle,
+                .Some("maintenance complete"),
+                temporalio.client.UnpauseScheduleOptions.default(),
+            )?
+            let desc2 = temporalio.client.ScheduleHandle.describe(handle, temporalio.client.RpcOptions.default())?
+            assert !temporalio.client.ScheduleDescription.paused(desc2)
+            assert temporalio.client.ScheduleDescription.note(desc2) == .Some("maintenance complete")
+
+            // The `.None` pause uses the SDK default note.
+            temporalio.client.ScheduleHandle.pause(
+                handle,
+                .None,
+                temporalio.client.PauseScheduleOptions.default(),
+            )?
+            let desc3 = temporalio.client.ScheduleHandle.describe(handle, temporalio.client.RpcOptions.default())?
+            assert temporalio.client.ScheduleDescription.paused(desc3)
+            let default_note: std.Option<str> = temporalio.client.ScheduleDescription.note(desc3)
+            match default_note {
+                .Some(n) => assert n == temporalio.client.SCHEDULE_PAUSE_NOTE,
+                .None => assert false,
+            }
+            let _ = dbg("sched-pause: ${schedule_id} paused/unpaused with notes; the default note is the SDK's")
+            temporalio.client.ScheduleHandle.delete(handle, temporalio.client.DeleteScheduleOptions.default())?
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Leg 5 — `update_schedule`: describe → mutate → update round-trips the note.
+// ---------------------------------------------------------------------------------------------
+
+test "live integ: update_schedule — the describe/update round-trip replaces the note" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, tls.Disabled } {
+        if !live_enabled() {
+            std.test.skip("set TEMPORAL_LIVE=1 with `temporal server start-dev` running on 127.0.0.1:7233")
+        }
+        let options = temporalio.client.ConnectionOptions.new(live_address())
+        let options = temporalio.client.ConnectionOptions.set_client_name(move options, "temporal-blood-integ-sched")
+        let options = temporalio.client.ConnectionOptions.with_compression(move options, .None)
+        let options = temporalio.client.ConnectionOptions.set_identity(move options, "blood-integ-sched")
+        let pool_config: temporalio.client.Connection = temporalio.client.Connection.from_options(options.clone())
+        provide {
+            temporalio.client.ChannelPool.Live(pool_config),
+            temporalio.client.GrpcCaller.Network,
+            std.sys.Clock.Live,
+            std.sys.Random.Live,
+        } {
+            let conn: temporalio.client.Connection = temporalio.client.Connection.connect(move options)?
+            let client = temporalio.client.Client.new(conn, temporalio.client.ClientOptions.new("default"))
+
+            let schedule_id: str = "sched-update-${temporalio.client.new_uuid_v4()}"
+            let workflow_id: str = "wf-${temporalio.client.new_uuid_v4()}"
+            let opts = temporalio.client.CreateScheduleOptions.new(
+                livei_sched_action(workflow_id),
+                temporalio.client.ScheduleSpec.from_interval(std.time.seconds(3600)),
+            )
+            opts.paused = true
+            opts.note = "before update"
+            let handle = temporalio.client.Client.create_schedule_handle(client, schedule_id.clone(), move opts)?
+
+            temporalio.client.ScheduleHandle.update(handle, temporalio.client.RpcOptions.default()) { move u =>
+                temporalio.client.ScheduleUpdate.set_note(move u, "updated notes")
+            }?
+            let desc = temporalio.client.ScheduleHandle.describe(handle, temporalio.client.RpcOptions.default())?
+            assert temporalio.client.ScheduleDescription.note(desc) == .Some("updated notes")
+            let _ = dbg("sched-update: ${schedule_id} note replaced via update")
+            temporalio.client.ScheduleHandle.delete(handle, temporalio.client.DeleteScheduleOptions.default())?
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Leg 6 — `trigger_schedule`: an explicit `trigger` patch fires the action; `action_count`
+// reaches 1 (their `eventually(10s)` becomes the bounded scan).
+// ---------------------------------------------------------------------------------------------
+
+test "live integ: trigger_schedule — an explicit trigger fires the action" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, tls.Disabled } {
+        if !live_enabled() {
+            std.test.skip("set TEMPORAL_LIVE=1 with `temporal server start-dev` running on 127.0.0.1:7233")
+        }
+        let options = temporalio.client.ConnectionOptions.new(live_address())
+        let options = temporalio.client.ConnectionOptions.set_client_name(move options, "temporal-blood-integ-sched")
+        let options = temporalio.client.ConnectionOptions.with_compression(move options, .None)
+        let options = temporalio.client.ConnectionOptions.set_identity(move options, "blood-integ-sched")
+        let pool_config: temporalio.client.Connection = temporalio.client.Connection.from_options(options.clone())
+        provide {
+            temporalio.client.ChannelPool.Live(pool_config),
+            temporalio.client.GrpcCaller.Network,
+            std.sys.Clock.Live,
+            std.sys.Random.Live,
+        } {
+            let conn: temporalio.client.Connection = temporalio.client.Connection.connect(move options)?
+            let client = temporalio.client.Client.new(conn, temporalio.client.ClientOptions.new("default"))
+
+            let schedule_id: str = "sched-trigger-${temporalio.client.new_uuid_v4()}"
+            let workflow_id: str = "wf-${temporalio.client.new_uuid_v4()}"
+            let opts = temporalio.client.CreateScheduleOptions.new(
+                livei_sched_action(workflow_id),
+                temporalio.client.ScheduleSpec.from_interval(std.time.seconds(3600)),
+            )
+            let handle = temporalio.client.Client.create_schedule_handle(client, schedule_id.clone(), move opts)?
+
+            temporalio.client.ScheduleHandle.trigger(
+                handle,
+                temporalio.client.ScheduleOverlapPolicy.AllowAll,
+                temporalio.client.TriggerScheduleOptions.default(),
+            )?
+            let desc = livei_wait_action_count(client, schedule_id.clone(), 1i64)?
+            let fired: i64 = temporalio.client.ScheduleDescription.action_count(desc)
+            assert fired >= 1i64
+            let _ = dbg("sched-trigger: ${schedule_id} fired ${fired} action(s) on trigger")
+            temporalio.client.ScheduleHandle.delete(handle, temporalio.client.DeleteScheduleOptions.default())?
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Leg 7 — `backfill_schedule`: a backfill request over a two-hour window in the past is accepted
+// on a paused schedule (their test asserts the call succeeds, then deletes).
+// ---------------------------------------------------------------------------------------------
+
+test "live integ: backfill_schedule — a past-window backfill is accepted on a paused schedule" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, tls.Disabled } {
+        if !live_enabled() {
+            std.test.skip("set TEMPORAL_LIVE=1 with `temporal server start-dev` running on 127.0.0.1:7233")
+        }
+        let options = temporalio.client.ConnectionOptions.new(live_address())
+        let options = temporalio.client.ConnectionOptions.set_client_name(move options, "temporal-blood-integ-sched")
+        let options = temporalio.client.ConnectionOptions.with_compression(move options, .None)
+        let options = temporalio.client.ConnectionOptions.set_identity(move options, "blood-integ-sched")
+        let pool_config: temporalio.client.Connection = temporalio.client.Connection.from_options(options.clone())
+        provide {
+            temporalio.client.ChannelPool.Live(pool_config),
+            temporalio.client.GrpcCaller.Network,
+            std.sys.Clock.Live,
+            std.sys.Random.Live,
+        } {
+            let conn: temporalio.client.Connection = temporalio.client.Connection.connect(move options)?
+            let client = temporalio.client.Client.new(conn, temporalio.client.ClientOptions.new("default"))
+
+            let schedule_id: str = "sched-backfill-${temporalio.client.new_uuid_v4()}"
+            let workflow_id: str = "wf-${temporalio.client.new_uuid_v4()}"
+            let opts = temporalio.client.CreateScheduleOptions.new(
+                livei_sched_action(workflow_id),
+                temporalio.client.ScheduleSpec.from_interval(std.time.seconds(3600)),
+            )
+            opts.paused = true
+            let handle = temporalio.client.Client.create_schedule_handle(client, schedule_id.clone(), move opts)?
+
+            // Their `[now - 2h, now]` window — the wall clock (`std.time.wall_ns`, the same
+            // source the worker heartbeat's timestamps read).
+            let now_ns: i64 = std.time.wall_ns()
+            let backfill = temporalio.client.ScheduleBackfill
+                .new(
+                    std.time.Timestamp { ns: now_ns - 7_200_000_000_000i64 },
+                    std.time.Timestamp { ns: now_ns },
+                )
+                .with_overlap_policy(temporalio.client.ScheduleOverlapPolicy.AllowAll)
+            temporalio.client.ScheduleHandle.backfill(
+                handle,
+                [backfill],
+                temporalio.client.BackfillScheduleOptions.default(),
+            )?
+            let _ = dbg("sched-backfill: ${schedule_id} accepted a 2h backfill window")
+            temporalio.client.ScheduleHandle.delete(handle, temporalio.client.DeleteScheduleOptions.default())?
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Leg 8 — `delete_schedule`: the handle obtained by id deletes the schedule; a describe after
+// the delete is NotFound.
+// ---------------------------------------------------------------------------------------------
+
+test "live integ: delete_schedule — the deleted schedule describes as NotFound" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, tls.Disabled } {
+        if !live_enabled() {
+            std.test.skip("set TEMPORAL_LIVE=1 with `temporal server start-dev` running on 127.0.0.1:7233")
+        }
+        let options = temporalio.client.ConnectionOptions.new(live_address())
+        let options = temporalio.client.ConnectionOptions.set_client_name(move options, "temporal-blood-integ-sched")
+        let options = temporalio.client.ConnectionOptions.with_compression(move options, .None)
+        let options = temporalio.client.ConnectionOptions.set_identity(move options, "blood-integ-sched")
+        let pool_config: temporalio.client.Connection = temporalio.client.Connection.from_options(options.clone())
+        provide {
+            temporalio.client.ChannelPool.Live(pool_config),
+            temporalio.client.GrpcCaller.Network,
+            std.sys.Clock.Live,
+            std.sys.Random.Live,
+        } {
+            let conn: temporalio.client.Connection = temporalio.client.Connection.connect(move options)?
+            let client = temporalio.client.Client.new(conn, temporalio.client.ClientOptions.new("default"))
+
+            let schedule_id: str = "sched-delete-${temporalio.client.new_uuid_v4()}"
+            let workflow_id: str = "wf-${temporalio.client.new_uuid_v4()}"
+            let opts = temporalio.client.CreateScheduleOptions.new(
+                livei_sched_action(workflow_id),
+                temporalio.client.ScheduleSpec.from_interval(std.time.seconds(3600)),
+            )
+            opts.paused = true
+            let _handle = temporalio.client.Client.create_schedule_handle(client, schedule_id.clone(), move opts)?
+
+            let by_id = temporalio.client.Client.get_schedule_handle(client, schedule_id.clone())
+            temporalio.client.ScheduleHandle.delete(by_id, temporalio.client.DeleteScheduleOptions.default())?
+            let outcome: std.Result<temporalio.client.ScheduleDescription, temporalio.client.ScheduleError> = try {
+                temporalio.client.ScheduleHandle.describe(by_id, temporalio.client.RpcOptions.default())?
+            }
+            if outcome is .Err(.Rpc { status }) {
+                assert status.code is .NotFound
+            } else {
+                assert false
+            }
+            let _ = dbg("sched-delete: ${schedule_id} deleted; describe is NotFound")
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Leg 9 — `get_schedule_handle_for_existing_schedule`: the id-obtained handle describes the
+// schedule created earlier.
+// ---------------------------------------------------------------------------------------------
+
+test "live integ: get_schedule_handle_for_existing_schedule — the id-obtained handle describes the schedule" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, tls.Disabled } {
+        if !live_enabled() {
+            std.test.skip("set TEMPORAL_LIVE=1 with `temporal server start-dev` running on 127.0.0.1:7233")
+        }
+        let options = temporalio.client.ConnectionOptions.new(live_address())
+        let options = temporalio.client.ConnectionOptions.set_client_name(move options, "temporal-blood-integ-sched")
+        let options = temporalio.client.ConnectionOptions.with_compression(move options, .None)
+        let options = temporalio.client.ConnectionOptions.set_identity(move options, "blood-integ-sched")
+        let pool_config: temporalio.client.Connection = temporalio.client.Connection.from_options(options.clone())
+        provide {
+            temporalio.client.ChannelPool.Live(pool_config),
+            temporalio.client.GrpcCaller.Network,
+            std.sys.Clock.Live,
+            std.sys.Random.Live,
+        } {
+            let conn: temporalio.client.Connection = temporalio.client.Connection.connect(move options)?
+            let client = temporalio.client.Client.new(conn, temporalio.client.ClientOptions.new("default"))
+
+            let schedule_id: str = "sched-handle-${temporalio.client.new_uuid_v4()}"
+            let workflow_id: str = "wf-${temporalio.client.new_uuid_v4()}"
+            let opts = temporalio.client.CreateScheduleOptions.new(
+                livei_sched_action(workflow_id),
+                temporalio.client.ScheduleSpec.from_interval(std.time.seconds(3600)),
+            )
+            opts.paused = true
+            let _handle = temporalio.client.Client.create_schedule_handle(client, schedule_id.clone(), move opts)?
+
+            let by_id = temporalio.client.Client.get_schedule_handle(client, schedule_id.clone())
+            assert temporalio.client.ScheduleHandle.schedule_id(by_id) == schedule_id
+            let desc = temporalio.client.ScheduleHandle.describe(by_id, temporalio.client.RpcOptions.default())?
+            assert temporalio.client.ScheduleDescription.paused(desc)
+            let _ = dbg("sched-handle: ${schedule_id} reachable by id, describes paused")
+            temporalio.client.ScheduleHandle.delete(by_id, temporalio.client.DeleteScheduleOptions.default())?
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Leg 10 — `list_schedules`: three schedules are created under one suffix and the list index
+// (EVENTUALLY CONSISTENT, like the workflow list) eventually shows all three; each is deleted.
+// ---------------------------------------------------------------------------------------------
+
+test "live integ: list_schedules — three created schedules are listed and counted" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, tls.Disabled } {
+        if !live_enabled() {
+            std.test.skip("set TEMPORAL_LIVE=1 with `temporal server start-dev` running on 127.0.0.1:7233")
+        }
+        let options = temporalio.client.ConnectionOptions.new(live_address())
+        let options = temporalio.client.ConnectionOptions.set_client_name(move options, "temporal-blood-integ-sched")
+        let options = temporalio.client.ConnectionOptions.with_compression(move options, .None)
+        let options = temporalio.client.ConnectionOptions.set_identity(move options, "blood-integ-sched")
+        let pool_config: temporalio.client.Connection = temporalio.client.Connection.from_options(options.clone())
+        provide {
+            temporalio.client.ChannelPool.Live(pool_config),
+            temporalio.client.GrpcCaller.Network,
+            std.sys.Clock.Live,
+            std.sys.Random.Live,
+        } {
+            let conn: temporalio.client.Connection = temporalio.client.Connection.connect(move options)?
+            let client = temporalio.client.Client.new(conn, temporalio.client.ClientOptions.new("default"))
+
+            let suffix: str = temporalio.client.new_uuid_v4()
+            let schedule_ids: std.Vec<str> = []
+            let i: u64 = 0
+            while i < 3u64 {
+                let id: str = "sched-list-${suffix}-${i}"
+                schedule_ids.push(id.clone())
+                let opts = temporalio.client.CreateScheduleOptions.new(
+                    livei_sched_action("wf-${temporalio.client.new_uuid_v4()}"),
+                    temporalio.client.ScheduleSpec.from_interval(std.time.seconds(3600)),
+                )
+                opts.paused = true
+                let _h = temporalio.client.Client.create_schedule_handle(client, id.clone(), move opts)?
+                i = i + 1u64
+                // Cleanup re-derives each handle by id (their test does the same).
+            }
+
+            // The bounded rescan of their `eventually(10s)`: the list index is eventually
+            // consistent, so the three ids may not all appear on the first page scan.
+            let found: u64 = 0
+            let attempts: u64 = 0
+            let all_found: bool = false
+            while !all_found && attempts < 100u64 {
+                attempts = attempts + 1u64
+                let listed = temporalio.client.Client.list_schedule_summaries(client, temporalio.client.ListSchedulesOptions.default())?
+                let count: u64 = 0
+                let j: u64 = 0
+                while j < schedule_ids.len() {
+                    let present: bool = false
+                    let k: u64 = 0
+                    while k < listed.len() {
+                        if temporalio.client.ScheduleSummary.schedule_id(listed[k]) == schedule_ids[j] {
+                            present = true
+                        }
+                        k = k + 1u64
+                    }
+                    if present { count = count + 1u64 }
+                    j = j + 1u64
+                }
+                if count == 3u64 {
+                    found = 3u64
+                    all_found = true
+                }
+            }
+            assert found == 3u64
+            let _ = dbg("sched-list: all 3 schedules listed after ${attempts} scan(s)")
+
+            let m: u64 = 0
+            while m < schedule_ids.len() {
+                let h = temporalio.client.Client.get_schedule_handle(client, schedule_ids[m].clone())
+                temporalio.client.ScheduleHandle.delete(h, temporalio.client.DeleteScheduleOptions.default())?
+                m = m + 1u64
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Leg 11 — `describe_accessors_match_created_values`: every describe accessor on a freshly
+// created paused schedule reads the created values and the empty counters.
+// ---------------------------------------------------------------------------------------------
+
+test "live integ: describe_accessors_match_created_values — every accessor reads the created values" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, tls.Disabled } {
+        if !live_enabled() {
+            std.test.skip("set TEMPORAL_LIVE=1 with `temporal server start-dev` running on 127.0.0.1:7233")
+        }
+        let options = temporalio.client.ConnectionOptions.new(live_address())
+        let options = temporalio.client.ConnectionOptions.set_client_name(move options, "temporal-blood-integ-sched")
+        let options = temporalio.client.ConnectionOptions.with_compression(move options, .None)
+        let options = temporalio.client.ConnectionOptions.set_identity(move options, "blood-integ-sched")
+        let pool_config: temporalio.client.Connection = temporalio.client.Connection.from_options(options.clone())
+        provide {
+            temporalio.client.ChannelPool.Live(pool_config),
+            temporalio.client.GrpcCaller.Network,
+            std.sys.Clock.Live,
+            std.sys.Random.Live,
+        } {
+            let conn: temporalio.client.Connection = temporalio.client.Connection.connect(move options)?
+            let client = temporalio.client.Client.new(conn, temporalio.client.ClientOptions.new("default"))
+
+            let schedule_id: str = "sched-accessors-${temporalio.client.new_uuid_v4()}"
+            let workflow_id: str = "wf-${temporalio.client.new_uuid_v4()}"
+            let opts = temporalio.client.CreateScheduleOptions.new(
+                livei_sched_action(workflow_id),
+                temporalio.client.ScheduleSpec.from_interval(std.time.seconds(3600)),
+            )
+            opts.paused = true
+            opts.note = "accessors test"
+            let handle = temporalio.client.Client.create_schedule_handle(client, schedule_id.clone(), move opts)?
+
+            let desc = temporalio.client.ScheduleHandle.describe(handle, temporalio.client.RpcOptions.default())?
+            assert temporalio.client.ScheduleDescription.paused(desc)
+            assert temporalio.client.ScheduleDescription.note(desc) == .Some("accessors test")
+            assert temporalio.client.ScheduleDescription.action_count(desc) == 0i64
+            assert temporalio.client.ScheduleDescription.missed_catchup_window(desc) == 0i64
+            assert temporalio.client.ScheduleDescription.overlap_skipped(desc) == 0i64
+            assert temporalio.client.ScheduleDescription.recent_actions(desc)?.len() == 0u64
+            assert temporalio.client.ScheduleDescription.running_actions(desc).len() == 0u64
+            match temporalio.client.ScheduleDescription.create_time(desc) {
+                .Some(_) => (),
+                .None => assert false,
+            }
+            let _ = dbg("sched-accessors: ${schedule_id} describes the created values, counters zero")
+            temporalio.client.ScheduleHandle.delete(handle, temporalio.client.DeleteScheduleOptions.default())?
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Leg 12 — `create_schedule_with_workflow_input`: a raw payload input round-trips — the
+// described action's `raw_args` equals the created payload and `args` decodes it.
+// ---------------------------------------------------------------------------------------------
+
+test "live integ: create_schedule_with_workflow_input — the raw payload input round-trips through describe" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, tls.Disabled } {
+        if !live_enabled() {
+            std.test.skip("set TEMPORAL_LIVE=1 with `temporal server start-dev` running on 127.0.0.1:7233")
+        }
+        let options = temporalio.client.ConnectionOptions.new(live_address())
+        let options = temporalio.client.ConnectionOptions.set_client_name(move options, "temporal-blood-integ-sched")
+        let options = temporalio.client.ConnectionOptions.with_compression(move options, .None)
+        let options = temporalio.client.ConnectionOptions.set_identity(move options, "blood-integ-sched")
+        let pool_config: temporalio.client.Connection = temporalio.client.Connection.from_options(options.clone())
+        provide {
+            temporalio.client.ChannelPool.Live(pool_config),
+            temporalio.client.GrpcCaller.Network,
+            std.sys.Clock.Live,
+            std.sys.Random.Live,
+        } {
+            let conn: temporalio.client.Connection = temporalio.client.Connection.connect(move options)?
+            let client = temporalio.client.Client.new(conn, temporalio.client.ClientOptions.new("default"))
+
+            let schedule_id: str = "sched-with-input-${temporalio.client.new_uuid_v4()}"
+            let workflow_id: str = "wf-${temporalio.client.new_uuid_v4()}"
+            // Their `Payload { metadata: encoding=json/plain, data: "\"hello\"" }`. The generated
+            // payloads have no `Clone` in blood 0.0.28, so the comparison payload is rebuilt.
+            let action = temporalio.client.ScheduleAction.start_workflow(
+                temporalio.client.UntypedWorkflow.new("MyWorkflow"),
+                temporalio.common.RawValue.new([temporalio.common.to_json_payload("hello")]),
+                "my-task-queue",
+                workflow_id.clone(),
+            )
+            let opts = temporalio.client.CreateScheduleOptions.new(
+                action,
+                temporalio.client.ScheduleSpec.from_interval(std.time.seconds(3600)),
+            )
+            opts.paused = true
+            let handle = temporalio.client.Client.create_schedule_handle(client, schedule_id.clone(), move opts)?
+
+            let desc = temporalio.client.ScheduleHandle.describe(handle, temporalio.client.RpcOptions.default())?
+            assert temporalio.client.ScheduleDescription.paused(desc)
+            let described = temporalio.client.ScheduleDescription.action(desc)
+            if described is .StartWorkflow(action) {
+                assert temporalio.client.ScheduleDescriptionStartWorkflowAction.workflow_type(action) == "MyWorkflow"
+                assert temporalio.client.ScheduleDescriptionStartWorkflowAction.task_queue(action) == "my-task-queue"
+                assert temporalio.client.ScheduleDescriptionStartWorkflowAction.workflow_id(action) == workflow_id
+                let raw = temporalio.client.ScheduleDescriptionStartWorkflowAction.raw_args(action)
+                let expected = temporalio.common.to_json_payload("hello")
+                match raw {
+                    .Some(payloads) => {
+                        assert payloads.len() == 1u64
+                        assert payloads[0] == expected
+                    },
+                    .None => assert false,
+                }
+                let stored: std.Option<str> = temporalio.client.ScheduleDescriptionStartWorkflowAction.args<str>(action)?
+                assert stored == .Some("hello")
+            } else {
+                assert false
+            }
+            let _ = dbg("sched-input: ${schedule_id} round-trips the json/plain payload input")
+            temporalio.client.ScheduleHandle.delete(handle, temporalio.client.DeleteScheduleOptions.default())?
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Leg 13 — `schedule_action_start_workflow_encodes_typed_input`: a typed input (their
+// `ScheduleInputWorkflow::run` + `"hello".to_string()`) encodes as the workflow type name and
+// decodes back to the value.
+// ---------------------------------------------------------------------------------------------
+
+test "live integ: schedule_action_start_workflow_encodes_typed_input — the typed input decodes back" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, tls.Disabled } {
+        if !live_enabled() {
+            std.test.skip("set TEMPORAL_LIVE=1 with `temporal server start-dev` running on 127.0.0.1:7233")
+        }
+        let options = temporalio.client.ConnectionOptions.new(live_address())
+        let options = temporalio.client.ConnectionOptions.set_client_name(move options, "temporal-blood-integ-sched")
+        let options = temporalio.client.ConnectionOptions.with_compression(move options, .None)
+        let options = temporalio.client.ConnectionOptions.set_identity(move options, "blood-integ-sched")
+        let pool_config: temporalio.client.Connection = temporalio.client.Connection.from_options(options.clone())
+        provide {
+            temporalio.client.ChannelPool.Live(pool_config),
+            temporalio.client.GrpcCaller.Network,
+            std.sys.Clock.Live,
+            std.sys.Random.Live,
+        } {
+            let conn: temporalio.client.Connection = temporalio.client.Connection.connect(move options)?
+            let client = temporalio.client.Client.new(conn, temporalio.client.ClientOptions.new("default"))
+
+            let schedule_id: str = "sched-typed-input-${temporalio.client.new_uuid_v4()}"
+            let workflow_id: str = "wf-${temporalio.client.new_uuid_v4()}"
+            // Their typed workflow is the `ScheduleInputWorkflow` TYPE — the macro derives the
+            // workflow type name from it; the port names it at the registration site.
+            let action = temporalio.client.ScheduleAction.start_workflow(
+                temporalio.client.UntypedWorkflow.new("ScheduleInputWorkflow"),
+                temporalio.common.RawValue.from_json<str>("hello"),
+                "my-task-queue",
+                workflow_id.clone(),
+            )
+            let opts = temporalio.client.CreateScheduleOptions.new(
+                action,
+                temporalio.client.ScheduleSpec.from_interval(std.time.seconds(3600)),
+            )
+            opts.paused = true
+            let handle = temporalio.client.Client.create_schedule_handle(client, schedule_id.clone(), move opts)?
+
+            let desc = temporalio.client.ScheduleHandle.describe(handle, temporalio.client.RpcOptions.default())?
+            let described = temporalio.client.ScheduleDescription.action(desc)
+            if described is .StartWorkflow(action) {
+                assert temporalio.client.ScheduleDescriptionStartWorkflowAction.workflow_type(action) == "ScheduleInputWorkflow"
+                assert temporalio.client.ScheduleDescriptionStartWorkflowAction.task_queue(action) == "my-task-queue"
+                assert temporalio.client.ScheduleDescriptionStartWorkflowAction.workflow_id(action) == workflow_id
+                let stored: std.Option<str> = temporalio.client.ScheduleDescriptionStartWorkflowAction.args<str>(action)?
+                assert stored == .Some("hello")
+            } else {
+                assert false
+            }
+            let _ = dbg("sched-typed: ${schedule_id} encodes the typed input as ScheduleInputWorkflow(\"hello\")")
+            temporalio.client.ScheduleHandle.delete(handle, temporalio.client.DeleteScheduleOptions.default())?
+        }
+    }
+}
