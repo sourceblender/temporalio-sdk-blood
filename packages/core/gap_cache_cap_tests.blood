@@ -1,0 +1,86 @@
+namespace temporalio.core
+
+// Their `slot_provider_cant_hand_out_more_permits_than_cache_size`.
+//
+// Parity oracle: temporalio/sdk-rust `core_tests/workflow_tasks.rs` @ 5aee6c9.
+//
+// Their leg installs an `EndlessSupplier` (a custom `SlotSupplier` that never refuses) and
+// asserts the cache cap still stops the 11th task. Blood has no trait objects, so the supplier
+// is a fixed size of 50 — larger than the cache, which is the same "supplier would allow it"
+// condition. The cap is `dealer_counters_for_config`'s `max(2, max_cached_workflows)`.
+
+test "slot_provider_cant_hand_out_more_permits_than_cache_size" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        // The formula, including the max(2, cache) floor their Worker::new applies.
+        let wide = test_worker_cfg()
+        wide.max_cached_workflows = 10u64
+        wide.tuner = .Some(TunerHolder.fixed_size(50u64, 4u64, 4u64, 4u64))
+        let built = dealer_counters_for_config(wide)
+        assert built.wft.size == 50u64
+        assert built.wft.max_permits == .Some(10u64)
+        let floor = test_worker_cfg()
+        floor.max_cached_workflows = 1u64
+        floor.tuner = .Some(TunerHolder.fixed_size(50u64, 4u64, 4u64, 4u64))
+        let floored = dealer_counters_for_config(floor)
+        assert floored.wft.max_permits == .Some(2u64)
+
+        let hists: std.Vec<FakeWfResponses> = []
+        let i: u64 = 0u64
+        while i < 50u64 {
+            hists.push(FakeWfResponses {
+                wf_id: "wf-${i}",
+                hist: wk_single_timer_run("run-${i}"),
+                response_batches: [.ToTaskNum { n: 1u64 }],
+            })
+            i += 1u64
+        }
+        let holder = build_multihist_mock_sg(hists, false, 0u64)
+        let holder = wk_set_cache(move holder, 10u64)
+        let _ = std.sync.Shared.with_mutex(holder.counters, { mut c => {
+            c.wft.size = built.wft.size
+            c.wft.max_permits = built.wft.max_permits
+        } })
+        defer MocksHolder.release(move holder)
+        provide {
+            Shutdown.Source(new_shutdown_state(), new_shutdown_wake()),
+            SlotDealer.Fixed(holder.counters.share()),
+            PollerCountObserver.None,
+            WorkflowTaskPollSource.MockPoll(holder.poll.share()),
+            WorkflowTaskPollBuffer.Permitted,
+            Workflows.Stub(holder.workflows.share(), WorkerClient.duplicate(holder.client), NamespaceCapabilities {}),
+            ActivityTaskPollSource.Manual(std.sync.Shared.new_mutex(ManualPoller { steps: [.Dead {}] })),
+            ActivityTaskPollBuffer.Permitted,
+            ActivityTaskManager.Live(new_activity_task_manager_state(), new_activity_task_poller(), WorkerClient.duplicate(holder.client)),
+            temporalio.client.GrpcCaller.Scripted(holder.script.share()),
+        } {
+            let run_ids: std.Vec<str> = []
+            let n: u64 = 0u64
+            while n < 10u64 {
+                let act = Worker.poll_workflow_activation(holder.worker)?
+                run_ids.push(act.run_id.clone())
+                n += 1u64
+            }
+            assert Worker.outstanding_workflow_tasks(holder.worker) == 10u64
+            scope {
+                let hung = fork {
+                    let r: std.Result<coresdk.workflow_activation.WorkflowActivation, PollError> = try {
+                        Worker.poll_workflow_activation(holder.worker)?
+                    }
+                    r
+                }
+                wk_sleep_ms(100u64)
+                assert !std.tasks.Task.is_finished(hung)
+                Worker.initiate_shutdown(holder.worker)
+                assert wk_complete_runs(holder.worker, run_ids)
+                let out = std.tasks.Task.join_ok(move hung)
+                if out is .Err(e) {
+                    assert e is .ShutDown
+                } else {
+                    assert false
+                }
+            }
+            // The supplier would have allowed 50. The cache cap stopped the poller at 10.
+            assert MocksHolder.polls(holder) == 10u64
+        }
+    }
+}
