@@ -1729,3 +1729,55 @@ test "ux_update_activation_has_propagated_nexus_serialization_context" {
         }
     }
 }
+
+test "ux_first_task_rejection_only_evicts" {
+    // Their `evicted_then_reinitialized` (the live half shared by
+    // `patch_after_discarded_first_task_rejection_replays`,
+    // `lang_flag_selection_after_discarded_first_task_rejection_matches_replay`, and
+    // `cached_replay_of_other_workers_task_ignores_discarded_lang_flags`): a first task whose
+    // completion only rejects an update is evicted (`EvictionReason::Unspecified`), because the
+    // server may discard it. The next poll is that `RemoveFromCache`. The three full legs also
+    // need the dropped-completion metadata capture and, for the patch leg, the replayed marker.
+    provide { std.tasks.PoolTasks, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let resp = hist_to_poll_resp(ux_update_history(), "fakeid", .AllHistory).resp
+        let _ = ux_add_update_request(mut resp, "upd-reject", 1i64)
+        let holder = ux_holder("fakeid", ux_update_history(), resp)
+        defer MocksHolder.release(move holder)
+        let _ = std.sync.Shared.with_mutex(holder.workflows, { mut s => {
+            s.max_cached_workflows = 1u64
+        } })
+        provide {
+            Shutdown.Source(new_shutdown_state(), new_shutdown_wake()),
+            SlotDealer.Fixed(holder.counters.share()),
+            PollerCountObserver.None,
+            WorkflowTaskPollSource.MockPoll(holder.poll.share()),
+            WorkflowTaskPollBuffer.Permitted,
+            Workflows.Stub(holder.workflows.share(), WorkerClient.duplicate(holder.client), NamespaceCapabilities {}),
+            ActivityTaskPollSource.Manual(std.sync.Shared.new_mutex(ManualPoller { steps: [.Dead {}] })),
+            ActivityTaskPollBuffer.Permitted,
+            ActivityTaskManager.Live(new_activity_task_manager_state(), new_activity_task_poller(), WorkerClient.duplicate(holder.client)),
+            temporalio.client.GrpcCaller.Scripted(holder.script.share()),
+        } {
+            let act = Worker.poll_workflow_activation(holder.worker)?
+            let ids = ux_update_job_ids(act)
+            assert ids.len() == 1u64
+            assert ids[0] == "upd-reject"
+            Worker.complete_workflow_activation(
+                holder.worker,
+                ux_completion_with(
+                    act.run_id.clone(),
+                    [ux_update_response_cmd("upd-reject", .Rejected(temporal.api.failure.v1.Failure {}))],
+                ),
+            )?
+            MocksHolder.sync(holder)
+            let eviction = Worker.poll_workflow_activation(holder.worker)?
+            assert eviction.run_id == act.run_id
+            assert eviction.jobs.len() == 1u64
+            if eviction.jobs[0].variant is .Some(.RemoveFromCache(r)) {
+                assert r.reason is .Unspecified
+            } else {
+                assert false
+            }
+        }
+    }
+}
