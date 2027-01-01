@@ -8,7 +8,7 @@ namespace temporalio.sdk
 //
 // Blood has no async and no proc macros, and a stored `fn(...)` cannot declare `needs` or
 // `fails` (language.md, Closures). Their cached workflow future therefore becomes a
-// replay-from-the-start function whose command log lives on `WorkflowContext` — a plain value
+// replay-from-the-start function whose command log lives on `temporalio.workflow.WorkflowContext` — a plain value
 // the runner owns and the function mutably borrows. `execute_activity` either returns the
 // resolved result or records a `ScheduleActivity` and returns `temporalio.workflow.WorkflowYield.Pending`, which
 // `?` propagates because the function's return type is `Result`. The next activation
@@ -17,153 +17,6 @@ namespace temporalio.sdk
 // These types' long-term home is `temporalio.workflow` (their `temporalio-workflow` crate,
 // which this SDK re-exports). That package is another lane, so the hello-world subset lives
 // here until it lands.
-
-/// The handle a workflow function receives (their `WorkflowContext`, non-generic subset).
-///
-/// Their context is generic over the workflow type and exposes timers, signals, child workflows,
-/// patches and queries. This slice can `execute_activity`, wait on `timer`s, read the run's
-/// identity and the workflow-time clock. The command log and the replay cursor are fields, not a
-/// service: a stored workflow function cannot declare `needs`, and a `Result` return (rather than
-/// `fails`) is what a stored `fn(...)` can carry.
-///
-/// M6 Lane 8: the deterministic-context fields (`next_timer_seq`, `randomness_seed`, `timestamp`,
-/// `random`, `fired_timers`) are the `WorkflowContext` slice of their `BaseWorkflowContext` /
-/// `WfCtxProtectedDat` — the workflow-time clock, the randomness seed and the timer sequence
-/// counter.
-pub struct WorkflowContext {
-    /// Workflow type name from `InitializeWorkflow`.
-    pub workflow_type: str,
-    /// Workflow id from `InitializeWorkflow`.
-    pub workflow_id: str,
-    /// Run id of the activation being driven.
-    pub run_id: str,
-    /// The worker's task queue. Used when an activity option leaves `task_queue` unset.
-    pub task_queue: str,
-    /// Their activation `is_replaying` flag, passed through unchanged.
-    pub is_replaying: bool,
-    /// Next activity command sequence (their `WfCtxProtectedDat.next_activity_sequence_number`).
-    /// Starts at 1 on every re-execution, so replay assigns the same ids. Independent of the
-    /// timer counter below — both start at 1, as their two `RefCell` counters do.
-    pub next_activity_seq: u32 = 1u32,
-    /// Next timer command sequence (their `WfCtxProtectedDat.next_timer_sequence_number`).
-    /// Starts at 1 on every re-execution.
-    pub next_timer_seq: u32 = 1u32,
-    /// Next child-workflow command sequence (their `next_child_workflow_sequence_number`). Starts
-    /// at 1 on every re-execution. M6 Lane 8 stage 3.
-    pub next_child_seq: u32 = 1u32,
-    /// Next signal-external command sequence (their `next_signal_external_wf_sequence_number`).
-    /// Starts at 1 on every re-execution. M6 Lane 8 stage 3.
-    pub next_signal_external_seq: u32 = 1u32,
-    /// Next cancel-external command sequence (their `next_cancel_external_wf_sequence_number`).
-    /// Starts at 1 on every re-execution. M6 Lane 8 stage 3.
-    pub next_cancel_external_seq: u32 = 1u32,
-    /// The worker's namespace (their `BaseWorkflowContext.inner.namespace`) — the namespace an
-    /// `ExternalWorkflowHandle`'s signal/cancel targets. M6 Lane 8 stage 3.
-    pub r#namespace: str = "",
-    /// Child START resolutions copied in by the runner (their unblocked `ChildWorkflowStartStatus`
-    /// records). M6 Lane 8 stage 3.
-    pub resolved_child_starts: std.Vec<temporalio.workflow.ResolvedChildStart> = [],
-    /// Child RESULT resolutions copied in by the runner. M6 Lane 8 stage 3.
-    pub resolved_child_results: std.Vec<temporalio.workflow.ResolvedChild> = [],
-    /// Signal-external resolutions copied in by the runner. M6 Lane 8 stage 3.
-    pub resolved_signal_externals: std.Vec<temporalio.workflow.ResolvedSignalExternal> = [],
-    /// Cancel-external resolutions copied in by the runner. M6 Lane 8 stage 3.
-    pub resolved_cancel_externals: std.Vec<temporalio.workflow.ResolvedCancelExternal> = [],
-    /// Child sequences this execution has already requested cancellation for (their idempotent
-    /// `cancel_child_workflow_execution` — first reason wins). Seeded from the run state; carried
-    /// back through `WorkflowFinish.cancelled_children`. M6 Lane 8 stage 3.
-    pub cancelled_children: std.Vec<u32> = [],
-    /// Signal-external sequences this execution has already cancelled (their idempotent
-    /// `cancelled_operations` insert for `CancellableID::SignalExternalWorkflow`). Seeded from the
-    /// run state; carried back through `WorkflowFinish.cancelled_signals`. M6 Lane 8 stage 3.
-    pub cancelled_signals: std.Vec<u32> = [],
-    /// The run's randomness seed (their `WorkflowRandomState.randomness_seed`), from
-    /// `InitializeWorkflow.randomness_seed` and updated by `UpdateRandomSeed` jobs. Seeds the
-    /// deterministic `random` stream below.
-    pub randomness_seed: u64 = 0u64,
-    /// The activation's `timestamp` — the workflow-time clock their `workflow_time()` reads, set
-    /// by the workflow task started events. `.None` before the first WFT start.
-    pub timestamp: std.Option<google.protobuf.Timestamp> = .None,
-    /// The deterministic random stream (their `WorkflowRandomState::random`), seeded from
-    /// `randomness_seed`. A replay-from-the-start workflow function restarts it on every
-    /// re-execution, which is replay-deterministic: the whole call sequence replays from the top.
-    pub random: std.rand.Rng = std.rand.seeded(0u64),
-    /// Timer sequences this run has already seen fire, copied in by the runner before the call —
-    /// the timer counterpart of `resolved`. A `FireTimer` job pushes the sequence here.
-    pub fired_timers: std.Vec<u32> = [],
-    /// Resolutions this run has already seen, copied in by the runner before the call.
-    pub resolved: std.Vec<temporalio.workflow.ResolvedActivity> = [],
-    /// Signals delivered to this run, copied in by the runner before the call — the
-    /// `wait_condition(|s| s.received)` analogue the workflow function + signal/query handlers
-    /// read. A `SignalWorkflow` job's handler records a delivery. M6 Lane 8 stage 2a.
-    pub signals: std.Vec<ReceivedSignal> = [],
-    /// Updates delivered to this run, copied in by the runner before the call — the
-    /// `wait_condition(|s| s.done)` analogue (their `ConditionEvaluationWf::finish` sets
-    /// `done`; the delivery record IS the state change, the stage-2a divergence's SET slot).
-    /// A `DoUpdate` job's handler records a delivery on `.Ok`. M6 Lane 8 stage 2c.
-    pub updates: std.Vec<ReceivedUpdate> = [],
-    /// The run's cancellation state (their `BaseWorkflowContext.inner.cancellation_token` —
-    /// the `CancelWorkflow` job cancels the root token). Copied in by the runner before each
-    /// execution; the `timer` cancel path reads `cancelled` for the default (root) token.
-    /// M6 Lane 8 stage 2d.
-    pub cancelled: bool = false,
-    /// The cancellation reason (their `WorkflowCancellationError::reason`), `.None` when the
-    /// cancel carried no reason (their `notify_cancel`'s empty-reason leg → `token.cancel()`).
-    pub cancel_reason: std.Option<str> = .None,
-    /// Timer sequences this run has locally cancelled (their `locally_cancelled_timers`) —
-    /// copied in by the runner, appended by the `timer` cancel path, and carried back through
-    /// `WorkflowFinish.cancelled_timers` so the next activation sees them. M6 Lane 8 stage 2d.
-    pub cancelled_timers: std.Vec<u32> = [],
-    /// Patches this run has been notified of (their `notified_patches`) — the `NotifyHasPatch`
-    /// jobs recorded by `apply_jobs`, copied in before each execution. `patched` consults them
-    /// on replay. M6 Lane 8 stage 2e.
-    pub notified_patches: std.Vec<str> = [],
-    /// This run's memoized patch results (their `WorkflowContextSharedData.changes`) —
-    /// `patched` / `deprecate_patch` memo here (no second callback consult, no duplicate marker).
-    /// Divergence: theirs persists on the workflow instance across activations; ours is the
-    /// per-execution memo — the cross-activation state is re-derived (notified_patches + the
-    /// replaying flag decide identically), so the memo needs no run-state counterpart.
-    /// M6 Lane 8 stage 2e.
-    pub patch_changes: std.Vec<PatchChange> = [],
-    /// Their `PatchActivationCallback` — the worker's rolling-deployment rollout policy for
-    /// NEW patches (`.None` = the default: a fresh patch activates). The worker-options
-    /// threading (their `WorkerOptions.patch_activation_callback` → the context build) is
-    /// deferred-with-name: the context API + the `NotifyHasPatch` dispatch land here; the four
-    /// oracle legs build the context directly (their `patch_test_context`), and the executor
-    /// paths (replay / notified / default) never consult the callback. M6 Lane 8 stage 2e.
-    pub patch_activation_callback: std.Option<fn(PatchActivationInput) -> bool> = .None,
-    /// The patch callback's invocation counter (their `AtomicUsize`) — the legs read it
-    /// through the context that carries the callback. M6 Lane 8 stage 2e.
-    pub patch_callback_calls: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64),
-    /// The active event groups (their `BaseWorkflowContext.event_groups`) — the scope
-    /// `record_command` merges onto every command it records. `with_event_group(s)` nests
-    /// explicit groups; the signal/update handler contexts carry an implicit inbound group.
-    /// M6 Lane 8 stage 6.
-    pub event_groups: temporalio.workflow.ActiveEventGroups = temporalio.workflow.ActiveEventGroups.default(),
-    /// Command sequences this execution has already ISSUED (their cached-future idempotence —
-    /// the future never re-records, ours must not re-issue on a re-execution that finds the
-    /// operation outstanding). Seeded from the run state; carried back through
-    /// `WorkflowFinish.issued_ops`. M6 Lane 8 stage 6.
-    pub issued_ops: std.Vec<IssuedOp> = [],
-    /// Activity sequences this execution has already requested cancellation for (their
-    /// `cancelled_operations` insert for `CancellableID::Activity`) — first-request-wins.
-    /// M6 Lane 8 stage 6.
-    pub cancelled_activities: std.Vec<u32> = [],
-    /// Local-activity sequences this execution has already requested cancellation for (their
-    /// `cancelled_operations` insert for `CancellableID::LocalActivity`). M6 Lane 8 stage 6.
-    pub cancelled_las: std.Vec<u32> = [],
-    /// The LA timer-backoff chain links (their `LATimerBackoffFut`'s state — the backoff timer
-    /// + the retry LA a fired backoff timer schedules). Seeded from the run state; carried back
-    /// through `WorkflowFinish.la_backoffs`. M6 Lane 8 stage 6.
-    pub la_backoffs: std.Vec<LABackoffLink> = [],
-    /// Their `BaseWorkflowContext::force_task_fail` — the forced workflow-task failure
-    /// (`set_forced_wft_failure`). The runner checks it BEFORE the workflow's completion: the
-    /// forced failure WINS over a ready completion (their
-    /// `forced_failure_set_during_ready_poll_wins_over_completion`). M6 Lane 8 stage 6.
-    pub forced_failure: std.Option<str> = .None,
-    /// Commands recorded by this execution. The runner reads them after the function returns.
-    pub commands: std.Vec<coresdk.workflow_commands.WorkflowCommand> = [],
-}
 
 // ---------------------------------------------------------------------------------------------
 // M6 Lane 8 stage 6 — the event-group context API + the issued/cancel bookkeeping the
@@ -179,168 +32,8 @@ pub struct WorkflowContext {
 /// assertion). M6 Lane 8 stage 6.
 pub const HANDLER_SEQ_BASE: u32 = 1000u32
 
-/// One command-backed operation this execution has issued (their `CancellableWFCommandFut`'s
-/// registration — the future records its command exactly once). The seq spaces are separate per
-/// kind (timer / activity / local-activity / child / signal-external / cancel-external), so a
-/// (kind, seq) pair identifies the call site across re-executions. M6 Lane 8 stage 6.
-@derive(Copy, std.Eq, std.Show)
-pub enum IssuedOp {
-    /// A `StartTimer` was recorded for `seq`. `inherits_root` = the timer's
-    /// `temporalio.workflow.TimerOptions.cancellation_token` was unset (the `CancelWorkflow` job's pre-marking +
-    /// the same-activation fire swallow read it).
-    Timer { seq: u32, inherits_root: bool },
-    /// A `ScheduleActivity` was recorded for `seq`.
-    Activity { seq: u32 },
-    /// A `ScheduleLocalActivity` was recorded for `seq`.
-    LocalActivity { seq: u32 },
-    /// A `StartChildWorkflowExecution` was recorded for `seq`.
-    Child { seq: u32 },
-    /// A `SignalExternalWorkflowExecution` was recorded for `seq`.
-    SignalExternal { seq: u32 },
-    /// A `RequestCancelExternalWorkflowExecution` was recorded for `seq`.
-    CancelExternal { seq: u32 },
-}
-
-/// One LA timer-backoff chain link (their `LATimerBackoffFut`'s carried state): the LA whose
-/// resolution was `.Backoff`, the backoff timer issued for it, and the retry LA a fired backoff
-/// timer schedules (with the backoff's attempt + original schedule time + origin). M6 Lane 8
-/// stage 6.
-pub struct LABackoffLink {
-    /// The LA sequence whose resolution carried the backoff.
-    pub la_seq: u32,
-    /// The backoff timer's sequence (a `temporalio.workflow.TimerOptions` timer carrying the LA's event groups +
-    /// cancellation token).
-    pub timer_seq: u32,
-    /// The retry LA's sequence — reserved when the link is created, the `ScheduleLocalActivity`
-    /// retry command recorded when the backoff timer FIRES (their
-    /// `LATimerBackoffFut::poll`'s `temporalio.workflow.TimerResult::Fired` arm).
-    pub retry_seq: u32,
-    /// The retry attempt number (their `DoBackoff.attempt` — the machine already incremented).
-    pub attempt: u32,
-    /// Their `DoBackoff.original_schedule_time`.
-    pub original_schedule_time: std.Option<google.protobuf.Timestamp> = .None,
-    /// Their `DoBackoff.local_activity_origin` — the retry command carries it (the machine's
-    /// "a retry after a backoff timer has the origin that lang passed on").
-    pub origin: std.Option<coresdk.common.LocalActivityOrigin> = .None,
-    /// The retry command was recorded (idempotent across re-executions).
-    pub retry_issued: bool = false,
-}
-
-/// Their `BaseWorkflowContext::push_command_with_metadata`'s merge — the enclosing scope's
-/// event groups first, then the command's direct markers (a later marker with the same key
-/// replaces the earlier one; the direct wins). Every command the context records rides this;
-/// the terminal complete/fail commands the DRIVE builds carry no ambient markers. M6 Lane 8
-/// stage 6.
-priv fn record_command(mut ctx: WorkflowContext, move cmd: coresdk.workflow_commands.WorkflowCommand) -> () {
-    let direct: std.Vec<temporal.api.sdk.v1.EventGroupMarker> = std.mem.take(mut cmd.event_group_markers)
-    let active: temporalio.workflow.ActiveEventGroups = ctx.event_groups.clone()
-    let merged: std.Vec<temporal.api.sdk.v1.EventGroupMarker> =
-        temporalio.workflow.merge_event_group_markers(active, move direct)
-    let user_metadata = cmd.user_metadata
-    let variant = cmd.variant
-    ctx.commands.push(coresdk.workflow_commands.WorkflowCommand {
-        user_metadata: user_metadata,
-        event_group_markers: merged,
-        variant: variant,
-    })
-}
-
-/// Their `BaseWorkflowContext::with_event_group` — a derived context attaching `group` to every
-/// command issued through it. DIVERGENCE (dated, docs/CLONE-MAP.md): their `&self` clone shares
-/// the inner; a Blood `WorkflowContext` is not structurally `Clone` (the Rng/Atomic fields), so
-/// derivation is CONSUMING — the context moves in and back out. Test legs re-derive per call.
-/// M6 Lane 8 stage 6.
-pub fn WorkflowContext.with_event_group(move ctx: WorkflowContext, move g: temporalio.workflow.EventGroup) -> WorkflowContext {
-    WorkflowContext.with_event_groups(move ctx, [move g])
-}
-
-/// Their `with_event_groups` — same-id groups replace, new ids append (their
-/// `ActiveEventGroups::with_explicit`). M6 Lane 8 stage 6.
-pub fn WorkflowContext.with_event_groups(
-    move ctx: WorkflowContext,
-    move groups: std.Vec<temporalio.workflow.EventGroup>,
-) -> WorkflowContext {
-    let current: temporalio.workflow.ActiveEventGroups = move ctx.event_groups
-    ctx.event_groups = temporalio.workflow.ActiveEventGroups.with_explicit(current, move groups)
-    ctx
-}
-
-/// Their `with_implicit_inbound_event` — the signal-handler scope. A non-positive event id
-/// (their `EventGroup::inbound_event`'s `None`) must not fail the WFT or inherit an enclosing
-/// explicit scope: the context gets `ActiveEventGroups::default()`. M6 Lane 8 stage 6.
-pub fn WorkflowContext.with_implicit_inbound_event(move ctx: WorkflowContext, event_id: i64) -> WorkflowContext {
-    match temporalio.workflow.EventGroup.inbound_event(event_id) {
-        .Some(group) => {
-            let current: temporalio.workflow.ActiveEventGroups = move ctx.event_groups
-            ctx.event_groups = temporalio.workflow.ActiveEventGroups.with_implicit(current, move group)
-            ctx
-        },
-        .None => {
-            ctx.event_groups = temporalio.workflow.ActiveEventGroups.default()
-            ctx
-        },
-    }
-}
-
-/// Their `with_implicit_inbound_update` — the update-handler scope. M6 Lane 8 stage 6.
-pub fn WorkflowContext.with_implicit_inbound_update(
-    move ctx: WorkflowContext,
-    move update_id: str,
-) -> WorkflowContext {
-    let current: temporalio.workflow.ActiveEventGroups = move ctx.event_groups
-    ctx.event_groups = temporalio.workflow.ActiveEventGroups.with_implicit(
-        current,
-        temporalio.workflow.EventGroup.inbound_update(move update_id),
-    )
-    ctx
-}
-
-priv fn contains_issued_op(issued: std.Vec<IssuedOp>, kind: IssuedOp) -> bool {
-    let i: u64 = 0
-    while i < issued.len() {
-        if issued[i] == kind {
-            return true
-        }
-        i += 1
-    }
-    false
-}
-
-/// The LA backoff link for `la_seq`, if any.
-priv fn find_la_backoff(backoffs: std.Vec<LABackoffLink>, la_seq: u32) -> std.Option<LABackoffLink> {
-    let i: u64 = 0
-    while i < backoffs.len() {
-        if backoffs[i].la_seq == la_seq {
-            return .Some(backoffs[i].clone())
-        }
-        i += 1
-    }
-    .None
-}
-
-/// Replace (or append) the link for `la_seq` in `backoffs`.
-priv fn put_la_backoff(mut backoffs: std.Vec<LABackoffLink>, move link: LABackoffLink) -> () {
-    let i: u64 = 0
-    while i < backoffs.len() {
-        if backoffs[i].la_seq == link.la_seq {
-            // The index comes from the search above — `.NotFound` is unreachable; the old
-            // link is REPLACED (its value discarded).
-            let replaced: std.Result<LABackoffLink, std.NotFound> = try {
-                std.Vec.replace(mut backoffs, i, move link)?
-            }
-            match replaced {
-                .Ok(_) => (),
-                .Err(_) => (),
-            }
-            return
-        }
-        i += 1
-    }
-    backoffs.push(link)
-}
-
 /// The seq an issued op occupies (the handler-cursor computation reads it). M6 Lane 8 stage 6.
-priv fn issued_op_seq(op: IssuedOp) -> u32 {
+priv fn issued_op_seq(op: temporalio.workflow.IssuedOp) -> u32 {
     match op {
         .Timer { seq, .. } => seq,
         .Activity { seq } => seq,
@@ -390,8 +83,8 @@ priv fn merge_execution_state(
 ) {
     let oi: u64 = 0
     while oi < finish.issued_ops.len() {
-        let op: IssuedOp = finish.issued_ops[oi]
-        if !contains_issued_op(state.issued_ops, op) {
+        let op: temporalio.workflow.IssuedOp = finish.issued_ops[oi]
+        if !temporalio.workflow.contains_issued_op(state.issued_ops, op) {
             state.issued_ops.push(op)
             // Handler-space ops advance the cursor (their shared counter). The base is
             // internal-only — a MAIN op at or above the base would advance it too (divergence,
@@ -413,16 +106,16 @@ priv fn merge_execution_state(
     merge_u32_list(mut state.cancelled_signals, move finish.cancelled_signals)
     let bi: u64 = 0
     while bi < finish.la_backoffs.len() {
-        put_la_backoff(mut state.la_backoffs, finish.la_backoffs[bi].clone())
+        temporalio.workflow.put_la_backoff(mut state.la_backoffs, finish.la_backoffs[bi].clone())
         bi += 1u64
     }
     (finish.commands, finish.value, finish.forced_failure)
 }
 
-/// Schedule an activity and wait for its result (their `WorkflowContext::execute_activity`).
+/// Schedule an activity and wait for its result (their `temporalio.workflow.WorkflowContext::execute_activity`).
 ///
 /// On the first execution the command is recorded on `ctx` (their `temporalio.workflow.ActivityOptions::into_command`
-/// — the experimental `event_groups` ride as the command's DIRECT markers, `record_command`
+/// — the experimental `event_groups` ride as the command's DIRECT markers, `temporalio.workflow.record_command`
 /// merging the enclosing scope on top) and this returns `temporalio.workflow.WorkflowYield.Pending`. On replay, a
 /// resolved activity of the same sequence returns its value. An activity failure is
 /// `temporalio.workflow.WorkflowYield.Failed`, which is their `?` on the activity future.
@@ -432,1399 +125,6 @@ priv fn merge_execution_state(
 /// cancel path): a re-execution that finds the activity ISSUED awaits it (or, once the token
 /// cancelled, records the one `RequestCancelActivity`); an ALREADY-CANCELLED token at schedule
 /// time reads as an immediate cancel (the dated PULL divergence, like `start_child_workflow`).
-pub fn WorkflowContext.execute_activity<In: std.Json, Out: std.Json>(
-    mut ctx: WorkflowContext,
-    activity: temporalio.workflow.ActivityRef<In, Out>,
-    input: In,
-    move options: temporalio.workflow.ActivityOptions,
-) -> std.Result<Out, temporalio.workflow.WorkflowYield> {
-    let seq: u32 = ctx.next_activity_seq
-    ctx.next_activity_seq = ctx.next_activity_seq + 1u32
-    let direct_markers: std.Vec<temporal.api.sdk.v1.EventGroupMarker> =
-        temporalio.workflow.EventGroup.to_markers(options.event_groups)
-    // Their `opts.cancellation_token.take().unwrap_or_else(|| base_ctx.cancellation_token())`
-    // — BEFORE the resolution check so the linear token leaves `options` on EVERY exit path
-    // (the found path below discards the options — their cached future never consults it).
-    // The plain field read (the `timer` method's pattern) consumes the field; `options` is
-    // never moved whole here, so the partial move is legal.
-    let token: std.Option<temporalio.workflow.WorkflowCancellationToken> = options.cancellation_token
-    let token_cancelled: bool = match token {
-        .Some(t) => {
-            let cancelled: bool = temporalio.workflow.WorkflowCancellationToken.is_cancelled(t)
-            temporalio.workflow.WorkflowCancellationToken.release(move t)
-            cancelled
-        },
-        .None => ctx.cancelled,
-    }
-    let found: std.Option<temporalio.workflow.ResolvedActivity> = take_resolved(mut ctx, seq)
-    if found is .Some(resolved) {
-        return resolved_to_value<Out>(move resolved)
-    }
-    // Their cached future: an ISSUED activity is never re-recorded.
-    if contains_issued_op(ctx.issued_ops, .Activity { seq: seq }) {
-        if token_cancelled && !contains_cancelled_activity(ctx, seq) {
-            ctx.cancelled_activities.push(seq)
-            record_command(mut ctx, cancel_activity_command(seq))
-        }
-        return .Err(.Pending)
-    }
-    ctx.issued_ops.push(.Activity { seq: seq })
-    let activity_id: str = match options.activity_id {
-        .Some(id) => id.clone(),
-        .None => std.text.show(seq),
-    }
-    let task_queue: str = match options.task_queue {
-        .Some(q) => q.clone(),
-        .None => ctx.task_queue.clone(),
-    }
-    let schedule_to_start: std.Option<std.time.Duration> = options.schedule_to_start_timeout
-    let heartbeat: std.Option<std.time.Duration> = options.heartbeat_timeout
-    let cancellation: temporalio.workflow.ActivityCancellationType = options.cancellation_type
-    let eager_disabled: bool = options.do_not_eagerly_execute
-    let versioning: temporalio.workflow.VersioningIntent = options.versioning_intent
-    let (schedule_to_close, start_to_close) = temporalio.workflow.split_close_timeouts(move options.close_timeouts)
-    let argument: temporal.api.common.v1.Payload = temporalio.common.to_json_payload(input)
-    let retry: std.Option<temporal.api.common.v1.RetryPolicy> = match options.retry_policy {
-        .Some(p) => .Some(temporalio.common.RetryPolicy.into_raw(move p)),
-        .None => .None,
-    }
-    record_command(
-        mut ctx,
-        coresdk.workflow_commands.WorkflowCommand {
-            event_group_markers: direct_markers,
-            variant: .Some(.ScheduleActivity(coresdk.workflow_commands.ScheduleActivity {
-                seq: seq,
-                activity_id: activity_id,
-                activity_type: activity.type_name.clone(),
-                task_queue: task_queue,
-                arguments: [argument],
-                schedule_to_close_timeout: temporalio.workflow.proto_timeout(schedule_to_close),
-                schedule_to_start_timeout: temporalio.workflow.proto_timeout(schedule_to_start),
-                start_to_close_timeout: temporalio.workflow.proto_timeout(start_to_close),
-                heartbeat_timeout: temporalio.workflow.proto_timeout(heartbeat),
-                retry_policy: retry,
-                cancellation_type: temporalio.workflow.cancellation_to_proto(cancellation),
-                do_not_eagerly_execute: eager_disabled,
-                versioning_intent: temporalio.workflow.versioning_to_proto(versioning),
-            })),
-        },
-    )
-    // Divergence (dated, docs/CLONE-MAP.md): an ALREADY-CANCELLED token at schedule time reads
-    // as an immediate cancel — the `RequestCancelActivity` rides this execution's completion.
-    if token_cancelled {
-        ctx.cancelled_activities.push(seq)
-        record_command(mut ctx, cancel_activity_command(seq))
-    }
-    .Err(.Pending)
-}
-
-/// A `RequestCancelActivity` command (their `CancellableID::Activity(seq)` cancel path). M6
-/// Lane 8 stage 6.
-priv fn cancel_activity_command(seq: u32) -> coresdk.workflow_commands.WorkflowCommand {
-    coresdk.workflow_commands.WorkflowCommand {
-        variant: .Some(.RequestCancelActivity(coresdk.workflow_commands.RequestCancelActivity { seq: seq })),
-    }
-}
-
-/// Whether this execution already requested the activity's cancellation (their idempotent
-/// `cancelled_operations` insert). M6 Lane 8 stage 6.
-priv fn contains_cancelled_activity(ctx: WorkflowContext, seq: u32) -> bool {
-    let i: u64 = 0
-    while i < ctx.cancelled_activities.len() {
-        if ctx.cancelled_activities[i] == seq {
-            return true
-        }
-        i += 1
-    }
-    false
-}
-
-/// Wait for a timer (their `WorkflowContext::timer` + `temporalio.workflow.TimerOptions`).
-///
-/// On the first execution the `StartTimer` command is recorded on `ctx` (their
-/// `temporalio.workflow.TimerOptions::into_command` — the experimental `event_groups` ride as the command's DIRECT
-/// markers, `record_command` merging the enclosing scope on top) and this returns
-/// `temporalio.workflow.WorkflowYield.Pending`; the core's timer machine records the timer and, when the server
-/// fires it, the next activation's `FireTimer` job resolves it. On replay, a timer sequence that
-/// already fired returns `temporalio.workflow.TimerResult.Fired` without a command — the replay-from-the-start
-/// equivalent of their unblocked future.
-///
-/// Stage 2d — the cancellation shape (their `cancel` → `CancellableID::Timer(seq)`):
-/// * a token whose `is_cancelled` (an explicit `temporalio.workflow.TimerOptions.cancellation_token`, else the
-///   run's root cancellation from the `CancelWorkflow` job) resolves the pending timer
-///   `.Cancelled` and records a `CancelTimer` command;
-/// * a FIRED timer never re-resolves (their `fired_timer_does_not_accept_another_fire_after_
-///   cancel` — the fired check precedes the cancel path);
-/// * a locally-cancelled timer stays cancelled — a late `FireTimer` job is swallowed by
-///   `apply_jobs` (their `unblock`'s `locally_cancelled_timers` leg —
-///   `cancelled_timer_accepts_only_one_late_fire`), and the cancelled record suppresses a
-///   duplicate `CancelTimer` on re-execution.
-///
-/// Stage 6 — the issue/await split (their cached timer future): an ISSUED timer is never
-/// re-issued — a re-execution awaits it (the `issued_ops` record). That is what makes
-/// their `cancelled_timer_can_fire_in_same_activation` work: the `CancelWorkflow` job
-/// pre-marks the root-inheriting issued timers (the `apply_jobs` fire-swallow reads them), the
-/// same-activation `FireTimer` is swallowed, and the re-execution resolves `.Cancelled` with
-/// the one `CancelTimer`.
-pub fn WorkflowContext.timer(
-    mut ctx: WorkflowContext,
-    move opts: temporalio.workflow.TimerOptions,
-) -> std.Result<temporalio.workflow.TimerResult, temporalio.workflow.WorkflowYield> {
-    // The cancellation token is linear (its cell is an atomic-RC handle): the match consumes
-    // the slot — the `.Some` arm reads the cancellation then releases the token.
-    let duration = opts.duration
-    let direct_markers: std.Vec<temporal.api.sdk.v1.EventGroupMarker> =
-        temporalio.workflow.EventGroup.to_markers(opts.event_groups)
-    let token: std.Option<temporalio.workflow.WorkflowCancellationToken> = opts.cancellation_token
-    let inherits_root: bool = token is .None
-    let token_cancelled: bool = match token {
-        .Some(t) => {
-            let cancelled: bool = temporalio.workflow.WorkflowCancellationToken.is_cancelled(t)
-            temporalio.workflow.WorkflowCancellationToken.release(move t)
-            cancelled
-        },
-        .None => ctx.cancelled,
-    }
-    let seq: u32 = ctx.next_timer_seq
-    ctx.next_timer_seq = ctx.next_timer_seq + 1u32
-    let fired: bool = contains_fired_timer(ctx, seq)
-    if fired {
-        return .Ok(.Fired)
-    }
-    if contains_cancelled_timer(ctx, seq) {
-        return .Ok(.Cancelled)
-    }
-    // ---- The AWAIT side: the timer was issued by an earlier execution — never re-issue it.
-    if contains_issued_op(ctx.issued_ops, .Timer { seq: seq, inherits_root: true })
-        || contains_issued_op(ctx.issued_ops, .Timer { seq: seq, inherits_root: false })
-    {
-        if token_cancelled {
-            ctx.cancelled_timers.push(seq)
-            record_command(mut ctx, coresdk.workflow_commands.WorkflowCommand {
-                event_group_markers: direct_markers,
-                variant: .Some(.CancelTimer(coresdk.workflow_commands.CancelTimer { seq: seq })),
-            })
-            return .Ok(.Cancelled)
-        }
-        return .Err(.Pending)
-    }
-    // ---- The ISSUE side.
-    if token_cancelled {
-        ctx.cancelled_timers.push(seq)
-        record_command(mut ctx, coresdk.workflow_commands.WorkflowCommand {
-            event_group_markers: direct_markers,
-            variant: .Some(.CancelTimer(coresdk.workflow_commands.CancelTimer { seq: seq })),
-        })
-        return .Ok(.Cancelled)
-    }
-    ctx.issued_ops.push(.Timer { seq: seq, inherits_root: inherits_root })
-    record_command(
-        mut ctx,
-        coresdk.workflow_commands.WorkflowCommand {
-            event_group_markers: direct_markers,
-            variant: .Some(.StartTimer(coresdk.workflow_commands.StartTimer {
-                seq: seq,
-                start_to_fire_timeout: .Some(temporalio.common.duration_to_proto_duration(duration)),
-            })),
-        },
-    )
-    .Err(.Pending)
-}
-
-// ---------------------------------------------------------------------------------------------
-// M6 Lane 8 stage 3 — the child / external / continue-as-new legs (their
-// `crates/workflow/src/workflow_context.rs` `start_child_workflow` / `temporalio.workflow.StartedChildWorkflow` /
-// `signal_workflow` / `external_workflow` / `cancel_external_workflow` / `continue_as_new` +
-// the `CancellableID` cancel paths @ 5aee6c9).
-// ---------------------------------------------------------------------------------------------
-
-/// Their `uuid4()` — a deterministic v4-shaped uuid drawn from the run's random stream (their
-/// `random::<u128>()`-derived; the port draws two `u64`s). Replay-deterministic: the same seed
-/// draws the same id (their `random_is_deterministic_for_supported_numeric_types`'s `uuid4`
-/// assertion). M6 Lane 8 stage 3.
-priv fn ctx_uuid4(mut ctx: WorkflowContext) -> str {
-    let a: u64 = ctx.random.next()
-    let b: u64 = ctx.random.next()
-    let buf = std.bytes.Bytes.with_capacity(16u64)
-    buf.push_u64_be(a)
-    buf.push_u64_be(b)
-    let hex: str = std.enc.hex_str(buf.view_of())
-    "${hex[0..8]}-${hex[8..12]}-${hex[12..16]}-${hex[16..20]}-${hex[20..32]}"
-}
-
-/// Start a child workflow (their `WorkflowContext::start_child_workflow`).
-///
-/// Their future resolves to `Result<temporalio.workflow.StartedChildWorkflow, temporalio.workflow.ChildWorkflowStartError>`; the port's
-/// yield shape folds the unresolved leg into `.Err(.Pending)` (the house `execute_activity`
-/// convention) and the two failure legs into `temporalio.workflow.ChildWorkflowStartError`. The workflow function
-/// re-executes from the top on every activation: the first execution records the
-/// `StartChildWorkflowExecution` command, and a later activation — once the core's child machine
-/// has resolved the start — returns the handle (or the error).
-///
-/// The child workflow id follows their `into_command` leg: an explicitly-set non-empty id, else
-/// a deterministic uuid from the run's random stream (drawn BEFORE the resolution check so a
-/// re-execution draws the same id).
-pub fn WorkflowContext.start_child_workflow(
-    mut ctx: WorkflowContext,
-    child: temporalio.workflow.ChildWorkflowRef,
-    move input: std.Vec<temporal.api.common.v1.Payload>,
-    move opts: temporalio.workflow.ChildWorkflowOptions,
-) -> std.Result<temporalio.workflow.StartedChildWorkflow, temporalio.workflow.ChildWorkflowStartError> {
-    let seq: u32 = ctx.next_child_seq
-    ctx.next_child_seq = ctx.next_child_seq + 1u32
-    // Their `opts.workflow_id.take().filter(|id| !id.is_empty()).unwrap_or_else(|| base_ctx.uuid4())`.
-    let workflow_id: str = match opts.workflow_id {
-        .Some(id) => if id.len() == 0u64 { ctx_uuid4(mut ctx) } else { id.clone() },
-        .None => ctx_uuid4(mut ctx),
-    }
-    // Their `register_unblocker(PendingCommandId::ChildWorkflowComplete(child_seq), ...)` + the
-    // replay re-execution: a recorded START resolution answers the call.
-    let found: std.Option<temporalio.workflow.ChildStartStatus> = take_child_start(mut ctx, seq)
-    if found is .Some(status) {
-        // The options are dead on this path — release their token so the linear value is
-        // consumed on every exit (their `.take()` happens on the command path below).
-        temporalio.workflow.release_child_token(move opts)
-        return match status {
-            .Started { run_id } => .Ok(temporalio.workflow.StartedChildWorkflow {
-                run_id: run_id,
-                workflow_id: workflow_id,
-                child_seq: seq,
-            }),
-            .StartFailed { workflow_id, workflow_type, cause } => .Err(.StartFailed {
-                workflow_id: workflow_id,
-                workflow_type: workflow_type,
-                cause: cause,
-            }),
-            .StartCancelled { message } => .Err(.Cancelled { message: message }),
-        }
-    }
-    // Their `opts.cancellation_token.take().unwrap_or_else(|| base_ctx.cancellation_token())` —
-    // the token leaves the options before `into_command` (`std.mem.take` keeps `opts` whole).
-    let token: std.Option<temporalio.workflow.WorkflowCancellationToken> = std.mem.take(mut opts.cancellation_token)
-    let token_cancelled: bool = false
-    // The cancel reason for the immediate-cancel leg below: their push model writes the token's
-    // reason into the child's cancel (`custom_token_cancels_command_backed_operations` asserts
-    // `child_cancellations[0].reason == "group cancelled"`); the pull model reads it here.
-    let cancel_reason: std.Option<str> = .None
-    match token {
-        .Some(t) => {
-            token_cancelled = temporalio.workflow.WorkflowCancellationToken.is_cancelled(t)
-            if token_cancelled {
-                cancel_reason = temporalio.workflow.WorkflowCancellationToken.reason(t)
-            }
-            temporalio.workflow.WorkflowCancellationToken.release(move t)
-        },
-        .None => {
-            token_cancelled = ctx.cancelled
-            cancel_reason = match ctx.cancel_reason {
-                .Some(r) => .Some(r.clone()),
-                .None => .None,
-            }
-        },
-    }
-    // Their cached future: an ISSUED child start is never re-recorded — a re-execution that
-    // finds it outstanding awaits (or, once the token cancelled, cancels) it.
-    let issued_already: bool = contains_issued_op(ctx.issued_ops, .Child { seq: seq })
-    let cancel_reason_text: str = match cancel_reason {
-        .Some(r) => r.clone(),
-        .None => "",
-    }
-    if issued_already {
-        // The options are dead on this path (their future holds the command).
-        temporalio.workflow.release_child_token(move opts)
-        if token_cancelled && !contains_cancelled_child(ctx, seq) {
-            ctx.cancelled_children.push(seq)
-            record_command(mut ctx, cancel_child_command(seq, cancel_reason_text))
-        }
-        return .Err(.Pending)
-    }
-    let cmd = temporalio.workflow.ChildWorkflowOptions.into_command(move opts, seq, child.type_name.clone(), move input, workflow_id.clone())
-    record_command(mut ctx, cmd)
-    // Divergence (dated, docs/CLONE-MAP.md): their token PUSHES the cancel through the registered
-    // unblocker when it fires; an ALREADY-CANCELLED token at start reads as an immediate cancel
-    // here — the `CancelChildWorkflowExecution` command rides this execution's completion.
-    if token_cancelled {
-        ctx.cancelled_children.push(seq)
-        record_command(mut ctx, cancel_child_command(seq, cancel_reason_text))
-    }
-    ctx.issued_ops.push(.Child { seq: seq })
-    .Err(.Pending)
-}
-
-/// A `CancelChildWorkflowExecution` command (their `CancellableID::ChildWorkflow` cancel path).
-/// M6 Lane 8 stage 6.
-priv fn cancel_child_command(seq: u32, move reason: str) -> coresdk.workflow_commands.WorkflowCommand {
-    coresdk.workflow_commands.WorkflowCommand {
-        variant: .Some(.CancelChildWorkflowExecution(coresdk.workflow_commands.CancelChildWorkflowExecution {
-            child_workflow_seq: seq,
-            reason: reason,
-        })),
-    }
-}
-
-/// Await a child's result (their `temporalio.workflow.StartedChildWorkflow::result()` — the child's result future).
-///
-/// The first activation the child has not resolved returns `.Err(.Pending)`; a later one returns
-/// the decoded result, or the failure / cancellation. Their `ChildWorkflowExecutionError`'s
-/// serialization leg has no analogue (the one-JSON convention decodes or fails).
-pub fn WorkflowContext.await_child_result<Out: std.Json>(
-    mut ctx: WorkflowContext,
-    started: temporalio.workflow.StartedChildWorkflow,
-) -> std.Result<Out, temporalio.workflow.ChildResultError> {
-    let found: std.Option<temporalio.workflow.ChildResultOutcome> = take_child_result(mut ctx, started.child_seq)
-    if found is .None {
-        return .Err(.Pending)
-    }
-    match found {
-        .Some(.Completed { encoding, data }) => {
-            let payload = temporalio.common.encoded_payload(encoding, data)
-            let decoded: std.Result<Out, temporalio.common.PayloadConversionError> = try {
-                temporalio.common.from_json_payload<Out>(payload)?
-            }
-            match move decoded {
-                .Ok(v) => .Ok(v),
-                .Err(_) => .Err(.Failed { message: "child result was not the expected JSON type" }),
-            }
-        },
-        .Some(.Failed { message }) => .Err(.Failed { message: message }),
-        .Some(.Cancelled { message }) => .Err(.Cancelled { message: message }),
-        .None => .Err(.Pending),
-    }
-}
-
-/// Cancel a child workflow (their `temporalio.workflow.StartedChildWorkflow::cancel(reason)` →
-/// `base_ctx.cancel(CancellableID::ChildWorkflow { seqnum, reason })`).
-///
-/// Their `cancel` is idempotent — `cancelled_operations.insert` returning false makes the second
-/// call a no-op, so the FIRST reason wins (their `custom_token_cancels_command_backed_operations`
-/// asserts exactly one `CancelChildWorkflowExecution` with the first reason). The dedupe list
-/// seeds from the run state and rides back through `WorkflowFinish.cancelled_children`.
-///
-/// Divergence (dated, docs/CLONE-MAP.md): their handle carries the START context's groups into
-/// the cancel; the port's cancel merges the CALLER's current scope — equivalent wherever the
-/// handle is used from the context that started it (their `ChildCancelHandleWf` starts plain).
-pub fn WorkflowContext.cancel_child(
-    mut ctx: WorkflowContext,
-    started: temporalio.workflow.StartedChildWorkflow,
-    move reason: str,
-) -> () {
-    WorkflowContext.cancel_child_with_options(mut ctx, started, temporalio.workflow.CancelChildWorkflowOptions { reason: reason })
-}
-
-/// Cancel a child workflow with options (their `temporalio.workflow.StartedChildWorkflow::cancel_with_options` —
-/// `temporalio.workflow.CancelChildWorkflowOptions { reason, event_groups }`). The experimental `event_groups` ride
-/// as the command's DIRECT markers; `record_command` merges the caller's scope on top. M6 Lane 8
-/// stage 6.
-pub fn WorkflowContext.cancel_child_with_options(
-    mut ctx: WorkflowContext,
-    started: temporalio.workflow.StartedChildWorkflow,
-    move opts: temporalio.workflow.CancelChildWorkflowOptions,
-) -> () {
-    if contains_cancelled_child(ctx, started.child_seq) {
-        return
-    }
-    ctx.cancelled_children.push(started.child_seq)
-    let markers: std.Vec<temporal.api.sdk.v1.EventGroupMarker> =
-        temporalio.workflow.EventGroup.to_markers(opts.event_groups)
-    record_command(
-        mut ctx,
-        coresdk.workflow_commands.WorkflowCommand {
-            event_group_markers: markers,
-            variant: .Some(.CancelChildWorkflowExecution(coresdk.workflow_commands.CancelChildWorkflowExecution {
-                child_workflow_seq: started.child_seq,
-                reason: opts.reason,
-            })),
-        },
-    )
-}
-
-/// Signal a child workflow (their `temporalio.workflow.StartedChildWorkflow::signal` —
-/// `signal_workflow(temporalio.workflow.SignalWorkflowTarget::Child { workflow_id }, ...)`). M6 Lane 8 stage 3.
-pub fn WorkflowContext.signal_child(
-    mut ctx: WorkflowContext,
-    started: temporalio.workflow.StartedChildWorkflow,
-    move signal_name: str,
-    move input: std.Vec<temporal.api.common.v1.Payload>,
-    move opts: temporalio.workflow.SignalWorkflowOptions,
-) -> std.Result<(), temporalio.workflow.SignalExternalError> {
-    let target = temporalio.workflow.SignalWorkflowTarget.Child { workflow_id: started.workflow_id.clone() }
-    ctx.signal_workflow(target, move signal_name, move input, move opts)
-}
-
-/// Signal a workflow (their `WorkflowContext::signal_workflow`).
-///
-/// Their future resolves to `SignalWorkflowResult`; the port yields `Pending` until the core's
-/// signal-external machine delivers the `ResolveSignalExternalWorkflow` job. The target follows
-/// their `temporalio.workflow.SignalWorkflowTarget` mapping: `Child { workflow_id }` → `ChildWorkflowId`,
-/// `External { namespace, workflow_id, run_id }` → `WorkflowExecution(NamespacedWorkflowExecution)`
-/// with `run_id.unwrap_or_default()`.
-pub fn WorkflowContext.signal_workflow(
-    mut ctx: WorkflowContext,
-    target: temporalio.workflow.SignalWorkflowTarget,
-    move signal_name: str,
-    move input: std.Vec<temporal.api.common.v1.Payload>,
-    move opts: temporalio.workflow.SignalWorkflowOptions,
-) -> std.Result<(), temporalio.workflow.SignalExternalError> {
-    let seq: u32 = ctx.next_signal_external_seq
-    ctx.next_signal_external_seq = ctx.next_signal_external_seq + 1u32
-    let direct_markers: std.Vec<temporal.api.sdk.v1.EventGroupMarker> =
-        temporalio.workflow.EventGroup.to_markers(opts.event_groups)
-    // Their `options.cancellation_token.take().unwrap_or_else(|| base_ctx.cancellation_token())`
-    // — the token leaves the options before the command (the `timer` method's field-read
-    // pattern consumes it on every exit path, including the resolution-found one below).
-    let token: std.Option<temporalio.workflow.WorkflowCancellationToken> = opts.cancellation_token
-    let token_cancelled: bool = match token {
-        .Some(t) => {
-            let cancelled: bool = temporalio.workflow.WorkflowCancellationToken.is_cancelled(t)
-            temporalio.workflow.WorkflowCancellationToken.release(move t)
-            cancelled
-        },
-        .None => ctx.cancelled,
-    }
-    // Their `register_unblocker(PendingCommandId::SignalExternal(seq), ...)` + the replay
-    // re-execution: a recorded resolution answers the call.
-    let found: std.Option<temporalio.workflow.ResolvedSignalExternal> = take_signal_external_resolution(mut ctx, seq)
-    if found is .Some(res) {
-        return match res.failure {
-            .Some(failure) => .Err(.Failed { message: failure.message.clone() }),
-            .None => .Ok(()),
-        }
-    }
-    // Their cached future: an ISSUED signal is never re-recorded.
-    if contains_issued_op(ctx.issued_ops, .SignalExternal { seq: seq }) {
-        if token_cancelled && !contains_cancelled_signal(ctx, seq) {
-            ctx.cancelled_signals.push(seq)
-            record_command(mut ctx, cancel_signal_command(seq))
-        }
-        return .Err(.Pending)
-    }
-    let cmd_target: std.Option<coresdk.workflow_commands.SignalExternalWorkflowExecution_Target> =
-        match target {
-            .Child { workflow_id } => .Some(.ChildWorkflowId(workflow_id.clone())),
-            .External { r#namespace: ns, workflow_id, run_id } => .Some(.WorkflowExecution(
-                coresdk.common.NamespacedWorkflowExecution {
-                    r#namespace: ns.clone(),
-                    workflow_id: workflow_id.clone(),
-                    run_id: match run_id {
-                        .Some(r) => r.clone(),
-                        .None => "",
-                    },
-                },
-            )),
-        }
-    record_command(
-        mut ctx,
-        coresdk.workflow_commands.WorkflowCommand {
-            event_group_markers: direct_markers,
-            variant: .Some(.SignalExternalWorkflowExecution(coresdk.workflow_commands.SignalExternalWorkflowExecution {
-                seq: seq,
-                target: cmd_target,
-                signal_name: signal_name,
-                args: input,
-            })),
-        },
-    )
-    // Divergence (dated, docs/CLONE-MAP.md): an ALREADY-CANCELLED token at signal time reads as
-    // an immediate cancel — the `CancelSignalWorkflow` command rides this execution's completion.
-    if token_cancelled {
-        ctx.cancelled_signals.push(seq)
-        record_command(mut ctx, cancel_signal_command(seq))
-    }
-    ctx.issued_ops.push(.SignalExternal { seq: seq })
-    .Err(.Pending)
-}
-
-/// A `CancelSignalWorkflow` command (their `CancellableID::SignalExternalWorkflow(seq)` cancel
-/// path). M6 Lane 8 stage 6.
-priv fn cancel_signal_command(seq: u32) -> coresdk.workflow_commands.WorkflowCommand {
-    coresdk.workflow_commands.WorkflowCommand {
-        variant: .Some(.CancelSignalWorkflow(coresdk.workflow_commands.CancelSignalWorkflow { seq: seq })),
-    }
-}
-
-/// Cancel an in-flight signal (their `base_ctx.cancel(CancellableID::SignalExternalWorkflow(seq))`
-/// → the `CancelSignalWorkflow` command — Core-only: it applies while the signal command has not
-/// been sent). Idempotent like their `cancelled_operations` insert: the second call is a no-op.
-/// M6 Lane 8 stage 3.
-pub fn WorkflowContext.cancel_signal_workflow(mut ctx: WorkflowContext, seq: u32) -> () {
-    if contains_cancelled_signal(ctx, seq) {
-        return
-    }
-    ctx.cancelled_signals.push(seq)
-    record_command(mut ctx, cancel_signal_command(seq))
-}
-
-/// Request cancellation of an external workflow (their `WorkflowContext::cancel_external_workflow`
-/// — the `ExternalWorkflowHandle::cancel` leg). The target is the handle's namespaced execution
-/// with `run_id.unwrap_or_default()`; the reason follows `temporalio.workflow.CancelExternalWorkflowOptions`.
-///
-/// Their future resolves to `CancelExternalWorkflowResult`; the port yields `Pending` until the
-/// core's cancel-external machine delivers the `ResolveRequestCancelExternalWorkflow` job.
-pub fn WorkflowContext.cancel_external(
-    mut ctx: WorkflowContext,
-    handle: ExternalWorkflowHandle,
-    move opts: temporalio.workflow.CancelExternalWorkflowOptions,
-) -> std.Result<(), temporalio.workflow.SignalExternalError> {
-    let seq: u32 = ctx.next_cancel_external_seq
-    ctx.next_cancel_external_seq = ctx.next_cancel_external_seq + 1u32
-    let direct_markers: std.Vec<temporal.api.sdk.v1.EventGroupMarker> =
-        temporalio.workflow.EventGroup.to_markers(opts.event_groups)
-    let found: std.Option<temporalio.workflow.ResolvedCancelExternal> = take_cancel_external_resolution(mut ctx, seq)
-    if found is .Some(res) {
-        return match res.failure {
-            .Some(failure) => .Err(.Failed { message: failure.message.clone() }),
-            .None => .Ok(()),
-        }
-    }
-    // Their cached future: an ISSUED cancel request is never re-recorded.
-    if contains_issued_op(ctx.issued_ops, .CancelExternal { seq: seq }) {
-        return .Err(.Pending)
-    }
-    let reason: str = match opts.reason {
-        .Some(r) => r,
-        .None => "",
-    }
-    record_command(
-        mut ctx,
-        coresdk.workflow_commands.WorkflowCommand {
-            event_group_markers: direct_markers,
-            variant: .Some(.RequestCancelExternalWorkflowExecution(
-                coresdk.workflow_commands.RequestCancelExternalWorkflowExecution {
-                    seq: seq,
-                    workflow_execution: .Some(coresdk.common.NamespacedWorkflowExecution {
-                        r#namespace: handle.r#namespace.clone(),
-                        workflow_id: handle.workflow_id.clone(),
-                        run_id: match handle.run_id {
-                            .Some(r) => r.clone(),
-                            .None => "",
-                        },
-                    }),
-                    reason: reason,
-                },
-            )),
-        },
-    )
-    ctx.issued_ops.push(.CancelExternal { seq: seq })
-    .Err(.Pending)
-}
-
-/// A handle to an external workflow (their `ExternalWorkflowHandle`), built by
-/// `WorkflowContext.external_workflow`. M6 Lane 8 stage 3.
-pub fn WorkflowContext.external_workflow(
-    ctx: WorkflowContext,
-    move workflow_id: str,
-    move run_id: std.Option<str>,
-) -> ExternalWorkflowHandle {
-    ExternalWorkflowHandle {
-        workflow_id: workflow_id,
-        run_id: run_id,
-        r#namespace: ctx.r#namespace.clone(),
-    }
-}
-
-/// Their `ExternalWorkflowHandle::signal` — signal the handle's workflow (delegates to
-/// `signal_workflow` with the handle's namespaced execution as the target). M6 Lane 8 stage 3.
-pub fn ExternalWorkflowHandle.signal(
-    mut ctx: WorkflowContext,
-    handle: ExternalWorkflowHandle,
-    move signal_name: str,
-    move input: std.Vec<temporal.api.common.v1.Payload>,
-    move opts: temporalio.workflow.SignalWorkflowOptions,
-) -> std.Result<(), temporalio.workflow.SignalExternalError> {
-    let target = temporalio.workflow.SignalWorkflowTarget.External {
-        r#namespace: handle.r#namespace.clone(),
-        workflow_id: handle.workflow_id.clone(),
-        run_id: match handle.run_id {
-            .Some(r) => .Some(r.clone()),
-            .None => .None,
-        },
-    }
-    ctx.signal_workflow(target, move signal_name, move input, move opts)
-}
-
-/// Their `ExternalWorkflowHandle::cancel` — request cancellation of the handle's workflow
-/// (delegates to `cancel_external`). M6 Lane 8 stage 3.
-pub fn ExternalWorkflowHandle.cancel(
-    mut ctx: WorkflowContext,
-    handle: ExternalWorkflowHandle,
-    move opts: temporalio.workflow.CancelExternalWorkflowOptions,
-) -> std.Result<(), temporalio.workflow.SignalExternalError> {
-    ctx.cancel_external(handle, move opts)
-}
-
-/// Continue the workflow as a new execution (their `WorkflowContext::continue_as_new` — the
-/// `WorkflowTermination::continue_as_new` leg: "this always returns an `Err` which should be
-/// propagated"). The port returns the `temporalio.workflow.WorkflowYield` directly; the runner emits the
-/// `ContinueAsNewWorkflowExecution` command — a terminal command — and finishes the run.
-///
-/// Stage 6 — their `continue_as_new`'s event-group merge: the command carries
-/// `merge_event_group_markers(scope, direct)` (their `ContinueAsNewRequest.event_group_markers`)
-/// — the markers ride the yield to the drive, which puts them on the command.
-///
-/// Divergences: their `Into<wasm::Error>` serialization failure has no analogue (the one-JSON
-/// convention). The core's `augment_continue_as_new_with_current_values` fills the memo + retry
-/// policy from the started info at the machine.
-pub fn WorkflowContext.continue_as_new(
-    mut ctx: WorkflowContext,
-    move input: std.Vec<temporal.api.common.v1.Payload>,
-    move opts: temporalio.workflow.ContinueAsNewOptions,
-) -> temporalio.workflow.WorkflowYield {
-    let extra_markers: std.Vec<temporal.api.sdk.v1.EventGroupMarker> =
-        temporalio.workflow.EventGroup.to_markers(opts.event_groups.clone())
-    let attributes = temporalio.workflow.ContinueAsNewOptions.into_request(move opts, ctx.workflow_type.clone(), move input)
-    let active: temporalio.workflow.ActiveEventGroups = ctx.event_groups.clone()
-    let markers: std.Vec<temporal.api.sdk.v1.EventGroupMarker> =
-        temporalio.workflow.merge_event_group_markers(active, extra_markers)
-    .ContinueAsNew { attributes: attributes, event_group_markers: markers }
-}
-
-/// A `ContinueAsNewWorkflowExecution` lang command (their
-/// `workflow_command::Variant::ContinueAsNewWorkflowExecution`). M6 Lane 8 stage 3; the
-/// event-group markers landed in stage 6.
-fn continue_as_new_command(
-    move attributes: coresdk.workflow_commands.ContinueAsNewWorkflowExecution,
-    move event_group_markers: std.Vec<temporal.api.sdk.v1.EventGroupMarker>,
-) -> coresdk.workflow_commands.WorkflowCommand {
-    coresdk.workflow_commands.WorkflowCommand {
-        event_group_markers: event_group_markers,
-        variant: .Some(.ContinueAsNewWorkflowExecution(attributes)),
-    }
-}
-
-/// The current time according to the workflow (their `WorkflowContext::workflow_time`) — the
-/// activation's `timestamp`, which the workflow task started events set. NOT wall-clock time: it
-/// is the deterministic workflow clock, and it is `.None` before the first WFT start.
-pub fn WorkflowContext.workflow_time(ctx: WorkflowContext) -> std.Option<std.time.Timestamp> {
-    match ctx.timestamp {
-        .Some(ts) => temporalio.common.proto_ts_to_system_time(ts),
-        .None => .None,
-    }
-}
-
-/// The next value from the workflow's deterministic random stream (their
-/// `WorkflowContext::random`). Their `random<T>` is generic over a sealed `WorkflowRandomValue`
-/// trait (u8..u128, f32, f64); this slice reduces it to `u64` draws from `std.rand` — the stream
-/// algorithm differs (theirs is PCG), but the seed is the run's `randomness_seed`, so replays
-/// draw the same values.
-pub fn WorkflowContext.random(mut ctx: WorkflowContext) -> u64 {
-    ctx.random.next()
-}
-
-/// Whether this run has seen the named signal's delivery (their
-/// `ctx.wait_condition(|s| s.received)`'s predicate — the `received = true` the `#[signal]` handler
-/// set). The delivery is recorded by the runner after the signal's handler returns `.Ok`. M6 Lane 8
-/// stage 2a.
-pub fn WorkflowContext.has_delivered_signal(ctx: WorkflowContext, name: str) -> bool {
-    let i: u64 = 0
-    while i < ctx.signals.len() {
-        if ctx.signals[i].name == name {
-            return true
-        }
-        i += 1
-    }
-    false
-}
-
-/// The input of this run's FIRST delivery of the named signal (their `#[signal]` handler's decoded
-/// input the workflow struct would carry). `.None` when the signal has not been delivered.
-/// M6 Lane 8 stage 2a.
-pub fn WorkflowContext.delivered_signal(ctx: WorkflowContext, name: str) -> std.Option<temporal.api.common.v1.Payload> {
-    let i: u64 = 0
-    while i < ctx.signals.len() {
-        if ctx.signals[i].name == name {
-            let input = ctx.signals[i].input.clone()
-            if input.len() > 0u64 {
-                return .Some(temporalio.common.encoded_payload(input[0].encoding.clone(), input[0].data.clone()))
-            }
-            return .None
-        }
-        i += 1
-    }
-    .None
-}
-
-/// Whether this run has seen the named update's delivery (their `wait_condition(|s| s.done)` —
-/// the `done = true` the `#[update]` handler set). The delivery is recorded by the runner after
-/// the update's handler returns `.Ok`. M6 Lane 8 stage 2c.
-pub fn WorkflowContext.has_delivered_update(ctx: WorkflowContext, name: str) -> bool {
-    let i: u64 = 0
-    while i < ctx.updates.len() {
-        if ctx.updates[i].name == name {
-            return true
-        }
-        i += 1
-    }
-    false
-}
-
-/// This run's FIRST delivery of the named update (their `#[update]` handler's effect on the
-/// workflow struct — the delivery record IS the state change). `.None` when the update has not
-/// been delivered. M6 Lane 8 stage 2c.
-pub fn WorkflowContext.delivered_update(ctx: WorkflowContext, name: str) -> std.Option<ReceivedUpdate> {
-    let i: u64 = 0
-    while i < ctx.updates.len() {
-        if ctx.updates[i].name == name {
-            return .Some(ctx.updates[i].clone())
-        }
-        i += 1
-    }
-    .None
-}
-
-/// Check (or record) that this workflow history was created with the provided patch (their
-/// `WorkflowContext::patched` → `patch_impl(patch_id, false, Vec::new())`).
-///
-/// Their memo (`changes`) short-circuits the second call — no callback consult, no duplicate
-/// marker; replay and notified patches follow history; a NEW patch consults the worker's
-/// `patch_activation_callback` (the rolling-deployment rollout policy), defaulting to active.
-/// M6 Lane 8 stage 2e.
-pub fn WorkflowContext.patched(mut ctx: WorkflowContext, patch_id: str) -> bool {
-    patch_impl(mut ctx, patch_id, false, [])
-}
-
-/// Record that this workflow history was created with the provided patch, and it is being phased
-/// out (their `deprecate_patch`) — a deprecation always activates (their `deprecated ||` leg).
-/// M6 Lane 8 stage 2e.
-pub fn WorkflowContext.deprecate_patch(mut ctx: WorkflowContext, patch_id: str) -> bool {
-    patch_impl(mut ctx, patch_id, true, [])
-}
-
-/// Their `patched_with_options(patch_id, temporalio.workflow.PatchedOptions)` — the patch marker with the
-/// experimental `event_groups` as the command's DIRECT markers (their
-/// `patched_with_options` → `patch_impl(id, false, to_markers(opts.event_groups))`). The
-/// `record_command` merge puts the enclosing scope's groups on top. M6 Lane 8 stage 6.
-pub fn WorkflowContext.patched_with_options(mut ctx: WorkflowContext, patch_id: str, move opts: temporalio.workflow.PatchedOptions) -> bool {
-    let markers: std.Vec<temporal.api.sdk.v1.EventGroupMarker> =
-        temporalio.workflow.EventGroup.to_markers(opts.event_groups)
-    patch_impl(mut ctx, patch_id, false, markers)
-}
-
-/// Their `deprecate_patch_with_options`. M6 Lane 8 stage 6.
-pub fn WorkflowContext.deprecate_patch_with_options(
-    mut ctx: WorkflowContext,
-    patch_id: str,
-    move opts: temporalio.workflow.DeprecatePatchOptions,
-) -> bool {
-    let markers: std.Vec<temporal.api.sdk.v1.EventGroupMarker> =
-        temporalio.workflow.EventGroup.to_markers(opts.event_groups)
-    patch_impl(mut ctx, patch_id, true, markers)
-}
-
-/// Their `patch_impl` — the patch decision + the `SetPatchMarker` command + the memo. The direct
-/// markers (their `command.event_group_markers = direct_markers`) ride the command; the
-/// `record_command` merge puts the enclosing scope's groups on top (their
-/// `push_command_with_metadata`).
-fn patch_impl(mut ctx: WorkflowContext, patch_id: str, deprecated: bool, move direct: std.Vec<temporal.api.sdk.v1.EventGroupMarker>) -> bool {
-    // Their memo: `changes.get(patch_id)` — the second call returns without consulting the
-    // callback or recording a second marker.
-    let i: u64 = 0
-    while i < ctx.patch_changes.len() {
-        if ctx.patch_changes[i].patch_id == patch_id {
-            return ctx.patch_changes[i].present
-        }
-        i += 1
-    }
-    let replaying: bool = ctx.is_replaying
-    let notified: bool = contains_str(ctx.notified_patches, patch_id)
-    // Replay and deprecation must follow history; only a fresh patch consults rollout policy.
-    let present: bool = if deprecated || replaying || notified {
-        !replaying || notified
-    } else {
-        match ctx.patch_activation_callback {
-            .Some(cb) => {
-                let _ = std.sync.Atomic.fetch_add(ctx.patch_callback_calls, 1u64, std.sync.Ordering.Relaxed)
-                cb(PatchActivationInput {
-                    workflow_id: ctx.workflow_id.clone(),
-                    run_id: ctx.run_id.clone(),
-                    patch_id: patch_id.clone(),
-                })
-            },
-            .None => true,
-        }
-    }
-    if present {
-        record_command(
-            mut ctx,
-            coresdk.workflow_commands.WorkflowCommand {
-                event_group_markers: direct,
-                variant: .Some(.SetPatchMarker(coresdk.workflow_commands.SetPatchMarker {
-                    patch_id: patch_id.clone(),
-                    deprecated: deprecated,
-                })),
-            },
-        )
-    }
-    ctx.patch_changes.push(PatchChange { patch_id: patch_id.clone(), present: present })
-    present
-}
-
-// ---------------------------------------------------------------------------------------------
-// M6 Lane 8 stage 6 — the upsert family + force_task_fail + the local-activity leg. Their
-// typed `SearchAttributeKey` / `MemoValue` need the common package's typed keys (unported), so
-// the upserts take PROTO-level entries — the stage-6 legs assert the command + its markers.
-// ---------------------------------------------------------------------------------------------
-
-/// Add, update, or remove memo values (their `upsert_memo_with_options` — the
-/// `ModifyWorkflowProperties` command). Divergence (dated, docs/CLONE-MAP.md): their typed
-/// `MemoValue` + the local `shared.memo` view update have no analogue here (the common package's
-/// typed keys are unported); the port records the command only — the server owns the memo state.
-/// The experimental `event_groups` ride as the command's DIRECT markers. M6 Lane 8 stage 6.
-pub fn WorkflowContext.upsert_memo_with_options(
-    mut ctx: WorkflowContext,
-    move updates: std.Vec<temporalio.workflow.MemoEntryUpdate>,
-    move opts: temporalio.workflow.UpsertMemoOptions,
-) -> () {
-    let markers: std.Vec<temporal.api.sdk.v1.EventGroupMarker> =
-        temporalio.workflow.EventGroup.to_markers(opts.event_groups)
-    let removal: temporal.api.common.v1.Payload = temporalio.common.binary_null_payload()
-    let fields: std.Vec<temporal.api.common.v1.Memo_FieldsEntry> = []
-    let ui: u64 = 0
-    while ui < updates.len() {
-        let update = updates[ui].clone()
-        let value: temporal.api.common.v1.Payload = match update.value {
-            .Some(v) => v,
-            .None => removal.clone(),
-        }
-        fields.push(temporal.api.common.v1.Memo_FieldsEntry { key: update.key, value: .Some(value) })
-        ui += 1
-    }
-    record_command(
-        mut ctx,
-        coresdk.workflow_commands.WorkflowCommand {
-            event_group_markers: markers,
-            variant: .Some(.ModifyWorkflowProperties(coresdk.workflow_commands.ModifyWorkflowProperties {
-                upserted_memo: .Some(temporal.api.common.v1.Memo { fields: fields }),
-            })),
-        },
-    )
-}
-
-/// Add, update, or remove search attributes (their `upsert_search_attributes_with_options` — the
-/// `UpsertWorkflowSearchAttributes` command). Divergence (dated, docs/CLONE-MAP.md): their typed
-/// `SearchAttributeKey` + the local `shared.search_attributes` view update have no analogue here
-/// (the common package's typed keys are unported); the port records the command only. The
-/// experimental `event_groups` ride as the command's DIRECT markers. M6 Lane 8 stage 6.
-pub fn WorkflowContext.upsert_search_attributes_with_options(
-    mut ctx: WorkflowContext,
-    move updates: std.Vec<temporalio.workflow.SearchAttributeEntryUpdate>,
-    move opts: temporalio.workflow.UpsertSearchAttributesOptions,
-) -> () {
-    let markers: std.Vec<temporal.api.sdk.v1.EventGroupMarker> =
-        temporalio.workflow.EventGroup.to_markers(opts.event_groups)
-    let indexed: std.Vec<temporal.api.common.v1.SearchAttributes_IndexedFieldsEntry> = []
-    let ui: u64 = 0
-    while ui < updates.len() {
-        let update = updates[ui].clone()
-        indexed.push(temporal.api.common.v1.SearchAttributes_IndexedFieldsEntry {
-            key: update.key,
-            value: update.value,
-        })
-        ui += 1
-    }
-    record_command(
-        mut ctx,
-        coresdk.workflow_commands.WorkflowCommand {
-            event_group_markers: markers,
-            variant: .Some(.UpsertWorkflowSearchAttributes(
-                coresdk.workflow_commands.UpsertWorkflowSearchAttributes {
-                    search_attributes: .Some(temporal.api.common.v1.SearchAttributes {
-                        indexed_fields: indexed,
-                    }),
-                },
-            )),
-        },
-    )
-}
-
-/// Their `WorkflowContext::force_task_fail` — force a workflow-task failure (EX: in order to
-/// retry on a non-sticky queue). The runner checks the forced failure BEFORE the workflow's
-/// completion: it WINS over a ready completion (their
-/// `forced_failure_set_during_ready_poll_wins_over_completion`). M6 Lane 8 stage 6.
-pub fn WorkflowContext.force_task_fail(mut ctx: WorkflowContext, move message: str) -> () {
-    ctx.forced_failure = .Some(message)
-}
-
-/// Schedule a local activity and wait for its result (their
-/// `WorkflowContext::execute_local_activity` + the `LATimerBackoffFut` wrapper).
-///
-/// Their `LATimerBackoffFut` is the whole shape: the LA future (their
-/// `local_activity_no_timer_retry` — a `ScheduleLocalActivity` command on the SHARED activity
-/// sequence counter) wrapped in a backoff-timer loop — a `.Backoff` resolution schedules a timer
-/// carrying the LA's event groups + cancellation token; the timer FIRES → the retry LA is
-/// recorded with the backoff's attempt / original schedule time / origin; the timer CANCELS (the
-/// LA's token) → the LA resolves cancelled ("Activity cancelled" — the house fold is
-/// `.Err(.Failed { .. })`).
-///
-/// The port's replay-from-the-start shape (the `la_backoffs` chain links):
-/// * first execution — record `ScheduleLocalActivity` (direct markers from the options'
-///   `event_groups`), return `.Err(.Pending)`;
-/// * a re-execution that finds the LA ISSUED awaits it — or, once the token cancelled, records
-///   the one `RequestCancelLocalActivity`;
-/// * a `.Backoff` resolution — the timer-backoff chain (`la_backoff_chain`): the backoff timer
-///   runs through the timer method at a FIXED seq (the chain link's `timer_seq`), the fired
-///   timer records the retry LA at the link's `retry_seq` (`la_run_retry`), a retry that
-///   BACKOFFS again recurses the chain (their fut loop — the link FOLLOWS the chain, the
-///   `la_seq` stays the call site's);
-/// * a resolved LA — its value / failure / cancellation.
-pub fn WorkflowContext.execute_local_activity<In: std.Json, Out: std.Json>(
-    mut ctx: WorkflowContext,
-    activity: temporalio.workflow.ActivityRef<In, Out>,
-    move input: In,
-    move options: temporalio.workflow.LocalActivityOptions,
-) -> std.Result<Out, temporalio.workflow.WorkflowYield> {
-    let seq: u32 = ctx.next_activity_seq
-    ctx.next_activity_seq = ctx.next_activity_seq + 1u32
-    // ---- The RESOLUTION side (replay): completed/failed/cancelled value it; a BACKOFF
-    // resolution enters the timer-backoff chain (their `LATimerBackoffFut`'s poll loop).
-    let found: std.Option<temporalio.workflow.ResolvedActivity> = take_resolved(mut ctx, seq)
-    if found is .Some(resolved) {
-        let outcome: temporalio.workflow.ResolvedOutcome = resolved.outcome
-        return match outcome {
-            .Backoff { attempt: a, backoff_duration: d, original_schedule_time: o, origin: org } => {
-                let data: LABackoffData = LABackoffData {
-                    attempt: a,
-                    // `backoff_duration` COPIES on its own (an `Option` of a Copy type); the
-                    // other fields are owned copies — the match bindings are views of
-                    // `outcome` (whose lender ends with this arm) and `data` moves on.
-                    backoff_duration: d,
-                    original_schedule_time: o.clone(),
-                    origin: org.clone(),
-                }
-                // The LA's own token + groups ride the backoff timer (their fut clones both
-                // onto the `temporalio.workflow.TimerOptions`); the options stay for the retry command. `mem.take`
-                // keeps `options` WHOLE so the whole-struct move into the chain is legal.
-                let la_token: std.Option<temporalio.workflow.WorkflowCancellationToken> = std.mem.take(mut options.cancellation_token)
-                let la_groups: std.Vec<temporalio.workflow.EventGroup> = std.mem.take(mut options.event_groups)
-                la_backoff_chain(mut ctx, seq, move data, activity, move input, move options, move la_token, move la_groups)
-            },
-            _ => {
-                // The spare token + groups are dead on this path — consume the linear token.
-                temporalio.workflow.WorkflowCancellationToken.release_opt(move options.cancellation_token)
-                let rebuilt: temporalio.workflow.ResolvedActivity = temporalio.workflow.ResolvedActivity { seq: seq, outcome: outcome }
-                resolved_to_value<Out>(move rebuilt)
-            },
-        }
-    }
-    // ---- The CHAIN LINK (their LATimerBackoffFut's persisted state): a backed-off LA
-    // continues through its timer/retry chain — the resolution was consumed, the link persists
-    // (the `la_backoffs` merge-back).
-    let existing = find_la_backoff(ctx.la_backoffs, seq)
-    if existing is .Some(link) {
-        let data: LABackoffData = LABackoffData {
-            attempt: link.attempt,
-            backoff_duration: .None,
-            original_schedule_time: link.original_schedule_time.clone(),
-            origin: link.origin.clone(),
-        }
-        let la_token: std.Option<temporalio.workflow.WorkflowCancellationToken> = std.mem.take(mut options.cancellation_token)
-        let la_groups: std.Vec<temporalio.workflow.EventGroup> = std.mem.take(mut options.event_groups)
-        return la_backoff_chain(mut ctx, seq, move data, activity, move input, move options, move la_token, move la_groups)
-    }
-    // ---- The ISSUE side.
-    let direct_markers: std.Vec<temporal.api.sdk.v1.EventGroupMarker> =
-        temporalio.workflow.EventGroup.to_markers(options.event_groups)
-    // Their `opts.cancellation_token.take().unwrap_or_else(root)` — the token leaves the
-    // options before the command (the `timer` method's plain-field-read pattern consumes the
-    // linear field on every exit path; `options` is never moved whole on this side).
-    let token: std.Option<temporalio.workflow.WorkflowCancellationToken> = options.cancellation_token
-    let token_cancelled: bool = match token {
-        .Some(t) => {
-            let cancelled: bool = temporalio.workflow.WorkflowCancellationToken.is_cancelled(t)
-            temporalio.workflow.WorkflowCancellationToken.release(move t)
-            cancelled
-        },
-        .None => ctx.cancelled,
-    }
-    // Their cached future: an ISSUED local activity is never re-recorded.
-    if contains_issued_op(ctx.issued_ops, .LocalActivity { seq: seq }) {
-        if token_cancelled && !contains_cancelled_la(ctx, seq) {
-            ctx.cancelled_las.push(seq)
-            record_command(mut ctx, cancel_la_command(seq))
-        }
-        return .Err(.Pending)
-    }
-    ctx.issued_ops.push(.LocalActivity { seq: seq })
-    let la_id: str = match options.activity_id {
-        .Some(id) => id.clone(),
-        .None => std.text.show(seq),
-    }
-    // Their `get_or_insert(Duration::from_secs(100))` normalization.
-    let sched_to_close: std.Option<std.time.Duration> = match options.schedule_to_close_timeout {
-        .Some(d) => .Some(d),
-        .None => .Some(std.time.seconds(100)),
-    }
-    let sched_to_start = options.schedule_to_start_timeout
-    let start_to_close = options.start_to_close_timeout
-    let threshold = options.timer_backoff_threshold
-    let retry: std.Option<temporal.api.common.v1.RetryPolicy> = match options.retry_policy {
-        .Some(p) => .Some(temporalio.common.RetryPolicy.into_raw(move p)),
-        .None => .None,
-    }
-    let cancel_type = options.cancel_type
-    let include_args = options.include_arguments_in_marker
-    let argument: temporal.api.common.v1.Payload = temporalio.common.to_json_payload(input)
-    record_command(
-        mut ctx,
-        coresdk.workflow_commands.WorkflowCommand {
-            event_group_markers: direct_markers,
-            variant: .Some(.ScheduleLocalActivity(coresdk.workflow_commands.ScheduleLocalActivity {
-                seq: seq,
-                activity_id: la_id,
-                activity_type: activity.type_name.clone(),
-                arguments: [argument],
-                schedule_to_close_timeout: temporalio.workflow.proto_timeout(sched_to_close),
-                schedule_to_start_timeout: temporalio.workflow.proto_timeout(sched_to_start),
-                start_to_close_timeout: temporalio.workflow.proto_timeout(start_to_close),
-                retry_policy: retry,
-                local_retry_threshold: temporalio.workflow.proto_timeout(threshold),
-                cancellation_type: temporalio.workflow.cancellation_to_proto(cancel_type),
-                include_arguments_in_marker: include_args,
-                attempt: 1u32,
-                original_schedule_time: .None,
-                local_activity_origin: .None,
-            })),
-        },
-    )
-    // Their `did_cancel` leg: the token cancelled at schedule time → the LA resolves cancelled
-    // (the `RequestCancelLocalActivity` rides this execution's completion).
-    if token_cancelled {
-        ctx.cancelled_las.push(seq)
-        record_command(mut ctx, cancel_la_command(seq))
-    }
-    .Err(.Pending)
-}
-
-/// The `LATimerBackoffFut` step (their fut's `poll` loop): the chain link + the backoff timer +
-/// the retry LA.
-///
-/// Their fut holds `la_opts` + the resolved `cancellation_token` + the `next_attempt` /
-/// `next_sched_time` / `next_origin` backoff data; the chain link (`la_backoffs`) is the port's
-/// persisted equivalent. The backoff timer runs through the `timer` method at the link's FIXED
-/// `timer_seq` — its issue / await / cancel legs ARE the fut's timer. The timer's cancellation
-/// counter needs no save/restore: the sequence counters restart at 1 every execution (the
-/// replay determinism), so re-running the timer method at the link's seq leaves the counter
-/// exactly where the issuing execution left it.
-///
-/// `la_token` / `la_groups` are the LA's OWN cancellation token + event groups (extracted by
-/// the caller from the options) — their fut clones them onto every timer level; the `spare`
-/// token handle carries them into the RETRY recursion. M6 Lane 8 stage 6.
-priv fn la_backoff_chain<In2: std.Json, Out: std.Json>(
-    mut ctx: WorkflowContext,
-    la_seq: u32,
-    move data: LABackoffData,
-    activity: temporalio.workflow.ActivityRef<In2, Out>,
-    move input: In2,
-    move options: temporalio.workflow.LocalActivityOptions,
-    move la_token: std.Option<temporalio.workflow.WorkflowCancellationToken>,
-    move la_groups: std.Vec<temporalio.workflow.EventGroup>,
-) -> std.Result<Out, temporalio.workflow.WorkflowYield> {
-    // The chain link: create on the FIRST reach (the Backoff resolution), reuse after. The
-    // backoff timer's seq is the run's next timer seq; the retry LA's seq is the next activity
-    // seq — both reserved HERE (deterministic: the wf re-executes identically, and their
-    // `local_activity_no_timer_retry` draws a FRESH seq from the shared counter when it
-    // records).
-    let existing = find_la_backoff(ctx.la_backoffs, la_seq)
-    let link = match existing {
-        .Some(l) => l,
-        .None => LABackoffLink {
-            la_seq: la_seq,
-            timer_seq: ctx.next_timer_seq,
-            retry_seq: ctx.next_activity_seq,
-            attempt: data.attempt,
-            original_schedule_time: data.original_schedule_time.clone(),
-            origin: data.origin.clone(),
-            retry_issued: false,
-        },
-    }
-    // The backoff timer at the link's fixed seq (their `base_ctx.timer(temporalio.workflow.TimerOptions { ...,
-    // event_groups: self.la_opts.event_groups.clone(), cancellation_token:
-    // Some(self.cancellation_token.clone()) })`).
-    ctx.next_timer_seq = link.timer_seq
-    // Two handles over the LA's cancellation cell: the timer's + the SPARE the retry recursion
-    // carries (their `self.cancellation_token.clone()` on every poll). The groups spare mirrors
-    // it (their `la_opts` clone keeps the groups for every retry level). The `handles` struct
-    // lets each field move separately — `handles` itself is never moved whole.
-    let handles: temporalio.workflow.TokenHandles = temporalio.workflow.WorkflowCancellationToken.clone_token_handles(move la_token)
-    let groups_for_retry: std.Vec<temporalio.workflow.EventGroup> = la_groups.clone()
-    let backoff_opts = temporalio.workflow.TimerOptions {
-        duration: match data.backoff_duration {
-            .Some(d) => d,
-            .None => std.time.seconds(0),
-        },
-        cancellation_token: handles.timer,
-        event_groups: move la_groups,
-    }
-    let timer_result = WorkflowContext.timer(mut ctx, move backoff_opts)
-    match move timer_result {
-        // The timer method only ever yields `.Pending` here (issued or awaiting — or a
-        // hypothetical failure); the link persists for the next execution either way. The
-        // `handles` spare + the options are dead on the Pending/Cancelled paths (their fut
-        // would hold them — the next execution re-derives from the wf body) — consume them.
-        .Err(_) => {
-            put_la_backoff(mut ctx.la_backoffs, link)
-            temporalio.workflow.WorkflowCancellationToken.release_opt(move handles.spare)
-            temporalio.workflow.WorkflowCancellationToken.release_opt(move options.cancellation_token)
-            .Err(.Pending)
-        },
-        .Ok(.Cancelled) => {
-            // Their `temporalio.workflow.TimerResult::Cancelled` arm: the LA resolves cancelled (the house fold
-            // of their "Activity cancelled" Cancellation).
-            put_la_backoff(mut ctx.la_backoffs, link)
-            temporalio.workflow.WorkflowCancellationToken.release_opt(move handles.spare)
-            temporalio.workflow.WorkflowCancellationToken.release_opt(move options.cancellation_token)
-            .Err(.Failed { message: "Activity cancelled" })
-        },
-        .Ok(.Fired) => {
-            // Their `temporalio.workflow.TimerResult::Fired` arm: the retry LA — the timer fired, record the
-            // retry command (idempotent via the issued guard) and await its resolution.
-            let retry_seq: u32 = link.retry_seq
-            let link_la_seq: u32 = link.la_seq
-            let attempt: u32 = link.attempt
-            let orig: std.Option<google.protobuf.Timestamp> = link.original_schedule_time.clone()
-            let org: std.Option<coresdk.common.LocalActivityOrigin> = link.origin.clone()
-            put_la_backoff(mut ctx.la_backoffs, LABackoffLink {
-                la_seq: link_la_seq,
-                timer_seq: link.timer_seq,
-                retry_seq: retry_seq,
-                attempt: attempt,
-                original_schedule_time: link.original_schedule_time.clone(),
-                origin: link.origin.clone(),
-                retry_issued: true,
-            })
-            la_run_retry<In2, Out>(
-                mut ctx,
-                retry_seq,
-                link_la_seq,
-                attempt,
-                move orig,
-                move org,
-                activity,
-                move input,
-                move options,
-                move handles.spare,
-                move groups_for_retry,
-            )
-        },
-    }
-}
-
-/// The retry LA of a fired backoff timer (their `temporalio.workflow.TimerResult::Fired` arm —
-/// `local_activity_no_timer_retry` with the backoff's attempt / original schedule time /
-/// origin on the options). Records the `ScheduleLocalActivity` retry command at the link's
-/// reserved seq, then awaits its resolution.
-///
-/// A retry that BACKOFFS again RECURSES the chain (their fut loop): the link FOLLOWS the
-/// chain (the `la_seq` stays the call site's; the next level's timer/retry seqs are the
-/// current level's + 1 — their shared counter consumed the current level's). The retry
-/// resolution paths advance the activity counter past the retry's seq so the workflow code
-/// AFTER the call site draws fresh seqs (their shared counter's consumption — the port's
-/// counters restart every execution, so the advancement is replayed here).
-priv fn la_run_retry<In2: std.Json, Out: std.Json>(
-    mut ctx: WorkflowContext,
-    retry_seq: u32,
-    la_seq: u32,
-    attempt: u32,
-    move original_schedule_time: std.Option<google.protobuf.Timestamp>,
-    move origin: std.Option<coresdk.common.LocalActivityOrigin>,
-    activity: temporalio.workflow.ActivityRef<In2, Out>,
-    move input: In2,
-    move options: temporalio.workflow.LocalActivityOptions,
-    move spare_token: std.Option<temporalio.workflow.WorkflowCancellationToken>,
-    move la_groups: std.Vec<temporalio.workflow.EventGroup>,
-) -> std.Result<Out, temporalio.workflow.WorkflowYield> {
-    // ---- The retry's RESOLUTION: value it; a retry BACKOFF recurses the chain.
-    let retry_found: std.Option<temporalio.workflow.ResolvedActivity> = take_resolved(mut ctx, retry_seq)
-    if retry_found is .Some(resolved) {
-        let outcome: temporalio.workflow.ResolvedOutcome = resolved.outcome
-        return match outcome {
-            .Backoff { attempt: a, backoff_duration: d, original_schedule_time: o, origin: org } => {
-                // The chain continues: replace the link (the SAME `la_seq` slot) with the
-                // next level's timer/retry seqs, then run the chain (its find picks up the
-                // new link). The timer seq is the run's next timer seq — the timer method
-                // consumed the current level's just before this call.
-                put_la_backoff(mut ctx.la_backoffs, LABackoffLink {
-                    la_seq: la_seq,
-                    timer_seq: ctx.next_timer_seq,
-                    retry_seq: retry_seq + 1u32,
-                    attempt: a,
-                    // The link PERSISTS in the run state — its fields are owned copies (the
-                    // match bindings are views of `outcome`, whose lender ends with this arm).
-                    original_schedule_time: o.clone(),
-                    origin: org.clone(),
-                    retry_issued: false,
-                })
-                let data: LABackoffData = LABackoffData {
-                    attempt: a,
-                    // `backoff_duration` COPIES on its own (an `Option` of a Copy type); the
-                    // other fields are owned copies — `data` moves into the chain, and the
-                    // match bindings are views of `outcome` (whose lender ends with this arm).
-                    backoff_duration: d,
-                    original_schedule_time: o.clone(),
-                    origin: org.clone(),
-                }
-                la_backoff_chain(mut ctx, la_seq, move data, activity, move input, move options, move spare_token, move la_groups)
-            },
-            _ => {
-                // The retry resolved — the counter advances past its seq (their shared
-                // counter's consumption; the replay determinism replays it here).
-                if retry_seq + 1u32 > ctx.next_activity_seq {
-                    ctx.next_activity_seq = retry_seq + 1u32
-                }
-                // The spare token + the options are dead on this path — consume them (linear).
-                temporalio.workflow.WorkflowCancellationToken.release_opt(move spare_token)
-                temporalio.workflow.WorkflowCancellationToken.release_opt(move options.cancellation_token)
-                let rebuilt: temporalio.workflow.ResolvedActivity = temporalio.workflow.ResolvedActivity { seq: retry_seq, outcome: outcome }
-                resolved_to_value<Out>(move rebuilt)
-            },
-        }
-    }
-    // ---- The retry's ISSUE side — at the link's reserved seq. The options' token field is
-    // dead (the token rides `spare_token`) — consume it (linear) before the field reads.
-    temporalio.workflow.WorkflowCancellationToken.release_opt(move options.cancellation_token)
-    let la_cancelled: bool = match move spare_token {
-        .Some(t) => {
-            let cancelled: bool = temporalio.workflow.WorkflowCancellationToken.is_cancelled(t)
-            temporalio.workflow.WorkflowCancellationToken.release(move t)
-            cancelled
-        },
-        .None => ctx.cancelled,
-    }
-    // Their cached future: an ISSUED retry is never re-recorded.
-    if contains_issued_op(ctx.issued_ops, .LocalActivity { seq: retry_seq }) {
-        if la_cancelled && !contains_cancelled_la(ctx, retry_seq) {
-            ctx.cancelled_las.push(retry_seq)
-            record_command(mut ctx, cancel_la_command(retry_seq))
-        }
-        return .Err(.Pending)
-    }
-    ctx.issued_ops.push(.LocalActivity { seq: retry_seq })
-    // The retry command (their `local_activity_no_timer_retry` — the SAME options + the
-    // backoff's attempt / original schedule time / origin).
-    let direct_markers: std.Vec<temporal.api.sdk.v1.EventGroupMarker> =
-        temporalio.workflow.EventGroup.to_markers(la_groups)
-    let la_id: str = match options.activity_id {
-        .Some(id) => id.clone(),
-        .None => std.text.show(retry_seq),
-    }
-    let sched_to_close: std.Option<std.time.Duration> = match options.schedule_to_close_timeout {
-        .Some(d) => .Some(d),
-        .None => .Some(std.time.seconds(100)),
-    }
-    let sched_to_start = options.schedule_to_start_timeout
-    let start_to_close = options.start_to_close_timeout
-    let threshold = options.timer_backoff_threshold
-    let retry: std.Option<temporal.api.common.v1.RetryPolicy> = match options.retry_policy {
-        .Some(p) => .Some(temporalio.common.RetryPolicy.into_raw(move p)),
-        .None => .None,
-    }
-    let cancel_type = options.cancel_type
-    let include_args = options.include_arguments_in_marker
-    let argument: temporal.api.common.v1.Payload = temporalio.common.to_json_payload(input)
-    record_command(
-        mut ctx,
-        coresdk.workflow_commands.WorkflowCommand {
-            event_group_markers: direct_markers,
-            variant: .Some(.ScheduleLocalActivity(coresdk.workflow_commands.ScheduleLocalActivity {
-                seq: retry_seq,
-                activity_id: la_id,
-                activity_type: activity.type_name.clone(),
-                arguments: [argument],
-                schedule_to_close_timeout: temporalio.workflow.proto_timeout(sched_to_close),
-                schedule_to_start_timeout: temporalio.workflow.proto_timeout(sched_to_start),
-                start_to_close_timeout: temporalio.workflow.proto_timeout(start_to_close),
-                retry_policy: retry,
-                local_retry_threshold: temporalio.workflow.proto_timeout(threshold),
-                cancellation_type: temporalio.workflow.cancellation_to_proto(cancel_type),
-                include_arguments_in_marker: include_args,
-                attempt: attempt,
-                original_schedule_time: original_schedule_time,
-                local_activity_origin: origin,
-            })),
-        },
-    )
-    // Their `did_cancel` leg: the token cancelled at retry time → the retry resolves
-    // cancelled (the `RequestCancelLocalActivity` rides this execution's completion).
-    if la_cancelled {
-        ctx.cancelled_las.push(retry_seq)
-        record_command(mut ctx, cancel_la_command(retry_seq))
-    }
-    if retry_seq + 1u32 > ctx.next_activity_seq {
-        ctx.next_activity_seq = retry_seq + 1u32
-    }
-    .Err(.Pending)
-}
-
-/// A `RequestCancelLocalActivity` command (their `CancellableID::LocalActivity(seq)` cancel
-/// path). M6 Lane 8 stage 6.
-priv fn cancel_la_command(seq: u32) -> coresdk.workflow_commands.WorkflowCommand {
-    coresdk.workflow_commands.WorkflowCommand {
-        variant: .Some(.RequestCancelLocalActivity(coresdk.workflow_commands.RequestCancelLocalActivity { seq: seq })),
-    }
-}
-
-/// Whether this execution already requested the LA's cancellation (their idempotent
-/// `cancelled_operations` insert). M6 Lane 8 stage 6.
-priv fn contains_cancelled_la(ctx: WorkflowContext, seq: u32) -> bool {
-    let i: u64 = 0
-    while i < ctx.cancelled_las.len() {
-        if ctx.cancelled_las[i] == seq {
-            return true
-        }
-        i += 1
-    }
-    false
-}
-
-/// The backoff data a `.Backoff` resolution carries (their `DoBackoff`). M6 Lane 8 stage 6.
-pub struct LABackoffData {
-    /// The retry attempt (their `DoBackoff.attempt` — the machine already incremented).
-    pub attempt: u32,
-    /// The backoff duration (their `DoBackoff.backoff_duration`).
-    pub backoff_duration: std.Option<std.time.Duration>,
-    /// Their `DoBackoff.original_schedule_time`.
-    pub original_schedule_time: std.Option<google.protobuf.Timestamp> = .None,
-    /// Their `DoBackoff.local_activity_origin`.
-    pub origin: std.Option<coresdk.common.LocalActivityOrigin> = .None,
-}
-
-/// Whether `needle` is in `haystack` (their `HashSet::contains` on the notified-patches set).
-fn contains_str(haystack: std.Vec<str>, needle: str) -> bool {
-    let i: u64 = 0
-    while i < haystack.len() {
-        if haystack[i] == needle {
-            return true
-        }
-        i += 1
-    }
-    false
-}
-
-/// Whether this run has already seen the timer's `FireTimer` job (their unblocker lookup — the
-/// timer counterpart of `take_resolved`).
-fn contains_fired_timer(ctx: WorkflowContext, seq: u32) -> bool {
-    let i: u64 = 0
-    while i < ctx.fired_timers.len() {
-        if ctx.fired_timers[i] == seq {
-            return true
-        }
-        i += 1
-    }
-    false
-}
-
-/// Whether this run has locally cancelled the timer (their `locally_cancelled_timers` — the
-/// cancel resolved it and a late `FireTimer` must not re-resolve it). M6 Lane 8 stage 2d.
-fn contains_cancelled_timer(ctx: WorkflowContext, seq: u32) -> bool {
-    let i: u64 = 0
-    while i < ctx.cancelled_timers.len() {
-        if ctx.cancelled_timers[i] == seq {
-            return true
-        }
-        i += 1
-    }
-    false
-}
-
 /// One registered signal handler (their `#[signal]` handler — the `WorkflowDefinitionDescriptor`'s
 /// `signals` list entry paired with its handler). Their descriptor carries `Vec<String>` of handler
 /// NAMES and the `#[workflow]` macro generates the name-based dispatch; Blood has no proc macros,
@@ -1839,7 +139,7 @@ pub struct SignalHandler {
     /// the wrapper maps the handler's `.Ok(())` to `.Ok(binary/null)` and the runner records the
     /// delivery after the `.Ok`, failing the workflow TASK on `.Err` (their `Signal(Err)` →
     /// `fail_wft`). M6 Lane 8 stage 6.
-    pub run: fn(move WorkflowContext, move std.Vec<temporal.api.common.v1.Payload>) -> WorkflowFinish,
+    pub run: fn(move temporalio.workflow.WorkflowContext, move std.Vec<temporal.api.common.v1.Payload>) -> WorkflowFinish,
 }
 
 /// One registered query handler (their `#[query]` handler — the `WorkflowDefinitionDescriptor`'s
@@ -1850,7 +150,7 @@ pub struct QueryHandler {
     /// Erased handler: returns the serialized query result payload. Their `#[query]` method's
     /// output goes through the payload converter; `.Err(.Failed { .. })` is the query's failure
     /// (their `QueryResponse::Err` → `QueryResult::Failed`).
-    pub run: fn(move WorkflowContext, move std.Vec<temporal.api.common.v1.Payload>) -> std.Result<temporal.api.common.v1.Payload, temporalio.workflow.WorkflowYield>,
+    pub run: fn(move temporalio.workflow.WorkflowContext, move std.Vec<temporal.api.common.v1.Payload>) -> std.Result<temporal.api.common.v1.Payload, temporalio.workflow.WorkflowYield>,
 }
 
 /// One registered update handler (their `#[update]` method + its optional
@@ -1858,7 +158,7 @@ pub struct QueryHandler {
 /// `UpdateDefinitionDescriptor { name, has_validator }` paired with both fns).
 ///
 /// Their validator is a `&self` + `&WorkflowContextView` method (read-only); the port's erased
-/// fn gets a full `WorkflowContext` and the runner DROPS its recorded commands (their
+/// fn gets a full `temporalio.workflow.WorkflowContext` and the runner DROPS its recorded commands (their
 /// `enter_read_only` — the same shape as the query handler's dropped commands). M6 Lane 8
 /// stage 2c.
 pub struct UpdateHandler {
@@ -1869,14 +169,14 @@ pub struct UpdateHandler {
     /// replay); a validator `.Err` rejects the update (their `UpdateRejected`) without starting
     /// the handler. The VALIDATOR stays the `Result<(), temporalio.workflow.WorkflowYield>` shape (read-only — its
     /// recorded commands are dropped).
-    pub validate: std.Option<fn(move WorkflowContext, move std.Vec<temporal.api.common.v1.Payload>) -> std.Result<(), temporalio.workflow.WorkflowYield>> = .None,
+    pub validate: std.Option<fn(move temporalio.workflow.WorkflowContext, move std.Vec<temporal.api.common.v1.Payload>) -> std.Result<(), temporalio.workflow.WorkflowYield>> = .None,
     /// Erased handler: returns the serialized result payload (their `#[update]` method's
     /// `Result<Out, Error>` — `Ok` completes the update, `Err` rejects it after acceptance).
     /// STAGE-6 contract change — the `WorkflowFinish` shape (their implicit-handler leg
     /// schedules activities inside handlers): the wrapper maps the handler's result to
     /// `.Ok(payload)` / `.Err(.Failed { .. })` and the handler's recorded commands ride back to
     /// the drive. M6 Lane 8 stage 6.
-    pub run: fn(move WorkflowContext, move std.Vec<temporal.api.common.v1.Payload>) -> WorkflowFinish,
+    pub run: fn(move temporalio.workflow.WorkflowContext, move std.Vec<temporal.api.common.v1.Payload>) -> WorkflowFinish,
 }
 
 /// A `DoUpdate` job buffered by `apply_jobs` awaiting its handler dispatch (their
@@ -1896,63 +196,6 @@ pub struct PendingUpdate {
     pub run_validator: bool,
 }
 
-/// One update delivered to a run (their `#[update]` handler's effect on the workflow struct —
-/// the `ConditionEvaluationWf::finish` `self.done = true` analogue). The runner records it after
-/// the handler returns `.Ok`; the re-executed workflow function observes it through
-/// `WorkflowContext.updates` (the stage-2a divergence's SET slot — the delivery record IS the
-/// state change). M6 Lane 8 stage 2c.
-pub struct ReceivedUpdate {
-    /// The update name.
-    pub name: str,
-    /// Their `DoUpdate.id`.
-    pub update_id: str,
-    /// The update's input payloads, stored for the handler decode and the workflow's read.
-    pub input: std.Vec<temporalio.workflow.StoredPayload>,
-    /// The handler's completed payload (their `UpdateRoutineCompletion::Completed` result).
-    pub result: std.Option<temporalio.workflow.StoredPayload> = .None,
-}
-
-/// A memoized patch result (their `WorkflowContextSharedData.changes` entry —
-/// `BTreeMap<String, bool>`). M6 Lane 8 stage 2e.
-pub struct PatchChange {
-    /// The patch id.
-    pub patch_id: str,
-    /// Whether the patch is present (their `changes.get(patch_id)`).
-    pub present: bool,
-}
-
-/// Input provided to a worker's patch activation callback (their `PatchActivationInput`).
-///
-/// Divergence: theirs carries `workflow_info: WorkflowContextView` (the callback's leg reads
-/// `workflow_info.random_stream("plugin").source`); the port carries the identity triple — the
-/// named-random-stream assertion has no analogue until the named random streams land.
-/// M6 Lane 8 stage 2e.
-pub struct PatchActivationInput {
-    /// The workflow id.
-    pub workflow_id: str,
-    /// The run id.
-    pub run_id: str,
-    /// The patch id passed to `patched`.
-    pub patch_id: str,
-}
-
-/// One signal delivered to a run (their `#[signal]` handler's effect on the workflow struct — the
-/// `received = true` analogue). The runner records it after the handler returns `.Ok`; the
-/// re-executed workflow function observes it through `WorkflowContext.signals` (their
-/// `ctx.wait_condition(|s| s.received)`). M6 Lane 8 stage 2a.
-pub struct ReceivedSignal {
-    /// The signal name.
-    pub name: str,
-    /// The signal's input payloads, stored for the handler decode and the workflow's read.
-    pub input: std.Vec<temporalio.workflow.StoredPayload>,
-    /// Their `SignalWorkflow.originating_event_id` — the signal's history event id. The signal
-    /// handler's context scopes with it (`with_implicit_inbound_event` — the implicit inbound
-    /// event group). `.None`-equivalent (id ≤ 0) → the handler context gets
-    /// `ActiveEventGroups::default()` (isolation — no enclosing explicit scope, no WFT failure).
-    /// M6 Lane 8 stage 6.
-    pub originating_event_id: i64 = 0i64,
-}
-
 /// One registered workflow (their `RegisteredWorkflow`, with a function pointer instead of an
 /// `Arc<dyn Fn>` factory).
 ///
@@ -1962,7 +205,7 @@ pub struct RegisteredWorkflow {
     /// Workflow type name. Must match the starter's workflow type.
     pub workflow_type: str,
     /// Erased `run`. Returns the commands recorded on the context plus the workflow result.
-    pub run: fn(move WorkflowContext, move std.Vec<temporal.api.common.v1.Payload>) -> WorkflowFinish,
+    pub run: fn(move temporalio.workflow.WorkflowContext, move std.Vec<temporal.api.common.v1.Payload>) -> WorkflowFinish,
     /// The signal handlers this workflow accepts (their `WorkflowDefinitionDescriptor.signals`).
     /// M6 Lane 8 stage 2a.
     pub signals: std.Vec<SignalHandler> = [],
@@ -1996,7 +239,7 @@ pub struct WorkflowFinish {
     /// The command sequences this execution ISSUED (the `issued_ops` guard's bookkeeping) —
     /// the runner merges them into the run state (advancing the handler seq cursor for
     /// handler-space ops). M6 Lane 8 stage 6.
-    pub issued_ops: std.Vec<IssuedOp> = [],
+    pub issued_ops: std.Vec<temporalio.workflow.IssuedOp> = [],
     /// Activity sequences this execution requested cancellation for — the same merge-back
     /// shape. M6 Lane 8 stage 6.
     pub cancelled_activities: std.Vec<u32> = [],
@@ -2005,7 +248,7 @@ pub struct WorkflowFinish {
     pub cancelled_las: std.Vec<u32> = [],
     /// The LA timer-backoff chain links — the runner merges them into the run state (replaced
     /// by `la_seq`). M6 Lane 8 stage 6.
-    pub la_backoffs: std.Vec<LABackoffLink> = [],
+    pub la_backoffs: std.Vec<temporalio.workflow.LABackoffLink> = [],
     /// Their `set_forced_wft_failure` — the forced workflow-task failure. The runner checks
     /// it BEFORE the completion: it WINS over a ready completion (their
     /// `forced_failure_set_during_ready_poll_wins_over_completion`). M6 Lane 8 stage 6.
@@ -2077,8 +320,8 @@ pub fn WorkflowDefinitions.all(d: WorkflowDefinitions) -> std.Vec<RegisteredWork
 ///
 /// Their `#[workflow]` macro generates this adapter. One argument only.
 pub fn json_workflow_call<In: std.Json, Out: std.Json>(
-    f: fn(mut WorkflowContext, In) -> std.Result<Out, temporalio.workflow.WorkflowYield>,
-    mut ctx: WorkflowContext,
+    f: fn(mut temporalio.workflow.WorkflowContext, In) -> std.Result<Out, temporalio.workflow.WorkflowYield>,
+    mut ctx: temporalio.workflow.WorkflowContext,
     payloads: std.Vec<temporal.api.common.v1.Payload>,
 ) -> std.Result<temporal.api.common.v1.Payload, temporalio.workflow.WorkflowYield> {
     if payloads.len() == 0u64 {
@@ -2102,8 +345,8 @@ pub fn json_workflow_call<In: std.Json, Out: std.Json>(
 /// there is no result to encode — the runner records the delivery. See `json_workflow_call` for the
 /// shared adapter shape. M6 Lane 8 stage 2a.
 pub fn json_signal_call<In: std.Json>(
-    f: fn(mut WorkflowContext, In) -> std.Result<(), temporalio.workflow.WorkflowYield>,
-    mut ctx: WorkflowContext,
+    f: fn(mut temporalio.workflow.WorkflowContext, In) -> std.Result<(), temporalio.workflow.WorkflowYield>,
+    mut ctx: temporalio.workflow.WorkflowContext,
     payloads: std.Vec<temporal.api.common.v1.Payload>,
 ) -> std.Result<(), temporalio.workflow.WorkflowYield> {
     if payloads.len() == 0u64 {
@@ -2122,8 +365,8 @@ pub fn json_signal_call<In: std.Json>(
 /// Call a signal handler that takes NO input (their `#[signal]` method with no argument, e.g.
 /// `CounterWf::my_signal`). The runner records the delivery. M6 Lane 8 stage 2a.
 pub fn json_signal_call0(
-    f: fn(mut WorkflowContext) -> std.Result<(), temporalio.workflow.WorkflowYield>,
-    mut ctx: WorkflowContext,
+    f: fn(mut temporalio.workflow.WorkflowContext) -> std.Result<(), temporalio.workflow.WorkflowYield>,
+    mut ctx: temporalio.workflow.WorkflowContext,
 ) -> std.Result<(), temporalio.workflow.WorkflowYield> {
     f(mut ctx)
 }
@@ -2145,8 +388,8 @@ pub fn unit_finish_value(
 /// Call a query handler that takes NO input (their `#[query]` method with no argument, e.g.
 /// `CounterWf::get_counter`), and encode its result. M6 Lane 8 stage 2b.
 pub fn json_query_call0<Out: std.Json>(
-    f: fn(mut WorkflowContext) -> std.Result<Out, temporalio.workflow.WorkflowYield>,
-    mut ctx: WorkflowContext,
+    f: fn(mut temporalio.workflow.WorkflowContext) -> std.Result<Out, temporalio.workflow.WorkflowYield>,
+    mut ctx: temporalio.workflow.WorkflowContext,
 ) -> std.Result<temporal.api.common.v1.Payload, temporalio.workflow.WorkflowYield> {
     let value: Out = match f(mut ctx) {
         .Ok(v) => v,
@@ -2160,8 +403,8 @@ pub fn json_query_call0<Out: std.Json>(
 /// recorded commands, their `enter_read_only`). See `json_signal_call` for the shared adapter
 /// shape. M6 Lane 8 stage 2c.
 pub fn json_update_validate_call<In: std.Json>(
-    f: fn(mut WorkflowContext, In) -> std.Result<(), temporalio.workflow.WorkflowYield>,
-    mut ctx: WorkflowContext,
+    f: fn(mut temporalio.workflow.WorkflowContext, In) -> std.Result<(), temporalio.workflow.WorkflowYield>,
+    mut ctx: temporalio.workflow.WorkflowContext,
     payloads: std.Vec<temporal.api.common.v1.Payload>,
 ) -> std.Result<(), temporalio.workflow.WorkflowYield> {
     if payloads.len() == 0u64 {
@@ -2180,8 +423,8 @@ pub fn json_update_validate_call<In: std.Json>(
 /// Call an update validator that takes NO input (their `#[update_validator]` method with no
 /// argument, e.g. `UpdateRejectionSdkWf::validate_do_update`). M6 Lane 8 stage 2c.
 pub fn json_update_validate_call0(
-    f: fn(mut WorkflowContext) -> std.Result<(), temporalio.workflow.WorkflowYield>,
-    mut ctx: WorkflowContext,
+    f: fn(mut temporalio.workflow.WorkflowContext) -> std.Result<(), temporalio.workflow.WorkflowYield>,
+    mut ctx: temporalio.workflow.WorkflowContext,
 ) -> std.Result<(), temporalio.workflow.WorkflowYield> {
     f(mut ctx)
 }
@@ -2189,8 +432,8 @@ pub fn json_update_validate_call0(
 /// Decode one JSON argument, call an update handler, and encode its result (their `#[update]`
 /// method's `Result<Out, Error>`). M6 Lane 8 stage 2c.
 pub fn json_update_call<In: std.Json, Out: std.Json>(
-    f: fn(mut WorkflowContext, In) -> std.Result<Out, temporalio.workflow.WorkflowYield>,
-    mut ctx: WorkflowContext,
+    f: fn(mut temporalio.workflow.WorkflowContext, In) -> std.Result<Out, temporalio.workflow.WorkflowYield>,
+    mut ctx: temporalio.workflow.WorkflowContext,
     payloads: std.Vec<temporal.api.common.v1.Payload>,
 ) -> std.Result<temporal.api.common.v1.Payload, temporalio.workflow.WorkflowYield> {
     if payloads.len() == 0u64 {
@@ -2213,25 +456,14 @@ pub fn json_update_call<In: std.Json, Out: std.Json>(
 /// Call an update handler that takes NO input (their `#[update]` method with no argument, e.g.
 /// `UpdateRejectionSdkWf::do_update`), and encode its result. M6 Lane 8 stage 2c.
 pub fn json_update_call0<Out: std.Json>(
-    f: fn(mut WorkflowContext) -> std.Result<Out, temporalio.workflow.WorkflowYield>,
-    mut ctx: WorkflowContext,
+    f: fn(mut temporalio.workflow.WorkflowContext) -> std.Result<Out, temporalio.workflow.WorkflowYield>,
+    mut ctx: temporalio.workflow.WorkflowContext,
 ) -> std.Result<temporal.api.common.v1.Payload, temporalio.workflow.WorkflowYield> {
     let value: Out = match f(mut ctx) {
         .Ok(v) => v,
         .Err(e) => return .Err(e),
     }
     .Ok(temporalio.common.to_json_payload(value))
-}
-
-/// A handle to an external workflow (their `ExternalWorkflowHandle`), built by
-/// `WorkflowContext.external_workflow`.
-pub struct ExternalWorkflowHandle {
-    /// The target workflow's id.
-    pub workflow_id: str,
-    /// The target's run id (`.None` targets the latest run).
-    pub run_id: std.Option<str>,
-    /// The worker's namespace.
-    pub r#namespace: str,
 }
 
 /// Per-run memory the replay runner keeps between activations (their cached future's inputs).
@@ -2245,22 +477,22 @@ pub struct WorkflowRunState {
     /// Activity resolutions seen so far, in arrival order.
     pub resolved: std.Vec<temporalio.workflow.ResolvedActivity> = [],
     /// Signals delivered to this run, in arrival order (their `#[signal]` handlers' effects — the
-    /// `received = true` analogue). Copied into `WorkflowContext.signals` before each execution.
+    /// `received = true` analogue). Copied into `temporalio.workflow.WorkflowContext.signals` before each execution.
     /// M6 Lane 8 stage 2a.
-    pub signals: std.Vec<ReceivedSignal> = [],
+    pub signals: std.Vec<temporalio.workflow.ReceivedSignal> = [],
     /// `SignalWorkflow` jobs buffered by `apply_jobs` awaiting their handler dispatch. The dispatch
     /// (their `start_signal_routine`) needs the registered workflow, which the drive resolves after
     /// the init job has set the workflow type — so the job is buffered here first and drained (a
     /// delivery recorded per successful handler) by `drive_activation_for`. M6 Lane 8 stage 2a.
-    pub pending_signals: std.Vec<ReceivedSignal> = [],
+    pub pending_signals: std.Vec<temporalio.workflow.ReceivedSignal> = [],
     /// `DoUpdate` jobs buffered by `apply_jobs` awaiting their handler dispatch (their
     /// `ActivationJobContext::Update` — the same resolve-after-init shape as `pending_signals`).
     /// M6 Lane 8 stage 2c.
     pub pending_updates: std.Vec<PendingUpdate> = [],
     /// Updates delivered to this run, in arrival order (their `#[update]` handlers' effects — the
-    /// `done = true` analogue). Copied into `WorkflowContext.updates` before each execution.
+    /// `done = true` analogue). Copied into `temporalio.workflow.WorkflowContext.updates` before each execution.
     /// M6 Lane 8 stage 2c.
-    pub updates: std.Vec<ReceivedUpdate> = [],
+    pub updates: std.Vec<temporalio.workflow.ReceivedUpdate> = [],
     /// The run's cancellation state (their `BaseWorkflowContext.inner.cancellation_token`) —
     /// set by the `CancelWorkflow` job (their `notify_cancel`): first reason wins, idempotent.
     /// M6 Lane 8 stage 2d.
@@ -2308,7 +540,7 @@ pub struct WorkflowRunState {
     /// The command sequences this run has ISSUED (their cached futures' registrations) —
     /// merged from `WorkflowFinish.issued_ops` after each execution; the re-execution's
     /// issued guard reads them. M6 Lane 8 stage 6.
-    pub issued_ops: std.Vec<IssuedOp> = [],
+    pub issued_ops: std.Vec<temporalio.workflow.IssuedOp> = [],
     /// Activity sequences this run has already requested cancellation for — the same
     /// merge-back shape. M6 Lane 8 stage 6.
     pub cancelled_activities: std.Vec<u32> = [],
@@ -2317,7 +549,7 @@ pub struct WorkflowRunState {
     pub cancelled_las: std.Vec<u32> = [],
     /// The LA timer-backoff chain links (their `LATimerBackoffFut`'s persisted state) —
     /// merged from `WorkflowFinish.la_backoffs` (replaced by `la_seq`). M6 Lane 8 stage 6.
-    pub la_backoffs: std.Vec<LABackoffLink> = [],
+    pub la_backoffs: std.Vec<temporalio.workflow.LABackoffLink> = [],
     /// The handler seq cursor (their shared sequence counter's position past the handler
     /// base): handler contexts seed their counters at the base + this cursor, and the
     /// merge-back advances it for handler-space ops. M6 Lane 8 stage 6.
@@ -2531,7 +763,7 @@ pub fn drive_activation_for(
             let cmds = ride
             append_commands(mut cmds, move handler_cmds)
             append_commands(mut cmds, move commands)
-            cmds.push(continue_as_new_command(move attributes, move event_group_markers))
+            cmds.push(temporalio.workflow.continue_as_new_command(move attributes, move event_group_markers))
             DriveOutcome { state: applied, commands: cmds, finished: true }
         },
         // Their `catch_unwind` leg (workflow_future.rs): the panic fails the workflow TASK — the
@@ -2595,7 +827,7 @@ fn collect_update_jobs(activation: coresdk.workflow_activation.WorkflowActivatio
     out
 }
 
-/// Build the `WorkflowContext` the runner hands the workflow function (and the signal/query
+/// Build the `temporalio.workflow.WorkflowContext` the runner hands the workflow function (and the signal/query
 /// handlers) for one execution. The deterministic fields are copied from the run state; the
 /// sequence counters restart at 1 (replay determinism). M6 Lane 8.
 fn workflow_context_from(
@@ -2604,8 +836,8 @@ fn workflow_context_from(
     replaying: bool,
     timestamp: std.Option<google.protobuf.Timestamp>,
     task_queue: str,
-) -> WorkflowContext {
-    WorkflowContext {
+) -> temporalio.workflow.WorkflowContext {
+    temporalio.workflow.WorkflowContext {
         workflow_type: applied.workflow_type.clone(),
         workflow_id: applied.workflow_id.clone(),
         run_id: run_id.clone(),
@@ -2659,7 +891,7 @@ fn handler_context_from(
     replaying: bool,
     timestamp: std.Option<google.protobuf.Timestamp>,
     task_queue: str,
-) -> WorkflowContext {
+) -> temporalio.workflow.WorkflowContext {
     let ctx = workflow_context_from(applied, run_id, replaying, timestamp, task_queue)
     let base: u32 = HANDLER_SEQ_BASE + applied.handler_seq_cursor
     ctx.next_activity_seq = base
@@ -2675,7 +907,7 @@ fn handler_context_from(
 /// Each buffered signal runs its registered handler:
 /// * an unknown signal name is DROPPED (their `decode_signal_input` → `Ok(None)` →
 ///   `ActivationJobResult::None` — an unhandled signal never reaches a handler);
-/// * a successful handler records a `ReceivedSignal` delivery (their `received = true`);
+/// * a successful handler records a `temporalio.workflow.ReceivedSignal` delivery (their `received = true`);
 /// * a handler error fails the workflow task (their `RoutineCompletion::Signal(Err)` → `fail_wft`).
 ///
 /// Returns the updated run state (the deliveries recorded, the buffer drained), the HANDLER
@@ -2694,10 +926,10 @@ fn dispatch_signals(
     let state = applied
     let failure: std.Option<str> = .None
     let handler_commands: std.Vec<coresdk.workflow_commands.WorkflowCommand> = []
-    let pending: std.Vec<ReceivedSignal> = std.mem.take(mut state.pending_signals)
+    let pending: std.Vec<temporalio.workflow.ReceivedSignal> = std.mem.take(mut state.pending_signals)
     let pi: u64 = 0
     while pi < pending.len() {
-        let signal: ReceivedSignal = pending[pi].clone()
+        let signal: temporalio.workflow.ReceivedSignal = pending[pi].clone()
         let handler: std.Option<SignalHandler> = find_signal_handler(registered, signal.name)
         if handler is .None {
             // Their `Ok(None)` — an unhandled signal is dropped.
@@ -2710,8 +942,8 @@ fn dispatch_signals(
         }
         // The handler-space context (the shared counter continues above the main's call-site
         // seqs) scoped with the IMPLICIT INBOUND EVENT group (their
-        // `with_implicit_inbound_event(originating_event_id)` — id ≤ 0 → isolation).
-        let handler_ctx = WorkflowContext.with_implicit_inbound_event(
+        // `temporalio.workflow.with_implicit_inbound_event(originating_event_id)` — id ≤ 0 → isolation).
+        let handler_ctx = temporalio.workflow.WorkflowContext.with_implicit_inbound_event(
             handler_context_from(state, run_id, replaying, timestamp, task_queue),
             signal.originating_event_id,
         )
@@ -2867,7 +1099,7 @@ fn dispatch_updates(
         // ---- The validator (their `run_validator && has_validator` leg — the validator is
         // read-only: its recorded commands are dropped).
         if job.run_validator && h.validate is .Some(_) {
-            let v: fn(move WorkflowContext, move std.Vec<temporal.api.common.v1.Payload>) -> std.Result<(), temporalio.workflow.WorkflowYield> = match h.validate {
+            let v: fn(move temporalio.workflow.WorkflowContext, move std.Vec<temporal.api.common.v1.Payload>) -> std.Result<(), temporalio.workflow.WorkflowYield> = match h.validate {
                 .Some(x) => x,
                 .None => continue,
             }
@@ -2892,9 +1124,9 @@ fn dispatch_updates(
         commands.push(update_accepted_command(pid.clone()))
         any_accepted = true
         // The handler-space context scoped with the IMPLICIT INBOUND UPDATE group (their
-        // `with_implicit_inbound_update(job.update_id)`). The VALIDATOR's context above stays
+        // `temporalio.workflow.with_implicit_inbound_update(job.update_id)`). The VALIDATOR's context above stays
         // UNSCOPED (read-only — their `enter_read_only`).
-        let hctx = WorkflowContext.with_implicit_inbound_update(
+        let hctx = temporalio.workflow.WorkflowContext.with_implicit_inbound_update(
             handler_context_from(state, run_id, replaying, timestamp, task_queue),
             job.update_id.clone(),
         )
@@ -2913,7 +1145,7 @@ fn dispatch_updates(
                 let stored: temporalio.workflow.StoredPayload = store_payload(payload)
                 commands.push(update_completed_command(pid.clone(), payload))
                 // The delivery record IS the state change (their `done = true`).
-                state.updates.push(ReceivedUpdate {
+                state.updates.push(temporalio.workflow.ReceivedUpdate {
                     name: job.name.clone(),
                     update_id: job.update_id.clone(),
                     input: job.input.clone(),
@@ -3020,92 +1252,6 @@ fn append_commands(
     }
 }
 
-/// Decode one JSON argument, call `f`, and encode the workflow result. See `json_workflow_call`.
-fn take_resolved(mut ctx: WorkflowContext, seq: u32) -> std.Option<temporalio.workflow.ResolvedActivity> {
-    let i: u64 = 0
-    while i < ctx.resolved.len() {
-        if ctx.resolved[i].seq == seq {
-            return .Some(copy_one_resolved(ctx.resolved[i]))
-        }
-        i += 1
-    }
-    .None
-}
-
-/// The recorded child START resolution for `seq`, if any (their unblocked
-/// `ChildWorkflowStartStatus`). M6 Lane 8 stage 3.
-fn take_child_start(mut ctx: WorkflowContext, seq: u32) -> std.Option<temporalio.workflow.ChildStartStatus> {
-    let i: u64 = 0
-    while i < ctx.resolved_child_starts.len() {
-        if ctx.resolved_child_starts[i].seq == seq {
-            return .Some(copy_child_start_status(ctx.resolved_child_starts[i].status))
-        }
-        i += 1
-    }
-    .None
-}
-
-/// The recorded child RESULT resolution for `seq`, if any. M6 Lane 8 stage 3.
-fn take_child_result(mut ctx: WorkflowContext, seq: u32) -> std.Option<temporalio.workflow.ChildResultOutcome> {
-    let i: u64 = 0
-    while i < ctx.resolved_child_results.len() {
-        if ctx.resolved_child_results[i].seq == seq {
-            return .Some(copy_child_result_outcome(ctx.resolved_child_results[i].result))
-        }
-        i += 1
-    }
-    .None
-}
-
-/// The recorded signal-external resolution for `seq`, if any. M6 Lane 8 stage 3.
-fn take_signal_external_resolution(mut ctx: WorkflowContext, seq: u32) -> std.Option<temporalio.workflow.ResolvedSignalExternal> {
-    let i: u64 = 0
-    while i < ctx.resolved_signal_externals.len() {
-        if ctx.resolved_signal_externals[i].seq == seq {
-            return .Some(copy_resolved_signal_external(ctx.resolved_signal_externals[i]))
-        }
-        i += 1
-    }
-    .None
-}
-
-/// The recorded cancel-external resolution for `seq`, if any. M6 Lane 8 stage 3.
-fn take_cancel_external_resolution(mut ctx: WorkflowContext, seq: u32) -> std.Option<temporalio.workflow.ResolvedCancelExternal> {
-    let i: u64 = 0
-    while i < ctx.resolved_cancel_externals.len() {
-        if ctx.resolved_cancel_externals[i].seq == seq {
-            return .Some(copy_resolved_cancel_external(ctx.resolved_cancel_externals[i]))
-        }
-        i += 1
-    }
-    .None
-}
-
-/// Whether this execution already cancelled the child (their idempotent `cancelled_operations`
-/// insert — first reason wins). M6 Lane 8 stage 3.
-fn contains_cancelled_child(ctx: WorkflowContext, seq: u32) -> bool {
-    let i: u64 = 0
-    while i < ctx.cancelled_children.len() {
-        if ctx.cancelled_children[i] == seq {
-            return true
-        }
-        i += 1
-    }
-    false
-}
-
-/// Whether this execution already cancelled the signal-external request. M6 Lane 8 stage 3.
-fn contains_cancelled_signal(ctx: WorkflowContext, seq: u32) -> bool {
-    let i: u64 = 0
-    while i < ctx.cancelled_signals.len() {
-        if ctx.cancelled_signals[i] == seq {
-            return true
-        }
-        i += 1
-    }
-    false
-}
-
 fn apply_jobs(
     move state: WorkflowRunState,
     move activation: coresdk.workflow_activation.WorkflowActivation,
@@ -3146,7 +1292,7 @@ fn apply_jobs(
                 k += 1u64
             }
             let pre_marked: bool = state.cancelled
-                && contains_issued_op(state.issued_ops, .Timer { seq: ft.seq, inherits_root: true })
+                && temporalio.workflow.contains_issued_op(state.issued_ops, .Timer { seq: ft.seq, inherits_root: true })
             if !swallowed && !pre_marked {
                 state.fired_timers.push(ft.seq)
             }
@@ -3167,7 +1313,7 @@ fn apply_jobs(
             }
             // Their `ActivationJobContext::Signal`'s event id — the handler context's implicit
             // inbound group keys on it. M6 Lane 8 stage 6.
-            state.pending_signals.push(ReceivedSignal {
+            state.pending_signals.push(temporalio.workflow.ReceivedSignal {
                 name: name,
                 input: input,
                 originating_event_id: sig.originating_event_id,
@@ -3323,27 +1469,6 @@ fn failure_message(f: std.Option<temporal.api.failure.v1.Failure>) -> str {
     }
 }
 
-fn resolved_to_value<Out: std.Json>(move resolved: temporalio.workflow.ResolvedActivity) -> std.Result<Out, temporalio.workflow.WorkflowYield> {
-    match move resolved.outcome {
-        .Completed { encoding, data } => {
-            let payload = temporalio.common.encoded_payload(encoding, move data)
-            let decoded: std.Result<Out, temporalio.common.PayloadConversionError> = try {
-                temporalio.common.from_json_payload<Out>(payload)?
-            }
-            match move decoded {
-                .Ok(v) => .Ok(v),
-                .Err(_) => .Err(.Failed { message: "activity result was not the expected JSON type" }),
-            }
-        },
-        .Failed { message } => .Err(.Failed { message: message }),
-        .Cancelled { message } => .Err(.Failed { message: message }),
-        // A PLAIN activity never resolves Backoff (the machine retries inline) — the fold is
-        // the old mapping. The LA path consumes the Backoff BEFORE this (the chain link). M6
-        // Lane 8 stage 6.
-        .Backoff { .. } => .Err(.Failed { message: "activity asked the workflow to back off; retry is core's job" }),
-    }
-}
-
 fn store_payload(p: temporal.api.common.v1.Payload) -> temporalio.workflow.StoredPayload {
     temporalio.workflow.StoredPayload { encoding: payload_encoding_name(p), data: p.data.clone() }
 }
@@ -3368,87 +1493,17 @@ fn copy_resolved(items: std.Vec<temporalio.workflow.ResolvedActivity>) -> std.Ve
     let out: std.Vec<temporalio.workflow.ResolvedActivity> = []
     let i: u64 = 0
     while i < items.len() {
-        out.push(copy_one_resolved(items[i]))
+        out.push(temporalio.workflow.copy_one_resolved(items[i]))
         i += 1
     }
     out
-}
-
-fn copy_one_resolved(item: temporalio.workflow.ResolvedActivity) -> temporalio.workflow.ResolvedActivity {
-    let seq: u32 = item.seq
-    match item.outcome {
-        .Completed { encoding, data } => temporalio.workflow.ResolvedActivity {
-            seq: seq,
-            outcome: .Completed { encoding: encoding.clone(), data: data.clone() },
-        },
-        .Failed { message } => temporalio.workflow.ResolvedActivity {
-            seq: seq,
-            outcome: .Failed { message: message.clone() },
-        },
-        .Cancelled { message } => temporalio.workflow.ResolvedActivity {
-            seq: seq,
-            outcome: .Cancelled { message: message.clone() },
-        },
-        .Backoff { attempt, backoff_duration, original_schedule_time, origin } => temporalio.workflow.ResolvedActivity {
-            seq: seq,
-            outcome: .Backoff {
-                attempt: attempt,
-                // Copies on their own — `Option` of a Copy type; the rest are owned copies.
-                backoff_duration: backoff_duration,
-                original_schedule_time: original_schedule_time.clone(),
-                origin: origin.clone(),
-            },
-        },
-    }
-}
-
-fn copy_child_start_status(s: view temporalio.workflow.ChildStartStatus) -> temporalio.workflow.ChildStartStatus {
-    match s {
-        .Started { run_id } => .Started { run_id: run_id.clone() },
-        .StartFailed { workflow_id, workflow_type, cause } => .StartFailed {
-            workflow_id: workflow_id.clone(),
-            workflow_type: workflow_type.clone(),
-            cause: cause,
-        },
-        .StartCancelled { message } => .StartCancelled { message: message.clone() },
-    }
-}
-
-fn copy_child_result_outcome(o: view temporalio.workflow.ChildResultOutcome) -> temporalio.workflow.ChildResultOutcome {
-    match o {
-        .Completed { encoding, data } => .Completed { encoding: encoding.clone(), data: data.clone() },
-        .Failed { message } => .Failed { message: message.clone() },
-        .Cancelled { message } => .Cancelled { message: message.clone() },
-    }
-}
-
-fn copy_resolved_signal_external(item: view temporalio.workflow.ResolvedSignalExternal) -> temporalio.workflow.ResolvedSignalExternal {
-    temporalio.workflow.ResolvedSignalExternal {
-        seq: item.seq,
-        failure: match item.failure {
-            .Some(f) => .Some(f.clone()),
-            .None => .None,
-        },
-        cause: item.cause,
-    }
-}
-
-fn copy_resolved_cancel_external(item: view temporalio.workflow.ResolvedCancelExternal) -> temporalio.workflow.ResolvedCancelExternal {
-    temporalio.workflow.ResolvedCancelExternal {
-        seq: item.seq,
-        failure: match item.failure {
-            .Some(f) => .Some(f.clone()),
-            .None => .None,
-        },
-        cause: item.cause,
-    }
 }
 
 fn copy_resolved_child_starts(items: std.Vec<temporalio.workflow.ResolvedChildStart>) -> std.Vec<temporalio.workflow.ResolvedChildStart> {
     let out: std.Vec<temporalio.workflow.ResolvedChildStart> = []
     let i: u64 = 0
     while i < items.len() {
-        out.push(temporalio.workflow.ResolvedChildStart { seq: items[i].seq, status: copy_child_start_status(items[i].status) })
+        out.push(temporalio.workflow.ResolvedChildStart { seq: items[i].seq, status: temporalio.workflow.copy_child_start_status(items[i].status) })
         i += 1
     }
     out
@@ -3458,7 +1513,7 @@ fn copy_resolved_child_results(items: std.Vec<temporalio.workflow.ResolvedChild>
     let out: std.Vec<temporalio.workflow.ResolvedChild> = []
     let i: u64 = 0
     while i < items.len() {
-        out.push(temporalio.workflow.ResolvedChild { seq: items[i].seq, result: copy_child_result_outcome(items[i].result) })
+        out.push(temporalio.workflow.ResolvedChild { seq: items[i].seq, result: temporalio.workflow.copy_child_result_outcome(items[i].result) })
         i += 1
     }
     out
@@ -3468,7 +1523,7 @@ fn copy_resolved_signal_externals(items: std.Vec<temporalio.workflow.ResolvedSig
     let out: std.Vec<temporalio.workflow.ResolvedSignalExternal> = []
     let i: u64 = 0
     while i < items.len() {
-        out.push(copy_resolved_signal_external(items[i]))
+        out.push(temporalio.workflow.copy_resolved_signal_external(items[i]))
         i += 1
     }
     out
@@ -3478,7 +1533,7 @@ fn copy_resolved_cancel_externals(items: std.Vec<temporalio.workflow.ResolvedCan
     let out: std.Vec<temporalio.workflow.ResolvedCancelExternal> = []
     let i: u64 = 0
     while i < items.len() {
-        out.push(copy_resolved_cancel_external(items[i]))
+        out.push(temporalio.workflow.copy_resolved_cancel_external(items[i]))
         i += 1
     }
     out
