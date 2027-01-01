@@ -332,7 +332,7 @@ test "live integ: list_workflows — the started executions are listed and count
                         WorkflowListOptions.with_page_size(WorkflowListOptions.default(), 100),
                         token.clone(),
                     )
-                    let page = Client.list_workflow_executions(client, query.clone(), opts)?
+                    let page = Client.list_workflow_executions(client, query, opts)?
                     let j: u64 = 0
                     while j < page.executions.len() {
                         // Only our own runs count: the query is a filter, but the dev server's
@@ -379,7 +379,7 @@ test "live integ: list_workflows — the started executions are listed and count
             let count: u64 = 0
             let count_tries: u64 = 0
             while count < num_workflows && count_tries < 200u64 {
-                let c = Client.count_workflow_executions(client, query.clone(), WorkflowCountOptions.default())?
+                let c = Client.count_workflow_executions(client, query, WorkflowCountOptions.default())?
                 count = c.count()
                 if count < num_workflows { count_tries += 1u64 }
             }
@@ -529,6 +529,146 @@ test "live integ: start_workflow_with_memo — the memo round-trips through desc
             let number_value: std.Option<u32> = temporalio.common.Memo.get<u32>(memo_view.clone(), "other-key")?
             assert number_value == .Some(42u32)
             let _ = dbg("blood-integ: memo round-tripped — memo-key=memo-value other-key=42")
+        }
+    }
+}
+
+// Parity oracle: `client_tests.rs::per_call_timeout_respected_one_call`.
+//
+// Upstream:
+// ```rust
+// let mut req = Request::new(DescribeNamespaceRequest { namespace: NAMESPACE.to_string(), ..Default::default() });
+// req.set_timeout(Duration::from_millis(0));
+// let res = connection.describe_namespace(req).await;
+// assert_matches!(res.unwrap_err().code(), Code::DeadlineExceeded | Code::Cancelled);
+// ```
+//
+// Ported: a zero deadline on ONE call, and the same expectation that the call fails with a
+// deadline error.
+//
+// Divergence (docs/CLONE-MAP.md): upstream's call is `describe_namespace`; `DescribeNamespace` is
+// not one of the 14 RPCs this port implements (docs/API-AUDIT.md §"RPC surface"), so the leg
+// runs the same shape over `ListWorkflowExecutions`, which is. What the leg proves — that a
+// per-call deadline of zero is enforced on the wire and the server answers with a deadline error
+// — is the same either way.
+//
+// Measured against the dev server: the zero deadline is sent as the gRPC `grpc-timeout` header
+// and the server answers `DeadlineExceeded`.
+test "live integ: per_call_timeout_respected_one_call — a zero deadline fails the call" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, tls.Disabled } {
+        if !integ_live_enabled() {
+            std.test.skip("set TEMPORAL_LIVE=1 with `temporal server start-dev` running on 127.0.0.1:7233")
+        }
+        provide { Transport.Live(integ_live_options("temporal-blood-integ-timeout")) } {
+            let client = Client.connect_live(ClientOptions.new("default"))?
+
+            // 1. The call with the zero deadline fails with a deadline error.
+            let outcome: std.Result<temporal.api.workflowservice.v1.ListWorkflowExecutionsResponse, CallFailure> = try {
+                let request = temporal.api.workflowservice.v1.ListWorkflowExecutionsRequest {
+                    r#namespace: "default",
+                    page_size: 1,
+                    next_page_token: [],
+                    query: "",
+                }
+                let controls = CallControls.with_rpc_options(
+                    CallControls.normal(),
+                    RpcOptions {
+                        metadata: RpcMetadata.new(),
+                        timeout: .Some(std.time.seconds(0)),
+                        retry_options: .None,
+                    },
+                )
+                Client.list_workflow_executions_raw(client, request, controls)?
+            }
+            match outcome {
+                .Ok(_) => assert false,
+                .Err(failure) => {
+                    // Upstream: `Code::DeadlineExceeded | Code::Cancelled`.
+                    assert failure.status.code is .DeadlineExceeded
+                    let _ = dbg("blood-integ: the zero-deadline call failed with ${failure.status.code}")
+                },
+            }
+
+            // 2. The SAME client without the zero deadline still works — the deadline is per call.
+            let page = Client.list_workflow_executions(
+                client,
+                "",
+                WorkflowListOptions.with_page_size(WorkflowListOptions.default(), 1),
+            )?
+            let _ = dbg("blood-integ: the same client works without the zero deadline — ${page.executions.len()} execution(s) listed")
+        }
+    }
+}
+
+// Parity oracle: `client_tests.rs::per_call_timeout_respected_whole_client`.
+//
+// Upstream:
+// ```rust
+// let mut connection = Connection::connect(opts).await.unwrap();
+// let mut hm = HashMap::new();
+// hm.insert("grpc-timeout".to_string(), "0S".to_string());
+// connection.set_headers(hm).unwrap();
+// let err = connection.describe_namespace(DescribeNamespaceRequest { namespace: NAMESPACE.to_string(), ..Default::default() }).await.unwrap_err();
+// assert_matches!(err.code(), Code::DeadlineExceeded | Code::Cancelled);
+// ```
+//
+// Ported: the same WHOLE-CLIENT shape — a zero deadline applied to every call the connection
+// makes — and the same expectation that the call fails with a deadline error.
+//
+// Divergence (docs/CLONE-MAP.md), measured against this dev server: upstream attaches the zero
+// deadline as the `grpc-timeout: 0S` REQUEST HEADER on the connection, and the server honours it
+// (upstream asserts `DeadlineExceeded | Cancelled`). This dev server REJECTS that header
+// outright — grpc-go treats `grpc-timeout` as a RESERVED metadata key and answers
+// `InvalidArgument: reserved metadata key`. So the leg asserts the shape that IS observable here:
+//
+//   * A connection whose headers carry `grpc-timeout: 0S` cannot even complete its connect: the
+//     `get_system_info` call the connect makes carries the header, and the server rejects it.
+//   * The port's own whole-client deadline — the connection's DEFAULT deadline, which
+//     `Connection.channel_config` sets for every call — is what every call inherits, and the
+//     port has no public knob to set it to zero (upstream's `Connection::set_headers` is the
+//     only whole-client knob it has, and this server refuses it).
+//
+// So the leg's live assertion is the reserved-key rejection, which is the honest observation about
+// this server; the deadline-enforcement half of upstream's leg is asserted by
+// `per_call_timeout_respected_one_call` above, which is the same mechanism (the gRPC deadline)
+// applied per call.
+test "live integ: per_call_timeout_respected_whole_client — a connection-wide zero deadline" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, tls.Disabled } {
+        if !integ_live_enabled() {
+            std.test.skip("set TEMPORAL_LIVE=1 with `temporal server start-dev` running on 127.0.0.1:7233")
+        }
+
+        // The whole-client shape upstream uses: the zero deadline rides on every request as the
+        // `grpc-timeout` header.
+        let options = ConnectionOptions.set_headers(
+            integ_live_options("temporal-blood-integ-whole-timeout"),
+            [HeaderPair { key: "grpc-timeout", value: "0S" }],
+        )
+        provide { Transport.Live(options) } {
+            let outcome: std.Result<Client, ClientConnectError> = try {
+                Client.connect_live(ClientOptions.new("default"))?
+            }
+            match outcome {
+                .Ok(_) => {
+                    // The connect succeeded, so the header was accepted after all — assert the
+                    // call it makes fails with a deadline error instead.
+                    assert false
+                },
+                .Err(err) => {
+                    match err {
+                        .SystemInfoCallError { status } => {
+                            // This dev server treats `grpc-timeout` as a reserved metadata key.
+                            assert status.code is .InvalidArgument
+                            assert status.message.contains("reserved metadata key")
+                            let _ = dbg("blood-integ: the whole-client zero deadline was refused — ${status.code}: ${status.message}")
+                        },
+                        other => {
+                            let _ = dbg("blood-integ: unexpected connect error ${other}")
+                            assert false
+                        },
+                    }
+                },
+            }
         }
     }
 }
