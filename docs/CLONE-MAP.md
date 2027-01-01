@@ -2421,7 +2421,9 @@ server returns a partial WFT. There is no `no_sticky` field in their `WorkerConf
 | `both_normal_and_sticky_pollers_poll_concurrently` | — | deferred (concurrent pool + mock that records `sticky_queue_name`) |
 | `wft_poller.rs` `target_change_wakes_balancer`, `small_cache_does_not_starve_nonsticky_poller` | — | deferred (async watch / permit-starvation race) |
 | `wft_poller.rs` timeout / shutdown / poll-error legs | `parked empty buffer poll returns promptly when the sink closes`, `empty_response_after_shutdown_terminates_stream`, `parked buffer poll keeps a task when shutdown closes the sink` | different (the behaviors are covered by three named port tests; upstream's `new_wft_poller` STREAM wrapper is not ported — the port's poller feeds a `std.sync.Sink` channel, so there is no `Stream::next()` to assert on. docs/API-AUDIT.md §7.8 item 2) |
-| `stickyness.rs` (3 integ) | — | deferred (needs a real server + lang SDK sticky worker; live hello-world sticky is the acceptance stand-in) |
+| `timer_workflow_not_sticky` | `gap_s8_live_tests.blood` | matched (cache 0; one `TimerStarted`; workflow completed) |
+| `timer_workflow_timeout_on_sticky` | `gap_s8_live_tests.blood` | matched (failure evicts; one `WorkflowTaskFailed`, one `TimerStarted`) |
+| `cache_miss_ok` | `gap_s8_live_tests.blood` | matched (`request_workflow_eviction`, then a non-sticky replay with `InitializeWorkflow`) |
 
 Lane-1 gap-9 sticky-mode variants: not added. The 7 legs still run against run-retention; assertions unchanged. Follow-up if a caller wants them re-run with `workflows_enable_sticky`.
 
@@ -2617,9 +2619,9 @@ two `replay_flag.rs` legs ported below pin the same behavior end to end.
 | `rejected_update_with_deferred_la_result` | the `add_update_request` protocol-message helper on the poll response + the `Rejected` `UpdateResponse` path (the `DoUpdate`/`run_validator` + held-resolution machinery is ported) |
 | `chunking_mode_is_chosen_only_on_first_completion` | ✓ **LANDED (Lane 7, `b533a55` + `0167ed4`)** — the `WM_DISABLE_WORKFLOW_TASK_CHUNKING` feature pin + the chunked history delivery (`HistoryFeeder`/`HistoryFeederStream`) |
 | `unchunked_local_activity_heartbeats_do_not_activate_lang` | ✓ **LANDED** (`feat/gap-fixes-6`) — the Fanout driver (`RdFanoutWorkflow`) and `ReplayManager` were already in-tree (Lane 7). Both `legacy_query_before_heartbeat` values. The "still needs Fanout" note was stale |
-| `unchunked_held_la_resolutions_preserve_separate_activations` | the marker's `activation_index` (the builder's mutator closure was replaced by `complete_time`; `activation_index` is `.None`) |
-| `cancel_does_not_pull_resolution_from_later_activation` | the marker's `activation_index` + the Fanout driver |
-| `each_local_activity_marker_records_its_position` | the marker's `activation_index` + the closure responders |
+| `unchunked_held_la_resolutions_preserve_separate_activations` | deferred — blocked on the held-resolution replay driver. `activation_index` is populated (`add_local_activity_marker_at`); the "`.None`" note was stale |
+| `cancel_does_not_pull_resolution_from_later_activation` | deferred — blocked on the cancel-vs-later-activation replay driver. `activation_index` is populated and the Fanout driver (`RdFanoutWorkflow`) has landed |
+| `each_local_activity_marker_records_its_position` | deferred — blocked on a job-name replay responder (`RdReplayMode` is `Respond { on_first }`, not a per-activation job-name match). `activation_index` is populated (`add_local_activity_marker_at` / the LA machine). The precise seam is a job-name command table plus `resolve(seq)` for LAs 2 and 3, then cancel 1 and 4 — not a stored closure |
 | `HistoryFeeder`/`HistoryFeederStream` | ✓ **LANDED (Lane 7, `3783a3d` + `0167ed4`)** — the lang-side feed with the `WorkflowReplayer` (`history_feeder_streams_until_dropped`) |
 
 ### The L0-c conflict shape (merge note)
@@ -6426,12 +6428,12 @@ worker data.
 
 | their test | status |
 |---|---|
-| `docker_worker_heartbeat_basic` | deferred — blocked on `WorkerHeartbeat.current_sticky_cache_size` / `total_sticky_cache_hit` (`WorkerHeartbeatMetrics`); also `PluginInfo`, `StorageDriverInfo`, docker OTEL |
-| `worker_heartbeat_without_exporter` | deferred — blocked on the same sticky-cache counters, plus `WorkerSlotsInfo.total_processed_tasks` |
+| `docker_worker_heartbeat_basic` | deferred — blocked on PluginInfo, StorageDriverInfo, and the docker OTEL exporter |
+| `worker_heartbeat_without_exporter` | deferred — blocked on PluginInfo and StorageDriverInfo |
 | `docker_worker_heartbeat_tuner` | deferred — blocked on `ResourceBasedSlotSupplier` / `TunerError.ResourceBasedNotImplemented` |
-| `worker_heartbeat_sticky_cache_miss` | deferred — blocked on `WorkerHeartbeat.total_sticky_cache_miss` |
+| `worker_heartbeat_sticky_cache_miss` | matched (`total_sticky_cache_miss >= 1` after an incremental task for an evicted run) |
 | `worker_heartbeat_multiple_workers` | matched (environment, shared grouping key, key filter, describe vs list, `ShuttingDown`) |
-| `worker_heartbeat_failure_metrics` | deferred — blocked on `WorkerSlotsInfo.last_interval_failure_tasks` / `total_failed_tasks` |
+| `worker_heartbeat_failure_metrics` | matched (activity `total_failed_tasks == 3`, workflow `total_failed_tasks == 1`, `last_interval_failure_tasks >= 1`) |
 | `worker_heartbeat_no_runtime_heartbeat` | matched |
 | `worker_heartbeat_skip_client_worker_set_check` | matched (environment absent; slot kind `Fixed` and the workflow poller reading echoed) |
 | `worker_heartbeat_reports_storage_driver_types` | deferred — blocked on `WorkerConfig.storage_drivers` / `StorageDriverInfo` |
@@ -6442,7 +6444,8 @@ server is up. Offline they skip on `TEMPORAL_LIVE`.
 
 ### Divergences
 
-- 2027-01-01 — **Slot and poller info are a snapshot the caller attaches, not an in-memory meter.** `capture_heartbeat_snapshot` reads `SlotDealer` and the one `PollScaler` this provide holds. Their callback closes over four `PollerHeartbeatState`s and `WorkerHeartbeatMetrics`. Sticky and nexus poller info stay unset. Sticky-cache hit/miss/size stay 0 — `WorkerHeartbeatMetrics.total_sticky_cache_hit` / `total_sticky_cache_miss` / `sticky_cache_size` are not ported.
+- 2027-01-01 — **Slot and poller info are a snapshot the caller attaches, not an in-memory meter.** `capture_heartbeat_snapshot` reads `SlotDealer` and the one `PollScaler` this provide holds. Their callback closes over four `PollerHeartbeatState`s and `WorkerHeartbeatMetrics`. Sticky and nexus poller info stay unset.
+- 2027-01-02 — **Sticky-cache and slot counters are the subsystems' own tallies, read at snapshot time.** Hit is an incremental real update that reused a cached run (`managed_run`). Miss is an incremental task for a run not in the cache, counted before the refetch (`workflow_stream`). Size is `Workflows.cached_workflows` (their `RunCache.len` gauge). Workflow `total_processed_tasks` is the `wf_task_latency` call count; `total_failed_tasks` is `FailedActivationWFTReport` construction. Activity processed/failed are `act_execution_latency` / `act_execution_failed`. `last_interval_*` is the client's `update_slots` delta, stored on the heartbeat slot. PluginInfo, StorageDriverInfo, and the docker OTEL exporter are still absent.
 - 2027-01-01 — **`detect_worker_environment` is opt-in.** Native runtime, empty version, platform architecture from `std.os.host_cpu`, macos vs linux from `std.os.macos`. OS version, libc, and hosting environments (docker / k8s / lambda) stay unset — no `sysinfo`, no `/.dockerenv`. The unit-test presence flag is still an empty `EnvironmentInfo` unless the slot sets `detect_environment`.
 - 2027-01-01 — **Host name is still caller-supplied** (`"blood-worker"` in the live legs). Process id is `std.os.current_pid`, not `gethostname` / `process::id`.
 - 2027-01-01 — **`skip_client_worker_set_check` still does not admit a second worker.** The flag is accepted; the single-worker registry rejects overlap anyway. The integ leg starts one worker, so the server-visible claim (a heartbeat with no environment) holds.

@@ -741,13 +741,13 @@ delta than a dozen new lanes would suggest.
 
 ### The headline
 
-> **555 parity rows across 54 parity tables: 446 matched · 87 different · 21
+> **557 parity rows across 54 parity tables: 451 matched · 87 different · 18
 > deferred · 1 unclassified.** The **contemporaneous** scope — the 53 tables
-> that are not the reconstructed Lane 1 table — is **515 rows: 408 matched ·
-> 85 different · 21 deferred · 1 unclassified**; the **inclusive** scope adds
+> that are not the reconstructed Lane 1 table — is **517 rows: 413 matched ·
+> 85 different · 18 deferred · 1 unclassified**; the **inclusive** scope adds
 > the reconstructed table's 40 rows (38 matched · 2 different). 94 PRs merged
-> (95 opened, #16 closed-unmerged). The suite is **1008 offline passed / 79
-> skipped** and **1076 live passed / 11 skipped**, 0 failed in both. The port
+> (95 opened, #16 closed-unmerged). The suite is **1009 offline passed / 82
+> skipped** and **1082 live passed / 9 skipped**, 0 failed in both. The port
 > has **15 of upstream's 16 live state machines** (169 coverage rows); the 16th
 > is the Nexus machine, which is **phased** for the submission
 > ([docs/NEXUS-SCOPE.md](NEXUS-SCOPE.md), and the scope decision in
@@ -1224,8 +1224,8 @@ they disagree with the script, the script is right and this document is stale.
 <!-- The two lines below are the MACHINE-CHECKED totals. `tools/count-parity.py
      --check` requires them to match the CLONE-MAP exactly, verbatim. Edit them
      by hand only together with the CLONE-MAP, and re-run the script. -->
-contemporaneous: 53 tables, 515 rows, 408 matched, 85 different, 21 deferred, 1 unclassified
-inclusive: 54 tables, 555 rows, 446 matched, 87 different, 21 deferred, 1 unclassified
+contemporaneous: 53 tables, 517 rows, 413 matched, 85 different, 18 deferred, 1 unclassified
+inclusive: 54 tables, 557 rows, 451 matched, 87 different, 18 deferred, 1 unclassified
 
 ```sh
 # the whole roll-up, as a markdown table (this is what COUNTS.md quotes)
