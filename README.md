@@ -13,12 +13,12 @@ and depend on the workspace packages.
 
 ## Status
 
-Verified 2027-01-01 on `main` (`bb24de2` + this lane's three continue-as-new legs), Blood 0.0.28:
+Verified 2027-01-01 on `main` (`f7a7bcc` + this lane's TLS + heartbeat legs), Blood 0.0.28:
 
 | | count | how |
 |---|---|---|
-| Offline tests | **994 passed**, 46 skipped, 0 failed (1040 declared) | `blood test` |
-| Live tests | **1035 passed**, 5 skipped, 0 failed | `TEMPORAL_LIVE=1 blood test` (needs `temporal server start-dev`) |
+| Offline tests | **1003 passed**, 47 skipped, 0 failed (1050 declared) | `blood test` |
+| Live tests | **1045 passed**, 5 skipped, 0 failed | `TEMPORAL_LIVE=1 blood test` (needs `temporal server start-dev`) |
 | WorkflowService RPCs | **28** of 123 | `git grep -h -o 'rpc: "[A-Za-z0-9]\+"' -- 'packages/client/*.blood' ':!*_tests.blood' \| sort -u`; proto `rpc ` **declarations** in `service.proto` (the `grep -c` form over-counts — see [docs/API-AUDIT.md](docs/API-AUDIT.md) §7.8 item 5) |
 | State machines | **15** `pub const *_TRANSITIONS` tables · **169** coverage rows | `rg -c 'pub const [A-Z_]+_TRANSITIONS' packages/core/machines.blood` · `rg -c '^\s+covered_transition\(' packages/core/machines.blood` — the looser `covered_transition\(` matches the `pub fn` definition at `machines.blood:569` too and reports 170 |
 
@@ -136,10 +136,10 @@ The lane parity roll-up is [docs/COUNTS.md](docs/COUNTS.md). Contributor workflo
   the Nexus task queue upstream and is named rather than quietly dropped.
 - Resource-based slot supplier is not implemented (`blood pkg search sysinfo` is empty); `SlotSupplierOptions.ResourceBased` fails `ResourceBasedNotImplemented` ([CLONE-MAP](docs/CLONE-MAP.md) M6 L0-d).
 - Lang polls are sequential: `fn` is not `Portable` in Blood 0.0.28, measured ([CLONE-MAP](docs/CLONE-MAP.md) poll-shutdown section).
-- `envconfig` is ported: `ClientOptions.load_from_config` reads `TEMPORAL_CONFIG_FILE` / `TEMPORAL_PROFILE` and a TOML profile, plus `TEMPORAL_ADDRESS`, `TEMPORAL_NAMESPACE`, `TEMPORAL_API_KEY` and the `TEMPORAL_TLS_*` family from the environment. The TLS material it parses is carried on `ConnectionOptions.tls_options` but is **not yet used at connect** (see "Known limitations"). The examples still read `TEMPORAL_ADDRESS` / `TEMPORAL_NAMESPACE` directly, so a stray `temporal.toml` cannot change the hello-world ([CLONE-MAP](docs/CLONE-MAP.md) divergence log, 2026-12-31; PR #72).
+- `envconfig` is ported: `ClientOptions.load_from_config` reads `TEMPORAL_CONFIG_FILE` / `TEMPORAL_PROFILE` and a TOML profile, plus `TEMPORAL_ADDRESS`, `TEMPORAL_NAMESPACE`, `TEMPORAL_API_KEY` and the `TEMPORAL_TLS_*` family from the environment. TLS-on (scheme / `tls_options`) and the server CA are applied at channel open; client certificates and a differing SNI are refused (see the TLS bullet). The examples still read `TEMPORAL_ADDRESS` / `TEMPORAL_NAMESPACE` directly, so a stray `temporal.toml` cannot change the hello-world ([CLONE-MAP](docs/CLONE-MAP.md) divergence log, 2026-12-31; PR #72).
 - Plugins are deferred (`ClientPlugin`, `worker_plugin`); the replayer's eager plugin is the only seed ([CLONE-MAP](docs/CLONE-MAP.md) Lane 5 deferred ledger; Lane 8 stage 5 builder table).
 - Deployment versioning is the build-id arm only (`WorkerVersioningStrategy::None { build_id }`); `WorkerDeploymentBased` is absent ([CLONE-MAP](docs/CLONE-MAP.md) worker-heartbeat divergences; Lane 8 stage 5 builder table).
-- TLS is not wired at connect: `Connection.channel_config` only ever builds `grpc.ChannelConfig.cleartext_url(...)`, so the `tls_options` that `envconfig` parses (cert, key, CA, SNI) are carried but inert, and a Temporal Cloud target cannot be reached yet. The transport still takes a `tls.Tls` service, so the seam is where the fix goes ([CLONE-MAP](docs/CLONE-MAP.md) `ConnectionOptions` divergence; POLISH #8).
+- TLS at connect is partial: an `https://` target or a set `tls_options` opens `grpc.ChannelConfig.tls_url` (custom CA, or the system roots). A matching `domain` is the connect host, which is what gets verified. Client certificates, a SNI that differs from the connect host, and disabling host verification are not expressible — Blood's channel takes a trust store and always verifies `url.host` — so those options fail the connect rather than being silently dropped. A Temporal Cloud target with a public CA and no mTLS is reachable; mTLS is not ([CLONE-MAP](docs/CLONE-MAP.md); [POLISH](docs/POLISH.md) #8).
 
 ## Security
 

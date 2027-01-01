@@ -59,6 +59,34 @@ follow theirs; see AGENTS.md.
 
 ## Divergence log
 
+- 2027-01-01 — **`preserves_queries` cache 0 and shutdown stay unwired.** Cache 0 still
+  drops a finished run (no `RemoveFromCache`). Shutdown-during-eviction would call
+  `Worker.initiate_shutdown`, which closes the slot dealer before the buffered queries
+  are delivered; that interaction is not proven.
+- 2027-01-01 — **`a_cached_run` was not narrowed.** Their `failed_completion` answers a
+  legacy query on `Nondeterminism` / `Fatal`; the test's zero query RPCs are a different
+  path (heartbeat, then a history the cache cannot apply, then a non-query NDE). The
+  missing seam is a poll stream extended after `force_create_new_workflow_task`.
+- 2027-01-01 — **No local-activity `payloads_too_large` sibling.** Checked `complete_local_act`
+  (`crates/sdk-core/src/worker/mod.rs`) and `local_activities.rs`: a local completion is a
+  resolution, not a `RespondActivityTask*` RPC. Size rejection of the marker rides the WFT
+  completion path already landed in `gap_wft_limits_tests.blood`.
+- 2027-01-01 — **`unchunked_local_activity_heartbeats_do_not_activate_lang` did not need a new
+  Fanout driver.** `RdFanoutWorkflow` + `ReplayManager` (Lane 7) already drive the leg.
+  Both rstest values landed in `replay_tests.blood`. Resolution equality is job name +
+  seq + locality + completed result bytes (protos have no `Eq`), same adaptation as
+  `replay_matches_live_activations`.
+- 2027-01-01 — **TLS at connect is the expressible half of their `add_tls_to_channel`.**
+  `Connection.channel_config` uses `grpc.ChannelConfig.tls_url` when the target is `https://`
+  or `tls_options` is set (an `http://` target is rewritten to `https`, port kept). The CA PEM
+  is `tls.TrustStore.from_pem`; no CA uses `tls.TrustStore.system()` (their `with_native_roots`).
+  A `domain` equal to the connect host is a no-op (grpc verifies `url.host`). A differing
+  domain and any `client_tls_options` fail the connect: `tls.ClientConfig` has no client
+  identity, and `http.H2Socket.connect` takes only a trust store — dropping them would be a
+  silent mTLS / SNI miss. `disable_host_verification` stays dropped, matching their
+  `build_tls_options`. Field table: docs/POLISH.md #8. Proof: `tls_connect_tests.blood`
+  (private-CA handshake) and a live spot-check that `https://127.0.0.1:7233` does not fall
+  back to cleartext against the dev server.
 - 2027-01-01 — **Generated code is excluded from copy-mark advice.** `blood-lint.json`
   `affine` lists the 127 generated declarations `unmarked_copy` flags (125 empty
   `*Decoder` structs, `grpc_health.v1.HealthWatchStream`,
@@ -2588,7 +2616,7 @@ two `replay_flag.rs` legs ported below pin the same behavior end to end.
 | `local_activity_fanout_replay` | ✓ **LANDED (Lane 7, `0167ed4`)** — the `RdFanoutWorkflow` driver + the `.Fanout` responder mode |
 | `rejected_update_with_deferred_la_result` | the `add_update_request` protocol-message helper on the poll response + the `Rejected` `UpdateResponse` path (the `DoUpdate`/`run_validator` + held-resolution machinery is ported) |
 | `chunking_mode_is_chosen_only_on_first_completion` | ✓ **LANDED (Lane 7, `b533a55` + `0167ed4`)** — the `WM_DISABLE_WORKFLOW_TASK_CHUNKING` feature pin + the chunked history delivery (`HistoryFeeder`/`HistoryFeederStream`) |
-| `unchunked_local_activity_heartbeats_do_not_activate_lang` | the LA heartbeat timeout (`StartHeartbeatTimeout` — deferred since L0-b) + the Fanout driver |
+| `unchunked_local_activity_heartbeats_do_not_activate_lang` | ✓ **LANDED** (`feat/gap-fixes-6`) — the Fanout driver (`RdFanoutWorkflow`) and `ReplayManager` were already in-tree (Lane 7). Both `legacy_query_before_heartbeat` values. The "still needs Fanout" note was stale |
 | `unchunked_held_la_resolutions_preserve_separate_activations` | the marker's `activation_index` (the builder's mutator closure was replaced by `complete_time`; `activation_index` is `.None`) |
 | `cancel_does_not_pull_resolution_from_later_activation` | the marker's `activation_index` + the Fanout driver |
 | `each_local_activity_marker_records_its_position` | the marker's `activation_index` + the closure responders |
@@ -4857,7 +4885,7 @@ Oracle: temporalio/sdk-rust `crates/common/src/envconfig.rs` + `crates/client/sr
 |---|---|
 | `packages/client/envconfig.blood` | `crates/common/src/envconfig.rs` (loader) + `crates/client/src/envconfig.rs` (conversion) |
 | `packages/client/envconfig_tests.blood` | their client `mod tests` (13 names; rstest cases unrolled) + their common `mod tests` (24 names) |
-| `packages/client/connection.blood` | additive `TlsOptions` / `ClientTlsOptions` / `ConnectionOptions.tls_options` (carried, not applied) |
+| `packages/client/connection.blood` | additive `TlsOptions` / `ClientTlsOptions` / `ConnectionOptions.tls_options` (applied at channel open for the expressible half; see POLISH #8) |
 
 ### Substrate mapping
 
@@ -4871,13 +4899,21 @@ Oracle: temporalio/sdk-rust `crates/common/src/envconfig.rs` + `crates/client/sr
 | `ClientConfigExtension` (`experimental`, trait object → `ErasedClientPlugin`) | not ported. `ext` tables are carried as `Map<str, toml.Value>`. Plugin registration stays deferred with `ClientPlugin` |
 | `ClientOptions::load_from_config` → `Client::connect` | returns `(ConnectionOptions, ClientOptions)`. Caller passes the first to `Transport.Live` and the second to `Client.connect_live`. `connect_live`'s signature is unchanged |
 
-### Inert fields (POLISH #8 — parsed and carried, not read by `connect` / `Transport.Live` / channel open)
+### TLS fields (POLISH #8 — updated 2027-01-01, `feat/gap-fixes-6`)
 
-- `ConnectionOptions.tls_options.server_root_ca_cert`
-- `ConnectionOptions.tls_options.domain` (SNI / `server_name`)
+Consumed at channel open (`Connection.channel_config` → `grpc.ChannelConfig.tls_url`):
+
+- `ConnectionOptions.tls_options.server_root_ca_cert` — PEM trust store; absent → system roots
+- `ConnectionOptions.tls_options.domain` — consumed when it equals the connect host; refused when it differs (no separate SNI)
+
+Refused at channel open (Blood grpc has no slot; connecting without them would be a silent miss):
+
 - `ConnectionOptions.tls_options.client_tls_options.client_cert`
 - `ConnectionOptions.tls_options.client_tls_options.client_private_key`
-- `ClientConfigTLS.disable_host_verification` — not copied onto `TlsOptions`. Their `build_tls_options` drops it too
+
+Still dropped, matching their `build_tls_options` (and not expressible: `tls_url` always verifies `url.host`):
+
+- `ClientConfigTLS.disable_host_verification` — not copied onto `TlsOptions`
 - `ClientConfigCodec.endpoint` / `.auth` — on the profile only. Their `TryFrom` ignores `codec` the same way
 
 Live: the target string (a missing scheme becomes `https` when TLS will be enabled, else `http`),
@@ -4973,6 +5009,7 @@ was missing when the ledger was written.
 | `core_tests/workflow_tasks.rs::continue_as_new_preserves_some_values` | the ContinueAsNew machine is on the Lane 8 branch (`c537734`), NOT in `origin/main` — the port's workflow machines still answer "Workflow command not yet supported by the M5b-2a-2 machines" for `ContinueAsNewWorkflowExecution` |
 | `core_tests/workflow_tasks.rs::jobless_replay_autocompletions_resume_in_fetch_completion_order`, `jobless_replay_fetch_does_not_hold_other_runs_activations`, `paginated_replay_forced_failure_does_not_request_history` | the replay worker's PAGE-FETCH interaction — the port fetches every page eagerly (the `WorkflowHistory` divergence), so the "fetch in the middle of a replay, at a specific page, with a GATED second page" seam the three legs need does not exist. (`fetching_to_continue_replay_works` and `paginated_replay_runs_cancellation_activation_before_advancing` DID port: their fetches are the whole remaining history, which the eager fetch covers — the two-page scripted reply cycles through the `Script`'s steps.) |
 | `core_tests/workflow_tasks.rs::payloads_too_large_doesnt_spam_task_fails`, `grpc_message_too_large_doesnt_spam_task_fails` | ✓ **LANDED** (`feat/gap-fixes-4`) — `gap_wft_limits_tests.blood`. The completion path reports the size rejection once (`report_wft_failure`'s attempt > 1 drop) then evicts. Their status-source downcast is the `[TMPRL1103]` message (`WorkerRpcError.from_call`); the meter count of 5 is deferred with workflow-task metrics |
+| LA `payloads_too_large` sibling | ✓ **DISSOLVED** (`feat/gap-fixes-6`, checked). Their payload-limit detection is on remote activity completion / heartbeat / cancel (`activities.rs`, `activity_heartbeat_manager.rs`, `core_tests/activity_tasks.rs` `oversized_*`) and on WFT completion (`workflow_tasks.rs`, already landed). `complete_local_act` (`worker/mod.rs`) only records a `LocalActivityResolution` and notifies the workflow — `local_activities.rs` has no `PayloadsTooLarge` check. An LA result becomes a marker on the next WFT completion, which is the landed WFT path. No local-activity completion analogue to port |
 | `core_tests/workflow_tasks.rs::buffered_work_drained_on_shutdown` | **still blocked** (`feat/mock-streaming`). Checked: Gap 1's query inbox does not cover it (the 50 tasks are ordinary WFTs, not legacy queries), and a repeat-count on the script does not either. Their poller spins and buffers while the first activation is outstanding; this port polls only when lang asks for the next activation, so the 50 tasks stay gated on the outstanding token and are never buffered for shutdown to drain |
 | `core_tests/workflow_tasks.rs::no_race_acquiring_permits`, `reserve_slot` | **dissolved** (`feat/gap-fixes-4`). A counter barrier needs no racing `Channel.recv` (measured: a losing recv drops the loser's pending task). It still cannot reproduce the race: the pull buffer acquires the permit before the poll RPC returns, so two polls cannot observe "two tasks, one permit". `reserve_slot` is not a separate test — the harvest paired the `SlotSupplier` method with this barrier. No trait object, so a custom supplier cannot park inside `reserve_slot` either |
 | `core_tests/workflow_tasks.rs::ignores_reload_for_timed_out_task_after_retry_advances_cache` | **dissolved** (`feat/gap-fixes-4`). `reload_is_superseded` drops a *failed* fetch the run has moved past; a *successful* stale page is still applied. The leg parks that page until the retry advances the cache. The park seam exists (`GrpcCaller.Parked`); the discard of a late successful reload does not |
@@ -4981,19 +5018,19 @@ was missing when the ledger was written.
 | `core_tests/queries.rs::legacy_query_after_complete` | ✓ **LANDED** (`feat/mock-streaming`, `full_history = true`) — `core_tests_query_stream.blood`. The `full_history = false` value was not re-run this pass |
 | `core_tests/queries.rs::build_id_set_properly_on_query_on_first_task` | `deployment_version_for_current_task` is hard-coded `.None` in `workflow_machines.blood` — the port never fills it |
 | `core_tests/queries.rs::queries_arent_lost_in_buffer_void` | ✓ **LANDED** (`feat/mock-streaming`, `buffered_because_cache = false`) — the pump takes the two legacy queries while WFT 1 is outstanding. The cache-full value is still blocked: the cache-slot buffer holds one task per run, and the pump will not skip a non-query head |
-| `core_tests/query_eviction.rs::preserves_queries_buffered_during_same_run_eviction` | ✓ **LANDED partial** (`feat/mock-streaming`) — 12 of 36: counts 1–3 × cache 1 and 10 × both fetch flags. Cache 0 does not ship `RemoveFromCache` (zero-cache drop). The shutdown-during-eviction flag was not wired (the provide would need `ActivityTaskManager`) |
+| `core_tests/query_eviction.rs::preserves_queries_buffered_during_same_run_eviction` | ✓ **LANDED partial** — 12 of 36 still (counts 1–3 × cache 1 and 10 × both fetch flags). Re-checked `feat/gap-fixes-6`: cache 0 still drops a finished run without `RemoveFromCache` (`workflows.blood` retains a finished run only when `max_cached > 0`). Their cache-0 cases expect that eviction, so they stay unwired. Shutdown-during-eviction: `ActivityTaskManager` exists, but `Worker.initiate_shutdown` always `needs` it and closes the slot dealer before buffered queries are delivered — not proven safe, not wired |
 | `core_tests/activity_tasks.rs::worker_shutdown_awaits_activity_completion_flushing_result`, `activities_must_be_flushed_to_server_on_shutdown` | ✓ **LANDED** (`feat/gap-fixes-4`) — `gap_hung_rpc_tests.blood`. `GrpcCaller.Parked` holds one RPC until release (one sleeper, no racing recv). Shutdown waits on `completions_in_flight` and a checked-out heartbeat manager. Grace cancellation is still deferred, so both grace values pin the flush-wait |
 | `core_tests/activity_tasks.rs::graceful_shutdown` | `graceful_shutdown_period` is on `WorkerConfig` but the outstanding activities are NOT cancelled on shutdown (`activities.blood` lists it) |
 | `core_tests/activity_tasks.rs::retryable_net_error_exhaustion_is_nonfatal` | the port's retryable `Internal` on an activity completion is retried by the CLIENT's retry layer; the leg needs the exhaustion (no retries left) to be non-fatal |
 | `core_tests/activity_tasks.rs::no_eager_activities_requested_when_worker_options_disable_it`, `activity_tasks_from_completion_are_delivered` | ✓ **LANDED (PR #70, `d15798b`)** — `packages/core/eager_activities_tests.blood` (the eager-activity delivery + the client worker registry) |
-| `core_tests/queries.rs::query_replay_with_continue_as_new_doesnt_reply_empty_command`, `legacy_query_combined_with_timer_fire_repro`, `a_cached_run_takes_the_next_task_after_a_legacy_query_fails_to_catch_up` | **sub-blockers dissolved** (`feat/gap-fixes-5`, checked, not re-ported). ContinueAsNew + same-completion cancel resolution exist (`workflow_machines.blood` terminal arm, `activity_machine.blood` `cancelled_before_sent`). `put_queries_in_act` already refuses a legacy query on a non-empty activation. The heartbeat is pull-fired (`wf_fire_due_la_heartbeats`) before the same poll takes a task — no `Notify`/`join`. Residual for `a_cached_run`: `complete_failed_activation` may answer a legacy query (`report_wft_failure`'s LegacyQuery arm) where the test expects zero query RPCs |
+| `core_tests/queries.rs::query_replay_with_continue_as_new_doesnt_reply_empty_command`, `legacy_query_combined_with_timer_fire_repro`, `a_cached_run_takes_the_next_task_after_a_legacy_query_fails_to_catch_up` | **residual re-checked, not narrowed** (`feat/gap-fixes-6`). `complete_failed_activation` still matches their `failed_completion`: a legacy query auto-fail is `RetryableLegacyQuery` (no RPC) only for `Unspecified` / `PaginationOrHistoryFetch`; `Fatal` (Query expired, `workflows.blood`) and `Nondeterminism` still answer via `report_wft_failure`'s `LegacyQuery` arm. Narrowing that arm would diverge from their code. The test's zero query RPCs are the catch-up path that never reports: heartbeat `force_create`, then a query whose history the cache cannot apply, then WFT 3 fails as `NonDeterministicError`. Missing capability: a poll stream the test extends after that heartbeat (their unbounded channel + `Notify`). Pre-scripted batches and `pump_query_alongside` cannot wait on the heartbeat before injecting the un-applicable history |
 | `core_tests/nexus_operations.rs` (4 legs) + `core_tests/workers.rs`'s 13 Nexus legs | the Nexus machinery (not ported) |
 | `core_tests/workers.rs::test_task_type_combinations_unified` | the four task types' combinations (Nexus + local activities) |
 | `core_tests/workflow_tasks.rs::both_normal_and_sticky_pollers_poll_concurrently` | ✓ **different** (`feat/gap-fixes-5`) — both queues polled with two slots outstanding. Not their ratio balancer; one task per queue |
 | `core_tests/workflow_tasks.rs::wft_heartbeat_carries_lang_versioning_behavior` | ✓ **LANDED** (`feat/gap-fixes-4`) — `gap_wft_heartbeat_tests.blood`. The heartbeat is the held completion with `force_create_new_workflow_task` (their mock reads that flag, not a separate RPC). It carries `lang_versioning_behavior`, not Unspecified |
 | `core_tests/workflow_tasks.rs::la_resolution_after_wft_not_found_during_eviction` | the `Notify` sync + the concurrently spawned completion (the failing-completion seam now exists — `core_tests_worker_evictions.blood` uses it — but the leg's concurrent shape does not) |
 | `core_tests/local_activity_workflow_task.rs::failed_tasks_from_every_history_page_are_named` | **dissolved** (`feat/mock-streaming`). The leg is already `worker_tests.blood::failed_tasks_from_every_history_page_are_named` and it passes. `Script.next` indexes steps by call count inside the last matching entry (`taken` clamped to the last step), so a second page and a last page in one `GetWorkflowExecutionHistory` entry are distinct replies. The old "returns the LAST entry" note described `override` replacing a previous entry, not steps within one entry |
-| the `StartHeartbeatTimeout` (LA heartbeat) legs | ✓ **LANDED** (`feat/gap-fixes-5`) — the manager records the deadline and emits `HeartbeatTimeout`; an eviction boundary aborts it. `after_heartbeat_deadline` does not report. `unchunked_local_activity_heartbeats_do_not_activate_lang` still needs the Fanout driver |
+| the `StartHeartbeatTimeout` (LA heartbeat) legs | ✓ **LANDED** (`feat/gap-fixes-5`) — the manager records the deadline and emits `HeartbeatTimeout`; an eviction boundary aborts it. `after_heartbeat_deadline` does not report. `unchunked_local_activity_heartbeats_do_not_activate_lang` landed in `feat/gap-fixes-6` (the Fanout deferral was stale) |
 
 `blood check` clean; `blood lint` 3 (baseline, 0 new). The seven legs are offline — they need no
 server. (The workspace's offline count after this branch also includes PR #70's eager-activity

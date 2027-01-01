@@ -2241,6 +2241,196 @@ test "chunking_mode_is_chosen_only_on_first_completion" {
     }
 }
 
+/// Compare two resolution activations the way their `assert_eq!(jobs)` does, on the fields
+/// the proto has no `Eq` for: job name, seq, locality, and the completed result bytes.
+priv fn uh_resolutions_eq(
+    a: coresdk.workflow_activation.WorkflowActivation,
+    b: coresdk.workflow_activation.WorkflowActivation,
+) -> bool {
+    if rd_job_names(a) != rd_job_names(b) {
+        return false
+    }
+    if a.jobs.len() == 0u64 {
+        return b.jobs.len() == 0u64
+    }
+    match a.jobs[0].variant {
+        .Some(.ResolveActivity(ra)) => match b.jobs[0].variant {
+            .Some(.ResolveActivity(rb)) => {
+                if ra.seq != rb.seq || ra.is_local != rb.is_local {
+                    return false
+                }
+                let pa = uh_completed_bytes(ra)
+                let pb = uh_completed_bytes(rb)
+                if pa.len() != pb.len() {
+                    return false
+                }
+                let i: u64 = 0
+                while i < pa.len() {
+                    if pa[i] != pb[i] {
+                        return false
+                    }
+                    i += 1u64
+                }
+                true
+            },
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+priv fn uh_completed_bytes(
+    r: coresdk.workflow_activation.ResolveActivity,
+) -> std.Vec<u8> {
+    match r.result {
+        .Some(res) => match res.status {
+            .Some(.Completed(s)) => {
+                if s.result is .Some(p) {
+                    p.data.clone()
+                } else {
+                    []
+                }
+            },
+            _ => [],
+        },
+        .None => [],
+    }
+}
+
+/// Record the machines' marker commands into `history` (their loop over `get_commands`).
+priv fn uh_record_markers(move history: TestHistoryBuilder, mut live: ReplayManager) -> TestHistoryBuilder {
+    let _ = TestHistoryBuilder.add_workflow_task_completed(mut history)
+    let completed_id = TestHistoryBuilder.current_event_id(history)
+    let commands = wm_get_commands(mut live.wfm)
+    let ci: u64 = 0
+    while ci < commands.len() {
+        let cmd = commands[ci].clone()
+        match cmd.attributes {
+            .Some(.RecordMarkerCommandAttributes(m)) => {
+                let details: std.Vec<temporal.api.history.v1.MarkerRecordedEventAttributes_DetailsEntry> = []
+                let di: u64 = 0
+                while di < m.details.len() {
+                    let e = m.details[di]
+                    details.push(temporal.api.history.v1.MarkerRecordedEventAttributes_DetailsEntry {
+                        key: e.key.clone(),
+                        value: e.value.clone(),
+                    })
+                    di += 1u64
+                }
+                let attrs = temporal.api.history.v1.MarkerRecordedEventAttributes {
+                    marker_name: m.marker_name.clone(),
+                    details: details,
+                    header: m.header,
+                    failure: m.failure,
+                    workflow_task_completed_event_id: completed_id,
+                }
+                let _ = TestHistoryBuilder.add_marker_recorded(mut history, attrs)
+            },
+            _ => assert false,
+        }
+        ci += 1u64
+    }
+    history
+}
+
+/// One `unchunked_local_activity_heartbeats_do_not_activate_lang` case.
+priv fn uh_heartbeat_case(legacy_query_before_heartbeat: bool) -> std.Result<(), WFMachinesError>
+    needs { std.sys.Clock } {
+    let history = TestHistoryBuilder {}
+    let _ = TestHistoryBuilder.add_by_type(mut history, .WorkflowExecutionStarted)
+    TestHistoryBuilder.add_workflow_task_scheduled_and_started(mut history)
+    let live = rd_manager(history.clone())
+    let _ = ReplayManager.get_next_activation(mut live)?
+    let _ = ReplayManager.push_commands_and_iterate(mut live, [])?
+    let _ = TestHistoryBuilder.add_workflow_task_completed(mut history)
+    let flag = CoreInternalFlags.to_u32(.DisableWorkflowTaskChunking)
+    TestHistoryBuilder.set_flags_first_wft(mut history, [flag], [])
+
+    let _ = TestHistoryBuilder.add_we_signaled(mut history, "start", [])
+    TestHistoryBuilder.add_workflow_task_scheduled_and_started(mut history)
+    let (info2, history2) = rp_one_wft(history.clone(), 2u64)
+    history = history2
+    let update2 = HistoryUpdate.new_from_events(
+        info2.events.clone(),
+        info2.previous_started_event_id,
+        info2.workflow_task_started_event_id,
+    )
+    let activation = ReplayManager.new_work_from_server(mut live, update2, [], false)?
+    assert activation.jobs.len() > 0u64
+    assert activation.jobs[0].variant is .Some(.SignalWorkflow(_))
+    let workflow = RdFanoutWorkflow {}
+    let _ = ReplayManager.push_commands_and_iterate(
+        mut live,
+        [rd_fanout_schedule(mut workflow, .Work { index: 1u32 })],
+    )?
+    let _ = ReplayManager.drain_queued_local_activities(mut live)
+    let _ = TestHistoryBuilder.add_workflow_task_completed(mut history)
+
+    TestHistoryBuilder.add_workflow_task_scheduled_and_started(mut history)
+    if legacy_query_before_heartbeat {
+        let (info_q, history_q) = rp_one_wft(history.clone(), 3u64)
+        history = history_q
+        let update_q = HistoryUpdate.new_from_events(
+            info_q.events.clone(),
+            info_q.previous_started_event_id,
+            info_q.workflow_task_started_event_id,
+        )
+        let qact = ReplayManager.new_work_from_server(mut live, update_q, [], true)?
+        assert qact.jobs.len() == 0u64
+        let _ = ReplayManager.push_commands_and_iterate(mut live, [])?
+    }
+    let (info3, history3) = rp_one_wft(history.clone(), 3u64)
+    history = history3
+    let update3 = HistoryUpdate.new_from_events(
+        info3.events.clone(),
+        info3.previous_started_event_id,
+        info3.workflow_task_started_event_id,
+    )
+    let heartbeat = ReplayManager.new_work_from_server(mut live, update3, [], false)?
+    assert heartbeat.jobs.len() == 0u64
+    assert !live.awaiting_activation_completion
+    let _ = ReplayManager.push_commands_and_iterate(mut live, [])?
+    let payload = rd_activity_payload(.Work { index: 1u32 })
+    let _ = ReplayManager.notify_of_local_result(mut live, rd_la_resolution(1u32, payload))?
+    let live_resolution = ReplayManager.get_next_activation(mut live)?
+    assert live_resolution.jobs.len() > 0u64
+    assert live_resolution.jobs[0].variant is .Some(.ResolveActivity(_))
+    let _ = ReplayManager.push_commands_and_iterate(mut live, [])?
+
+    history = uh_record_markers(move history, mut live)
+    TestHistoryBuilder.add_workflow_task_scheduled_and_started(mut history)
+
+    let replay = rd_manager(move history)
+    let _ = ReplayManager.get_next_activation(mut replay)?
+    let _ = ReplayManager.push_commands_and_iterate(mut replay, [])?
+    let signal = ReplayManager.get_next_activation(mut replay)?
+    assert signal.jobs.len() > 0u64
+    assert signal.jobs[0].variant is .Some(.SignalWorkflow(_))
+    let replay_workflow = RdFanoutWorkflow {}
+    let _ = ReplayManager.push_commands_and_iterate(
+        mut replay,
+        [rd_fanout_schedule(mut replay_workflow, .Work { index: 1u32 })],
+    )?
+    let replay_resolution = ReplayManager.get_next_activation(mut replay)?
+    assert uh_resolutions_eq(replay_resolution, live_resolution)
+    let _ = ReplayManager.push_commands_and_iterate(mut replay, [])?
+    let tail = ReplayManager.get_next_activation(mut replay)?
+    assert tail.jobs.len() == 0u64
+    assert !replay.awaiting_activation_completion
+    .Ok(())
+}
+
+test "unchunked_local_activity_heartbeats_do_not_activate_lang" {
+    // Their rstest: `legacy_query_before_heartbeat` false and true. A heartbeat WFT (and a
+    // legacy query sitting on that same task) must not activate lang — the LA resolution is
+    // the next activation, and replay of the recorded marker produces the same job.
+    // The Fanout driver is `RdFanoutWorkflow` (Lane 7); the manager is `ReplayManager`.
+    provide { std.tasks.PoolTasks, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let _ = uh_heartbeat_case(false)?
+        let _ = uh_heartbeat_case(true)?
+    }
+}
+
 // ---------------------------------------------------------------------------------------------
 // M6 Lane 7 — the two `history_info.rs` tests
 // ---------------------------------------------------------------------------------------------

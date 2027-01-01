@@ -80,7 +80,9 @@ pub struct BinaryHeaderPair {
 
 /// Client mTLS material (their `ClientTlsOptions`).
 ///
-/// Carried by envconfig. Not applied to the channel — see `TlsOptions`.
+/// Parsed by envconfig. Not applied: `grpc.ChannelConfig` and `tls.ClientConfig` have no
+/// client-certificate slot (`http.H2Socket.connect` takes only a `tls.TrustStore`). A connect
+/// that carries this fails rather than silently dropping mTLS. See `Connection.channel_config`.
 pub struct ClientTlsOptions {
     pub client_cert: std.Vec<u8>,
     pub client_private_key: std.Vec<u8>,
@@ -88,10 +90,12 @@ pub struct ClientTlsOptions {
 
 /// TLS settings for a connection (their `TlsOptions`, the fields envconfig fills).
 ///
-/// `server_root_ca_cert`, `domain` (SNI) and `client_tls_options` are parsed and stored.
-/// `Connection.connect` and `Transport.Live` do not read them: channel open still follows the
-/// caller-provided `tls.Tls` service (POLISH #8). `disable_host_verification` is not a field
-/// here — their `build_tls_options` drops it too; it stays on `ClientConfigTLS`.
+/// `Connection.channel_config` reads these when opening a channel (their `add_tls_to_channel`).
+/// `server_root_ca_cert` becomes the `tls.TrustStore` passed to `grpc.ChannelConfig.tls_url`;
+/// absent, the system roots are used (their `with_native_roots`). `domain` is honored only when
+/// it is the connect host — Blood's channel verifies `url.host` and has no separate SNI.
+/// `client_tls_options` cannot be applied (no client-certificate slot) and fails the connect.
+/// `disable_host_verification` is not a field here — their `build_tls_options` drops it too.
 pub struct TlsOptions {
     pub server_root_ca_cert: std.Option<std.Vec<u8>> = .None,
     pub domain: std.Option<str> = .None,
@@ -101,6 +105,32 @@ pub struct TlsOptions {
 /// Their `TlsOptions::default` (no CA, no SNI, no client cert).
 pub fn TlsOptions.default() -> TlsOptions {
     TlsOptions {}
+}
+
+/// Copy the TLS material. `TlsOptions` is not `Copy` (it owns cert bytes).
+///
+/// Named `duplicate` because `clone` is reserved.
+pub fn TlsOptions.duplicate(t: TlsOptions) -> TlsOptions {
+    let ca: std.Option<std.Vec<u8>> = match t.server_root_ca_cert {
+        .None => .None,
+        .Some(bytes) => .Some(bytes.clone()),
+    }
+    let domain: std.Option<str> = match t.domain {
+        .None => .None,
+        .Some(name) => .Some(name.clone()),
+    }
+    let client: std.Option<ClientTlsOptions> = match t.client_tls_options {
+        .None => .None,
+        .Some(opts) => .Some(ClientTlsOptions {
+            client_cert: opts.client_cert.clone(),
+            client_private_key: opts.client_private_key.clone(),
+        }),
+    }
+    TlsOptions {
+        server_root_ca_cert: ca,
+        domain: domain,
+        client_tls_options: client,
+    }
 }
 
 /// Options for `Connection.connect` (their `ConnectionOptions`).
@@ -149,9 +179,10 @@ pub struct ConnectionOptions {
     pub payload_limits: temporalio.common.PayloadLimitsOptions = temporalio.common.PayloadLimitsOptions.default(),
     /// TLS material from envconfig (`TlsOptions`).
     ///
-    /// Carried so a loaded profile round-trips onto the options their `TryFrom` fills. Not read
-    /// by `Connection.connect`, `Transport.Live`, or channel open — cert bytes, the CA, and SNI
-    /// are inert until the TLS wiring in POLISH #8 lands. See docs/CLONE-MAP.md.
+    /// Read by `Connection.channel_config` (their `add_tls_to_channel`). `Some` enables TLS even
+    /// when `target` is `http://` — the scheme is rewritten to `https` and the port is kept.
+    /// An `https://` target enables TLS on its own, matching tonic. See the field-status table
+    /// in docs/POLISH.md #8.
     pub tls_options: std.Option<TlsOptions> = .None,
 }
 
@@ -338,6 +369,9 @@ pub struct Connection {
     pub payloads_warn_size: u64 = temporalio.common.DEFAULT_PAYLOADS_WARN_SIZE,
     /// Resolved memo warning threshold (their `ConnectionInner.memo_warn_size`). `0` disables.
     pub memo_warn_size: u64 = temporalio.common.DEFAULT_MEMO_WARN_SIZE,
+    /// TLS material copied from `ConnectionOptions`. `.None` and an `http://` target stay
+    /// cleartext. See `Connection.channel_config`.
+    pub tls_options: std.Option<TlsOptions> = .None,
 }
 
 /// The data converter this connection offers to its clients (their `Connection` has no such
@@ -371,14 +405,145 @@ pub fn Connection.set_binary_headers(move c: Connection, move headers: std.Vec<B
     c
 }
 
+/// Copy `tls_options` onto a `Connection`. `Option.clone` needs the inner clone.
+priv fn tls_options_cloned(o: std.Option<TlsOptions>) -> std.Option<TlsOptions> {
+    match o {
+        .None => .None,
+        .Some(section) => .Some(TlsOptions.duplicate(section)),
+    }
+}
+
+/// Their domain override vs the connect host. Case-insensitive, brackets ignored.
+priv fn tls_names_match(host: str, domain: str) -> bool {
+    let h: str = if host.len() >= 2u64 && host.byte(0) == '[' && host.byte(host.len() - 1u64) == ']' {
+        host[1..host.len() - 1u64].clone()
+    } else {
+        host.clone()
+    }
+    let d: str = if domain.len() >= 2u64 && domain.byte(0) == '[' && domain.byte(domain.len() - 1u64) == ']' {
+        domain[1..domain.len() - 1u64].clone()
+    } else {
+        domain.clone()
+    }
+    std.text.eq_ignore_ascii_case(h, d)
+}
+
+/// Refuse the TLS fields Blood's channel cannot express, instead of connecting without them.
+///
+/// Their `add_tls_to_channel` sets SNI / `:authority` from `domain` and presents
+/// `client_tls_options` as the client identity. `grpc.ChannelConfig.tls_url` verifies
+/// `url.host` only, and `http.H2Socket.connect` takes a trust store and no client cert.
+priv fn tls_refuse_unexpressible(opts: std.Option<TlsOptions>, host: str) -> () fails { grpc.Status } {
+    if opts is .Some(section) {
+        if section.client_tls_options is .Some(_) {
+            fail grpc.Status.invalid_argument(
+                "client_tls_options cannot be applied: grpc.ChannelConfig has no client certificate slot (tls.ClientConfig carries no identity; H2Socket.connect takes only a TrustStore)",
+            )
+        }
+        if section.domain is .Some(name) {
+            if !tls_names_match(host, name) {
+                fail grpc.Status.invalid_argument(
+                    "TLS domain '${name}' does not match connect host '${host}': grpc verifies url.host and has no separate SNI override",
+                )
+            }
+        }
+    }
+}
+
+/// Their CA branch: PEM bytes, or the native roots when unset.
+priv fn tls_roots(opts: std.Option<TlsOptions>) -> tls.TrustStore
+    needs { std.sys.TlsRoots }
+    fails { grpc.Status } {
+    if opts is .Some(section) {
+        if section.server_root_ca_cert is .Some(pem) {
+            return tls_roots_from_pem(pem.view_of())?
+        }
+    }
+    tls_system_roots()?
+}
+
+/// Their `Certificate::from_pem` + the empty-store rejection in `build_custom_rustls_config`.
+priv fn tls_roots_from_pem(pem: [u8]) -> tls.TrustStore fails { grpc.Status } {
+    if pem.len() == 0u64 {
+        fail grpc.Status.invalid_argument(
+            "None of the provided CA certificates could be parsed. Ensure the PEM data contains valid X.509 certificates.",
+        )
+    }
+    let store: tls.TrustStore = try {
+        tls.TrustStore.from_pem(pem)?
+    } catch {
+        e => {
+            let detail: str = ""
+            e.show(mut detail)
+            fail grpc.Status.invalid_argument("Failed to parse CA certificate PEM: ${detail}")
+        },
+    }
+    if store.len() == 0u64 {
+        fail grpc.Status.invalid_argument(
+            "None of the provided CA certificates could be parsed. Ensure the PEM data contains valid X.509 certificates.",
+        )
+    }
+    store
+}
+
+/// Their `with_native_roots` when no `server_root_ca_cert` is set.
+priv fn tls_system_roots() -> tls.TrustStore
+    needs { std.sys.TlsRoots }
+    fails { grpc.Status } {
+    let store: tls.TrustStore = try {
+        tls.TrustStore.system()?
+    } catch {
+        e => {
+            let detail: str = ""
+            e.show(mut detail)
+            fail grpc.Status.invalid_argument("No native TLS root certificates found: ${detail}")
+        },
+    }
+    if store.len() == 0u64 {
+        fail grpc.Status.invalid_argument("No native TLS root certificates found")
+    }
+    store
+}
+
+/// An `https://` URL for `url`, keeping host and port. Their tonic endpoint keeps the
+/// address and `tls_config` turns encryption on; `tls_url` requires the `https` scheme.
+priv fn tls_https_url(move url: http.Url) -> http.Url fails { grpc.Status } {
+    if url.scheme is http.Scheme.Https {
+        return url
+    }
+    let text = "https://${url.host}:${url.port}/"
+    try {
+        http.parse_url(text)?
+    } catch {
+        http.BadUrl { .. } => fail grpc.Status.invalid_argument("invalid Temporal target URL"),
+    }
+}
+
 /// The `grpc.ChannelConfig` this connection opens channels with.
-pub fn Connection.channel_config(c: Connection) -> grpc.ChannelConfig fails { grpc.Status } {
+///
+/// Their `add_tls_to_channel`: TLS is on when `tls_options` is set or the target is `https://`.
+/// The CA PEM (when set) is the only trust store; otherwise the system roots are used (their
+/// `with_native_roots`, via `tls.TrustStore.system`). Host verification is always `url.host` —
+/// a `domain` that differs, and any client certificate, are refused rather than silently
+/// ignored. `grpc.ChannelConfig` has no client-certificate slot and no SNI separate from the
+/// connect host (`http.H2Socket.connect` takes only a `tls.TrustStore`).
+pub fn Connection.channel_config(c: Connection) -> grpc.ChannelConfig
+    needs { std.sys.TlsRoots }
+    fails { grpc.Status } {
     let url: http.Url = try {
         http.parse_url(c.target)?
     } catch {
         http.BadUrl { .. } => fail grpc.Status.invalid_argument("invalid Temporal target URL"),
     }
-    let cfg: grpc.ChannelConfig = grpc.ChannelConfig.cleartext_url(move url)?
+    let use_tls: bool = url.scheme is http.Scheme.Https || c.tls_options is .Some(_)
+    let cfg: grpc.ChannelConfig = if use_tls {
+        tls_refuse_unexpressible(c.tls_options, url.host)?
+        let roots: tls.TrustStore = tls_roots(c.tls_options)?
+        let https: http.Url = tls_https_url(move url)?
+        grpc.ChannelConfig.tls_url(move https, move roots)?
+    } else {
+        grpc.ChannelConfig.cleartext_url(move url)?
+    }
     let cfg: grpc.ChannelConfig = if c.allow_private_ips { cfg.with_private_ips() } else { cfg }
     let cfg: grpc.ChannelConfig = match c.connect_timeout {
         .None => cfg,
@@ -509,6 +674,7 @@ pub fn Connection.from_options(move options: ConnectionOptions) -> Connection {
         data_converter: options.data_converter,
         payloads_warn_size: options.payload_limits.payloads_warn_size,
         memo_warn_size: options.payload_limits.memo_warn_size,
+        tls_options: tls_options_cloned(options.tls_options),
     }
 }
 
@@ -598,7 +764,7 @@ priv fn pool_checkout(
     free: std.sync.Shared<std.sync.Mutex<std.Vec<grpc.Channel>>>,
     conn: Connection,
 ) -> grpc.Channel
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, tls.Tls }
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, tls.Tls, std.sys.TlsRoots }
     fails { grpc.Status } {
     let reused: std.Option<grpc.Channel> = std.sync.Shared.with_mutex(free, { mut v => {
         let taken: std.Option<grpc.Channel> = try {
@@ -631,7 +797,7 @@ priv fn pool_checkin(
 
 /// The live channel pool for one connection.
 pub layer ChannelPool.Live(move conn: Connection): ChannelPool
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, tls.Tls } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, tls.Tls, std.sys.TlsRoots } {
     let free: std.sync.Shared<std.sync.Mutex<std.Vec<grpc.Channel>>> =
         std.sync.Shared.new_mutex(std.Vec.new_linear<grpc.Channel>())
     defer close_free_list(move free)
