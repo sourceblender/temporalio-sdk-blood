@@ -5630,3 +5630,20 @@ memo is a `Vec<MemoEntry>` on the lang side and a `Memo` on the server-command s
 `HashMap<String, Payload>` is both at once). Their map holds one entry each, so ordering is
 not a difference. **matched** — the preserved set is the same three values, read from the
 same source (the run's start attributes).
+
+## Heading-count corrections — the parity table's own rows vs its heading (2027-01-01, branch `feat/drift-fixes`)
+
+The drift pass's other doc-only findings, recorded here because this file is
+**append-only** — the headings themselves are not rewritten.
+
+- **2027-01-01 — `docs/CLONE-MAP.md:2757`'s heading count is behind.** The heading reads
+  *"### Parity — the 55 ported tests"* but the table under it has **63** rows (numbered
+  1–59 plus `41a`–`41d`, one upstream test split into four legs). Every one of the 63
+  carries a verdict: **48 matched + 15 different**. The heading was accurate at `6d89862`
+  ("55 client-crate unit tests", which added rows up to 55) and was never updated when
+  later lanes appended rows 56–59 and the `41a`–`41d` split. `docs/COUNTS.md` counts this
+  same table as "M6 Lane 5 client unit tests | 48 | 15 | 0 | 0" — 63 rows — so **the
+  heading is the odd one out**: it disagrees with the table under it AND with COUNTS.md,
+  while the two others agree. Re-derived at `bb24de2`: the verdict split is 48 / 15,
+  unchanged. *(This was already flagged by the ledger-audit pass at
+  `docs/LEDGER-AUDIT.md` §2 C9; the prose was not edited then.)*
