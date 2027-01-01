@@ -4992,7 +4992,7 @@ was missing when the ledger was written.
 | `core_tests/workflow_tasks.rs::both_normal_and_sticky_pollers_poll_concurrently` | the sticky divergence stands — one poller task per queue, not their concurrent pool |
 | `core_tests/workflow_tasks.rs::wft_heartbeat_carries_lang_versioning_behavior` | ✓ **LANDED** (`feat/gap-fixes-4`) — `gap_wft_heartbeat_tests.blood`. The heartbeat is the held completion with `force_create_new_workflow_task` (their mock reads that flag, not a separate RPC). It carries `lang_versioning_behavior`, not Unspecified |
 | `core_tests/workflow_tasks.rs::la_resolution_after_wft_not_found_during_eviction` | the `Notify` sync + the concurrently spawned completion (the failing-completion seam now exists — `core_tests_worker_evictions.blood` uses it — but the leg's concurrent shape does not) |
-| `core_tests/local_activity_workflow_task.rs::failed_tasks_from_every_history_page_are_named` | the paged mock client (the `Script` returns the LAST entry per RPC name, so a second + a last page cannot be scripted) |
+| `core_tests/local_activity_workflow_task.rs::failed_tasks_from_every_history_page_are_named` | **dissolved** (`feat/mock-streaming`). The leg is already `worker_tests.blood::failed_tasks_from_every_history_page_are_named` and it passes. `Script.next` indexes steps by call count inside the last matching entry (`taken` clamped to the last step), so a second page and a last page in one `GetWorkflowExecutionHistory` entry are distinct replies. The old "returns the LAST entry" note described `override` replacing a previous entry, not steps within one entry |
 | the `StartHeartbeatTimeout` (LA heartbeat) legs | the LA heartbeat timeout (`LocalActivityNotification::HeartbeatTimeout` is deferred — `local_activities.blood` accepts the request and ignores it) |
 
 `blood check` clean; `blood lint` 3 (baseline, 0 new). The seven legs are offline — they need no
@@ -5113,3 +5113,12 @@ query-alongside seam and against a repeat-count:
 
 Not landed. The missing piece is a poll loop that keeps pulling while an activation is
 outstanding — their stream, not a script row.
+
+## Mock streaming — paged history client (2027-01-01, dissolved)
+
+`failed_tasks_from_every_history_page_are_named` was listed as blocked on a paged mock
+client. Checked before adding one: `worker_tests.blood` already ports the leg, and
+`blood test -k failed_tasks_from_every_history_page_are_named` passes. The script answers
+`GetWorkflowExecutionHistory` with two `.Reply` steps (page token `[2]`, then the last
+page). `Script.next` walks those steps by call count and only repeats the last step once
+they are exhausted. No new seam.
