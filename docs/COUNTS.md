@@ -293,10 +293,17 @@ Not counted as flips:
 
 ## Suite arithmetic
 
-`blood test` on this tree: **858 passed, 43 skipped, 0 failed, 901 executed**.
-`git grep -c '^test '` is 901 declarations. One declaration per executed test.
-The 43 skips are the live gates (`TEMPORAL_LIVE`, and for the Rust-worker
-interop also `TEMPORAL_RUST_WORKER`). This pass did not re-run live.
+**At `main` @ `51d0245` (re-measured 2027-01-01, M7 bookkeeping): `blood test`
+gives 880 passed, 44 skipped, 0 failed, 924 executed.** `git grep -c '^test "'`
+is 924 declarations, and `blood test --list` lists 924 — one declaration per
+executed test, in both directions. The 44 skips are the live gates
+(`TEMPORAL_LIVE`, and for the Rust-worker interop also `TEMPORAL_RUST_WORKER`).
+This pass did not re-run live.
+
+The numbers this section originally quoted — **858 passed, 43 skipped, 901
+executed** — were the tree at `ecfcc1b` (PR #68), not at HEAD. They are correct
+for `ecfcc1b` and are left in place; the 924 / 880 / 44 above is the `51d0245`
+figure.
 
 ### The `~378` vs `386` plan discrepancy — RESOLVED 2027-01-01
 
@@ -346,6 +353,72 @@ Lane 8 is outside that figure ("94 + ~300 unblocked").
   case. Folding makes the suite smaller than the upstream case count; splitting
   makes it larger. Neither is the main reason 858 exceeds ~378. The main reason
   is machinery plus the lanes the plan did not put in the 378.
+
+### Footnote — "841 offline" vs 891 declarations (Lane 8 stage 2c)
+
+The Lane 8 stage 2c section (PR #67, `21724d0`) says **841 offline / 42
+skipped**. That commit has **891** `test "` declarations, and `blood test` at
+`22f5733` (the branch tip it merged) gives **849 passed + 42 skipped = 891
+executed**. 891 − 42 = 849, not 841.
+
+**The 841 is not a pass count at all — it is the declaration count at an
+earlier commit, and it was labelled "offline".** The stage 2c branch's own
+history:
+
+| commit | what it is | declarations | `blood test` |
+|---|---|---:|---|
+| `dc870e1` | the stage 2c+2d+2e **dispatch** (before the proof legs) | **841** | 841 executed, 800 passed, 41 skipped |
+| `ee99b13` | + the **proof legs** (the 20 update/cancel/patch legs) | 861 | — |
+| `22f5733` | + `origin/main` merged in (PR #66's proto closure) | **891** | **849 passed, 42 skipped** |
+
+`blood test` at `dc870e1` reports `picked=841 executed=841 passed=800
+skipped=41` — so **841 is that commit's declaration count**, and the section's
+sentence "841 offline / 42 skipped" mixed that number with the *later* commit's
+skip count (42, which is the `22f5733` figure). The two halves of the sentence
+are from two different commits.
+
+**Why declarations ≠ passes.** A `test "..." { … }` declaration is one test
+*block*; it may contain several assertions and may run a loop over several
+upstream cases. The offline pass count is the declarations **minus the
+live-gated skips**, and the skips are gated at runtime, not at declaration time:
+
+- `std.test.skip` fires when `TEMPORAL_LIVE` is unset (and, for the Rust-worker
+  interop legs, when `TEMPORAL_RUST_WORKER` is unset too). A block that skips is
+  still **executed** — it is counted in `executed`, not in `passed`.
+- The skips are also **per-package scoped**: the live legs live in
+  `packages/core`, `packages/client` and `packages/sdk`, and
+  `blood test packages/core` counts only that package's declarations and
+  skips.
+- A single block can carry more than one skip site (the `TEMPORAL_LIVE` gate and
+  the `TEMPORAL_RUST_WORKER` gate), but it reports **one** skip.
+
+At `22f5733` there are 46 `std.test.skip` call sites and 42 skipped tests —
+the difference is blocks whose skip site is behind a branch that does not run
+(the Rust-worker interop legs are skipped for the *other* reason first).
+
+**The verified arithmetic**, one command each:
+
+```
+blood test --list            # at 22f5733: listed=891 picked=891 executed=0
+blood test                   # at 22f5733: picked=891 executed=891 passed=849 skipped=42
+```
+
+`listed == picked == executed` and `passed + skipped == executed`, so
+**declarations = executed = passes + skips**, with no third quantity. The
+"841 offline" of the stage 2c sentence is a stale declaration count, and 42 is
+a skip count from a later commit; neither number is wrong on its own, but the
+sentence pairs them as if they came from one run.
+
+**At HEAD the same identity holds**, with the live gates still closed:
+
+```
+git grep -c '^test "' -- '*.blood'   # 924 declarations
+blood test --list                    # listed=924 picked=924 executed=0
+blood test                           # picked=924 executed=924 passed=880 skipped=44
+```
+
+924 = 880 + 44. There are 48 `std.test.skip` call sites in the tree against 44
+skipped tests, for the same reason as at `22f5733`.
 
 ## Git cross-check — RE-VERIFIED 2027-01-01 against `gh`
 

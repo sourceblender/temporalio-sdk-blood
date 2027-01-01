@@ -798,21 +798,29 @@ files). **No parity row claims a test that never landed.**
 
 ### 7.6 Inconsistencies flagged (not fixed — this pass is docs-only)
 
-1. **CLONE-MAP:2358** — the Lane 1 summary row claims "same names" for 20 legs but names
-   none of them. Verifiable by hand; not by name. **Fix:** list the 20 names.
-2. **CLONE-MAP:2287, 2288** (M6 L0-c) — two deferred rows whose "ours" cell is `—`. The
-   row at 2289 (`wft_poller.rs` timeout / shutdown / poll-error legs) has a *status* cell
-   that is a prose note, not a `matched` / `different` / `deferred` verdict, so it is
-   counted as **unlabeled** in the roll-up. **Fix:** give it a verdict.
-3. **CLONE-MAP:3221** (M6 L0-j) — `local_activity_marker_records_activation_index` is
-   marked **different (not one of their names)**: a port-only test, correctly labelled.
-   No fix needed; noted so the roll-up's "different" bucket is read correctly (it mixes
-   "ported but diverges" with "ours-only").
-4. **CLONE-MAP:3339 and :3340** (M6 Lane 5c) — the same upstream test
-   (`client_tests.rs::non_retryable_errors`) appears twice, the second labelled "(the
-   control)". Two distinct legs, so both count — but the two rows share an upstream name
-   and differ only by the trailing qualifier, which is why the roll-up keys on
-   *(name, leg)*.
+> **Line numbers in this list were re-anchored on 2027-01-01** (the M7 bookkeeping pass
+> added a table to the CLONE-MAP, so every line below shifted). The line numbers are
+> current as of `51d0245` + the M7 bookkeeping branch; the **section names** are the
+> durable reference.
+
+1. **CLONE-MAP:2461** (M6 Lane 1 GAP-3/4/5) — the Lane 1 summary row claims "same names"
+   for 20 legs but names none of them. Verifiable by hand; not by name. **Fix:** list the
+   20 names.
+2. **CLONE-MAP:2388, 2389** (M6 L0-c — sticky queues, `### Parity`) — two deferred rows
+   whose "ours" cell is `—`. The row at 2392 (`wft_poller.rs` timeout / shutdown /
+   poll-error legs) has a *status* cell that is a prose note, not a `matched` / `different`
+   / `deferred` verdict, so it is counted as **unlabeled** in the roll-up. **Fix:** give it
+   a verdict.
+3. **CLONE-MAP:3324** (M6 L0-j — event groups, `### Parity`) —
+   `local_activity_marker_records_activation_index` is marked **different (not one of
+   their names)**: a port-only test, correctly labelled. No fix needed; noted so the
+   roll-up's "different" bucket is read correctly (it mixes "ported but diverges" with
+   "ours-only").
+4. **CLONE-MAP:3442 and :3443** (M6 Lane 5c — the client-side integ legs, live) — the same
+   upstream test (`client_tests.rs::non_retryable_errors`) appears twice, the second
+   labelled "(the control)". Two distinct legs, so both count — but the two rows share an
+   upstream name and differ only by the trailing qualifier, which is why the roll-up keys
+   on *(name, leg)*.
 5. **§3.1 of this document** still says the client port implements *"12 hand-written
    `Client.*` wrappers"* and *"12 / 241 RPCs (5.0 %)"*. The refresh's count is **27 / 241
    (11.2 %)**. **The §3 narrative was not re-verified item by item** — the refresh fixes the
@@ -822,6 +830,34 @@ files). **No parity row claims a test that never landed.**
    The refresh's census shows our `WorkflowExecutionDescription` is present (it is among the
    70 ported client types), but the 13-accessor question is a *shape* question the
    type-level metric cannot answer. **Unverified by this pass.**
+
+### 7.7 The M7 bookkeeping pass (2027-01-01, `main` @ `51d0245`)
+
+A docs-only pass that closed the five inconsistencies the parity roll-up flagged.
+**Nothing in §0–§7.6 was rewritten**; this subsection records what the pass did, so
+a reader of the older sections knows what has since been settled. The full detail
+lives in [COUNTS.md](COUNTS.md), which is the parity roll-up's home.
+
+| # | flagged inconsistency | resolution |
+|---|---|---|
+| 1 | Lane 1 (PR #31) has no parity table | **Reconstructed** on 2027-01-01 from the merge's own six commits + the CLONE-MAP sections the lane's work landed in. 40 rows over 38 upstream tests: 38 matched, 2 different, 0 deferred. Marked `RECONSTRUCTED` and counted on its own line so it never contaminates the contemporaneous total |
+| 2 | 73 unmarked parity rows | **All 73 now carry a `status` cell** in the CLONE-MAP: 59 matched, 13 different, 1 deferred. Categorized by *why* they were unmarked (2 tables had no status column; 7 had a prose `notes` column). The rows whose marking rests on an inference are listed in a COUNTS.md appendix asking the lane owner |
+| 3 | plan says ~378, the column sums to 386 | **Explained.** 386 is the §5 table's column sum; 378 is what the total cell says. The 8-test gap is **lane 4** (table `~54` vs the subsection's `~46`, where 46 excludes the `worker/mod.rs` 8). It was internal to the plan's original commit `d106654` — not double-counting, not sprint drift |
+| 4 | PR #16 closed-not-merged | **Verified** via `gh`: `state: CLOSED`, `mergedAt: null`, closed `2027-01-01T02:36:30Z`. The same title was re-submitted as **#17** and merged 51 s later, so #16's work IS in the tree. 71 PRs, 70 merged. The root README carries no PR count |
+| 5 | stage 2c "841 offline" vs 891 declarations | **Explained.** 841 is `dc870e1`'s **declaration count** (before the proof legs), not a pass count; the sentence paired it with `22f5733`'s skip count (42). At `22f5733`: 891 declared = 891 executed = 849 passed + 42 skipped. `blood test --list` at HEAD: 924 listed = 924 executed = 880 passed + 44 skipped |
+
+**Items 1 and 2 also close the §7.5 question.** §7.5 said "no parity row claims a
+test that never landed" — one unmatched row (the Lane 1 grouping row) was flagged
+as unverifiable by name. The reconstructed Lane 1 table now names all 38 legs, so
+the grouping row is resolved by the table that replaces it. **§7.5's other counts
+(246 checked / 245 resolved) are NOT recomputed** — that is a separate mechanical
+pass over the status tables, and this pass did not re-run it.
+
+**Still open after this pass** (unchanged, and listed so nothing looks closed that
+isn't): §7.6 item 1 (the 20 `SkipOutstanding` names), §7.6 item 2 (the L0-c
+`wft_poller.rs` prose cell), §7.6 items 5 and 6 (the §1–§4 narrative and the
+`WorkflowExecutionDescription` shape question), and the COUNTS.md appendix's
+lane-owner list.
 
 ---
 

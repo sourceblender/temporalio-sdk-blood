@@ -4364,6 +4364,18 @@ The update protocol, the cancellation machinery, and the patch dispatch land in 
 line each to the new `TimerOptions` signature. Suite: **878 passed / 0 failed / 5 skipped** with
 `TEMPORAL_LIVE=1` (841 offline / 42 skipped); lint holds the **130** baseline (0 NEW).
 
+> **2027-01-01 (M7 bookkeeping) — the "841 offline / 42 skipped" pair is two commits.**
+> **841 is `dc870e1`'s DECLARATION count** — the branch tip before the proof legs landed
+> (`blood test` there: `picked=841 executed=841 passed=800 skipped=41`) — not a pass
+> count. **42 is `22f5733`'s SKIP count** — after the proof legs and after `origin/main`
+> merged in, when the tree had **891** declarations and `blood test` gave
+> **849 passed + 42 skipped = 891 executed**. The sentence pairs the earlier commit's
+> declaration count with the later commit's skip count; neither number is wrong on its
+> own. The full arithmetic (and why declarations ≠ passes: live-gated skips are
+> runtime, not declaration-time) is in
+> [COUNTS.md](COUNTS.md) §"Suite arithmetic" → "Footnote — '841 offline' vs 891
+> declarations".
+
 Merged `origin/main` mid-run (stage 4+5 landed as PR #64 + #65 — `fake_sdk.blood`,
 `fake_sdk_tests.blood`, `interceptors.blood`, `interceptor_tests.blood`, `histories/*.bin`,
 `worker.blood` +162, `sdk.blood` +6). **No hunk overlap**: their side left `workflows.blood` and
