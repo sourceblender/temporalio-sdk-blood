@@ -48,3 +48,7 @@ examples/README.md + git history of PR landing examples/).
 poll wait (racing `Channel.recv` drops the loser — measured), and `Worker` shareability for
 concurrent workflow+activity lang loops (polls are sequential today: correct for hello-world,
 wrong when a second WFT arrives during an activity).
+2027-01-01: **#1, #3, #4 CLOSED** (M3 lane): `Client.connect_live` + `Transport.Live` (one
+provide, ordering trap impossible), `get_result_json<T>()`, `start_workflow_borrowed`. Live
+proof: transport → connect_live → borrowed start → `get_result_json=Hello, Temporal!` in 16 ms
+against the real Rust worker. Divergences logged in CLONE-MAP §"Client ergonomics".
