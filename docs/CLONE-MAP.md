@@ -3734,3 +3734,25 @@ local activity-poll pace, not the tuner. The L0-d note that left
 - 2027-01-01 — **one poller loop, so the shared cell is the buffer started-cell rate mutex, not an `Arc` cloned into N spawned pollers.** `SimpleMaximum(n)` and autoscaling still pass through the same pre-permit delay. A layer method cannot mutate `PollSourceConfig`, and the channel mutex is held across `recv`, so `next_allowed_at` cannot live in either.
 - 2027-01-01 — **`from_secs_f64` truncates via `f64.to_u64`.** Exact for the rates their tests use. `worker_acts_rate_ok` is their `is_normal && !is_sign_negative`.
 - 2027-01-01 — **SDK `WorkerOptions` does not yet copy `max_worker_activities_per_second`.** Core `activity_poll_config` does, and `packages/sdk` already calls it. The lang option is another lane's file. A core `WorkerConfig` that sets the field is paced.
+
+## Gap fixes 3 — dropped-completion metadata (2027-01-01, `packages/core`, branch `feat/gap-fixes-3`)
+
+The three full legs gap-sprint-2 left on "dropped-completion metadata capture". No new production
+edit: gap-sprint-2's `evict_after_report` plus the already-ported flag rules are the machinery.
+Flags count as recorded only once `add_from_complete` sees them in history (`gather_for_wft_complete`
+keeps re-sending anything still in `*_since_last_complete`). A replay activation offers
+`all_lang()` only, so a flag sent with a discarded rejection does not leak into a cached replay.
+A first-task rejection-only completion still writes the legacy core flags (`wm_get_commands` →
+`write_legacy_flags`) before the metadata is gathered, so the dropped completion carries
+`UpsertSearchAttributeOnPatch`. The legs capture that metadata off the scripted completion RPC
+(their `completion_mock_fn`) and rebuild the persisted history from it.
+
+| their test | ours | status |
+|---|---|---|
+| `patch_after_discarded_first_task_rejection_replays` | same name | matched |
+| `lang_flag_selection_after_discarded_first_task_rejection_matches_replay` | same name | matched |
+| `cached_replay_of_other_workers_task_ignores_discarded_lang_flags` | same name | matched |
+
+- 2027-01-01 — **No `workflows.blood` / `workflow_machines.blood` / `run_cache.blood` edit.** Lane 7's
+  fail-path hook and `wm_metadata_for_wft_complete` chunking `try_use` are untouched. The proof is
+  the three legs, in `core_tests_updates.blood`.

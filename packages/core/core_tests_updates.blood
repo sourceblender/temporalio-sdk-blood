@@ -1820,8 +1820,9 @@ test "ux_first_task_rejection_only_evicts" {
     // `lang_flag_selection_after_discarded_first_task_rejection_matches_replay`, and
     // `cached_replay_of_other_workers_task_ignores_discarded_lang_flags`): a first task whose
     // completion only rejects an update is evicted (`EvictionReason::Unspecified`), because the
-    // server may discard it. The next poll is that `RemoveFromCache`. The three full legs also
-    // need the dropped-completion metadata capture and, for the patch leg, the replayed marker.
+    // server may discard it. The next poll is that `RemoveFromCache`. The three full legs
+    // (`patch_after_discarded_first_task_rejection_replays` and its two flag siblings) capture
+    // the dropped completion's sdk_metadata and replay from it.
     provide { std.tasks.PoolTasks, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
         let resp = hist_to_poll_resp(ux_update_history(), "fakeid", .AllHistory).resp
         let _ = ux_add_update_request(mut resp, "upd-reject", 1i64)
@@ -1863,5 +1864,737 @@ test "ux_first_task_rejection_only_evicts" {
                 assert false
             }
         }
+    }
+}
+
+/// Their `WorkflowActivationCompletion::from_cmd` plus `add_internal_flags`.
+fn ux_completion_flags(
+    move run_id: str,
+    move commands: std.Vec<coresdk.workflow_commands.WorkflowCommand>,
+    move flags: std.Vec<u32>,
+) -> coresdk.workflow_completion.WorkflowActivationCompletion {
+    coresdk.workflow_completion.WorkflowActivationCompletion {
+        run_id: run_id,
+        status: .Some(.Successful(coresdk.workflow_completion.Success {
+            commands: commands,
+            used_internal_flags: flags,
+            versioning_behavior: .Unspecified,
+        })),
+    }
+}
+
+/// The nth `RespondWorkflowTaskCompleted` the script recorded (their captured completion).
+fn ux_nth_completion(
+    script: std.sync.Shared<std.sync.Mutex<temporalio.client.Script>>,
+    n: u64,
+) -> temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedRequest {
+    let requests = std.sync.Shared.with_mutex(script, { s => { temporalio.client.Script.requests(s) } })
+    let seen: u64 = 0
+    let found: std.Option<temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedRequest> = .None
+    let i: u64 = 0
+    while i < requests.len() && found is .None {
+        if requests[i].rpc == "RespondWorkflowTaskCompleted" {
+            if seen == n {
+                let decoded: std.Result<temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedRequest, proto.Error> = try {
+                    temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedRequest.decode(
+                        requests[i].proto.view_of(),
+                        proto.Options.standard(),
+                    )?
+                }
+                if decoded is .Ok(req) { found = .Some(req) }
+            }
+            seen += 1
+        }
+        i += 1
+    }
+    found ?? temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedRequest {}
+}
+
+/// True when the completion metadata's flag list contains `flag`.
+fn ux_flags_contain(flags: std.Vec<u32>, flag: u32) -> bool {
+    let found = false
+    let i: u64 = 0
+    while i < flags.len() {
+        if flags[i] == flag { found = true }
+        i += 1
+    }
+    found
+}
+
+/// Their `discarded_first_task_rejection_tasks` — the speculative first task and the persisted
+/// successor (the dropped task timed out schedule-to-start; the next task carries the accepted
+/// update).
+fn ux_discarded_first_task_tasks() -> (
+    TestHistoryBuilder,
+    temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse,
+    temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse,
+) {
+    let base = TestHistoryBuilder {}
+    let _ = TestHistoryBuilder.add_by_type(mut base, .WorkflowExecutionStarted)
+    let speculative = base.clone()
+    TestHistoryBuilder.add_workflow_task_scheduled_and_started(mut speculative)
+    let speculative_task = hist_to_poll_resp(speculative, "fakeid", .AllHistory).resp
+    let _ = ux_add_update_request(mut speculative_task, "upd-reject", 2i64)
+    let persisted = base
+    let _ = TestHistoryBuilder.add_workflow_task_scheduled(mut persisted)
+    let _ = TestHistoryBuilder.add_workflow_task_timed_out(mut persisted)
+    TestHistoryBuilder.add_workflow_task_scheduled_and_started(mut persisted)
+    let accept_task = hist_to_poll_resp(persisted, "fakeid", .AllHistory).resp
+    let _ = ux_add_update_request(mut accept_task, "upd-accept", 4i64)
+    (persisted, speculative_task, accept_task)
+}
+
+/// Append the events their `replay_persisted_update_completion` builds from a captured completion.
+fn ux_append_captured_commands(
+    mut t: TestHistoryBuilder,
+    req: temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedRequest,
+    move patch_id: str,
+) -> () {
+    let meta = req.sdk_metadata ?? temporal.api.sdk.v1.WorkflowTaskCompletedMetadata {}
+    let _ = TestHistoryBuilder.add_workflow_task_completed(mut t)
+    TestHistoryBuilder.set_flags_last_wft(mut t, meta.core_used_flags.clone(), meta.lang_used_flags.clone())
+    let accepted: bool = false
+    let i: u64 = 0
+    while i < req.commands.len() {
+        match req.commands[i].command_type {
+            .ProtocolMessage => {
+                if !accepted {
+                    let _ = TestHistoryBuilder.add_update_accepted(mut t, "upd-accept", "update")
+                    accepted = true
+                } else {
+                    // The accept id is the event just before this one only when no marker/upsert
+                    // intervened. Walk back to the accept event instead.
+                    let accept_id = ux_last_update_accepted_id(t)
+                    let _ = TestHistoryBuilder.add_update_completed(mut t, accept_id)
+                }
+            },
+            .RecordMarker => {
+                let _ = TestHistoryBuilder.add_has_change_marker(mut t, patch_id.clone(), false)
+            },
+            .UpsertWorkflowSearchAttributes => {
+                let _ = TestHistoryBuilder.add_upsert_search_attrs_for_patch(mut t, [patch_id.clone()])
+            },
+            _ => (),
+        }
+        i += 1
+    }
+}
+
+/// The event id of the most recent `WorkflowExecutionUpdateAccepted` in the builder.
+fn ux_last_update_accepted_id(t: TestHistoryBuilder) -> i64 {
+    let id: i64 = 0
+    let i: u64 = 0
+    while i < t.events.len() {
+        let ev = t.events.get_view(i)
+        if ev is .Some(e) {
+            if e.event_type is .WorkflowExecutionUpdateAccepted { id = e.event_id }
+        }
+        i += 1
+    }
+    id
+}
+
+test "patch_after_discarded_first_task_rejection_replays" {
+    // Their `patch_after_discarded_first_task_rejection_replays`: a first task that only rejects
+    // an update is discarded by the server (no WorkflowTaskCompleted, no reset). Core evicts the
+    // run. The next task accepts the update and records a patch; the dropped rejection's
+    // sdk_metadata must have carried the upsert flag, and history persisted from the update
+    // completion must replay deterministically.
+    provide { std.tasks.PoolTasks, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let (persisted, speculative_task, accept_task) = ux_discarded_first_task_tasks()
+        let replay_base = persisted.clone()
+        let captured = temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedRequest {}
+        let holder = build_fake_worker(
+            "fakeid",
+            persisted,
+            [.Raw { resp: speculative_task }, .Raw { resp: accept_task }],
+        )
+        let _ = std.sync.Shared.with_mutex(holder.workflows, { mut s => {
+            s.max_cached_workflows = 1u64
+        } })
+        defer MocksHolder.release(move holder)
+        provide {
+            Shutdown.Source(new_shutdown_state(), new_shutdown_wake()),
+            SlotDealer.Fixed(holder.counters.share()),
+            PollerCountObserver.None,
+            WorkflowTaskPollSource.MockPoll(holder.poll.share()),
+            WorkflowTaskPollBuffer.Permitted,
+            Workflows.Stub(holder.workflows.share(), WorkerClient.duplicate(holder.client), NamespaceCapabilities {}),
+            ActivityTaskPollSource.Manual(std.sync.Shared.new_mutex(ManualPoller { steps: [.Dead {}] })),
+            ActivityTaskPollBuffer.Permitted,
+            ActivityTaskManager.Live(new_activity_task_manager_state(), new_activity_task_poller(), WorkerClient.duplicate(holder.client)),
+            temporalio.client.GrpcCaller.Scripted(holder.script.share()),
+        } {
+            let act = Worker.poll_workflow_activation(holder.worker)?
+            let saw_init = false
+            let saw_update = false
+            let ji: u64 = 0
+            while ji < act.jobs.len() {
+                match act.jobs[ji].variant {
+                    .Some(.InitializeWorkflow(_)) => saw_init = true,
+                    .Some(.DoUpdate(du)) => {
+                        assert du.id == "upd-reject"
+                        saw_update = true
+                    },
+                    _ => (),
+                }
+                ji += 1
+            }
+            assert saw_init
+            assert saw_update
+            Worker.complete_workflow_activation(
+                holder.worker,
+                ux_completion_with(
+                    act.run_id.clone(),
+                    [ux_update_response_cmd("upd-reject", .Rejected(temporal.api.failure.v1.Failure {}))],
+                ),
+            )?
+            MocksHolder.sync(holder)
+            let rejection = ux_nth_completion(holder.script, 0u64)
+            assert rejection.commands.len() == 0u64
+            let rejection_meta = rejection.sdk_metadata ?? temporal.api.sdk.v1.WorkflowTaskCompletedMetadata {}
+            assert ux_flags_contain(rejection_meta.core_used_flags.clone(), 2u32)
+            let eviction = Worker.poll_workflow_activation(holder.worker)?
+            assert eviction.jobs.len() == 1u64
+            if eviction.jobs[0].variant is .Some(.RemoveFromCache(r)) {
+                assert r.reason is .Unspecified
+            } else {
+                assert false
+            }
+            Worker.complete_workflow_activation(holder.worker, ux_completion_with(eviction.run_id.clone(), []))?
+            MocksHolder.sync(holder)
+            let live = Worker.poll_workflow_activation(holder.worker)?
+            assert !live.is_replaying
+            let saw_live_init = false
+            let saw_live_update = false
+            let li: u64 = 0
+            while li < live.jobs.len() {
+                match live.jobs[li].variant {
+                    .Some(.InitializeWorkflow(_)) => saw_live_init = true,
+                    .Some(.DoUpdate(du)) => {
+                        assert du.id == "upd-accept"
+                        saw_live_update = true
+                    },
+                    _ => (),
+                }
+                li += 1
+            }
+            assert saw_live_init
+            assert saw_live_update
+            Worker.complete_workflow_activation(
+                holder.worker,
+                ux_completion_with(
+                    live.run_id.clone(),
+                    [
+                        ux_update_response_cmd("upd-accept", .Accepted(google.protobuf.Empty {})),
+                        coresdk.workflow_commands.WorkflowCommand {
+                            variant: .Some(.SetPatchMarker(coresdk.workflow_commands.SetPatchMarker {
+                                patch_id: "my-patch",
+                                deprecated: false,
+                            })),
+                            event_group_markers: [],
+                        },
+                        ux_update_response_cmd("upd-accept", .Completed(temporal.api.common.v1.Payload {})),
+                    ],
+                ),
+            )?
+            MocksHolder.sync(holder)
+            let update_req = ux_nth_completion(holder.script, 1u64)
+            let update_meta = update_req.sdk_metadata ?? temporal.api.sdk.v1.WorkflowTaskCompletedMetadata {}
+            assert ux_flags_contain(update_meta.core_used_flags.clone(), 2u32)
+            let types = ux_command_types(update_req)
+            let marker_at: u64 = 0
+            let upsert_at: u64 = 0
+            let saw_marker = false
+            let saw_upsert = false
+            let ti: u64 = 0
+            while ti < types.len() {
+                if types[ti] is .RecordMarker && !saw_marker {
+                    marker_at = ti
+                    saw_marker = true
+                }
+                if types[ti] is .UpsertWorkflowSearchAttributes && !saw_upsert {
+                    upsert_at = ti
+                    saw_upsert = true
+                }
+                ti += 1
+            }
+            assert saw_marker
+            assert saw_upsert
+            assert marker_at < upsert_at
+            if update_req.commands[upsert_at].attributes is .Some(.UpsertWorkflowSearchAttributesCommandAttributes(a)) {
+                if a.search_attributes is .Some(sa) {
+                    let has_key = false
+                    let ki: u64 = 0
+                    while ki < sa.indexed_fields.len() {
+                        if sa.indexed_fields[ki].key == temporalio.common.VERSION_SEARCH_ATTR_KEY {
+                            has_key = true
+                        }
+                        ki += 1
+                    }
+                    assert has_key
+                } else {
+                    assert false
+                }
+            } else {
+                assert false
+            }
+            captured = update_req
+        }
+        // Replay the history the server would persist from the update completion.
+        let replay_hist = replay_base
+        ux_append_captured_commands(mut replay_hist, captured, "my-patch")
+        let events = TestHistoryBuilder.into_events(replay_hist)
+        let replay = init_replay_worker(ReplayWorkerInput.new(test_worker_cfg(), [
+            HistoryForReplay {
+                history: temporal.api.history.v1.History { events: events },
+                workflow_id: "fakeid",
+            },
+        ]))
+        defer ReplayWorkerHolder.release(move replay)
+        provide {
+            Shutdown.Source(new_shutdown_state(), new_shutdown_wake()),
+            SlotDealer.Fixed(replay.counters.share()),
+            PollerCountObserver.None,
+            WorkflowTaskPollSource.Replay(
+                replay.historator.share(),
+                replay.workflows.share(),
+                replay.script.share(),
+            ),
+            WorkflowTaskPollBuffer.Permitted,
+            Workflows.Stub(replay.workflows.share(), WorkerClient.duplicate(replay.client), NamespaceCapabilities {}),
+            temporalio.client.GrpcCaller.Scripted(replay.script.share()),
+        } {
+            let update_activations: u64 = 0
+            let evictions: u64 = 0
+            let lang_eviction = false
+            let other_eviction = false
+            let saw_replaying = false
+            let saw_patch = false
+            loop {
+                let got: std.Result<coresdk.workflow_activation.WorkflowActivation, PollError> = try {
+                    Worker.poll_workflow_activation(replay.worker)?
+                }
+                match move got {
+                    .Err(.ShutDown) => break,
+                    .Err(_) => assert false,
+                    .Ok(act) => {
+                        let commands: std.Vec<coresdk.workflow_commands.WorkflowCommand> = []
+                        let ri: u64 = 0
+                        while ri < act.jobs.len() {
+                            match act.jobs[ri].variant {
+                                .Some(.DoUpdate(du)) => {
+                                    if du.protocol_instance_id == "upd-accept" {
+                                        update_activations += 1
+                                        if act.is_replaying { saw_replaying = true }
+                                        commands.push(ux_update_response_cmd(
+                                            "upd-accept",
+                                            .Accepted(google.protobuf.Empty {}),
+                                        ))
+                                        commands.push(coresdk.workflow_commands.WorkflowCommand {
+                                            variant: .Some(.SetPatchMarker(coresdk.workflow_commands.SetPatchMarker {
+                                                patch_id: "my-patch",
+                                                deprecated: false,
+                                            })),
+                                            event_group_markers: [],
+                                        })
+                                        commands.push(ux_update_response_cmd(
+                                            "upd-accept",
+                                            .Completed(temporal.api.common.v1.Payload {}),
+                                        ))
+                                    }
+                                },
+                                .Some(.NotifyHasPatch(p)) => {
+                                    if p.patch_id == "my-patch" { saw_patch = true }
+                                },
+                                .Some(.RemoveFromCache(r)) => {
+                                    evictions += 1
+                                    if r.reason is .LangRequested { lang_eviction = true } else { other_eviction = true }
+                                },
+                                _ => (),
+                            }
+                            ri += 1
+                        }
+                        Worker.complete_workflow_activation(
+                            replay.worker,
+                            ux_completion_with(act.run_id.clone(), commands),
+                        )?
+                    },
+                }
+            }
+            assert update_activations == 1u64
+            assert saw_replaying
+            assert saw_patch
+            assert evictions == 1u64
+            assert lang_eviction
+            assert !other_eviction
+        }
+    }
+}
+
+/// Their `default_enabled_lang_flag`: a flag already listed is used and not reported again; a
+/// missing flag keeps the old behavior on replay and is used + reported when live.
+fn ux_default_enabled_lang_flag(
+    act: coresdk.workflow_activation.WorkflowActivation,
+    flag: u32,
+) -> (bool, bool) {
+    if ux_flags_contain(act.available_internal_flags.clone(), flag) {
+        (true, false)
+    } else if act.is_replaying {
+        (false, false)
+    } else {
+        (true, true)
+    }
+}
+
+test "lang_flag_selection_after_discarded_first_task_rejection_matches_replay" {
+    // Their `lang_flag_selection_after_discarded_first_task_rejection_matches_replay`: a lang
+    // flag sent with a dropped first-task rejection is not in history. The next persisted task
+    // must make the same flag-dependent choice live as a cold replay, and the persisted
+    // completion must carry the flag whether or not lang reports it again.
+    provide { std.tasks.PoolTasks, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let lang_flag: u32 = 2u32
+        let (persisted, speculative_task, accept_task) = ux_discarded_first_task_tasks()
+        let replay_base = persisted.clone()
+        let captured = temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedRequest {}
+        let live_uses_flag = false
+        let holder = build_fake_worker(
+            "fakeid",
+            persisted,
+            [.Raw { resp: speculative_task }, .Raw { resp: accept_task }],
+        )
+        let _ = std.sync.Shared.with_mutex(holder.workflows, { mut s => {
+            s.max_cached_workflows = 1u64
+        } })
+        defer MocksHolder.release(move holder)
+        provide {
+            Shutdown.Source(new_shutdown_state(), new_shutdown_wake()),
+            SlotDealer.Fixed(holder.counters.share()),
+            PollerCountObserver.None,
+            WorkflowTaskPollSource.MockPoll(holder.poll.share()),
+            WorkflowTaskPollBuffer.Permitted,
+            Workflows.Stub(holder.workflows.share(), WorkerClient.duplicate(holder.client), NamespaceCapabilities {}),
+            ActivityTaskPollSource.Manual(std.sync.Shared.new_mutex(ManualPoller { steps: [.Dead {}] })),
+            ActivityTaskPollBuffer.Permitted,
+            ActivityTaskManager.Live(new_activity_task_manager_state(), new_activity_task_poller(), WorkerClient.duplicate(holder.client)),
+            temporalio.client.GrpcCaller.Scripted(holder.script.share()),
+        } {
+            let act = Worker.poll_workflow_activation(holder.worker)?
+            let (_, report1) = ux_default_enabled_lang_flag(act, lang_flag)
+            let flags1: std.Vec<u32> = if report1 { [lang_flag] } else { [] }
+            Worker.complete_workflow_activation(
+                holder.worker,
+                ux_completion_flags(
+                    act.run_id.clone(),
+                    [ux_update_response_cmd("upd-reject", .Rejected(temporal.api.failure.v1.Failure {}))],
+                    flags1,
+                ),
+            )?
+            MocksHolder.sync(holder)
+            let rejection = ux_nth_completion(holder.script, 0u64)
+            let rejection_meta = rejection.sdk_metadata ?? temporal.api.sdk.v1.WorkflowTaskCompletedMetadata {}
+            assert ux_flags_contain(rejection_meta.lang_used_flags.clone(), lang_flag)
+            let eviction = Worker.poll_workflow_activation(holder.worker)?
+            if eviction.jobs[0].variant is .Some(.RemoveFromCache(_)) { () } else { assert false }
+            Worker.complete_workflow_activation(holder.worker, ux_completion_with(eviction.run_id.clone(), []))?
+            MocksHolder.sync(holder)
+            let live = Worker.poll_workflow_activation(holder.worker)?
+            let (uses2, report2) = ux_default_enabled_lang_flag(live, lang_flag)
+            live_uses_flag = uses2
+            let flags2: std.Vec<u32> = if report2 { [lang_flag] } else { [] }
+            Worker.complete_workflow_activation(
+                holder.worker,
+                ux_completion_flags(
+                    live.run_id.clone(),
+                    [
+                        ux_update_response_cmd("upd-accept", .Accepted(google.protobuf.Empty {})),
+                        ux_update_response_cmd("upd-accept", .Completed(temporal.api.common.v1.Payload {})),
+                    ],
+                    flags2,
+                ),
+            )?
+            MocksHolder.sync(holder)
+            captured = ux_nth_completion(holder.script, 1u64)
+        }
+        let update_meta = captured.sdk_metadata ?? temporal.api.sdk.v1.WorkflowTaskCompletedMetadata {}
+        assert ux_flags_contain(update_meta.lang_used_flags.clone(), lang_flag)
+        let replay_hist = replay_base
+        ux_append_captured_commands(mut replay_hist, captured, "")
+        let events = TestHistoryBuilder.into_events(replay_hist)
+        let replay = init_replay_worker(ReplayWorkerInput.new(test_worker_cfg(), [
+            HistoryForReplay {
+                history: temporal.api.history.v1.History { events: events },
+                workflow_id: "fakeid",
+            },
+        ]))
+        defer ReplayWorkerHolder.release(move replay)
+        let replay_uses_flag = false
+        let saw_update = false
+        provide {
+            Shutdown.Source(new_shutdown_state(), new_shutdown_wake()),
+            SlotDealer.Fixed(replay.counters.share()),
+            PollerCountObserver.None,
+            WorkflowTaskPollSource.Replay(
+                replay.historator.share(),
+                replay.workflows.share(),
+                replay.script.share(),
+            ),
+            WorkflowTaskPollBuffer.Permitted,
+            Workflows.Stub(replay.workflows.share(), WorkerClient.duplicate(replay.client), NamespaceCapabilities {}),
+            temporalio.client.GrpcCaller.Scripted(replay.script.share()),
+        } {
+            let update_activations: u64 = 0
+            let evictions: u64 = 0
+            let lang_eviction = false
+            let other_eviction = false
+            let saw_replaying = false
+            loop {
+                let got: std.Result<coresdk.workflow_activation.WorkflowActivation, PollError> = try {
+                    Worker.poll_workflow_activation(replay.worker)?
+                }
+                match move got {
+                    .Err(.ShutDown) => break,
+                    .Err(_) => assert false,
+                    .Ok(act) => {
+                        let commands: std.Vec<coresdk.workflow_commands.WorkflowCommand> = []
+                        let ri: u64 = 0
+                        while ri < act.jobs.len() {
+                            match act.jobs[ri].variant {
+                                .Some(.DoUpdate(du)) => {
+                                    if du.protocol_instance_id == "upd-accept" {
+                                        update_activations += 1
+                                        if act.is_replaying { saw_replaying = true }
+                                        let (uses, _) = ux_default_enabled_lang_flag(act, lang_flag)
+                                        replay_uses_flag = uses
+                                        saw_update = true
+                                        commands.push(ux_update_response_cmd(
+                                            "upd-accept",
+                                            .Accepted(google.protobuf.Empty {}),
+                                        ))
+                                        commands.push(ux_update_response_cmd(
+                                            "upd-accept",
+                                            .Completed(temporal.api.common.v1.Payload {}),
+                                        ))
+                                    }
+                                },
+                                .Some(.RemoveFromCache(r)) => {
+                                    evictions += 1
+                                    if r.reason is .LangRequested { lang_eviction = true } else { other_eviction = true }
+                                },
+                                _ => (),
+                            }
+                            ri += 1
+                        }
+                        Worker.complete_workflow_activation(
+                            replay.worker,
+                            ux_completion_with(act.run_id.clone(), commands),
+                        )?
+                    },
+                }
+            }
+            assert update_activations == 1u64
+            assert saw_replaying
+            assert evictions == 1u64
+            assert lang_eviction
+            assert !other_eviction
+        }
+        assert saw_update
+        assert replay_uses_flag == live_uses_flag
+    }
+}
+
+/// Their `signal_cmds_unless_flag`: start a timer only when the lang flag is not in effect.
+fn ux_signal_cmds_unless_flag(
+    act: coresdk.workflow_activation.WorkflowActivation,
+    flag: u32,
+) -> std.Vec<coresdk.workflow_commands.WorkflowCommand> {
+    if ux_flags_contain(act.available_internal_flags.clone(), flag) {
+        []
+    } else {
+        [coresdk.workflow_commands.WorkflowCommand {
+            variant: .Some(.StartTimer(coresdk.workflow_commands.StartTimer {
+                seq: 1u32,
+                start_to_fire_timeout: .Some(google.protobuf.Duration { seconds: 1, nanos: 0 }),
+            })),
+            event_group_markers: [],
+        }]
+    }
+}
+
+test "cached_replay_of_other_workers_task_ignores_discarded_lang_flags" {
+    // Their `cached_replay_of_other_workers_task_ignores_discarded_lang_flags`: a lang flag sent
+    // with a discarded rejection is not in history, so another worker can complete later tasks
+    // without it. A cached run that replays those tasks must make the same choice as that worker
+    // and as a cold replay.
+    provide { std.tasks.PoolTasks, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let lang_flag: u32 = 2u32
+        let prefix = TestHistoryBuilder {}
+        let _ = TestHistoryBuilder.add_by_type(mut prefix, .WorkflowExecutionStarted)
+        TestHistoryBuilder.add_full_wf_task(mut prefix)
+        TestHistoryBuilder.set_flags_last_wft(mut prefix, [1u32, 2u32, 3u32, 4u32], [])
+        let speculative = prefix.clone()
+        TestHistoryBuilder.add_workflow_task_scheduled_and_started(mut speculative)
+        let speculative_task = hist_to_poll_resp(speculative, "fakeid", .AllHistory).resp
+        let _ = ux_add_update_request(mut speculative_task, "upd-reject", 5i64)
+        let persisted = prefix
+        let _ = TestHistoryBuilder.add_we_signaled(mut persisted, "sig", [])
+        TestHistoryBuilder.add_full_wf_task(mut persisted)
+        let _ = TestHistoryBuilder.add_timer_started(mut persisted, "1")
+        TestHistoryBuilder.add_workflow_task_scheduled_and_started(mut persisted)
+        let first = hist_to_poll_resp(persisted, "fakeid", .ToTaskNum { n: 1u64 }).resp
+        let third = hist_to_poll_resp(persisted, "fakeid", .AllHistory).resp
+        let replay_events = TestHistoryBuilder.into_events(persisted.clone())
+        let holder = build_fake_worker(
+            "fakeid",
+            persisted,
+            [.Raw { resp: first }, .Raw { resp: speculative_task }, .Raw { resp: third }],
+        )
+        let _ = std.sync.Shared.with_mutex(holder.workflows, { mut s => {
+            s.max_cached_workflows = 1u64
+        } })
+        // Their completion mock: the second completion (the discarded rejection) resets to event 3.
+        let plain = temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedResponse.encode(
+            temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedResponse {},
+        )
+        let reset = temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedResponse.encode(
+            temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedResponse {
+                reset_history_event_id: 3i64,
+            },
+        )
+        let _ = std.sync.Shared.with_mutex(holder.script, { mut s => {
+            s = temporalio.client.Script.with(
+                move s,
+                "RespondWorkflowTaskCompleted",
+                [
+                    .Reply { proto: plain.clone() },
+                    .Reply { proto: reset },
+                    .Reply { proto: plain },
+                ],
+            )
+        } })
+        defer MocksHolder.release(move holder)
+        let cached_available: std.Vec<u32> = []
+        provide {
+            Shutdown.Source(new_shutdown_state(), new_shutdown_wake()),
+            SlotDealer.Fixed(holder.counters.share()),
+            PollerCountObserver.None,
+            WorkflowTaskPollSource.MockPoll(holder.poll.share()),
+            WorkflowTaskPollBuffer.Permitted,
+            Workflows.Stub(holder.workflows.share(), WorkerClient.duplicate(holder.client), NamespaceCapabilities {}),
+            ActivityTaskPollSource.Manual(std.sync.Shared.new_mutex(ManualPoller { steps: [.Dead {}] })),
+            ActivityTaskPollBuffer.Permitted,
+            ActivityTaskManager.Live(new_activity_task_manager_state(), new_activity_task_poller(), WorkerClient.duplicate(holder.client)),
+            temporalio.client.GrpcCaller.Scripted(holder.script.share()),
+        } {
+            let act = Worker.poll_workflow_activation(holder.worker)?
+            let run_id = act.run_id.clone()
+            assert act.jobs.len() == 1u64
+            if act.jobs[0].variant is .Some(.InitializeWorkflow(_)) { () } else { assert false }
+            Worker.complete_workflow_activation(holder.worker, ux_completion_with(act.run_id.clone(), []))?
+            MocksHolder.sync(holder)
+            let act2 = Worker.poll_workflow_activation(holder.worker)?
+            assert !act2.is_replaying
+            assert act2.jobs.len() == 1u64
+            if act2.jobs[0].variant is .Some(.DoUpdate(_)) { () } else { assert false }
+            Worker.complete_workflow_activation(
+                holder.worker,
+                ux_completion_flags(
+                    act2.run_id.clone(),
+                    [ux_update_response_cmd("upd-reject", .Rejected(temporal.api.failure.v1.Failure {}))],
+                    [lang_flag],
+                ),
+            )?
+            MocksHolder.sync(holder)
+            // Only the signal job — the run stayed cached (no init, no eviction).
+            let act3 = Worker.poll_workflow_activation(holder.worker)?
+            assert act3.run_id == run_id
+            assert act3.is_replaying
+            assert act3.jobs.len() == 1u64
+            if act3.jobs[0].variant is .Some(.SignalWorkflow(_)) { () } else { assert false }
+            cached_available = act3.available_internal_flags.clone()
+            let cmds = ux_signal_cmds_unless_flag(act3, lang_flag)
+            Worker.complete_workflow_activation(
+                holder.worker,
+                ux_completion_with(act3.run_id.clone(), cmds),
+            )?
+            MocksHolder.sync(holder)
+        }
+        let rejection = ux_nth_completion(holder.script, 1u64)
+        let rejection_meta = rejection.sdk_metadata ?? temporal.api.sdk.v1.WorkflowTaskCompletedMetadata {}
+        assert ux_flags_contain(rejection_meta.lang_used_flags.clone(), lang_flag)
+        assert !ux_flags_contain(cached_available.clone(), lang_flag)
+        let third_req = ux_nth_completion(holder.script, 2u64)
+        assert third_req.commands.len() == 0u64
+        let third_meta = third_req.sdk_metadata ?? temporal.api.sdk.v1.WorkflowTaskCompletedMetadata {}
+        assert ux_flags_contain(third_meta.lang_used_flags.clone(), lang_flag)
+        // Cold replay of the persisted history must offer the same flags.
+        let replay = init_replay_worker(ReplayWorkerInput.new(test_worker_cfg(), [
+            HistoryForReplay {
+                history: temporal.api.history.v1.History { events: replay_events },
+                workflow_id: "fakeid",
+            },
+        ]))
+        defer ReplayWorkerHolder.release(move replay)
+        let replay_available: std.Vec<u32> = []
+        let signal_activations: u64 = 0
+        provide {
+            Shutdown.Source(new_shutdown_state(), new_shutdown_wake()),
+            SlotDealer.Fixed(replay.counters.share()),
+            PollerCountObserver.None,
+            WorkflowTaskPollSource.Replay(
+                replay.historator.share(),
+                replay.workflows.share(),
+                replay.script.share(),
+            ),
+            WorkflowTaskPollBuffer.Permitted,
+            Workflows.Stub(replay.workflows.share(), WorkerClient.duplicate(replay.client), NamespaceCapabilities {}),
+            temporalio.client.GrpcCaller.Scripted(replay.script.share()),
+        } {
+            let evictions: u64 = 0
+            let lang_eviction = false
+            let other_eviction = false
+            loop {
+                let got: std.Result<coresdk.workflow_activation.WorkflowActivation, PollError> = try {
+                    Worker.poll_workflow_activation(replay.worker)?
+                }
+                match move got {
+                    .Err(.ShutDown) => break,
+                    .Err(_) => assert false,
+                    .Ok(act) => {
+                        let commands: std.Vec<coresdk.workflow_commands.WorkflowCommand> = []
+                        let ri: u64 = 0
+                        while ri < act.jobs.len() {
+                            match act.jobs[ri].variant {
+                                .Some(.SignalWorkflow(_)) => {
+                                    signal_activations += 1
+                                    replay_available = act.available_internal_flags.clone()
+                                    let extra = ux_signal_cmds_unless_flag(act, lang_flag)
+                                    let ei: u64 = 0
+                                    while ei < extra.len() {
+                                        commands.push(extra[ei].clone())
+                                        ei += 1
+                                    }
+                                },
+                                .Some(.RemoveFromCache(r)) => {
+                                    evictions += 1
+                                    if r.reason is .LangRequested { lang_eviction = true } else { other_eviction = true }
+                                },
+                                _ => (),
+                            }
+                            ri += 1
+                        }
+                        Worker.complete_workflow_activation(
+                            replay.worker,
+                            ux_completion_with(act.run_id.clone(), commands),
+                        )?
+                    },
+                }
+            }
+            assert evictions == 1u64
+            assert lang_eviction
+            assert !other_eviction
+        }
+        assert signal_activations == 1u64
+        assert replay_available == cached_available
     }
 }
