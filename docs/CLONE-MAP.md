@@ -5631,7 +5631,12 @@ name-derivation is manual. Nothing further to port.
 
 - `blood test`: **991 passed / 0 failed / 46 skipped** (1037 executed) — the de178c5 baseline,
   count-for-count; `TEMPORAL_LIVE=1`: **1032 / 0 / 5** (the 5 skips are the
-  `TEMPORAL_RUST_WORKER=1` interop legs).
+  `TEMPORAL_RUST_WORKER=1` interop legs); with the worker also up
+  (`TEMPORAL_RUST_WORKER=1`): **1036 / 0 / 1** — the one remaining skip is the documented
+  ENVELOPE BLOCKER. The interop re-proof post-move: the Blood starter against the freshly
+  built sdk-rust `hello-world-worker` returns `get_result=Hello, Temporal!` in 32 ms
+  (`workflow_type=HelloWorldWorkflow`, `task_queue=hello-world`, 11-event history,
+  describe=Completed — transcript in the test's `--show-output`).
 - `blood check` clean; `blood lint` **3** (baseline: history_update.blood:148/:491 +
   update_handle.blood:33, 0 NEW); `sh tools/build-examples.sh` **6/6**.
 - POLISH #6 updated below; `packages/sdk/sdk.blood`'s divergence-list note ("Workflow-context
