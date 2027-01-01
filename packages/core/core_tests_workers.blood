@@ -1026,3 +1026,185 @@ test "unchunked_history_skips_jobless_tasks" {
         }
     }
 }
+
+/// One observed signal (their `observed` tuple): the signal's originating event id, the
+/// activation's history length, and the activation's timestamp.
+@derive(Copy)
+pub struct WkSignalObserved {
+    pub originating_event_id: i64 = 0,
+    pub history_length: u32 = 0,
+    pub timestamp_seconds: i64 = 0,
+}
+
+/// Their `signals_in_separate_heartbeat_tasks_preserve_live_clocks` history: WES, a full task, a
+/// timer start, four "scheduled → signalled → started → completed" rounds, the timer firing, and
+/// a final scheduled-and-started task.
+priv fn wk_signal_history(unchunked: bool) -> TestHistoryBuilder {
+    let t = TestHistoryBuilder {}
+    let builder = t
+    let _ = TestHistoryBuilder.add_by_type(mut builder, .WorkflowExecutionStarted)
+    TestHistoryBuilder.add_full_wf_task(mut builder)
+    let timer = TestHistoryBuilder.add_timer_started(mut builder, "1")
+    if unchunked {
+        TestHistoryBuilder.set_flags_first_wft(mut builder, [DISABLE_WORKFLOW_TASK_CHUNKING_FLAG], [])
+    }
+    let i: u64 = 0u64
+    while i < 4u64 {
+        TestHistoryBuilder.add_workflow_task_scheduled(mut builder)
+        let _ = TestHistoryBuilder.add_we_signaled(mut builder, "tick", [])
+        TestHistoryBuilder.add_workflow_task_started(mut builder)
+        TestHistoryBuilder.add_workflow_task_completed(mut builder)
+        i += 1u64
+    }
+    let _ = TestHistoryBuilder.add_timer_fired(mut builder, timer, "1")
+    TestHistoryBuilder.add_workflow_task_scheduled_and_started(mut builder)
+    builder
+}
+
+test "signals_in_separate_heartbeat_tasks_preserve_live_clocks" {
+    // Their `signals_in_separate_heartbeat_tasks_preserve_live_clocks`: a signal that arrives in
+    // its own workflow task keeps that task's clock — the activation's history length and
+    // timestamp are the ones of the workflow task the signal arrived in. With the chunking on,
+    // the signals are replayed together and all carry the LAST task's clock.
+    //
+    // Adaptation: their timestamp base (`100 + event_id`) is the port's builder's
+    // (`1_700_000_000 + event_id`).
+    provide { std.tasks.PoolTasks, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        // (unchunked) — their two `rstest` cases.
+        let cases: std.Vec<bool> = [
+            // #[case::legacy(false)]
+            false,
+            // #[case::unchunked(true)]
+            true,
+        ]
+        for unchunked in cases {
+            let history = wk_signal_history(unchunked)
+            // Their `expected`: (signal_id, started_id, timestamp) per signal.
+            let expected: std.Vec<WkSignalObserved> = [
+                WkSignalObserved { originating_event_id: 7i64, history_length: 8u32, timestamp_seconds: 1_700_000_008i64 },
+                WkSignalObserved { originating_event_id: 11i64, history_length: 12u32, timestamp_seconds: 1_700_000_012i64 },
+                WkSignalObserved { originating_event_id: 15i64, history_length: 16u32, timestamp_seconds: 1_700_000_016i64 },
+                WkSignalObserved { originating_event_id: 19i64, history_length: 20u32, timestamp_seconds: 1_700_000_020i64 },
+            ]
+            let cfg = MockPollCfg.from_resps(history, [.AllHistory])
+            let holder = build_mock_pollers(move cfg)
+            // The run must survive its workflow's completion for the eviction to have a run to
+            // evict — the port's zero cache drops a finished run (docs/CLONE-MAP.md, M6 L0-b).
+            let holder = wk_set_cache(move holder, 1u64)
+            defer MocksHolder.release(move holder)
+            provide {
+                Shutdown.Source(new_shutdown_state(), new_shutdown_wake()),
+                SlotDealer.Fixed(holder.counters.share()),
+                PollerCountObserver.None,
+                WorkflowTaskPollSource.MockPoll(holder.poll.share()),
+                WorkflowTaskPollBuffer.Permitted,
+                Workflows.Stub(holder.workflows.share(), WorkerClient.duplicate(holder.client), NamespaceCapabilities {}),
+                ActivityTaskPollSource.Manual(std.sync.Shared.new_mutex(ManualPoller { steps: [.Dead {}] })),
+                ActivityTaskPollBuffer.Permitted,
+                ActivityTaskManager.Live(new_activity_task_manager_state(), new_activity_task_poller(), WorkerClient.duplicate(holder.client)),
+                temporalio.client.GrpcCaller.Scripted(holder.script.share()),
+            } {
+                let observed: std.Vec<WkSignalObserved> = []
+                let exchanges: u64 = 0u64
+                let keep_going: bool = true
+                let run_id: str = ""
+                while keep_going {
+                    let activation = Worker.poll_workflow_activation(holder.worker)?
+                    exchanges += 1u64
+                    let finished: bool = false
+                    let commands: std.Vec<coresdk.workflow_commands.WorkflowCommand> = []
+                    let j: u64 = 0u64
+                    while j < activation.jobs.len() {
+                        match activation.jobs[j].variant {
+                            .Some(.InitializeWorkflow(_)) => {
+                                commands.push(coresdk.workflow_commands.WorkflowCommand {
+                                    variant: .Some(.StartTimer(coresdk.workflow_commands.StartTimer {
+                                        seq: 1u32,
+                                        start_to_fire_timeout: .Some(google.protobuf.Duration { seconds: 1, nanos: 0 }),
+                                    })),
+                                })
+                            },
+                            .Some(.SignalWorkflow(sig)) => {
+                                let ts: i64 = match activation.timestamp {
+                                    .Some(t) => t.seconds,
+                                    .None => 0i64,
+                                }
+                                observed.push(WkSignalObserved {
+                                    originating_event_id: sig.originating_event_id,
+                                    history_length: activation.history_length,
+                                    timestamp_seconds: ts,
+                                })
+                            },
+                            .Some(.FireTimer(_)) => {
+                                // "assert!(!activation.is_replaying)".
+                                assert !activation.is_replaying
+                                finished = true
+                                commands.push(coresdk.workflow_commands.WorkflowCommand {
+                                    variant: .Some(.CompleteWorkflowExecution(coresdk.workflow_commands.CompleteWorkflowExecution {})),
+                                })
+                            },
+                            _ => assert false,
+                        }
+                        j += 1u64
+                    }
+                    run_id = activation.run_id.clone()
+                    Worker.complete_workflow_activation(
+                        holder.worker,
+                        coresdk.workflow_completion.WorkflowActivationCompletion {
+                            run_id: activation.run_id.clone(),
+                            status: .Some(.Successful(coresdk.workflow_completion.Success {
+                                commands: commands,
+                                used_internal_flags: [],
+                                versioning_behavior: .Unspecified,
+                            })),
+                        },
+                    )?
+                    MocksHolder.sync(holder)
+                    if finished { keep_going = false }
+                }
+                // Their `assert_eq!(observed.len(), expected.len())`.
+                assert observed.len() == expected.len()
+                let i: u64 = 0u64
+                while i < observed.len() {
+                    let got = observed[i]
+                    let want = expected[i]
+                    if unchunked {
+                        // "assert_eq!(observed, expected)" — every signal keeps its own clock.
+                        assert got.originating_event_id == want.originating_event_id
+                        assert got.history_length == want.history_length
+                        assert got.timestamp_seconds == want.timestamp_seconds
+                    } else {
+                        // "assert_eq!(observed[0], expected[0])" and then every later signal
+                        // carries the LAST task's clock.
+                        assert got.originating_event_id == want.originating_event_id
+                        if i == 0u64 {
+                            assert got.history_length == want.history_length
+                            assert got.timestamp_seconds == want.timestamp_seconds
+                        } else {
+                            assert got.history_length == expected[3].history_length
+                            assert got.timestamp_seconds == expected[3].timestamp_seconds
+                        }
+                    }
+                    i += 1u64
+                }
+                // Their `assert_eq!(exchanges, 6)` / `assert_eq!(exchanges, 4)`.
+                if unchunked {
+                    assert exchanges == 6u64
+                } else {
+                    assert exchanges == 4u64
+                }
+                // Their eviction + shutdown tail.
+                let req = Worker.request_workflow_eviction(holder.worker, run_id)
+                assert req is .Requested || req is .AlreadyRequested
+                let eviction = Worker.poll_workflow_activation(holder.worker)?
+                assert activation_is_only_eviction(eviction)
+                Worker.complete_workflow_activation(
+                    holder.worker,
+                    wk_empty_completion(run_id.clone()),
+                )?
+                Worker.shutdown(holder.worker)
+                Worker.finalize_shutdown(holder.worker)
+            }
+        }
+    }
+}
