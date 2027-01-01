@@ -153,6 +153,10 @@ pub struct WorkflowContext {
     pub fired_timers: std.Vec<u32> = [],
     /// Resolutions this run has already seen, copied in by the runner before the call.
     pub resolved: std.Vec<ResolvedActivity> = [],
+    /// Signals delivered to this run, copied in by the runner before the call — the
+    /// `wait_condition(|s| s.received)` analogue the workflow function + signal/query handlers
+    /// read. A `SignalWorkflow` job's handler records a delivery. M6 Lane 8 stage 2a.
+    pub signals: std.Vec<ReceivedSignal> = [],
     /// Commands recorded by this execution. The runner reads them after the function returns.
     pub commands: std.Vec<coresdk.workflow_commands.WorkflowCommand> = [],
 }
@@ -273,6 +277,39 @@ pub fn WorkflowContext.random(mut ctx: WorkflowContext) -> u64 {
     ctx.random.next()
 }
 
+/// Whether this run has seen the named signal's delivery (their
+/// `ctx.wait_condition(|s| s.received)`'s predicate — the `received = true` the `#[signal]` handler
+/// set). The delivery is recorded by the runner after the signal's handler returns `.Ok`. M6 Lane 8
+/// stage 2a.
+pub fn WorkflowContext.has_delivered_signal(ctx: WorkflowContext, name: str) -> bool {
+    let i: u64 = 0
+    while i < ctx.signals.len() {
+        if ctx.signals[i].name == name {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+/// The input of this run's FIRST delivery of the named signal (their `#[signal]` handler's decoded
+/// input the workflow struct would carry). `.None` when the signal has not been delivered.
+/// M6 Lane 8 stage 2a.
+pub fn WorkflowContext.delivered_signal(ctx: WorkflowContext, name: str) -> std.Option<temporal.api.common.v1.Payload> {
+    let i: u64 = 0
+    while i < ctx.signals.len() {
+        if ctx.signals[i].name == name {
+            let input = ctx.signals[i].input.clone()
+            if input.len() > 0u64 {
+                return .Some(temporalio.common.encoded_payload(input[0].encoding.clone(), input[0].data.clone()))
+            }
+            return .None
+        }
+        i += 1
+    }
+    .None
+}
+
 /// Whether this run has already seen the timer's `FireTimer` job (their unblocker lookup — the
 /// timer counterpart of `take_resolved`).
 fn contains_fired_timer(ctx: WorkflowContext, seq: u32) -> bool {
@@ -286,6 +323,41 @@ fn contains_fired_timer(ctx: WorkflowContext, seq: u32) -> bool {
     false
 }
 
+/// One registered signal handler (their `#[signal]` handler — the `WorkflowDefinitionDescriptor`'s
+/// `signals` list entry paired with its handler). Their descriptor carries `Vec<String>` of handler
+/// NAMES and the `#[workflow]` macro generates the name-based dispatch; Blood has no proc macros,
+/// so the registration data IS the handler (the same shape as `RegisteredWorkflow.run`). M6 Lane 8.
+pub struct SignalHandler {
+    /// The signal name — the `SignalWorkflow` job's `signal_name` (their `#[signal(name = ...)]`).
+    pub name: str,
+    /// Erased handler: decodes the signal's input payloads and applies it. Their `#[signal]` method
+    /// returns `()` (`RoutineCompletion::Signal(Ok(()))`); the runner records the delivery after a
+    /// `.Ok` return and fails the workflow TASK on `.Err` (their `Signal(Err)` → `fail_wft`).
+    pub run: fn(move WorkflowContext, move std.Vec<temporal.api.common.v1.Payload>) -> std.Result<(), WorkflowYield>,
+}
+
+/// One registered query handler (their `#[query]` handler — the `WorkflowDefinitionDescriptor`'s
+/// `queries` list entry paired with its handler). See `SignalHandler` for the descriptor divergence.
+pub struct QueryHandler {
+    /// The query name — the `QueryWorkflow` job's `query_type` (their `#[query]` method name).
+    pub name: str,
+    /// Erased handler: returns the serialized query result payload. Their `#[query]` method's
+    /// output goes through the payload converter; `.Err(.Failed { .. })` is the query's failure
+    /// (their `QueryResponse::Err` → `QueryResult::Failed`).
+    pub run: fn(move WorkflowContext, move std.Vec<temporal.api.common.v1.Payload>) -> std.Result<temporal.api.common.v1.Payload, WorkflowYield>,
+}
+
+/// One signal delivered to a run (their `#[signal]` handler's effect on the workflow struct — the
+/// `received = true` analogue). The runner records it after the handler returns `.Ok`; the
+/// re-executed workflow function observes it through `WorkflowContext.signals` (their
+/// `ctx.wait_condition(|s| s.received)`). M6 Lane 8 stage 2a.
+pub struct ReceivedSignal {
+    /// The signal name.
+    pub name: str,
+    /// The signal's input payloads, stored for the handler decode and the workflow's read.
+    pub input: std.Vec<StoredPayload>,
+}
+
 /// One registered workflow (their `RegisteredWorkflow`, with a function pointer instead of an
 /// `Arc<dyn Fn>` factory).
 ///
@@ -296,6 +368,12 @@ pub struct RegisteredWorkflow {
     pub workflow_type: str,
     /// Erased `run`. Returns the commands recorded on the context plus the workflow result.
     pub run: fn(move WorkflowContext, move std.Vec<temporal.api.common.v1.Payload>) -> WorkflowFinish,
+    /// The signal handlers this workflow accepts (their `WorkflowDefinitionDescriptor.signals`).
+    /// M6 Lane 8 stage 2a.
+    pub signals: std.Vec<SignalHandler> = [],
+    /// The query handlers this workflow accepts (their `WorkflowDefinitionDescriptor.queries`).
+    /// M6 Lane 8 stage 2b.
+    pub queries: std.Vec<QueryHandler> = [],
 }
 
 /// What one workflow execution produced. The context is consumed by the call, so the commands
@@ -353,6 +431,8 @@ pub fn WorkflowDefinitions.find(d: WorkflowDefinitions, workflow_type: str) -> s
             return .Some(RegisteredWorkflow {
                 workflow_type: d.workflows[i].workflow_type.clone(),
                 run: d.workflows[i].run,
+                signals: d.workflows[i].signals.clone(),
+                queries: d.workflows[i].queries.clone(),
             })
         }
         i += 1
@@ -391,6 +471,27 @@ pub fn json_workflow_call<In: std.Json, Out: std.Json>(
     .Ok(temporalio.common.to_json_payload(value))
 }
 
+/// Decode one JSON argument and call a signal handler. Their `#[signal]` handler returns `()`, so
+/// there is no result to encode — the runner records the delivery. See `json_workflow_call` for the
+/// shared adapter shape. M6 Lane 8 stage 2a.
+pub fn json_signal_call<In: std.Json>(
+    f: fn(mut WorkflowContext, In) -> std.Result<(), WorkflowYield>,
+    mut ctx: WorkflowContext,
+    payloads: std.Vec<temporal.api.common.v1.Payload>,
+) -> std.Result<(), WorkflowYield> {
+    if payloads.len() == 0u64 {
+        return .Err(.Failed { message: "signal handler expected a JSON argument" })
+    }
+    let decoded: std.Result<In, temporalio.common.PayloadConversionError> = try {
+        temporalio.common.from_json_payload<In>(payloads[0])?
+    }
+    let input: In = match move decoded {
+        .Ok(v) => v,
+        .Err(_) => return .Err(.Failed { message: "signal argument was not the expected JSON type" }),
+    }
+    f(mut ctx, input)
+}
+
 /// A payload remembered across activations without requiring `Payload` to be `Clone`.
 pub struct StoredPayload {
     /// `json/plain` or `binary/null`.
@@ -427,6 +528,15 @@ pub struct WorkflowRunState {
     pub arguments: std.Vec<StoredPayload> = [],
     /// Activity resolutions seen so far, in arrival order.
     pub resolved: std.Vec<ResolvedActivity> = [],
+    /// Signals delivered to this run, in arrival order (their `#[signal]` handlers' effects — the
+    /// `received = true` analogue). Copied into `WorkflowContext.signals` before each execution.
+    /// M6 Lane 8 stage 2a.
+    pub signals: std.Vec<ReceivedSignal> = [],
+    /// `SignalWorkflow` jobs buffered by `apply_jobs` awaiting their handler dispatch. The dispatch
+    /// (their `start_signal_routine`) needs the registered workflow, which the drive resolves after
+    /// the init job has set the workflow type — so the job is buffered here first and drained (a
+    /// delivery recorded per successful handler) by `drive_activation_for`. M6 Lane 8 stage 2a.
+    pub pending_signals: std.Vec<ReceivedSignal> = [],
     /// Timer sequences that have fired (`FireTimer` jobs), in arrival order — the timer
     /// counterpart of `resolved`. M6 Lane 8.
     pub fired_timers: std.Vec<u32> = [],
@@ -465,6 +575,11 @@ pub struct DriveOutcome {
 /// random-seed → signals/updates → others → LA resolutions → queries → evictions) is core's to
 /// make; the lang side only needs the apply-then-drive split the proto's comment describes.
 /// M6 Lane 8.
+///
+/// Stage 2a adds the SIGNAL dispatch (the buffered `SignalWorkflow` jobs run their registered
+/// handlers, recording a delivery each) and stage 2b the QUERY dispatch — including their
+/// `should_poll_routines` query-only activation shape, where the queries are answered against the
+/// retained state and the workflow's routines are NOT re-polled. M6 Lane 8.
 pub fn drive_activation_for(
     defs: WorkflowDefinitions,
     move state: WorkflowRunState,
@@ -476,6 +591,11 @@ pub fn drive_activation_for(
     // Their `workflow_time()` reads the activation timestamp; the activation is consumed by
     // `apply_jobs`, so the clock rides into the context before the jobs are applied. M6 Lane 8.
     let timestamp: std.Option<google.protobuf.Timestamp> = activation.timestamp.clone()
+    // Their `translate_activation`'s classification — read off the activation BEFORE `apply_jobs`
+    // consumes it: `should_poll_routines` (a query/update-only activation does not poll the
+    // workflow's routines) and the `ActivationJobContext::Query` jobs. M6 Lane 8.
+    let should_poll_routines: bool = activation_should_poll_routines(activation)
+    let query_jobs: std.Vec<coresdk.workflow_activation.QueryWorkflow> = collect_query_jobs(activation)
     let applied = apply_jobs(move state, move activation)
     if !applied.seen_init {
         return DriveOutcome { state: applied, missing_init: true }
@@ -486,51 +606,296 @@ pub fn drive_activation_for(
     } else {
         return DriveOutcome { state: applied, unknown_workflow: true }
     }
-    let ctx = WorkflowContext {
-        workflow_type: applied.workflow_type.clone(),
-        workflow_id: applied.workflow_id.clone(),
-        run_id: run_id,
-        task_queue: task_queue,
-        is_replaying: replaying,
-        next_activity_seq: 1u32,
-        next_timer_seq: 1u32,
-        randomness_seed: applied.randomness_seed,
-        timestamp: timestamp,
-        random: std.rand.seeded(applied.randomness_seed),
-        fired_timers: applied.fired_timers.clone(),
-        resolved: copy_resolved(applied.resolved),
-        commands: [],
+
+    // ---- The query-only activation (their `should_poll_routines` false): the queries are
+    // answered against the retained state and the workflow's routines are NOT re-polled — a
+    // query-only activation must not complete the workflow (their
+    // `query_only_activation_should_not_advance_workflow`). M6 Lane 8 stage 2b.
+    if !should_poll_routines && query_jobs.len() > 0u64 {
+        let commands: std.Vec<coresdk.workflow_commands.WorkflowCommand> = dispatch_queries(
+            registered, applied, run_id, replaying, timestamp, task_queue, query_jobs,
+        )
+        return DriveOutcome { state: applied, commands: commands, finished: false }
     }
+
+    // ---- The signal dispatch (their `start_signal_routine`): the buffered signals run their
+    // registered handlers; each successful handler records a delivery. A handler error fails the
+    // workflow task (their `RoutineCompletion::Signal(Err)` → `fail_wft`). M6 Lane 8 stage 2a.
+    let dispatched = dispatch_signals(registered, applied, run_id, replaying, timestamp, task_queue)
+    let applied = dispatched.0
+    let signal_failure: std.Option<str> = dispatched.1
+    if signal_failure is .Some(message) {
+        return DriveOutcome {
+            state: applied,
+            finished: false,
+            failed_task: true,
+            task_failure_message: message,
+        }
+    }
+
+    // ---- Build the context + re-execute the workflow function from the top.
+    let ctx = workflow_context_from(applied, run_id, replaying, timestamp, task_queue)
     let args: std.Vec<temporal.api.common.v1.Payload> = restore_payloads(applied.arguments)
     let run = registered.run
     let finish: WorkflowFinish = run(move ctx, move args)
     let commands: std.Vec<coresdk.workflow_commands.WorkflowCommand> = finish.commands
+
+    // ---- A mixed activation (queries alongside other jobs): the queries are answered AFTER the
+    // run advances, so they observe the post-advance state (their
+    // `non_legacy_query_should_see_state_after_workflow_advances`). The current core ships
+    // non-legacy queries in their own activation, so this leg is their fallback. M6 Lane 8 stage 2b.
+    let extra: std.Vec<coresdk.workflow_commands.WorkflowCommand> = []
+    if query_jobs.len() > 0u64 {
+        extra = dispatch_queries(registered, applied, run_id, replaying, timestamp, task_queue, query_jobs)
+    }
+
     match move finish.value {
-        .Ok(payload) => DriveOutcome {
-            state: applied,
-            commands: [complete_command(move payload)],
-            finished: true,
+        .Ok(payload) => {
+            let cmds: std.Vec<coresdk.workflow_commands.WorkflowCommand> = [complete_command(move payload)]
+            append_commands(mut cmds, move extra)
+            DriveOutcome { state: applied, commands: cmds, finished: true }
         },
-        .Err(.Pending) => DriveOutcome {
-            state: applied,
-            commands: commands,
-            finished: false,
+        .Err(.Pending) => {
+            let cmds = commands
+            append_commands(mut cmds, move extra)
+            DriveOutcome { state: applied, commands: cmds, finished: false }
         },
-        .Err(.Failed { message }) => DriveOutcome {
-            state: applied,
-            commands: [fail_command(move message)],
-            finished: true,
+        .Err(.Failed { message }) => {
+            let cmds: std.Vec<coresdk.workflow_commands.WorkflowCommand> = [fail_command(move message)]
+            append_commands(mut cmds, move extra)
+            DriveOutcome { state: applied, commands: cmds, finished: true }
         },
         // Their `catch_unwind` leg (workflow_future.rs): the panic fails the workflow TASK —
         // the completion is a `Failed` status, the commands recorded before the panic are
         // dropped, and the run is retried or evicted by the worker. M6 Lane 7.
-        .Err(.FailedTask { message }) => DriveOutcome {
-            state: applied,
-            commands: commands,
-            finished: false,
-            failed_task: true,
-            task_failure_message: move message,
+        .Err(.FailedTask { message }) => {
+            let cmds = commands
+            append_commands(mut cmds, move extra)
+            DriveOutcome {
+                state: applied,
+                commands: cmds,
+                finished: false,
+                failed_task: true,
+                task_failure_message: move message,
+            }
         },
+    }
+}
+
+/// Their `translate_activation`'s `should_poll_routines`: true when ANY job is not a
+/// `QueryWorkflow` / `DoUpdate`. A query/update-only activation does not poll the workflow's
+/// routines — its completion carries only the job results (the query responses). M6 Lane 8 stage 2b.
+fn activation_should_poll_routines(activation: coresdk.workflow_activation.WorkflowActivation) -> bool {
+    let i: u64 = 0
+    while i < activation.jobs.len() {
+        let is_query_or_update: bool = activation.jobs[i].variant is .Some(.QueryWorkflow(_))
+            || activation.jobs[i].variant is .Some(.DoUpdate(_))
+        if !is_query_or_update {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+/// The activation's `QueryWorkflow` jobs (their `ActivationJobContext::Query { query_id }`), in
+/// arrival order. M6 Lane 8 stage 2b.
+fn collect_query_jobs(activation: coresdk.workflow_activation.WorkflowActivation) -> std.Vec<coresdk.workflow_activation.QueryWorkflow> {
+    let out: std.Vec<coresdk.workflow_activation.QueryWorkflow> = []
+    let i: u64 = 0
+    while i < activation.jobs.len() {
+        if activation.jobs[i].variant is .Some(.QueryWorkflow(q)) {
+            out.push(q.clone())
+        }
+        i += 1
+    }
+    out
+}
+
+/// Build the `WorkflowContext` the runner hands the workflow function (and the signal/query
+/// handlers) for one execution. The deterministic fields are copied from the run state; the
+/// sequence counters restart at 1 (replay determinism). M6 Lane 8.
+fn workflow_context_from(
+    applied: WorkflowRunState,
+    run_id: str,
+    replaying: bool,
+    timestamp: std.Option<google.protobuf.Timestamp>,
+    task_queue: str,
+) -> WorkflowContext {
+    WorkflowContext {
+        workflow_type: applied.workflow_type.clone(),
+        workflow_id: applied.workflow_id.clone(),
+        run_id: run_id.clone(),
+        task_queue: task_queue.clone(),
+        is_replaying: replaying,
+        next_activity_seq: 1u32,
+        next_timer_seq: 1u32,
+        randomness_seed: applied.randomness_seed,
+        timestamp: timestamp.clone(),
+        random: std.rand.seeded(applied.randomness_seed),
+        fired_timers: applied.fired_timers.clone(),
+        resolved: copy_resolved(applied.resolved),
+        signals: applied.signals.clone(),
+        commands: [],
+    }
+}
+
+/// Their `start_signal_routine` + the delivery record, for one activation's buffered signals.
+///
+/// Each buffered signal runs its registered handler:
+/// * an unknown signal name is DROPPED (their `decode_signal_input` → `Ok(None)` →
+///   `ActivationJobResult::None` — an unhandled signal never reaches a handler);
+/// * a successful handler records a `ReceivedSignal` delivery (their `received = true`);
+/// * a handler error fails the workflow task (their `RoutineCompletion::Signal(Err)` → `fail_wft`).
+///
+/// Returns the updated run state (the deliveries recorded, the buffer drained) plus the failure
+/// message when a handler failed. M6 Lane 8 stage 2a.
+fn dispatch_signals(
+    registered: RegisteredWorkflow,
+    move applied: WorkflowRunState,
+    run_id: str,
+    replaying: bool,
+    timestamp: std.Option<google.protobuf.Timestamp>,
+    task_queue: str,
+) -> (WorkflowRunState, std.Option<str>) {
+    let state = applied
+    let failure: std.Option<str> = .None
+    let pending: std.Vec<ReceivedSignal> = state.pending_signals.clone()
+    state.pending_signals = []
+    let pi: u64 = 0
+    while pi < pending.len() {
+        let signal: ReceivedSignal = pending[pi].clone()
+        let handler: std.Option<SignalHandler> = find_signal_handler(registered, signal.name.clone())
+        if handler is .None {
+            // Their `Ok(None)` — an unhandled signal is dropped.
+            pi += 1u64
+            continue
+        }
+        let h: SignalHandler = match move handler {
+            .Some(x) => x,
+            .None => continue,
+        }
+        let handler_ctx = workflow_context_from(state, run_id.clone(), replaying, timestamp.clone(), task_queue.clone())
+        let payloads: std.Vec<temporal.api.common.v1.Payload> = restore_payloads(signal.input.clone())
+        let handler_run = h.run
+        let result: std.Result<(), WorkflowYield> = handler_run(move handler_ctx, move payloads)
+        match move result {
+            .Ok(()) => state.signals.push(signal),
+            .Err(.Failed { message }) => failure = .Some(message),
+            .Err(.FailedTask { message }) => failure = .Some(message),
+            .Err(.Pending) => failure = .Some("a signal handler yielded pending".clone()),
+        }
+        pi += 1u64
+    }
+    (state, failure)
+}
+
+/// Their `ActivationJobContext::Query` dispatch + the `QueryResult` command, for one activation's
+/// query jobs. Each query runs its registered handler against the run state (the query-only shape
+/// does NOT re-execute the workflow); an unknown query name is answered with a failure (their
+/// `No query handler for '<name>'`). The handler's recorded commands are dropped — a query is
+/// read-only (their `enter_read_only`). M6 Lane 8 stage 2b.
+fn dispatch_queries(
+    registered: RegisteredWorkflow,
+    applied: WorkflowRunState,
+    run_id: str,
+    replaying: bool,
+    timestamp: std.Option<google.protobuf.Timestamp>,
+    task_queue: str,
+    move query_jobs: std.Vec<coresdk.workflow_activation.QueryWorkflow>,
+) -> std.Vec<coresdk.workflow_commands.WorkflowCommand> {
+    let out: std.Vec<coresdk.workflow_commands.WorkflowCommand> = []
+    let qi: u64 = 0
+    while qi < query_jobs.len() {
+        let query = query_jobs[qi].clone()
+        let query_id: str = query.query_id.clone()
+        let handler: std.Option<QueryHandler> = find_query_handler(registered, query.query_type.clone())
+        if handler is .None {
+            out.push(query_failure_command(query_id, "No query handler for '${query.query_type}'"))
+            qi += 1u64
+            continue
+        }
+        let h: QueryHandler = match move handler {
+            .Some(x) => x,
+            .None => continue,
+        }
+        let query_ctx = workflow_context_from(applied, run_id.clone(), replaying, timestamp.clone(), task_queue.clone())
+        // The query job's `arguments` are already `Payload`s (their `WorkflowQuery.query_args`).
+        let payloads: std.Vec<temporal.api.common.v1.Payload> = query.arguments.clone()
+        let query_run = h.run
+        let result: std.Result<temporal.api.common.v1.Payload, WorkflowYield> = query_run(move query_ctx, move payloads)
+        match move result {
+            .Ok(payload) => out.push(query_success_command(query_id, payload)),
+            .Err(.Failed { message }) => out.push(query_failure_command(query_id, message)),
+            .Err(.FailedTask { message }) => out.push(query_failure_command(query_id, message)),
+            .Err(.Pending) => out.push(query_failure_command(query_id, "a query handler yielded pending")),
+        }
+        qi += 1u64
+    }
+    out
+}
+
+/// A `RespondToQuery` command answering a query successfully (their `query_ok`). M6 Lane 8 stage 2b.
+fn query_success_command(
+    move query_id: str,
+    move response: temporal.api.common.v1.Payload,
+) -> coresdk.workflow_commands.WorkflowCommand {
+    coresdk.workflow_commands.WorkflowCommand {
+        variant: .Some(.RespondToQuery(coresdk.workflow_commands.QueryResult {
+            query_id: query_id,
+            variant: .Some(.Succeeded(coresdk.workflow_commands.QuerySuccess {
+                response: .Some(response),
+            })),
+        })),
+    }
+}
+
+/// A `RespondToQuery` command failing a query (their `QueryResponse::Err` → `QueryResult::Failed`).
+/// M6 Lane 8 stage 2b.
+fn query_failure_command(
+    move query_id: str,
+    move message: str,
+) -> coresdk.workflow_commands.WorkflowCommand {
+    coresdk.workflow_commands.WorkflowCommand {
+        variant: .Some(.RespondToQuery(coresdk.workflow_commands.QueryResult {
+            query_id: query_id,
+            variant: .Some(.Failed(application_failure(move message, "QueryFailed", false))),
+        })),
+    }
+}
+
+/// The registered signal handler for `name`, if any (their name-based signal dispatch). M6 Lane 8.
+fn find_signal_handler(registered: RegisteredWorkflow, name: str) -> std.Option<SignalHandler> {
+    let i: u64 = 0
+    while i < registered.signals.len() {
+        if registered.signals[i].name == name {
+            return .Some(registered.signals[i].clone())
+        }
+        i += 1
+    }
+    .None
+}
+
+/// The registered query handler for `name`, if any (their name-based query dispatch). M6 Lane 8.
+fn find_query_handler(registered: RegisteredWorkflow, name: str) -> std.Option<QueryHandler> {
+    let i: u64 = 0
+    while i < registered.queries.len() {
+        if registered.queries[i].name == name {
+            return .Some(registered.queries[i].clone())
+        }
+        i += 1
+    }
+    .None
+}
+
+/// Append `source`'s commands onto `target` (the mixed-activation query responses ride the run's
+/// commands). M6 Lane 8 stage 2b.
+fn append_commands(
+    mut target: std.Vec<coresdk.workflow_commands.WorkflowCommand>,
+    move source: std.Vec<coresdk.workflow_commands.WorkflowCommand>,
+) -> () {
+    for c in source {
+        target.push(c.clone())
     }
 }
 
@@ -573,11 +938,24 @@ fn apply_jobs(
             // The run was reset (or continued-as-new): reseed the deterministic random stream
             // (their `WorkflowRandomState::reseed`). M6 Lane 8.
             state.randomness_seed = seed.randomness_seed
+        } else if activation.jobs[i].variant is .Some(.SignalWorkflow(sig)) {
+            // Their `ActivationJobContext::Signal` — the signal is BUFFERED here: the handler
+            // dispatch (their `start_signal_routine`) needs the registered workflow, which the
+            // drive resolves after the init job has set the workflow type. `drive_activation_for`
+            // drains `pending_signals` and records a delivery per successful handler. M6 Lane 8
+            // stage 2a.
+            let name: str = sig.signal_name.clone()
+            let input: std.Vec<StoredPayload> = []
+            for p in sig.input {
+                input.push(store_payload(p))
+            }
+            state.pending_signals.push(ReceivedSignal { name: name, input: input })
         }
-        // Deferred job kinds (their `ActivationJobContext` arms with no lang handler yet):
-        // SignalWorkflow, QueryWorkflow, DoUpdate, CancelWorkflow, NotifyHasPatch and the
-        // child-workflow / external / nexus resolves. They arrive in the activation and are
-        // skipped — the handlers they dispatch to land with the signals/queries/updates slice.
+        // Remaining deferred job kinds (their `ActivationJobContext` arms with no lang handler
+        // yet): QueryWorkflow is dispatched by `drive_activation_for` (the query-only activation
+        // shape — stage 2b), while DoUpdate, CancelWorkflow, NotifyHasPatch and the child-workflow
+        // / external / nexus resolves arrive and are skipped — their handlers land with the
+        // updates / cancellation / patches slices.
         i += 1
     }
     state
