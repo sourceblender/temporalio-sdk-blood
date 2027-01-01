@@ -2550,3 +2550,13 @@ file touched — the lane adds test files only.
   is already taken by the weaker port in `client_lib_tests.blood`, which this session does not
   edit). Status: **matched** for the failure path; the pre-encoded memo field remains the
   standing reduction.
+
+## Gap fixes — empty activity poll releases its slot (2027-01-01, `feat/gap-fixes`)
+
+- 2027-01-01 — **An empty activity poll drops its permit.** Their `TaskPollerStream` `continue`s
+  on a long-poll timeout and the `permit` goes out of scope (`Drop`). Blood has no `Drop`, and
+  `ActPollStream.poll_once` continued without `OwnedMeteredSemPermit.release`, so each timeout
+  held a slot. A worker whose outstanding cap was ≤ the number of consecutive timeouts blocked
+  the retry. The release is now explicit on that arm (the shutdown arm already released).
+  `activity_poll_timeout_retries` runs at a cap of 1 and is **matched** — the four-slot workaround
+  is gone.
