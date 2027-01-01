@@ -4993,7 +4993,7 @@ was missing when the ledger was written.
 | `core_tests/workflow_tasks.rs::wft_heartbeat_carries_lang_versioning_behavior` | ✓ **LANDED** (`feat/gap-fixes-4`) — `gap_wft_heartbeat_tests.blood`. The heartbeat is the held completion with `force_create_new_workflow_task` (their mock reads that flag, not a separate RPC). It carries `lang_versioning_behavior`, not Unspecified |
 | `core_tests/workflow_tasks.rs::la_resolution_after_wft_not_found_during_eviction` | the `Notify` sync + the concurrently spawned completion (the failing-completion seam now exists — `core_tests_worker_evictions.blood` uses it — but the leg's concurrent shape does not) |
 | `core_tests/local_activity_workflow_task.rs::failed_tasks_from_every_history_page_are_named` | **dissolved** (`feat/mock-streaming`). The leg is already `worker_tests.blood::failed_tasks_from_every_history_page_are_named` and it passes. `Script.next` indexes steps by call count inside the last matching entry (`taken` clamped to the last step), so a second page and a last page in one `GetWorkflowExecutionHistory` entry are distinct replies. The old "returns the LAST entry" note described `override` replacing a previous entry, not steps within one entry |
-| the `StartHeartbeatTimeout` (LA heartbeat) legs | the LA heartbeat timeout (`LocalActivityNotification::HeartbeatTimeout` is deferred — `local_activities.blood` accepts the request and ignores it) |
+| the `StartHeartbeatTimeout` (LA heartbeat) legs | ✓ **LANDED** (`feat/gap-fixes-5`) — the manager records the deadline and emits `HeartbeatTimeout`; an eviction boundary aborts it. `after_heartbeat_deadline` does not report. `unchunked_local_activity_heartbeats_do_not_activate_lang` still needs the Fanout driver |
 
 `blood check` clean; `blood lint` 3 (baseline, 0 new). The seven legs are offline — they need no
 server. (The workspace's offline count after this branch also includes PR #70's eager-activity
@@ -5153,6 +5153,18 @@ query-alongside seam and against a repeat-count:
 
 Not landed. The missing piece is a poll loop that keeps pulling while an activation is
 outstanding — their stream, not a script row.
+
+## Gap sprint 5 — LA StartHeartbeatTimeout (2027-01-01, `feat/gap-fixes-5`)
+
+`StartHeartbeatTimeout { run_id, deadline_ns }` records a deadline on the LA manager.
+`la_scan_heartbeat_timeouts` emits `HeartbeatTimeout` when it elapses (their spawned
+sleep). `la_abort_heartbeat_timeout` is the abort handle: the eviction boundary drops the
+deadline and any notification already queued, so advancing the clock cannot report the
+held completion while the cancel is undelivered.
+
+- 2027-01-01 — **The deadline is also mirrored on the outstanding task.** The poll fires
+  from the notification or from that field, but not if the manager no longer has the
+  deadline. One fire per elapsed deadline.
 
 ## Gap sprint 5 — graceful activity shutdown (2027-01-01, `feat/gap-fixes-5`)
 

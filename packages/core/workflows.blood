@@ -2154,12 +2154,21 @@ priv fn wf_activation_completed(
         // Their `sink_heartbeat_timeout_start`: a completion held for outstanding local
         // activities arms a heartbeat at 80% of the WFT timeout. The next poll fires it
         // (their spawned sleep) and reports the completion. Gap-fixes-3.
+        let armed: std.Option<u64> = .None
         if wm_outstanding_local_activity_count(task.machines) > 0u64
             && task.la_heartbeat_deadline_ns is .None
         {
-            task.la_heartbeat_deadline_ns = wf_la_heartbeat_deadline(task.machines)
+            armed = wf_la_heartbeat_deadline(task.machines)
+            task.la_heartbeat_deadline_ns = armed
         }
-        let _ = std.sync.Shared.with_mutex(state, { mut s => { s.outstanding.insert(run_id.clone(), task) } })
+        let _ = std.sync.Shared.with_mutex(state, { mut s => {
+            s.outstanding.insert(run_id.clone(), task)
+            // Their `sink_heartbeat_timeout_start`: the LA manager owns the timer. The field
+            // above is the "already armed" mark so a later hold does not restart it.
+            if armed is .Some(at) {
+                let _ = la_enqueue(mut s.la, [.StartHeartbeatTimeout { run_id: run_id.clone(), deadline_ns: at }])
+            }
+        } })
         wf_replay_evict_if_finished(state, run_id, replay_finished)
         return
     }
@@ -2519,6 +2528,21 @@ priv fn wf_fire_due_la_heartbeats(
     let now = std.sys.Clock.now()
     let due: std.Vec<str> = []
     let _ = std.sync.Shared.with_mutex(state, { mut s => {
+        // Their spawned sleep, pulled here: a due `StartHeartbeatTimeout` becomes a
+        // notification. An abort (eviction boundary) has already removed the deadline, so
+        // this scan does not reopen processing.
+        la_scan_heartbeat_timeouts(mut s.la)
+        let notes = la_drain_notifications(mut s.la)
+        let notified: std.Vec<str> = []
+        let ni: u64 = 0
+        while ni < notes.len() {
+            let note = notes[ni].clone()
+            match move note {
+                .HeartbeatTimeout(rid) => notified.push(rid),
+                .CancelProcessed(rid) => s.la.notifications.push(.CancelProcessed(rid)),
+            }
+            ni += 1
+        }
         let keys: std.Vec<str> = []
         for k in s.outstanding.keys_view() { keys.push(k.clone()) }
         let i: u64 = 0
@@ -2527,11 +2551,23 @@ priv fn wf_fire_due_la_heartbeats(
             let task_opt = s.outstanding.remove(rid.clone())
             match task_opt {
                 .Some(task) => {
-                    let elapsed: bool = match task.la_heartbeat_deadline_ns {
-                        .Some(at) => now >= at && !task.activation_outstanding,
+                    let from_mgr: bool = false
+                    let nj: u64 = 0
+                    while nj < notified.len() {
+                        if notified[nj] == rid { from_mgr = true }
+                        nj += 1
+                    }
+                    let field_due: bool = match task.la_heartbeat_deadline_ns {
+                        .Some(at) => now >= at,
                         .None => false,
                     }
-                    if elapsed {
+                    // Aborted: the field is still set, but the manager no longer has the
+                    // deadline and did not just notify. Do not fire.
+                    let aborted: bool = task.la_heartbeat_deadline_ns is .Some(_) && !from_mgr && !s.la.hb_deadlines.contains(rid.clone())
+                    if aborted {
+                        task.la_heartbeat_deadline_ns = .None
+                    }
+                    if (from_mgr || field_due) && !aborted && !task.activation_outstanding {
                         task.heartbeat_autocomplete = true
                         task.la_heartbeat_deadline_ns = .None
                         due.push(rid.clone())
@@ -2829,6 +2865,10 @@ priv fn wf_issue_for_run(
                         .None
                     } else {
                         let _ = la_enqueue(mut s.la, [.CancelAllInRun(run_id.clone())])
+                        // Their eviction boundary aborts the heartbeat so a later deadline
+                        // cannot reopen normal processing while the cancel is undelivered.
+                        la_abort_heartbeat_timeout(mut s.la, run_id.clone())
+                        task.la_heartbeat_deadline_ns = .None
                         if la_has_undelivered_cancels(s.la, run_id.clone()) {
                             let _ = s.outstanding.insert(run_id.clone(), task)
                             .None
@@ -2862,6 +2902,7 @@ priv fn wf_issue_for_run(
                         .None
                     } else {
                         let _ = la_enqueue(mut s.la, [.CancelAllInRun(run_id.clone())])
+                        la_abort_heartbeat_timeout(mut s.la, run_id.clone())
                         if la_has_undelivered_cancels(s.la, run_id.clone()) {
                             .None
                         } else {

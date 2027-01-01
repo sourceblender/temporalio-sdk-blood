@@ -1,0 +1,92 @@
+namespace temporalio.core
+
+// The LA manager's `StartHeartbeatTimeout` is their abortable WFT-heartbeat sleep.
+//
+// Parity oracle: temporalio/sdk-rust `local_activities.rs` `StartHeartbeatTimeout` and
+// `workflow_tasks.rs::eviction_requested_during_activation_cancels_la_before_evicting`
+// (`after_heartbeat_deadline`). Crossing the deadline after the eviction boundary must not
+// report a heartbeat completion.
+
+fn g5_advance(ms: i64) -> () needs { std.sys.Clock.TestControl } {
+    std.sys.Clock.TestControl.advance(std.time.millis(ms))
+}
+
+test "start_heartbeat_timeout_fires_once_and_abort_drops_it" {
+    provide { std.sys.Clock.Test } {
+        let s = la_new_manager_state("fake_ns", 1u64)
+        let deadline = std.sys.Clock.now() + 1_000_000u64
+        let _ = la_enqueue(mut s, [.StartHeartbeatTimeout { run_id: "run", deadline_ns: deadline }])
+        la_scan_heartbeat_timeouts(mut s)
+        assert la_drain_notifications(mut s).len() == 0u64
+        g5_advance(2)
+        la_scan_heartbeat_timeouts(mut s)
+        let notes = la_drain_notifications(mut s)
+        assert notes.len() == 1u64
+        if notes[0] is .HeartbeatTimeout(rid) {
+            assert rid == "run"
+        } else {
+            assert false
+        }
+        // A second scan does not fire again.
+        la_scan_heartbeat_timeouts(mut s)
+        assert la_drain_notifications(mut s).len() == 0u64
+
+        let s2 = la_new_manager_state("fake_ns", 1u64)
+        let later = std.sys.Clock.now() + 5_000_000_000u64
+        let _ = la_enqueue(mut s2, [.StartHeartbeatTimeout { run_id: "run", deadline_ns: later }])
+        la_abort_heartbeat_timeout(mut s2, "run")
+        g5_advance(6_000)
+        la_scan_heartbeat_timeouts(mut s2)
+        assert la_drain_notifications(mut s2).len() == 0u64
+    }
+}
+
+test "after_heartbeat_deadline_does_not_report_while_eviction_is_withheld" {
+    // Their `after_heartbeat_deadline`: once eviction has sunk `CancelAllInRun`, advancing
+    // past the WFT heartbeat must not report the held completion.
+    provide { std.tasks.PoolTasks, std.sys.Clock.Test, std.sys.Random.Fixed } {
+        let t = TestHistoryBuilder {}
+        let _ = TestHistoryBuilder.add_wfe_started_with_wft_timeout(
+            mut t,
+            google.protobuf.Duration { seconds: 1, nanos: 0 },
+        )
+        TestHistoryBuilder.add_full_wf_task(mut t)
+        let cfg = MockPollCfg.from_resp_batches("fake_wf_id", t, [.AllHistory])
+        cfg.enforce_correct_number_of_polls = false
+        let holder = build_mock_pollers(move cfg)
+        let holder = wk_set_cache(move holder, 1u64)
+        defer MocksHolder.release(move holder)
+        provide {
+            Shutdown.Source(new_shutdown_state(), new_shutdown_wake()),
+            SlotDealer.Fixed(holder.counters.share()),
+            PollerCountObserver.None,
+            WorkflowTaskPollSource.MockPoll(holder.poll.share()),
+            WorkflowTaskPollBuffer.Permitted,
+            Workflows.Stub(holder.workflows.share(), WorkerClient.duplicate(holder.client), NamespaceCapabilities {}),
+            temporalio.client.GrpcCaller.Scripted(holder.script.share()),
+        } {
+            let act = Worker.poll_workflow_activation(holder.worker)?
+            Worker.complete_workflow_activation(holder.worker, g4v_pinned_la(act.run_id.clone()))?
+            // Dispatch the LA so the eviction's cancel is queued and the issuance withholds.
+            let dispatched = Workflows.la_next_pending()
+            assert dispatched is .Some(.Dispatch(_))
+            let req = Worker.request_workflow_eviction(holder.worker, act.run_id.clone())
+            assert req is .Requested
+            // The poll withholds the eviction (the LA cancel is undelivered) and aborts the
+            // heartbeat. The dry queue then ends the poll.
+            let withheld: std.Result<coresdk.workflow_activation.WorkflowActivation, PollError> = try {
+                Worker.poll_workflow_activation(holder.worker)?
+            }
+            assert withheld is .Err(.ShutDown)
+            g5_advance(50_000)
+            let again: std.Result<coresdk.workflow_activation.WorkflowActivation, PollError> = try {
+                Worker.poll_workflow_activation(holder.worker)?
+            }
+            assert again is .Err(.ShutDown)
+            let calls = std.sync.Shared.with_mutex(holder.script, { s => {
+                temporalio.client.Script.calls(s, "RespondWorkflowTaskCompleted")
+            } })
+            assert calls == 0u64
+        }
+    }
+}
