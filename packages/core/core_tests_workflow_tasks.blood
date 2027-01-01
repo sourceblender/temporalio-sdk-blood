@@ -33,6 +33,17 @@ pub struct WtDriverRun {
     pub run_ids: std.Vec<str> = [],
 }
 
+/// The job-variant names of an activation, in order (their `job_assert!` matcher's subject).
+pub fn wt_activation_job_names(act: coresdk.workflow_activation.WorkflowActivation) -> std.Vec<str> {
+    let names: std.Vec<str> = []
+    let i: u64 = 0
+    while i < act.jobs.len() {
+        names.push(wt_job_variant_name(act.jobs[i]))
+        i += 1
+    }
+    names
+}
+
 /// The name of a job variant, for the `WtJobExpect` comparison (their `job_assert!` matcher).
 pub fn wt_job_variant_name(v: coresdk.workflow_activation.WorkflowActivationJob) -> str {
     match v.variant {
@@ -85,6 +96,8 @@ pub enum WtCmd {
     },
     /// Their `RequestCancelActivity { seq }`.
     RequestCancelActivity { seq: u32 },
+    /// Their `SetPatchMarker { patch_id, deprecated }`.
+    SetPatchMarker { patch_id: str, deprecated: bool },
 }
 
 /// Build the proto command for a descriptor.
@@ -147,6 +160,12 @@ pub fn wt_cmd_build(cmd: WtCmd) -> coresdk.workflow_commands.WorkflowCommand {
                 seq: seq,
             })),
         },
+        .SetPatchMarker { patch_id, deprecated } => coresdk.workflow_commands.WorkflowCommand {
+            variant: .Some(.SetPatchMarker(coresdk.workflow_commands.SetPatchMarker {
+                patch_id: patch_id.clone(),
+                deprecated: deprecated,
+            })),
+        },
     }
 }
 
@@ -163,6 +182,7 @@ pub fn wt_cmd_ends_execution(cmd: WtCmd) -> bool {
         .ScheduleActivityWithSeq { .. } => false,
         .ScheduleActivityWithCancelType { .. } => false,
         .RequestCancelActivity { .. } => false,
+        .SetPatchMarker { .. } => false,
     }
 }
 
@@ -1792,5 +1812,244 @@ test "wt_abandoned_activity_ignores_late_events" {
             si += 1
         }
         assert ran == 14u64
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// The "activity already resolved" legs (their `core_tests/workflow_tasks.rs`)
+// ---------------------------------------------------------------------------------------------
+
+/// Their `canned_histories::cancel_not_sent_when_also_complete_repro()`.
+///
+/// WES, a full workflow task, the activity scheduled, a signal, a full workflow task, the
+/// activity's cancel requested, a timer started, the activity started and completed, a full
+/// workflow task, then the workflow completed.
+pub fn wt_canned_cancel_not_sent_when_also_complete_repro() -> TestHistoryBuilder {
+    let t = TestHistoryBuilder {}
+    let t2 = t
+    let _ = TestHistoryBuilder.add_by_type(mut t2, .WorkflowExecutionStarted)
+    TestHistoryBuilder.add_full_wf_task(mut t2)
+    let scheduled_event_id = TestHistoryBuilder.add_activity_task_scheduled(mut t2, "act-1")
+    let _ = TestHistoryBuilder.add_we_signaled(mut t2, "sig-1", [wt_signal_payload()])
+    TestHistoryBuilder.add_full_wf_task(mut t2)
+    let _ = wt_add_activity_task_cancel_requested(mut t2, scheduled_event_id)
+    let _ = TestHistoryBuilder.add_timer_started(mut t2, "2")
+    let started_event_id = TestHistoryBuilder.add_activity_task_started(mut t2, scheduled_event_id)
+    let _ = TestHistoryBuilder.add_activity_task_completed(mut t2, scheduled_event_id, started_event_id)
+    TestHistoryBuilder.add_full_wf_task(mut t2)
+    let _ = TestHistoryBuilder.add_workflow_execution_completed(mut t2)
+    t2
+}
+
+/// Their `canned_histories::unsent_at_cancel_repro()`.
+///
+/// WES, a full workflow task, the activity scheduled, a timer started and fired, a full workflow
+/// task, the activity's cancel requested, a timer started, then a scheduled/started workflow task.
+pub fn wt_canned_unsent_at_cancel_repro() -> TestHistoryBuilder {
+    let t = TestHistoryBuilder {}
+    let t2 = t
+    let _ = TestHistoryBuilder.add_by_type(mut t2, .WorkflowExecutionStarted)
+    TestHistoryBuilder.add_full_wf_task(mut t2)
+    let scheduled_event_id = TestHistoryBuilder.add_activity_task_scheduled(mut t2, "1")
+    let timer_started_event_id = TestHistoryBuilder.add_timer_started(mut t2, "1")
+    let _ = TestHistoryBuilder.add_timer_fired(mut t2, timer_started_event_id, "1")
+    TestHistoryBuilder.add_full_wf_task(mut t2)
+    let _ = wt_add_activity_task_cancel_requested(mut t2, scheduled_event_id)
+    let _ = TestHistoryBuilder.add_timer_started(mut t2, "2")
+    TestHistoryBuilder.add_workflow_task_scheduled_and_started(mut t2)
+    t2
+}
+
+test "wt_activity_not_canceled_when_also_completed_repro" {
+    // Their `activity_not_canceled_when_also_completed_repro`: the cancel was never sent (the
+    // activity was still scheduled when the signal arrived), and the activity then completed —
+    // the activity must NOT be cancelled, and lang's cancel request is a no-op.
+    provide { std.tasks.PoolTasks, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let holder = wt_fake_worker(
+            "fake_wf_id",
+            wt_canned_cancel_not_sent_when_also_complete_repro(),
+            [.ToTaskNum { n: 1u64 }, .ToTaskNum { n: 2u64 }],
+        )
+        defer MocksHolder.release(move holder)
+        provide {
+            Shutdown.Source(new_shutdown_state(), new_shutdown_wake()),
+            SlotDealer.Fixed(holder.counters.share()),
+            PollerCountObserver.None,
+            WorkflowTaskPollSource.MockPoll(holder.poll.share()),
+            WorkflowTaskPollBuffer.Permitted,
+            Workflows.Stub(holder.workflows.share(), WorkerClient.duplicate(holder.client), NamespaceCapabilities {}),
+            temporalio.client.GrpcCaller.Scripted(holder.script.share()),
+        } {
+            let run = wt_drive_opts(holder, [
+                wt_step(
+                    ["InitializeWorkflow"],
+                    [WtCmd.ScheduleActivityWithCancelType {
+                        seq: 1u32,
+                        activity_id: "act-1",
+                        cancel_type: .TryCancel,
+                    }],
+                ),
+                wt_step(
+                    ["SignalWorkflow"],
+                    [WtCmd.RequestCancelActivity { seq: 1u32 }, WtCmd.StartTimer { seq: 2u32 }],
+                ),
+                wt_step(["ResolveActivity"], [WtCmd.CompleteWorkflow]),
+            ], .SkipOutstanding)?
+            assert run.jobs.len() == 3u64
+            let done = MocksHolder.finish(holder)
+            assert done.message == ""
+            assert done.ok
+        }
+    }
+}
+
+test "wt_activity_not_canceled_on_replay_repro" {
+    // Their `activity_not_canceled_on_replay_repro`: the activity is scheduled, a timer fires,
+    // and the cancel request arrives for an activity that was never sent — the activity is
+    // resolved as cancelled right away (the TryCancel mode), and the workflow continues.
+    provide { std.tasks.PoolTasks, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let holder = wt_fake_worker(
+            "fake_wf_id",
+            wt_canned_unsent_at_cancel_repro(),
+            [.ToTaskNum { n: 1u64 }, .ToTaskNum { n: 2u64 }],
+        )
+        defer MocksHolder.release(move holder)
+        provide {
+            Shutdown.Source(new_shutdown_state(), new_shutdown_wake()),
+            SlotDealer.Fixed(holder.counters.share()),
+            PollerCountObserver.None,
+            WorkflowTaskPollSource.MockPoll(holder.poll.share()),
+            WorkflowTaskPollBuffer.Permitted,
+            Workflows.Stub(holder.workflows.share(), WorkerClient.duplicate(holder.client), NamespaceCapabilities {}),
+            temporalio.client.GrpcCaller.Scripted(holder.script.share()),
+        } {
+            let run = wt_drive_opts(holder, [
+                wt_step(
+                    ["InitializeWorkflow"],
+                    [
+                        WtCmd.ScheduleActivityWithCancelType {
+                            seq: 1u32,
+                            activity_id: "1",
+                            cancel_type: .TryCancel,
+                        },
+                        WtCmd.StartTimer { seq: 1u32 },
+                    ],
+                ),
+                wt_step(["FireTimer"], [WtCmd.RequestCancelActivity { seq: 1u32 }]),
+                wt_step(["ResolveActivity"], [WtCmd.StartTimer { seq: 2u32 }]),
+            ], .SkipOutstanding)?
+            assert run.jobs.len() == 3u64
+            let done = MocksHolder.finish(holder)
+            assert done.message == ""
+            assert done.ok
+        }
+    }
+}
+
+test "wt_tries_cancel_of_completed_activity" {
+    // Their `tries_cancel_of_completed_activity`: the activity completed before the workflow
+    // could cancel it, so the cancel is a no-op — the activation carries the `SignalWorkflow` and
+    // the `ResolveActivity` (the completion), and lang's cancel request must not resurrect the
+    // activity.
+    //
+    // Their test sets `max_cached_workflows = 1` (a sticky run); our harness's run retention is
+    // the `WorkflowsState.retained` stand-in, so the same two activations come out without the
+    // sticky queue.
+    provide { std.tasks.PoolTasks, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let t = TestHistoryBuilder {}
+        let _ = TestHistoryBuilder.add_by_type(mut t, .WorkflowExecutionStarted)
+        TestHistoryBuilder.add_full_wf_task(mut t)
+        let scheduled_event_id = TestHistoryBuilder.add_activity_task_scheduled(mut t, "1")
+        let no_payloads: std.Vec<temporal.api.common.v1.Payload> = []
+        let _ = TestHistoryBuilder.add_we_signaled(mut t, "sig", no_payloads)
+        let started_event_id = TestHistoryBuilder.add_activity_task_started(mut t, scheduled_event_id)
+        let _ = TestHistoryBuilder.add_activity_task_completed(mut t, scheduled_event_id, started_event_id)
+        TestHistoryBuilder.add_workflow_task_scheduled_and_started(mut t)
+
+        let holder = wt_fake_worker("fake_wf_id", t, [.ToTaskNum { n: 1u64 }, .ToTaskNum { n: 2u64 }])
+        defer MocksHolder.release(move holder)
+        provide {
+            Shutdown.Source(new_shutdown_state(), new_shutdown_wake()),
+            SlotDealer.Fixed(holder.counters.share()),
+            PollerCountObserver.None,
+            WorkflowTaskPollSource.MockPoll(holder.poll.share()),
+            WorkflowTaskPollBuffer.Permitted,
+            Workflows.Stub(holder.workflows.share(), WorkerClient.duplicate(holder.client), NamespaceCapabilities {}),
+            temporalio.client.GrpcCaller.Scripted(holder.script.share()),
+        } {
+            let run = wt_drive_opts(holder, [
+                wt_step(["InitializeWorkflow"], [WtCmd.ScheduleActivityWithSeq { seq: 1u32, activity_id: "1" }]),
+                wt_step(
+                    ["SignalWorkflow", "ResolveActivity"],
+                    [WtCmd.RequestCancelActivity { seq: 1u32 }, WtCmd.CompleteWorkflow],
+                ),
+            ], .SkipOutstanding)?
+            assert run.jobs.len() == 2u64
+            let done = MocksHolder.finish(holder)
+            assert done.message == ""
+            assert done.ok
+        }
+    }
+}
+
+test "wt_jobs_are_in_appropriate_order" {
+    // Their `jobs_are_in_appropriate_order`: the jobs of an activation are sorted — the patch
+    // notification comes before the signal and the timer, and the workflow's initialization
+    // comes first.
+    //
+    // Their test sets `max_cached_workflows = 1` (a sticky run); our harness's run retention is
+    // the `WorkflowsState.retained` stand-in.
+    //
+    // Like the reference, this test does NOT complete the second activation: it only asserts the
+    // two activations' job lists.
+    provide { std.tasks.PoolTasks, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let p1 = "patchy-mc-patchface"
+        let t = TestHistoryBuilder {}
+        let _ = TestHistoryBuilder.add_by_type(mut t, .WorkflowExecutionStarted)
+        TestHistoryBuilder.add_full_wf_task(mut t)
+        let _ = TestHistoryBuilder.add_has_change_marker(mut t, p1.clone(), false)
+        let timer_started_event_id = TestHistoryBuilder.add_timer_started(mut t, "1")
+        let _ = TestHistoryBuilder.add_timer_fired(mut t, timer_started_event_id, "1")
+        let no_payloads: std.Vec<temporal.api.common.v1.Payload> = []
+        let _ = TestHistoryBuilder.add_we_signaled(mut t, "yummy-salmon", no_payloads)
+        TestHistoryBuilder.add_full_wf_task(mut t)
+        let _ = TestHistoryBuilder.add_has_change_marker(mut t, "enchi-the-kitty", false)
+        let _ = TestHistoryBuilder.add_workflow_execution_completed(mut t)
+
+        let holder = wt_fake_worker("fake_wf_id", t, [.AllHistory])
+        defer MocksHolder.release(move holder)
+        provide {
+            Shutdown.Source(new_shutdown_state(), new_shutdown_wake()),
+            SlotDealer.Fixed(holder.counters.share()),
+            PollerCountObserver.None,
+            WorkflowTaskPollSource.MockPoll(holder.poll.share()),
+            WorkflowTaskPollBuffer.Permitted,
+            Workflows.Stub(holder.workflows.share(), WorkerClient.duplicate(holder.client), NamespaceCapabilities {}),
+            temporalio.client.GrpcCaller.Scripted(holder.script.share()),
+        } {
+            let act1 = Worker.poll_workflow_activation(holder.worker)?
+            let names1 = wt_activation_job_names(act1)
+            assert names1.len() == 2u64
+            assert names1[0] == "InitializeWorkflow"
+            assert names1[1] == "NotifyHasPatch"
+            Worker.complete_workflow_activation(
+                holder.worker,
+                wt_completion_with(
+                    act1.run_id.clone(),
+                    wt_cmds_build([
+                        WtCmd.SetPatchMarker { patch_id: p1.clone(), deprecated: false },
+                        WtCmd.StartTimer { seq: 1u32 },
+                    ]),
+                ),
+            )?
+            MocksHolder.sync(holder)
+
+            let act2 = Worker.poll_workflow_activation(holder.worker)?
+            let names2 = wt_activation_job_names(act2)
+            assert names2.len() == 3u64
+            assert names2[0] == "NotifyHasPatch"
+            assert names2[1] == "SignalWorkflow"
+            assert names2[2] == "FireTimer"
+        }
     }
 }
