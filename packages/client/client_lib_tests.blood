@@ -423,9 +423,135 @@ test "count_aggregation_group_gets_typed_value_through_the_count_rpc" {
     }
 }
 
+// Their `connection_eager_start_dispatches_wft` (grpc.rs): the server answers the start with an
+// `eager_workflow_task`, and the client dispatches that task to the worker that reserved the
+// slot.
+//
+// Divergence (production gap, docs/CLONE-MAP.md): the client-side worker registry and the
+// slot-reservation machinery are not ported, so the dispatch leg is DEFERRED with the worker
+// subsystem. What IS observable is the response leg: the start succeeds, the handle carries the
+// server's run id, and the eager task in the response does not break the call.
+test "connection_eager_start_dispatches_wft" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let reply = temporal.api.workflowservice.v1.StartWorkflowExecutionResponse.encode(
+            temporal.api.workflowservice.v1.StartWorkflowExecutionResponse {
+                run_id: "test-run-id",
+                eager_workflow_task: .Some(temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse {
+                    task_token: [1u8, 2u8, 3u8],
+                }),
+            },
+        )
+        let state = clt_script("StartWorkflowExecution", [ScriptStep.Reply { proto: reply }])
+        defer std.sync.Shared.release_mutex(move state)
+
+        let options = WorkflowStartOptions.with_enable_eager_workflow_start(
+            WorkflowStartOptions.new("task-queue", "workflow-id"),
+            true,
+        )
+        provide { GrpcCaller.Scripted(state.share()) } {
+            let handle = Client.start_workflow(
+                clt_client(),
+                UntypedWorkflow.new("MyWorkflow"),
+                temporalio.common.RawValue.from_json("initial"),
+                move options,
+            )?
+            if WorkflowHandle.run_id(handle) is .Some(run_id) {
+                assert run_id == "test-run-id"
+            } else {
+                assert false
+            }
+        }
+        // One start RPC; the eager task in the response did not cause another one.
+        assert clt_calls(state, "StartWorkflowExecution") == 1u64
+    }
+}
+
 // ---------------------------------------------------------------------------------------------
 // start_workflow
 // ---------------------------------------------------------------------------------------------
+
+// Their `eager_reservations_attach_deployment_options` (grpc.rs, rstest two cases).
+//
+// Upstream's `start_workflow_execution` `proxier!` closure reserves a WFT slot before the
+// request goes out, when the client has a worker set registered. With a worker set, the
+// reservation's `WorkerDeploymentOptions` rides on the request as
+// `eager_worker_deployment_options`; without one, the closure does nothing at all.
+//
+// Divergence (production gap, docs/CLONE-MAP.md): the client-side worker registry
+// (`ClientWorkerSet` + the slot-reservation machinery) is not ported, so the reservation leg
+// cannot be exercised here — the worker-set cases are DEFERRED with the worker subsystem. What
+// IS observable is the no-worker-set leg: the eager-start flag reaches the request untouched
+// and no deployment options are attached.
+test "eager_reservations_attach_deployment_options" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let reply = temporal.api.workflowservice.v1.StartWorkflowExecutionResponse.encode(
+            temporal.api.workflowservice.v1.StartWorkflowExecutionResponse { run_id: "server-run-id" },
+        )
+        let state = clt_script("StartWorkflowExecution", [ScriptStep.Reply { proto: reply }])
+        defer std.sync.Shared.release_mutex(move state)
+
+        let options = WorkflowStartOptions.with_enable_eager_workflow_start(
+            WorkflowStartOptions.new("task-queue", "workflow-id"),
+            true,
+        )
+        provide { GrpcCaller.Scripted(state.share()) } {
+            let _ = Client.start_workflow(
+                clt_client(),
+                UntypedWorkflow.new("MyWorkflow"),
+                temporalio.common.RawValue.from_json("initial"),
+                move options,
+            )?
+        }
+
+        let seen = clt_requests(state)
+        let request = temporal.api.workflowservice.v1.StartWorkflowExecutionRequest.decode(
+            seen[0].proto.view_of(),
+            proto.Options.standard(),
+        )?
+        // With no worker set registered, upstream's closure leaves the flag alone.
+        assert request.request_eager_execution
+        // ... and attaches no deployment options.
+        if request.eager_worker_deployment_options is .None {
+            assert true
+        } else {
+            assert false
+        }
+    }
+}
+
+// The same request WITHOUT the eager-start flag: the flag is off and no deployment options are
+// attached. Upstream's name is taken by the test above, so this leg carries a suffix.
+test "eager_reservations_attach_deployment_options_without_the_eager_flag" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let reply = temporal.api.workflowservice.v1.StartWorkflowExecutionResponse.encode(
+            temporal.api.workflowservice.v1.StartWorkflowExecutionResponse { run_id: "server-run-id" },
+        )
+        let state = clt_script("StartWorkflowExecution", [ScriptStep.Reply { proto: reply }])
+        defer std.sync.Shared.release_mutex(move state)
+
+        let options = WorkflowStartOptions.new("task-queue", "workflow-id")
+        provide { GrpcCaller.Scripted(state.share()) } {
+            let _ = Client.start_workflow(
+                clt_client(),
+                UntypedWorkflow.new("MyWorkflow"),
+                temporalio.common.RawValue.from_json("initial"),
+                move options,
+            )?
+        }
+
+        let seen = clt_requests(state)
+        let request = temporal.api.workflowservice.v1.StartWorkflowExecutionRequest.decode(
+            seen[0].proto.view_of(),
+            proto.Options.standard(),
+        )?
+        assert !request.request_eager_execution
+        if request.eager_worker_deployment_options is .None {
+            assert true
+        } else {
+            assert false
+        }
+    }
+}
 
 test "start_workflow_sends_the_workflow_type_and_task_queue" {
     provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {

@@ -390,3 +390,127 @@ test "raw_client_retry_compiles" {
         assert crst_calls(history_state, "GetWorkflowExecutionHistory") == 1u64
     }
 }
+
+// ---------------------------------------------------------------------------------------------
+// async_activity_handle.rs — the by-id resource id.
+// ---------------------------------------------------------------------------------------------
+
+/// Their `activity_resource_id`: the key the proxies route activity RPCs by — the owning
+/// workflow, or the activity itself when it is standalone.
+///
+/// Divergence (production gap, docs/CLONE-MAP.md): upstream this is a private helper of
+/// `async_activity_handle.rs`, reached through the `AsyncActivityHandle`; this port has no
+/// async-activity handle, so the derivation lives here as a test-local mirror of the upstream
+/// helper and the production counterpart is reported as a gap.
+fn crst_activity_resource_id(workflow_id: str, activity_id: str) -> str {
+    if workflow_id != "" {
+        "workflow:${workflow_id}"
+    } else if activity_id != "" {
+        "activity:${activity_id}"
+    } else {
+        ""
+    }
+}
+
+test "by_id_requests_carry_resource_id" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        // Their test (rstest, two cases): a workflow activity's by-id requests carry the
+        // resource id "workflow:<workflow-id>", and a standalone activity's carry
+        // "activity:<activity-id>". Every by-id request (complete, fail, cancel, heartbeat)
+        // carries the same resource id.
+        //
+        // The two cases are the rstest legs; upstream's `AsyncActivityHandle` is not ported, so
+        // the requests are built directly and sent through the raw call layer.
+        let cases: std.Vec<(str, str, str)> = [
+            ("wf-1", "", "workflow:wf-1"),
+            ("", "act-1", "activity:act-1"),
+        ]
+        assert cases.len() == 2u64
+
+        for case in cases {
+            let workflow_id: str = case.0
+            let activity_id: str = case.1
+            let expected: str = case.2
+            assert crst_activity_resource_id(workflow_id, activity_id) == expected
+
+            let resource_id: str = expected
+            let ns: str = "test-namespace"
+
+            // `respond_activity_task_completed_by_id`
+            let completed_state = crst_script("RespondActivityTaskCompletedById", [
+                ScriptStep.Reply {
+                    proto: temporal.api.workflowservice.v1.RespondActivityTaskCompletedByIdResponse.encode(
+                        temporal.api.workflowservice.v1.RespondActivityTaskCompletedByIdResponse {},
+                    ),
+                },
+            ])
+            defer std.sync.Shared.release_mutex(move completed_state)
+
+            provide { GrpcCaller.Scripted(completed_state.share()) } {
+                let body = temporal.api.workflowservice.v1.RespondActivityTaskCompletedByIdRequest.encode(
+                    temporal.api.workflowservice.v1.RespondActivityTaskCompletedByIdRequest {
+                        r#namespace: ns.clone(),
+                        workflow_id: workflow_id.clone(),
+                        run_id: "run-1",
+                        activity_id: activity_id.clone(),
+                        result: .None,
+                        identity: "test-identity",
+                        resource_id: resource_id.clone(),
+                    },
+                )
+                let _ = call_bytes(
+                    crst_connection(),
+                    ns,
+                    "respond_activity_task_completed_by_id",
+                    RpcTarget {
+                        service: WORKFLOW_SERVICE,
+                        rpc: "RespondActivityTaskCompletedById",
+                    },
+                    body,
+                    CallControls.normal(),
+                )?
+            }
+            let completed = crst_requests(completed_state)
+            assert completed.len() == 1u64
+            let completed_request = temporal.api.workflowservice.v1.RespondActivityTaskCompletedByIdRequest.decode(
+                completed[0].proto.view_of(),
+                proto.Options.standard(),
+            )?
+            assert completed_request.resource_id == expected
+
+            // `record_activity_task_heartbeat_by_id` — the one by-id RPC this port has a typed
+            // wrapper for.
+            let heartbeat_state = crst_script("RecordActivityTaskHeartbeatById", [
+                ScriptStep.Reply {
+                    proto: temporal.api.workflowservice.v1.RecordActivityTaskHeartbeatByIdResponse.encode(
+                        temporal.api.workflowservice.v1.RecordActivityTaskHeartbeatByIdResponse {},
+                    ),
+                },
+            ])
+            defer std.sync.Shared.release_mutex(move heartbeat_state)
+
+            provide { GrpcCaller.Scripted(heartbeat_state.share()) } {
+                let _ = Client.record_activity_task_heartbeat_by_id(
+                    crst_client(),
+                    temporal.api.workflowservice.v1.RecordActivityTaskHeartbeatByIdRequest {
+                        r#namespace: ns.clone(),
+                        workflow_id: workflow_id.clone(),
+                        run_id: "run-1",
+                        activity_id: activity_id.clone(),
+                        details: .None,
+                        identity: "test-identity",
+                        resource_id: resource_id.clone(),
+                    },
+                    CallControls.normal(),
+                )?
+            }
+            let heartbeat = crst_requests(heartbeat_state)
+            assert heartbeat.len() == 1u64
+            let heartbeat_request = temporal.api.workflowservice.v1.RecordActivityTaskHeartbeatByIdRequest.decode(
+                heartbeat[0].proto.view_of(),
+                proto.Options.standard(),
+            )?
+            assert heartbeat_request.resource_id == expected
+        }
+    }
+}
