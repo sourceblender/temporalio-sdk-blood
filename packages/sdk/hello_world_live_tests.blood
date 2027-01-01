@@ -60,3 +60,50 @@ test "live: lang-defined hello-world runs through core without the test playing 
         }
     }
 }
+
+test "live: hello-world with sticky queues on completes identically" {
+    // L0-c acceptance: the same lang hello-world, with `max_cached_workflows > 0` so completions
+    // advertise a sticky queue and the worker polls it. The result must match the non-sticky run.
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, tls.Disabled } {
+        if !sdk_live_enabled() {
+            std.test.skip("set TEMPORAL_LIVE=1 with `temporal server start-dev` running on 127.0.0.1:7233")
+        }
+        let options = temporalio.client.ConnectionOptions.new(sdk_live_address())
+        let options = temporalio.client.ConnectionOptions.set_client_name(move options, "temporal-blood-sdk-sticky")
+        let options = temporalio.client.ConnectionOptions.with_compression(move options, .None)
+        let options = temporalio.client.ConnectionOptions.set_identity(move options, "blood-sdk-sticky")
+        let pool_config: temporalio.client.Connection = temporalio.client.Connection.from_options(options.clone())
+        provide {
+            temporalio.client.ChannelPool.Live(pool_config),
+            temporalio.client.GrpcCaller.Network,
+            std.sys.Clock.Live,
+            std.sys.Random.Live,
+        } {
+            let conn: temporalio.client.Connection = temporalio.client.Connection.connect(move options)?
+            let starter = temporalio.client.Client.new(conn.clone(), temporalio.client.ClientOptions.new("default"))
+            let worker_client = temporalio.client.Client.new(conn, temporalio.client.ClientOptions.new("default"))
+            let task_queue: str = "sdk-sticky-${temporalio.client.new_uuid_v4()}"
+            let workflow_id: str = "sdk-sticky-${temporalio.client.new_uuid_v4()}"
+            let handle = temporalio.client.Client.start_workflow(
+                starter,
+                temporalio.client.UntypedWorkflow.new("HelloWorldWorkflow"),
+                temporalio.common.RawValue.from_json("Temporal"),
+                temporalio.client.WorkflowStartOptions.new(task_queue.clone(), workflow_id),
+            )?
+            let worker_options = WorkerOptions.register_activity(
+                move WorkerOptions.register_workflow(move WorkerOptions.new(task_queue), hello_world_workflow())?,
+                greet_activity(),
+            )
+            worker_options.max_cached_workflows = 10u64
+            worker_options.max_outstanding_workflow_tasks = .Some(2u64)
+            let worker = Worker.new(Runtime.from_current(), worker_client, move worker_options)?
+            Worker.run_until_completions(move worker, 1u64)?
+            let result = temporalio.client.WorkflowHandle.get_result(
+                handle,
+                temporalio.client.WorkflowGetResultOptions.default(),
+            )?
+            let greeting: str = temporalio.common.RawValue.to_json<str>(move result)?
+            assert greeting == "Hello, Temporal!"
+        }
+    }
+}

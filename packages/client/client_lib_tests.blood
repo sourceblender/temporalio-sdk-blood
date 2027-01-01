@@ -1,0 +1,724 @@
+namespace temporalio.client
+
+// Tests for the client crate's top-level surface: the listing / counting entry points, the
+// start-workflow request, and the per-call RPC options.
+//
+// Parity oracle: temporalio/sdk-rust `crates/client/src/lib.rs` (`mod tests`, the
+// `start_workflow_interceptor_tests` and `list_workflows_tests` modules) @ 5aee6c9.
+//
+// Their `CallbackBasedGrpcService` becomes `GrpcCaller.Scripted`.
+//
+// Divergences (docs/CLONE-MAP.md):
+//   * Their `list_workflows` returns a lazy `Stream` that follows pages and honours a `limit`;
+//     this port returns ONE page (`WorkflowListPage`) and the caller loops on
+//     `next_page_token`. The page-shape tests below therefore assert the page + token, not the
+//     flattened stream.
+//   * Their `ClientInterceptor` chain is deferred; the tests below assert what survives it —
+//     the request shape, the per-call metadata and the per-call retry config.
+
+fn clt_connection() -> Connection {
+    Connection {
+        target: "http://127.0.0.1:7233",
+        identity: "blood-test",
+        api_key: .None,
+        connect_timeout: .None,
+        retry_options: RetryOptions {
+            initial_interval: std.time.millis(1),
+            randomization_factor: 0.0,
+            multiplier: 1.1,
+            max_interval: std.time.millis(2),
+            max_elapsed_time: .None,
+            max_retries: 10u64,
+        },
+        headers: [],
+        binary_headers: [],
+        client_name: "cute-kitty",
+        client_version: "0.1.0",
+        grpc_compression: .None,
+        max_incoming_grpc_bytes: 4_194_304u64,
+        max_outgoing_grpc_bytes: 4_194_304u64,
+        queue_max_messages: 64u64,
+        queue_max_bytes: 8_388_608u64,
+        allow_private_ips: true,
+        capabilities: .None,
+    }
+}
+
+fn clt_client() -> Client {
+    Client.new(clt_connection(), ClientOptions.new("default"))
+}
+
+fn clt_script(move rpc: str, move steps: std.Vec<ScriptStep>) -> std.sync.Shared<std.sync.Mutex<Script>> {
+    std.sync.Shared.new_mutex(Script.empty().with(move rpc, move steps))
+}
+
+fn clt_requests(state: std.sync.Shared<std.sync.Mutex<Script>>) -> std.Vec<GrpcRequest> {
+    std.sync.Shared.with_mutex(state, { mut s => { Script.requests(s) } })
+}
+
+fn clt_calls(state: std.sync.Shared<std.sync.Mutex<Script>>, rpc: str) -> u64 {
+    std.sync.Shared.with_mutex(state, { mut s => { Script.calls(s, rpc) } })
+}
+
+/// One page of workflow executions, as the server would return it.
+fn clt_executions(count: u64) -> std.Vec<temporal.api.workflow.v1.WorkflowExecutionInfo> {
+    let out: std.Vec<temporal.api.workflow.v1.WorkflowExecutionInfo> = []
+    let i: u64 = 0
+    while i < count {
+        out.push(temporal.api.workflow.v1.WorkflowExecutionInfo {
+            execution: .Some(temporal.api.common.v1.WorkflowExecution {
+                workflow_id: "wf-${i}",
+                run_id: "run-${i}",
+            }),
+            r#type: .Some(temporal.api.common.v1.WorkflowType { name: "wf-type" }),
+            status: temporal.api.enums.v1.WorkflowExecutionStatus.Running,
+            task_queue: "task-queue",
+            history_length: 1,
+        })
+        i += 1
+    }
+    out
+}
+
+fn clt_list_reply(
+    move executions: std.Vec<temporal.api.workflow.v1.WorkflowExecutionInfo>,
+    move next_page_token: std.Vec<u8>,
+) -> std.Vec<u8> {
+    temporal.api.workflowservice.v1.ListWorkflowExecutionsResponse.encode(
+        temporal.api.workflowservice.v1.ListWorkflowExecutionsResponse {
+            executions: executions,
+            next_page_token: next_page_token,
+        },
+    )
+}
+
+// ---------------------------------------------------------------------------------------------
+// list_workflows
+// ---------------------------------------------------------------------------------------------
+
+test "list_workflows_paginates_through_all_results" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        // Their `list_workflows` is a lazy stream that follows pages: pages of 3, 3, 3, 1 for
+        // ten workflows, so four calls. This port returns one page and hands back the token,
+        // so the page shape is what is asserted here (and the caller loops).
+        let reply = clt_list_reply(clt_executions(3u64), std.bytes.of_str("page-2"))
+        let state = clt_script("ListWorkflowExecutions", [ScriptStep.Reply { proto: reply }])
+        defer std.sync.Shared.release_mutex(move state)
+
+        let opts = WorkflowListOptions.with_page_size(WorkflowListOptions.default(), 3)
+        provide { GrpcCaller.Scripted(state.share()) } {
+            let page = Client.list_workflow_executions(clt_client(), "WorkflowType='wf-type'", move opts)?
+            assert page.executions.len() == 3
+            assert page.next_page_token == std.bytes.of_str("page-2")
+            // The executions carry their ids.
+            assert WorkflowExecution.id(page.executions[0]) == "wf-0"
+            assert WorkflowExecution.run_id(page.executions[0]) == "run-0"
+            assert WorkflowExecution.id(page.executions[2]) == "wf-2"
+            assert WorkflowExecution.run_id(page.executions[2]) == "run-2"
+        }
+        assert clt_calls(state, "ListWorkflowExecutions") == 1u64
+
+        // The page size the caller asked for rides on the request.
+        let seen = clt_requests(state)
+        let request = temporal.api.workflowservice.v1.ListWorkflowExecutionsRequest.decode(
+            seen[0].proto.view_of(),
+            proto.Options.standard(),
+        )?
+        assert request.page_size == 3
+        assert request.r#namespace == "default"
+    }
+}
+
+test "list_workflows_continues_after_empty_page" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        // Their test: a `limit` of 1 with a page size of 2 yields the first execution and then
+        // stops; two calls were made. This port's page shape: the caller asks for the next
+        // page with the token the server handed back; an empty token means "exhausted".
+        let first = clt_list_reply(clt_executions(1u64), [])
+        let state = clt_script("ListWorkflowExecutions", [ScriptStep.Reply { proto: first }])
+        defer std.sync.Shared.release_mutex(move state)
+
+        provide { GrpcCaller.Scripted(state.share()) } {
+            let page = Client.list_workflow_executions(
+                clt_client(),
+                "",
+                WorkflowListOptions.default(),
+            )?
+            assert page.executions.len() == 1
+            // An empty token ends the listing.
+            assert page.next_page_token.len() == 0
+        }
+        assert clt_calls(state, "ListWorkflowExecutions") == 1u64
+    }
+}
+
+test "list_workflows_respects_limit" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        // Their `limit` caps the whole stream. This port's cap is the server's `page_size`:
+        // a page size of 5 asks the server for at most five executions.
+        let reply = clt_list_reply(clt_executions(5u64), std.bytes.of_str("more"))
+        let state = clt_script("ListWorkflowExecutions", [ScriptStep.Reply { proto: reply }])
+        defer std.sync.Shared.release_mutex(move state)
+
+        let opts = WorkflowListOptions.with_page_size(WorkflowListOptions.default(), 5)
+        provide { GrpcCaller.Scripted(state.share()) } {
+            let page = Client.list_workflow_executions(clt_client(), "", move opts)?
+            assert page.executions.len() == 5
+            // The listing is not exhausted: the token says so.
+            assert page.next_page_token.len() > 0
+        }
+        assert clt_calls(state, "ListWorkflowExecutions") == 1u64
+
+        let seen = clt_requests(state)
+        let request = temporal.api.workflowservice.v1.ListWorkflowExecutionsRequest.decode(
+            seen[0].proto.view_of(),
+            proto.Options.standard(),
+        )?
+        assert request.page_size == 5
+    }
+}
+
+test "list_workflows_limit_less_than_page_size" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        // Their test: a `limit` of 3 with a page size of 10 needs one call. This port: the
+        // page size IS the cap, so a page size of 3 asks for three.
+        let reply = clt_list_reply(clt_executions(3u64), [])
+        let state = clt_script("ListWorkflowExecutions", [ScriptStep.Reply { proto: reply }])
+        defer std.sync.Shared.release_mutex(move state)
+
+        let opts = WorkflowListOptions.with_page_size(WorkflowListOptions.default(), 3)
+        provide { GrpcCaller.Scripted(state.share()) } {
+            let page = Client.list_workflow_executions(clt_client(), "", move opts)?
+            assert page.executions.len() == 3
+            assert page.next_page_token.len() == 0
+        }
+        assert clt_calls(state, "ListWorkflowExecutions") == 1u64
+    }
+}
+
+test "list_workflows_empty_results" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let reply = clt_list_reply([], [])
+        let state = clt_script("ListWorkflowExecutions", [ScriptStep.Reply { proto: reply }])
+        defer std.sync.Shared.release_mutex(move state)
+
+        provide { GrpcCaller.Scripted(state.share()) } {
+            let page = Client.list_workflow_executions(
+                clt_client(),
+                "",
+                WorkflowListOptions.default(),
+            )?
+            assert page.executions.len() == 0
+            assert page.next_page_token.len() == 0
+        }
+        assert clt_calls(state, "ListWorkflowExecutions") == 1u64
+    }
+}
+
+test "list_workflows_passes_the_next_page_token" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        // The caller-loop shape: the token the server handed back is passed in to fetch the
+        // next page.
+        let reply = clt_list_reply(clt_executions(1u64), [])
+        let state = clt_script("ListWorkflowExecutions", [ScriptStep.Reply { proto: reply }])
+        defer std.sync.Shared.release_mutex(move state)
+
+        let opts = WorkflowListOptions.with_next_page_token(
+            WorkflowListOptions.default(),
+            std.bytes.of_str("page-2"),
+        )
+        provide { GrpcCaller.Scripted(state.share()) } {
+            let _ = Client.list_workflow_executions(clt_client(), "", move opts)?
+        }
+        let seen = clt_requests(state)
+        let request = temporal.api.workflowservice.v1.ListWorkflowExecutionsRequest.decode(
+            seen[0].proto.view_of(),
+            proto.Options.standard(),
+        )?
+        assert request.next_page_token == std.bytes.of_str("page-2")
+    }
+}
+
+test "list_workflows_exposes_typed_memo" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        // Their test: the listing hands back a typed memo. This port's `WorkflowExecution.memo`
+        // decodes through the client's data converter.
+        let memo_payload = temporalio.common.to_json_payload("memo-value")
+        let execution = temporal.api.workflow.v1.WorkflowExecutionInfo {
+            execution: .Some(temporal.api.common.v1.WorkflowExecution {
+                workflow_id: "wf-0",
+                run_id: "run-0",
+            }),
+            r#type: .Some(temporal.api.common.v1.WorkflowType { name: "wf-type" }),
+            status: temporal.api.enums.v1.WorkflowExecutionStatus.Running,
+            task_queue: "task-queue",
+            history_length: 1,
+            memo: .Some(temporal.api.common.v1.Memo {
+                fields: [temporal.api.common.v1.Memo_FieldsEntry {
+                    key: "memo-key",
+                    value: .Some(memo_payload),
+                }],
+            }),
+        }
+        let reply = clt_list_reply([execution], [])
+        let state = clt_script("ListWorkflowExecutions", [ScriptStep.Reply { proto: reply }])
+        defer std.sync.Shared.release_mutex(move state)
+
+        provide { GrpcCaller.Scripted(state.share()) } {
+            let page = Client.list_workflow_executions(
+                clt_client(),
+                "",
+                WorkflowListOptions.default(),
+            )?
+            assert page.executions.len() == 1
+            let memo = WorkflowExecution.memo(page.executions[0])
+            assert memo.len() == 1
+            let decoded: std.Option<str> = memo.get("memo-key")?
+            if decoded is .Some(value) {
+                assert value == "memo-value"
+            } else {
+                assert false
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// count_workflows
+// ---------------------------------------------------------------------------------------------
+
+test "count_workflows_returns_the_count" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let reply = temporal.api.workflowservice.v1.CountWorkflowExecutionsResponse.encode(
+            temporal.api.workflowservice.v1.CountWorkflowExecutionsResponse { count: 42 },
+        )
+        let state = clt_script("CountWorkflowExecutions", [ScriptStep.Reply { proto: reply }])
+        defer std.sync.Shared.release_mutex(move state)
+
+        provide { GrpcCaller.Scripted(state.share()) } {
+            let count = Client.count_workflow_executions(
+                clt_client(),
+                "WorkflowType='wf-type'",
+                WorkflowCountOptions.default(),
+            )?
+            assert WorkflowExecutionCount.count(count) == 42u64
+            assert WorkflowExecutionCount.groups(count).len() == 0
+        }
+        assert clt_calls(state, "CountWorkflowExecutions") == 1u64
+
+        let seen = clt_requests(state)
+        let request = temporal.api.workflowservice.v1.CountWorkflowExecutionsRequest.decode(
+            seen[0].proto.view_of(),
+            proto.Options.standard(),
+        )?
+        assert request.query == "WorkflowType='wf-type'"
+        assert request.r#namespace == "default"
+    }
+}
+
+test "count_workflows_reports_the_aggregation_groups" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        // Their `WorkflowCountAggregationGroup` carries the group values as payloads and a
+        // count. The typed `get::<i64>` accessor needs the search-attribute machinery, which
+        // is deferred; the raw payloads and the count are what this port hands back.
+        let reply = temporal.api.workflowservice.v1.CountWorkflowExecutionsResponse.encode(
+            temporal.api.workflowservice.v1.CountWorkflowExecutionsResponse {
+                count: 43,
+                groups: [
+                    temporal.api.workflowservice.v1.CountWorkflowExecutionsResponse_AggregationGroup {
+                        group_values: [temporalio.common.to_json_payload(42i64)],
+                        count: 1,
+                    },
+                ],
+            },
+        )
+        let state = clt_script("CountWorkflowExecutions", [ScriptStep.Reply { proto: reply }])
+        defer std.sync.Shared.release_mutex(move state)
+
+        provide { GrpcCaller.Scripted(state.share()) } {
+            let count = Client.count_workflow_executions(
+                clt_client(),
+                "WorkflowType='wf-type'",
+                WorkflowCountOptions.default(),
+            )?
+            assert WorkflowExecutionCount.count(count) == 43u64
+            let groups = WorkflowExecutionCount.groups(count)
+            assert groups.len() == 1
+            assert WorkflowCountAggregationGroup.count(groups[0]) == 1u64
+            let values = WorkflowCountAggregationGroup.group_values(groups[0])
+            assert values.len() == 1
+            // The group value is the raw payload the server sent.
+            assert temporalio.common.is_json_payload(values[0])
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// start_workflow
+// ---------------------------------------------------------------------------------------------
+
+test "start_workflow_sends_the_workflow_type_and_task_queue" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let reply = temporal.api.workflowservice.v1.StartWorkflowExecutionResponse.encode(
+            temporal.api.workflowservice.v1.StartWorkflowExecutionResponse { run_id: "server-run-id" },
+        )
+        let state = clt_script("StartWorkflowExecution", [ScriptStep.Reply { proto: reply }])
+        defer std.sync.Shared.release_mutex(move state)
+
+        let options = WorkflowStartOptions.new("task-queue", "workflow-id")
+        provide { GrpcCaller.Scripted(state.share()) } {
+            let handle = Client.start_workflow(
+                clt_client(),
+                UntypedWorkflow.new("MyWorkflow"),
+                temporalio.common.RawValue.from_json("initial"),
+                move options,
+            )?
+            if WorkflowHandle.run_id(handle) is .Some(run_id) {
+                assert run_id == "server-run-id"
+            } else {
+                assert false
+            }
+        }
+
+        let seen = clt_requests(state)
+        let request = temporal.api.workflowservice.v1.StartWorkflowExecutionRequest.decode(
+            seen[0].proto.view_of(),
+            proto.Options.standard(),
+        )?
+        if request.workflow_type is .Some(t) {
+            assert t.name == "MyWorkflow"
+        } else {
+            assert false
+        }
+        if request.task_queue is .Some(tq) {
+            assert tq.name == "task-queue"
+        } else {
+            assert false
+        }
+        assert request.workflow_id == "workflow-id"
+        assert request.identity == "blood-test"
+    }
+}
+
+test "start_workflow_without_memo_sends_none" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let reply = temporal.api.workflowservice.v1.StartWorkflowExecutionResponse.encode(
+            temporal.api.workflowservice.v1.StartWorkflowExecutionResponse { run_id: "run-1" },
+        )
+        let state = clt_script("StartWorkflowExecution", [ScriptStep.Reply { proto: reply }])
+        defer std.sync.Shared.release_mutex(move state)
+
+        provide { GrpcCaller.Scripted(state.share()) } {
+            let _ = Client.start_workflow(
+                clt_client(),
+                UntypedWorkflow.new("MyWorkflow"),
+                temporalio.common.RawValue.from_json("initial"),
+                WorkflowStartOptions.new("task-queue", "workflow-id"),
+            )?
+        }
+        let seen = clt_requests(state)
+        let request = temporal.api.workflowservice.v1.StartWorkflowExecutionRequest.decode(
+            seen[0].proto.view_of(),
+            proto.Options.standard(),
+        )?
+        if request.memo is .None {
+            assert true
+        } else {
+            assert false
+        }
+        // And no static summary / details either.
+        if request.user_metadata is .None {
+            assert true
+        } else {
+            assert false
+        }
+    }
+}
+
+test "start_workflow_encodes_memo_with_payload_converter_and_codec" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        // Their test: the memo reaches the server and reads back through the converter that
+        // wrote it. This port's converter is JSON-only (no codec layer), so the round-trip
+        // goes through the JSON encoding.
+        let converter = temporalio.common.DataConverter.default()
+        let encoded = converter.to_payload("memo-value")?
+        let reply = temporal.api.workflowservice.v1.StartWorkflowExecutionResponse.encode(
+            temporal.api.workflowservice.v1.StartWorkflowExecutionResponse { run_id: "run-1" },
+        )
+        let state = clt_script("StartWorkflowExecution", [ScriptStep.Reply { proto: reply }])
+        defer std.sync.Shared.release_mutex(move state)
+
+        let options = WorkflowStartOptions.with_memo(
+            WorkflowStartOptions.new("task-queue", "workflow-id"),
+            .Some([MemoField { key: "memo-key", value: encoded }]),
+        )
+        provide { GrpcCaller.Scripted(state.share()) } {
+            let _ = Client.start_workflow(
+                clt_client(),
+                UntypedWorkflow.new("MyWorkflow"),
+                temporalio.common.RawValue.from_json("initial"),
+                move options,
+            )?
+        }
+
+        let seen = clt_requests(state)
+        let request = temporal.api.workflowservice.v1.StartWorkflowExecutionRequest.decode(
+            seen[0].proto.view_of(),
+            proto.Options.standard(),
+        )?
+        if request.memo is .Some(memo) {
+            assert memo.fields.len() == 1
+            assert memo.fields[0].key == "memo-key"
+            // The value is the payload the converter wrote.
+            if memo.fields[0].value is .Some(value) {
+                assert temporalio.common.is_json_payload(value)
+                let decoded: str = converter.from_payload(value.clone())?
+                assert decoded == "memo-value"
+            } else {
+                assert false
+            }
+        } else {
+            assert false
+        }
+    }
+}
+
+test "start_workflow_encodes_user_metadata_with_codec" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        // Their test (the `signal_with_start: false` case): the static summary and details
+        // reach the server and read back through the converter. The `signal_with_start: true`
+        // case is DEFERRED — the `SignalWithStartWorkflowExecution` RPC is not ported.
+        let reply = temporal.api.workflowservice.v1.StartWorkflowExecutionResponse.encode(
+            temporal.api.workflowservice.v1.StartWorkflowExecutionResponse { run_id: "run-1" },
+        )
+        let state = clt_script("StartWorkflowExecution", [ScriptStep.Reply { proto: reply }])
+        defer std.sync.Shared.release_mutex(move state)
+
+        let options = WorkflowStartOptions.with_static_summary(
+            WorkflowStartOptions.new("task-queue", "workflow-id"),
+            .Some("workflow summary"),
+        )
+        let options = WorkflowStartOptions.with_static_details(move options, .Some("workflow details"))
+        provide { GrpcCaller.Scripted(state.share()) } {
+            let _ = Client.start_workflow(
+                clt_client(),
+                UntypedWorkflow.new("MyWorkflow"),
+                temporalio.common.RawValue.from_json("initial"),
+                move options,
+            )?
+        }
+
+        let seen = clt_requests(state)
+        let request = temporal.api.workflowservice.v1.StartWorkflowExecutionRequest.decode(
+            seen[0].proto.view_of(),
+            proto.Options.standard(),
+        )?
+        if request.user_metadata is .Some(metadata) {
+            if metadata.summary is .Some(summary) {
+                assert temporalio.common.is_json_payload(summary)
+            } else {
+                assert false
+            }
+            if metadata.details is .Some(details) {
+                assert temporalio.common.is_json_payload(details)
+            } else {
+                assert false
+            }
+        } else {
+            assert false
+        }
+    }
+}
+
+test "start_workflow_reports_memo_serialization_errors" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        // Their test: a memo that cannot be serialized surfaces as `.PayloadConversion` and
+        // the request is never sent.
+        //
+        // DEFERRED (unreachable in this port): their `MemoValues` holds unserialized values
+        // and the failure happens inside `start_workflow`; this port's `MemoField.value` is an
+        // already-encoded payload, so the caller's conversion happens before the call. The
+        // only conversion `start_workflow` performs itself is the static summary / details
+        // encoding, and this port's converter is JSON-only with an identity codec, so it
+        // cannot fail for a `str`. The `.PayloadConversion` arm of `WorkflowStartError` is
+        // therefore unreachable from `start_workflow` here — see the production-gap ledger in
+        // docs/CLONE-MAP.md.
+        //
+        // What IS pinned here is the property that makes their assertion meaningful: the
+        // request is only sent once the metadata has been encoded.
+        let reply = temporal.api.workflowservice.v1.StartWorkflowExecutionResponse.encode(
+            temporal.api.workflowservice.v1.StartWorkflowExecutionResponse { run_id: "run-1" },
+        )
+        let state = clt_script("StartWorkflowExecution", [ScriptStep.Reply { proto: reply }])
+        defer std.sync.Shared.release_mutex(move state)
+
+        let options = WorkflowStartOptions.with_static_summary(
+            WorkflowStartOptions.new("task-queue", "workflow-id"),
+            .Some("workflow summary"),
+        )
+        provide { GrpcCaller.Scripted(state.share()) } {
+            let _ = Client.start_workflow(
+                clt_client(),
+                UntypedWorkflow.new("MyWorkflow"),
+                temporalio.common.RawValue.from_json("initial"),
+                move options,
+            )?
+        }
+        // The metadata encoded, so the request went out.
+        assert clt_calls(state, "StartWorkflowExecution") == 1u64
+    }
+}
+
+test "list_workflows_yields_codec_error_then_ends" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        // Their test: a listing whose memo cannot be decoded yields the conversion error and
+        // then ends. This port's listing returns one page, so the error surfaces from the
+        // page's accessor rather than from a stream item.
+        let execution = temporal.api.workflow.v1.WorkflowExecutionInfo {
+            execution: .Some(temporal.api.common.v1.WorkflowExecution {
+                workflow_id: "wf-0",
+                run_id: "run-0",
+            }),
+            r#type: .Some(temporal.api.common.v1.WorkflowType { name: "wf-type" }),
+            status: temporal.api.enums.v1.WorkflowExecutionStatus.Running,
+            task_queue: "task-queue",
+            history_length: 1,
+            memo: .Some(temporal.api.common.v1.Memo {
+                fields: [temporal.api.common.v1.Memo_FieldsEntry {
+                    key: "memo-key",
+                    // A payload with no encoding: it cannot be decoded.
+                    value: .Some(temporal.api.common.v1.Payload {}),
+                }],
+            }),
+        }
+        let reply = clt_list_reply([execution], [])
+        let state = clt_script("ListWorkflowExecutions", [ScriptStep.Reply { proto: reply }])
+        defer std.sync.Shared.release_mutex(move state)
+
+        provide { GrpcCaller.Scripted(state.share()) } {
+            let page = Client.list_workflow_executions(
+                clt_client(),
+                "",
+                WorkflowListOptions.default(),
+            )?
+            assert page.executions.len() == 1
+            let memo = WorkflowExecution.memo(page.executions[0])
+            assert memo.len() == 1
+            let outcome: std.Result<std.Option<str>, temporalio.common.PayloadConversionError> = try {
+                memo.get("memo-key")?
+            }
+            if outcome is .Err(_) {
+                assert true
+            } else {
+                assert false
+            }
+        }
+    }
+}
+
+test "rpc_options_reach_the_request" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        // Their `rpc_options_reach_the_request`: the per-call metadata, the timeout and the
+        // per-call retry config all reach the request.
+        //
+        // Divergence: their timeout rides on a `grpc-timeout` metadata header; ours is the
+        // per-call deadline on the `GrpcRequest`.
+        let reply = temporal.api.workflowservice.v1.StartWorkflowExecutionResponse.encode(
+            temporal.api.workflowservice.v1.StartWorkflowExecutionResponse { run_id: "server-run-id" },
+        )
+        let state = clt_script("StartWorkflowExecution", [ScriptStep.Reply { proto: reply }])
+        defer std.sync.Shared.release_mutex(move state)
+
+        let metadata: RpcMetadata = RpcMetadata.new()
+        let _ = RpcMetadata.insert(mut metadata, "call-meta", "call-value")?
+        let _ = RpcMetadata.insert_binary(mut metadata, "call-meta-bin", [0u8, 255u8])?
+
+        let options = WorkflowStartOptions.with_rpc_options(
+            WorkflowStartOptions.new("task-queue", "workflow-id"),
+            RpcOptions {
+                metadata: metadata,
+                timeout: .Some(std.time.millis(250)),
+                retry_options: .Some(RetryOptions.no_retries()),
+            },
+        )
+        provide { GrpcCaller.Scripted(state.share()) } {
+            let _ = Client.start_workflow(
+                clt_client(),
+                UntypedWorkflow.new("MyWorkflow"),
+                temporalio.common.RawValue.from_json("initial"),
+                move options,
+            )?
+        }
+
+        let seen = clt_requests(state)
+        assert seen.len() == 1
+        assert (seen[0].metadata.get("call-meta") ?? "") == "call-value"
+        assert (seen[0].metadata.get_bin("call-meta-bin") ?? []).len() == 2
+        // 250ms -> 250ms deadline.
+        assert seen[0].timeout_ms == 250u64
+    }
+}
+
+test "rpc_options_reach_the_list_request" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let reply = clt_list_reply([], [])
+        let state = clt_script("ListWorkflowExecutions", [ScriptStep.Reply { proto: reply }])
+        defer std.sync.Shared.release_mutex(move state)
+
+        let metadata: RpcMetadata = RpcMetadata.new()
+        let _ = RpcMetadata.insert(mut metadata, "call-meta", "call-value")?
+        let options = WorkflowListOptions.with_rpc_options(
+            WorkflowListOptions.default(),
+            RpcOptions {
+                metadata: metadata,
+                timeout: .Some(std.time.millis(250)),
+                retry_options: .None,
+            },
+        )
+        provide { GrpcCaller.Scripted(state.share()) } {
+            let _ = Client.list_workflow_executions(clt_client(), "", move options)?
+        }
+        let seen = clt_requests(state)
+        assert seen.len() == 1
+        assert (seen[0].metadata.get("call-meta") ?? "") == "call-value"
+        assert seen[0].timeout_ms == 250u64
+    }
+}
+
+test "a per-call retry config reaches_the_list_request" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        // Their assertion: `recorded.retry_options == Some(RetryOptions::no_retries())`.
+        // Ours: the per-call `RpcOptions.retry_options` overrides the connection's budget,
+        // so the retryable status is not retried.
+        let reply = clt_list_reply([], [])
+        let state = clt_script("ListWorkflowExecutions", [
+            ScriptStep.Fail {
+                status: grpc.Status.unavailable("retryable"),
+                kind: .Plain,
+            },
+            ScriptStep.Reply { proto: reply },
+        ])
+        defer std.sync.Shared.release_mutex(move state)
+
+        let options = WorkflowListOptions.with_rpc_options(
+            WorkflowListOptions.default(),
+            RpcOptions {
+                metadata: RpcMetadata.new(),
+                timeout: .None,
+                retry_options: .Some(RetryOptions.no_retries()),
+            },
+        )
+        provide { GrpcCaller.Scripted(state.share()) } {
+            let outcome: std.Result<WorkflowListPage, ClientError> = try {
+                Client.list_workflow_executions(clt_client(), "", move options)?
+            }
+            if outcome is .Err(.Rpc { status }) {
+                assert status.code is .Unavailable
+            } else {
+                assert false
+            }
+        }
+        // One attempt: the per-call "no retries" won.
+        assert clt_calls(state, "ListWorkflowExecutions") == 1u64
+    }
+}
