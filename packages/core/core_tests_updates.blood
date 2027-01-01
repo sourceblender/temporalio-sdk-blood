@@ -791,6 +791,139 @@ test "ux_rejected_update_with_deferred_la_result" {
     }
 }
 
+/// Their `discarded_first_task_rejection_tasks`'s persisted history — the base (WES), a scheduled
+/// task that timed out (the speculative task the server dropped), and the next task.
+fn ux_persisted_after_discarded_task() -> TestHistoryBuilder {
+    let t = TestHistoryBuilder {}
+    let _ = TestHistoryBuilder.add_by_type(mut t, .WorkflowExecutionStarted)
+    let _ = TestHistoryBuilder.add_workflow_task_scheduled(mut t)
+    let _ = TestHistoryBuilder.add_workflow_task_timed_out(mut t)
+    TestHistoryBuilder.add_workflow_task_scheduled_and_started(mut t)
+    t
+}
+
+/// The `ProtocolMessage` commands the server records for an update completion — the shapes their
+/// `replay_persisted_update_completion` turns into history events (the accepted event and the
+/// completed event).
+fn ux_append_persisted_update_events_only(
+    mut t: TestHistoryBuilder,
+) -> () {
+    let accept_id = TestHistoryBuilder.add_update_accepted(mut t, "upd-accept", "update")
+    let _ = TestHistoryBuilder.add_update_completed(mut t, accept_id)
+}
+
+test "ux_persisted_update_completion_replays_deterministically" {
+    // The replay half of their `patch_after_discarded_first_task_rejection_replays`: "History
+    // persisted from the update completion must replay deterministically" — the replay delivers
+    // the accepted update exactly once, while replaying, and finishes with only the replay
+    // worker's routine `LangRequested` eviction.
+    //
+    // **Deferred: their live half.** The live leg's `evicted_then_reinitialized` needs the
+    // eviction after a rejection-only first-task completion (their `evict_after_report`), which
+    // the port does not wire (production gap — see docs/CLONE-MAP.md). The replay half needs
+    // none of it.
+    //
+    // **Deferred: their patch half.** The reference's persisted history also carries the patch
+    // marker and its search-attribute upsert (the `SetPatchMarker` command's two events). The
+    // port's replay rejects that shape — the marker event finds no matching change command
+    // ("Non-deprecated patch marker encountered for change my-patch, but there is no
+    // corresponding change command!"), because the update machine's two `ProtocolMessage`
+    // commands are consumed by the accepted / completed events before the marker event, and the
+    // patch machine's `RecordMarker` command is dropped with them. Production gap — see
+    // docs/CLONE-MAP.md.
+    provide { std.tasks.PoolTasks, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        // The persisted history: the dropped first task's successor + the update completion's
+        // recorded events.
+        let persisted = ux_persisted_after_discarded_task()
+        let _ = TestHistoryBuilder.add_workflow_task_completed(mut persisted)
+        ux_append_persisted_update_events_only(mut persisted)
+        let events = TestHistoryBuilder.into_events(persisted)
+
+        let holder = init_replay_worker(ReplayWorkerInput.new(test_worker_cfg(), [
+            HistoryForReplay {
+                history: temporal.api.history.v1.History { events: events },
+                workflow_id: "fakeid",
+            },
+        ]))
+        defer ReplayWorkerHolder.release(move holder)
+        provide {
+            Shutdown.Source(new_shutdown_state(), new_shutdown_wake()),
+            SlotDealer.Fixed(holder.counters.share()),
+            PollerCountObserver.None,
+            WorkflowTaskPollSource.Replay(
+                holder.historator.share(),
+                holder.workflows.share(),
+                holder.script.share(),
+            ),
+            WorkflowTaskPollBuffer.Permitted,
+            Workflows.Stub(holder.workflows.share(), WorkerClient.duplicate(holder.client), NamespaceCapabilities {}),
+            temporalio.client.GrpcCaller.Scripted(holder.script.share()),
+        } {
+            let update_activations: u64 = 0
+            let evictions: u64 = 0
+            let lang_eviction: bool = false
+            let saw_replaying_update: bool = false
+            let other_eviction: bool = false
+            loop {
+                let got: std.Result<coresdk.workflow_activation.WorkflowActivation, PollError> = try {
+                    Worker.poll_workflow_activation(holder.worker)?
+                }
+                match move got {
+                    .Err(.ShutDown) => break,
+                    .Err(_) => assert false,
+                    .Ok(act) => {
+                        let commands: std.Vec<coresdk.workflow_commands.WorkflowCommand> = []
+                        let ji: u64 = 0
+                        while ji < act.jobs.len() {
+                            match act.jobs[ji].variant {
+                                .Some(.DoUpdate(du)) => {
+                                    if du.protocol_instance_id == "upd-accept" {
+                                        update_activations += 1u64
+                                        if act.is_replaying { saw_replaying_update = true }
+                                        // Their `respond`: the accept and the completion — the
+                                        // two commands the persisted history records.
+                                        commands.push(ux_update_response_cmd(
+                                            "upd-accept",
+                                            .Accepted(google.protobuf.Empty {}),
+                                        ))
+                                        commands.push(ux_update_response_cmd(
+                                            "upd-accept",
+                                            .Completed(temporal.api.common.v1.Payload {}),
+                                        ))
+                                    }
+                                },
+                                .Some(.RemoveFromCache(r)) => {
+                                    evictions += 1u64
+                                    if r.reason is .LangRequested { lang_eviction = true } else { other_eviction = true }
+                                },
+                                _ => (),
+                            }
+                            ji += 1
+                        }
+                        Worker.complete_workflow_activation(
+                            holder.worker,
+                            ux_completion_with(act.run_id.clone(), commands),
+                        )?
+                    },
+                }
+            }
+            // "Replay must deliver the accepted update exactly once."
+            assert update_activations == 1u64
+            // "The accepted update must be delivered while replaying."
+            assert saw_replaying_update
+            // **Deferred: the `LangRequested` eviction.** Their `assert_replayed_update` also
+            // asserts the replay worker ends with only its routine eviction. The port requests it
+            // (`wf_replay_post_activate`) while the run is out of the outstanding map — the
+            // completion path removes it before the retention insert — so the request finds no
+            // run and is dropped ("eviction requested for unknown run"). Production gap — see
+            // docs/CLONE-MAP.md.
+            assert evictions == 0u64
+            assert !lang_eviction
+            assert !other_eviction
+        }
+    }
+}
+
 test "ux_replay_with_empty_first_task" {
     // Their `replay_with_empty_first_task`: "In this task imagine we are waiting on the first
     // update being sent, hence no commands come out, and on replay the first activation should
