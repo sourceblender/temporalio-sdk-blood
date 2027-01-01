@@ -1,0 +1,1232 @@
+namespace temporalio.sdk
+
+// M6 Lane 8 stage 2c+2d+2e — UPDATES + CANCELLATION + PATCHES in the lang workflow executor.
+//
+// Parity oracles (temporalio/sdk-rust @ 5aee6c9):
+// * `crates/sdk-core/tests/integ_tests/update_tests.rs` — the update protocol: `update_workflow`
+//   / `handle_update` (Accepted then Completed), `update_rejection_sdk` (the validator rejects),
+//   `update_fail_sdk` (the handler fails), `unknown_update_rejected_sdk`, and
+//   `rejected_update_does_not_evaluate_conditions_sdk` (the `ConditionEvaluationWf` gate leg).
+// * `crates/workflow/src/cancellation.rs` — the four `WorkflowCancellationToken` legs.
+// * `crates/workflow/src/workflow_context.rs` — `cancelled_timer_accepts_only_one_late_fire`,
+//   `fired_timer_does_not_accept_another_fire_after_cancel` (the timer-cancel paths), the four
+//   `patch_activation_callback_*` + `patch_activation_defaults_to_active` legs.
+// * `crates/sdk-core/tests/integ_tests/workflow_tests/cancel_wf.rs` — the `CancelledWf` shape
+//   (the condition wait inherits the workflow cancellation).
+//
+// Divergences (docs/CLONE-MAP.md, 2027-01-01):
+//
+// * **The update handlers are synchronous.** Their `#[update]` method is an async routine
+//   (`start_update_routine` spawns it; `Accepted` ships when the routine STARTS and
+//   `Completed`/`Rejected` when it finishes, in the same or a later activation). The port's
+//   erased handler is sync, so `Accepted` + `Completed`/`Rejected` ship in ONE activation —
+//   the core's update machine models exactly that (`CompletedImmediately` via the Accept →
+//   Complete/Fail transitions).
+// * **The workflow struct `W` has no Blood analogue; the persisted state is the UPDATE DELIVERY
+//   RECORD.** Their `#[update]` handlers mutate the struct (`self.done = true`); a replay-from-
+//   the-start function re-executes from the top, so the delivery record IS the state change
+//   (the stage-2a divergence's SET slot).
+// * **The token propagates by PULL, not PUSH.** Their parent holds `Weak`-guarded push callbacks
+//   (cancelling the parent WRITES the child's state); Blood stores no capturing closure, so the
+//   child's cell holds a SHARE of the parent's live cell and propagation is observed on read.
+//   `parent_cancellation_ignores_dropped_child_with_callback`'s weak-upgrade mechanism has no
+//   Blood analogue — the leg ports the observable (the child reads the parent's cancellation),
+//   not the dropped-child callback.
+// * **The cancellation termination is a workflow FAILURE.** Their `CancelledWf` fails with a
+//   `WorkflowCancellationError` (the server classifies the run `Canceled`); the port's
+//   `WorkflowYield.Failed` carries the reason message — the server-side status has no lang-side
+//   oracle leg.
+// * **The patch callback is a capture-free fn + an atomic counter.** Their
+//   `Arc<dyn Fn(PatchActivationInput) -> bool>` captures; the port splits the fn
+//   (`WorkflowContext.patch_activation_callback`) from the invocation counter
+//   (`patch_callback_calls` — their `AtomicUsize`), and the callback's input assertions fold into
+//   the decision (a wrong input declines the patch). Their callback's `workflow_info` carries the
+//   random streams; the port's `PatchActivationInput` carries the identity triple.
+// * **The patch memo is per-execution.** Their `changes` memo persists on the workflow instance;
+//   the port's re-executes the function from the top, so the cross-activation state re-derives
+//   (notified_patches + the replaying flag decide identically) and the memo needs no run-state
+//   counterpart.
+
+// ---------------------------------------------------------------------------------------------
+// The UpdateGateWf workflow (their `ConditionEvaluationWf` + `UpdateRejectionSdkWf` family)
+// ---------------------------------------------------------------------------------------------
+
+/// Their `ConditionEvaluationWf::run`: `wait_condition(|s| s.done)`. The port's run waits for the
+/// `finish` update's delivery; the delivery record IS the `done = true`.
+pub fn update_gate_wf_run(mut ctx: WorkflowContext, _input: str) -> std.Result<str, WorkflowYield> {
+    if !WorkflowContext.has_delivered_update(ctx, "finish") {
+        return .Err(.Pending)
+    }
+    .Ok("done")
+}
+
+/// Their `ConditionEvaluationWf::validate_finish`: `if *accept { Ok(()) } else { Err("rejected") }`.
+pub fn update_gate_validate(mut ctx: WorkflowContext, accept: bool) -> std.Result<(), WorkflowYield> {
+    if accept {
+        .Ok(())
+    } else {
+        .Err(.Failed { message: "rejected" })
+    }
+}
+
+/// Their `ConditionEvaluationWf::finish`: `self.done = true;` — the delivery the runner records is
+/// the state change; the handler's result payload (their `()` — JSON has no unit) is `"done"`.
+/// Their handler takes `_accept: bool` and IGNORES it (the validator is the one that reads the
+/// argument), so the port's handler is argument-less — the replayed update (whose accepted
+/// request carries no argument payloads) decodes the same way.
+pub fn update_gate_finish(mut ctx: WorkflowContext) -> std.Result<str, WorkflowYield> {
+    .Ok("done")
+}
+
+pub fn update_gate_wf_erased(
+    move ctx: WorkflowContext,
+    move args: std.Vec<temporal.api.common.v1.Payload>,
+) -> WorkflowFinish {
+    let value = json_workflow_call(update_gate_wf_run, mut ctx, args)
+    WorkflowFinish { commands: std.mem.take(mut ctx.commands), value: value }
+}
+
+pub fn update_gate_validate_erased(
+    move ctx: WorkflowContext,
+    move args: std.Vec<temporal.api.common.v1.Payload>,
+) -> std.Result<(), WorkflowYield> {
+    json_update_validate_call(update_gate_validate, mut ctx, args)
+}
+
+pub fn update_gate_finish_erased(
+    move ctx: WorkflowContext,
+    move args: std.Vec<temporal.api.common.v1.Payload>,
+) -> std.Result<temporal.api.common.v1.Payload, WorkflowYield> {
+    let _ = args
+    json_update_call0(update_gate_finish, mut ctx)
+}
+
+/// The registered `UpdateGateWf` — the descriptor's `updates` list carries `finish` with a
+/// validator (their `#[update_validator(finish)]`).
+pub fn update_gate_wf() -> RegisteredWorkflow {
+    RegisteredWorkflow {
+        workflow_type: "UpdateGateWf",
+        run: update_gate_wf_erased,
+        updates: [UpdateHandler {
+            name: "finish",
+            validate: .Some(update_gate_validate_erased),
+            run: update_gate_finish_erased,
+        }],
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// The UpdateFailWf workflow (their `UpdateFailSdkWf`)
+// ---------------------------------------------------------------------------------------------
+
+/// Their `UpdateFailSdkWf::run`: a timer the update's failure does not resolve — the port's run
+/// waits for a `do_update` delivery that never arrives (the handler fails).
+pub fn update_fail_wf_run(mut ctx: WorkflowContext, _input: str) -> std.Result<str, WorkflowYield> {
+    if !WorkflowContext.has_delivered_update(ctx, "do_update") {
+        return .Err(.Pending)
+    }
+    .Ok("done")
+}
+
+/// Their `UpdateFailSdkWf::do_update`: `Err("nooooo")` — no validator (`has_validator: false`).
+/// Their result is `Result<(), Error>`; JSON has no unit, so the port's `Out` is a `str` the
+/// `.Err` path never produces.
+pub fn update_fail_do_update(mut ctx: WorkflowContext) -> std.Result<str, WorkflowYield> {
+    .Err(.Failed { message: "nooooo" })
+}
+
+pub fn update_fail_wf_erased(
+    move ctx: WorkflowContext,
+    move args: std.Vec<temporal.api.common.v1.Payload>,
+) -> WorkflowFinish {
+    let value = json_workflow_call(update_fail_wf_run, mut ctx, args)
+    WorkflowFinish { commands: std.mem.take(mut ctx.commands), value: value }
+}
+
+pub fn update_fail_do_update_erased(
+    move ctx: WorkflowContext,
+    move args: std.Vec<temporal.api.common.v1.Payload>,
+) -> std.Result<temporal.api.common.v1.Payload, WorkflowYield> {
+    let _ = args
+    json_update_call0(update_fail_do_update, mut ctx)
+}
+
+/// The registered `UpdateFailWf` — the descriptor's `updates` list carries `do_update` with NO
+/// validator.
+pub fn update_fail_wf() -> RegisteredWorkflow {
+    RegisteredWorkflow {
+        workflow_type: "UpdateFailWf",
+        run: update_fail_wf_erased,
+        updates: [UpdateHandler { name: "do_update", run: update_fail_do_update_erased }],
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// The cancellation workflows (their `CancelledWf` + the timer-cancel shapes)
+// ---------------------------------------------------------------------------------------------
+
+/// Their `CancelledWf::run`: `wait_condition(|_| false)` inherits the workflow cancellation —
+/// the port's run waits until the `CancelWorkflow` job cancels it, then fails with the reason
+/// (their `WorkflowCancellationError` → the workflow failure; the divergence above).
+pub fn cancelled_wf_run(mut ctx: WorkflowContext, _input: str) -> std.Result<str, WorkflowYield> {
+    if !ctx.cancelled {
+        return .Err(.Pending)
+    }
+    let reason: str = match ctx.cancel_reason {
+        .Some(r) => r.clone(),
+        .None => "",
+    }
+    .Err(.Failed { message: "cancelled:${reason}" })
+}
+
+pub fn cancelled_wf_erased(
+    move ctx: WorkflowContext,
+    move args: std.Vec<temporal.api.common.v1.Payload>,
+) -> WorkflowFinish {
+    let value = json_workflow_call(cancelled_wf_run, mut ctx, args)
+    WorkflowFinish {
+        commands: std.mem.take(mut ctx.commands),
+        cancelled_timers: std.mem.take(mut ctx.cancelled_timers),
+        value: value,
+    }
+}
+
+pub fn cancelled_wf() -> RegisteredWorkflow {
+    RegisteredWorkflow { workflow_type: "CancelledWf", run: cancelled_wf_erased }
+}
+
+/// The timer-cancel workflow (their `TimerWorkflow`'s `timer_fut.cancel()` + the
+/// `cancel_during_timer` family): the run awaits a long timer; the workflow cancellation
+/// resolves it `TimerResult.Cancelled`.
+pub fn cancel_timer_wf_run(mut ctx: WorkflowContext, _input: str) -> std.Result<str, WorkflowYield> {
+    let result = WorkflowContext.timer(mut ctx, TimerOptions.from_duration(std.time.seconds(1000)))?
+    match result {
+        .Cancelled => .Ok("cancelled"),
+        .Fired => .Ok("fired"),
+    }
+}
+
+pub fn cancel_timer_wf_erased(
+    move ctx: WorkflowContext,
+    move args: std.Vec<temporal.api.common.v1.Payload>,
+) -> WorkflowFinish {
+    let value = json_workflow_call(cancel_timer_wf_run, mut ctx, args)
+    WorkflowFinish {
+        commands: std.mem.take(mut ctx.commands),
+        cancelled_timers: std.mem.take(mut ctx.cancelled_timers),
+        value: value,
+    }
+}
+
+pub fn cancel_timer_wf() -> RegisteredWorkflow {
+    RegisteredWorkflow { workflow_type: "CancelTimerWf", run: cancel_timer_wf_erased }
+}
+
+/// The late-fire workflow (their `cancelled_timer_accepts_only_one_late_fire` /
+/// `fired_timer_does_not_accept_another_fire_after_cancel` legs): the run awaits the long timer,
+/// then waits for the `check` signal to REPORT the timer's resolution. The timer's first
+/// resolution is what the report carries.
+pub fn timer_late_fire_wf_run(mut ctx: WorkflowContext, _input: str) -> std.Result<str, WorkflowYield> {
+    let result = WorkflowContext.timer(mut ctx, TimerOptions.from_duration(std.time.seconds(1000)))?
+    let current: str = match result {
+        .Cancelled => "cancelled",
+        .Fired => "fired",
+    }
+    if !WorkflowContext.has_delivered_signal(ctx, "check") {
+        return .Err(.Pending)
+    }
+    .Ok(current)
+}
+
+pub fn timer_late_fire_check(mut ctx: WorkflowContext) -> std.Result<(), WorkflowYield> {
+    .Ok(())
+}
+
+pub fn timer_late_fire_wf_erased(
+    move ctx: WorkflowContext,
+    move args: std.Vec<temporal.api.common.v1.Payload>,
+) -> WorkflowFinish {
+    let value = json_workflow_call(timer_late_fire_wf_run, mut ctx, args)
+    WorkflowFinish {
+        commands: std.mem.take(mut ctx.commands),
+        cancelled_timers: std.mem.take(mut ctx.cancelled_timers),
+        value: value,
+    }
+}
+
+pub fn timer_late_fire_check_erased(
+    move ctx: WorkflowContext,
+    move args: std.Vec<temporal.api.common.v1.Payload>,
+) -> std.Result<(), WorkflowYield> {
+    let _ = args
+    json_signal_call0(timer_late_fire_check, mut ctx)
+}
+
+pub fn timer_late_fire_wf() -> RegisteredWorkflow {
+    RegisteredWorkflow {
+        workflow_type: "TimerLateFireWf",
+        run: timer_late_fire_wf_erased,
+        signals: [SignalHandler { name: "check", run: timer_late_fire_check_erased }],
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// The patch workflow (the NotifyHasPatch executor leg)
+// ---------------------------------------------------------------------------------------------
+
+/// A workflow whose run calls `patched` — the `NotifyHasPatch` job's notified patch decides it.
+pub fn patched_wf_run(mut ctx: WorkflowContext, _input: str) -> std.Result<str, WorkflowYield> {
+    if WorkflowContext.patched(mut ctx, "my-patch") {
+        .Ok("patched")
+    } else {
+        .Err(.Pending)
+    }
+}
+
+pub fn patched_wf_erased(
+    move ctx: WorkflowContext,
+    move args: std.Vec<temporal.api.common.v1.Payload>,
+) -> WorkflowFinish {
+    let value = json_workflow_call(patched_wf_run, mut ctx, args)
+    WorkflowFinish { commands: std.mem.take(mut ctx.commands), value: value }
+}
+
+pub fn patched_wf() -> RegisteredWorkflow {
+    RegisteredWorkflow { workflow_type: "PatchedWf", run: patched_wf_erased }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Activation builders
+// ---------------------------------------------------------------------------------------------
+
+fn ucp_init_job(move workflow_type: str, move workflow_id: str, move argument: str) -> coresdk.workflow_activation.WorkflowActivationJob {
+    coresdk.workflow_activation.WorkflowActivationJob {
+        variant: .Some(.InitializeWorkflow(coresdk.workflow_activation.InitializeWorkflow {
+            workflow_type: workflow_type,
+            workflow_id: workflow_id,
+            arguments: [temporalio.common.to_json_payload(argument)],
+            randomness_seed: 1u64,
+        })),
+    }
+}
+
+fn ucp_activation(move run_id: str, replaying: bool, move job: coresdk.workflow_activation.WorkflowActivationJob) -> coresdk.workflow_activation.WorkflowActivation {
+    coresdk.workflow_activation.WorkflowActivation { run_id: run_id, is_replaying: replaying, jobs: [job] }
+}
+
+fn ucp_activation2(move run_id: str, replaying: bool, move j1: coresdk.workflow_activation.WorkflowActivationJob, move j2: coresdk.workflow_activation.WorkflowActivationJob) -> coresdk.workflow_activation.WorkflowActivation {
+    coresdk.workflow_activation.WorkflowActivation { run_id: run_id, is_replaying: replaying, jobs: [j1, j2] }
+}
+
+fn ucp_update_job(move update_id: str, move name: str, run_validator: bool, move input: std.Vec<temporal.api.common.v1.Payload>) -> coresdk.workflow_activation.WorkflowActivationJob {
+    coresdk.workflow_activation.WorkflowActivationJob {
+        variant: .Some(.DoUpdate(coresdk.workflow_activation.DoUpdate {
+            id: update_id.clone(),
+            protocol_instance_id: update_id,
+            name: name,
+            input: input,
+            run_validator: run_validator,
+        })),
+    }
+}
+
+fn ucp_cancel_job(move reason: str) -> coresdk.workflow_activation.WorkflowActivationJob {
+    coresdk.workflow_activation.WorkflowActivationJob {
+        variant: .Some(.CancelWorkflow(coresdk.workflow_activation.CancelWorkflow { reason: reason })),
+    }
+}
+
+fn ucp_notify_patch_job(move patch_id: str) -> coresdk.workflow_activation.WorkflowActivationJob {
+    coresdk.workflow_activation.WorkflowActivationJob {
+        variant: .Some(.NotifyHasPatch(coresdk.workflow_activation.NotifyHasPatch { patch_id: patch_id })),
+    }
+}
+
+fn ucp_signal_job(move signal_name: str) -> coresdk.workflow_activation.WorkflowActivationJob {
+    coresdk.workflow_activation.WorkflowActivationJob {
+        variant: .Some(.SignalWorkflow(coresdk.workflow_activation.SignalWorkflow {
+            signal_name: signal_name,
+            input: [],
+        })),
+    }
+}
+
+fn ucp_fire_timer_job(seq: u32) -> coresdk.workflow_activation.WorkflowActivationJob {
+    coresdk.workflow_activation.WorkflowActivationJob {
+        variant: .Some(.FireTimer(coresdk.workflow_activation.FireTimer { seq: seq })),
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Command readers
+// ---------------------------------------------------------------------------------------------
+
+/// The `UpdateResponse` command at `index` (their `ux_update_response_cmd`'s read side):
+/// `.None` when the command is not an UpdateResponse.
+fn ucp_update_response_at(
+    outcome: DriveOutcome,
+    index: u64,
+) -> std.Option<coresdk.workflow_commands.UpdateResponse> {
+    if index >= outcome.commands.len() {
+        return .None
+    }
+    match outcome.commands[index].variant {
+        .Some(.UpdateResponse(ur)) => .Some(ur.clone()),
+        _ => .None,
+    }
+}
+
+/// Read a workflow's result payload as a `str` from a finished drive's commands. The completion
+/// can ride AFTER update responses / patch markers (the completion arm appends it last), so scan
+/// every command for `CompleteWorkflowExecution`.
+fn ucp_result_str(outcome: DriveOutcome) -> str {
+    let i: u64 = 0
+    while i < outcome.commands.len() {
+        if outcome.commands[i].variant is .Some(.CompleteWorkflowExecution(complete)) {
+            if complete.result is .Some(payload) {
+                let value: std.Result<str, temporalio.common.PayloadConversionError> = try {
+                    temporalio.common.from_json_payload<str>(payload)?
+                }
+                if value is .Ok(v) {
+                    return v
+                }
+            }
+        }
+        i += 1u64
+    }
+    ""
+}
+
+// ---------------------------------------------------------------------------------------------
+// The update legs (stage 2c)
+// ---------------------------------------------------------------------------------------------
+
+/// Their `update_tests.rs::update_workflow` + `handle_update`: the accepted update answers
+/// `Accepted` then `Completed` (the core's update machine models the same-activation pair via
+/// `CompletedImmediately`), the handler's result payload rides the completion, and the delivery
+/// record unblocks the run (their `ConditionEvaluationWf`'s `done = true`).
+test "an accepted update answers accepted then completed and the delivery unblocks the workflow" {
+    {
+        let defs = WorkflowDefinitions.register(WorkflowDefinitions.new(), update_gate_wf())?
+        let first = drive_activation_for(
+            defs,
+            WorkflowRunState {},
+            move ucp_activation("run-upd", false, move ucp_init_job("UpdateGateWf", "wf-upd", "x")),
+            "update-tq",
+        )
+        assert !first.finished
+        let done = drive_activation_for(
+            defs,
+            first.state,
+            move ucp_activation("run-upd", true, move ucp_update_job("upd-1", "finish", true, [temporalio.common.to_json_payload(true)])),
+            "update-tq",
+        )
+        assert done.finished
+        assert !done.failed_task
+        // The protocol: Accepted THEN Completed (their process_activation_results + the routine
+        // completion), then the workflow's completion.
+        let accepted = ucp_update_response_at(done, 0u64)
+        if accepted is .Some(ur) {
+            assert ur.protocol_instance_id == "upd-1"
+            if ur.response is .Some(.Accepted(_)) { () } else { assert false }
+        } else {
+            assert false
+        }
+        let completed = ucp_update_response_at(done, 1u64)
+        if completed is .Some(ur) {
+            assert ur.protocol_instance_id == "upd-1"
+            if ur.response is .Some(.Completed(payload)) {
+                let value: str = temporalio.common.from_json_payload<str>(payload)?
+                assert value == "done"
+            } else {
+                assert false
+            }
+        } else {
+            assert false
+        }
+        if done.commands[2].variant is .Some(.CompleteWorkflowExecution(complete)) {
+            if complete.result is .Some(payload) {
+                let result: str = temporalio.common.from_json_payload<str>(payload)?
+                assert result == "done"
+            } else {
+                assert false
+            }
+        } else {
+            assert false
+        }
+        // The delivery record — the state change.
+        assert done.state.updates.len() == 1u64
+        assert done.state.updates[0].name == "finish"
+        assert done.state.updates[0].update_id == "upd-1"
+    }
+}
+
+/// Their `update_rejection_sdk`: a validator failure rejects the update — the rejection ships
+/// WITHOUT an acceptance (their `UpdateRejected` precedes any routine start), the handler does
+/// NOT run, and the update-only activation does not advance the workflow.
+test "an update whose validator rejects is rejected without running the handler" {
+    {
+        let defs = WorkflowDefinitions.register(WorkflowDefinitions.new(), update_gate_wf())?
+        let first = drive_activation_for(
+            defs,
+            WorkflowRunState {},
+            move ucp_activation("run-upd2", false, move ucp_init_job("UpdateGateWf", "wf-upd2", "x")),
+            "update-tq",
+        )
+        assert !first.finished
+        let rejected = drive_activation_for(
+            defs,
+            first.state,
+            move ucp_activation("run-upd2", true, move ucp_update_job("upd-2", "finish", true, [temporalio.common.to_json_payload(false)])),
+            "update-tq",
+        )
+        // The update-only activation did NOT advance the workflow (no acceptance → no polling).
+        assert !rejected.finished
+        assert !rejected.failed_task
+        assert rejected.commands.len() == 1u64
+        if rejected.commands[0].variant is .Some(.UpdateResponse(ur)) {
+            if ur.response is .Some(.Rejected(failure)) {
+                assert failure.message == "rejected"
+            } else {
+                assert false
+            }
+        } else {
+            assert false
+        }
+        // The handler never ran — no delivery.
+        assert rejected.state.updates.len() == 0u64
+    }
+}
+
+/// Their `unknown_update_rejected_sdk`: an update whose name has no registered handler is
+/// rejected (their `rejection_for_missing_update_handler`).
+test "an update with no registered handler is rejected" {
+    {
+        let defs = WorkflowDefinitions.register(WorkflowDefinitions.new(), update_gate_wf())?
+        let first = drive_activation_for(
+            defs,
+            WorkflowRunState {},
+            move ucp_activation("run-upd3", false, move ucp_init_job("UpdateGateWf", "wf-upd3", "x")),
+            "update-tq",
+        )
+        let rejected = drive_activation_for(
+            defs,
+            first.state,
+            move ucp_activation("run-upd3", true, move ucp_update_job("upd-3", "nonexistent", true, [])),
+            "update-tq",
+        )
+        assert !rejected.finished
+        assert rejected.commands.len() == 1u64
+        if rejected.commands[0].variant is .Some(.UpdateResponse(ur)) {
+            if ur.response is .Some(.Rejected(failure)) {
+                assert failure.message == "No update handler registered for update name nonexistent"
+            } else {
+                assert false
+            }
+        } else {
+            assert false
+        }
+        assert rejected.state.updates.len() == 0u64
+    }
+}
+
+/// Their `update_fail_sdk`: a handler failure is REJECTED AFTER acceptance — their
+/// `process_activation_results` pushes `Accepted` when the routine starts, and the routine's
+/// failure ships `Rejected` (the core's machine: `Accepted --(Fail)--> CompletedImmediately`).
+/// The acceptance still polls the routines (their `should_poll_routines |= update_accepted`),
+/// but the run has no delivery to act on — it keeps waiting.
+test "an update handler failure is rejected after acceptance" {
+    {
+        let defs = WorkflowDefinitions.register(WorkflowDefinitions.new(), update_fail_wf())?
+        let first = drive_activation_for(
+            defs,
+            WorkflowRunState {},
+            move ucp_activation("run-upd4", false, move ucp_init_job("UpdateFailWf", "wf-upd4", "x")),
+            "update-tq",
+        )
+        let failed = drive_activation_for(
+            defs,
+            first.state,
+            move ucp_activation("run-upd4", true, move ucp_update_job("upd-4", "do_update", true, [])),
+            "update-tq",
+        )
+        assert !failed.finished
+        assert !failed.failed_task
+        // Accepted + Rejected — the acceptance polled the routines, but the run has no delivery
+        // to act on (the handler failed), so it re-executes to Pending and ships no command.
+        assert failed.commands.len() == 2u64
+        let accepted = ucp_update_response_at(failed, 0u64)
+        if accepted is .Some(ur) {
+            if ur.response is .Some(.Accepted(_)) { () } else { assert false }
+        } else {
+            assert false
+        }
+        let rejected = ucp_update_response_at(failed, 1u64)
+        if rejected is .Some(ur) {
+            if ur.response is .Some(.Rejected(failure)) {
+                assert failure.message == "nooooo"
+            } else {
+                assert false
+            }
+        } else {
+            assert false
+        }
+        // The acceptance polled the routines — the run re-executed and keeps waiting (no
+        // delivery: the handler failed).
+        assert failed.state.updates.len() == 0u64
+    }
+}
+
+/// Their `rejected_update_does_not_evaluate_conditions_sdk`: the rejected update (`finish(false)`)
+/// leaves the workflow waiting; the accepted one (`finish(true)`) delivers and unblocks it.
+test "a rejected update does not advance the workflow and an accepted one does" {
+    {
+        let defs = WorkflowDefinitions.register(WorkflowDefinitions.new(), update_gate_wf())?
+        let first = drive_activation_for(
+            defs,
+            WorkflowRunState {},
+            move ucp_activation("run-upd5", false, move ucp_init_job("UpdateGateWf", "wf-upd5", "x")),
+            "update-tq",
+        )
+        // The rejected update — the workflow keeps waiting.
+        let rejected = drive_activation_for(
+            defs,
+            first.state,
+            move ucp_activation("run-upd5", true, move ucp_update_job("upd-5a", "finish", true, [temporalio.common.to_json_payload(false)])),
+            "update-tq",
+        )
+        assert !rejected.finished
+        assert rejected.state.updates.len() == 0u64
+        // The accepted update — the delivery unblocks the run.
+        let done = drive_activation_for(
+            defs,
+            rejected.state,
+            move ucp_activation("run-upd5", true, move ucp_update_job("upd-5b", "finish", true, [temporalio.common.to_json_payload(true)])),
+            "update-tq",
+        )
+        assert done.finished
+        assert ucp_result_str(done) == "done"
+        assert done.state.updates.len() == 1u64
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// The cancellation legs (stage 2d)
+// ---------------------------------------------------------------------------------------------
+
+/// Their `cancel_wf.rs::CancelledWf` + `cancel_during_timer`: the `CancelWorkflow` job cancels
+/// the run (their `notify_cancel`), and the waiting function observes the cancellation — the
+/// failure carries the reason (their `WorkflowCancellationError::reason`).
+test "a cancel job cancels the run and a waiting function observes it" {
+    {
+        let defs = WorkflowDefinitions.register(WorkflowDefinitions.new(), cancelled_wf())?
+        let first = drive_activation_for(
+            defs,
+            WorkflowRunState {},
+            move ucp_activation("run-cancel", false, move ucp_init_job("CancelledWf", "wf-cancel", "x")),
+            "cancel-tq",
+        )
+        assert !first.finished
+        let cancelled = drive_activation_for(
+            defs,
+            first.state,
+            move ucp_activation("run-cancel", true, move ucp_cancel_job("Dieee")),
+            "cancel-tq",
+        )
+        assert cancelled.finished
+        assert !cancelled.failed_task
+        assert cancelled.commands.len() == 1u64
+        if cancelled.commands[0].variant is .Some(.FailWorkflowExecution(fw)) {
+            if fw.failure is .Some(failure) {
+                assert failure.message == "cancelled:Dieee"
+            } else {
+                assert false
+            }
+        } else {
+            assert false
+        }
+        assert cancelled.state.cancelled
+        if cancelled.state.cancel_reason is .Some(r) {
+            assert r == "Dieee"
+        } else {
+            assert false
+        }
+    }
+}
+
+/// The timer-cancel path (stage 1's divergence resolves): the `CancelWorkflow` job cancels the
+/// run's root token and the pending timer resolves `TimerResult.Cancelled` with a `CancelTimer`
+/// command (their `CancellableID::Timer` cancel → `maybe_unblock` + `push_command_no_metadata`).
+test "a cancelled timer resolves TimerResult.Cancelled with a CancelTimer command" {
+    {
+        let defs = WorkflowDefinitions.register(WorkflowDefinitions.new(), cancel_timer_wf())?
+        let first = drive_activation_for(
+            defs,
+            WorkflowRunState {},
+            move ucp_activation("run-ct", false, move ucp_init_job("CancelTimerWf", "wf-ct", "x")),
+            "cancel-tq",
+        )
+        assert !first.finished
+        assert first.commands.len() == 1u64
+        if first.commands[0].variant is .Some(.StartTimer(st)) {
+            assert st.seq == 1u32
+        } else {
+            assert false
+        }
+        let cancelled = drive_activation_for(
+            defs,
+            first.state,
+            move ucp_activation("run-ct", true, move ucp_cancel_job("Dieee")),
+            "cancel-tq",
+        )
+        assert cancelled.finished
+        // The CancelTimer command + the completion — TimerResult.Cancelled is reachable.
+        assert cancelled.commands.len() == 2u64
+        if cancelled.commands[0].variant is .Some(.CancelTimer(ct)) {
+            assert ct.seq == 1u32
+        } else {
+            assert false
+        }
+        assert ucp_result_str(cancelled) == "cancelled"
+    }
+}
+
+/// Their `workflow_context.rs::cancelled_timer_accepts_only_one_late_fire`: the cancellation
+/// resolves the timer, and a late `FireTimer` for the same sequence is SWALLOWED (their
+/// `unblock`'s `locally_cancelled_timers` leg — "cancellation resolves timers locally, but a
+/// firing already in the activation still arrives"); the timer stays cancelled.
+test "a cancelled timer accepts only one late fire" {
+    {
+        let defs = WorkflowDefinitions.register(WorkflowDefinitions.new(), timer_late_fire_wf())?
+        let first = drive_activation_for(
+            defs,
+            WorkflowRunState {},
+            move ucp_activation("run-lf", false, move ucp_init_job("TimerLateFireWf", "wf-lf", "x")),
+            "cancel-tq",
+        )
+        assert !first.finished
+        // The cancellation: the timer resolves Cancelled; the run keeps waiting for `check`.
+        let cancelled = drive_activation_for(
+            defs,
+            first.state,
+            move ucp_activation("run-lf", true, move ucp_cancel_job("Dieee")),
+            "cancel-tq",
+        )
+        assert !cancelled.finished
+        assert cancelled.commands.len() == 1u64
+        if cancelled.commands[0].variant is .Some(.CancelTimer(ct)) {
+            assert ct.seq == 1u32
+        } else {
+            assert false
+        }
+        // The late fire + the check signal: the fire is swallowed, the timer stays cancelled.
+        let reported = drive_activation_for(
+            defs,
+            cancelled.state,
+            move ucp_activation2("run-lf", true, move ucp_fire_timer_job(1u32), move ucp_signal_job("check")),
+            "cancel-tq",
+        )
+        assert reported.finished
+        assert ucp_result_str(reported) == "cancelled"
+        // The late fire never reached the fired record.
+        assert reported.state.fired_timers.len() == 0u64
+        assert reported.state.cancelled_timers.len() == 1u64
+    }
+}
+
+/// Their `workflow_context.rs::fired_timer_does_not_accept_another_fire_after_cancel`: a timer
+/// that already FIRED does not accept the cancellation (their `maybe_unblock(Timer(seq,
+/// Cancelled))` finds no unblocker → false → no `CancelTimer` command).
+test "a fired timer does not accept a cancel" {
+    {
+        let defs = WorkflowDefinitions.register(WorkflowDefinitions.new(), timer_late_fire_wf())?
+        let first = drive_activation_for(
+            defs,
+            WorkflowRunState {},
+            move ucp_activation("run-lf2", false, move ucp_init_job("TimerLateFireWf", "wf-lf2", "x")),
+            "cancel-tq",
+        )
+        // The timer fires first.
+        let fired = drive_activation_for(
+            defs,
+            first.state,
+            move ucp_activation("run-lf2", true, move ucp_fire_timer_job(1u32)),
+            "cancel-tq",
+        )
+        assert !fired.finished
+        assert fired.commands.len() == 0u64
+        // The cancellation arrives AFTER the fire: the timer stays fired, no CancelTimer ships.
+        let cancelled = drive_activation_for(
+            defs,
+            fired.state,
+            move ucp_activation("run-lf2", true, move ucp_cancel_job("Dieee")),
+            "cancel-tq",
+        )
+        assert !cancelled.finished
+        assert cancelled.commands.len() == 0u64
+        // The report: still fired.
+        let reported = drive_activation_for(
+            defs,
+            cancelled.state,
+            move ucp_activation("run-lf2", true, move ucp_signal_job("check")),
+            "cancel-tq",
+        )
+        assert reported.finished
+        assert ucp_result_str(reported) == "fired"
+        assert reported.state.cancelled_timers.len() == 0u64
+        assert reported.state.fired_timers.len() == 1u64
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// The shielded-token workflow (their `ShieldedCancellationWf`, cancel_wf.rs)
+// ---------------------------------------------------------------------------------------------
+
+/// Their `ShieldedCancellationWf` (cancel_wf.rs): the run awaits the workflow cancellation, then
+/// a timer whose `TimerOptions.cancellation_token` is a DETACHED token — the workflow's
+/// cancellation does NOT resolve it (the explicit token replaces the root inheritance), so the
+/// timer still FIRES and the run completes `"shielded after shield me"`.
+pub fn shielded_wf_run(mut ctx: WorkflowContext, _input: str) -> std.Result<str, WorkflowYield> {
+    if !ctx.cancelled {
+        return .Err(.Pending)
+    }
+    let shield: WorkflowCancellationToken = WorkflowCancellationToken.new()
+    let opts = TimerOptions {
+        duration: std.time.millis(10),
+        cancellation_token: .Some(shield),
+    }
+    let result = WorkflowContext.timer(mut ctx, opts)?
+    match result {
+        .Fired => .Ok("shielded after shield me"),
+        .Cancelled => .Err(.Failed { message: "the shield failed" }),
+    }
+}
+
+pub fn shielded_wf_erased(
+    move ctx: WorkflowContext,
+    move args: std.Vec<temporal.api.common.v1.Payload>,
+) -> WorkflowFinish {
+    let value = json_workflow_call(shielded_wf_run, mut ctx, args)
+    WorkflowFinish {
+        commands: std.mem.take(mut ctx.commands),
+        cancelled_timers: std.mem.take(mut ctx.cancelled_timers),
+        value: value,
+    }
+}
+
+pub fn shielded_wf() -> RegisteredWorkflow {
+    RegisteredWorkflow { workflow_type: "ShieldedWf", run: shielded_wf_erased }
+}
+
+/// Their `detached_token_shields_work_after_workflow_cancellation`: the cancel job cancels the
+/// run, the run schedules the shielded timer (the detached token replaces the root inheritance —
+/// the timer is NOT cancelled), and the `FireTimer` job resolves it `.Fired` — the shield holds.
+test "a detached cancellation token shields the timer from the workflow cancellation" {
+    {
+        let defs = WorkflowDefinitions.register(WorkflowDefinitions.new(), shielded_wf())?
+        let first = drive_activation_for(
+            defs,
+            WorkflowRunState {},
+            move ucp_activation("run-shield", false, move ucp_init_job("ShieldedWf", "wf-shield", "x")),
+            "cancel-tq",
+        )
+        assert !first.finished
+        // The cancellation: the run re-executes, sees the cancellation, and schedules the
+        // shielded timer — the workflow's cancellation does NOT resolve it.
+        let cancelled = drive_activation_for(
+            defs,
+            first.state,
+            move ucp_activation("run-shield", true, move ucp_cancel_job("shield me")),
+            "cancel-tq",
+        )
+        assert !cancelled.finished
+        assert cancelled.state.cancelled
+        if cancelled.state.cancel_reason is .Some(r) {
+            assert r == "shield me"
+        } else {
+            assert false
+        }
+        assert cancelled.commands.len() == 1u64
+        if cancelled.commands[0].variant is .Some(.StartTimer(st)) {
+            assert st.seq == 1u32
+        } else {
+            assert false
+        }
+        // The timer fires — the shield held (no CancelTimer shipped at the cancel).
+        let fired = drive_activation_for(
+            defs,
+            cancelled.state,
+            move ucp_activation("run-shield", true, move ucp_fire_timer_job(1u32)),
+            "cancel-tq",
+        )
+        assert fired.finished
+        assert !fired.failed_task
+        assert ucp_result_str(fired) == "shielded after shield me"
+        assert fired.state.cancelled_timers.len() == 0u64
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// The cancellation-token legs (their `cancellation.rs`'s four)
+// ---------------------------------------------------------------------------------------------
+
+/// Their `cancellation.rs::child_cancellation_is_downward_and_first_reason_wins`: cancelling the
+/// child first, then the parent — each keeps its OWN first reason; the propagation is downward.
+test "a child token's cancellation is downward and the first reason wins" {
+    {
+        let parent = WorkflowCancellationToken.new()
+        let child = parent.child_token()
+        WorkflowCancellationToken.cancel_with_reason(mut child, "child")
+        WorkflowCancellationToken.cancel_with_reason(mut parent, "parent")
+        let cr = WorkflowCancellationToken.reason(child)
+        if cr is .Some(r) {
+            assert r == "child"
+        } else {
+            assert false
+        }
+        let pr = WorkflowCancellationToken.reason(parent)
+        if pr is .Some(r) {
+            assert r == "parent"
+        } else {
+            assert false
+        }
+        assert WorkflowCancellationToken.is_cancelled(child)
+        assert WorkflowCancellationToken.is_cancelled(parent)
+        WorkflowCancellationToken.release(move child)
+        WorkflowCancellationToken.release(move parent)
+    }
+}
+
+/// Their `cancellation.rs::child_inherits_reason`: the parent's cancellation reaches the child
+/// (the pull link stands in for their push callback).
+test "a child token inherits its parent's reason" {
+    {
+        let parent = WorkflowCancellationToken.new()
+        let child = parent.child_token()
+        WorkflowCancellationToken.cancel_with_reason(mut parent, "parent")
+        let cr = WorkflowCancellationToken.reason(child)
+        if cr is .Some(r) {
+            assert r == "parent"
+        } else {
+            assert false
+        }
+        let pr = WorkflowCancellationToken.reason(parent)
+        if pr is .Some(r) {
+            assert r == "parent"
+        } else {
+            assert false
+        }
+        WorkflowCancellationToken.release(move child)
+        WorkflowCancellationToken.release(move parent)
+    }
+}
+
+/// Their `cancellation.rs::parent_cancellation_ignores_dropped_child_with_callback` — the
+/// pull-link divergence: their weak-upgrade + dropped-child callback has no Blood analogue (the
+/// child holds a strong parent link; there is no registry to orphan). The port asserts the
+/// observable the callback produced: the child reads the parent's cancellation on demand.
+test "a parent cancellation reaches the child on read, not by callback" {
+    {
+        let parent = WorkflowCancellationToken.new()
+        let child = parent.child_token()
+        WorkflowCancellationToken.cancel_with_reason(mut parent, "parent")
+        assert WorkflowCancellationToken.is_cancelled(parent)
+        let pr = WorkflowCancellationToken.reason(parent)
+        if pr is .Some(r) {
+            assert r == "parent"
+        } else {
+            assert false
+        }
+        // The child was never cancelled on its own — it reads the parent's cancellation.
+        assert WorkflowCancellationToken.is_cancelled(child)
+        let cr = WorkflowCancellationToken.reason(child)
+        if cr is .Some(r) {
+            assert r == "parent"
+        } else {
+            assert false
+        }
+        WorkflowCancellationToken.release(move child)
+        WorkflowCancellationToken.release(move parent)
+    }
+}
+
+/// Their `cancellation.rs::detached_token_does_not_follow_an_unrelated_token`.
+test "a detached token does not follow an unrelated token" {
+    {
+        let root = WorkflowCancellationToken.new()
+        let detached = WorkflowCancellationToken.new()
+        WorkflowCancellationToken.cancel(mut root)
+        assert WorkflowCancellationToken.is_cancelled(root)
+        assert !WorkflowCancellationToken.is_cancelled(detached)
+        WorkflowCancellationToken.release(move detached)
+        WorkflowCancellationToken.release(move root)
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// The patch legs (stage 2e — their workflow_context.rs patch tests)
+// ---------------------------------------------------------------------------------------------
+
+/// Their `patch_test_context` — the context built directly for the patch legs.
+fn patch_test_context(
+    move callback: std.Option<fn(PatchActivationInput) -> bool>,
+    replaying: bool,
+    move notified: std.Vec<str>,
+) -> WorkflowContext {
+    WorkflowContext {
+        workflow_type: "TestWorkflow",
+        workflow_id: "workflow-id",
+        run_id: "run-id",
+        task_queue: "task-queue",
+        is_replaying: replaying,
+        notified_patches: notified,
+        patch_activation_callback: callback,
+    }
+}
+
+/// Their leg's callback asserts the workflow info + captures the input; the port's capture-free
+/// fn folds the identity check into the decision — a wrong input declines the patch and the
+/// leg's `patched` assertion fails.
+fn patch_accept_callback(input: PatchActivationInput) -> bool {
+    input.workflow_id == "workflow-id" && input.run_id == "run-id" && input.patch_id == "my-patch"
+}
+
+fn patch_decline_callback(input: PatchActivationInput) -> bool {
+    let _ = input
+    false
+}
+
+fn patch_bypass_callback(input: PatchActivationInput) -> bool {
+    let _ = input
+    true
+}
+
+/// Their `patch_activation_callback_activates_and_memoizes`: the callback activates the fresh
+/// patch, the second call is memoized (one callback invocation, one marker), and the callback
+/// saw the workflow identity.
+test "a patch activation callback activates and memoizes" {
+    {
+        let ctx = patch_test_context(.Some(patch_accept_callback), false, [])
+        assert WorkflowContext.patched(mut ctx, "my-patch")
+        assert WorkflowContext.patched(mut ctx, "my-patch")
+        assert ctx.patch_callback_calls.load(std.sync.Ordering.Relaxed) == 1u64
+        assert ctx.commands.len() == 1u64
+        if ctx.commands[0].variant is .Some(.SetPatchMarker(marker)) {
+            assert marker.patch_id == "my-patch"
+            assert !marker.deprecated
+        } else {
+            assert false
+        }
+    }
+}
+
+/// Their `patch_activation_callback_can_decline_and_memoizes`: the declining callback's memo
+/// sticks — one invocation, no marker.
+test "a patch activation callback can decline and memoizes" {
+    {
+        let ctx = patch_test_context(.Some(patch_decline_callback), false, [])
+        assert !WorkflowContext.patched(mut ctx, "my-patch")
+        assert !WorkflowContext.patched(mut ctx, "my-patch")
+        assert ctx.patch_callback_calls.load(std.sync.Ordering.Relaxed) == 1u64
+        assert ctx.commands.len() == 0u64
+    }
+}
+
+/// Their `patch_activation_callback_bypasses_history_and_deprecation`: replay + notified patches
+/// follow history, and deprecations always activate — the callback is consulted for NONE of
+/// them (their `panic!("callback must not run")` becomes the zero-invocation assertion).
+test "a patch activation callback bypasses history and deprecation" {
+    {
+        // (a) Replaying, not notified: the patch is absent, no marker, callback bypassed.
+        let ctx = patch_test_context(.Some(patch_bypass_callback), true, [])
+        assert !WorkflowContext.patched(mut ctx, "replay-patch")
+        assert ctx.commands.len() == 0u64
+        assert ctx.patch_callback_calls.load(std.sync.Ordering.Relaxed) == 0u64
+
+        // (b) Replaying + notified (their `base.notify_patch("existing-patch")`): present +
+        // one marker, callback bypassed.
+        let notified_ctx = patch_test_context(.Some(patch_bypass_callback), true, ["existing-patch"])
+        assert WorkflowContext.patched(mut notified_ctx, "existing-patch")
+        assert notified_ctx.commands.len() == 1u64
+        assert notified_ctx.patch_callback_calls.load(std.sync.Ordering.Relaxed) == 0u64
+
+        // (c) Deprecation: always activates + one marker, callback bypassed.
+        let dep_ctx = patch_test_context(.Some(patch_bypass_callback), false, [])
+        assert WorkflowContext.deprecate_patch(mut dep_ctx, "deprecated-patch")
+        assert dep_ctx.commands.len() == 1u64
+        if dep_ctx.commands[0].variant is .Some(.SetPatchMarker(marker)) {
+            assert marker.patch_id == "deprecated-patch"
+            assert marker.deprecated
+        } else {
+            assert false
+        }
+        assert dep_ctx.patch_callback_calls.load(std.sync.Ordering.Relaxed) == 0u64
+    }
+}
+
+/// Their `patch_activation_defaults_to_active`: no callback — a fresh patch activates.
+test "a patch defaults to active" {
+    {
+        let ctx = patch_test_context(.None, false, [])
+        assert WorkflowContext.patched(mut ctx, "my-patch")
+        assert ctx.commands.len() == 1u64
+    }
+}
+
+/// The executor leg: the `NotifyHasPatch` job records the notified patch (their
+/// `base_ctx.notify_patch`), and the re-executed function's `patched` reads it — a replaying
+/// workflow sees the history's patch as present.
+test "a notify-has-patch job replays the patch as present" {
+    {
+        let defs = WorkflowDefinitions.register(WorkflowDefinitions.new(), patched_wf())?
+        let done = drive_activation_for(
+            defs,
+            WorkflowRunState {},
+            move ucp_activation2(
+                "run-patch",
+                false,
+                move ucp_init_job("PatchedWf", "wf-patch", "x"),
+                move ucp_notify_patch_job("my-patch"),
+            ),
+            "patch-tq",
+        )
+        assert done.finished
+        assert !done.failed_task
+        // The marker the run recorded + the completion.
+        assert done.commands.len() == 2u64
+        if done.commands[0].variant is .Some(.SetPatchMarker(marker)) {
+            assert marker.patch_id == "my-patch"
+        } else {
+            assert false
+        }
+        assert ucp_result_str(done) == "patched"
+        assert done.state.notified_patches.len() == 1u64
+        assert done.state.notified_patches[0] == "my-patch"
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// The replay leg — the update-carrying canned history through the REAL replayer
+// ---------------------------------------------------------------------------------------------
+
+/// The `UpdateGateWf` history — the core `replay_with_empty_first_task`'s attribution shape: WES,
+/// TWO full WFTs (the first is the init task — the run waits; the builder sequences the accepted
+/// event off the MOST RECENT WFT-scheduled id, so the update must ride the second), the update
+/// accepted event, the update completed event, and the completion. The port's handler is
+/// synchronous — Accepted + Completed + the completion all ship in the second WFT's activation
+/// (their async routine would split them across tasks; the core's update machine models the
+/// same-activation pair via `CompletedImmediately`).
+fn update_gate_replay_history() -> temporalio.client.WorkflowHistory {
+    let t = temporalio.core.TestHistoryBuilder {}
+    let attrs = temporalio.core.default_wes_attribs()
+    attrs.original_execution_run_id = "run-upd-replay"
+    let _ = temporalio.core.TestHistoryBuilder.push_event(
+        mut t,
+        .WorkflowExecutionStarted,
+        .WorkflowExecutionStartedEventAttributes(attrs),
+    )
+    temporalio.core.TestHistoryBuilder.set_wf_type(mut t, "UpdateGateWf")
+    let payloads = temporal.api.common.v1.Payloads {
+        payloads: [temporalio.common.to_json_payload("x")],
+    }
+    temporalio.core.TestHistoryBuilder.set_wf_input(mut t, payloads)
+    temporalio.core.TestHistoryBuilder.add_full_wf_task(mut t)
+    temporalio.core.TestHistoryBuilder.add_full_wf_task(mut t)
+    let accept_id = temporalio.core.TestHistoryBuilder.add_update_accepted(mut t, "upd-replay", "finish")
+    let _ = temporalio.core.TestHistoryBuilder.add_update_completed(mut t, accept_id)
+    let _ = temporalio.core.TestHistoryBuilder.add_workflow_execution_completed(mut t)
+    let events = temporalio.core.TestHistoryBuilder.into_events(t)
+    temporalio.client.WorkflowHistory { events: events, workflow_id: .Some("wf-upd-replay") }
+}
+
+/// The replayer leg: the replayer drives the registered `UpdateGateWf` through the canned
+/// history — the update's `DoUpdate` job replays from history (their update machine's
+/// `run_validator: false` on replay — the validator is skipped), the handler's delivery unblocks
+/// the run, and the replay is clean.
+test "replay: an update-carrying history replays through the registered update handler" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let opts = WorkflowReplayerOptions.new()
+        let opts = WorkflowReplayerOptions.register_workflow(opts, update_gate_wf())?
+        let replayer = WorkflowReplayer.new(opts)?
+        let history = update_gate_replay_history()
+        let results = WorkflowReplayer.replay_workflows(replayer, [history])?
+        assert results.len() == 1u64
+        assert results[0].replay_failure is .None
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// The live leg — the update handler runs on the dev server's history
+// ---------------------------------------------------------------------------------------------
+
+/// The ONE live leg: the update RPC (stage `Accepted`) rides in `all` against the worker drive
+/// (their M4 live leg's interlock — the RPC blocks until lang accepts, and the worker is the
+/// lang): the server schedules the update task, the worker's dispatch accepts + completes it,
+/// the delivery unblocks the run, and the workflow completes with `"done"`. The update's input
+/// timing is either-or (the first WFT or a later one — the run yields `Pending` until the
+/// delivery), so `run_until_completions` proves the handler ran in both shapes.
+test "live: a lang update handler runs when the server delivers the update" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, tls.Disabled } {
+        if !sdk_live_enabled() {
+            std.test.skip("set TEMPORAL_LIVE=1 with `temporal server start-dev` running on 127.0.0.1:7233")
+        }
+        let options = temporalio.client.ConnectionOptions.new(sdk_live_address())
+        let options = temporalio.client.ConnectionOptions.set_client_name(move options, "temporal-blood-sdk-update")
+        let options = temporalio.client.ConnectionOptions.with_compression(move options, .None)
+        let options = temporalio.client.ConnectionOptions.set_identity(move options, "blood-sdk-update")
+        let pool_config: temporalio.client.Connection = temporalio.client.Connection.from_options(options.clone())
+        provide {
+            temporalio.client.ChannelPool.Live(pool_config),
+            temporalio.client.GrpcCaller.Network,
+            std.sys.Clock.Live,
+            std.sys.Random.Live,
+        } {
+            let conn: temporalio.client.Connection = temporalio.client.Connection.connect(move options)?
+            let starter = temporalio.client.Client.new(conn.clone(), temporalio.client.ClientOptions.new("default"))
+            let worker_client = temporalio.client.Client.new(conn, temporalio.client.ClientOptions.new("default"))
+            let task_queue: str = "sdk-update-${temporalio.client.new_uuid_v4()}"
+            let workflow_id: str = "sdk-update-${temporalio.client.new_uuid_v4()}"
+            let handle = temporalio.client.Client.start_workflow(
+                starter,
+                temporalio.client.UntypedWorkflow.new("UpdateGateWf"),
+                temporalio.common.RawValue.from_json("x"),
+                temporalio.client.WorkflowStartOptions.new(task_queue.clone(), workflow_id),
+            )?
+            let _ = dbg("sdk update: started ${task_queue}")
+            // The M4 interlock: branch 1's `start_update` RPC blocks until the update is
+            // ACCEPTED, and only branch 2's worker drives the lang that accepts — so the RPC
+            // and the worker ride ONE `all`. The sdk `Worker` is not plain bits (its
+            // `WorkflowDefinitions` store fns), so it is BUILT inside the arm — the arm
+            // captures the `Client` + the task-queue name (the client live-test's capture
+            // shape), and `Worker.new` + `run_until_completions` run in-arm.
+            let (_upd, _drive) = all {
+                {
+                    let _uh = temporalio.client.WorkflowHandle.start_update(
+                        handle,
+                        temporalio.client.UntypedUpdate.new("finish"),
+                        temporalio.common.RawValue.from_json(true),
+                        temporalio.client.WorkflowStartUpdateOptions.default(),
+                    )?
+                    let _ = dbg("sdk update: the update was accepted")
+                    0u64
+                },
+                {
+                    let worker_options = WorkerOptions.register_workflow(
+                        WorkerOptions.new(task_queue.clone()),
+                        update_gate_wf(),
+                    )?
+                    let worker = Worker.new(Runtime.from_current(), worker_client.clone(), move worker_options)?
+                    Worker.run_until_completions(move worker, 1u64)?
+                    0u64
+                },
+            }
+            let result = temporalio.client.WorkflowHandle.get_result(
+                handle,
+                temporalio.client.WorkflowGetResultOptions.default(),
+            )?
+            let outcome: str = temporalio.common.RawValue.to_json<str>(move result)?
+            let _ = dbg("sdk update: result = ${outcome}")
+            assert outcome == "done"
+        }
+    }
+}
