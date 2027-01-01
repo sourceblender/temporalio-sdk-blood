@@ -2284,3 +2284,86 @@ eviction + `do_release` driver legs. Still deferred: CancelWorkflow machine (GAP
 its own section), `fanout_tasks`/interminable stream (GAP-7, `lots_of_workflows`), NDE→fail
 shortcut (3 tests), LA+versioning legs (L0-h), the sticky queues (L0-c), the replay worker
 (L0-i), the worker tuner (L0-d), and the ~22 run-cache legs waiting on them (the table above).
+
+## M6 Lane 4 — activity heartbeat core_tests (2027-01-01, `packages/core`)
+
+Shipped: **10** `core_tests/activity_tasks.rs` legs, by name, offline. The six heartbeat
+consumers L0-g named, plus four non-heartbeat legs whose machinery already existed (slot
+limit, empty-poll retry, cancel-before-server-poll, resource-id on the four activity RPCs).
+Oversized-payload legs stay in `activity_heartbeat_tests.blood` (not repeated). No production
+edits — `workflows.blood` / `workflow_machines.blood` / `run_cache.blood` were not touched.
+`blood check` clean. Branch: `feat/m6-lane4`.
+
+| file | their source |
+|---|---|
+| `packages/core/core_tests_activity_tasks.blood` (new, ~820) | the 10 legs below, through `ActivityTaskManager` + `Manual` poll source + `Clock.Test` / `activity_heartbeat_pump` (their spawned heartbeat task) |
+
+### Divergences
+
+- 2027-01-01 — **heartbeat sleeps are `Clock.Test` advances plus `activity_heartbeat_pump`.** Their
+  `tokio::time::sleep` waits for the spawned heartbeat task. The first report is still immediate;
+  a later report inside the throttle is stored and flushed when the pump sees the deadline. Same
+  precedent as L0-g.
+- 2027-01-01 — **`many_concurrent_heartbeat_cancels` is sequential, not `fanout_tasks`.** Five
+  activities record in lockstep (12 records, 50ms apart, 200ms heartbeat timeout, throttle 160ms).
+  Pumps at the throttle boundaries send the same 5 RPCs per token; the fifth is the cancel. 25
+  heartbeat RPCs, 5 cancel completions. Tokens are `[1]..[5]`, not `i.to_be_bytes()` — the
+  assertion is the cancel, not the token width.
+- 2027-01-01 — **`activity_cancel_interrupts_poll` is pull-based.** Their `join!` races a heartbeat
+  against a poll blocked inside the server wait. The port checks the cancel queue before the next
+  server poll, so the waiting step is never consumed (`ManualPoller.calls` stays 1) and lang sees
+  the cancel. An in-flight poll already inside `ActPollStream.next` is not woken (gap 1).
+- 2027-01-01 — **`max_activities_respected` parks on `SlotDealer.acquire`.** Their `advance_fut!`
+  shows the third poll is pending. A forked poll under `Tasks.Deterministic` is still unfinished
+  after the park wait, then the first completion releases the slot and the third task (`[3]`)
+  arrives.
+- 2027-01-01 — **`activity_poll_timeout_retries` is given 4 activity slots.** An empty poll that is
+  not a shutdown does not release its permit (gap 2). Their default outstanding cap is far above
+  two, so the retry still returns `hello!` after three poller calls. At a cap of 1 the retry
+  would block.
+- 2027-01-01 — **`activity_rpcs_carry_resource_id` runs both rstest cases in one test.** Workflow
+  id present → `workflow:wf-1`; absent → `activity:act1`. Three heartbeat RPCs, one completed, one
+  failed, one canceled, every `resource_id` equal to that string. The second heartbeat on the
+  third task stays inside the 8s throttle and is flushed by the cancellation, matching their
+  `times` on the heartbeat RPC.
+
+### Parity — the 10 ported legs (their name → ours; all by name)
+
+| # | their test | ours (`core_tests_activity_tasks.blood`) | rstest cases | status |
+|---|---|---|---|---|
+| 1 | `heartbeats_report_cancels_only_once` | same name | — | matched |
+| 2 | `many_concurrent_heartbeat_cancels` | same name | — | matched |
+| 3 | `can_heartbeat_acts_during_shutdown` | same name | — | matched |
+| 4 | `activity_cancellation_still_flushes_latest_heartbeat` | same name | — | matched |
+| 5 | `heartbeat_response_can_be_paused` | same name | — | matched |
+| 6 | `activity_failure_distinguishes_no_heartbeat_from_empty_heartbeat` | same name | 2/2 | matched |
+| 7 | `max_activities_respected` | same name | — | matched |
+| 8 | `activity_poll_timeout_retries` | same name | — | matched |
+| 9 | `activity_cancel_interrupts_poll` | same name | — | different (pull preference, not an in-flight wake) |
+| 10 | `activity_rpcs_carry_resource_id` | same name | 2/2 | matched |
+
+### Deferred (blocked) — `activity_tasks.rs` sweep
+
+| their leg | blocked on |
+|---|---|
+| `activity_not_found_returns_ok` | gap 3: an untracked completion is `MalformedActivityCompletion`, not `Ok` with the RPC uncalled |
+| `activity_timeout_no_double_resolve` | the unported `activity_double_resolve_repro` canned history + a workflow activation. Replay worker (L0-i) is in flight in the main tree; `workflows.blood` was not edited |
+| `worker_shutdown_awaits_activity_completion_flushing_result` | a hung in-flight RPC. `GrpcCaller.Scripted` answers synchronously; no seam to park a call and release it after shutdown starts |
+| `max_tq_acts_set_passed_to_poll_properly` | gap 4: `WorkerConfig.max_task_queue_activities_per_second` is not copied onto `PollSourceConfig` when the SDK starts the activity poller (`PollSourceConfig.new(task_queue)` only). The client encodes the field when a caller sets `PollActivityOptions.max_tasks_per_sec` |
+| `max_worker_acts_per_second_respected` | the activity rate limiter (`PollRateLimiter`), deferred with the tuner |
+| `no_eager_activities_requested_when_worker_options_disable_it` | eager activities (not ported) |
+| `activity_tasks_from_completion_are_delivered` | eager activities returned on a workflow-task completion (not ported) |
+| `retryable_net_error_exhaustion_is_nonfatal` | gap 5: a retryable `Internal` on complete fails the completion (`MalformedActivityCompletion`). Their core swallows it and shutdown still finishes |
+| `cant_complete_activity_with_unset_result_payload` | gap 6: `Completed { result: None }` is sent. Their core rejects it as `MalformedActivityCompletion` before any RPC |
+| `graceful_shutdown` | `graceful_shutdown_period` (outstanding activities are not cancelled on shutdown — noted on `activities.blood`) |
+| `activities_must_be_flushed_to_server_on_shutdown` | the same hung-RPC seam as the shutdown/completion race above |
+| Nexus / lang replayer legs | not in this file; not this lane |
+
+### Production gaps (numbered; not fixed)
+
+1. A heartbeat cancel does not wake an activity poll already blocked inside `ActPollStream.next`. Cancels are preferred only at the next `poll` entry.
+2. An empty activity poll that is not a shutdown `continue`s without `OwnedMeteredSemPermit.release` (`pollers.blood` `ActPollStream.poll_once`). Their permit drops on that path. A worker whose outstanding cap is ≤ the number of consecutive timeouts blocks the retry.
+3. `ActivityTaskManager.complete` of an untracked token fails `MalformedActivityCompletion`. Their `activity_not_found_returns_ok` returns `Ok` and does not call the server.
+4. `packages/sdk/worker.blood` builds `ActivityTaskPollSource.Network` with `PollSourceConfig.new(task_queue)`, dropping `max_task_queue_activities_per_second`. The poll request therefore never carries `max_tasks_per_second` from worker config.
+5. A non-`NotFound`, non-payload-limit error from `complete_activity_task` / `fail_activity_task` fails the lang completion. Their activity worker treats retry exhaustion of a retryable status as non-fatal.
+6. A successful completion with an unset result payload is forwarded. Their core rejects it before the RPC.

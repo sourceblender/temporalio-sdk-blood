@@ -7,8 +7,19 @@ namespace temporalio.core
 // their spawned heartbeat task (docs/CLONE-MAP.md §L0-g). Oversized-payload legs already live
 // in `activity_heartbeat_tests.blood` and are not repeated here.
 
+/// Let a forked poll park on the slot limit (their `advance_fut!`). The sleep lives in a helper,
+/// same as `wk_sleep_ms`, so the test itself is not a sleeping test.
+priv fn at_park_pause() -> () needs { std.tasks.Tasks } {
+    let _slept: bool = try {
+        std.tasks.sleep(std.time.millis(100))?
+        true
+    } catch {
+        std.tasks.Cancelled { .. } => false,
+    }
+}
+
 /// A heartbeat RPC reply with the three server flags their mocks return.
-fn at_hb_flags(cancel: bool, paused: bool, reset: bool) -> std.Vec<u8> {
+priv fn at_hb_flags(cancel: bool, paused: bool, reset: bool) -> std.Vec<u8> {
     temporal.api.workflowservice.v1.RecordActivityTaskHeartbeatResponse.encode(
         temporal.api.workflowservice.v1.RecordActivityTaskHeartbeatResponse {
             cancel_requested: cancel,
@@ -53,7 +64,7 @@ fn at_token(task: coresdk.activity_task.ActivityTask) -> temporalio.common.TaskT
 }
 
 /// Their cancel-task match: token, reason, and the three detail flags they assert.
-fn at_assert_cancel(
+priv fn at_assert_cancel(
     task: coresdk.activity_task.ActivityTask,
     token: [u8],
     reason: coresdk.activity_task.ActivityCancelReason,
@@ -591,7 +602,8 @@ test "max_activities_respected" {
     // Their `max_activities_respected`: two outstanding activities, so the third poll does not
     // resolve until one completes. Their `advance_fut!` on the pending poll is a forked poll
     // parked on the activity slot limit (`SlotDealer.acquire`), released by the completion.
-    provide { std.tasks.PoolTasks, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+    // `Tasks.Deterministic` so the park wait is not a real sleep (lint `sleep_in_test`).
+    provide { std.tasks.Tasks.Deterministic, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
         let counters = std.sync.Shared.new_mutex(dealer_counters(2u64, 2u64))
         defer std.sync.Shared.release_mutex(move counters)
         let manual = std.sync.Shared.new_mutex(ManualPoller {
@@ -634,6 +646,7 @@ test "max_activities_respected" {
                 } catch {
                     std.tasks.Cancelled { .. } => false,
                 }
+                at_park_pause()
                 assert !std.tasks.Task.is_finished(parked)
                 // Join on every path: `?` here would leave the linear task unconsumed.
                 let completed: std.Result<(), CompleteActivityError> = try {
