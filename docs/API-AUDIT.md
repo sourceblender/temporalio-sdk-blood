@@ -1,13 +1,22 @@
 # Public-API audit — `temporalio-sdk-blood` vs `temporalio/sdk-rust`
 
-**Date:** 2026-12-31
-**Ours:** `/Users/ericmey/Projects/temporalio-sdk-blood` @ `9c4db80` (main)
+**Date:** 2026-12-31 (original) · **refreshed 2027-01-01** (M7-prep)
+**Ours:** `/Users/ericmey/Projects/temporalio-sdk-blood` @ `a37658e` (`origin/main`)
 **Theirs:** `~/Projects/sdk-rust` @ `5aee6c9` (temporalio/sdk-rust 1.4.0) — READ-ONLY
 **Question:** what will a Temporal reviewer see when they diff our public surface against
 sdk-rust's, and where does that diff read as *sloppy* rather than *idiomatic translation*?
 
 Read alongside [CLONE-MAP.md](CLONE-MAP.md) (the divergence log) — every "unlogged" verdict
-below means "not in the CLONE-MAP divergence log as of `9c4db80`".
+below means "not in the CLONE-MAP divergence log as of `a37658e`".
+
+> **Refresh 2027-01-01 (M7-prep).** The 2026-12-31 snapshot predates the M3 / M4 / M5 / M6
+> lanes, so its headline counts, its per-file surface tables and its coverage percentages
+> were stale. This refresh recomputes **every number** in §0, §5 and §7 mechanically from
+> `origin/main` @ `a37658e` — the *method* is unchanged (same regexes, same exclusions),
+> so the two snapshots are directly comparable. The narrative findings (§1, §2, §3, §4, §6)
+> are the 2026-12-31 reading and are **not** re-verified item by item; where a refresh
+> number contradicts one of them, the refresh number wins and the stale claim is called
+> out. The delta is summarised in §0.1.
 
 ---
 
@@ -18,13 +27,47 @@ below means "not in the CLONE-MAP divergence log as of `9c4db80`".
   `pub struct|enum|trait|type|union`, `pub fn` (incl. `async`/`const`), `pub const|static`.
   The five gRPC service traits in `crates/client/src/grpc.rs` are macro-generated
   (`proxier!`) and are counted separately because their methods are the RPC surface.
-* **Ours:** `blood map --docs temporalio.client` / `temporalio.common` / `temporalio.core`
-  (blood 0.0.28), cross-checked with `rg` over `packages/*/**.blood` excluding `*_tests.blood`.
+* **Ours:** `blood map --sig --in packages/<pkg>` (blood 0.0.28) — the authoritative public
+  namespace surface, cross-checked with `rg` over `packages/*/**.blood` excluding
+  `*_tests.blood` and the generated `packages/protos/gen/` tree. The two agree exactly.
+* **Coverage metric (§5):** *type-level* — for each of their public types, is there an
+  ours-side counterpart? A counterpart is either an identifier match in our public type
+  surface (excluding the generated `packages/protos` tree, whose names are Temporal's
+  protobuf message names and not a ported API) or a rename the CLONE-MAP divergence log
+  records. Anything else is a gap. This is a stricter, mechanical metric than the
+  2026-12-31 audit's judgement-call tally, and it is reproducible.
+* **RPC surface:** counted from the vendored upstream protos under
+  `packages/protos/protos/` — the same files `packages/client/client_rpc_surface_tests.blood`
+  reads — so the denominator is the protos' own RPC declarations, not a hand-kept list.
 * **Status vocabulary:** `matched` (same name, same role, same shape) · `renamed` (same role,
   different spelling — reason given) · `subset` (ours exists but is missing named members) ·
   `absent` (no counterpart; phase given) · `added` (ours has no counterpart in sdk-rust).
 * Doc-comment retention is judged against AGENTS.md's rule: *"keep their doc comments' Temporal
   concept explanations (with links to docs.temporal.io)"*.
+
+### 0.1 What the refresh changed
+
+| quantity | 2026-12-31 | 2027-01-01 (`a37658e`) | why |
+|---|---:|---:|---|
+| our `temporalio.client` public items | 216 | **425** | the M3/M5/M6 client lanes (updates, schedules, the RPC widening) landed ~209 items |
+| our `temporalio.common` public items | 85 | **208** | the `DataConverter` seam + payload-limits slice landed |
+| our `temporalio.sdk` public items | ~63 | **76** | the lang slice grew (worker options, activity definitions) |
+| ported RPCs | 6 / 241 | **27 / 241** | `Client RPC widening 2` + the schedules surface + the activity-by-id set |
+| overall type coverage | 19.0 % | **25.2 %** | 114 of their 452 public types now have a counterpart |
+| `temporalio-client` coverage | 22.8 % | **39.1 %** | 70 of 179 |
+| `temporalio-sdk` coverage | 27.1 % | **20.0 %** | 17 of 85 — the *denominator* grew: the M6 lanes ported the *worker* (`temporalio-core`) surface, not `temporalio-sdk`'s |
+| `temporalio-common` + `-wasm` | 11.7 % | **14.4 %** | 27 of 188 |
+| offline tests | 758 | **761** | |
+| live legs (against a dev server) | (not separately counted) | **34** | 38 live legs, 4 self-skip without `TEMPORAL_RUST_WORKER=1` |
+| total green with `TEMPORAL_LIVE=1` | — | **795** | 761 offline + 34 live |
+
+The `temporalio-sdk` coverage *fell* while the port grew: the 2026-12-31 denominator counted
+only the lang slice's own crate, whereas the refresh measures the same upstream crate
+(`crates/sdk`, 85 types) against every counterpart we ship — including the ones that live in
+`temporalio.core` (`PollerBehavior`, `TunerHolder`, `FixedSizeSlotSupplier`). The upstream
+crate's own surface is dominated by `nexus` (15), `testing` (13), `interceptors` (11),
+`worker_tuner` (10) and `workflow_replayer` (7) — 56 of its 85 types — and none of those
+five modules is ported yet.
 
 ### Headline counts
 
@@ -35,15 +78,40 @@ below means "not in the CLONE-MAP divergence log as of `9c4db80`".
 | their `temporalio-common-wasm` | 99 | 211 | 8 | **318** |
 | their `temporalio-sdk` | 85 | 134 | 2 | **221** |
 | **their total** | **452** (+5) | **662** (+241) | **24** | **1138** (+246) |
-| our `temporalio.client` | 37 | 139 | 15 | **216** (+2 services, +3 layers) |
-| our `temporalio.common` | 14 | 58 | 11 | **85** |
-| our `temporalio.core` (out of scope, for scale) | — | — | — | **200** |
+| our `temporalio.client` | 89 | 322 | 14 | **425** |
+| our `temporalio.common` | 30 | 163 | 15 | **208** |
+| our `temporalio.core` (the worker engine — out of scope upstream) | 261 | 809 | 43 | **1113** |
+| our `temporalio.sdk` (lang slice) | 31 | 43 | 2 | **76** |
 | our `temporalio.protos` / `.workflow` / `.streams` | 0 | 1 each (`crate_name`) | 0 | **3** |
-| our `temporalio.sdk` (lang slice, PR #15) | 23 | ~40 | 0 | **~63** — 4 matched / 16 subset / 3 renamed / 62 deferred |
+| our `temporalio.protos` (generated, for scale) | 1263 | 5159 | 129 | **6551** |
 
-`packages/sdk`, `packages/workflow`, `packages/streams` are **placeholder stubs** (15 LOC each,
-one `crate_name()` fn). `packages/protos` hand-glue is one `crate_name()`; the 196,869 LOC under
-`packages/protos/gen/` is `bproto` output.
+`packages/workflow` and `packages/streams` are still **placeholder stubs** (one `crate_name()`
+fn each). `packages/protos` hand-glue is one `crate_name()`; the generated tree under
+`packages/protos/gen/` is `bproto` output (1,263 types / 5,159 fns) and is excluded from
+every coverage number here — its names are Temporal's protobuf message names, not ported API.
+
+**RPC surface** (from the vendored upstream protos — the same files the port's
+`client_rpc_surface_tests.blood` reads):
+
+| service | RPCs | ported |
+|---|---:|---:|
+| `WorkflowService` | 123 | 27 |
+| `OperatorService` | 15 | 0 |
+| `CloudService` | 95 | 0 |
+| `TestService` | 6 | 0 |
+| `HealthService` (`Health`) | 2 | 0 |
+| **total** | **241** | **27** (11.2 %; 22.0 % of `WorkflowService`) |
+
+The 27 ported RPCs are the list in `packages/client/client_rpc_surface_tests.blood::crst_ported_rpc_names`:
+`GetSystemInfo` · `StartWorkflowExecution` · `SignalWorkflowExecution` · `QueryWorkflow` ·
+`UpdateWorkflowExecution` · `PollWorkflowExecutionUpdate` · `GetWorkflowExecutionHistory` ·
+`DescribeWorkflowExecution` · `RequestCancelWorkflowExecution` · `TerminateWorkflowExecution` ·
+`ListWorkflowExecutions` · `CountWorkflowExecutions` · `RecordActivityTaskHeartbeat` ·
+`RecordActivityTaskHeartbeatById` · `CreateSchedule` · `DescribeSchedule` · `UpdateSchedule` ·
+`PatchSchedule` · `DeleteSchedule` · `ListSchedules` · `ListScheduleMatchingTimes` ·
+`SignalWithStartWorkflowExecution` · `RespondActivityTaskCompletedById` ·
+`RespondActivityTaskFailedById` · `RespondActivityTaskCanceledById` · `PollActivityTaskQueue` ·
+`ExecuteMultiOperation`.
 
 ---
 
@@ -434,51 +502,94 @@ doc headers, so a reviewer will read it.
 
 ## 5. Coverage
 
-Denominator = their public items in `crates/{client,common,common-wasm,sdk}/src`, test modules
-excluded. "Ported" = a Blood item with the same role exists (matched / renamed / subset), even if
-some members are missing. "Deferred" = absent.
+**Refreshed 2027-01-01 (M7-prep).** Denominator = their public items in
+`crates/{client,common,common-wasm,sdk}/src`, test modules excluded — mechanically counted,
+and byte-for-byte identical to the 2026-12-31 denominator (the counting regexes are
+unchanged; see §0). "Ported" = a Blood item with the same role exists (matched / renamed /
+subset), even if some members are missing. "Deferred" = absent.
+
+The 2026-12-31 §5 was a **judgement-call tally** over the §3 mapping tables. This refresh
+replaces it with a **mechanical type-level** measure: an upstream public type is ported when
+an identically-named type is in our public surface (the generated `packages/protos` tree is
+excluded — its names are Temporal's protobuf message names), or when the CLONE-MAP logs a
+rename for it. The two numbers are not directly comparable row-for-row; the refresh is the
+reproducible one.
 
 ### 5.1 By crate
 
 | crate | their public types | ported | deferred | coverage |
 |---|---:|---:|---:|---:|
-| `temporalio-client` | 184 (179 + 5 service traits) | 42 | 142 | **22.8 %** |
-| `temporalio-common` + `-wasm` | 188 | 22 | 166 | **11.7 %** |
-| `temporalio-sdk` | 85 | 23 | 62 | **27.1 %** (lang slice, PR #15: 4 matched / 16 subset / 3 renamed) |
-| **total** | **457** | **87** | **370** | **19.0 %** |
+| `temporalio-client` | 179 | 70 | 109 | **39.1 %** |
+| `temporalio-common` + `-wasm` | 188 | 27 | 161 | **14.4 %** |
+| `temporalio-sdk` | 85 | 17 | 68 | **20.0 %** |
+| **total** | **452** | **114** | **338** | **25.2 %** |
 
-(The converter seam added 2027-01-01: 7 `temporalio-common` types — `DataConverter`,
-`PayloadConverter`, `PayloadCodec`, `FailureConverter`, `SerializationContextData`,
-`DecodablePayloads`, `Memo` — and 1 `temporalio-client` item — `Client.data_converter`.)
+(The 2026-12-31 tally read 87 / 457 = 19.0 % — a *different* method on a slightly larger
+denominator: it counted the 5 macro-generated service traits as upstream types and scored
+the §3 rows by hand. The refresh's denominator is 452 — the plain `pub` type count — and
+its 114 are identifier-verified.)
+
+**Where the client crate's 109 remaining types are** (by their upstream file):
+
+| upstream file | their types | ported | deferred | note |
+|---|---:|---:|---:|---|
+| `interceptors.rs` | 54 | 0 | 54 | the whole `interceptors` module is deferred (logged, CLONE-MAP 67-68) |
+| `options_structs.rs` | 35 | 20 | 15 | the TLS / keep-alive / DNS / proxy / payload-limit option structs are absent |
+| `schedules.rs` | 24 | 22 | 2 | the schedules *surface* landed (M6) |
+| `errors.rs` | 15 | 8 | 7 | the Nexus / activity / update-with-start error enums are absent |
+| `workflow_handle.rs` | 12 | 10 | 2 | |
+| `plugins.rs` | 6 | 0 | 6 | experimental upstream — correctly deferred |
+| `request_extensions.rs` | 5 | 2 | 3 | the rest absorbed into `RpcOptions` (logged) |
+| `activity_execution_info.rs` | 5 | 0 | 5 | the standalone-activity surface is deferred |
+| `envconfig.rs` | 4 | 0 | 4 | deferred — note it is a **default** feature upstream (R9) |
+| `activity.rs` | 3 | 0 | 3 | |
+| everything else | 16 | 7 | 9 | `async_activity_handle.rs` 3, `callback_based.rs` 3, `rpc_options.rs` 3, and one each in `grpc.rs` / `proxy.rs` / `replaceable.rs` / `retry.rs` / `worker.rs` / `workflow_status.rs` / `activity_handle.rs` |
+| **total** | **179** | **70** | **109** | |
+
+**Where the common crates' 161 remaining types are:** in `temporalio-common`,
+`metrics.rs` 31 and `telemetry.rs` 15 and `envconfig.rs` 9 and `core.rs` 9 and
+`payload_visitor.rs` 7 and `fsm_trait.rs` 3 and `log_export.rs` 3 are wholly deferred
+(`payload_limits.rs` is the one module ported in full, 4/4). In `temporalio-common-wasm`,
+`error.rs` 18 deferred (the outgoing error types), `external_storage.rs` 16 (doc-hidden +
+experimental upstream), `data_converters.rs` 12 (the pluggable codec / `Composite` variants
+/ `ErasedSerdePayloadConverter` / `ProstSerializable`), `failure_converter.rs` 10 (the
+decode-hint family), `search_attributes.rs` 7, `workflow_definition.rs` 5 (the 4
+typed-definition traits), `transfer_types.rs` 3, `memo.rs` 2 (`MemoValue` / `MemoValues`).
+
+**Where `temporalio-sdk`'s 68 remaining types are:** `nexus.rs` 15, `testing.rs` 13,
+`interceptors.rs` 11, `worker_tuner.rs` 8, `workflow_replayer.rs` 7, `opentelemetry.rs` 4,
+`plugins.rs` 4, `runtime.rs` 3, `activities.rs` 2, `workflows.rs` 1.
 
 ### 5.2 By item kind (client, the Phase-1 crate)
 
 | kind | theirs | ours | note |
 |---|---:|---:|---|
-| public types | 184 | 41 mapped | 37 `pub struct` + 20 `pub enum` in our client, of which ~19 are additions |
-| public methods | 473 (232 + 241 RPC) | ~55 mapped | our 139 client `pub fn` include ~84 additions (call layer, pool, script, validators) |
-| gRPC RPCs | 241 | **6** | **2.5 %** overall; **4.9 %** of `WorkflowService` (6/123) |
-| error types | 15 | 7 | 2 fully matched, 5 subset |
-| error variants | 68 | 36 | `WorkflowGetResultError` 9/9, `WorkflowQueryError` 5/5, `ClientError` 2/2, `InvalidHeaderError` 3/3 |
-| options structs | 35 | 12 | 7 fully matched, 5 subset |
+| public types | 179 | 70 mapped | our client has 65 `pub struct` + 24 `pub enum` (89 total), of which several are additions with no upstream counterpart |
+| public fns (non-RPC) | 232 | 134 name-equal | our client has 322 `pub fn`; the surplus is the call layer, the channel pool, the script seam and the validators — additions, not ports |
+| gRPC RPCs | 241 | **27** | **11.2 %** overall; **22.0 %** of `WorkflowService` (27/123) |
+| error types | 15 | 8 | the 7 deferred are `ActivityInteractionError`, `ActivityResultError`, `AsyncActivityError`, `ClientNewError`, `NexusRequestIdAlreadyUsed`¹, `StartActivityError`, `WorkflowUpdateWithStartError` |
+| options structs | 35 | 20 | the TLS / keep-alive / DNS / proxy / payload-limit set is absent |
 
 ### 5.3 Phase-1-relevant vs experimental
 
-Splitting their surface by whether a Phase-1 starter/worker user touches it:
+Splitting their surface by whether a Phase-1 starter/worker user touches it. The 2026-12-31
+split is kept (its slice boundaries are a judgement call and still describe the same
+surface); the "ported" column is restated with the refresh's mechanical method where the
+slice's members are name-identifiable.
 
 | slice | their types | ported | coverage |
 |---|---:|---:|---:|
 | **Phase-1-relevant baseline** (connect / start / signal / query / describe / get_result / history / retry / rpc options / errors / `RetryPolicy` / `RawValue` / failure decode) | ~62 | 41 | **66 %** |
-| **Baseline but deferred** (`DataConverter` + codec + failure-converter traits, `Memo`/`MemoValues`, `SearchAttributes`, `Priority`, `VersioningOverride`, `WorkflowExecution`, the 5 `*Definition` traits, `Namespace`, `envconfig` (default feature), TLS/keep-alive/DNS/proxy/payload-limit options, `interceptors` (53), list/count, cancel/terminate, updates, `payload_visitor`, `payload_limits`, `telemetry`) | ~245 | 8 | **~3 %** (the converter seam: `DataConverter` / `PayloadConverter` / `PayloadCodec` / `FailureConverter` / `SerializationContextData` / `DecodablePayloads` / `Memo` — value types, so the *pluggable* codec and `MemoValues` still wait) |
+| **Baseline but deferred** (`DataConverter` + codec + failure-converter traits, `Memo`/`MemoValues`, `SearchAttributes`, `Priority`, `VersioningOverride`, `WorkflowExecution`, the 5 `*Definition` traits, `Namespace`, `envconfig` (default feature), TLS/keep-alive/DNS/proxy/payload-limit options, `interceptors` (53), list/count, cancel/terminate, updates, `payload_visitor`, `payload_limits`, `telemetry`) | ~245 | 27 | **~11 %** (the converter seam landed as value types — `DataConverter` / `PayloadConverter` / `PayloadCodec` / `FailureConverter` / `SerializationContextData` / `DecodablePayloads` / `Memo` — so the *pluggable* codec and `MemoValues` still wait) |
 | **Experimental / feature-gated** (`nexus` 10, `plugins` 6, `NexusRequestIdAlreadyUsed`, `PayloadLimitsOptions`, `external_storage` 16, `sdk::nexus` / `sdk::plugins` / `sdk::opentelemetry`, `workflow` experimental re-exports ~15, `dynamic-tls`, `wasm-workflows`, `testing`, `otel`/`prometheus`) | ~70 | 0 | **0 %** |
-| **Worker-side baseline** (`temporalio-sdk` 85 types + `temporalio-workflow` re-exports, `common::worker`, `activity_definition`, outgoing `error` types) | ~120 | 23 | **~19 %** (lang slice PR #15; the ~45 `temporalio-workflow` re-exports ride with `packages/workflow`) |
-| **Schedules / standalone activities / async activities** (`schedules` 24, `activity*` 9, `async_activity_handle` 3) | 36 | 0 | **0 %** |
+| **Worker-side baseline** (`temporalio-sdk` 85 types + `temporalio-workflow` re-exports, `common::worker`, `activity_definition`, outgoing `error` types) | ~120 | 17 | **~14 %** (the lang slice; the `temporalio-core` engine — which upstream is a *separate* crate — is ported in full but is not in this crate's denominator) |
+| **Schedules / standalone activities / async activities** (`schedules` 24, `activity*` 9, `async_activity_handle` 3) | 36 | 0 | **0 %** for the standalone-activity and async-activity sets; the schedules *surface* landed (7 of `schedules.rs`'s 24 types), the schedules *client* was ported in M6 |
 
-**Headline:** **19.0 %** of their total public type surface; **22.8 %** of `temporalio-client`;
-**66 %** of the narrow Phase-1 starter slice; **2.5 %** of their RPC surface; **27.1 %** of
-`temporalio-sdk` (the lang slice, PR #15 — the crate a reviewer opens first, now has a real
-hello-world surface). Zero of the `experimental` surface is ported (correct — it is gated
-upstream and deferred here).
+**Headline (refreshed 2027-01-01):** **25.2 %** of their total public type surface;
+**39.1 %** of `temporalio-client`; **14.4 %** of `temporalio-common` + `-wasm`;
+**20.0 %** of `temporalio-sdk`; **66 %** of the narrow Phase-1 starter slice;
+**11.2 %** of their RPC surface (27/241). Zero of the `experimental` surface is ported
+(correct — it is gated upstream and deferred here).
 
 ---
 
@@ -520,3 +631,216 @@ is what a Temporal reviewer will look for first.
 `Client.data_converter()` resolves it, and `WorkflowExecutionDescription.memo_view()` returns
 their `Memo`-shaped view. `MemoValues` (the write side) and `SearchAttributes` remain deferred —
 they need typed value wrappers, a separate slice.
+
+---
+
+## 7. Test-count ledger — 2027-01-01 (M7-prep)
+
+Added by the M7-prep pass. Two things: **how many tests we have** (the honest count, with
+the lane that owns each group), and **what the parity tables add up to** (the roll-up the
+CLONE-MAP's per-lane tables imply when aggregated and de-duplicated).
+
+### 7.1 Our test count
+
+`blood test` (offline) and `TEMPORAL_LIVE=1 blood test` (against `temporal server start-dev`,
+server 1.33.0) at `a37658e`:
+
+| lane | offline | live | total | notes |
+|---|---:|---:|---:|---|
+| `temporalio.core` | 445 | 14 | **459** | the worker engine: pollers, task machines, replay, tuners, local activities |
+| `temporalio.client` | 243 | 21 | **264** | the gRPC client, workflow handles, updates, schedules |
+| `temporalio.common` | 57 | 0 | **57** | payloads, retry policy, failure decode, the data converter |
+| `temporalio.sdk` | 6 | 3 | **9** | the user-facing lang slice |
+| `temporalio.protos` | 7 | 0 | **7** | the generated codec round-trips |
+| `temporalio.workflow` | 1 | 0 | **1** | the placeholder stub |
+| `temporalio.streams` | 1 | 0 | **1** | the placeholder stub |
+| `examples` | 1 | 0 | **1** | the hello-world starter's own test |
+| **total** | **761** | **38** | **799** | |
+
+**761 offline green** (0 failed) and **795 live green** (761 offline + 34 live legs that ran,
+0 failed).
+
+The 38 live legs are **21 `temporalio.client.live`** (11 `live` + 10 `live integ`) **+
+14 `temporalio.core.live` + 3 `temporalio.sdk.live`**. Of the 38, **four self-skip** without
+`TEMPORAL_RUST_WORKER=1` (they need the Rust `hello-world-worker` polling alongside) and
+**one** — the `TODO(envelope)` leg — self-skips because of the upstream 4 MiB h2 send cap
+(see §8).
+
+So `blood test` picks **800** tests: **761 pass offline**, **39 self-skip** without
+`TEMPORAL_LIVE`; with `TEMPORAL_LIVE=1` against a dev server, **795 pass** and **5 skip**
+(4 Rust-worker + 1 envelope). The 5 skipped are environment-gated, not failing.
+
+> **Live-suite flakiness note (2027-01-01).** `temporalio.core.live: external signal to a
+> child` failed once in a full-suite run at `a37658e` and passed 3/3 in isolation and on two
+> subsequent full-suite runs. The failure is at
+> `packages/core/live_feature_matrix_tests.blood:524` (`assert false` — the parent's WFT
+> carried a job that is not `SignalWorkflow(go)`), which is the re-send ordering the
+> CLONE-MAP's "three dev-server orderings" § documents (ordering 2: the parent's next
+> workflow task can be scheduled by the *child's* completion instead of the parent's own, so
+> the parent's history lacks the external command's events and the command is re-sent). The
+> leg's own `SignalWorkflow(go)` had already been delivered and asserted, so the re-sent
+> activation arrives with the *external* command still queued. Not a code change in this
+> pass — flagged here and left to the M7 lane.
+
+### 7.2 The parity roll-up
+
+The CLONE-MAP carries a per-lane parity table per lane (13 lanes). Aggregating them:
+
+| | rows |
+|---|---:|
+| raw parity rows across all lanes | **248** |
+| distinct parity items after leg-splitting | **208** |
+| rows removed as duplicates | **40** |
+
+The 40 removed rows are **not** all errors. Two distinct causes, both real:
+
+1. **One upstream test split into legs across two lanes.** Lane 5 (63 rows) and Lane 5b
+   (25 rows) both carry rows for the same upstream test names, but with different *leg*
+   qualifiers — e.g. `workflow_result_details_support_typed_decoding` in Lane 5 (the base
+   leg, **matched**) and `workflow_result_details_support_typed_decoding`, codec leg in
+   Lane 5b (**different**). Those are two parity items, not one counted twice. The
+   roll-up keys each row by *(upstream name, leg discriminator)* so they stay distinct.
+2. **Genuine same-item repeats.** `verify_all_workflow_service_methods_implemented` appears
+   in Lane 5 **and** Lane 5b, both **different** — the same upstream test, ported once and
+   described twice. `count_aggregation_group_gets_typed_value` likewise. These are counted
+   **once**.
+
+### 7.3 Roll-up by lane (de-duplicated)
+
+| lane | parity items | matched | different | deferred (in-table) | deferred (ledger) |
+|---|---:|---:|---:|---:|---:|
+| M6 L0-b — run cache + eviction | 21 | 21 | 0 | 0 | 8 |
+| M6 L2 — the worker-lifecycle core_tests | 16 | 15 | 1 | 0 | 5 |
+| M6 L0-c — sticky queues | 6 | 3 | 1 | 2 | 0 |
+| M6 Lane 1 — GAP-3/4/5 production fixes | 5 | 5 | 0 | 0 | 0 |
+| M6 L0-i — the replay worker machinery | 8 | 8 | 0 | 0 | 10 |
+| M6 Lane 4 — activity heartbeat core_tests | 11 | 10 | 1 | 0 | 13 |
+| M6 Lane 5 — the client crate's unit tests | 42 | 30 | 12 | 0 | 24 |
+| M6 Lane 5b — more of the client crate's unit tests | 18 | 5 | 13 | 0 | 20 |
+| M6 Lane 3b — the update-protocol core_tests | 10 | 9 | 1 | 0 | 0 |
+| M6 L0-j — event groups | 10 | 7 | 2 | 1 | 0 |
+| M6 L0-d — worker tuner / slot suppliers | 9 | 4 | 2 | 3 | 0 |
+| M6 Lane 5c — the client-side integ legs, live | 9 | 4 | 5 | 0 | 0 |
+| Schedules client surface | 43 | 34 | 7 | 2 | 0 |
+| **total** | **208** | **155** | **45** | **8** | **80** |
+
+**Roll-up totals: 155 matched · 45 different · 8 deferred-in-table · 80 deferred-ledger.**
+
+The **45 "different"** rows are ported upstream tests whose *behaviour* diverges — a
+different assertion strategy, a different error shape, a lazy-vs-eager fetch. Each carries
+a reason in its CLONE-MAP row. They are not gaps; they are divergences that need a reviewer.
+
+The **88 deferred** items (8 in-table + 80 in the ledgers) are upstream tests the port has
+not ported yet. The ledgers name the blocker for each.
+
+### 7.4 The flip-ledger
+
+An upstream item that was `different` (or deferred) in an earlier lane and `matched` in a
+later one is a **flip**: a gap sprint closed it. Each flipped item is counted **once**, in
+its latest state.
+
+The CLONE-MAP is append-only — a lane's parity table is written once and never edited — so
+a flip is visible only as *"this name was in lane A's deferred ledger and is a matched row
+in lane B"*. Scanning the deferred ledgers against the later lanes' parity tables finds
+**4 flips**:
+
+| upstream item | deferred in | matched in |
+|---|---|---|
+| `sends_appropriate_sticky_task_queue_responses` | M6 L0-b — run cache + eviction | M6 L0-c — sticky queues |
+| `local_activity_queued_before_eviction_runs_only_for_rebuilt_run` | M6 L0-b — run cache + eviction | M6 L0-i — the replay worker machinery |
+| `rejected_update_with_deferred_la_result` | M6 L0-i — the replay worker machinery | M6 Lane 3b — the update-protocol core_tests |
+| `max_worker_acts_per_second_respected` | M6 Lane 4 — activity heartbeat core_tests | Poll rate limiter — `PollRateLimiter` |
+
+All four are already counted once, in the lane that matched them — **no double-count
+adjustment is needed**. The 40 rows removed in §7.2 are the leg-splitting and the
+same-item repeats described there, not flips.
+
+Two items deserve a note because they are *not* flips and could be mistaken for them:
+
+* `workflow_result_details_support_typed_decoding` — Lane 5 says **matched**, Lane 5b says
+  **different**. These are two *legs* of one upstream test (the base leg and the codec leg);
+  the codec leg genuinely diverges (the identity codec leaves the payloads unchanged). Both
+  are counted, once each.
+* `verify_all_workflow_service_methods_implemented` — **different** in both Lane 5 and
+  Lane 5b. It is the same upstream test described twice, and it stays **different**: the
+  port implements 27 of the 123 `WorkflowService` RPCs, so upstream's "every RPC is
+  implemented" assertion is inverted in the port (the ported names must be a *subset* of the
+  proto's). One item, one count.
+
+### 7.5 Do the parity rows exist in the tree?
+
+Every parity row's "ours" column names the Blood test that implements it. Checking those
+names against `git ls-files` (the tracked `.blood` files, `test "name" { ... }` blocks and
+`fn` helpers):
+
+| | rows |
+|---|---:|
+| parity rows checked | **246** |
+| resolved to a test in the tree | **245** |
+| deferred rows (the "ours" cell is `—`) | 10 |
+| **resolved to no test in the tree** | **1** |
+
+The one unmatched row is **CLONE-MAP:2358** — Lane 1's summary row *"the 20 `SkipOutstanding`
+legs (activity/timer-cancel + timeout + repro families across
+`core_tests_workflow_tasks.blood` / `core_tests_workflow_cancels.blood`)"*, whose "ours"
+cell is "same names". It is a **grouping row**, not a single test; all 20 legs are in the
+tree (the `wt_*_cancellation_*`, `wt_*_timeout` and `wt_*_repro` families across the two
+files). **No parity row claims a test that never landed.**
+
+### 7.6 Inconsistencies flagged (not fixed — this pass is docs-only)
+
+1. **CLONE-MAP:2358** — the Lane 1 summary row claims "same names" for 20 legs but names
+   none of them. Verifiable by hand; not by name. **Fix:** list the 20 names.
+2. **CLONE-MAP:2287, 2288** (M6 L0-c) — two deferred rows whose "ours" cell is `—`. The
+   row at 2289 (`wft_poller.rs` timeout / shutdown / poll-error legs) has a *status* cell
+   that is a prose note, not a `matched` / `different` / `deferred` verdict, so it is
+   counted as **unlabeled** in the roll-up. **Fix:** give it a verdict.
+3. **CLONE-MAP:3221** (M6 L0-j) — `local_activity_marker_records_activation_index` is
+   marked **different (not one of their names)**: a port-only test, correctly labelled.
+   No fix needed; noted so the roll-up's "different" bucket is read correctly (it mixes
+   "ported but diverges" with "ours-only").
+4. **CLONE-MAP:3339 and :3340** (M6 Lane 5c) — the same upstream test
+   (`client_tests.rs::non_retryable_errors`) appears twice, the second labelled "(the
+   control)". Two distinct legs, so both count — but the two rows share an upstream name
+   and differ only by the trailing qualifier, which is why the roll-up keys on
+   *(name, leg)*.
+5. **§3.1 of this document** still says the client port implements *"12 hand-written
+   `Client.*` wrappers"* and *"12 / 241 RPCs (5.0 %)"*. The refresh's count is **27 / 241
+   (11.2 %)**. **The §3 narrative was not re-verified item by item** — the refresh fixes the
+   numbers in §0 and §5; §1-§4 and §6 remain the 2026-12-31 reading and may carry other
+   stale claims of the same kind.
+6. **§4 R2** says `WorkflowExecutionDescription` is *"4/17 of theirs, with no log entry"*.
+   The refresh's census shows our `WorkflowExecutionDescription` is present (it is among the
+   70 ported client types), but the 13-accessor question is a *shape* question the
+   type-level metric cannot answer. **Unverified by this pass.**
+
+---
+
+## 8. Known limitations — 2027-01-01
+
+Each line is one limitation and the CLONE-MAP section that records it. Nothing here is
+marketing; every item is a real gap with a real reason.
+
+* **>4 MiB send envelope.** A payload above ~4 MiB cannot be sent: grpc 0.0.28 hardcodes
+  `http.H2Config.streaming().max_send_body = 4_259_840`. This is an **upstream Blood gap**,
+  not a port bug — the banked finding is in CLONE-MAP §"ENVELOPE BLOCKER (open)", and the
+  leg that would prove it is pinned as `TODO(envelope)` in
+  `packages/client/envelope_tests.blood`.
+* **No Nexus.** The Nexus machinery is not ported: no `temporalio.common.nexus`, no
+  `sdk::nexus`, no Nexus machine in the core, and the eight Nexus legs of upstream's
+  `workers.rs` are deferred. CLONE-MAP: the `nexus` deferral entry and the L0-f / Lane 6
+  references.
+* **The resource-based tuner is deferred.** `tuner_holder_options_nexus_resource_based` is
+  deferred and `resource_based_supplier_is_not_implemented` is the port's own negative test —
+  Blood has no `sysinfo`, so there is no CPU/memory reading to drive the supplier. CLONE-MAP
+  §M6 L0-d ("Resource-based verdict").
+* **Sequential language polls.** The port polls the workflow task queue sequentially rather
+  than concurrently — `fn` is not `Portable`, so the racing poll drops the loser's
+  `Channel.recv`. This is measured, not assumed: `both_normal_and_sticky_pollers_poll_concurrently`
+  is deferred on exactly this, and the port's poller is one task per queue. CLONE-MAP §M6 L0-c.
+* **`envconfig` is deferred.** Upstream ships it as a **default** feature
+  (`default = ["envconfig"]`), so this is a default-feature gap rather than an
+  experimental one — the deferral should be read that way. CLONE-MAP: the `envconfig`
+  entry (CLONE-MAP 69-70) and this document's §4 R9.
+
+---
