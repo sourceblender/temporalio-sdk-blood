@@ -6614,3 +6614,69 @@ server is up. Offline they skip on `TEMPORAL_LIVE`.
 - 2027-01-01 — **`skip_client_worker_set_check` still does not admit a second worker.** The flag is accepted; the single-worker registry rejects overlap anyway. The integ leg starts one worker, so the server-visible claim (a heartbeat with no environment) holds.
 - 2027-01-01 — **Describe vs list is field-wise**, not prost `Eq`. We do not hold both decoded heartbeats as owned values at once. Compared: instance key, task queue, identity, environment, status.
 - 2027-01-01 — **`ListWorkers` and `DescribeWorker` are RPCs 29 and 30 of 123.** `git grep` only sees tracked files, so `status.sh` reports 30 once these wrappers are committed.
+
+## The integ-sweep tail — the `legacy_query_must_not_execute_local_activity` gap (2027-01-03, branch `feat/integ-tail`)
+
+The live-integration sweep (PR #91) left six groups of `integ_tests/` legs named as needing
+surfaces. This lane re-verified each prerequisite IN THE TREE and ported the legs whose
+machinery genuinely exists.
+
+**The first leg is the fresh gap the counterpart-harvest lane (PR #97) found**: upstream's
+`crates/sdk-core/tests/integ_tests/workflow_tests/local_activities.rs::legacy_query_must_not_execute_local_activity`
+@3026 (4 rstest cases: `task_started` × `cached` × `unchunked` — upstream's `#[values(false,
+true)] unchunked` doubles the four `#[case]` rows to EIGHT). It was ported NOWHERE and appeared
+in NO deferred list. It is now ported BY NAME.
+
+`packages/core/legacy_query_la_tests.blood` (NEW, one test) drives the mock poll harness with
+upstream's own history (WES, a full workflow task, a remote activity scheduled/started/completed,
+a scheduled-and-started workflow task) and upstream's own scripted sequence (the legacy-query task
+FIRST, then the workflow task). The port's `MockPollCfg.from_resp_batches` scripts both.
+
+### Parity — the ported leg
+
+| their leg | ours | status |
+|---|---|---|
+| `integ_tests/workflow_tests/local_activities.rs::legacy_query_must_not_execute_local_activity` | `packages/core/legacy_query_la_tests.blood::legacy_query_must_not_execute_local_activity` | matched |
+
+The three claims, one for one:
+
+| # | upstream's claim | the port's assertion |
+|---|---|---|
+| 1 | the activation's timestamp is the **HISTORY's** time, not the wall clock (the asserts @3106 / @3132 / @3160) | the first activation's timestamp is the first workflow task's started event's time (`1_700_000_000 + 3`, upstream's `100 + 3`); the activity-resolution activation's timestamp is the history's LAST event's time — upstream's `next_task_time` — and its `history_length` is the history's length |
+| 2 | the timestamp **PERSISTS UNCHANGED** across the legacy-query activation (the assert @3132) | the query activation's timestamp equals the previous activation's timestamp — unchanged |
+| 3 | the legacy query **MUST NOT EXECUTE THE LOCAL ACTIVITY** ("Dispatch must lose to query handling without relying on a timing window") | the local activity was QUEUED (the completion carried `ScheduleLocalActivity`) but never DISPATCHED — `Workflows.la_num_outstanding() == 0` |
+
+### Divergences
+
+- 2027-01-03 — **the port scans for the two activations instead of assuming their indices.**
+  Upstream's two cases put the query activation and the activity-resolution activation in
+  OPPOSITE orders (`!task_started` → the query first; `task_started` → the resolution first),
+  and upstream's assertions are index-specific. The port scans for both, in the order the
+  harness produces them, and asserts each one's timestamp where it appears — the same
+  observable, the repo's "WAIT FOR THE OBSERVABLE" convention.
+- 2027-01-03 — **the query's timestamp is unchanged relative to the PREVIOUS activation, not
+  relative to `first_task_time` in every case.** Upstream asserts the unchangedness only in the
+  `!task_started` case (in the `task_started` case upstream's resolution activation runs first
+  and advances the clock). The port asserts the SAME invariant in both cases — the query
+  activation's timestamp equals the activation before it — and upstream's `!task_started`
+  assertion is reproduced verbatim (the query activation's timestamp IS `first_task_time`).
+- 2027-01-03 — **the local-activity claim is asserted WITHOUT the race.** Upstream races the
+  activity poll against the query handling and panics if the activity arrives; the port asserts
+  the same end state — the LA manager holds no outstanding activity — which is what the race
+  establishes. The port's activity poller is `Manual` with a single `.Dead {}` step, so an
+  activity task would also be observable as the step being consumed.
+- 2027-01-03 — **the clock's base is the port's builder's, not upstream's.** Upstream stamps
+  every event's time to `100 + event_id`; the port's builder stamps `1_700_000_000 + event_id`.
+  The RELATION the leg asserts (the activation's timestamp IS the history's event time) is
+  unchanged — the same adaptation the `unchunked_history_skips_jobless_tasks` leg documents.
+- 2027-01-03 — **the port reads the history's last event's time off the builder's public
+  `events` field** rather than adding a `last_event` helper to the production builder (the
+  production `packages/core` files are another lane's).
+- 2027-01-03 — **the poll-count check is off** (`cfg.enforce_correct_number_of_polls = false`,
+  the setting the `gap_*_tests.blood` legs use). The leg's OWN assertions are the claims; the
+  harness's "every canned response was taken" tally cannot be satisfied when the run's workflow
+  task is deliberately left undelivered in the `!cached` half (upstream's leg ends on the
+  eviction too). The legacy-query tally (`num_expected_legacy_query_resps = 1`) stays ON.
+- 2027-01-03 — **the eviction is requested explicitly** with `Worker.request_workflow_eviction`
+  (the port's seam for upstream's `core.request_workflow_eviction(&run_id)`, the same call the
+  `run_cache_tests.blood` legs use) rather than arriving on its own.
