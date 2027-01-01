@@ -1,0 +1,423 @@
+namespace temporalio.sdk
+
+// The lang-level `WorkflowReplayer` legs, ported by name from temporalio/sdk-rust @ 5aee6c9:
+// `crates/sdk-core/tests/integ_tests/workflow_replayer_tests.rs` (the eight
+// `workflow_replayer_*` tests).
+//
+// Their tests run a real worker (the `SayHelloWorkflow` against a dev server) and replay the
+// recorded history. These legs are OFFLINE: each history is constructed with
+// `TestHistoryBuilder` (the `canned_single_activity` shape) and the replayer drives it through
+// `init_replay_worker` + `handle_workflow` — the first SDK-side exercise of that path. The
+// workflow function below is the port of their `SayHelloWorkflow::run`; the input flags select
+// the same five behaviors (complete / hang / fail / fail-task / nondeterminism).
+//
+// Divergences (docs/CLONE-MAP.md, 2027-01-01):
+//
+// * **Histories are constructed, not recorded.** There is no dev server here, so the completed /
+//   incomplete / failed / task-failure histories are built with `TestHistoryBuilder` (the
+//   `canned_single_activity` skeleton + the matching ending). The activity's result is the
+//   `"Hello, Temporal!"` JSON payload their live run records.
+// * **The `waiting` query of the incomplete leg is a history-shape stand-in** — the SDK slice has
+//   no query answering; the constructed open history (a scheduled+started second WFT) already
+//   represents the waiting state.
+// * **The reset runs of `returns_every_outcome_in_order` are constructed, not reset via RPC** —
+//   the client slice has no `reset_workflow_execution`. Every nondeterministic history is the
+//   base nondeterministic history, so they share the `WorkflowExecutionStarted` original run id
+//   (their `original_run_id` assertion) and the outcome order is unchanged.
+// * **`replay_calls` bumps at interceptor registration**, not per replay call — the replayer
+//   never runs a `Worker`, and every oracle test that installs the interceptor replays once, so
+//   the two counters the plugin leg reads (`run_calls == 0`, `replay_calls == 1`) are the same.
+// * **The `WorkflowHistory::from_json` round-trip leg** of `replays_completed_workflow` is
+//   deferred (no `Json` derive on `WorkflowHistory`); the replay legs it feeds are ported.
+
+// ---------------------------------------------------------------------------------------------
+// The SayHello workflow (their `SayHelloWorkflow` + `SayHelloActivities::say_hello`)
+// ---------------------------------------------------------------------------------------------
+
+/// The workflow input (their `SayHelloInput`): the name plus the four behavior flags.
+@derive(std.Json)
+pub struct SayHelloInput {
+    pub name: str,
+    pub should_hang: bool = false,
+    pub should_error: bool = false,
+    pub should_fail_task: bool = false,
+    pub should_cause_nondeterminism: bool = false,
+}
+
+pub fn say_hello_plain_input() -> SayHelloInput {
+    SayHelloInput { name: "Temporal" }
+}
+
+pub fn say_hello_hang_input() -> SayHelloInput {
+    SayHelloInput { name: "Temporal", should_hang: true }
+}
+
+pub fn say_hello_error_input() -> SayHelloInput {
+    SayHelloInput { name: "Temporal", should_error: true }
+}
+
+pub fn say_hello_fail_task_input() -> SayHelloInput {
+    SayHelloInput { name: "Temporal", should_fail_task: true }
+}
+
+pub fn say_hello_nondet_input() -> SayHelloInput {
+    SayHelloInput { name: "Temporal", should_cause_nondeterminism: true }
+}
+
+/// The activity their workflow runs. The replayer is workflow-only, so the activity function is
+/// never dispatched — its type name only has to match the recorded `ActivityTaskScheduled`
+/// (the `activity_machine`'s id/type determinism check), which is `DEFAULT_ACTIVITY_TYPE`.
+pub fn say_hello_ref() -> ActivityRef<str, str> {
+    activity_ref<str, str>(temporalio.core.DEFAULT_ACTIVITY_TYPE.clone())
+}
+
+/// Their `SayHelloWorkflow::run`: schedule `say_hello`, then hang / fail / fail-the-task /
+/// start-a-timer-on-replay / complete with the greeting.
+fn say_hello_run(
+    mut ctx: WorkflowContext,
+    input: SayHelloInput,
+) -> std.Result<str, WorkflowYield> {
+    let should_hang: bool = input.should_hang
+    let should_error: bool = input.should_error
+    let should_fail_task: bool = input.should_fail_task
+    let should_cause_nondeterminism: bool = input.should_cause_nondeterminism
+    let name: str = input.name
+    let options = ActivityOptions.start_to_close_timeout(std.time.seconds(5))
+    let greeting = WorkflowContext.execute_activity(mut ctx, say_hello_ref(), name, move options)?
+    if should_hang {
+        // Their `ctx.wait_condition(|_| false)` — no commands, the run is retained.
+        return .Err(.Pending)
+    }
+    if should_error {
+        return .Err(.Failed { message: "Intentional workflow failure" })
+    }
+    if should_fail_task {
+        // Their `panic!("Intentional workflow task failure")` — the runner fails the TASK.
+        return .Err(.FailedTask { message: "Intentional workflow task failure" })
+    }
+    if should_cause_nondeterminism && ctx.is_replaying {
+        // Their `ctx.timer(Duration::from_secs(1)).await` — the timer machine NDEs against a
+        // history that recorded no timer (the live run had `is_replaying == false`).
+        let seq: u32 = ctx.next_seq
+        ctx.commands.push(coresdk.workflow_commands.WorkflowCommand {
+            variant: .Some(.StartTimer(coresdk.workflow_commands.StartTimer {
+                seq: seq,
+                start_to_fire_timeout: .Some(google.protobuf.Duration { seconds: 1, nanos: 0 }),
+            })),
+        })
+        return .Err(.Pending)
+    }
+    .Ok(greeting)
+}
+
+pub fn say_hello_erased(
+    move ctx: WorkflowContext,
+    move args: std.Vec<temporal.api.common.v1.Payload>,
+) -> WorkflowFinish {
+    let value = json_workflow_call(say_hello_run, mut ctx, args)
+    WorkflowFinish { commands: std.mem.take(mut ctx.commands), value: value }
+}
+
+pub fn say_hello_workflow() -> RegisteredWorkflow {
+    RegisteredWorkflow { workflow_type: "SayHelloWorkflow", run: say_hello_erased }
+}
+
+/// A replayer with `SayHelloWorkflow` registered (their `replayer()`), optionally failing the
+/// workflow on nondeterminism (their `workflow_failure_errors = {Nondeterminism}`).
+fn say_hello_replayer_with(fail_nd: bool) -> std.Result<WorkflowReplayer, WorkflowReplayError> {
+    let opts = WorkflowReplayerOptions.new()
+    opts.fail_workflow_on_nondeterminism = fail_nd
+    let registered: std.Result<WorkflowReplayerOptions, WorkflowRegistrationError> = try {
+        WorkflowReplayerOptions.register_workflow(opts, say_hello_workflow())?
+    }
+    match registered {
+        .Ok(options) => WorkflowReplayer.new(options),
+        .Err(e) => {
+            let _ = e
+            .Err(.Worker(.Internal { message: "the say_hello registration failed" }))
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// History construction (the `canned_single_activity` skeleton + each ending)
+// ---------------------------------------------------------------------------------------------
+
+/// The `WorkflowExecutionStarted` with the SayHello type + the encoded input. The
+/// `original_execution_run_id` is derived from the workflow id so two histories with different
+/// ids are separate runs to the engine (their two live runs have distinct run ids); histories
+/// sharing a wf_id share the id (their reset runs keep the original run id).
+fn say_hello_base(move input: SayHelloInput, wf_id: str) -> temporalio.core.TestHistoryBuilder {
+    let t = temporalio.core.TestHistoryBuilder {}
+    let attrs = temporalio.core.default_wes_attribs()
+    attrs.original_execution_run_id = "run-${wf_id}"
+    let _ = temporalio.core.TestHistoryBuilder.push_event(
+        mut t,
+        .WorkflowExecutionStarted,
+        .WorkflowExecutionStartedEventAttributes(attrs),
+    )
+    temporalio.core.TestHistoryBuilder.set_wf_type(mut t, "SayHelloWorkflow")
+    let payloads = temporal.api.common.v1.Payloads {
+        payloads: [temporalio.common.to_json_payload(input)],
+    }
+    temporalio.core.TestHistoryBuilder.set_wf_input(mut t, payloads)
+    t
+}
+
+/// The `say_hello` activity: scheduled (id `"1"`, the type `add_activity_task_scheduled`
+/// records), started, completed with the `"Hello, Temporal!"` result payload.
+fn say_hello_add_activity(mut t: temporalio.core.TestHistoryBuilder) -> () {
+    let scheduled: i64 = temporalio.core.TestHistoryBuilder.add_activity_task_scheduled(mut t, "1")
+    let started: i64 = temporalio.core.TestHistoryBuilder.add_activity_task_started(mut t, scheduled)
+    let attrs = temporal.api.history.v1.ActivityTaskCompletedEventAttributes {
+        scheduled_event_id: scheduled,
+        started_event_id: started,
+        result: .Some(temporal.api.common.v1.Payloads {
+            payloads: [temporalio.common.to_json_payload("Hello, Temporal!")],
+        }),
+    }
+    let _ = temporalio.core.TestHistoryBuilder.push_event(
+        mut t,
+        .ActivityTaskCompleted,
+        .ActivityTaskCompletedEventAttributes(attrs),
+    )
+}
+
+fn say_hello_to_history(
+    move t: temporalio.core.TestHistoryBuilder,
+    move wf_id: str,
+) -> temporalio.client.WorkflowHistory {
+    let events = temporalio.core.TestHistoryBuilder.into_events(t)
+    temporalio.client.WorkflowHistory { events: events, workflow_id: .Some(wf_id) }
+}
+
+/// The completed run: a full first WFT (schedules the activity), the activity, a full second WFT
+/// (resolves it + completes), `WorkflowExecutionCompleted`.
+fn say_hello_completed_history(move input: SayHelloInput, move wf_id: str) -> temporalio.client.WorkflowHistory {
+    let t = say_hello_base(move input, wf_id)
+    temporalio.core.TestHistoryBuilder.add_full_wf_task(mut t)
+    say_hello_add_activity(mut t)
+    temporalio.core.TestHistoryBuilder.add_full_wf_task(mut t)
+    let _ = temporalio.core.TestHistoryBuilder.add_workflow_execution_completed(mut t)
+    say_hello_to_history(move t, move wf_id)
+}
+
+/// The hung run: the open history — the second WFT is scheduled and started (the workflow
+/// resolved the activity and is waiting), never completed.
+fn say_hello_incomplete_history(move input: SayHelloInput, move wf_id: str) -> temporalio.client.WorkflowHistory {
+    let t = say_hello_base(move input, wf_id)
+    temporalio.core.TestHistoryBuilder.add_full_wf_task(mut t)
+    say_hello_add_activity(mut t)
+    temporalio.core.TestHistoryBuilder.add_workflow_task_scheduled_and_started(mut t)
+    say_hello_to_history(move t, move wf_id)
+}
+
+/// The failed run: the second WFT fails the workflow, `WorkflowExecutionFailed`.
+fn say_hello_failed_history(move input: SayHelloInput, move wf_id: str) -> temporalio.client.WorkflowHistory {
+    let t = say_hello_base(move input, wf_id)
+    temporalio.core.TestHistoryBuilder.add_full_wf_task(mut t)
+    say_hello_add_activity(mut t)
+    temporalio.core.TestHistoryBuilder.add_full_wf_task(mut t)
+    let _ = temporalio.core.TestHistoryBuilder.add_workflow_execution_failed(mut t)
+    say_hello_to_history(move t, move wf_id)
+}
+
+/// The task-failure run: the second WFT's workflow task fails (the panic), then the server's
+/// retry is scheduled and started (their `canned_workflow_fails_with_failure_after_timer` shape).
+fn say_hello_task_failure_history(move input: SayHelloInput, move wf_id: str) -> temporalio.client.WorkflowHistory {
+    let t = say_hello_base(move input, wf_id)
+    temporalio.core.TestHistoryBuilder.add_full_wf_task(mut t)
+    say_hello_add_activity(mut t)
+    temporalio.core.TestHistoryBuilder.add_workflow_task_scheduled_and_started(mut t)
+    let _ = temporalio.core.TestHistoryBuilder.add_workflow_task_failed_with_failure(
+        mut t,
+        .WorkflowWorkerUnhandledFailure,
+        temporal.api.failure.v1.Failure { message: "Intentional workflow task failure" },
+    )
+    temporalio.core.TestHistoryBuilder.add_workflow_task_scheduled_and_started(mut t)
+    say_hello_to_history(move t, move wf_id)
+}
+
+// ---------------------------------------------------------------------------------------------
+// The eight legs
+// ---------------------------------------------------------------------------------------------
+
+test "workflow_replayer_replays_completed_workflow" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let replayer = say_hello_replayer_with(false)?
+        let history = say_hello_completed_history(say_hello_plain_input(), "say-hello-wf")
+        let _ = WorkflowReplayer.replay_workflow(replayer, move history)?
+        let first = say_hello_completed_history(say_hello_plain_input(), "say-hello-wf")
+        let second = say_hello_completed_history(say_hello_plain_input(), "say-hello-wf")
+        let results = WorkflowReplayer.replay_workflows(replayer, [first, second])?
+        assert results.len() == 2u64
+        assert results[0].replay_failure is .None
+        assert results[1].replay_failure is .None
+        if results[0].history.workflow_id is .Some(wid) {
+            assert wid == "say-hello-wf"
+        } else {
+            assert false
+        }
+        assert results[0].history.events.len() > 0u64
+    }
+}
+
+test "workflow_replayer_replays_incomplete_workflow" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let replayer = say_hello_replayer_with(false)?
+        let history = say_hello_incomplete_history(say_hello_hang_input(), "say-hello-wf")
+        let _ = WorkflowReplayer.replay_workflow(replayer, move history)?
+    }
+}
+
+test "workflow_replayer_replays_failed_workflow" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let replayer = say_hello_replayer_with(false)?
+        let history = say_hello_failed_history(say_hello_error_input(), "say-hello-wf")
+        let _ = WorkflowReplayer.replay_workflow(replayer, move history)?
+    }
+}
+
+test "workflow_replayer_reports_nondeterminism" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let replayer = say_hello_replayer_with(false)?
+        let history = say_hello_completed_history(say_hello_nondet_input(), "say-hello-nd")
+        let outcome = WorkflowReplayer.replay_workflow(replayer, move history)
+        assert outcome is .Err(.Replay(.Nondeterminism { .. }))
+        let _ = outcome
+        let again = say_hello_completed_history(say_hello_nondet_input(), "say-hello-nd")
+        let results = WorkflowReplayer.replay_workflows(replayer, [again])?
+        assert results[0].replay_failure is .Some(.Nondeterminism { .. })
+    }
+}
+
+test "workflow_replayer_replays_history_with_workflow_task_failure" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let replayer = say_hello_replayer_with(false)?
+        let history = say_hello_task_failure_history(say_hello_fail_task_input(), "say-hello-wf")
+        let _ = WorkflowReplayer.replay_workflow(replayer, move history)?
+    }
+}
+
+test "workflow_replayer_returns_ordered_results_for_multiple_histories" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let replayer = say_hello_replayer_with(false)?
+        let successful = say_hello_completed_history(say_hello_plain_input(), "say-hello-success")
+        let nondeterministic = say_hello_completed_history(say_hello_nondet_input(), "say-hello-nondet")
+        let results = WorkflowReplayer.replay_workflows(replayer, [successful, nondeterministic])?
+        assert results.len() == 2u64
+        assert results[0].replay_failure is .None
+        assert results[1].replay_failure is .Some(.Nondeterminism { .. })
+    }
+}
+
+/// One `returns_every_outcome_in_order` case (their rstest): the expected outcome per history +
+/// whether nondeterminism fails the workflow.
+@derive(Copy)
+enum RdOutcome {
+    Success,
+    Nondeterminism,
+}
+
+fn rd_every_outcome_case(
+    move outcomes: std.Vec<RdOutcome>,
+    fail_nd: bool,
+) -> std.Result<(), WorkflowReplayError>
+    needs { std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    let replayer = say_hello_replayer_with(fail_nd)?
+    let histories: std.Vec<temporalio.client.WorkflowHistory> = []
+    let oi: u64 = 0
+    while oi < outcomes.len() {
+        if outcomes[oi] is .Success {
+            histories.push(say_hello_completed_history(say_hello_plain_input(), "say-hello-success"))
+        } else {
+            histories.push(say_hello_completed_history(say_hello_nondet_input(), "say-hello-nondet"))
+        }
+        oi += 1u64
+    }
+    let results = WorkflowReplayer.replay_workflows(replayer, move histories)?
+    assert results.len() == outcomes.len()
+    let ri: u64 = 0
+    while ri < outcomes.len() {
+        let expected = outcomes[ri]
+        let failure = results[ri].replay_failure
+        if expected is .Success {
+            assert failure is .None
+        } else {
+            assert failure is .Some(.Nondeterminism { .. })
+        }
+        ri += 1u64
+    }
+    .Ok(())
+}
+
+test "workflow_replayer_returns_every_outcome_in_order" {
+    // Their rstest cases: the outcome order × `nondeterminism_fails_workflow`.
+    provide { std.tasks.PoolTasks, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let _ = rd_every_outcome_case(
+            [.Success, .Nondeterminism, .Nondeterminism, .Nondeterminism],
+            false,
+        )?
+        let _ = rd_every_outcome_case([.Nondeterminism], true)?
+        let _ = rd_every_outcome_case([.Nondeterminism, .Success], true)?
+    }
+}
+
+test "workflow_replayer_applies_plugins" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        // ---- Leg 1: a worker plugin registers the workflow + bumps `configure_calls`.
+        let configure_calls = std.sync.Shared.new_mutex(0u64)
+        defer std.sync.Shared.release_mutex(move configure_calls)
+        let plugin_defs = WorkflowDefinitions.register(WorkflowDefinitions.new(), say_hello_workflow())?
+        let plugin = WorkerPlugin {
+            name: "replay-config",
+            workflows: plugin_defs,
+            configure_calls: configure_calls.share(),
+        }
+        let plugin_opts = WorkflowReplayerOptions.new()
+        let plugin_opts = WorkflowReplayerOptions.worker_plugin(plugin_opts, plugin)
+        let plugin_replayer = WorkflowReplayer.new(plugin_opts)?
+        let registered = WorkflowReplayer.workflows(plugin_replayer)
+        assert WorkflowDefinitions.len(registered) == 1u64
+        let plugin_history = say_hello_completed_history(say_hello_plain_input(), "say-hello-wf")
+        let _ = WorkflowReplayer.replay_workflow(plugin_replayer, move plugin_history)?
+        let calls: u64 = std.sync.Shared.with_mutex(configure_calls, { c => c })
+        assert calls == 1u64
+
+        // ---- Leg 2: the lifecycle interceptor — `run_calls` stays 0, `replay_calls` is 1.
+        let run_calls = std.sync.Shared.new_mutex(0u64)
+        defer std.sync.Shared.release_mutex(move run_calls)
+        let replay_calls = std.sync.Shared.new_mutex(0u64)
+        defer std.sync.Shared.release_mutex(move replay_calls)
+        let ic_opts = WorkflowReplayerOptions.new()
+        let ic_opts = WorkflowReplayerOptions.register_workflow(ic_opts, say_hello_workflow())?
+        let interceptor = ReplayLifecycleInterceptor {
+            run_calls: run_calls.share(),
+            replay_calls: replay_calls.share(),
+        }
+        let ic_opts = WorkflowReplayerOptions.worker_interceptor(ic_opts, interceptor)
+        let ic_replayer = WorkflowReplayer.new(ic_opts)?
+        let ic_first = say_hello_completed_history(say_hello_plain_input(), "say-hello-wf")
+        let ic_second = say_hello_completed_history(say_hello_plain_input(), "say-hello-wf")
+        let _ = WorkflowReplayer.replay_workflows(ic_replayer, [ic_first, ic_second])?
+        let rc: u64 = std.sync.Shared.with_mutex(run_calls, { c => c })
+        let plc: u64 = std.sync.Shared.with_mutex(replay_calls, { c => c })
+        assert rc == 0u64
+        assert plc == 1u64
+
+        // ---- Leg 3: a plugin carrying the workflow definitions replays cleanly.
+        let simple_calls = std.sync.Shared.new_mutex(0u64)
+        defer std.sync.Shared.release_mutex(move simple_calls)
+        let simple_defs = WorkflowDefinitions.register(WorkflowDefinitions.new(), say_hello_workflow())?
+        let simple = WorkerPlugin {
+            name: "simple-replay",
+            workflows: simple_defs,
+            configure_calls: simple_calls.share(),
+        }
+        let simple_opts = WorkflowReplayerOptions.new()
+        let simple_opts = WorkflowReplayerOptions.worker_plugin(simple_opts, simple)
+        let simple_replayer = WorkflowReplayer.new(simple_opts)?
+        let simple_history = say_hello_completed_history(say_hello_plain_input(), "say-hello-wf")
+        let _ = WorkflowReplayer.replay_workflow(simple_replayer, move simple_history)?
+    }
+}
