@@ -2167,3 +2167,80 @@ the shutdown exactly as theirs is.
 Lane impact: the `poller_wont_*` pair leaves the deferred ledger (both shipped);
 `core_tests/workers.rs` is down to its not-found-completion, cached-run-eviction and Nexus legs.
 
+||||||| 0491562
+## M6 Lane 1 — GAP-3/4/5 production fixes + the two-failure-point port (2027-01-01, branch `m6-gap-345-production-fixes`)
+
+The three production gaps that blocked the lane (the §"M6 Lane 1" deferred ledger above), plus
+the test they unblocked. Four commits: `43afc43` (GAP-3), `4f49aef` (GAP-4), `957fd90` (GAP-5),
+`5309504` (the port). Suite: 446 → **448 offline** (447 after GAP-4's oracle), 22 live skips;
+lint 130 — baseline, 0 new.
+
+- 2027-01-01 — **GAP-3 lands.** Their `ManagedRun::get_next_activation` lookahead leg
+  (managed_run.rs:1676): the first activation out of the machines applies the next ready WFT
+  sequence first when the buffered history has lookahead, and a jobless WFT is absorbed as its
+  `Autocomplete` (the task stays outstanding, the completion path runs with an empty success
+  completion, polling continues). The sibling-layer call didn't resolve, so `activation_completed`
+  is hoisted into the priv free fn `wf_activation_completed` — the same pattern as
+  `workflows_notify_local_result` — so the poll path's jobless-WFT arm can run it without
+  shipping. Workarounds removed: `wt_abandoned_activity_ignores_late_events`'s `wt_step_any(0, [])`
+  step passes without it, and `workflows_stub_redelivering_the_same_wft_does_not_double_execute`
+  reshapes to the faithful behavior (auto-completion → a second WFT completion RPC, `.ShutDown`
+  ends the poll).
+- 2027-01-01 — **GAP-4 lands.** Their `ManagedRun::preprocess_command_sequence` wrapper
+  (managed_run.rs:604) takes the old-behavior branch while replaying a run without the
+  MoveTerminalCommands flag recorded: `preprocess_command_sequence_old_behavior`
+  (managed_run.rs:1513) — the first terminal stays in place, every command after it is dropped
+  (queries still extracted). The flag gate ports as `wm_try_use_flag` over the existing
+  `InternalFlags.try_use` with should_record = false. The oracle is the new
+  `wt_post_terminal_commands_are_not_retained_when_replaying_and_flag_not_set` (fails pre-fix,
+  passes post); the flag_set sibling passes because its TimerStarted event consumes the
+  StartTimer command first.
+- 2027-01-01 — **GAP-5 lands.** Their `complete_wft`'s saw_final leg (workflow_stream.rs:549):
+  a WFT completion that was NOT reported still clears the task when the run saw the terminal
+  event; the machines are retained like the reported path (no ending eviction — theirs is gated
+  on a REPORTED completion) and the retained run is the MRU. The leg sits after the
+  has_pending_query leg — their `complete_wft` order. With it all 20 `.SkipOutstanding` call
+  sites pass, so `WtDriveCheck`/`wt_drive_opts` are removed and `wt_drive` always asserts the
+  closing "no outstanding workflow tasks".
+- 2027-01-01 — **Failed completions evict unconditionally** (their `failed_completion` —
+  `fail_wft_then_recover` calls `handle_eviction` even at `max_cached_workflows = 2`). The M4c
+  stand-in ("a zero cache simply drops the run") had kept the failed run out of the eviction
+  machinery; the `RemoveFromCache` activation is what frees a task token a `DropWft` failure
+  never reported. The zero-cache retention now diverges only on the SUCCESS path (their zero-size
+  mode auto-evicts after each WFT completion; ours retains — the live and redelivery tests
+  depend on it).
+- 2027-01-01 — **`wt_drive` gains their `do_release`.** The eviction leg frees the run's mock
+  token (`MocksHolder.release_run` ≈ their `omap.release_run`) and an eviction-only activation's
+  reply ends nothing (their empty completion). `wt_complete_activation_with_failure` reshapes to
+  their 3-action list (the spelled-out rebuild steps ARE the driver's restart now), and the two
+  `worker_tests.blood` `workflows_stub_*` recovery tests gain their `handle_eviction` steps.
+- 2027-01-01 — **`workflow_failures_only_reported_once` ports** with its canned history
+  (`canned_workflow_fails_with_failure_two_different_points`, their canned_histories.rs:163).
+  Their driver `poll_and_reply_clears_outstanding_evicts` restarts the step list on every
+  eviction activation (failed steps skip, replies re-run against rebuilt runs) — with the
+  engine's unconditional eviction the step list is their action list verbatim (R0, F1-F3, R4,
+  F5-F6, R7); their 20 polls (8 queue tasks + 12 pending/eviction activations) collapse into 15
+  driven activations. The dedupe oracle is their `handle_activation_failed`: a task failure
+  reports on the first attempt only (`attempt > 1 → DropWft`) — the mock queue's repeated
+  batches carry attempt numbers 1, 2, 3, ….
+
+### Parity — the newly-unblocked tests
+
+| their test | ours | status |
+|---|---|---|
+| `abandoned_activity_ignores_late_events` | `wt_abandoned_activity_ignores_late_events` | matched (GAP-3; workaround step removed) |
+| `workflows_stub_redelivering_the_same_wft_does_not_double_execute` | same name | matched (GAP-3; reshaped to faithful auto-completion) |
+| `_do_post_terminal_commands_test` (flag-not-set case) | `wt_post_terminal_commands_are_not_retained_when_replaying_and_flag_not_set` | matched (GAP-4; new oracle) |
+| `_do_post_terminal_commands_test` (flag-set / not-replaying cases) | `wt_post_terminal_commands_are_retained_when_replaying_and_flag_set`, `..._when_not_replaying` | matched |
+| the 20 `SkipOutstanding` legs (activity/timer-cancel + timeout + repro families across `core_tests_workflow_tasks.blood` / `core_tests_workflow_cancels.blood`) | same names | matched (GAP-5; every closing outstanding assertion ported) |
+| `workflow_failures_only_reported_once` | `wt_workflow_failures_only_reported_once` | matched (driver restart semantics + attempt-dedup ported; 2 fail RPCs, 15 driven activations) |
+| `complete_activation_with_failure` | `wt_complete_activation_with_failure` | matched (reshapes to their 3-action list) |
+
+### Deferred-by-gap ledger (updated)
+
+Landed this branch: `get_next_activation` lookahead (GAP-3), `preprocess_command_sequence`
+old-behavior branch + `try_use_flag` (GAP-4), `saw_final` (GAP-5), the failed-completion
+eviction + `do_release` driver legs. Still deferred: CancelWorkflow machine (GAP-1 — landed in
+its own section), `fanout_tasks`/interminable stream (GAP-7, `lots_of_workflows`), NDE→fail
+shortcut (3 tests), LA+versioning legs (L0-h), the sticky queues (L0-c), the replay worker
+(L0-i), the worker tuner (L0-d), and the ~22 run-cache legs waiting on them (the table above).
