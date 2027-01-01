@@ -1,0 +1,107 @@
+namespace temporalio.core
+
+// Eager workflow-start slot reservation.
+//
+// Ported from temporalio/sdk-rust `crates/sdk-core/src/worker/slot_provider.rs` @ 5aee6c9 —
+// `SlotProvider`, `try_reserve_wft_slot`, `Slot::schedule_wft`. The worker does not yet
+// install one (eager workflow start is a separate path). The three unit tests construct it
+// the way theirs do: a fixed dealer and an unbounded channel.
+//
+// Divergences (docs/CLONE-MAP.md, 2027-01-01):
+//
+// * **No `Drop`.** Their reserved `Slot` returns its permit when dropped, and dropping the
+//   provider drops the channel sender. `WftSlot.release` and `SlotProvider.release` are those
+//   drops. A reservation that is never scheduled must be released or the slot stays held.
+// * **The channel carries `PermittedWft`**, their `(ValidPollWFTQResponse, permit)` pair.
+//   `schedule_wft` still runs `validate_wft` before the send.
+
+/// A reserved workflow-task slot that can accept one eager task (their `Slot`).
+pub struct WftSlot {
+    pub permit: OwnedMeteredSemPermit,
+    pub sink: std.sync.Sink<std.Result<PermittedWft, grpc.Status>>,
+}
+
+/// Return an unused reservation (their `Drop` for `Slot`).
+pub fn WftSlot.release(move slot: WftSlot) -> () needs { SlotDealer } {
+    OwnedMeteredSemPermit.release(move slot.permit)
+    std.sync.Sink.release(move slot.sink)
+}
+
+priv fn rethrow_wft(e: WftValidationError) -> () fails { WftValidationError } {
+    match e {
+        .MissingTaskToken => fail .MissingTaskToken,
+        .MissingWorkflowExecution => fail .MissingWorkflowExecution,
+        .MissingWorkflowType => fail .MissingWorkflowType,
+        .MissingTaskQueue => fail .MissingTaskQueue,
+        .MissingHistory => fail .MissingHistory,
+        .BadProtocolMessage => fail .BadProtocolMessage,
+    }
+}
+
+/// Validate `task` and hand it to the worker's external WFT stream (their `Slot::schedule_wft`).
+///
+/// A validation failure releases the permit, which is what their `Drop` did when `?` unwound.
+pub fn WftSlot.schedule_wft(
+    move slot: WftSlot,
+    move task: temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse,
+) -> ()
+    needs { SlotDealer }
+    fails { WftValidationError } {
+    let checked = task.clone()
+    let validated: std.Result<ValidPollWFTQResponse, WftValidationError> = try {
+        validate_wft(move checked)?
+    }
+    if validated is .Err(e) {
+        OwnedMeteredSemPermit.release(move slot.permit)
+        std.sync.Sink.release(move slot.sink)
+        rethrow_wft(e)?
+        return
+    }
+    let _sent: std.Result<(), std.sync.SendError<std.Result<PermittedWft, grpc.Status>>> = std.sync.Sink.send(
+        slot.sink,
+        .Ok(PermittedWft { resp: task, permit: slot.permit }),
+    )
+    std.sync.Sink.release(move slot.sink)
+}
+
+/// Reserves workflow-task slots for eager dispatch (their `SlotProvider`).
+pub struct SlotProvider {
+    pub r#namespace: str,
+    pub task_queue: str,
+    pub sink: std.sync.Sink<std.Result<PermittedWft, grpc.Status>>,
+    pub deployment_options: std.Option<temporal.api.deployment.v1.WorkerDeploymentOptions> = .None,
+}
+
+/// Their `SlotProvider::namespace`.
+pub fn SlotProvider.namespace(p: SlotProvider) -> str {
+    p.r#namespace.clone()
+}
+
+/// Their `SlotProvider::task_queue`.
+pub fn SlotProvider.task_queue(p: SlotProvider) -> str {
+    p.task_queue.clone()
+}
+
+/// Whether deployment options were set (their `deployment_options`, as a presence check —
+/// the proto is not copied out).
+pub fn SlotProvider.has_deployment_options(p: SlotProvider) -> bool {
+    p.deployment_options is .Some(_)
+}
+
+/// Release the channel sender (their `Drop` for `SlotProvider`).
+pub fn SlotProvider.release(move p: SlotProvider) -> () {
+    std.sync.Sink.release(move p.sink)
+}
+
+/// Their `try_reserve_wft_slot`: `.None` when the dealer has no workflow slot.
+pub fn SlotProvider.try_reserve_wft_slot(p: SlotProvider) -> std.Option<WftSlot> needs { SlotDealer } {
+    let got = SlotDealer.try_acquire(.Workflow)
+    if got is .Some(id) {
+        .Some(WftSlot {
+            permit: OwnedMeteredSemPermit { kind: .Workflow, slot: id },
+            sink: std.sync.Sink.share(p.sink),
+        })
+    } else {
+        .None
+    }
+}
