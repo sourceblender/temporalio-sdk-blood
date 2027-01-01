@@ -129,7 +129,10 @@ The lane parity roll-up is [docs/COUNTS.md](docs/COUNTS.md). Contributor workflo
 ## Known limitations
 
 - Sends are capped at 4 MiB (`grpc` hardcodes `max_send_body`); Temporal's 128 MiB cap is unreachable — upstream Blood gap ([CLONE-MAP](docs/CLONE-MAP.md) spike results, ENVELOPE BLOCKER).
-- No Nexus: no Nexus machine, no Nexus client, worker-command polling stays off ([CLONE-MAP](docs/CLONE-MAP.md) worker-heartbeat divergences; Lane 5 deferred ledger). The scope and cost of porting it are sized in [docs/NEXUS-SCOPE.md](docs/NEXUS-SCOPE.md).
+- No Nexus: no Nexus machine, no Nexus client, worker-command polling stays off. This is a **phasing decision**,
+  dated and costed in [CLONE-MAP §Scope decision](docs/CLONE-MAP.md) and sized in [docs/NEXUS-SCOPE.md](docs/NEXUS-SCOPE.md)
+  (54 named tests, core slice 4-5 lanes); it also holds back server-initiated activity cancellation, which rides
+  the Nexus task queue upstream and is named rather than quietly dropped.
 - Resource-based slot supplier is not implemented (`blood pkg search sysinfo` is empty); `SlotSupplierOptions.ResourceBased` fails `ResourceBasedNotImplemented` ([CLONE-MAP](docs/CLONE-MAP.md) M6 L0-d).
 - Lang polls are sequential: `fn` is not `Portable` in Blood 0.0.28, measured ([CLONE-MAP](docs/CLONE-MAP.md) poll-shutdown section).
 - `envconfig` is ported: `ClientOptions.load_from_config` reads `TEMPORAL_CONFIG_FILE` / `TEMPORAL_PROFILE` and a TOML profile, plus `TEMPORAL_ADDRESS`, `TEMPORAL_NAMESPACE`, `TEMPORAL_API_KEY` and the `TEMPORAL_TLS_*` family from the environment. The TLS material it parses is carried on `ConnectionOptions.tls_options` but is **not yet used at connect** (see "Known limitations"). The examples still read `TEMPORAL_ADDRESS` / `TEMPORAL_NAMESPACE` directly, so a stray `temporal.toml` cannot change the hello-world ([CLONE-MAP](docs/CLONE-MAP.md) divergence log, 2026-12-31; PR #72).
