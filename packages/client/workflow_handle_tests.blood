@@ -754,3 +754,175 @@ test "describe_rejects_a_negative_history_length" {
         }
     }
 }
+
+test "get_result_json_decodes_the_completed_payload" {
+    // The interim ergonomic form of their `get_result`: the `RawValue` and the `to_json`
+    // turbofish disappear, the JSON decode is the caller's type and nothing else.
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let payloads = temporal.api.common.v1.Payloads {
+            payloads: [temporalio.common.to_json_payload("Hello, Temporal!")],
+        }
+        let steps: std.Vec<ScriptStep> = [
+            ScriptStep.Reply { proto: wh_history_reply([wh_started(), wh_completed(payloads, "")], []) },
+        ]
+        let state = wh_script(steps)
+        defer std.sync.Shared.release_mutex(move state)
+
+        provide { GrpcCaller.Scripted(state.share()) } {
+            let value = WorkflowHandle.get_result_json<str>(
+                wh_handle("run-1"),
+                WorkflowGetResultOptions.default(),
+            )?
+            assert value == "Hello, Temporal!"
+        }
+        assert wh_calls(state) == 1u64
+    }
+}
+
+test "get_result_json_reports_a_workflow_that_failed" {
+    // The JSON decode never runs: the workflow failure is reported first.
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let failure = temporal.api.failure.v1.Failure {
+            message: "boom",
+            source: "",
+            stack_trace: "",
+            encoded_attributes: .None,
+            cause: .None,
+            failure_info: .Some(.ApplicationFailureInfo(temporal.api.failure.v1.ApplicationFailureInfo {
+                r#type: "BadThing",
+                non_retryable: false,
+                details: .Some(temporal.api.common.v1.Payloads {
+                    payloads: [temporalio.common.to_json_payload("details")],
+                }),
+            })),
+            unknown: proto.UnknownFields.empty(),
+        }
+        let event = temporal.api.history.v1.HistoryEvent {
+            event_id: 5,
+            event_type: .WorkflowExecutionFailed,
+            attributes: .Some(.WorkflowExecutionFailedEventAttributes(
+                temporal.api.history.v1.WorkflowExecutionFailedEventAttributes {
+                    failure: .Some(failure),
+                    new_execution_run_id: "",
+                },
+            )),
+        }
+        let steps: std.Vec<ScriptStep> = [ScriptStep.Reply { proto: wh_history_reply([wh_started(), event], []) }]
+        let state = wh_script(steps)
+        defer std.sync.Shared.release_mutex(move state)
+
+        provide { GrpcCaller.Scripted(state.share()) } {
+            let caught = try {
+                WorkflowHandle.get_result_json<str>(wh_handle("run-1"), WorkflowGetResultOptions.default())?
+            } catch {
+                // The workflow failure is reported before any JSON decode happens.
+                WorkflowGetResultError.Failed { error } => {
+                    assert temporalio.common.IncomingError.message(error) == "boom"
+                    "failed"
+                },
+                WorkflowGetResultError.Cancelled { .. }
+                | WorkflowGetResultError.Terminated { .. }
+                | WorkflowGetResultError.TimedOut
+                | WorkflowGetResultError.ContinuedAsNew => "other workflow outcome",
+                WorkflowGetResultError.NotFound { .. }
+                | WorkflowGetResultError.Rpc { .. }
+                | WorkflowGetResultError.Other { .. } => "other error",
+                WorkflowGetResultError.PayloadConversion { .. } => "conversion error",
+                temporalio.common.PayloadConversionError.WrongEncoding => "wrong encoding",
+                temporalio.common.PayloadConversionError.EncodingError { .. } => "encoding error",
+            }
+            assert caught == "failed"
+        }
+    }
+}
+
+test "get_result_json_reports_a_payload_it_cannot_decode" {
+    // A payload that is not `json/plain` is a conversion error, not a workflow failure.
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let payloads = temporal.api.common.v1.Payloads {
+            payloads: [temporalio.common.binary_plain_payload(std.bytes.of_str("not json"))],
+        }
+        let steps: std.Vec<ScriptStep> = [
+            ScriptStep.Reply { proto: wh_history_reply([wh_started(), wh_completed(payloads, "")], []) },
+        ]
+        let state = wh_script(steps)
+        defer std.sync.Shared.release_mutex(move state)
+
+        provide { GrpcCaller.Scripted(state.share()) } {
+            let caught = try {
+                WorkflowHandle.get_result_json<str>(wh_handle("run-1"), WorkflowGetResultOptions.default())?
+            } catch {
+                WorkflowGetResultError.Failed { .. }
+                | WorkflowGetResultError.Cancelled { .. }
+                | WorkflowGetResultError.Terminated { .. }
+                | WorkflowGetResultError.TimedOut
+                | WorkflowGetResultError.ContinuedAsNew
+                | WorkflowGetResultError.NotFound { .. }
+                | WorkflowGetResultError.Rpc { .. }
+                | WorkflowGetResultError.Other { .. } => "workflow error",
+                WorkflowGetResultError.PayloadConversion { .. } => "conversion error",
+                temporalio.common.PayloadConversionError.WrongEncoding => "wrong encoding",
+                temporalio.common.PayloadConversionError.EncodingError { .. } => "encoding error",
+            }
+            assert caught == "wrong encoding"
+        }
+    }
+}
+
+test "start_workflow_borrowed_leaves_the_client_usable" {
+    // Their `start_workflow` takes `&self`, so one client starts many workflows. Ours consumes
+    // the client, so the borrowed entry copies it into the handle and leaves the caller's copy.
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let reply = temporal.api.workflowservice.v1.StartWorkflowExecutionResponse.encode(
+            temporal.api.workflowservice.v1.StartWorkflowExecutionResponse { run_id: "run-9" },
+        )
+        let steps: std.Vec<ScriptStep> = [ScriptStep.Reply { proto: reply }]
+        let state = std.sync.Shared.new_mutex(Script.empty().with("StartWorkflowExecution", steps))
+        defer std.sync.Shared.release_mutex(move state)
+
+        let client = Client.new(wh_connection(), ClientOptions.new("default"))
+
+        provide { GrpcCaller.Scripted(state.share()) } {
+            let first = Client.start_workflow_borrowed(
+                client,
+                UntypedWorkflow.new("HelloWorldWorkflow"),
+                temporalio.common.RawValue.from_json("Temporal"),
+                WorkflowStartOptions.new("hello-world", "wf-1"),
+            )?
+            if WorkflowHandle.run_id(first) is .Some(run_id) {
+                assert run_id == "run-9"
+            } else {
+                assert false
+            }
+
+            // The client is still ours: a second workflow starts from the same value.
+            let second = Client.start_workflow_borrowed(
+                client,
+                UntypedWorkflow.new("HelloWorldWorkflow"),
+                temporalio.common.RawValue.from_json("Temporal"),
+                WorkflowStartOptions.new("hello-world", "wf-2"),
+            )?
+            if WorkflowHandle.run_id(second) is .Some(run_id) {
+                assert run_id == "run-9"
+            } else {
+                assert false
+            }
+
+            // And the handle still carries a usable client of its own.
+            assert WorkflowHandle.client(first).namespace() == "default"
+        }
+
+        let seen = std.sync.Shared.with_mutex(state, { mut s => { Script.requests(s) } })
+        assert seen.len() == 2
+        let first_request = temporal.api.workflowservice.v1.StartWorkflowExecutionRequest.decode(
+            seen[0].proto.view_of(),
+            proto.Options.standard(),
+        )?
+        let second_request = temporal.api.workflowservice.v1.StartWorkflowExecutionRequest.decode(
+            seen[1].proto.view_of(),
+            proto.Options.standard(),
+        )?
+        assert first_request.workflow_id == "wf-1"
+        assert second_request.workflow_id == "wf-2"
+    }
+}

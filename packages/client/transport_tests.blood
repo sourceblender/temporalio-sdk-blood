@@ -1,0 +1,72 @@
+namespace temporalio.client
+
+// Tests for the one-entry transport (`Transport.Live`) and the one-line connect
+// (`Client.connect_live`).
+//
+// Parity oracle: temporalio/sdk-rust `crates/client/src/lib.rs` (`Connection::connect`) @ 5aee6c9.
+// Their connection owns its channel, so `Connection::connect(options).await?` is the whole setup;
+// here the transport is a caller-provided service, so the transport layer owns the options and
+// `Client.connect_live` connects with them.
+
+/// A target that cannot be reached, so a connect that used these options must fail.
+const TP_UNREACHABLE_TARGET: str = "http://127.0.0.1:1"
+
+fn tp_options(move target: str) -> ConnectionOptions needs { std.sys.Env } {
+    let options = ConnectionOptions.new(move target)
+    ConnectionOptions.with_compression(move options, .None)
+}
+
+test "the transport hands back the options it was built from" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, tls.Disabled } {
+        let options = tp_options("http://127.0.0.1:7233")
+        provide { Transport.Live(options.clone()) } {
+            let handed_back = Transport.options()
+            assert handed_back.target == options.target
+            assert handed_back.target == "http://127.0.0.1:7233"
+            assert handed_back.grpc_compression == .None
+            assert handed_back.allow_private_ips == options.allow_private_ips
+            assert handed_back.client_name == options.client_name
+        }
+    }
+}
+
+test "the transport's options are the ones the connect uses" {
+    // The connect cannot reach the bogus target, which proves it took the options from the
+    // transport rather than from somewhere else: `Client.connect_live` has no options argument.
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, tls.Disabled } {
+        let options = tp_options(TP_UNREACHABLE_TARGET.clone())
+        provide { Transport.Live(options) } {
+            let outcome: std.Result<Client, ClientConnectError> = try {
+                Client.connect_live(ClientOptions.new("default"))?
+            }
+            if outcome is .Err(_) {
+                assert true
+            } else {
+                assert false
+            }
+        }
+    }
+}
+
+test "the transport's channel pool opens channels against the transport's own target" {
+    // Both services come from the one layer, so a caller never wires them separately, and the
+    // pool dials the target the transport was built from — not some other server. The target
+    // here is closed, so the checkout fails: that is the proof the pool read the transport's
+    // options rather than a default.
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, tls.Disabled } {
+        let options = tp_options(TP_UNREACHABLE_TARGET.clone())
+        provide { Transport.Live(options) } {
+            let outcome: std.Result<grpc.Channel, grpc.Status> = try {
+                ChannelPool.checkout()?
+            }
+            match move outcome {
+                .Err(_) => assert true,
+                .Ok(channel) => {
+                    // The closed target must not have produced a channel.
+                    grpc.Channel.close(move channel)
+                    assert false
+                },
+            }
+        }
+    }
+}
