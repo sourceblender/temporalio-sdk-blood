@@ -668,3 +668,94 @@ test "wev_failing_wft_doesnt_eat_permit_forever" {
         }
     }
 }
+
+// ---------------------------------------------------------------------------------------------
+// Leg 7: their `tasks_from_completion_are_delivered` (workflow_tasks.rs)
+// ---------------------------------------------------------------------------------------------
+
+/// Their `tasks_from_completion_are_delivered`'s history: the workflow starts, a workflow task
+/// runs, the workflow is signaled, another workflow task runs, and the workflow completes.
+pub fn wev_completion_task_history() -> TestHistoryBuilder {
+    let t = TestHistoryBuilder {}
+    let t2 = t
+    let _ = TestHistoryBuilder.add_by_type(mut t2, .WorkflowExecutionStarted)
+    let _ = TestHistoryBuilder.add_full_wf_task(mut t2)
+    let _ = TestHistoryBuilder.add_we_signaled(mut t2, "sig", [])
+    let _ = TestHistoryBuilder.add_full_wf_task(mut t2)
+    let _ = TestHistoryBuilder.add_workflow_execution_completed(mut t2)
+    t2
+}
+
+test "wev_tasks_from_completion_are_delivered" {
+    // Their `tasks_from_completion_are_delivered`: "This test verifies that WFTs which come as
+    // replies to completing a WFT are properly delivered via activation polling."
+    //
+    // The server hands the next workflow task back inside the completion's response; the worker
+    // must apply it and ship the resulting activation (the signal) to lang on the next poll.
+    // That is the M6 L0-c half of the completion protocol (their `wft_from_complete`).
+    provide { std.tasks.PoolTasks, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let holder = single_hist_mock_sg(
+            "fake_wf_id",
+            wev_completion_task_history(),
+            [.ToTaskNum { n: 1u64 }],
+            true,
+        )
+        let holder = wev_set_cache(move holder, 2u64)
+        defer MocksHolder.release(move holder)
+        // The mock's first completion answers with the next workflow task (history up to task 2,
+        // which carries the signal); the second answers with an empty response.
+        let returned = hist_to_poll_resp(
+            wev_completion_task_history(),
+            "fake_wf_id",
+            .ToTaskNum { n: 2u64 },
+        ).resp
+        let _ = std.sync.Shared.with_mutex(holder.script, { mut s => {
+            let first = temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedResponse {
+                workflow_task: .Some(returned.clone()),
+                activity_tasks: [],
+                reset_history_event_id: 0,
+            }
+            let second = temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedResponse {}
+            s = temporalio.client.Script.with(
+                move s,
+                "RespondWorkflowTaskCompleted",
+                [
+                    .Reply { proto: first.encode() },
+                    .Reply { proto: second.encode() },
+                ],
+            )
+        } })
+        provide {
+            Shutdown.Source(new_shutdown_state(), new_shutdown_wake()),
+            SlotDealer.Fixed(holder.counters.share()),
+            PollerCountObserver.None,
+            WorkflowTaskPollSource.MockPoll(holder.poll.share()),
+            WorkflowTaskPollBuffer.Permitted,
+            Workflows.Stub(holder.workflows.share(), WorkerClient.duplicate(holder.client), NamespaceCapabilities {}),
+            ActivityTaskPollSource.Manual(std.sync.Shared.new_mutex(ManualPoller { steps: [.Dead {}] })),
+            ActivityTaskPollBuffer.Permitted,
+            ActivityTaskManager.Live(new_activity_task_manager_state(), new_activity_task_poller(), WorkerClient.duplicate(holder.client)),
+            temporalio.client.GrpcCaller.Scripted(holder.script.share()),
+        } {
+            let wf_task = Worker.poll_workflow_activation(holder.worker)?
+            assert wf_task.jobs.len() == 1u64
+            assert wf_task.jobs[0].variant is .Some(.InitializeWorkflow(_))
+            // The completion answers with the next workflow task.
+            Worker.complete_workflow_activation(holder.worker, wt_completion_with(wf_task.run_id.clone(), []))?
+            MocksHolder.sync(holder)
+            // The task the server returned is applied and its activation (the signal) ships.
+            let wf_task = Worker.poll_workflow_activation(holder.worker)?
+            assert wf_task.jobs.len() == 1u64
+            assert wf_task.jobs[0].variant is .Some(.SignalWorkflow(_))
+            Worker.complete_workflow_activation(
+                holder.worker,
+                wt_completion_with(wf_task.run_id.clone(), wt_cmds_build([WtCmd.CompleteWorkflow])),
+            )?
+            MocksHolder.sync(holder)
+            Worker.shutdown(holder.worker)
+            let done = MocksHolder.finish(holder)
+            assert done.message == ""
+            assert done.ok
+        }
+    }
+}
