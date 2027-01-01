@@ -662,6 +662,301 @@ test "ux_speculative_wft_with_command_event" {
     }
 }
 
+test "ux_replay_with_empty_first_task" {
+    // Their `replay_with_empty_first_task`: "In this task imagine we are waiting on the first
+    // update being sent, hence no commands come out, and on replay the first activation should
+    // only be init." WES + a full task + a full task + the update accepted + a signal + a full
+    // task + the update completed + the workflow completed.
+    //
+    // The worker-level complement of the M5b-2b orchestrator-level port.
+    provide { std.tasks.PoolTasks, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let t = TestHistoryBuilder {}
+        let _ = TestHistoryBuilder.add_by_type(mut t, .WorkflowExecutionStarted)
+        TestHistoryBuilder.add_full_wf_task(mut t)
+        TestHistoryBuilder.add_full_wf_task(mut t)
+        let accept_id = TestHistoryBuilder.add_update_accepted(mut t, "upd1", "update")
+        let _ = TestHistoryBuilder.add_we_signaled(mut t, "hi", [])
+        TestHistoryBuilder.add_full_wf_task(mut t)
+        let _ = TestHistoryBuilder.add_update_completed(mut t, accept_id)
+        let _ = TestHistoryBuilder.add_workflow_execution_completed(mut t)
+        let holder = build_fake_worker("fakeid", t, [.AllHistory])
+        defer MocksHolder.release(move holder)
+        provide {
+            Shutdown.Source(new_shutdown_state(), new_shutdown_wake()),
+            SlotDealer.Fixed(holder.counters.share()),
+            PollerCountObserver.None,
+            WorkflowTaskPollSource.MockPoll(holder.poll.share()),
+            WorkflowTaskPollBuffer.Permitted,
+            Workflows.Stub(holder.workflows.share(), WorkerClient.duplicate(holder.client), NamespaceCapabilities {}),
+            ActivityTaskPollSource.Manual(std.sync.Shared.new_mutex(ManualPoller { steps: [.Dead {}] })),
+            ActivityTaskPollBuffer.Permitted,
+            ActivityTaskManager.Live(new_activity_task_manager_state(), new_activity_task_poller(), WorkerClient.duplicate(holder.client)),
+            temporalio.client.GrpcCaller.Scripted(holder.script.share()),
+        } {
+            // The first activation is the init alone.
+            let act1 = Worker.poll_workflow_activation(holder.worker)?
+            assert act1.jobs.len() == 1u64
+            if act1.jobs[0].variant is .Some(.InitializeWorkflow(_)) { () } else { assert false }
+            Worker.complete_workflow_activation(holder.worker, ux_completion_with(act1.run_id.clone(), []))?
+            MocksHolder.sync(holder)
+
+            // The second activation carries the update.
+            let act2 = Worker.poll_workflow_activation(holder.worker)?
+            assert act2.jobs.len() == 1u64
+            if act2.jobs[0].variant is .Some(.DoUpdate(du)) {
+                assert du.id == "upd1"
+            } else {
+                assert false
+            }
+            Worker.complete_workflow_activation(
+                holder.worker,
+                ux_completion_with(
+                    act2.run_id.clone(),
+                    [ux_update_response_cmd("upd1", .Accepted(google.protobuf.Empty {}))],
+                ),
+            )?
+            MocksHolder.sync(holder)
+
+            // The third activation carries the signal.
+            let act3 = Worker.poll_workflow_activation(holder.worker)?
+            assert act3.jobs.len() == 1u64
+            if act3.jobs[0].variant is .Some(.SignalWorkflow(sw)) {
+                assert sw.signal_name == "hi"
+            } else {
+                assert false
+            }
+            Worker.complete_workflow_activation(
+                holder.worker,
+                ux_completion_with(
+                    act3.run_id.clone(),
+                    [
+                        ux_update_response_cmd("upd1", .Completed(temporal.api.common.v1.Payload {})),
+                        coresdk.workflow_commands.WorkflowCommand {
+                            variant: .Some(.CompleteWorkflowExecution(coresdk.workflow_commands.CompleteWorkflowExecution {})),
+                            event_group_markers: [],
+                        },
+                    ],
+                ),
+            )?
+            MocksHolder.sync(holder)
+        }
+    }
+}
+
+test "ux_update_and_timer_interleave" {
+    // The update + timer interleave: an update request arrives in a live task and the worker
+    // accepts it; the NEXT task fires the timer, and the update's completion rides that task's
+    // completion — the update's protocol messages and the timer's command ship together.
+    provide { std.tasks.PoolTasks, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let t = TestHistoryBuilder {}
+        let _ = TestHistoryBuilder.add_by_type(mut t, .WorkflowExecutionStarted)
+        TestHistoryBuilder.add_full_wf_task(mut t)
+        let timer_id = TestHistoryBuilder.add_timer_started(mut t, "1")
+        TestHistoryBuilder.add_full_wf_task(mut t)
+        let _ = TestHistoryBuilder.add_timer_fired(mut t, timer_id, "1")
+        TestHistoryBuilder.add_full_wf_task(mut t)
+        let first = hist_to_poll_resp(t, "fakeid", .ToTaskNum { n: 1u64 }).resp
+        let second = hist_to_poll_resp(t, "fakeid", .ToTaskNum { n: 2u64 }).resp
+        let _ = ux_add_update_request(mut second, "upd-1", 4i64)
+        let third = hist_to_poll_resp(t, "fakeid", .ToTaskNum { n: 3u64 }).resp
+        let holder = build_fake_worker(
+            "fakeid",
+            t,
+            [.Raw { resp: first }, .Raw { resp: second }, .Raw { resp: third }],
+        )
+        defer MocksHolder.release(move holder)
+        provide {
+            Shutdown.Source(new_shutdown_state(), new_shutdown_wake()),
+            SlotDealer.Fixed(holder.counters.share()),
+            PollerCountObserver.None,
+            WorkflowTaskPollSource.MockPoll(holder.poll.share()),
+            WorkflowTaskPollBuffer.Permitted,
+            Workflows.Stub(holder.workflows.share(), WorkerClient.duplicate(holder.client), NamespaceCapabilities {}),
+            ActivityTaskPollSource.Manual(std.sync.Shared.new_mutex(ManualPoller { steps: [.Dead {}] })),
+            ActivityTaskPollBuffer.Permitted,
+            ActivityTaskManager.Live(new_activity_task_manager_state(), new_activity_task_poller(), WorkerClient.duplicate(holder.client)),
+            temporalio.client.GrpcCaller.Scripted(holder.script.share()),
+        } {
+            // The first activation initializes and starts the timer.
+            let act1 = Worker.poll_workflow_activation(holder.worker)?
+            assert act1.jobs.len() == 1u64
+            if act1.jobs[0].variant is .Some(.InitializeWorkflow(_)) { () } else { assert false }
+            Worker.complete_workflow_activation(
+                holder.worker,
+                ux_completion_with(
+                    act1.run_id.clone(),
+                    [coresdk.workflow_commands.WorkflowCommand {
+                        variant: .Some(.StartTimer(coresdk.workflow_commands.StartTimer {
+                            seq: 1u32,
+                            start_to_fire_timeout: .Some(google.protobuf.Duration { seconds: 1, nanos: 0 }),
+                        })),
+                        event_group_markers: [],
+                    }],
+                ),
+            )?
+            MocksHolder.sync(holder)
+
+            // The second task carries the update.
+            let act2 = Worker.poll_workflow_activation(holder.worker)?
+            let ids2 = ux_update_job_ids(act2)
+            assert ids2.len() == 1u64
+            assert ids2[0] == "upd-1"
+            Worker.complete_workflow_activation(
+                holder.worker,
+                ux_completion_with(
+                    act2.run_id.clone(),
+                    [ux_update_response_cmd("upd-1", .Accepted(google.protobuf.Empty {}))],
+                ),
+            )?
+            MocksHolder.sync(holder)
+            // The accept's completion carries the acceptance message and its `ProtocolMessage`
+            // command.
+            let req2 = ux_wft_request(holder.script, 1u64)
+            let types2 = ux_command_types(req2)
+            assert types2.len() == 1u64
+            assert types2[0] is .ProtocolMessage
+            let msgs2 = ux_completion_messages(req2)
+            assert msgs2.len() == 1u64
+            assert msgs2[0].id == "update-upd-1/accept"
+
+            // The third task fires the timer; the update's completion rides it.
+            let act3 = Worker.poll_workflow_activation(holder.worker)?
+            assert act3.jobs.len() == 1u64
+            if act3.jobs[0].variant is .Some(.FireTimer(ft)) {
+                assert ft.seq == 1u32
+            } else {
+                assert false
+            }
+            Worker.complete_workflow_activation(
+                holder.worker,
+                ux_completion_with(
+                    act3.run_id.clone(),
+                    [ux_update_response_cmd("upd-1", .Completed(temporal.api.common.v1.Payload {}))],
+                ),
+            )?
+            MocksHolder.sync(holder)
+            // The completion carries the update's response message (the `{id}/complete` message)
+            // and a `ProtocolMessage` command. The accept's own command is still there too: the
+            // update machine stays in `AcceptCommandCreated` until the accepted event arrives, and
+            // their `commands()` filter (`!machine.is_final_state()`) keeps re-sending it.
+            let req3 = ux_wft_request(holder.script, 2u64)
+            let types3 = ux_command_types(req3)
+            let saw_protocol: bool = false
+            let ti: u64 = 0
+            while ti < types3.len() {
+                if types3[ti] is .ProtocolMessage { saw_protocol = true }
+                ti += 1
+            }
+            assert saw_protocol
+            let msgs3 = ux_completion_messages(req3)
+            assert msgs3.len() == 1u64
+            assert msgs3[0].id == "update-upd-1/complete"
+            if msgs3[0].body is .Some(body) {
+                assert body.type_url == "type.googleapis.com/temporal.api.update.v1.Response"
+            } else {
+                assert false
+            }
+        }
+    }
+}
+
+test "ux_update_accepted_in_one_task_rejected_in_another" {
+    // The accept-in-one / reject-in-another shape: two updates arrive in two different workflow
+    // tasks; the worker accepts the first and rejects the second. Each task's completion carries
+    // its own protocol message — the acceptance (with its `ProtocolMessage` command) and the
+    // rejection (without one).
+    provide { std.tasks.PoolTasks, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let t = TestHistoryBuilder {}
+        let _ = TestHistoryBuilder.add_by_type(mut t, .WorkflowExecutionStarted)
+        TestHistoryBuilder.add_full_wf_task(mut t)
+        TestHistoryBuilder.add_full_wf_task(mut t)
+        TestHistoryBuilder.add_full_wf_task(mut t)
+        let first = hist_to_poll_resp(t, "fakeid", .ToTaskNum { n: 1u64 }).resp
+        let second = hist_to_poll_resp(t, "fakeid", .ToTaskNum { n: 2u64 }).resp
+        let _ = ux_add_update_request(mut second, "upd-a", 4i64)
+        let third = hist_to_poll_resp(t, "fakeid", .ToTaskNum { n: 3u64 }).resp
+        let _ = ux_add_update_request(mut third, "upd-b", 7i64)
+        let holder = build_fake_worker(
+            "fakeid",
+            t,
+            [.Raw { resp: first }, .Raw { resp: second }, .Raw { resp: third }],
+        )
+        defer MocksHolder.release(move holder)
+        provide {
+            Shutdown.Source(new_shutdown_state(), new_shutdown_wake()),
+            SlotDealer.Fixed(holder.counters.share()),
+            PollerCountObserver.None,
+            WorkflowTaskPollSource.MockPoll(holder.poll.share()),
+            WorkflowTaskPollBuffer.Permitted,
+            Workflows.Stub(holder.workflows.share(), WorkerClient.duplicate(holder.client), NamespaceCapabilities {}),
+            ActivityTaskPollSource.Manual(std.sync.Shared.new_mutex(ManualPoller { steps: [.Dead {}] })),
+            ActivityTaskPollBuffer.Permitted,
+            ActivityTaskManager.Live(new_activity_task_manager_state(), new_activity_task_poller(), WorkerClient.duplicate(holder.client)),
+            temporalio.client.GrpcCaller.Scripted(holder.script.share()),
+        } {
+            // The first activation initializes.
+            let act1 = Worker.poll_workflow_activation(holder.worker)?
+            assert act1.jobs.len() == 1u64
+            if act1.jobs[0].variant is .Some(.InitializeWorkflow(_)) { () } else { assert false }
+            Worker.complete_workflow_activation(holder.worker, ux_completion_with(act1.run_id.clone(), []))?
+            MocksHolder.sync(holder)
+
+            // The second task carries the first update; the worker ACCEPTS it.
+            let act2 = Worker.poll_workflow_activation(holder.worker)?
+            let ids2 = ux_update_job_ids(act2)
+            assert ids2.len() == 1u64
+            assert ids2[0] == "upd-a"
+            Worker.complete_workflow_activation(
+                holder.worker,
+                ux_completion_with(
+                    act2.run_id.clone(),
+                    [ux_update_response_cmd("upd-a", .Accepted(google.protobuf.Empty {}))],
+                ),
+            )?
+            MocksHolder.sync(holder)
+            // The acceptance message + its `ProtocolMessage` command.
+            let req2 = ux_wft_request(holder.script, 1u64)
+            let types2 = ux_command_types(req2)
+            assert types2.len() == 1u64
+            assert types2[0] is .ProtocolMessage
+            let msgs2 = ux_completion_messages(req2)
+            assert msgs2.len() == 1u64
+            assert msgs2[0].id == "update-upd-a/accept"
+
+            // The third task carries the second update; the worker REJECTS it.
+            let act3 = Worker.poll_workflow_activation(holder.worker)?
+            let ids3 = ux_update_job_ids(act3)
+            assert ids3.len() == 1u64
+            assert ids3[0] == "upd-b"
+            Worker.complete_workflow_activation(
+                holder.worker,
+                ux_completion_with(
+                    act3.run_id.clone(),
+                    [ux_update_response_cmd("upd-b", .Rejected(temporal.api.failure.v1.Failure {}))],
+                ),
+            )?
+            MocksHolder.sync(holder)
+            // The rejection message. The only command is upd-a's re-sent `ProtocolMessage`
+            // command: its machine stays in `AcceptCommandCreated` until the accepted event
+            // arrives, and their `commands()` filter (`!machine.is_final_state()`) keeps
+            // re-sending it. The rejection itself ships NO command.
+            let req3 = ux_wft_request(holder.script, 2u64)
+            let types3 = ux_command_types(req3)
+            assert types3.len() == 1u64
+            assert types3[0] is .ProtocolMessage
+            let msgs3 = ux_completion_messages(req3)
+            assert msgs3.len() == 1u64
+            assert msgs3[0].id == "update-upd-b/reject"
+            assert msgs3[0].protocol_instance_id == "upd-b"
+            if msgs3[0].body is .Some(body) {
+                assert body.type_url == REJECTION_TYPE_URL
+            } else {
+                assert false
+            }
+        }
+    }
+}
+
 test "ux_update_admitted_event_drives_a_do_update_job" {
     // Their durable-update path (their `workflow_machines.rs`'s `update_admitted_event_messages`):
     // the server writes a `WorkflowExecutionUpdateAdmitted` event for a durably admitted update
