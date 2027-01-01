@@ -2053,3 +2053,127 @@ test "speculative_wft_with_command_event" {
         let _ = wm_iterate_machines(mut wfm, [complete_workflow_cmd()])
     }
 }
+
+// ---------------------------------------------------------------------------------------------
+// ContinueAsNewWorkflowMachine — the terminal command + the started-info augment
+// (M6 Lane 8 stage 3; their `handle_driven_results`' ContinueAsNew arm +
+// `augment_continue_as_new_with_current_values`).
+// ---------------------------------------------------------------------------------------------
+
+/// Their `ContinueAsNewWorkflowExecution { workflow_type, task_queue, arguments }.into()`.
+fn continue_as_new_cmd(move workflow_type: str, move task_queue: str) -> WFCommand {
+    WFCommand {
+        variant: .ContinueAsNewWorkflowExecution(coresdk.workflow_commands.ContinueAsNewWorkflowExecution {
+            workflow_type: workflow_type,
+            task_queue: task_queue,
+            arguments: [],
+        }),
+        annotations: empty_annotations(),
+    }
+}
+
+test "workflow_machines_continue_as_new_terminal_command" {
+    provide { std.sys.Clock.Fixed } {
+        // WES + a full WFT produce the init activation; lang's `ContinueAsNewWorkflowExecution`
+        // is a TERMINAL command (their `wf_command_is_terminal` includes it): the server command
+        // ships, the machine is created, and the run is finished (the end time is set).
+        let t = TestHistoryBuilder {}
+        let _ = TestHistoryBuilder.add_by_type(mut t, .WorkflowExecutionStarted)
+        TestHistoryBuilder.add_full_wf_task(mut t)
+        let hist = wm_test_update(t)
+        let wfm = wm_new(wm_test_basics(hist.clone()))
+        let _ = wm_new_work_from_server(mut wfm, hist.clone(), [], false)
+        let _ = wm_get_wf_activation(mut wfm)
+
+        let can = continue_as_new_cmd("next-wf", "tq")
+        let iterated = wm_iterate_machines(mut wfm, [can])
+        assert iterated.is_ok()
+        let cmds = wm_get_commands(mut wfm)
+        assert cmds.len() == 1u64
+        assert cmds[0].command_type is .ContinueAsNewWorkflowExecution
+        // The machine is created in `ContinueAsNewWorkflowCommandCreated` (their
+        // `continue_as_new` fires `Schedule` at construction).
+        let can_key = wfm.commands[0].machine
+        let m = wm_machine(wfm, can_key)
+        assert m.is_ok()
+        if m.is_ok() {
+            if m is .Ok(.ContinueAsNew { machine: cm }) {
+                assert cm.state is .ContinueAsNewWorkflowCommandCreated
+            } else {
+                assert false
+            }
+        }
+        // The terminal command finished the run.
+        assert wm_workflow_is_finished(wfm)
+    }
+}
+
+test "workflow_machines_continue_as_new_augments_from_started_info" {
+    provide { std.sys.Clock.Fixed } {
+        // Their `augment_continue_as_new_with_current_values`: a lang continue-as-new command
+        // with no memo / retry policy / search attributes inherits the run's CURRENT values —
+        // the started info's memo + retry policy, and the search attributes (started attrs
+        // extended by the upsert modifications).
+        let t = TestHistoryBuilder {}
+        let _ = TestHistoryBuilder.add_by_type(mut t, .WorkflowExecutionStarted)
+        TestHistoryBuilder.add_full_wf_task(mut t)
+        let hist = wm_test_update(t)
+        let wfm = wm_new(wm_test_basics(hist.clone()))
+        let _ = wm_new_work_from_server(mut wfm, hist.clone(), [], false)
+        let _ = wm_get_wf_activation(mut wfm)
+
+        // The started info: a memo + a retry policy + search attributes. (Their harness reads
+        // these off the WES event; the leg injects them directly — the augment's read is
+        // `drive_me.get_started_info()`, the same accessor either way.)
+        let memo = temporal.api.common.v1.Memo {
+            fields: [temporal.api.common.v1.Memo_FieldsEntry {
+                key: "memo-key",
+                value: .Some(temporalio.common.to_json_payload("memo-value")),
+            }],
+        }
+        let retry = temporal.api.common.v1.RetryPolicy {
+            maximum_attempts: 5,
+        }
+        let search = temporal.api.common.v1.SearchAttributes {
+            indexed_fields: [temporal.api.common.v1.SearchAttributes_IndexedFieldsEntry {
+                key: "custom_kw",
+                value: .Some(temporalio.common.to_json_payload("v")),
+            }],
+        }
+        wfm.drive_me.started_attrs = .Some(WorkflowStartedInfo {
+            workflow_task_timeout: .None,
+            memo: .Some(memo),
+            search_attrs: .Some(search),
+            retry_policy: .Some(retry),
+        })
+
+        let can = continue_as_new_cmd("next-wf", "")
+        let iterated = wm_iterate_machines(mut wfm, [can])
+        assert iterated.is_ok()
+        let cmds = wm_get_commands(mut wfm)
+        assert cmds.len() == 1u64
+        if cmds[0].attributes is .Some(.ContinueAsNewWorkflowExecutionCommandAttributes(attrs)) {
+            // The memo + retry policy inherited from the started info.
+            if attrs.memo is .Some(m) {
+                assert m.fields.len() == 1u64
+                assert m.fields[0].key == "memo-key"
+            } else {
+                assert false
+            }
+            if attrs.retry_policy is .Some(rp) {
+                assert rp.maximum_attempts == 5
+            } else {
+                assert false
+            }
+            // The search attributes inherited from the current view.
+            if attrs.search_attributes is .Some(sa) {
+                assert sa.indexed_fields.len() == 1u64
+                assert sa.indexed_fields[0].key == "custom_kw"
+            } else {
+                assert false
+            }
+        } else {
+            assert false
+        }
+    }
+}

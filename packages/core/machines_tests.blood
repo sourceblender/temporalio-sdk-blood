@@ -86,6 +86,21 @@ fn fail_apply(
     }
 }
 
+fn can_apply(
+    mut machine: ContinueAsNewMachine,
+    ev: ContinueAsNewEvent,
+    mut observed: std.Vec<CoveredTransition>,
+) -> () {
+    let from_name = continue_as_new_state_name(machine.state)
+    let event_name = continue_as_new_event_name(ev)
+    let tr = continue_as_new_on_event(machine, ev)
+    if tr is .Ok(t) {
+        let to_name = continue_as_new_state_name(t.next)
+        machine.state = t.next
+        observed.push(covered_transition(from_name, to_name, event_name))
+    }
+}
+
 fn wft_started_dat(id: i64, secs: i64) -> WFTStartedDat {
     WFTStartedDat {
         current_time_millis: google.protobuf.Timestamp { seconds: secs, nanos: 0 },
@@ -250,6 +265,98 @@ test "fail_workflow_machine_transition_coverage" {
         assert ct_has(FAIL_WF_TRANSITIONS, o.from_state, o.to_state, o.event)
         j += 1
     }
+}
+
+// ---------------------------------------------------------------------------------------------
+// ContinueAsNewWorkflowMachine — 3 / 3 / 3 (M6 Lane 8 stage 3)
+// ---------------------------------------------------------------------------------------------
+
+test "continue_as_new_workflow_machine_transition_coverage" {
+    let observed: std.Vec<CoveredTransition> = []
+    let m = ContinueAsNewMachine { state: .Created }
+    can_apply(mut m, .Schedule, mut observed)
+    assert m.state is .ContinueAsNewWorkflowCommandCreated
+    can_apply(mut m, .CommandContinueAsNewWorkflowExecution, mut observed)
+    assert m.state is .ContinueAsNewWorkflowCommandCreated
+    can_apply(mut m, .WorkflowExecutionContinuedAsNew, mut observed)
+    assert m.state is .ContinueAsNewWorkflowCommandRecorded
+    assert continue_as_new_machine_is_final_state(m)
+
+    let i: u64 = 0
+    while i < CONTINUE_AS_NEW_TRANSITIONS.len() {
+        let row = CONTINUE_AS_NEW_TRANSITIONS[i]
+        assert ct_has(observed, row.from_state, row.to_state, row.event)
+        i += 1
+    }
+    let j: u64 = 0
+    while j < observed.len() {
+        let o = observed[j]
+        assert ct_has(CONTINUE_AS_NEW_TRANSITIONS, o.from_state, o.to_state, o.event)
+        j += 1
+    }
+}
+
+test "continue_as_new_constructor_builds_the_machine_and_command" {
+    // Their `continue_as_new(attribs, use_compatible_version)`: the machine lands in
+    // `ContinueAsNewWorkflowCommandCreated` and the server command comes from
+    // `continue_as_new_cmd_to_api` — NOT from a transition (their `on_schedule` produces none).
+    let nmc = continue_as_new(
+        coresdk.workflow_commands.ContinueAsNewWorkflowExecution {
+            workflow_type: "next-workflow",
+            task_queue: "next-queue",
+            arguments: [temporalio.common.to_json_payload("x")],
+        },
+        true,
+    )
+    assert nmc.machine is .ContinueAsNew { .. }
+    let .ContinueAsNew { machine } = nmc.machine else { assert false }
+    assert machine.state is .ContinueAsNewWorkflowCommandCreated
+    // The command attributes: type + queue + input + the `inherit_build_id` flag.
+    let .ContinueAsNewWorkflowExecutionCommandAttributes(attrs) = nmc.command else { assert false }
+    assert attrs.inherit_build_id
+    if attrs.workflow_type is .Some(wt) {
+        assert wt.name == "next-workflow"
+    } else {
+        assert false
+    }
+    if attrs.task_queue is .Some(tq) {
+        assert tq.name == "next-queue"
+    } else {
+        assert false
+    }
+    if attrs.input is .Some(plys) {
+        assert plys.payloads.len() == 1u64
+    } else {
+        assert false
+    }
+    // Their empty memo/headers → `.None` on the command.
+    assert attrs.memo.is_none()
+    assert attrs.header.is_none()
+}
+
+test "continue_as_new_machine_handle_command_and_event" {
+    // Their `TryFrom<CommandType>` / `TryFrom<HistEventData>` conversions.
+    let m = ContinueAsNewMachine { state: .ContinueAsNewWorkflowCommandCreated }
+    let res = continue_as_new_machine_handle_command(mut m, .ContinueAsNewWorkflowExecution)
+    assert res.is_ok()
+    // A foreign command type is a non-match (their `Err(())` → the caller's nondeterminism).
+    let res2 = continue_as_new_machine_handle_command(mut m, .CompleteWorkflowExecution)
+    assert res2.is_err()
+    // The history event that records the continuation.
+    let dat = HistEventData {
+        event: temporal.api.history.v1.HistoryEvent {
+            event_id: 1i64,
+            event_type: .WorkflowExecutionContinuedAsNew,
+            attributes: .Some(.WorkflowExecutionContinuedAsNewEventAttributes(
+                temporal.api.history.v1.WorkflowExecutionContinuedAsNewEventAttributes {},
+            )),
+        },
+        replaying: false,
+        current_task_is_last_in_history: false,
+    }
+    let m2 = ContinueAsNewMachine { state: .ContinueAsNewWorkflowCommandCreated }
+    let res3 = continue_as_new_machine_handle_event(mut m2, dat)
+    assert res3.is_ok()
 }
 
 fn cancel_wf_apply(
