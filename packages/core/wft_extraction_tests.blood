@@ -338,8 +338,13 @@ test "report_wft_failure only reports a first-attempt task" {
         let reply = temporal.api.workflowservice.v1.RespondWorkflowTaskFailedResponse.encode(
             temporal.api.workflowservice.v1.RespondWorkflowTaskFailedResponse {},
         )
+        let qr_reply = temporal.api.workflowservice.v1.RespondQueryTaskCompletedResponse.encode(
+            temporal.api.workflowservice.v1.RespondQueryTaskCompletedResponse {},
+        )
         let script = std.sync.Shared.new_mutex(
-            temporalio.client.Script.empty().with("RespondWorkflowTaskFailed", [.Reply { proto: reply }]),
+            temporalio.client.Script.empty()
+                .with("RespondWorkflowTaskFailed", [.Reply { proto: reply }])
+                .with("RespondQueryTaskCompleted", [.Reply { proto: qr_reply }]),
         )
         defer std.sync.Shared.release_mutex(move script)
 
@@ -407,7 +412,8 @@ test "report_wft_failure only reports a first-attempt task" {
             let status3 = report_wft_failure(we_client(), move retryable)
             if status3 is .DropWft { () } else { assert false }
 
-            // 4. A legacy query needs the legacy-query response RPC, which is deferred.
+            // 4. A legacy query is answered through the query-response RPC (their
+            //    `respond_legacy_query(tt, LegacyQueryResult::Failed(failure))`). M5b-2b.
             let legacy = FailedActivationWFTReport {
                 task_token: temporalio.common.TaskToken.new(std.bytes.of_str("token")),
                 workflow_id: "wfid",
@@ -417,11 +423,14 @@ test "report_wft_failure only reports a first-attempt task" {
                 kind: .LegacyQuery,
             }
             let status4 = report_wft_failure(we_client(), move legacy)
-            if status4 is .NotReported { () } else { assert false }
+            if status4 is .Reported { () } else { assert false }
 
             // Only the first report went out.
             let calls = std.sync.Shared.with_mutex(script, { s => { temporalio.client.Script.calls(s, "RespondWorkflowTaskFailed") } })
             assert calls == 1u64
+            // The legacy query's failure went out through the query-response RPC. M5b-2b.
+            let qcalls = std.sync.Shared.with_mutex(script, { s => { temporalio.client.Script.calls(s, "RespondQueryTaskCompleted") } })
+            assert qcalls == 1u64
         }
     }
 }

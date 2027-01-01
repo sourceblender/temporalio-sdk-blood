@@ -1261,3 +1261,81 @@ M6 targets (parity-sweep fan-out) — the remaining deferred test groups:
   cancel-wait ports, `local_activity_eviction`, `nexus_operations`, `query_eviction`,
   `replay_flag`, `workers`, `workflow_cancels`, and the bulk of `workflow_tasks`) — the M6
   fan-out, per-group prerequisites TBD.
+
+## Phase-2 step 5, M5b-2b M2 — the query machinery + the queries.rs ports (2027-01-01, `packages/core`, `packages/client`, `packages/common`)
+
+Shipped in M2: the full legacy-query + new-query machinery (pending queries ride
+`OutstandingWft`, ship as their own activation once the task's other work is done, and answer
+through `RespondQueryTaskCompleted` or the WFT completion's `query_results`), the
+`WftFailureKind` legs of the failed-activation path, and the seven queries.rs ports. `blood check`
+clean, `blood lint` 129 (baseline, 0 new), **354 workspace tests pass** (up from 347), with the
+17 gated skips. Branch: `phase2-step5-update-queries`.
+
+| file | their source |
+|---|---|
+| `worker_client.blood` | `LegacyQueryResult` + `WorkerClient.respond_legacy_query` (the `RespondQueryTaskCompleted` RPC) + `WorkerRpcError.message_too_large` (copied in `from_call`) — their `managed_run.rs`'s `respond_legacy_query` + the query-response leg |
+| `task_token.blood` (`packages/common`) | `TaskToken.duplicate` — their `TaskToken` is `Copy`; the wrapper answers twice with the same token |
+| `protosext.blood` | `grpc_message_too_large_failure()` — their `make_grpc_message_too_large_failure` |
+| `wft_extraction.blood` | `respond_legacy_query_wrapped` (the NotFound → warn / MESSAGE_TOO_LARGE → retry-as-failed / other → warn arms) + the `LegacyQuery` arm of `report_wft_failure` → `.Reported` — their `respond_legacy_query` wrapper + `handle_activation_failed` |
+| `workflow_machines.blood` | M2a: the faithful `all_query` check, `ao_start_task` on the new WFT, `ao_activation_emitted(all_query)` — query-only activations are `is_replaying` — plus the `was_legacy_query` pass-through into `wm_new_work_from_server` |
+| `workflows.blood` | the whole query machinery: `OutstandingActivationKind` / `OutstandingWft.pending_queries` / `.activation_kind`, `classify_activation_kind`, `pending_work_is_legacy_query`, `put_queries_in_act`, `wf_command_is_terminal`, `preprocess_command_sequence`, `command_is_non_legacy_query`, `has_non_legacy_query_response`; the extraction path (pending-query construction, both-set drop, "Query expired" AutoFail, query-only diversion) + the completion path (`has_pending_query`, the `is_query_playback` / `has_query_responses` gate, the legacy-only short-circuit, the query-activation ship, `query_responses` on the completion) + `complete_failed_activation`'s kind legs |
+| `wft_extraction_tests.blood` | case 4 updated: the `LegacyQuery` failure → `.Reported` + the scripted `RespondQueryTaskCompleted` call assertion |
+| `queries_tests.blood` (new, 744 LOC) | the seven queries.rs ports + the `qt_*` helpers (the `worker_tests.blood` worker-harness pattern) |
+| `callback_based.blood` + `retry.blood` (`packages/client`) | the scripted `.Fail` step computes the message-too-large marker (so tests can drive their retry short-circuit); `is_message_too_large` becomes `pub` |
+
+Parity oracle — their tests by name (`core_tests/queries.rs`, 15 names / 22 rstest cases):
+
+| their test | the port | status |
+|---|---|---|
+| `legacy_query` (`include_history = false`) | `queries_tests.blood::legacy_query` | matched (the `with_history` case deferred — see below) |
+| `new_queries` (`num_queries = 3`) | `queries_tests.blood::new_queries` | matched (the `1` case is the same shape, fewer jobs) |
+| `legacy_query_failure_on_wft_failure` | `queries_tests.blood::legacy_query_failure_on_wft_failure` | matched |
+| `legacy_query_response_gets_not_found_not_fatal` | `queries_tests.blood::legacy_query_response_gets_not_found_not_fatal` | matched |
+| `legacy_query_too_large_responds_with_failure` | `queries_tests.blood::legacy_query_too_large_responds_with_failure` | matched |
+| `new_query_fail` | `queries_tests.blood::new_query_fail` | matched |
+| `cached_legacy_query_sees_lang_flags_not_yet_in_history` | `queries_tests.blood::cached_legacy_query_sees_lang_flags_not_yet_in_history` | matched |
+
+Deferred (dated):
+
+- 2027-01-01 — **Eight more `queries.rs` tests deferred**:
+  `query_failure_because_nondeterminism`, `legacy_query_after_complete`,
+  `query_cache_miss_causes_page_fetch_dont_reply_wft_too_early`,
+  `query_replay_with_continue_as_new_doesnt_reply_empty_command`,
+  `legacy_query_combined_with_timer_fire_repro`,
+  `build_id_set_properly_on_query_on_first_task`, `queries_arent_lost_in_buffer_void`,
+  `a_cached_run_takes_the_next_task_after_a_legacy_query_fails_to_catch_up` — they need the
+  cache eviction, the page fetch (the `GetWorkflowExecutionHistory` cache-miss leg), the poll
+  buffer, the continue-as-new replay interaction, or the build-id capture; the machinery they
+  exercise (`put_queries_in_act`, the query-activation ship, the query-result gate) is ported.
+  The `legacy_query` `with_history` case (query + history on the same task) rides the same
+  deferral — the port ships the `without_history` case.
+- 2027-01-01 — **The `event_groups.rs` port stays an M6 target** (its query legs are the same
+  machinery; the eviction / buffer prerequisites are shared).
+
+Divergences:
+
+- 2027-01-01 — **A query-only WFT diverts directly to a query activation in the extraction path**:
+  their flow is Autocomplete → DoNothing → ReadyForQueries; the harness has no `Autocomplete`, so
+  the extraction path diverts an empty-history + query task straight to the query activation
+  (`is_replaying = true` via the M2a `all_query` leg).
+- 2027-01-01 — **`RetryableLegacyQuery` is unreachable from the harness call sites**: their
+  `failed_completion`'s `is_no_report_query_fail` needs reason ∈ {Unspecified,
+  PaginationOrHistoryFetch}; the harness's call sites pass LangFail / Nondeterminism / Fatal. The
+  variant + the `DropWft` arm exist; no call site produces it.
+- 2027-01-01 — **No `hold_local_resolutions_until_next_wft`**: their classification of an
+  `AttachedQueries` activation holds the LA resolutions until the next WFT; the harness has no LA
+  hold, so an attached-query activation ships without it.
+- 2027-01-01 — **One pending activation per run**: their `_check_more_activations` can queue more
+  activations while one is pending; the harness ships at most one pending activation per run (the
+  next waits for the completion to drain the slot).
+- 2027-01-01 — **`force_new_wft` for pending LA resolutions not ported** (needs the LA hold).
+- 2027-01-01 — **The Query-expired AutoFail ships through the harness's failure legs**: their
+  condition (`was_legacy_query && wft_started_id == 0 && previous_wft_started_id <
+  last_wft_started_id` → Fatal "Query expired") is preserved, but the failure is constructed via
+  `complete_failed_activation` (kind `LegacyQuery` → `respond_legacy_query(Failed)`).
+- 2027-01-01 — **`TaskToken.duplicate` instead of `Clone`**: Blood's `TaskToken` is not `Clone`
+  (their `TaskToken` is `Copy`); the wrapper duplicates the bytes so it can answer twice.
+- 2027-01-01 — **The scripted `.Fail` step computes `message_too_large`** from the status
+  (`is_message_too_large`): the production path copies the marker from `CallFailure` (the retry
+  layer's short-circuit), the test path synthesizes it, so the too-large port can script the
+  first attempt's `ResourceExhausted`.
