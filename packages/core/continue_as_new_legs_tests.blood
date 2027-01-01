@@ -1,0 +1,349 @@
+namespace temporalio.core
+
+// The ContinueAsNew preservation legs — their `core_tests/workflow_tasks.rs`.
+//
+// Parity oracle: temporalio/sdk-rust `crates/sdk-core/src/core_tests/workflow_tasks.rs:3474`
+// `continue_as_new_preserves_some_values`.
+//
+// Their leg, in full:
+//
+//     let memo = HashMap::<String, Payload>::from([("enchi".to_string(), b"cat".into())]).into();
+//     let search = HashMap::<String, Payload>::from([("noisy".to_string(), b"kitty".into())]).into();
+//     let retry_policy = RetryPolicy { backoff_coefficient: 13.37, ..Default::default() };
+//     let mut wes_attrs = default_wes_attribs();
+//     wes_attrs.memo = Some(memo);
+//     wes_attrs.search_attributes = Some(search);
+//     wes_attrs.retry_policy = Some(retry_policy);
+//     // …the WES event carries those attributes…
+//     // …lang answers with `ContinueAsNewWorkflowExecution { workflow_type: "meow", .. }`…
+//     let cmd = c.commands.pop().unwrap().attributes.unwrap();
+//     if let Attributes::ContinueAsNewWorkflowExecutionCommandAttributes(a) = cmd {
+//         assert_eq!(a.workflow_type.unwrap().name, "meow");
+//         assert_eq!(a.memo, wes_attrs.memo);
+//         assert_eq!(a.search_attributes, wes_attrs.search_attributes);
+//         assert_eq!(a.retry_policy, wes_attrs.retry_policy);
+//     } else { panic!("Wrong attributes type"); }
+//
+// **What the leg actually pins.** The lang command carries NO memo / search attributes /
+// retry policy of its own — the preservation comes from the RUN's `WorkflowExecutionStarted`
+// attributes, read back off the history event. So the port has to drive the whole path:
+//
+//   WES event (memo / search_attributes / retry_policy)
+//     → `driven_workflow_start` → `DrivenWorkflow.started_attrs`
+//     → `wm_augment_continue_as_new` (their `augment_continue_as_new_with_current_values`)
+//     → the shipped `ContinueAsNewWorkflowExecutionCommandAttributes`.
+//
+// The upstream leg asserts the values are EQUAL to the started attributes; here the port
+// asserts them field-by-field, because the Blood proto's memo is a `Vec<MemoEntry>` on the
+// lang side and a `Memo` on the server-command side (their `HashMap<String, Payload>` is
+// both at once).
+//
+// **Divergences from their harness (the pull-harness adaptations the other legs use).**
+//  * Their test drives the worker through a `mock_worker_client` and asserts on the RPC
+//    that would be SENT (`complete_workflow_task`). The port asserts on the command the
+//    orchestrator BUILDS (`wm_get_commands`), which is the same value one step earlier: the
+//    server command is `continue_as_new_cmd_to_api(augmented)`, a pure projection of the
+//    augmented lang command, and the port asserts BOTH sides so the projection is covered.
+//  * Their `HashMap` memo/search maps are unordered; the port asserts the single entry
+//    (their map has one entry each, so ordering is not a difference).
+//
+// The lang surface is already in place and needs nothing from this leg:
+// `packages/sdk/workflows.blood`'s `ContinueAsNewOptions.into_request` carries `memo` /
+// `search_attributes` / `retry_policy`, and `packages/core/workflow_machines.blood:2186`'s
+// `.ContinueAsNewWorkflowExecution` dispatch arm calls the augment before the machine is
+// created. The leg is therefore a `packages/core` test-only slice — no production change.
+
+/// Their `ContinueAsNewWorkflowExecution { workflow_type, task_queue, arguments }.into()` —
+/// the lang command with NOTHING set, so the augment is the only thing that can fill the
+/// memo / search attributes / retry policy.
+fn canl_lang_command(move workflow_type: str) -> WFCommand {
+    WFCommand {
+        variant: .ContinueAsNewWorkflowExecution(coresdk.workflow_commands.ContinueAsNewWorkflowExecution {
+            workflow_type: workflow_type,
+            task_queue: "",
+            arguments: [],
+        }),
+        annotations: empty_annotations(),
+    }
+}
+
+/// Their `default_wes_attribs()` with the three preservation fields set — the run's start
+/// attributes. `backoff_coefficient: 13.37` is theirs, and it is deliberately a value no
+/// default produces: it proves the run's policy is carried, not a fresh default.
+fn canl_wes_attribs() -> temporal.api.history.v1.WorkflowExecutionStartedEventAttributes {
+    let base = default_wes_attribs()
+    temporal.api.history.v1.WorkflowExecutionStartedEventAttributes {
+        original_execution_run_id: base.original_execution_run_id.clone(),
+        workflow_type: base.workflow_type.clone(),
+        workflow_task_timeout: base.workflow_task_timeout.clone(),
+        task_queue: base.task_queue.clone(),
+        memo: .Some(temporal.api.common.v1.Memo {
+            fields: [temporal.api.common.v1.Memo_FieldsEntry {
+                key: "enchi",
+                value: .Some(temporalio.common.to_json_payload("cat")),
+            }],
+        }),
+        search_attributes: .Some(temporal.api.common.v1.SearchAttributes {
+            indexed_fields: [temporal.api.common.v1.SearchAttributes_IndexedFieldsEntry {
+                key: "noisy",
+                value: .Some(temporalio.common.to_json_payload("kitty")),
+            }],
+        }),
+        retry_policy: .Some(temporal.api.common.v1.RetryPolicy {
+            backoff_coefficient: 13.37,
+        }),
+        ..default_wes_attribs()
+    }
+}
+
+/// A history whose WES event carries the run's memo / search attributes / retry policy,
+/// followed by a full workflow task — their `TestHistoryBuilder` with
+/// `t.add(wes_attrs.clone()); t.add_full_wf_task();`.
+fn canl_history() -> HistoryUpdate {
+    let t = TestHistoryBuilder {}
+    let _ = TestHistoryBuilder.push_event(
+        mut t,
+        .WorkflowExecutionStarted,
+        .WorkflowExecutionStartedEventAttributes(canl_wes_attribs()),
+    )
+    TestHistoryBuilder.add_full_wf_task(mut t)
+    let info = TestHistoryBuilder.full_history_info(t)
+    HistoryUpdate.new_from_events(
+        info.events.clone(),
+        info.previous_started_event_id,
+        info.workflow_task_started_event_id,
+    )
+}
+
+/// Their `RunBasics` for the harness.
+fn canl_basics(move history: HistoryUpdate) -> RunBasics {
+    RunBasics {
+        workflow_id: "fake_wf_id",
+        workflow_type: DEFAULT_WORKFLOW_TYPE,
+        run_id: "run-1",
+        history: history,
+        capabilities: .None,
+        sdk_name: "blood",
+        sdk_version: "0.0.0",
+        task_queue: "tq",
+        r#namespace: "default",
+    }
+}
+
+/// Their `assert_eq!(a.workflow_type.unwrap().name, "meow")` plus the three preservation
+/// assertions, read off the SHIPPED server command.
+fn canl_assert_preserved(
+    cmd: view temporal.api.command.v1.Command,
+    move expect_workflow_type: str,
+) -> () {
+    match cmd.attributes {
+        .Some(.ContinueAsNewWorkflowExecutionCommandAttributes(a)) => {
+            // Their `assert_eq!(a.workflow_type.unwrap().name, "meow")` — the workflow type
+            // comes from the LANG command, not from the run.
+            match a.workflow_type {
+                .Some(wt) => {
+                    assert wt.name == expect_workflow_type
+                },
+                .None => {
+                    assert false
+                },
+            }
+            // Their `assert_eq!(a.memo, wes_attrs.memo)` — the run's memo.
+            match a.memo {
+                .Some(m) => {
+                    assert m.fields.len() == 1u64
+                    assert m.fields[0].key == "enchi"
+                    assert m.fields[0].value.is_some()
+                },
+                .None => {
+                    assert false
+                },
+            }
+            // Their `assert_eq!(a.search_attributes, wes_attrs.search_attributes)` — the
+            // run's search attributes.
+            match a.search_attributes {
+                .Some(sa) => {
+                    assert sa.indexed_fields.len() == 1u64
+                    assert sa.indexed_fields[0].key == "noisy"
+                    assert sa.indexed_fields[0].value.is_some()
+                },
+                .None => {
+                    assert false
+                },
+            }
+            // Their `assert_eq!(a.retry_policy, wes_attrs.retry_policy)` — the run's retry
+            // policy. `13.37` is the coefficient theirs sets.
+            match a.retry_policy {
+                .Some(rp) => {
+                    assert rp.backoff_coefficient == 13.37
+                },
+                .None => {
+                    assert false
+                },
+            }
+        },
+        _ => {
+            // Their `panic!("Wrong attributes type")`.
+            assert false
+        },
+    }
+}
+
+test "continue_as_new_preserves_some_values" {
+    provide { std.sys.Clock.Fixed } {
+        // Their leg: the WES event carries the run's memo / search attributes / retry
+        // policy; lang answers with a bare `ContinueAsNewWorkflowExecution { workflow_type:
+        // "meow" }`; the shipped command must carry all of the run's values.
+        let hist = canl_history()
+        let wfm = wm_new(canl_basics(hist.clone()))
+        let _ = wm_new_work_from_server(mut wfm, hist.clone(), [], false)
+        let _ = wm_get_wf_activation(mut wfm)
+
+        // The lang command sets NOTHING — the preservation is the augment's work.
+        let can = canl_lang_command("meow")
+        let iterated = wm_iterate_machines(mut wfm, [can])
+        assert iterated.is_ok()
+
+        let cmds = wm_get_commands(mut wfm)
+        assert cmds.len() == 1u64
+        canl_assert_preserved(cmds[0], "meow")
+    }
+}
+
+test "continue_as_new_preserves_some_values_on_the_augmented_lang_command" {
+    provide { std.sys.Clock.Fixed } {
+        // The same leg, read one step earlier: the AUGMENTED lang command (their
+        // `augment_continue_as_new_with_current_values`) already carries the run's memo /
+        // search attributes / retry policy, before the projection to the server command.
+        // Their leg asserts only the projected command; this one pins the seam the
+        // projection reads from, so a divergence in the projection cannot hide a
+        // divergence in the augment.
+        let hist = canl_history()
+        let wfm = wm_new(canl_basics(hist.clone()))
+        let _ = wm_new_work_from_server(mut wfm, hist.clone(), [], false)
+        let _ = wm_get_wf_activation(mut wfm)
+
+        // The augment, read directly (their `augment_continue_as_new_with_current_values`).
+        let started = wm_get_started_info(wfm)
+        assert started.is_some()
+        match started {
+            .Some(si) => {
+                // The run's start attributes reached the machine — the WES event is the
+                // only source for these three.
+                match si.memo {
+                    .Some(m) => {
+                        assert m.fields.len() == 1u64
+                        assert m.fields[0].key == "enchi"
+                    },
+                    .None => {
+                        assert false
+                    },
+                }
+                match si.search_attrs {
+                    .Some(sa) => {
+                        assert sa.indexed_fields.len() == 1u64
+                        assert sa.indexed_fields[0].key == "noisy"
+                    },
+                    .None => {
+                        assert false
+                    },
+                }
+                match si.retry_policy {
+                    .Some(rp) => {
+                        assert rp.backoff_coefficient == 13.37
+                    },
+                    .None => {
+                        assert false
+                    },
+                }
+            },
+            .None => {
+                assert false
+            },
+        }
+
+        let bare = coresdk.workflow_commands.ContinueAsNewWorkflowExecution {
+            workflow_type: "meow",
+            task_queue: "",
+            arguments: [],
+        }
+        let augmented = wm_augment_continue_as_new(wfm, bare)
+        // The memo became the lang command's `Vec<MemoEntry>`.
+        assert augmented.memo.len() == 1u64
+        assert augmented.memo[0].key == "enchi"
+        assert augmented.memo[0].value.is_some()
+        // The search attributes came from the run's CURRENT view.
+        match augmented.search_attributes {
+            .Some(sa) => {
+                assert sa.indexed_fields.len() == 1u64
+                assert sa.indexed_fields[0].key == "noisy"
+            },
+            .None => {
+                assert false
+            },
+        }
+        // The retry policy came from the started info.
+        match augmented.retry_policy {
+            .Some(rp) => {
+                assert rp.backoff_coefficient == 13.37
+            },
+            .None => {
+                assert false
+            },
+        }
+    }
+}
+
+test "continue_as_new_explicit_values_win_over_the_runs" {
+    provide { std.sys.Clock.Fixed } {
+        // Their augment is CONDITIONAL — the run's values are inherited only when the
+        // lang command left them unset ("their `if attrs.memo.is_empty()`" /
+        // "`if attrs.retry_policy.is_none()`" / "`if attrs.search_attributes.is_none()`").
+        // This leg pins the other side of each condition, so the preservation above is not
+        // read as "the run always wins".
+        let hist = canl_history()
+        let wfm = wm_new(canl_basics(hist.clone()))
+        let _ = wm_new_work_from_server(mut wfm, hist.clone(), [], false)
+        let _ = wm_get_wf_activation(mut wfm)
+
+        let explicit = coresdk.workflow_commands.ContinueAsNewWorkflowExecution {
+            workflow_type: "meow",
+            task_queue: "",
+            arguments: [],
+            memo: [coresdk.workflow_commands.ContinueAsNewWorkflowExecution_MemoEntry {
+                key: "explicit",
+                value: .Some(temporalio.common.to_json_payload("own")),
+            }],
+            search_attributes: .Some(temporal.api.common.v1.SearchAttributes {
+                indexed_fields: [temporal.api.common.v1.SearchAttributes_IndexedFieldsEntry {
+                    key: "explicit_kw",
+                    value: .Some(temporalio.common.to_json_payload("own")),
+                }],
+            }),
+            retry_policy: .Some(temporal.api.common.v1.RetryPolicy {
+                backoff_coefficient: 2.5,
+            }),
+        }
+        let augmented = wm_augment_continue_as_new(wfm, explicit)
+        // The lang command's own values are kept.
+        assert augmented.memo.len() == 1u64
+        assert augmented.memo[0].key == "explicit"
+        match augmented.search_attributes {
+            .Some(sa) => {
+                assert sa.indexed_fields.len() == 1u64
+                assert sa.indexed_fields[0].key == "explicit_kw"
+            },
+            .None => {
+                assert false
+            },
+        }
+        match augmented.retry_policy {
+            .Some(rp) => {
+                assert rp.backoff_coefficient == 2.5
+            },
+            .None => {
+                assert false
+            },
+        }
+    }
+}
