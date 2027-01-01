@@ -1256,3 +1256,186 @@ test "live: timer chain — two timers across three workflow tasks, each fire ad
         }
     }
 }
+
+// ---------------------------------------------------------------------------------------------
+// Leg 5 — the UPSERT-SEARCH-ATTRIBUTES live shape: the completion's
+// `UpsertWorkflowSearchAttributes` event lands in the history.
+//
+// Their oracle: `integ_tests/workflow_tests/upsert_search_attrs.rs::upsert_search_attrs_from_workflow`
+// (a workflow that upserts two keyword attributes) + `core_tests/workflow_tasks.rs` (the upsert
+// machine's command shape) + `integ_tests/workflow_tests/patches.rs::writes_change_markers` (the
+// patch machinery's synthesized upsert).
+//
+// The upsert rides the PATCH machinery's completion: the `SetPatchMarker` command creates the
+// patch machine, which ships the `core_patch` `RecordMarker` AND the `TemporalChangeVersion`
+// upsert alongside it, and the server records the `UpsertWorkflowSearchAttributes` event.
+//
+// The attribute key is `TemporalChangeVersion`: the only search attribute the dev server
+// registers by default. The sdk-rust oracle's custom `SEARCH_ATTR_TXT` / `SEARCH_ATTR_INT`
+// need a cluster-level registration this port's client cannot perform — the operator service
+// is NOT ported (see `client_rpc_surface_tests.blood::verify_all_operator_service_methods_implemented`).
+//
+// FINDING (this leg's design constraint, faithful to sdk-rust): the LANG-issued
+// `UpsertWorkflowSearchAttributes` command cannot be proven live on a stock dev server, and
+// that is sdk-rust's behavior too:
+//
+//   * a lang upsert of a CUSTOM key is rejected by the server ("Namespace default has no
+//     mapping defined for search attribute …") — the registration needs the operator service;
+//   * a lang upsert of `TemporalChangeVersion` takes the machine's `warn!` path (their
+//     `upsert_search_attrs`: a direct version upsert "is not permitted and has no effect"),
+//     which creates the command with an EMPTY `indexed_fields` map — and the server rejects
+//     that too ("BadSearchAttributes: IndexedFields is not set on
+//     UpsertWorkflowSearchAttributesCommand"). sdk-rust sends the same empty map (their
+//     `create_new(Default::default())` wraps it in `Some`), so the port is faithful; the
+//     upstream oracle avoids the case by upserting custom attributes on a provisioned
+//     cluster.
+//
+// The patch machinery's OWN upsert carries a real `TemporalChangeVersion` value, so it is
+// accepted — and that is the shape this leg proves.
+// ---------------------------------------------------------------------------------------------
+
+test "live: upsert-search-attributes — the patch machinery's upsert lands in the history as an event" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, tls.Disabled } {
+        if !live_enabled() {
+            std.test.skip("set TEMPORAL_LIVE=1 with `temporal server start-dev` running on 127.0.0.1:7233")
+        }
+
+        let options = temporalio.client.ConnectionOptions.new(live_address())
+        let options = temporalio.client.ConnectionOptions.set_client_name(move options, "temporal-blood-upsert-sa")
+        let options = temporalio.client.ConnectionOptions.with_compression(move options, .None)
+        let options = temporalio.client.ConnectionOptions.set_identity(move options, "blood-upsert-sa")
+        let pool_config: temporalio.client.Connection = temporalio.client.Connection.from_options(options.clone())
+
+        provide {
+            temporalio.client.ChannelPool.Live(pool_config),
+            temporalio.client.GrpcCaller.Network,
+            std.sys.Clock.Live,
+            std.sys.Random.Live,
+        } {
+            let conn: temporalio.client.Connection = temporalio.client.Connection.connect(move options)?
+            let client = temporalio.client.Client.new(
+                conn.clone(),
+                temporalio.client.ClientOptions.new("default"),
+            )
+            let task_queue: str = "upsert-sa-mq-${temporalio.client.new_uuid_v4()}"
+            let workflow_id: str = "upsert-sa-wf-${temporalio.client.new_uuid_v4()}"
+            let handle = temporalio.client.Client.start_workflow(
+                client.clone(),
+                temporalio.client.UntypedWorkflow.new("UpsertSaLive"),
+                temporalio.common.RawValue.from_json("Temporal"),
+                temporalio.client.WorkflowStartOptions.new(task_queue.clone(), workflow_id.clone()),
+            )?
+            let run_id: str = temporalio.client.WorkflowHandle.run_id(handle) ?? ""
+            assert run_id != ""
+            let _ = dbg("upsert-sa: started workflow_id=${workflow_id} run_id=${run_id}")
+
+            let worker_config = WorkerConfig.new("default", task_queue.clone())
+            let worker = Worker.new(worker_config, conn.clone())
+            let ns_info = Worker.validate(worker)?
+            let capabilities = NamespaceCapabilities.from_namespace_info(ns_info)
+            let poller_behavior = Worker.workflow_poller_behavior(worker)
+            let worker = Worker.with_capabilities(move worker, capabilities)
+            let instance_key: str = Worker.worker_instance_key(worker)
+            let wft_client = WorkerClient.new(conn.clone(), "default", instance_key.clone())
+            let act_client = WorkerClient.new(conn.clone(), "default", instance_key.clone())
+            let wf_client = WorkerClient.new(conn.clone(), "default", instance_key.clone())
+            let mgr_client = WorkerClient.new(conn.clone(), "default", instance_key.clone())
+
+            let counters = std.sync.Shared.new_mutex(dealer_counters(2u64, 2u64))
+            defer std.sync.Shared.release_mutex(move counters)
+            let scaler = std.sync.Shared.new_mutex(
+                new_poll_scaler_state(poller_behavior, capabilities.poller_autoscaling),
+            )
+            defer std.sync.Shared.release_mutex(move scaler)
+            let workflows = new_workflows_state("default", 100u64)
+            defer std.sync.Shared.release_mutex(move workflows)
+            let activities = new_activity_task_manager_state()
+            defer std.sync.Shared.release_mutex(move activities)
+            let act_stream = new_activity_task_poller()
+
+            let wft_ch = std.sync.Channel.unbounded<std.Result<PermittedWft, grpc.Status>>()
+            let wft_sink = std.sync.Channel.sink(wft_ch)
+            defer std.sync.Sink.release(move wft_sink)
+            let wft_buffer = std.sync.Shared.new_mutex(WftBufferState { channel: wft_ch })
+            defer live_free_wft_buffer(move wft_buffer)
+            let wft_started = new_started_cell()
+            let act_ch = std.sync.Channel.unbounded<std.Result<PermittedAct, grpc.Status>>()
+            let act_sink = std.sync.Channel.sink(act_ch)
+            defer std.sync.Sink.release(move act_sink)
+            let act_buffer = std.sync.Shared.new_mutex(ActBufferState { channel: act_ch })
+            defer live_free_act_buffer(move act_buffer)
+            let act_started = new_started_cell()
+
+            provide {
+                Shutdown.Source(new_shutdown_state(), new_shutdown_wake()),
+                SlotDealer.Fixed(counters.share()),
+                PollerCountObserver.None,
+                PollScaler.Fixed(scaler.share()),
+                WorkflowTaskPollSource.Network(wft_client, PollSourceConfig.new(task_queue.clone())),
+                WorkflowTaskPollBuffer.Live(wft_buffer.share(), wft_started),
+                ActivityTaskPollSource.Network(act_client, PollSourceConfig.new(task_queue.clone())),
+                ActivityTaskPollBuffer.Live(act_buffer.share(), act_started),
+                Workflows.Stub(workflows.share(), wf_client, capabilities),
+                ActivityTaskManager.Live(activities.share(), act_stream, mgr_client),
+            } {
+                scope {
+                    let pollers = fork { run_pollers(wft_sink, act_sink, capabilities.graceful_poll_shutdown) }
+                    defer live_stop_pollers(move pollers)
+
+                    // WFT #1 → `InitializeWorkflow`; lang calls `patched("p1")` — the patch
+                    // machinery's own synthesized upsert rides the same completion.
+                    let activation = Worker.poll_workflow_activation(worker)?
+                    assert activation.run_id == run_id
+                    assert activation.jobs.len() == 1u64
+                    if activation.jobs[0].variant is .Some(.InitializeWorkflow(job)) {
+                        assert job.workflow_type == "UpsertSaLive"
+                        let _ = dbg("upsert-sa: WFT #1 delivered InitializeWorkflow; lang upserts and patches")
+                    } else {
+                        assert false
+                    }
+                    let set_patch = coresdk.workflow_commands.WorkflowCommand {
+                        variant: .Some(.SetPatchMarker(coresdk.workflow_commands.SetPatchMarker {
+                            patch_id: "p1",
+                            deprecated: false,
+                        })),
+                    }
+                    Worker.complete_workflow_activation(
+                        worker,
+                        live_wf_completion(run_id.clone(), [set_patch, live_complete_cmd("upserted")]),
+                    )?
+                    assert Workflows.retained_workflows() == 0u64
+                    let _ = dbg("upsert-sa: the workflow completed with the upsert + patch marker; nothing retained")
+
+                    Worker.shutdown(worker)
+                    assert Shutdown.is_triggered()
+                    assert AllPermitsTracker.all_done(worker.tracker)
+                    assert SlotDealer.available(.Workflow) == 2u64
+                    assert SlotDealer.available(.Activity) == 2u64
+                    let _ = dbg("upsert-sa: shutdown complete; all slots returned")
+                }
+
+                let result = temporalio.client.WorkflowHandle.get_result(
+                    handle,
+                    temporalio.client.WorkflowGetResultOptions.default(),
+                )?
+                let out: str = temporalio.common.RawValue.to_json<str>(move result)?
+                assert out == "upserted"
+                let _ = dbg("upsert-sa: workflow result = ${out}")
+
+                let events = temporalio.client.WorkflowHandle.fetch_history_for_run(
+                    handle,
+                    run_id,
+                    temporalio.client.WorkflowFetchHistoryOptions.default(),
+                )?
+                let _ = dbg("upsert-sa: history = ${live_event_summary(events)}")
+                // The patch machinery's `core_patch` marker and the upsert event(s).
+                assert live_count(events, .MarkerRecorded) == 1u64
+                assert live_count_marker(events, "core_patch") == 1u64
+                // The patch machinery's synthesized upsert — the server records the
+                // `UpsertWorkflowSearchAttributes` event (the machine's `Done` leg).
+                assert live_count(events, .UpsertWorkflowSearchAttributes) == 1u64
+                assert live_has_event(events, .WorkflowExecutionCompleted)
+            }
+        }
+    }
+}
