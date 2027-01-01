@@ -1,0 +1,80 @@
+namespace temporalio.core
+
+// Regression for the 2027-01-01 fixture bug: `add_by_type(.TimerStarted)` used to leave
+// `timer_id` empty, and `TimerFired` matching (the timer machine compares the fired event's
+// id to the command seq, and the started event is what a server would have stamped from that
+// same command) could not see it. `add_timer_fired` now stamps the id back onto the started
+// event. The machine leg is the matching proof: FireTimer seq 7, not a nondeterminism.
+
+fn hb_timer_started_id(t: TestHistoryBuilder, event_id: i64) -> str {
+    let idx: u64 = (event_id - 1i64).to_u64()
+    let ev = t.events.get_cloned(idx) ?? temporal.api.history.v1.HistoryEvent {}
+    match ev.attributes {
+        .Some(.TimerStartedEventAttributes(a)) => a.timer_id.clone(),
+        _ => "",
+    }
+}
+
+fn hb_test_update(t: TestHistoryBuilder) -> HistoryUpdate {
+    let info = TestHistoryBuilder.full_history_info(t)
+    HistoryUpdate.new_from_events(
+        info.events.clone(),
+        info.previous_started_event_id,
+        info.workflow_task_started_event_id,
+    )
+}
+
+test "add_by_type_timer_started_keeps_id_for_fired_matching" {
+    provide { std.sys.Clock.Fixed } {
+        // Their default leaves the id empty. The stamp is what makes the started event agree
+        // with the fired event before any machine runs.
+        let bare = TestHistoryBuilder {}
+        let bare_id = TestHistoryBuilder.add_by_type(mut bare, .TimerStarted)
+        assert hb_timer_started_id(bare, bare_id) == ""
+
+        let t = TestHistoryBuilder {}
+        let _ = TestHistoryBuilder.add_by_type(mut t, .WorkflowExecutionStarted)
+        TestHistoryBuilder.add_full_wf_task(mut t)
+        let started = TestHistoryBuilder.add_by_type(mut t, .TimerStarted)
+        assert hb_timer_started_id(t, started) == ""
+        let _ = TestHistoryBuilder.add_timer_fired(mut t, started, "7")
+        assert hb_timer_started_id(t, started) == "7"
+        TestHistoryBuilder.add_workflow_task_scheduled_and_started(mut t)
+
+        let hist = hb_test_update(t)
+        let wfm = wm_new(RunBasics {
+            workflow_id: "wf-1",
+            workflow_type: DEFAULT_WORKFLOW_TYPE,
+            run_id: "run-1",
+            history: hist.clone(),
+            capabilities: .None,
+            sdk_name: "blood",
+            sdk_version: "0.0.0",
+            task_queue: "tq",
+            r#namespace: "default",
+        })
+        let applied = wm_new_work_from_server(mut wfm, hist.clone(), [], false)
+        assert applied is .Ok(_)
+        let act1 = wm_get_wf_activation(mut wfm)
+        wf_prepare_to_ship_activation(mut act1)
+        let _ = wm_iterate_machines(mut wfm, [
+            WFCommand {
+                variant: .StartTimer(coresdk.workflow_commands.StartTimer {
+                    seq: 7u32,
+                    start_to_fire_timeout: .Some(google.protobuf.Duration { seconds: 1, nanos: 0 }),
+                }),
+                annotations: empty_annotations(),
+            },
+        ])
+        let applied2 = wm_new_work_from_server(mut wfm, hist.clone(), [], false)
+        assert applied2 is .Ok(_)
+        let act2 = wm_get_wf_activation(mut wfm)
+        wf_prepare_to_ship_activation(mut act2)
+        assert act2.jobs.len() == 1u64
+        if act2.jobs[0].variant is .Some(.FireTimer(ft)) {
+            assert ft.seq == 7u32
+        } else {
+            assert false
+        }
+    }
+}

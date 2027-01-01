@@ -287,11 +287,12 @@ pub struct NewMachineWithResponse {
 /// Their `Machines` enum. Grows one variant per machine (workflow_task in M4a, complete/fail in
 /// M4a, timer in M4b, activity in M4c, signal_external in M5b-1, cancel_external in M5b-1,
 /// child_workflow in M5b-1, patch + upsert_search_attributes in M5b-2a-1, local_activity in
-/// M5b-2a-2, update in M5b-2b).
+/// M5b-2a-2, update in M5b-2b, cancel_workflow in M6).
 pub enum Machines {
     WorkflowTask { machine: WorkflowTaskMachine },
     CompleteWorkflow { machine: CompleteWorkflowMachine },
     FailWorkflow { machine: FailWorkflowMachine },
+    CancelWorkflow { machine: CancelWorkflowMachine },
     Timer { machine: TimerMachine },
     Activity { machine: ActivityMachine },
     SignalExternal { machine: SignalExternalMachine },
@@ -323,6 +324,11 @@ pub fn machines_handle_event(
         .FailWorkflow { machine: fm } => {
             let res = fail_workflow_machine_handle_event(mut fm, event_dat)
             m = .FailWorkflow { machine: fm }
+            res
+        },
+        .CancelWorkflow { machine: cwm } => {
+            let res = cancel_workflow_machine_handle_event(mut cwm, event_dat)
+            m = .CancelWorkflow { machine: cwm }
             res
         },
         .Timer { machine: tm } => {
@@ -395,6 +401,11 @@ pub fn machines_handle_command(
             m = .FailWorkflow { machine: fm }
             res
         },
+        .CancelWorkflow { machine: cwm } => {
+            let res = cancel_workflow_machine_handle_command(mut cwm, command_type)
+            m = .CancelWorkflow { machine: cwm }
+            res
+        },
         .Timer { machine: tm } => {
             let res = timer_machine_handle_command(mut tm, command_type)
             m = .Timer { machine: tm }
@@ -449,6 +460,7 @@ pub fn machines_is_final_state(m: view Machines) -> bool {
         .WorkflowTask { machine: wm } => workflow_task_machine_is_final_state(wm),
         .CompleteWorkflow { machine: cm } => complete_workflow_machine_is_final_state(cm),
         .FailWorkflow { machine: fm } => fail_workflow_machine_is_final_state(fm),
+        .CancelWorkflow { machine: cwm } => cancel_workflow_machine_is_final_state(cwm),
         .Timer { machine: tm } => timer_machine_is_final_state(tm),
         .Activity { machine: am } => activity_machine_is_final_state(am),
         .SignalExternal { machine: sm } => signal_external_machine_is_final_state(sm),
@@ -469,6 +481,7 @@ pub fn machines_name(m: view Machines) -> str {
         .WorkflowTask { .. } => "WorkflowTaskMachine",
         .CompleteWorkflow { .. } => "CompleteWorkflowMachine",
         .FailWorkflow { .. } => "FailWorkflowMachine",
+        .CancelWorkflow { .. } => "CancelWorkflowMachine",
         .Timer { .. } => "TimerMachine",
         .Activity { .. } => "ActivityMachine",
         .SignalExternal { .. } => "SignalExternalMachine",
@@ -483,14 +496,15 @@ pub fn machines_name(m: view Machines) -> str {
 
 /// Their `Machines::was_cancelled_before_sent_to_server` — true for cancellable machines whose
 /// cancel beat the send. The timer, activity, signal-external and child-workflow machines report
-/// it; complete/fail, the workflow-task machine, cancel-external, the patch and the
+/// it; complete/fail/cancel-workflow, the workflow-task machine, cancel-external, the patch and the
 /// upsert-search-attributes machines always report false (their match has no cancel-external arm
-/// — `_ => false`; the patch / upsert machines have no `Cancel` transition at all).
+/// — `_ => false`; the patch / upsert / cancel-workflow machines have no `Cancel` transition at all).
 pub fn machines_was_cancelled_before_sent(m: view Machines) -> bool {
     match m {
         .WorkflowTask { .. } => false,
         .CompleteWorkflow { .. } => false,
         .FailWorkflow { .. } => false,
+        .CancelWorkflow { .. } => false,
         .Timer { machine: tm } => timer_was_cancelled_before_sent(tm),
         .Activity { machine: am } => activity_was_cancelled_before_sent(am),
         .SignalExternal { machine: sm } => signal_external_was_cancelled_before_sent(sm),
@@ -541,6 +555,15 @@ pub const FAIL_WF_TRANSITIONS: std.Vec<CoveredTransition> = [
     covered_transition("Created", "FailWorkflowCommandCreated", "Schedule"),
     covered_transition("FailWorkflowCommandCreated", "FailWorkflowCommandCreated", "CommandFailWorkflowExecution"),
     covered_transition("FailWorkflowCommandCreated", "FailWorkflowCommandRecorded", "WorkflowExecutionFailed"),
+]
+
+// CancelWorkflowMachine: 3 / 3 / 3. `CancelWorkflowCommandRecorded` is the only final state.
+// Their `Schedule` produces no command (empty `CancelWorkflowCommand`); the self-loop is the
+// command-recorded echo.
+pub const CANCEL_WORKFLOW_TRANSITIONS: std.Vec<CoveredTransition> = [
+    covered_transition("Created", "CancelWorkflowCommandCreated", "Schedule"),
+    covered_transition("CancelWorkflowCommandCreated", "CancelWorkflowCommandCreated", "CommandCancelWorkflowExecution"),
+    covered_transition("CancelWorkflowCommandCreated", "CancelWorkflowCommandRecorded", "WorkflowExecutionCanceled"),
 ]
 
 // TimerMachine: 7 states / 7 events / 11 transitions. Note `Canceled`/`Fired` self-loop on

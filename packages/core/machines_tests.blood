@@ -252,6 +252,76 @@ test "fail_workflow_machine_transition_coverage" {
     }
 }
 
+fn cancel_wf_apply(
+    mut machine: CancelWorkflowMachine,
+    ev: CancelWorkflowEvent,
+    mut observed: std.Vec<CoveredTransition>,
+) -> () {
+    let from_name = cancel_workflow_state_name(machine.state)
+    let event_name = cancel_workflow_event_name(ev)
+    let tr = cancel_workflow_on_event(machine, ev)
+    if tr is .Ok(t) {
+        let to_name = cancel_workflow_state_name(t.next)
+        machine.state = t.next
+        observed.push(covered_transition(from_name, to_name, event_name))
+    }
+}
+
+test "cancel_workflow_machine_transition_coverage" {
+    // Every `CANCEL_WORKFLOW_TRANSITIONS` row, both directions: each table row is observed, and
+    // every observed triple is a table row. Their table is 3 states / 3 events / 3 transitions;
+    // one walk covers all three (the command echo is a self-loop).
+    let observed: std.Vec<CoveredTransition> = []
+    let m = CancelWorkflowMachine { state: .Created }
+    cancel_wf_apply(mut m, .Schedule, mut observed)
+    assert m.state is .CancelWorkflowCommandCreated
+    cancel_wf_apply(mut m, .CommandCancelWorkflowExecution, mut observed)
+    assert m.state is .CancelWorkflowCommandCreated
+    cancel_wf_apply(mut m, .WorkflowExecutionCanceled, mut observed)
+    assert m.state is .CancelWorkflowCommandRecorded
+    assert cancel_workflow_machine_is_final_state(m)
+
+    let i: u64 = 0
+    while i < CANCEL_WORKFLOW_TRANSITIONS.len() {
+        let row = CANCEL_WORKFLOW_TRANSITIONS[i]
+        assert ct_has(observed, row.from_state, row.to_state, row.event)
+        i += 1
+    }
+    let j: u64 = 0
+    while j < observed.len() {
+        let o = observed[j]
+        assert ct_has(CANCEL_WORKFLOW_TRANSITIONS, o.from_state, o.to_state, o.event)
+        j += 1
+    }
+    assert observed.len() == CANCEL_WORKFLOW_TRANSITIONS.len()
+}
+
+test "cancel_workflow_constructor_copies_details" {
+    // Their `cancel_workflow(attribs)` fires `Schedule` (no command) and attaches
+    // `CancelWorkflowExecutionCommandAttributes { details }` built outside the FSM.
+    let payload = temporal.api.common.v1.Payload { data: std.bytes.of_str("\"why\"") }
+    let nmc = cancel_workflow(
+        coresdk.workflow_commands.CancelWorkflowExecution {
+            details: .Some(temporal.api.common.v1.Payloads { payloads: [payload] }),
+        },
+    )
+    if nmc.machine is .CancelWorkflow { machine: m } {
+        assert m.state is .CancelWorkflowCommandCreated
+        assert !cancel_workflow_machine_is_final_state(m)
+    } else {
+        assert false
+    }
+    if nmc.command is .CancelWorkflowExecutionCommandAttributes(attrs) {
+        if attrs.details is .Some(p) {
+            assert p.payloads.len() == 1u64
+        } else {
+            assert false
+        }
+    } else {
+        assert false
+    }
+}
+
 test "complete_workflow_constructor_extracts_the_command" {
     // Their `complete_workflow(attribs)` fires `Schedule` once and returns the machine with its
     // first command's attributes — `CompleteWorkflowExecutionCommandAttributes { result }`.
