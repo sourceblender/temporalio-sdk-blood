@@ -203,7 +203,6 @@ owner.
 ---
 
 ### C5 — `docs/API-AUDIT.md:568`: "our client has 322 `pub fn`" (the tree says 364)
-
 **Verdict: CONTRADICTED (stale number).**
 
 **Evidence.** `blood map --sig` (the method §0 names as authoritative) →
@@ -213,7 +212,7 @@ owner.
 
 ---
 
-### C6 — `docs/API-AUDIT.md:566`: "65 `pub struct` + 24 `pub enum` (89 total)" (the tree says 80 + 28 = 108)
+### C6 — `docs/API-AUDIT.md:567`: "65 `pub struct` + 24 `pub enum` (89 total)" (the tree says 80 + 28 = 108)
 
 **Verdict: CONTRADICTED (stale number).**
 
