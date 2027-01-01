@@ -5598,6 +5598,14 @@ sat behind a blocker that a merge had already removed.
 **Landed, for real.** `packages/core/continue_as_new_legs_tests.blood` — three legs, all
 offline, all in `packages/core` (a test-only slice; **no production change**):
 
+**The ledger row's VERDICT is now stale too.** When the audit checked it, the row said
+"deferred" and that verdict was right — only its *reason* was false. It is no longer right:
+the leg is ported. `docs/CLONE-MAP.md:4973`'s blocker cell should now read
+**✓ LANDED** — `packages/core/continue_as_new_legs_tests.blood` — like the other landed
+rows in that same table (`✓ **LANDED**` at `:4975` and the rest). **This file is
+append-only for this lane, so the row was not edited here**; two sibling lanes are
+appending to it concurrently. The entry below is the record.
+
 | leg | what it pins |
 |---|---|
 | `continue_as_new_preserves_some_values` | the shipped server command carries the run's memo, search attributes and retry policy, plus the lang command's workflow type |
