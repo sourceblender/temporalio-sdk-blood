@@ -240,6 +240,11 @@ pub struct WorkflowMachines {
     /// Rejection-only tasks can be discarded, so they must not release LAs waiting on replay.
     /// Their `update_only_task`. M5b-2b.
     pub update_only_task: bool,
+    /// Their `WorkflowMachines.worker_config.replay_only` (a plain field here — the machines
+    /// hold flat state): a replay worker's history can end in a workflow task that doesn't
+    /// complete, which the machines treat as a live task; the replay worker must not start
+    /// local activities for it (their `apply_next_wft_from_history`'s gate). M6 L0-i.
+    pub replay_only: bool = false,
     pub have_seen_terminal_event: bool,
     // Event tracking.
     pub current_started_event_id: i64,
@@ -312,6 +317,7 @@ pub fn wm_new(move basics: RunBasics) -> WorkflowMachines {
         replaying: replaying,
         preparing_legacy_query: false,
         update_only_task: false,
+        replay_only: basics.replay_only,
         have_seen_terminal_event: false,
         current_started_event_id: 0i64,
         next_started_event_id: 0i64,
@@ -831,8 +837,9 @@ pub fn wm_apply_next_wft_from_history(
     }
     // Wait until marker lookahead is applied before starting LAs without recorded results. This
     // also covers a live task whose started event was already consumed by a legacy query. Their
-    // `worker_config.replay_only` is a deferred WorkerConfig field (see CLONE-MAP).
-    if !wfm.replaying && !wfm.update_only_task {
+    // `worker_config.replay_only`: a replay Worker never starts one — its history can end in a
+    // Workflow Task that doesn't complete, which the machines treat as a live task. M6 L0-i.
+    if !wfm.replaying && !wfm.update_only_task && !wfm.replay_only {
         let la_keys: std.Vec<i64> = []
         let machine_keys: std.Vec<i64> = []
         for k in wfm.all_machines.keys_view() {
@@ -2304,12 +2311,11 @@ pub fn wm_handle_driven_results(
                     })
                 }
                 // Their comment: "Replay Workers replay Local Activities even in a trailing
-                // Workflow Task that never completed." Their `replaying ||
-                // worker_config.replay_only` — `replay_only` is a deferred WorkerConfig field
-                // (see CLONE-MAP), so only `replaying` feeds the machine here.
+                // Workflow Task that never completed." Their
+                // `replaying || worker_config.replay_only` — both now feed the machine. M6 L0-i.
                 let (lam, mach_resp) = la_new_local_activity(
                     la_attrs,
-                    wfm.replaying,
+                    wfm.replaying || wfm.replay_only,
                     wfm.current_wf_time.clone(),
                     wfm.observed_internal_flags.clone(),
                 )
