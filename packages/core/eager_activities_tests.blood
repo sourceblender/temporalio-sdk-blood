@@ -1,0 +1,189 @@
+namespace temporalio.core
+
+// Eager-activity ports of `crates/sdk-core/src/core_tests/activity_tasks.rs` @ 5aee6c9.
+//
+// `no_eager_activities_requested_when_worker_options_disable_it` and
+// `activity_tasks_from_completion_are_delivered`. The activity tasks come back on
+// `RespondWorkflowTaskCompleted`, not on start, and are issued by `poll_activity_task`
+// without another poll RPC.
+
+fn ea_schedule(seq: u32, move activity_id: str, move task_queue: str) -> coresdk.workflow_commands.WorkflowCommand {
+    coresdk.workflow_commands.WorkflowCommand {
+        variant: .Some(.ScheduleActivity(coresdk.workflow_commands.ScheduleActivity {
+            seq: seq,
+            activity_id: activity_id,
+            activity_type: DEFAULT_ACTIVITY_TYPE,
+            task_queue: task_queue,
+            start_to_close_timeout: .Some(google.protobuf.Duration { seconds: 10, nanos: 0 }),
+            cancellation_type: .TryCancel,
+        })),
+    }
+}
+
+fn ea_eager_count(req: temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedRequest) -> u64 {
+    let n: u64 = 0
+    let i: u64 = 0
+    while i < req.commands.len() {
+        if req.commands[i].attributes is .Some(.ScheduleActivityTaskCommandAttributes(attrs)) {
+            if attrs.request_eager_execution {
+                n += 1
+            }
+        }
+        i += 1
+    }
+    n
+}
+
+fn ea_completion_request(
+    script: std.sync.Shared<std.sync.Mutex<temporalio.client.Script>>,
+) -> temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedRequest fails { proto.Error } {
+    let requests = std.sync.Shared.with_mutex(script, { s => { temporalio.client.Script.requests(s) } })
+    let i: u64 = 0
+    let found: std.Option<std.Vec<u8>> = .None
+    while i < requests.len() {
+        if requests[i].rpc == "RespondWorkflowTaskCompleted" {
+            found = .Some(requests[i].proto.clone())
+        }
+        i += 1
+    }
+    let bytes = match move found {
+        .Some(b) => b,
+        .None => [],
+    }
+    temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedRequest.decode(
+        bytes.view_of(),
+        proto.Options.standard(),
+    )?
+}
+
+fn ea_holder() -> MocksHolder needs { std.sys.Random } {
+    let t = TestHistoryBuilder {}
+    let _ = TestHistoryBuilder.add_by_type(mut t, .WorkflowExecutionStarted)
+    TestHistoryBuilder.add_full_wf_task(mut t)
+    let cfg = MockPollCfg.from_resp_batches("fake_wf_id", t, [.ToTaskNum { n: 1u64 }])
+    cfg.enforce_correct_number_of_polls = true
+    build_mock_pollers(move cfg)
+}
+
+fn ea_config(reason: str, max_eager: u64) -> WorkerConfig {
+    let config = WorkerConfig.new(NAMESPACE.clone(), "test-tq")
+    if reason == "no_remote" {
+        config.task_types = WorkerTaskTypes.workflow_only()
+    } else if reason == "throttle" {
+        config.max_task_queue_activities_per_second = .Some(1.0)
+    }
+    config.max_eager_activity_reservations_per_workflow_task = max_eager
+    config
+}
+
+test "no_eager_activities_requested_when_worker_options_disable_it" {
+    // Their rstest: `no_remote` (workflow-only) and `throttle` (task-queue rate > 0).
+    provide { std.tasks.PoolTasks, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let reasons: std.Vec<str> = ["no_remote", "throttle"]
+        let r: u64 = 0
+        while r < reasons.len() {
+            let holder = ea_holder()
+            defer MocksHolder.release(move holder)
+            install_eager_activities(holder.workflows, ea_config(reasons[r], 3u64))
+            provide {
+                Shutdown.Source(new_shutdown_state(), new_shutdown_wake()),
+                SlotDealer.Fixed(holder.counters.share()),
+                PollerCountObserver.None,
+                WorkflowTaskPollSource.MockPoll(holder.poll.share()),
+                WorkflowTaskPollBuffer.Permitted,
+                Workflows.Stub(holder.workflows.share(), WorkerClient.duplicate(holder.client), NamespaceCapabilities {}),
+                temporalio.client.GrpcCaller.Scripted(holder.script.share()),
+            } {
+                let act = Worker.poll_workflow_activation(holder.worker)?
+                Worker.complete_workflow_activation(
+                    holder.worker,
+                    wt_completion_with(act.run_id.clone(), [
+                        ea_schedule(1u32, "act_id", "test-tq"),
+                    ]),
+                )?
+            }
+            let req = ea_completion_request(holder.script)?
+            assert ea_eager_count(req) == 0u64
+            r += 1
+        }
+        assert r == 2u64
+    }
+}
+
+test "activity_tasks_from_completion_are_delivered" {
+    // Their test: five schedule commands, two eager (cap 2, same queue), one same-queue past
+    // the cap, one on a different queue. The completion returns the two eager tasks, and
+    // `poll_activity_task` yields them without an activity poll.
+    provide { std.tasks.PoolTasks, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let holder = ea_holder()
+        defer MocksHolder.release(move holder)
+        let config = ea_config("enabled", 2u64)
+        install_eager_activities(holder.workflows, config)
+        let reply = temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedResponse.encode(
+            temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedResponse {
+                activity_tasks: [
+                    temporal.api.workflowservice.v1.PollActivityTaskQueueResponse {
+                        task_token: [1u8],
+                        activity_id: "act_id_1_same_queue",
+                    },
+                    temporal.api.workflowservice.v1.PollActivityTaskQueueResponse {
+                        task_token: [2u8],
+                        activity_id: "act_id_2_same_queue",
+                    },
+                ],
+            },
+        )
+        let completed = temporal.api.workflowservice.v1.RespondActivityTaskCompletedResponse.encode(
+            temporal.api.workflowservice.v1.RespondActivityTaskCompletedResponse {},
+        )
+        let _ = std.sync.Shared.with_mutex(holder.script, { mut s => {
+            temporalio.client.Script.override(mut s, "RespondWorkflowTaskCompleted", [.Reply { proto: reply }])
+            temporalio.client.Script.override(mut s, "RespondActivityTaskCompleted", [.Reply { proto: completed }])
+        } })
+        provide {
+            Shutdown.Source(new_shutdown_state(), new_shutdown_wake()),
+            SlotDealer.Fixed(holder.counters.share()),
+            PollerCountObserver.None,
+            WorkflowTaskPollSource.MockPoll(holder.poll.share()),
+            WorkflowTaskPollBuffer.Permitted,
+            ActivityTaskPollSource.Manual(std.sync.Shared.new_mutex(ManualPoller { steps: [.Dead {}] })),
+            ActivityTaskPollBuffer.Permitted,
+            ActivityTaskManager.Live(
+                new_activity_task_manager_state(),
+                new_activity_task_poller(),
+                WorkerClient.duplicate(holder.client),
+            ),
+            Workflows.Stub(holder.workflows.share(), WorkerClient.duplicate(holder.client), NamespaceCapabilities {}),
+            temporalio.client.GrpcCaller.Scripted(holder.script.share()),
+        } {
+            let act = Worker.poll_workflow_activation(holder.worker)?
+            let cmds: std.Vec<coresdk.workflow_commands.WorkflowCommand> = [
+                ea_schedule(1u32, "act_id_1_same_queue", "test-tq"),
+                ea_schedule(2u32, "act_id_2_same_queue", "test-tq"),
+                ea_schedule(3u32, "act_id_3_same_queue", "test-tq"),
+                ea_schedule(4u32, "act_id_same_queue_not_eager", "test-tq"),
+                ea_schedule(5u32, "act_id_different_queue", "different_queue"),
+            ]
+            Worker.complete_workflow_activation(
+                holder.worker,
+                wt_completion_with(act.run_id.clone(), move cmds),
+            )?
+            let i: u64 = 1
+            while i < 3u64 {
+                let task = Worker.poll_activity_task(holder.worker)?
+                assert task.task_token.len() == 1u64
+                assert task.task_token[0] == i.to_u8()
+                Worker.complete_activity_task(
+                    holder.worker,
+                    temporalio.common.TaskToken.new(task.task_token.clone()),
+                    .Completed(coresdk.activity_result.Success {
+                        result: .Some(temporal.api.common.v1.Payload { data: [104u8, 105u8] }),
+                    }),
+                )?
+                i += 1
+            }
+        }
+        let req = ea_completion_request(holder.script)?
+        assert ea_eager_count(req) == 2u64
+    }
+}
