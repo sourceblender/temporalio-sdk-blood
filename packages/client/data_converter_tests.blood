@@ -1,0 +1,166 @@
+namespace temporalio.client
+
+// Tests for the client's data-converter seam: `ClientOptions.data_converter`,
+// `ConnectionOptions.data_converter`, `Client.data_converter` and the `Memo`-shaped accessor on
+// `WorkflowExecutionDescription`.
+//
+// Parity oracle: temporalio/sdk-rust `crates/client/src/lib.rs`
+// (`NamespacedClient::data_converter`, `ClientOptions::data_converter`) and
+// `crates/client/src/workflow_handle.rs` (`WorkflowExecutionDescription::memo`,
+// `decode_user_metadata`) @ 5aee6c9.
+
+fn dc_connection() -> Connection {
+    Connection {
+        target: "http://127.0.0.1:7233",
+        identity: "blood-test",
+        api_key: .None,
+        connect_timeout: .None,
+        retry_options: RetryOptions {
+            initial_interval: std.time.millis(1),
+            randomization_factor: 0.0,
+            multiplier: 1.1,
+            max_interval: std.time.millis(2),
+            max_elapsed_time: .None,
+            max_retries: 10u64,
+        },
+        headers: [],
+        binary_headers: [],
+        client_name: "cute-kitty",
+        client_version: "0.1.0",
+        grpc_compression: .None,
+        max_incoming_grpc_bytes: 4_194_304u64,
+        max_outgoing_grpc_bytes: 4_194_304u64,
+        queue_max_messages: 64u64,
+        queue_max_bytes: 8_388_608u64,
+        allow_private_ips: true,
+        capabilities: .None,
+    }
+}
+
+fn dc_handle(move connection: Connection, move options: ClientOptions) -> WorkflowHandle {
+    WorkflowHandle.new(
+        Client.new(move connection, move options),
+        WorkflowExecutionInfo.new("default", "wf-1", .Some("run-1"), .Some("run-1")),
+    )
+}
+
+test "the client resolves the default data converter" {
+    // Upstream's `NamespacedClient::data_converter` default returns a static
+    // `DataConverter::default()`.
+    let client = Client.new(dc_connection(), ClientOptions.new("default"))
+    let dc = Client.data_converter(client)
+    assert dc.payload_converter.encoding == .Json
+    assert !dc.failure_converter.encode_common_attributes
+    assert dc.codec.is_identity
+}
+
+test "the client's own data converter wins over the connection's" {
+    let connection = Connection {
+        data_converter: .Some(temporalio.common.DataConverter.new(
+            temporalio.common.PayloadConverter.serde_json(),
+            temporalio.common.FailureConverter.new(true),
+            temporalio.common.PayloadCodec.default(),
+        )),
+        ..dc_connection()
+    }
+    let client = Client.new(connection, ClientOptions.new("default"))
+    // The connection's converter is inherited when the client does not set one.
+    assert Client.data_converter(client).failure_converter.encode_common_attributes
+
+    let overridden = ClientOptions.set_data_converter(
+        ClientOptions.new("default"),
+        .Some(temporalio.common.DataConverter.default()),
+    )
+    let client = Client.new(dc_connection(), overridden)
+    assert !Client.data_converter(client).failure_converter.encode_common_attributes
+}
+
+test "the connection carries its data converter" {
+    let connection = Connection {
+        data_converter: .Some(temporalio.common.DataConverter.default()),
+        ..dc_connection()
+    }
+    assert Connection.data_converter(connection) is .Some(_)
+}
+
+test "the client options carry no data converter by default" {
+    let options = ClientOptions.new("default")
+    if options.data_converter is .None {
+        assert true
+    } else {
+        assert false
+    }
+}
+
+test "the encoded user metadata is written through the data converter" {
+    let dc = temporalio.common.DataConverter.default()
+    let metadata = encode_user_metadata_with(.Some("summary"), .Some("details"), dc)?
+    let summary = match metadata.clone() {
+        .None => temporal.api.common.v1.Payload {},
+        .Some(m) => match m.summary {
+            .None => temporal.api.common.v1.Payload {},
+            .Some(p) => p,
+        },
+    }
+    let details = match metadata {
+        .None => temporal.api.common.v1.Payload {},
+        .Some(m) => match m.details {
+            .None => temporal.api.common.v1.Payload {},
+            .Some(p) => p,
+        },
+    }
+    // Same bytes as the JSON-only free function: `json/plain` with the JSON text.
+    assert summary.metadata[0].value == std.bytes.of_str(temporalio.common.JSON_ENCODING_VAL)
+    assert summary.data == std.bytes.of_str("\"summary\"")
+    assert details.metadata[0].value == std.bytes.of_str(temporalio.common.JSON_ENCODING_VAL)
+    assert details.data == std.bytes.of_str("\"details\"")
+}
+
+test "the workflow description memo view decodes values through the converter" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let memo_payload = temporalio.common.DataConverter.default().to_payload(7u64)?
+        let reply = temporal.api.workflowservice.v1.DescribeWorkflowExecutionResponse.encode(
+            temporal.api.workflowservice.v1.DescribeWorkflowExecutionResponse {
+                workflow_execution_info: .Some(temporal.api.workflow.v1.WorkflowExecutionInfo {
+                    execution: .Some(temporal.api.common.v1.WorkflowExecution {
+                        workflow_id: "wf-1",
+                        run_id: "run-1",
+                    }),
+                    memo: .Some(temporal.api.common.v1.Memo {
+                        fields: [temporal.api.common.v1.Memo_FieldsEntry {
+                            key: "count",
+                            value: .Some(memo_payload),
+                        }],
+                    }),
+                }),
+            },
+        )
+        let steps: std.Vec<ScriptStep> = [ScriptStep.Reply { proto: reply }]
+        let state = std.sync.Shared.new_mutex(Script.empty().with("DescribeWorkflowExecution", steps))
+        defer std.sync.Shared.release_mutex(move state)
+
+        provide { GrpcCaller.Scripted(state.share()) } {
+            let description = WorkflowHandle.describe(
+                dc_handle(dc_connection(), ClientOptions.new("default")),
+                WorkflowDescribeOptions.default(),
+            )?
+            let memo = WorkflowExecutionDescription.memo_view(description)
+            assert memo.contains_key("count")
+            assert memo.len() == 1
+            let got: std.Result<std.Option<u64>, temporalio.common.PayloadConversionError> = memo.get("count")
+            match got {
+                .Ok(.Some(v)) => assert v == 7u64,
+                _ => assert false,
+            }
+            // The raw-proto accessor is unchanged.
+            assert WorkflowExecutionDescription.memo(description) is .Some(_)
+        }
+    }
+}
+
+test "the workflow result details deserialize through their converter" {
+    let dc = temporalio.common.DataConverter.default()
+    let details = WorkflowResultDetails.with_converter([dc.to_payload("done")?], dc)
+    let value: str = WorkflowResultDetails.deserialize(details)?
+    assert value == "done"
+}

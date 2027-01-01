@@ -13,12 +13,25 @@ namespace temporalio.client
 /// Details attached to a cancelled or terminated workflow result (their `WorkflowResultDetails`).
 pub struct WorkflowResultDetails {
     /// The codec-decoded payloads.
-    pub payloads: std.Vec<temporal.api.common.v1.Payload>
+    pub payloads: std.Vec<temporal.api.common.v1.Payload>,
+    /// The converter the payloads were decoded with (their `DecodablePayloads`).
+    pub data_converter: temporalio.common.DataConverter,
 }
 
 /// Their `WorkflowResultDetails::new`.
-pub fn WorkflowResultDetails.new(move payloads: std.Vec<temporal.api.common.v1.Payload>) -> WorkflowResultDetails {
-    WorkflowResultDetails { payloads: payloads }
+pub fn WorkflowResultDetails.new(
+    move payloads: std.Vec<temporal.api.common.v1.Payload>,
+) -> WorkflowResultDetails {
+    WorkflowResultDetails { payloads: payloads, data_converter: temporalio.common.DataConverter.default() }
+}
+
+/// Their `WorkflowResultDetails::new(payloads, data_converter)` — the details carry the
+/// converter their payloads were decoded with.
+pub fn WorkflowResultDetails.with_converter(
+    move payloads: std.Vec<temporal.api.common.v1.Payload>,
+    move data_converter: temporalio.common.DataConverter,
+) -> WorkflowResultDetails {
+    WorkflowResultDetails { payloads: payloads, data_converter: data_converter }
 }
 
 /// Returns the codec-decoded payloads (their `WorkflowResultDetails::raw`).
@@ -32,12 +45,11 @@ pub fn WorkflowResultDetails.into_raw(move d: WorkflowResultDetails) -> std.Vec<
     d.payloads
 }
 
-/// Deserialize the details into a typed value using the JSON payload converter (their
+/// Deserialize the details into a typed value using the client's payload converter (their
 /// `WorkflowResultDetails::deserialize`).
 pub fn WorkflowResultDetails.deserialize<T: std.Json>(d: WorkflowResultDetails) -> T
     fails { temporalio.common.PayloadConversionError } {
-    if d.payloads.len() == 0 { fail .WrongEncoding }
-    temporalio.common.from_json_payload<T>(d.payloads[0].clone())?
+    d.data_converter.from_payloads<T>(d.payloads.clone())?
 }
 
 /// Enumerates terminal states for a particular workflow execution (their
@@ -310,7 +322,10 @@ pub fn WorkflowHandle.get_result_raw(
             },
             .Some(.WorkflowExecutionCanceledEventAttributes(attrs)) => {
                 break(WorkflowExecutionResult.Cancelled {
-                    details: WorkflowResultDetails.new(temporalio.common.from_payloads(attrs.details)),
+                    details: WorkflowResultDetails.with_converter(
+                        temporalio.common.from_payloads(attrs.details),
+                        Client.data_converter(h.client),
+                    ),
                 })
             },
             .Some(.WorkflowExecutionTimedOutEventAttributes(attrs)) => {
@@ -321,7 +336,10 @@ pub fn WorkflowHandle.get_result_raw(
             },
             .Some(.WorkflowExecutionTerminatedEventAttributes(attrs)) => {
                 break(WorkflowExecutionResult.Terminated {
-                    details: WorkflowResultDetails.new(temporalio.common.from_payloads(attrs.details)),
+                    details: WorkflowResultDetails.with_converter(
+                        temporalio.common.from_payloads(attrs.details),
+                        Client.data_converter(h.client),
+                    ),
                 })
             },
             .Some(.WorkflowExecutionContinuedAsNewEventAttributes(attrs)) => {
@@ -366,14 +384,13 @@ pub fn WorkflowHandle.get_result(
 /// form of their `WorkflowHandle::get_result`).
 ///
 /// Their `get_result` returns the workflow's output type, decoded through the client's
-/// `DataConverter`. This port has no converter seam yet (docs/CLONE-MAP.md, "the `DataConverter`
-/// seam is replaced by JSON-only free functions"), so the untyped handle hands back a
-/// `RawValue` and the caller decodes it by hand. This entry is that hand-written step folded
-/// into the call: the `RawValue` and the `to_json` turbofish disappear.
+/// `DataConverter`. This port's `DataConverter` value seam exists (docs/CLONE-MAP.md) but knows
+/// only the JSON encoding, so the untyped handle hands back a `RawValue` and this entry decodes
+/// it through the client's converter. This entry is that hand-written step folded into the call:
+/// the `RawValue` and the `to_json` turbofish disappear.
 ///
-/// **This is tied to the deferred converter seam.** When the pluggable converter lands, this
-/// entry becomes the JSON-only spelling of the typed `get_result`, and the typed one takes over
-/// for callers that declare a workflow's output type.
+/// **This is the JSON-only spelling of the typed `get_result`.** When a workflow's output type
+/// can be named, the typed one takes over.
 ///
 /// The JSON decoding can fail with `PayloadConversionError` on top of the `get_result`
 /// failures, so the row carries both.
@@ -384,7 +401,8 @@ pub fn WorkflowHandle.get_result_json<T: std.Json>(
     needs { GrpcCaller, std.sys.Clock, std.sys.Random }
     fails { WorkflowGetResultError, temporalio.common.PayloadConversionError } {
     let raw: temporalio.common.RawValue = WorkflowHandle.get_result(h, opts)?
-    temporalio.common.RawValue.to_json<T>(move raw)?
+    let payloads: std.Vec<temporal.api.common.v1.Payload> = temporalio.common.RawValue.to_payloads(move raw)
+    Client.data_converter(h.client).from_payloads<T>(payloads)?
 }
 
 /// Send a signal to the workflow (their `WorkflowHandle::signal`).
@@ -478,12 +496,15 @@ pub fn WorkflowHandle.query(
 /// `WorkflowExecutionDescription`).
 ///
 /// Divergence from sdk-rust: theirs keeps the client's `DataConverter` and decodes the memo, the
-/// search attributes and the user metadata through the payload converter and codec. This slice has
-/// no converter seam (docs/CLONE-MAP.md), so `memo` / `search_attributes` hand back the raw
-/// protos and only the static summary / details — plain JSON strings — are decoded here.
+/// search attributes and the user metadata through the payload converter and codec. The converter
+/// seam now exists (docs/CLONE-MAP.md), so the user metadata is decoded through it and
+/// `memo_view` hands back their `Memo` wrapper; `search_attributes` still hands back the raw
+/// proto (their `SearchAttributes` type is deferred with the search-attribute update machinery).
 pub struct WorkflowExecutionDescription {
     /// The raw proto response from the server.
     pub raw_description: temporal.api.workflowservice.v1.DescribeWorkflowExecutionResponse,
+    /// The client's data converter (upstream keeps it in the description).
+    pub data_converter: temporalio.common.DataConverter,
     history_length: u64,
     static_summary: std.Option<str>,
     static_details: std.Option<str>,
@@ -493,6 +514,7 @@ pub struct WorkflowExecutionDescription {
 /// `describe`.
 priv fn WorkflowExecutionDescription.new(
     move raw_description: temporal.api.workflowservice.v1.DescribeWorkflowExecutionResponse,
+    move data_converter: temporalio.common.DataConverter,
 ) -> WorkflowExecutionDescription
     fails { temporalio.common.PayloadConversionError } {
     let history_length_raw: i64 = match raw_description.workflow_execution_info {
@@ -504,7 +526,7 @@ priv fn WorkflowExecutionDescription.new(
     }
 
     // Their `decode_user_metadata`: `execution_config.user_metadata`'s two payloads, decoded with
-    // the payload converter. This slice's converter is JSON-only, so they decode as JSON strings.
+    // the payload converter. The converter is JSON-only, so they decode as JSON strings.
     let user_metadata: std.Option<temporal.api.sdk.v1.UserMetadata> = match raw_description.execution_config {
         .None => .None,
         .Some(config) => config.user_metadata,
@@ -513,15 +535,16 @@ priv fn WorkflowExecutionDescription.new(
     let static_details: std.Option<str> = .None
     if user_metadata is .Some(metadata) {
         if metadata.summary is .Some(payload) {
-            static_summary = .Some(temporalio.common.from_json_payload<str>(payload)?)
+            static_summary = .Some(data_converter.from_payload<str>(payload)?)
         }
         if metadata.details is .Some(payload) {
-            static_details = .Some(temporalio.common.from_json_payload<str>(payload)?)
+            static_details = .Some(data_converter.from_payload<str>(payload)?)
         }
     }
 
     WorkflowExecutionDescription {
         raw_description: raw_description,
+        data_converter: data_converter,
         history_length: history_length_raw.to_u64(),
         static_summary: static_summary,
         static_details: static_details,
@@ -640,13 +663,26 @@ pub fn WorkflowExecutionDescription.history_length(d: WorkflowExecutionDescripti
 /// Workflow memo (their `WorkflowExecutionDescription::memo`).
 ///
 /// Divergence from sdk-rust: theirs returns a `Memo` wrapper whose values decode through the
-/// client's payload converter; `Memo` / `MemoValues` are deferred (docs/CLONE-MAP.md), so this
-/// returns the raw proto.
+/// client's payload converter. Changing this entry's return type would break every caller, so it
+/// keeps handing back the raw proto and `memo_view` is the `Memo`-shaped accessor.
 pub fn WorkflowExecutionDescription.memo(d: WorkflowExecutionDescription) -> std.Option<temporal.api.common.v1.Memo> {
     match WorkflowExecutionDescription.workflow_info(d) {
         .None => .None,
         .Some(info) => info.memo,
     }
+}
+
+/// The workflow memo as their `Memo` wrapper, whose values decode through the client's data
+/// converter (their `WorkflowExecutionDescription::memo`).
+///
+/// Their `memo()` returns a `Memo` (never an `Option`); the raw-proto `memo()` above keeps the
+/// older signature so existing callers keep compiling, and this entry is the faithful one.
+pub fn WorkflowExecutionDescription.memo_view(d: WorkflowExecutionDescription) -> temporalio.common.Memo {
+    let raw: std.Option<temporal.api.common.v1.Memo> = match WorkflowExecutionDescription.workflow_info(d) {
+        .None => .None,
+        .Some(info) => info.memo,
+    }
+    temporalio.common.Memo.from_raw(raw, d.data_converter)
 }
 
 /// Parent workflow ID, if this is a child workflow (their
@@ -676,7 +712,9 @@ pub fn WorkflowExecutionDescription.parent_run_id(d: WorkflowExecutionDescriptio
 /// Search attributes on the workflow (their `WorkflowExecutionDescription::search_attributes`).
 ///
 /// Divergence from sdk-rust: theirs returns a `SearchAttributes` wrapper (defaulting to empty);
-/// `search_attributes` is deferred (docs/CLONE-MAP.md), so this returns the raw proto.
+/// their `SearchAttributes` type carries the whole search-attribute update machinery (typed
+/// values, indexable-key rules), which is deferred (docs/CLONE-MAP.md), so this returns the raw
+/// proto.
 pub fn WorkflowExecutionDescription.search_attributes(
     d: WorkflowExecutionDescription,
 ) -> std.Option<temporal.api.common.v1.SearchAttributes> {
@@ -732,7 +770,7 @@ pub fn WorkflowHandle.describe(
         CallFailure { status, .. } => fail WorkflowInteractionError.from_status(status),
     }
     try {
-        WorkflowExecutionDescription.new(response)?
+        WorkflowExecutionDescription.new(response, Client.data_converter(h.client))?
     } catch {
         e => fail .PayloadConversion { error: e },
     }
