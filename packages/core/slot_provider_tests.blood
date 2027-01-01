@@ -20,43 +20,44 @@ fn sp_valid_response() -> temporal.api.workflowservice.v1.PollWorkflowTaskQueueR
 }
 
 test "slot_propagates_through_channel" {
-    let ran: std.Result<(), WftValidationError> = try {
-        provide { std.tasks.PoolTasks } {
-            let counters = std.sync.Shared.new_mutex(dealer_counters(2u64, 2u64))
-            defer std.sync.Shared.release_mutex(move counters)
-            let ch = std.sync.Channel.unbounded<std.Result<PermittedWft, grpc.Status>>()
-            provide {
-                Shutdown.Source(new_shutdown_state(), new_shutdown_wake()),
-                SlotDealer.Fixed(counters.share()),
-            } {
-                let sink = std.sync.Channel.sink(ch)
-                let provider = SlotProvider {
-                    r#namespace: "my_namespace",
-                    task_queue: "my_queue",
-                    sink: sink,
-                }
-                assert SlotProvider.namespace(provider) == "my_namespace"
-                assert SlotProvider.task_queue(provider) == "my_queue"
-                assert !SlotProvider.has_deployment_options(provider)
-                let reserved = SlotProvider.try_reserve_wft_slot(provider)
-                match move reserved {
-                    .Some(slot) => WftSlot.schedule_wft(move slot, sp_valid_response())?,
-                    .None => assert false,
-                }
-                let got: std.Result<std.Result<PermittedWft, grpc.Status>, std.sync.ChannelClosed> = try {
-                    std.sync.Channel.recv(ch)?
-                }
-                match move got {
-                    .Ok(.Ok(item)) => OwnedMeteredSemPermit.release(move item.permit),
-                    .Ok(.Err(_)) => assert false,
-                    .Err(_) => assert false,
-                }
-                SlotProvider.release(move provider)
+    provide { std.tasks.PoolTasks } {
+        let counters = std.sync.Shared.new_mutex(dealer_counters(2u64, 2u64))
+        defer std.sync.Shared.release_mutex(move counters)
+        let ch = std.sync.Channel.unbounded<std.Result<PermittedWft, grpc.Status>>()
+        provide {
+            Shutdown.Source(new_shutdown_state(), new_shutdown_wake()),
+            SlotDealer.Fixed(counters.share()),
+        } {
+            let sink = std.sync.Channel.sink(ch)
+            let provider = SlotProvider {
+                r#namespace: "my_namespace",
+                task_queue: "my_queue",
+                sink: sink,
             }
-            std.sync.Channel.release(move ch)
+            assert SlotProvider.namespace(provider) == "my_namespace"
+            assert SlotProvider.task_queue(provider) == "my_queue"
+            assert !SlotProvider.has_deployment_options(provider)
+            let reserved = SlotProvider.try_reserve_wft_slot(provider)
+            let scheduled: std.Result<(), WftValidationError> = match move reserved {
+                .Some(slot) => try { WftSlot.schedule_wft(move slot, sp_valid_response())? },
+                .None => {
+                    assert false
+                    .Ok(())
+                },
+            }
+            assert scheduled is .Ok(_)
+            let got: std.Result<std.Result<PermittedWft, grpc.Status>, std.sync.ChannelClosed> = try {
+                std.sync.Channel.recv(ch)?
+            }
+            match move got {
+                .Ok(.Ok(item)) => OwnedMeteredSemPermit.release(move item.permit),
+                .Ok(.Err(_)) => assert false,
+                .Err(_) => assert false,
+            }
+            SlotProvider.release(move provider)
         }
+        std.sync.Channel.release(move ch)
     }
-    assert ran is .Ok(_)
 }
 
 test "channel_closes_when_provider_drops" {
