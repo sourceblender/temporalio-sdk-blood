@@ -38,7 +38,8 @@ below means "not in the CLONE-MAP divergence log as of `9c4db80`".
 | our `temporalio.client` | 37 | 139 | 15 | **216** (+2 services, +3 layers) |
 | our `temporalio.common` | 14 | 58 | 11 | **85** |
 | our `temporalio.core` (out of scope, for scale) | — | — | — | **200** |
-| our `temporalio.protos` / `.sdk` / `.workflow` / `.streams` | 0 | 1 each (`crate_name`) | 0 | **4** |
+| our `temporalio.protos` / `.workflow` / `.streams` | 0 | 1 each (`crate_name`) | 0 | **3** |
+| our `temporalio.sdk` (lang slice, PR #15) | 23 | ~40 | 0 | **~63** — 4 matched / 16 subset / 3 renamed / 62 deferred |
 
 `packages/sdk`, `packages/workflow`, `packages/streams` are **placeholder stubs** (15 LOC each,
 one `crate_name()` fn). `packages/protos` hand-glue is one `crate_name()`; the 196,869 LOC under
@@ -310,7 +311,7 @@ clamped…" and "Zero means unlimited attempts" sentences are preserved.
 
 | theirs | ours | status |
 |---|---|---|
-| 85 public types, 134 public fns (`Runtime`, `Worker`, `WorkerOptions`, `WorkflowDefinitions`, 18 error types, ~45 `temporalio-workflow` re-exports, `activities`, `error`, `interceptors`, `runtime`, `workflow_interceptors`, `workflow_replayer`, `workflows`, + gated `nexus`¹ / `plugins`¹ / `opentelemetry`¹ / `testing` / `workflow_wasm`) | `packages/sdk/sdk.blood` — one `pub fn crate_name() -> str` | **absent (0 / 85 types, 0%)** — placeholder; `packages/sdk/package.blood` is the only package manifest **missing the required attribution doc header** ("Ported from temporalio/sdk-rust `crates/sdk` (MIT, © Temporal Technologies)"), which AGENTS.md mandates. Same for `packages/workflow/package.blood` and `packages/streams/package.blood`. |
+| 85 public types, 134 public fns (`Runtime`, `Worker`, `WorkerOptions`, `WorkflowDefinitions`, 18 error types, ~45 `temporalio-workflow` re-exports, `activities`, `error`, `interceptors`, `runtime`, `workflow_interceptors`, `workflow_replayer`, `workflows`, + gated `nexus`¹ / `plugins`¹ / `opentelemetry`¹ / `testing` / `workflow_wasm`) | `packages/sdk/` lang slice (PR #15, 1,904 LOC): `workflows.blood`/`worker.blood`/`activities.blood`/`error.blood`/`runtime.blood` | **23 of 85 types (4 matched / 16 subset / 3 renamed), 62 deferred** — deferred = the 11 outgoing error re-exports, ~45 `temporalio-workflow` re-exports (until `packages/workflow` lands), interceptors, replayer, tuner, testing, WASM. Renamed: `PollerBehavior`→`temporalio.core`, `CoreWorker`/`WorkerConfig`→`temporalio.core.Worker`, `WorkflowResult<T>`→`Result<T, WorkflowYield>`. No proc macros → registration data + `json_*_call` adapters; polls sequential (measured: racing poll drops the loser's `Channel.recv`). Attribution header present (added PR #7). Full table: CLONE-MAP §"Lang". |
 
 ---
 
@@ -431,8 +432,8 @@ some members are missing. "Deferred" = absent.
 |---|---:|---:|---:|---:|
 | `temporalio-client` | 184 (179 + 5 service traits) | 41 | 143 | **22.3 %** |
 | `temporalio-common` + `-wasm` | 188 | 15 | 173 | **8.0 %** |
-| `temporalio-sdk` | 85 | 0 | 85 | **0.0 %** |
-| **total** | **457** | **56** | **401** | **12.3 %** |
+| `temporalio-sdk` | 85 | 23 | 62 | **27.1 %** (lang slice, PR #15: 4 matched / 16 subset / 3 renamed) |
+| **total** | **457** | **79** | **378** | **17.3 %** |
 
 ### 5.2 By item kind (client, the Phase-1 crate)
 
@@ -454,13 +455,14 @@ Splitting their surface by whether a Phase-1 starter/worker user touches it:
 | **Phase-1-relevant baseline** (connect / start / signal / query / describe / get_result / history / retry / rpc options / errors / `RetryPolicy` / `RawValue` / failure decode) | ~62 | 41 | **66 %** |
 | **Baseline but deferred** (`DataConverter` + codec + failure-converter traits, `Memo`/`MemoValues`, `SearchAttributes`, `Priority`, `VersioningOverride`, `WorkflowExecution`, the 5 `*Definition` traits, `Namespace`, `envconfig` (default feature), TLS/keep-alive/DNS/proxy/payload-limit options, `interceptors` (53), list/count, cancel/terminate, updates, `payload_visitor`, `payload_limits`, `telemetry`) | ~245 | 0 | **0 %** |
 | **Experimental / feature-gated** (`nexus` 10, `plugins` 6, `NexusRequestIdAlreadyUsed`, `PayloadLimitsOptions`, `external_storage` 16, `sdk::nexus` / `sdk::plugins` / `sdk::opentelemetry`, `workflow` experimental re-exports ~15, `dynamic-tls`, `wasm-workflows`, `testing`, `otel`/`prometheus`) | ~70 | 0 | **0 %** |
-| **Worker-side baseline** (`temporalio-sdk` 85 types + `temporalio-workflow` re-exports, `common::worker`, `activity_definition`, outgoing `error` types) | ~120 | 0 | **0 %** |
+| **Worker-side baseline** (`temporalio-sdk` 85 types + `temporalio-workflow` re-exports, `common::worker`, `activity_definition`, outgoing `error` types) | ~120 | 23 | **~19 %** (lang slice PR #15; the ~45 `temporalio-workflow` re-exports ride with `packages/workflow`) |
 | **Schedules / standalone activities / async activities** (`schedules` 24, `activity*` 9, `async_activity_handle` 3) | 36 | 0 | **0 %** |
 
-**Headline:** **12.3 %** of their total public type surface; **22.3 %** of `temporalio-client`;
-**66 %** of the narrow Phase-1 starter slice; **2.5 %** of their RPC surface. Zero of the
-`experimental` surface is ported (correct — it is gated upstream and deferred here), and zero of
-`temporalio-sdk`, which is the crate a Temporal reviewer will open first.
+**Headline:** **17.3 %** of their total public type surface; **22.3 %** of `temporalio-client`;
+**66 %** of the narrow Phase-1 starter slice; **2.5 %** of their RPC surface; **27.1 %** of
+`temporalio-sdk` (the lang slice, PR #15 — the crate a reviewer opens first, now has a real
+hello-world surface). Zero of the `experimental` surface is ported (correct — it is gated
+upstream and deferred here).
 
 ---
 

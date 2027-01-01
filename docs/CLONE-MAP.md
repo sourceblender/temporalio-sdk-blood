@@ -862,3 +862,32 @@ the slice's first draft (a self-signal — see below).
   `WorkflowActivationCompletion`) + `live_complete_cmd(result)` (a `CompleteWorkflowExecution`
   command) are factored out of the two multiplexed loops — the file's first module-level helpers
   (`priv`, same module as the tests).
+
+## Phase-2 step 5 (M5b-2a-1/Lang): `temporalio.sdk` lang slice (2026-12-31, PR #15)
+
+Ported from `crates/sdk/src` (their lang crate) into `packages/sdk/` — 1,904 LOC. Lang-defined
+workflow + activity run through core's real machinery; live hello-world is 2 WFTs →
+`Hello, Temporal!` (transcript in `packages/sdk/hello_world_live_tests.blood`). Public surface
+vs their 85 types: 4 matched / 16 subset / 3 renamed / 62 deferred (see docs/API-AUDIT.md).
+
+- 2026-12-31 — **No proc macros:** their `#[workflow]`/`#[activity]` become registration data —
+  a type name + a non-capturing function, with `json_workflow_call`/`json_activity_call` as the
+  generated adapters. `ActivityRef<In, Out>` hides the stringly activity type + `RawValue`
+  turbofish at call sites (POLISH friction #5/#6 closed).
+- 2026-12-31 — **Stored `fn` cannot declare `needs`/`fails`:** the cached workflow future is a
+  replay-from-the-start function; the command log lives on `WorkflowContext`; yield is
+  `Result`'s `WorkflowYield.Pending`, not `fails`.
+- 2026-12-31 — **`Worker` is not `Shareable`, so lang cannot fork beside the pollers:**
+  `run` owns the `provide`+`fork` of core's pollers and drives lang on the same stack; shutdown
+  is a channel parameter, not `&self.shutdown()`.
+- 2026-12-31 — **Measured: racing the workflow poll against the activity poll cancels the
+  loser's `Channel.recv`** and the next wait never saw WFT #2. Polls are therefore SEQUENTIAL
+  (workflow, activity, workflow) — correct for hello-world, WRONG for a second workflow
+  arriving during an activity. Core follow-up: a cancellable poll wait or `try_poll`.
+- 2026-12-31 — Workflow-context types live in `temporalio.sdk` until `packages/workflow` is
+  ported (upstream re-exports them from `temporalio-workflow`).
+- 2026-12-31 — One JSON argument per workflow/activity (their payload-converter tuples deferred
+  with the converter seam). Interceptors, plugins, OTel, Nexus, replayer, WASM, testing
+  server, resource tuner: deferred, no invented shapes.
+- 2026-12-31 — Fixed slot default 2/2 (the count the core harness proved), not their
+  `WorkerTuner` default; `max_cached_workflows` must stay 0.
