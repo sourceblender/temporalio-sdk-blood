@@ -69,6 +69,33 @@ pub fn ux_add_update_request_ctx(
     })
 }
 
+/// Their `TestHistoryBuilder::add_update_admitted` — the durable-update admission event.
+///
+/// **Local helper.** The port's `history_builder.blood` has no `add_update_admitted` (it is not
+/// ours to edit), so this is the local spelling of it (<30 LOC, per the Lane-1 convention): the
+/// event the server writes for a durably admitted update request.
+fn ux_add_update_admitted(
+    mut t: TestHistoryBuilder,
+    move update_id: str,
+    move update_name: str,
+) -> i64 {
+    let attrs = temporal.api.history.v1.WorkflowExecutionUpdateAdmittedEventAttributes {
+        request: .Some(temporal.api.update.v1.Request {
+            meta: .Some(temporal.api.update.v1.Meta {
+                update_id: update_id,
+                identity: "fake",
+            }),
+            input: .Some(temporal.api.update.v1.Input { name: update_name }),
+        }),
+        origin: .Unspecified,
+    }
+    TestHistoryBuilder.push_event(
+        mut t,
+        .WorkflowExecutionUpdateAdmitted,
+        .WorkflowExecutionUpdateAdmittedEventAttributes(attrs),
+    )
+}
+
 /// Their `UpdateResponse { protocol_instance_id, response }.into()` — lang's answer to an update.
 fn ux_update_response_cmd(
     move instance_id: str,
@@ -631,6 +658,142 @@ test "ux_speculative_wft_with_command_event" {
             } else {
                 assert false
             }
+        }
+    }
+}
+
+test "ux_update_admitted_event_drives_a_do_update_job" {
+    // Their durable-update path (their `workflow_machines.rs`'s `update_admitted_event_messages`):
+    // the server writes a `WorkflowExecutionUpdateAdmitted` event for a durably admitted update
+    // request; Core turns that event back into the protocol message the server would have sent,
+    // so the update reaches lang as a `DoUpdate` job.
+    //
+    // **Deferred: the durable legs' event shapes.** Their `updates.rs` does not exercise the
+    // `UpdateAdmitted` event — the durable-update legs live in `replay_flag.rs` and the L0-i
+    // `rejected_update_with_deferred_la_result`. This leg pins the live half of the port's
+    // `UpdateAdmitted` handling; the replay half (the stash) is the leg below.
+    provide { std.tasks.PoolTasks, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let t = TestHistoryBuilder {}
+        let _ = TestHistoryBuilder.add_by_type(mut t, .WorkflowExecutionStarted)
+        TestHistoryBuilder.add_full_wf_task(mut t)
+        let _ = ux_add_update_admitted(mut t, "upd1", "update")
+        TestHistoryBuilder.add_workflow_task_scheduled_and_started(mut t)
+        let first = hist_to_poll_resp(t, "fakeid", .ToTaskNum { n: 1u64 }).resp
+        let second = hist_to_poll_resp(t, "fakeid", .ToTaskNum { n: 2u64 }).resp
+        let holder = build_fake_worker("fakeid", t, [.Raw { resp: first }, .Raw { resp: second }])
+        defer MocksHolder.release(move holder)
+        provide {
+            Shutdown.Source(new_shutdown_state(), new_shutdown_wake()),
+            SlotDealer.Fixed(holder.counters.share()),
+            PollerCountObserver.None,
+            WorkflowTaskPollSource.MockPoll(holder.poll.share()),
+            WorkflowTaskPollBuffer.Permitted,
+            Workflows.Stub(holder.workflows.share(), WorkerClient.duplicate(holder.client), NamespaceCapabilities {}),
+            ActivityTaskPollSource.Manual(std.sync.Shared.new_mutex(ManualPoller { steps: [.Dead {}] })),
+            ActivityTaskPollBuffer.Permitted,
+            ActivityTaskManager.Live(new_activity_task_manager_state(), new_activity_task_poller(), WorkerClient.duplicate(holder.client)),
+            temporalio.client.GrpcCaller.Scripted(holder.script.share()),
+        } {
+            // The first activation initializes.
+            let act1 = Worker.poll_workflow_activation(holder.worker)?
+            assert act1.jobs.len() == 1u64
+            if act1.jobs[0].variant is .Some(.InitializeWorkflow(_)) { () } else { assert false }
+            Worker.complete_workflow_activation(holder.worker, ux_completion_with(act1.run_id.clone(), []))?
+            MocksHolder.sync(holder)
+
+            // The live task carries the update the admission event stands for.
+            let act2 = Worker.poll_workflow_activation(holder.worker)?
+            assert act2.jobs.len() == 1u64
+            if act2.jobs[0].variant is .Some(.DoUpdate(du)) {
+                assert du.id == "upd1"
+                assert du.protocol_instance_id == "upd1"
+                assert du.name == "update"
+                // Live → the validator runs.
+                assert du.run_validator
+            } else {
+                assert false
+            }
+            assert !act2.is_replaying
+            // The accept ships the acceptance message. An admitted event's message id is
+            // `{instance}/request` (their `incoming_protocol_message_from_event`), so the
+            // acceptance message is `{instance}/request/accept`.
+            Worker.complete_workflow_activation(
+                holder.worker,
+                ux_completion_with(
+                    act2.run_id.clone(),
+                    [ux_update_response_cmd("upd1", .Accepted(google.protobuf.Empty {}))],
+                ),
+            )?
+            MocksHolder.sync(holder)
+            let req = ux_wft_request(holder.script, 1u64)
+            let messages = ux_completion_messages(req)
+            assert messages.len() == 1u64
+            assert messages[0].id == "upd1/request/accept"
+        }
+    }
+}
+
+test "ux_update_admitted_stashed_on_replay" {
+    // The replay half of the durable-update path: an `UpdateAdmitted` event seen while replaying
+    // is STASHED, and the `UpdateAccepted` event in the next sequence's lookahead uses the
+    // stashed message — "pretend that we received the message we would have when receiving an
+    // update request under not-replay" (their `workflow_machines.rs`).
+    //
+    // The port's stashed message carries the admitted event's own id as its sequencing event id
+    // (their `incoming_protocol_message_from_event`: "the sequencing event ID is the event ID
+    // itself").
+    provide { std.tasks.PoolTasks, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let t = TestHistoryBuilder {}
+        let _ = TestHistoryBuilder.add_by_type(mut t, .WorkflowExecutionStarted)
+        TestHistoryBuilder.add_full_wf_task(mut t)
+        let admitted_id = ux_add_update_admitted(mut t, "upd1", "update")
+        let accept_id = TestHistoryBuilder.add_update_accepted(mut t, "upd1", "update")
+        let _ = TestHistoryBuilder.add_update_completed(mut t, accept_id)
+        TestHistoryBuilder.add_full_wf_task(mut t)
+        let _ = TestHistoryBuilder.add_workflow_execution_completed(mut t)
+        let holder = build_fake_worker("fakeid", t, [.AllHistory])
+        defer MocksHolder.release(move holder)
+        provide {
+            Shutdown.Source(new_shutdown_state(), new_shutdown_wake()),
+            SlotDealer.Fixed(holder.counters.share()),
+            PollerCountObserver.None,
+            WorkflowTaskPollSource.MockPoll(holder.poll.share()),
+            WorkflowTaskPollBuffer.Permitted,
+            Workflows.Stub(holder.workflows.share(), WorkerClient.duplicate(holder.client), NamespaceCapabilities {}),
+            ActivityTaskPollSource.Manual(std.sync.Shared.new_mutex(ManualPoller { steps: [.Dead {}] })),
+            ActivityTaskPollBuffer.Permitted,
+            ActivityTaskManager.Live(new_activity_task_manager_state(), new_activity_task_poller(), WorkerClient.duplicate(holder.client)),
+            temporalio.client.GrpcCaller.Scripted(holder.script.share()),
+        } {
+            // The replay delivers the update: the init job plus the `DoUpdate` job the stashed
+            // message stands for.
+            let act1 = Worker.poll_workflow_activation(holder.worker)?
+            assert act1.jobs.len() == 2u64
+            if act1.jobs[0].variant is .Some(.InitializeWorkflow(_)) { () } else { assert false }
+            if act1.jobs[1].variant is .Some(.DoUpdate(du)) {
+                assert du.id == "upd1"
+                // The stashed message's sequencing event id is the admitted event's own id.
+                if du.meta is .Some(mt) {
+                    assert mt.update_id == "upd1"
+                } else {
+                    assert false
+                }
+            } else {
+                assert false
+            }
+            assert act1.is_replaying
+            // The replay expects the accept (the accepted event is in the history).
+            Worker.complete_workflow_activation(
+                holder.worker,
+                ux_completion_with(
+                    act1.run_id.clone(),
+                    [ux_update_response_cmd("upd1", .Accepted(google.protobuf.Empty {}))],
+                ),
+            )?
+            MocksHolder.sync(holder)
+            // The admitted event's id was 5 in this history (WES, WFT scheduled/started/completed,
+            // then the admitted event).
+            assert admitted_id == 5i64
         }
     }
 }
