@@ -3845,6 +3845,44 @@ deterministic (each leg was run 5+ times live):
 - 2027-01-01 — **The child's history is fetched by the raw `GetWorkflowExecutionHistory` RPC**,
   not by `WorkflowHandle.fetch_history_for_run` — the parent's handle carries the PARENT's
   workflow id, so the handle-level fetch would look up the wrong run.
+### The live legs WAIT FOR THE OBSERVABLE (2027-01-01, `feat/m3-hard-harvest`)
+
+The external-signal and external-cancel legs failed at the MERGE GATE three times since PR #57
+(`a37658e`) — the `assert false` sites at `live_feature_matrix_tests.blood:524` (the signal leg)
+and `:964` (the cancel leg): the leg asserted that a SPECIFIC poll carried a SPECIFIC job at
+job index 0, and the dev server's task ordering does not promise that.
+
+**The root cause** is ordering 2 above ("the parent's next workflow task can be scheduled by the
+CHILD's completion instead of the parent's own"): the activation carrying the parent's
+`SignalWorkflow("go")` job can arrive at ANY poll — after another activation that carries
+something else — and the resolution job (`ResolveSignalExternalWorkflow` /
+`ResolveRequestCancelExternalWorkflow`) can land in a DIFFERENT activation than the one that
+carried the command.
+
+**The fix** (the repo's "no sleeps" convention — `std.time.sleep` trips the `sleep_in_test`
+lint, so the legs loop on the observable, never on a clock):
+
+- New file `packages/core/live_job_helpers.blood`: the job-scanning helpers
+  (`live_find_signal_job`, `live_find_cancel_job`, `live_find_initialize_job`,
+  `live_find_child_start_job`, `live_find_child_resolve_job`,
+  `live_find_signal_resolve_job`, `live_find_cancel_resolve_job`,
+  `live_find_fire_timer_job`) + `live_job_summary` (the diagnostic a failed leg prints — the
+  activation's job names) + `LIVE_JOB_POLL_BUDGET` (the poll budget that turns a hang into a
+  legible assertion failure; each poll is already paced by the server's long poll).
+- Every live leg now SCANS the activation's jobs for the one it is waiting for. An activation
+  that carries neither is completed with ZERO commands (the parent awaits its child anyway) and
+  the loop continues.
+- The resolution jobs are recorded WHEREVER they appear — including in the SAME activation that
+  carries the child's result (the closing one) — so the leg does not depend on which task
+  carried them. (Before the fix, the `signal_resolved` / `cancel_resolved` flags were set only
+  in the "intermediate task" branch, so a resolution that landed in the closing activation was
+  lost — a latent bug the scan exposed.)
+- The timer-chain leg got the same treatment (`FireTimer` for a SPECIFIC timer sequence).
+
+**Proof:** six CONSECUTIVE full `TEMPORAL_LIVE=1 blood test packages/core` runs, 487 passed /
+0 failed each (against `temporal server start-dev` 1.33.0 on 127.0.0.1:7233). Offline stays at
+858 green; `blood lint` stays at the 3-finding baseline (0 new).
+
 ## Poll rate limiter — `PollRateLimiter` (2027-01-01, `packages/core`, branch `feat/rate-limiter`)
 
 Un-deferred from L0-d / Lane 4 / L0-g. Their `PollRateLimiter` in `pollers/poll_buffer.rs` is the
@@ -4609,3 +4647,70 @@ objects) is not ported.
 - 2027-01-01 — **no `ClientConfigExtension`.** Experimental, and it returns `ErasedClientPlugin`,
   which this port does not have. `ext` tables are still parsed and left untouched by env overrides.
 - 2027-01-01 — **TLS material is inert** (list above). The scheme written into `target` is not.
+## The deferred-ledger harvest — the module-level stragglers (2027-01-01, `packages/core`, branch `feat/m3-hard-harvest`)
+
+The ledgers name the legs a lane had a USE for. The module-level stragglers — the legs in the
+reference's `core_tests/mod.rs` and the `workflow_tasks.rs` names no lane ever listed — were
+never on any lane's list, so they were never ported, even though the machinery they need has
+since landed. This pass sweeps them: each leg was CHECKED in the tree with `rg` before porting
+(and before deferring).
+
+New files:
+
+| file | legs | oracle |
+|---|---|---|
+| `packages/core/core_tests_module_legs.blood` (new) | 3 | their `crates/sdk-core/src/core_tests/mod.rs` — the module-level worker tests that are NOT in any per-feature file |
+| `packages/core/core_tests_workflow_tasks_ledger.blood` (new) | 4 | their `crates/sdk-core/src/core_tests/workflow_tasks.rs` — the stragglers the lanes never named |
+
+| leg | their oracle | status |
+|---|---|---|
+| `ignores_workflow_options_updated_event` | `core_tests/mod.rs` | matched — a `worker_may_ignore` `WorkflowExecutionOptionsUpdated` event does not stop the workflow from starting (the port's ignorable-event machinery, `workflow_machines.blood`'s `is_ignorable`) |
+| `after_shutdown_server_is_not_polled` | `core_tests/mod.rs` | matched — after the shutdown the workflow poll answers `PollError.ShutDown` rather than asking the server again |
+| `shutdown_interrupts_both_polls` | `core_tests/mod.rs` | matched — the shutdown interrupts the workflow poll AND the activity poll (both answer `ShutDown`) |
+| `autocompletes_wft_no_work` | `core_tests/workflow_tasks.rs` | matched — a workflow task with nothing to do is AUTOCOMPLETED by the worker; no activation reaches lang and the poll ends in `ShutDown` |
+| `a_nondeterminism_failure_in_a_later_activation_of_a_live_task_keeps_its_commands` | `core_tests/workflow_tasks.rs` | matched — the LIVE sibling of the port's replayed-task leg: exactly ONE completion reaches the server, carrying the live task's `StartTimer` FOLLOWED BY the `FailWorkflowExecution` with lang's error ("changed") — the live task's commands are KEPT |
+| `fetching_to_continue_replay_works` | `core_tests/workflow_tasks.rs` | matched — a replay that runs out of history FETCHES the next page and CONTINUES: the signal (then the timer fire) reaches lang instead of the run stalling |
+| `paginated_replay_runs_cancellation_activation_before_advancing` | `core_tests/workflow_tasks.rs` | matched — a PAGINATED replay (two pages) carries an activity cancellation: the "cancel" signal's workflow task arrives, and the cancellation's `ResolveActivity` activation runs BEFORE the replay advances past it |
+
+**Pull-harness adaptations.** Their tests drive a tokio stream and interleave a poll with a
+completion via `tokio::join!`; the port's mock poller hands out the next task whose run has no
+outstanding task, and the `wt_drive` driver in `core_tests_workflow_tasks.blood` walks the
+(expectation, reply) list. Names and the asserted observables are kept; the step order is
+adapted.
+
+### Still deferred — with the CURRENT blocker
+
+Each was checked in the tree (`rg`) on this branch; the blocker is what is missing NOW, not what
+was missing when the ledger was written.
+
+| their leg | current blocker (2027-01-01) |
+|---|---|
+| `core_tests/mod.rs`'s `ignores_workflow_options_updated_event`'s sibling — none | — (landed) |
+| `core_tests/workflow_tasks.rs::continue_as_new_preserves_some_values` | the ContinueAsNew machine is on the Lane 8 branch (`c537734`), NOT in `origin/main` — the port's workflow machines still answer "Workflow command not yet supported by the M5b-2a-2 machines" for `ContinueAsNewWorkflowExecution` |
+| `core_tests/workflow_tasks.rs::jobless_replay_autocompletions_resume_in_fetch_completion_order`, `jobless_replay_fetch_does_not_hold_other_runs_activations`, `paginated_replay_forced_failure_does_not_request_history` | the replay worker's PAGE-FETCH interaction — the port fetches every page eagerly (the `WorkflowHistory` divergence), so the "fetch in the middle of a replay, at a specific page, with a GATED second page" seam the three legs need does not exist. (`fetching_to_continue_replay_works` and `paginated_replay_runs_cancellation_activation_before_advancing` DID port: their fetches are the whole remaining history, which the eager fetch covers — the two-page scripted reply cycles through the `Script`'s steps.) |
+| `core_tests/workflow_tasks.rs::payloads_too_large_doesnt_spam_task_fails`, `grpc_message_too_large_doesnt_spam_task_fails` | the port's WFT-completion path does not detect a payload-limit rejection (only the ACTIVITY path does — `activities.blood`'s `recover_payload_limit`); the leg needs that production change |
+| `core_tests/workflow_tasks.rs::buffered_work_drained_on_shutdown` | the 50-task streaming poll (`stream::iter`) — the mock poller hands out a bounded list, and their claim needs the poll loop to spin and buffer |
+| `core_tests/workflow_tasks.rs::no_race_acquiring_permits`, `reserve_slot` | a `tokio::sync::Barrier` seam for two concurrent polls — the port's poll source is a single-threaded scripted list |
+| `core_tests/workflow_tasks.rs::ignores_reload_for_timed_out_task_after_retry_advances_cache` | the WFT-timeout RETRY path (the port's WFT timeout reporting is one-shot) |
+| `core_tests/workflow_tasks.rs::replay_persisted_update_completion` | the persisted-update completion's replay shape (their `managed_run.rs` unit harness) |
+| `core_tests/workflow_tasks.rs::slot_provider_cant_hand_out_more_permits_than_cache_size` | the tuner's cache-size cap (the tuner landed, but not this cap) |
+| `core_tests/queries.rs::legacy_query_after_complete`, `queries_arent_lost_in_buffer_void`, `query_replay_with_continue_as_new_doesnt_reply_empty_command`, `legacy_query_combined_with_timer_fire_repro` | the query legs' step order depends on the STREAMING mock (their `stream::iter` + `join!`): the pull harness cannot produce the "query task arrives while the run is being torn down" interleaving. Attempted and abandoned — the port's pull harness hands out the next task only when the run has no outstanding task, so the query task is never delivered while the eviction is outstanding |
+| `core_tests/queries.rs::build_id_set_properly_on_query_on_first_task` | `deployment_version_for_current_task` is hard-coded `.None` in `workflow_machines.blood` — the port never fills it |
+| `core_tests/query_eviction.rs::preserves_queries_buffered_during_same_run_eviction` (36 rstest combos) | the same streaming-mock gap (the 36 combos need the buffered-query channel under a live eviction) |
+| `core_tests/queries.rs::a_cached_run_takes_the_next_task_after_a_legacy_query_fails_to_catch_up` | the same streaming-mock gap plus two `Notify` seams (the heartbeat and the failure) |
+| `core_tests/activity_tasks.rs::worker_shutdown_awaits_activity_completion_flushing_result`, `activities_must_be_flushed_to_server_on_shutdown` | the hung in-flight RPC seam — `GrpcCaller.Scripted` answers synchronously; there is no way to park a call and release it after the shutdown starts |
+| `core_tests/activity_tasks.rs::graceful_shutdown` | `graceful_shutdown_period` is on `WorkerConfig` but the outstanding activities are NOT cancelled on shutdown (`activities.blood` lists it) |
+| `core_tests/activity_tasks.rs::retryable_net_error_exhaustion_is_nonfatal` | the port's retryable `Internal` on an activity completion is retried by the CLIENT's retry layer; the leg needs the exhaustion (no retries left) to be non-fatal |
+| `core_tests/activity_tasks.rs::no_eager_activities_requested_when_worker_options_disable_it`, `activity_tasks_from_completion_are_delivered` | ✓ **LANDED (PR #70, `d15798b`)** — `packages/core/eager_activities_tests.blood` (the eager-activity delivery + the client worker registry) |
+| `core_tests/queries.rs::legacy_query_combined_with_timer_fire_repro` | the cache-hit + attached-query + activity-cancel interleaving — the same streaming-mock gap |
+| `core_tests/nexus_operations.rs` (4 legs) + `core_tests/workers.rs`'s 13 Nexus legs | the Nexus machinery (not ported) |
+| `core_tests/workers.rs::test_task_type_combinations_unified` | the four task types' combinations (Nexus + local activities) |
+| `core_tests/workflow_tasks.rs::both_normal_and_sticky_pollers_poll_concurrently` | the sticky divergence stands — one poller task per queue, not their concurrent pool |
+| `core_tests/workflow_tasks.rs::wft_heartbeat_carries_lang_versioning_behavior` | the WFT-heartbeat manager (`RecordWorkflowTaskHeartbeat` is not ported) |
+| `core_tests/workflow_tasks.rs::la_resolution_after_wft_not_found_during_eviction` | the `Notify` sync + the concurrently spawned completion (the failing-completion seam now exists — `core_tests_worker_evictions.blood` uses it — but the leg's concurrent shape does not) |
+| `core_tests/local_activity_workflow_task.rs::failed_tasks_from_every_history_page_are_named` | the paged mock client (the `Script` returns the LAST entry per RPC name, so a second + a last page cannot be scripted) |
+| the `StartHeartbeatTimeout` (LA heartbeat) legs | the LA heartbeat timeout (`LocalActivityNotification::HeartbeatTimeout` is deferred — `local_activities.blood` accepts the request and ignores it) |
+
+`blood check` clean; `blood lint` 3 (baseline, 0 new). The seven legs are offline — they need no
+server. (The workspace's offline count after this branch also includes PR #70's eager-activity
+legs: 880 pass offline, up from 858 at `c77fd7b`.)
