@@ -953,3 +953,197 @@ vs their 85 types: 4 matched / 16 subset / 3 renamed / 62 deferred (see docs/API
   core branch does not have yet. Verified: `blood check` clean and **321/321 offline tests pass**
   with the seam applied to `b2c4b22` (their 298 + this seam's 23). `packages/core`, `packages/sdk`
   and `examples` are untouched by this seam.
+||||||| 96bb7f3
+## Phase-2 step 5, M5b-2a-1 — the patch + upsert-search-attributes machines (2026-12-31, `packages/core`)
+
+The first slice of the patch / local-activities port: the `PatchMachine` (6 states / 3 events /
+5 transitions) with its `has_change` constructor, the synthesized search-attribute upsert, and
+the orchestrator's patch-marker lookahead (`peek_next_wft_sequence` scan + `NotifyHasPatch` jobs
++ the `activation_needed` filter). Shipped (`blood check` clean, `blood lint` 0 new findings —
+129 total — **273 workspace tests pass**, up from 263 — with the 12 gated skips):
+
+| file | their source |
+|---|---|
+| `patch_machine.blood` (new, 412 LOC) | `machines/patch_state_machine.rs` — the `fsm!` block, `SharedState`, `has_change`, `PatchMachine::matches_patch`, both `TryFrom` conversions, `adapt_response` (their `panic!` — unreachable); plus `protos/mod.rs`'s `build_has_change_marker_details` / `decode_change_marker_details` and `HistoryEventExt::get_patch_marker_details` |
+| `upsert_search_attrs_machine.blood` (new, 223 LOC) | `machines/upsert_search_attributes_state_machine.rs` — the `fsm!` block (3/2/2), `SharedState`, `upsert_search_attrs` / `upsert_search_attrs_internal` / `create_new`, both `TryFrom` conversions, `adapt_response`, `MAX_SEARCH_ATTR_PAYLOAD_SIZE` |
+| `machines.blood` | the `Machines::Patch` / `Machines::UpsertSearchAttributes` variants + their five dispatch arms each; `MachineResponse::NewCoreOriginatedCommand`; `PATCH_TRANSITIONS` (5 rows) + `UPSERT_SEARCH_ATTRS_TRANSITIONS` (2 rows) |
+| `workflow_machines.blood` | `ChangeInfo` + `WorkflowMachines.encountered_patch_markers`; the lookahead scan at the end of `wm_apply_next_wft_from_history` (patch markers → `NotifyHasPatch` jobs); `patch_marker_handling` + `patch_skip_one_or_two_events` and the restructured `wm_handle_command_event` (the patch handling runs against the FRONT command's machine before the pop); the `SetPatchMarker` + `UpsertWorkflowSearchAttributes` arms of `wm_handle_driven_results`; the `NewCoreOriginatedCommand` arm of `wm_process_machine_responses`; the `NotifyHasPatch` filter in `wm_activation_needed` |
+| `history_builder.blood` | `add_has_change_marker` + `add_upsert_search_attrs_for_patch` |
+| tests | `machines_tests.blood` (8 tests, +396 LOC) + `workflow_machines_tests.blood` (2 tests, +220 LOC) — see the parity table |
+
+Parity oracle — their tests by name:
+
+| their test | the port | status |
+|---|---|---|
+| `upsert_search_attributes_state_machine.rs::upsert_search_attrs_sm` | `machines_tests.blood::upsert_search_attrs_sm` | matched |
+| `upsert_search_attributes_state_machine.rs::upserting_change_version_directly` (rstest `flag_in_history` × `with_patched_cmd`) | `workflow_machines_tests.blood::upserting_change_version_directly` (all four combinations via `upserting_change_version_case`) | matched |
+| `core_tests/workflow_tasks.rs::jobless_replay_fetch_preserves_patch_lookahead` | `workflow_machines_tests.blood::jobless_replay_fetch_preserves_patch_lookahead` | matched (fetch is worker-level — see below) |
+| `transition_coverage.rs`'s PatchMachine / UpsertSearchAttributesMachine rows | the two coverage drivers (`patch_machine_transition_coverage`, `upsert_search_attrs_machine_transition_coverage`) + `PATCH_TRANSITIONS` / `UPSERT_SEARCH_ATTRS_TRANSITIONS` | matched |
+| `patch_state_machine.rs` (no unit `mod test`) | `patch_machine_recorded_marker_id_mismatch_is_nondeterminism` + `patch_machine_handle_event_and_command` + `patch_marker_details_decode_json_and_legacy` + `has_change_builds_the_machine_command_and_the_upsert` | matched (the convention for machines without unit tests: coverage + constructor + adapt ports) |
+
+Deferred to M5b-2a-2 / later (dated):
+
+- 2026-12-31 — **The lookahead's `DelayedAction` enum is patch-only here.** Their scan also queues
+  local-activity markers (`LocalActivityMarker(CompleteLocalActivityData)`) and protocol messages;
+  the LA leg arrives with the local-activity machines (M5b-2a-2). The protocol-message leg is
+  already handled by the existing `wm_handle_non_stateful_event` path.
+- 2026-12-31 — **`NewCoreOriginatedCommand` carries only the upsert arm.** Their match also
+  handles `RequestCancelExternalWorkflowExecutionCommandAttributes` (`new_external_cancel(0, ...)`)
+  — no ported machine produces it yet.
+
+Divergences:
+
+- 2026-12-31 — **The `fsm!` blocks are hand-rolled** (core-evaluation §5, as for the other
+  machines): `PatchState`/`PatchEvent` + `UpsertSearchAttributesState`/`UpsertSearchAttributesEvent`
+  enums, one `match (state, event)` each, declarative `PATCH_TRANSITIONS` /
+  `UPSERT_SEARCH_ATTRS_TRANSITIONS` const tables, and coverage drivers exercising every row.
+- 2026-12-31 — **Their command enums are empty**, so the transitions carry no `commands` field
+  (`PatchTransition { next }`, `UpsertSearchAttributesTransition { next }`) and
+  `*_handle_event` / `*_handle_command` return empty response lists — their `adapt_response`
+  panics (patch) / returns `Err(Nondeterminism)` (upsert), both unreachable.
+- 2026-12-31 — **`PatchedMarkerData` is hand-rolled JSON** (the `external_data` protos were
+  skipped in our codegen): `{"id": "...", "deprecated": false}` under the `patch-data` details
+  key, with their legacy raw-bytes fallback (`patch_id` / `deprecated` keys) on decode. Their
+  `BTreeSet<String>` search-attribute value is a sorted `Vec<str>` — the JSON array is
+  byte-identical; `std.Vec.sort` stands in for the ordered set.
+- 2026-12-31 — **`has_change` is `priv`** — their `pub(super)`, and lint's `bool_param_flag`
+  advice (3 bools, mirroring their signature) only fires on public functions. `priv` is
+  package-visible, exactly their module visibility.
+- 2026-12-31 — **`InternalFlagsRef` (their `Rc<RefCell<InternalFlags>>`) is a value `InternalFlags`
+  with `mut` write-through at the call sites.** The `SetPatchMarker` / `UpsertWorkflowSearchAttributes`
+  arms pass `mut wfm.observed_internal_flags.clone()`, so `try_use` adoption writes propagate to
+  the orchestrator's flags exactly like their shared `Rc` (lang's upsert in the same completion
+  sees the flag `has_change` just recorded). The M5b-1 machine-copy + refresh pattern is not
+  needed: the patch / upsert machines read flags only at creation.
+- 2026-12-31 — **`encountered_patch_markers` value updates are remove + re-insert** — a `std.Map`
+  has no in-place value write; their map is a `HashMap` (unordered), so the order is immaterial.
+- 2026-12-31 — **Their `warn!`s are dropped** (no tracing in this slice): the over-max SA payload
+  skip and the direct-`TemporalChangeVersion` notice.
+- 2026-12-31 — **The `jobless_replay_fetch_preserves_patch_lookahead` port starts from the fetched
+  page.** Their harness drives the fetch through the mock client (the `OneTask(2)` stale poll, the
+  page split, the WFT timeout and the `not_found` stale completion are all worker-level); the
+  orchestrator port creates the run on page 1 (events 1..17, through timer 2) and exercises the
+  machines' half — the lookahead scan finds the marker in the NEXT sequence, the resumed
+  activation is `[NotifyHasPatch, SignalWorkflow]` while replaying, and the `SetPatchMarker`
+  completion creates the `RecordMarker` command. Page 2 (the trailing WTS + WFTS) is never
+  fetched, as in their test (the assertions land before `handle_eviction`).
+- 2026-12-31 — **`upserting_change_version_directly`'s mock server has the sdk-metadata
+  capability**, so the port builds its `RunBasics` with `capabilities { sdk_metadata: true }`
+  (`can_write_sdk_metadata = true`) — their `MockPollCfg` worker reports it, and the four rstest
+  cases depend on it (the `flag_in_history = false` cases adopt the flag on the live task).
+
+## Phase-2 step 5, M5b-2a-2 — the local-activity machine + manager (2026-12-31, `packages/core`)
+
+The second machine of the patch / local-activities port: the local-activity machine (8 states /
+8 events / 19 transitions, hand-rolled flat per the §5 convention), the LA manager (their
+`local_activities.rs`'s `LaManagerState`), the per-run bridge, the orchestrator/worker LA wiring,
+and the nondeterminism conversion + command trim. Shipped (`blood check` clean, `blood lint` 129 —
+the baseline: the checkpoint carried +101 hand-written findings, all fixed back before this commit
+— **309 workspace tests pass + 3 skips with `TEMPORAL_LIVE=1`** (298 pass + 14 skips offline), up
+from 273):
+
+| file | their source |
+|---|---|
+| `local_activity_machine.blood` (new, 942 LOC) | `machines/local_activity_state_machine.rs` — the hand-rolled 8/8/19 FSM, the states, `la_marker_should_get_special_handling`, `la_will_accept_resolve_marker`, `la_try_resolve_with_dat`, `la_encountered_non_replay_wft`, `verify_marker_data_matches` |
+| `local_activities.blood` (new, 1406 LOC) | `worker/activities/local_activities.rs` — the `LaManagerState` manager: lazy `LaBackoff` / `LaTimeoutBag` (deadlines, not `JoinHandle`s), the fixed-slot gate, `la_enqueue` / `la_next_pending` / `la_complete` / `la_scan_deadlines`, the cancels queue |
+| `local_activity_data.blood` (new, 257 LOC) | the per-run bridge — `LocalActivityData` (preresolutions / new_requests / executing), `lad_insert_peeked_marker`, `lad_take_preresolution`, `lad_next_resolution`, `lad_take_all_reqs` (the port's stand-in for their per-run resolution plumbing) |
+| `local_activities_tests.blood` (new, 976 LOC) | `local_activities.rs` `mod tests` (L1168-2116) — the 20 manager tests ported by name |
+| `machines.blood` | the `Machines::LocalActivity` variant + its dispatch arm; `LA_TRANSITIONS` (19 rows); the LA machine-response handling |
+| `workflow_machines.blood` | the LA prologue in `wm_handle_command_event` (an LA command is never queued; the special handling when `ResolvedFromMarkerLookAheadWaitingMarkerEvent`); the lookahead LA leg (peeked LA-marker events → `lad_insert_peeked_marker` → `wm_apply_local_activity_peeked_resolutions`); the `wm_iterate_machines` LA leg; `wm_stamp_dispatching_task`; `wm_note_wft_events` / `completed_wft` |
+| `workflows.blood` | the LA home (`LaManagerState` behind the `WorkflowsState` mutex); the nondeterminism conversion + the command trim (their `managed_run.rs`); `complete_la_drain_stamp_sink` (the drain/stamp/sink inside `activation_completed`); `should_respond` gated on `wm_outstanding_local_activity_count == 0` |
+| `worker.blood` | the LA wiring: `poll_activity_task` LA-first, `complete_activity_task` routed on `TaskToken.is_local_activity_task`, the shutdown LA step, `la_workflows_have_shutdown` |
+| `protosext.blood` | `is_local_activity_marker`, `event_local_activity_marker_data`, `CompleteLocalActivityData`, `into_local_activity_marker_details`, `application_failure`, the `local_retry_threshold` default (60s) |
+| `history_builder.blood` | the real LA marker details (`add_local_activity_marker` / `build_local_activity_marker_details`); `modify_wft_scheduled_attempt` |
+| tests | `worker_tests.blood` (the 2 nondeterminism + 2 stamp ports) + `machines_tests.blood` (`local_activity_machine_transition_coverage`) |
+
+Parity oracle — their tests by name:
+
+| their test | the port | status |
+|---|---|---|
+| `local_activities.rs` `mod tests` (L1168-2116) — 20 tests | `local_activities_tests.blood` — the 20 manager tests ported by name | matched (the rstest case enumerations run as one looping test, per the repo convention) |
+| `transition_coverage.rs`'s LocalActivityMachine rows | `machines_tests.blood::local_activity_machine_transition_coverage` + `LA_TRANSITIONS` (19 rows, 8 states, 8 events, every row both directions) | matched |
+| `core_tests/workflow_tasks.rs::a_nondeterminism_failure_fails_the_workflow_once_with_langs_error` | `worker_tests.blood::a_nondeterminism_failure_fails_the_workflow_once_with_langs_error` | matched |
+| `core_tests/workflow_tasks.rs::a_nondeterminism_failure_in_a_later_activation_of_a_replayed_task_sends_one_command` | `worker_tests.blood::a_nondeterminism_failure_in_a_later_activation_of_a_replayed_task_sends_one_command` | matched |
+| `core_tests/local_activity_workflow_task.rs::a_local_activity_names_the_live_task_that_dispatched_it` | `worker_tests.blood::a_local_activity_names_the_live_task_that_dispatched_it` | matched |
+| `core_tests/local_activity_workflow_task.rs::a_retry_that_core_runs_keeps_the_dispatching_task` | `worker_tests.blood::a_retry_that_core_runs_keeps_the_dispatching_task` | matched |
+| `core_tests/local_activity_workflow_task.rs::failed_tasks_from_every_history_page_are_named` | — | **deferred** (see below) |
+
+Deferred to M5b-2b / later (dated):
+
+- 2026-12-31 — **The paging stamp test (`failed_tasks_from_every_history_page_are_named`) is
+  deferred.** It is the first *worker-level* paging test; it needs `add_wfe_started_with_wft_timeout`
+  (absent) + a paged mock client (the `Scripted` GrpcCaller returning a second + a last page), and
+  it is the only coverage of the `failed_wft_started_ids` accumulation across pages (the
+  `(21, 11)` + `failed_tasks == [8, 16]` assertions). The paging machinery itself
+  (`wm_add_history_page` + `extract_next_page`, `HistoryUpdate.extend_with_next_page`) is ported +
+  covered by the paginator tests. M5b-2b inherits the port.
+- 2026-12-31 — **The protocol-message command handling, the `update_only_task` computation, and the
+  e2e-latency metric are deferred** (M5b-2a-2 scope, `wm_iterate_machines`). The local-activity leg
+  of `iterate_machines` (applying the peeked/lookahead resolutions after the commands + releasing
+  the held ones) is ported.
+
+Divergences:
+
+- 2026-12-31 — **`dbg_panic!` → `dbg`.** Their `dbg_panic!` (panics in debug builds, skips in
+  release) becomes a `dbg`; `duplicate_local_activity_queue_panics` asserts the skip instead of the
+  panic.
+- 2026-12-31 — **`tokio::time` sleeps → `std.sys.Clock.Test.advance`.** The manager is lazy
+  (deadlines checked by `la_scan_deadlines` instead of `JoinHandle`s), so the manager tests advance
+  the test clock to fire the deadlines.
+- 2026-12-31 — **A `select!` race has no synchronous analogue.** `no_work_doesnt_deadlock_with_complete`'s
+  `select!` race becomes an assertion that complete resolves and the queue drains without a spin.
+- 2026-12-31 — **The rstest case enumerations run as one looping test**
+  (`cancelled_attempt_is_not_retried_locally`, `local_x_to_close_timeout`,
+  `queued_request_does_not_survive_eviction`), per the repo's rstest convention.
+- 2026-12-31 — **An LA-only worker shuts down eagerly.** A worker with local activities but no
+  workflows: `poll_workflow_activation` fails eagerly with `.ShutDown` (`worker.blood`), and the
+  shutdown tells the LA manager (`la_workflows_have_shutdown`) to cancel the outstanding LAs. Their
+  `poll_workflow_activation` `initiate_shutdown`s on *any* poll error — deferred with the harness's
+  lang-driven shutdown.
+- 2026-12-31 — **The local backoff is lazy (a stranded-deadline `LaBackoff`).** Their backoff is a
+  tokio `JoinHandle` (`sleep(backoff).send(Retry)`); the port is a `LaBackoff` deadline
+  (`retry_at_mono_ns`) checked by the deadline scan — the retry fires on the next scan, not
+  independently. (The stamp-test retry is immediate because it is under the 60s
+  `local_retry_threshold`, not a backoff.)
+- 2026-12-31 — **Token exhaustion: `checked_add` panic → `dbg` + stop.** Their `LAMData::gen_next_token`
+  uses `checked_add` (panics on overflow); the port's `la_gen_next_token` emits
+  `dbg("...tokens exhausted")` + stops at the last token (`u64::MAX`). The ported test
+  `local_activity_token_allocation_stops_at_exhaustion_instead_of_wrapping` asserts the stop.
+- 2026-12-31 — **`fail_workflow_on_nondeterminism` is a bool stand-in** for their deferred
+  `workflow_failure_errors`. The nondeterminism conversion (a *forced* `FailWorkflowExecution`
+  through the machines) is gated on `WorkflowsState.fail_workflow_on_nondeterminism`.
+- 2026-12-31 — **The forced-failure command trim keeps only the last `.FailWorkflowExecution`.** Their
+  `prepare_complete_resp`: the server already has the replayed task lang's queued commands, so a
+  forced failure during replay sends only its `FailWorkflowExecution` (not the replayed commands
+  again — that would repeat or contradict the recorded history).
+- 2026-12-31 — **The LA marker details are now built** (`build_local_activity_marker_details` /
+  `LocalActivityMarkerData` JSON), so `add_local_activity_marker` round-trips the payload — the
+  earlier "deferred" scope note at the top of `history_builder.blood` is superseded.
+
+## Phase-2 step 5, M5b-2a-2 — LIVE acceptance: the patch + local-activity legs on the dev server
+   (2026-12-31, `packages/core/hello_world_live_tests.blood`)
+
+Both legs pass against `temporal server start-dev` (127.0.0.1:7233) with `TEMPORAL_LIVE=1`;
+`blood check` clean, `blood lint` 129 (baseline, 0 new), **309 workspace tests pass + 3 skips**
+with `TEMPORAL_LIVE=1` (298 pass + 14 skips offline). Each leg drives ONE run — the test plays
+lang, like all the existing live tests — and completions carry
+`coresdk.workflow_commands.WorkflowCommand { variant: .Some(...) }`.
+
+| test | their oracle | shape |
+|---|---|---|
+| `live: patch-driven — a patched()/has_change workflow completes with a patch-marker history` | `integ_tests/workflow_tests/patches.rs::writes_change_markers` (a `ctx.patched(MY_PATCH_ID)` workflow) + `core_tests/workflow_tasks.rs::jobless_replay_fetch_preserves_patch_lookahead` (the `SetPatchMarker` completion creates the `RecordMarker` command) | ONE WFT whose completion MERGES `[SetPatchMarker, CompleteWorkflowExecution]`: the patch machine (created live, `MarkerCommandCreated`) ships the `core_patch` `RecordMarker` + the synthesized `UpsertWorkflowSearchAttributes` alongside the completion. History: `WorkflowExecutionStarted, WorkflowTaskScheduled, WorkflowTaskStarted, WorkflowTaskCompleted, MarkerRecorded, UpsertWorkflowSearchAttributes, WorkflowExecutionCompleted` |
+| `live: local activity — an LA executes in-process and resolves the workflow` | `core_tests/local_activity_workflow_task.rs::a_local_activity_names_the_live_task_that_dispatched_it` (the dispatch/complete shape) + `integ_tests/workflow_tests/local_activities.rs` (an LA resolves its workflow) | WFT #1's completion carries `ScheduleLocalActivity`; the LA task is dispatched IN-PROCESS (`start.is_local`, type `LaActivities::greet` — no remote activity-queue round trip); completing it resolves the run, whose next activation hands lang `ResolveActivity(is_local, seq 1)` and ships the `core_local_activity` marker alongside the completion. History: `WorkflowExecutionStarted, WorkflowTaskScheduled, WorkflowTaskStarted, WorkflowTaskCompleted, MarkerRecorded, WorkflowExecutionCompleted` |
+
+- 2026-12-31 — **The LA leg's WFT count is 1, not 2.** The `waiting_on_la` response gate holds a
+  WFT's response until the LA resolves, so the LA's resolution + marker ride the SAME WFT
+  completion — the history has exactly one `WorkflowTaskCompleted`. (No `WFTC == 2` assertion.)
+- 2026-12-31 — **The LA worker needs explicit `WorkerTaskTypes`.** `enable_local_activities`
+  defaults to FALSE, and `.all()` enables nexus, which `WorkerConfig.validate` rejects; the leg
+  builds `WorkerTaskTypes { enable_local_activities: true, …, enable_nexus: false }`.
+- 2026-12-31 — **The patch leg's upsert event IS recorded.** The dev server carries the
+  `sdk_metadata` capability, so the synthesized `UpsertWorkflowSearchAttributes` reaches the
+  history (validated live, not mocked) — the M5b-2a-1 machine's live first proof.
+- 2026-12-31 — **`live_count_marker(events, name)`.** A `priv` helper in `live_tests.blood` (shared
+  namespace `temporalio.core`) counts the markers of a given name in a fetched history; both legs'
+  marker assertions (`core_patch` / `core_local_activity` == 1) ride it, next to the existing
+  `live_count` / `live_has_event` / `live_event_summary` helpers.
