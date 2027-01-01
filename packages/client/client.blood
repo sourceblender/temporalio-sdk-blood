@@ -234,6 +234,10 @@ pub fn Client.get_system_info(
 }
 
 /// `StartWorkflowExecution`.
+///
+/// Their proxier closure reserves an eager slot only when the connection has a worker set.
+/// This entry is that no-set path: the request is sent as the caller built it. Callers that
+/// have a set use `start_workflow_execution_with_workers`.
 pub fn Client.start_workflow_execution(
     c: Client,
     request: temporal.api.workflowservice.v1.StartWorkflowExecutionRequest,
@@ -245,6 +249,33 @@ pub fn Client.start_workflow_execution(
     let body = temporal.api.workflowservice.v1.StartWorkflowExecutionRequest.encode(request)
     let reply = call_bytes(c.connection, ns, "start_workflow_execution", RpcTarget { service: WORKFLOW_SERVICE, rpc: "StartWorkflowExecution" }, move body, move controls)?
     decode_start_workflow_execution_response(reply.view_of(), response_decode_options(c.connection))?
+}
+
+/// `StartWorkflowExecution` with their eager-slot closure.
+///
+/// Reserves a workflow-task slot before the request goes out, attaches the reservation's
+/// deployment options, and clears `request_eager_execution` when the set has no free slot.
+/// An `eager_workflow_task` on the response is dispatched to the reserved worker. A schedule
+/// rejection is logged and does not fail the start — the server retries the task after timeout.
+pub fn Client.start_workflow_execution_with_workers(
+    c: Client,
+    workers: ClientWorkerSet,
+    move request: temporal.api.workflowservice.v1.StartWorkflowExecutionRequest,
+    move controls: CallControls,
+) -> temporal.api.workflowservice.v1.StartWorkflowExecutionResponse
+    needs { GrpcCaller, std.sys.Clock, std.sys.Random }
+    fails { CallFailure } {
+    let prepared = ClientWorkerSet.prepare_start(workers, move request)
+    let reserved: bool = prepared.reserved
+    let sent: std.Result<temporal.api.workflowservice.v1.StartWorkflowExecutionResponse, CallFailure> = try {
+        Client.start_workflow_execution(c, prepared.request, move controls)?
+    }
+    if sent is .Err(_) && reserved {
+        ClientWorkerSet.release_reservation(workers)
+    }
+    let response = sent?
+    ClientWorkerSet.finish_start(workers, reserved, response)
+    response
 }
 
 /// `SignalWorkflowExecution`.

@@ -238,6 +238,23 @@ pub struct WorkflowsState {
     /// WFTs the server returned inside a completion (their `wft_from_complete`). Always partial;
     /// applied to the cached run before the next poll. M6 L0-c.
     pub completion_wfts: std.Vec<PermittedWFT> = [],
+    /// Their `activity_tasks_handle` is present. False until `install_eager_activities`, and false
+    /// when remote activities are off or the task-queue rate limit is set.
+    pub eager_activities_enabled: bool = false,
+    /// Their `max_eager_activity_reservations_per_workflow_task`.
+    pub eager_activity_max: u64 = 0,
+    /// The worker's task queue. Eager execution is only requested for activities on this queue.
+    pub eager_activity_task_queue: str = "",
+    /// Activity tasks the server returned on a workflow-task completion, waiting for
+    /// `poll_activity_task` (their `eager_activities_tx`).
+    pub eager_inbox: std.Vec<EagerActivityDelivery> = [],
+}
+
+/// One eagerly returned activity plus the slot reserved for it (their
+/// `TrackedPermittedTqResp` before `into_used`).
+pub struct EagerActivityDelivery {
+    pub resp: temporal.api.workflowservice.v1.PollActivityTaskQueueResponse,
+    pub permit: OwnedMeteredSemPermit,
 }
 
 /// The workflow subsystem (their `Workflows`).
@@ -254,6 +271,8 @@ pub shareable service Workflows {
     fn shutdown();
     /// Their `ever_polled`.
     fn ever_polled() -> bool;
+    /// Pop one activity task a workflow-task completion returned (their `eager_activities_rx`).
+    fn take_eager_activity() -> std.Option<EagerActivityDelivery>;
     /// Their `get_state_info().outstanding_wft`.
     fn outstanding_workflow_tasks() -> u64;
     /// Their `get_state_info().cached_workflows` — every run the worker holds: the outstanding
@@ -1192,10 +1211,25 @@ pub layer Workflows.Stub(
                 }
             }
         } })
+        release_eager_inbox(state)
     }
 
     fn ever_polled() -> bool {
         std.sync.Shared.with_mutex(state, { s => { s.ever_polled } })
+    }
+
+    fn take_eager_activity() -> std.Option<EagerActivityDelivery> {
+        std.sync.Shared.with_mutex(state, { mut s => {
+            if s.eager_inbox.len() == 0u64 {
+                .None
+            } else {
+                let got: std.Result<EagerActivityDelivery, NotFound> = try { s.eager_inbox.remove(0u64)? }
+                match move got {
+                    .Ok(d) => .Some(d),
+                    .Err(_) => .None,
+                }
+            }
+        } })
     }
 
     fn outstanding_workflow_tasks() -> u64 {
@@ -1302,6 +1336,233 @@ pub layer Workflows.Stub(
 /// Their `Workflows::activation_completed` — hoisted out of the layer so the poll path's
 /// jobless-WFT `Autocomplete` (their `next_workflow_activation`'s `ActivationOrAuto::Autocomplete`
 /// arm auto-completes a WFT that ships no activation) can run it without shipping. M6 GAP-3.
+/// A task-queue rate above zero disables eager activities (their `and_then` on
+/// `max_task_queue_activities_per_second`).
+pub fn task_queue_rate_disables_eager(rate: std.Option<f64>) -> bool {
+    match rate {
+        .Some(persec) => persec > 0.0,
+        .None => false,
+    }
+}
+
+/// Install the workflow stream's eager-activity handle (their `at_task_mgr.and_then`).
+///
+/// Remote activities off, a positive task-queue rate, or a zero cap leaves the handle absent,
+/// which is what clears `request_eager_execution` on the way out.
+pub fn install_eager_activities(
+    state: std.sync.Shared<std.sync.Mutex<WorkflowsState>>,
+    config: WorkerConfig,
+) -> () {
+    let enabled: bool = config.task_types.enable_remote_activities
+        && !task_queue_rate_disables_eager(config.max_task_queue_activities_per_second)
+        && config.max_eager_activity_reservations_per_workflow_task > 0u64
+    let max: u64 = config.max_eager_activity_reservations_per_workflow_task
+    let task_queue: str = config.task_queue.clone()
+    let _ = std.sync.Shared.with_mutex(state, { mut s => {
+        s.eager_activities_enabled = enabled
+        s.eager_activity_max = max
+        s.eager_activity_task_queue = task_queue
+    } })
+}
+
+priv struct EagerCommandAdjust {
+    pub commands: std.Vec<temporal.api.command.v1.Command>,
+    pub permits: std.Vec<OwnedMeteredSemPermit>,
+}
+
+priv fn schedule_task_queue(cmd: temporal.api.command.v1.Command) -> str {
+    match cmd.attributes {
+        .Some(.ScheduleActivityTaskCommandAttributes(attrs)) => match attrs.task_queue {
+            .Some(q) => q.name.clone(),
+            .None => "",
+        },
+        _ => "",
+    }
+}
+
+priv fn schedule_wants_eager(cmd: temporal.api.command.v1.Command) -> bool {
+    match cmd.attributes {
+        .Some(.ScheduleActivityTaskCommandAttributes(attrs)) => attrs.request_eager_execution,
+        _ => false,
+    }
+}
+
+/// Copy a schedule-activity command with `request_eager_execution` forced off.
+///
+/// The command oneof does not move its payload out of a match (a non-Copy enum payload stays a
+/// view). Encode/decode is the owned copy their in-place field write was. The command itself is
+/// rebuilt so the match's view of `cmd` does not escape.
+priv fn clear_schedule_eager(
+    move cmd: temporal.api.command.v1.Command,
+) -> temporal.api.command.v1.Command {
+    let command_type = cmd.command_type
+    let user_metadata = cmd.user_metadata
+    let event_group_markers = cmd.event_group_markers
+    let unknown = cmd.unknown
+    let taken = cmd.attributes
+    let schedule: bool = match taken {
+        .Some(.ScheduleActivityTaskCommandAttributes(_)) => true,
+        _ => false,
+    }
+    if !schedule {
+        return temporal.api.command.v1.Command {
+            command_type: command_type,
+            user_metadata: user_metadata,
+            event_group_markers: event_group_markers,
+            attributes: taken,
+            unknown: unknown,
+        }
+    }
+    let bytes: std.Vec<u8> = match taken {
+        .Some(.ScheduleActivityTaskCommandAttributes(attrs)) => {
+            temporal.api.command.v1.ScheduleActivityTaskCommandAttributes.encode(attrs)
+        },
+        _ => [],
+    }
+    let decoded: std.Result<temporal.api.command.v1.ScheduleActivityTaskCommandAttributes, proto.Error> = try {
+        temporal.api.command.v1.ScheduleActivityTaskCommandAttributes.decode(bytes.view_of(), proto.Options.standard())?
+    }
+    let attributes: std.Option<temporal.api.command.v1.Command_Attributes> = match move decoded {
+        .Ok(attrs) => {
+            attrs.request_eager_execution = false
+            .Some(.ScheduleActivityTaskCommandAttributes(attrs))
+        },
+        .Err(_) => taken,
+    }
+    temporal.api.command.v1.Command {
+        command_type: command_type,
+        user_metadata: user_metadata,
+        event_group_markers: event_group_markers,
+        attributes: attributes,
+        unknown: unknown,
+    }
+}
+
+/// Their `reserve_activity_slots_for_outgoing_commands`.
+priv fn apply_eager_activity_reservations(
+    state: std.sync.Shared<std.sync.Mutex<WorkflowsState>>,
+    move commands: std.Vec<temporal.api.command.v1.Command>,
+) -> EagerCommandAdjust needs { SlotDealer } {
+    let enabled: bool = std.sync.Shared.with_mutex(state, { s => { s.eager_activities_enabled } })
+    let max: u64 = std.sync.Shared.with_mutex(state, { s => { s.eager_activity_max } })
+    let task_queue: str = std.sync.Shared.with_mutex(state, { s => { s.eager_activity_task_queue.clone() } })
+    let out: std.Vec<temporal.api.command.v1.Command> = []
+    let permits: std.Vec<OwnedMeteredSemPermit> = []
+    let i: u64 = 0
+    while i < commands.len() {
+        let cmd = commands[i].clone()
+        if schedule_wants_eager(cmd) {
+            let same: bool = schedule_task_queue(cmd) == task_queue
+            if enabled && same && permits.len() < max {
+                let got = SlotDealer.try_acquire(.Activity)
+                if got is .Some(id) {
+                    permits.push(OwnedMeteredSemPermit { kind: .Activity, slot: id })
+                    out.push(cmd)
+                } else {
+                    out.push(clear_schedule_eager(move cmd))
+                }
+            } else {
+                out.push(clear_schedule_eager(move cmd))
+            }
+        } else {
+            out.push(cmd)
+        }
+        i += 1
+    }
+    EagerCommandAdjust { commands: out, permits: permits }
+}
+
+priv fn release_owned_permits(move permits: std.Vec<OwnedMeteredSemPermit>) -> () needs { SlotDealer } {
+    let left = permits
+    let more: bool = true
+    while more {
+        let got: std.Result<OwnedMeteredSemPermit, NotFound> = try { left.pop()? }
+        match move got {
+            .Ok(p) => OwnedMeteredSemPermit.release(move p),
+            .Err(_) => more = false,
+        }
+    }
+}
+
+priv fn release_eager_inbox(state: std.sync.Shared<std.sync.Mutex<WorkflowsState>>) -> () needs { SlotDealer } {
+    let drained: std.Vec<EagerActivityDelivery> = std.sync.Shared.with_mutex(state, { mut s => {
+        let out: std.Vec<EagerActivityDelivery> = []
+        let more: bool = true
+        while more {
+            let got: std.Result<EagerActivityDelivery, NotFound> = try { s.eager_inbox.pop()? }
+            match move got {
+                .Ok(d) => out.push(d),
+                .Err(_) => more = false,
+            }
+        }
+        out
+    } })
+    let left = drained
+    let more: bool = true
+    while more {
+        let got: std.Result<EagerActivityDelivery, NotFound> = try { left.pop()? }
+        match move got {
+            .Ok(d) => OwnedMeteredSemPermit.release(move d.permit),
+            .Err(_) => more = false,
+        }
+    }
+}
+
+/// Their `handle_eager_activities`: zip reserved permits with the completion's activity tasks.
+/// Extra permits are released. Extra tasks are dropped (their server-bug log).
+priv fn stash_eager_activities(
+    state: std.sync.Shared<std.sync.Mutex<WorkflowsState>>,
+    move permits: std.Vec<OwnedMeteredSemPermit>,
+    move tasks: std.Vec<temporal.api.workflowservice.v1.PollActivityTaskQueueResponse>,
+) -> () needs { SlotDealer } {
+    if tasks.len() > permits.len() {
+        let _ = dbg("blood-core: server sent more eager activities than requested")
+    }
+    // `pop` is from the end. Reverse, then pop, to zip in command order.
+    let reversed: std.Vec<OwnedMeteredSemPermit> = []
+    let flipping: bool = true
+    while flipping {
+        let got: std.Result<OwnedMeteredSemPermit, NotFound> = try { permits.pop()? }
+        match move got {
+            .Ok(p) => reversed.push(p),
+            .Err(_) => flipping = false,
+        }
+    }
+    let paired: std.Vec<EagerActivityDelivery> = []
+    let i: u64 = 0
+    while i < tasks.len() {
+        let got: std.Result<OwnedMeteredSemPermit, NotFound> = try { reversed.pop()? }
+        match move got {
+            .Ok(permit) => paired.push(EagerActivityDelivery { resp: tasks[i].clone(), permit: permit }),
+            .Err(_) => i = tasks.len(),
+        }
+        if i < tasks.len() {
+            i += 1
+        }
+    }
+    release_owned_permits(move reversed)
+    // Reverse then pop so the inbox stays in command order without `remove(0)`.
+    let flipped: std.Vec<EagerActivityDelivery> = []
+    let flipping_paired: bool = true
+    while flipping_paired {
+        let got: std.Result<EagerActivityDelivery, NotFound> = try { paired.pop()? }
+        match move got {
+            .Ok(d) => flipped.push(d),
+            .Err(_) => flipping_paired = false,
+        }
+    }
+    let _ = std.sync.Shared.with_mutex(state, { mut s => {
+        let draining: bool = true
+        while draining {
+            let got: std.Result<EagerActivityDelivery, NotFound> = try { flipped.pop()? }
+            match move got {
+                .Ok(d) => s.eager_inbox.push(d),
+                .Err(_) => draining = false,
+            }
+        }
+    } })
+}
+
 priv fn wf_activation_completed(
     state: std.sync.Shared<std.sync.Mutex<WorkflowsState>>,
     client: WorkerClient,
@@ -1847,6 +2108,12 @@ priv fn wf_activation_completed(
             commands = [keep]
         }
     }
+    // Their `reserve_activity_slots_for_outgoing_commands`: turn eager execution off unless the
+    // activity is on this worker's queue, under the cap, and a slot was reserved. No handle
+    // (eager not installed, workflow-only, or a task-queue rate limit) clears every flag.
+    let reserved_eager = apply_eager_activity_reservations(state, move commands)
+    commands = reserved_eager.commands
+    let eager_permits = reserved_eager.permits
     // Their `prepare_complete_resp` drains the protocol-message outbox into the completion
     // (`machines_wft_response.messages()`). The drain happens before the retention clone —
     // the retained machines keep the (now-empty) outbox. M5b-2b.
@@ -1910,7 +2177,11 @@ priv fn wf_activation_completed(
     // as before.
     let reset_to: std.Option<i64> = .None
     let returned: std.Option<temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse> = .None
+    let eager_tasks: std.Vec<temporal.api.workflowservice.v1.PollActivityTaskQueueResponse> = []
+    let eager_ok: bool = false
     if sent is .Ok(resp) {
+        eager_ok = true
+        eager_tasks = resp.activity_tasks.clone()
         if resp.reset_history_event_id > 0i64 {
             reset_to = .Some(resp.reset_history_event_id)
         }
@@ -1918,6 +2189,11 @@ priv fn wf_activation_completed(
             .Some(wft) => returned = .Some(wft),
             .None => (),
         }
+    }
+    if eager_ok {
+        stash_eager_activities(state, move eager_permits, move eager_tasks)
+    } else {
+        release_owned_permits(move eager_permits)
     }
     if returned is .Some(wft) {
         let built = permitted_from_returned_wft(move wft, task.permit, WorkerClient.duplicate(client))

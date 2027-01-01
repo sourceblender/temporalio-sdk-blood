@@ -1,0 +1,474 @@
+namespace temporalio.client
+
+// Single-worker ports of `crates/client/src/worker.rs` and the eager-start closures in
+// `crates/client/src/grpc.rs` @ 5aee6c9.
+//
+// Multi-worker selection, heartbeats, and `NamespaceDescriptionSource` are not in this slice
+// (docs/CLONE-MAP.md, 2027-01-01).
+
+fn reg_connection() -> Connection {
+    Connection {
+        target: "http://127.0.0.1:7233",
+        identity: "blood-test",
+        api_key: .None,
+        connect_timeout: .None,
+        retry_options: RetryOptions.default(),
+        headers: [],
+        binary_headers: [],
+        client_name: "temporal-blood",
+        client_version: "0.1.0",
+        grpc_compression: .None,
+        max_incoming_grpc_bytes: 4_194_304u64,
+        max_outgoing_grpc_bytes: 4_194_304u64,
+        queue_max_messages: 64u64,
+        queue_max_bytes: 8_388_608u64,
+        allow_private_ips: true,
+        capabilities: .None,
+    }
+}
+
+fn reg_client() -> Client {
+    Client.new(reg_connection(), ClientOptions.new("test-namespace"))
+}
+
+fn reg_start_request(eager: bool) -> temporal.api.workflowservice.v1.StartWorkflowExecutionRequest {
+    temporal.api.workflowservice.v1.StartWorkflowExecutionRequest {
+        r#namespace: "test-namespace",
+        workflow_id: "test-wf-id",
+        workflow_type: .Some(temporal.api.common.v1.WorkflowType { name: "test-workflow" }),
+        task_queue: .Some(temporal.api.taskqueue.v1.TaskQueue { name: "test-task-queue", kind: .Unspecified, normal_name: "" }),
+        request_eager_execution: eager,
+    }
+}
+
+fn reg_reply() -> std.Vec<u8> {
+    temporal.api.workflowservice.v1.StartWorkflowExecutionResponse.encode(
+        temporal.api.workflowservice.v1.StartWorkflowExecutionResponse { run_id: "server-run-id" },
+    )
+}
+
+fn reg_seen(
+    state: std.sync.Shared<std.sync.Mutex<Script>>,
+) -> temporal.api.workflowservice.v1.StartWorkflowExecutionRequest fails { proto.Error } {
+    let requests = std.sync.Shared.with_mutex(state, { s => { Script.requests(s) } })
+    temporal.api.workflowservice.v1.StartWorkflowExecutionRequest.decode(
+        requests[0].proto.view_of(),
+        proto.Options.standard(),
+    )?
+}
+
+test "register_rejects_a_worker_with_no_capability" {
+    let set = ClientWorkerSet.with_key("g")
+    defer ClientWorkerSet.release(move set)
+    let worker = RegisteredClientWorker {
+        worker_instance_key: "w",
+        r#namespace: "ns",
+        task_queue: "q",
+    }
+    let got: std.Result<(), ClientWorkerSetError> = try {
+        ClientWorkerSet.register(set, move worker, false)?
+    }
+    if got is .Err(.NoCapability) {
+        assert true
+    } else {
+        assert false
+    }
+}
+
+test "register_rejects_local_activities_without_workflows" {
+    let set = ClientWorkerSet.with_key("g")
+    defer ClientWorkerSet.release(move set)
+    let worker = RegisteredClientWorker {
+        worker_instance_key: "w",
+        r#namespace: "ns",
+        task_queue: "q",
+        enable_local_activities: true,
+    }
+    let got: std.Result<(), ClientWorkerSetError> = try {
+        ClientWorkerSet.register(set, move worker, false)?
+    }
+    if got is .Err(.LocalActivitiesWithoutWorkflows) {
+        assert true
+    } else {
+        assert false
+    }
+}
+
+test "register_rejects_a_second_worker" {
+    let set = ClientWorkerSet.with_key("g")
+    defer ClientWorkerSet.release(move set)
+    ClientWorkerSet.register(
+        set,
+        RegisteredClientWorker.workflow("ns", "q", "w1", 1u64),
+        false,
+    )?
+    let got: std.Result<(), ClientWorkerSetError> = try {
+        ClientWorkerSet.register(
+            set,
+            RegisteredClientWorker.workflow("other", "other-q", "w2", 1u64),
+            true,
+        )?
+    }
+    if got is .Err(.SingleWorker { message }) {
+        assert message.contains("overlapping worker task types")
+    } else {
+        assert false
+    }
+    assert ClientWorkerSet.num_providers(set) == 1u64
+}
+
+test "try_reserve_wft_slot_returns_none_without_a_workflow_slot" {
+    let set = ClientWorkerSet.with_key("g")
+    defer ClientWorkerSet.release(move set)
+    let worker = RegisteredClientWorker.workflow("ns", "q", "w", 0u64)
+    ClientWorkerSet.register(set, move worker, false)?
+    if ClientWorkerSet.try_reserve_wft_slot(set, "ns", "q") is .None {
+        assert true
+    } else {
+        assert false
+    }
+}
+
+test "try_reserve_wft_slot_ignores_an_activity_only_worker" {
+    let set = ClientWorkerSet.with_key("g")
+    defer ClientWorkerSet.release(move set)
+    let worker = RegisteredClientWorker {
+        worker_instance_key: "w",
+        r#namespace: "ns",
+        task_queue: "q",
+        enable_remote_activities: true,
+        wft_slots: 2u64,
+    }
+    ClientWorkerSet.register(set, move worker, false)?
+    if ClientWorkerSet.try_reserve_wft_slot(set, "ns", "q") is .None {
+        assert true
+    } else {
+        assert false
+    }
+}
+
+test "try_reserve_wft_slot_is_scoped_to_namespace_and_task_queue" {
+    let set = ClientWorkerSet.with_key("g")
+    defer ClientWorkerSet.release(move set)
+    ClientWorkerSet.register(set, RegisteredClientWorker.workflow("ns", "q", "w", 1u64), false)?
+    if ClientWorkerSet.try_reserve_wft_slot(set, "ns", "other") is .None {
+        assert true
+    } else {
+        assert false
+    }
+    if ClientWorkerSet.try_reserve_wft_slot(set, "other", "q") is .None {
+        assert true
+    } else {
+        assert false
+    }
+    assert ClientWorkerSet.slots_left(set) == 1u64
+}
+
+test "try_reserve_wft_slot_returns_deployment_options" {
+    let set = ClientWorkerSet.with_key("g")
+    defer ClientWorkerSet.release(move set)
+    let worker = RegisteredClientWorker.workflow("ns", "q", "w", 1u64)
+    worker.deployment = .Some(RegisteredDeployment {
+        deployment_name: "test-deployment",
+        build_id: "test-build-123",
+        use_worker_versioning: true,
+    })
+    ClientWorkerSet.register(set, move worker, false)?
+    let reservation = ClientWorkerSet.try_reserve_wft_slot(set, "ns", "q")
+    if reservation is .Some(slot) {
+        if slot.deployment is .Some(d) {
+            assert d.deployment_name == "test-deployment"
+            assert d.build_id == "test-build-123"
+            assert d.use_worker_versioning
+        } else {
+            assert false
+        }
+    } else {
+        assert false
+    }
+    assert ClientWorkerSet.slots_left(set) == 0u64
+}
+
+test "unregister_slot_provider_disables_eager_reserve_until_finalize" {
+    let set = ClientWorkerSet.with_key("g")
+    defer ClientWorkerSet.release(move set)
+    ClientWorkerSet.register(set, RegisteredClientWorker.workflow("ns", "q", "w", 2u64), false)?
+    let early: std.Result<(), ClientWorkerSetError> = try {
+        ClientWorkerSet.finalize_unregister(set, "w")?
+    }
+    if early is .Err(.StillInSlotProviders) {
+        assert true
+    } else {
+        assert false
+    }
+    ClientWorkerSet.unregister_slot_provider(set, "w")?
+    assert ClientWorkerSet.num_providers(set) == 0u64
+    if ClientWorkerSet.try_reserve_wft_slot(set, "ns", "q") is .None {
+        assert true
+    } else {
+        assert false
+    }
+    ClientWorkerSet.finalize_unregister(set, "w")?
+    let again: std.Result<(), ClientWorkerSetError> = try {
+        ClientWorkerSet.unregister_slot_provider(set, "w")?
+    }
+    if again is .Err(.NotRegistered) {
+        assert true
+    } else {
+        assert false
+    }
+}
+
+test "eager_reservations_attach_deployment_options_when_a_worker_is_registered" {
+    // Their `eager_reservations_attach_deployment_options` (grpc.rs), both rstest cases.
+    // The no-worker-set leg stays in `client_lib_tests.blood`.
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let versioned: std.Vec<bool> = [true, false]
+        let i: u64 = 0
+        while i < versioned.len() {
+            let use_versioning: bool = versioned[i]
+            let set = ClientWorkerSet.with_key("g-${i}")
+            defer ClientWorkerSet.release(move set)
+            let worker = RegisteredClientWorker.workflow("test-namespace", "test-task-queue", "w", 1u64)
+            worker.deployment = .Some(RegisteredDeployment {
+                deployment_name: "test-deployment",
+                build_id: "test-build-123",
+                use_worker_versioning: use_versioning,
+            })
+            ClientWorkerSet.register(set, move worker, true)?
+            let state = std.sync.Shared.new_mutex(Script.empty().with(
+                "StartWorkflowExecution",
+                [.Reply { proto: reg_reply() }],
+            ))
+            defer std.sync.Shared.release_mutex(move state)
+            provide { GrpcCaller.Scripted(state.share()) } {
+                let _ = Client.start_workflow_execution_with_workers(
+                    reg_client(),
+                    set,
+                    reg_start_request(true),
+                    CallControls.normal(),
+                )?
+            }
+            let request = reg_seen(state)?
+            assert request.request_eager_execution
+            if request.eager_worker_deployment_options is .Some(opts) {
+                assert opts.deployment_name == "test-deployment"
+                assert opts.build_id == "test-build-123"
+                let mode = if use_versioning {
+                    temporal.api.enums.v1.WorkerVersioningMode.Versioned
+                } else {
+                    temporal.api.enums.v1.WorkerVersioningMode.Unversioned
+                }
+                assert opts.worker_versioning_mode == mode
+            } else {
+                assert false
+            }
+            i += 1
+        }
+        assert i == 2u64
+    }
+}
+
+test "eager_reservations_clear_the_flag_when_the_worker_has_no_slot" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let set = ClientWorkerSet.with_key("g")
+        defer ClientWorkerSet.release(move set)
+        ClientWorkerSet.register(
+            set,
+            RegisteredClientWorker.workflow("test-namespace", "test-task-queue", "w", 0u64),
+            false,
+        )?
+        let state = std.sync.Shared.new_mutex(Script.empty().with(
+            "StartWorkflowExecution",
+            [.Reply { proto: reg_reply() }],
+        ))
+        defer std.sync.Shared.release_mutex(move state)
+        provide { GrpcCaller.Scripted(state.share()) } {
+            let _ = Client.start_workflow_execution_with_workers(
+                reg_client(),
+                set,
+                reg_start_request(true),
+                CallControls.normal(),
+            )?
+        }
+        let request = reg_seen(state)?
+        assert !request.request_eager_execution
+        if request.eager_worker_deployment_options is .None {
+            assert true
+        } else {
+            assert false
+        }
+    }
+}
+
+test "eager_reservations_leave_a_false_flag_alone" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let set = ClientWorkerSet.with_key("g")
+        defer ClientWorkerSet.release(move set)
+        ClientWorkerSet.register(
+            set,
+            RegisteredClientWorker.workflow("test-namespace", "test-task-queue", "w", 1u64),
+            false,
+        )?
+        let state = std.sync.Shared.new_mutex(Script.empty().with(
+            "StartWorkflowExecution",
+            [.Reply { proto: reg_reply() }],
+        ))
+        defer std.sync.Shared.release_mutex(move state)
+        provide { GrpcCaller.Scripted(state.share()) } {
+            let _ = Client.start_workflow_execution_with_workers(
+                reg_client(),
+                set,
+                reg_start_request(false),
+                CallControls.normal(),
+            )?
+        }
+        let request = reg_seen(state)?
+        assert !request.request_eager_execution
+        assert ClientWorkerSet.slots_left(set) == 1u64
+    }
+}
+
+test "connection_eager_start_dispatches_wft_to_the_registered_worker" {
+    // Their `connection_eager_start_dispatches_wft` (grpc.rs): the response's eager workflow
+    // task is handed to the worker that reserved the slot.
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let set = ClientWorkerSet.with_key("g")
+        defer ClientWorkerSet.release(move set)
+        ClientWorkerSet.register(
+            set,
+            RegisteredClientWorker.workflow("default", "test-tq", "w", 1u64),
+            true,
+        )?
+        let reply = temporal.api.workflowservice.v1.StartWorkflowExecutionResponse.encode(
+            temporal.api.workflowservice.v1.StartWorkflowExecutionResponse {
+                run_id: "test-run-id",
+                eager_workflow_task: .Some(temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse {
+                    task_token: [1u8, 2u8, 3u8],
+                }),
+            },
+        )
+        let state = std.sync.Shared.new_mutex(Script.empty().with(
+            "StartWorkflowExecution",
+            [.Reply { proto: reply }],
+        ))
+        defer std.sync.Shared.release_mutex(move state)
+        let request = temporal.api.workflowservice.v1.StartWorkflowExecutionRequest {
+            r#namespace: "default",
+            workflow_id: "test-wf",
+            workflow_type: .Some(temporal.api.common.v1.WorkflowType { name: "test-workflow" }),
+            task_queue: .Some(temporal.api.taskqueue.v1.TaskQueue { name: "test-tq", kind: .Unspecified, normal_name: "" }),
+            request_eager_execution: true,
+        }
+        provide { GrpcCaller.Scripted(state.share()) } {
+            let response = Client.start_workflow_execution_with_workers(
+                Client.new(reg_connection(), ClientOptions.new("default")),
+                set,
+                request,
+                CallControls.normal(),
+            )?
+            assert response.run_id == "test-run-id"
+        }
+        let dispatched = ClientWorkerSet.dispatched(set)
+        assert dispatched.len() == 1u64
+        assert dispatched[0].task_token.len() == 3u64
+        assert dispatched[0].task_token[0] == 1u8
+        assert ClientWorkerSet.slots_left(set) == 0u64
+    }
+}
+
+test "connection_eager_start_releases_the_slot_when_schedule_rejects" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let set = ClientWorkerSet.with_key("g")
+        defer ClientWorkerSet.release(move set)
+        let worker = RegisteredClientWorker.workflow("default", "test-tq", "w", 1u64)
+        worker.reject_schedule = true
+        ClientWorkerSet.register(set, move worker, true)?
+        let reply = temporal.api.workflowservice.v1.StartWorkflowExecutionResponse.encode(
+            temporal.api.workflowservice.v1.StartWorkflowExecutionResponse {
+                run_id: "test-run-id",
+                eager_workflow_task: .Some(temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse {
+                    task_token: [9u8],
+                }),
+            },
+        )
+        let state = std.sync.Shared.new_mutex(Script.empty().with(
+            "StartWorkflowExecution",
+            [.Reply { proto: reply }],
+        ))
+        defer std.sync.Shared.release_mutex(move state)
+        let request = temporal.api.workflowservice.v1.StartWorkflowExecutionRequest {
+            r#namespace: "default",
+            workflow_id: "test-wf",
+            workflow_type: .Some(temporal.api.common.v1.WorkflowType { name: "test-workflow" }),
+            task_queue: .Some(temporal.api.taskqueue.v1.TaskQueue { name: "test-tq", kind: .Unspecified, normal_name: "" }),
+            request_eager_execution: true,
+        }
+        provide { GrpcCaller.Scripted(state.share()) } {
+            let response = Client.start_workflow_execution_with_workers(
+                Client.new(reg_connection(), ClientOptions.new("default")),
+                set,
+                request,
+                CallControls.normal(),
+            )?
+            assert response.run_id == "test-run-id"
+        }
+        assert ClientWorkerSet.dispatched(set).len() == 0u64
+        assert ClientWorkerSet.slots_left(set) == 1u64
+    }
+}
+
+fn reg_live() -> bool needs { std.sys.Env } {
+    if std.sys.Env.var("TEMPORAL_LIVE") is .Some(v) {
+        v == "1"
+    } else {
+        false
+    }
+}
+
+test "live: eager start with a reserved slot round-trips" {
+    // The server accepts `request_eager_execution` and returns a run id. No poller is registered
+    // with the server, so it does not have to return an eager workflow task; either answer is a
+    // successful round-trip. The slot comes back when the response has no eager task.
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, tls.Disabled } {
+        if !reg_live() {
+            std.test.skip("set TEMPORAL_LIVE=1 with temporal server start-dev on 127.0.0.1:7233")
+        }
+        let options = ConnectionOptions.new("http://127.0.0.1:7233")
+        let options = ConnectionOptions.set_client_name(move options, "temporal-blood-eager")
+        let pool_config: Connection = Connection.from_options(options.clone())
+        provide { ChannelPool.Live(pool_config), GrpcCaller.Network } {
+            let conn: Connection = Connection.connect(move options)?
+            let client = Client.new(conn, ClientOptions.new("default"))
+            let set = ClientWorkerSet.new()
+            defer ClientWorkerSet.release(move set)
+            ClientWorkerSet.register(
+                set,
+                RegisteredClientWorker.workflow("default", "blood-eager-tq", "live-w", 1u64),
+                false,
+            )?
+            let workflow_id: str = "blood-eager-${new_uuid_v4()}"
+            let request = build_start_workflow_request(
+                "default",
+                client.connection.identity,
+                "EagerLiveWorkflow",
+                temporalio.common.into_payloads(temporalio.common.RawValue.to_payloads(temporalio.common.RawValue.from_json("hi"))),
+                .None,
+                .None,
+                WorkflowStartOptions.with_enable_eager_workflow_start(
+                    WorkflowStartOptions.new("blood-eager-tq", workflow_id),
+                    true,
+                ),
+            )
+            let response = Client.start_workflow_execution_with_workers(
+                client,
+                set,
+                request,
+                CallControls.normal(),
+            )?
+            assert response.run_id != ""
+            let left: u64 = ClientWorkerSet.slots_left(set)
+            assert left == 1u64 || left == 0u64
+        }
+    }
+}
