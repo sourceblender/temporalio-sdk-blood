@@ -1,0 +1,233 @@
+namespace temporalio.common
+
+// Tests for `data_converter.blood` — the `DataConverter` value seam.
+//
+// Parity oracle: temporalio/sdk-rust `crates/common-wasm/src/data_converters.rs`
+// (`mod tests`: `unit_payloads_roundtrip`, `value_encodes_as`, `payload_decodes_as`,
+// `empty_payloads_do_not_decode_as_option`, `decodable_payloads_roundtrip`) and
+// `crates/common-wasm/src/memo.rs` (`memo_decodes_serialized_values`,
+// `memo_reports_deserialization_errors`, `memo_keys_have_replay_stable_order`) @ 5aee6c9.
+//
+// The JSON-only subset applies: upstream's `value_encodes_as` also covers `binary/plain`
+// bytes (their `WellKnownType::Bytes` well-known type) and `binary/null` for `None`; this port's
+// converter writes `binary/null` for a JSON null and `json/plain` for everything else.
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct ConverterProbeValue {
+    pub name: str,
+    pub count: i64,
+}
+
+test "the default data converter is the JSON converter, the default failure converter and the identity codec" {
+    let dc = DataConverter.default()
+    assert dc.payload_converter.encoding == .Json
+    assert !dc.failure_converter.encode_common_attributes
+    assert dc.codec.is_identity
+
+    // Their `PayloadConverter::default()` is a composite of `[UseWrappers, serde_json()]`; the
+    // JSON converter is what the composite reaches first for a plain value.
+    assert PayloadConverter.default().encoding == .Json
+    assert PayloadConverter.serde_json().encoding == .Json
+}
+
+test "value_encodes_as: a json/plain payload carries the JSON text" {
+    // Their `value_encodes_as` case `some_string`: encoding `json/plain`, data `"value"`.
+    let dc = DataConverter.default()
+    let p = dc.to_payload("value")?
+    assert p.metadata.len() == 1
+    assert p.metadata[0].key == ENCODING_PAYLOAD_KEY
+    assert p.metadata[0].value == std.bytes.of_str(JSON_ENCODING_VAL)
+    assert p.data == std.bytes.of_str("\"value\"")
+}
+
+test "value_encodes_as: a JSON null encodes as binary/null" {
+    // Their `value_encodes_as` cases `unit` / `none_string` / `none_bytes`: encoding
+    // `binary/null`, empty data.
+    let dc = DataConverter.default()
+    let none: std.Option<str> = .None
+    let p = dc.to_payload(none)?
+    assert p.metadata.len() == 1
+    assert p.metadata[0].value == std.bytes.of_str(BINARY_NULL_ENCODING_VAL)
+    assert p.data.len() == 0
+}
+
+test "payload_decodes_as: a json/plain payload decodes to the value" {
+    // Their `payload_decodes_as` case `some_string`.
+    let dc = DataConverter.default()
+    let p = encoded_payload(JSON_ENCODING_VAL, std.bytes.of_str("\"value\""))
+    let decoded: str = dc.from_payload(p)?
+    assert decoded == "value"
+}
+
+test "payload_decodes_as: a binary/null payload decodes as JSON null" {
+    // Their `payload_decodes_as` cases `unit` / `none_string`: encoding `binary/null`, empty data.
+    let dc = DataConverter.default()
+    let p = binary_null_payload()
+    let decoded: std.Option<str> = dc.from_payload(p)?
+    if decoded is .None {
+        assert true
+    } else {
+        assert false
+    }
+}
+
+test "payload_decodes_as: an unknown encoding is WrongEncoding" {
+    // Their `payload_decodes_as` has no such case, but `SerdeJsonPayloadConverter::from_payload`
+    // returns `WrongEncoding` for any encoding other than `json/plain` / `binary/null`.
+    let dc = DataConverter.default()
+    let p = binary_plain_payload([1u8, 2u8, 3u8])
+    let outcome: std.Result<str, PayloadConversionError> = try { dc.from_payload(p)? }
+    if outcome is .Err(.WrongEncoding) {
+        assert true
+    } else {
+        assert false
+    }
+}
+
+test "unit_payloads_roundtrip: a value round-trips through to_payloads and from_payloads" {
+    // Their `unit_payloads_roundtrip` uses the unit type, whose `to_payloads` is empty; this
+    // port's JSON converter has no unit type, so the round trip is checked with a real value.
+    let dc = DataConverter.default()
+    let payloads = dc.to_payloads(ConverterProbeValue { name: "Temporal", count: 3 })
+    assert payloads.len() == 1
+    let back: ConverterProbeValue = dc.from_payloads(payloads)?
+    assert back == ConverterProbeValue { name: "Temporal", count: 3 }
+}
+
+test "empty_payloads_do_not_decode_as_option" {
+    // Their `empty_payloads_do_not_decode_as_option`: `from_payloads` with an empty vector is
+    // `WrongEncoding`.
+    let dc = DataConverter.default()
+    let empty: std.Vec<temporal.api.common.v1.Payload> = []
+    let outcome: std.Result<std.Option<str>, PayloadConversionError> = try { dc.from_payloads(empty)? }
+    if outcome is .Err(.WrongEncoding) {
+        assert true
+    } else {
+        assert false
+    }
+}
+
+test "a payload count other than one does not decode" {
+    // Upstream's default `from_payloads`: `if payloads.len() != 1 { return Err(WrongEncoding) }`.
+    let dc = DataConverter.default()
+    let two: std.Vec<temporal.api.common.v1.Payload> = [
+        to_json_payload(ConverterProbeValue { name: "a", count: 1 }),
+        to_json_payload(ConverterProbeValue { name: "b", count: 2 }),
+    ]
+    let outcome: std.Result<ConverterProbeValue, PayloadConversionError> = try { dc.from_payloads(two)? }
+    if outcome is .Err(.WrongEncoding) {
+        assert true
+    } else {
+        assert false
+    }
+}
+
+test "the identity codec leaves payloads unchanged in both directions" {
+    // Their `DefaultPayloadCodec`: `Ok(payloads)` for both `encode` and `decode`.
+    let codec = PayloadCodec.default()
+    let payloads: std.Vec<temporal.api.common.v1.Payload> = [to_json_payload("x")]
+    let encoded = codec.encode(payloads.clone())
+    assert encoded.len() == 1
+    assert encoded[0].metadata[0].value == std.bytes.of_str(JSON_ENCODING_VAL)
+    let decoded = codec.decode(encoded)
+    assert decoded.len() == 1
+    assert decoded[0].data == std.bytes.of_str("\"x\"")
+}
+
+test "decodable_payloads_roundtrip: a decodable payload set deserializes later" {
+    // Their `decodable_payloads_roundtrip`.
+    let dc = DataConverter.default()
+    let payloads = dc.to_payloads(ConverterProbeValue { name: "Temporal", count: 3 })
+    let decodable = DecodablePayloads.new(payloads.clone(), dc)
+    assert decodable.raw().len() == 1
+    let back: ConverterProbeValue = decodable.deserialize()?
+    assert back == ConverterProbeValue { name: "Temporal", count: 3 }
+
+    let raw = DecodablePayloads.into_raw(move decodable)
+    assert raw.payloads.len() == 1
+}
+
+test "the converter components are reachable from the data converter" {
+    // Their `DataConverter::payload_converter` / `failure_converter` / `codec`.
+    let dc = DataConverter.default()
+    assert dc.payload_converter().encoding == .Json
+    assert !dc.failure_converter().encode_common_attributes
+    assert dc.codec().is_identity
+
+    let custom = DataConverter.new(
+        PayloadConverter.serde_json(),
+        FailureConverter.new(true),
+        PayloadCodec.default(),
+    )
+    assert custom.failure_converter().encode_common_attributes
+}
+
+test "memo_decodes_serialized_values" {
+    // Their `memo_decodes_serialized_values`.
+    let dc = DataConverter.default()
+    let payload = dc.to_payload(7u64)?
+    let raw = temporal.api.common.v1.Memo {
+        fields: [temporal.api.common.v1.Memo_FieldsEntry { key: "count", value: .Some(payload.clone()) }],
+    }
+    let memo = Memo.from_raw(.Some(raw.clone()), dc)
+
+    let got: std.Result<std.Option<u64>, PayloadConversionError> = memo.get("count")
+    match got {
+        .Ok(.Some(v)) => assert v == 7u64,
+        _ => assert false,
+    }
+    let missing: std.Result<std.Option<u64>, PayloadConversionError> = memo.get("missing")
+    match missing {
+        .Ok(.None) => assert true,
+        _ => assert false,
+    }
+    assert memo.raw_value("count") is .Some(_)
+    assert memo.contains_key("count")
+    assert memo.len() == 1
+    assert !memo.is_empty()
+    let back = Memo.into_raw(move memo)
+    assert back.fields.len() == 1
+}
+
+test "memo_reports_deserialization_errors" {
+    // Their `memo_reports_deserialization_errors`: a `u32` payload read as a `String` fails.
+    let dc = DataConverter.default()
+    let payload = dc.to_payload(7u64)?
+    let memo = Memo.from_raw(
+        .Some(temporal.api.common.v1.Memo {
+            fields: [temporal.api.common.v1.Memo_FieldsEntry { key: "count", value: .Some(payload) }],
+        }),
+        dc,
+    )
+    let got: std.Result<std.Option<str>, PayloadConversionError> = memo.get("count")
+    match got {
+        .Err(_) => assert true,
+        _ => assert false,
+    }
+}
+
+test "memo_keys_have_replay_stable_order" {
+    // Their `memo_keys_have_replay_stable_order`: keys come back sorted, not in insertion order.
+    let memo = Memo.from_raw(
+        .Some(temporal.api.common.v1.Memo {
+            fields: [
+                temporal.api.common.v1.Memo_FieldsEntry { key: "zebra", value: .None },
+                temporal.api.common.v1.Memo_FieldsEntry { key: "alpha", value: .None },
+                temporal.api.common.v1.Memo_FieldsEntry { key: "middle", value: .None },
+            ],
+        }),
+        DataConverter.default(),
+    )
+    let keys = memo.keys()
+    assert keys.len() == 3
+    assert keys[0] == "alpha"
+    assert keys[1] == "middle"
+    assert keys[2] == "zebra"
+}
+
+test "an empty memo has no keys" {
+    let memo = Memo.from_raw(.None, DataConverter.default())
+    assert memo.is_empty()
+    assert memo.len() == 0
+    assert memo.keys().len() == 0
+}

@@ -52,3 +52,8 @@ wrong when a second WFT arrives during an activity).
 provide, ordering trap impossible), `get_result_json<T>()`, `start_workflow_borrowed`. Live
 proof: transport → connect_live → borrowed start → `get_result_json=Hello, Temporal!` in 16 ms
 against the real Rust worker. Divergences logged in CLONE-MAP §"Client ergonomics".
+
+2027-01-01: converter seam LANDED (additive DataConverter value type + ClientOptions field) —
+get_result_json's "tied to deferred seam" wording now points at the existing type. Audit
+"runner-up" fix done; memo()/search_attributes() typed wrappers remain a follow-up (raw-proto
+accessors + memo_view).

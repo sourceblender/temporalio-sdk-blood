@@ -76,6 +76,22 @@ pub fn Client.identity(c: Client) -> str {
     c.connection.identity.clone()
 }
 
+/// Returns the data converter for serializing / deserializing payloads (their
+/// `NamespacedClient::data_converter`).
+///
+/// Their `ClientOptions.data_converter` is the only source; this port resolves the client's own
+/// converter first, then the connection's, then `DataConverter.default()` — the same converter
+/// upstream's default yields.
+pub fn Client.data_converter(c: Client) -> temporalio.common.DataConverter {
+    match c.options.data_converter {
+        .Some(dc) => dc,
+        .None => match c.connection.data_converter {
+            .Some(dc) => dc,
+            .None => temporalio.common.DataConverter.default(),
+        },
+    }
+}
+
 /// The decode options for one response, bounded by the connection's inbound limit (their
 /// generated `max_decoding_message_size` / `ch.max_recv_bytes()`).
 pub fn response_decode_options(conn: Connection) -> proto.Options {
@@ -339,17 +355,34 @@ pub fn encode_memo(memo: std.Option<std.Vec<MemoField>>) -> std.Option<temporal.
 }
 
 /// Their `WorkflowStartOptions::encoded_user_metadata`.
+///
+/// This entry writes the summary / details with the JSON-only converter; `encode_user_metadata_with`
+/// is the one that goes through a client's data converter.
 pub fn encode_user_metadata(
     static_summary: std.Option<str>,
     static_details: std.Option<str>,
-) -> std.Option<temporal.api.sdk.v1.UserMetadata> {
+) -> std.Option<temporal.api.sdk.v1.UserMetadata>
+    fails { temporalio.common.PayloadConversionError } {
+    encode_user_metadata_with(static_summary, static_details, temporalio.common.DataConverter.default())?
+}
+
+/// Their `WorkflowStartOptions::encoded_user_metadata`, writing through `data_converter`.
+///
+/// Upstream encodes the static summary and details with the client's `DataConverter`; this port's
+/// converter knows only the JSON encoding, so the bytes are the same as `encode_user_metadata`'s.
+pub fn encode_user_metadata_with(
+    static_summary: std.Option<str>,
+    static_details: std.Option<str>,
+    data_converter: temporalio.common.DataConverter,
+) -> std.Option<temporal.api.sdk.v1.UserMetadata>
+    fails { temporalio.common.PayloadConversionError } {
     let summary: std.Option<temporal.api.common.v1.Payload> = match static_summary {
         .None => .None,
-        .Some(s) => .Some(temporalio.common.to_json_payload(s)),
+        .Some(s) => .Some(data_converter.to_payload(s)?),
     }
     let details: std.Option<temporal.api.common.v1.Payload> = match static_details {
         .None => .None,
-        .Some(s) => .Some(temporalio.common.to_json_payload(s)),
+        .Some(s) => .Some(data_converter.to_payload(s)?),
     }
     if summary is .None && details is .None {
         .None
@@ -375,7 +408,11 @@ pub fn Client.start_workflow(
     let rpc_options: RpcOptions = options.rpc_options.clone()
     let workflow_id: str = options.workflow_id.clone()
     let memo = encode_memo(options.memo)
-    let user_metadata = encode_user_metadata(options.static_summary, options.static_details)
+    let user_metadata = try {
+        encode_user_metadata_with(options.static_summary, options.static_details, Client.data_converter(c))?
+    } catch {
+        e => fail .PayloadConversion { error: e },
+    }
     let request = build_start_workflow_request(
         ns,
         identity,

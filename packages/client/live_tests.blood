@@ -658,3 +658,100 @@ test "live: the one-entry transport plus connect_live plus get_result_json" {
         }
     }
 }
+
+// The converter-seam acceptance: a start → get_result round-trip that goes through the
+// `temporalio.common.DataConverter` value end to end, against the real Rust
+// `hello-world-worker`.
+//
+// The point of this test is that the seam is **wire-identical** to the free-function path it
+// replaced: the input the client writes and the result it reads are the same bytes as before,
+// still tagged `encoding: json/plain`, and the Rust worker's own converter reads them.
+
+test "live: a start and get_result round-trip through the DataConverter value" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, tls.Disabled } {
+        if !live_enabled() {
+            std.test.skip("set TEMPORAL_LIVE=1 with `temporal server start-dev` running on 127.0.0.1:7233")
+        }
+        if !rust_worker_enabled() {
+            std.test.skip("set TEMPORAL_RUST_WORKER=1 with the sdk-rust `hello-world-worker` polling `hello-world`")
+        }
+
+        let options = ConnectionOptions.new("http://127.0.0.1:7233")
+        let options = ConnectionOptions.set_client_name(move options, "temporal-blood-dc-seam")
+        let options = ConnectionOptions.with_compression(move options, .None)
+        let pool_config: Connection = Connection.from_options(options.clone())
+
+        provide { ChannelPool.Live(pool_config), GrpcCaller.Network } {
+            let conn: Connection = Connection.connect(move options)?
+            let client = Client.new(conn, ClientOptions.new("default"))
+
+            // The converter the client resolves, and the bytes it writes.
+            let dc = Client.data_converter(client)
+            let input_payload = dc.to_payload("Temporal")?
+            assert temporalio.common.is_json_payload(input_payload)
+            assert input_payload.metadata[0].key == temporalio.common.ENCODING_PAYLOAD_KEY
+            assert input_payload.metadata[0].value == std.bytes.of_str(temporalio.common.JSON_ENCODING_VAL)
+            assert input_payload.data == std.bytes.of_str("\"Temporal\"")
+            let _ = dbg("blood-dc: input payload encoding=${temporalio.common.JSON_ENCODING_VAL} data=${input_payload.data}")
+
+            let workflow_id: str = "blood-dc-${new_uuid_v4()}"
+            let handle = Client.start_workflow(
+                client.clone(),
+                UntypedWorkflow.new("HelloWorldWorkflow"),
+                temporalio.common.RawValue.new([input_payload]),
+                WorkflowStartOptions.new("hello-world", workflow_id.clone()),
+            )?
+            let run_id: str = WorkflowHandle.run_id(handle) ?? ""
+            assert run_id != ""
+            let _ = dbg("blood-dc: started workflow_id=${workflow_id} run_id=${run_id}")
+
+            // The result, decoded through the same converter value.
+            let started_ns: i64 = std.time.wall_ns()
+            let greeting = WorkflowHandle.get_result_json<str>(
+                handle,
+                WorkflowGetResultOptions.default(),
+            )?
+            let elapsed_ms: i64 = (std.time.wall_ns() - started_ns) / 1_000_000i64
+            assert greeting == "Hello, Temporal!"
+            let _ = dbg("blood-dc: get_result through the DataConverter = ${greeting} after ${elapsed_ms} ms")
+
+            // The bytes on the wire are unchanged: the close event's result payload is still
+            // `json/plain`, and the converter reads back exactly what the free function did.
+            let close_events = WorkflowHandle.fetch_history_for_run(
+                handle,
+                run_id,
+                WorkflowFetchHistoryOptions {
+                    skip_archival: true,
+                    wait_new_event: false,
+                    event_filter_type: .CloseEvent,
+                    rpc_options: RpcOptions.default(),
+                },
+            )?
+            let completed = live_find_event(close_events, .WorkflowExecutionCompleted)
+            if completed is .Some(close_event) {
+                if close_event.attributes is .Some(.WorkflowExecutionCompletedEventAttributes(attrs)) {
+                    if attrs.result is .Some(result_payloads) {
+                        assert result_payloads.payloads.len() == 1
+                        let result_payload = result_payloads.payloads[0].clone()
+                        assert temporalio.common.is_json_payload(result_payload)
+                        assert result_payload.metadata[0].key == temporalio.common.ENCODING_PAYLOAD_KEY
+                        assert result_payload.metadata[0].value == std.bytes.of_str(temporalio.common.JSON_ENCODING_VAL)
+                        let _ = dbg("blood-dc: result payload encoding=${temporalio.common.JSON_ENCODING_VAL}")
+                        // The same payload through the converter value and through the free
+                        // function must decode identically.
+                        let via_converter: str = dc.from_payload(result_payload.clone())?
+                        let via_free_function: str = temporalio.common.from_json_payload<str>(result_payload)?
+                        assert via_converter == via_free_function
+                        assert via_converter == "Hello, Temporal!"
+                    } else {
+                        assert false
+                    }
+                } else {
+                    assert false
+                }
+            } else {
+                assert false
+            }
+        }
+    }
+}

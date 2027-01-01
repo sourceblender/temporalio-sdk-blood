@@ -1,0 +1,405 @@
+namespace temporalio.common
+
+// The payload-converter seam: a `DataConverter` value that composes a payload converter, a
+// failure converter and a payload codec.
+//
+// Ported from temporalio/sdk-rust `crates/common-wasm/src/data_converters.rs` (`DataConverter`,
+// `PayloadConverter`, `DefaultPayloadCodec`, `PayloadCodec`, `SerializationContextData`,
+// `SerializationContext`, `DecodablePayloads`) and
+// `crates/common-wasm/src/data_converters/failure_converter.rs` (`FailureConverter`,
+// `DefaultFailureConverter`) @ 5aee6c9.
+//
+// Reduction (docs/CLONE-MAP.md, dated 2026-12-31): upstream reaches these components through
+// four traits (`GenericPayloadConverter`, `PayloadCodec`, `FailureConverter`,
+// `TemporalSerializable`/`TemporalDeserializable`) and a handful of type-erased trait objects.
+// Blood has no trait objects, so the seam is **value types**: a `DataConverter` holds a
+// `PayloadConverter`, a `FailureConverter` and a `PayloadCodec` by value, and the converter
+// itself only knows the JSON encoding (the `SerdeJsonPayloadConverter` of
+// `crates/common-wasm/src/data_converters.rs`). The `Composite` / `UseWrappers` variants of
+// upstream's `PayloadConverter` enum are reduced to a single JSON converter, and the failure
+// converter is reduced to the default mapping that `temporalio.common.failure` already
+// implements (`to_incoming_error` / `IncomingError.into_failure`).
+
+/// The kind of serialization a payload conversion happens in (their
+/// `SerializationContextData`).
+///
+/// Upstream's three context kinds carry no data yet (each is an empty struct), so the
+/// distinctions are kept as variants but carry no fields.
+@derive(std.Eq, std.Show, Copy)
+pub enum SerializationContextData {
+    /// Serialization is occurring in a workflow context (their `WorkflowSerializationContext`).
+    Workflow,
+    /// Serialization is occurring in an activity context (their `ActivitySerializationContext`).
+    Activity,
+    /// Serialization is occurring in a Nexus context (their `NexusSerializationContext`).
+    Nexus,
+    /// No specific serialization context (their `SerializationContextData::None`).
+    None,
+}
+
+/// Their `WorkflowSerializationContext::new()` — an empty workflow serialization context.
+pub fn SerializationContextData.workflow() -> SerializationContextData {
+    .Workflow
+}
+
+/// Their `ActivitySerializationContext::new()` — an empty activity serialization context.
+pub fn SerializationContextData.activity() -> SerializationContextData {
+    .Activity
+}
+
+/// Their `NexusSerializationContext::new()` — an empty Nexus serialization context.
+pub fn SerializationContextData.nexus() -> SerializationContextData {
+    .Nexus
+}
+
+/// The converter used to turn values into payloads and back.
+///
+/// Reduction (docs/CLONE-MAP.md): upstream's `PayloadConverter` is an enum over
+/// `Serde(Arc<dyn ErasedSerdePayloadConverter>)`, `UseWrappers` and `Composite`, and its
+/// `default()` is a composite of `[UseWrappers, serde_json()]`. Blood has no trait objects, so
+/// this is a value type whose only converter is the JSON one; `UseWrappers` (a user-supplied
+/// wrapper type) and the composite search order are deferred with the trait-object story.
+@derive(Copy)
+pub struct PayloadConverter {
+    /// Which encoding this converter writes and reads.
+    ///
+    /// The only supported value is `Json` — upstream's `SerdeJsonPayloadConverter`.
+    pub encoding: PayloadEncoding,
+}
+
+/// The encodings a `PayloadConverter` can use.
+@derive(std.Eq, std.Show, Copy)
+pub enum PayloadEncoding {
+    /// JSON, written as `json/plain` (upstream's `SerdeJsonPayloadConverter`).
+    Json,
+}
+
+/// Their `PayloadConverter::serde_json()`.
+pub fn PayloadConverter.serde_json() -> PayloadConverter {
+    PayloadConverter { encoding: .Json }
+}
+
+/// Their `PayloadConverter::default()` — the JSON converter, reached through the composite.
+pub fn PayloadConverter.default() -> PayloadConverter {
+    PayloadConverter.serde_json()
+}
+
+/// Serialize a value into a single payload (their `PayloadConverter::to_payload`).
+pub fn PayloadConverter.to_payload<T: std.Json>(pc: PayloadConverter, value: T) -> temporal.api.common.v1.Payload {
+    to_json_payload(value)
+}
+
+/// Deserialize a value from a single payload (their `PayloadConverter::from_payload`).
+pub fn PayloadConverter.from_payload<T: std.Json>(
+    pc: PayloadConverter,
+    p: temporal.api.common.v1.Payload,
+) -> T fails { PayloadConversionError } {
+    from_json_payload<T>(p)?
+}
+
+/// Serialize a value into multiple payloads (their `PayloadConverter::to_payloads`).
+///
+/// The JSON converter writes exactly one payload (upstream's default `to_payloads` is
+/// `Ok(vec![self.to_payload(context, val)?])`).
+pub fn PayloadConverter.to_payloads<T: std.Json>(
+    pc: PayloadConverter,
+    value: T,
+) -> std.Vec<temporal.api.common.v1.Payload> {
+    [pc.to_payload(value)]
+}
+
+/// Deserialize a value from multiple payloads (their `PayloadConverter::from_payloads`).
+///
+/// Upstream's default refuses a payload count other than one with `WrongEncoding`.
+pub fn PayloadConverter.from_payloads<T: std.Json>(
+    pc: PayloadConverter,
+    payloads: std.Vec<temporal.api.common.v1.Payload>,
+) -> T fails { PayloadConversionError } {
+    if payloads.len() != 1u64 { fail .WrongEncoding }
+    pc.from_payload<T>(payloads[0].clone())?
+}
+
+/// The codec applied to payloads before they are sent to the server and after they come back.
+///
+/// Reduction (docs/CLONE-MAP.md): upstream's `PayloadCodec` is a trait implemented by
+/// `DefaultPayloadCodec` (a no-op) and by user codecs that encrypt or compress. Blood has no
+/// trait objects, so this is a value type whose only codec is the identity one; custom codecs are
+/// deferred with the trait-object story.
+@derive(Copy)
+pub struct PayloadCodec {
+    /// Whether this codec is the identity one (upstream's `DefaultPayloadCodec`).
+    pub is_identity: bool,
+}
+
+/// A no-op codec that passes payloads through unchanged (their `DefaultPayloadCodec`).
+pub fn PayloadCodec.default() -> PayloadCodec {
+    PayloadCodec { is_identity: true }
+}
+
+/// Encode payloads before they are sent to the server (their `PayloadCodec::encode`).
+pub fn PayloadCodec.encode(pc: PayloadCodec, move payloads: std.Vec<temporal.api.common.v1.Payload>) -> std.Vec<temporal.api.common.v1.Payload> {
+    payloads
+}
+
+/// Decode payloads after they are received from the server (their `PayloadCodec::decode`).
+pub fn PayloadCodec.decode(pc: PayloadCodec, move payloads: std.Vec<temporal.api.common.v1.Payload>) -> std.Vec<temporal.api.common.v1.Payload> {
+    payloads
+}
+
+/// The failure converter: turns Temporal failures into errors and back.
+///
+/// Reduction (docs/CLONE-MAP.md): upstream's `FailureConverter` is a trait whose default
+/// implementation (`DefaultFailureConverter`) is ~2.4k LOC of per-variant mapping; the mapping
+/// itself already lives in `temporalio.common.failure` (`to_incoming_error` /
+/// `IncomingError.into_failure`), so this value type only names the behaviour.
+@derive(Copy)
+pub struct FailureConverter {
+    /// Whether failure messages and stack traces are moved into encoded attributes (their
+    /// `DefaultFailureConverter::new(encode_common_attributes)`).
+    pub encode_common_attributes: bool,
+}
+
+/// Their `DefaultFailureConverter::default()` — common attributes are not encoded.
+pub fn FailureConverter.default() -> FailureConverter {
+    FailureConverter { encode_common_attributes: false }
+}
+
+/// Their `DefaultFailureConverter::new(encode_common_attributes)`.
+pub fn FailureConverter.new(encode_common_attributes: bool) -> FailureConverter {
+    FailureConverter { encode_common_attributes: encode_common_attributes }
+}
+
+/// Combines a [`PayloadConverter`], [`FailureConverter`], and [`PayloadCodec`] to handle all
+/// serialization needs for communicating with the Temporal server (their `DataConverter`).
+///
+/// This is the value the client carries: `ClientOptions.data_converter`, and every conversion
+/// the client makes (workflow input, memo, static summary / details, query arguments, workflow
+/// results) goes through it.
+@derive(Copy)
+pub struct DataConverter {
+    /// The payload converter component (their `DataConverter::payload_converter`).
+    pub payload_converter: PayloadConverter,
+    /// The failure converter component (their `DataConverter::failure_converter`).
+    pub failure_converter: FailureConverter,
+    /// The codec component (their `DataConverter::codec`).
+    pub codec: PayloadCodec,
+}
+
+/// Create a new `DataConverter` with the given payload converter, failure converter, and codec
+/// (their `DataConverter::new`).
+pub fn DataConverter.new(
+    move payload_converter: PayloadConverter,
+    move failure_converter: FailureConverter,
+    move codec: PayloadCodec,
+) -> DataConverter {
+    DataConverter {
+        payload_converter: payload_converter,
+        failure_converter: failure_converter,
+        codec: codec,
+    }
+}
+
+/// Their `DataConverter::default()` — the JSON payload converter, the default failure converter
+/// and the identity codec.
+pub fn DataConverter.default() -> DataConverter {
+    DataConverter.new(PayloadConverter.default(), FailureConverter.default(), PayloadCodec.default())
+}
+
+/// Returns the payload converter component of this data converter (their
+/// `DataConverter::payload_converter`).
+pub fn DataConverter.payload_converter(dc: DataConverter) -> PayloadConverter {
+    dc.payload_converter
+}
+
+/// Returns the failure converter component of this data converter (their
+/// `DataConverter::failure_converter`).
+pub fn DataConverter.failure_converter(dc: DataConverter) -> FailureConverter {
+    dc.failure_converter
+}
+
+/// Returns the codec component of this data converter (their `DataConverter::codec`).
+pub fn DataConverter.codec(dc: DataConverter) -> PayloadCodec {
+    dc.codec
+}
+
+/// Serialize a value into a single payload, applying the codec (their `DataConverter::to_payload`).
+///
+/// Upstream takes the first payload of the codec's output and reports `WrongEncoding` when the
+/// codec produced none.
+pub fn DataConverter.to_payload<T: std.Json>(dc: DataConverter, value: T) -> temporal.api.common.v1.Payload fails { PayloadConversionError } {
+    let encoded: std.Vec<temporal.api.common.v1.Payload> = dc.codec.encode([dc.payload_converter.to_payload(value)])
+    if encoded.len() == 0 { fail .WrongEncoding }
+    encoded[0].clone()
+}
+
+/// Deserialize a value from a single payload, applying the codec (their
+/// `DataConverter::from_payload`).
+pub fn DataConverter.from_payload<T: std.Json>(
+    dc: DataConverter,
+    move p: temporal.api.common.v1.Payload,
+) -> T fails { PayloadConversionError } {
+    let decoded: std.Vec<temporal.api.common.v1.Payload> = dc.codec.decode([p])
+    if decoded.len() == 0 { fail .WrongEncoding }
+    dc.payload_converter.from_payload<T>(decoded[0].clone())?
+}
+
+/// Serialize a value into multiple payloads (e.g. for multi-arg support), applying the codec
+/// (their `DataConverter::to_payloads`).
+pub fn DataConverter.to_payloads<T: std.Json>(
+    dc: DataConverter,
+    value: T,
+) -> std.Vec<temporal.api.common.v1.Payload> {
+    dc.codec.encode(dc.payload_converter.to_payloads(value))
+}
+
+/// Deserialize a value from multiple payloads (e.g. for multi-arg support), applying the codec
+/// (their `DataConverter::from_payloads`).
+pub fn DataConverter.from_payloads<T: std.Json>(
+    dc: DataConverter,
+    move payloads: std.Vec<temporal.api.common.v1.Payload>,
+) -> T fails { PayloadConversionError } {
+    let decoded: std.Vec<temporal.api.common.v1.Payload> = dc.codec.decode(move payloads)
+    dc.payload_converter.from_payloads<T>(decoded)?
+}
+
+/// A codec-decoded set of payloads that can be deserialized later with to a user provided type
+/// (their `DecodablePayloads`).
+///
+/// Upstream holds the payloads plus the converter and context needed to deserialize them later;
+/// here the converter is stored by value beside the payloads.
+pub struct DecodablePayloads {
+    /// The underlying payloads.
+    pub payloads: std.Vec<temporal.api.common.v1.Payload>,
+    /// The converter used to deserialize them.
+    pub data_converter: DataConverter,
+}
+
+/// Create a new decodable payload set from raw payloads and the converter context needed to
+/// deserialize them later (their `DecodablePayloads::new`).
+pub fn DecodablePayloads.new(
+    move payloads: std.Vec<temporal.api.common.v1.Payload>,
+    move data_converter: DataConverter,
+) -> DecodablePayloads {
+    DecodablePayloads { payloads: payloads, data_converter: data_converter }
+}
+
+/// Deserialize these payloads into a typed value using the stored payload converter (their
+/// `DecodablePayloads::deserialize`).
+pub fn DecodablePayloads.deserialize<T: std.Json>(d: DecodablePayloads) -> T fails { PayloadConversionError } {
+    d.data_converter.from_payloads<T>(d.payloads.clone())?
+}
+
+/// Returns the underlying payloads (their `DecodablePayloads::raw`).
+pub fn DecodablePayloads.raw(d: DecodablePayloads) -> std.Vec<temporal.api.common.v1.Payload> {
+    d.payloads.clone()
+}
+
+/// Consume this value and return the underlying payloads as a [`RawValue`] (their
+/// `DecodablePayloads::into_raw`).
+pub fn DecodablePayloads.into_raw(move d: DecodablePayloads) -> RawValue {
+    RawValue.new(d.payloads)
+}
+
+/// A collection of memo payloads that can be deserialized into typed values (their `Memo`).
+///
+/// Reduction (docs/CLONE-MAP.md): upstream's `Memo` keeps the raw proto, the lexicographically
+/// ordered key list, the payload converter and the serialization context. The key order is kept
+/// (upstream sorts keys, because a `HashMap` has no stable order and memo keys are replay
+/// sensitive), the converter is kept by value, and the raw proto is reachable through `raw`.
+pub struct Memo {
+    /// The underlying memo protobuf.
+    pub raw: temporal.api.common.v1.Memo,
+    /// The memo keys in lexicographic order (upstream's `ordered_keys`).
+    pub ordered_keys: std.Vec<str>,
+    /// The converter used to decode memo values.
+    pub data_converter: DataConverter,
+}
+
+/// Construct a memo with the payload converter and serialization context associated with its
+/// source (their `Memo::from_raw`).
+pub fn Memo.from_raw(
+    move raw: std.Option<temporal.api.common.v1.Memo>,
+    move data_converter: DataConverter,
+) -> Memo {
+    let proto: temporal.api.common.v1.Memo = match raw {
+        .None => temporal.api.common.v1.Memo { fields: [] },
+        .Some(m) => m,
+    }
+    let keys: std.Vec<str> = []
+    for entry in proto.fields {
+        keys.push(entry.key.clone())
+    }
+    keys.sort()
+    Memo { raw: proto, ordered_keys: keys, data_converter: data_converter }
+}
+
+/// Decode a memo value as `T`, returning `None` when the key is absent (their `Memo::get`).
+pub fn Memo.get<T: std.Json>(m: Memo, key: str) -> std.Result<std.Option<T>, PayloadConversionError> {
+    let found: std.Option<temporal.api.common.v1.Payload> = .None
+    for entry in m.raw.fields {
+        if entry.key == key {
+            if entry.value is .Some(v) {
+                found = .Some(v.clone())
+            } else {
+                found = .Some(temporal.api.common.v1.Payload {})
+            }
+        }
+    }
+    let payload = match found {
+        .None => return .Ok(.None),
+        .Some(p) => p,
+    }
+    let decoded: std.Result<T, PayloadConversionError> = try {
+        .Ok(m.data_converter.from_payload<T>(payload)?)
+    } catch {
+        e => .Err(e),
+    }
+    match decoded {
+        .Ok(v) => .Ok(.Some(v)),
+        .Err(e) => .Err(e),
+    }
+}
+
+/// Returns whether the memo contains `key` (their `Memo::contains_key`).
+pub fn Memo.contains_key(m: Memo, key: str) -> bool {
+    for entry in m.raw.fields {
+        if entry.key == key { return true }
+    }
+    false
+}
+
+/// Returns the number of memo entries (their `Memo::len`).
+pub fn Memo.len(m: Memo) -> u64 {
+    m.raw.fields.len()
+}
+
+/// Returns whether the memo has no entries (their `Memo::is_empty`).
+pub fn Memo.is_empty(m: Memo) -> bool {
+    m.raw.fields.len() == 0
+}
+
+/// Iterates over memo keys in lexicographic order (their `Memo::keys`).
+pub fn Memo.keys(m: Memo) -> std.Vec<str> {
+    m.ordered_keys.clone()
+}
+
+/// Returns the underlying payload without applying payload conversion (their
+/// `Memo::raw_value`).
+pub fn Memo.raw_value(m: Memo, key: str) -> std.Option<temporal.api.common.v1.Payload> {
+    let found: std.Option<temporal.api.common.v1.Payload> = .None
+    for entry in m.raw.fields {
+        if entry.key == key {
+            if entry.value is .Some(v) {
+                found = .Some(v.clone())
+            } else {
+                found = .Some(temporal.api.common.v1.Payload {})
+            }
+        }
+    }
+    found
+}
+
+/// Consume this wrapper and return the underlying memo protobuf (their `Memo::into_raw`).
+pub fn Memo.into_raw(move m: Memo) -> temporal.api.common.v1.Memo {
+    m.raw
+}

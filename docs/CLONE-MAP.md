@@ -913,3 +913,20 @@ vs their 85 types: 4 matched / 16 subset / 3 renamed / 62 deferred (see docs/API
   the client by VIEW and copies it into the handle — cheap, client is config-only. Measured: a
   `move` arg to a view param is a `convention_mismatch`, so the consuming `start_workflow` stays
   (examples/ compiles unchanged).
+
+## DataConverter seam (2027-01-01, additive — completes the "free functions" drift entry)
+
+- 2027-01-01 — `temporalio.common.DataConverter` now EXISTS as a value type (supersedes the
+  module-flattening note's "replaced by 8 hardwired std.json free functions" — the free functions
+  remain and the converter composes them). Blood has no trait objects, so upstream's four
+  traits (`GenericPayloadConverter`, `PayloadCodec`, `FailureConverter`, `TemporalSerializable`)
+  reduce to by-value components; `Composite`/`UseWrappers` payload-converter variants reduce to
+  the single JSON converter; the failure converter reduces to the default mapping
+  `temporalio.common.failure` already implements. Wire-identical: payloads still carry
+  `encoding: json/plain` and the real Rust worker's converter reads them (live test).
+- 2027-01-01 — `ClientOptions.data_converter` is `std.Option<DataConverter> = .None` with
+  `Client.data_converter()` resolving ConnectionOptions-fallback → `DataConverter.default()`
+  (upstream: `#[builder(default)]` value read directly). Option shape chosen so the additive
+  field does not break existing constructors (core compiles untouched).
+- 2027-01-01 — `WorkflowExecutionDescription.memo_view()` added over the seam (raw-proto
+  `memo()` kept — the accessor-shape divergence stands until the full converter surface lands).
