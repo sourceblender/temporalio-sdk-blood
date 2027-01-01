@@ -4885,7 +4885,7 @@ was missing when the ledger was written.
 | `core_tests/queries.rs::build_id_set_properly_on_query_on_first_task` | `deployment_version_for_current_task` is hard-coded `.None` in `workflow_machines.blood` — the port never fills it |
 | `core_tests/query_eviction.rs::preserves_queries_buffered_during_same_run_eviction` (36 rstest combos) | the same streaming-mock gap (the 36 combos need the buffered-query channel under a live eviction) |
 | `core_tests/queries.rs::a_cached_run_takes_the_next_task_after_a_legacy_query_fails_to_catch_up` | the same streaming-mock gap plus two `Notify` seams (the heartbeat and the failure) |
-| `core_tests/activity_tasks.rs::worker_shutdown_awaits_activity_completion_flushing_result`, `activities_must_be_flushed_to_server_on_shutdown` | the hung in-flight RPC seam — `GrpcCaller.Scripted` answers synchronously; there is no way to park a call and release it after the shutdown starts |
+| `core_tests/activity_tasks.rs::worker_shutdown_awaits_activity_completion_flushing_result`, `activities_must_be_flushed_to_server_on_shutdown` | ✓ **LANDED** (`feat/gap-fixes-4`) — `gap_hung_rpc_tests.blood`. `GrpcCaller.Parked` holds one RPC until release (one sleeper, no racing recv). Shutdown waits on `completions_in_flight` and a checked-out heartbeat manager. Grace cancellation is still deferred, so both grace values pin the flush-wait |
 | `core_tests/activity_tasks.rs::graceful_shutdown` | `graceful_shutdown_period` is on `WorkerConfig` but the outstanding activities are NOT cancelled on shutdown (`activities.blood` lists it) |
 | `core_tests/activity_tasks.rs::retryable_net_error_exhaustion_is_nonfatal` | the port's retryable `Internal` on an activity completion is retried by the CLIENT's retry layer; the leg needs the exhaustion (no retries left) to be non-fatal |
 | `core_tests/activity_tasks.rs::no_eager_activities_requested_when_worker_options_disable_it`, `activity_tasks_from_completion_are_delivered` | ✓ **LANDED (PR #70, `d15798b`)** — `packages/core/eager_activities_tests.blood` (the eager-activity delivery + the client worker registry) |
@@ -4916,3 +4916,19 @@ goes through `report_wft_failure` (first attempt only); the existing eviction st
 - 2027-01-01 — **The meter count of 5 is not asserted.** `workflow_task_execution_failed` is
   still deferred with the workflow-task metric set. The mock fail tally (1, with the cause)
   is their `num_expected_fails` + matcher.
+
+## Gap sprint 4 — hung activity RPC (2027-01-01, `feat/gap-fixes-4`)
+
+`GrpcCaller.Parked` (test_help) parks one named RPC until `HungRpcGate.release`. The waiter
+sleeps on the flag; there is no `Channel.recv`, so the measured racing-recv loss does not
+apply. It answers from the same `Script` through `Script.answer`.
+
+Shutdown waits until outstanding activities are gone, `completions_in_flight` is 0, and the
+heartbeat manager is not checked out, before `hb_shutdown`. A completion increments the
+counter when it leaves the map and drops it when it returns, including a hung result RPC.
+An in-flight heartbeat holds `heartbeats_checked_out` until `put_heartbeats`; the completion's
+evict waits for that, matching their "evict returns after the in-flight report".
+
+- 2027-01-01 — **Grace does not cancel outstanding activities.** Both values of
+  `activities_must_be_flushed_to_server_on_shutdown` pin the flush-wait. Their short grace
+  still lets the client call finish; we have no grace cancellation to abort it.

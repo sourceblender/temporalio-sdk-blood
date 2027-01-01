@@ -969,3 +969,91 @@ fn activity_poller(
     steps.push(.Dead)
     ManualPoller { steps: steps }
 }
+
+/// A one-shot park for one RPC name (their `Notify` pair: entered, then release).
+///
+/// **Harness seam.** `GrpcCaller.Scripted` answers synchronously, so a test cannot hold an RPC
+/// open across shutdown. `GrpcCaller.Parked` sleeps until `release` — one waiter, no
+/// `Channel.recv`, so it does not hit the measured racing-recv loss. Provide it instead of
+/// `Scripted`; it answers from the same `Script` via `Script.answer`.
+pub struct HungRpcGate {
+    /// RPC name to park, once. Empty parks nothing.
+    pub rpc: str = "",
+    pub consumed: bool = false,
+    pub entered: bool = false,
+    pub release: bool = false,
+    /// Set by the test when shutdown has returned. The park checks this before answering, so a
+    /// shutdown that finished first is visible as `early`.
+    pub shutdown_done: bool = false,
+    pub early: bool = false,
+}
+
+/// Park `rpc` once, if the gate names it. Returns when released (or immediately when it does not match).
+pub fn hung_rpc_park(
+    gate: std.sync.Shared<std.sync.Mutex<HungRpcGate>>,
+    rpc: str,
+) -> () needs { std.tasks.Tasks } {
+    let mine: bool = std.sync.Shared.with_mutex(gate, { mut g => {
+        if g.rpc == rpc && !g.consumed {
+            g.consumed = true
+            g.entered = true
+            true
+        } else {
+            false
+        }
+    } })
+    if !mine { return }
+    let spins: u64 = 0
+    while spins < 2_000u64 {
+        let go: bool = std.sync.Shared.with_mutex(gate, { g => { g.release } })
+        if go { break }
+        let _slept: bool = try {
+            std.tasks.sleep(std.time.millis(5))?
+            true
+        } catch {
+            std.tasks.Cancelled { .. } => false,
+        }
+        spins += 1
+    }
+    let _ = std.sync.Shared.with_mutex(gate, { mut g => {
+        if g.shutdown_done { g.early = true }
+    } })
+}
+
+/// Spin until the parked RPC has entered, or the budget runs out.
+pub fn hung_rpc_wait_entered(
+    gate: std.sync.Shared<std.sync.Mutex<HungRpcGate>>,
+) -> bool needs { std.tasks.Tasks } {
+    let spins: u64 = 0
+    while spins < 400u64 {
+        let entered: bool = std.sync.Shared.with_mutex(gate, { g => { g.entered } })
+        if entered { return true }
+        let _slept: bool = try {
+            std.tasks.sleep(std.time.millis(5))?
+            true
+        } catch {
+            std.tasks.Cancelled { .. } => false,
+        }
+        spins += 1
+    }
+    false
+}
+
+/// Scripted caller that parks one named RPC until the gate releases it, then answers from `script`.
+pub layer temporalio.client.GrpcCaller.Parked(
+    move script: std.sync.Shared<std.sync.Mutex<temporalio.client.Script>>,
+    move gate: std.sync.Shared<std.sync.Mutex<HungRpcGate>>,
+): temporalio.client.GrpcCaller
+    needs { std.tasks.Tasks }
+{
+    fn call(req: temporalio.client.GrpcRequest) -> temporalio.client.GrpcSuccessResponse fails { temporalio.client.CallFailure } {
+        hung_rpc_park(gate, req.rpc.clone())
+        std.sync.Shared.with_mutex(script, { mut s => {
+            try {
+                temporalio.client.Script.answer(mut s, req)?
+            } catch {
+                e => fail e,
+            }
+        } })
+    }
+}
