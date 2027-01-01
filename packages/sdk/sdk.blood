@@ -16,12 +16,17 @@ namespace temporalio.sdk
 // * No async, and a stored `fn(...)` cannot declare `needs` or `fails`. Their cached workflow
 //   future is a replay-from-the-start function. The command log lives on `WorkflowContext`.
 //   `execute_activity` returns `WorkflowYield.Pending` (a `Result`, not `fails`) to yield.
-// * A `Worker` is not `Shareable`, so lang cannot be forked beside the pollers. Polls are
-//   sequential (workflow, then activity, then workflow — hello-world's order). Racing the two
-//   polls cancelled the loser's `Channel.recv` and the next wait never saw WFT #2 (measured
-//   2026-12-31). A blocked poll is therefore not interrupted by the stop channel.
+// * A `Worker` is not `Shareable`: `RegisteredWorkflow.run` / `RegisteredActivity.run` are
+//   `fn(...)`, and blood 0.0.28's `fn` is neither `Shareable` nor `Portable` (measured
+//   2026-12-31). `fork` and `all` reject the borrow; `Shared<Mutex<WorkflowDefinitions>>` is
+//   rejected for the same reason. Polls stay on one lang loop. The core worker, the client and
+//   the stop channel are shareable, so a watcher fork can call `initiate_shutdown` without
+//   racing the buffer recv.
 // * `Worker.run` owns the `provide` + `fork` runtime. Shutdown is a channel receive, not
 //   `&self.shutdown()`, because the `Shutdown` service exists only while `run` is on the stack.
+//   The receive is not raced against a task poll (that dropped WFT #2). The watcher initiates
+//   shutdown; `ShutdownWorker` completes the in-flight gRPC poll; the sink close unblocks the
+//   parked recv, which still returns any task already queued.
 // * Workflow-context types live in this package until `packages/workflow` is ported. Their SDK
 //   re-exports them from `temporalio-workflow`.
 // * One JSON argument per workflow and activity. Their payload-converter tuples are deferred
