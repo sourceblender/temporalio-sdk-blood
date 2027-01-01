@@ -5486,6 +5486,72 @@ Not this slice: Nexus (`NexusOperationMachine`, still phased). The sprint-5 resi
 `a_cached_run_takes_the_next_task_after_a_legacy_query_fails_to_catch_up` was not re-opened —
 `complete_failed_activation`'s `LegacyQuery` arm is unchanged.
 
+## Ledger integrity sweep — the overstatement corrections (2027-01-01, branch `feat/ledger-audit`, docs-only)
+
+A verification pass over this map's completion claims — the same class of stale
+overstatement as the Nexus one above, swept systematically. Every claim was checked against
+the tree with `rg` / `git grep` / `blood map --sig`; the full method, the 43 claim sites,
+the verdicts and the reproduction commands live in
+**[docs/LEDGER-AUDIT.md](LEDGER-AUDIT.md)**. The machine inventory that anchors it is
+**[docs/MACHINE-INV.md](MACHINE-INV.md)**.
+
+**This section is append-only.** No prose above was rewritten; each entry below points at
+the line it corrects.
+
+- **2027-01-01 — `docs/CLONE-MAP.md:4973`'s blocker for `continue_as_new_preserves_some_values`
+  is stale: the ContinueAsNew machine IS in `origin/main`.** The row says the machine "is on
+  the Lane 8 branch (`c537734`), **NOT in `origin/main`**", and that "the port's workflow
+  machines still answer 'Workflow command not yet supported by the M5b-2a-2 machines' for
+  `ContinueAsNewWorkflowExecution`". Neither is true today:
+  `git merge-base --is-ancestor c537734 origin/main` succeeds; `c537734` is the commit
+  "M6 Lane 8 stage 3 — the ContinueAsNew machine + its dispatch arms";
+  `packages/core/machines.blood:593` carries `CONTINUE_AS_NEW_TRANSITIONS`; and the
+  `augment_continue_as_new_with_current_values` helper is at
+  `packages/core/workflow_machines.blood:535-560`. **The row's verdict (deferred) still
+  stands** — the upstream leg (`crates/sdk-core/src/core_tests/workflow_tasks.rs:3474`) is
+  not ported and no test of that name exists in our tree — but its *reason* names a
+  blocker that a merge already removed. **What is actually missing** is a test leg only: the
+  memo / search-attributes / retry-policy preservation assertions on the ContinueAsNew
+  command. The seam it needs (`augment_continue_as_new_with_current_values`) is already
+  ported, so this is a `packages/core` test slice with no production change. Owner: the
+  core lane.
+- **2027-01-01 — `docs/CLONE-MAP.md:4146` (the Nexus overstatement) is scoped here.** The
+  PR #80 entry above already corrects it; this entry adds what the correction did not say.
+  The missing machine is **one**, not two, and it is **43 upstream legs**
+  (`crates/sdk-core/src/worker/workflow/machines/nexus_operation_state_machine.rs`, 877 LOC) —
+  a 5-lane / 2,650–4,200 LOC core slice per `docs/NEXUS-SCOPE.md` §4. The inventory of
+  all 17 upstream machines (16 live, `cancel_nexus_op_state_machine.rs` commented out at
+  `machines/mod.rs:7`) and the 15 tables we do have is in `docs/MACHINE-INV.md`; the 15
+  match upstream leg for leg. The prose at `:4146` is still unedited, so the contradiction
+  is still visible to a reader of the table — a **docs** fix, not a code one. Owner: the
+  Nexus core slice (Lane 6).
+- **2027-01-01 — `docs/CLONE-MAP.md:2757`'s heading count is behind.** The heading reads
+  "### Parity — the 55 ported tests" but the table under it has **63** rows (numbered
+  1–59 plus `41a`–`41d`, one upstream test split into four legs), all carrying a verdict
+  (48 matched + 15 different). The heading was accurate at `6d89862` ("55 client-crate
+  unit tests"); later lanes appended rows 56–59 and the `41a`–`41d` split without
+  re-reading it. `docs/COUNTS.md` counts this table as 48 matched + 15 different = 63
+  rows, which **agrees with the table** and disagrees with the heading. The work is real;
+  the number is behind. (The other eight "the N ported" headings — `:2175`, `:2325`,
+  `:2570`, `:2657`, `:2923`, `:3101`, `:3233`, `:3433` — were checked and **match** their
+  tables exactly.)
+- **2027-01-01 — the "170 coverage rows" figure is one too many.** `rg -c 'covered_transition('
+  packages/core/machines.blood` returns **170**, but `rg -c` counts *lines that match*, and
+  `packages/core/machines.blood:569` is the helper **definition**
+  (`pub fn covered_transition(...)`). The true row count is **169**, across **15** tables.
+  All 15 tables match their upstream machine leg for leg; see `docs/MACHINE-INV.md` §2 and
+  §4a for the count that reproduces. (The same artefact is in the §"ModifyWorkflowPropertiesMachine"
+  entry above — "**170** `covered_transition(` lines … The `170` includes the
+  `covered_transition` function definition" — which is accurate about *why* the number is
+  170, but the row count it should be reporting is 169.)
+- **2027-01-01 — the machine inventory itself is now recorded.** Upstream has **17**
+  `*_state_machine.rs` files, **16 live** (214 transitions written, 212 live); we have
+  **15** tables / **169** rows, and all 15 match upstream leg for leg. The **one** live
+  machine we do not have is `nexus_operation_state_machine.rs` (43 legs, deferred — see the
+  Nexus entries above). (`modify_workflow_properties_state_machine.rs` was the second gap
+  when this inventory was first written; PR #82 landed it, and it is now the 15th table.)
+
+
 ## Scope decision — Nexus is PHASED for the submission (2027-01-01)
 
 Decided by the maintainer on the numbers in [NEXUS-SCOPE.md](NEXUS-SCOPE.md), not on vibes. This is a **chosen difference**, not a port bug: a future session finding
@@ -5642,3 +5708,80 @@ name-derivation is manual. Nothing further to port.
 - POLISH #6 updated below; `packages/sdk/sdk.blood`'s divergence-list note ("Workflow-context
   types live in this package until packages/workflow is ported") retired — it was the pre-move
   state.
+
+## ContinueAsNew preservation legs — the false blocker, closed (2027-01-01, branch `feat/drift-fixes`)
+
+**The upstream leg.** `crates/sdk-core/src/core_tests/workflow_tasks.rs:3474`
+`continue_as_new_preserves_some_values` — the WES event carries the run's memo, search
+attributes and retry policy; lang answers with a bare
+`ContinueAsNewWorkflowExecution { workflow_type: "meow" }`; the shipped
+`ContinueAsNewWorkflowExecutionCommandAttributes` must carry the workflow type AND all three
+of the run's values.
+
+**The blocker was false.** `docs/CLONE-MAP.md:4973`'s deferred-ledger row named the blocker
+"the ContinueAsNew machine is on the Lane 8 branch (`c537734`), NOT in `origin/main`". The
+ledger-audit pass proved that wrong (`docs/LEDGER-AUDIT.md` §2 C1):
+`git merge-base --is-ancestor c537734 origin/main` succeeds. The machine, its dispatch arm
+and the augment were all in the tree. What was missing was a **test leg only** — so the row
+sat behind a blocker that a merge had already removed.
+
+**Landed, for real.** `packages/core/continue_as_new_legs_tests.blood` — three legs, all
+offline, all in `packages/core` (a test-only slice; **no production change**):
+
+**The ledger row's VERDICT is now stale too.** When the audit checked it, the row said
+"deferred" and that verdict was right — only its *reason* was false. It is no longer right:
+the leg is ported. `docs/CLONE-MAP.md:4973`'s blocker cell should now read
+**✓ LANDED** — `packages/core/continue_as_new_legs_tests.blood` — like the other landed
+rows in that same table (`✓ **LANDED**` at `:4975` and the rest). **This file is
+append-only for this lane, so the row was not edited here**; two sibling lanes are
+appending to it concurrently. The entry below is the record.
+
+| leg | what it pins |
+|---|---|
+| `continue_as_new_preserves_some_values` | the shipped server command carries the run's memo, search attributes and retry policy, plus the lang command's workflow type |
+| `continue_as_new_preserves_some_values_on_the_augmented_lang_command` | the AUGMENTED lang command (`wm_augment_continue_as_new`) carries them too — so a divergence in the projection cannot hide one in the augment |
+| `continue_as_new_explicit_values_win_over_the_runs` | the augment is CONDITIONAL: a lang command that sets its own values keeps them (their `if attrs.memo.is_empty()` / `if attrs.retry_policy.is_none()` / `if attrs.search_attributes.is_none()`) |
+
+**The path the leg drives** (upstream drives it through the worker; the port drives the
+orchestrator, which is the same value one step earlier — the server command is
+`continue_as_new_cmd_to_api(augmented)`, a pure projection, and the leg asserts BOTH sides):
+
+```
+WES event (memo / search_attributes / retry_policy)
+  → driven_workflow_start           (packages/core/machines.blood:214)
+  → DrivenWorkflow.started_attrs
+  → wm_augment_continue_as_new       (packages/core/workflow_machines.blood:540)
+  → ContinueAsNewWorkflowExecutionCommandAttributes
+```
+
+**No `packages/sdk` work was needed.** The lang surface was already complete:
+`packages/sdk/workflows.blood`'s `ContinueAsNewOptions.into_request` (`:494`) carries `memo`
+/ `search_attributes` / `retry_policy`, and `packages/core/workflow_machines.blood:2186`'s
+`.ContinueAsNewWorkflowExecution` dispatch arm calls the augment before the machine is
+created. The upstream leg's lang command sets none of the three, so the preservation is
+entirely the core's work — which is why the leg lives in `packages/core` and not in the lang
+slice.
+
+**The verdict.** Their leg asserts `assert_eq!(a.memo, wes_attrs.memo)` — equality of the
+whole map. The port asserts the same three values field-by-field, because the Blood proto's
+memo is a `Vec<MemoEntry>` on the lang side and a `Memo` on the server-command side (their
+`HashMap<String, Payload>` is both at once). Their map holds one entry each, so ordering is
+not a difference. **matched** — the preserved set is the same three values, read from the
+same source (the run's start attributes).
+
+## Heading-count corrections — the parity table's own rows vs its heading (2027-01-01, branch `feat/drift-fixes`)
+
+The drift pass's other doc-only findings, recorded here because this file is
+**append-only** — the headings themselves are not rewritten.
+
+- **2027-01-01 — `docs/CLONE-MAP.md:2757`'s heading count is behind.** The heading reads
+  *"### Parity — the 55 ported tests"* but the table under it has **63** rows (numbered
+  1–59 plus `41a`–`41d`, one upstream test split into four legs). Every one of the 63
+  carries a verdict: **48 matched + 15 different**. The heading was accurate at `6d89862`
+  ("55 client-crate unit tests", which added rows up to 55) and was never updated when
+  later lanes appended rows 56–59 and the `41a`–`41d` split. `docs/COUNTS.md` counts this
+  same table as "M6 Lane 5 client unit tests | 48 | 15 | 0 | 0" — 63 rows — so **the
+  heading is the odd one out**: it disagrees with the table under it AND with COUNTS.md,
+  while the two others agree. Re-derived at `bb24de2`: the verdict split is 48 / 15,
+  unchanged. *(This was already flagged by the ledger-audit pass at
+  `docs/LEDGER-AUDIT.md` §2 C9; the prose was not edited then.)*
