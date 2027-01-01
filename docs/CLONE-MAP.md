@@ -274,6 +274,7 @@ log is complete; fixes marked → are being landed by the surface-hardening pass
 - 2026-12-31 — `DataConverter`/`PayloadConverter`/`PayloadCodec`/`SerializationContext` seam
   replaced by JSON-only free functions on `std.json`; makes `ClientOptions.data_converter` and
   memo-codec paths structurally unreachable until a converter value type lands.
+  **Superseded 2027-01-01** — the seam landed as value types; see §"DataConverter seam".
 - 2026-12-31 — failure structs expose public fields instead of ~50 accessor fns (shape
   divergence; accessors being added).
 - 2026-12-31 — `WorkflowExecutionDescription` shipped 4/17 accessors + an invented
@@ -925,8 +926,30 @@ vs their 85 types: 4 matched / 16 subset / 3 renamed / 62 deferred (see docs/API
   `temporalio.common.failure` already implements. Wire-identical: payloads still carry
   `encoding: json/plain` and the real Rust worker's converter reads them (live test).
 - 2027-01-01 — `ClientOptions.data_converter` is `std.Option<DataConverter> = .None` with
-  `Client.data_converter()` resolving ConnectionOptions-fallback → `DataConverter.default()`
-  (upstream: `#[builder(default)]` value read directly). Option shape chosen so the additive
-  field does not break existing constructors (core compiles untouched).
+  `Client.data_converter()` resolving the client's own converter → the connection's →
+  `DataConverter.default()` (upstream: a `#[builder(default)]` value read directly). Option shape
+  chosen so the additive field does not break existing constructors (core compiles untouched).
+  `ConnectionOptions.data_converter` / `Connection.data_converter` are **additive port fields**
+  (upstream's `Connection` carries no converter).
 - 2027-01-01 — `WorkflowExecutionDescription.memo_view()` added over the seam (raw-proto
   `memo()` kept — the accessor-shape divergence stands until the full converter surface lands).
+- 2027-01-01 — `WorkflowResultDetails.deserialize` now refuses a payload count other than one
+  (upstream's `DecodablePayloads::deserialize` → `PayloadConverter::from_payloads`, which errors
+  with `WrongEncoding` unless `payloads.len() == 1`). The old port decoded the *first* payload
+  of a longer list; upstream's behavior is the faithful one, and no test covered the old leniency.
+- 2027-01-01 — `WorkflowStartOptions.memo` is still `Option<Vec<MemoField>>` (already-encoded
+  payloads) rather than upstream's `Option<MemoValues>`: the typed memo-value container is a
+  separate slice (it needs a typed `MemoValue` wrapper), so the memo seam reaches only the
+  *read* side here. `Memo` (the read wrapper) is ported; `MemoValues` (the write side) is not.
+- 2027-01-01 — `WorkflowExecutionDescription.search_attributes` still returns the raw proto:
+  upstream's `SearchAttributes` carries the whole update machinery (typed values, indexable-key
+  rules, `SearchAttributeUpdate`), which is a separate slice.
+- 2027-01-01 — **Merge note for the concurrent `packages/core` session:** that branch is based on
+  `96bb7f3` and has **not** merged `8d158a4` (the client-polish merge), so it has no
+  `packages/client/transport.blood` and no `WorkflowHandle.get_result_json`. This seam's diff
+  applies onto that branch cleanly (`git apply --3way`, zero conflicts in
+  `packages/common` / `packages/client/client.blood` / `connection.blood` / `options.blood`); the
+  only conflict is the `get_result_json` block, which is the polish slice's function that the
+  core branch does not have yet. Verified: `blood check` clean and **321/321 offline tests pass**
+  with the seam applied to `b2c4b22` (their 298 + this seam's 23). `packages/core`, `packages/sdk`
+  and `examples` are untouched by this seam.

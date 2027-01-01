@@ -224,15 +224,15 @@ clamped…" and "Zero means unlimited attempts" sentences are preserved.
 | `Connection::set_api_key` / `set_headers` / `set_binary_headers` (`&mut self`) | `Connection.set_api_key` / `.set_headers` / `.set_binary_headers` (return a new `Connection`) | **renamed** — value semantics; logged (CLONE-MAP 162-165) |
 | `Connection::retry_options_mut` | `Connection.set_retry_options` | **renamed** — Blood has no `&mut` out-param return; **unlogged** as a rename |
 | `ConnectionOptions` (20 fields) | `ConnectionOptions` (16 fields) | **subset + added** — missing `metrics_meter`, `tls_options`, `override_origin`, `keep_alive`, `http_connect_proxy`, `dns_load_balancing`, `disable_error_code_metric_tags`, `service_override`, `payload_limits`¹. **Added (no counterpart):** `max_incoming_grpc_bytes`, `max_outgoing_grpc_bytes`, `queue_max_messages`, `queue_max_bytes`, `allow_private_ips`. Deferred-with-reason in `options.blood` header; the *additions* are **unlogged**. |
-| `ClientOptions` (namespace + `data_converter` + `client_interceptors`) | `ClientOptions` (`r#namespace` only) | **subset** — 1 of 3 fields. `data_converter` absent (see §3.3), `client_interceptors` deferred (logged). |
+| `ClientOptions` (namespace + `data_converter` + `client_interceptors`) | `ClientOptions` (`r#namespace` + `data_converter`) | **subset** — 2 of 3 fields. `data_converter` added 2027-01-01 as `std.Option<DataConverter> = .None` (upstream's plain `DataConverter` with `#[builder(default)]`; the Option shape keeps every existing constructor compiling). `client_interceptors` deferred (logged). |
 | `Client` (Arc-cloneable, 25 methods) | `Client` (plain value, 12 methods) | **subset** — logged. Missing: `from_services`, `options_mut`, `connection_mut`, `signal_with_start_workflow`, `start_update_with_start_workflow`, `execute_update_with_start_workflow`, `get_workflow_handle`, `list_workflows`, `count_workflows`, `get_async_activity_handle`, `start_activity`, `get_activity_handle`, `get_untyped_activity_handle`, `list_activities`, `count_activities`, and the 5 service accessors. |
-| `NamespacedClient` (trait: `namespace`, `identity`, `data_converter`, `client_interceptors`) | `Client.namespace` / `Client.identity` (free fns) | **renamed** — trait → free functions; `data_converter()` / `client_interceptors()` absent. **Unlogged** as a shape change. |
+| `NamespacedClient` (trait: `namespace`, `identity`, `data_converter`, `client_interceptors`) | `Client.namespace` / `Client.identity` / `Client.data_converter` (free fns) | **renamed** — trait → free functions; `client_interceptors()` absent. `data_converter()` added 2027-01-01 (resolves the client's own converter → the connection's → `DataConverter.default()`). **Unlogged** as a shape change. |
 | `Namespace` (enum `Name`/`Id`) | — | **absent** — deferred, phase unstated. **Unlogged.** |
 | `WorkflowHandle<CT,W>` (generic, 15 methods) | `WorkflowHandle` (untyped, 10 methods) | **subset** — logged. Missing: `start_update`, `execute_update`, `get_update_handle`, `cancel`, `terminate`. Present extra: `fetch_history_for_run` (theirs is private), `get_result_raw` (theirs is private). |
 | `WorkflowExecutionInfo` (4 fields) | `WorkflowExecutionInfo` (4 fields) | **matched** — `namespace` → `r#namespace` (logged, CLONE-MAP 121-122). Doc comment on `first_execution_run_id` **truncated**: theirs has a 3-line explanation ("Run ID used for cancellation and termination to ensure they happen on a workflow starting with this run ID. This can be set when getting a workflow handle. When starting a workflow, this is set as the resulting run ID if no start signal was provided."); ours keeps 1 line. |
 | `WorkflowExecutionResult<T>` | `WorkflowExecutionResult` (non-generic, `RawValue`) | **renamed** — `T` → `RawValue`; logged (CLONE-MAP 154-155). All 6 variants matched. |
 | `WorkflowResultDetails` (4 methods) | `WorkflowResultDetails` (4 methods) | **subset** — `into_raw` returns `Vec<Payload>` where theirs returns `RawValue`; `deserialize<T>` reads `payloads[0]` only (theirs goes through `DecodablePayloads`). **Unlogged.** |
-| `WorkflowExecutionDescription` (17 accessors) | `WorkflowExecutionDescription` (4: `new`, `history_length`, `raw`, `into_raw`) | **subset — 13 of 17 accessors missing, UNLOGGED.** Missing: `id`, `run_id`, `workflow_type`, `status`, `start_time`, `execution_time`, `close_time`, `task_queue`, `memo`, `parent_id`, `parent_run_id`, `search_attributes`, `static_summary`, `static_details`. Also: ours **validates** `history_length >= 0` and fails with `PayloadConversionError.EncodingError`; theirs does not. `docs/client-evaluation.md:29` still lists `describe` as deferred, so the eval doc and the code disagree. |
+| `WorkflowExecutionDescription` (17 accessors) | `WorkflowExecutionDescription` (4: `new`, `history_length`, `raw`, `into_raw`) | **subset — 13 of 17 accessors missing, UNLOGGED.** Missing: `id`, `run_id`, `workflow_type`, `status`, `start_time`, `execution_time`, `close_time`, `task_queue`, `memo`, `parent_id`, `parent_run_id`, `search_attributes`, `static_summary`, `static_details`. Also: ours **validates** `history_length >= 0` and fails with `PayloadConversionError.EncodingError`; theirs does not. `docs/client-evaluation.md:29` still lists `describe` as deferred, so the eval doc and the code disagree. *(The 13 accessors were restored in the surface-hardening pass — see §"Surface hardening landed"; `memo()` still returns the raw proto and `memo_view()` was added 2027-01-01 for their `Memo` shape.)* |
 | `WorkflowHistory` (lazy `Stream`, 4 methods) | `WorkflowHistory` (eager `Vec`, 2 methods) | **subset** — lazy→eager logged (CLONE-MAP 153-154). Missing: `from_json`, `to_json`, and `WorkflowHistoryError`. **Unlogged** as a gap. |
 | `WorkflowHistoryError` (2 variants) | — | **absent** — unlogged |
 | `UntypedSignal<W>` / `UntypedQuery<W>` | `UntypedSignal` / `UntypedQuery` | **matched** (non-generic; `PhantomData<W>` dropped) |
@@ -255,7 +255,7 @@ clamped…" and "Zero means unlimited attempts" sentences are preserved.
 | `WorkflowIdConflictPolicy` (4) | `WorkflowIdConflictPolicy` (4) | **matched** |
 | `QueryRejectCondition` (4) | `QueryRejectCondition` (4) | **matched** |
 | `HistoryEventFilterType` | `HistoryEventFilterType` | **matched** |
-| `WorkflowStartOptions` (20 fields) | `WorkflowStartOptions` (14 fields) | **subset** — missing `search_attributes`, `links`, `completion_callbacks`, `priority`, `versioning_override`¹, and `memo` is **retyped**: theirs `Option<MemoValues>` (converted by `DataConverter`), ours `Option<Vec<MemoField>>` (already-encoded). Deferred-with-reason in `options.blood` header; the `MemoField` **addition** is unlogged. |
+| `WorkflowStartOptions` (20 fields) | `WorkflowStartOptions` (14 fields) | **subset** — missing `search_attributes`, `links`, `completion_callbacks`, `priority`, `versioning_override`¹, and `memo` is **retyped**: theirs `Option<MemoValues>` (converted by `DataConverter`), ours `Option<Vec<MemoField>>` (already-encoded). Deferred-with-reason in `options.blood` header; the `MemoField` **addition** is unlogged. *(The converter seam landed 2027-01-01, so the memo *read* side is ported (`Memo`, `memo_view()`); `MemoValues` — the memo *write* side — remains deferred with the typed-value wrappers.)* |
 | `WorkflowGetResultOptions` (2) | `WorkflowGetResultOptions` (2) | **matched** |
 | `WorkflowSignalOptions` (3) | `WorkflowSignalOptions` (3) | **matched** — doc comment on `request_id` **truncated**: theirs adds "A Nexus handler's Temporal client uses the Nexus request ID by default if no earlier call has used it. Set a distinct ID to send a signal after the implicit ID has been used."; ours drops it (Nexus is deferred, so the omission is defensible but should be marked). |
 | `WorkflowQueryOptions` (3) | `WorkflowQueryOptions` (3) | **matched** |
@@ -296,7 +296,7 @@ clamped…" and "Zero means unlimited attempts" sentences are preserved.
 | `ApplicationFailure`, `TimeoutError`, `CancelledError`, `TerminatedError`, `ServerError`, `ResetWorkflowError`, `ActivityFailureError`, `ChildWorkflowFailureError`, `NexusOperationFailureError`, `IncomingNexusHandlerError` (private fields + ~50 accessors) | same 10 structs, **all fields public, zero accessors** | **renamed shape — UNLOGGED.** Specific losses: `ChildWorkflowFailureError.workflow_execution() -> Option<&WorkflowExecution>` flattened to `workflow_id`/`run_id` strings; `NexusOperationFailureError.operation_token()` → our field is named **`operation_id`** (theirs has no `operation_id`); `scheduled_event_id() -> Option<i64>` → our non-optional `i64`; `ApplicationFailure::{new, non_retryable, source_error, category, details<T>, raw_details, failure, into_failure, cause, as_timeout, as_cancelled}` all absent; every wrapper's `as_timeout()` / `as_cancelled()` / `into_failure()` / `into_parts()` absent. |
 | `protos::TaskToken` (in `temporalio-protos`) | `temporalio.common.TaskToken` | **renamed (package placement)** — logged (CLONE-MAP 105-108) |
 | `protos::{proto_ts_to_system_time, duration_to_proto}` | `temporalio.common.{proto_ts_to_system_time, duration_to_proto_duration, …}` | **renamed** — `duration_to_proto` → `duration_to_proto_duration`; logged (CLONE-MAP 123-126) |
-| `DataConverter`, `PayloadConverter`, `CompositePayloadConverter`, `DefaultPayloadCodec`, `PayloadCodec`, `GenericPayloadConverter`, `ErasedSerdePayloadConverter`, `SerializationContext`, `SerializationContextData`, `WorkflowSerializationContext`, `ActivitySerializationContext`, `NexusSerializationContext`, `DecodablePayloads`, `ProstSerializable` | — | **absent — the single largest architectural gap.** Our payload layer is 8 free functions (`to_json_payload`, `from_json_payload`, `binary_plain_payload`, `binary_null_payload`, `encoded_payload`, `payload_has_encoding`, `is_json_payload`, `is_binary_null_payload`) hardwired to `std.json`. There is **no pluggable converter, no codec, no serialization-context seam**, so `ClientOptions.data_converter`, `WorkflowStartOptions.memo: MemoValues`, `WorkflowExecutionDescription.memo()`, `WorkflowResultDetails::deserialize` through a codec, and `WorkflowHistory` codec decoding are all unreachable. `client-evaluation.md` §2 calls this "port, minimal"; the CLONE-MAP divergence log has **no entry** stating that the trait-based seam is replaced by free functions. |
+| `DataConverter`, `PayloadConverter`, `CompositePayloadConverter`, `DefaultPayloadCodec`, `PayloadCodec`, `GenericPayloadConverter`, `ErasedSerdePayloadConverter`, `SerializationContext`, `SerializationContextData`, `WorkflowSerializationContext`, `ActivitySerializationContext`, `NexusSerializationContext`, `DecodablePayloads`, `ProstSerializable` | `DataConverter`, `PayloadConverter`, `PayloadCodec`, `FailureConverter`, `SerializationContextData`, `DecodablePayloads` (2027-01-01) | **reduced (was: absent — the single largest architectural gap).** The seam landed as **value types**: blood has no trait objects, so `GenericPayloadConverter` / `PayloadCodec` / `FailureConverter` / `TemporalSerializable` reduce to by-value components; `CompositePayloadConverter` and the `UseWrappers` variant reduce to the single JSON converter; `ErasedSerdePayloadConverter` and `ProstSerializable` are absent (no trait objects / no prost wrapper); `SerializationContext` is absent (its `converter` field is the converter itself); `Workflow/Activity/NexusSerializationContext` reduce to the `SerializationContextData` variants (upstream's are empty structs). `ClientOptions.data_converter` (defaulted), `Client.data_converter()`, `WorkflowExecutionDescription.memo_view()` and `WorkflowResultDetails::deserialize` through the converter are now reachable. Still unreachable: a *pluggable* codec, `WorkflowStartOptions.memo: MemoValues`, `SearchAttributes`, `WorkflowHistory` codec decoding. |
 | `failure_converter` (13: `FailureConverter`, `FailureDecodeHint`, `DefaultFailureConverter`, `CommonAttributes`, 8 `*DecodeHint`, `NexusOperationDecodeHint`) | — | **absent** — logged (CLONE-MAP 157-159) |
 | `error` outgoing types (`ActivityExecutionError`, `ApplicationErrorCategory`, `OutgoingError`, `OutgoingActivityError`, `OutgoingWorkflowError`, `OutgoingNexusError`, `RetryState`, `TimeoutType`, `WorkflowSignalError`, `CancelExternalWorkflowError`, `ChildWorkflowExecutionError`, `ChildWorkflowStartError`, `NexusOperationError`, `StartChildWorkflowExecutionFailedCause`, `FailurePayloads`, `WorkflowCancelFailureError`, `WorkflowSignalFailureError`, `ActivityFailureError` ctors) | — | **absent** — deferred to Phase 3+ (worker side). Not individually logged. |
 | `Memo`, `MemoValue`, `MemoValues` | — | **absent** — deferred (`options.blood` header) |
@@ -350,7 +350,7 @@ ship in a non-test file (`packages/client/callback_based.blood`). Their equivale
 `CallbackBasedGrpcService` (a real, documented extension point); their canned-reply machinery
 lives in `#[cfg(test)] mod test_helpers`. This is the item most likely to read as sloppy.
 
-### R4 — The `DataConverter` seam is gone, not deferred (UNLOGGED)
+### R4 — The `DataConverter` seam is gone, not deferred (UNLOGGED) — **RESOLVED 2027-01-01**
 
 Their payload pipeline is `DataConverter { payload_converter, failure_converter, codec,
 external_storage }` behind four traits. Ours is 8 free functions hardwired to `std.json`. This is
@@ -359,6 +359,16 @@ not just a missing feature: it makes `ClientOptions.data_converter`, `MemoValues
 codec decode of history all structurally unreachable, and it is the reason `WorkflowStartOptions.memo`
 had to be retyped to `Option<Vec<MemoField>>` (a type that does not exist upstream). The
 CLONE-MAP has **no entry** saying "the pluggable converter seam is replaced by free functions".
+
+**Resolved 2027-01-01** by the converter-seam slice: `temporalio.common.DataConverter` now exists
+as a value type (`packages/common/data_converter.blood`), with `PayloadConverter` /
+`PayloadCodec` / `FailureConverter` as its by-value components, `ClientOptions.data_converter`
+(defaulted), `Client.data_converter()` (their `NamespacedClient::data_converter`), and
+`WorkflowExecutionDescription.memo_view()` (their `Memo`-shaped read accessor). The free functions
+remain and the converter composes them, so the wire bytes are unchanged. **Still deferred:**
+upstream's trait objects (so `Composite` / `UseWrappers` payload-converter variants and
+user-supplied codecs), `MemoValues` (the memo *write* side), `SearchAttributes`, and the
+external-storage leg. See docs/CLONE-MAP.md §"DataConverter seam".
 
 ### R5 — Error coverage gaps beyond the logged Nexus/activity deferrals
 
@@ -430,10 +440,14 @@ some members are missing. "Deferred" = absent.
 
 | crate | their public types | ported | deferred | coverage |
 |---|---:|---:|---:|---:|
-| `temporalio-client` | 184 (179 + 5 service traits) | 41 | 143 | **22.3 %** |
-| `temporalio-common` + `-wasm` | 188 | 15 | 173 | **8.0 %** |
+| `temporalio-client` | 184 (179 + 5 service traits) | 42 | 142 | **22.8 %** |
+| `temporalio-common` + `-wasm` | 188 | 22 | 166 | **11.7 %** |
 | `temporalio-sdk` | 85 | 23 | 62 | **27.1 %** (lang slice, PR #15: 4 matched / 16 subset / 3 renamed) |
-| **total** | **457** | **79** | **378** | **17.3 %** |
+| **total** | **457** | **87** | **370** | **19.0 %** |
+
+(The converter seam added 2027-01-01: 7 `temporalio-common` types — `DataConverter`,
+`PayloadConverter`, `PayloadCodec`, `FailureConverter`, `SerializationContextData`,
+`DecodablePayloads`, `Memo` — and 1 `temporalio-client` item — `Client.data_converter`.)
 
 ### 5.2 By item kind (client, the Phase-1 crate)
 
@@ -453,12 +467,12 @@ Splitting their surface by whether a Phase-1 starter/worker user touches it:
 | slice | their types | ported | coverage |
 |---|---:|---:|---:|
 | **Phase-1-relevant baseline** (connect / start / signal / query / describe / get_result / history / retry / rpc options / errors / `RetryPolicy` / `RawValue` / failure decode) | ~62 | 41 | **66 %** |
-| **Baseline but deferred** (`DataConverter` + codec + failure-converter traits, `Memo`/`MemoValues`, `SearchAttributes`, `Priority`, `VersioningOverride`, `WorkflowExecution`, the 5 `*Definition` traits, `Namespace`, `envconfig` (default feature), TLS/keep-alive/DNS/proxy/payload-limit options, `interceptors` (53), list/count, cancel/terminate, updates, `payload_visitor`, `payload_limits`, `telemetry`) | ~245 | 0 | **0 %** |
+| **Baseline but deferred** (`DataConverter` + codec + failure-converter traits, `Memo`/`MemoValues`, `SearchAttributes`, `Priority`, `VersioningOverride`, `WorkflowExecution`, the 5 `*Definition` traits, `Namespace`, `envconfig` (default feature), TLS/keep-alive/DNS/proxy/payload-limit options, `interceptors` (53), list/count, cancel/terminate, updates, `payload_visitor`, `payload_limits`, `telemetry`) | ~245 | 8 | **~3 %** (the converter seam: `DataConverter` / `PayloadConverter` / `PayloadCodec` / `FailureConverter` / `SerializationContextData` / `DecodablePayloads` / `Memo` — value types, so the *pluggable* codec and `MemoValues` still wait) |
 | **Experimental / feature-gated** (`nexus` 10, `plugins` 6, `NexusRequestIdAlreadyUsed`, `PayloadLimitsOptions`, `external_storage` 16, `sdk::nexus` / `sdk::plugins` / `sdk::opentelemetry`, `workflow` experimental re-exports ~15, `dynamic-tls`, `wasm-workflows`, `testing`, `otel`/`prometheus`) | ~70 | 0 | **0 %** |
 | **Worker-side baseline** (`temporalio-sdk` 85 types + `temporalio-workflow` re-exports, `common::worker`, `activity_definition`, outgoing `error` types) | ~120 | 23 | **~19 %** (lang slice PR #15; the ~45 `temporalio-workflow` re-exports ride with `packages/workflow`) |
 | **Schedules / standalone activities / async activities** (`schedules` 24, `activity*` 9, `async_activity_handle` 3) | 36 | 0 | **0 %** |
 
-**Headline:** **17.3 %** of their total public type surface; **22.3 %** of `temporalio-client`;
+**Headline:** **19.0 %** of their total public type surface; **22.8 %** of `temporalio-client`;
 **66 %** of the narrow Phase-1 starter slice; **2.5 %** of their RPC surface; **27.1 %** of
 `temporalio-sdk` (the lang slice, PR #15 — the crate a reviewer opens first, now has a real
 hello-world surface). Zero of the `experimental` surface is ported (correct — it is gated
@@ -497,3 +511,10 @@ with `to_payload` / `from_payload` / `to_payloads` / `from_payloads` / `payload_
 `WorkflowExecutionDescription.memo()` become reachable and the `MemoField` workaround can be
 retired. This is the one fix that changes the *shape* of the port rather than patching it, and it
 is what a Temporal reviewer will look for first.
+
+**DONE 2027-01-01** (the converter-seam slice, `packages/common/data_converter.blood` +
+`packages/client`): `DataConverter` / `PayloadConverter` / `PayloadCodec` / `FailureConverter` /
+`DecodablePayloads` / `Memo` exist as value types, `ClientOptions.data_converter` is defaulted,
+`Client.data_converter()` resolves it, and `WorkflowExecutionDescription.memo_view()` returns
+their `Memo`-shaped view. `MemoValues` (the write side) and `SearchAttributes` remain deferred —
+they need typed value wrappers, a separate slice.

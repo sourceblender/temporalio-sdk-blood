@@ -56,4 +56,6 @@ against the real Rust worker. Divergences logged in CLONE-MAP §"Client ergonomi
 2027-01-01: converter seam LANDED (additive DataConverter value type + ClientOptions field) —
 get_result_json's "tied to deferred seam" wording now points at the existing type. Audit
 "runner-up" fix done; memo()/search_attributes() typed wrappers remain a follow-up (raw-proto
-accessors + memo_view).
+accessors + memo_view). Additivity proved: `packages/core`, `packages/sdk` and `examples` are
+untouched; the seam's patch applies onto the concurrent `packages/core` branch (`b2c4b22`) with
+`blood check` clean and 321/321 offline tests green.
