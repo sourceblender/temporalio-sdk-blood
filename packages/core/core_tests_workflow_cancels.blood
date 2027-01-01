@@ -1,0 +1,145 @@
+namespace temporalio.core
+
+// Worker-driven ports of their `crates/sdk-core/src/core_tests/workflow_cancels.rs` — the
+// workflow-cancel legs the mock poll harness can drive offline.
+//
+// Parity oracle: temporalio/sdk-rust @ 5aee6c9, `crates/sdk-core/src/core_tests/workflow_cancels.rs`.
+//
+// Their `poll_and_reply` helper takes a list of (asserter, reply) pairs; the asserter is data
+// here (`WtJobExpect`), and the driver is `wt_drive` from `core_tests_workflow_tasks.blood`.
+//
+// The `canned_histories::timer_wf_cancel_req_*` / `immediate_wf_cancel` fixtures are L0-k gaps
+// (`history_builder.blood` has `add_cancel_requested` but not `add_cancelled`); the lane's own
+// test file carries them as `wt_canned_*`.
+
+// ---------------------------------------------------------------------------------------------
+// Their `CompletionType` — the three endings of `timer_then_cancel_req`.
+// ---------------------------------------------------------------------------------------------
+
+/// The three endings their `timer_then_cancel_req` enumerates.
+@derive(Copy)
+pub enum WtCancelEnding {
+    /// The workflow completes (`CompleteWorkflowExecution`).
+    Complete,
+    /// The workflow fails (`FailWorkflowExecution`).
+    Fail,
+    /// The workflow cancels (`CancelWorkflowExecution`).
+    Cancel,
+}
+
+/// The history their `timer_then_cancel_req` uses for the given ending.
+pub fn wt_cancel_req_hist(move ending: WtCancelEnding) -> TestHistoryBuilder {
+    match move ending {
+        .Complete => wt_canned_timer_wf_cancel_req_completed("1"),
+        .Fail => wt_canned_timer_wf_cancel_req_failed("1"),
+        .Cancel => wt_canned_timer_wf_cancel_req_cancelled("1"),
+    }
+}
+
+/// Lang's final command for the given ending.
+///
+/// Their `FailWorkflowExecution::default()` carries no failure, so this one does too.
+pub fn wt_cancel_ending_cmd(move ending: WtCancelEnding) -> WtCmd {
+    match move ending {
+        .Complete => WtCmd.CompleteWorkflow,
+        .Fail => WtCmd.FailWorkflowBare,
+        .Cancel => WtCmd.CancelWorkflow,
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Their tests, by name
+// ---------------------------------------------------------------------------------------------
+
+test "wt_timer_then_cancel_req" {
+    // Their `timer_then_cancel_req`: the timer fires, the workflow's cancel request is in the
+    // history, so the activation carries `FireTimer` + `CancelWorkflow`; lang ends the workflow
+    // (complete / fail / cancel — their `CompletionType`).
+    //
+    // Their `rstest` enumerates six cases (incremental/replay × complete/fail/cancel); the repo
+    // convention is a looping test, so this loops the endings over the incremental batches.
+    //
+    // **The `Cancel` ending is deferred**: lang's `CancelWorkflowExecution` command needs the
+    // `CancelWorkflow` machine (their `worker/workflow/machines/cancel_workflow_state_machine.rs`,
+    // ~97 LOC), which is not in our tree — `workflow_machines.blood` documents `CancelWorkflow`
+    // as one of the commands that "return a nondeterminism error until their machines land".
+    // See the lane report's gap list.
+    provide { std.tasks.PoolTasks, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let endings: std.Vec<WtCancelEnding> = [.Complete, .Fail]
+        let ran: u64 = 0u64
+        let ei: u64 = 0
+        while ei < endings.len() {
+            let ending = endings[ei]
+            // The incremental case: `hist_batches = [1, AllHistory]`.
+            let holder = wt_fake_worker(
+                "fake_wf_id",
+                wt_cancel_req_hist(ending),
+                [.ToTaskNum { n: 1u64 }, .AllHistory],
+            )
+            defer MocksHolder.release(move holder)
+            provide {
+                Shutdown.Source(new_shutdown_state(), new_shutdown_wake()),
+                SlotDealer.Fixed(holder.counters.share()),
+                PollerCountObserver.None,
+                WorkflowTaskPollSource.MockPoll(holder.poll.share()),
+                WorkflowTaskPollBuffer.Permitted,
+                Workflows.Stub(holder.workflows.share(), WorkerClient.duplicate(holder.client), NamespaceCapabilities {}),
+                temporalio.client.GrpcCaller.Scripted(holder.script.share()),
+            } {
+                // The history ends in a terminal event, so our engine keeps the task
+                // outstanding where the reference clears it — see `wt_drive_opts`.
+                let run = wt_drive_opts(holder, [
+                    wt_step(["InitializeWorkflow"], [WtCmd.StartTimer { seq: 1u32 }]),
+                    wt_step(["FireTimer", "CancelWorkflow"], [wt_cancel_ending_cmd(ending)]),
+                ], .SkipOutstanding)?
+                assert run.jobs.len() == 2u64
+                let done = MocksHolder.finish(holder)
+                assert done.message == ""
+                assert done.ok
+            }
+            ran += 1u64
+            ei += 1
+        }
+        assert ran == 2u64
+    }
+}
+
+test "wt_timer_then_cancel_req_replay" {
+    // Their `timer_then_cancel_req`'s replay case (`hist_batches = [AllHistory]`): ONE poll
+    // carries the whole history; the `FireTimer` + `CancelWorkflow` activation comes out of the
+    // pending queue and the workflow ends.
+    //
+    // **Only the `Complete` ending is ported** — the `Fail` ending's history
+    // (`timer_wf_cancel_req_failed`) ends in a `WorkflowExecutionFailed` event, which the replay
+    // path reports as a failure of the *task*, not a job; and the `Cancel` ending needs the
+    // `CancelWorkflow` machine (see `wt_timer_then_cancel_req`).
+    provide { std.tasks.PoolTasks, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let holder = wt_fake_worker(
+            "fake_wf_id",
+            wt_canned_timer_wf_cancel_req_completed("1"),
+            [.AllHistory],
+        )
+        defer MocksHolder.release(move holder)
+        provide {
+            Shutdown.Source(new_shutdown_state(), new_shutdown_wake()),
+            SlotDealer.Fixed(holder.counters.share()),
+            PollerCountObserver.None,
+            WorkflowTaskPollSource.MockPoll(holder.poll.share()),
+            WorkflowTaskPollBuffer.Permitted,
+            Workflows.Stub(holder.workflows.share(), WorkerClient.duplicate(holder.client), NamespaceCapabilities {}),
+            temporalio.client.GrpcCaller.Scripted(holder.script.share()),
+        } {
+            // The history ends in a terminal event, so our engine keeps the task outstanding
+            // where the reference clears it — see `wt_drive_opts`.
+            let run = wt_drive_opts(holder, [
+                wt_step(["InitializeWorkflow"], [WtCmd.StartTimer { seq: 1u32 }]),
+                wt_step(["FireTimer", "CancelWorkflow"], [WtCmd.CompleteWorkflow]),
+            ], .SkipOutstanding)?
+            assert run.jobs.len() == 2u64
+            assert MocksHolder.polls(holder) == 1u64
+            let done = MocksHolder.finish(holder)
+            assert done.message == ""
+            assert done.ok
+        }
+    }
+}
