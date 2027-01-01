@@ -1120,12 +1120,15 @@ pass's recomputation.
 
 ### The totals
 
-```
-contemporaneous: 52 tables, 506 rows, 406 matched, 83 different, 15 deferred, 2 unclassified
-inclusive: 53 tables, 546 rows, 444 matched, 85 different, 15 deferred, 2 unclassified
-```
+**The canonical total lines live in ONE place only** — the machine-checked block
+in §"Deliverable 3 — how to recompute" above. They are not repeated here on
+purpose: `tools/count-parity.py --check` looks for the canonical form
+*anywhere* in this document, so a second copy would leave a stale one behind
+and the self-test — which breaks ONE number at a time in a scratch copy and
+mutates a SINGLE occurrence — would no longer see its own mutation. One copy,
+one number, one edit.
 
-The **only** movement against PR #92's figures (52/506/405/83/15/3) is
+The movement against PR #92's figures (52/506/405/83/15/3) is
 **405 → 406 matched** and **3 → 2 unclassified**: the `ModifyWorkflowPropertiesMachine`
 table's last row (`sends_modify_wf_props`) was the **malformed 2-cell row** — 2
 cells against the table's 3-cell header, with the status cell reading
