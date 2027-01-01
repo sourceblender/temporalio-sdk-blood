@@ -1,0 +1,900 @@
+namespace temporalio.core
+
+// Test-support mock poll harness: the subset of their `test_help/integ_helpers.rs` +
+// `worker/client/mocks.rs` that turns a canned history into poll responses and drives a `Worker`
+// through `GrpcCaller.Scripted` + `WorkflowTaskPollSource`.
+//
+// Ported from temporalio/sdk-rust @ 5aee6c9:
+//   * `crates/sdk-core/src/test_help/integ_helpers.rs` — `hist_to_poll_resp`, `MockPollCfg`,
+//     `build_mock_pollers`, `mock_worker`, `OutstandingWFTMap`, `CompletionAssertsBuilder`,
+//     `FakeWfResponses`, `ResponseType`, `build_fake_worker`.
+//   * `crates/sdk-core/src/worker/client/mocks.rs` — `mock_worker_client`'s default capabilities
+//     and the completion / fail / legacy-query expectations. Those are mockall closures; here they
+//     are rows on a `Script` the poll source drains. See docs/CLONE-MAP.md (M6 L0-a).
+//
+// This file is test support, positioned like `history_builder.blood`: it ships in the package so
+// core tests can `provide` it, and it is not a production worker path.
+
+/// Default namespace for testing (their `NAMESPACE`).
+pub const NAMESPACE: str = "default"
+
+/// How a fake poll response should be sliced out of a history (their `ResponseType`).
+///
+/// `UntilResolved` / `UntilResolvedRaw` are not ported: they wait on a future, and Blood cannot
+/// store one. Callers that need a delay poll again after the completion that would have resolved it.
+pub enum ResponseType {
+    /// History up to workflow task `n` (their `ToTaskNum`, 1-based).
+    ToTaskNum { n: u64 },
+    /// Just the one incremental task (their `OneTask`).
+    OneTask { n: u64 },
+    /// The whole history (their `AllHistory`).
+    AllHistory,
+    /// An already-built poll response (their `Raw`).
+    Raw { resp: temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse },
+}
+
+/// One workflow's canned history and the poll batches to hand out (their `FakeWfResponses`).
+pub struct FakeWfResponses {
+    pub wf_id: str,
+    pub hist: TestHistoryBuilder,
+    pub response_batches: std.Vec<ResponseType> = [],
+}
+
+/// A poll response plus the (dropped) delay slot (their `QueueResponse`).
+///
+/// Their `delay_until: Option<BoxFuture>` is not stored — see `ResponseType`.
+pub struct QueueResponse {
+    pub resp: temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse,
+}
+
+/// One expected completion, in order (their `CompletionAssertsBuilder::then` closure, as data).
+pub struct CompletionExpect {
+    /// When `check_commands`, the completion's command types must equal this list, in order.
+    pub command_types: std.Vec<temporal.api.enums.v1.CommandType> = [],
+    pub check_commands: bool = false,
+    /// When `check_resource_id`, the completion's `resource_id` must equal this.
+    pub resource_id: str = "",
+    pub check_resource_id: bool = false,
+}
+
+/// Builds the completion expectations `build_mock_pollers` checks (their `CompletionAssertsBuilder`).
+///
+/// Their builder installs a `FnMut` on drop. Blood cannot store that closure, so this is a list of
+/// `CompletionExpect` rows installed with `MockPollCfg.completion_asserts`.
+pub struct CompletionAssertsBuilder {
+    pub expects: std.Vec<CompletionExpect> = [],
+}
+
+/// Expect the next completion to carry these command types, in order.
+pub fn CompletionAssertsBuilder.then_commands(
+    move b: CompletionAssertsBuilder,
+    move types: std.Vec<temporal.api.enums.v1.CommandType>,
+) -> CompletionAssertsBuilder {
+    b.expects.push(CompletionExpect { command_types: types, check_commands: true })
+    b
+}
+
+/// Expect the next completion's `resource_id` (their `wft.resource_id` assert).
+pub fn CompletionAssertsBuilder.then_resource_id(
+    move b: CompletionAssertsBuilder,
+    move resource_id: str,
+) -> CompletionAssertsBuilder {
+    b.expects.push(CompletionExpect { resource_id: resource_id, check_resource_id: true })
+    b
+}
+
+/// Outstanding workflow-task tokens (their `OutstandingWFTMap`).
+///
+/// Their map is a `BiMap<run_id, TaskToken>` plus a `Notify`. Blood has no bimap and the poll
+/// source is pull-based, so this is a list of pairs. `release_token` / `release_run` drop the row;
+/// the next `mock_poll_take` is what observes it (their feeder task woke on the `Notify`).
+pub struct OutstandingWFTMap {
+    pub entries: std.Vec<OutstandingEntry> = [],
+    /// Set once every canned response has been handed to a poll (their `all_work_delivered`).
+    pub all_work_delivered: bool = false,
+}
+
+/// One outstanding run (their bimap row).
+pub struct OutstandingEntry {
+    pub run_id: str,
+    pub token: str,
+}
+
+/// True when `run_id` still holds a workflow task (their `has_run`).
+pub fn OutstandingWFTMap.has_run(m: OutstandingWFTMap, run_id: str) -> bool {
+    let found: bool = false
+    let i: u64 = 0
+    while i < m.entries.len() {
+        if m.entries[i].run_id == run_id { found = true }
+        i += 1
+    }
+    found
+}
+
+/// Record `run_id` → `token`, replacing any previous row for that run (their `put_token`).
+pub fn OutstandingWFTMap.put_token(mut m: OutstandingWFTMap, move run_id: str, move token: str) -> () {
+    OutstandingWFTMap.release_run(mut m, run_id)
+    m.entries.push(OutstandingEntry { run_id: run_id.clone(), token: token })
+}
+
+/// Drop the row whose token is `token` (their `release_token`).
+pub fn OutstandingWFTMap.release_token(mut m: OutstandingWFTMap, token: str) -> () {
+    let kept: std.Vec<OutstandingEntry> = []
+    let i: u64 = 0
+    while i < m.entries.len() {
+        if m.entries[i].token != token {
+            kept.push(OutstandingEntry { run_id: m.entries[i].run_id.clone(), token: m.entries[i].token.clone() })
+        }
+        i += 1
+    }
+    m.entries = kept
+}
+
+/// Drop the row for `run_id` (their `release_run`).
+pub fn OutstandingWFTMap.release_run(mut m: OutstandingWFTMap, run_id: str) -> () {
+    let kept: std.Vec<OutstandingEntry> = []
+    let i: u64 = 0
+    while i < m.entries.len() {
+        if m.entries[i].run_id != run_id {
+            kept.push(OutstandingEntry { run_id: m.entries[i].run_id.clone(), token: m.entries[i].token.clone() })
+        }
+        i += 1
+    }
+    m.entries = kept
+}
+
+/// Have all canned responses been handed out (their `all_work_delivered`)?
+pub fn OutstandingWFTMap.all_work_delivered(m: OutstandingWFTMap) -> bool {
+    m.all_work_delivered
+}
+
+/// One workflow's not-yet-delivered poll responses.
+pub struct MockWfQueue {
+    pub wf_id: str,
+    pub tasks: std.Vec<temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse> = [],
+    pub next: u64 = 0,
+}
+
+/// The mock poller's state: response queues, the outstanding map, and the tallies their mockall
+/// expectations checked on drop.
+pub struct MockPollState {
+    pub queues: std.Vec<MockWfQueue> = [],
+    pub outstanding: OutstandingWFTMap = OutstandingWFTMap {},
+    pub expects: std.Vec<CompletionExpect> = [],
+    pub expect_at: u64 = 0,
+    /// How many scripted requests have already been applied.
+    pub synced: u64 = 0,
+    pub polls: u64 = 0,
+    /// Polls that found remaining work but every run still outstanding (their stream would wait).
+    pub blocked_polls: u64 = 0,
+    pub completion_count: u64 = 0,
+    pub fail_count: u64 = 0,
+    pub legacy_query_count: u64 = 0,
+    pub num_expected_fails: u64 = 0,
+    pub num_expected_legacy_query_resps: u64 = 0,
+    pub num_expected_completions: std.Option<u64> = .None,
+    pub enforce_correct_number_of_polls: bool = true,
+    pub using_rust_sdk: bool = false,
+    /// Their `expect_fail_wft_matcher` is a closure. Recorded fails are what a test asserts on.
+    pub fails: std.Vec<RecordedFail> = [],
+    pub assert_error: str = "",
+    /// The script `GrpcCaller.Scripted` is also providing. Held here so the poll source can drain
+    /// completions without a second layer parameter.
+    pub script: std.sync.Shared<std.sync.Mutex<temporalio.client.Script>>,
+}
+
+/// One `RespondWorkflowTaskFailed` the script saw (their fail-matcher arguments, as data).
+pub struct RecordedFail {
+    pub token: str = "",
+    pub resource_id: str = "",
+    pub cause: temporal.api.enums.v1.WorkflowTaskFailedCause = .Unspecified,
+}
+
+/// Why `MocksHolder.finish` rejected the run (their mockall unsatisfied-expectation panic).
+pub struct MockPollFinish {
+    pub ok: bool = false,
+    pub message: str = "",
+}
+
+/// Config for `build_mock_pollers` (their `MockPollCfg`).
+///
+/// Their `mock_client: MockWorkerClient` is not a field: the call layer is `GrpcCaller.Scripted`,
+/// built here. A test that needs an extra RPC adds a step to `MocksHolder.script` before providing.
+pub struct MockPollCfg {
+    pub hists: std.Vec<FakeWfResponses> = [],
+    pub enforce_correct_number_of_polls: bool = true,
+    pub num_expected_fails: u64 = 0,
+    pub num_expected_legacy_query_resps: u64 = 0,
+    pub expects: std.Vec<CompletionExpect> = [],
+    pub num_expected_completions: std.Option<u64> = .None,
+    pub using_rust_sdk: bool = false,
+    /// Recorded, not applied: a poll past the end still returns `.None` (their stream chains
+    /// `pending()` and blocks). See docs/CLONE-MAP.md.
+    pub make_poll_stream_interminable: bool = false,
+    pub activity_responses: std.Option<std.Vec<temporal.api.workflowservice.v1.PollActivityTaskQueueResponse>> = .None,
+}
+
+/// A fresh config (their `MockPollCfg::new`).
+pub fn MockPollCfg.new(
+    move hists: std.Vec<FakeWfResponses>,
+    enforce_correct_number_of_polls: bool,
+    num_expected_fails: u64,
+) -> MockPollCfg {
+    MockPollCfg {
+        hists: hists,
+        enforce_correct_number_of_polls: enforce_correct_number_of_polls,
+        num_expected_fails: num_expected_fails,
+    }
+}
+
+/// One history, one task per workflow task in it (their `from_hist_builder`).
+pub fn MockPollCfg.from_hist_builder(move t: TestHistoryBuilder) -> MockPollCfg {
+    let info = TestHistoryBuilder.full_history_info(t)
+    let batches: std.Vec<ResponseType> = []
+    let n: u64 = 1
+    while n <= info.wf_task_count {
+        batches.push(.ToTaskNum { n: n })
+        n += 1
+    }
+    MockPollCfg.from_resp_batches("fake_wf_id", t, move batches)
+}
+
+/// `fake_wf_id` plus the given batches (their `from_resps`).
+pub fn MockPollCfg.from_resps(
+    move t: TestHistoryBuilder,
+    move resps: std.Vec<ResponseType>,
+) -> MockPollCfg {
+    MockPollCfg.from_resp_batches("fake_wf_id", move t, move resps)
+}
+
+/// One workflow's batches (their `from_resp_batches`, without the mockall client).
+pub fn MockPollCfg.from_resp_batches(
+    move wf_id: str,
+    move t: TestHistoryBuilder,
+    move resps: std.Vec<ResponseType>,
+) -> MockPollCfg {
+    MockPollCfg {
+        hists: [FakeWfResponses { wf_id: wf_id, hist: t, response_batches: resps }],
+        enforce_correct_number_of_polls: true,
+    }
+}
+
+/// Install completion expectations (their `completion_asserts_from_expectations`).
+pub fn MockPollCfg.completion_asserts(mut cfg: MockPollCfg, move b: CompletionAssertsBuilder) -> () {
+    cfg.expects = b.expects
+}
+
+/// The worker, the scripted call layer, and the mock poll state a test `provide`s.
+///
+/// Their `MocksHolder` owns an `Arc<dyn WorkerClient>` and a poll stream the `Worker` is built
+/// around. Blood's pollers and the call layer are `provide`d, so the test provides
+/// `WorkflowTaskPollSource.MockPoll` and `GrpcCaller.Scripted` from this holder, and uses
+/// `worker` / `client` as the values those layers close over.
+pub struct MocksHolder {
+    pub worker: Worker,
+    pub client: WorkerClient,
+    pub config: WorkerConfig,
+    pub poll: std.sync.Shared<std.sync.Mutex<MockPollState>>,
+    pub script: std.sync.Shared<std.sync.Mutex<temporalio.client.Script>>,
+    pub workflows: std.sync.Shared<std.sync.Mutex<WorkflowsState>>,
+    pub act_poller: std.Option<std.sync.Shared<std.sync.Mutex<ManualPoller>>> = .None,
+    pub counters: std.sync.Shared<std.sync.Mutex<DealerCounters>>,
+}
+
+/// Release every shared the holder owns. Call this from `defer` in the test.
+pub fn MocksHolder.release(move h: MocksHolder) -> () {
+    free_mock_poll(move h.poll)
+    std.sync.Shared.release_mutex(move h.script)
+    std.sync.Shared.release_mutex(move h.workflows)
+    std.sync.Shared.release_mutex(move h.counters)
+    match move h.act_poller {
+        .Some(p) => std.sync.Shared.release_mutex(move p),
+        .None => (),
+    }
+}
+
+/// Apply scripted completions/fails since the last sync, releasing outstanding tokens.
+pub fn MocksHolder.sync(h: MocksHolder) -> () {
+    let requests = std.sync.Shared.with_mutex(h.script, { s => { temporalio.client.Script.requests(s) } })
+    let _ = std.sync.Shared.with_mutex(h.poll, { mut st => { MockPollState.apply_requests(mut st, move requests) } })
+}
+
+/// Their mockall drop-checks: fail tally, legacy-query tally, completion expects, and (when
+/// `enforce_correct_number_of_polls`) that every canned response was taken.
+pub fn MocksHolder.finish(h: MocksHolder) -> MockPollFinish {
+    MocksHolder.sync(h)
+    std.sync.Shared.with_mutex(h.poll, { st => { MockPollState.finish(st) } })
+}
+
+/// Is `run_id` still outstanding in the mock (not the engine's map)?
+pub fn MocksHolder.has_outstanding(h: MocksHolder, run_id: str) -> bool {
+    std.sync.Shared.with_mutex(h.poll, { st => { OutstandingWFTMap.has_run(st.outstanding, run_id) } })
+}
+
+/// Their `all_work_delivered` on the holder's map.
+pub fn MocksHolder.all_work_delivered(h: MocksHolder) -> bool {
+    std.sync.Shared.with_mutex(h.poll, { st => { OutstandingWFTMap.all_work_delivered(st.outstanding) } })
+}
+
+/// How many times the mock poll source was polled.
+pub fn MocksHolder.polls(h: MocksHolder) -> u64 {
+    std.sync.Shared.with_mutex(h.poll, { st => { st.polls } })
+}
+
+/// The serial-poll worker config their `test_worker_cfg` builds.
+///
+/// Nexus stays off: `WorkerConfig.validate` rejects it in this slice. The task queue is the fixed
+/// `test-tq` rather than a uuid — mock polls never reach the server.
+pub fn test_worker_cfg() -> WorkerConfig {
+    WorkerConfig {
+        r#namespace: NAMESPACE,
+        task_queue: "test-tq",
+        versioning_strategy: .None { build_id: "test_bin_id" },
+        workflow_task_poller_behavior: .Some(.SimpleMaximum { maximum: 1u64 }),
+        task_types: WorkerTaskTypes { enable_workflows: true, enable_remote_activities: true },
+    }
+}
+
+/// A connection whose identity the completion RPCs will carry. Not a live channel.
+pub fn mock_connection() -> temporalio.client.Connection {
+    temporalio.client.Connection {
+        target: "http://127.0.0.1:7233",
+        identity: "blood-test-identity",
+        api_key: .None,
+        connect_timeout: .None,
+        retry_options: temporalio.client.RetryOptions.default(),
+        headers: [],
+        binary_headers: [],
+        client_name: "temporal-blood",
+        client_version: "0.1.0",
+        grpc_compression: .None,
+        max_incoming_grpc_bytes: 4_194_304u64,
+        max_outgoing_grpc_bytes: 4_194_304u64,
+        queue_max_messages: 64u64,
+        queue_max_bytes: 8_388_608u64,
+        allow_private_ips: true,
+        capabilities: .Some(temporal.api.workflowservice.v1.GetSystemInfoResponse_Capabilities {
+            sdk_metadata: true,
+        }),
+    }
+}
+
+/// The scripted replies a mock worker's completions, fails, legacy queries and namespace describe
+/// need. The last step of each RPC repeats, matching their open-ended `times(0..)` fallback.
+pub fn mock_completion_script() -> temporalio.client.Script {
+    let completed = temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedResponse.encode(
+        temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedResponse {},
+    )
+    let failed = temporal.api.workflowservice.v1.RespondWorkflowTaskFailedResponse.encode(
+        temporal.api.workflowservice.v1.RespondWorkflowTaskFailedResponse {},
+    )
+    let query = temporal.api.workflowservice.v1.RespondQueryTaskCompletedResponse.encode(
+        temporal.api.workflowservice.v1.RespondQueryTaskCompletedResponse {},
+    )
+    let described = temporal.api.workflowservice.v1.DescribeNamespaceResponse.encode(
+        temporal.api.workflowservice.v1.DescribeNamespaceResponse {},
+    )
+    temporalio.client.Script.empty()
+        .with("RespondWorkflowTaskCompleted", [.Reply { proto: completed }])
+        .with("RespondWorkflowTaskFailed", [.Reply { proto: failed }])
+        .with("RespondQueryTaskCompleted", [.Reply { proto: query }])
+        .with("DescribeNamespace", [.Reply { proto: described }])
+}
+
+/// Build the mocks for one history (their `build_fake_worker`).
+pub fn build_fake_worker(
+    move wf_id: str,
+    move t: TestHistoryBuilder,
+    move batches: std.Vec<ResponseType>,
+) -> MocksHolder needs { std.sys.Random } {
+    let cfg = MockPollCfg.from_resp_batches(move wf_id, move t, move batches)
+    build_mock_pollers(move cfg)
+}
+
+/// Several histories, one outstanding task per run (their `build_multihist_mock_sg`).
+pub fn build_multihist_mock_sg(
+    move hists: std.Vec<FakeWfResponses>,
+    enforce_correct_number_of_polls: bool,
+    num_expected_fails: u64,
+) -> MocksHolder needs { std.sys.Random } {
+    build_mock_pollers(MockPollCfg.new(move hists, enforce_correct_number_of_polls, num_expected_fails))
+}
+
+/// One history, with the poll-count check overridden (their `single_hist_mock_sg`).
+///
+/// Their fourth argument is a `MockWorkerClient`. That client is `GrpcCaller.Scripted`; pass extra
+/// steps on `MocksHolder.script` instead.
+pub fn single_hist_mock_sg(
+    move wf_id: str,
+    move t: TestHistoryBuilder,
+    move response_batches: std.Vec<ResponseType>,
+    enforce_num_polls: bool,
+) -> MocksHolder needs { std.sys.Random } {
+    let cfg = MockPollCfg.from_resp_batches(move wf_id, move t, move response_batches)
+    cfg.enforce_correct_number_of_polls = enforce_num_polls
+    build_mock_pollers(move cfg)
+}
+
+/// Their `mock_worker`: the holder already carries the `Worker`. Pollers are not fields of it —
+/// the test provides them. This is the name their tests call, kept as the identity.
+pub fn mock_worker(move h: MocksHolder) -> MocksHolder {
+    h
+}
+
+/// Turn histories into a mock poller + a scripted call layer + a worker (their `build_mock_pollers`).
+pub fn build_mock_pollers(move cfg: MockPollCfg) -> MocksHolder needs { std.sys.Random } {
+    let queues: std.Vec<MockWfQueue> = []
+    let token_seq: u64 = 0
+    let hi: u64 = 0
+    while hi < cfg.hists.len() {
+        let full = TestHistoryBuilder.full_history_info(cfg.hists[hi].hist)
+        let task_count: u64 = full.wf_task_count
+        let attempts: std.Vec<AttemptRow> = []
+        let tasks: std.Vec<temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse> = []
+        let bi: u64 = 0
+        while bi < cfg.hists[hi].response_batches.len() {
+            let batch = copy_response(cfg.hists[hi].response_batches[bi])
+            let limit = response_task_limit(batch)
+            if limit is .Some(n) {
+                assert n <= task_count
+            }
+            let key = response_key(batch)
+            let attempt = bump_attempt(mut attempts, key)
+            let built = hist_to_poll_resp(cfg.hists[hi].hist, cfg.hists[hi].wf_id.clone(), move batch)
+            let resp = built.resp
+            resp.task_token = std.bytes.of_str("wft-token-${token_seq}")
+            token_seq += 1
+            resp.attempt = attempt.to_i32()
+            if resp.workflow_execution is .None {
+                resp.workflow_execution = .Some(temporal.api.common.v1.WorkflowExecution {
+                    workflow_id: cfg.hists[hi].wf_id.clone(),
+                    run_id: TEST_ORIGINAL_RUN_ID,
+                })
+            }
+            tasks.push(move resp)
+            bi += 1
+        }
+        queues.push(MockWfQueue { wf_id: cfg.hists[hi].wf_id.clone(), tasks: move tasks })
+        hi += 1
+    }
+    let script = std.sync.Shared.new_mutex(mock_completion_script())
+    let state = MockPollState {
+        queues: queues,
+        expects: cfg.expects,
+        num_expected_fails: cfg.num_expected_fails,
+        num_expected_legacy_query_resps: cfg.num_expected_legacy_query_resps,
+        num_expected_completions: cfg.num_expected_completions,
+        enforce_correct_number_of_polls: cfg.enforce_correct_number_of_polls,
+        using_rust_sdk: cfg.using_rust_sdk,
+        script: script.share(),
+    }
+    let act_poller: std.Option<std.sync.Shared<std.sync.Mutex<ManualPoller>>> = match move cfg.activity_responses {
+        .None => .None,
+        .Some(resps) => .Some(std.sync.Shared.new_mutex(activity_poller(move resps))),
+    }
+    let config = test_worker_cfg()
+    let worker = Worker.new(config.clone(), mock_connection())
+    let client = WorkerClient.new(mock_connection(), config.r#namespace.clone(), "test-worker-key")
+    MocksHolder {
+        worker: worker,
+        client: client,
+        config: config,
+        poll: std.sync.Shared.new_mutex(state),
+        script: script,
+        workflows: new_workflows_state(NAMESPACE.clone(), 100u64),
+        act_poller: act_poller,
+        counters: std.sync.Shared.new_mutex(dealer_counters(4u64, 4u64)),
+    }
+}
+
+/// A history slice as a poll response, with `workflow_execution` filled in (their
+/// `hist_to_poll_resp`). The task token is the builder's fixed token; `build_mock_pollers` stamps
+/// a unique one so the outstanding map can tell tasks apart.
+pub fn hist_to_poll_resp(
+    t: TestHistoryBuilder,
+    move wf_id: str,
+    move response_type: ResponseType,
+) -> QueueResponse {
+    let run_id = TestHistoryBuilder.get_orig_run_id(t)
+    match move response_type {
+        .Raw { resp } => QueueResponse { resp: resp },
+        .ToTaskNum { n } => QueueResponse { resp: fill_poll(TestHistoryBuilder.history_info(t, n), move wf_id, run_id) },
+        .OneTask { n } => QueueResponse { resp: fill_poll(TestHistoryBuilder.one_wft(t, n), move wf_id, run_id) },
+        .AllHistory => QueueResponse { resp: fill_poll(TestHistoryBuilder.full_history_info(t), move wf_id, run_id) },
+    }
+}
+
+/// Drain newly seen script requests into the outstanding map and the tallies.
+pub fn MockPollState.apply_requests(
+    mut s: MockPollState,
+    move requests: std.Vec<temporalio.client.GrpcRequest>,
+) -> () {
+    while s.synced < requests.len() {
+        let rpc = requests[s.synced].rpc.clone()
+        let proto = requests[s.synced].proto.view_of()
+        if rpc == "RespondWorkflowTaskCompleted" {
+            note_completed(mut s, proto)
+        } else if rpc == "RespondWorkflowTaskFailed" {
+            note_failed(mut s, proto)
+        } else if rpc == "RespondQueryTaskCompleted" {
+            note_legacy_query(mut s, proto)
+        }
+        s.synced = s.synced + 1u64
+    }
+}
+
+/// Hand out the next response whose run has no outstanding task (their feeder loop's pop).
+pub fn MockPollState.take_next(
+    mut s: MockPollState,
+) -> std.Option<temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse> {
+    s.polls = s.polls + 1u64
+    let q: u64 = 0
+    let found: bool = false
+    let chosen = temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse {}
+    while q < s.queues.len() && !found {
+        if s.queues[q].next < s.queues[q].tasks.len() {
+            let run_id = queue_head_run_id(s.queues[q])
+            if !OutstandingWFTMap.has_run(s.outstanding, run_id) {
+                let at = s.queues[q].next
+                let resp = dup_poll(s.queues[q].tasks[at])
+                s.queues[q].next = at + 1u64
+                let token = token_text_of(resp.task_token)
+                let map = s.outstanding
+                OutstandingWFTMap.put_token(mut map, run_id, token)
+                s.outstanding = map
+                chosen = resp
+                found = true
+            }
+        }
+        q += 1
+    }
+    mark_delivered(mut s)
+    if !found && !OutstandingWFTMap.all_work_delivered(s.outstanding) {
+        s.blocked_polls = s.blocked_polls + 1u64
+    }
+    if found { .Some(chosen) } else { .None }
+}
+
+/// Check the tallies (their mockall `times` checks).
+pub fn MockPollState.finish(s: MockPollState) -> MockPollFinish {
+    if s.assert_error != "" {
+        return MockPollFinish { ok: false, message: s.assert_error.clone() }
+    }
+    if s.fail_count != s.num_expected_fails {
+        return MockPollFinish { ok: false, message: "fail tally ${s.fail_count} != ${s.num_expected_fails}" }
+    }
+    if s.legacy_query_count != s.num_expected_legacy_query_resps {
+        return MockPollFinish { ok: false, message: "legacy query tally ${s.legacy_query_count} != ${s.num_expected_legacy_query_resps}" }
+    }
+    if s.num_expected_completions is .Some(n) {
+        if s.completion_count != n {
+            return MockPollFinish { ok: false, message: "completion tally ${s.completion_count} != ${n}" }
+        }
+    }
+    if s.expects.len() > 0u64 && s.expect_at < s.expects.len() {
+        return MockPollFinish { ok: false, message: "unused completion asserts" }
+    }
+    if s.enforce_correct_number_of_polls && !s.using_rust_sdk {
+        if !OutstandingWFTMap.all_work_delivered(s.outstanding) {
+            return MockPollFinish { ok: false, message: "Not all workflow tasks were taken from mock" }
+        }
+    }
+    MockPollFinish { ok: true, message: "" }
+}
+
+/// Poll once, syncing completions from the script first (their stream's "no outstanding run" check,
+/// pulled instead of pushed).
+pub fn mock_poll_take(
+    state: std.sync.Shared<std.sync.Mutex<MockPollState>>,
+) -> std.Option<temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse> {
+    let script = std.sync.Shared.with_mutex(state, { st => { st.script.share() } })
+    let requests = std.sync.Shared.with_mutex(script, { s => { temporalio.client.Script.requests(s) } })
+    std.sync.Shared.release_mutex(move script)
+    std.sync.Shared.with_mutex(state, { mut st => {
+        MockPollState.apply_requests(mut st, move requests)
+        MockPollState.take_next(mut st)
+    } })
+}
+
+/// The mock workflow-task poll source (their `EnsuresWorkDoneWFTStream` + mock poller).
+pub layer WorkflowTaskPollSource.MockPoll(move state: std.sync.Shared<std.sync.Mutex<MockPollState>>): WorkflowTaskPollSource {
+    defer free_mock_poll(move state)
+
+    fn poll() -> std.Option<std.Result<temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse, PollFailure>> {
+        let got = mock_poll_take(state)
+        match got {
+            .Some(resp) => .Some(.Ok(resp)),
+            .None => .None,
+        }
+    }
+
+    fn notify_shutdown() -> () {
+        let _ = state
+    }
+}
+
+/// Lang's `StartTimer` reply (their `start_timer_cmd(seq, Duration::from_secs(1))`).
+pub fn start_timer_completion(move run_id: str, seq: u32) -> coresdk.workflow_completion.WorkflowActivationCompletion {
+    coresdk.workflow_completion.WorkflowActivationCompletion {
+        run_id: run_id,
+        status: .Some(.Successful(coresdk.workflow_completion.Success {
+            commands: [
+                coresdk.workflow_commands.WorkflowCommand {
+                    variant: .Some(.StartTimer(coresdk.workflow_commands.StartTimer {
+                        seq: seq,
+                        start_to_fire_timeout: .Some(google.protobuf.Duration { seconds: 1, nanos: 0 }),
+                    })),
+                },
+            ],
+            used_internal_flags: [],
+            versioning_behavior: .Unspecified,
+        })),
+    }
+}
+
+/// Lang's `CompleteWorkflowExecution` reply.
+pub fn complete_workflow_completion(move run_id: str) -> coresdk.workflow_completion.WorkflowActivationCompletion {
+    coresdk.workflow_completion.WorkflowActivationCompletion {
+        run_id: run_id,
+        status: .Some(.Successful(coresdk.workflow_completion.Success {
+            commands: [
+                coresdk.workflow_commands.WorkflowCommand {
+                    variant: .Some(.CompleteWorkflowExecution(coresdk.workflow_commands.CompleteWorkflowExecution {})),
+                },
+            ],
+            used_internal_flags: [],
+            versioning_behavior: .Unspecified,
+        })),
+    }
+}
+
+/// Lang's `ScheduleActivity` reply (their `default_act_sched` + an activity id).
+pub fn schedule_activity_completion(
+    move run_id: str,
+    seq: u32,
+    move activity_id: str,
+) -> coresdk.workflow_completion.WorkflowActivationCompletion {
+    coresdk.workflow_completion.WorkflowActivationCompletion {
+        run_id: run_id,
+        status: .Some(.Successful(coresdk.workflow_completion.Success {
+            commands: [
+                coresdk.workflow_commands.WorkflowCommand {
+                    variant: .Some(.ScheduleActivity(coresdk.workflow_commands.ScheduleActivity {
+                        seq: seq,
+                        activity_id: activity_id,
+                        activity_type: DEFAULT_ACTIVITY_TYPE,
+                        start_to_close_timeout: .Some(google.protobuf.Duration { seconds: 10, nanos: 0 }),
+                    })),
+                },
+            ],
+            used_internal_flags: [],
+            versioning_behavior: .Unspecified,
+        })),
+    }
+}
+
+/// Lang's failed reply (their `gen_assert_and_fail`).
+pub fn failed_activation_completion(
+    move run_id: str,
+    move message: str,
+) -> coresdk.workflow_completion.WorkflowActivationCompletion {
+    coresdk.workflow_completion.WorkflowActivationCompletion {
+        run_id: run_id,
+        status: .Some(.Failed(coresdk.workflow_completion.Failure {
+            failure: .Some(temporal.api.failure.v1.Failure { message: message }),
+            force_cause: .Unspecified,
+        })),
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Private helpers
+// ---------------------------------------------------------------------------------------------
+
+fn free_mock_poll(move state: std.sync.Shared<std.sync.Mutex<MockPollState>>) -> () {
+    std.sync.Shared.release_mutex_with(move state) { move s => {
+        std.sync.Shared.release_mutex(move s.script)
+    } }
+}
+
+priv struct AttemptRow {
+    key: str,
+    n: u64,
+}
+
+fn copy_response(rt: ResponseType) -> ResponseType {
+    match rt {
+        .ToTaskNum { n } => .ToTaskNum { n: n },
+        .OneTask { n } => .OneTask { n: n },
+        .AllHistory => .AllHistory,
+        .Raw { resp } => .Raw { resp: dup_poll(resp) },
+    }
+}
+
+fn response_task_limit(rt: ResponseType) -> std.Option<u64> {
+    match rt {
+        .ToTaskNum { n } => .Some(n),
+        .OneTask { .. } => .None,
+        .AllHistory => .None,
+        .Raw { .. } => .None,
+    }
+}
+
+fn response_key(rt: ResponseType) -> str {
+    match rt {
+        .ToTaskNum { n } => "to-${n}",
+        .OneTask { n } => "one-${n}",
+        .AllHistory => "all",
+        .Raw { resp } => "raw-${resp.started_event_id}",
+    }
+}
+
+fn bump_attempt(mut counts: std.Vec<AttemptRow>, move key: str) -> u64 {
+    let i: u64 = 0
+    while i < counts.len() {
+        if counts[i].key == key {
+            let n = counts[i].n
+            counts[i].n = n + 1u64
+            return n
+        }
+        i += 1
+    }
+    counts.push(AttemptRow { key: key, n: 2u64 })
+    1u64
+}
+
+fn fill_poll(
+    h: HistoryInfo,
+    move wf_id: str,
+    move run_id: str,
+) -> temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse {
+    let resp = HistoryInfo.as_poll_wft_response(h)
+    resp.workflow_execution = .Some(temporal.api.common.v1.WorkflowExecution {
+        workflow_id: wf_id,
+        run_id: run_id,
+    })
+    resp
+}
+
+fn token_text_of(token: std.Vec<u8>) -> str {
+    let out: std.Result<str, std.Malformed> = try {
+        std.text.from_utf8_slice(token.view_of())?
+    }
+    match move out {
+        .Ok(s) => s,
+        .Err(_) => "",
+    }
+}
+
+fn queue_head_run_id(q: MockWfQueue) -> str {
+    if q.next >= q.tasks.len() { return "" }
+    let ex = q.tasks[q.next].workflow_execution
+    match ex {
+        .Some(e) => e.run_id.clone(),
+        .None => "",
+    }
+}
+
+fn dup_poll(
+    resp: temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse,
+) -> temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse {
+    let bytes = temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse.encode(resp)
+    let out: std.Result<temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse, proto.Error> = try {
+        temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse.decode(bytes.view_of(), proto.Options.standard())?
+    }
+    match move out {
+        .Ok(v) => v,
+        .Err(_) => temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse {},
+    }
+}
+
+fn mark_delivered(mut s: MockPollState) -> () {
+    let done: bool = true
+    let i: u64 = 0
+    while i < s.queues.len() {
+        if s.queues[i].next < s.queues[i].tasks.len() { done = false }
+        i += 1
+    }
+    if done { s.outstanding.all_work_delivered = true }
+}
+
+fn note_completed(mut s: MockPollState, bytes: [u8]) -> () {
+    let decoded: std.Result<temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedRequest, proto.Error> = try {
+        temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedRequest.decode(bytes, proto.Options.standard())?
+    }
+    match move decoded {
+        .Err(_) => s.assert_error = "completion request did not decode",
+        .Ok(req) => {
+            let token = token_text_of(req.task_token)
+            let map = s.outstanding
+            OutstandingWFTMap.release_token(mut map, token)
+            s.outstanding = map
+            s.completion_count = s.completion_count + 1u64
+            if s.expect_at < s.expects.len() {
+                let expect = s.expects[s.expect_at]
+                s.expect_at = s.expect_at + 1u64
+                check_expect(mut s, expect, req)
+            }
+        },
+    }
+}
+
+fn check_expect(
+    mut s: MockPollState,
+    expect: CompletionExpect,
+    req: temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedRequest,
+) -> () {
+    if s.assert_error != "" { return }
+    if expect.check_resource_id && req.resource_id != expect.resource_id {
+        s.assert_error = "resource_id ${req.resource_id} != ${expect.resource_id}"
+        return
+    }
+    if !expect.check_commands { return }
+    if req.commands.len() != expect.command_types.len() {
+        s.assert_error = "completion command count ${req.commands.len()} != ${expect.command_types.len()}"
+        return
+    }
+    let i: u64 = 0
+    while i < req.commands.len() {
+        let got = temporal.api.enums.v1.CommandType.to_i32(req.commands[i].command_type)
+        let want = temporal.api.enums.v1.CommandType.to_i32(expect.command_types[i])
+        if got != want {
+            s.assert_error = "completion command type mismatch at ${i}"
+            return
+        }
+        i += 1
+    }
+}
+
+fn note_failed(mut s: MockPollState, bytes: [u8]) -> () {
+    let decoded: std.Result<temporal.api.workflowservice.v1.RespondWorkflowTaskFailedRequest, proto.Error> = try {
+        temporal.api.workflowservice.v1.RespondWorkflowTaskFailedRequest.decode(bytes, proto.Options.standard())?
+    }
+    match move decoded {
+        .Err(_) => s.assert_error = "fail request did not decode",
+        .Ok(req) => {
+            let token = token_text_of(req.task_token)
+            let map = s.outstanding
+            OutstandingWFTMap.release_token(mut map, token)
+            s.outstanding = map
+            s.fail_count = s.fail_count + 1u64
+            s.fails.push(RecordedFail { token: token, resource_id: req.resource_id.clone(), cause: req.cause })
+        },
+    }
+}
+
+fn note_legacy_query(mut s: MockPollState, bytes: [u8]) -> () {
+    let decoded: std.Result<temporal.api.workflowservice.v1.RespondQueryTaskCompletedRequest, proto.Error> = try {
+        temporal.api.workflowservice.v1.RespondQueryTaskCompletedRequest.decode(bytes, proto.Options.standard())?
+    }
+    match move decoded {
+        .Err(_) => s.assert_error = "legacy query request did not decode",
+        .Ok(req) => {
+            let token = token_text_of(req.task_token)
+            let map = s.outstanding
+            OutstandingWFTMap.release_token(mut map, token)
+            s.outstanding = map
+            s.legacy_query_count = s.legacy_query_count + 1u64
+        },
+    }
+}
+
+fn activity_poller(
+    move resps: std.Vec<temporal.api.workflowservice.v1.PollActivityTaskQueueResponse>,
+) -> ManualPoller {
+    let steps: std.Vec<ManualStep> = []
+    let i: u64 = 0
+    while i < resps.len() {
+        let bytes = temporal.api.workflowservice.v1.PollActivityTaskQueueResponse.encode(resps[i])
+        let decoded: std.Result<temporal.api.workflowservice.v1.PollActivityTaskQueueResponse, proto.Error> = try {
+            temporal.api.workflowservice.v1.PollActivityTaskQueueResponse.decode(bytes.view_of(), proto.Options.standard())?
+        }
+        match move decoded {
+            .Ok(resp) => steps.push(.Ok { resp: .Activity(resp) }),
+            .Err(_) => steps.push(.Dead),
+        }
+        i += 1
+    }
+    steps.push(.Dead)
+    ManualPoller { steps: steps }
+}
