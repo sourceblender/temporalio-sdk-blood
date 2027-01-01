@@ -41,9 +41,12 @@ namespace temporalio.core
 // * **Sticky poller ratio** lives in `sticky.blood` (L0-c). This file's poll loop is still one
 //   source; the sdk worker forks a second sticky loop when the cache is on.
 //   (docs/core-evaluation.md §3 item 3), and `WorkflowTaskOptions.wft_poller_shared` is `.None`.
-// * **`PollRateLimiter`** (`max_worker_activities_per_second`) is a poll-buffer pre-permit delay
-//   (`pollers/poll_buffer.rs`), not the tuner. Still deferred. `max_tps`
-//   (`TaskQueueMetadata`) is still sent on the activity poll request.
+// * **`PollRateLimiter`** (`max_worker_activities_per_second`) is the local activity-poll pace.
+//   Their `pre_permit_delay` runs before a slot is taken and is raced with shutdown. The server
+//   rate (`max_tps` / `TaskQueueMetadata`) is still sent on the activity poll request — it is not
+//   this limiter. The wait is `std.sys.Clock.sleep` (their `sleep_until`): `Clock.Test` advances
+//   by the delay at once, `Clock.Live` blocks. Tests also drive the schedule with
+//   `Clock.Test.advance` and `PollRateLimiter.pump`.
 
 /// How often a blocked `PollScaler.wait_until_allowed` re-checks the target.
 pub const SCALER_POLL_MS: u64 = 10u64
@@ -51,6 +54,76 @@ pub const SCALER_POLL_MS: u64 = 10u64
 /// How often the driver waits for lang's first `poll()` before re-checking (their `starter`
 /// broadcast).
 pub const STARTER_POLL_MS: u64 = 10u64
+
+/// Nanoseconds in one second. Their `Duration::from_secs_f64(1/rate)` scale.
+pub const POLL_RATE_SECOND_NS: f64 = 1_000_000_000.0
+
+/// Their `max_worker_activities_per_second` check: positive, nonzero, and a normal f64
+/// (`!x.is_normal() || x.is_sign_negative()`). NaN, infinities, zero, and negatives fail.
+/// Subnormals are rejected by comparing against the smallest positive normal (`2^-1022`).
+pub fn worker_acts_rate_ok(x: f64) -> bool {
+    if x.is_nan() { return false }
+    if x <= 0.0 { return false }
+    // +inf: `inf * 0` is NaN, and NaN is not 0.
+    if x * 0.0 != 0.0 { return false }
+    // Smallest positive normal f64. A subnormal is not `is_normal`.
+    if x < 2.2250738585072014e-308 { return false }
+    true
+}
+
+/// Their `Duration::from_secs_f64(polls_per_second.recip())`, as nanoseconds.
+/// Truncates toward zero. Exact for the rates their tests use (1.0 → 1s, 2.0 → 0.5s).
+pub fn poll_rate_interval_ns(polls_per_second: f64) -> u64 {
+    if !worker_acts_rate_ok(polls_per_second) { return 0u64 }
+    let ns: f64 = POLL_RATE_SECOND_NS / polls_per_second
+    if ns.is_nan() || ns <= 0.0 { return 0u64 }
+    ns.to_u64()
+}
+
+fn sat_add_u64(a: u64, b: u64) -> u64 {
+    if b > std.u64.MAX - a { std.u64.MAX } else { a + b }
+}
+
+/// Their `PollRateLimiter`: one shared pace for every activity poller in the pool.
+///
+/// `interval` is `1/polls_per_second`. `next_allowed_at` starts at `now`, so the first `wait`
+/// is immediate and each later wait is one interval later. Concurrent pollers share the cell
+/// (their `Arc<PollRateLimiter>`); this port's one poller loop still takes the same lock section
+/// before each poll, so a `SimpleMaximum(n)` or autoscaling target does not burst past the rate.
+@derive(Copy)
+pub struct PollRateLimiter {
+    /// Their `interval`, in nanoseconds.
+    pub interval_ns: u64,
+    /// Their `next_allowed_at`, monotonic nanoseconds (`std.sys.Clock.now`).
+    pub next_allowed_at_ns: u64,
+}
+
+/// Their `PollRateLimiter::new`.
+pub fn PollRateLimiter.new(polls_per_second: f64) -> PollRateLimiter needs { std.sys.Clock } {
+    PollRateLimiter {
+        interval_ns: poll_rate_interval_ns(polls_per_second),
+        next_allowed_at_ns: std.sys.Clock.now(),
+    }
+}
+
+/// The lock section of their `wait`: `scheduled = max(next, now)`, then `next = scheduled + interval`.
+/// Returns the updated limiter and the delay to sleep, in nanoseconds (0 when the poll may start now).
+pub fn PollRateLimiter.take_delay(move rl: PollRateLimiter, now_ns: u64) -> (PollRateLimiter, u64) {
+    if rl.interval_ns == 0u64 { return (rl, 0u64) }
+    let scheduled: u64 = if rl.next_allowed_at_ns > now_ns { rl.next_allowed_at_ns } else { now_ns }
+    let delay: u64 = if scheduled > now_ns { scheduled - now_ns } else { 0u64 }
+    let next = PollRateLimiter {
+        interval_ns: rl.interval_ns,
+        next_allowed_at_ns: sat_add_u64(scheduled, rl.interval_ns),
+    }
+    (next, delay)
+}
+
+/// Whether `now` has reached `next_allowed_at` (their `sleep_until` having elapsed).
+/// Tests advance `Clock.Test` and call this instead of sleeping the whole interval at once.
+pub fn PollRateLimiter.pump(rl: PollRateLimiter, now_ns: u64) -> bool {
+    now_ns >= rl.next_allowed_at_ns
+}
 
 /// Different strategies for task polling (their `PollerBehavior`).
 @derive(std.Eq, std.Show, Copy)
@@ -645,6 +718,9 @@ pub struct ManualPoller {
     /// How long each scripted poll takes before answering, standing in for a long poll that has to
     /// wait on the server.
     pub delay_ms: u64 = 0,
+    /// Their `PollRateLimiter.interval`. `0` means no local limit (their `None`).
+    /// `next_allowed_at` lives on the activity buffer's started cell, which the poller updates.
+    pub rate_interval_ns: u64 = 0u64,
 }
 
 /// How many times the scripted poller was polled (their `poll_count` / `call_count`).
@@ -682,6 +758,9 @@ pub shareable service WorkflowTaskPollSource {
 pub shareable service ActivityTaskPollSource {
     fn poll() -> std.Option<std.Result<temporal.api.workflowservice.v1.PollActivityTaskQueueResponse, PollFailure>>;
     fn notify_shutdown();
+    /// Their `PollRateLimiter.interval`. `0` means no local cap. Read-only: the mutable
+    /// `next_allowed_at` lives on the activity buffer (a layer method cannot write its config).
+    fn rate_interval_ns() -> u64;
 }
 
 /// A poll source's configuration.
@@ -695,8 +774,11 @@ pub struct PollSourceConfig {
     pub timeout_override: std.Option<std.time.Duration> = .None,
     pub target_pollers: std.Option<i32> = .None,
     pub sticky_queue_name: std.Option<str> = .None,
-    /// Their `PollActivityOptions::max_tasks_per_sec`.
+    /// Their `PollActivityOptions::max_tasks_per_sec` (server rate).
     pub max_tasks_per_sec: std.Option<f64> = .None,
+    /// Their `PollRateLimiter.interval`. `0` means no local cap. The mutable `next_allowed_at`
+    /// is on `ActBufferState` so the poller loop can update it.
+    pub rate_interval_ns: u64 = 0u64,
 }
 
 /// A poll source configuration for `task_queue`.
@@ -775,6 +857,10 @@ pub layer ActivityTaskPollSource.Network(
     fn notify_shutdown() -> () {
         Shutdown.trigger()
     }
+
+    fn rate_interval_ns() -> u64 {
+        config.rate_interval_ns
+    }
 }
 
 /// A scripted workflow-task poll source, for tests (their `mock_poller()`).
@@ -839,6 +925,10 @@ pub layer ActivityTaskPollSource.Manual(move state: std.sync.Shared<std.sync.Mut
     fn notify_shutdown() -> () {
         let _ = state
     }
+
+    fn rate_interval_ns() -> u64 {
+        std.sync.Shared.with_mutex(state, { m => { m.rate_interval_ns } })
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -861,6 +951,9 @@ pub shareable service ActivityTaskPollBuffer {
     fn poll() -> std.Option<std.Result<PermittedAct, grpc.Status>>;
     fn notify_shutdown();
     fn started() -> bool;
+    /// Their `PollRateLimiter::wait` lock section. `interval_ns` comes from the poll source
+    /// (`0` means unlimited). Returns the sleep before the next slot acquire.
+    fn take_rate_limit_delay_ns(interval_ns: u64, now_ns: u64) -> u64;
 }
 
 /// One buffer's shared state: the buffered polls (their `Mutex<UnboundedReceiver>`).
@@ -880,11 +973,18 @@ pub struct ActBufferState {
 /// lock, the poller driver would deadlock against the very `poll()` that is waiting for it.
 pub struct StartedCell {
     pub cell: std.sync.Shared<std.sync.Mutex<bool>>,
+    /// Their `PollRateLimiter` cell. Separate from `cell` and from the channel mutex: `poll()`
+    /// holds the channel lock across `recv`, and the poller must pace without taking that lock.
+    /// Workflow buffers ignore it. Activity `Live` updates `next_allowed_at` here.
+    pub rate: std.sync.Shared<std.sync.Mutex<PollRateLimiter>>,
 }
 
 /// A cleared `did_start` cell.
 pub fn new_started_cell() -> StartedCell {
-    StartedCell { cell: std.sync.Shared.new_mutex(false) }
+    StartedCell {
+        cell: std.sync.Shared.new_mutex(false),
+        rate: std.sync.Shared.new_mutex(PollRateLimiter { interval_ns: 0u64, next_allowed_at_ns: 0u64 }),
+    }
 }
 
 /// Has lang asked for work yet (their `did_start`)?
@@ -900,6 +1000,7 @@ pub fn StartedCell.set(c: StartedCell) -> () {
 /// Free the cell.
 pub fn StartedCell.close(move c: StartedCell) -> () {
     std.sync.Shared.release_mutex(move c.cell)
+    std.sync.Shared.release_mutex(move c.rate)
 }
 
 priv fn free_wft_buffer(move state: std.sync.Shared<std.sync.Mutex<WftBufferState>>) -> () {
@@ -972,6 +1073,20 @@ pub layer ActivityTaskPollBuffer.Live(
     fn started() -> bool {
         StartedCell.get(started)
     }
+
+    fn take_rate_limit_delay_ns(interval_ns: u64, now_ns: u64) -> u64 {
+        // Their lock section, on a mutex the blocked `poll()` recv does not hold.
+        std.sync.Shared.with_mutex(started.rate, { mut limiter => {
+            let current = PollRateLimiter {
+                interval_ns: interval_ns,
+                next_allowed_at_ns: limiter.next_allowed_at_ns,
+            }
+            let taken: (PollRateLimiter, u64) = PollRateLimiter.take_delay(move current, now_ns)
+            let (next, delay) = taken
+            limiter.next_allowed_at_ns = next.next_allowed_at_ns
+            delay
+        } })
+    }
 }
 
 /// Their `MockPermittedPollBuffer`: acquire a slot, then delegate to the inner poller.
@@ -1029,6 +1144,13 @@ pub layer ActivityTaskPollBuffer.Permitted: ActivityTaskPollBuffer
 
     fn started() -> bool {
         true
+    }
+
+    fn take_rate_limit_delay_ns(interval_ns: u64, now_ns: u64) -> u64 {
+        // Their `MockPermittedPollBuffer` is not a `LongPollBuffer`; it has no rate limiter.
+        let _ = interval_ns
+        let _ = now_ns
+        0u64
     }
 }
 
@@ -1203,6 +1325,30 @@ pub fn run_workflow_task_poller(
     std.sync.Sink.close(sink)
 }
 
+/// Their `sleep_until(scheduled_at)`, raced with shutdown. `delay_ns == 0` does not sleep.
+/// Returns false when shutdown wins (their `select!` `break`).
+///
+/// The wait is `std.sys.Clock.sleep`, not `std.tasks.sleep`. Their sleep is on the runtime
+/// clock; `Clock.Test` advances by `d` at once (so a test measures `reading()`), and
+/// `Clock.Live` blocks. `std.tasks.sleep` does not move `Clock.Test`, which would let the
+/// poller spin the limiter's window without time passing.
+pub fn poll_rate_sleep(delay_ns: u64) -> bool
+    needs { Shutdown, std.sys.Clock, std.tasks.Tasks } {
+    if Shutdown.is_triggered() { return false }
+    if delay_ns == 0u64 { return true }
+    let raced: PollRace<bool> = race {
+        {
+            std.sys.Clock.sleep(std.time.nanos(delay_ns))
+            PollRace.Polled { result: true }
+        },
+        { Shutdown.wait(); PollRace.Shutdown },
+    }
+    match move raced {
+        .Polled { .. } => !Shutdown.is_triggered(),
+        .Shutdown => false,
+    }
+}
+
 /// One iteration of the activity-task poller loop. Returns false when the loop must stop.
 fn act_poll_step(
     sink: std.sync.Sink<std.Result<PermittedAct, grpc.Status>>,
@@ -1210,11 +1356,20 @@ fn act_poll_step(
 ) -> bool
     needs {
     ActivityTaskPollSource,
+    ActivityTaskPollBuffer,
     SlotDealer,
     Shutdown,
     PollScaler,
+    std.sys.Clock,
     std.tasks.Tasks,
 } {
+    if Shutdown.is_triggered() { return false }
+    // Their `pre_permit_delay`: pace before taking a slot. SimpleMaximum and autoscaling both
+    // pass through this; the scaler's target is unchanged. Shutdown during the wait does not
+    // acquire a permit.
+    let interval_ns: u64 = ActivityTaskPollSource.rate_interval_ns()
+    let delay_ns: u64 = ActivityTaskPollBuffer.take_rate_limit_delay_ns(interval_ns, std.sys.Clock.now())
+    if !poll_rate_sleep(delay_ns) { return false }
     if Shutdown.is_triggered() { return false }
     let .Some(slot) = SlotDealer.acquire(.Activity) else { return false }
     let permit = OwnedMeteredSemPermit { kind: .Activity, slot: slot }
@@ -1334,6 +1489,7 @@ pub fn run_activity_task_poller(
     SlotDealer,
     Shutdown,
     PollScaler,
+    std.sys.Clock,
     std.tasks.Tasks,
 } {
     while !ActivityTaskPollBuffer.started() {
