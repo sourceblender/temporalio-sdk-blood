@@ -1,0 +1,270 @@
+namespace temporalio.core
+
+// The continue-as-new state machine: a workflow that ended with
+// `ContinueAsNewWorkflowExecution` — the server starts a NEW run with the command's attributes
+// (type, queue, arguments, timeouts, memo, retry policy) and the old run's history records
+// `WorkflowExecutionContinuedAsNew`.
+//
+// Ported from temporalio/sdk-rust
+// `crates/sdk-core/src/worker/workflow/machines/continue_as_new_workflow_state_machine.rs` @
+// 5aee6c9 — the `fsm!` block (3 states / 3 events / 3 transitions), `continue_as_new(attribs,
+// use_compatible_version)`, both `TryFrom` conversions, and the empty
+// `WFMachinesAdapter::adapt_response`. The server-command builder is their
+// `crates/protos/src/protos/mod.rs` `continue_as_new_cmd_to_api`.
+//
+// Divergence (docs/CLONE-MAP.md, 2027-01-01): the `fsm!` block is hand-rolled (CLONE-MAP §5) —
+// `ContinueAsNewState` / `ContinueAsNewEvent` enums, one `match (state, event)` in
+// `continue_as_new_on_event`, a non-generic `ContinueAsNewTransition`, and the
+// `CONTINUE_AS_NEW_TRANSITIONS` const table. Their `ContinueAsNewWorkflowCommand` is an empty
+// enum (their `on_schedule` returns `TransitionResult::default()` — no command); Blood has no
+// empty enum, so the command slot is `()` and every transition's command list is empty — the
+// server command is `continue_as_new_cmd_to_api`, attached by `continue_as_new` after `Schedule`
+// advances `Created` → `ContinueAsNewWorkflowCommandCreated` (the same shape as
+// `cancel_workflow_machine.blood`). Their `expect` string ("Scheduling continue as new machine
+// doesn't fail") is kept in the fallback comment.
+
+/// Their `ContinueAsNewWorkflowMachine` states. `Created` carries no payload (their empty
+/// struct — the lang attributes ride the CONSTRUCTOR's command, not the machine's state).
+@derive(Copy)
+pub enum ContinueAsNewState {
+    Created,
+    ContinueAsNewWorkflowCommandCreated,
+    ContinueAsNewWorkflowCommandRecorded,
+}
+
+/// Their `ContinueAsNewWorkflowMachine` events.
+@derive(Copy)
+pub enum ContinueAsNewEvent {
+    Schedule,
+    CommandContinueAsNewWorkflowExecution,
+    WorkflowExecutionContinuedAsNew,
+}
+
+/// Their `ContinueAsNewWorkflowMachineTransition`. Commands are always empty — see the file
+/// header.
+pub struct ContinueAsNewTransition {
+    pub commands: std.Vec<()>,
+    pub next: ContinueAsNewState,
+}
+
+@derive(Copy)
+pub struct ContinueAsNewMachine {
+    pub state: ContinueAsNewState,
+}
+
+pub fn continue_as_new_machine_name() -> str {
+    "ContinueAsNewWorkflowMachine"
+}
+
+pub fn continue_as_new_state_name(s: view ContinueAsNewState) -> str {
+    match s {
+        .Created => "Created",
+        .ContinueAsNewWorkflowCommandCreated => "ContinueAsNewWorkflowCommandCreated",
+        .ContinueAsNewWorkflowCommandRecorded => "ContinueAsNewWorkflowCommandRecorded",
+    }
+}
+
+pub fn continue_as_new_event_name(ev: view ContinueAsNewEvent) -> str {
+    match ev {
+        .Schedule => "Schedule",
+        .CommandContinueAsNewWorkflowExecution => "CommandContinueAsNewWorkflowExecution",
+        .WorkflowExecutionContinuedAsNew => "WorkflowExecutionContinuedAsNew",
+    }
+}
+
+/// Their `has_reached_final_state` — `ContinueAsNewWorkflowCommandRecorded` has no outgoing
+/// transitions.
+pub fn continue_as_new_machine_is_final_state(m: view ContinueAsNewMachine) -> bool {
+    match m.state {
+        .ContinueAsNewWorkflowCommandRecorded => true,
+        .Created => false,
+        .ContinueAsNewWorkflowCommandCreated => false,
+    }
+}
+
+/// Their `crates/protos/src/protos/mod.rs` `continue_as_new_cmd_to_api(c, inherit_build_id)` —
+/// the lang `ContinueAsNewWorkflowExecution` into the server command attributes.
+///
+/// Divergences: their `c.memo` / `c.headers` are `HashMap<String, Payload>` (the `.into()`
+/// conversions); the Blood proto carries `Vec<MemoEntry>` / `Vec<HeadersEntry>` mapped
+/// entry-for-entry. Their `..Default::default()` leaves `initiator` / `failure` /
+/// `last_completion_result` / `cron_schedule` unset (the server fills them on the history
+/// event).
+pub fn continue_as_new_cmd_to_api(
+    move c: coresdk.workflow_commands.ContinueAsNewWorkflowExecution,
+    inherit_build_id: bool,
+) -> temporal.api.command.v1.Command_Attributes {
+    let memo: std.Option<temporal.api.common.v1.Memo> = if c.memo.len() == 0u64 {
+        .None
+    } else {
+        let fields: std.Vec<temporal.api.common.v1.Memo_FieldsEntry> = []
+        let i: u64 = 0
+        while i < c.memo.len() {
+            fields.push(temporal.api.common.v1.Memo_FieldsEntry {
+                key: c.memo[i].key.clone(),
+                value: match c.memo[i].value {
+                    .Some(v) => .Some(v.clone()),
+                    .None => .None,
+                },
+            })
+            i += 1
+        }
+        .Some(temporal.api.common.v1.Memo { fields: fields })
+    }
+    let header: std.Option<temporal.api.common.v1.Header> = if c.headers.len() == 0u64 {
+        .None
+    } else {
+        let fields: std.Vec<temporal.api.common.v1.Header_FieldsEntry> = []
+        let i: u64 = 0
+        while i < c.headers.len() {
+            fields.push(temporal.api.common.v1.Header_FieldsEntry {
+                key: c.headers[i].key.clone(),
+                value: match c.headers[i].value {
+                    .Some(v) => .Some(v.clone()),
+                    .None => .None,
+                },
+            })
+            i += 1
+        }
+        .Some(temporal.api.common.v1.Header { fields: fields })
+    }
+    .ContinueAsNewWorkflowExecutionCommandAttributes(
+        temporal.api.command.v1.ContinueAsNewWorkflowExecutionCommandAttributes {
+            workflow_type: .Some(temporal.api.common.v1.WorkflowType {
+                name: c.workflow_type.clone(),
+            }),
+            task_queue: .Some(temporal.api.taskqueue.v1.TaskQueue {
+                name: c.task_queue.clone(),
+            }),
+            input: .Some(temporal.api.common.v1.Payloads { payloads: c.arguments.clone() }),
+            workflow_run_timeout: match c.workflow_run_timeout {
+                .Some(d) => .Some(d.clone()),
+                .None => .None,
+            },
+            workflow_task_timeout: match c.workflow_task_timeout {
+                .Some(d) => .Some(d.clone()),
+                .None => .None,
+            },
+            memo: memo,
+            header: header,
+            retry_policy: match c.retry_policy {
+                .Some(p) => .Some(p.clone()),
+                .None => .None,
+            },
+            search_attributes: match c.search_attributes {
+                .Some(sa) => .Some(sa.clone()),
+                .None => .None,
+            },
+            backoff_start_interval: match c.backoff_start_interval {
+                .Some(d) => .Some(d.clone()),
+                .None => .None,
+            },
+            inherit_build_id: inherit_build_id,
+            initial_versioning_behavior: c.initial_versioning_behavior,
+        },
+    )
+}
+
+/// The single `match (state, event)`.
+pub fn continue_as_new_on_event(
+    m: view ContinueAsNewMachine,
+    ev: ContinueAsNewEvent,
+) -> std.Result<ContinueAsNewTransition, WFMachinesError> {
+    match (m.state, ev) {
+        // Created --(Schedule, on_schedule)--> ContinueAsNewWorkflowCommandCreated
+        // Their `on_schedule` returns `TransitionResult::default()` (no command).
+        (.Created, .Schedule) => {
+            .Ok(ContinueAsNewTransition {
+                commands: [],
+                next: .ContinueAsNewWorkflowCommandCreated,
+            })
+        },
+        // ContinueAsNewWorkflowCommandCreated --(CommandContinueAsNewWorkflowExecution)--> (self)
+        (.ContinueAsNewWorkflowCommandCreated, .CommandContinueAsNewWorkflowExecution) => {
+            .Ok(ContinueAsNewTransition {
+                commands: [],
+                next: .ContinueAsNewWorkflowCommandCreated,
+            })
+        },
+        // ContinueAsNewWorkflowCommandCreated --(WorkflowExecutionContinuedAsNew)--> ...Recorded
+        (.ContinueAsNewWorkflowCommandCreated, .WorkflowExecutionContinuedAsNew) => {
+            .Ok(ContinueAsNewTransition {
+                commands: [],
+                next: .ContinueAsNewWorkflowCommandRecorded,
+            })
+        },
+        _ => .Err(nondeterminism("Continue as new workflow machine does not handle this event")),
+    }
+}
+
+/// Their `TryFrom<HistEventData>` — only `WorkflowExecutionContinuedAsNew` applies.
+pub fn continue_as_new_event_from_history(
+    ev: HistEventData,
+) -> std.Result<ContinueAsNewEvent, WFMachinesError> {
+    match ev.event.event_type {
+        .WorkflowExecutionContinuedAsNew => .Ok(.WorkflowExecutionContinuedAsNew),
+        _ => .Err(nondeterminism("Continue as new workflow machine does not handle this event")),
+    }
+}
+
+/// Their `TryFrom<CommandType>` — only `ContinueAsNewWorkflowExecution` maps.
+pub fn continue_as_new_event_from_command(
+    ct: temporal.api.enums.v1.CommandType,
+) -> std.Result<ContinueAsNewEvent, ()> {
+    match ct {
+        .ContinueAsNewWorkflowExecution => .Ok(.CommandContinueAsNewWorkflowExecution),
+        _ => .Err(()),
+    }
+}
+
+/// Their `TemporalStateMachine::handle_event` — adapt returns no responses (the command was
+/// built at construction), so this only advances the state.
+pub fn continue_as_new_machine_handle_event(
+    mut m: ContinueAsNewMachine,
+    event_dat: HistEventData,
+) -> std.Result<std.Vec<MachineResponse>, WFMachinesError> {
+    let ev = continue_as_new_event_from_history(event_dat)?
+    let tr = continue_as_new_on_event(m, ev)?
+    m.state = tr.next
+    .Ok([])
+}
+
+/// Their `TemporalStateMachine::handle_command`.
+pub fn continue_as_new_machine_handle_command(
+    mut m: ContinueAsNewMachine,
+    command_type: temporal.api.enums.v1.CommandType,
+) -> std.Result<std.Vec<MachineResponse>, WFMachinesError> {
+    let ev = match continue_as_new_event_from_command(command_type) {
+        .Ok(ev) => ev,
+        .Err(()) => {
+            return .Err(nondeterminism("Unexpected command produced an invalid transition in ContinueAsNewWorkflowMachine"))
+        },
+    }
+    let tr = continue_as_new_on_event(m, ev)?
+    m.state = tr.next
+    .Ok([])
+}
+
+/// Their `continue_as_new(attribs, use_compatible_version)` — build the machine in `Created`,
+/// fire `Schedule` (which produces no command — their `expect("Scheduling continue as new
+/// machine doesn't fail")`), and return the machine (now in
+/// `ContinueAsNewWorkflowCommandCreated`) with the server command from
+/// `continue_as_new_cmd_to_api(attribs, use_compatible_version)`.
+pub fn continue_as_new(
+    move attribs: coresdk.workflow_commands.ContinueAsNewWorkflowExecution,
+    use_compatible_version: bool,
+) -> NewMachineWithCommand {
+    let machine = ContinueAsNewMachine { state: .Created }
+    let tr = continue_as_new_on_event(machine, .Schedule)
+    // The `Schedule` transition never fails.
+    let t = match tr {
+        .Ok(t) => t,
+        .Err(_) => ContinueAsNewTransition { commands: [], next: .ContinueAsNewWorkflowCommandCreated },
+    }
+    let next_state = t.next
+    machine.state = next_state
+    NewMachineWithCommand {
+        command: continue_as_new_cmd_to_api(attribs, use_compatible_version),
+        machine: .ContinueAsNew { machine: machine },
+    }
+}
