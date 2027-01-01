@@ -1931,6 +1931,41 @@ test "wt_post_terminal_commands_are_retained_when_replaying_and_flag_set" {
     }
 }
 
+test "wt_post_terminal_commands_are_not_retained_when_replaying_and_flag_not_set" {
+    // Their `post_terminal_commands_are_not_retained_when_replaying_and_flag_not_set`: the
+    // history holds the terminal event (WFE-completed) with no intervening non-terminal command
+    // and NO MoveTerminalCommands flag — so replaying takes their
+    // `preprocess_command_sequence_old_behavior` (managed_run.rs:1513): the first terminal stays
+    // in place and every command after it is dropped (queries still extracted). Lang still
+    // completes with [T, N]; the WFT is cleared by `complete_wft`'s saw_final leg without a
+    // server report — 0 completions, like the flag_set sibling. M6 GAP-4.
+    provide { std.tasks.PoolTasks, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let t = TestHistoryBuilder {}
+        let _ = TestHistoryBuilder.add_by_type(mut t, .WorkflowExecutionStarted)
+        TestHistoryBuilder.add_full_wf_task(mut t)
+        let _ = TestHistoryBuilder.add_workflow_execution_completed(mut t)
+
+        let cfg = MockPollCfg.from_resp_batches("fake_wf_id", move t, [.AllHistory])
+        cfg.num_expected_completions = .Some(0u64)
+        let holder = build_mock_pollers(move cfg)
+        defer MocksHolder.release(move holder)
+        provide {
+            Shutdown.Source(new_shutdown_state(), new_shutdown_wake()),
+            SlotDealer.Fixed(holder.counters.share()),
+            PollerCountObserver.None,
+            WorkflowTaskPollSource.MockPoll(holder.poll.share()),
+            WorkflowTaskPollBuffer.Permitted,
+            Workflows.Stub(holder.workflows.share(), WorkerClient.duplicate(holder.client), NamespaceCapabilities {}),
+            temporalio.client.GrpcCaller.Scripted(holder.script.share()),
+        } {
+            wt_do_post_terminal_commands_test(
+                holder,
+                [WtCmd.CompleteWorkflow, WtCmd.StartTimer { seq: 1u32 }],
+            )?
+        }
+    }
+}
+
 test "wt_workflow_update_random_seed_on_workflow_reset" {
     // Their `workflow_update_random_seed_on_workflow_reset`: the workflow's task failed with a
     // reset (a new run id), so the second activation carries an `UpdateRandomSeed` job — always

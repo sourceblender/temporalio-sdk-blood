@@ -413,6 +413,43 @@ pub fn preprocess_command_sequence(
     (kept, query_results)
 }
 
+/// Their `preprocess_command_sequence_old_behavior` (managed_run.rs:1513) — the backwards
+/// incompatible predecessor: query responses come off, the FIRST terminal stays in place and
+/// every command after it is dropped. Their `ManagedRun::preprocess_command_sequence` wrapper
+/// (managed_run.rs:604) picks this while replaying without the MoveTerminalCommands flag.
+/// M6 GAP-4.
+pub fn preprocess_command_sequence_old_behavior(
+    move commands: std.Vec<WFCommand>,
+) -> (std.Vec<WFCommand>, std.Vec<coresdk.workflow_commands.QueryResult>) {
+    let query_results: std.Vec<coresdk.workflow_commands.QueryResult> = []
+    let kept: std.Vec<WFCommand> = []
+    let seen_terminal: bool = false
+    let i: u64 = 0
+    while i < commands.len() {
+        let c = commands[i].clone()
+        let is_query: bool = match c.variant {
+            .RespondToQuery(_) => true,
+            _ => false,
+        }
+        if is_query {
+            match c.variant {
+                .RespondToQuery(qr) => query_results.push(qr),
+                _ => (),
+            }
+        } else if seen_terminal {
+            // Everything after the first terminal is dropped.
+            ()
+        } else {
+            if wf_command_is_terminal(c.variant) {
+                seen_terminal = true
+            }
+            kept.push(c)
+        }
+        i += 1
+    }
+    (kept, query_results)
+}
+
 /// Whether a lang command answers a non-legacy query. M5b-2b.
 pub fn command_is_non_legacy_query(v: view coresdk.workflow_commands.WorkflowCommand_Variant) -> bool {
     match v {
@@ -1280,9 +1317,15 @@ priv fn wf_activation_completed(
         return
     }
 
-    // Their `preprocess_command_sequence`: query responses come off the command sequence
-    // (and duplicate terminals are dropped); they ride the WFT completion instead.
-    let (prepped_commands, query_responses) = preprocess_command_sequence(move results)
+    // Their `preprocess_command_sequence` wrapper (managed_run.rs:604): while replaying, a run
+    // without the MoveTerminalCommands flag recorded takes the OLD behavior — the first terminal
+    // stays in place and every command after it is dropped (queries still extracted). M6 GAP-4.
+    let use_old_preprocess: bool = wfm.replaying && !wm_try_use_flag(mut wfm, .MoveTerminalCommands, false)
+    let (prepped_commands, query_responses) = if use_old_preprocess {
+        preprocess_command_sequence_old_behavior(move results)
+    } else {
+        preprocess_command_sequence(move results)
+    }
 
     // Their legacy-only short-circuit: the activation's only command was a legacy query
     // response — answer through the query RPC and complete the WFT without iterating the
