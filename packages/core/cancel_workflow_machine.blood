@@ -1,0 +1,192 @@
+namespace temporalio.core
+
+// The cancel-workflow state machine: a workflow that ended with `CancelWorkflowExecution`.
+// The mirror of `complete_workflow_machine.blood` / `fail_workflow_machine.blood`, except the
+// `fsm!` command type is empty — `Schedule` produces no command, and the server command is
+// built outside the machine.
+//
+// Ported from temporalio/sdk-rust
+// `crates/sdk-core/src/worker/workflow/machines/cancel_workflow_state_machine.rs` @ 5aee6c9 —
+// the `fsm!` block (3 states / 3 events / 3 transitions), `cancel_workflow(attribs)`, both
+// `TryFrom` conversions, and the empty `WFMachinesAdapter::adapt_response`.
+//
+// Divergence (docs/CLONE-MAP.md, 2027-01-01): the `fsm!` block is hand-rolled (CLONE-MAP §5) —
+// `CancelWorkflowState` / `CancelWorkflowEvent` enums, one `match (state, event)` in
+// `cancel_workflow_on_event`, a non-generic `CancelWFTransition`, and the
+// `CANCEL_WORKFLOW_TRANSITIONS` const table. Their `CancelWorkflowCommand` is an empty enum
+// (no transition produces a command); Blood has no empty enum, so the command slot is `()`
+// and every transition's command list is empty. The server command is
+// `cancel_wf_command_attributes` (their `From<CancelWorkflowExecution> for command::Attributes`),
+// attached by `cancel_workflow` after `Schedule` advances `Created` →
+// `CancelWorkflowCommandCreated`. Their `expect` string ("Scheduling continue as new machine
+// doesn't fail") is a copy-paste from the continue-as-new machine; `Schedule` from `Created`
+// cannot fail, and the fallback matches the complete/fail constructors.
+
+/// Their `CancelWorkflowMachine` states. `Created` carries no payload (their empty struct).
+@derive(Copy)
+pub enum CancelWorkflowState {
+    Created,
+    CancelWorkflowCommandCreated,
+    CancelWorkflowCommandRecorded,
+}
+
+/// Their `CancelWorkflowMachine` events.
+@derive(Copy)
+pub enum CancelWorkflowEvent {
+    Schedule,
+    CommandCancelWorkflowExecution,
+    WorkflowExecutionCanceled,
+}
+
+/// Their `CancelWorkflowMachineTransition`. Commands are always empty — see the file header.
+pub struct CancelWFTransition {
+    pub commands: std.Vec<()>,
+    pub next: CancelWorkflowState,
+}
+
+@derive(Copy)
+pub struct CancelWorkflowMachine {
+    pub state: CancelWorkflowState,
+}
+
+pub fn cancel_workflow_machine_name() -> str {
+    "CancelWorkflowMachine"
+}
+
+pub fn cancel_workflow_state_name(s: view CancelWorkflowState) -> str {
+    match s {
+        .Created => "Created",
+        .CancelWorkflowCommandCreated => "CancelWorkflowCommandCreated",
+        .CancelWorkflowCommandRecorded => "CancelWorkflowCommandRecorded",
+    }
+}
+
+pub fn cancel_workflow_event_name(ev: view CancelWorkflowEvent) -> str {
+    match ev {
+        .Schedule => "Schedule",
+        .CommandCancelWorkflowExecution => "CommandCancelWorkflowExecution",
+        .WorkflowExecutionCanceled => "WorkflowExecutionCanceled",
+    }
+}
+
+/// Their `has_reached_final_state` — `CancelWorkflowCommandRecorded` has no outgoing transitions.
+pub fn cancel_workflow_machine_is_final_state(m: view CancelWorkflowMachine) -> bool {
+    match m.state {
+        .CancelWorkflowCommandRecorded => true,
+        .Created => false,
+        .CancelWorkflowCommandCreated => false,
+    }
+}
+
+/// Their `From<CancelWorkflowExecution> for command::Attributes` — `details` copies straight
+/// through (unlike complete-workflow, which wraps a single payload).
+pub fn cancel_wf_command_attributes(
+    attribs: coresdk.workflow_commands.CancelWorkflowExecution,
+) -> temporal.api.command.v1.Command_Attributes {
+    .CancelWorkflowExecutionCommandAttributes(
+        temporal.api.command.v1.CancelWorkflowExecutionCommandAttributes {
+            details: attribs.details.clone(),
+        },
+    )
+}
+
+/// The single `match (state, event)`.
+pub fn cancel_workflow_on_event(
+    m: view CancelWorkflowMachine,
+    ev: CancelWorkflowEvent,
+) -> std.Result<CancelWFTransition, WFMachinesError> {
+    match (m.state, ev) {
+        // Created --(Schedule, on_schedule)--> CancelWorkflowCommandCreated
+        // Their `on_schedule` returns `TransitionResult::default()` (no command).
+        (.Created, .Schedule) => {
+            .Ok(CancelWFTransition {
+                commands: [],
+                next: .CancelWorkflowCommandCreated,
+            })
+        },
+        // CancelWorkflowCommandCreated --(CommandCancelWorkflowExecution)--> (self)
+        (.CancelWorkflowCommandCreated, .CommandCancelWorkflowExecution) => {
+            .Ok(CancelWFTransition {
+                commands: [],
+                next: .CancelWorkflowCommandCreated,
+            })
+        },
+        // CancelWorkflowCommandCreated --(WorkflowExecutionCanceled)--> ...Recorded
+        (.CancelWorkflowCommandCreated, .WorkflowExecutionCanceled) => {
+            .Ok(CancelWFTransition {
+                commands: [],
+                next: .CancelWorkflowCommandRecorded,
+            })
+        },
+        _ => .Err(nondeterminism("Cancel workflow machine does not handle this event")),
+    }
+}
+
+/// Their `TryFrom<HistEventData>` — only `WorkflowExecutionCanceled` applies.
+pub fn cancel_workflow_event_from_history(
+    ev: HistEventData,
+) -> std.Result<CancelWorkflowEvent, WFMachinesError> {
+    match ev.event.event_type {
+        .WorkflowExecutionCanceled => .Ok(.WorkflowExecutionCanceled),
+        _ => .Err(nondeterminism("Cancel workflow machine does not handle this event")),
+    }
+}
+
+/// Their `TryFrom<CommandType>` — only `CancelWorkflowExecution` maps.
+pub fn cancel_workflow_event_from_command(
+    ct: temporal.api.enums.v1.CommandType,
+) -> std.Result<CancelWorkflowEvent, ()> {
+    match ct {
+        .CancelWorkflowExecution => .Ok(.CommandCancelWorkflowExecution),
+        _ => .Err(()),
+    }
+}
+
+/// Their `TemporalStateMachine::handle_event` — adapt returns no responses, so this only
+/// advances the state.
+pub fn cancel_workflow_machine_handle_event(
+    mut m: CancelWorkflowMachine,
+    event_dat: HistEventData,
+) -> std.Result<std.Vec<MachineResponse>, WFMachinesError> {
+    let ev = cancel_workflow_event_from_history(event_dat)?
+    let tr = cancel_workflow_on_event(m, ev)?
+    m.state = tr.next
+    .Ok([])
+}
+
+/// Their `TemporalStateMachine::handle_command`.
+pub fn cancel_workflow_machine_handle_command(
+    mut m: CancelWorkflowMachine,
+    command_type: temporal.api.enums.v1.CommandType,
+) -> std.Result<std.Vec<MachineResponse>, WFMachinesError> {
+    let ev = match cancel_workflow_event_from_command(command_type) {
+        .Ok(ev) => ev,
+        .Err(()) => {
+            return .Err(nondeterminism("Unexpected command produced an invalid transition in CancelWorkflowMachine"))
+        },
+    }
+    let tr = cancel_workflow_on_event(m, ev)?
+    m.state = tr.next
+    .Ok([])
+}
+
+/// Their `cancel_workflow(attribs)` — build the machine in `Created`, fire `Schedule` (which
+/// produces no command), and return the machine (now in `CancelWorkflowCommandCreated`) with
+/// the command attributes built from `attribs.details`.
+pub fn cancel_workflow(
+    move attribs: coresdk.workflow_commands.CancelWorkflowExecution,
+) -> NewMachineWithCommand {
+    let machine = CancelWorkflowMachine { state: .Created }
+    let tr = cancel_workflow_on_event(machine, .Schedule)
+    // The `Schedule` transition never fails.
+    let t = match tr {
+        .Ok(t) => t,
+        .Err(_) => CancelWFTransition { commands: [], next: .CancelWorkflowCommandCreated },
+    }
+    let next_state = t.next
+    machine.state = next_state
+    NewMachineWithCommand {
+        command: cancel_wf_command_attributes(attribs),
+        machine: .CancelWorkflow { machine: machine },
+    }
+}

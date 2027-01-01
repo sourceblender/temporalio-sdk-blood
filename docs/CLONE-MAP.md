@@ -1685,8 +1685,71 @@ Divergences:
 - 2027-01-01 — **Fixture bug found while porting: `add_by_type(.TimerStarted)` drops the timer
   id**, which breaks `TimerFired` matching — lane used a local helper with the id; L0-k should
   fix `history_builder.blood` proper.
-- 2027-01-01 — Deferred-by-gap ledger (exact): CancelWorkflow machine (GAP-1, 3 tests —
-  in flight), eviction job (GAP-2/6, L0-b), `get_next_activation` lookahead (GAP-3),
+- 2027-01-01 — Deferred-by-gap ledger (exact): CancelWorkflow machine (GAP-1, landed in the following section), eviction job (GAP-2/6, L0-b), `get_next_activation` lookahead (GAP-3),
   `preprocess_command_sequence` old-behavior branch + `try_use_flag` (GAP-4), `saw_final`
   (GAP-5), `fanout_tasks`/interminable stream (GAP-7, `lots_of_workflows`), NDE→fail shortcut
   (3 tests, logged earlier), LA+versioning legs (L0-h), ~40 cache/eviction legs (L0-b/c).
+
+## M6 — the cancel-workflow command machine (2027-01-01, `packages/core`)
+
+The command half of workflow cancellation. The engine already turned
+`WorkflowExecutionCancelRequested` into a `CancelWorkflow` activation job; lang's
+`CancelWorkflowExecution` command had no machine and returned a nondeterminism error. Shipped
+(`blood check` clean, `blood lint` 130 — baseline, 0 new — **424 workspace tests pass**, up from
+420, with 22 gated skips). Offline only (mock poll harness). Branch: `feat/cancel-workflow-machine`.
+
+| file | their source |
+|---|---|
+| `cancel_workflow_machine.blood` (new, 192 LOC) | `machines/cancel_workflow_state_machine.rs` — the `fsm!` block (3 states / 3 events / 3 transitions), `cancel_workflow(attribs)`, both `TryFrom` conversions, the empty `adapt_response` |
+| `machines.blood` | the `Machines::CancelWorkflow` variant + its five dispatch arms (`was_cancelled_before_sent` is `false` — no `Cancel` transition); `CANCEL_WORKFLOW_TRANSITIONS` |
+| `workflow_machines.blood` | the `CancelWorkflowExecution` arm of `handle_driven_results` (`cancel_workflow` + `add_terminal_command`) |
+| tests | `machines_tests.blood` (+2: the 3-row coverage driver, both directions, and the constructor's `details` copy); `core_tests_workflow_cancels.blood` (the three deferred legs, plus the replay `Cancel` ending) |
+
+Their table → ours (`CANCEL_WORKFLOW_TRANSITIONS`, 3/3/3, one walk, observed == table both ways):
+
+| from | event | to |
+|---|---|---|
+| `Created` | `Schedule` | `CancelWorkflowCommandCreated` |
+| `CancelWorkflowCommandCreated` | `CommandCancelWorkflowExecution` | `CancelWorkflowCommandCreated` |
+| `CancelWorkflowCommandCreated` | `WorkflowExecutionCanceled` | `CancelWorkflowCommandRecorded` |
+
+`CancelWorkflowCommandRecorded` is the only final state (no outgoing transitions). `Schedule`
+produces no command — their `on_schedule` returns `TransitionResult::default()`; the server
+command is built outside the FSM.
+
+Parity oracle — their `core_tests/workflow_cancels.rs` by name, driven through the mock harness:
+
+| their test | the port | status |
+|---|---|---|
+| `timer_then_cancel_req` (incremental, complete / fail / cancel) | `wt_timer_then_cancel_req` | matched — the `Cancel` ending now issues `CancelWorkflowExecution` |
+| `timer_then_cancel_req` (replay, `AllHistory`) | `wt_timer_then_cancel_req_replay` | matched for `Complete` and `Cancel` (the 4th leg that fell out once the machine landed) |
+| `timer_then_cancel_req_then_timer_then_cancelled` | `wt_timer_then_cancel_req_then_timer_then_cancelled` | matched |
+| `immediate_cancel` | `wt_immediate_cancel` | matched (`ToTaskNum(1)`, one activation: `InitializeWorkflow` + `CancelWorkflow`) |
+
+Still deferred (dated, not this machine): the replay `Fail` ending of `timer_then_cancel_req`.
+Its history ends in `WorkflowExecutionFailed`, which the replay path reports as a failure of the
+*task*, not a `FireTimer` + `CancelWorkflow` job. The fail-workflow machine already exists; this
+is the outstanding-task / replay-terminal gap noted on `wt_drive_opts`, not a missing command
+machine.
+
+Divergences:
+
+- 2027-01-01 — **The `fsm!` block is hand-rolled** (core-evaluation §5, as for complete/fail): a
+  `CancelWorkflowState` / `CancelWorkflowEvent` enum, one `match (state, event)` in
+  `cancel_workflow_on_event`, a non-generic `CancelWFTransition`, and the
+  `CANCEL_WORKFLOW_TRANSITIONS` const table.
+- 2027-01-01 — **Their empty `CancelWorkflowCommand` enum is a `()` command slot.** No transition
+  produces a command (their `TransitionResult::default()`). Blood has no empty enum, so the
+  transition's command list is `Vec<()>` and is always empty. The server command is
+  `cancel_wf_command_attributes` (their `From<CancelWorkflowExecution> for command::Attributes` —
+  `details` copies straight through, unlike complete-workflow's single-payload wrap).
+- 2027-01-01 — **Their `expect` string is a copy-paste and is not reproduced.**
+  `cancel_workflow` says `expect("Scheduling continue as new machine doesn't fail")`. `Schedule`
+  from `Created` cannot fail; the constructor's fallback matches the complete/fail machines
+  rather than panicking with the wrong machine's name.
+- 2027-01-01 — **The history-event nondeterminism message drops `{e}`.** Their
+  `TryFrom<HistEventData>` interpolates the event. The complete/fail machines already use the
+  static string; this machine does too.
+- 2027-01-01 — **The machine's value types are `@derive(Copy)`** (lint's `unmarked_copy` advice).
+  `Created` carries no payload, so the state, the event, and the machine are all Copy — a
+  Blood-only difference, no behavioral one.
