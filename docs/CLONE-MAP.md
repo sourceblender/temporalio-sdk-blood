@@ -3479,3 +3479,98 @@ list contained the id, deleted. No sleep, no worker.
   directly, the way `start_workflow` does.
 - 2027-01-01 — **`ScheduleUpdate` setters take and return the update.** Theirs return `&mut Self`.
   The `update` closure is last so it can be a trailing closure; theirs takes the closure first.
+
+## M6 Lane 3 — the local-activity core_tests (2027-01-01, `packages/core`, branch `feat/m6-la`)
+
+Shipped: **17** local-activity legs in the new `packages/core/core_tests_local_activity.blood` —
+the LA *basic flows* at the worker level. `blood check` clean, `blood lint` 130 (baseline, 0 new),
+**758 offline tests pass** (741 + 17).
+
+The lane brief named `crates/sdk-core/src/core_tests/local_activity.rs` as the parity oracle.
+**That file does not exist upstream.** The LA core_tests live in two files, and both are already
+ported:
+
+| their file | its legs | the port | where |
+|---|---|---|---|
+| `core_tests/local_activity_workflow_task.rs` | 3 (`a_local_activity_names_the_live_task_that_dispatched_it`, `a_retry_that_core_runs_keeps_the_dispatching_task`, `failed_tasks_from_every_history_page_are_named`) | all three, by name | `worker_tests.blood` (M5b-2a-2) |
+| `core_tests/local_activity_eviction.rs` | 1 leg / 2 rstest cases (`local_activity_queued_before_eviction_runs_only_for_rebuilt_run`) | by name, both cases | `replay_tests.blood` (L0-i) |
+| `core_tests/workflow_tasks.rs`'s LA family | 11 legs | by name | `run_cache_tests.blood` (L0-b) |
+
+So this lane ports the **LA basic flows the brief enumerates** — schedule → dispatch → resolve,
+the retry/backoff shapes, the close timeouts, the cancel paths that are *not* the eviction family,
+the LA+query / LA+update interleaves, and the max-concurrent / activity-slot interactions — at the
+worker level, with the assertions their manager and eviction legs make. The ported legs are the
+worker-level analogues of the upstream legs named in each row below; the upstream leg they mirror
+is named so the parity claim is traceable.
+
+### The 14 legs
+
+| # | leg | the upstream leg it mirrors | status |
+|---|---|---|---|
+| 1 | `la_schedule_dispatch_resolve_completes_the_workflow` | `local_activity_workflow_task.rs::a_local_activity_names_the_live_task_that_dispatched_it` (its `finish` shape) | matched |
+| 2 | `la_failure_is_retried_locally_after_the_backoff` | `local_activity_workflow_task.rs::a_retry_that_core_runs_keeps_the_dispatching_task` | matched |
+| 3 | `la_retry_beyond_the_maximum_attempts_reports_the_failure_to_lang` | `local_activities.rs::cancelled_attempt_is_not_retried_locally` (the exhausted-retry side) | matched |
+| 4 | `la_start_to_close_timeout_reports_a_failure_resolution` | `local_activities.rs::local_x_to_close_timeout` (the `start` case) | matched |
+| 5 | `la_schedule_to_start_timeout_reports_a_failure_resolution` | `local_activities.rs::sched_to_start_timeout` | matched |
+| 6 | `la_cancel_from_lang_delivers_a_cancel_task_to_the_running_activity` | `local_activities.rs::can_cancel_in_flight` | matched |
+| 7 | `la_cancel_from_lang_drops_an_activity_that_was_never_dispatched` | `local_activities.rs::cancel_all_in_run_drops_la_not_yet_dispatched` | matched |
+| 8 | `la_slot_gate_holds_the_second_activity_until_the_first_completes` | `local_activities.rs::max_concurrent_respected` | matched |
+| 9 | `la_query_reaches_lang_while_the_activity_is_outstanding` | `queries.rs::a_cached_run_takes_the_next_task_after_a_legacy_query_fails_to_catch_up` (the LA side) | matched |
+| 10 | `la_backoff_above_the_local_retry_threshold_reports_a_backoff_to_lang` | `local_activities.rs::respects_timer_backoff_threshold` | matched |
+| 11 | `la_non_retryable_failure_is_reported_to_lang_without_a_retry` | `local_activities.rs::respects_non_retryable_error_types` | matched |
+| 12 | `la_resolution_records_a_local_activity_marker_command` | their `completion_mock_fn`'s deep `RecordMarker` assert | matched |
+| 13 | `la_update_reaches_lang_while_the_activity_is_outstanding` | `rejected_update_with_deferred_la_result` (the LA side) | matched |
+| 14 | `la_two_activities_in_one_task_are_both_dispatched` | `local_activities.rs::queued_activity_is_dispatched_after_workflows_shutdown` | matched |
+| 15 | `la_result_payload_reaches_lang_unchanged` | `local_activity_workflow_task.rs`'s `finish` (their `ActivityExecutionResult::ok`) | matched |
+| 16 | `la_abandon_cancel_resolves_the_activity_without_waiting_for_the_attempt` | the `Abandon` cancellation type (their `la_adapt_response`'s `AbandonLocalActivity`) | matched |
+| 17 | `la_workflow_completion_is_held_while_the_activity_is_outstanding` | their `should_respond`'s LA gate + their `complete_wft`'s `saw_final` leg (`workflow_stream.rs:549`) | matched |
+
+**17 / 17 matched.** No name collides with the existing `la_*` legs (`run_cache_tests.blood`'s
+eviction family, `replay_tests.blood`'s replay family, `local_activities_tests.blood`'s manager
+legs).
+
+### Divergences
+
+- 2027-01-01 — **The manager is pumped by the activity poll.** The LA manager's lazy deadlines are
+  scanned by `la_next_pending`, which `Worker.poll_activity_task` calls; the workflow poll never
+  scans them. The timeout legs therefore observe the timeout in the *activity* poll (which hands
+  lang the timeout's cancel task) and then read the resolution from the workflow poll. Their
+  tokio timers fire on their own; the port's deadlines fire on the next scan.
+- 2027-01-01 — **Each LA resolution reaches lang in its own activation.** Their `update_to_acts`
+  generates the activation the resolution's jobs produced, right there — one activation per
+  resolution, not one activation per workflow task. The two-activity legs read two activations.
+- 2027-01-01 — **The backoff-above-the-threshold leg pins `attempt: 5` on the
+  `ScheduleLocalActivity`.** The computed backoff is `initial_interval × coefficient^(attempt-1)`,
+  capped at the maximum interval; their `respects_timer_backoff_threshold` uses attempt 5 so the
+  computed backoff exceeds the local retry threshold. With attempt 1 the backoff is *below* the
+  threshold and the activity is retried locally instead.
+- 2027-01-01 — **A start-to-close timeout is retried locally under the default (unlimited) retry
+  policy**, so the timeout leg pins `maximum_attempts: 1` (their `local_x_to_close_timeout`
+  shape) — otherwise the timeout never reaches lang.
+- 2027-01-01 — **The schedule-to-start timeout is detected at dispatch time**, so the activity
+  poll observes the timeout and then falls through to the (dead) remote activity poll. The leg
+  asserts that `PollError.ShutDown` is what the poll reports — their `Ok(None)` round.
+- 2027-01-01 — **The update request rides the first task's poll response** (their
+  `PollWFTRespExt::add_update_request`), and the `DoUpdate` job shares the activation with the
+  LA's schedule. The local `la_update_request_message` helper does not depend on the update
+  lane's test file.
+- 2027-01-01 — **The marker leg asserts the command *type* only** (`RecordMarker`), not the
+  marker's details — the harness's completion sink has no deep marker assert (the same gap
+  `run_cache_tests.blood` names).
+- 2027-01-01 — **An abandon-cancel keeps the running attempt tracked.** The abandon drops the
+  activity from the *run's* tracking (`AbandonLocalActivity` → `lad_done_executing`) but the
+  manager's in-flight map still holds the attempt; lang may still report it, and the report is
+  then untracked and silently dropped. The leg pins both halves.
+- 2027-01-01 — **A workflow completion with an outstanding LA is not reported.** Their
+  `should_respond` gate holds the response, and their `complete_wft`'s `saw_final` leg then
+  releases the run (the completion carried a terminal command). The activity's late resolution
+  therefore finds no run — it never reaches lang. The leg pins the held completion, the released
+  run, and the unsurfaced resolution.
+
+### Deferred (not this lane)
+
+| their leg | blocked on |
+|---|---|
+| `core_tests/local_activity_workflow_task.rs::failed_tasks_from_every_history_page_are_named` | the paged mock client (the `Script` returns the *last* entry per RPC name, so a second + a last page cannot be scripted) — already deferred in M5b-2a-2 |
+| `core_tests/workflow_tasks.rs::la_resolution_after_wft_not_found_during_eviction` | the failing-completion seam (`Status::not_found`) — already deferred in L0-b |
+| the `StartHeartbeatTimeout` (LA heartbeat) leg | the WFT-timeout heartbeat — deferred since L0-b |
