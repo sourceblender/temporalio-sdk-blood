@@ -4714,10 +4714,32 @@ memo + retry policy + search attributes inherit).
 
 ### The continue-as-new legs (sdk side)
 
-| # | their test | ours | notes |
-|---|---|---|---|
-| 23 | `WorkflowContext::continue_as_new` (the `WorkflowTermination::continue_as_new` leg) | `continue_as_new builds the continuation attributes` | the default inherits the run's type; the overrides win |
-| 24 | the runner's terminal-command arm | `the runner emits a terminal continue-as-new command` | `drive_activation_for`'s `.Err(.ContinueAsNew)` leg — finished + the command rides the completion |
+| # | their test | ours | notes | status |
+|---|---|---|---|---|
+| 23 | `WorkflowContext::continue_as_new` (the `WorkflowTermination::continue_as_new` leg) | `continue_as_new builds the continuation attributes` | the default inherits the run's type; the overrides win | different |
+| 24 | the runner's terminal-command arm | `the runner emits a terminal continue-as-new command` | `drive_activation_for`'s `.Err(.ContinueAsNew)` leg — finished + the command rides the completion | different |
+
+> **2027-01-02 (the M3 marking lane) — the status column, and why these verdicts.**
+> The 2 rows of this table were UNMARKED (the last cell was prose). Both are `different`,
+> and both rest on the DATED DIVERGENCE this section already records:
+>
+> - **row 23** — "**continue-as-new is a YIELD.**" (2027-01-01): "Their `continue_as_new` always
+>   returns `Err(WorkflowTermination::continue_as_new)`; the port folds the termination into
+>   `WorkflowYield.ContinueAsNew { attributes }`". The upstream surface is
+>   `pub fn continue_as_new(...)` (`crates/workflow/src/workflow_context.rs` @2009) and the
+>   divergence names it. The tree declares the leg
+>   (`packages/sdk/command_surface_tests.blood:820`, `test "continue_as_new builds the
+>   continuation attributes"`), and the row's own doc comment says "the
+>   `WorkflowTermination::continue_as_new` leg (always Err)" — the mechanism differs from
+>   upstream's, so the row is `different`.
+> - **row 24** — the same dated divergence names the PORT side explicitly: "`drive_activation_for`'s
+>   arm emits the terminal `ContinueAsNewWorkflowExecution` command + `finished: true`".
+>   The tree declares the leg (`command_surface_tests.blood:875`, `test "the runner emits a
+>   terminal continue-as-new command"`). Upstream's runner arm is the `wf_completing_with_
+>   continue_as_new` integ leg (`crates/sdk-core/tests/integ_tests/workflow_tests/
+>   continue_as_new.rs` @165), which asserts the `ContinueAsNewWorkflowExecution` command — the
+>   same command, reached through a different mechanism (ours folds the termination into a
+>   YIELD; upstream's is a `WorkflowTermination`).
 
 ### Fake-sdk + live
 
