@@ -4015,6 +4015,60 @@ remaining instance legs are the init-failure / failure-conversion shapes, stage 
 `workflow_interceptors.rs` → stage 5; the 4 `cancellation.rs` → 2d; the 3 `runtime/mod.rs` +
 1 `runtime/model.rs` → 2d/3 (the model types are the result enums — `TimerResult` DONE in stage 1).
 
+## M6 Lane 8 stage 4 — the fake-sdk harness + the replay.rs legs (2027-01-01, branch `feat/lane8-stage4`)
+
+The timer blocker is gone (stage 1). This stage is the harness those legs were waiting on:
+a lang drive loop over a core worker, reusable by stage 5 and the workflow-context legs.
+`blood check` clean, `blood lint` 130 (baseline, 0 new), the legs offline. No
+`packages/sdk/workflows.blood` hunk (Qwen's stage 2 owns that file). No `packages/core`
+production edit.
+
+| file | their source |
+|---|---|
+| `packages/sdk/fake_sdk.blood` | `crates/sdk-core/tests/common/mod.rs` — `build_fake_sdk_intercepted_with_options`, `replay_sdk_worker_intercepted_with_options`, `init_core_replay_preloaded`, `ActivationAssertionsInterceptor` |
+| `packages/sdk/fake_sdk_tests.blood` | `crates/sdk-core/tests/integ_tests/workflow_tests/replay.rs` |
+| `packages/sdk/histories/*.bin` | their `tests/histories/timer_workflow_history.bin` + `ends_empty_wft_complete.bin` (the two binaries the hand-played legs decode) |
+
+### Harness mapping
+
+| their surface | ours |
+|---|---|
+| `build_fake_sdk_intercepted_with_options` + `worker.run()` | `fake_sdk_run(cfg, defs, icept)` — `build_mock_pollers`, cache forced to 1, `WorkflowTaskPollSource.MockPoll` + `Workflows.Stub`, then the lang drive loop. `MocksHolder.finish` is their stream drop-check |
+| `replay_sdk_worker_intercepted_with_options` + `worker.run()` | `replay_sdk_run(histories, defs, icept)` — `init_replay_worker` on task queue `replay_worker_test`, `WorkflowTaskPollSource.Replay`, the same drive loop |
+| `init_core_replay_preloaded` + hand-played poll/complete | `replay_core_run(task_queue, histories, steps)` — the three legs that never register a workflow |
+| `Worker::new_from_core_options` | not a second `Worker` type. `Worker.run` stays the network hello-world loop; the harness is the provide+drive those constructors wrap. Stage 5 / the 44 context legs call `fake_sdk_run` |
+| `WorkerInterceptor` trait object | **not ported** (no `Box<dyn Fn>`). The legs observe three structs: `ActivationAssertionsInterceptor` (expected `is_replaying` flags, not closures), `UniqueRunsCounter`, `UniqueShutdownWorker`. `FakeSdkInterceptors.fail_on_nondeterminism` is their `FailOnNondeterminismInterceptor` |
+| drive loop | `fs_drive_one`: observer, then eviction-only empty completion (their `is_only_eviction`) or `handle_workflow` (the registered function). Same split as the replayer |
+
+### Parity — the replay.rs legs (their tokio tests; the plan's "12" is 13 names in the file today)
+
+| # | their test | ours | status |
+|---|---|---|---|
+| 1 | `replay_flag_is_correct` | same name | matched — both rstest cases (1 and 5 timers), `AllHistory`, every asserted activation `is_replaying` |
+| 2 | `replay_flag_is_correct_partial_history` | same name | matched — first batch only, first activation not replaying |
+| 3 | `timer_workflow_replay` | same name | matched shape — binary history, `StartTimer` seq 0, eviction, activity poll `ShutDown`, shutdown sticks. Their `join!` is sequential (pull poll; see divergences) |
+| 4 | `workflow_nondeterministic_replay` | same name | matched — `ScheduleActivity` against the timer history, eviction reason `Nondeterminism`, then shutdown |
+| 5 | `replay_using_wf_function` | same name in `timer_tests.blood` | already matched (stage 1, `WorkflowReplayer`). Package fn namespace owns the name; not duplicated |
+| 6 | `replay_ending_wft_complete_with_commands_but_no_scheduled_started` | same name | matched — `TimersWf` input 3 over a 2-timer history that ends on a completed task |
+| 7 | `replay_ok_ending_with_terminated` | same name | matched |
+| 8 | `replay_ok_ending_with_timed_out` | same name | matched |
+| 9 | `replay_shutdown_worker` | same name | matched — `UniqueShutdownWorker` records 1 task queue |
+| 10 | `multiple_histories_replay` | same name | matched assertion (2 unique run ids), both rstest values. The feeder value collects `HistoryFeeder` then preloads (divergence) |
+| 11 | `multiple_histories_can_handle_dupe_run_ids` | same name | matched — three copies of one history, one run id |
+| 12 | `replay_old_patch_format` | — | **deferred to stage 2e** (`ChangesWf` / `ctx.patched` / `NotifyHasPatch`). Not 2b |
+| 13 | `replay_ends_with_empty_wft` | same name | matched — `ends_empty_wft_complete.bin`, schedule activity, empty completion, eviction |
+
+**deferred-to-2b: 0.** No `replay.rs` leg queries. The replayer's `waiting` query stays with stage 2b (in flight); not reimplemented here.
+
+### Divergences
+
+- 2027-01-01 — **no interceptor trait object.** Their `WorkerInterceptor` is a `Box<dyn WorkerInterceptor>` and `ActivationAssertionsInterceptor::then` stores a `FnOnce`. Blood cannot store that. The three structs the legs assert through are data: expected `is_replaying` flags, a set of completion run ids, a set of shutdown task queues. Stage 5 grows this into the chain; the drive loop is the hook point (`fs_note_activation` / `fs_note_completion` / `fs_note_shutdown`).
+- 2027-01-01 — **the flag legs fail if fewer activations arrive than assertions.** Their `Drop` only panics when the interceptor was never used; leftover closures are dropped unrun. We also require `seen >= expected`, so a short run cannot pass. Extras past the list are still ignored, matching their queue.
+- 2027-01-01 — **`timer_workflow_replay`'s race is sequential.** Their `join!` holds an activity poll and an eviction poll in flight while `complete_execution` runs. A pull poll cannot be in flight (L0-a). The completion runs first; the eviction poll then returns the activation it unblocked. The activity poll is `ShutDown` because `replay_worker_config` does not enable activities — the same observable, without the race.
+- 2027-01-01 — **the feeder half of `multiple_histories_replay` is collected, then preloaded.** Their `use_feeder: true` feeds a buffer-1 stream while the worker runs. `init_replay_worker` takes a `Vec`; wiring a live `HistoryFeeder` into `WorkflowTaskPollSource.Replay` is a core edit this stage does not make. The test feeds both histories (buffer 2), drains them, and replays the vec. The assertion — two distinct run ids — holds either way.
+- 2027-01-01 — **two histories need two run ids stamped by the test.** Their builder mints a uuid per instance. Ours stamps `TEST_ORIGINAL_RUN_ID` on every started event (history_builder divergence, already logged). `fs_with_run_id` rewrites the started event so `multiple_histories_replay` observes two runs. The dupe-run leg keeps the shared id.
+- 2027-01-01 — **`replay_old_patch_format` is stage 2e, not this stage.** It registers `ChangesWf`, which calls `ctx.patched`. `apply_jobs` still skips `NotifyHasPatch`. Not reimplemented, not waited on.
+- 2027-01-01 — **no `workflows.blood` hunk.** The harness calls the existing `handle_workflow` / `drive_activation_for` / `timers_wf`. Stage 2's in-flight edit of that file was not touched.
 ## M6 Lane 8 stage 2a+2b — SIGNALS + QUERIES in the lang workflow executor (2027-01-01, branch `feat/m6-lane8-signals-queries`)
 
 **Stage 2a** lands the signal dispatch (the descriptor's `signals` list + the `SignalWorkflow` job
@@ -4109,3 +4163,52 @@ the child-workflow / external-workflow / nexus resolve jobs (stage 3 — the com
   `DoUpdate` jobs as non-polling — 2c only needs the update handler + the `UpdateResponse` command.
 - **`workflow_context_from`**: the factored ctx build is the single place a handler's context comes
   from — 2c/2d/2e add their state there, not per-handler.
+
+## M6 Lane 8 stage 5 — interceptor surfaces + WorkerBuilder breadth (2027-01-01, branch `feat/lane8-stage5`)
+
+Extends stage 4's interceptors-as-data. No trait objects, no `packages/sdk/workflows.blood`, no
+`packages/core` production, no `packages/client`. `blood check` clean. Plugins deferred (below).
+
+| file | their source |
+|---|---|
+| `packages/sdk/interceptors.blood` | `crates/sdk/src/interceptors.rs` (`WorkerInterceptor` hooks) + `crates/workflow/src/workflow_interceptors.rs` (the cancellable outbound the 4 tests assert through) + the `client_interceptor_start_workflow` wrap |
+| `packages/sdk/interceptor_tests.blood` | the 4 `workflow_interceptors.rs` tests + the start-workflow wrap |
+| `packages/sdk/fake_sdk.blood` | registration-order chain on the existing drive (`fs_note_activation` / completion / shutdown) + per-run `run_worker` / `with_workflow_replay_worker` counters |
+| `packages/sdk/worker.blood` | `WorkerOptions` fields `Worker.new` was leaving at core defaults, for fields core already consumes |
+
+### Builder surface (their `WorkerOptionsBuilder` → `Worker.new`)
+
+| field | status |
+|---|---|
+| `max_worker_activities_per_second` | **landed** — forwarded; the activity poll rate limiter reads it. Zero fails `WorkerConfig.validate` at create |
+| `max_outstanding_local_activities` | **landed** — forwarded; `Worker.run` passes it to the LA manager (unset stays 100) |
+| `tuner` (`TunerHolder`, fixed-size) | **landed** — dealer uses the tuner's slots; mutually exclusive with `max_outstanding_*`. Unset still uses the 2-slot hello-world default, not their 100 |
+| `evict_cached_workflows_on_shutdown` | **landed** — forwarded and copied onto the workflow stream at run |
+| `versioning_build_id` | **landed subset** — `WorkerVersioningStrategy::None { build_id }` only |
+| `WorkerDeploymentOptions` / `WorkerDeploymentBased` | **deferred 2027-01-01** — core's enum has no deployment variant |
+| plugins (`worker_plugin`) | **deferred 2027-01-01** — proc-macro surface, no oracle without the macro. The replayer's eager plugin (Lane 7) stays the seed |
+| heartbeat throttle, eager-activity reservations, `workflow_failure_errors` sets, Nexus poller, WASM | **deferred 2027-01-01** — not on core `WorkerConfig`, or core rejects `enable_nexus` |
+| `enable_local_activities` auto-on when both are registered | **deferred 2027-01-01** — their `to_core_options` sets it; the activity poller has no local-activity branch, so turning the flag on would lie |
+| `{pid}@{hostname}` when connection identity is empty | **deferred 2027-01-01** — no hostname API without adding `Env` to `Worker.new`; live callers set an identity |
+| activity-inbound / client interceptor trait objects | **deferred 2027-01-01** — data hooks only. Client RPC wiring is `packages/client` |
+
+### Parity
+
+| # | their test | ours | status |
+|---|---|---|---|
+| 1 | `pending_cancellable_future_observes_token_cancellation` | same name | matched — pending registration fires on cancel (count 1) |
+| 2 | `completed_cancellable_future_unregisters_from_token` | same name | matched — a ready poll unregisters; cancel fires 0 |
+| 3 | `mapped_cancellable_future_unregisters_from_token` | same name | matched — map keeps the registration on the inner; poll yields 2 and unregisters |
+| 4 | `shared_cancellable_future_unregisters_from_token` | same name | matched — shared poll yields 1 and unregisters |
+| 5 | `client_interceptor_start_workflow` | same name | matched observation (calls 2, unit args, `integration-interceptor=present`). The live RPC is not wired |
+| 6 | `workflow_replayer_applies_plugins` sibling (per-run `replay_calls`) | `workflow_replayer_interceptor_bumps_per_replay_run` | matched on the harness — one `replay_sdk_run` with two histories is 1; a second run is 2; `run_calls` stays 0. The replayer still bumps at registration (Lane 7) |
+| 7 | `WorkerInterceptor` registration order (`for i in &worker_interceptors`) | `worker_interceptors_observe_activations_in_registration_order` | matched — `fake_sdk_run` records outer then inner on activation, completion, and shutdown |
+
+### Divergences
+
+- 2027-01-01 — **no interceptor trait object.** Stage 4's data reduction stands. The chain is a `Vec<str>` of names; the drive appends one `WorkerHookEvent` per name, in registration order. Outbound workflow interceptors (activity / child / signal mutate-and-replace) are not this slice — they need `workflows.blood`, which stage 2c–2e owns.
+- 2027-01-01 — **the four `workflow_interceptors.rs` tests are the cancellation-registration unit tests, not the integ `interceptors.rs` suite.** Those integ legs (mutate inputs, wrap execute, poll-once, per-instance constructors) need handler dispatch this stage does not own. The unit tests' observable — register, poll-unregisters, cancel fires only what is still live — is data.
+- 2027-01-01 — **`client_interceptor_start_workflow` does not call the server.** The wrap their interceptor asserts (before/after bump, unit args, metadata insert) is `observe_start_workflow`. Inserting that into `Client.start_workflow` is a `packages/client` edit.
+- 2027-01-01 — **plugins stay deferred.** `crates/sdk/src/plugins.rs` is a proc-macro configure surface. No oracle runs without it. One line, dated here.
+- 2027-01-01 — **the replayer's `replay_calls` bump stays at registration.** Moving it onto the replayer would make `WorkflowReplayer` hold a `Shared` and become linear (Lane 7 consumed the interceptor so the options stay affine). `replay_sdk_run` is the per-run hook the sibling asserts through.
+- 2027-01-01 — **unset tuner still means 2 slots, not 100.** Their `TunerBuilder` defaults an unset supplier to 100. `Worker.run` only consults the tuner when one is set, so hello-world's proved slot count does not move.
