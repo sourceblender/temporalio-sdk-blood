@@ -1,0 +1,647 @@
+namespace temporalio.sdk
+
+// M6 Lane 8 stage 2a+2b — SIGNALS + QUERIES in the lang workflow executor.
+//
+// Parity oracles (temporalio/sdk-rust @ 5aee6c9):
+// * `crates/workflow/src/workflow_context.rs` — the signal/query handler surface the stage-1
+//   mapping assigned to 2a/2b (the descriptor's `signals`/`queries` lists + the handler dispatch).
+// * `crates/sdk-core/tests/integ_tests/workflow_tests/queries.rs` — `query_only_activation_should_
+//   not_advance_workflow`, `nonexistent_query_should_not_advance_workflow`,
+//   `non_legacy_query_should_see_state_after_workflow_advances` (the `CounterWf` leg).
+// * `crates/sdk-core/tests/integ_tests/workflow_tests/signals.rs` — the `SignalReceiver` shape
+//   (`wait_condition(|s| s.received)` + the `#[signal]` handler).
+// * `crates/sdk-core/tests/integ_tests/workflow_replayer_tests.rs` — the signal-carrying replay leg
+//   (the stage-1 `replay_using_wf_function` pattern extended) + the `waiting` query.
+//
+// Divergences (docs/CLONE-MAP.md, 2027-01-01):
+//
+// * **The handler lists are name + fn, not just names.** Their `WorkflowDefinitionDescriptor`
+//   carries `Vec<String>` of handler names + the `#[workflow]` macro generates the name-based
+//   dispatch; Blood has no proc macros, so `RegisteredWorkflow.signals`/`.queries` carry the name +
+//   the erased handler fn — the registration data IS the handler (the `RegisteredWorkflow.run`
+//   shape stage 1 established).
+// * **The workflow struct `W` has no Blood analogue.** Their `#[signal]`/`#[query]` handlers mutate
+//   and read the workflow struct (`received`, `counter`, `polled_once`, `waiting`); a replay-from-
+//   the-start function re-executes from the top, so the persisted state is the SIGNAL DELIVERY
+//   RECORD (`WorkflowRunState.signals`) + values derived from it. A general persisted-state slot is
+//   deferred; `CounterWf`'s counter is derived (1 base increment + 1 per delivered signal).
+// * **A query-only activation does not re-execute the workflow** (their `should_poll_routines`
+//   false): the queries are answered against the retained state. This is the core's M5b-2b query
+//   path consumed by the lang side.
+// * **The replayer's `waiting`-query leg rides the executor directly.** The core replay historator
+//   injects no queries into its poll responses (a core gap — deferred-with-name), so the leg drives
+//   the query-only activation through `drive_activation_for` against the replayer's registered
+//   workflow instead of through the replay worker.
+
+// ---------------------------------------------------------------------------------------------
+// The SignalReceiver workflow (their `signals.rs` `SignalReceiver`)
+// ---------------------------------------------------------------------------------------------
+
+/// Their `SignalReceiver::run`: `ctx.wait_condition(|s| s.received).await?; Ok(())`. The port's run
+/// yields `Pending` until the `signame` signal is delivered; the result proves the handler ran.
+pub fn signal_receiver_run(mut ctx: WorkflowContext, _input: str) -> std.Result<str, WorkflowYield> {
+    if !WorkflowContext.has_delivered_signal(ctx, "signame") {
+        return .Err(.Pending)
+    }
+    .Ok("received")
+}
+
+/// Their `SignalReceiver::handle_signal`: `assert_eq!(input, "hi!"); self.received = true;`. The
+/// `received = true` is the delivery the runner records after this returns `.Ok`.
+pub fn signal_receiver_handle(mut ctx: WorkflowContext, input: str) -> std.Result<(), WorkflowYield> {
+    if input != "hi!" {
+        return .Err(.Failed { message: "signal input was not hi!" })
+    }
+    .Ok(())
+}
+
+pub fn signal_receiver_erased(
+    move ctx: WorkflowContext,
+    move args: std.Vec<temporal.api.common.v1.Payload>,
+) -> WorkflowFinish {
+    let value = json_workflow_call(signal_receiver_run, mut ctx, args)
+    WorkflowFinish { commands: std.mem.take(mut ctx.commands), value: value }
+}
+
+pub fn signal_receiver_handle_erased(
+    move ctx: WorkflowContext,
+    move args: std.Vec<temporal.api.common.v1.Payload>,
+) -> std.Result<(), WorkflowYield> {
+    json_signal_call(signal_receiver_handle, mut ctx, args)
+}
+
+/// The registered `SignalReceiver` — the descriptor's `signals` list carries `signame`.
+pub fn signal_receiver_workflow() -> RegisteredWorkflow {
+    RegisteredWorkflow {
+        workflow_type: "SignalReceiver",
+        run: signal_receiver_erased,
+        signals: [SignalHandler { name: "signame", run: signal_receiver_handle_erased }],
+        queries: [],
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// The CounterWf workflow (their `queries.rs` `CounterWf`)
+// ---------------------------------------------------------------------------------------------
+
+/// Their `CounterWf::run`: `counter += 1; wait_condition(got_signal); counter += 1; Ok(())`. The
+/// port's run waits for the `my_signal` delivery; the counter query derives the two increments.
+/// Their result is `WorkflowResult<()>` — JSON has no unit, so the port returns a string (the
+/// stage-1 `TimersWf` divergence).
+pub fn counter_wf_run(mut ctx: WorkflowContext, _input: str) -> std.Result<str, WorkflowYield> {
+    if !WorkflowContext.has_delivered_signal(ctx, "my_signal") {
+        return .Err(.Pending)
+    }
+    .Ok("counted")
+}
+
+/// Their `CounterWf::my_signal`: `self.got_signal = true;` — no input, and the delivery is the
+/// runner's (recorded after this returns `.Ok`).
+pub fn counter_my_signal(mut ctx: WorkflowContext) -> std.Result<(), WorkflowYield> {
+    .Ok(())
+}
+
+/// Their `CounterWf::get_counter` (`self.counter`): the first increment happened when the run
+/// started, the second when the signal was delivered. The port DERIVES the counter from the
+/// delivery — their struct field has no Blood analogue (see the divergence above).
+pub fn counter_get_counter(mut ctx: WorkflowContext) -> std.Result<u32, WorkflowYield> {
+    let started: u32 = 1u32
+    if WorkflowContext.has_delivered_signal(ctx, "my_signal") {
+        return .Ok(started + 1u32)
+    }
+    .Ok(started)
+}
+
+pub fn counter_wf_erased(
+    move ctx: WorkflowContext,
+    move args: std.Vec<temporal.api.common.v1.Payload>,
+) -> WorkflowFinish {
+    let value = json_workflow_call(counter_wf_run, mut ctx, args)
+    WorkflowFinish { commands: std.mem.take(mut ctx.commands), value: value }
+}
+
+pub fn counter_my_signal_erased(
+    move ctx: WorkflowContext,
+    move args: std.Vec<temporal.api.common.v1.Payload>,
+) -> std.Result<(), WorkflowYield> {
+    let _ = args
+    json_signal_call0(counter_my_signal, mut ctx)
+}
+
+pub fn counter_get_counter_erased(
+    move ctx: WorkflowContext,
+    move args: std.Vec<temporal.api.common.v1.Payload>,
+) -> std.Result<temporal.api.common.v1.Payload, WorkflowYield> {
+    let _ = args
+    json_query_call0(counter_get_counter, mut ctx)
+}
+
+/// The registered `CounterWf` — the descriptor's `signals` carries `my_signal`, `queries` carries
+/// `get_counter`.
+pub fn counter_wf() -> RegisteredWorkflow {
+    RegisteredWorkflow {
+        workflow_type: "CounterWf",
+        run: counter_wf_erased,
+        signals: [SignalHandler { name: "my_signal", run: counter_my_signal_erased }],
+        queries: [QueryHandler { name: "get_counter", run: counter_get_counter_erased }],
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// The QueryWaitWf workflow (their `queries.rs` `CompleteOnSecondPollWf`, signal-triggered)
+// ---------------------------------------------------------------------------------------------
+
+/// Their `CompleteOnSecondPollWf::run`: the run completes on the second poll. The port's run waits
+/// for the `go` signal — a query-only activation must not advance it to completion (their
+/// `query_only_activation_should_not_advance_workflow`).
+pub fn query_wait_run(mut ctx: WorkflowContext, _input: str) -> std.Result<str, WorkflowYield> {
+    if !WorkflowContext.has_delivered_signal(ctx, "go") {
+        return .Err(.Pending)
+    }
+    .Ok("done")
+}
+
+/// Their `CompleteOnSecondPollWf::get_value` (`self.polled_once`): whether the workflow has been
+/// advanced (the `go` signal delivered).
+pub fn query_wait_get_value(mut ctx: WorkflowContext) -> std.Result<bool, WorkflowYield> {
+    .Ok(WorkflowContext.has_delivered_signal(ctx, "go"))
+}
+
+pub fn query_wait_erased(
+    move ctx: WorkflowContext,
+    move args: std.Vec<temporal.api.common.v1.Payload>,
+) -> WorkflowFinish {
+    let value = json_workflow_call(query_wait_run, mut ctx, args)
+    WorkflowFinish { commands: std.mem.take(mut ctx.commands), value: value }
+}
+
+pub fn query_wait_get_value_erased(
+    move ctx: WorkflowContext,
+    move args: std.Vec<temporal.api.common.v1.Payload>,
+) -> std.Result<temporal.api.common.v1.Payload, WorkflowYield> {
+    let _ = args
+    json_query_call0(query_wait_get_value, mut ctx)
+}
+
+/// The registered `QueryWaitWf` — the descriptor's `queries` carries `get_value`.
+pub fn query_wait_workflow() -> RegisteredWorkflow {
+    RegisteredWorkflow {
+        workflow_type: "QueryWaitWf",
+        run: query_wait_erased,
+        signals: [SignalHandler { name: "go", run: query_wait_go_erased }],
+        queries: [QueryHandler { name: "get_value", run: query_wait_get_value_erased }],
+    }
+}
+
+/// Their `CompleteOnSecondPollWf` has no signal handler; the port's `go` trigger needs one (the
+/// delivery is the runner's). A no-op handler.
+pub fn query_wait_go(mut ctx: WorkflowContext) -> std.Result<(), WorkflowYield> {
+    .Ok(())
+}
+
+pub fn query_wait_go_erased(
+    move ctx: WorkflowContext,
+    move args: std.Vec<temporal.api.common.v1.Payload>,
+) -> std.Result<(), WorkflowYield> {
+    let _ = args
+    json_signal_call0(query_wait_go, mut ctx)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Activation builders
+// ---------------------------------------------------------------------------------------------
+
+fn sq_init_job(move workflow_type: str, move workflow_id: str, move argument: str) -> coresdk.workflow_activation.WorkflowActivationJob {
+    coresdk.workflow_activation.WorkflowActivationJob {
+        variant: .Some(.InitializeWorkflow(coresdk.workflow_activation.InitializeWorkflow {
+            workflow_type: workflow_type,
+            workflow_id: workflow_id,
+            arguments: [temporalio.common.to_json_payload(argument)],
+            randomness_seed: 1u64,
+        })),
+    }
+}
+
+fn sq_signal_job(move signal_name: str, move input: std.Vec<temporal.api.common.v1.Payload>) -> coresdk.workflow_activation.WorkflowActivationJob {
+    coresdk.workflow_activation.WorkflowActivationJob {
+        variant: .Some(.SignalWorkflow(coresdk.workflow_activation.SignalWorkflow {
+            signal_name: signal_name,
+            input: input,
+        })),
+    }
+}
+
+fn sq_query_job(move query_id: str, move query_type: str) -> coresdk.workflow_activation.WorkflowActivationJob {
+    coresdk.workflow_activation.WorkflowActivationJob {
+        variant: .Some(.QueryWorkflow(coresdk.workflow_activation.QueryWorkflow {
+            query_id: query_id,
+            query_type: query_type,
+        })),
+    }
+}
+
+fn sq_activation(move run_id: str, replaying: bool, move job: coresdk.workflow_activation.WorkflowActivationJob) -> coresdk.workflow_activation.WorkflowActivation {
+    coresdk.workflow_activation.WorkflowActivation { run_id: run_id, is_replaying: replaying, jobs: [job] }
+}
+
+// ---------------------------------------------------------------------------------------------
+// The executor legs: signal dispatch + query dispatch
+// ---------------------------------------------------------------------------------------------
+
+/// Their `signals.rs` `SignalReceiver` driven through the real executor: the init activation leaves
+/// the run waiting; the `SignalWorkflow` job runs the handler, records the delivery, and the
+/// re-executed function completes with `"received"` — the result proves the handler ran.
+test "a signal job runs its handler and the delivery unblocks the workflow" {
+    {
+        let defs = WorkflowDefinitions.register(WorkflowDefinitions.new(), signal_receiver_workflow())?
+        let first = drive_activation_for(
+            defs,
+            WorkflowRunState {},
+            move sq_activation("run-signal", false, move sq_init_job("SignalReceiver", "wf-signal", "x")),
+            "signal-tq",
+        )
+        assert !first.finished
+        assert !first.missing_init
+        assert !first.unknown_workflow
+        assert first.commands.len() == 0u64
+
+        let done = drive_activation_for(
+            defs,
+            first.state,
+            move sq_activation("run-signal", true, move sq_signal_job("signame", [temporalio.common.to_json_payload("hi!")])),
+            "signal-tq",
+        )
+        assert done.finished
+        assert !done.failed_task
+        assert done.commands.len() == 1u64
+        if done.commands[0].variant is .Some(.CompleteWorkflowExecution(complete)) {
+            if complete.result is .Some(payload) {
+                let result: str = temporalio.common.from_json_payload<str>(payload)?
+                assert result == "received"
+            } else {
+                assert false
+            }
+        } else {
+            assert false
+        }
+    }
+}
+
+/// Their `workflow_tests.rs::signal_workflow_signal_not_handled_on_workflow_completion`'s lang
+/// side: a signal whose name has no registered handler is DROPPED (their `decode_signal_input` →
+/// `Ok(None)` → `ActivationJobResult::None`) — the workflow keeps waiting.
+test "an unhandled signal is dropped and the workflow keeps waiting" {
+    {
+        let defs = WorkflowDefinitions.register(WorkflowDefinitions.new(), signal_receiver_workflow())?
+        let first = drive_activation_for(
+            defs,
+            WorkflowRunState {},
+            move sq_activation("run-signal2", false, move sq_init_job("SignalReceiver", "wf-signal2", "x")),
+            "signal-tq",
+        )
+        assert !first.finished
+        let still = drive_activation_for(
+            defs,
+            first.state,
+            move sq_activation("run-signal2", true, move sq_signal_job("unknown-signal", [temporalio.common.to_json_payload("hi!")])),
+            "signal-tq",
+        )
+        assert !still.finished
+        assert still.commands.len() == 0u64
+        // The delivery list is empty — the unhandled signal was dropped, not recorded.
+        assert still.state.signals.len() == 0u64
+    }
+}
+
+/// A signal handler that rejects its input fails the workflow task (their
+/// `RoutineCompletion::Signal(Err)` → `fail_wft`).
+test "a failing signal handler fails the workflow task" {
+    {
+        let defs = WorkflowDefinitions.register(WorkflowDefinitions.new(), signal_receiver_workflow())?
+        let first = drive_activation_for(
+            defs,
+            WorkflowRunState {},
+            move sq_activation("run-signal3", false, move sq_init_job("SignalReceiver", "wf-signal3", "x")),
+            "signal-tq",
+        )
+        let bad = drive_activation_for(
+            defs,
+            first.state,
+            move sq_activation("run-signal3", true, move sq_signal_job("signame", [temporalio.common.to_json_payload("nope!")])),
+            "signal-tq",
+        )
+        assert bad.failed_task
+        assert bad.task_failure_message == "signal input was not hi!"
+    }
+}
+
+/// Their `queries.rs::query_only_activation_should_not_advance_workflow`: a query-only activation
+/// (their `should_poll_routines` false) answers the query and does NOT complete the workflow.
+test "a query-only activation does not advance the workflow" {
+    {
+        let defs = WorkflowDefinitions.register(WorkflowDefinitions.new(), query_wait_workflow())?
+        let first = drive_activation_for(
+            defs,
+            WorkflowRunState {},
+            move sq_activation("run-query", false, move sq_init_job("QueryWaitWf", "wf-query", "x")),
+            "query-tq",
+        )
+        assert !first.finished
+        let answered = drive_activation_for(
+            defs,
+            first.state,
+            move sq_activation("run-query", true, move sq_query_job("q1", "get_value")),
+            "query-tq",
+        )
+        // The query-only activation did NOT complete the workflow.
+        assert !answered.finished
+        assert !answered.failed_task
+        assert answered.commands.len() == 1u64
+        if answered.commands[0].variant is .Some(.RespondToQuery(qr)) {
+            assert qr.query_id == "q1"
+            if qr.variant is .Some(.Succeeded(success)) {
+                if success.response is .Some(payload) {
+                    let value: bool = temporalio.common.from_json_payload<bool>(payload)?
+                    assert !value
+                } else {
+                    assert false
+                }
+            } else {
+                assert false
+            }
+        } else {
+            assert false
+        }
+    }
+}
+
+/// Their `queries.rs::nonexistent_query_should_not_advance_workflow`: a query whose name has no
+/// handler is answered with a failure and does not advance the workflow either.
+test "a nonexistent query does not advance the workflow" {
+    {
+        let defs = WorkflowDefinitions.register(WorkflowDefinitions.new(), query_wait_workflow())?
+        let first = drive_activation_for(
+            defs,
+            WorkflowRunState {},
+            move sq_activation("run-query2", false, move sq_init_job("QueryWaitWf", "wf-query2", "x")),
+            "query-tq",
+        )
+        let answered = drive_activation_for(
+            defs,
+            first.state,
+            move sq_activation("run-query2", true, move sq_query_job("q1", "__temporal_workflow_metadata")),
+            "query-tq",
+        )
+        assert !answered.finished
+        assert answered.commands.len() == 1u64
+        if answered.commands[0].variant is .Some(.RespondToQuery(qr)) {
+            if qr.variant is .Some(.Failed(failure)) {
+                assert failure.message.contains("No query handler")
+            } else {
+                assert false
+            }
+        } else {
+            assert false
+        }
+    }
+}
+
+/// Their `queries.rs::non_legacy_query_should_see_state_after_workflow_advances`: the `CounterWf`
+/// leg. The query before the signal sees `1`; after the signal advances the workflow, the query
+/// sees `2` — a query observes the state AFTER the workflow has advanced.
+test "a non-legacy query sees the state after the workflow advances" {
+    {
+        let defs = WorkflowDefinitions.register(WorkflowDefinitions.new(), counter_wf())?
+        let first = drive_activation_for(
+            defs,
+            WorkflowRunState {},
+            move sq_activation("run-counter", false, move sq_init_job("CounterWf", "wf-counter", "x")),
+            "counter-tq",
+        )
+        assert !first.finished
+        // q1 — before the signal: the counter is 1 (the run's first increment).
+        let q1 = drive_activation_for(
+            defs,
+            first.state,
+            move sq_activation("run-counter", true, move sq_query_job("q1", "get_counter")),
+            "counter-tq",
+        )
+        assert sq_query_u32(q1, "q1") == 1u32
+        // The signal advances the workflow (the run completes with the counter at 2).
+        let advanced = drive_activation_for(
+            defs,
+            q1.state,
+            move sq_activation("run-counter", true, move sq_signal_job("my_signal", [])),
+            "counter-tq",
+        )
+        assert advanced.finished
+        // q2 — after the signal: the counter is 2.
+        let q2 = drive_activation_for(
+            defs,
+            advanced.state,
+            move sq_activation("run-counter", true, move sq_query_job("q2", "get_counter")),
+            "counter-tq",
+        )
+        assert sq_query_u32(q2, "q2") == 2u32
+    }
+}
+
+/// Read a successful `RespondToQuery` payload as a `u32` (the leg's assertion helper).
+fn sq_query_u32(outcome: DriveOutcome, move query_id: str) -> u32 {
+    if outcome.commands.len() != 1u64 {
+        return 0u32
+    }
+    if outcome.commands[0].variant is .Some(.RespondToQuery(qr)) {
+        if qr.query_id == query_id {
+            if qr.variant is .Some(.Succeeded(success)) {
+                if success.response is .Some(payload) {
+                    let value: std.Result<u32, temporalio.common.PayloadConversionError> = try {
+                        temporalio.common.from_json_payload<u32>(payload)?
+                    }
+                    if value is .Ok(v) {
+                        return v
+                    }
+                }
+            }
+        }
+    }
+    0u32
+}
+
+// ---------------------------------------------------------------------------------------------
+// The waiting-query leg (the replayer legs' `waiting` query, riding the executor)
+// ---------------------------------------------------------------------------------------------
+
+/// The `waiting` query of the replayer legs: the query reports the workflow's wait state, and it
+/// flips as the workflow advances. (The core replay historator injects no queries — a core gap — so
+/// this rides `drive_activation_for` against the replayer's registered workflow shape.)
+test "the waiting query reports the wait state and flips as the workflow advances" {
+    {
+        let defs = WorkflowDefinitions.register(WorkflowDefinitions.new(), query_wait_workflow())?
+        let first = drive_activation_for(
+            defs,
+            WorkflowRunState {},
+            move sq_activation("run-wait", false, move sq_init_job("QueryWaitWf", "wf-wait", "x")),
+            "wait-tq",
+        )
+        // Waiting: `get_value` is false.
+        let waiting = drive_activation_for(
+            defs,
+            first.state,
+            move sq_activation("run-wait", true, move sq_query_job("w1", "get_value")),
+            "wait-tq",
+        )
+        assert !waiting.finished
+        assert sq_query_bool(waiting, "w1") == false
+        // The signal advances the workflow.
+        let advanced = drive_activation_for(
+            defs,
+            waiting.state,
+            move sq_activation("run-wait", true, move sq_signal_job("go", [])),
+            "wait-tq",
+        )
+        assert advanced.finished
+        // Advanced: `get_value` is true.
+        let done = drive_activation_for(
+            defs,
+            advanced.state,
+            move sq_activation("run-wait", true, move sq_query_job("w2", "get_value")),
+            "wait-tq",
+        )
+        assert sq_query_bool(done, "w2") == true
+    }
+}
+
+/// Read a successful `RespondToQuery` payload as a `bool`.
+fn sq_query_bool(outcome: DriveOutcome, move query_id: str) -> bool {
+    if outcome.commands.len() != 1u64 {
+        return false
+    }
+    if outcome.commands[0].variant is .Some(.RespondToQuery(qr)) {
+        if qr.query_id == query_id {
+            if qr.variant is .Some(.Succeeded(success)) {
+                if success.response is .Some(payload) {
+                    let value: std.Result<bool, temporalio.common.PayloadConversionError> = try {
+                        temporalio.common.from_json_payload<bool>(payload)?
+                    }
+                    if value is .Ok(v) {
+                        return v
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+// ---------------------------------------------------------------------------------------------
+// The replayer leg: a signal-carrying canned history through the REAL replayer
+// ---------------------------------------------------------------------------------------------
+
+/// The `SignalReceiver` history: their `signal_workflow` canned-history shape — WES, a full first
+/// WFT (the workflow is waiting for the signal; it completes with no commands), the
+/// `WorkflowExecutionSignaled` event, a full second WFT (the signal job runs the handler and the
+/// run completes), and the completion.
+fn signal_receiver_replay_history() -> temporalio.client.WorkflowHistory {
+    let t = temporalio.core.TestHistoryBuilder {}
+    let attrs = temporalio.core.default_wes_attribs()
+    attrs.original_execution_run_id = "run-signal-replay"
+    let _ = temporalio.core.TestHistoryBuilder.push_event(
+        mut t,
+        .WorkflowExecutionStarted,
+        .WorkflowExecutionStartedEventAttributes(attrs),
+    )
+    temporalio.core.TestHistoryBuilder.set_wf_type(mut t, "SignalReceiver")
+    let payloads = temporal.api.common.v1.Payloads {
+        payloads: [temporalio.common.to_json_payload("x")],
+    }
+    temporalio.core.TestHistoryBuilder.set_wf_input(mut t, payloads)
+    temporalio.core.TestHistoryBuilder.add_full_wf_task(mut t)
+    let _ = temporalio.core.TestHistoryBuilder.add_we_signaled(
+        mut t,
+        "signame",
+        [temporalio.common.to_json_payload("hi!")],
+    )
+    temporalio.core.TestHistoryBuilder.add_full_wf_task(mut t)
+    let _ = temporalio.core.TestHistoryBuilder.add_workflow_execution_completed(mut t)
+    let events = temporalio.core.TestHistoryBuilder.into_events(t)
+    temporalio.client.WorkflowHistory { events: events, workflow_id: .Some("wf-signal-replay") }
+}
+
+/// Their `workflow_replayer_tests.rs`'s signal-carrying replay leg: the replayer drives the
+/// registered `SignalReceiver` through the canned history — the first WFT leaves the run waiting,
+/// the `WorkflowExecutionSignaled` event becomes a `SignalWorkflow` job, the registered handler
+/// runs, and the run completes with `"received"`. A clean replay (no failure) is the proof: the
+/// handler ran from HISTORY, not from a live signal.
+test "replay: a signal-carrying history replays through the registered signal handler" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let opts = WorkflowReplayerOptions.new()
+        let opts = WorkflowReplayerOptions.register_workflow(opts, signal_receiver_workflow())?
+        let replayer = WorkflowReplayer.new(opts)?
+        let history = signal_receiver_replay_history()
+        let results = WorkflowReplayer.replay_workflows(replayer, [history])?
+        assert results.len() == 1u64
+        assert results[0].replay_failure is .None
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// The live leg — the hello-world live pattern extended to a signal workflow
+// ---------------------------------------------------------------------------------------------
+
+/// The ONE live leg (the stage-2a requirement): a signal sent right after `start_workflow` lands
+/// in the first WFT or a later one — the workflow yields `Pending` until the delivery, so
+/// `run_until_completions` handles either. The result `"received"` proves the lang signal handler
+/// ran on the dev server's history.
+test "live: a lang signal handler runs when the server delivers the signal" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, tls.Disabled } {
+        if !sdk_live_enabled() {
+            std.test.skip("set TEMPORAL_LIVE=1 with `temporal server start-dev` running on 127.0.0.1:7233")
+        }
+        let options = temporalio.client.ConnectionOptions.new(sdk_live_address())
+        let options = temporalio.client.ConnectionOptions.set_client_name(move options, "temporal-blood-sdk-signal")
+        let options = temporalio.client.ConnectionOptions.with_compression(move options, .None)
+        let options = temporalio.client.ConnectionOptions.set_identity(move options, "blood-sdk-signal")
+        let pool_config: temporalio.client.Connection = temporalio.client.Connection.from_options(options.clone())
+        provide {
+            temporalio.client.ChannelPool.Live(pool_config),
+            temporalio.client.GrpcCaller.Network,
+            std.sys.Clock.Live,
+            std.sys.Random.Live,
+        } {
+            let conn: temporalio.client.Connection = temporalio.client.Connection.connect(move options)?
+            let starter = temporalio.client.Client.new(conn.clone(), temporalio.client.ClientOptions.new("default"))
+            let worker_client = temporalio.client.Client.new(conn, temporalio.client.ClientOptions.new("default"))
+            let task_queue: str = "sdk-signal-${temporalio.client.new_uuid_v4()}"
+            let workflow_id: str = "sdk-signal-${temporalio.client.new_uuid_v4()}"
+            let handle = temporalio.client.Client.start_workflow(
+                starter,
+                temporalio.client.UntypedWorkflow.new("SignalReceiver"),
+                temporalio.common.RawValue.from_json("x"),
+                temporalio.client.WorkflowStartOptions.new(task_queue.clone(), workflow_id),
+            )?
+            let _ = dbg("sdk signal: started ${task_queue}")
+            let worker_options = WorkerOptions.register_workflow(
+                WorkerOptions.new(task_queue),
+                signal_receiver_workflow(),
+            )?
+            let worker = Worker.new(Runtime.from_current(), worker_client, move worker_options)?
+            // The signal lands in the first WFT or a later one (the workflow yields `Pending`
+            // until the delivery); `run_until_completions` waits for the completion either way.
+            temporalio.client.WorkflowHandle.signal(
+                handle,
+                temporalio.client.UntypedSignal.new("signame"),
+                temporalio.common.RawValue.from_json("hi!"),
+                temporalio.client.WorkflowSignalOptions.default(),
+            )?
+            Worker.run_until_completions(move worker, 1u64)?
+            let result = temporalio.client.WorkflowHandle.get_result(
+                handle,
+                temporalio.client.WorkflowGetResultOptions.default(),
+            )?
+            let outcome: str = temporalio.common.RawValue.to_json<str>(move result)?
+            let _ = dbg("sdk signal: result = ${outcome}")
+            assert outcome == "received"
+        }
+    }
+}
