@@ -105,6 +105,97 @@ fn wt_completion() -> coresdk.workflow_completion.WorkflowActivationCompletion {
     }
 }
 
+/// A poll response carrying their `single_timer` replay shape (`hist_batches=&[2]`): their
+/// `get_history_info(2)` — the full history up to WFT #2, so ONE response carries two WFT
+/// sequences and `previous_started_event_id` is WFT #1's started id (the run replays). Their
+/// `hist_to_poll_resp(..., ResponseType::ToTaskNum(2))`.
+fn wt_replay_wft_response(attempt: u32) -> temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse {
+    let t = canned_single_timer("1")
+    let info = TestHistoryBuilder.history_info(t, 2u64)
+    let resp = HistoryInfo.as_poll_wft_response(info)
+    resp.task_token = std.bytes.of_str("wft-token")
+    resp.workflow_execution = .Some(temporal.api.common.v1.WorkflowExecution {
+        workflow_id: "wf-id",
+        run_id: "run-id",
+    })
+    resp.workflow_execution_task_queue = .Some(temporal.api.taskqueue.v1.TaskQueue { name: "tq" })
+    resp.attempt = attempt.to_i32()
+    resp
+}
+
+/// Lang's reply with one `StartTimer` command (their `start_timer_cmd(1, Duration::from_secs(1))`).
+fn wt_start_timer_completion(seq: u32) -> coresdk.workflow_completion.WorkflowActivationCompletion {
+    coresdk.workflow_completion.WorkflowActivationCompletion {
+        run_id: "run-id",
+        status: .Some(.Successful(coresdk.workflow_completion.Success {
+            commands: [
+                coresdk.workflow_commands.WorkflowCommand {
+                    variant: .Some(.StartTimer(coresdk.workflow_commands.StartTimer {
+                        seq: seq,
+                        start_to_fire_timeout: .Some(google.protobuf.Duration { seconds: 1, nanos: 0 }),
+                    })),
+                },
+            ],
+            used_internal_flags: [],
+            versioning_behavior: .Unspecified,
+        })),
+    }
+}
+
+/// Lang's reply with one `ScheduleActivity` command (their `default_act_sched()`'s shape).
+fn wt_schedule_activity_completion(seq: u32) -> coresdk.workflow_completion.WorkflowActivationCompletion {
+    coresdk.workflow_completion.WorkflowActivationCompletion {
+        run_id: "run-id",
+        status: .Some(.Successful(coresdk.workflow_completion.Success {
+            commands: [
+                coresdk.workflow_commands.WorkflowCommand {
+                    variant: .Some(.ScheduleActivity(coresdk.workflow_commands.ScheduleActivity {
+                        seq: seq,
+                        activity_id: "fake_activity",
+                        activity_type: "StubActivity",
+                        start_to_close_timeout: .Some(google.protobuf.Duration { seconds: 10, nanos: 0 }),
+                    })),
+                },
+            ],
+            used_internal_flags: [],
+            versioning_behavior: .Unspecified,
+        })),
+    }
+}
+
+/// Lang's reply completing the workflow (their `CompleteWorkflowExecution { result: None }`).
+fn wt_complete_workflow_completion() -> coresdk.workflow_completion.WorkflowActivationCompletion {
+    coresdk.workflow_completion.WorkflowActivationCompletion {
+        run_id: "run-id",
+        status: .Some(.Successful(coresdk.workflow_completion.Success {
+            commands: [
+                coresdk.workflow_commands.WorkflowCommand {
+                    variant: .Some(.CompleteWorkflowExecution(coresdk.workflow_commands.CompleteWorkflowExecution {})),
+                },
+            ],
+            used_internal_flags: [],
+            versioning_behavior: .Unspecified,
+        })),
+    }
+}
+
+/// Lang's failed reply (their `gen_assert_and_fail` / `WorkflowActivationCompletion::from_failed`;
+/// an unset `force_cause` becomes `WorkflowWorkerUnhandledFailure`).
+fn wt_failed_completion(move message: str) -> coresdk.workflow_completion.WorkflowActivationCompletion {
+    coresdk.workflow_completion.WorkflowActivationCompletion {
+        run_id: "run-id",
+        status: .Some(.Failed(coresdk.workflow_completion.Failure {
+            failure: .Some(temporal.api.failure.v1.Failure { message: message }),
+            force_cause: .Unspecified,
+        })),
+    }
+}
+
+/// How many polls a scripted poll source has seen (their `poll_count`).
+fn wt_poll_calls(state: std.sync.Shared<std.sync.Mutex<ManualPoller>>) -> u64 {
+    std.sync.Shared.with_mutex(state, { m => { m.calls } })
+}
+
 // ---------------------------------------------------------------------------------------------
 // `WorkerConfig`
 // ---------------------------------------------------------------------------------------------
@@ -640,6 +731,385 @@ test "a task with no WorkflowExecutionStarted event is dropped" {
             assert Workflows.dropped_tasks() == 1u64
             assert Workflows.activations_returned() == 0u64
             assert SlotDealer.extant(.Workflow) == 0u64
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// M5a: the multi-sequence activation loop, WFT-failure reporting, and re-delivery (M5a-1/2/4)
+// ---------------------------------------------------------------------------------------------
+
+test "workflows_stub_replays_a_multi_sequence_wft_and_completes_it_once" {
+    // Their `single_timer`'s `replay` case (`hist_batches=&[2]`): ONE poll response carries two
+    // WFT sequences. The first activation replays the first task; lang's StartTimer queues the
+    // command; the completion runs their `apply_next_task_if_ready` — the second sequence applies
+    // from the SAME buffered history and its FireTimer job ships as the next activation, before
+    // any new poll. The WFT is completed exactly once, at the end (their `should_respond`), and
+    // the replayed StartTimer is consumed by history — only the new command rides the completion.
+    provide { std.tasks.PoolTasks, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let counters = std.sync.Shared.new_mutex(dealer_counters(2u64, 2u64))
+        defer std.sync.Shared.release_mutex(move counters)
+        let manual = std.sync.Shared.new_mutex(ManualPoller {
+            steps: [.Ok { resp: .Workflow(wt_replay_wft_response(1u32)) }],
+        })
+        defer std.sync.Shared.release_mutex(move manual)
+        let reply = temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedResponse.encode(
+            temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedResponse {},
+        )
+        let script = std.sync.Shared.new_mutex(
+            temporalio.client.Script.empty().with("RespondWorkflowTaskCompleted", [.Reply { proto: reply }]),
+        )
+        defer std.sync.Shared.release_mutex(move script)
+        let workflows = new_workflows_state()
+        defer std.sync.Shared.release_mutex(move workflows)
+
+        let worker = Worker.new(WorkerConfig.new("default", "tq"), wt_connection())
+        let client = WorkerClient.new(wt_connection(), "default", "worker-key")
+
+        provide {
+            Shutdown.Source(new_shutdown_state(), new_shutdown_wake()),
+            SlotDealer.Fixed(counters.share()),
+            PollerCountObserver.None,
+            WorkflowTaskPollSource.Manual(manual.share()),
+            WorkflowTaskPollBuffer.Permitted,
+            Workflows.Stub(workflows.share(), client, NamespaceCapabilities {}),
+            temporalio.client.GrpcCaller.Scripted(script.share()),
+        } {
+            // 1. One poll delivers both sequences' worth of history; the first activation is the
+            //    replayed first task (their `replay` case starts replaying — `previous_started_event_id`
+            //    is WFT #1's started id).
+            let activation = Worker.poll_workflow_activation(worker)?
+            assert activation.run_id == "run-id"
+            assert activation.is_replaying
+            assert activation.jobs.len() == 1u64
+            if activation.jobs[0].variant is .Some(.InitializeWorkflow(_)) {
+                assert true
+            } else {
+                assert false
+            }
+            assert Workflows.outstanding_workflow_tasks() == 1u64
+            assert wt_poll_calls(manual) == 1u64
+
+            // 2. Lang starts the timer. The completion runs their `apply_next_task_if_ready`:
+            //    the second sequence applies from the same buffered history, the FireTimer job
+            //    queues — and the WFT is NOT completed yet (their `should_respond`: the machines
+            //    are behind). The task stays outstanding with the same token.
+            Worker.complete_workflow_activation(worker, wt_start_timer_completion(1u32))?
+            assert Workflows.outstanding_workflow_tasks() == 1u64
+            let calls1 = std.sync.Shared.with_mutex(script, { s => { temporalio.client.Script.calls(s, "RespondWorkflowTaskCompleted") } })
+            assert calls1 == 0u64
+            assert Workflows.completions_accepted() == 1u64
+
+            // 3. The next activation ships from the pending queue — before any new poll (their
+            //    WFStream: "completions can return more than one activation"). The poll source
+            //    is never touched a second time.
+            let activation2 = Worker.poll_workflow_activation(worker)?
+            assert activation2.run_id == "run-id"
+            assert activation2.jobs.len() == 1u64
+            if activation2.jobs[0].variant is .Some(.FireTimer(ft)) {
+                assert ft.seq == 1u32
+            } else {
+                assert false
+            }
+            assert wt_poll_calls(manual) == 1u64
+            assert Workflows.activations_returned() == 2u64
+
+            // 4. Lang completes the workflow. The machines are now caught up, so the ONE WFT
+            //    completion goes out — carrying only the new command: the replayed StartTimer was
+            //    consumed by the history's TimerStarted (their `prepare_commands` / `get_commands`).
+            Worker.complete_workflow_activation(worker, wt_complete_workflow_completion())?
+            assert Workflows.outstanding_workflow_tasks() == 0u64
+            assert Workflows.completions_accepted() == 2u64
+            let requests = std.sync.Shared.with_mutex(script, { s => { temporalio.client.Script.requests(s) } })
+            assert requests.len() == 1u64
+            let decoded: std.Result<temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedRequest, proto.Error> = try {
+                temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedRequest.decode(
+                    requests[0].proto.view_of(),
+                    proto.Options.standard(),
+                )?
+            }
+            if decoded is .Ok(req) {
+                assert req.task_token == std.bytes.of_str("wft-token")
+                assert req.commands.len() == 1u64
+                assert req.commands[0].command_type is .CompleteWorkflowExecution
+            } else {
+                assert false
+            }
+        }
+    }
+}
+
+test "workflows_stub_failed_completion_reports_the_wft_failure_and_recovers" {
+    // Their `complete_activation_with_failure` + `workflow_failures_only_reported_once`: a failed
+    // completion reports the WFT failure (first attempt only) and evicts the run — their
+    // `failed_completion` → `handle_activation_failed` → `ReportWFTFail` — so the server retries
+    // the task and the workflow starts over.
+    provide { std.tasks.PoolTasks, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let counters = std.sync.Shared.new_mutex(dealer_counters(2u64, 2u64))
+        defer std.sync.Shared.release_mutex(move counters)
+        // Each redelivery carries its own attempt number: the failure is reported for the first
+        // attempt only (their `handle_activation_failed`'s non-first-attempt rule).
+        let resp1 = wt_wft_response()
+        let resp2 = wt_wft_response()
+        resp2.attempt = 2
+        let resp3 = wt_wft_response()
+        resp3.attempt = 3
+        let manual = std.sync.Shared.new_mutex(ManualPoller {
+            steps: [
+                .Ok { resp: .Workflow(move resp1) },
+                .Ok { resp: .Workflow(move resp2) },
+                .Ok { resp: .Workflow(move resp3) },
+            ],
+        })
+        defer std.sync.Shared.release_mutex(move manual)
+        let fail_reply = temporal.api.workflowservice.v1.RespondWorkflowTaskFailedResponse.encode(
+            temporal.api.workflowservice.v1.RespondWorkflowTaskFailedResponse {},
+        )
+        let complete_reply = temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedResponse.encode(
+            temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedResponse {},
+        )
+        let script = std.sync.Shared.new_mutex(
+            temporalio.client.Script.empty()
+                .with("RespondWorkflowTaskFailed", [.Reply { proto: fail_reply }])
+                .with("RespondWorkflowTaskCompleted", [.Reply { proto: complete_reply }]),
+        )
+        defer std.sync.Shared.release_mutex(move script)
+        let workflows = new_workflows_state()
+        defer std.sync.Shared.release_mutex(move workflows)
+
+        let worker = Worker.new(WorkerConfig.new("default", "tq"), wt_connection())
+        let client = WorkerClient.new(wt_connection(), "default", "worker-key")
+
+        provide {
+            Shutdown.Source(new_shutdown_state(), new_shutdown_wake()),
+            SlotDealer.Fixed(counters.share()),
+            PollerCountObserver.None,
+            WorkflowTaskPollSource.Manual(manual.share()),
+            WorkflowTaskPollBuffer.Permitted,
+            Workflows.Stub(workflows.share(), client, NamespaceCapabilities {}),
+            temporalio.client.GrpcCaller.Scripted(script.share()),
+        } {
+            // 1. The first attempt fails: the WFT failure is reported once, the run is evicted,
+            //    and the slot comes back (their `request_eviction` blows the cached data).
+            let activation = Worker.poll_workflow_activation(worker)?
+            assert activation.run_id == "run-id"
+            Worker.complete_workflow_activation(worker, wt_failed_completion("boom"))?
+            assert Workflows.reported_failures() == 1u64
+            assert Workflows.outstanding_workflow_tasks() == 0u64
+            assert Workflows.retained_workflows() == 0u64
+            assert SlotDealer.extant(.Workflow) == 0u64
+            let requests = std.sync.Shared.with_mutex(script, { s => { temporalio.client.Script.requests(s) } })
+            assert requests.len() == 1u64
+            let decoded: std.Result<temporal.api.workflowservice.v1.RespondWorkflowTaskFailedRequest, proto.Error> = try {
+                temporal.api.workflowservice.v1.RespondWorkflowTaskFailedRequest.decode(
+                    requests[0].proto.view_of(),
+                    proto.Options.standard(),
+                )?
+            }
+            if decoded is .Ok(req) {
+                // Their `WorkflowWorkerUnhandledFailure` — an unset `force_cause`.
+                assert req.cause is .WorkflowWorkerUnhandledFailure
+                assert req.task_token == std.bytes.of_str("wft-token")
+                if req.failure is .Some(f) {
+                    assert f.message == "boom"
+                } else {
+                    assert false
+                }
+            } else {
+                assert false
+            }
+
+            // 2. The server redelivers the task (attempt 2) and it fails again: NOT reported —
+            //    their "Not reporting workflow task failure on non-first attempt". The failure
+            //    counter stays at one.
+            let activation2 = Worker.poll_workflow_activation(worker)?
+            assert activation2.run_id == "run-id"
+            Worker.complete_workflow_activation(worker, wt_failed_completion("boom again"))?
+            assert Workflows.reported_failures() == 1u64
+            let requests2 = std.sync.Shared.with_mutex(script, { s => { temporalio.client.Script.requests(s) } })
+            assert requests2.len() == 1u64
+
+            // 3. The third delivery succeeds: the run starts over from the polled history (the
+            //    failed completion retained nothing) and the WFT completes normally.
+            let activation3 = Worker.poll_workflow_activation(worker)?
+            assert activation3.run_id == "run-id"
+            Worker.complete_workflow_activation(worker, wt_completion())?
+            assert Workflows.completions_accepted() == 3u64
+            assert Workflows.reported_failures() == 1u64
+            let requests3 = std.sync.Shared.with_mutex(script, { s => { temporalio.client.Script.requests(s) } })
+            assert requests3.len() == 2u64
+        }
+    }
+}
+
+test "workflows_stub_nondeterminism_fails_the_wft_and_the_run_recovers" {
+    // Their `fail_wft_then_recover`: lang replies with an activity where the history has a timer —
+    // the machines nondeterminism-error while applying the next replayed sequence, the WFT fails
+    // with `NonDeterministicError` (first attempt only), and the run is evicted. The server
+    // redelivers; the run starts over and recovers.
+    provide { std.tasks.PoolTasks, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let counters = std.sync.Shared.new_mutex(dealer_counters(2u64, 2u64))
+        defer std.sync.Shared.release_mutex(move counters)
+        let manual = std.sync.Shared.new_mutex(ManualPoller {
+            steps: [
+                .Ok { resp: .Workflow(wt_replay_wft_response(1u32)) },
+                .Ok { resp: .Workflow(wt_replay_wft_response(2u32)) },
+            ],
+        })
+        defer std.sync.Shared.release_mutex(move manual)
+        let fail_reply = temporal.api.workflowservice.v1.RespondWorkflowTaskFailedResponse.encode(
+            temporal.api.workflowservice.v1.RespondWorkflowTaskFailedResponse {},
+        )
+        let complete_reply = temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedResponse.encode(
+            temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedResponse {},
+        )
+        let script = std.sync.Shared.new_mutex(
+            temporalio.client.Script.empty()
+                .with("RespondWorkflowTaskFailed", [.Reply { proto: fail_reply }])
+                .with("RespondWorkflowTaskCompleted", [.Reply { proto: complete_reply }]),
+        )
+        defer std.sync.Shared.release_mutex(move script)
+        let workflows = new_workflows_state()
+        defer std.sync.Shared.release_mutex(move workflows)
+
+        let worker = Worker.new(WorkerConfig.new("default", "tq"), wt_connection())
+        let client = WorkerClient.new(wt_connection(), "default", "worker-key")
+
+        provide {
+            Shutdown.Source(new_shutdown_state(), new_shutdown_wake()),
+            SlotDealer.Fixed(counters.share()),
+            PollerCountObserver.None,
+            WorkflowTaskPollSource.Manual(manual.share()),
+            WorkflowTaskPollBuffer.Permitted,
+            Workflows.Stub(workflows.share(), client, NamespaceCapabilities {}),
+            temporalio.client.GrpcCaller.Scripted(script.share()),
+        } {
+            // 1. The wrong command: the machines error while the completion's replay loop applies
+            //    the timer sequence (their "Start an activity instead of a timer, triggering
+            //    nondeterminism error"), and the WFT fails with `NonDeterministicError`.
+            let activation = Worker.poll_workflow_activation(worker)?
+            assert activation.is_replaying
+            Worker.complete_workflow_activation(worker, wt_schedule_activity_completion(1u32))?
+            assert Workflows.reported_failures() == 1u64
+            assert Workflows.outstanding_workflow_tasks() == 0u64
+            assert Workflows.retained_workflows() == 0u64
+            let requests = std.sync.Shared.with_mutex(script, { s => { temporalio.client.Script.requests(s) } })
+            assert requests.len() == 1u64
+            let decoded: std.Result<temporal.api.workflowservice.v1.RespondWorkflowTaskFailedRequest, proto.Error> = try {
+                temporal.api.workflowservice.v1.RespondWorkflowTaskFailedRequest.decode(
+                    requests[0].proto.view_of(),
+                    proto.Options.standard(),
+                )?
+            }
+            if decoded is .Ok(req) {
+                // Their `expect_fail_wft_matcher`: NonDeterministicError.
+                assert req.cause is .NonDeterministicError
+            } else {
+                assert false
+            }
+
+            // 2. The redelivery starts the run over; this time lang starts the timer, the replay
+            //    loop applies the timer sequence, and the FireTimer activation ships from the
+            //    pending queue (no new poll).
+            let activation2 = Worker.poll_workflow_activation(worker)?
+            assert activation2.run_id == "run-id"
+            assert activation2.is_replaying
+            Worker.complete_workflow_activation(worker, wt_start_timer_completion(1u32))?
+            assert Workflows.outstanding_workflow_tasks() == 1u64
+            assert wt_poll_calls(manual) == 2u64
+            let activation3 = Worker.poll_workflow_activation(worker)?
+            assert activation3.jobs.len() == 1u64
+            if activation3.jobs[0].variant is .Some(.FireTimer(ft)) {
+                assert ft.seq == 1u32
+            } else {
+                assert false
+            }
+            assert wt_poll_calls(manual) == 2u64
+
+            // 3. Lang completes the workflow; the caught-up machines' single WFT completion goes
+            //    out with only the new command.
+            Worker.complete_workflow_activation(worker, wt_complete_workflow_completion())?
+            assert Workflows.outstanding_workflow_tasks() == 0u64
+            let requests2 = std.sync.Shared.with_mutex(script, { s => { temporalio.client.Script.requests(s) } })
+            assert requests2.len() == 2u64
+            let decoded2: std.Result<temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedRequest, proto.Error> = try {
+                temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedRequest.decode(
+                    requests2[1].proto.view_of(),
+                    proto.Options.standard(),
+                )?
+            }
+            if decoded2 is .Ok(req) {
+                assert req.commands.len() == 1u64
+                assert req.commands[0].command_type is .CompleteWorkflowExecution
+            } else {
+                assert false
+            }
+        }
+    }
+}
+
+test "workflows_stub_redelivering_the_same_wft_does_not_double_execute" {
+    // M5a-4: a run that completed a WFT with the workflow unfinished keeps its machines
+    // (`WorkflowsState.retained`, their run cache). A redelivery of the same task reuses them —
+    // the events are not re-applied (their ordering check would `fatal!`), so no activation
+    // ships but an empty one (their `get_next_activation` returns an activation unconditionally),
+    // and the run completes the task again.
+    provide { std.tasks.PoolTasks, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let counters = std.sync.Shared.new_mutex(dealer_counters(2u64, 2u64))
+        defer std.sync.Shared.release_mutex(move counters)
+        let manual = std.sync.Shared.new_mutex(ManualPoller {
+            steps: [.Ok { resp: .Workflow(wt_wft_response()) }],
+        })
+        defer std.sync.Shared.release_mutex(move manual)
+        let reply = temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedResponse.encode(
+            temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedResponse {},
+        )
+        let script = std.sync.Shared.new_mutex(
+            temporalio.client.Script.empty().with("RespondWorkflowTaskCompleted", [.Reply { proto: reply }]),
+        )
+        defer std.sync.Shared.release_mutex(move script)
+        let workflows = new_workflows_state()
+        defer std.sync.Shared.release_mutex(move workflows)
+
+        let worker = Worker.new(WorkerConfig.new("default", "tq"), wt_connection())
+        let client = WorkerClient.new(wt_connection(), "default", "worker-key")
+
+        provide {
+            Shutdown.Source(new_shutdown_state(), new_shutdown_wake()),
+            SlotDealer.Fixed(counters.share()),
+            PollerCountObserver.None,
+            WorkflowTaskPollSource.Manual(manual.share()),
+            WorkflowTaskPollBuffer.Permitted,
+            Workflows.Stub(workflows.share(), client, NamespaceCapabilities {}),
+            temporalio.client.GrpcCaller.Scripted(script.share()),
+        } {
+            // 1. The first task completes with no commands; the workflow is unfinished, so the
+            //    run's machines are retained.
+            let activation = Worker.poll_workflow_activation(worker)?
+            assert activation.run_id == "run-id"
+            Worker.complete_workflow_activation(worker, wt_completion())?
+            assert Workflows.outstanding_workflow_tasks() == 0u64
+            assert Workflows.retained_workflows() == 1u64
+            let calls1 = std.sync.Shared.with_mutex(script, { s => { temporalio.client.Script.calls(s, "RespondWorkflowTaskCompleted") } })
+            assert calls1 == 1u64
+
+            // 2. The server redelivers the same task. The retained machines are reused; the
+            //    history is already applied, so nothing re-runs (no "History is out of order" —
+            //    the task is not dropped) and the activation ships empty.
+            let activation2 = Worker.poll_workflow_activation(worker)?
+            assert activation2.run_id == "run-id"
+            assert activation2.jobs.len() == 0u64
+            assert Workflows.dropped_tasks() == 0u64
+            assert Workflows.outstanding_workflow_tasks() == 1u64
+            assert Workflows.retained_workflows() == 0u64
+
+            // 3. Completing the empty activation completes the redelivered task — a second WFT
+            //    completion goes out, and the run is retained again for the next one.
+            Worker.complete_workflow_activation(worker, wt_completion())?
+            assert Workflows.outstanding_workflow_tasks() == 0u64
+            assert Workflows.retained_workflows() == 1u64
+            let calls2 = std.sync.Shared.with_mutex(script, { s => { temporalio.client.Script.calls(s, "RespondWorkflowTaskCompleted") } })
+            assert calls2 == 2u64
         }
     }
 }

@@ -351,6 +351,44 @@ test "single_timer" {
     }
 }
 
+test "single_timer_replay_loop_applies_the_next_sequence_without_a_new_fetch" {
+    // Their `single_timer`'s `replay` case (`hist_batches=&[2]`): ONE history carrying two WFT
+    // sequences. Their `apply_next_task_if_ready` (the port is `wm_apply_next_task_if_ready`)
+    // applies the second sequence straight from the run's buffered history — no second
+    // `new_work_from_server`, no page fetch — and the FireTimer job ships as the next activation.
+    // M5a-1.
+    let t = canned_single_timer("1")
+    let hist = wm_test_update(t)
+    let wfm = wm_new(wm_test_basics(hist.clone()))
+    let _ = wm_new_work_from_server(mut wfm, hist.clone(), false)
+    let act1 = wm_get_wf_activation(mut wfm)
+    wf_prepare_to_ship_activation(mut act1)
+    assert_init_job(act1)
+
+    let _ = wm_iterate_machines(mut wfm, [start_timer_cmd(1u32)])
+    let cmds = wm_get_commands(mut wfm)
+    assert cmds.len() == 1u64
+    assert cmds[0].command_type is .StartTimer
+
+    // The loop — not a fetch. Their `apply_next_task_if_ready` keeps applying tasks while there
+    // are events, replay continues, and no activation is needed; the second sequence produces
+    // the FireTimer job, so the loop stops there (activation needed).
+    let applied: std.Result<(), WFMachinesError> = wm_apply_next_task_if_ready(mut wfm)
+    assert applied is .Ok(_)
+    let act2 = wm_get_wf_activation(mut wfm)
+    wf_prepare_to_ship_activation(mut act2)
+    assert act2.jobs.len() == 1u64
+    if act2.jobs[0].variant is .Some(.FireTimer(ft)) {
+        assert ft.seq == 1u32
+    } else {
+        assert false
+    }
+
+    // Caught up: the loop is a no-op (their early return — nothing ready to apply).
+    let applied2: std.Result<(), WFMachinesError> = wm_apply_next_task_if_ready(mut wfm)
+    assert applied2 is .Ok(_)
+}
+
 test "timer_cancel" {
     // Their `timer_cancel`: two timers start (the cancel timer's `TimerStarted` comes first in
     // history), the wait timer fires, lang cancels the still-unfired cancel timer and completes —

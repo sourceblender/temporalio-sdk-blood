@@ -22,6 +22,14 @@ namespace temporalio.core
 // (WES/WTFS/WFTS, then WFTC/ATS/ATStarted/ATCompleted/WTFS/WFTS).
 //
 // Enabled with `TEMPORAL_LIVE=1`, like `live_tests.blood`.
+//
+// The second test in this file is the M5a acceptance: the RESTARTED worker. Its predecessor
+// completes WFT #1 + the activity through one sequential client (their mock worker's shape — a
+// background poller would dispatch and orphan the next WFT, which the server then times out),
+// and the restarted worker's first poll of WFT #2 carries the run's FULL history — two chunked
+// WFT sequences in one response. The multi-sequence replay loop replays both sequences through
+// the full stack: lang sees the replayed first task, then the second sequence's activation from
+// the pending queue, before any new poll. The WFT completes exactly once on the server.
 
 test "live: hello-world mini-runner — Blood worker and Blood starter, one activity, end to end" {
     provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, tls.Disabled } {
@@ -257,6 +265,314 @@ test "live: hello-world mini-runner — Blood worker and Blood starter, one acti
                     temporalio.client.WorkflowFetchHistoryOptions.default(),
                 )?
                 let _ = dbg("hello-world: history = ${live_event_summary(events)}")
+                assert live_count(events, .WorkflowTaskScheduled) == 2u64
+                assert live_count(events, .WorkflowTaskCompleted) == 2u64
+                assert live_count(events, .ActivityTaskScheduled) == 1u64
+                assert live_count(events, .ActivityTaskCompleted) == 1u64
+                assert live_has_event(events, .WorkflowExecutionCompleted)
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// M5a acceptance: the RESTARTED worker — a multi-sequence WFT replayed through the full stack
+// ---------------------------------------------------------------------------------------------
+
+test "live: restarted worker — a multi-sequence WFT replays through the full stack" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, tls.Disabled } {
+        if !live_enabled() {
+            std.test.skip("set TEMPORAL_LIVE=1 with `temporal server start-dev` running on 127.0.0.1:7233")
+        }
+
+        let options = temporalio.client.ConnectionOptions.new(live_address())
+        let options = temporalio.client.ConnectionOptions.set_client_name(move options, "temporal-blood-restarted-worker")
+        let options = temporalio.client.ConnectionOptions.with_compression(move options, .None)
+        let options = temporalio.client.ConnectionOptions.set_identity(move options, "blood-restarted-worker")
+        let pool_config: temporalio.client.Connection = temporalio.client.Connection.from_options(options.clone())
+
+        provide {
+            temporalio.client.ChannelPool.Live(pool_config),
+            temporalio.client.GrpcCaller.Network,
+            std.sys.Clock.Live,
+            std.sys.Random.Live,
+        } {
+            let conn: temporalio.client.Connection = temporalio.client.Connection.connect(move options)?
+            let client = temporalio.client.Client.new(conn.clone(), temporalio.client.ClientOptions.new("default"))
+            // A fresh task queue per run (the first live test's reasoning).
+            let task_queue: str = "restarted-mq-${temporalio.client.new_uuid_v4()}"
+            let workflow_id: str = "restarted-wf-${temporalio.client.new_uuid_v4()}"
+            let handle = temporalio.client.Client.start_workflow(
+                client,
+                temporalio.client.UntypedWorkflow.new("HelloWorldWorkflow"),
+                temporalio.common.RawValue.from_json("Temporal"),
+                temporalio.client.WorkflowStartOptions.new(task_queue.clone(), workflow_id.clone()),
+            )?
+            let run_id: str = temporalio.client.WorkflowHandle.run_id(handle) ?? ""
+            assert run_id != ""
+            let _ = dbg("restarted-worker: started workflow_id=${workflow_id} run_id=${run_id}")
+
+            // ---- The predecessor: WFT #1 + the activity through ONE sequential client — their
+            // mock worker's shape (no background poller to dispatch and orphan the next WFT). ----
+            provide { Shutdown.Source(new_shutdown_state(), new_shutdown_wake()) } {
+            let client_a = WorkerClient.new(conn.clone(), "default", "restarted-a")
+            let resp1: temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse =
+                WorkerClient.poll_workflow_task(client_a, PollOptions.new(task_queue.clone()), PollWorkflowOptions {})?
+            let hist1: std.Vec<temporal.api.history.v1.HistoryEvent> = match resp1.history {
+                .Some(h) => h.events,
+                .None => [],
+            }
+            assert live_count(hist1, .WorkflowExecutionStarted) == 1u64
+            if resp1.workflow_type is .Some(wt) {
+                assert wt.name == "HelloWorldWorkflow"
+            } else {
+                assert false
+            }
+            let _ = dbg("restarted-worker: predecessor delivered WFT #1 (${hist1.len()} events)")
+
+            // Complete WFT #1 with ScheduleActivity — their `HelloWorldWorkflow::run`'s single
+            // activity call (the proto command their `gen_assert_and_reply` sends).
+            let schedule = temporal.api.command.v1.Command {
+                command_type: .ScheduleActivityTask,
+                attributes: .Some(.ScheduleActivityTaskCommandAttributes(
+                    temporal.api.command.v1.ScheduleActivityTaskCommandAttributes {
+                        activity_id: "1",
+                        activity_type: .Some(temporal.api.common.v1.ActivityType { name: "GreetingActivities::greet" }),
+                        task_queue: .Some(temporal.api.taskqueue.v1.TaskQueue { name: task_queue.clone() }),
+                        start_to_close_timeout: .Some(google.protobuf.Duration { seconds: 10, nanos: 0 }),
+                    },
+                )),
+            }
+            let c1 = WorkflowTaskCompletion {
+                task_token: temporalio.common.TaskToken.new(resp1.task_token.clone()),
+                commands: [schedule],
+                messages: [],
+                sticky_attributes: .None,
+                query_responses: [],
+                return_new_workflow_task: false,
+                force_create_new_workflow_task: false,
+                sdk_metadata: temporal.api.sdk.v1.WorkflowTaskCompletedMetadata {},
+                metering_metadata: temporal.api.common.v1.MeteringMetadata {},
+                versioning_behavior: .Unspecified,
+                pagination_enabled: false,
+                wft_completion_size_limit: .None,
+                resource_id: "workflow:${workflow_id}",
+            }
+            let _ = WorkerClient.complete_workflow_task(client_a, move c1)?
+            let _ = dbg("restarted-worker: predecessor completed WFT #1 with ScheduleActivity")
+
+            // The activity: decode "Temporal", greet, complete.
+            let act_resp: temporal.api.workflowservice.v1.PollActivityTaskQueueResponse =
+                WorkerClient.poll_activity_task(client_a, PollOptions.new(task_queue.clone()), PollActivityOptions {})?
+            if act_resp.activity_type is .Some(aty) {
+                assert aty.name == "GreetingActivities::greet"
+            } else {
+                assert false
+            }
+            let act_info = TaskInfo {
+                task_token: temporalio.common.TaskToken.new(act_resp.task_token.clone()),
+                resource_id: "activity:${workflow_id}",
+            }
+            let _ = WorkerClient.complete_activity_task(
+                client_a,
+                move act_info,
+                .Some(temporal.api.common.v1.Payloads { payloads: [temporalio.common.to_json_payload("Hello, Temporal!")] }),
+            )?
+            let _ = dbg("restarted-worker: predecessor completed the activity with \"Hello, Temporal!\"")
+            }
+
+            // ---- Worker B: the RESTARTED worker — full stack, fresh state, no cache. Its first
+            // poll of WFT #2 gets the run's FULL history: two chunked WFT sequences in one
+            // response (the shape the scratch probe proved against the real server). ----
+            let worker_b = Worker.new(WorkerConfig.new("default", task_queue.clone()), conn.clone())
+            let ns_info_b = Worker.validate(worker_b)?
+            let capabilities_b = NamespaceCapabilities.from_namespace_info(ns_info_b)
+            let worker_b = Worker.with_capabilities(move worker_b, capabilities_b)
+            let instance_key_b: str = Worker.worker_instance_key(worker_b)
+            let wft_client_b = WorkerClient.new(conn.clone(), "default", instance_key_b.clone())
+            let act_client_b = WorkerClient.new(conn.clone(), "default", instance_key_b.clone())
+            let wf_client_b = WorkerClient.new(conn.clone(), "default", instance_key_b.clone())
+            let mgr_client_b = WorkerClient.new(conn.clone(), "default", instance_key_b.clone())
+
+            let counters_b = std.sync.Shared.new_mutex(dealer_counters(2u64, 2u64))
+            defer std.sync.Shared.release_mutex(move counters_b)
+            let scaler_b = std.sync.Shared.new_mutex(
+                new_poll_scaler_state(Worker.workflow_poller_behavior(worker_b), capabilities_b.poller_autoscaling),
+            )
+            defer std.sync.Shared.release_mutex(move scaler_b)
+            let workflows_b = new_workflows_state()
+            defer std.sync.Shared.release_mutex(move workflows_b)
+            let activities_b = new_activity_task_manager_state()
+            defer std.sync.Shared.release_mutex(move activities_b)
+            let act_stream_b = new_activity_task_poller()
+
+            let wft_ch_b = std.sync.Channel.unbounded<std.Result<PermittedWft, grpc.Status>>()
+            let wft_sink_b = std.sync.Channel.sink(wft_ch_b)
+            defer std.sync.Sink.release(move wft_sink_b)
+            let wft_buffer_b = std.sync.Shared.new_mutex(WftBufferState { channel: wft_ch_b })
+            defer live_free_wft_buffer(move wft_buffer_b)
+            let wft_started_b = new_started_cell()
+            let act_ch_b = std.sync.Channel.unbounded<std.Result<PermittedAct, grpc.Status>>()
+            let act_sink_b = std.sync.Channel.sink(act_ch_b)
+            defer std.sync.Sink.release(move act_sink_b)
+            let act_buffer_b = std.sync.Shared.new_mutex(ActBufferState { channel: act_ch_b })
+            defer live_free_act_buffer(move act_buffer_b)
+            let act_started_b = new_started_cell()
+
+            provide {
+                Shutdown.Source(new_shutdown_state(), new_shutdown_wake()),
+                SlotDealer.Fixed(counters_b.share()),
+                PollerCountObserver.None,
+                PollScaler.Fixed(scaler_b.share()),
+                WorkflowTaskPollSource.Network(wft_client_b, PollSourceConfig.new(task_queue.clone())),
+                WorkflowTaskPollBuffer.Live(wft_buffer_b.share(), wft_started_b),
+                ActivityTaskPollSource.Network(act_client_b, PollSourceConfig.new(task_queue.clone())),
+                ActivityTaskPollBuffer.Live(act_buffer_b.share(), act_started_b),
+                Workflows.Stub(workflows_b.share(), wf_client_b, capabilities_b),
+                ActivityTaskManager.Live(activities_b.share(), act_stream_b, mgr_client_b),
+            } {
+                scope {
+                    let pollers_b = fork { run_pollers(wft_sink_b, act_sink_b, capabilities_b.graceful_poll_shutdown) }
+                    defer live_stop_pollers(move pollers_b)
+
+                    // 1. The replayed first task: the multi-sequence loop applies the FIRST
+                    // sequence of the polled history, so the activation is WFT #2's replay of the
+                    // run's first task (their `replay` case starts replaying — the server's
+                    // `previous_started_event_id` is WFT #1's started id).
+                    let activation_b1 = Worker.poll_workflow_activation(worker_b)?
+                    assert activation_b1.run_id == run_id
+                    assert activation_b1.is_replaying
+                    assert activation_b1.jobs.len() == 1u64
+                    if activation_b1.jobs[0].variant is .Some(.InitializeWorkflow(job)) {
+                        assert job.workflow_id == workflow_id
+                        assert job.workflow_type == "HelloWorldWorkflow"
+                    } else {
+                        assert false
+                    }
+                    assert Workflows.outstanding_workflow_tasks() == 1u64
+                    // The outstanding WFT carries the WHOLE history: the first sequence's
+                    // WorkflowExecutionStarted AND the second sequence's ActivityTaskScheduled —
+                    // one update, two chunked WFT sequences.
+                    let carried = Workflows.outstanding_update_events(run_id)
+                    assert carried.len() > 3u64
+                    assert live_count(carried, .WorkflowExecutionStarted) == 1u64
+                    assert live_count(carried, .ActivityTaskScheduled) == 1u64
+                    let _ = dbg(
+                        "restarted-worker: B delivered replayed InitializeWorkflow (history_length=${activation_b1.history_length}); the WFT update carries ${carried.len()} events across both sequences",
+                    )
+
+                    // 2. Lang replays `HelloWorldWorkflow::run` — ScheduleActivity again. The
+                    //    completion runs their `apply_next_task_if_ready`: the second sequence
+                    //    applies from the SAME buffered history, and the WFT is NOT completed
+                    //    yet (the machines were behind — their `should_respond`).
+                    let schedule_b = coresdk.workflow_commands.WorkflowCommand {
+                        variant: .Some(.ScheduleActivity(coresdk.workflow_commands.ScheduleActivity {
+                            seq: 1u32,
+                            activity_id: "1",
+                            activity_type: "GreetingActivities::greet",
+                            task_queue: task_queue.clone(),
+                            arguments: [temporalio.common.to_json_payload("Temporal")],
+                            start_to_close_timeout: .Some(google.protobuf.Duration { seconds: 10, nanos: 0 }),
+                        })),
+                    }
+                    let completion_b1 = coresdk.workflow_completion.WorkflowActivationCompletion {
+                        run_id: run_id.clone(),
+                        status: .Some(.Successful(coresdk.workflow_completion.Success {
+                            commands: [schedule_b],
+                            used_internal_flags: [],
+                            versioning_behavior: .Unspecified,
+                        })),
+                    }
+                    Worker.complete_workflow_activation(worker_b, move completion_b1)?
+                    assert Workflows.outstanding_workflow_tasks() == 1u64
+                    assert Workflows.completions_accepted() == 1u64
+                    let _ = dbg("restarted-worker: B completed the replayed activation; sequence 2 applied in-process, the WFT stays outstanding")
+
+                    // 3. The next activation ships from the pending queue — before any new poll
+                    //    (M5a-1: their WFStream "completions can return more than one
+                    //    activation"). Sequence 2's ATCompleted resolves the activity for lang;
+                    //    replay ended once its ATStarted (a fresh non-command event on the final
+                    //    WFT) was seen.
+                    let activation_b2 = Worker.poll_workflow_activation(worker_b)?
+                    assert activation_b2.run_id == run_id
+                    assert activation_b2.jobs.len() == 1u64
+                    if activation_b2.jobs[0].variant is .Some(.ResolveActivity(ra)) {
+                        assert ra.seq == 1u32
+                        if ra.result is .Some(res) {
+                            if res.status is .Some(.Completed(success)) {
+                                if success.result is .Some(p) {
+                                    let greeting = temporalio.common.from_json_payload<str>(p)?
+                                    assert greeting == "Hello, Temporal!"
+                                } else {
+                                    assert false
+                                }
+                            } else {
+                                assert false
+                            }
+                        } else {
+                            assert false
+                        }
+                    } else {
+                        assert false
+                    }
+                    assert !activation_b2.is_replaying
+                    // The second activation rode the same WFT: replay advanced in-process.
+                    assert activation_b2.history_length > activation_b1.history_length
+                    assert Workflows.activations_returned() == 2u64
+                    let _ = dbg(
+                        "restarted-worker: B delivered ResolveActivity from the pending queue (history_length=${activation_b2.history_length}) — the multi-sequence WFT needed no second poll",
+                    )
+
+                    // 4. Lang completes the workflow. The machines are caught up, so the ONE WFT
+                    //    completion goes out — the multi-sequence WFT completes exactly once on
+                    //    the server (their `should_respond`).
+                    let complete_b = coresdk.workflow_commands.WorkflowCommand {
+                        variant: .Some(.CompleteWorkflowExecution(
+                            coresdk.workflow_commands.CompleteWorkflowExecution {
+                                result: .Some(temporalio.common.to_json_payload("Hello, Temporal!")),
+                            },
+                        )),
+                    }
+                    let completion_b2 = coresdk.workflow_completion.WorkflowActivationCompletion {
+                        run_id: run_id.clone(),
+                        status: .Some(.Successful(coresdk.workflow_completion.Success {
+                            commands: [complete_b],
+                            used_internal_flags: [],
+                            versioning_behavior: .Unspecified,
+                        })),
+                    }
+                    Worker.complete_workflow_activation(worker_b, move completion_b2)?
+                    assert Workflows.outstanding_workflow_tasks() == 0u64
+                    assert Workflows.completions_accepted() == 2u64
+                    // The workflow finished — nothing retained.
+                    assert Workflows.retained_workflows() == 0u64
+
+                    // 5. Clean shutdown: no more polling, every permit back.
+                    Worker.shutdown(worker_b)
+                    assert Shutdown.is_triggered()
+                    assert AllPermitsTracker.all_done(worker_b.tracker)
+                    assert SlotDealer.available(.Workflow) == 2u64
+                    assert SlotDealer.available(.Activity) == 2u64
+                    let _ = dbg("restarted-worker: B shut down; all slots returned")
+                }
+
+                // 6. The result + the recorded history: two WFT sequences, each completed exactly
+                //    once on the server — B's multi-sequence WFT's single completion carries only
+                //    the new command.
+                let result = temporalio.client.WorkflowHandle.get_result(
+                    handle,
+                    temporalio.client.WorkflowGetResultOptions.default(),
+                )?
+                let greeting: str = temporalio.common.RawValue.to_json<str>(move result)?
+                assert greeting == "Hello, Temporal!"
+                let _ = dbg("restarted-worker: workflow result = ${greeting}")
+
+                let events = temporalio.client.WorkflowHandle.fetch_history_for_run(
+                    handle,
+                    run_id,
+                    temporalio.client.WorkflowFetchHistoryOptions.default(),
+                )?
+                let _ = dbg("restarted-worker: history = ${live_event_summary(events)}")
                 assert live_count(events, .WorkflowTaskScheduled) == 2u64
                 assert live_count(events, .WorkflowTaskCompleted) == 2u64
                 assert live_count(events, .ActivityTaskScheduled) == 1u64

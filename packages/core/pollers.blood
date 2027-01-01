@@ -245,6 +245,12 @@ pub struct PollScalerState {
     pub heartbeat_target: std.Option<i32> = .None,
     /// Their `PollerHeartbeatStateInner::last_successful_poll_time`, as wall-clock nanoseconds.
     pub last_successful_poll_ns: i64 = 0,
+    /// Their `exponential_backoff` — backs off normal poll errors (reset on success).
+    pub task_backoff: PollBackoff = task_poll_backoff(),
+    /// Their `resource_exhausted_backoff` — the `ResourceExhausted` variant (reset on success).
+    pub throttle_backoff: PollBackoff = throttle_poll_backoff(),
+    /// Their `persistent_error_warning_state`.
+    pub persistent_error_warning: PersistentPollErrorWarningState = PersistentPollErrorWarningState {},
 }
 
 /// The poll scaler: manages the number of pollers based on the current load (their `PollScaler`).
@@ -257,8 +263,12 @@ pub shareable service PollScaler {
     fn wait_until_allowed() -> bool;
     /// Their `Drop for ActiveCounter`.
     fn release_active();
-    /// Their `poll_result`, minus the deferred backoff: should this response be forwarded?
-    fn poll_result(empty: bool, delta: std.Option<i32>) -> bool;
+    /// Their `poll_result`: the scaler's decision for one poll outcome — should the response be
+    /// forwarded, and how long should the poller sleep before the next poll? `empty` / `delta`
+    /// describe the `Ok` leg; `err` describes the `Err` leg.
+    fn poll_result(empty: bool, delta: std.Option<i32>, err: std.Option<PollErrInfo>) -> PollOutcome;
+    /// Whether the pool autoscales (their `matches!(poller_behavior, PollerBehavior::Autoscaling { .. })`).
+    fn is_autoscaling() -> bool;
     /// Their `target_pollers`.
     fn target_pollers() -> i32;
     /// Their `ActiveCounter` reading.
@@ -296,7 +306,7 @@ priv fn change_target(mut s: PollScalerState, add: bool, by: u64, divide: bool) 
 
 /// The live scaler over one shared state cell.
 pub layer PollScaler.Fixed(move state: std.sync.Shared<std.sync.Mutex<PollScalerState>>): PollScaler
-    needs { Shutdown, PollerCountObserver, std.sys.Clock, std.tasks.Tasks } {
+    needs { Shutdown, PollerCountObserver, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
     defer free_scaler(move state)
 
     fn wait_until_allowed() -> bool {
@@ -332,29 +342,76 @@ pub layer PollScaler.Fixed(move state: std.sync.Shared<std.sync.Mutex<PollScaler
         PollerCountObserver.on_active_pollers(now)
     }
 
-    fn poll_result(empty: bool, delta: std.Option<i32>) -> bool {
+    fn poll_result(empty: bool, delta: std.Option<i32>, err: std.Option<PollErrInfo>) -> PollOutcome {
         std.sync.Shared.with_mutex(state, { mut s => {
-            s.last_successful_poll_ns = std.time.wall_ns()
-            // Their `PollerBehavior::SimpleMaximum(_)` short-circuit: no autoscaling.
-            if !PollerBehavior.is_autoscaling(s.behavior) { return true }
-            if !empty { s.ingested_this_period = s.ingested_this_period + 1u64 }
-            if delta is .Some(d) {
-                if d < 0i32 {
-                    let by: u64 = (0i32 - d).to_u64()
-                    let _ = change_target(mut s, false, by, false)
-                } else if d > 0i32 {
-                    // Only allow scale up if the last period increased the ingestion rate.
-                    if s.scale_up_allowed {
-                        let _ = change_target(mut s, true, d.to_u64(), false)
+            let autoscaling: bool = PollerBehavior.is_autoscaling(s.behavior)
+            match err {
+                // ---- Their Err arm: only an autoscaling pool backs off on errors.
+                .Some(e) => {
+                    if !autoscaling {
+                        PollOutcome { forward: true, backoff: .None }
+                    } else {
+                        let warning: std.Option<std.time.Duration> =
+                            PersistentPollErrorWarningState.record_error(mut s.persistent_error_warning, std.time.wall_ns())
+                        if warning is .Some(_) {
+                            // Their `warn!("Task polling has encountered errors continuously; the
+                            // worker will continue retrying")`.
+                            let _ = dbg("blood-core: task polling has encountered errors continuously; the worker will continue retrying")
+                        }
+                        // Their backoff: the task backoff grows on every error; a
+                        // `ResourceExhausted` error takes the throttle backoff's delay instead.
+                        // Jitter via `jittered` keeps the symmetric +/- factor behavior.
+                        let task_delay: std.time.Duration = PollBackoff.next(mut s.task_backoff)
+                        let throttle_delay: std.time.Duration = PollBackoff.next(mut s.throttle_backoff)
+                        let delay: std.time.Duration =
+                            if e.code is .ResourceExhausted { throttle_delay } else { task_delay }
+                        // Their `should_forward`: an error the short-circuit predicate returned is
+                        // not propagated to the buffer.
+                        let forward: bool = !e.short_circuited
+                        // "Scale down significantly for resource exhaustion" (their
+                        // `change_target(usize::saturating_div, 2)`), gated on `can_scale_down`.
+                        if (s.ever_saw_scaling_decision || s.poller_autoscaling) && e.code is .ResourceExhausted {
+                            let _ = change_target(mut s, false, 2u64, true)
+                        }
+                        PollOutcome { forward: forward, backoff: .Some(temporalio.client.jittered(delay, POLL_BACKOFF_RANDOMIZATION)) }
                     }
-                }
-                s.ever_saw_scaling_decision = true
-            } else if (s.ever_saw_scaling_decision || s.poller_autoscaling) && empty {
-                let _ = change_target(mut s, false, 1u64, false)
+                },
+                // ---- Their Ok arm.
+                .None => {
+                    s.last_successful_poll_ns = std.time.wall_ns()
+                    // Reset both backoffs and the warning state on a successful poll.
+                    s.task_backoff = task_poll_backoff()
+                    s.throttle_backoff = throttle_poll_backoff()
+                    PersistentPollErrorWarningState.reset(mut s.persistent_error_warning)
+                    // Their `PollerBehavior::SimpleMaximum(_)` short-circuit: no autoscaling.
+                    if !autoscaling {
+                        PollOutcome { forward: true, backoff: .None }
+                    } else {
+                        if !empty { s.ingested_this_period = s.ingested_this_period + 1u64 }
+                        if delta is .Some(d) {
+                            if d < 0i32 {
+                                let by: u64 = (0i32 - d).to_u64()
+                                let _ = change_target(mut s, false, by, false)
+                            } else if d > 0i32 {
+                                // Only allow scale up if the last period increased the ingestion rate.
+                                if s.scale_up_allowed {
+                                    let _ = change_target(mut s, true, d.to_u64(), false)
+                                }
+                            }
+                            s.ever_saw_scaling_decision = true
+                        } else if (s.ever_saw_scaling_decision || s.poller_autoscaling) && empty {
+                            let _ = change_target(mut s, false, 1u64, false)
+                        }
+                        s.heartbeat_target = .Some(s.target.to_i32())
+                        PollOutcome { forward: true, backoff: .None }
+                    }
+                },
             }
-            s.heartbeat_target = .Some(s.target.to_i32())
-            true
         } })
+    }
+
+    fn is_autoscaling() -> bool {
+        std.sync.Shared.with_mutex(state, { s => { PollerBehavior.is_autoscaling(s.behavior) } })
     }
 
     fn target_pollers() -> i32 {
@@ -419,6 +476,141 @@ pub fn run_poll_scaler_ingestor() -> () needs { PollScaler, Shutdown, std.tasks.
 }
 
 // ---------------------------------------------------------------------------------------------
+// Poll backoff (their `poll_buffer.rs` backoff constants + `PersistentPollErrorWarningState`).
+//
+// They mirror the retry client's `task_poll_retry_policy` / `throttle_retry_policy` so poller
+// autoscaling backs off on the same schedule. Jitter is applied via `jittered` rather than backon's
+// `with_jitter` to keep the symmetric +/- factor behavior the retry client uses.
+// ---------------------------------------------------------------------------------------------
+
+/// Their `POLL_BACKOFF_RANDOMIZATION`.
+pub const POLL_BACKOFF_RANDOMIZATION: f64 = 0.2
+
+/// backon's `ExponentialBuilder` (min delay, factor, max delay, `without_max_times`) — the poller's
+/// backoff schedule. `next()` returns this attempt's delay and then grows it (capped at
+/// `max_delay_ns`) — the same arithmetic as the client's private `JitteredBackoff.next_backoff`.
+@derive(Copy)
+pub struct PollBackoff {
+    pub current_ns: f64,
+    pub factor: f64,
+    pub max_delay_ns: f64,
+}
+
+/// Build a `PollBackoff` from durations (their `ExponentialBuilder::new().with_min_delay(..).with_factor(..).with_max_delay(..).without_max_times()`).
+pub fn PollBackoff.new(
+    min_delay: std.time.Duration,
+    factor: f64,
+    max_delay: std.time.Duration,
+) -> PollBackoff {
+    PollBackoff {
+        current_ns: (temporalio.common.duration_nanos(min_delay) ?? 0i64).to_f64(),
+        factor: factor,
+        max_delay_ns: (temporalio.common.duration_nanos(max_delay) ?? 0i64).to_f64(),
+    }
+}
+
+/// Their `ExponentialBackoff::next` — this attempt's delay; the state then grows for the next call.
+pub fn PollBackoff.next(mut b: PollBackoff) -> std.time.Duration {
+    let base_ns: u64 = b.current_ns.to_u64()
+    let grown: f64 = b.current_ns * b.factor
+    b.current_ns = if grown > b.max_delay_ns { b.max_delay_ns } else { grown }
+    std.time.nanos(base_ns)
+}
+
+/// Their `TASK_POLL_BACKOFF` — 200ms, factor 2.0, max 10s.
+pub fn task_poll_backoff() -> PollBackoff {
+    PollBackoff.new(std.time.millis(200), 2.0, std.time.seconds(10))
+}
+
+/// Their `THROTTLE_POLL_BACKOFF` — 1s, factor 2.0, max 10s.
+pub fn throttle_poll_backoff() -> PollBackoff {
+    PollBackoff.new(std.time.seconds(1), 2.0, std.time.seconds(10))
+}
+
+/// Their `PERSISTENT_POLL_ERROR_WARN_BACKOFF` — 60s, factor 2.0, max 15min.
+pub fn persistent_poll_error_warn_backoff() -> PollBackoff {
+    PollBackoff.new(std.time.seconds(60), 2.0, std.time.seconds(15 * 60))
+}
+
+/// Their `PersistentPollErrorWarningState` — warns (once per growing interval) while poll errors
+/// persist, and resets on the first successful poll. Times are wall-clock nanoseconds.
+@derive(Copy)
+pub struct PersistentPollErrorWarningState {
+    pub started_at: std.Option<i64> = .None,
+    pub next_warning_at: std.Option<i64> = .None,
+    pub warning_backoff: PollBackoff = persistent_poll_error_warn_backoff(),
+}
+
+/// Their `PersistentPollErrorWarningState::record_error` — the elapsed duration to warn about, or
+/// `.None` when the error is the first or the warning interval has not elapsed yet.
+pub fn PersistentPollErrorWarningState.record_error(
+    mut s: PersistentPollErrorWarningState,
+    now: i64,
+) -> std.Option<std.time.Duration> {
+    let out: std.Option<std.time.Duration> = .None
+    match s.started_at {
+        .None => {
+            s.started_at = .Some(now)
+            let d: std.time.Duration = PollBackoff.next(mut s.warning_backoff)
+            s.next_warning_at = .Some(now + (temporalio.common.duration_nanos(d) ?? 0i64))
+        },
+        .Some(started) => match s.next_warning_at {
+            .None => (),
+            .Some(next) => {
+                if now >= next {
+                    let d: std.time.Duration = PollBackoff.next(mut s.warning_backoff)
+                    s.next_warning_at = .Some(now + (temporalio.common.duration_nanos(d) ?? 0i64))
+                    // Their `now.saturating_duration_since(started_at)`.
+                    let elapsed: i64 = if now > started { now - started } else { 0i64 }
+                    out = .Some(std.time.nanos(elapsed.to_u64()))
+                }
+            },
+        },
+    }
+    out
+}
+
+/// Their `PersistentPollErrorWarningState::reset` — the first successful poll clears it.
+pub fn PersistentPollErrorWarningState.reset(mut s: PersistentPollErrorWarningState) -> () {
+    s.started_at = .None
+    s.next_warning_at = .None
+    s.warning_backoff = persistent_poll_error_warn_backoff()
+}
+
+/// Their `poll_result`'s return — `(should_forward, backoff_duration)`. A named pair because it
+/// reads better in a service signature than a tuple (a divergence from their tuple; see
+/// docs/CLONE-MAP.md).
+@derive(Copy)
+pub struct PollOutcome {
+    /// True if the response should be passed on, false if it should be swallowed.
+    pub forward: bool,
+    /// Some(duration) if the poller should sleep before the next poll.
+    pub backoff: std.Option<std.time.Duration> = .None,
+}
+
+/// One poll failure: their `tonic::Status`, plus the short-circuit marker that rides out of band in
+/// blood (`grpc.Status` has no mutable metadata) — their `ERROR_RETURNED_DUE_TO_SHORT_CIRCUIT`.
+pub struct PollFailure {
+    pub status: grpc.Status,
+    /// The retry layer returned this error without retrying (their short-circuit predicate).
+    pub short_circuited: bool = false,
+}
+
+/// What the scaler needs from a failed poll: their `poll_result`'s `Err(e)` arm reads `e.code()`
+/// and the short-circuit metadata marker — the status itself rides the sink path, not the scaler.
+@derive(Copy)
+pub struct PollErrInfo {
+    pub code: grpc.Code,
+    pub short_circuited: bool = false,
+}
+
+/// Their `poll_scaling_error_matcher` — the errors the poller's autoscaler wants to see (the
+/// `NoRetryOnMatching` predicate an autoscaling pool's `PollOptions` carries).
+pub fn poll_scaling_error_matcher(err: grpc.Status) -> bool {
+    err.code is .ResourceExhausted || err.code is .Cancelled || err.code is .DeadlineExceeded
+}
+
+// ---------------------------------------------------------------------------------------------
 // Poll sources (their `Poller<T>` implementations that issue the RPC).
 // ---------------------------------------------------------------------------------------------
 
@@ -474,14 +666,14 @@ priv fn free_manual(move state: std.sync.Shared<std.sync.Mutex<ManualPoller>>) -
 /// The raw workflow-task poll (their `Poller<PollWorkflowTaskQueueResponse>`).
 pub shareable service WorkflowTaskPollSource {
     /// Their `Poller::poll`. `.None` means the poller is dead.
-    fn poll() -> std.Option<std.Result<temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse, grpc.Status>>;
+    fn poll() -> std.Option<std.Result<temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse, PollFailure>>;
     /// Their `Poller::notify_shutdown`.
     fn notify_shutdown();
 }
 
 /// The raw activity-task poll (their `Poller<PollActivityTaskQueueResponse>`).
 pub shareable service ActivityTaskPollSource {
-    fn poll() -> std.Option<std.Result<temporal.api.workflowservice.v1.PollActivityTaskQueueResponse, grpc.Status>>;
+    fn poll() -> std.Option<std.Result<temporal.api.workflowservice.v1.PollActivityTaskQueueResponse, PollFailure>>;
     fn notify_shutdown();
 }
 
@@ -511,10 +703,19 @@ pub layer WorkflowTaskPollSource.Network(
     move config: PollSourceConfig,
 ): WorkflowTaskPollSource
     needs { temporalio.client.GrpcCaller, std.sys.Clock, std.sys.Random, Shutdown, PollScaler } {
-    fn poll() -> std.Option<std.Result<temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse, grpc.Status>> {
+    fn poll() -> std.Option<std.Result<temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse, PollFailure>> {
+        // Their `let no_retry = if matches!(poller_behavior, PollerBehavior::Autoscaling { .. }) {
+        // Some(NoRetryOnMatching { predicate: poll_scaling_error_matcher }) } else { None }` — the
+        // autoscaler's errors reach the poller's backoff logic without spending the retry budget.
+        let no_retry: std.Option<temporalio.client.NoRetryOnMatching> =
+            if PollScaler.is_autoscaling() {
+                .Some(temporalio.client.NoRetryOnMatching { predicate: poll_scaling_error_matcher })
+            } else {
+                .None
+            }
         let poll_options = PollOptions {
             task_queue: config.task_queue.clone(),
-            no_retry: .None,
+            no_retry: no_retry,
             timeout_override: config.timeout_override,
             // Their `let target_pollers = Some(report_handle.target_pollers())`.
             target_pollers: .Some(PollScaler.target_pollers()),
@@ -525,7 +726,7 @@ pub layer WorkflowTaskPollSource.Network(
         }
         match move out {
             .Ok(resp) => .Some(.Ok(resp)),
-            .Err(e) => .Some(.Err(e.status)),
+            .Err(e) => .Some(.Err(PollFailure { status: e.status, short_circuited: e.short_circuited })),
         }
     }
 
@@ -540,10 +741,17 @@ pub layer ActivityTaskPollSource.Network(
     move config: PollSourceConfig,
 ): ActivityTaskPollSource
     needs { temporalio.client.GrpcCaller, std.sys.Clock, std.sys.Random, Shutdown, PollScaler } {
-    fn poll() -> std.Option<std.Result<temporal.api.workflowservice.v1.PollActivityTaskQueueResponse, grpc.Status>> {
+    fn poll() -> std.Option<std.Result<temporal.api.workflowservice.v1.PollActivityTaskQueueResponse, PollFailure>> {
+        // Their `no_retry` for an autoscaling pool (see `WorkflowTaskPollSource.Network`).
+        let no_retry: std.Option<temporalio.client.NoRetryOnMatching> =
+            if PollScaler.is_autoscaling() {
+                .Some(temporalio.client.NoRetryOnMatching { predicate: poll_scaling_error_matcher })
+            } else {
+                .None
+            }
         let poll_options = PollOptions {
             task_queue: config.task_queue.clone(),
-            no_retry: .None,
+            no_retry: no_retry,
             timeout_override: config.timeout_override,
             target_pollers: .Some(PollScaler.target_pollers()),
         }
@@ -553,7 +761,7 @@ pub layer ActivityTaskPollSource.Network(
         }
         match move out {
             .Ok(resp) => .Some(.Ok(resp)),
-            .Err(e) => .Some(.Err(e.status)),
+            .Err(e) => .Some(.Err(PollFailure { status: e.status, short_circuited: e.short_circuited })),
         }
     }
 
@@ -567,7 +775,7 @@ pub layer WorkflowTaskPollSource.Manual(move state: std.sync.Shared<std.sync.Mut
     needs { std.tasks.Tasks } {
     defer free_manual(move state)
 
-    fn poll() -> std.Option<std.Result<temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse, grpc.Status>> {
+    fn poll() -> std.Option<std.Result<temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse, PollFailure>> {
         let got: std.Option<std.Result<ManualResp, grpc.Status>> =
             std.sync.Shared.with_mutex(state, { mut m => { ManualPoller.next(mut m) } })
         let delay: u64 = std.sync.Shared.with_mutex(state, { m => { m.delay_ms } })
@@ -581,10 +789,10 @@ pub layer WorkflowTaskPollSource.Manual(move state: std.sync.Shared<std.sync.Mut
         }
         match move got {
             .None => .None,
-            .Some(.Err(status)) => .Some(.Err(status)),
+            .Some(.Err(status)) => .Some(.Err(PollFailure { status: status, short_circuited: false })),
             .Some(.Ok(resp)) => match move resp {
                 .Workflow(r) => .Some(.Ok(r)),
-                .Activity(_) => .Some(.Err(grpc.Status.internal("scripted activity response on a workflow poller"))),
+                .Activity(_) => .Some(.Err(PollFailure { status: grpc.Status.internal("scripted activity response on a workflow poller"), short_circuited: false })),
             },
         }
     }
@@ -599,7 +807,7 @@ pub layer ActivityTaskPollSource.Manual(move state: std.sync.Shared<std.sync.Mut
     needs { std.tasks.Tasks } {
     defer free_manual(move state)
 
-    fn poll() -> std.Option<std.Result<temporal.api.workflowservice.v1.PollActivityTaskQueueResponse, grpc.Status>> {
+    fn poll() -> std.Option<std.Result<temporal.api.workflowservice.v1.PollActivityTaskQueueResponse, PollFailure>> {
         let got: std.Option<std.Result<ManualResp, grpc.Status>> =
             std.sync.Shared.with_mutex(state, { mut m => { ManualPoller.next(mut m) } })
         let delay: u64 = std.sync.Shared.with_mutex(state, { m => { m.delay_ms } })
@@ -613,10 +821,10 @@ pub layer ActivityTaskPollSource.Manual(move state: std.sync.Shared<std.sync.Mut
         }
         match move got {
             .None => .None,
-            .Some(.Err(status)) => .Some(.Err(status)),
+            .Some(.Err(status)) => .Some(.Err(PollFailure { status: status, short_circuited: false })),
             .Some(.Ok(resp)) => match move resp {
                 .Activity(r) => .Some(.Ok(r)),
-                .Workflow(_) => .Some(.Err(grpc.Status.internal("scripted workflow response on an activity poller"))),
+                .Workflow(_) => .Some(.Err(PollFailure { status: grpc.Status.internal("scripted workflow response on an activity poller"), short_circuited: false })),
             },
         }
     }
@@ -771,9 +979,9 @@ pub layer WorkflowTaskPollBuffer.Permitted: WorkflowTaskPollBuffer
                 OwnedMeteredSemPermit.release(move permit)
                 .None
             },
-            .Some(.Err(status)) => {
+            .Some(.Err(f)) => {
                 OwnedMeteredSemPermit.release(move permit)
-                .Some(.Err(status))
+                .Some(.Err(f.status))
             },
             .Some(.Ok(resp)) => .Some(.Ok(PermittedWft { resp: resp, permit: permit })),
         }
@@ -800,9 +1008,9 @@ pub layer ActivityTaskPollBuffer.Permitted: ActivityTaskPollBuffer
                 OwnedMeteredSemPermit.release(move permit)
                 .None
             },
-            .Some(.Err(status)) => {
+            .Some(.Err(f)) => {
                 OwnedMeteredSemPermit.release(move permit)
-                .Some(.Err(status))
+                .Some(.Err(f.status))
             },
             .Some(.Ok(resp)) => .Some(.Ok(PermittedAct { resp: resp, permit: permit })),
         }
@@ -818,6 +1026,7 @@ pub layer ActivityTaskPollBuffer.Permitted: ActivityTaskPollBuffer
 }
 
 /// The two ways a poll can end when it is raced against shutdown.
+@derive(Copy)
 pub enum PollRace<T> {
     Polled { result: T },
     Shutdown,
@@ -849,11 +1058,11 @@ fn wft_poll_step(
         return false
     }
 
-    let result: std.Option<std.Result<temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse, grpc.Status>> =
+    let result: std.Option<std.Result<temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse, PollFailure>> =
         if graceful {
             WorkflowTaskPollSource.poll()
         } else {
-            let outcome: PollRace<std.Option<std.Result<temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse, grpc.Status>>> = race {
+            let outcome: PollRace<std.Option<std.Result<temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse, PollFailure>>> = race {
                 { PollRace.Polled { result: WorkflowTaskPollSource.poll() } },
                 { Shutdown.wait(); PollRace.Shutdown },
             }
@@ -873,16 +1082,56 @@ fn wft_poll_step(
         .Some(.Ok(resp)) => is_empty_wft(resp) && Shutdown.is_triggered(),
         _ => false,
     }
-    let forward: bool = match result {
-        .None => false,
-        .Some(.Err(_)) => true,
-        .Some(.Ok(resp)) => !empty_after_shutdown && PollScaler.poll_result(
-            is_empty_wft(resp),
-            match resp.poller_scaling_decision {
-                .None => .None,
-                .Some(d) => .Some(d.poll_request_delta_suggestion),
-            },
+    let outcome: PollOutcome = match result {
+        .None => PollOutcome { forward: false, backoff: .None },
+        .Some(.Err(f)) => PollScaler.poll_result(
+            true,
+            .None,
+            .Some(PollErrInfo { code: f.status.code, short_circuited: f.short_circuited }),
         ),
+        .Some(.Ok(resp)) => {
+            let ok = PollScaler.poll_result(
+                is_empty_wft(resp),
+                match resp.poller_scaling_decision {
+                    .None => .None,
+                    .Some(d) => .Some(d.poll_request_delta_suggestion),
+                },
+                .None,
+            )
+            PollOutcome { forward: !empty_after_shutdown && ok.forward, backoff: ok.backoff }
+        },
+    }
+    let forward: bool = outcome.forward
+
+    // Their backoff: apply it BEFORE dropping the active guard to prevent the next poll from
+    // starting. Sleep wins → the response is dropped (their `return`); shutdown wins → fall
+    // through to the drop + send.
+    let backoff_slept: bool = match move outcome.backoff {
+        .None => false,
+        .Some(d) => {
+            let raced: PollRace<bool> = race {
+                {
+                    let _slept: bool = try {
+                        std.tasks.sleep(d)?
+                        true
+                    } catch {
+                        std.tasks.Cancelled { .. } => false,
+                    }
+                    PollRace.Polled { result: true }
+                },
+                { Shutdown.wait(); PollRace.Shutdown },
+            }
+            match move raced {
+                .Polled { .. } => true,
+                .Shutdown => false,
+            }
+        },
+    }
+    if backoff_slept {
+        // Their `return`: the response is not forwarded; the guards drop with the task.
+        OwnedMeteredSemPermit.release(move permit)
+        PollScaler.release_active()
+        return true
     }
     PollScaler.release_active()
 
@@ -891,9 +1140,9 @@ fn wft_poll_step(
             OwnedMeteredSemPermit.release(move permit)
             false
         },
-        .Some(.Err(status)) => {
+        .Some(.Err(f)) => {
             OwnedMeteredSemPermit.release(move permit)
-            if forward { let _ = std.sync.Sink.send(sink, .Err(status)) }
+            if forward { let _ = std.sync.Sink.send(sink, .Err(f.status)) }
             true
         },
         .Some(.Ok(resp)) => {
@@ -972,11 +1221,11 @@ fn act_poll_step(
         return false
     }
 
-    let result: std.Option<std.Result<temporal.api.workflowservice.v1.PollActivityTaskQueueResponse, grpc.Status>> =
+    let result: std.Option<std.Result<temporal.api.workflowservice.v1.PollActivityTaskQueueResponse, PollFailure>> =
         if graceful {
             ActivityTaskPollSource.poll()
         } else {
-            let outcome: PollRace<std.Option<std.Result<temporal.api.workflowservice.v1.PollActivityTaskQueueResponse, grpc.Status>>> = race {
+            let outcome: PollRace<std.Option<std.Result<temporal.api.workflowservice.v1.PollActivityTaskQueueResponse, PollFailure>>> = race {
                 { PollRace.Polled { result: ActivityTaskPollSource.poll() } },
                 { Shutdown.wait(); PollRace.Shutdown },
             }
@@ -994,16 +1243,54 @@ fn act_poll_step(
         .Some(.Ok(resp)) => is_empty_act(resp) && Shutdown.is_triggered(),
         _ => false,
     }
-    let forward: bool = match result {
-        .None => false,
-        .Some(.Err(_)) => true,
-        .Some(.Ok(resp)) => !empty_after_shutdown && PollScaler.poll_result(
-            is_empty_act(resp),
-            match resp.poller_scaling_decision {
-                .None => .None,
-                .Some(d) => .Some(d.poll_request_delta_suggestion),
-            },
+    let outcome: PollOutcome = match result {
+        .None => PollOutcome { forward: false, backoff: .None },
+        .Some(.Err(f)) => PollScaler.poll_result(
+            true,
+            .None,
+            .Some(PollErrInfo { code: f.status.code, short_circuited: f.short_circuited }),
         ),
+        .Some(.Ok(resp)) => {
+            let ok = PollScaler.poll_result(
+                is_empty_act(resp),
+                match resp.poller_scaling_decision {
+                    .None => .None,
+                    .Some(d) => .Some(d.poll_request_delta_suggestion),
+                },
+                .None,
+            )
+            PollOutcome { forward: !empty_after_shutdown && ok.forward, backoff: ok.backoff }
+        },
+    }
+    let forward: bool = outcome.forward
+
+    // Their backoff (see `wft_poll_step`): sleep before dropping the active guard; sleep wins →
+    // the response is dropped, shutdown wins → fall through.
+    let backoff_slept: bool = match move outcome.backoff {
+        .None => false,
+        .Some(d) => {
+            let raced: PollRace<bool> = race {
+                {
+                    let _slept: bool = try {
+                        std.tasks.sleep(d)?
+                        true
+                    } catch {
+                        std.tasks.Cancelled { .. } => false,
+                    }
+                    PollRace.Polled { result: true }
+                },
+                { Shutdown.wait(); PollRace.Shutdown },
+            }
+            match move raced {
+                .Polled { .. } => true,
+                .Shutdown => false,
+            }
+        },
+    }
+    if backoff_slept {
+        OwnedMeteredSemPermit.release(move permit)
+        PollScaler.release_active()
+        return true
     }
     PollScaler.release_active()
 
@@ -1012,9 +1299,9 @@ fn act_poll_step(
             OwnedMeteredSemPermit.release(move permit)
             false
         },
-        .Some(.Err(status)) => {
+        .Some(.Err(f)) => {
             OwnedMeteredSemPermit.release(move permit)
-            if forward { let _ = std.sync.Sink.send(sink, .Err(status)) }
+            if forward { let _ = std.sync.Sink.send(sink, .Err(f.status)) }
             true
         },
         .Some(.Ok(resp)) => {

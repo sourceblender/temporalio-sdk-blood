@@ -14,9 +14,10 @@ namespace temporalio.core
 //
 // Their `mockall` mocks become `*.Manual` poll sources, their `MockPermittedPollBuffer` becomes
 // `*.Permitted`, their `tokio::time::sleep` becomes `std.tasks.sleep` under `PoolTasks`, and their
-// `tokio::select!` becomes `race`. Deferred with the autoscaling backoff
+// `tokio::select!` becomes `race`. The autoscaling backoff tests
 // (`autoscaler_applies_backoff_on_errors`, `transient_error_keeps_target`,
-// `persistent_poll_error_warning_uses_exponential_backoff_and_resets`).
+// `persistent_poll_error_warning_uses_exponential_backoff_and_resets`) landed with M5a-3 at the
+// bottom of this file.
 
 fn pt_sleep_ms(ms: u64) -> () needs { std.tasks.Tasks } {
     let _slept: bool = try {
@@ -68,7 +69,7 @@ fn pt_scaler_state(behavior: PollerBehavior) -> std.sync.Shared<std.sync.Mutex<P
 // ---------------------------------------------------------------------------------------------
 
 test "empty_response_after_shutdown_terminates_stream" {
-    provide { std.tasks.PoolTasks, std.sys.Clock.Fixed } {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
         let counters = pt_counters(10u64, 10u64)
         defer std.sync.Shared.release_mutex(move counters)
         // Their mock always answers `Some(Ok(PollActivityTaskQueueResponse::default()))`.
@@ -95,7 +96,7 @@ test "empty_response_after_shutdown_terminates_stream" {
 }
 
 test "empty_response_before_shutdown_retries" {
-    provide { std.tasks.PoolTasks, std.sys.Clock.Fixed } {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
         let counters = pt_counters(10u64, 10u64)
         defer std.sync.Shared.release_mutex(move counters)
         // Their mock: two empty responses, then `None`.
@@ -120,7 +121,7 @@ test "empty_response_before_shutdown_retries" {
 }
 
 test "an invalid activity task is returned as invalid_argument" {
-    provide { std.tasks.PoolTasks, std.sys.Clock.Fixed } {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
         let counters = pt_counters(10u64, 10u64)
         defer std.sync.Shared.release_mutex(move counters)
         // A non-empty response whose token is missing cannot happen from the server, so drive
@@ -137,7 +138,7 @@ test "an invalid activity task is returned as invalid_argument" {
 // ---------------------------------------------------------------------------------------------
 
 test "only_polls_once_with_1_poller" {
-    provide { std.tasks.PoolTasks, std.sys.Clock.Fixed } {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
         let counters = pt_counters(10u64, 10u64)
         defer std.sync.Shared.release_mutex(move counters)
         // Their mock sleeps 300 ms per poll and answers with a task.
@@ -189,7 +190,7 @@ test "only_polls_once_with_1_poller" {
 }
 
 test "heartbeat_target_is_populated" {
-    provide { std.tasks.PoolTasks, std.sys.Clock.Fixed } {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
         // Their `#[case::fixed(PollerBehavior::SimpleMaximum(5), 5)]`.
         let fixed = pt_scaler_state(.SimpleMaximum { maximum: 5u64 })
         defer std.sync.Shared.release_mutex(move fixed)
@@ -293,7 +294,7 @@ test "poll_request_reports_target_pollers" {
 }
 
 test "shutdown_before_spawned_poll_starts_does_not_poll" {
-    provide { std.tasks.PoolTasks, std.sys.Clock.Fixed } {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
         let counters = pt_counters(10u64, 1u64)
         defer std.sync.Shared.release_mutex(move counters)
         let manual = pt_manual([pt_wft_token([1u8])], 0u64)
@@ -331,7 +332,7 @@ test "shutdown_before_spawned_poll_starts_does_not_poll" {
 }
 
 test "inflight_poll_survives_shutdown_only_when_graceful" {
-    provide { std.tasks.PoolTasks, std.sys.Clock.Fixed } {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
         // `#[case::graceful(true)]`: the in-flight poll survives shutdown and its task arrives.
         let counters = pt_counters(10u64, 10u64)
         defer std.sync.Shared.release_mutex(move counters)
@@ -379,7 +380,7 @@ test "inflight_poll_survives_shutdown_only_when_graceful" {
 }
 
 test "legacy_shutdown_kills_the_inflight_poll" {
-    provide { std.tasks.PoolTasks, std.sys.Clock.Fixed } {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
         // `#[case::legacy(false)]`: shutdown interrupts the in-flight poll, so the buffer drains
         // to `.None`.
         let counters = pt_counters(10u64, 10u64)
@@ -425,7 +426,7 @@ test "legacy_shutdown_kills_the_inflight_poll" {
 /// One `scaling_decision_updates_target` case, run against the ambient scaler.
 fn pt_scale_case(delta: i32, expected: u64) -> () needs { PollScaler } {
     // Their response carries `task_token: vec![1]`, so it is not an empty poll.
-    let _ = PollScaler.poll_result(false, .Some(delta))
+    let _ = PollScaler.poll_result(false, .Some(delta), .None)
     assert PollScaler.target_pollers() == expected.to_i32()
 }
 
@@ -442,7 +443,7 @@ fn pt_scale_state(initial: u64, scale_up_allowed: bool) -> std.sync.Shared<std.s
 }
 
 test "scaling_decision_updates_target" {
-    provide { std.tasks.PoolTasks, std.sys.Clock.Fixed } {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
         // (initial, delta, scale_up_allowed, expected) — their 13 `rstest` cases.
         let cases: std.Vec<(u64, i32, bool, u64)> = [
             // #[case::scale_up_one(5, 1, true, 6)]
@@ -492,7 +493,7 @@ fn pt_timeout_case(expected_target: u64) -> () needs { PollScaler } {
     let i: u64 = 0
     while i < 20u64 {
         // Their `Ok(PollWorkflowTaskQueueResponse::default())`: an empty poll with no decision.
-        let _ = PollScaler.poll_result(true, .None)
+        let _ = PollScaler.poll_result(true, .None, .None)
         i += 1
     }
     assert PollScaler.target_pollers() == expected_target.to_i32()
@@ -509,7 +510,7 @@ fn pt_timeout_state(supports_autoscaling: bool, minimum: u64) -> std.sync.Shared
 }
 
 test "autoscale_down_on_timeout_respects_server_capability" {
-    provide { std.tasks.PoolTasks, std.sys.Clock.Fixed } {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
         // (supports_autoscaling, minimum, expected_target) — their 3 `rstest` cases.
         let cases: std.Vec<(bool, u64, u64)> = [
             // #[case::with_capability(true, 1, 1)]
@@ -597,4 +598,163 @@ test "namespace_capabilities_read_from_a_namespace_description" {
     assert caps.poller_autoscaling
     assert caps.workflow_task_completion_pagination
     assert caps.workflow_task_completion_size_limit == .Some(4_194_304u64)
+}
+
+// ---------------------------------------------------------------------------------------------
+// M5a-3: the autoscaling backoff (their `poll_buffer.rs` backoff tests)
+// ---------------------------------------------------------------------------------------------
+
+test "autoscaler_applies_backoff_on_errors" {
+    // Their `autoscaler_applies_backoff_on_errors` (`#[case::resource_exhausted]`,
+    // `#[case::cancelled]`): a setup poll succeeds with a scaling decision, then every poll
+    // errors — the task backoff (200ms, factor 2) keeps the pool from hot-looping. Their pool
+    // runs ten concurrent pollers, so their bound is INITIAL + 1; the harness's poller is one
+    // sequential loop, so the same bound is even looser here — what matters is that errors do
+    // not produce a hot loop (without the backoff a zero-delay poller would poll hundreds of
+    // times in the window).
+    provide { std.tasks.PoolTasks, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let codes: std.Vec<grpc.Code> = [.ResourceExhausted, .Cancelled]
+        for code in codes {
+            let counters = pt_counters(10u64, 10u64)
+            // Their setup poll: an empty response carrying a scaling decision
+            // (`poll_request_delta_suggestion: 0` — it sets `ever_saw_scaling_decision`).
+            let setup = temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse {
+                task_token: [],
+                poller_scaling_decision: .Some(temporal.api.taskqueue.v1.PollerScalingDecision {
+                    poll_request_delta_suggestion: 0,
+                }),
+            }
+            let manual = pt_manual([
+                .Ok { resp: .Workflow(move setup) },
+                .Err { status: grpc.Status.new(code, "simulated grpc error") },
+            ], 0u64)
+            let scaler = std.sync.Shared.new_mutex(
+                new_poll_scaler_state(.Autoscaling { minimum: 5u64, maximum: 100u64, initial: 10u64 }, false),
+            )
+            let ch = std.sync.Channel.unbounded<std.Result<PermittedWft, grpc.Status>>()
+            let sink = std.sync.Channel.sink(ch)
+            let buffer = std.sync.Shared.new_mutex(WftBufferState { channel: ch })
+            let started = new_started_cell()
+            provide {
+                Shutdown.Source(new_shutdown_state(), new_shutdown_wake()),
+                SlotDealer.Fixed(counters.share()),
+                PollerCountObserver.None,
+                PollScaler.Fixed(scaler.share()),
+                WorkflowTaskPollSource.Manual(manual.share()),
+                WorkflowTaskPollBuffer.Live(buffer.share(), started),
+            } {
+                scope {
+                    let poller = fork { run_workflow_task_poller(sink, true) }
+                    // The buffer's `did_start` handshake: lang's first poll lets the poller
+                    // start (their `starter` broadcast). The race's poll sets it before it can
+                    // block on `recv`.
+                    let _ = race {
+                        { WorkflowTaskPollBuffer.poll(); 1u64 },
+                        { pt_sleep_ms(20u64); 0u64 },
+                    }
+                    // "Let the hot loop run for 100ms while we continue to attempt consuming".
+                    pt_sleep_ms(100)
+                    // "One replacement may follow the successful setup poll, but errors must not
+                    // create a hot loop."
+                    assert pt_calls(manual) <= 11u64
+                    Shutdown.trigger()
+                    std.tasks.Task.join_ok(move poller)
+                }
+            }
+            std.sync.Sink.release(move sink)
+            std.sync.Shared.release_mutex_with(move buffer) { move s => std.sync.Channel.release(move s.channel) }
+            std.sync.Shared.release_mutex(move manual)
+            std.sync.Shared.release_mutex(move scaler)
+            std.sync.Shared.release_mutex(move counters)
+        }
+    }
+}
+
+test "transient_error_keeps_target" {
+    // Their `transient_error_keeps_target` (`#[case::cancelled]`, `#[case::deadline_exceeded]`):
+    // transient poll errors do NOT scale the pool down — only `ResourceExhausted` does (their
+    // `change_target(div, 2)`) — and the errored poll is replaced (their fourth of four
+    // concurrent polls errors, then a replacement starts within the backoff settle window).
+    // Their pool runs polls concurrently against a paused clock; the harness's poller is one
+    // sequential loop, so this asserts the two properties that survive the difference: the
+    // target stays, and replacement happens (under the backoff, not hot).
+    provide { std.tasks.PoolTasks, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let codes: std.Vec<grpc.Code> = [.Cancelled, .DeadlineExceeded]
+        for code in codes {
+            let counters = pt_counters(4u64, 4u64)
+            let manual = pt_manual([.Err { status: grpc.Status.new(code, "simulated poll error") }], 0u64)
+            // Their `NamespaceCapabilities::resolved(Capabilities { poller_autoscaling: true, .. })`.
+            let scaler = std.sync.Shared.new_mutex(
+                new_poll_scaler_state(.Autoscaling { minimum: 1u64, maximum: 4u64, initial: 4u64 }, true),
+            )
+            let ch = std.sync.Channel.unbounded<std.Result<PermittedWft, grpc.Status>>()
+            let sink = std.sync.Channel.sink(ch)
+            let buffer = std.sync.Shared.new_mutex(WftBufferState { channel: ch })
+            let started = new_started_cell()
+            provide {
+                Shutdown.Source(new_shutdown_state(), new_shutdown_wake()),
+                SlotDealer.Fixed(counters.share()),
+                PollerCountObserver.None,
+                PollScaler.Fixed(scaler.share()),
+                WorkflowTaskPollSource.Manual(manual.share()),
+                WorkflowTaskPollBuffer.Live(buffer.share(), started),
+            } {
+                scope {
+                    let poller = fork { run_workflow_task_poller(sink, true) }
+                    let _ = race {
+                        { WorkflowTaskPollBuffer.poll(); 1u64 },
+                        { pt_sleep_ms(20u64); 0u64 },
+                    }
+                    // Wait for errored polls and their replacements (their `REPLACEMENT_CALLS`).
+                    let i: u64 = 0
+                    while pt_calls(manual) < 3u64 {
+                        pt_sleep_ms(5u64)
+                        i += 1u64
+                        if i > 400u64 { break }
+                    }
+                    assert pt_calls(manual) >= 3u64
+                    // The target is kept: Cancelled / DeadlineExceeded are not ResourceExhausted.
+                    assert PollScaler.target_pollers() == 4
+                    Shutdown.trigger()
+                    std.tasks.Task.join_ok(move poller)
+                }
+            }
+            std.sync.Sink.release(move sink)
+            std.sync.Shared.release_mutex_with(move buffer) { move s => std.sync.Channel.release(move s.channel) }
+            std.sync.Shared.release_mutex(move manual)
+            std.sync.Shared.release_mutex(move scaler)
+            std.sync.Shared.release_mutex(move counters)
+        }
+    }
+}
+
+test "persistent_poll_error_warning_uses_exponential_backoff_and_resets" {
+    // Their `persistent_poll_error_warning_uses_exponential_backoff_and_resets` — a pure unit
+    // test of `PersistentPollErrorWarningState`: the first error arms the warning, warnings come
+    // at the 60s·2ⁿ (capped at 15min) intervals since the first error, and a successful poll's
+    // `reset()` clears the state.
+    let state = PersistentPollErrorWarningState {}
+    let t0: i64 = 1_000_000_000i64
+    let minute: i64 = 60_000_000_000i64
+    let second: i64 = 1_000_000_000i64
+    // Their `state.record_error(started_at)` → None (the first error only arms the warning).
+    assert PersistentPollErrorWarningState.record_error(mut state, t0) is .None
+    // 59s in — before the first warning (the backon schedule's first delay is 60s).
+    assert PersistentPollErrorWarningState.record_error(mut state, t0 + minute - second) is .None
+    // Their `for warning_minute in [1, 3, 7, 15, 30, 45]` — each warning reports the elapsed
+    // duration since the first error.
+    let warning_minutes: std.Vec<i64> = [1, 3, 7, 15, 30, 45]
+    for m in warning_minutes {
+        let elapsed: i64 = minute * m
+        let warning: std.Option<std.time.Duration> =
+            PersistentPollErrorWarningState.record_error(mut state, t0 + elapsed)
+        if warning is .Some(d) {
+            assert (temporalio.common.duration_nanos(d) ?? 0i64) == elapsed
+        } else {
+            assert false
+        }
+    }
+    // Their `state.reset()` — then the next error is a first error again.
+    PersistentPollErrorWarningState.reset(mut state)
+    assert PersistentPollErrorWarningState.record_error(mut state, t0 + minute * 45) is .None
 }
