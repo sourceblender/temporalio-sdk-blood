@@ -1,0 +1,160 @@
+namespace temporalio.client
+
+// Tests for the cancel slice: the RPC wrapper, the request shape it builds and the option struct
+// it carries.
+//
+// Parity oracle: temporalio/sdk-rust `crates/client/src/workflow_handle.rs` (`cancel` at :1144)
+// and `crates/client/src/options_structs.rs` (`WorkflowCancelOptions` at :848) @ 5aee6c9.
+
+fn wr_connection() -> Connection {
+    Connection {
+        target: "http://127.0.0.1:7233",
+        identity: "blood-test",
+        api_key: .None,
+        connect_timeout: .None,
+        retry_options: RetryOptions {
+            initial_interval: std.time.millis(1),
+            randomization_factor: 0.0,
+            multiplier: 1.1,
+            max_interval: std.time.millis(2),
+            max_elapsed_time: .None,
+            max_retries: 10u64,
+        },
+        headers: [],
+        binary_headers: [],
+        client_name: "cute-kitty",
+        client_version: "0.1.0",
+        grpc_compression: .None,
+        max_incoming_grpc_bytes: 4_194_304u64,
+        max_outgoing_grpc_bytes: 4_194_304u64,
+        queue_max_messages: 64u64,
+        queue_max_bytes: 8_388_608u64,
+        allow_private_ips: true,
+        capabilities: .None,
+    }
+}
+
+fn wr_handle(move run_id: str, move first_execution_run_id: str) -> WorkflowHandle {
+    WorkflowHandle.new(
+        Client.new(wr_connection(), ClientOptions.new("default")),
+        WorkflowExecutionInfo.new("default", "wf-1", .Some(run_id), .Some(first_execution_run_id)),
+    )
+}
+
+fn wr_script(move rpc: str, move steps: std.Vec<ScriptStep>) -> std.sync.Shared<std.sync.Mutex<Script>> {
+    std.sync.Shared.new_mutex(Script.empty().with(move rpc, move steps))
+}
+
+fn wr_requests(state: std.sync.Shared<std.sync.Mutex<Script>>) -> std.Vec<GrpcRequest> {
+    std.sync.Shared.with_mutex(state, { mut s => { Script.requests(s) } })
+}
+
+// ---------------------------------------------------------------------------------------------
+// cancel
+// ---------------------------------------------------------------------------------------------
+
+test "cancel_builds_the_expected_request" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let reply = temporal.api.workflowservice.v1.RequestCancelWorkflowExecutionResponse.encode(
+            temporal.api.workflowservice.v1.RequestCancelWorkflowExecutionResponse {},
+        )
+        let state = wr_script("RequestCancelWorkflowExecution", [ScriptStep.Reply { proto: reply }])
+        defer std.sync.Shared.release_mutex(move state)
+
+        let opts = WorkflowCancelOptions.with_reason(WorkflowCancelOptions.default(), "not needed anymore")
+        let opts = WorkflowCancelOptions.with_request_id(move opts, .Some("cancel-req-1"))
+
+        provide { GrpcCaller.Scripted(state.share()) } {
+            WorkflowHandle.cancel(wr_handle("run-1", "first-run-1"), move opts)?
+        }
+
+        let seen = wr_requests(state)
+        assert seen.len() == 1
+        assert seen[0].rpc == "RequestCancelWorkflowExecution"
+        let request = temporal.api.workflowservice.v1.RequestCancelWorkflowExecutionRequest.decode(
+            seen[0].proto.view_of(),
+            proto.Options.standard(),
+        )?
+        assert request.r#namespace == "default"
+        assert request.identity == "blood-test"
+        assert request.request_id == "cancel-req-1"
+        assert request.reason == "not needed anymore"
+        // The chain-scoped guard: the handle's first-execution run id rides along.
+        assert request.first_execution_run_id == "first-run-1"
+        if request.workflow_execution is .Some(execution) {
+            assert execution.workflow_id == "wf-1"
+            assert execution.run_id == "run-1"
+        } else {
+            assert false
+        }
+    }
+}
+
+test "cancel_generates_a_request_id_when_none_is_given" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let reply = temporal.api.workflowservice.v1.RequestCancelWorkflowExecutionResponse.encode(
+            temporal.api.workflowservice.v1.RequestCancelWorkflowExecutionResponse {},
+        )
+        let state = wr_script("RequestCancelWorkflowExecution", [ScriptStep.Reply { proto: reply }])
+        defer std.sync.Shared.release_mutex(move state)
+
+        provide { GrpcCaller.Scripted(state.share()) } {
+            WorkflowHandle.cancel(wr_handle("run-1", "first-run-1"), WorkflowCancelOptions.default())?
+        }
+
+        let seen = wr_requests(state)
+        let request = temporal.api.workflowservice.v1.RequestCancelWorkflowExecutionRequest.decode(
+            seen[0].proto.view_of(),
+            proto.Options.standard(),
+        )?
+        // A UUID v4 string: 36 characters with dashes.
+        assert request.request_id.len() == 36
+        assert request.reason == ""
+    }
+}
+
+test "cancel_reports_a_not_found_workflow" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let state = wr_script("RequestCancelWorkflowExecution", [
+            ScriptStep.Fail {
+                status: grpc.Status.not_found("workflow not found"),
+                kind: .Plain,
+            },
+        ])
+        defer std.sync.Shared.release_mutex(move state)
+
+        provide { GrpcCaller.Scripted(state.share()) } {
+            let outcome: std.Result<(), WorkflowInteractionError> = try {
+                WorkflowHandle.cancel(wr_handle("run-1", "first-run-1"), WorkflowCancelOptions.default())?
+            }
+            if outcome is .Err(.NotFound { status }) {
+                assert status.code == .NotFound
+            } else {
+                assert false
+            }
+        }
+    }
+}
+
+test "cancel_reports_an_rpc_error" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let state = wr_script("RequestCancelWorkflowExecution", [
+            ScriptStep.Fail {
+                status: grpc.Status.internal("boom"),
+                kind: .Plain,
+            },
+        ])
+        defer std.sync.Shared.release_mutex(move state)
+
+        provide { GrpcCaller.Scripted(state.share()) } {
+            let outcome: std.Result<(), WorkflowInteractionError> = try {
+                WorkflowHandle.cancel(wr_handle("run-1", "first-run-1"), WorkflowCancelOptions.default())?
+            }
+            if outcome is .Err(.Rpc { status }) {
+                assert status.code == .Internal
+            } else {
+                assert false
+            }
+        }
+    }
+}
