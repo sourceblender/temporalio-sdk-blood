@@ -1027,10 +1027,14 @@ recomputed by the drift pass; COUNTS.md's is the one to read for today's figures
 >
 > **One open question is recorded for the lane owner** (it moves no number): **should a
 > port-only surface row carry a verdict at all?** Stage 1 row 3 was filed as one and turned
-> out not to be — upstream's live integ legs exercise `workflow_time()` — so the category is
-> currently empty. API-AUDIT §7.6 item 3 raises the same question for L0-j's
-> `local_activity_marker_records_activation_index`. **A rule must be written down before
-> another row needs it.**
+> out not to be — upstream's live integ legs exercise `workflow_time()`. **2027-01-03 (the
+> counterpart-harvest lane): the L0-j candidate turned out NOT to be port-only either** —
+> upstream's `managed_run.rs::each_local_activity_marker_records_its_position` @3275 exists and
+> is already tracked as deferred at `CLONE-MAP.md:2622`, so **the category is empty**.
+> **A rule must be written down before another row needs it** — and per
+> [docs/LEDGER-AUDIT.md](LEDGER-AUDIT.md) §"Absence claims must be searched by scenario, not by
+> our strings" (2027-01-03), an absence claim must be searched **by scenario** before it is
+> filed: both of these absences came from searching for the PORT's own strings.
 
 The 40 removed rows are **not** all errors. Two distinct causes, both real:
 
@@ -1176,6 +1180,14 @@ files). **No parity row claims a test that never landed.**
    their names)**: a port-only test, correctly labelled. No fix needed; noted so the
    roll-up's "different" bucket is read correctly (it mixes "ported but diverges" with
    "ours-only").
+   > **2027-01-03 (the counterpart-harvest lane) — the "port-only" reading was a FALSE
+   > absence.** Upstream's leg for this scenario exists:
+   > `crates/sdk-core/src/worker/workflow/managed_run.rs::each_local_activity_marker_records_its_position`
+   > @3275 (the assert @3345-3353 pins each marker's `(seq, activation_index, activation_sub_index)`).
+   > It is already tracked as **deferred** at `CLONE-MAP.md:2622`, so the upstream counterpart
+   > is neither missing nor untracked. The row's `different` verdict still stands (the port's
+   > leg pins the builder sink; upstream's pins the machine's behaviour — different assertion
+   > levels), but the "port-only" framing is withdrawn and **the port-only category is empty**.
 
    > **2027-01-02 — the port-only question is now the OPEN RULE, and this row is the one
    > that still needs it.** The lane-owner appendix pass found that the other port-only
@@ -1191,6 +1203,30 @@ files). **No parity row claims a test that never landed.**
    > `different (not one of their names)` label — which is *accurate* under either rule
    > (it is not `matched`, and it is not `deferred`), so **nothing is broken while the
    > question is open**. But the rule must be written down before another row needs it.
+   >
+   > **2027-01-03 (the counterpart-harvest lane) — this row is NOT port-only; the
+   > "port-only" label rested on a FALSE absence.** Searching upstream by the **scenario**
+   > ("a local activity marker records the position it was delivered in") finds the leg:
+   > `crates/sdk-core/src/worker/workflow/managed_run.rs::each_local_activity_marker_records_its_position`
+   > @3275, which asserts each marker's `(seq, activation_index, activation_sub_index)` —
+   > the assert @3345-3353 pins
+   > `[(1, Some(2), Some(0)), (2, Some(1), Some(0)), (3, Some(1), Some(1)), (4, Some(2), Some(1))]`.
+   > That upstream leg is already **tracked as deferred** at `CLONE-MAP.md:2622` (the L0-i
+   > table) — so the upstream counterpart is neither missing nor untracked.
+   >
+   > **Consequence for the open rule: the port-only category is EMPTY again.** The
+   > port's leg pins the **builder sink** (`add_local_activity_marker_at`), where upstream's
+   > pins the **machine's behaviour** — different assertion levels, so `different` is still
+   > right — but the two are the same SCENARIO, and the port's leg is the substrate the
+   > upstream leg needs. **A rule is still needed before another row needs it**, but it is
+   > no longer blocked on this row: the category has no members.
+   >
+   > **Also corrected:** the L0-i deferred rows' stated blocker ("the marker's
+   > `activation_index` … is `.None`") was **stale** — L0-j shipped that sink itself. The
+   > remaining blocker is the **branching responder** (upstream's `respond` closure matches
+   > on the activation's job names; the port's `RdReplayMode::Respond { on_first }` is a fixed
+   > three-variant enum). See the 2027-01-03 entries in `docs/CLONE-MAP.md` (the L0-j
+   > Divergences and the L0-i deferred table).
 4. **CLONE-MAP:3442 and :3443** (M6 Lane 5c — the client-side integ legs, live) — the same
    upstream test (`client_tests.rs::non_retryable_errors`) appears twice, the second
    labelled "(the control)". Two distinct legs, so both count — but the two rows share an

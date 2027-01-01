@@ -360,6 +360,25 @@ upstream's, because upstream's legs assert the clock's *value* but not its
 based on the absence of a dedicated unit test, and the upstream live legs
 supply the counterpart.
 
+> **2027-01-03 (the counterpart-harvest lane) — the list above is INCOMPLETE, and it was
+> incomplete for the same reason the absence claim was.** The five legs above are all
+> **`workflow_time()` CALLERS** — they were found by searching for the API *name*. The
+> port's row asserts the clock's **SOURCE** (the activation's `timestamp`), and the legs
+> that assert **that** are found by searching for the *observable*:
+>
+> | upstream leg (cited) | what it asserts about the activation's timestamp | the port's counterpart |
+> |---|---|---|
+> | `crates/sdk-core/src/core_tests/workers.rs::unchunked_history_skips_jobless_tasks` @74 (the assert @117-123) | `activation.timestamp == Some(Timestamp { seconds: 100 + final_started_id })` — the activation's timestamp IS the WFT-started event's time | `packages/core/core_tests_workers.blood:954` — the CLONE-MAP's **row 13** of the 16-leg worker-lifecycle table (`matched`) |
+> | `crates/sdk-core/src/core_tests/workers.rs::signals_in_separate_heartbeat_tasks_preserve_live_clocks` @139 (the observed tuple @188-192) | each activation's `timestamp` is the WFT-started event's time | `packages/core/core_tests_workers.blood:1068` — the CLONE-MAP's **row 14** (`matched`) |
+> | `crates/sdk-core/tests/integ_tests/workflow_tests/local_activities.rs::legacy_query_must_not_execute_local_activity` @3026 (the asserts @3106, @3132, @3160) | the activation's timestamp is the **history's last-event time**, and it **persists unchanged** across a legacy-query activation | **NOT PORTED — a fresh gap, named in `docs/CLONE-MAP.md`** |
+>
+> **The verdict does not move** (`matched`) — the port's leg is a *stronger* claim than any of
+> upstream's. **The annotation moves**: the row no longer says "(no dedicated test)"; it names
+> the upstream legs it is matched against. And the **third leg is a NEW gap** this lane found —
+> `legacy_query_must_not_execute_local_activity` (4 rstest cases) is ported nowhere and appears
+> in no deferred list. The searches are recorded in [docs/LEDGER-AUDIT.md](LEDGER-AUDIT.md)
+> §"Absence claims must be searched by scenario, not by our strings" (2027-01-03).
+
 **Lane 1 — the GAP-9 "seven-name list".** **The list is now derived from the
 tree, and it is SIX, not seven.** The CLONE-MAP's GAP-9 entry claims "7 legs run
 against run-retention, not `max_cached_workflows = 1`", and the reconstruction
@@ -405,7 +424,7 @@ row:**
 
 | open question | what would settle it |
 |---|---|
-| **Should a port-only surface row carry a verdict at all?** Stage 1 row 3 was filed as one ("no dedicated test" upstream) and turned out not to be — upstream's live legs exercise `workflow_time()` — so the category is currently empty. **API-AUDIT §7.6 item 3** raises the same question for L0-j's `local_activity_marker_records_activation_index`. | a lane-owner ruling on the category: either a port-only row carries `matched` against the **upstream surface** it ports (not a test), or it is excluded from the parity count. The rule must be written down before another row needs it. |
+| **Should a port-only surface row carry a verdict at all?** Stage 1 row 3 was filed as one ("no dedicated test" upstream) and turned out not to be — upstream's live legs exercise `workflow_time()`. **2027-01-03 (the counterpart-harvest lane): the L0-j candidate is NOT port-only either** — upstream's `managed_run.rs::each_local_activity_marker_records_its_position` @3275 exists (it asserts each LA marker's `(seq, activation_index, activation_sub_index)`) and is already tracked as deferred at `CLONE-MAP.md:2622`. **The category is empty**, and the two "it turned out not to be" findings share a cause: both absences were established by searching for the PORT's own strings rather than for the SCENARIO. | a lane-owner ruling on the category: either a port-only row carries `matched` against the **upstream surface** it ports (not a test), or it is excluded from the parity count. The rule must be written down before another row needs it — and per [docs/LEDGER-AUDIT.md](LEDGER-AUDIT.md) §"Absence claims must be searched by scenario, not by our strings" (2027-01-03), an absence claim must be searched by scenario **before** it is filed. |
 | **Is a `different` verdict's reason required to be a *dated divergence entry*, or is a test-body comparison enough?** This pass used the test body to **flip** a row that had **no** divergence entry naming it (stage 2d row 2), on the ground that the dated entry for the *observable kind* ("the server-side status has no lang-side oracle leg") covers it. | a lane-owner ruling. If the rule stays as the M3 lane wrote it (*"a dated divergence entry in that section names the leg, OR the assertion level / scenario / name differs"*), the flip stands — the assertion level differs, and it differs **in the tree and in the upstream source**, which is the M3 lane's own test. |
 
 **Neither open question moves a number.** They are recorded so the next lane
