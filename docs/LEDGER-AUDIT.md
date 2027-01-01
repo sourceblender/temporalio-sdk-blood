@@ -484,3 +484,27 @@ See the tail of `docs/CLONE-MAP.md` for the entry itself.
   Those stay *unverifiable*, as they were.
 - **The Nexus size was not re-estimated.** `docs/NEXUS-SCOPE.md` owns that; this pass only
   recorded that its executive summary contradicts its own §1a.
+
+---
+
+## 9. Absence claims must be searched by scenario, not by our strings (2027-01-03)
+
+The counterpart-harvest lane swept the docs for claims of **absence** ("no upstream", "no
+counterpart", "port-only", "no dedicated test"). **Three of the ones it examined were FALSE** — all
+three failed the same way: the search used the **port's own strings** (the API name, the result
+value, the test name) instead of the **scenario** (the observable, the state transition, the RPC,
+the assertion). A null from a *string* search is not evidence of absence; only a null from a
+*scenario* search is.
+
+1. **fake-sdk row 26** (PR #96) — "there is NO upstream leg at all". FAIL `rg "parent saw child says hi" ~/Projects/sdk-rust` (no hits — the port's own result value). PASS `rg -n 'start_child_workflow|started\.result' …/workflow_tests/child_workflows.rs` → `child_workflow_happy_path` @88.
+2. **stage 1 row 3, `workflow_time()`** — "(no dedicated test)". FAIL `rg -n 'fn workflow_time' ~/Projects/sdk-rust` → only the *definitions* (`workflow_context.rs:551,1852,2561`), no test. PASS `rg -n 'activation\.timestamp' …/sdk-core/{src/core_tests,tests}` → `core_tests/workers.rs:118,191` (the port has both: `core_tests_workers.blood:954,1068`) and `local_activities.rs:3106,3132,3160` (**not ported — a fresh gap**).
+3. **L0-j `local_activity_marker_records_activation_index`** — "not one of their names". FAIL `rg 'local_activity_marker_records_activation_index' ~/Projects/sdk-rust` (no hits — the PORT's test name). PASS `rg -n 'activation_index' …/sdk-core/src` → `managed_run.rs::each_local_activity_marker_records_its_position` @3275 (already deferred at `CLONE-MAP.md:2622`).
+
+**The rule.** Before filing an absence claim, run **≥1 search in the upstream's own vocabulary**
+(their type names, event types, field names, test names) and record the query next to the claim. A
+search by OUR strings yields a hypothesis, not a finding; **a `null` is only credible if the query
+is visible.** To re-enumerate the claims (a one-liner beats a script — the vocabulary drifts):
+```sh
+rg -n -i -e 'no upstream' -e 'no counterpart' -e 'port-only' -e 'no dedicated' -e 'not in their suite' \
+   -e 'upstream has no' -e 'no such test' -e 'does not exist upstream' -e 'their suite lacks' docs/
+```
