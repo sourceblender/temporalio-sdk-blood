@@ -210,6 +210,13 @@ pub struct WorkflowsState {
     /// returning the evicted run's buffered tasks first): when it re-buffers a task, the pop
     /// prefers that entry over the queue's front. Cleared on the next pop. M6 L0-b.
     pub evict_hint: std.Option<str> = .None,
+    /// Query tasks the streaming mock delivered while their run still held a workflow task
+    /// (their `BufferedTasks.query_only_tasks`). The harness enqueues them; the poll loop
+    /// applies the front one only once that run is neither outstanding nor evicting, so a
+    /// legacy query can arrive alongside outstanding work without superseding it. Normal
+    /// polls never land here — the scripted sequence is undisturbed. Flagged: the query-task
+    /// delivery path their streaming mock needs. 2027-01-01.
+    pub query_inbox: std.Vec<temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse> = [],
     /// Activations a completion produced for the run it completed (their WFStream: "completions
     /// can return more than one activation" — the multi-sequence replay loop queues the next
     /// sequence's activation). They ship on the next `next_workflow_activation` *before* any new
@@ -769,9 +776,20 @@ pub layer Workflows.Stub(
             // is applied before any buffered or polled task — their `wft_from_complete` wins
             // over a new poll. The run is already cached, so this is not a cache-slot pop.
             let from_complete: std.Option<PermittedWFT> = wf_pop_completion_wft(state)
+            // A query the streaming mock delivered while this run was outstanding waits here
+            // until the run is free (their `BufferedTasks.get_next_wft` returns query-only
+            // tasks before the next real WFT). Completion-returned tasks still win.
+            let from_query: std.Option<PermittedWFT> = if from_complete is .None {
+                wf_take_ready_query(state, WorkerClient.duplicate(client))
+            } else {
+                .None
+            }
             let popped: std.Option<PermittedWFT> = match from_complete {
                 .Some(p) => .Some(p),
-                .None => wf_pop_buffered_for_slot(state),
+                .None => match from_query {
+                    .Some(p) => .Some(p),
+                    .None => wf_pop_buffered_for_slot(state),
+                },
             }
             let extracted: std.Option<WFTExtractorOutput> = .None
             match move popped {
@@ -1240,6 +1258,7 @@ pub layer Workflows.Stub(
             for k in pending_keys {
                 let _ = s.pending.remove(k)
             }
+            s.query_inbox = []
             let buffered_keys: std.Vec<str> = []
             for k in s.buffered.keys_view() {
                 buffered_keys.push(k.clone())
@@ -2824,6 +2843,84 @@ priv fn wf_issue_for_run(
             }
         }
     } })
+}
+
+/// Enqueue a legacy-query poll the streaming mock delivered while its run still held a
+/// workflow task (their `BufferedTasks.buffer` of a query-only task). The poll loop applies
+/// it once the run is free. Flagged: query-task delivery alongside outstanding work.
+pub fn workflows_enqueue_query_alongside(
+    state: std.sync.Shared<std.sync.Mutex<WorkflowsState>>,
+    move resp: temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse,
+) -> () {
+    let _ = std.sync.Shared.with_mutex(state, { mut s => { s.query_inbox.push(move resp) } })
+}
+
+/// How many query tasks are waiting to be applied (their buffered query-only count).
+pub fn workflows_query_inbox_len(state: std.sync.Shared<std.sync.Mutex<WorkflowsState>>) -> u64 {
+    std.sync.Shared.with_mutex(state, { s => { s.query_inbox.len() } })
+}
+
+/// Pop the front buffered query if its run is neither outstanding nor evicting, and turn it
+/// into a `PermittedWFT` the poll loop applies as a normal NewWFT. A blocked front stays
+/// put — their `get_next_wft` does not apply a query while the run still has work. A missing
+/// slot also leaves it put, so a full dealer cannot drop it.
+priv fn wf_take_ready_query(
+    state: std.sync.Shared<std.sync.Mutex<WorkflowsState>>,
+    move client: WorkerClient,
+) -> std.Option<PermittedWFT>
+    needs { SlotDealer, temporalio.client.GrpcCaller, std.sys.Clock, std.sys.Random } {
+    let ready: bool = std.sync.Shared.with_mutex(state, { s => {
+        if s.query_inbox.len() == 0u64 {
+            false
+        } else {
+            let run_id: str = match s.query_inbox[0].workflow_execution {
+                .Some(e) => e.run_id.clone(),
+                .None => "",
+            }
+            let evicting: bool = match s.evictions.lookup(run_id) { .Some(_) => true, .None => false }
+            let holding: bool = match s.outstanding.lookup(run_id) { .Some(_) => true, .None => false }
+            !evicting && !holding
+        }
+    } })
+    if !ready { return .None }
+    let .Some(slot) = SlotDealer.acquire(.Workflow) else { return .None }
+    let permit = OwnedMeteredSemPermit { kind: .Workflow, slot: slot }
+    let resp: temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse =
+        std.sync.Shared.with_mutex(state, { mut s => {
+            let kept: std.Vec<temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse> = []
+            let chosen = s.query_inbox[0].clone()
+            let i: u64 = 1
+            while i < s.query_inbox.len() {
+                kept.push(s.query_inbox[i].clone())
+                i += 1
+            }
+            s.query_inbox = kept
+            chosen
+        } })
+    if is_empty_wft(resp) {
+        OwnedMeteredSemPermit.release(move permit)
+        return .None
+    }
+    let validated: std.Result<ValidPollWFTQResponse, WftValidationError> = try { validate_wft(resp.clone())? }
+    let wft: ValidPollWFTQResponse = match move validated {
+        .Ok(wft) => wft,
+        .Err(_) => {
+            OwnedMeteredSemPermit.release(move permit)
+            return .None
+        },
+    }
+    let fetch_client = WorkerClient.duplicate(client)
+    let extracted = extract_new_wft(move wft, move permit, move client)
+    match move extracted {
+        .NewWFT { wft: permitted } => .Some(permitted),
+        .FailedFetch { run_id: fr, err, auto_reply_fail } => {
+            wf_handle_failed_fetch(state, fetch_client, fr, err, auto_reply_fail)
+            .None
+        },
+        .FetchResult { .. } => .None,
+        .NextPage { .. } => .None,
+        .PollerDead => .None,
+    }
 }
 
 /// Their `process_post_activation`'s buffered instantiation + `reconcile_buffered`, pulled to
