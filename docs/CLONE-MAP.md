@@ -953,7 +953,7 @@ vs their 85 types: 4 matched / 16 subset / 3 renamed / 62 deferred (see docs/API
   core branch does not have yet. Verified: `blood check` clean and **321/321 offline tests pass**
   with the seam applied to `b2c4b22` (their 298 + this seam's 23). `packages/core`, `packages/sdk`
   and `examples` are untouched by this seam.
-||||||| 96bb7f3
+
 ## Phase-2 step 5, M5b-2a-1 — the patch + upsert-search-attributes machines (2026-12-31, `packages/core`)
 
 The first slice of the patch / local-activities port: the `PatchMachine` (6 states / 3 events /
@@ -1417,11 +1417,11 @@ Parity oracle — their tests by name:
 | `core_tests/queries.rs::legacy_query` (rstest `include_history` ∈ {false, true}) | the M4 query leg replays the `include_history: false` shape live (the query task carries no history); the machine-level port is `queries_tests.blood::legacy_query` (M2c) | matched |
 | `core_tests/updates.rs::update_activation_has_update_id` | the M4 update leg's `DoUpdate` job (id + name legs) live; the machine-level port is `workflow_machines_tests.blood::update_activation_has_update_id` (M1) | matched |
 
-Follow-up #1 (numbered, deferred): **the handle-level update API** — their `start_update` /
-`execute_update` / `WorkflowUpdateHandle` (`crates/client/src/workflow_handle.rs`:
-`build_update_workflow_request`; `start_update` = stage `Accepted`, `execute_update` = stage
-`Completed` + result). The M4 test drives the raw RPC; the handle API lands with the M6
-client-ergonomics fan-out.
+Follow-up #1 (numbered; **shipped** — see the Follow-up #1 section below): **the handle-level
+update API** — their `start_update` / `execute_update` / `WorkflowUpdateHandle`
+(`crates/client/src/workflow_handle.rs`: `build_update_workflow_request`; `start_update` =
+stage `Accepted`, `execute_update` = stage `Completed` + result). The M4 test drives the raw
+RPC; the handle API ports on top of that RPC (branch `phase2-step5-followup1-update-handle`).
 
 Divergences:
 
@@ -1448,7 +1448,87 @@ Divergences:
 - 2027-01-01 — **The M4 test is the first live test with a client RPC in flight while the worker
   drives** — the earlier live tests complete their RPCs before the next activation. The `all`
   structure is the harness's answer to a blocking RPC.
-||||||| 96239a2
+
+## Phase-2 step 5, M5b-2b Follow-up #1 — the handle-level update API (2027-01-01, `packages/client`)
+
+The numbered follow-up above: the handle-level update API riding the raw `UpdateWorkflowExecution`
+/ `PollWorkflowExecutionUpdate` RPCs. Shipped on branch `phase2-step5-followup1-update-handle`:
+`blood check` clean, `blood lint` 129 + 1 advice (baseline 129 + ONE new — see divergences),
+**377 workspace tests pass** offline (up from 364) plus the new `TEMPORAL_LIVE=1` live test.
+
+| file | their source |
+|---|---|
+| `update_handle.blood` (new, 318 LOC) | `crates/client/src/workflow_handle.rs` — `build_update_workflow_request` (:564), `execute_update` (:953), `start_update` (:979), `start_update_at_stage` (:999), `get_update_handle` (:1125), `WorkflowUpdateHandle` (:1436) + its accessors + `get_result` (:1446-1567) |
+| `update_handle_tests.blood` (new, 672 LOC) | the parity tests — see the table below |
+| `client.blood` (+34) | `Client.poll_workflow_execution_update` + its decoder (their `proxier!` does NOT tag it `IsUserLongPoll`; the start path uses the user-long-poll controls their proxier DOES tag) |
+| `options.blood` (+97) | `WorkflowStartUpdateOptions` / `WorkflowExecuteUpdateOptions` + `.default()` + `with_*` setters + their `From<WorkflowExecuteUpdateOptions> for WorkflowStartUpdateOptions` (`into_start_update`) |
+| `errors.blood` (+46) | `WorkflowUpdateError` (5 variants) + `from_status` + `std.Show` |
+| `workflow_handle.blood` (+21) | the `UntypedUpdate` marker (beside UntypedWorkflow / UntypedSignal / UntypedQuery) |
+| `live_tests.blood` (+323) | the live test + its raw-RPC mini worker loop (see divergences) |
+
+Parity oracle — their tests by name:
+
+| their test | the port | status |
+|---|---|---|
+| `workflow_handle.rs` tests `execute_update_requests_completion` | `update_handle_tests.blood::execute_update_requests_completion` — the `Completed` wait stage returns the outcome on the start RPC, so `get_result` must NOT poll (zero `PollWorkflowExecutionUpdate` calls) + the request-shape assertions | matched |
+| `update_waits_for_acceptance` (rstest `retries_until_accepted`) | `update_waits_for_acceptance_retries_until_accepted` — Unspecified/Admitted/Admitted → Accepted: every submission carries the SAME request bytes; the `run_id == ""` assertion; the handle's run id comes from `update_ref` | matched |
+| `update_waits_for_acceptance` (rstest `already_accepted`) | `update_waits_for_acceptance_already_accepted` — one submission ends the loop | matched |
+| `update_waits_for_acceptance` (rstest `already_completed`) | `update_waits_for_acceptance_already_completed` — `Completed` is at-or-past `Accepted`; the known outcome ships with the start response and no poll runs | matched |
+| `update_waits_for_acceptance` (rstest `rpc_error`) | `update_waits_for_acceptance_rpc_error` — `.Rpc { status }` surfaces; same-request-bytes assertion | different (retry-budget artifact — see below) |
+
+Their surface → ours:
+
+| their surface | ours |
+|---|---|
+| `WorkflowHandle::start_update` (stage `Accepted`) | `WorkflowHandle.start_update(h, UntypedUpdate, RawValue, WorkflowStartUpdateOptions) -> WorkflowUpdateHandle` |
+| `WorkflowHandle::execute_update` (stage `Completed` + result) | `WorkflowHandle.execute_update(...) -> RawValue` — start at `Completed`, then `get_result` with the PRE-CLONED `rpc_options` (their `execute_update` clones before starting) |
+| `WorkflowHandle::get_update_handle(update, update_id)` | `WorkflowHandle.get_update_handle(h, update_id)` — the update-definition param is dropped (their body is `let _ = update;`) |
+| `WorkflowUpdateHandle::new` (pub(crate)) | `WorkflowUpdateHandle.new` (pub — Blood's package boundary is the crate boundary) |
+| `WorkflowUpdateHandle::id` / `workflow_id` / `workflow_run_id` | the same names, method form |
+| `WorkflowUpdateHandle::get_result(rpc_options)` | same — the known-outcome short-circuit (NO poll), then the outcome-`None` poll loop (their server ~60s long-poll), then the outcome decode: `Success` → `RawValue` / `Failure` → `.Failed` / no value → `.Other("Update returned no outcome value")` |
+| `build_update_workflow_request` (pub(crate)) | `build_update_workflow_request` (priv — bare priv is the same-crate-scope equivalent) |
+| `WorkflowStartUpdateOptions` / `WorkflowExecuteUpdateOptions` + their `From` | the same structs + `.default()` + `with_*` setters + `into_start_update` |
+| `WorkflowUpdateError` (5 variants) + `from_status` | the same enum + `from_status` + `std.Show` |
+| `UntypedUpdate` | `UntypedUpdate.new(name)` |
+
+Divergences:
+
+- 2027-01-01 — **The update handle is untyped** (the Phase-1 handle divergence, inherited):
+  their `WorkflowUpdateHandle<CT, T>` carries the client type + the update's output type as
+  generics; ours carries the client by value and returns `RawValue` (the converter decode is
+  the caller's `to_json` step). `start_update` / `execute_update` take an `UntypedUpdate`
+  (name) + a `RawValue` input.
+- 2027-01-01 — **`get_update_handle` drops the update-definition parameter** — their param only
+  determines the result type (`let _ = update;` in their body), which the untyped handle has no
+  use for; the update ID is the only input.
+- 2027-01-01 — **The interceptor legs are not ported** — their `start_update_at_stage` /
+  `get_result` wrap the RPCs in `interceptors::call_start_workflow_update` /
+  `call_poll_workflow_update`; the client's interceptor chain is deferred (options.blood header).
+- 2027-01-01 — **`WorkflowUpdateError::Failed`'s `Show` uses `temporalio.common.failure_to_str`**
+  — their text interpolates the `Failure`'s `Debug` ("Update failed: {0:?}"), and Blood's
+  generated protos carry no `Show` for the recursive `Failure` type.
+- 2027-01-01 — **The `rpc_error` port's retry budget differs from theirs** — their mock client
+  REPLACES the retry layer (the error surfaces after one failed submission); ours sits above the
+  scripted call layer, so the retryable `Unavailable` burns the connection's retry budget
+  (max_retries 10 → the initial attempt plus 10 retries) before the error surfaces: 1 (Admitted)
+  + 10 = 11 submissions where their rstest sees 2. The port asserts the measured 11 plus the
+  same-request-bytes invariant.
+- 2027-01-01 — **The live test drives a raw-RPC mini worker loop** — the client package cannot
+  depend on core's worker runtime (core depends on client), so the live test plays lang
+  directly: `PollWorkflowTaskQueue` + `RespondWorkflowTaskCompleted`, decoding the update
+  request protocol message from the task and answering with the accept + complete messages, the
+  `ProtocolMessage` commands that record them, and the workflow completion — the same shapes the
+  update machine ships (their `build_msg` / `build_command_msg`). The M4 `all` interlock
+  (execute_update branch ↔ drive branch) proves the round trip against the dev server: the
+  update result "hello, u-in", the workflow result "wf done", and history
+  UpdateAccepted ×1 / UpdateCompleted ×1 / UpdateAdmitted ×0 / WorkflowExecutionCompleted.
+- 2027-01-01 — **`build_update_workflow_request` is `priv`** — their `pub(crate)`, and Blood's
+  bare priv is the same-crate-scope equivalent (usable by bare name from other files of the
+  namespace). Lint's `swappable_str_params` advice fires on it either way — the rule triggers at
+  4+ consecutive `str` params, and their 9-arg signature carries
+  `#[allow(clippy::too_many_arguments)]` — so the finding is the ONE new advice on top of the
+  129 baseline; the faithful signature wins.
+
 ## Poll shutdown + client RPC widening (2027-01-01, Grok fix/poll-cancellation + M3 RPC lane)
 
 - 2027-01-01 — **Do not race a buffer `Channel.recv` against shutdown:** a losing recv fails
