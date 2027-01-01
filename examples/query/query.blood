@@ -128,31 +128,43 @@ pub fn run_query_example() -> str
         "Started workflow, run_id: ${temporalio.client.WorkflowHandle.run_id(handle)}",
     )?
 
-    // The worker is up FIRST, so the workflow's first activation has run and the query has a
-    // live workflow to answer. A query-only activation does not advance the workflow.
-    let worker_options = temporalio.sdk.WorkerOptions.register_workflow(
-        temporalio.sdk.WorkerOptions.new(task_queue),
-        query_workflow(),
-    )?
-    let worker = temporalio.sdk.Worker.new(temporalio.sdk.Runtime.from_current(), client, move worker_options)?
-
-    let answered = temporalio.client.WorkflowHandle.query(
-        handle,
-        temporalio.client.UntypedQuery.new("get_counter"),
-        temporalio.common.RawValue.from_json(""),
-        temporalio.client.WorkflowQueryOptions.default(),
-    )?
-    let counter: u32 = temporalio.common.RawValue.to_json<u32>(move answered)?
-    temporalio.examples.shared.print_line("Query 'get_counter' answered: ${counter}")?
-
-    // The signal releases the parked workflow so it completes.
-    temporalio.client.WorkflowHandle.signal(
-        handle,
-        temporalio.client.UntypedSignal.new("tick"),
-        temporalio.common.RawValue.from_json(""),
-        temporalio.client.WorkflowSignalOptions.default(),
-    )?
-    temporalio.sdk.Worker.run_until_completions(move worker, 1u64)?
+    // The worker must be POLLING while the query is in flight: a query is answered by a
+    // workflow task, so a query sent to a workflow no worker has picked up yet blocks until
+    // one does. The query and the worker ride ONE `all` — the same interlock the update
+    // example uses.
+    //
+    // The `tick` signal goes in AFTER the query is answered, so the workflow stays PARKED
+    // while the query is in flight (their `CounterWf` waits on a signal too). A workflow that
+    // completes before the query is answered would take the query's WFT with it.
+    let (_queried, _driven) = all {
+        {
+            let answered = temporalio.client.WorkflowHandle.query(
+                handle,
+                temporalio.client.UntypedQuery.new("get_counter"),
+                temporalio.common.RawValue.from_json(""),
+                temporalio.client.WorkflowQueryOptions.default(),
+            )?
+            let counter: u32 = temporalio.common.RawValue.to_json<u32>(move answered)?
+            temporalio.examples.shared.print_line("Query 'get_counter' answered: ${counter}")?
+            // The `tick` signal releases the parked workflow now that the query is answered.
+            temporalio.client.WorkflowHandle.signal(
+                handle,
+                temporalio.client.UntypedSignal.new("tick"),
+                temporalio.common.RawValue.from_json(""),
+                temporalio.client.WorkflowSignalOptions.default(),
+            )?
+            0u64
+        },
+        {
+            let worker_options = temporalio.sdk.WorkerOptions.register_workflow(
+                temporalio.sdk.WorkerOptions.new(task_queue.clone()),
+                query_workflow(),
+            )?
+            let worker = temporalio.sdk.Worker.new(temporalio.sdk.Runtime.from_current(), client, move worker_options)?
+            temporalio.sdk.Worker.run_until_completions(move worker, 1u64)?
+            0u64
+        },
+    }
 
     let raw = temporalio.client.WorkflowHandle.get_result(
         handle,
