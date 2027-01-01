@@ -10,6 +10,10 @@ namespace temporalio.client
 // and is additionally gated on `TEMPORAL_RUST_WORKER=1` (CI without a worker still passes).
 // `get_result`'s close-event matching itself is proven against the call-layer fake in
 // `workflow_handle_tests.blood`.
+//
+// The last test is the polish acceptance: the **one-entry transport** (`Transport.Live`) plus
+// the **one-line connect** (`Client.connect_live`) plus the **JSON result** entry
+// (`WorkflowHandle.get_result_json`) end to end against the real Rust worker.
 
 fn live_enabled() -> bool needs { std.sys.Env } {
     if std.sys.Env.var("TEMPORAL_LIVE") is .Some(v) {
@@ -591,6 +595,66 @@ test "live: two parked long polls overlap on one channel pool" {
 
             // The concurrent pair must overlap: serialized, it would cost the sequential time.
             assert par_ms < seq_ms
+        }
+    }
+}
+
+// The polish acceptance: the one-entry transport, the one-line connect and the JSON result
+// entry, end to end against the real Rust `hello-world-worker`.
+//
+// Before the polish pass this read:
+//
+//     let pool_config = Connection.from_options(options.clone())
+//     provide { ChannelPool.Live(pool_config), GrpcCaller.Network } {
+//         let conn = Connection.connect(move options)?
+//         let client = Client.new(conn, ClientOptions.new("default"))
+//         let handle = Client.start_workflow(client, …)?
+//         let raw = WorkflowHandle.get_result(handle, …)?
+//         let value = RawValue.to_json<str>(move raw)?
+//     }
+//
+// Now it reads: one transport entry, one connect line, one result line.
+test "live: the one-entry transport plus connect_live plus get_result_json" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, tls.Disabled } {
+        if !live_enabled() {
+            std.test.skip("set TEMPORAL_LIVE=1 with `temporal server start-dev` running on 127.0.0.1:7233")
+        }
+        if !rust_worker_enabled() {
+            std.test.skip("set TEMPORAL_RUST_WORKER=1 with the sdk-rust `hello-world-worker` polling `hello-world`")
+        }
+
+        let options = ConnectionOptions.new("http://127.0.0.1:7233")
+        let options = ConnectionOptions.set_client_name(move options, "temporal-blood-polish")
+        let options = ConnectionOptions.with_compression(move options, .None)
+        let options = ConnectionOptions.set_identity(move options, "blood-polish-live")
+
+        // One `provide` entry for the whole transport; the options are named once.
+        provide { Transport.Live(options) } {
+            // One line for the connect: the transport hands back the options it was built with.
+            let client = Client.connect_live(ClientOptions.new("default"))?
+            let workflow_id: str = "blood-polish-${new_uuid_v4()}"
+
+            // The borrowed start: the client stays ours, so the handle and the client are both
+            // usable afterwards.
+            let handle = Client.start_workflow_borrowed(
+                client,
+                UntypedWorkflow.new("HelloWorldWorkflow"),
+                temporalio.common.RawValue.from_json("Temporal"),
+                WorkflowStartOptions.new("hello-world", workflow_id.clone()),
+            )?
+            let run_id: str = WorkflowHandle.run_id(handle) ?? ""
+            assert run_id != ""
+            let _ = dbg("blood-polish: started workflow_id=${workflow_id} run_id=${run_id}")
+
+            // One line for the result: no `RawValue`, no `to_json` turbofish.
+            let started_ns: i64 = std.time.wall_ns()
+            let greeting = WorkflowHandle.get_result_json<str>(
+                handle,
+                WorkflowGetResultOptions.default(),
+            )?
+            let elapsed_ms: i64 = (std.time.wall_ns() - started_ns) / 1_000_000i64
+            let _ = dbg("blood-polish: get_result_json=${greeting} after ${elapsed_ms} ms")
+            assert greeting == "Hello, Temporal!"
         }
     }
 }

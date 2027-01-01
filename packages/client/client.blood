@@ -32,6 +32,30 @@ pub fn Client.connect(
     Client.new(Connection.connect(move connection_options)?, move client_options)
 }
 
+/// Connect over the transport the caller provided and create a namespace-bound client.
+///
+/// This is the one-line connect: the connection options were already given to the transport
+/// layer, so the caller does not repeat them and the pool and the connection provably describe
+/// the same server.
+///
+/// ```blood
+/// provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, tls.Disabled, Transport.Live(options) } {
+///     let client = temporalio.client.Client.connect_live(client_options)?
+///     // ... calls on `client` use the transport provided above ...
+/// }
+/// ```
+///
+/// Divergence from sdk-rust: their `Client::connect(connection_options, client_options)` takes
+/// the connection options, because their transport lives inside the connection. Here the
+/// transport is a caller-provided service, so the options live with the transport layer and this
+/// entry takes only the client options. `Client.connect` keeps their shape for callers that
+/// provide the transport themselves.
+pub fn Client.connect_live(move client_options: ClientOptions) -> Client
+    needs { Transport, GrpcCaller, std.sys.Clock, std.sys.Random }
+    fails { ClientConnectError } {
+    Client.new(Connection.connect(Transport.options())?, move client_options)
+}
+
 /// Return the options this client was initialized with (their `Client::options`).
 pub fn Client.options(c: Client) -> ClientOptions {
     c.options.clone()
@@ -375,4 +399,27 @@ pub fn Client.start_workflow(
             .Some(response.run_id),
         ),
     )
+}
+
+/// Start a workflow execution without consuming the client (their
+/// `WorkflowClientTrait::start_workflow`, which takes `&self`).
+///
+/// Their client is `Arc`-cloneable, so a handle shares the client it was made from and the
+/// caller can start as many workflows as it likes from one client. Blood's `Client` is a plain
+/// value, and a `WorkflowHandle` owns the client it calls through (a Blood struct cannot hold a
+/// borrow), so this entry borrows the client and copies it into the handle. The copy is cheap
+/// — the client holds configuration only: a namespace, an identity and the header lists — so the
+/// two shapes cost the same.
+///
+/// `Client.start_workflow` keeps the consuming shape for callers that want the client's ownership
+/// to move into the handle.
+pub fn Client.start_workflow_borrowed(
+    c: Client,
+    workflow: UntypedWorkflow,
+    move input: temporalio.common.RawValue,
+    move options: WorkflowStartOptions,
+) -> WorkflowHandle
+    needs { GrpcCaller, std.sys.Clock, std.sys.Random }
+    fails { WorkflowStartError } {
+    Client.start_workflow(c.clone(), workflow, move input, move options)?
 }

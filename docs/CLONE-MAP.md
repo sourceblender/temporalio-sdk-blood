@@ -891,3 +891,25 @@ vs their 85 types: 4 matched / 16 subset / 3 renamed / 62 deferred (see docs/API
   server, resource tuner: deferred, no invented shapes.
 - 2026-12-31 — Fixed slot default 2/2 (the count the core harness proved), not their
   `WorkerTuner` default; `max_cached_workflows` must stay 0.
+
+## Client ergonomics (2027-01-01, POLISH #1/#3/#4 — M3 lane, code PR; docs half of #18)
+
+- 2027-01-01 — **Transport is a caller-provided layer, not part of the connection.** Upstream's
+  `Connection::connect` opens its channel inside the `Arc`-cloneable connection; Blood's transport
+  is a service and `provide` is lexical. Measured reason: a struct holding a `Shared` is linear
+  (`not_copyable`), and `Connection` is cloned across core/sdk — making it linear would rewrite
+  core. The closure-shaped "connect-and-use" variant was investigated and REJECTED: a closure
+  literal is checked against the `needs` of the scope that WRITES it, so it cannot see a service
+  provided inside a helper's `provide` (`service_wiring`). Hence `Transport`/`Transport.Live`
+  (one multi-service layer giving `Transport` + `ChannelPool` + `GrpcCaller` from ONE instance —
+  the `from_options`-before-connect ordering trap is now impossible, not just documented) and
+  `Client.connect_live(client_options)` (upstream's `Client::connect` takes both option bags;
+  ours can't — the transport layer owns the connection options). Manual path untouched.
+- 2027-01-01 — **`WorkflowHandle.get_result_json<T>()`**: interim JSON-only ergonomic tied to
+  the deferred converter seam; when `DataConverter` lands this becomes the JSON spelling of the
+  typed `get_result`.
+- 2027-01-01 — **`Client.start_workflow_borrowed`**: upstream takes `&self`; ours consumes
+  because a `WorkflowHandle` owns its client (no struct holds a borrow). The borrowed entry takes
+  the client by VIEW and copies it into the handle — cheap, client is config-only. Measured: a
+  `move` arg to a view param is a `convention_mismatch`, so the consuming `start_workflow` stays
+  (examples/ compiles unchanged).

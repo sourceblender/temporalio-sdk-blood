@@ -1,0 +1,106 @@
+namespace temporalio.client
+
+// The one-entry client transport: the channel pool, the network call layer and the connection
+// options they were built from.
+//
+// Ported from temporalio/sdk-rust `crates/client/src/lib.rs` (`Connection::connect`) @ 5aee6c9.
+//
+// Divergences from sdk-rust (docs/CLONE-MAP.md):
+//
+// * Their `Connection::connect` opens its channel inside the connection, so one call is the
+//   whole setup and the connection is `Arc`-cloneable. Blood's transport is a *service* and
+//   `provide` is lexical, so the transport is a layer the caller provides once around the
+//   session; `Transport.Live` is that one entry.
+// * Their `Client::connect` takes the connection options. Here the transport layer owns them
+//   (`Transport.options`), so `Client.connect_live` can connect without the caller repeating
+//   them — the pool and the connect provably describe the same server.
+
+/// The client transport: the channel pool, the network call layer, and the connection options
+/// they were built from.
+///
+/// The options are handed back so a connect can reuse exactly the configuration the transport
+/// was built from. That is what makes the ordering constraint disappear: the pool's channel
+/// configuration and the connection's configuration are the same value, so they cannot
+/// disagree the way a separately-built `Connection.from_options` could.
+pub shareable service Transport {
+    /// The connection options this transport was built from.
+    fn options() -> ConnectionOptions;
+}
+
+/// The live transport for one set of connection options: the channel pool, the network call
+/// layer and the options themselves.
+///
+/// This is the single `provide` entry that replaces `ChannelPool.Live` + `GrpcCaller.Network`
+/// and the `Connection.from_options` call that had to precede them:
+///
+/// ```blood
+/// provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, tls.Disabled, Transport.Live(options) } {
+///     let client = temporalio.client.Client.connect_live(client_options)?
+///     // ... calls on `client` use the transport provided above ...
+/// }
+/// ```
+///
+/// The manual path stays available: `ChannelPool.Live` and `GrpcCaller.Network` are still the
+/// two separate layers, and a caller that needs a pool the transport does not describe (the
+/// worker pollers, for instance) provides them directly.
+///
+/// The transport does not talk to the server by itself — `Connection.connect` (or
+/// `Client.connect_live`) makes the `get_system_info` call through it.
+pub layer Transport.Live(options: ConnectionOptions): Transport, ChannelPool, GrpcCaller
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, tls.Tls } {
+    let conn: Connection = transport_connection(options)
+    let free: std.sync.Shared<std.sync.Mutex<std.Vec<grpc.Channel>>> =
+        std.sync.Shared.new_mutex(std.Vec.new_linear<grpc.Channel>())
+    defer transport_close_free_list(move free)
+
+    fn options() -> ConnectionOptions {
+        options.clone()
+    }
+
+    fn checkout() -> grpc.Channel fails { grpc.Status } {
+        pool_checkout(free, conn)?
+    }
+
+    fn checkin(move ch: grpc.Channel) {
+        pool_checkin(free, move ch)
+    }
+
+    fn call(req: GrpcRequest) -> GrpcSuccessResponse fails { CallFailure } {
+        let ch: grpc.Channel = try {
+            pool_checkout(free, conn)?
+        } catch {
+            // A cold `Channel.open` failure is `Unavailable` and retryable by code.
+            st => fail CallFailure.plain(st),
+        }
+
+        let outcome: AttemptOutcome = net_call(mut ch, req)
+        pool_checkin(free, move ch)
+
+        match move outcome {
+            .Ok { response } => response,
+            .Failed { status, kind } => fail CallFailure { status: status, kind: kind },
+        }
+    }
+}
+
+/// The connection configuration a transport's channels are opened with.
+///
+/// `Connection.from_options` is the configuration half of a connect; the transport uses it to
+/// open every channel, so the transport and the connection always describe the same server.
+priv fn transport_connection(options: ConnectionOptions) -> Connection {
+    Connection.from_options(options.clone())
+}
+
+/// Close the transport's channel free list when the layer is dropped.
+priv fn transport_close_free_list(move free: std.sync.Shared<std.sync.Mutex<std.Vec<grpc.Channel>>>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
+    std.sync.Shared.release_mutex_with(move free) { move channels => transport_close_channels(move channels) }
+}
+
+/// Close every channel the transport still holds.
+priv fn transport_close_channels(move channels: std.Vec<grpc.Channel>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
+    for ch in move channels {
+        grpc.Channel.close(move ch)
+    }
+}

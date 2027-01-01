@@ -509,6 +509,45 @@ priv fn close_free_list(move free: std.sync.Shared<std.sync.Mutex<std.Vec<grpc.C
     std.sync.Shared.release_mutex_with(move free) { move channels => close_channels(move channels) }
 }
 
+/// Check a channel out of `free`, opening a fresh one when the free list is empty.
+///
+/// The channel's configuration comes from `conn`, so the pool and the connection it serves
+/// always agree on the target, the deadline and the envelope limits.
+priv fn pool_checkout(
+    free: std.sync.Shared<std.sync.Mutex<std.Vec<grpc.Channel>>>,
+    conn: Connection,
+) -> grpc.Channel
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, tls.Tls }
+    fails { grpc.Status } {
+    let reused: std.Option<grpc.Channel> = std.sync.Shared.with_mutex(free, { mut v => {
+        let taken: std.Option<grpc.Channel> = try {
+            let ch: grpc.Channel = v.pop_linear()?
+            std.Option<grpc.Channel>.Some(ch)
+        } catch {
+            std.NotFound => std.Option<grpc.Channel>.None,
+        }
+        taken
+    } })
+    match move reused {
+        .Some(ch) => ch,
+        .None => grpc.Channel.open(Connection.channel_config(conn)?)?,
+    }
+}
+
+/// Return a channel to `free`, discarding it when the transport died.
+priv fn pool_checkin(
+    free: std.sync.Shared<std.sync.Mutex<std.Vec<grpc.Channel>>>,
+    move ch: grpc.Channel,
+)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
+    if grpc.Channel.failure(ch) is .Some(_) {
+        // Transport death: the failure is sticky, so this channel can never be reused.
+        grpc.Channel.close(move ch)
+    } else {
+        let _ = std.sync.Shared.with_mutex(free, { mut v => { v.push_linear(move ch) } })
+    }
+}
+
 /// The live channel pool for one connection.
 pub layer ChannelPool.Live(move conn: Connection): ChannelPool
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, tls.Tls } {
@@ -517,37 +556,62 @@ pub layer ChannelPool.Live(move conn: Connection): ChannelPool
     defer close_free_list(move free)
 
     fn checkout() -> grpc.Channel fails { grpc.Status } {
-        let reused: std.Option<grpc.Channel> = std.sync.Shared.with_mutex(free, { mut v => {
-            let taken: std.Option<grpc.Channel> = try {
-                let ch: grpc.Channel = v.pop_linear()?
-                std.Option<grpc.Channel>.Some(ch)
-            } catch {
-                std.NotFound => std.Option<grpc.Channel>.None,
-            }
-            taken
-        } })
-        match move reused {
-            .Some(ch) => ch,
-            .None => grpc.Channel.open(Connection.channel_config(conn)?)?,
-        }
+        pool_checkout(free, conn)?
     }
 
     fn checkin(move ch: grpc.Channel) {
-        if grpc.Channel.failure(ch) is .Some(_) {
-            // Transport death: the failure is sticky, so this channel can never be reused.
-            grpc.Channel.close(move ch)
-        } else {
-            let _ = std.sync.Shared.with_mutex(free, { mut v => { v.push_linear(move ch) } })
+        pool_checkin(free, move ch)
+    }
+}
+
+/// Run one unary RPC on `ch`.
+///
+/// The stream is opened and the body sent before the response is awaited, so a failure before
+/// the body is on the wire is reported as `CallFailureKind.Unsent` — the server cannot have run
+/// that request (their `is_unsent_request`).
+///
+/// The channel is not returned to the pool here; the caller does that, so the same body serves
+/// both the pooled call layer and the one-entry transport layer.
+priv fn net_call(mut ch: grpc.Channel, req: GrpcRequest) -> AttemptOutcome
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
+    let path: str = "/${req.service}/${req.rpc}"
+    let opts: grpc.CallOptions = grpc.CallOptions.default()
+        .with_metadata(req.metadata.clone())
+        .with_timeout_ms(req.timeout_ms)
+        .with_compression(req.compression)
+
+    let sent: bool = false
+    try {
+        let pair = grpc.Channel.open_call(mut ch, path, move opts, .Open)?
+        grpc.Channel.send_last(mut ch, pair.0, req.proto.view_of())?
+        sent = true
+        let rx: grpc.CallReceiver = pair.1
+        let first: std.Option<std.Vec<u8>> = grpc.Channel.recv(mut ch, rx)?
+        let .Some(payload) = first else {
+            fail grpc.Status.internal("unary RPC returned no message")
         }
+        if grpc.Channel.recv(mut ch, rx)? is .Some(_) {
+            fail grpc.Status.internal("unary RPC returned more than one message")
+        }
+        let headers: grpc.Metadata = grpc.Channel.headers(ch, rx) ?? grpc.Metadata.new()
+        grpc.Channel.release(mut ch, rx)
+        AttemptOutcome.Ok { response: GrpcSuccessResponse { headers: headers, proto: payload } }
+    } catch {
+        st => AttemptOutcome.Failed {
+            status: st,
+            kind: if !sent {
+                .Unsent
+            } else if grpc.Channel.failure(ch) is .Some(_) {
+                .Transport
+            } else {
+                .Plain
+            },
+        },
     }
 }
 
 /// The network call layer: checks a channel out of the pool, runs one unary RPC on it, and
 /// returns it (or discards it).
-///
-/// The stream is opened and the body sent before the response is awaited, so a failure before
-/// the body is on the wire is reported as `CallFailureKind.Unsent` — the server cannot have run
-/// that request (their `is_unsent_request`).
 pub layer GrpcCaller.Network: GrpcCaller
     needs { ChannelPool, std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
     fn call(req: GrpcRequest) -> GrpcSuccessResponse fails { CallFailure } {
@@ -558,40 +622,7 @@ pub layer GrpcCaller.Network: GrpcCaller
             st => fail CallFailure.plain(st),
         }
 
-        let path: str = "/${req.service}/${req.rpc}"
-        let opts: grpc.CallOptions = grpc.CallOptions.default()
-            .with_metadata(req.metadata.clone())
-            .with_timeout_ms(req.timeout_ms)
-            .with_compression(req.compression)
-
-        let sent: bool = false
-        let outcome: AttemptOutcome = try {
-            let pair = grpc.Channel.open_call(mut ch, path, move opts, .Open)?
-            grpc.Channel.send_last(mut ch, pair.0, req.proto.view_of())?
-            sent = true
-            let rx: grpc.CallReceiver = pair.1
-            let first: std.Option<std.Vec<u8>> = grpc.Channel.recv(mut ch, rx)?
-            let .Some(payload) = first else {
-                fail grpc.Status.internal("unary RPC returned no message")
-            }
-            if grpc.Channel.recv(mut ch, rx)? is .Some(_) {
-                fail grpc.Status.internal("unary RPC returned more than one message")
-            }
-            let headers: grpc.Metadata = grpc.Channel.headers(ch, rx) ?? grpc.Metadata.new()
-            grpc.Channel.release(mut ch, rx)
-            AttemptOutcome.Ok { response: GrpcSuccessResponse { headers: headers, proto: payload } }
-        } catch {
-            st => AttemptOutcome.Failed {
-                status: st,
-                kind: if !sent {
-                    .Unsent
-                } else if grpc.Channel.failure(ch) is .Some(_) {
-                    .Transport
-                } else {
-                    .Plain
-                },
-            },
-        }
+        let outcome: AttemptOutcome = net_call(mut ch, req)
         ChannelPool.checkin(move ch)
 
         match move outcome {
