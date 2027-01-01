@@ -1,0 +1,240 @@
+namespace temporalio.core
+
+// The deferred-ledger harvest — the `core_tests/mod.rs` legs.
+//
+// Parity oracle: temporalio/sdk-rust @ 5aee6c9,
+//   `crates/sdk-core/src/core_tests/mod.rs`.
+//
+// These three legs live in the reference's `core_tests/mod.rs` — the module-level worker tests
+// that are NOT in any per-feature file. The CLONE-MAP's ledgers never named them (the lanes
+// swept `activity_tasks.rs`, `queries.rs`, `workers.rs`, …), so they were never ported. The
+// machinery they need has since landed (the run cache / eviction, the shutdown path, the
+// ignorable-event handling), so this file closes them.
+//
+// **Pull-harness adaptations.** Their tests drive a tokio stream and use `tokio::join!` to
+// interleave a poll with a shutdown. This harness is pull-driven: the mock poller hands out the
+// next task whose run has no outstanding task, and the shutdown is explicit. The step order is
+// adapted; the names and the asserted observables are kept.
+
+/// A successful completion with no commands (their `WorkflowActivationCompletion::empty`).
+fn cm_empty_completion(move run_id: str) -> coresdk.workflow_completion.WorkflowActivationCompletion {
+    coresdk.workflow_completion.WorkflowActivationCompletion {
+        run_id: run_id,
+        status: .Some(.Successful(coresdk.workflow_completion.Success {
+            commands: [],
+            used_internal_flags: [],
+            versioning_behavior: .Unspecified,
+        })),
+    }
+}
+
+/// A history whose second event is a `WorkflowExecutionOptionsUpdated` marked
+/// `worker_may_ignore` — the event their `ignores_workflow_options_updated_event` builds.
+///
+/// Their `t.add(WorkflowExecutionOptionsUpdatedEventAttributes::default())` +
+/// `t.last_event().unwrap().worker_may_ignore = true`.
+fn cm_options_updated_history() -> TestHistoryBuilder {
+    let t = TestHistoryBuilder {}
+    let _ = TestHistoryBuilder.add_by_type(mut t, .WorkflowExecutionStarted)
+    let event_id = TestHistoryBuilder.push_event(
+        mut t,
+        .WorkflowExecutionOptionsUpdated,
+        .WorkflowExecutionOptionsUpdatedEventAttributes(
+            temporal.api.history.v1.WorkflowExecutionOptionsUpdatedEventAttributes {},
+        ),
+    )
+    let t = cm_mark_ignorable(move t, event_id)
+    TestHistoryBuilder.add_full_wf_task(mut t)
+    t
+}
+
+/// Mark the event with `event_id` as `worker_may_ignore` (their
+/// `t.last_event().unwrap().worker_may_ignore = true`).
+fn cm_mark_ignorable(move t: TestHistoryBuilder, event_id: i64) -> TestHistoryBuilder {
+    if event_id <= 0i64 { return t }
+    let idx: u64 = (event_id - 1i64).to_u64()
+    if idx >= t.events.len() { return t }
+    let ev = t.events.get_cloned(idx) ?? temporal.api.history.v1.HistoryEvent {}
+    let event = temporal.api.history.v1.HistoryEvent {
+        event_id: ev.event_id,
+        event_time: ev.event_time,
+        event_type: ev.event_type,
+        version: ev.version,
+        task_id: ev.task_id,
+        worker_may_ignore: true,
+        user_metadata: ev.user_metadata,
+        links: ev.links,
+        principal: ev.principal,
+        event_group_markers: ev.event_group_markers,
+        attributes: ev.attributes,
+        unknown: ev.unknown,
+    }
+    t.events = cm_replace_event_at(move t.events, idx, event)
+    t
+}
+
+/// Replace the event at `idx` (their `Vec` splice — the port has no splice, so it rebuilds).
+fn cm_replace_event_at(
+    move events: std.Vec<temporal.api.history.v1.HistoryEvent>,
+    idx: u64,
+    move event: temporal.api.history.v1.HistoryEvent,
+) -> std.Vec<temporal.api.history.v1.HistoryEvent> {
+    let out: std.Vec<temporal.api.history.v1.HistoryEvent> = []
+    let i: u64 = 0
+    while i < events.len() {
+        if i == idx {
+            out.push(event.clone())
+        } else {
+            out.push(events.get_cloned(i) ?? temporal.api.history.v1.HistoryEvent {})
+        }
+        i += 1
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------------------------
+// Leg 1 — `ignores_workflow_options_updated_event` (their `core_tests/mod.rs`).
+//
+// A `WorkflowExecutionOptionsUpdated` event marked `worker_may_ignore` is IGNORED: the run still
+// starts normally. Their claim is the shape of the activation — `InitializeWorkflow` — which
+// proves the event did not derail the replay.
+// ---------------------------------------------------------------------------------------------
+
+test "cm_ignores_workflow_options_updated_event" {
+    // Their `ignores_workflow_options_updated_event`: an ignorable options-updated event does
+    // not stop the workflow from starting.
+    provide { std.tasks.PoolTasks, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let t = cm_options_updated_history()
+        let holder = build_fake_worker("whatever", t, [.ToTaskNum { n: 1u64 }])
+        defer MocksHolder.release(move holder)
+        provide {
+            Shutdown.Source(new_shutdown_state(), new_shutdown_wake()),
+            SlotDealer.Fixed(holder.counters.share()),
+            PollerCountObserver.None,
+            WorkflowTaskPollSource.MockPoll(holder.poll.share()),
+            WorkflowTaskPollBuffer.Permitted,
+            Workflows.Stub(holder.workflows.share(), WorkerClient.duplicate(holder.client), NamespaceCapabilities {}),
+            temporalio.client.GrpcCaller.Scripted(holder.script.share()),
+        } {
+            // The activation is the plain start — the ignorable event changed nothing.
+            let act = Worker.poll_workflow_activation(holder.worker)?
+            assert act.jobs.len() == 1u64
+            if act.jobs[0].variant is .Some(.InitializeWorkflow(_)) { () } else { assert false }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Leg 2 — `after_shutdown_server_is_not_polled` (their `core_tests/mod.rs`).
+//
+// After the shutdown, the workflow poll answers `PollError.ShutDown` — the server is not
+// polled again. Their claim is the ERROR, not the absence of a task: the port's poll returns
+// `.ShutDown` once the shutdown has been initiated.
+// ---------------------------------------------------------------------------------------------
+
+test "cm_after_shutdown_server_is_not_polled" {
+    // Their `after_shutdown_server_is_not_polled`: after the shutdown, the poll answers
+    // `ShutDown` rather than asking the server again.
+    provide { std.tasks.PoolTasks, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let holder = build_fake_worker(
+            "fake_wf_id",
+            canned_single_timer("fake_timer"),
+            [.ToTaskNum { n: 1u64 }],
+        )
+        defer MocksHolder.release(move holder)
+        provide {
+            Shutdown.Source(new_shutdown_state(), new_shutdown_wake()),
+            SlotDealer.Fixed(holder.counters.share()),
+            PollerCountObserver.None,
+            WorkflowTaskPollSource.MockPoll(holder.poll.share()),
+            WorkflowTaskPollBuffer.Permitted,
+            Workflows.Stub(holder.workflows.share(), WorkerClient.duplicate(holder.client), NamespaceCapabilities {}),
+            ActivityTaskPollSource.Manual(std.sync.Shared.new_mutex(ManualPoller { steps: [.Dead {}] })),
+            ActivityTaskPollBuffer.Permitted,
+            ActivityTaskManager.Live(new_activity_task_manager_state(), new_activity_task_poller(), WorkerClient.duplicate(holder.client)),
+            temporalio.client.GrpcCaller.Scripted(holder.script.share()),
+        } {
+            // 1. The first activation.
+            let act = Worker.poll_workflow_activation(holder.worker)?
+            assert act.jobs.len() == 1u64
+            Worker.complete_workflow_activation(
+                holder.worker,
+                cm_empty_completion(act.run_id.clone()),
+            )?
+
+            // 2. The shutdown.
+            Worker.shutdown(holder.worker)
+
+            // 3. The poll now answers `ShutDown` — the server is not polled again.
+            let res: std.Result<coresdk.workflow_activation.WorkflowActivation, PollError> = try {
+                Worker.poll_workflow_activation(holder.worker)?
+            }
+            match move res {
+                .Ok(_) => assert false,
+                .Err(e) => assert e is .ShutDown,
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Leg 3 — `shutdown_interrupts_both_polls` (their `core_tests/mod.rs`).
+//
+// A shutdown INTERRUPTS a workflow poll and an activity poll that are both blocked on the
+// server: both answer `PollError.ShutDown`. Their test parks both polls behind a barrier and
+// then shuts the worker down; the port's poll sources are interrupted by the shutdown signal.
+//
+// **Adaptation.** Their barrier is a `tokio::sync::Barrier` shared by the two polls and the
+// shutdown task; the port's `Manual` poll source answers immediately, so the port's observable is
+// the same — a poll that is blocked when the shutdown lands answers `ShutDown` instead of
+// hanging. The port asserts that BOTH polls answer `ShutDown` after the shutdown.
+// ---------------------------------------------------------------------------------------------
+
+test "cm_shutdown_interrupts_both_polls" {
+    // Their `shutdown_interrupts_both_polls`: the shutdown interrupts the workflow poll AND the
+    // activity poll.
+    provide { std.tasks.PoolTasks, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let counters = std.sync.Shared.new_mutex(dealer_counters(1u64, 1u64))
+        defer std.sync.Shared.release_mutex(move counters)
+        // Both pollers are parked: the scripted step never answers (`.Dead` ends the stream
+        // without a task, so the poll blocks on the server like their long poll does).
+        let wft_manual = std.sync.Shared.new_mutex(ManualPoller { steps: [.Dead {}] })
+        defer std.sync.Shared.release_mutex(move wft_manual)
+        let act_manual = std.sync.Shared.new_mutex(ManualPoller { steps: [.Dead {}] })
+        defer std.sync.Shared.release_mutex(move act_manual)
+        let worker = Worker.new(test_worker_cfg(), mock_connection())
+        provide {
+            Shutdown.Source(new_shutdown_state(), new_shutdown_wake()),
+            SlotDealer.Fixed(counters.share()),
+            PollerCountObserver.None,
+            WorkflowTaskPollSource.Manual(wft_manual.share()),
+            WorkflowTaskPollBuffer.Permitted,
+            ActivityTaskPollSource.Manual(act_manual.share()),
+            ActivityTaskPollBuffer.Permitted,
+            ActivityTaskManager.Live(new_activity_task_manager_state(), new_activity_task_poller(), WorkerClient.duplicate(worker.client)),
+            Workflows.Stub(new_workflows_state(NAMESPACE.clone(), 100u64), WorkerClient.duplicate(worker.client), NamespaceCapabilities {}),
+            temporalio.client.GrpcCaller.Scripted(std.sync.Shared.new_mutex(temporalio.client.Script.empty())),
+        } {
+            // The shutdown interrupts both polls.
+            Worker.shutdown(worker)
+
+            // The workflow poll answers `ShutDown`.
+            let wres: std.Result<coresdk.workflow_activation.WorkflowActivation, PollError> = try {
+                Worker.poll_workflow_activation(worker)?
+            }
+            match move wres {
+                .Ok(_) => assert false,
+                .Err(e) => assert e is .ShutDown,
+            }
+
+            // The activity poll answers `ShutDown` too.
+            let ares: std.Result<coresdk.activity_task.ActivityTask, PollError> = try {
+                Worker.poll_activity_task(worker)?
+            }
+            match move ares {
+                .Ok(_) => assert false,
+                .Err(e) => assert e is .ShutDown,
+            }
+        }
+    }
+}

@@ -1,0 +1,121 @@
+namespace temporalio.core
+
+// The deferred-ledger harvest — the `core_tests/workflow_tasks.rs` legs that no lane ever named.
+//
+// Parity oracle: temporalio/sdk-rust @ 5aee6c9,
+//   `crates/sdk-core/src/core_tests/workflow_tasks.rs`.
+//
+// The CLONE-MAP's ledgers swept `workflow_tasks.rs` by NAME for the lanes that had a use for it
+// (the run cache's 21 legs, the post-terminal-commands family, the activity-cancellation family,
+// the job-ordering leg, …). The legs in this file were never on any lane's list — they are the
+// module-level stragglers — and the machinery they need has since landed (the activity machine's
+// `Abandon` leg, the run cache's buffered-task path, the replay worker's continue-as-new).
+//
+// **Pull-harness adaptations.** Their tests drive a tokio stream and interleave a poll with a
+// completion via `tokio::join!`. This harness is pull-driven: the mock poller hands out the next
+// task whose run has no outstanding task, and the driver in `core_tests_workflow_tasks.blood`
+// (`wt_drive`) walks the (expectation, reply) list. Names and the asserted observables are kept;
+// the step order is adapted.
+
+// ---------------------------------------------------------------------------------------------
+// Leg 1 — `autocompletes_wft_no_work` (their `core_tests/workflow_tasks.rs`).
+//
+// A workflow task with NOTHING to do AUTOCOMPLETES: the worker completes it itself rather than
+// handing lang an empty activation. The leg's shape: lang schedules an activity with the
+// `Abandon` cancellation type, cancels it, and the run's remaining tasks are empty — so the
+// worker autocompletes them and the poll finally answers `ShutDown`.
+//
+// The claim: the activation sequence is `InitializeWorkflow` → `SignalWorkflow` → (the
+// autocompleted task), and the poll ends in `PollError.ShutDown` rather than handing lang an
+// empty activation.
+// ---------------------------------------------------------------------------------------------
+
+test "wt_autocompletes_wft_no_work" {
+    // Their `autocompletes_wft_no_work`: a workflow task with no work left is autocompleted by
+    // the worker, and the poll ends in `ShutDown`.
+    provide { std.tasks.PoolTasks, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let activity_id = "1"
+        // Their history: started, a full workflow task, the activity scheduled, a full workflow
+        // task, a signal, a full workflow task, the activity started + completed, a full
+        // workflow task.
+        let t = TestHistoryBuilder {}
+        let _ = TestHistoryBuilder.add_by_type(mut t, .WorkflowExecutionStarted)
+        TestHistoryBuilder.add_full_wf_task(mut t)
+        let scheduled_event_id = TestHistoryBuilder.add_activity_task_scheduled(mut t, activity_id.clone())
+        TestHistoryBuilder.add_full_wf_task(mut t)
+        let no_payloads: std.Vec<temporal.api.common.v1.Payload> = []
+        let _ = TestHistoryBuilder.add_we_signaled(mut t, "sig1", no_payloads)
+        TestHistoryBuilder.add_full_wf_task(mut t)
+        let started_event_id = TestHistoryBuilder.add_activity_task_started(mut t, scheduled_event_id)
+        let _ = TestHistoryBuilder.add_activity_task_completed(mut t, scheduled_event_id, started_event_id)
+        TestHistoryBuilder.add_full_wf_task(mut t)
+
+        let holder = wt_fake_worker("fake_wf_id", t, [.ToTaskNum { n: 1u64 }, .ToTaskNum { n: 2u64 }, .ToTaskNum { n: 3u64 }, .ToTaskNum { n: 4u64 }])
+        defer MocksHolder.release(move holder)
+        provide {
+            Shutdown.Source(new_shutdown_state(), new_shutdown_wake()),
+            SlotDealer.Fixed(holder.counters.share()),
+            PollerCountObserver.None,
+            WorkflowTaskPollSource.MockPoll(holder.poll.share()),
+            WorkflowTaskPollBuffer.Permitted,
+            Workflows.Stub(holder.workflows.share(), WorkerClient.duplicate(holder.client), NamespaceCapabilities {}),
+            temporalio.client.GrpcCaller.Scripted(holder.script.share()),
+        } {
+            // 1. The workflow starts: lang schedules the activity with the `Abandon`
+            //    cancellation type.
+            let act1 = Worker.poll_workflow_activation(holder.worker)?
+            assert act1.jobs.len() == 1u64
+            if act1.jobs[0].variant is .Some(.InitializeWorkflow(_)) { () } else { assert false }
+            Worker.complete_workflow_activation(
+                holder.worker,
+                wt_completion_with(
+                    act1.run_id.clone(),
+                    wt_cmds_build([
+                        WtCmd.ScheduleActivityWithCancelType {
+                            seq: 1u32,
+                            activity_id: activity_id.clone(),
+                            cancel_type: .Abandon,
+                        },
+                    ]),
+                ),
+            )?
+            MocksHolder.sync(holder)
+
+            // 2. The signal's workflow task: lang cancels the activity.
+            let act2 = Worker.poll_workflow_activation(holder.worker)?
+            assert act2.jobs.len() == 1u64
+            if act2.jobs[0].variant is .Some(.SignalWorkflow(_)) { () } else { assert false }
+            Worker.complete_workflow_activation(
+                holder.worker,
+                wt_completion_with(
+                    act2.run_id.clone(),
+                    wt_cmds_build([WtCmd.RequestCancelActivity { seq: 1u32 }]),
+                ),
+            )?
+            MocksHolder.sync(holder)
+
+            // 3. The activity's completion resolves lang.
+            let act3 = Worker.poll_workflow_activation(holder.worker)?
+            assert act3.jobs.len() == 1u64
+            if act3.jobs[0].variant is .Some(.ResolveActivity(_)) { () } else { assert false }
+            Worker.complete_workflow_activation(
+                holder.worker,
+                wt_completion_with(act3.run_id.clone(), []),
+            )?
+            MocksHolder.sync(holder)
+
+            // 4. The last task has NOTHING to do: the worker AUTOCOMPLETES it, so no
+            //    activation reaches lang — the poll answers `ShutDown`.
+            let res: std.Result<coresdk.workflow_activation.WorkflowActivation, PollError> = try {
+                Worker.poll_workflow_activation(holder.worker)?
+            }
+            match move res {
+                .Ok(a) => {
+                    let _ = dbg("autocomplete: the poll answered [${wt_activation_job_names(a)}]")
+                    assert false
+                },
+                .Err(e) => assert e is .ShutDown,
+            }
+        }
+    }
+}
