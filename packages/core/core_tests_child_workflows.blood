@@ -579,3 +579,185 @@ test "cw_use_compatible_version_flag_child_wf" {
         assert ran == 6u64
     }
 }
+
+/// Their `canned_histories::single_child_workflow_try_cancelled(child_wf_id)`: the
+/// `start_child_wf_preamble` (WES + WFT + child initiated + child started + WFT) plus a
+/// cancel-external + its acknowledgment + a WFT + the workflow execution completed.
+///
+/// The fixture is not in `history_builder.blood` (L0-k's list), so the lane's own test file
+/// carries it — noted for L0-k.
+priv fn cw_single_child_workflow_try_cancelled(move child_wf_id: str) -> TestHistoryBuilder {
+    let t = TestHistoryBuilder {}
+    let t2 = t
+    let _ = TestHistoryBuilder.add_by_type(mut t2, .WorkflowExecutionStarted)
+    TestHistoryBuilder.add_full_wf_task(mut t2)
+    let initiated_event_id = TestHistoryBuilder.add_start_child_wf_initiated(mut t2, child_wf_id.clone(), "child")
+    let _ = TestHistoryBuilder.add_child_wf_started(mut t2, initiated_event_id, child_wf_id.clone(), "")
+    TestHistoryBuilder.add_full_wf_task(mut t2)
+    let cancel_id = TestHistoryBuilder.add_cancel_external_wf(
+        mut t2,
+        coresdk.common.NamespacedWorkflowExecution {
+            r#namespace: "",
+            workflow_id: child_wf_id,
+            run_id: "",
+        },
+    )
+    let _ = TestHistoryBuilder.add_cancel_external_wf_completed(mut t2, cancel_id)
+    TestHistoryBuilder.add_full_wf_task(mut t2)
+    let _ = TestHistoryBuilder.add_workflow_execution_completed(mut t2)
+    t2
+}
+
+/// Their `annotate(cmd, group)`: tag a lang command with an event-group marker and a user
+/// metadata summary, both derived from `group` (so a single name identifies both).
+priv fn cw_annotate(
+    move cmd: coresdk.workflow_commands.WorkflowCommand,
+    move group: str,
+) -> coresdk.workflow_commands.WorkflowCommand {
+    let payload = temporal.api.common.v1.Payload { data: std.bytes.of_str(group) }
+    cmd.event_group_markers = [
+        temporal.api.sdk.v1.EventGroupMarker {
+            variant: .Some(.Label(temporal.api.sdk.v1.EventGroupMarker_Label {
+                id: group.clone(),
+                label: .Some(payload.clone()),
+            })),
+        },
+    ]
+    cmd.user_metadata = .Some(temporal.api.sdk.v1.UserMetadata {
+        summary: .Some(payload),
+        details: .None,
+    })
+    cmd
+}
+
+/// A child machine in the `Started` state — the state the reference's
+/// `single_child_workflow_try_cancelled` history leaves it in before the cancel.
+priv fn cw_started_child_machine(
+    move annotations: CommandAnnotations,
+) -> ChildWorkflowMachine {
+    let attribs = coresdk.workflow_commands.StartChildWorkflowExecution {
+        seq: 1u32,
+        workflow_id: "child-1",
+        workflow_type: "child",
+        cancellation_type: coresdk.child_workflow.ChildWorkflowCancellationType.TryCancel,
+    }
+    let m = child_new(attribs, InternalFlags.new(.None, "sdk", "0.1.0"), move annotations)
+    // Created --(Schedule)--> StartCommandCreated
+    let tr = child_on_event(mut m, .Schedule)
+    match tr {
+        .Ok(t) => m.state = t.next,
+        .Err(_) => (),
+    }
+    // StartCommandCreated --(StartChildWorkflowExecutionInitiated)--> StartEventRecorded
+    let tr2 = child_on_event(mut m, .StartChildWorkflowExecutionInitiated(ChildWorkflowInitiatedData {
+        event_id: 5,
+        wf_type: "child",
+        wf_id: "child-1",
+        last_task_in_history: true,
+    }))
+    match tr2 {
+        .Ok(t) => m.state = t.next,
+        .Err(_) => (),
+    }
+    // StartEventRecorded --(ChildWorkflowExecutionStarted)--> Started
+    let tr3 = child_on_event(mut m, .ChildWorkflowExecutionStarted(ChildWorkflowExecutionStartedEvent {
+        workflow_execution: temporal.api.common.v1.WorkflowExecution {
+            workflow_id: "child-1",
+            run_id: "child-run",
+        },
+        started_event_id: 6,
+    }))
+    match tr3 {
+        .Ok(t) => m.state = t.next,
+        .Err(_) => (),
+    }
+    m
+}
+
+test "cw_cancel_child_workflow_command_is_annotated" {
+    // Their `core_tests/event_groups.rs::cancel_child_workflow_command_is_annotated`: cancelling
+    // a child is doubly indirect — the child machine asks Core to create a whole other machine
+    // for the external cancel, and THAT machine's command is the one the server sees. The
+    // annotations therefore come from the *cancel* command when lang annotates it, and from
+    // the child's start command otherwise.
+    //
+    // The reference asserts on the *server* command (`assert_annotated(&wft.commands[0],
+    // expected_group)`). Here the assertion is on the command the child machine issues —
+    // the same command, one step earlier in the pipeline (the worker-driven leg is deferred:
+    // see the lane report).
+    provide { std.sys.Clock.Fixed } {
+        let cases: std.Vec<bool> = [false, true]
+        let ci: u64 = 0
+        while ci < cases.len() {
+            let lang_annotates_cancel = cases[ci]
+            let expected_group: str = if lang_annotates_cancel { "cancel-group" } else { "child-group" }
+
+            // The child's start command's annotations ("child-group").
+            let child_annotations = CommandAnnotations {
+                metadata: .Some(temporal.api.sdk.v1.UserMetadata {
+                    summary: .Some(temporal.api.common.v1.Payload { data: std.bytes.of_str("child-group") }),
+                    details: .None,
+                }),
+                event_group_markers: [
+                    temporal.api.sdk.v1.EventGroupMarker {
+                        variant: .Some(.Label(temporal.api.sdk.v1.EventGroupMarker_Label {
+                            id: "child-group",
+                            label: .Some(temporal.api.common.v1.Payload { data: std.bytes.of_str("child-group") }),
+                        })),
+                    },
+                ],
+            }
+            let m = cw_started_child_machine(child_annotations)
+
+            // The cancel's annotations — the ones lang attaches to the cancel command.
+            let cancel_annotations = if lang_annotates_cancel {
+                CommandAnnotations {
+                    metadata: .Some(temporal.api.sdk.v1.UserMetadata {
+                        summary: .Some(temporal.api.common.v1.Payload { data: std.bytes.of_str("cancel-group") }),
+                        details: .None,
+                    }),
+                    event_group_markers: [
+                        temporal.api.sdk.v1.EventGroupMarker {
+                            variant: .Some(.Label(temporal.api.sdk.v1.EventGroupMarker_Label {
+                                id: "cancel-group",
+                                label: .Some(temporal.api.common.v1.Payload { data: std.bytes.of_str("cancel-group") }),
+                            })),
+                        },
+                    ],
+                }
+            } else {
+                empty_annotations()
+            }
+
+            let responses = child_workflow_machine_cancel(mut m, "because", cancel_annotations, false)?
+            // The external cancel command is among the responses.
+            let saw_command = false
+            let ri: u64 = 0
+            while ri < responses.len() {
+                match responses[ri] {
+                    .IssueNewCommand { command } => {
+                        saw_command = true
+                        assert command.command_type is .RequestCancelExternalWorkflowExecution
+                        assert command.event_group_markers.len() == 1u64
+                        if command.event_group_markers[0].variant is .Some(.Label(label)) {
+                            assert label.id == expected_group
+                        } else {
+                            assert false
+                        }
+                        match command.user_metadata {
+                            .Some(md) => match md.summary {
+                                .Some(sum) => assert sum.data == std.bytes.of_str(expected_group),
+                                .None => assert false,
+                            },
+                            .None => assert false,
+                        }
+                    },
+                    _ => (),
+                }
+                ri += 1
+            }
+            assert saw_command
+            ci += 1
+        }
+    }
+}
