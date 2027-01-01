@@ -5823,6 +5823,132 @@ The drift pass's other doc-only findings, recorded here because this file is
   unchanged. *(This was already flagged by the ledger-audit pass at
   `docs/LEDGER-AUDIT.md` §2 C9; the prose was not edited then.)*
 
+## Live-integration sweep — the schedule_tests.rs legs, by name (2027-01-02, branch `feat/live-integ-sweep`)
+
+The LIVE-INTEGRATION SWEEP's first file. `packages/core/live_schedule_integ_tests.blood` (NEW,
+13 legs) ports **every named leg** of temporalio/sdk-rust
+`crates/sdk-core/tests/integ_tests/schedule_tests.rs` @ 5aee6c9 against the dev server
+(h2c `127.0.0.1:7233`, namespace `default`). The ledgers named "the calendar / list / input integ
+legs" as unported (the 2027-01-01 `feat/worker-heartbeat` entry); this closes that row by name —
+the consolidated `packages/client/schedule_live_tests.blood` leg stays, and the by-name legs are
+additive.
+
+These are CLIENT-side legs (no worker): a schedule is a server-side construct, and every
+observable is a `DescribeSchedule` / `ListSchedules` answer. Conventions: unique ids per leg
+(`new_uuid_v4`), NO sleeps — the three legs that wait for an eventual server observable
+(`create_schedule_with_trigger_immediately`, `trigger_schedule`, `list_schedules`) scan with a
+bounded retry loop (`livei_wait_action_count` / the inline list scan), the same shape as the
+`list_workflows` leg's eventually-consistent rescan. Every leg deletes its schedule; the
+workflows a trigger starts stay open on the shared `my-task-queue` with unique ids
+(cleanup-tolerant, as the `list_workflows` leg established).
+
+`blood check` clean; `TEMPORAL_LIVE=1 blood test -k "live integ:"` — **23/23 green** (the 13 new
+legs + the 10 existing lane-5c client legs, unchanged). Offline the 13 legs skip
+(`TEMPORAL_LIVE` unset).
+
+### Parity — the 13 ported legs (their name → ours)
+
+| their leg | ours | status |
+|---|---|---|
+| `schedule_tests.rs::create_and_describe_schedule` | `live integ: create_and_describe_schedule — a paused schedule describes its note and conflict token` | matched |
+| `schedule_tests.rs::create_schedule_with_calendar_spec` | `live integ: create_schedule_with_calendar_spec — the server normalizes the calendar into structured_calendar` | matched |
+| `schedule_tests.rs::create_schedule_with_trigger_immediately` | `live integ: create_schedule_with_trigger_immediately — the initial patch fires the action at create` | matched |
+| `schedule_tests.rs::pause_and_unpause_schedule` | `live integ: pause_and_unpause_schedule — the patch RPCs flip the state and carry the note` | matched |
+| `schedule_tests.rs::update_schedule` | `live integ: update_schedule — the describe/update round-trip replaces the note` | matched |
+| `schedule_tests.rs::trigger_schedule` | `live integ: trigger_schedule — an explicit trigger fires the action` | matched |
+| `schedule_tests.rs::backfill_schedule` | `live integ: backfill_schedule — a past-window backfill is accepted on a paused schedule` | matched |
+| `schedule_tests.rs::delete_schedule` | `live integ: delete_schedule — the deleted schedule describes as NotFound` | matched |
+| `schedule_tests.rs::get_schedule_handle_for_existing_schedule` | `live integ: get_schedule_handle_for_existing_schedule — the id-obtained handle describes the schedule` | matched |
+| `schedule_tests.rs::list_schedules` | `live integ: list_schedules — three created schedules are listed and counted` | matched |
+| `schedule_tests.rs::describe_accessors_match_created_values` | `live integ: describe_accessors_match_created_values — every accessor reads the created values` | matched |
+| `schedule_tests.rs::create_schedule_with_workflow_input` | `live integ: create_schedule_with_workflow_input — the raw payload input round-trips through describe` | matched |
+| `schedule_tests.rs::schedule_action_start_workflow_encodes_typed_input` | `live integ: schedule_action_start_workflow_encodes_typed_input — the typed input decodes back` | matched |
+
+### Divergences
+
+- 2027-01-02 — **their `eventually(10s)` becomes a bounded scan.** The three legs that wait for
+  the server (`trigger_immediately` at create, `trigger`, and the list index) re-describe /
+  re-list in a tight loop with a 100-attempt budget instead of a wall-clock `eventually`: each
+  iteration is a server round trip, so the loop is paced by the server and the budget turns a
+  hang into a legible assertion failure. Same precedent as the `list_workflows` leg.
+- 2027-01-02 — **the calendar leg asserts the SERVER-normalized form.** Their
+  `ScheduleCalendarSpec::builder().hour("2-7")` is sent as a deprecated `CalendarSpec` and the
+  server reads it back as one `StructuredCalendarSpec` — their test asserts
+  `structured_calendar.len() == 1`, and so does ours (the client's `into_proto` writes the
+  deprecated field on both sides).
+- 2027-01-02 — **the typed-input leg names the workflow type at the action site.** Their macro
+  derives `ScheduleInputWorkflow` from the Rust type; the port writes the same string at the
+  `ScheduleAction.start_workflow` site (the standing macro-surface divergence, stage 7's dated
+  decision). The observable — `workflow_type() == "ScheduleInputWorkflow"` and `args::<str>() ==
+  "hello"` — is identical.
+- 2027-01-02 — **the backfill window is wall-clock.** Their `[SystemTime::now - 2h, now]` uses
+  `std.time.wall_ns()` — the same source the worker heartbeat's timestamps read (0.0.28 has no
+  `SystemTime` value; `std.time.Timestamp { ns }` literals are the tls-leg precedent).
+- 2027-01-02 — **`update_schedule`'s updater is a trailing closure.** Their
+  `handle.update(|u| u.set_note(...))` takes `&mut ScheduleUpdate`; the port's
+  `ScheduleHandle.update` takes `(move ScheduleUpdate) -> ScheduleUpdate` (the value-type
+  divergence the handle's doc comment already names). Same wire, same assertion.
+
+## Live-integration sweep — the workflow integ legs (2027-01-02, branch `feat/live-integ-sweep`)
+
+The sweep's second file. `packages/core/live_workflow_integ_tests.blood` (NEW, 9 legs) ports the
+server-driven workflow legs of temporalio/sdk-rust `crates/sdk-core/tests/integ_tests/` @ 5aee6c9
+that the mini-runner pattern can express TODAY — by name. The mini-runner shape is the established
+one (the feature matrix): the test plays lang, a real worker polls the dev server's task queue,
+and every claim goes through the recorded HISTORY or a describe/result answer. Unique ids per leg,
+NO sleeps: every wait is a job-scanning loop bounded by a poll budget (`live_job_helpers.blood`);
+the 25-run and 5-run multiplexed legs carry a 200-poll budget (4x the 50/10 minimum polls) and say
+so in their headers.
+
+`blood check` clean; `TEMPORAL_LIVE=1 blood test -k "live integ:"` — **32/32 green** (the 9 new
+legs + the 13 schedule legs + the 10 lane-5c client legs). Offline the 9 legs skip.
+
+### Parity — the 9 ported legs (their name → ours)
+
+| their leg | ours | status |
+|---|---|---|
+| `workflow_tests.rs::signal_workflow` | `live integ: signal_workflow — two self-signals ride their own workflow tasks, then the run completes` | matched |
+| `workflow_tests.rs::fail_workflow_execution` | `live integ: fail_workflow_execution — a timer-driven workflow fails with an application failure` | matched |
+| `workflow_tests.rs::parallel_workflows_same_queue` | `live integ: parallel_workflows_same_queue — 25 timer workflows share one queue and all complete` | matched |
+| `cancel_wf.rs::workflow_cancellation_records_details` | `live integ: workflow_cancellation_records_details — a cancelled run carries the cancellation details` | matched |
+| `cancel_wf.rs::cancel_during_timer` | `live integ: cancel_during_timer — an external cancel closes the run as Canceled` | matched |
+| `continue_as_new.rs::continue_as_new_happy_path` | `live integ: continue_as_new_happy_path — five continued runs chain to a final completion` | matched |
+| `modify_wf_properties.rs::sends_modify_wf_props` | `live integ: sends_modify_wf_props — the memo upserts land in describe and history` | matched |
+| `queries_tests.rs::simple_query_legacy` | `live integ: simple_query_legacy — a legacy query is answered while the run is open` | matched |
+| `queries_tests.rs::multiple_concurrent_queries_no_new_history` | `live integ: multiple_concurrent_queries_no_new_history — three concurrent queries are buffered without advancing the run` | different |
+
+### Divergences
+
+- 2027-01-02 — **the query answer is a json/plain payload, not raw bytes.** Their
+  `simple_query_legacy` asserts `q_resp.payloads[0].data == b"response"` (their converter writes
+  raw); the port's JSON-only converter encodes the string, so the leg asserts the DECODED value.
+  The standing converter divergence; the round trip is the same.
+- 2027-01-02 — **the cancellation details are a bare JSON string, not a typed struct.** Their
+  `cancelled_with_details(CancellationDetails { reason })` serializes a struct; the port's lang
+  command carries the bare string. The machinery under test — `CancelWorkflowExecution.details`
+  → the `WorkflowExecutionCanceled` event → `get_result`'s `Cancelled { details }` →
+  `WorkflowResultDetails.deserialize` — is fully exercised either way.
+- 2027-01-02 — **`multiple_concurrent_queries_no_new_history` runs THREE queries, not ten, and
+  asserts the event SHAPE, not the clock.** Their ten concurrent queries + `elapsed < 9s` guard
+  against task redelivery; the port's three (nested in a flat four-branch `all`) prove the same
+  buffering, and the "no new history" claim becomes: zero `WorkflowExecutionSignaled` /
+  `TimerStarted` / child events after the queries, then a terminate still closes the run.
+- 2027-01-02 — **the signal leg records signal NAMES until both arrive.** Their test accepts one
+  or two signals per activation (server ordering); the port's scan loop records each name it sees
+  and completes the run once BOTH have arrived — the same acceptance, robust to either ordering.
+- 2027-01-02 — **`cancel_during_timer` holds a 60s timer instead of a bare condition wait.**
+  Their `CancelledWf` waits on a condition; the port's run holds an outstanding 60s timer so the
+  external cancel truly lands "during" outstanding work (the leg's name). The assertions — the
+  cancel reason on the `CancelWorkflow` job, `WorkflowExecutionCancelRequested` +
+  `WorkflowExecutionCanceled` in history, describe status `Canceled` — are theirs.
+- 2027-01-02 — **the fail leg asserts more than their test.** Their
+  `fail_workflow_execution` issues `FailWorkflowExecution` and stops; the port additionally
+  asserts `get_result` fails with `Failed` and the history carries `TimerStarted` +
+  `WorkflowExecutionFailed` with the `"I'm ded"` message.
+- 2027-01-02 — **the continue-as-new leg walks the chain through the histories.** Their test runs
+  the worker to done and stops; the port additionally asserts `get_result` (follow_runs, the
+  default) returns the FINAL run's result and walks the four `WorkflowExecutionContinuedAsNew`
+  links (`new_execution_run_id`) to the final `WorkflowExecutionCompleted`.
 ## Gap-fixes-7 — cache-0 ending eviction (2027-01-01)
 
 Their `process_post_activation` (`workflow_stream.rs`) requests `WorkflowExecutionEnding`
