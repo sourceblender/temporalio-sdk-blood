@@ -1,0 +1,318 @@
+namespace temporalio.client
+
+// Workflow update handles: the handle-level update API — `start_update` / `execute_update` /
+// `get_update_handle` and `WorkflowUpdateHandle` — plus the shared
+// `build_update_workflow_request` builder. Follow-up #1 of M5b-2b: the worker side (the update
+// machine + the raw `Client.update_workflow_execution` RPC) landed in M5b-2b M1/M4; this is the
+// user-facing tier on top of it.
+//
+// Ported from temporalio/sdk-rust `crates/client/src/workflow_handle.rs` @ 5aee6c9 —
+// `build_update_workflow_request` (:564), `execute_update` (:953), `start_update` (:979),
+// `start_update_at_stage` (:999), `get_update_handle` (:1125), and the `WorkflowUpdateHandle`
+// type (:1436) with its accessors + `get_result` (:1446-1567).
+//
+// Divergences (docs/CLONE-MAP.md, Follow-up #1):
+//
+// * **The handle is untyped.** Their `WorkflowUpdateHandle<CT, T>` carries the client type and
+//   the update's output type as generics; this port's `WorkflowHandle` is untyped (the Phase-1
+//   divergence), so the update handle is too: `start_update` / `execute_update` take an
+//   `UntypedUpdate` (name + `RawValue` input) and hand back a `RawValue` result.
+// * **`get_update_handle` drops the update-definition parameter** — theirs only carries the
+//   output type (`let _ = update;` in their body).
+// * **The interceptor legs are not ported** — their `start_update_at_stage` / `get_result` wrap
+//   the RPC in `interceptors::call_start_workflow_update` / `call_poll_workflow_update`; the
+//   client's interceptor chain is deferred (options.blood header).
+// * **`WorkflowUpdateError::Failed`'s `Show` uses `temporalio.common.failure_to_str`** — their
+//   text interpolates the `Failure`'s `Debug`, and Blood's generated protos carry none.
+
+/// Their `build_update_workflow_request` — shared by [`WorkflowHandle.start_update`] and the
+/// client's update-with-start, which sends the same update request as one of its operations
+/// (upstream `pub(crate)`; Blood's bare `priv` is the same-crate-scope equivalent — usable by
+/// bare name from other files of the namespace, e.g. the future update-with-start slice in
+/// `client.blood`).
+priv fn build_update_workflow_request(
+    move r#namespace: str,
+    move identity: str,
+    move workflow_id: str,
+    move run_id: str,
+    move update_id: str,
+    move update_name: str,
+    move header: std.Option<temporal.api.common.v1.Header>,
+    move payloads: std.Vec<temporal.api.common.v1.Payload>,
+    wait_stage: temporal.api.enums.v1.UpdateWorkflowExecutionLifecycleStage,
+) -> temporal.api.workflowservice.v1.UpdateWorkflowExecutionRequest {
+    temporal.api.workflowservice.v1.UpdateWorkflowExecutionRequest {
+        r#namespace: r#namespace,
+        workflow_execution: .Some(temporal.api.common.v1.WorkflowExecution {
+            workflow_id: workflow_id,
+            run_id: run_id,
+        }),
+        wait_policy: .Some(temporal.api.update.v1.WaitPolicy {
+            lifecycle_stage: wait_stage,
+        }),
+        request: .Some(temporal.api.update.v1.Request {
+            meta: .Some(temporal.api.update.v1.Meta {
+                update_id: update_id,
+                identity: identity,
+            }),
+            input: .Some(temporal.api.update.v1.Input {
+                header: header,
+                name: update_name,
+                args: .Some(temporal.api.common.v1.Payloads { payloads: payloads }),
+            }),
+        }),
+    }
+}
+
+/// Handle to a workflow update that has been started but may not be complete (their
+/// `WorkflowUpdateHandle<CT, T>`).
+///
+/// Use [`get_result`](WorkflowUpdateHandle.get_result) to wait for the update to complete and
+/// retrieve its result.
+///
+/// Divergence: their generic parameters (the client type + the output type) are the untyped-handle
+/// divergence — the handle carries the client by value and the result is a `RawValue`. Their
+/// fields are private; the house shape keeps them public beside the accessors below (the same
+/// split as [`WorkflowHandle`]).
+pub struct WorkflowUpdateHandle {
+    /// The client the update polls through (their private `client`).
+    pub client: Client,
+    /// The update ID (their private `update_id`).
+    pub update_id: str,
+    /// The workflow ID (their private `workflow_id`).
+    pub workflow_id: str,
+    /// The workflow run ID, if available (their private `run_id`).
+    pub run_id: std.Option<str>,
+    /// If the update was started with `Completed` wait stage, the outcome is already available
+    /// (their private `known_outcome`).
+    pub known_outcome: std.Option<temporal.api.update.v1.Outcome>,
+}
+
+/// Their `WorkflowUpdateHandle::new` (upstream `pub(crate)`; `pub` here — Blood's package
+/// boundary is the crate boundary, and their client-level update-with-start constructs handles
+/// from `lib.rs` the same way).
+pub fn WorkflowUpdateHandle.new(
+    move client: Client,
+    move update_id: str,
+    move workflow_id: str,
+    move run_id: std.Option<str>,
+    move known_outcome: std.Option<temporal.api.update.v1.Outcome>,
+) -> WorkflowUpdateHandle {
+    WorkflowUpdateHandle {
+        client: client,
+        update_id: update_id,
+        workflow_id: workflow_id,
+        run_id: run_id,
+        known_outcome: known_outcome,
+    }
+}
+
+/// Get the update ID (their `WorkflowUpdateHandle::id`).
+pub fn WorkflowUpdateHandle.id(h: WorkflowUpdateHandle) -> str {
+    h.update_id.clone()
+}
+
+/// Get the workflow ID (their `WorkflowUpdateHandle::workflow_id`).
+pub fn WorkflowUpdateHandle.workflow_id(h: WorkflowUpdateHandle) -> str {
+    h.workflow_id.clone()
+}
+
+/// Get the workflow run ID, if available (their `WorkflowUpdateHandle::workflow_run_id`).
+pub fn WorkflowUpdateHandle.workflow_run_id(h: WorkflowUpdateHandle) -> std.Option<str> {
+    h.run_id.clone()
+}
+
+/// Their `get_result`'s outcome match — `Success` hands back the result payloads, `Failure`
+/// becomes [`WorkflowUpdateError.Failed`], and a missing outcome value is their
+/// `Other("Update returned no outcome value")`.
+///
+/// Divergence: their `Success` leg decodes through the client's data converter into the update's
+/// output type; the untyped handle hands back `RawValue.new(payloads)` and the converter decode
+/// is the caller's `to_json` step.
+priv fn WorkflowUpdateHandle.decode_outcome(
+    move outcome: temporal.api.update.v1.Outcome,
+) -> temporalio.common.RawValue fails { WorkflowUpdateError } {
+    match outcome.value {
+        .Some(.Success(payloads)) => temporalio.common.RawValue.new(payloads.payloads),
+        .Some(.Failure(failure)) => fail .Failed { failure: failure },
+        .None => fail .Other { message: "Update returned no outcome value" },
+    }
+}
+
+/// Wait for the update to complete and return the result using the provided RPC controls (their
+/// `WorkflowUpdateHandle::get_result`).
+pub fn WorkflowUpdateHandle.get_result(
+    h: WorkflowUpdateHandle,
+    move rpc_options: RpcOptions,
+) -> temporalio.common.RawValue
+    needs { GrpcCaller, std.sys.Clock, std.sys.Random }
+    fails { WorkflowUpdateError } {
+    // Their `known_outcome` short-circuit: an update started with the `Completed` wait stage
+    // already carries its outcome, and no poll RPC runs.
+    let known: std.Option<temporal.api.update.v1.Outcome> = h.known_outcome.clone()
+    if known is .Some(outcome) {
+        return WorkflowUpdateHandle.decode_outcome(outcome)?
+    }
+    let workflow_id: str = h.workflow_id.clone()
+    let run_id: str = h.run_id.clone() ?? ""
+    let update_id: str = h.update_id.clone()
+    // The server's internal long-poll timeout (~60s) may expire before the update completes,
+    // returning a response with outcome: None. Keep polling until we get an actual outcome.
+    let outcome: temporal.api.update.v1.Outcome = loop {
+        let request = temporal.api.workflowservice.v1.PollWorkflowExecutionUpdateRequest {
+            r#namespace: h.client.options.r#namespace.clone(),
+            update_ref: .Some(temporal.api.update.v1.UpdateRef {
+                workflow_execution: .Some(temporal.api.common.v1.WorkflowExecution {
+                    workflow_id: workflow_id.clone(),
+                    run_id: run_id.clone(),
+                }),
+                update_id: update_id.clone(),
+            }),
+            identity: h.client.connection.identity.clone(),
+            wait_policy: .Some(temporal.api.update.v1.WaitPolicy {
+                lifecycle_stage: temporal.api.enums.v1.UpdateWorkflowExecutionLifecycleStage.Completed,
+            }),
+        }
+        // Their `proxier!` does NOT tag `poll_workflow_execution_update` `IsUserLongPoll`.
+        let controls = CallControls.with_rpc_options(CallControls.normal(), rpc_options.clone())
+        let response = try {
+            Client.poll_workflow_execution_update(h.client, request, controls)?
+        } catch {
+            CallFailure { status, .. } => fail WorkflowUpdateError.from_status(status),
+        }
+        if response.outcome is .Some(o) {
+            break(o)
+        }
+    }
+    WorkflowUpdateHandle.decode_outcome(outcome)?
+}
+
+/// Send an update to the workflow and wait for it to complete, returning the result (their
+/// `WorkflowHandle::execute_update` — start at stage `Completed`, then `get_result` with the
+/// start options' RPC controls).
+///
+/// Divergence: their `U::Output` is the update definition's output type; the untyped port returns
+/// a `RawValue`.
+pub fn WorkflowHandle.execute_update(
+    h: WorkflowHandle,
+    move update: UntypedUpdate,
+    move input: temporalio.common.RawValue,
+    move opts: WorkflowExecuteUpdateOptions,
+) -> temporalio.common.RawValue
+    needs { GrpcCaller, std.sys.Clock, std.sys.Random }
+    fails { WorkflowUpdateError } {
+    let rpc_options: RpcOptions = opts.rpc_options.clone()
+    let start_opts = WorkflowExecuteUpdateOptions.into_start_update(move opts)
+    let handle: WorkflowUpdateHandle =
+        WorkflowHandle.start_update_at_stage(h, move update, move input, start_opts, .Completed)?
+    WorkflowUpdateHandle.get_result(handle, rpc_options)?
+}
+
+/// Start an update and return a handle without waiting for completion. Use `execute_update()`
+/// if you want to wait for the result immediately (their `WorkflowHandle::start_update`).
+pub fn WorkflowHandle.start_update(
+    h: WorkflowHandle,
+    move update: UntypedUpdate,
+    move input: temporalio.common.RawValue,
+    move opts: WorkflowStartUpdateOptions,
+) -> WorkflowUpdateHandle
+    needs { GrpcCaller, std.sys.Clock, std.sys.Random }
+    fails { WorkflowUpdateError } {
+    WorkflowHandle.start_update_at_stage(h, move update, move input, move opts, .Accepted)?
+}
+
+/// Get a handle to an existing update (their `WorkflowHandle::get_update_handle`).
+///
+/// Their signature also takes the update definition, which determines the result type; the
+/// untyped handle has none (their body is `let _ = update;`), so the update ID is the only
+/// input. The returned handle uses this workflow handle's workflow and run IDs and does not
+/// validate the update ID until `WorkflowUpdateHandle.get_result` is called.
+pub fn WorkflowHandle.get_update_handle(
+    h: WorkflowHandle,
+    move update_id: str,
+) -> WorkflowUpdateHandle {
+    WorkflowUpdateHandle.new(
+        h.client.clone(),
+        update_id,
+        h.info.workflow_id.clone(),
+        h.info.run_id.clone(),
+        .None,
+    )
+}
+
+/// Their private `start_update_at_stage` — the shared implementation of `start_update` (stage
+/// `Accepted`) and `execute_update` (stage `Completed` + the result). Their interceptor leg
+/// (`interceptors::call_start_workflow_update`) is not ported — the interceptor chain is
+/// deferred.
+priv fn WorkflowHandle.start_update_at_stage(
+    h: WorkflowHandle,
+    move update: UntypedUpdate,
+    move input: temporalio.common.RawValue,
+    move opts: WorkflowStartUpdateOptions,
+    wait_stage: temporal.api.enums.v1.UpdateWorkflowExecutionLifecycleStage,
+) -> WorkflowUpdateHandle
+    needs { GrpcCaller, std.sys.Clock, std.sys.Random }
+    fails { WorkflowUpdateError } {
+    let workflow_id: str = h.info.workflow_id.clone()
+    let run_id: str = h.info.run_id.clone() ?? ""
+    let update_name: str = update.name.clone()
+    let update_id: str = match opts.update_id {
+        .Some(id) => id,
+        .None => new_uuid_v4(),
+    }
+    let request = build_update_workflow_request(
+        h.client.options.r#namespace.clone(),
+        h.client.connection.identity.clone(),
+        workflow_id.clone(),
+        run_id,
+        update_id.clone(),
+        update_name,
+        opts.header,
+        temporalio.common.RawValue.to_payloads(move input),
+        wait_stage,
+    )
+    // Their submission loop: the server may answer below `Accepted` while the update is still in
+    // flight, so resubmit until the stage reaches `Accepted`; only a successful response at or
+    // past `Accepted` ends it, and an RPC error fails the call (`from_status`). A retry must
+    // remain the same logical update, so every submission carries the same request bytes.
+    let response = loop {
+        // Their `proxier!` tags `update_workflow_execution` `IsUserLongPoll`.
+        let controls = CallControls.with_rpc_options(CallControls.user_long_poll(), opts.rpc_options.clone())
+        let resp = try {
+            Client.update_workflow_execution(h.client, request, controls)?
+        } catch {
+            CallFailure { status, .. } => fail WorkflowUpdateError.from_status(status),
+        }
+        let stage: i32 = temporal.api.enums.v1.UpdateWorkflowExecutionLifecycleStage.to_i32(resp.stage)
+        let accepted: i32 = temporal.api.enums.v1.UpdateWorkflowExecutionLifecycleStage.to_i32(.Accepted)
+        if stage >= accepted {
+            break(resp)
+        }
+    }
+    // The run id the server reports back for the update (their `update_ref` extraction, filtered
+    // on non-empty), falling back to the handle's own run id (their `.or_else`).
+    let reported: std.Option<str> = match response.update_ref {
+        .None => .None,
+        .Some(reference) => match reference.workflow_execution {
+            .None => .None,
+            .Some(execution) => {
+                if execution.run_id == "" {
+                    .None
+                } else {
+                    .Some(execution.run_id.clone())
+                }
+            },
+        },
+    }
+    let final_run_id: std.Option<str> = match reported {
+        .Some(r) => .Some(r),
+        .None => h.info.run_id.clone(),
+    }
+    WorkflowUpdateHandle.new(
+        h.client.clone(),
+        update_id,
+        workflow_id,
+        final_run_id,
+        response.outcome,
+    )
+}

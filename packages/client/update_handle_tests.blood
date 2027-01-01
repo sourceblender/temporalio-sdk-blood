@@ -1,0 +1,672 @@
+namespace temporalio.client
+
+// Tests for the handle-level update API: `start_update` / `execute_update` /
+// `get_update_handle` / `WorkflowUpdateHandle` — the request shapes, the wait-policy stages,
+// the acceptance retry loop and the outcome decoding.
+//
+// Parity oracle: temporalio/sdk-rust `crates/client/src/workflow_handle.rs` @ 5aee6c9 —
+// `execute_update_requests_completion` (:2046) and `update_waits_for_acceptance` (:2101, the four
+// rstest cases), plus the `WorkflowUpdateHandle::get_result` legs (:1485-1567).
+//
+// The call-layer fake is `GrpcCaller.Scripted` (the house test double); the shared
+// `wh_connection` / `wh_handle` helpers come from `workflow_handle_tests.blood`.
+
+fn uh_handle_without_run() -> WorkflowHandle {
+    // Their `update_waits_for_acceptance` handle has no run id — the request then carries an
+    // empty `run_id` (their `run_id.is_empty()` assertion).
+    WorkflowHandle.new(
+        Client.new(wh_connection(), ClientOptions.new("default")),
+        WorkflowExecutionInfo.new("default", "wf-1", .None, .None),
+    )
+}
+
+fn uh_requests(state: std.sync.Shared<std.sync.Mutex<Script>>) -> std.Vec<GrpcRequest> {
+    std.sync.Shared.with_mutex(state, { mut s => { Script.requests(s) } })
+}
+
+fn uh_calls(state: std.sync.Shared<std.sync.Mutex<Script>>, rpc: str) -> u64 {
+    std.sync.Shared.with_mutex(state, { mut s => { Script.calls(s, rpc) } })
+}
+
+fn uh_update_ref(move run_id: str) -> temporal.api.update.v1.UpdateRef {
+    temporal.api.update.v1.UpdateRef {
+        workflow_execution: .Some(temporal.api.common.v1.WorkflowExecution {
+            workflow_id: "wf-1",
+            run_id: run_id,
+        }),
+    }
+}
+
+fn uh_update_reply(
+    stage: temporal.api.enums.v1.UpdateWorkflowExecutionLifecycleStage,
+    move update_ref: std.Option<temporal.api.update.v1.UpdateRef>,
+    move outcome: std.Option<temporal.api.update.v1.Outcome>,
+) -> std.Vec<u8> {
+    temporal.api.workflowservice.v1.UpdateWorkflowExecutionResponse.encode(
+        temporal.api.workflowservice.v1.UpdateWorkflowExecutionResponse {
+            update_ref: update_ref,
+            outcome: outcome,
+            stage: stage,
+        },
+    )
+}
+
+fn uh_poll_reply(move outcome: std.Option<temporal.api.update.v1.Outcome>) -> std.Vec<u8> {
+    temporal.api.workflowservice.v1.PollWorkflowExecutionUpdateResponse.encode(
+        temporal.api.workflowservice.v1.PollWorkflowExecutionUpdateResponse { outcome: outcome },
+    )
+}
+
+fn uh_success_outcome(move result: str) -> temporal.api.update.v1.Outcome {
+    temporal.api.update.v1.Outcome {
+        value: .Some(.Success(temporal.api.common.v1.Payloads {
+            payloads: [temporalio.common.to_json_payload(result)],
+        })),
+    }
+}
+
+// Their `execute_update_requests_completion`: the `Completed` wait stage returns the outcome on
+// the start RPC itself, so `get_result` must NOT poll — the script carries no
+// `PollWorkflowExecutionUpdate` entry, and an unexpected poll fails the call.
+test "execute_update_requests_completion" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let payload = temporal.api.common.v1.Payload { data: [1u8, 2u8, 3u8] }
+        let steps: std.Vec<ScriptStep> = [ScriptStep.Reply {
+            proto: uh_update_reply(.Completed, .None, .Some(temporal.api.update.v1.Outcome {
+                value: .Some(.Success(temporal.api.common.v1.Payloads { payloads: [payload.clone()] })),
+            })),
+        }]
+        let state = std.sync.Shared.new_mutex(
+            Script.empty().with("UpdateWorkflowExecution", steps),
+        )
+        defer std.sync.Shared.release_mutex(move state)
+
+        provide { GrpcCaller.Scripted(state.share()) } {
+            let result = WorkflowHandle.execute_update(
+                wh_handle("run-1"),
+                UntypedUpdate.new("handler"),
+                temporalio.common.RawValue.new([]),
+                WorkflowExecuteUpdateOptions.default(),
+            )?
+            let payloads = temporalio.common.RawValue.to_payloads(move result)
+            assert payloads.len() == 1u64
+            assert payloads[0].data == [1u8, 2u8, 3u8]
+        }
+        assert uh_calls(state, "UpdateWorkflowExecution") == 1u64
+        // The known outcome short-circuited `get_result`: no poll RPC ran at all.
+        assert uh_calls(state, "PollWorkflowExecutionUpdate") == 0u64
+
+        let seen = uh_requests(state)
+        assert seen.len() == 1u64
+        assert seen[0].rpc == "UpdateWorkflowExecution"
+        let request = temporal.api.workflowservice.v1.UpdateWorkflowExecutionRequest.decode(
+            seen[0].proto.view_of(),
+            proto.Options.standard(),
+        )?
+        assert request.r#namespace == "default"
+        if request.workflow_execution is .Some(execution) {
+            assert execution.workflow_id == "wf-1"
+            assert execution.run_id == "run-1"
+        } else {
+            assert false
+        }
+        // Their assertion: the execute path waits for `Completed`.
+        if request.wait_policy is .Some(policy) {
+            assert policy.lifecycle_stage == .Completed
+        } else {
+            assert false
+        }
+        if request.request is .Some(update) {
+            if update.meta is .Some(meta) {
+                assert meta.update_id.len() == 36
+                assert meta.identity == "blood-test"
+            } else {
+                assert false
+            }
+            if update.input is .Some(input) {
+                assert input.name == "handler"
+            } else {
+                assert false
+            }
+        } else {
+            assert false
+        }
+    }
+}
+
+// Their `update_waits_for_acceptance` (rstest `retries_until_accepted`): responses below
+// `Accepted` trigger another submission of the SAME request; the loop ends at `Accepted`.
+test "update_waits_for_acceptance_retries_until_accepted" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let ref_step = uh_update_ref("run")
+        let steps: std.Vec<ScriptStep> = [
+            ScriptStep.Reply { proto: uh_update_reply(.Unspecified, .Some(ref_step.clone()), .None) },
+            ScriptStep.Reply { proto: uh_update_reply(.Admitted, .Some(ref_step.clone()), .None) },
+            ScriptStep.Reply { proto: uh_update_reply(.Admitted, .Some(ref_step.clone()), .None) },
+            ScriptStep.Reply { proto: uh_update_reply(.Accepted, .Some(ref_step), .None) },
+        ]
+        let state = std.sync.Shared.new_mutex(
+            Script.empty().with("UpdateWorkflowExecution", steps),
+        )
+        defer std.sync.Shared.release_mutex(move state)
+
+        provide { GrpcCaller.Scripted(state.share()) } {
+            let rpc_options = RpcOptions {
+                metadata: RpcMetadata.new(),
+                timeout: .Some(std.time.seconds(30)),
+                retry_options: .None,
+            }
+            let opts = WorkflowStartUpdateOptions.with_rpc_options(
+                WorkflowStartUpdateOptions.default(),
+                rpc_options,
+            )
+            let handle = WorkflowHandle.start_update(
+                uh_handle_without_run(),
+                UntypedUpdate.new("handler"),
+                temporalio.common.RawValue.new([
+                    temporal.api.common.v1.Payload { data: [1u8, 2u8, 3u8] },
+                ]),
+                opts,
+            )?
+            let seen = uh_requests(state)
+            assert seen.len() == 4u64
+            let first = seen[0].proto.clone()
+            let i: u64 = 0
+            while i < seen.len() {
+                // A retry must remain the same logical update.
+                assert seen[i].proto == first
+                i += 1u64
+            }
+            let request = temporal.api.workflowservice.v1.UpdateWorkflowExecutionRequest.decode(
+                first.view_of(),
+                proto.Options.standard(),
+            )?
+            if request.wait_policy is .Some(policy) {
+                assert policy.lifecycle_stage == .Accepted
+            } else {
+                assert false
+            }
+            if request.workflow_execution is .Some(execution) {
+                // Their assertion: the handle had no run id, so the request carries none.
+                assert execution.run_id == ""
+            } else {
+                assert false
+            }
+            let update_id: str = match request.request {
+                .Some(update) => match update.meta {
+                    .Some(meta) => meta.update_id,
+                    .None => "",
+                },
+                .None => "",
+            }
+            assert update_id.len() == 36
+            assert WorkflowUpdateHandle.id(handle) == update_id
+            if WorkflowUpdateHandle.workflow_run_id(handle) is .Some(run_id) {
+                assert run_id == "run"
+            } else {
+                assert false
+            }
+        }
+    }
+}
+
+// Their `update_waits_for_acceptance` (rstest `already_accepted`): one submission ends the loop.
+test "update_waits_for_acceptance_already_accepted" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let steps: std.Vec<ScriptStep> = [ScriptStep.Reply {
+            proto: uh_update_reply(.Accepted, .Some(uh_update_ref("run")), .None),
+        }]
+        let state = std.sync.Shared.new_mutex(
+            Script.empty().with("UpdateWorkflowExecution", steps),
+        )
+        defer std.sync.Shared.release_mutex(move state)
+
+        provide { GrpcCaller.Scripted(state.share()) } {
+            let handle = WorkflowHandle.start_update(
+                uh_handle_without_run(),
+                UntypedUpdate.new("handler"),
+                temporalio.common.RawValue.new([]),
+                WorkflowStartUpdateOptions.default(),
+            )?
+            assert uh_calls(state, "UpdateWorkflowExecution") == 1u64
+            if WorkflowUpdateHandle.workflow_run_id(handle) is .Some(run_id) {
+                assert run_id == "run"
+            } else {
+                assert false
+            }
+        }
+    }
+}
+
+// Their `update_waits_for_acceptance` (rstest `already_completed`): a `Completed` stage is also
+// at-or-past `Accepted`, so one submission ends the loop.
+test "update_waits_for_acceptance_already_completed" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let steps: std.Vec<ScriptStep> = [ScriptStep.Reply {
+            proto: uh_update_reply(.Completed, .Some(uh_update_ref("run")), .Some(uh_success_outcome("done"))),
+        }]
+        let state = std.sync.Shared.new_mutex(
+            Script.empty().with("UpdateWorkflowExecution", steps),
+        )
+        defer std.sync.Shared.release_mutex(move state)
+
+        provide { GrpcCaller.Scripted(state.share()) } {
+            let handle = WorkflowHandle.start_update(
+                uh_handle_without_run(),
+                UntypedUpdate.new("handler"),
+                temporalio.common.RawValue.new([]),
+                WorkflowStartUpdateOptions.default(),
+            )?
+            assert uh_calls(state, "UpdateWorkflowExecution") == 1u64
+            // The known outcome came with the start response; `get_result` must not poll.
+            assert uh_calls(state, "PollWorkflowExecutionUpdate") == 0u64
+            let result = WorkflowUpdateHandle.get_result(handle, RpcOptions.default())?
+            let value: str = temporalio.common.RawValue.to_json(move result)?
+            assert value == "done"
+        }
+    }
+}
+
+// Their `update_waits_for_acceptance` (rstest `rpc_error`): an RPC error fails the call.
+//
+// Divergence (call-layer artifact): their mock client REPLACES the retry layer, so the error
+// surfaces after one failed submission. Ours sits above the scripted layer, so the retryable
+// `Unavailable` burns the connection's retry budget (max_retries 10 → the initial attempt plus 10
+// retries, the 10th forwarding the error) before the error surfaces: 1 (Admitted) + 10 = 11
+// submissions in total.
+test "update_waits_for_acceptance_rpc_error" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let steps: std.Vec<ScriptStep> = [
+            ScriptStep.Reply { proto: uh_update_reply(.Admitted, .Some(uh_update_ref("run")), .None) },
+            ScriptStep.Fail { status: grpc.Status.unavailable("transport failure"), kind: .Plain },
+        ]
+        let state = std.sync.Shared.new_mutex(
+            Script.empty().with("UpdateWorkflowExecution", steps),
+        )
+        defer std.sync.Shared.release_mutex(move state)
+
+        provide { GrpcCaller.Scripted(state.share()) } {
+            let rpc_options = RpcOptions {
+                metadata: RpcMetadata.new(),
+                timeout: .Some(std.time.seconds(30)),
+                retry_options: .None,
+            }
+            let opts = WorkflowStartUpdateOptions.with_rpc_options(
+                WorkflowStartUpdateOptions.default(),
+                rpc_options,
+            )
+            let outcome: std.Result<WorkflowUpdateHandle, WorkflowUpdateError> = try {
+                WorkflowHandle.start_update(
+                    uh_handle_without_run(),
+                    UntypedUpdate.new("handler"),
+                    temporalio.common.RawValue.new([]),
+                    opts,
+                )?
+            }
+            if outcome is .Err(.Rpc { status }) {
+                assert status.code == .Unavailable
+                assert status.message == "transport failure"
+            } else {
+                assert false
+            }
+        }
+        let seen = uh_requests(state)
+        // 1 (the Admitted submission) + 10 (the failing submission: the initial attempt plus the
+        // connection's 10-retry budget — attempt 10 forwards the error).
+        assert seen.len() == 11u64
+        let first = seen[0].proto.clone()
+        let i: u64 = 0
+        while i < seen.len() {
+            assert seen[i].proto == first
+            i += 1u64
+        }
+    }
+}
+
+// The request shape `start_update` builds (their `build_update_workflow_request` + the
+// `proxier!` tags): namespace / identity / execution / update id / name / args / header, the
+// `Accepted` wait stage, and the `IsUserLongPoll` deadline.
+test "start_update_builds_the_expected_request" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let steps: std.Vec<ScriptStep> = [ScriptStep.Reply {
+            proto: uh_update_reply(.Accepted, .Some(uh_update_ref("run")), .None),
+        }]
+        let state = std.sync.Shared.new_mutex(
+            Script.empty().with("UpdateWorkflowExecution", steps),
+        )
+        defer std.sync.Shared.release_mutex(move state)
+
+        provide { GrpcCaller.Scripted(state.share()) } {
+            let header = temporal.api.common.v1.Header {
+                fields: [temporal.api.common.v1.Header_FieldsEntry {
+                    key: "h-key",
+                    value: .Some(temporalio.common.to_json_payload("h-value")),
+                }],
+            }
+            let opts = WorkflowStartUpdateOptions.with_header(
+                WorkflowStartUpdateOptions.with_update_id(
+                    WorkflowStartUpdateOptions.default(),
+                    .Some("upd-explicit-1"),
+                ),
+                .Some(header),
+            )
+            let _ = WorkflowHandle.start_update(
+                wh_handle("run-1"),
+                UntypedUpdate.new("greet"),
+                temporalio.common.RawValue.from_json("u-in"),
+                opts,
+            )?
+        }
+
+        let seen = uh_requests(state)
+        assert seen.len() == 1u64
+        // Their `proxier!` tags `update_workflow_execution` `IsUserLongPoll` → the long-poll
+        // deadline, not the ordinary one.
+        assert seen[0].timeout_ms == LONG_POLL_TIMEOUT_MS
+        let request = temporal.api.workflowservice.v1.UpdateWorkflowExecutionRequest.decode(
+            seen[0].proto.view_of(),
+            proto.Options.standard(),
+        )?
+        assert request.r#namespace == "default"
+        if request.workflow_execution is .Some(execution) {
+            assert execution.workflow_id == "wf-1"
+            assert execution.run_id == "run-1"
+        } else {
+            assert false
+        }
+        if request.wait_policy is .Some(policy) {
+            assert policy.lifecycle_stage == .Accepted
+        } else {
+            assert false
+        }
+        if request.request is .Some(update) {
+            if update.meta is .Some(meta) {
+                assert meta.update_id == "upd-explicit-1"
+                assert meta.identity == "blood-test"
+            } else {
+                assert false
+            }
+            if update.input is .Some(input) {
+                assert input.name == "greet"
+                if input.header is .Some(h) {
+                    assert h.fields.len() == 1u64
+                    assert h.fields[0].key == "h-key"
+                } else {
+                    assert false
+                }
+                if input.args is .Some(args) {
+                    assert args.payloads.len() == 1u64
+                    assert temporalio.common.is_json_payload(args.payloads[0])
+                    let value: str = temporalio.common.from_json_payload(args.payloads[0].clone())?
+                    assert value == "u-in"
+                } else {
+                    assert false
+                }
+            } else {
+                assert false
+            }
+        } else {
+            assert false
+        }
+    }
+}
+
+// No explicit update id → a generated UUID (their `options.update_id.unwrap_or_else(uuid)`).
+test "start_update_generates_an_update_id_when_none_is_given" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let steps: std.Vec<ScriptStep> = [ScriptStep.Reply {
+            proto: uh_update_reply(.Accepted, .Some(uh_update_ref("run")), .None),
+        }]
+        let state = std.sync.Shared.new_mutex(
+            Script.empty().with("UpdateWorkflowExecution", steps),
+        )
+        defer std.sync.Shared.release_mutex(move state)
+
+        provide { GrpcCaller.Scripted(state.share()) } {
+            let handle = WorkflowHandle.start_update(
+                wh_handle("run-1"),
+                UntypedUpdate.new("greet"),
+                temporalio.common.RawValue.from_json("u-in"),
+                WorkflowStartUpdateOptions.default(),
+            )?
+            let update_id = WorkflowUpdateHandle.id(handle)
+            assert update_id.len() == 36
+            assert WorkflowUpdateHandle.workflow_id(handle) == "wf-1"
+        }
+        let seen = uh_requests(state)
+        let request = temporal.api.workflowservice.v1.UpdateWorkflowExecutionRequest.decode(
+            seen[0].proto.view_of(),
+            proto.Options.standard(),
+        )?
+        let meta_id: str = match request.request {
+            .Some(update) => match update.meta {
+                .Some(meta) => meta.update_id,
+                .None => "",
+            },
+            .None => "",
+        }
+        assert meta_id.len() == 36
+    }
+}
+
+// `get_update_handle` + `WorkflowUpdateHandle::get_result`: the handle costs no RPC, the poll
+// request carries the update ref + the `Completed` wait stage, and the outcome decodes.
+test "get_update_handle_polls_for_the_outcome" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let steps: std.Vec<ScriptStep> = [ScriptStep.Reply {
+            proto: uh_poll_reply(.Some(uh_success_outcome("polled done"))),
+        }]
+        let state = std.sync.Shared.new_mutex(
+            Script.empty().with("PollWorkflowExecutionUpdate", steps),
+        )
+        defer std.sync.Shared.release_mutex(move state)
+
+        provide { GrpcCaller.Scripted(state.share()) } {
+            let handle = WorkflowHandle.get_update_handle(wh_handle("run-1"), "upd-existing")
+            // The handle construction is RPC-free.
+            assert uh_calls(state, "PollWorkflowExecutionUpdate") == 0u64
+            assert WorkflowUpdateHandle.id(handle) == "upd-existing"
+            assert WorkflowUpdateHandle.workflow_id(handle) == "wf-1"
+            if WorkflowUpdateHandle.workflow_run_id(handle) is .Some(run_id) {
+                assert run_id == "run-1"
+            } else {
+                assert false
+            }
+
+            let result = WorkflowUpdateHandle.get_result(handle, RpcOptions.default())?
+            let value: str = temporalio.common.RawValue.to_json(move result)?
+            assert value == "polled done"
+        }
+        assert uh_calls(state, "PollWorkflowExecutionUpdate") == 1u64
+
+        let seen = uh_requests(state)
+        // Their `proxier!` does NOT tag the poll RPC `IsUserLongPoll` → the ordinary deadline.
+        assert seen[0].timeout_ms == OTHER_CALL_TIMEOUT_MS
+        let request = temporal.api.workflowservice.v1.PollWorkflowExecutionUpdateRequest.decode(
+            seen[0].proto.view_of(),
+            proto.Options.standard(),
+        )?
+        assert request.r#namespace == "default"
+        assert request.identity == "blood-test"
+        if request.update_ref is .Some(reference) {
+            assert reference.update_id == "upd-existing"
+            if reference.workflow_execution is .Some(execution) {
+                assert execution.workflow_id == "wf-1"
+                assert execution.run_id == "run-1"
+            } else {
+                assert false
+            }
+        } else {
+            assert false
+        }
+        if request.wait_policy is .Some(policy) {
+            assert policy.lifecycle_stage == .Completed
+        } else {
+            assert false
+        }
+    }
+}
+
+// Their `get_result`'s poll loop: the server's internal long-poll timeout (~60s) may expire
+// before the update completes — an outcome-less response must NOT end the loop.
+test "get_update_handle_polls_again_when_the_outcome_is_none" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let steps: std.Vec<ScriptStep> = [
+            ScriptStep.Reply { proto: uh_poll_reply(.None) },
+            ScriptStep.Reply { proto: uh_poll_reply(.Some(uh_success_outcome("eventually"))) },
+        ]
+        let state = std.sync.Shared.new_mutex(
+            Script.empty().with("PollWorkflowExecutionUpdate", steps),
+        )
+        defer std.sync.Shared.release_mutex(move state)
+
+        provide { GrpcCaller.Scripted(state.share()) } {
+            let handle = WorkflowHandle.get_update_handle(wh_handle("run-1"), "upd-slow")
+            let result = WorkflowUpdateHandle.get_result(handle, RpcOptions.default())?
+            let value: str = temporalio.common.RawValue.to_json(move result)?
+            assert value == "eventually"
+        }
+        assert uh_calls(state, "PollWorkflowExecutionUpdate") == 2u64
+    }
+}
+
+// Their `get_result`'s `Failure` leg: the update's application-level failure becomes
+// `WorkflowUpdateError::Failed`.
+test "execute_update_reports_a_failed_outcome" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let failure = temporal.api.failure.v1.Failure {
+            message: "update blew up",
+            failure_info: .Some(.ApplicationFailureInfo(temporal.api.failure.v1.ApplicationFailureInfo {
+                r#type: "UpdateBoom",
+                non_retryable: true,
+            })),
+        }
+        let steps: std.Vec<ScriptStep> = [ScriptStep.Reply {
+            proto: uh_update_reply(.Completed, .None, .Some(temporal.api.update.v1.Outcome {
+                value: .Some(.Failure(failure)),
+            })),
+        }]
+        let state = std.sync.Shared.new_mutex(
+            Script.empty().with("UpdateWorkflowExecution", steps),
+        )
+        defer std.sync.Shared.release_mutex(move state)
+
+        provide { GrpcCaller.Scripted(state.share()) } {
+            let outcome: std.Result<temporalio.common.RawValue, WorkflowUpdateError> = try {
+                WorkflowHandle.execute_update(
+                    wh_handle("run-1"),
+                    UntypedUpdate.new("handler"),
+                    temporalio.common.RawValue.new([]),
+                    WorkflowExecuteUpdateOptions.default(),
+                )?
+            }
+            if outcome is .Err(.Failed { failure }) {
+                assert failure.message == "update blew up"
+                // The `Show` text: their "Update failed: {0:?}" with the house failure rendering.
+                assert temporalio.common.failure_to_str(failure) == "Failure(update blew up, Application Failure: UpdateBoom)"
+            } else {
+                assert false
+            }
+        }
+    }
+}
+
+// Their `get_result`'s missing-value leg: an outcome without a value is `Other`.
+test "execute_update_reports_a_missing_outcome_value" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let steps: std.Vec<ScriptStep> = [ScriptStep.Reply {
+            proto: uh_update_reply(.Completed, .None, .Some(temporal.api.update.v1.Outcome {})),
+        }]
+        let state = std.sync.Shared.new_mutex(
+            Script.empty().with("UpdateWorkflowExecution", steps),
+        )
+        defer std.sync.Shared.release_mutex(move state)
+
+        provide { GrpcCaller.Scripted(state.share()) } {
+            let outcome: std.Result<temporalio.common.RawValue, WorkflowUpdateError> = try {
+                WorkflowHandle.execute_update(
+                    wh_handle("run-1"),
+                    UntypedUpdate.new("handler"),
+                    temporalio.common.RawValue.new([]),
+                    WorkflowExecuteUpdateOptions.default(),
+                )?
+            }
+            if outcome is .Err(.Other { message }) {
+                assert message == "Update returned no outcome value"
+            } else {
+                assert false
+            }
+        }
+    }
+}
+
+// Their `WorkflowUpdateError::from_status`: `NotFound` maps to `.NotFound`, anything else to
+// `.Rpc`.
+test "start_update_reports_a_not_found_workflow" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let state = std.sync.Shared.new_mutex(Script.empty().with("UpdateWorkflowExecution", [
+            ScriptStep.Fail { status: grpc.Status.not_found("workflow not found"), kind: .Plain },
+        ]))
+        defer std.sync.Shared.release_mutex(move state)
+
+        provide { GrpcCaller.Scripted(state.share()) } {
+            let outcome: std.Result<WorkflowUpdateHandle, WorkflowUpdateError> = try {
+                WorkflowHandle.start_update(
+                    wh_handle("run-1"),
+                    UntypedUpdate.new("handler"),
+                    temporalio.common.RawValue.new([]),
+                    WorkflowStartUpdateOptions.default(),
+                )?
+            }
+            if outcome is .Err(.NotFound { status }) {
+                assert status.code == .NotFound
+            } else {
+                assert false
+            }
+        }
+    }
+}
+
+// Their `From<WorkflowExecuteUpdateOptions> for WorkflowStartUpdateOptions` — execute-update is
+// start-update followed by waiting for the update result, so the conversion carries every field.
+test "execute_update_options_convert_to_start_update_options" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let header = temporal.api.common.v1.Header {
+            fields: [temporal.api.common.v1.Header_FieldsEntry {
+                key: "k",
+                value: .Some(temporalio.common.to_json_payload("v")),
+            }],
+        }
+        let execute = WorkflowExecuteUpdateOptions.with_header(
+            WorkflowExecuteUpdateOptions.with_update_id(
+                WorkflowExecuteUpdateOptions.default(),
+                .Some("upd-1"),
+            ),
+            .Some(header),
+        )
+        let execute = WorkflowExecuteUpdateOptions.with_rpc_options(
+            execute,
+            RpcOptions {
+                metadata: RpcMetadata.new(),
+                timeout: .Some(std.time.seconds(5)),
+                retry_options: .None,
+            },
+        )
+        let start = WorkflowExecuteUpdateOptions.into_start_update(move execute)
+        if start.update_id is .Some(id) {
+            assert id == "upd-1"
+        } else {
+            assert false
+        }
+        if start.header is .Some(h) {
+            assert h.fields.len() == 1u64
+        } else {
+            assert false
+        }
+        if start.rpc_options.timeout is .Some(t) {
+            assert t == std.time.seconds(5)
+        } else {
+            assert false
+        }
+    }
+}
