@@ -1057,3 +1057,202 @@ test "live: external cancel of a child — the parent cancels its child, the chi
         }
     }
 }
+
+// ---------------------------------------------------------------------------------------------
+// Leg 4 — the TIMER-heavy multi-WFT flow: start → timer → fire → timer → fire → complete.
+//
+// Their oracle: `integ_tests/workflow_tests/timers.rs` (a workflow that waits on timers) +
+// `core_tests/workflow_tasks.rs` (the timer machine's `StartTimer` / `FireTimer` legs). The
+// M5b-1 live leg proved ONE timer (the timer-driven cancel); this leg proves a CHAIN of timers
+// across three workflow tasks, which is what makes the history grow between the tasks — the
+// incremental history application the sticky/run-cache path depends on.
+//
+// The shape: WFT #1 issues `StartTimer` (1s); the server records `TimerStarted` and fires it —
+// WFT #2 carries the `FireTimer` job and lang issues a SECOND `StartTimer`; WFT #3 carries the
+// second `FireTimer` job and lang completes the workflow. Every workflow task's history is a
+// strict prefix-extension of the previous one's, so the assertions count the timer events.
+// ---------------------------------------------------------------------------------------------
+
+test "live: timer chain — two timers across three workflow tasks, each fire advancing the history" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, tls.Disabled } {
+        if !live_enabled() {
+            std.test.skip("set TEMPORAL_LIVE=1 with `temporal server start-dev` running on 127.0.0.1:7233")
+        }
+
+        let options = temporalio.client.ConnectionOptions.new(live_address())
+        let options = temporalio.client.ConnectionOptions.set_client_name(move options, "temporal-blood-timer-chain")
+        let options = temporalio.client.ConnectionOptions.with_compression(move options, .None)
+        let options = temporalio.client.ConnectionOptions.set_identity(move options, "blood-timer-chain")
+        let pool_config: temporalio.client.Connection = temporalio.client.Connection.from_options(options.clone())
+
+        provide {
+            temporalio.client.ChannelPool.Live(pool_config),
+            temporalio.client.GrpcCaller.Network,
+            std.sys.Clock.Live,
+            std.sys.Random.Live,
+        } {
+            let conn: temporalio.client.Connection = temporalio.client.Connection.connect(move options)?
+            let client = temporalio.client.Client.new(
+                conn.clone(),
+                temporalio.client.ClientOptions.new("default"),
+            )
+            let task_queue: str = "timer-chain-mq-${temporalio.client.new_uuid_v4()}"
+            let workflow_id: str = "timer-chain-wf-${temporalio.client.new_uuid_v4()}"
+            let handle = temporalio.client.Client.start_workflow(
+                client.clone(),
+                temporalio.client.UntypedWorkflow.new("TimerChainLive"),
+                temporalio.common.RawValue.from_json("Temporal"),
+                temporalio.client.WorkflowStartOptions.new(task_queue.clone(), workflow_id.clone()),
+            )?
+            let run_id: str = temporalio.client.WorkflowHandle.run_id(handle) ?? ""
+            assert run_id != ""
+            let _ = dbg("timer-chain: started workflow_id=${workflow_id} run_id=${run_id}")
+
+            let worker_config = WorkerConfig.new("default", task_queue.clone())
+            let worker = Worker.new(worker_config, conn.clone())
+            let ns_info = Worker.validate(worker)?
+            let capabilities = NamespaceCapabilities.from_namespace_info(ns_info)
+            let poller_behavior = Worker.workflow_poller_behavior(worker)
+            let worker = Worker.with_capabilities(move worker, capabilities)
+            let instance_key: str = Worker.worker_instance_key(worker)
+            let wft_client = WorkerClient.new(conn.clone(), "default", instance_key.clone())
+            let act_client = WorkerClient.new(conn.clone(), "default", instance_key.clone())
+            let wf_client = WorkerClient.new(conn.clone(), "default", instance_key.clone())
+            let mgr_client = WorkerClient.new(conn.clone(), "default", instance_key.clone())
+
+            let counters = std.sync.Shared.new_mutex(dealer_counters(2u64, 2u64))
+            defer std.sync.Shared.release_mutex(move counters)
+            let scaler = std.sync.Shared.new_mutex(
+                new_poll_scaler_state(poller_behavior, capabilities.poller_autoscaling),
+            )
+            defer std.sync.Shared.release_mutex(move scaler)
+            let workflows = new_workflows_state("default", 100u64)
+            defer std.sync.Shared.release_mutex(move workflows)
+            let activities = new_activity_task_manager_state()
+            defer std.sync.Shared.release_mutex(move activities)
+            let act_stream = new_activity_task_poller()
+
+            let wft_ch = std.sync.Channel.unbounded<std.Result<PermittedWft, grpc.Status>>()
+            let wft_sink = std.sync.Channel.sink(wft_ch)
+            defer std.sync.Sink.release(move wft_sink)
+            let wft_buffer = std.sync.Shared.new_mutex(WftBufferState { channel: wft_ch })
+            defer live_free_wft_buffer(move wft_buffer)
+            let wft_started = new_started_cell()
+            let act_ch = std.sync.Channel.unbounded<std.Result<PermittedAct, grpc.Status>>()
+            let act_sink = std.sync.Channel.sink(act_ch)
+            defer std.sync.Sink.release(move act_sink)
+            let act_buffer = std.sync.Shared.new_mutex(ActBufferState { channel: act_ch })
+            defer live_free_act_buffer(move act_buffer)
+            let act_started = new_started_cell()
+
+            provide {
+                Shutdown.Source(new_shutdown_state(), new_shutdown_wake()),
+                SlotDealer.Fixed(counters.share()),
+                PollerCountObserver.None,
+                PollScaler.Fixed(scaler.share()),
+                WorkflowTaskPollSource.Network(wft_client, PollSourceConfig.new(task_queue.clone())),
+                WorkflowTaskPollBuffer.Live(wft_buffer.share(), wft_started),
+                ActivityTaskPollSource.Network(act_client, PollSourceConfig.new(task_queue.clone())),
+                ActivityTaskPollBuffer.Live(act_buffer.share(), act_started),
+                Workflows.Stub(workflows.share(), wf_client, capabilities),
+                ActivityTaskManager.Live(activities.share(), act_stream, mgr_client),
+            } {
+                scope {
+                    let pollers = fork { run_pollers(wft_sink, act_sink, capabilities.graceful_poll_shutdown) }
+                    defer live_stop_pollers(move pollers)
+
+                    // WFT #1 → `InitializeWorkflow`; lang starts the FIRST timer.
+                    let activation = Worker.poll_workflow_activation(worker)?
+                    assert activation.run_id == run_id
+                    assert activation.jobs.len() == 1u64
+                    if activation.jobs[0].variant is .Some(.InitializeWorkflow(job)) {
+                        assert job.workflow_type == "TimerChainLive"
+                        let _ = dbg("timer-chain: WFT #1 delivered InitializeWorkflow; lang starts timer #1")
+                    } else {
+                        assert false
+                    }
+                    let timer1 = coresdk.workflow_commands.WorkflowCommand {
+                        variant: .Some(.StartTimer(coresdk.workflow_commands.StartTimer {
+                            seq: 1u32,
+                            start_to_fire_timeout: .Some(google.protobuf.Duration { seconds: 1, nanos: 0 }),
+                        })),
+                    }
+                    Worker.complete_workflow_activation(worker, live_wf_completion(run_id.clone(), [timer1]))?
+                    let history_1: u32 = activation.history_length
+                    let _ = dbg("timer-chain: WFT #1 completed with StartTimer (history_length=${history_1})")
+
+                    // WFT #2: the first timer fired — the `FireTimer` job. The activation's
+                    // history is LONGER than WFT #1's (the server appended `TimerStarted` and
+                    // `TimerFired`): the incremental history application, live.
+                    let activation2 = Worker.poll_workflow_activation(worker)?
+                    assert activation2.run_id == run_id
+                    assert activation2.history_length > history_1
+                    assert activation2.jobs.len() == 1u64
+                    if activation2.jobs[0].variant is .Some(.FireTimer(ft)) {
+                        assert ft.seq == 1u32
+                        let _ = dbg("timer-chain: WFT #2 delivered FireTimer(seq 1); lang starts timer #2")
+                    } else {
+                        assert false
+                    }
+                    let timer2 = coresdk.workflow_commands.WorkflowCommand {
+                        variant: .Some(.StartTimer(coresdk.workflow_commands.StartTimer {
+                            seq: 2u32,
+                            start_to_fire_timeout: .Some(google.protobuf.Duration { seconds: 1, nanos: 0 }),
+                        })),
+                    }
+                    Worker.complete_workflow_activation(worker, live_wf_completion(run_id.clone(), [timer2]))?
+                    let history_2: u32 = activation2.history_length
+                    let _ = dbg("timer-chain: WFT #2 completed with StartTimer (history_length=${history_2})")
+
+                    // WFT #3: the second timer fired — the `FireTimer` job again; lang completes.
+                    let activation3 = Worker.poll_workflow_activation(worker)?
+                    assert activation3.run_id == run_id
+                    assert activation3.history_length > history_2
+                    assert activation3.jobs.len() == 1u64
+                    if activation3.jobs[0].variant is .Some(.FireTimer(ft)) {
+                        assert ft.seq == 2u32
+                        let _ = dbg("timer-chain: WFT #3 delivered FireTimer(seq 2); completing the workflow")
+                    } else {
+                        assert false
+                    }
+                    Worker.complete_workflow_activation(
+                        worker,
+                        live_wf_completion(run_id.clone(), [live_complete_cmd("timers done")]),
+                    )?
+                    let history_3: u32 = activation3.history_length
+                    let _ = dbg("timer-chain: WFT #3 completed the workflow (history_length=${history_3})")
+                    assert Workflows.retained_workflows() == 0u64
+
+                    Worker.shutdown(worker)
+                    assert Shutdown.is_triggered()
+                    assert AllPermitsTracker.all_done(worker.tracker)
+                    assert SlotDealer.available(.Workflow) == 2u64
+                    assert SlotDealer.available(.Activity) == 2u64
+                    let _ = dbg("timer-chain: shutdown complete; all slots returned")
+                }
+
+                let result = temporalio.client.WorkflowHandle.get_result(
+                    handle,
+                    temporalio.client.WorkflowGetResultOptions.default(),
+                )?
+                let out: str = temporalio.common.RawValue.to_json<str>(move result)?
+                assert out == "timers done"
+                let _ = dbg("timer-chain: workflow result = ${out}")
+
+                let events = temporalio.client.WorkflowHandle.fetch_history_for_run(
+                    handle,
+                    run_id,
+                    temporalio.client.WorkflowFetchHistoryOptions.default(),
+                )?
+                let _ = dbg("timer-chain: history = ${live_event_summary(events)}")
+                // Two timers, each started and fired: the chain's whole point.
+                assert live_count(events, .TimerStarted) == 2u64
+                assert live_count(events, .TimerFired) == 2u64
+                // Three workflow tasks: the initial one plus one per fired timer.
+                assert live_count(events, .WorkflowTaskScheduled) == 3u64
+                assert live_count(events, .WorkflowTaskCompleted) == 3u64
+                assert live_has_event(events, .WorkflowExecutionCompleted)
+            }
+        }
+    }
+}
