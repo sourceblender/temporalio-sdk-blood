@@ -14,6 +14,8 @@ namespace temporalio.core
 //    by name.
 //  * `complete_activation_with_failure` — the complete leg (its init leg is the hello-world
 //    test below).
+//  * `sends_signal` / `cancels_before_sending` (their `integ_tests/workflow_tests/signals.rs`
+//    canned tests) — the signal-external legs, ported by name (M5b-1).
 // The worker-level histories here are single `HistoryUpdate`s applied in WFT sequences (the
 // reference delivers them in response batches), which is exactly what `new_work_from_server`
 // does per poll. Their `poll_and_reply` asserts the *shipped* activation, so these tests run
@@ -29,6 +31,9 @@ fn wm_test_basics(move history: HistoryUpdate) -> RunBasics {
         sdk_name: "blood",
         sdk_version: "0.0.0",
         task_queue: "tq",
+        // Their harness wires `worker_config.namespace` to "default" (their `MockPollCfg` /
+        // `CoreWfStarter` workers run in the default namespace).
+        r#namespace: "default",
     }
 }
 
@@ -619,4 +624,205 @@ test "single_activity_completion_failure" {
     let cmds2 = wm_get_commands(mut wfm)
     assert cmds2.len() == 1u64
     assert cmds2[0].command_type is .CompleteWorkflowExecution
+}
+
+// ---------------------------------------------------------------------------------------------
+// The signal-external legs (their `integ_tests/workflow_tests/signals.rs` canned tests, by name)
+// ---------------------------------------------------------------------------------------------
+
+/// Their `SIGNAME`.
+const SIGNAL_TEST_NAME: str = "signame"
+
+/// Their `SignalSenderCanned`'s signal command — `ctx.external_workflow("fake_wid",
+/// Some("fake_rid"))` + `.signal(handle_signal, "hi!", options.summary("signal summary"))`.
+fn signal_external_cmd(seq: u32) -> WFCommand {
+    WFCommand {
+        variant: .SignalExternalWorkflowExecution(coresdk.workflow_commands.SignalExternalWorkflowExecution {
+            seq: seq,
+            target: .Some(.WorkflowExecution(coresdk.common.NamespacedWorkflowExecution {
+                r#namespace: "default",
+                workflow_id: "fake_wid",
+                run_id: "fake_rid",
+            })),
+            signal_name: SIGNAL_TEST_NAME,
+            args: [temporal.api.common.v1.Payload { data: std.bytes.of_str("\"hi!\"") }],
+            headers: [],
+        }),
+        annotations: CommandAnnotations {
+            metadata: .Some(temporal.api.sdk.v1.UserMetadata {
+                summary: .Some(temporal.api.common.v1.Payload {
+                    data: std.bytes.of_str("\"signal summary\""),
+                }),
+                details: .None,
+            }),
+            event_group_markers: [],
+        },
+    }
+}
+
+/// Their `CancelSignalWorkflow { seq }.into()`.
+fn cancel_signal_cmd(seq: u32) -> WFCommand {
+    WFCommand {
+        variant: .CancelSignalWorkflow(coresdk.workflow_commands.CancelSignalWorkflow { seq: seq }),
+        annotations: empty_annotations(),
+    }
+}
+
+/// Their `sends_signal`'s history: WES + full WFT + signal-initiated + (completed | failed) +
+/// full WFT + WEC.
+fn canned_sends_signal(fails: bool) -> TestHistoryBuilder {
+    let t = TestHistoryBuilder {}
+    let _ = TestHistoryBuilder.add_by_type(mut t, .WorkflowExecutionStarted)
+    TestHistoryBuilder.add_full_wf_task(mut t)
+    let id = TestHistoryBuilder.add_signal_wf(mut t, SIGNAL_TEST_NAME.clone(), "fake_wid", "fake_rid")
+    if fails {
+        let _ = TestHistoryBuilder.add_external_signal_failed(mut t, id)
+    } else {
+        let _ = TestHistoryBuilder.add_external_signal_completed(mut t, id)
+    }
+    TestHistoryBuilder.add_full_wf_task(mut t)
+    let _ = TestHistoryBuilder.add_workflow_execution_completed(mut t)
+    t
+}
+
+test "sends_signal" {
+    // Their `sends_signal` canned test (`succeeds` / `fails` cases): lang's signal command
+    // becomes the `SignalExternalWorkflowExecution` server command (with lang's user metadata),
+    // the external resolve ships as a `ResolveSignalExternalWorkflow` job, and lang then
+    // completes (or fails) the workflow.
+    let fails_values: std.Vec<bool> = [false, true]
+    // Their rstest's case enumeration: the `succeeds` / `fails` cases.
+    assert fails_values.len() == 2u64
+    let vi: u64 = 0
+    while vi < fails_values.len() {
+        let fails = fails_values[vi]
+        let t = canned_sends_signal(fails)
+        let hist = wm_test_update(t)
+        let wfm = wm_new(wm_test_basics(hist.clone()))
+        let _ = wm_new_work_from_server(mut wfm, hist.clone(), false)
+        let act1 = wm_get_wf_activation(mut wfm)
+        wf_prepare_to_ship_activation(mut act1)
+        assert_init_job(act1)
+
+        // WFT#1's command: the signal command with lang's metadata.
+        let _ = wm_iterate_machines(mut wfm, [signal_external_cmd(1u32)])
+        let cmds = wm_get_commands(mut wfm)
+        assert cmds.len() == 1u64
+        assert cmds[0].command_type is .SignalExternalWorkflowExecution
+        if cmds[0].attributes is .Some(.SignalExternalWorkflowExecutionCommandAttributes(attrs)) {
+            assert attrs.signal_name == SIGNAL_TEST_NAME
+            if attrs.input is .Some(p) {
+                assert p.payloads.len() == 1u64
+                assert p.payloads[0].data == std.bytes.of_str("\"hi!\"")
+            } else {
+                assert false
+            }
+        } else {
+            assert false
+        }
+        if cmds[0].user_metadata is .Some(um) {
+            if um.summary is .Some(s) {
+                assert s.data == std.bytes.of_str("\"signal summary\"")
+            } else {
+                assert false
+            }
+            assert um.details is .None
+        } else {
+            assert false
+        }
+
+        // WFT#2 carries the signal-initiated + the external resolve; lang is notified.
+        let _ = wm_new_work_from_server(mut wfm, hist.clone(), false)
+        let act2 = wm_get_wf_activation(mut wfm)
+        wf_prepare_to_ship_activation(mut act2)
+        assert act2.jobs.len() == 1u64
+        if act2.jobs[0].variant is .Some(.ResolveSignalExternalWorkflow(rse)) {
+            assert rse.seq == 1u32
+            if fails {
+                // Their `add_external_signal_failed` leaves the cause `Unspecified` → "unknown".
+                if rse.failure is .Some(f) {
+                    assert f.message == "Unable to signal external workflow because unknown"
+                } else {
+                    assert false
+                }
+            } else {
+                assert rse.failure is .None
+            }
+        } else {
+            assert false
+        }
+
+        // WFT#2's command: the completion (or, when the signal failed, the failure).
+        let final_cmd: WFCommand = if fails {
+            WFCommand {
+                variant: .FailWorkflowExecution(coresdk.workflow_commands.FailWorkflowExecution {
+                    failure: .Some(temporal.api.failure.v1.Failure { message: "Signal fail!" }),
+                }),
+                annotations: empty_annotations(),
+            }
+        } else {
+            complete_workflow_cmd()
+        }
+        let _ = wm_iterate_machines(mut wfm, [final_cmd])
+        let cmds2 = wm_get_commands(mut wfm)
+        assert cmds2.len() == 1u64
+        if fails {
+            assert cmds2[0].command_type is .FailWorkflowExecution
+        } else {
+            assert cmds2[0].command_type is .CompleteWorkflowExecution
+        }
+        vi += 1
+    }
+}
+
+test "cancels_before_sending" {
+    // Their `cancels_before_sending`: lang signals, cancels the signal before the command is
+    // ever sent, and completes — the signal's command is dropped by `prepare_commands`, the
+    // cancel resolves lang with the cancellation failure, and the completion rides alone.
+    let t = TestHistoryBuilder {}
+    let _ = TestHistoryBuilder.add_by_type(mut t, .WorkflowExecutionStarted)
+    TestHistoryBuilder.add_full_wf_task(mut t)
+    let _ = TestHistoryBuilder.add_workflow_execution_completed(mut t)
+    let hist = wm_test_update(t)
+    let wfm = wm_new(wm_test_basics(hist.clone()))
+    let _ = wm_new_work_from_server(mut wfm, hist.clone(), false)
+    let act1 = wm_get_wf_activation(mut wfm)
+    wf_prepare_to_ship_activation(mut act1)
+    assert_init_job(act1)
+
+    let _ = wm_iterate_machines(
+        mut wfm,
+        [signal_external_cmd(1u32), cancel_signal_cmd(1u32), complete_workflow_cmd()],
+    )
+    let act2 = wm_get_wf_activation(mut wfm)
+    wf_prepare_to_ship_activation(mut act2)
+    assert act2.jobs.len() == 1u64
+    if act2.jobs[0].variant is .Some(.ResolveSignalExternalWorkflow(rse)) {
+        assert rse.seq == 1u32
+        if rse.failure is .Some(f) {
+            assert f.message == "Signal was cancelled before being sent"
+        } else {
+            assert false
+        }
+    } else {
+        assert false
+    }
+    let cmds = wm_get_commands(mut wfm)
+    assert cmds.len() == 1u64
+    assert cmds[0].command_type is .CompleteWorkflowExecution
+
+    // The signal machine is `Cancelled` with the before-sent flag set.
+    let skey = wm_get_machine_key(wfm, .SignalExternal { seq: 1u32 })
+    assert skey is .Ok(_)
+    if skey is .Ok(k) {
+        let m = wm_machine(wfm, k)
+        if m is .Ok(.SignalExternal { machine: sm }) {
+            assert sm.state is .Cancelled
+            assert signal_external_was_cancelled_before_sent(sm)
+        } else {
+            assert false
+        }
+    } else {
+        assert false
+    }
 }

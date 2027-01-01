@@ -652,3 +652,56 @@ start-dev`, h2c 127.0.0.1:7233):
   mini-runner covers the full-stack WFT #1. The scratch probe (`scratch_probe_tests.blood`) is
   deleted with this commit — the acceptance test proves the restarted-worker shape through the
   full stack.
+
+## Phase-2 step 5, M5b-1 — the signal-external machine (2026-12-31, `packages/core`)
+
+First of the three EXTERNAL-RESOLVE machines (signal_external → cancel_external → child_workflow;
+each its own commit on `phase2-step5-external-resolve-machines`). Shipped (`blood check` clean,
+`blood lint` 0 new findings — 129 total, the pre-existing advisories unchanged — **250 workspace
+tests pass**, up from 244 — with 10 gated skips):
+
+| file | their source |
+|---|---|
+| `signal_external_machine.blood` (new) | `machines/signal_external_state_machine.rs` — the `fsm!` block (6 states / 6 events / 10 transitions), `SignalExternalCommand`, `SharedState`, `new_external_signal`, `cancel` / `was_cancelled_before_sent_to_server`, both `TryFrom` conversions, `adapt_response`, and the `cancels_ignored_after_signal_failure` unit test |
+| `machines.blood` | the `Machines::SignalExternal` variant + its five dispatch arms; `SIGNAL_EXTERNAL_TRANSITIONS`; `RunBasics.r#namespace` |
+| `workflow_machines.blood` | the `SignalExternalWorkflowExecution` / `CancelSignalWorkflow` arms of `handle_driven_results` (+ the `cancel_machine!` port, `wm_cancel_signal_external` — their macro passes *no* annotations to this cancel); `WorkflowMachines.r#namespace`; the two `get_initial_command_event_id` arms (`SignalExternalWorkflowExecutionFailed` / `ExternalWorkflowExecutionSignaled` → `initiated_event_id`) |
+| `worker_client.blood` / `workflows.blood` | `WorkerClient.namespace` + the run's `RunBasics.r#namespace` wiring (their `RunBasics.worker_config.namespace`) |
+| `history_builder.blood` | `add_signal_wf` / `add_external_signal_completed` / `add_external_signal_failed` (their `replay/history_builder.rs`) |
+| tests | `machines_tests.blood` (+4: coverage, `cancels_ignored_after_signal_failure`, the constructor / cancel ports), `workflow_machines_tests.blood` (+2: `sends_signal` (both rstest cases), `cancels_before_sending` — their `integ_tests/workflow_tests/signals.rs` canned tests, ported by name onto the canned-history pattern) |
+
+- 2026-12-31 — **The `fsm!` block is hand-rolled** (core-evaluation §5, as for the timer): a
+  `SignalExternalState` / `SignalExternalEvent` enum, one `match (state, event)` in
+  `signal_external_on_event`, a non-generic `SignalExternalTransition`, and the
+  `SIGNAL_EXTERNAL_TRANSITIONS` const table.
+- 2026-12-31 — **`is_final_state` is always false** — their macro's rule is "a state with no
+  outgoing transitions"; `Cancelled` / `Signaled` / `Failed` self-loop on `Cancel` ("ignore any
+  spurious cancellations after resolution"), so no signal-external state is final.
+- 2026-12-31 — **`f.to_string()` (the `ApplicationFailureInfo.type`) is an explicit name
+  function** (`signal_external_failed_cause_name`): prost's generated `Display` writes the variant
+  name; Blood's generated enums carry `Unknown(i32)`, which renders as `Unknown(${n})` — the one
+  case their exhaustive prost match cannot produce.
+- 2026-12-31 — **Their two `panic!`s are `fatal`s** (both unreachable: only `Signaled` / `Failed`
+  come out of a non-cancel transition, and only `Cancelled` or nothing out of a `Cancel`).
+- 2026-12-31 — **`attrs.args.into_payloads()` is `None` on empty args** (their `IntoPayloadsExt`),
+  and the `header` is `None` when the headers vec is empty — both ported explicitly
+  (`signal_external_args_to_payloads` / `signal_external_headers_to_header`).
+- 2026-12-31 — **The machine's value types are `@derive(Copy)`** (state was already, and
+  `SignalExternalEvent` / `SignalExternalCommand` / `SignalExternalSharedState` /
+  `SignalExternalMachine` follow): every payload is a Copy enum, and `blood lint`'s
+  `unmarked_copy` advice demands the marker. The timer / activity equivalents are *not* Copy
+  (their shared states carry attrs structs) — a Blood-only difference, no behavioral one.
+- 2026-12-31 — **`RunBasics` / `WorkflowMachines` carry a flat `r#namespace` field** instead of
+  their `Arc<WorkerConfig>`: the only consumer in this slice is `new_external_signal(attrs,
+  &self.worker_config.namespace)` (a `ChildWorkflowId`-targeted command signals a child *by id* in
+  the worker's namespace). The worker's namespace reaches `RunBasics` via the new
+  `WorkerClient.namespace` accessor; the harness wiring uses "default" (their `MockPollCfg` /
+  `CoreWfStarter` workers run in the default namespace).
+- 2026-12-31 — **`signal_external_on_event` keeps the `mut`-machine signature** of the timer /
+  activity machines even though no arm writes the shared state (it holds only `seq`) — the house
+  pattern for `on_event` wins over the micro-optimization.
+- 2026-12-31 — **The `sends_signal` / `cancels_before_sending` canned tests are ported as
+  orchestrator tests** (CLONE-MAP convention: assertions, not the mock-worker harness). Their
+  `MockPollCfg` + `ActivationAssertionsInterceptor` legs become `wm_new_work_from_server` +
+  `wm_iterate_machines` + `wm_get_wf_activation` / `wm_get_commands` over the same canned
+  histories; the `user_metadata` summary assertion rides `proto_command`'s
+  `annotations.metadata → user_metadata`.
