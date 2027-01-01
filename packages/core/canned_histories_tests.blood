@@ -482,3 +482,52 @@ test "canned_two_local_activities_one_wft_builds_a_balanced_history" {
         .WorkflowTaskStarted,
     ])
 }
+
+/// Their `core_tests/activity_tasks.rs::activity_timeout_no_double_resolve` — the leg the
+/// deferred ledger blocked on the missing `activity_double_resolve_repro` fixture.
+///
+/// The activity is cancelled *and* times out; lang must see exactly one resolution (the
+/// cancellation), never a second one when the timeout arrives.
+test "activity_timeout_no_double_resolve" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let holder = wt_fake_worker(
+            "fake_wf_id",
+            canned_activity_double_resolve_repro(),
+            [.ToTaskNum { n: 3u64 }],
+        )
+        defer MocksHolder.release(move holder)
+        provide {
+            Shutdown.Source(new_shutdown_state(), new_shutdown_wake()),
+            SlotDealer.Fixed(holder.counters.share()),
+            PollerCountObserver.None,
+            WorkflowTaskPollSource.MockPoll(holder.poll.share()),
+            WorkflowTaskPollBuffer.Permitted,
+            Workflows.Stub(holder.workflows.share(), WorkerClient.duplicate(holder.client), NamespaceCapabilities {}),
+            temporalio.client.GrpcCaller.Scripted(holder.script.share()),
+        } {
+            let run = wt_drive(holder, [
+                wt_step(
+                    ["InitializeWorkflow"],
+                    [WtCmd.ScheduleActivityWithCancelType {
+                        seq: 1u32,
+                        activity_id: "1",
+                        cancel_type: .TryCancel,
+                    }],
+                ),
+                wt_step(
+                    ["SignalWorkflow"],
+                    [WtCmd.RequestCancelActivity { seq: 1u32 }, WtCmd.StartTimer { seq: 2u32 }],
+                ),
+                wt_step(["ResolveActivity"], []),
+                wt_step(["SignalWorkflow", "FireTimer"], [WtCmd.CompleteWorkflow]),
+            ])?
+            // Four activations: initialize, signal, the activity's cancellation, then the
+            // second signal with the timer firing. The activity resolves *once* — the timeout
+            // that also lands in the history does not produce a second `ResolveActivity`.
+            assert run.jobs.len() == 4u64
+            let done = MocksHolder.finish(holder)
+            assert done.message == ""
+            assert done.ok
+        }
+    }
+}
