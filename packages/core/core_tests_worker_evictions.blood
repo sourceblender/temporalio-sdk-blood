@@ -327,6 +327,16 @@ pub fn wev_set_cache(move h: MocksHolder, max_cached_workflows: u64) -> MocksHol
     h
 }
 
+/// Their `mock.worker_cfg(|cfg| cfg.max_outstanding_workflow_tasks = Some(2))` — the number of
+/// workflow-task slots the worker hands out. The harness's slot dealer is fixed-size, so the
+/// slot count is set on the dealer's counters.
+pub fn wev_set_wft_slots(move h: MocksHolder, slots: u64) -> MocksHolder {
+    let _ = std.sync.Shared.with_mutex(h.counters, { mut c => {
+        c.wft.size = slots
+    } })
+    h
+}
+
 test "wev_lang_slower_than_wft_timeouts" {
     // Their `lang_slower_than_wft_timeouts`: "Verifies we can handle multiple wft timeouts in a
     // row if lang is being very slow in responding".
@@ -554,6 +564,107 @@ test "wev_complete_with_task_not_found_during_shutdown" {
             // The shutdown still finishes (their `complete_order` 2).
             Worker.shutdown(holder.worker)
             Worker.finalize_shutdown(holder.worker)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Leg 6: their `failing_wft_doesnt_eat_permit_forever` (workflow_tasks.rs)
+// ---------------------------------------------------------------------------------------------
+
+/// Their `failing_wft_doesnt_eat_permit_forever`'s history: the workflow starts and a workflow
+/// task is scheduled and started (nothing else — a task that lang answers with nonsense).
+pub fn wev_nonsense_task_history() -> TestHistoryBuilder {
+    let t = TestHistoryBuilder {}
+    let t2 = t
+    let _ = TestHistoryBuilder.add_by_type(mut t2, .WorkflowExecutionStarted)
+    let _ = TestHistoryBuilder.add_workflow_task_scheduled_and_started(mut t2)
+    t2
+}
+
+test "wev_failing_wft_doesnt_eat_permit_forever" {
+    // Their `failing_wft_doesnt_eat_permit_forever`: failing a workflow task must not eat the
+    // workflow-task permit — "We cannot fail the same run more than twice in a row because we
+    // purposefully time out rather than spamming."
+    //
+    // The choreography: poll → complete with a nonsense command (`RequestCancelActivity` for an
+    // activity that was never scheduled — the machines reject it) → the task fails and the run
+    // is evicted → the permit comes back. Twice. Then the buffered task is unblocked and the
+    // permit count is unchanged by the unblocking.
+    provide { std.tasks.PoolTasks, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let cfg = MockPollCfg.from_resp_batches(
+            "fake_wf_id",
+            wev_nonsense_task_history(),
+            [.ToTaskNum { n: 1u64 }, .ToTaskNum { n: 1u64 }, .ToTaskNum { n: 1u64 }],
+        )
+        // Their `mock.num_expected_fails = 1`: the second failure is not reported (the port's
+        // `report_wft_failure` only reports the first attempt, like theirs).
+        cfg.num_expected_fails = 1u64
+        let holder = build_mock_pollers(move cfg)
+        let holder = wev_set_cache(move holder, 2u64)
+        let holder = wev_set_wft_slots(move holder, 2u64)
+        defer MocksHolder.release(move holder)
+        provide {
+            Shutdown.Source(new_shutdown_state(), new_shutdown_wake()),
+            SlotDealer.Fixed(holder.counters.share()),
+            PollerCountObserver.None,
+            WorkflowTaskPollSource.MockPoll(holder.poll.share()),
+            WorkflowTaskPollBuffer.Permitted,
+            Workflows.Stub(holder.workflows.share(), WorkerClient.duplicate(holder.client), NamespaceCapabilities {}),
+            ActivityTaskPollSource.Manual(std.sync.Shared.new_mutex(ManualPoller { steps: [.Dead {}] })),
+            ActivityTaskPollBuffer.Permitted,
+            ActivityTaskManager.Live(new_activity_task_manager_state(), new_activity_task_poller(), WorkerClient.duplicate(holder.client)),
+            temporalio.client.GrpcCaller.Scripted(holder.script.share()),
+        } {
+            let run_id: str = ""
+            let round: u64 = 0
+            while round < 2u64 {
+                let activation = Worker.poll_workflow_activation(holder.worker)?
+                run_id = activation.run_id.clone()
+                // "Issue a nonsense completion that will trigger a WFT failure".
+                Worker.complete_workflow_activation(
+                    holder.worker,
+                    wt_completion_with(
+                        activation.run_id.clone(),
+                        wt_cmds_build([WtCmd.RequestCancelActivity { seq: 1u32 }]),
+                    ),
+                )?
+                MocksHolder.sync(holder)
+                // Their `worker.handle_eviction()`: the run's eviction activation is issued and
+                // completed. The harness ships it on the next poll.
+                let eviction = Worker.poll_workflow_activation(holder.worker)?
+                assert activation_is_only_eviction(eviction)
+                Worker.complete_workflow_activation(
+                    holder.worker,
+                    wt_completion_with(eviction.run_id.clone(), []),
+                )?
+                MocksHolder.release_run(holder, eviction.run_id.clone())
+                MocksHolder.sync(holder)
+                round += 1u64
+            }
+            // "A permit is not eaten": nothing is outstanding.
+            assert Worker.outstanding_workflow_tasks(holder.worker) == 0u64
+            // "We manually clear the mock's outstanding task list so the next poll will work."
+            MocksHolder.release_run(holder, run_id.clone())
+            let activation = Worker.poll_workflow_activation(holder.worker)?
+            // "There should be no change in permits, since this just unbuffered the buffered task".
+            assert Worker.available_wft_permits(holder.worker) == 1u64
+            Worker.complete_workflow_activation(
+                holder.worker,
+                wt_completion_with(
+                    activation.run_id.clone(),
+                    wt_cmds_build([WtCmd.CompleteWorkflow]),
+                ),
+            )?
+            MocksHolder.sync(holder)
+            Worker.shutdown(holder.worker)
+            // The permits are all back.
+            assert Worker.available_wft_permits(holder.worker) == 2u64
+            // Their mock's drop-check: the failure tally is exactly the one expected failure
+            // (the second failure was not reported — the task timed out instead).
+            let done = MocksHolder.finish(holder)
+            assert done.message == ""
+            assert done.ok
         }
     }
 }
