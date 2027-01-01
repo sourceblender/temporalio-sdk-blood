@@ -3574,3 +3574,131 @@ legs).
 | `core_tests/local_activity_workflow_task.rs::failed_tasks_from_every_history_page_are_named` | the paged mock client (the `Script` returns the *last* entry per RPC name, so a second + a last page cannot be scripted) — already deferred in M5b-2a-2 |
 | `core_tests/workflow_tasks.rs::la_resolution_after_wft_not_found_during_eviction` | the failing-completion seam (`Status::not_found`) — already deferred in L0-b |
 | the `StartHeartbeatTimeout` (LA heartbeat) leg | the WFT-timeout heartbeat — deferred since L0-b |
+
+## M6 Lane 8 — the LIVE feature matrix (2027-01-01, `packages/core`, branch `feat/live-matrix`)
+
+The live test matrix's missing legs — one real-server leg per landed feature, each driven by the
+established mini-runner shape (`packages/core/hello_world_live_tests.blood`): the test plays
+lang, the mini worker loop answers the server's workflow tasks, and every claim is asserted
+through the recorded HISTORY (the repo convention — the dev server is eventually consistent, so
+list / status enums are not evidence).
+
+New file: `packages/core/live_feature_matrix_tests.blood` (5 legs, +1500 LOC). `blood check`
+clean, `blood lint` 130 (baseline, 0 new), **758 workspace tests pass offline** (unchanged;
+the 5 new legs self-skip without `TEMPORAL_LIVE`), **live acceptance GREEN** against
+`temporal server start-dev` (h2c 127.0.0.1:7233, server 1.33.0).
+
+| leg | their oracle | status |
+|---|---|---|
+| `live: child workflow — a parent starts a child, the child completes, the parent resolves` | `integ_tests/workflow_tests/child_workflows.rs` + `core_tests/child_workflows.rs` | matched |
+| `live: external signal to a child — the parent signals its child, the child's history shows it` | `integ_tests/workflow_tests/signals.rs::sends_signal_to_other_wf` + `core_tests/child_workflows.rs` | matched |
+| `live: external cancel of a child — the parent cancels its child, the child's history shows the cancellation` | `integ_tests/workflow_tests/cancel_external.rs::sends_cancel_to_other_wf` + `core_tests/cancel_external.rs` | matched |
+| `live: timer chain — two timers across three workflow tasks, each fire advancing the history` | `integ_tests/workflow_tests/timers.rs` + `core_tests/workflow_tasks.rs` | matched |
+| `live: upsert-search-attributes — the patch machinery's upsert lands in the history as an event` | `integ_tests/workflow_tests/upsert_search_attrs.rs` + `integ_tests/workflow_tests/patches.rs::writes_change_markers` | matched (with the finding below) |
+
+What each leg proves, live:
+
+1. **Child workflows** — the M5b-1 child machine (52 offline rows) had NEVER run against a
+   server. The parent's WFT #1 issues `StartChildWorkflowExecution`; the child's own WFT
+   completes it; the parent's machine resolves lang with `ResolveChildWorkflowExecutionStart`
+   (the child's run id) and then `ResolveChildWorkflowExecution` (the child's result). The
+   parent's history carries `StartChildWorkflowExecutionInitiated` +
+   `ChildWorkflowExecutionStarted` + `ChildWorkflowExecutionCompleted`; the child's own history
+   (fetched by the raw RPC — the parent's handle carries the PARENT's workflow id) carries
+   `WorkflowExecutionStarted` + `WorkflowExecutionCompleted`.
+2. **The external signal against a CHILD** — the M5b-1 leg proved
+   `SignalExternalWorkflowExecution` between two INDEPENDENT workflows; this leg proves it
+   against the child the parent itself started. The child's history carries
+   `WorkflowExecutionSignaled`.
+3. **The external cancel against a CHILD** — the same shape with
+   `RequestCancelExternalWorkflowExecution`; the child's history carries
+   `WorkflowExecutionCancelRequested`.
+4. **A timer CHAIN** — the M5b-1 leg proved ONE timer; this leg proves two timers across three
+   workflow tasks. The chain is what makes the history GROW between the workflow tasks (the
+   incremental history application the run-cache / sticky path depends on): each activation's
+   `history_length` is asserted strictly larger than the previous one's (3 → 8 → 13 measured
+   live).
+5. **The upsert-search-attributes shape** — the patch machinery's synthesized upsert lands as an
+   `UpsertWorkflowSearchAttributes` event (the M5b-2a-2 patch leg did not assert it).
+
+### FINDING 1 — the server's `UnhandledCommand` rejection is FATAL here, while sdk-rust evicts the run
+
+**Gap (numbered):** `Worker.complete_workflow_activation` treats the server's
+`InvalidArgument` + `"UnhandledCommand"` rejection as a fatal `CompleteWfError.MalformedWorkflowCompletion`.
+sdk-rust does NOT: `crates/sdk-core/src/worker/workflow/mod.rs::handle_wft_reporting_errs` (line
+~860) matches `tonic::Code::InvalidArgument if err.message() == "UnhandledCommand"` and
+**evicts the run** (`EvictionReason::UnhandledCommand`) with the comment "Silence unhandled
+command errors since the lang SDK cannot do anything about them besides poll again, which it
+will do anyway." The `NotFound` case is handled the same way (`EvictionReason::TaskNotFound`).
+The port's `packages/core/workflows.blood` (the `sent is .Err(e)` arm of `wf_activation_completed`)
+fails hard on ANY rejection, so a server-side `UnhandledCommand` — which the server treats as a
+ROUTINE, RETRYABLE outcome ("New Events … arrived while the Workflow Task was running, and the
+Workflow tried to close without handling them … The Temporal Service fails the Workflow Task
+and schedules a new one") — kills the run instead of evicting it and polling again.
+
+**Status: different-with-finding.** The port is not WRONG (the server's retry keeps the run
+correct), but a production worker must survive it: the upstream oracle's own comment says the
+SDK "cannot do anything about them besides poll again". Fixing this means porting
+`handle_wft_reporting_errs`'s three-arm match (UnhandledCommand / NotFound / fatal) and the
+matching eviction reasons — a follow-up, not this lane.
+
+**How the live legs work around it.** The `UnhandledCommand` rejection is REAL and reachable: the
+server refuses a `CompleteWorkflowExecution` when the workflow still has a running child and the
+child's completion added an event to the parent's history that the parent's workflow task has
+not seen (temporalio/temporal's engineer: "Completing the child workflow will add an event to
+the parent workflow history, the server will reject closing the parent while there are buffered
+events"). The live legs therefore make the parent AWAIT the child's result — the parent's
+closing workflow task is scheduled only after the child's terminal event is in the parent's
+history — which is also the natural lang shape.
+
+### FINDING 2 — a lang-issued `UpsertWorkflowSearchAttributes` cannot be proven live on a stock dev server
+
+**Gap (numbered, faithful to sdk-rust):** the standalone upsert-search-attributes machine's
+command is rejected by the server in both shapes a stock dev server allows:
+
+* a CUSTOM key → `"BadSearchAttributes: Namespace default has no mapping defined for search
+  attribute …"` — the registration needs the cluster's operator service, which this port does
+  NOT implement (all 15 `OperatorService` RPCs are missing, pinned by
+  `client_rpc_surface_tests.blood::verify_all_operator_service_methods_implemented`);
+* `TemporalChangeVersion` → the machine's `warn!` path (their `upsert_search_attrs`: a direct
+  version upsert "is not permitted and has no effect") creates the command with an EMPTY
+  `indexed_fields` map → `"BadSearchAttributes: IndexedFields is not set on
+  UpsertWorkflowSearchAttributesCommand"`. sdk-rust sends the SAME empty map (their
+  `create_new(Default::default())` wraps it in `Some`), so the port is faithful — the upstream
+  oracle avoids the case by upserting custom attributes on a provisioned cluster.
+
+The patch machinery's OWN upsert carries a real `TemporalChangeVersion` value, so it IS
+accepted — that is the shape leg 5 proves.
+
+### The three dev-server orderings the legs pin down
+
+Each is a REAL server behavior, not a port artifact; the legs encode them so they are
+deterministic (each leg was run 5+ times live):
+
+1. **A new workflow task is scheduled for the target when an external signal / cancellation
+   lands**, and a completion for the target's still-pending workflow task is then stale
+   (`"Workflow task not found"`). The target's first workflow task must therefore be COMPLETED
+   before the parent issues the external command — the legs complete the target's first task
+   first, and the parent's command rides a LATER parent workflow task (one the test triggers
+   with a client signal).
+2. **The parent's next workflow task can be scheduled by the CHILD's completion** instead of by
+   the parent's own — and then its history lacks the external command's events, so the command
+   is re-sent (the signal-external and cancel-external machines are never final, so
+   `get_commands` keeps them — sdk-rust behaves the same). The legs send a SECOND client signal
+   to the parent AFTER the first command's completion RPC returned (so the server has persisted
+   the command's events) — the parent's next workflow task then carries them and the command is
+   POPPED, not re-sent.
+3. **The parent cannot close while the child is running** (finding 1 above) — the parent's
+   closing workflow task is the one scheduled after the child's terminal event.
+
+### Divergences
+
+- 2027-01-01 — **The live legs use CLIENT signals to drive the parent's later workflow tasks.**
+  The mini runner plays lang and the test drives the parent with `WorkflowHandle.signal` (the
+  Phase-1 client) instead of relying on the server's natural event ordering. The reason is the
+  three orderings above: a client signal's RPC returns only after the server persisted the
+  preceding workflow task's completion, which is the ordering guarantee the legs need. Their
+  live tests carry no such constraint (the Rust worker drives from separate tasks).
+- 2027-01-01 — **The child's history is fetched by the raw `GetWorkflowExecutionHistory` RPC**,
+  not by `WorkflowHandle.fetch_history_for_run` — the parent's handle carries the PARENT's
+  workflow id, so the handle-level fetch would look up the wrong run.
