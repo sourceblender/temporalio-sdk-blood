@@ -364,6 +364,277 @@ test "ux_update_activation_has_update_id" {
     }
 }
 
+/// Drain the script's completions into the mock's outstanding map — the mock's own `sync`, but
+/// against a script the test owns (the holder's script is the one the caller answers).
+fn ux_sync(
+    state: std.sync.Shared<std.sync.Mutex<MockPollState>>,
+    script: std.sync.Shared<std.sync.Mutex<temporalio.client.Script>>,
+) -> () {
+    let requests = std.sync.Shared.with_mutex(script, { s => { temporalio.client.Script.requests(s) } })
+    let _ = std.sync.Shared.with_mutex(state, { mut st => {
+        MockPollState.apply_requests(mut st, move requests)
+    } })
+}
+
+/// A scripted `RespondWorkflowTaskCompleted` whose second reply carries
+/// `reset_history_event_id` (their `completion_mock_fn`'s `r.reset_history_event_id = 3`).
+fn ux_reset_script(move reset_to: i64) -> std.sync.Shared<std.sync.Mutex<temporalio.client.Script>> {
+    let plain = temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedResponse.encode(
+        temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedResponse {},
+    )
+    let reset = temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedResponse.encode(
+        temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedResponse {
+            reset_history_event_id: reset_to,
+        },
+    )
+    std.sync.Shared.new_mutex(
+        temporalio.client.Script.empty()
+            .with("RespondWorkflowTaskCompleted", [.Reply { proto: plain }, .Reply { proto: reset }]),
+    )
+}
+
+/// The history the update-only gate needs: WES + a full task + a scheduled/started task, so the
+/// second task is live and carries only the update validator.
+fn ux_update_only_history() -> TestHistoryBuilder {
+    let t = TestHistoryBuilder {}
+    let _ = TestHistoryBuilder.add_by_type(mut t, .WorkflowExecutionStarted)
+    TestHistoryBuilder.add_full_wf_task(mut t)
+    TestHistoryBuilder.add_workflow_task_scheduled_and_started(mut t)
+    t
+}
+
+/// The mock holder for the update-only gate: the init task, then the live update-only task.
+fn ux_update_only_holder() -> MocksHolder needs { std.sys.Random } {
+    let t = ux_update_only_history()
+    let first = hist_to_poll_resp(t, "fakeid", .ToTaskNum { n: 1u64 }).resp
+    let second = hist_to_poll_resp(t, "fakeid", .ToTaskNum { n: 2u64 }).resp
+    let _ = ux_add_update_request(mut second, "upd-1", 4i64)
+    build_fake_worker("fakeid", t, [.Raw { resp: first }, .Raw { resp: second }])
+}
+
+/// Their `update_only_task` gate (their `workflow_machines.rs:721-731`): an update-only
+/// activation — one whose queued jobs are ALL update validations — may only ACCEPT or REJECT
+/// the update. Anything else is a nondeterminism. An accept clears the gate; a rejection keeps
+/// the task discardable.
+priv fn ux_update_only_task_case(holder: MocksHolder, accept: bool) -> ()
+    needs { temporalio.core.Workflows }
+    fails { temporalio.core.PollError, temporalio.core.CompleteWfError } {
+    // The init activation.
+    let act1 = Worker.poll_workflow_activation(holder.worker)?
+    assert act1.jobs.len() == 1u64
+    if act1.jobs[0].variant is .Some(.InitializeWorkflow(_)) { () } else { assert false }
+    Worker.complete_workflow_activation(holder.worker, ux_completion_with(act1.run_id.clone(), []))?
+    MocksHolder.sync(holder)
+
+    // The second activation is update-only: its only job is the update validator.
+    let act2 = Worker.poll_workflow_activation(holder.worker)?
+    assert act2.jobs.len() == 1u64
+    if act2.jobs[0].variant is .Some(.DoUpdate(du)) {
+        assert du.id == "upd-1"
+        assert du.run_validator
+    } else {
+        assert false
+    }
+    assert !act2.is_replaying
+    if accept {
+        // An accept is allowed on an update-only task.
+        Worker.complete_workflow_activation(
+            holder.worker,
+            ux_completion_with(
+                act2.run_id.clone(),
+                [ux_update_response_cmd("upd-1", .Accepted(google.protobuf.Empty {}))],
+            ),
+        )?
+        MocksHolder.sync(holder)
+        // Two completions: the init task's and the update-only task's (the accept).
+        let completions = std.sync.Shared.with_mutex(holder.script, { s => {
+            temporalio.client.Script.calls(s, "RespondWorkflowTaskCompleted")
+        } })
+        assert completions == 2u64
+        // The accept shipped the acceptance message and its `ProtocolMessage` command.
+        let req = ux_wft_request(holder.script, 1u64)
+        let types = ux_command_types(req)
+        assert types.len() == 1u64
+        assert types[0] is .ProtocolMessage
+        let messages = ux_completion_messages(req)
+        assert messages.len() == 1u64
+        assert messages[0].id == "update-upd-1/accept"
+    } else {
+        // Anything but an accept / reject is a nondeterminism: the task fails.
+        Worker.complete_workflow_activation(
+            holder.worker,
+            ux_completion_with(
+                act2.run_id.clone(),
+                [coresdk.workflow_commands.WorkflowCommand {
+                    variant: .Some(.StartTimer(coresdk.workflow_commands.StartTimer {
+                        seq: 1u32,
+                        start_to_fire_timeout: .Some(google.protobuf.Duration { seconds: 1, nanos: 0 }),
+                    })),
+                    event_group_markers: [],
+                }],
+            ),
+        )?
+        MocksHolder.sync(holder)
+        // The task failed with the nondeterminism cause.
+        let fails = std.sync.Shared.with_mutex(holder.poll, { st => { st.fails.clone() } })
+        assert fails.len() == 1u64
+        assert fails[0].cause is .NonDeterministicError
+        // No completion was reported for the failed task — only the init task's.
+        let completions = std.sync.Shared.with_mutex(holder.script, { s => {
+            temporalio.client.Script.calls(s, "RespondWorkflowTaskCompleted")
+        } })
+        assert completions == 1u64
+    }
+}
+
+test "ux_update_only_task_accepts" {
+    // Their `update_only_task` gate — the accepting leg.
+    provide { std.tasks.PoolTasks, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let holder = ux_update_only_holder()
+        defer MocksHolder.release(move holder)
+        provide {
+            Shutdown.Source(new_shutdown_state(), new_shutdown_wake()),
+            SlotDealer.Fixed(holder.counters.share()),
+            PollerCountObserver.None,
+            WorkflowTaskPollSource.MockPoll(holder.poll.share()),
+            WorkflowTaskPollBuffer.Permitted,
+            Workflows.Stub(holder.workflows.share(), WorkerClient.duplicate(holder.client), NamespaceCapabilities {}),
+            ActivityTaskPollSource.Manual(std.sync.Shared.new_mutex(ManualPoller { steps: [.Dead {}] })),
+            ActivityTaskPollBuffer.Permitted,
+            ActivityTaskManager.Live(new_activity_task_manager_state(), new_activity_task_poller(), WorkerClient.duplicate(holder.client)),
+            temporalio.client.GrpcCaller.Scripted(holder.script.share()),
+        } {
+            ux_update_only_task_case(holder, true)?
+        }
+    }
+}
+
+test "ux_update_only_task_rejects_a_non_update_command" {
+    // Their `update_only_task` gate — the leg that produces a nondeterminism.
+    provide { std.tasks.PoolTasks, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let holder = ux_update_only_holder()
+        defer MocksHolder.release(move holder)
+        provide {
+            Shutdown.Source(new_shutdown_state(), new_shutdown_wake()),
+            SlotDealer.Fixed(holder.counters.share()),
+            PollerCountObserver.None,
+            WorkflowTaskPollSource.MockPoll(holder.poll.share()),
+            WorkflowTaskPollBuffer.Permitted,
+            Workflows.Stub(holder.workflows.share(), WorkerClient.duplicate(holder.client), NamespaceCapabilities {}),
+            ActivityTaskPollSource.Manual(std.sync.Shared.new_mutex(ManualPoller { steps: [.Dead {}] })),
+            ActivityTaskPollBuffer.Permitted,
+            ActivityTaskManager.Live(new_activity_task_manager_state(), new_activity_task_poller(), WorkerClient.duplicate(holder.client)),
+            temporalio.client.GrpcCaller.Scripted(holder.script.share()),
+        } {
+            ux_update_only_task_case(holder, false)?
+        }
+    }
+}
+
+test "ux_speculative_wft_with_command_event" {
+    // Their `speculative_wft_with_command_event`: a speculative workflow task (the
+    // schedule-to-start timeout replacement) carries an update the worker rejects; the server drops
+    // that completion and reports `reset_history_event_id`, and the next task carries the real
+    // history (a signal).
+    //
+    // The worker-level complement of the M5b-2b orchestrator-level port: the reset rides the
+    // completion's response, exactly as their completion mock does.
+    provide { std.tasks.PoolTasks, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        // The base: WES + a full task + an activity scheduled.
+        let base = TestHistoryBuilder {}
+        let _ = TestHistoryBuilder.add_by_type(mut base, .WorkflowExecutionStarted)
+        TestHistoryBuilder.add_full_wf_task(mut base)
+        let _ = TestHistoryBuilder.add_activity_task_scheduled(mut base, "act1")
+        // The speculative task: the base + a scheduled/started task + the update message.
+        let spec = base.clone()
+        TestHistoryBuilder.add_workflow_task_scheduled_and_started(mut spec)
+        // The real history: the base + a signal + a scheduled/started task.
+        let real = base.clone()
+        let _ = TestHistoryBuilder.add_we_signaled(mut real, "hi", [])
+        TestHistoryBuilder.add_workflow_task_scheduled_and_started(mut real)
+
+        let b1 = hist_to_poll_resp(base, "fakeid", .ToTaskNum { n: 1u64 }).resp
+        let b2 = hist_to_poll_resp(spec, "fakeid", .AllHistory).resp
+        let _ = ux_add_update_request(mut b2, "upd-1", 1i64)
+        let b3 = hist_to_poll_resp(real, "fakeid", .AllHistory).resp
+
+        let holder = build_fake_worker(
+            "fakeid",
+            base,
+            [.Raw { resp: b1 }, .Raw { resp: b2 }, .Raw { resp: b3 }],
+        )
+        defer MocksHolder.release(move holder)
+        // Their completion mock: the second response (the update rejection) needs to indicate that
+        // the last started wft ID should be reset.
+        let script = ux_reset_script(3i64)
+        defer std.sync.Shared.release_mutex(move script)
+        provide {
+            Shutdown.Source(new_shutdown_state(), new_shutdown_wake()),
+            SlotDealer.Fixed(holder.counters.share()),
+            PollerCountObserver.None,
+            WorkflowTaskPollSource.MockPoll(holder.poll.share()),
+            WorkflowTaskPollBuffer.Permitted,
+            Workflows.Stub(holder.workflows.share(), WorkerClient.duplicate(holder.client), NamespaceCapabilities {}),
+            ActivityTaskPollSource.Manual(std.sync.Shared.new_mutex(ManualPoller { steps: [.Dead {}] })),
+            ActivityTaskPollBuffer.Permitted,
+            ActivityTaskManager.Live(new_activity_task_manager_state(), new_activity_task_poller(), WorkerClient.duplicate(holder.client)),
+            temporalio.client.GrpcCaller.Scripted(script.share()),
+        } {
+            // The first activation initializes; lang schedules the activity the speculative
+            // history records.
+            let act1 = Worker.poll_workflow_activation(holder.worker)?
+            assert act1.jobs.len() == 1u64
+            if act1.jobs[0].variant is .Some(.InitializeWorkflow(_)) { () } else { assert false }
+            Worker.complete_workflow_activation(
+                holder.worker,
+                ux_completion_with(
+                    act1.run_id.clone(),
+                    [coresdk.workflow_commands.WorkflowCommand {
+                        variant: .Some(.ScheduleActivity(coresdk.workflow_commands.ScheduleActivity {
+                            seq: 1u32,
+                            activity_id: "act1",
+                            activity_type: DEFAULT_ACTIVITY_TYPE,
+                            start_to_close_timeout: .Some(google.protobuf.Duration { seconds: 10, nanos: 0 }),
+                        })),
+                        event_group_markers: [],
+                    }],
+                ),
+            )?
+            ux_sync(holder.poll, script)
+
+            // The speculative task: the update's `DoUpdate` job; lang rejects it.
+            let act2 = Worker.poll_workflow_activation(holder.worker)?
+            assert act2.jobs.len() == 1u64
+            if act2.jobs[0].variant is .Some(.DoUpdate(du)) {
+                assert du.id == "upd-1"
+            } else {
+                assert false
+            }
+            Worker.complete_workflow_activation(
+                holder.worker,
+                ux_completion_with(
+                    act2.run_id.clone(),
+                    [ux_update_response_cmd("upd-1", .Rejected(temporal.api.failure.v1.Failure {}))],
+                ),
+            )?
+            ux_sync(holder.poll, script)
+
+            // The rejection's completion carries the reset (their `reset_history_event_id = 3`).
+            let req = ux_wft_request(script, 1u64)
+            assert req.commands.len() == 0u64
+
+            // The next task carries the "real" history — the signal.
+            let act3 = Worker.poll_workflow_activation(holder.worker)?
+            assert act3.jobs.len() == 1u64
+            if act3.jobs[0].variant is .Some(.SignalWorkflow(sw)) {
+                assert sw.signal_name == "hi"
+            } else {
+                assert false
+            }
+        }
+    }
+}
+
 test "ux_update_and_signal_in_one_activation" {
     // Their `replay_with_signal_and_update_same_task`'s live sibling: a signal and an update
     // request that arrive in the SAME workflow task. The activation carries both jobs — the
