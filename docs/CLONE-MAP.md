@@ -4118,12 +4118,48 @@ of this entry (the gatekeeper fans it out; this lane is stage 1 only).
 | --- | --- | --- | --- | --- |
 | 1 | `workflow_tests/replay.rs::replay_using_wf_function` | same name | matched shape: the replayer × `TimersWf` × `canned_long_sequential_timers(10)` — ten sequential timers, each firing in its own workflow task, replayed through the REAL user fn. Their leg runs a full SDK worker over the core replay worker; ours the lang `WorkflowReplayer` (the same drive loop) | matched |
 | 2 | `core_tests/workflow_tasks.rs::single_timer` (the `wt_single_timer` shape) | `timers_wf schedules a timer, FireTimer unblocks it, the loop schedules the next` | their core leg HAND-PLAYS the commands; ours drives the real fn through `drive_activation_for` (init → `StartTimer(seq=1)` → `FireTimer(1)` → `StartTimer(seq=2)` → `FireTimer(2)` → complete with `"2 timers fired"`) | different |
-| 3 | `workflow_context.rs`'s `workflow_time()` API (no dedicated test) | `workflow_time is the activation's workflow-time clock` | the clock is the activation timestamp (proto round-trip asserted: `1767225600`), `.None` before the first WFT start | matched |
+| 3 | `workflow_context.rs`'s `workflow_time()` API — **CORRECTED 2027-01-03: the "(no dedicated test)" annotation was a FALSE absence** (see the dated note below) | `workflow_time is the activation's workflow-time clock` | the clock is the activation timestamp (proto round-trip asserted: `1767225600`), `.None` before the first WFT start | matched |
 | 4 | `workflow_context.rs`'s `random()` / `WorkflowRandomState` | `the random stream is deterministic from the randomness seed` | same seed → same draws; a different seed → different draws; `UpdateRandomSeed` overrides the init seed | different |
 | 5 | the live oracle (their `timer_workflow_history.bin`'s source workflow) | `live: a timer workflow runs end-to-end and the result proves the timers fired` | 2 sequential timers on the dev server (3 WFTs, `NewWFT` ×3 in the transcript); `get_result` = `"2 timers fired"` — the workflow completes only after BOTH `FireTimer` jobs | matched |
 | 6 | `workflow_replayer_tests.rs::workflow_replayer_reports_nondeterminism` (UPGRADED) | same name (`replay_tests.blood`) | the nondeterminism branch now calls the real `timer()` API instead of pushing `StartTimer` by hand — the NDE still lands (the recorded history has no timer), and the timer seq is now their timer counter's 1, not the activity counter's 2 | matched |
 
 ### Divergences
+
+- 2027-01-03 (the counterpart-harvest lane) — **row 3's "(no dedicated test)" was a FALSE absence.**
+  The row claimed no upstream leg exercises `workflow_time()`. Searching upstream for the
+  **scenario** (the *observable* — "the activation's timestamp IS the workflow clock") rather than
+  for the *API name* finds **three** upstream legs that assert exactly that observable, and the
+  port already has the strongest of them:
+
+  | upstream leg (cited) | what it asserts about the activation's timestamp | the port's counterpart |
+  |---|---|---|
+  | `crates/sdk-core/src/core_tests/workers.rs::unchunked_history_skips_jobless_tasks` @74 (the assert @117-123) | `activation.timestamp == Some(Timestamp { seconds: 100 + final_started_id, nanos: 0 })` — the activation's timestamp IS the WFT-started event's time | `packages/core/core_tests_workers.blood:954` `test "unchunked_history_skips_jobless_tasks"` — asserts the same (the port's timestamp base is `1_700_000_000 + event_id`); **this is the CLONE-MAP's row 13 of the 16-leg worker-lifecycle table (`matched`)** |
+  | `crates/sdk-core/src/core_tests/workers.rs::signals_in_separate_heartbeat_tasks_preserve_live_clocks` @139 (the observed tuple @188-192) | each activation's `timestamp` is the WFT-started event's time | `packages/core/core_tests_workers.blood` (the same file; the leg is `matched` as row 14) |
+  | `crates/sdk-core/tests/integ_tests/workflow_tests/local_activities.rs::legacy_query_must_not_execute_local_activity` @3026 (the asserts @3106, @3132, @3160) | `activation.timestamp == history.last_event().event_time` — the clock is the **history's** time, not the wall clock — and it **persists unchanged** across the query activation | **NOT PORTED — named as a follow-up below** |
+
+  The searches that produced the null (and the ones that did not) are recorded in
+  [docs/LEDGER-AUDIT.md](LEDGER-AUDIT.md) §"Absence claims must be searched by scenario, not by
+  our strings" (2027-01-03). **The verdict does not move** — the row was already `matched`, and the
+  port's test asserts the *source* of the clock, which is a **stronger** claim than upstream's
+  (upstream's legs assert the clock's *value*; only the `workers.rs` pair asserts its *source*).
+  What moves is the **annotation**: the row is no longer "no dedicated test", it names the three
+  upstream legs it is matched against.
+
+  **The two `workflow_time()`-CALLER legs** (already in [docs/COUNTS.md](COUNTS.md)'s table of
+  live integ legs — `local_activities.rs:101,108` (`OneLocalActivityWf::run`), `chunking.rs:72,75`,
+  `rejected_update_persistence.rs:57,61,70`, `sdk/src/workflow_future.rs:775`) assert the clock
+  **advances** and **gates a wait**. The port's leg asserts the clock's **source**. Both are the
+  same API; the port's leg is the one that pins the semantics upstream's `workflow_context.rs:551-558`
+  actually implements.
+
+  **Follow-up (named, not hidden):** upstream's
+  `local_activities.rs::legacy_query_must_not_execute_local_activity` (4 rstest cases:
+  `task_started` × `cached` × `unchunked`) is **not ported and appears in no deferred list** — a
+  fresh gap this lane found. It asserts the activation's timestamp equals the history's last event
+  time and that it survives a legacy-query activation. The port's `wm_set_current_time`
+  (`packages/core/workflow_machines.blood:367-374`) is a faithful port of their `set_current_time`
+  (`workflow_machines.rs:1291-1294`), and the clock's *value* is already asserted by the two
+  `workers.rs` legs, so the leg is **small** — but it is a leg, and it is not written.
 
 - 2027-01-01 — **`TimerResult.Cancelled` is unreachable in this slice.** Their timer future resolves
   `Fired` or `Cancelled`; cancellation (`TimerOptions.cancellation_token`, the `CancelTimer`
