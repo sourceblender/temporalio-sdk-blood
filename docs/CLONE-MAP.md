@@ -816,3 +816,49 @@ findings — 129 total — **263 workspace tests pass**, up from 254 — with 10
   the EFBIG window (CLONE-MAP §step-4 note) argues for keeping each leg compact; both legs feed
   the same `observed` vec, and the test asserts the table ⇄ observed bijection exactly as the
   activity machine's driver does.
+
+## Phase-2 step 5, M5b-1 — LIVE acceptance: the EXTERNAL-RESOLVE machines on the dev server
+   (2026-12-31, `packages/core/hello_world_live_tests.blood`)
+
+The slice's live acceptance extends the hello-world mini-runner with two more tests, each driving
+TWO runs on one task queue (the test plays lang for both — their `CoreWfStarter`'s single worker).
+Both pass against `temporal server start-dev` (127.0.0.1:7233) with `TEMPORAL_LIVE=1`;
+`blood check` clean, `blood lint` 129 (baseline, 0 new), **263 workspace tests pass** offline with
+the 11 live tests gated (12 skips incl. the envelope blocker). The signal-external test replaces
+the slice's first draft (a self-signal — see below).
+
+| test | their oracle | shape |
+|---|---|---|
+| `live: signal-external — a workflow signals a second workflow that waits for it, both complete` | `integ_tests/workflow_tests/signals.rs::sends_signal_to_other_wf` | a RECEIVER (`SignalReceiverLive`) whose WFT #1 completes with ZERO commands (its `run` blocks on `wait_condition`); a SENDER (`SignalSenderLive`) whose WFT #1 issues `SignalExternalWorkflowExecution` at the receiver; the receiver's WFT #2 carries `SignalWorkflow("signame", "hi!")`, the sender's WFT #2 the signal machine's `ResolveSignalExternalWorkflow` (no failure); both complete |
+| `live: timer-driven cancel — a workflow's timer fires, cancels a second workflow, both resolve` | `integ_tests/workflow_tests/cancel_external.rs::sends_cancel_to_other_wf` | a cancel RECEIVER (`CancelReceiverLive`) waits (zero-command WFT #1); a SENDER (`CancelTimerSenderLive`) starts a 1s timer (the timer machine's live leg, M4b), and on `FireTimer` its lang issues `RequestCancelExternalWorkflowExecution` (the cancel-external machine's live leg); the receiver's WFT #2 carries `CancelWorkflow`, the sender's WFT #3 the machine's `ResolveRequestCancelExternalWorkflow` (no failure) |
+
+- 2026-12-31 — **A self-signal is refused by the server, so the happy leg needs two workflows.**
+  The first draft of the signal test had the workflow signal *itself*; the dev server answered
+  `SignalExternalWorkflowExecutionFailed(ExternalWorkflowExecutionNotFound)`. The cause is the
+  server's `local_check` in `transfer_queue_active_task_executor.go` — `task.WorkflowID ==
+  target.WorkflowID` fails the signal regardless of run id ("it does not matter if the run ID is a
+  mismatch"); a self-signal deadlocks the transfer processor, so the server refuses it
+  (temporalio/temporal issue #682, open since 2020; still unfixed at server 1.33). The `Signaled`
+  (success) leg therefore targets a genuinely external run — their `sends_signal_to_other_wf`
+  shape. (The draft's NOT_FOUND answer had already proved the machine's `Failed(cause)` leg live.)
+- 2026-12-31 — **The multiplexed drain.** Both tests run two runs on one task queue, so each drains
+  activations in a `while !(receiver_done && sender_done)` loop, dispatching on `activation.run_id`
+  + the job shape (the receiver's and sender's second WFTs land in either order — the live
+  transcript shows the receiver's landing first). The receiver's WFT #1 is handled BEFORE the
+  sender starts, so its history snapshot predates the signal (the `SignalWorkflow` /
+  `CancelWorkflow` job rides WFT #2, not WFT #1) and the per-run WFT counts in the history
+  assertions stay deterministic.
+- 2026-12-31 — **Zero-command completions.** A waiting run's WFT completes with `commands: []`
+  (`wm_get_commands` over an empty `wfm.commands`); the run stays open and its machines are
+  retained (`WorkflowsState.retained`) until the signal / cancel arrives.
+- 2026-12-31 — **The composed cancel reason reaches the receiver.** The sender's lang reason
+  (`"cancel-reason"`) is composed by the orchestrator into
+  `"Cancel requested by workflow with run id ${sender_run_id} with reason: cancel-reason"`; the
+  server copies it into the receiver's `WorkflowExecutionCancelRequested.cause`, which becomes the
+  `CancelWorkflow` job's `reason`. The receiver completes with it as its result and the test
+  asserts the exact string — their `sends_cancel_to_other_wf` asserts the receiver's result
+  contains `"Cancel requested by workflow"` + `"cancel-reason"`.
+- 2026-12-31 — **Mini-runner lang helpers.** `live_wf_completion(run_id, commands)` (a successful
+  `WorkflowActivationCompletion`) + `live_complete_cmd(result)` (a `CompleteWorkflowExecution`
+  command) are factored out of the two multiplexed loops — the file's first module-level helpers
+  (`priv`, same module as the tests).
