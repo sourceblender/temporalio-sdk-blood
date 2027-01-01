@@ -826,3 +826,39 @@ test "activity_rpcs_carry_resource_id" {
         arm += 1
     }
 }
+
+test "activity_not_found_returns_ok" {
+    // Their `activity_not_found_returns_ok`: completing a token this worker never polled returns
+    // Ok and does not call the server. The mock expects `complete_activity_task` zero times.
+    provide { std.tasks.PoolTasks, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let counters = std.sync.Shared.new_mutex(dealer_counters(2u64, 2u64))
+        defer std.sync.Shared.release_mutex(move counters)
+        let manual = std.sync.Shared.new_mutex(ManualPoller { steps: [.Dead {}] })
+        defer std.sync.Shared.release_mutex(move manual)
+        let activities = new_activity_task_manager_state()
+        defer std.sync.Shared.release_mutex(move activities)
+        let stream = new_activity_task_poller()
+        let client = hb_client()
+        let script = std.sync.Shared.new_mutex(temporalio.client.Script.empty())
+        defer std.sync.Shared.release_mutex(move script)
+        provide {
+            Shutdown.Source(new_shutdown_state(), new_shutdown_wake()),
+            SlotDealer.Fixed(counters.share()),
+            PollerCountObserver.None,
+            ActivityTaskPollSource.Manual(manual.share()),
+            ActivityTaskPollBuffer.Permitted,
+            ActivityTaskManager.Live(activities.share(), stream, client),
+            temporalio.client.GrpcCaller.Scripted(script.share()),
+        } {
+            ActivityTaskManager.complete(
+                temporalio.common.TaskToken.new([1u8]),
+                .Completed(coresdk.activity_result.Success {
+                    result: .Some(temporal.api.common.v1.Payload { data: [1u8] }),
+                }),
+            )?
+            assert ActivityTaskManager.tasks_completed() == 0u64
+        }
+        assert std.sync.Shared.with_mutex(script, { s => { temporalio.client.Script.requests(s).len() } }) == 0u64
+        assert std.sync.Shared.with_mutex(activities, { s => { s.unknown_completions } }) == 1u64
+    }
+}

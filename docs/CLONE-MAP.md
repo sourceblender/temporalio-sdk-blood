@@ -2560,3 +2560,12 @@ file touched — the lane adds test files only.
   the retry. The release is now explicit on that arm (the shutdown arm already released).
   `activity_poll_timeout_retries` runs at a cap of 1 and is **matched** — the four-slot workaround
   is gone.
+
+## Gap fixes — untracked activity complete returns Ok (2027-01-01, `feat/gap-fixes`)
+
+- 2027-01-01 — **Completing an untracked activity returns `Ok`.** Their `WorkerActivityTasks::complete`
+  warns and returns when the token is not in the outstanding map; the public
+  `complete_activity_task` then returns `Ok(())` and the mock expects zero completion RPCs. The
+  port failed `MalformedActivityCompletion`. It now increments `unknown_completions` and returns.
+  `activity_not_found_returns_ok` is **matched**. `activity_manager_ignores_a_completion_for_an_untracked_token`
+  asserted the old error; it now asserts `Ok` and the counter.
