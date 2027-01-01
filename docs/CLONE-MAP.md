@@ -4743,10 +4743,39 @@ memo + retry policy + search attributes inherit).
 
 ### Fake-sdk + live
 
-| # | their test | ours | notes |
-|---|---|---|---|
-| 25 | `child_workflows.rs::single_child_workflow` (the canned core leg) | `fake-sdk: a parent starts a child and gets its result` | the child lifecycle INLINE in the parent's history (their canned shape — including the preamble's second full task; without it both resolves bundle into one activation); the start command must carry the started event's wf id + type (the child machine's determinism check); the completion's RESULT payload is built inline (their `add_child_wf_completed` carries none). 3 activations, all replaying; the run finishing at (3) ends the drive |
-| 26 | the stage-3 live requirement | `live: a parent workflow starts a child and proves the chain` | `ParentWf` starts `ChildWf` + awaits the result; `run_until_completions(2)`; `get_result(parent)` == `"parent saw child says hi"` — the chain proven end-to-end on the dev server |
+| # | their test | ours | notes | status |
+|---|---|---|---|---|
+| 25 | `child_workflows.rs::single_child_workflow` (the canned core leg) | `fake-sdk: a parent starts a child and gets its result` | the child lifecycle INLINE in the parent's history (their canned shape — including the preamble's second full task; without it both resolves bundle into one activation); the start command must carry the started event's wf id + type (the child machine's determinism check); the completion's RESULT payload is built inline (their `add_child_wf_completed` carries none). 3 activations, all replaying; the run finishing at (3) ends the drive | different |
+| 26 | the stage-3 live requirement | `live: a parent workflow starts a child and proves the chain` | `ParentWf` starts `ChildWf` + awaits the result; `run_until_completions(2)`; `get_result(parent)` == `"parent saw child says hi"` — the chain proven end-to-end on the dev server | — |
+
+> **2027-01-02 (the M3 marking lane) — the status column, and why these verdicts.**
+> The 2 rows of this table were UNMARKED (the last cell was prose). One is marked; one is
+> deliberately left for the lane owner:
+>
+> - **row 25 `different`** — the tree declares the leg (`packages/sdk/command_surface_tests.blood:982`,
+>   `test "fake-sdk: a parent starts a child and gets its result"`), but the port is NARROWER
+>   than the upstream leg it ports, and the divergence is visible in the upstream source:
+>   upstream's `single_child_workflow_until_completion`
+>   (`crates/sdk-core/tests/integ_tests/workflow_tests/child_workflows.rs` @1125) is an
+>   `#[rstest]` with TWO cases — `case::success(child_workflow_happy_hist())` and
+>   `case::failure(child_workflow_fail_hist())` — and it asserts PER-WFT command counts
+>   (1 / 0 / 1 commands across the three WFTs). Ours drives ONE path (the success path; the
+>   tree has no `Expectation` branch — upstream's `ParentWf::run` branches on the expectation
+>   input, @1085) and asserts three replaying activations plus the decoded parent result. The
+>   row's own note records the second difference: "the completion's RESULT payload is built
+>   inline (their `add_child_wf_completed` carries none)". Same observable, different
+>   assertion strategy and a narrower case set — the call the M7 bookkeeping made for stage 1
+>   row 2 ("a different assertion strategy, the same observable" → `different`).
+> - **row 26 — LEFT UNMARKED on purpose.** There is NO upstream leg behind it: the row names
+>   "the stage-3 live requirement", and upstream's tree contains no
+>   `single_child_workflow` LIVE counterpart (`rg "parent saw child says hi"` over
+>   `~/Projects/sdk-rust` finds nothing). The tree does declare the leg
+>   (`command_surface_tests.blood:1063`, `test "live: a parent workflow starts a child and
+>   proves the chain"`, gated on `TEMPORAL_LIVE=1`), but a port-only live row has no upstream
+>   test to be matched TO, so any verdict for it would rest on INFERENCE. Per the M7
+>   bookkeeping's discipline (and API-AUDIT §7.6 item 3, which raises the same question for
+>   port-only surface rows), it is listed in the COUNTS.md appendix asking the lane owner to
+>   confirm — it is NOT counted here.
 
 ### Divergences
 
