@@ -486,3 +486,74 @@ test "wev_single_timer_sticky" {
         }
     }
 }
+
+// ---------------------------------------------------------------------------------------------
+// Leg 5: their `complete_with_task_not_found_during_shutdown` (workers.rs)
+// ---------------------------------------------------------------------------------------------
+
+test "wev_complete_with_task_not_found_during_shutdown" {
+    // Their `complete_with_task_not_found_during_shutdown`: lang completes an activation while
+    // the worker is shutting down, and the server answers "Workflow task not found." The
+    // completion must still succeed (their `handle_wft_reporting_errs` swallows the error and
+    // evicts the run), and the shutdown must finish *after* the completion.
+    //
+    // **DIFFERENT — the port reports the rejected completion to lang as an error.**
+    //
+    // Upstream's `handle_wft_reporting_errs` maps the server's answer to an eviction reason
+    // (`tonic::Code::NotFound` → `EvictionReason::TaskNotFound`) and evicts the run; the
+    // completion itself returns `Ok(())`. The port has no such mapping: the rejected completion
+    // fails with `CompleteWfError.MalformedWorkflowCompletion` and no eviction is requested.
+    //
+    // The same gap as the `lang_slower_than_wft_timeouts` leg — filed as one REPORT item.
+    //
+    // Adaptation: their `tokio::join!(shutdown_fut, poll_fut, complete_fut)` runs the three
+    // futures concurrently and asserts the completion landed before the shutdown finished
+    // (`complete_order == [1, 2]`). The harness is pull-driven, so the same order is produced
+    // sequentially: the shutdown is initiated first (their `shutdown_fut`), then the completion
+    // (their `complete_fut`, order 1), then the shutdown is joined (order 2).
+    provide { std.tasks.PoolTasks, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let holder = build_fake_worker("fakeid", canned_single_timer("1"), [.ToTaskNum { n: 1u64 }])
+        defer MocksHolder.release(move holder)
+        // Their mock: `complete_workflow_task` fails once with "Workflow task not found.".
+        let _ = std.sync.Shared.with_mutex(holder.script, { mut s => {
+            s = temporalio.client.Script.with(
+                move s,
+                "RespondWorkflowTaskCompleted",
+                [.Fail { status: grpc.Status.not_found("Workflow task not found."), kind: .Plain }],
+            )
+        } })
+        provide {
+            Shutdown.Source(new_shutdown_state(), new_shutdown_wake()),
+            SlotDealer.Fixed(holder.counters.share()),
+            PollerCountObserver.None,
+            WorkflowTaskPollSource.MockPoll(holder.poll.share()),
+            WorkflowTaskPollBuffer.Permitted,
+            Workflows.Stub(holder.workflows.share(), WorkerClient.duplicate(holder.client), NamespaceCapabilities {}),
+            ActivityTaskPollSource.Manual(std.sync.Shared.new_mutex(ManualPoller { steps: [.Dead {}] })),
+            ActivityTaskPollBuffer.Permitted,
+            ActivityTaskManager.Live(new_activity_task_manager_state(), new_activity_task_poller(), WorkerClient.duplicate(holder.client)),
+            temporalio.client.GrpcCaller.Scripted(holder.script.share()),
+        } {
+            let res = Worker.poll_workflow_activation(holder.worker)?
+            assert res.jobs.len() == 1u64
+            // The shutdown is initiated before the activation is completed.
+            Worker.initiate_shutdown(holder.worker)
+            // The completion lands first (their `complete_order` 1). Upstream: `Ok(())`.
+            // The port: the server's rejection is reported to lang as a malformed completion.
+            let completed: std.Result<(), CompleteWfError> = try {
+                Worker.complete_workflow_activation(
+                    holder.worker,
+                    wt_completion_with(res.run_id.clone(), wt_cmds_build([WtCmd.StartTimer { seq: 1u32 }])),
+                )?
+            }
+            assert completed is .Err(.MalformedWorkflowCompletion { .. })
+            MocksHolder.sync(holder)
+            // Upstream evicted the run here (`EvictionReason::TaskNotFound`); the port did not.
+            let evictions = std.sync.Shared.with_mutex(holder.workflows, { st => { st.evictions.len() } })
+            assert evictions == 0u64
+            // The shutdown still finishes (their `complete_order` 2).
+            Worker.shutdown(holder.worker)
+            Worker.finalize_shutdown(holder.worker)
+        }
+    }
+}
