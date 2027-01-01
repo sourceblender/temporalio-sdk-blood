@@ -1147,3 +1147,29 @@ lang, like all the existing live tests — and completions carry
   namespace `temporalio.core`) counts the markers of a given name in a fetched history; both legs'
   marker assertions (`core_patch` / `core_local_activity` == 1) ride it, next to the existing
   `live_count` / `live_has_event` / `live_event_summary` helpers.
+
+## Poll shutdown + client RPC widening (2027-01-01, Grok fix/poll-cancellation + M3 RPC lane)
+
+- 2027-01-01 — **Do not race a buffer `Channel.recv` against shutdown:** a losing recv fails
+  `ChannelClosed` even while the channel is open, and the next wait never sees the task
+  (measured: WFT #2 lost). `ActPollStream.next` checks shutdown first, then blocks until the
+  poller closes the sink. Their `select!` cancels a wait without consuming; Blood's race does
+  not.
+- 2027-01-01 — **`grpc.Channel.cancel` cannot abort a task long poll from another task** — the
+  call path holds a linear channel across `recv`. `Worker.run` observes stop via a WATCHER fork
+  calling `initiate_shutdown` (their `run_until` shutdown arm), not a raced poll; on `ShutDown`
+  the other task kind is polled once so no delivered task is dropped. Measured live: parked poll
+  returned in 405 ms, hello-world on the same queue still completed.
+- 2027-01-01 — **Concurrent lang loops impossible this release:** `fn` is neither `Shareable`
+  nor `Portable` in blood 0.0.28 (`fork`/`all` reject function pointers; `Shared<Mutex<...>>`
+  of registrations is not `Portable`). Polls stay sequential on the task owning registrations;
+  the file-level split for the future is recorded in `packages/sdk/worker.blood` docs.
+- 2027-01-01 — **`Client.list_workflow_executions` returns ONE page per call** (upstream: lazy
+  `ListWorkflowsStream`); callers loop on `next_page_token`. Chosen because the server caps page
+  size below namespace totals (measured: 374+ executions, 100/page) and eager-follow cost is
+  caller-dependent.
+- 2027-01-01 — **Dev-server list index is eventually consistent** — a just-started workflow can
+  miss a same-instant list query; live tests retry the page scan tightly (no sleeps — repo
+  convention, `sleep_in_test` lint). Cancel assertion goes through the
+  `WorkflowExecutionCancelRequested` HISTORY event: the proto status enum has no
+  `CancelRequested` (a cancel-requested run still reports `Running`).

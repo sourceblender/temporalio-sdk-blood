@@ -22,6 +22,12 @@ namespace temporalio.core
 // * **`tokio::select! { biased; … }` → `race`.** The shutdown arm is first, matching `biased`. A
 //   `std.sync.Channel`-backed `Shutdown` is used rather than `std.tasks.CancelToken` because
 //   `CancelToken.wait` is not interrupted when a sibling `race` arm wins.
+//   **2026-12-31 follow-up:** do not race a buffer `Channel.recv`. A losing recv fails
+//   `ChannelClosed` even when the channel is still open, and the queued task is gone on the next
+//   wait (measured, hello-world WFT #2). `ActPollStream.next` checks shutdown before the wait and
+//   otherwise blocks until the poller closes the sink. `grpc.Channel.cancel` exists
+//   (`RST_STREAM`) but the long poll holds a linear channel for the whole `recv`, so another task
+//   cannot abort it; `ShutdownWorker` remains the prompt unblock.
 // * **One poller loop per task kind.** Their buffer spawns up to `target` concurrent poll tasks and
 //   replenishes them; `std.tasks` fork callbacks take no captures, so a dynamic poller count cannot
 //   be forked. `PollerBehavior` and `PollScaler` are ported in full (including the autoscaling
@@ -1415,29 +1421,15 @@ fn ActPollStream.poll_once(s: ActPollStream) -> std.Option<std.Result<PermittedA
 /// The next item from the stream, or `.None` once it has terminated (their
 /// `TaskPollerStream::into_stream`'s `stream::unfold` step).
 pub fn ActPollStream.next(s: ActPollStream) -> std.Option<std.Result<PermittedAct, grpc.Status>>
-    needs { ActivityTaskPollBuffer, Shutdown, SlotDealer, std.tasks.Tasks } {
-    loop {
-        // Their `if state.poller_was_shutdown { return poll.await.map(|res| (res, state)) }`.
-        if ActPollStream.was_shutdown(s) {
-            return ActPollStream.poll_once(s)
-        }
-        // Their `select! { biased; _ = shutdown_token.cancelled() => { notify_shutdown; … } }`.
-        if Shutdown.is_triggered() {
-            ActivityTaskPollBuffer.notify_shutdown()
-            let _ = std.sync.Shared.with_mutex(s.was_shutdown, { mut v => { v = true } })
-            continue
-        }
-        let outcome: PollRace<std.Option<std.Result<PermittedAct, grpc.Status>>> = race {
-            { PollRace.Polled { result: ActPollStream.poll_once(s) } },
-            { Shutdown.wait(); PollRace.Shutdown },
-        }
-        match move outcome {
-            .Polled { result } => return result,
-            .Shutdown => {
-                ActivityTaskPollBuffer.notify_shutdown()
-                let _ = std.sync.Shared.with_mutex(s.was_shutdown, { mut v => { v = true } })
-                continue
-            },
-        }
+    needs { ActivityTaskPollBuffer, Shutdown, SlotDealer } {
+    // Their `select!` cancels the losing wait without consuming. blood's `race` cancels the
+    // loser's `Channel.recv`, which then fails `ChannelClosed` and drops the buffered task
+    // (measured 2026-12-31). Shutdown is therefore not raced against this recv. If it has already
+    // fired, record that so an empty response is the graceful-shutdown signal; otherwise block
+    // until the poller forwards a task or closes the sink.
+    if !ActPollStream.was_shutdown(s) && Shutdown.is_triggered() {
+        ActivityTaskPollBuffer.notify_shutdown()
+        let _ = std.sync.Shared.with_mutex(s.was_shutdown, { mut v => { v = true } })
     }
+    ActPollStream.poll_once(s)
 }

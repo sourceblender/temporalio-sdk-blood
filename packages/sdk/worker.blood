@@ -169,9 +169,10 @@ pub fn Worker.disable_environment_info(w: Worker) -> bool {
 ///
 /// The caller must already `provide` `GrpcCaller`, `Clock`, `Random` and `Tasks` — the same
 /// services a client call needs. `run` adds the core worker services and forks the pollers.
-/// Send any byte on the channel's sink to stop. A blocked task poll is not interrupted by that
-/// byte: racing the poll against the channel dropped the poller's buffer (measured, hello-world
-/// WFT #2 never arrived). `run_until_completions` is the entry that returns without that race.
+/// Send any byte on the channel's sink to stop. The byte is not raced against a task poll:
+/// cancelling that `Channel.recv` dropped the buffered task (measured, hello-world WFT #2).
+/// A watcher calls `initiate_shutdown` instead, and the parked recv returns when the poller
+/// closes the sink. `run_until_completions` is the entry that returns without a caller stop.
 pub fn Worker.run(move w: Worker, stop: std.sync.Channel<u8>) -> ()
     needs {
     temporalio.client.GrpcCaller,
@@ -269,15 +270,22 @@ fn Worker.run_for(move w: Worker, stop: std.sync.Channel<u8>, completions: u64) 
         temporalio.core.Workflows.Stub(workflows_state.share(), wf_client, capabilities),
         temporalio.core.ActivityTaskManager.Live(activities_state.share(), act_stream, mgr_client),
     } {
+        let done = std.sync.Channel.unbounded<u8>()
+        let done_sink = std.sync.Channel.sink(done)
+        defer std.sync.Channel.release(move done)
+        defer std.sync.Sink.release(move done_sink)
         scope {
             let pollers = fork { temporalio.core.run_pollers(wft_sink, act_sink, capabilities.graceful_poll_shutdown) }
-            // One lang loop, not two forks: a `Worker` is not `Shareable`, so it cannot be moved
-            // or borrowed into a `fork`. The two polls are raced; the loser is cancelled at the
-            // buffer's `Channel.recv`, which is the wait their `select!` would cancel. Hello-world
-            // delivers the activity only after WFT #1 completes, and WFT #2 only after the
-            // activity completes, so the two polls are not ready together.
-            lang_loop(core, w.workflows, w.activities, task_queue, stop, completions)
+            // Stop is watched beside the lang loop, not raced against its `Channel.recv`. The
+            // watcher borrows the core worker (shareable config) and calls `initiate_shutdown`,
+            // which is their `run_until`'s shutdown arm. The parked recv is left alone so a task
+            // already in the buffer is delivered before the sink close. The sdk `Worker` itself
+            // cannot be forked: its registered `fn`s are not `Shareable` (see the note below).
+            let watcher = fork { watch_stop(core, stop, done) }
+            lang_loop(core, w.workflows, w.activities, task_queue, completions)
+            let _sent = std.sync.Sink.send(done_sink, 1u8)
             temporalio.core.Worker.shutdown(core)
+            std.tasks.Task.join_ok(move watcher)
             std.tasks.Task.join_ok(move pollers)
         }
     }
@@ -298,7 +306,6 @@ fn lang_loop(
     workflows: WorkflowDefinitions,
     activities: ActivityDefinitions,
     task_queue: str,
-    stop: std.sync.Channel<u8>,
     completions: u64,
 ) -> ()
     needs {
@@ -308,49 +315,70 @@ fn lang_loop(
 } {
     let runs = std.Map.new<str, WorkflowRunState>()
     let finished_workflows: u64 = 0u64
-    // Sequential polls, not a race of both kinds. Cancelling a losing `Channel.recv` (what a
-    // race does to the arm that does not win) drops the poller's buffer on the next wait — the
-    // live hello-world run received WFT #1 and the activity, then never saw WFT #2. Their
-    // `select!` cancels a wait without closing the channel; blood's race does not, measured
-    // 2026-12-31. Hello-world's order is workflow, activity, workflow, which this loop follows.
-    // `completions == 0` still alternates, racing each single poll against the stop channel.
+    // Sequential polls, not a race of both kinds. Cancelling a losing `Channel.recv` drops the
+    // buffered task (measured 2026-12-31, WFT #2). Hello-world's order is workflow, activity,
+    // workflow. Stop is not observed here: `watch_stop` initiates shutdown, the poller closes
+    // the sink, and this recv returns the queued task or `ShutDown`. On `ShutDown` the other
+    // kind is polled once more so a task that arrived on the channel we were not reading is not
+    // dropped when the buffers are released.
+    //
+    // Concurrent lang loops are blocked this release. `WorkflowDefinitions` and
+    // `ActivityDefinitions` store `fn(...)`, and blood 0.0.28's `fn` is not `Shareable` and not
+    // `Portable`: `fork`/`all` reject the borrow (`worker_violation`), and
+    // `Shared<Mutex<WorkflowDefinitions>>` is rejected (`no impl of Portable`). A shareable
+    // service cannot hold the pointer either. `temporalio.core.Worker` is shareable, so a fork
+    // can poll through the services, but driving the activation calls the registered function
+    // and that call has to stay on this task. The split, once `fn` can cross a task, is
+    // `RegisteredWorkflow.run` / `RegisteredActivity.run` out of `Worker`, with one fork per
+    // poll service (`Workflows` / `ActivityTaskManager`).
     let want_workflow: bool = true
+    let draining: bool = false
     let keep: bool = true
     while keep {
-        // Stop is observed by a helper so this function does not itself contain a `race`.
-        // Inlining the race here makes the lowering treat later locals as uninitialized
-        // (UseUninit, measured 2026-12-31).
-        // The stop channel is not raced against a task poll: that cancellation dropped the
-        // poller's buffer (WFT #2 never arrived). It is observed only as the parameter the
-        // caller holds; a blocked poll returns when the server completes it. See the divergence
-        // note. Touch the channel so the parameter is live.
-        let _stop = stop
+        if want_workflow && !core.config.task_types.enable_workflows {
+            want_workflow = false
+        }
+        if !want_workflow && !core.config.task_types.enable_remote_activities {
+            want_workflow = true
+        }
         let event: LangPoll = if want_workflow {
             poll_workflow_arm(core)
         } else {
             poll_activity_arm(core)
         }
         want_workflow = !want_workflow
+        let terminal: bool = false
         let workflow_activation: std.Option<coresdk.workflow_activation.WorkflowActivation> = .None
         let activity_task: std.Option<coresdk.activity_task.ActivityTask> = .None
         match move event {
-            .Stop => return,
+            .Stop => { terminal = true },
             .Workflow(polled) => match move polled {
-                .Err(.ShutDown) => return,
+                .Err(.ShutDown) => { terminal = true },
                 .Err(.TonicError { status }) => {
                     let _ = dbg("temporalio.sdk: workflow poll failed: ${status.message}")
                     return
                 },
-                .Ok(activation) => { workflow_activation = .Some(activation) },
+                .Ok(activation) => {
+                    workflow_activation = .Some(activation)
+                    draining = false
+                },
             },
             .Activity(polled) => match move polled {
-                .Err(.ShutDown) => return,
+                .Err(.ShutDown) => { terminal = true },
                 .Err(.TonicError { status }) => {
                     let _ = dbg("temporalio.sdk: activity poll failed: ${status.message}")
                     return
                 },
-                .Ok(task) => { activity_task = .Some(task) },
+                .Ok(task) => {
+                    activity_task = .Some(task)
+                    draining = false
+                },
             },
+        }
+        if terminal {
+            if draining { return }
+            draining = true
+            continue
         }
         if workflow_activation is .Some(activation) {
             let run_id: str = activation.run_id.clone()
@@ -368,6 +396,59 @@ fn lang_loop(
         if activity_task is .Some(task) {
             handle_activity(core, activities, task_queue, move task)
         }
+    }
+}
+
+/// Why `watch_stop` returned.
+@derive(Copy)
+priv enum StopWatch {
+    /// The caller sent a byte, or closed the stop channel.
+    Stop,
+    /// The lang loop finished first. Do not initiate; the caller shuts down.
+    Done,
+}
+
+/// Race the caller's stop channel against the loop-finished signal.
+///
+/// Neither channel carries a task, so a cancelled loser is not the WFT-loss bug. The race lives
+/// in this helper so the lowering does not treat later locals as uninitialized (UseUninit,
+/// measured 2026-12-31).
+fn race_stop(stop: std.sync.Channel<u8>, done: std.sync.Channel<u8>) -> StopWatch
+    needs { std.tasks.Tasks } {
+    race {
+        {
+            let got: std.Result<u8, std.sync.ChannelClosed> = try { std.sync.Channel.recv(stop)? }
+            let _ = got
+            StopWatch.Stop
+        },
+        {
+            let got: std.Result<u8, std.sync.ChannelClosed> = try { std.sync.Channel.recv(done)? }
+            let _ = got
+            StopWatch.Done
+        },
+    }
+}
+
+/// Their `run_until` shutdown arm: when the caller asks to stop, initiate core shutdown so the
+/// parked poll unblocks. Does not recv on the task buffers.
+fn watch_stop(
+    core: temporalio.core.Worker,
+    stop: std.sync.Channel<u8>,
+    done: std.sync.Channel<u8>,
+) -> ()
+    needs {
+    temporalio.core.Shutdown,
+    temporalio.core.SlotDealer,
+    temporalio.core.Workflows,
+    temporalio.core.ActivityTaskManager,
+    temporalio.client.GrpcCaller,
+    std.sys.Clock,
+    std.sys.Random,
+    std.tasks.Tasks,
+} {
+    let which = race_stop(stop, done)
+    if which is .Stop {
+        temporalio.core.Worker.initiate_shutdown(core)
     }
 }
 
