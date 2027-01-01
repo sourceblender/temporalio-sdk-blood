@@ -5023,7 +5023,7 @@ was missing when the ledger was written.
 | `core_tests/activity_tasks.rs::graceful_shutdown` | `graceful_shutdown_period` is on `WorkerConfig` but the outstanding activities are NOT cancelled on shutdown (`activities.blood` lists it) |
 | `core_tests/activity_tasks.rs::retryable_net_error_exhaustion_is_nonfatal` | the port's retryable `Internal` on an activity completion is retried by the CLIENT's retry layer; the leg needs the exhaustion (no retries left) to be non-fatal |
 | `core_tests/activity_tasks.rs::no_eager_activities_requested_when_worker_options_disable_it`, `activity_tasks_from_completion_are_delivered` | ✓ **LANDED (PR #70, `d15798b`)** — `packages/core/eager_activities_tests.blood` (the eager-activity delivery + the client worker registry) |
-| `core_tests/queries.rs::query_replay_with_continue_as_new_doesnt_reply_empty_command`, `legacy_query_combined_with_timer_fire_repro`, `a_cached_run_takes_the_next_task_after_a_legacy_query_fails_to_catch_up` | **residual re-checked, not narrowed** (`feat/gap-fixes-6`). `complete_failed_activation` still matches their `failed_completion`: a legacy query auto-fail is `RetryableLegacyQuery` (no RPC) only for `Unspecified` / `PaginationOrHistoryFetch`; `Fatal` (Query expired, `workflows.blood`) and `Nondeterminism` still answer via `report_wft_failure`'s `LegacyQuery` arm. Narrowing that arm would diverge from their code. The test's zero query RPCs are the catch-up path that never reports: heartbeat `force_create`, then a query whose history the cache cannot apply, then WFT 3 fails as `NonDeterministicError`. Missing capability: a poll stream the test extends after that heartbeat (their unbounded channel + `Notify`). Pre-scripted batches and `pump_query_alongside` cannot wait on the heartbeat before injecting the un-applicable history |
+| `core_tests/queries.rs::query_replay_with_continue_as_new_doesnt_reply_empty_command`, `legacy_query_combined_with_timer_fire_repro`, `a_cached_run_takes_the_next_task_after_a_legacy_query_fails_to_catch_up` | **narrowed** (`feat/gap-fixes-7`). The poll-stream gap was stale: `MocksHolder.push_poll` appends to a live scripted queue (`test_help.blood`) and clears `all_work_delivered`, so a leg can inject after the LA heartbeat. Drove the catch-up leg that way. Activations were `start, eviction, start, eviction` and WFT 3 failed `NonDeterministicError` — their two asserts. The third (zero query RPCs) did not: the query history fails to apply (`No command scheduled for event`, `workflows.blood` `wf_autofail_history_apply`) and `failed_completion`'s `LegacyQuery` arm answers it, the same arm `qx_query_failure_because_nondeterminism_legacy` pins. Suppressing that arm would diverge from their `failed_completion` (`managed_run.rs:698`). Not a missing stream |
 | `core_tests/nexus_operations.rs` (4 legs) + `core_tests/workers.rs`'s 13 Nexus legs | the Nexus machinery (not ported) |
 | `core_tests/workers.rs::test_task_type_combinations_unified` | the four task types' combinations (Nexus + local activities) |
 | `core_tests/workflow_tasks.rs::both_normal_and_sticky_pollers_poll_concurrently` | ✓ **different** (`feat/gap-fixes-5`) — both queues polled with two slots outstanding. Not their ratio balancer; one task per queue |
@@ -5858,3 +5858,21 @@ the permit with `try_acquire` and stores it on `InboxQuery`. Delivery uses that 
 manager is provided in the leg (`initiate_shutdown` `needs` it even when the body only
 calls it for remote activities). Their `ShutdownWorker` RPC's `Unimplemented` is swallowed,
 matching their spawned task.
+
+## Gap-fixes-7 — legacy-query catch-up stream (2027-01-01)
+
+**The stream gap was stale.** `MocksHolder.push_poll` (`packages/core/test_help.blood`) appends
+to a live scripted queue and clears `all_work_delivered`. A leg can inject tasks after it has
+observed the LA heartbeat (`force_create_new_workflow_task` on `RespondWorkflowTaskCompleted`).
+That is their unbounded channel + `Notify`. No new seam was required.
+
+**The leg was driven that way and is not landed.** After the heartbeat, the injected legacy
+query's history fails to apply (`No command scheduled for event`). `wf_autofail_history_apply`
+reports that through `failed_completion`'s `LegacyQuery` arm — one query RPC. Their test
+asserts zero. The other two asserts matched: activations `start, eviction, start, eviction`,
+and one `NonDeterministicError` on workflow task 3.
+
+Suppressing the query RPC would diverge from their `failed_completion`
+(`managed_run.rs`, the `LegacyQuery` arm for `Nondeterminism` / `Fatal`) and from the landed
+`qx_query_failure_because_nondeterminism_legacy`, which pins that same message on the query
+RPC. The zero-RPC observable is not a missing poll stream.
