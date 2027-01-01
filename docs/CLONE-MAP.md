@@ -2869,3 +2869,72 @@ lane adds test files only.
   only `NamespaceDescribeError`, worker/mod.rs:1807). The lang boundary gains
   `WorkerCreateError.InvalidConfig` — their build error is an anyhow string; typing it is our
   divergence, at the same lifecycle point (create, not run).
+
+## M6 L0-j — event groups (2027-01-01, `packages/core`)
+
+Shipped: the lang grouping state (`EventGroup` / `ActiveEventGroups` / `merge_event_group_markers`)
+and the worker-driven `core_tests/event_groups.rs` legs the mock harness can reach. Command
+attribution was already in `CommandAnnotations` (Lane 1 / M5b-1); this lane proves it on the
+completion RPC and adds the marker-builder `activation_index` sink L0-i named. No edits to
+`replay.blood`, `workflows.blood`, or `packages/sdk`. Branch: `feat/l0j-event-groups`.
+
+| file | their source |
+|---|---|
+| `packages/core/event_groups.blood` (new) | `crates/workflow/src/event_groups.rs` — `EventGroup`, `ActiveEventGroups`, `merge_event_group_markers` |
+| `packages/core/event_groups_tests.blood` (new) | their 5 unit tests + the reachable `core_tests/event_groups.rs` legs, through `test_help.blood` |
+| `packages/core/history_builder.blood` | `add_local_activity_marker_at` — the detail-mutator fields `activation_index` / `activation_sub_index` (the existing `add_local_activity_marker` delegates with `.None`) |
+
+### Substrate mapping
+
+| theirs | ours |
+|---|---|
+| `EventGroup` / `with_label` / `inbound_event` / `inbound_update` / `to_marker` | same names |
+| `ActiveEventGroups` (`implicit` replaces the explicit scope; explicit ids upsert) | same |
+| `merge_event_group_markers` (direct markers win on a shared key) | same |
+| `CommandAnnotations` + `override_with` on cancel | already in `machines.blood` (not re-ported) |
+| command → server `event_group_markers` | `proto_command` / the machine cancel paths; asserted on `RespondWorkflowTaskCompleted` |
+
+`activation_index` is **not** this machinery. It is a field of `LocalActivityMarkerData`. The
+builder's mutator closure had been replaced by `complete_time`, so the index stayed `.None`.
+`add_local_activity_marker_at` is that sink. It does not unblock the replay-driver legs.
+
+### Parity
+
+| their test | ours | status |
+|---|---|---|
+| `user_provided_id_is_used_verbatim` | same name | matched (label is `json/plain` `"ccc"`) |
+| `omitted_label_emits_no_payload` | same name | matched |
+| `merge_collapses_duplicate_ids_and_keeps_direct_label` | same name | matched |
+| `empty_id_panics` / `empty_label_panics` | same names | different (fail `.EmptyId` / `.EmptyLabel`, not a trap) |
+| `cancel_timer_command_is_annotated` | same name | matched (2/2) |
+| `cancel_activity_command_is_annotated` | same name | matched (2/2) |
+| `cancel_child_workflow_command_is_annotated` | same name (worker-driven) | matched (2/2). Machine-level `cw_cancel_child_workflow_command_is_annotated` not duplicated |
+| `patch_search_attribute_upsert_is_annotated` | same name | matched (marker + `TemporalChangeVersion` upsert) |
+| `cancel_nexus_operation_command_is_annotated` | — | deferred (no Nexus machine; Lane 6 / L0-f) |
+| `local_activity_marker_records_activation_index` | new, pins the builder sink | different (not one of their names) |
+
+### Divergences
+
+- 2027-01-01 — **Empty id / label fails instead of panicking.** Their `EventGroup::new` /
+  `with_label` assert. Blood has no panic-and-catch; the constructors fail `EventGroupError`.
+- 2027-01-01 — **TryCancel's immediate resolve is its own activation.** Their third poll of
+  `cancel_child_workflow_command_is_annotated` completes the workflow. Here the resolve ships
+  before the cancel-external history (pending activation before the next poll). Completing the
+  workflow on that activation drops a cache-0 run (L0-b: a finished run is not retained) and the
+  next task replays from the start. The port completes the resolve with no commands, then
+  completes the workflow after the cancel history applies. The server command is still
+  `RequestCancelExternalWorkflowExecution` carrying the inherited or explicit group. Not a
+  production gap — the substrate did not have to change.
+- 2027-01-01 — **The three L0-i replay legs stay deferred.**
+  `each_local_activity_marker_records_its_position`,
+  `unchunked_held_la_resolutions_preserve_separate_activations`,
+  `cancel_does_not_pull_resolution_from_later_activation` need the Fanout replay driver in
+  `replay_tests.blood` (Qwen's file). The builder can now record the index; the drivers are not
+  cheap and are not this lane's.
+- 2027-01-01 — **`stickyness.rs` is unrelated.** Those three integ legs still need a real server
+  and the lang SDK sticky worker (L0-c). Event groups do not unblock them.
+
+### Conflict shape
+
+No shared-file edits. `replay.blood`, `workflows.blood`, and `packages/sdk` were not touched.
+`history_builder.blood` gained `add_local_activity_marker_at`; the old signature delegates.

@@ -1,0 +1,287 @@
+namespace temporalio.core
+
+// Event groups: the marker/command grouping state their lang SDK holds, and the conversion of
+// that state into the `EventGroupMarker`s Core copies onto server commands.
+//
+// Ported from temporalio/sdk-rust `crates/workflow/src/event_groups.rs` @ 5aee6c9
+// (`EventGroup`, `ActiveEventGroups`, `merge_event_group_markers`).
+//
+// Core does not interpret a group. Lang attaches markers to a `WorkflowCommand`;
+// `CommandAnnotations` (machines.blood) remembers them so a later command the machine issues —
+// most notably a cancellation — repeats them. A cancellation lang left unannotated inherits the
+// cancelled command's group (`annotations_override_with`). This file is the grouping state Lane
+// 6's lang half will call; the core tests drive markers directly.
+
+/// Their constructor panic. Blood has no panic-and-catch, so an empty id or label fails instead
+/// (2027-01-01). `LabelOnImplicit` is their `unreachable!` on `with_label` of an inbound group.
+@derive(Copy)
+pub enum EventGroupError {
+    EmptyId,
+    EmptyLabel,
+    LabelOnImplicit,
+}
+
+/// Their `EventGroupInner`.
+priv enum EventGroupInner {
+    Label { id: str, label: std.Option<str> },
+    InboundEvent { event_id: i64 },
+    InboundUpdate { update_id: str },
+}
+
+/// A token that associates workflow commands (and the history events they produce) with a logical
+/// group for UI and observability.
+///
+/// Create a group with `EventGroup.new`. Attach it to specific commands via `event_groups` on
+/// command options, or to every command produced through a derived context via
+/// `with_event_group`.
+///
+/// **EXPERIMENTAL:** Event Groups is an experimental API and may change without notice.
+pub struct EventGroup {
+    priv inner: EventGroupInner,
+}
+
+/// Active Event Groups carried by a workflow context.
+///
+/// Implicit groups (signal / update handlers) replace any enclosing explicit scope.
+/// Explicit groups nest and compose.
+pub struct ActiveEventGroups {
+    priv implicit: std.Option<EventGroup> = .None,
+    priv explicit: std.Vec<EventGroup> = [],
+}
+
+/// Their `EventGroup::new`. Panics there on an empty id; fails `.EmptyId` here.
+pub fn EventGroup.new(move id: str) -> EventGroup fails { EventGroupError } {
+    if id.len() == 0u64 {
+        fail .EmptyId
+    }
+    EventGroup { inner: .Label { id: id, label: .None } }
+}
+
+/// Their `EventGroup::with_label`. Panics there on an empty label; fails `.EmptyLabel` here.
+pub fn EventGroup.with_label(move g: EventGroup, move label: str) -> EventGroup fails { EventGroupError } {
+    if label.len() == 0u64 {
+        fail .EmptyLabel
+    }
+    match move g.inner {
+        .Label { id, label: _ } => EventGroup { inner: .Label { id: id, label: .Some(label) } },
+        .InboundEvent { .. } => fail .LabelOnImplicit,
+        .InboundUpdate { .. } => fail .LabelOnImplicit,
+    }
+}
+
+/// Their `EventGroup::inbound_event` — no group for a non-positive event id.
+pub fn EventGroup.inbound_event(event_id: i64) -> std.Option<EventGroup> {
+    if event_id > 0 {
+        .Some(EventGroup { inner: .InboundEvent { event_id: event_id } })
+    } else {
+        .None
+    }
+}
+
+/// Their `EventGroup::inbound_update`.
+pub fn EventGroup.inbound_update(move update_id: str) -> EventGroup {
+    EventGroup { inner: .InboundUpdate { update_id: update_id } }
+}
+
+/// Their `EventGroup::to_marker`.
+pub fn EventGroup.to_marker(g: EventGroup) -> temporal.api.sdk.v1.EventGroupMarker {
+    let variant: temporal.api.sdk.v1.EventGroupMarker_Variant = match g.inner {
+        .Label { id, label } => {
+            let payload: std.Option<temporal.api.common.v1.Payload> = match label {
+                .Some(text) => .Some(eg_label_payload(text)),
+                .None => .None,
+            }
+            .Label(temporal.api.sdk.v1.EventGroupMarker_Label {
+                id: id.clone(),
+                label: payload,
+            })
+        },
+        .InboundEvent { event_id } => .InboundEvent(temporal.api.sdk.v1.EventGroupMarker_InboundEvent {
+            inbound_event_id: event_id,
+        }),
+        .InboundUpdate { update_id } => .InboundUpdate(temporal.api.sdk.v1.EventGroupMarker_InboundUpdate {
+            inbound_update_id: update_id.clone(),
+        }),
+    }
+    temporal.api.sdk.v1.EventGroupMarker { variant: .Some(variant) }
+}
+
+/// Their `EventGroup::to_markers`.
+pub fn EventGroup.to_markers(move groups: std.Vec<EventGroup>) -> std.Vec<temporal.api.sdk.v1.EventGroupMarker> {
+    let out: std.Vec<temporal.api.sdk.v1.EventGroupMarker> = []
+    while groups.len() > 0u64 {
+        match groups.try_remove(0u64) {
+            .Some(group) => out.push(EventGroup.to_marker(group)),
+            .None => (),
+        }
+    }
+    out
+}
+
+/// Their `ActiveEventGroups::default`.
+pub fn ActiveEventGroups.default() -> ActiveEventGroups {
+    ActiveEventGroups {}
+}
+
+/// Their `ActiveEventGroups::with_explicit` — same id replaces, a new id appends.
+pub fn ActiveEventGroups.with_explicit(
+    active: ActiveEventGroups,
+    move groups: std.Vec<EventGroup>,
+) -> ActiveEventGroups {
+    let explicit = eg_clone_groups(active.explicit)
+    while groups.len() > 0u64 {
+        match groups.try_remove(0u64) {
+            .Some(group) => eg_upsert(mut explicit, move group),
+            .None => (),
+        }
+    }
+    ActiveEventGroups {
+        implicit: eg_clone_option(active.implicit),
+        explicit: explicit,
+    }
+}
+
+/// Their `ActiveEventGroups::with_implicit` — an implicit group replaces any enclosing scope.
+pub fn ActiveEventGroups.with_implicit(active: ActiveEventGroups, move implicit: EventGroup) -> ActiveEventGroups {
+    let _ = active
+    ActiveEventGroups { implicit: .Some(implicit), explicit: [] }
+}
+
+/// Their `merge_event_group_markers` — active context groups, then direct command markers.
+/// A later marker with the same key replaces the earlier one. Direct wins over the scope.
+pub fn merge_event_group_markers(
+    active: ActiveEventGroups,
+    move direct: std.Vec<temporal.api.sdk.v1.EventGroupMarker>,
+) -> std.Vec<temporal.api.sdk.v1.EventGroupMarker> {
+    if direct.len() == 0u64 {
+        return eg_active_markers(active)
+    }
+    let result: std.Vec<temporal.api.sdk.v1.EventGroupMarker> = []
+    let index_by_key = std.Map.new<str, u64>()
+    let active_markers = eg_active_markers(active)
+    let i: u64 = 0
+    while i < active_markers.len() {
+        eg_push_marker(mut result, mut index_by_key, active_markers[i].clone())
+        i += 1
+    }
+    while direct.len() > 0u64 {
+        match direct.try_remove(0u64) {
+            .Some(marker) => eg_push_marker(mut result, mut index_by_key, move marker),
+            .None => (),
+        }
+    }
+    result
+}
+
+/// Their `label_payload` — a `json/plain` payload of the label string.
+priv fn eg_label_payload(label: str) -> temporal.api.common.v1.Payload {
+    temporalio.common.to_json_payload(label)
+}
+
+priv fn EventGroup.duplicate(g: EventGroup) -> EventGroup {
+    let inner: EventGroupInner = match g.inner {
+        .Label { id, label } => .Label { id: id.clone(), label: eg_clone_str_option(label) },
+        .InboundEvent { event_id } => .InboundEvent { event_id: event_id },
+        .InboundUpdate { update_id } => .InboundUpdate { update_id: update_id.clone() },
+    }
+    EventGroup { inner: inner }
+}
+
+priv fn EventGroup.key_str(g: EventGroup) -> str {
+    match g.inner {
+        .Label { id, label: _ } => "l:${id}",
+        .InboundEvent { event_id } => "e:${event_id}",
+        .InboundUpdate { update_id } => "u:${update_id}",
+    }
+}
+
+priv fn eg_clone_str_option(label: std.Option<str>) -> std.Option<str> {
+    match label {
+        .Some(text) => .Some(text.clone()),
+        .None => .None,
+    }
+}
+
+priv fn eg_clone_option(group: std.Option<EventGroup>) -> std.Option<EventGroup> {
+    match group {
+        .Some(g) => .Some(EventGroup.duplicate(g)),
+        .None => .None,
+    }
+}
+
+priv fn eg_clone_groups(groups: std.Vec<EventGroup>) -> std.Vec<EventGroup> {
+    let out: std.Vec<EventGroup> = []
+    let i: u64 = 0
+    while i < groups.len() {
+        out.push(EventGroup.duplicate(groups[i]))
+        i += 1
+    }
+    out
+}
+
+/// Their `upsert_group` — same key replaces, a new key appends.
+priv fn eg_upsert(mut groups: std.Vec<EventGroup>, move group: EventGroup) -> () {
+    let key = EventGroup.key_str(group)
+    let found: u64 = groups.len()
+    let i: u64 = 0
+    while i < groups.len() {
+        if EventGroup.key_str(groups[i]) == key {
+            found = i
+        }
+        i += 1
+    }
+    if found < groups.len() {
+        let old: std.Result<EventGroup, std.NotFound> = try { std.Vec.replace(mut groups, found, move group)? }
+        let _ = old
+    } else {
+        groups.push(move group)
+    }
+}
+
+priv fn eg_marker_key(marker: temporal.api.sdk.v1.EventGroupMarker) -> std.Option<str> {
+    match marker.variant {
+        .Some(.Label(label)) => .Some("l:${label.id}"),
+        .Some(.InboundEvent(event)) => .Some("e:${event.inbound_event_id}"),
+        .Some(.InboundUpdate(update)) => .Some("u:${update.inbound_update_id}"),
+        .None => .None,
+    }
+}
+
+priv fn eg_active_markers(active: ActiveEventGroups) -> std.Vec<temporal.api.sdk.v1.EventGroupMarker> {
+    let out: std.Vec<temporal.api.sdk.v1.EventGroupMarker> = []
+    match active.implicit {
+        .Some(group) => out.push(EventGroup.to_marker(group)),
+        .None => (),
+    }
+    let i: u64 = 0
+    while i < active.explicit.len() {
+        out.push(EventGroup.to_marker(active.explicit[i]))
+        i += 1
+    }
+    out
+}
+
+priv fn eg_push_marker(
+    mut result: std.Vec<temporal.api.sdk.v1.EventGroupMarker>,
+    mut index_by_key: std.Map<str, u64>,
+    move marker: temporal.api.sdk.v1.EventGroupMarker,
+) -> () {
+    match eg_marker_key(marker) {
+        .None => (),
+        .Some(key) => {
+            match index_by_key.lookup(key) {
+                .Some(index) => {
+                    let old: std.Result<temporal.api.sdk.v1.EventGroupMarker, std.NotFound> = try {
+                        std.Vec.replace(mut result, index, move marker)?
+                    }
+                    let _ = old
+                },
+                .None => {
+                    let at = result.len()
+                    let _ = index_by_key.insert(key.clone(), at)
+                    result.push(move marker)
+                },
+            }
+        },
+    }
+}
