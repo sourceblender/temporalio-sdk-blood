@@ -2527,8 +2527,9 @@ file touched — the lane adds test files only.
 Follow-on to Lane 5. Shipped: **24 more client-crate unit tests** ported by name. Oracle:
 temporalio/sdk-rust `crates/client/src` @ `5aee6c9`, the `#[cfg(test)] mod tests` blocks of
 `grpc.rs`, `lib.rs`, `retry.rs`, `workflow_handle.rs` and `async_activity_handle.rs`.
-`blood check` clean, `blood lint` 130 (baseline, 0 new), **589 offline** workspace tests pass
-(was 565). No production file touched — the lane adds test files only.
+`blood check` clean, `blood lint` 130 (baseline, 0 new), **599 offline** workspace tests pass
+(was 575 on `origin/main` @ `eb9eafa`, which merged Lane 4). No production file touched — the
+lane adds test files only.
 
 | file | their source | tests |
 |---|---|---|
