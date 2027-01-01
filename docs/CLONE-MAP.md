@@ -4877,7 +4877,7 @@ was missing when the ledger was written.
 | `core_tests/workflow_tasks.rs::jobless_replay_autocompletions_resume_in_fetch_completion_order`, `jobless_replay_fetch_does_not_hold_other_runs_activations`, `paginated_replay_forced_failure_does_not_request_history` | the replay worker's PAGE-FETCH interaction — the port fetches every page eagerly (the `WorkflowHistory` divergence), so the "fetch in the middle of a replay, at a specific page, with a GATED second page" seam the three legs need does not exist. (`fetching_to_continue_replay_works` and `paginated_replay_runs_cancellation_activation_before_advancing` DID port: their fetches are the whole remaining history, which the eager fetch covers — the two-page scripted reply cycles through the `Script`'s steps.) |
 | `core_tests/workflow_tasks.rs::payloads_too_large_doesnt_spam_task_fails`, `grpc_message_too_large_doesnt_spam_task_fails` | ✓ **LANDED** (`feat/gap-fixes-4`) — `gap_wft_limits_tests.blood`. The completion path reports the size rejection once (`report_wft_failure`'s attempt > 1 drop) then evicts. Their status-source downcast is the `[TMPRL1103]` message (`WorkerRpcError.from_call`); the meter count of 5 is deferred with workflow-task metrics |
 | `core_tests/workflow_tasks.rs::buffered_work_drained_on_shutdown` | the 50-task streaming poll (`stream::iter`) — the mock poller hands out a bounded list, and their claim needs the poll loop to spin and buffer |
-| `core_tests/workflow_tasks.rs::no_race_acquiring_permits`, `reserve_slot` | a `tokio::sync::Barrier` seam for two concurrent polls — the port's poll source is a single-threaded scripted list |
+| `core_tests/workflow_tasks.rs::no_race_acquiring_permits`, `reserve_slot` | **dissolved** (`feat/gap-fixes-4`). A counter barrier needs no racing `Channel.recv` (measured: a losing recv drops the loser's pending task). It still cannot reproduce the race: the pull buffer acquires the permit before the poll RPC returns, so two polls cannot observe "two tasks, one permit". `reserve_slot` is not a separate test — the harvest paired the `SlotSupplier` method with this barrier. No trait object, so a custom supplier cannot park inside `reserve_slot` either |
 | `core_tests/workflow_tasks.rs::ignores_reload_for_timed_out_task_after_retry_advances_cache` | the WFT-timeout RETRY path (the port's WFT timeout reporting is one-shot) |
 | `core_tests/workflow_tasks.rs::replay_persisted_update_completion` | the persisted-update completion's replay shape (their `managed_run.rs` unit harness) |
 | `core_tests/workflow_tasks.rs::slot_provider_cant_hand_out_more_permits_than_cache_size` | ✓ **LANDED** (`feat/gap-fixes-4`) — `gap_cache_cap_tests.blood`. No trait object, so EndlessSupplier is a fixed supplier of 50; `dealer_counters_for_config` still caps at `max(2, cache)` and the 11th poll does not take a task |
@@ -4943,3 +4943,19 @@ in the completion path they assert. The RPC is not added.
 
 - 2027-01-01 — **The heartbeat is pull-fired.** Their spawned sleep becomes a clock advance
   plus the next workflow poll, the same adaptation as the LA heartbeat pump.
+
+## Gap sprint 4 — permit-acquire barrier (2027-01-01, dissolved)
+
+`no_race_acquiring_permits` and the harvest's paired `reserve_slot` stay deferred.
+
+A counter barrier (N sleepers on a shared count, one release flag) needs no racing
+`Channel.recv`. Measured constraint: a losing `Channel.recv` fails `ChannelClosed` while the
+channel is open, and the next wait never sees the task. That is why the barrier must not be
+two racing recvs.
+
+It still does not reproduce their race. Their stream polls, then reserves when the task
+arrives; the barrier lets two polls return together so a missing reservation panics. This
+port's `WorkflowTaskPollBuffer.Permitted` acquires the permit before the poll RPC returns a
+task, so two polls cannot observe "two tasks, one permit". `reserve_slot` is not a test name
+in `workflow_tasks.rs`; the harvest paired the `SlotSupplier` method with this barrier. No
+trait object, so a custom supplier cannot park inside `reserve_slot` either.
