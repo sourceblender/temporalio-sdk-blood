@@ -1,0 +1,357 @@
+namespace temporalio.core
+
+// The cancel-external state machine: one `RequestCancelExternalWorkflowExecution` command through
+// request-cancel-external-command-created → recorded → (cancel-requested | request-cancel-failed).
+// It is the second EXTERNAL-RESOLVE machine (M5b-1) and the simplest of the three: no cancel
+// method (a cancel that beats the send is handled by the orchestrator dropping the command — the
+// machine holds no before-sent flag), two final states, and no unit tests of its own.
+//
+// Ported from temporalio/sdk-rust
+// `crates/sdk-core/src/worker/workflow/machines/cancel_external_state_machine.rs` @ 5aee6c9 —
+// the `fsm!` block (5 states / 5 events / 5 transitions), `CancelExternalCommand`, `SharedState`,
+// `new_external_cancel`, the `TryFrom<HistEventData>` / `TryFrom<CommandType>` conversions, and
+// `WFMachinesAdapter::adapt_response`.
+//
+// Divergences (docs/CLONE-MAP.md, 2026-12-31):
+//
+// * **The `fsm!` block is hand-rolled** (core-evaluation §5, as for the timer): a
+//   `CancelExternalState` / `CancelExternalEvent` enum, one `match (state, event)` in
+//   `cancel_external_on_event`, a non-generic `CancelExternalTransition`, and the
+//   `CANCEL_EXTERNAL_TRANSITIONS` const table.
+// * **`is_final_state` is real here** — the first machine of the slice whose states *are* final:
+//   `CancelRequested` and `RequestCancelFailed` have no outgoing transitions (their macro's rule),
+//   so the machine leaves the arena once the target answers.
+// * **`f.to_string()` (the `ApplicationFailureInfo` type) is an explicit name function**
+//   (`cancel_external_failed_cause_name`): prost's generated `Display` writes the variant name;
+//   Blood's generated enums carry `Unknown(i32)`, which renders as `Unknown(${n})` — and their
+//   exhaustive reason match has no such arm (it lands with `Unspecified`'s "unknown").
+// * **Their typo'd fatal is kept verbatim**: "Cancelworkflow failed attributes were unset" (no
+//   space, lowercase w).
+// * **The machine's value types are `@derive(Copy)`** (lint's `unmarked_copy` advice; every
+//   payload is a Copy enum) — a Blood-only difference, no behavioral one.
+
+/// Their `CancelExternalMachine` states. All unit states; the last two are final (no outgoing
+/// transitions).
+@derive(Copy)
+pub enum CancelExternalState {
+    Created,
+    RequestCancelExternalCommandCreated,
+    RequestCancelExternalCommandRecorded,
+    CancelRequested,
+    RequestCancelFailed,
+}
+
+/// Their `CancelExternalMachine` events. `Schedule` is core-internal (fired once at
+/// construction); the three `*External*` events come from history; the `Command*` event comes from
+/// the command's own `CommandType`. Every payload is a Copy enum, so the event is `Copy`.
+@derive(Copy)
+pub enum CancelExternalEvent {
+    Schedule,
+    CommandRequestCancelExternalWorkflowExecution,
+    RequestCancelExternalWorkflowExecutionInitiated,
+    ExternalWorkflowExecutionCancelRequested,
+    RequestCancelExternalWorkflowExecutionFailed(temporal.api.enums.v1.CancelExternalWorkflowExecutionFailedCause),
+}
+
+/// Their `CancelExternalCommand` — both variants resolve lang with a
+/// `ResolveRequestCancelExternalWorkflow` job.
+@derive(Copy)
+pub enum CancelExternalCommand {
+    /// The target workflow has been notified of the cancel.
+    Requested,
+    Failed(temporal.api.enums.v1.CancelExternalWorkflowExecutionFailedCause),
+}
+
+/// The non-generic transition a cancel-external event produces (their `TransitionResult`).
+pub struct CancelExternalTransition {
+    pub commands: std.Vec<CancelExternalCommand>,
+    pub next: CancelExternalState,
+}
+
+/// Their `CancelExternalSharedState` — the fsm's `SharedState { seq }`. Copy: it holds only the
+/// seq.
+@derive(Copy)
+pub struct CancelExternalSharedState {
+    pub seq: u32,
+}
+
+/// Their `CancelExternalMachine` — state + shared state (their `FromParts`). Copy: both halves are
+/// Copy.
+@derive(Copy)
+pub struct CancelExternalMachine {
+    pub state: CancelExternalState,
+    pub shared: CancelExternalSharedState,
+}
+
+/// Their `CancelExternalMachine`'s name (the visualizer / coverage key).
+pub fn cancel_external_machine_name() -> str {
+    "CancelExternalMachine"
+}
+
+pub fn cancel_external_state_name(s: view CancelExternalState) -> str {
+    match s {
+        .Created => "Created",
+        .RequestCancelExternalCommandCreated => "RequestCancelExternalCommandCreated",
+        .RequestCancelExternalCommandRecorded => "RequestCancelExternalCommandRecorded",
+        .CancelRequested => "CancelRequested",
+        .RequestCancelFailed => "RequestCancelFailed",
+    }
+}
+
+pub fn cancel_external_event_name(ev: view CancelExternalEvent) -> str {
+    match ev {
+        .Schedule => "Schedule",
+        .CommandRequestCancelExternalWorkflowExecution => "CommandRequestCancelExternalWorkflowExecution",
+        .RequestCancelExternalWorkflowExecutionInitiated => "RequestCancelExternalWorkflowExecutionInitiated",
+        .ExternalWorkflowExecutionCancelRequested => "ExternalWorkflowExecutionCancelRequested",
+        .RequestCancelExternalWorkflowExecutionFailed(_) => "RequestCancelExternalWorkflowExecutionFailed",
+    }
+}
+
+/// Their `is_final_state` — the `fsm!` macro treats a state with *no outgoing transitions* as
+/// final; `CancelRequested` and `RequestCancelFailed` are (the target answered one way or the
+/// other), the first three are not.
+pub fn cancel_external_machine_is_final_state(m: view CancelExternalMachine) -> bool {
+    m.state is .CancelRequested || m.state is .RequestCancelFailed
+}
+
+/// Their `CancelExternalWorkflowExecutionFailedCause`'s prost `Display` — the variant name, which
+/// is what `ApplicationFailureInfo.type` carries. The generated enum's `Unknown(i32)` has no
+/// prost counterpart; it renders as `Unknown(${n})`.
+pub fn cancel_external_failed_cause_name(
+    cause: temporal.api.enums.v1.CancelExternalWorkflowExecutionFailedCause,
+) -> str {
+    match cause {
+        .Unspecified => "Unspecified",
+        .ExternalWorkflowExecutionNotFound => "ExternalWorkflowExecutionNotFound",
+        .NamespaceNotFound => "NamespaceNotFound",
+        .Unknown(n) => "Unknown(${n})",
+    }
+}
+
+/// Their `new_external_cancel`'s command attributes —
+/// `RequestCancelExternalWorkflowExecutionCommandAttributes`.
+pub fn cancel_external_command_attributes(
+    move we: coresdk.common.NamespacedWorkflowExecution,
+    only_child: bool,
+    move reason: str,
+) -> temporal.api.command.v1.Command_Attributes {
+    .RequestCancelExternalWorkflowExecutionCommandAttributes(
+        temporal.api.command.v1.RequestCancelExternalWorkflowExecutionCommandAttributes {
+            r#namespace: we.r#namespace,
+            workflow_id: we.workflow_id,
+            run_id: we.run_id,
+            child_workflow_only: only_child,
+            reason: reason,
+        },
+    )
+}
+
+/// Their `CancelExternalMachine::from_parts(Created, SharedState { seq })` + the `Schedule`
+/// event (their `.expect("Scheduling cancel external wf command doesn't fail")`), returning the
+/// machine in `RequestCancelExternalCommandCreated`.
+pub fn cancel_external_new(seq: u32) -> CancelExternalMachine {
+    CancelExternalMachine {
+        state: .Created,
+        shared: CancelExternalSharedState { seq: seq },
+    }
+}
+
+/// Their `new_external_cancel(seq, workflow_execution, only_child, reason)` — `new` + `Schedule`
+/// (which never fails and carries no commands) + the first command's attributes.
+pub fn cancel_external_new_scheduled(
+    seq: u32,
+    move we: coresdk.common.NamespacedWorkflowExecution,
+    only_child: bool,
+    move reason: str,
+) -> NewMachineWithCommand {
+    let machine = cancel_external_new(seq)
+    let tr = cancel_external_on_event(mut machine, .Schedule)
+    // The `Schedule` transition never fails and carries no commands.
+    let next_state: CancelExternalState = match tr {
+        .Ok(t) => t.next,
+        .Err(_) => .RequestCancelExternalCommandCreated,
+    }
+    machine.state = next_state
+    let command = cancel_external_command_attributes(we, only_child, reason)
+    NewMachineWithCommand {
+        command: command,
+        machine: .CancelExternal { machine: machine },
+    }
+}
+
+/// The single `match (state, event)` — their generated `on_event` plus the transition helpers
+/// (`on_schedule`,
+/// `on_request_cancel_external_workflow_execution_initiated`,
+/// `on_external_workflow_execution_cancel_requested`,
+/// `on_request_cancel_external_workflow_execution_failed`). No arm writes the shared state (it
+/// holds only `seq`), but the `mut`-value signature is the house pattern for `on_event`.
+pub fn cancel_external_on_event(
+    mut m: CancelExternalMachine,
+    ev: CancelExternalEvent,
+) -> std.Result<CancelExternalTransition, WFMachinesError> {
+    match (m.state, ev) {
+        // Created --(Schedule, on_schedule)--> RequestCancelExternalCommandCreated
+        (.Created, .Schedule) => {
+            .Ok(CancelExternalTransition { commands: [], next: .RequestCancelExternalCommandCreated })
+        },
+        // RequestCancelExternalCommandCreated
+        // --(CommandRequestCancelExternalWorkflowExecution)--> (self)
+        (.RequestCancelExternalCommandCreated, .CommandRequestCancelExternalWorkflowExecution) => {
+            .Ok(CancelExternalTransition { commands: [], next: .RequestCancelExternalCommandCreated })
+        },
+        // RequestCancelExternalCommandCreated
+        // --(RequestCancelExternalWorkflowExecutionInitiated,
+        //    on_request_cancel_external_workflow_execution_initiated)-->
+        // RequestCancelExternalCommandRecorded
+        (.RequestCancelExternalCommandCreated, .RequestCancelExternalWorkflowExecutionInitiated) => {
+            .Ok(CancelExternalTransition { commands: [], next: .RequestCancelExternalCommandRecorded })
+        },
+        // RequestCancelExternalCommandRecorded
+        // --(ExternalWorkflowExecutionCancelRequested,
+        //    on_external_workflow_execution_cancel_requested)--> CancelRequested (final)
+        (.RequestCancelExternalCommandRecorded, .ExternalWorkflowExecutionCancelRequested) => {
+            .Ok(CancelExternalTransition { commands: [.Requested], next: .CancelRequested })
+        },
+        // RequestCancelExternalCommandRecorded
+        // --(RequestCancelExternalWorkflowExecutionFailed(cause),
+        //    on_request_cancel_external_workflow_execution_failed)--> RequestCancelFailed (final)
+        (.RequestCancelExternalCommandRecorded, .RequestCancelExternalWorkflowExecutionFailed(cause)) => {
+            .Ok(CancelExternalTransition { commands: [.Failed(cause)], next: .RequestCancelFailed })
+        },
+        _ => .Err(nondeterminism("Cancel external WF machine does not handle this event")),
+    }
+}
+
+/// Their `TryFrom<HistEventData> for CancelExternalMachineEvents`.
+pub fn cancel_external_event_from_history(ev: HistEventData) -> std.Result<CancelExternalEvent, WFMachinesError> {
+    let e = ev.event
+    match e.event_type {
+        .ExternalWorkflowExecutionCancelRequested => .Ok(.ExternalWorkflowExecutionCancelRequested),
+        .RequestCancelExternalWorkflowExecutionInitiated => {
+            .Ok(.RequestCancelExternalWorkflowExecutionInitiated)
+        },
+        .RequestCancelExternalWorkflowExecutionFailed => {
+            match e.attributes {
+                .Some(.RequestCancelExternalWorkflowExecutionFailedEventAttributes(attrs)) => {
+                    .Ok(.RequestCancelExternalWorkflowExecutionFailed(attrs.cause))
+                },
+                // Their typo'd fatal, verbatim.
+                _ => .Err(fatal("Cancelworkflow failed attributes were unset")),
+            }
+        },
+        _ => .Err(nondeterminism("Cancel external WF machine does not handle this event")),
+    }
+}
+
+/// Their `TryFrom<CommandType> for CancelExternalMachineEvents`.
+pub fn cancel_external_event_from_command(
+    ct: temporal.api.enums.v1.CommandType,
+) -> std.Result<CancelExternalEvent, ()> {
+    match ct {
+        .RequestCancelExternalWorkflowExecution => {
+            .Ok(.CommandRequestCancelExternalWorkflowExecution)
+        },
+        _ => .Err(()),
+    }
+}
+
+/// Their `WFMachinesAdapter::adapt_response` for the cancel-external machine: `Requested` and
+/// `Failed(cause)` both push a `ResolveRequestCancelExternalWorkflow` job (the failed one carries
+/// the reason-mapped `Failure`).
+pub fn adapt_cancel_external_command(
+    move cmd: CancelExternalCommand,
+    m: view CancelExternalMachine,
+) -> std.Result<std.Vec<MachineResponse>, WFMachinesError> {
+    match move cmd {
+        .Requested => {
+            .Ok([
+                .PushWFJob {
+                    job: outgoing_job(
+                        .ResolveRequestCancelExternalWorkflow(
+                            coresdk.workflow_activation.ResolveRequestCancelExternalWorkflow {
+                                seq: m.shared.seq,
+                                failure: .None,
+                                cause: .Unspecified,
+                            },
+                        ),
+                    ),
+                },
+            ])
+        },
+        .Failed(cause) => {
+            let reason: str = match cause {
+                .Unspecified => "unknown",
+                .ExternalWorkflowExecutionNotFound => "not found",
+                .NamespaceNotFound => "not found",
+                // Their exhaustive prost match has no such arm; it lands with `Unspecified`.
+                .Unknown(_) => "unknown",
+            }
+            .Ok([
+                .PushWFJob {
+                    job: outgoing_job(
+                        .ResolveRequestCancelExternalWorkflow(
+                            coresdk.workflow_activation.ResolveRequestCancelExternalWorkflow {
+                                seq: m.shared.seq,
+                                failure: .Some(temporal.api.failure.v1.Failure {
+                                    message: "Unable to cancel external workflow because ${reason}",
+                                    failure_info: .Some(
+                                        .ApplicationFailureInfo(
+                                            temporal.api.failure.v1.ApplicationFailureInfo {
+                                                r#type: cancel_external_failed_cause_name(cause),
+                                            },
+                                        ),
+                                    ),
+                                }),
+                                cause: cause,
+                            },
+                        ),
+                    ),
+                },
+            ])
+        },
+    }
+}
+
+/// Adapt every command a transition produced (their generated `on_event` + `adapt_response` loop).
+fn adapt_cancel_external_commands(
+    m: view CancelExternalMachine,
+    tr: CancelExternalTransition,
+) -> std.Result<std.Vec<MachineResponse>, WFMachinesError> {
+    let responses: std.Vec<MachineResponse> = []
+    let i: u64 = 0
+    while i < tr.commands.len() {
+        let cmd = tr.commands[i]
+        let adapted = adapt_cancel_external_command(cmd, m)?
+        std.Vec.append_cloned(mut responses, adapted)
+        i += 1
+    }
+    .Ok(responses)
+}
+
+/// Their `TemporalStateMachine::handle_event` for the cancel-external machine.
+pub fn cancel_external_machine_handle_event(
+    mut m: CancelExternalMachine,
+    event_dat: HistEventData,
+) -> std.Result<std.Vec<MachineResponse>, WFMachinesError> {
+    let ev = cancel_external_event_from_history(event_dat)?
+    let tr = cancel_external_on_event(mut m, ev)?
+    m.state = tr.next
+    adapt_cancel_external_commands(m, tr)
+}
+
+/// Their `TemporalStateMachine::handle_command` for the cancel-external machine.
+pub fn cancel_external_machine_handle_command(
+    mut m: CancelExternalMachine,
+    command_type: temporal.api.enums.v1.CommandType,
+) -> std.Result<std.Vec<MachineResponse>, WFMachinesError> {
+    let ev = match cancel_external_event_from_command(command_type) {
+        .Ok(ev) => ev,
+        .Err(()) => {
+            return .Err(nondeterminism("Unexpected command produced an invalid transition in CancelExternalMachine"))
+        },
+    }
+    let tr = cancel_external_on_event(mut m, ev)?
+    m.state = tr.next
+    adapt_cancel_external_commands(m, tr)
+}

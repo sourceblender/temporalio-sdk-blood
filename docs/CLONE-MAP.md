@@ -652,3 +652,213 @@ start-dev`, h2c 127.0.0.1:7233):
   mini-runner covers the full-stack WFT #1. The scratch probe (`scratch_probe_tests.blood`) is
   deleted with this commit — the acceptance test proves the restarted-worker shape through the
   full stack.
+
+## Phase-2 step 5, M5b-1 — the signal-external machine (2026-12-31, `packages/core`)
+
+First of the three EXTERNAL-RESOLVE machines (signal_external → cancel_external → child_workflow;
+each its own commit on `phase2-step5-external-resolve-machines`). Shipped (`blood check` clean,
+`blood lint` 0 new findings — 129 total, the pre-existing advisories unchanged — **250 workspace
+tests pass**, up from 244 — with 10 gated skips):
+
+| file | their source |
+|---|---|
+| `signal_external_machine.blood` (new) | `machines/signal_external_state_machine.rs` — the `fsm!` block (6 states / 6 events / 10 transitions), `SignalExternalCommand`, `SharedState`, `new_external_signal`, `cancel` / `was_cancelled_before_sent_to_server`, both `TryFrom` conversions, `adapt_response`, and the `cancels_ignored_after_signal_failure` unit test |
+| `machines.blood` | the `Machines::SignalExternal` variant + its five dispatch arms; `SIGNAL_EXTERNAL_TRANSITIONS`; `RunBasics.r#namespace` |
+| `workflow_machines.blood` | the `SignalExternalWorkflowExecution` / `CancelSignalWorkflow` arms of `handle_driven_results` (+ the `cancel_machine!` port, `wm_cancel_signal_external` — their macro passes *no* annotations to this cancel); `WorkflowMachines.r#namespace`; the two `get_initial_command_event_id` arms (`SignalExternalWorkflowExecutionFailed` / `ExternalWorkflowExecutionSignaled` → `initiated_event_id`) |
+| `worker_client.blood` / `workflows.blood` | `WorkerClient.namespace` + the run's `RunBasics.r#namespace` wiring (their `RunBasics.worker_config.namespace`) |
+| `history_builder.blood` | `add_signal_wf` / `add_external_signal_completed` / `add_external_signal_failed` (their `replay/history_builder.rs`) |
+| tests | `machines_tests.blood` (+4: coverage, `cancels_ignored_after_signal_failure`, the constructor / cancel ports), `workflow_machines_tests.blood` (+2: `sends_signal` (both rstest cases), `cancels_before_sending` — their `integ_tests/workflow_tests/signals.rs` canned tests, ported by name onto the canned-history pattern) |
+
+- 2026-12-31 — **The `fsm!` block is hand-rolled** (core-evaluation §5, as for the timer): a
+  `SignalExternalState` / `SignalExternalEvent` enum, one `match (state, event)` in
+  `signal_external_on_event`, a non-generic `SignalExternalTransition`, and the
+  `SIGNAL_EXTERNAL_TRANSITIONS` const table.
+- 2026-12-31 — **`is_final_state` is always false** — their macro's rule is "a state with no
+  outgoing transitions"; `Cancelled` / `Signaled` / `Failed` self-loop on `Cancel` ("ignore any
+  spurious cancellations after resolution"), so no signal-external state is final.
+- 2026-12-31 — **`f.to_string()` (the `ApplicationFailureInfo.type`) is an explicit name
+  function** (`signal_external_failed_cause_name`): prost's generated `Display` writes the variant
+  name; Blood's generated enums carry `Unknown(i32)`, which renders as `Unknown(${n})` — the one
+  case their exhaustive prost match cannot produce.
+- 2026-12-31 — **Their two `panic!`s are `fatal`s** (both unreachable: only `Signaled` / `Failed`
+  come out of a non-cancel transition, and only `Cancelled` or nothing out of a `Cancel`).
+- 2026-12-31 — **`attrs.args.into_payloads()` is `None` on empty args** (their `IntoPayloadsExt`),
+  and the `header` is `None` when the headers vec is empty — both ported explicitly
+  (`signal_external_args_to_payloads` / `signal_external_headers_to_header`).
+- 2026-12-31 — **The machine's value types are `@derive(Copy)`** (state was already, and
+  `SignalExternalEvent` / `SignalExternalCommand` / `SignalExternalSharedState` /
+  `SignalExternalMachine` follow): every payload is a Copy enum, and `blood lint`'s
+  `unmarked_copy` advice demands the marker. The timer / activity equivalents are *not* Copy
+  (their shared states carry attrs structs) — a Blood-only difference, no behavioral one.
+- 2026-12-31 — **`RunBasics` / `WorkflowMachines` carry a flat `r#namespace` field** instead of
+  their `Arc<WorkerConfig>`: the only consumer in this slice is `new_external_signal(attrs,
+  &self.worker_config.namespace)` (a `ChildWorkflowId`-targeted command signals a child *by id* in
+  the worker's namespace). The worker's namespace reaches `RunBasics` via the new
+  `WorkerClient.namespace` accessor; the harness wiring uses "default" (their `MockPollCfg` /
+  `CoreWfStarter` workers run in the default namespace).
+- 2026-12-31 — **`signal_external_on_event` keeps the `mut`-machine signature** of the timer /
+  activity machines even though no arm writes the shared state (it holds only `seq`) — the house
+  pattern for `on_event` wins over the micro-optimization.
+- 2026-12-31 — **The `sends_signal` / `cancels_before_sending` canned tests are ported as
+  orchestrator tests** (CLONE-MAP convention: assertions, not the mock-worker harness). Their
+  `MockPollCfg` + `ActivationAssertionsInterceptor` legs become `wm_new_work_from_server` +
+  `wm_iterate_machines` + `wm_get_wf_activation` / `wm_get_commands` over the same canned
+  histories; the `user_metadata` summary assertion rides `proto_command`'s
+  `annotations.metadata → user_metadata`.
+
+## Phase-2 step 5, M5b-1 — the cancel-external machine (2026-12-31, `packages/core`)
+
+Second EXTERNAL-RESOLVE machine. Shipped (`blood check` clean, `blood lint` 0 new findings — 129
+total — **254 workspace tests pass**, up from 250 — with 10 gated skips):
+
+| file | their source |
+|---|---|
+| `cancel_external_machine.blood` (new) | `machines/cancel_external_state_machine.rs` — the `fsm!` block (5 states / 5 events / 5 transitions), `CancelExternalCommand`, `SharedState`, `new_external_cancel`, both `TryFrom` conversions, `adapt_response` |
+| `machines.blood` | the `Machines::CancelExternal` variant + its five dispatch arms (the `was_cancelled_before_sent` arm is `false` — their match has no arm for it, `_ => false`); `CANCEL_EXTERNAL_TRANSITIONS` |
+| `workflow_machines.blood` | the `RequestCancelExternalWorkflowExecution` arm of `handle_driven_results` (target required — `fatal!` when unset — and the reason composed from *this* run's id: `"Cancel requested by workflow with run id {run_id} with reason: {reason}"`); the two `get_initial_command_event_id` arms (`RequestCancelExternalWorkflowExecutionFailed` / `ExternalWorkflowExecutionCancelRequested` → `initiated_event_id`) |
+| `history_builder.blood` | `add_cancel_external_wf` / `add_cancel_external_wf_completed` / `add_cancel_external_wf_failed` / `add_workflow_execution_failed` (their `replay/history_builder.rs`) |
+| tests | `machines_tests.blood` (+3: coverage incl. the two final states, the constructor port, the adapt port's both legs), `workflow_machines_tests.blood` (+1: `sends_cancel_canned` (both rstest cases) — their canned test ported by name) |
+
+- 2026-12-31 — **The `fsm!` block is hand-rolled** (core-evaluation §5): a `CancelExternalState` /
+  `CancelExternalEvent` enum, one `match (state, event)` in `cancel_external_on_event`, a
+  non-generic `CancelExternalTransition`, and the `CANCEL_EXTERNAL_TRANSITIONS` const table.
+- 2026-12-31 — **`is_final_state` is real here** — the first machine of the slice whose states *are*
+  final: `CancelRequested` and `RequestCancelFailed` have no outgoing transitions (their macro's
+  rule), so the machine leaves the arena once the target answers. (The signal-external machine's
+  states all self-loop and are never final.)
+- 2026-12-31 — **`f.to_string()` is an explicit name function** (`cancel_external_failed_cause_name`),
+  and their exhaustive reason match (`Unspecified` → "unknown", the two NotFound causes →
+  "not found") has no arm for Blood's `Unknown(i32)` — it lands with `Unspecified`'s "unknown".
+- 2026-12-31 — **Their typo'd fatal is kept verbatim**: "Cancelworkflow failed attributes were
+  unset" (no space, lowercase w) — `cancel_external_event_from_history`.
+- 2026-12-31 — **No cancel method, no before-sent flag.** Their `cancel_machine!` macro is never
+  invoked for this machine (lang cancels the *command*, and the orchestrator's
+  `prepare_commands` / `handle_command_event` drop it — the same machinery the timer introduced);
+  `machines_was_cancelled_before_sent` reports `false`, matching their `_ => false` arm.
+- 2026-12-31 — **The reason is composed by the orchestrator, not the machine**: their
+  `handle_driven_results` formats `"Cancel requested by workflow with run id {} with reason: {}"`
+  from `self.run_id` (the *parent's* run id — the target's run id rides the command attributes
+  untouched) + lang's reason. The port asserts the composed string in `sends_cancel_canned`
+  (their canned test asserts only the command type; the composition is the one orchestrator line
+  this machine owns).
+- 2026-12-31 — **The machine's value types are `@derive(Copy)`** (lint's `unmarked_copy` advice;
+  every payload is a Copy enum) — a Blood-only difference, no behavioral one.
+- 2026-12-31 — **Their canned test has no unit-test counterpart**, so the machine-level ports are
+  the coverage driver (asserting the two final states) + the constructor port + an adapt port of
+  both resolve legs — the timer / activity convention for machines without unit tests. Their
+  `add_workflow_execution_failed` (the `fails` case ends on WFEF, not WEC) joins the builder.
+
+## Phase-2 step 5, M5b-1 — the child-workflow machine (2026-12-31, `packages/core`)
+
+Third and largest EXTERNAL-RESOLVE machine. Shipped (`blood check` clean, `blood lint` 0 new
+findings — 129 total — **263 workspace tests pass**, up from 254 — with 10 gated skips):
+
+| file | their source |
+|---|---|
+| `child_workflow_machine.blood` (new, 1258 LOC) | `machines/child_workflow_state_machine.rs` — the `fsm!` block (10 states / 15 events / 52 transitions), `ChildWorkflowCommand`, `ChildWorkflowInitiatedData`, `ChildWorkflowExecutionStartedEvent`, the `Cancelled` state's payload + its five late-outcome handlers, `SharedState`, `new_scheduled` / `cancel` / `was_cancelled_before_sent_to_server`, both `TryFrom` conversions, `adapt_response`, `failure_info_from_state` / `cancellation_failure` / `resolve_cancelled_msg` / `convert_payloads`, `start_child_workflow_cmd_to_api`, and its six unit tests |
+| `machines.blood` | the `Machines::ChildWorkflow` variant + its five dispatch arms; `machines_was_cancelled_before_sent` gains a real arm (their `mod.rs` routes it to the machine — unlike cancel-external's `_ => false`); `CHILD_WORKFLOW_TRANSITIONS` (52 rows) |
+| `workflow_machines.blood` | the `AddChildWorkflow` / `CancelChild` arms of `handle_driven_results` (the former clones `observed_internal_flags` into `new_scheduled` + `determine_use_compatible_flag`; the latter is their `cancel_machine!` with `reason` + `annotations` + `replaying`); `wm_cancel_child_workflow`; the seven child arms of `get_initial_command_event_id` (StartChildWorkflowExecutionFailed / ChildWorkflowExecutionStarted/Completed/Failed/Canceled/TimedOut/Terminated → `initiated_event_id`) |
+| `history_builder.blood` | `add_start_child_wf_initiated` / `add_child_wf_started` / `add_child_wf_completed` (their `core_tests/child_workflows.rs` builds these inline via `t.add(...)`) + `add_cancel_requested` (their builder's helper — `WorkflowExecutionCancelRequestedEventAttributes::default()`) |
+| tests | `machines_tests.blood` (+7: the 52-row coverage driver split into two legs, the six unit tests ported by name), `workflow_machines_tests.blood` (+2: `child_cancel_wait_requested_resolves_on_acknowledgment` — all six rstest cases — and `child_cancel_wait_requested_acknowledged_before_start`) |
+
+- 2026-12-31 — **The `fsm!` block is hand-rolled** (core-evaluation §5): a `ChildWorkflowState` /
+  `ChildWorkflowEvent` enum, one `match (state, event)` in `child_on_event`, a non-generic
+  `ChildWorkflowTransition`, and the `CHILD_WORKFLOW_TRANSITIONS` const table. Their four
+  **dual-destination rows** (the same `(from, event)` pair with two `-->` destinations —
+  `StartEventRecorded`/`Started` × `Cancel` / `ExternalWorkflowExecutionCancelRequested`) are two
+  table rows each, but a single `match` arm decides the destination at runtime (by
+  `resolves_immediately_on_cancel` / `resolve_on_cancel_request`); the coverage driver reaches both
+  legs of each pair with different cancellation types / `resolve_on_cancel_request` values, so all
+  52 rows are exercised.
+- 2026-12-31 — **`Cancelled`'s payload is a state variant** (`Cancelled { seen_cancelled_event: bool
+  }`) — the slice's second payload-bearing state (after complete-workflow's `Created { attribs }`),
+  and the first payload-state enum that is `@derive(Copy)` (the payload is a `bool`; their
+  `Cancelled` struct collapses into the variant). `ChildWorkflowState` is Copy like the activity /
+  timer state enums; the machine is not (its shared state holds strings, an `InternalFlags` and
+  `CommandAnnotations`).
+- 2026-12-31 — **`InternalFlagsRef` is a plain field — plus a refresh at the cancel call site.**
+  Their `Rc<RefCell<InternalFlags>>` is *one shared object* between the orchestrator and its
+  machines, so a machine's `cancel` sees flags the orchestrator observed mid-run (the
+  `ChildWorkflowCancelOnRequest` adoption). Here the machine owns a copy taken at creation, so
+  `wm_cancel_child_workflow` refreshes it from `observed_internal_flags` before calling
+  `child_workflow_machine_cancel` — the one point after creation where their `cancel` reads the
+  flags. A machine's own adoption writes (`core_since_last_complete`) are lost in the refresh;
+  nothing diverges because `can_write_sdk_metadata` is false in every canned test and the
+  orchestrator's copy is the one that feeds WFT completion.
+- 2026-12-31 — **Their `panic!`s are `fatal`s** (`cancel`'s `dbg_panic!` +
+  `panic!("Invalid cancel event response {x:?}")` — unreachable: only `StartCancel` /
+  `IssueCancelAfterStarted` come out of a `Cancel` event, and a resolved state produces no
+  commands; the Debug payload has no Blood counterpart).
+- 2026-12-31 — **The api→lang `StartChildWorkflowExecutionFailedCause` mapping** (their
+  `adapt_response`'s exhaustive prost match) carries Blood's `Unknown(i32)` through as
+  `Unknown(i32)` — the one case their match cannot produce.
+- 2026-12-31 — **`coresdk.child_workflow.ParentClosePolicy` ≠ `temporal.api.enums.v1.ParentClosePolicy`**
+  — their coresdk proto reuses the API enum, so `start_child_workflow_cmd_to_api` assigns it
+  straight through; Blood generates two separate enums with the same variants, so
+  `child_parent_close_policy_to_api` maps them explicitly.
+- 2026-12-31 — **Their child machine's `cancels_ignored_terminal` shares its name with the timer
+  machine's** (both `mod test`s have one; the timer's is ported under the bare name in M4b) — the
+  child's carries the `child_` prefix.
+- 2026-12-31 — **The orchestrator ports drop the mock-worker harness**: their
+  `poll_and_reply` / `gen_assert_and_reply` / `build_fake_worker` become the canned-history
+  stepping the signal / cancel legs established (`wm_new_work_from_server` per WFT +
+  `wm_iterate_machines` for lang's replies), and their `check_notification` closure becomes
+  `assert_child_notification`. Their `replay` rstest cases run under `ResponseType::AllHistory`
+  (replaying from the first WFT); here `replaying` is always false in the canned harness —
+  behaviorally identical, because flag adoption is gated on `can_write_sdk_metadata` (false) and
+  `ChildWorkflowCancelOnRequest`'s adoption target (0.15) is above the pinned core release line
+  (0.13), so a live worker never adopts it: the flag reaches the machine only via history
+  (`set_flags_last_wft` → `add_from_complete` → the cancel-site refresh). Their
+  `legacy_cancel = legacy_cancel || (!replay && !flag.allows_new_adoption())` is ported verbatim
+  (it makes the live case always legacy here, as there).
+- 2026-12-31 — **The coverage driver is split into two legs** (`child_coverage_leg_a` /
+  `child_coverage_leg_b`) inside one test — the 52-row driver is the suite's largest function and
+  the EFBIG window (CLONE-MAP §step-4 note) argues for keeping each leg compact; both legs feed
+  the same `observed` vec, and the test asserts the table ⇄ observed bijection exactly as the
+  activity machine's driver does.
+
+## Phase-2 step 5, M5b-1 — LIVE acceptance: the EXTERNAL-RESOLVE machines on the dev server
+   (2026-12-31, `packages/core/hello_world_live_tests.blood`)
+
+The slice's live acceptance extends the hello-world mini-runner with two more tests, each driving
+TWO runs on one task queue (the test plays lang for both — their `CoreWfStarter`'s single worker).
+Both pass against `temporal server start-dev` (127.0.0.1:7233) with `TEMPORAL_LIVE=1`;
+`blood check` clean, `blood lint` 129 (baseline, 0 new), **263 workspace tests pass** offline with
+the 11 live tests gated (12 skips incl. the envelope blocker). The signal-external test replaces
+the slice's first draft (a self-signal — see below).
+
+| test | their oracle | shape |
+|---|---|---|
+| `live: signal-external — a workflow signals a second workflow that waits for it, both complete` | `integ_tests/workflow_tests/signals.rs::sends_signal_to_other_wf` | a RECEIVER (`SignalReceiverLive`) whose WFT #1 completes with ZERO commands (its `run` blocks on `wait_condition`); a SENDER (`SignalSenderLive`) whose WFT #1 issues `SignalExternalWorkflowExecution` at the receiver; the receiver's WFT #2 carries `SignalWorkflow("signame", "hi!")`, the sender's WFT #2 the signal machine's `ResolveSignalExternalWorkflow` (no failure); both complete |
+| `live: timer-driven cancel — a workflow's timer fires, cancels a second workflow, both resolve` | `integ_tests/workflow_tests/cancel_external.rs::sends_cancel_to_other_wf` | a cancel RECEIVER (`CancelReceiverLive`) waits (zero-command WFT #1); a SENDER (`CancelTimerSenderLive`) starts a 1s timer (the timer machine's live leg, M4b), and on `FireTimer` its lang issues `RequestCancelExternalWorkflowExecution` (the cancel-external machine's live leg); the receiver's WFT #2 carries `CancelWorkflow`, the sender's WFT #3 the machine's `ResolveRequestCancelExternalWorkflow` (no failure) |
+
+- 2026-12-31 — **A self-signal is refused by the server, so the happy leg needs two workflows.**
+  The first draft of the signal test had the workflow signal *itself*; the dev server answered
+  `SignalExternalWorkflowExecutionFailed(ExternalWorkflowExecutionNotFound)`. The cause is the
+  server's `local_check` in `transfer_queue_active_task_executor.go` — `task.WorkflowID ==
+  target.WorkflowID` fails the signal regardless of run id ("it does not matter if the run ID is a
+  mismatch"); a self-signal deadlocks the transfer processor, so the server refuses it
+  (temporalio/temporal issue #682, open since 2020; still unfixed at server 1.33). The `Signaled`
+  (success) leg therefore targets a genuinely external run — their `sends_signal_to_other_wf`
+  shape. (The draft's NOT_FOUND answer had already proved the machine's `Failed(cause)` leg live.)
+- 2026-12-31 — **The multiplexed drain.** Both tests run two runs on one task queue, so each drains
+  activations in a `while !(receiver_done && sender_done)` loop, dispatching on `activation.run_id`
+  + the job shape (the receiver's and sender's second WFTs land in either order — the live
+  transcript shows the receiver's landing first). The receiver's WFT #1 is handled BEFORE the
+  sender starts, so its history snapshot predates the signal (the `SignalWorkflow` /
+  `CancelWorkflow` job rides WFT #2, not WFT #1) and the per-run WFT counts in the history
+  assertions stay deterministic.
+- 2026-12-31 — **Zero-command completions.** A waiting run's WFT completes with `commands: []`
+  (`wm_get_commands` over an empty `wfm.commands`); the run stays open and its machines are
+  retained (`WorkflowsState.retained`) until the signal / cancel arrives.
+- 2026-12-31 — **The composed cancel reason reaches the receiver.** The sender's lang reason
+  (`"cancel-reason"`) is composed by the orchestrator into
+  `"Cancel requested by workflow with run id ${sender_run_id} with reason: cancel-reason"`; the
+  server copies it into the receiver's `WorkflowExecutionCancelRequested.cause`, which becomes the
+  `CancelWorkflow` job's `reason`. The receiver completes with it as its result and the test
+  asserts the exact string — their `sends_cancel_to_other_wf` asserts the receiver's result
+  contains `"Cancel requested by workflow"` + `"cancel-reason"`.
+- 2026-12-31 — **Mini-runner lang helpers.** `live_wf_completion(run_id, commands)` (a successful
+  `WorkflowActivationCompletion`) + `live_complete_cmd(result)` (a `CompleteWorkflowExecution`
+  command) are factored out of the two multiplexed loops — the file's first module-level helpers
+  (`priv`, same module as the tests).

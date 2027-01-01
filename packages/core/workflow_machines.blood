@@ -111,6 +111,17 @@ pub fn get_initial_command_event_id(
         .Some(.ActivityTaskCanceledEventAttributes(a)) => .Some(a.scheduled_event_id),
         .Some(.TimerFiredEventAttributes(a)) => .Some(a.started_event_id),
         .Some(.TimerCanceledEventAttributes(a)) => .Some(a.started_event_id),
+        .Some(.SignalExternalWorkflowExecutionFailedEventAttributes(a)) => .Some(a.initiated_event_id),
+        .Some(.ExternalWorkflowExecutionSignaledEventAttributes(a)) => .Some(a.initiated_event_id),
+        .Some(.RequestCancelExternalWorkflowExecutionFailedEventAttributes(a)) => .Some(a.initiated_event_id),
+        .Some(.ExternalWorkflowExecutionCancelRequestedEventAttributes(a)) => .Some(a.initiated_event_id),
+        .Some(.StartChildWorkflowExecutionFailedEventAttributes(a)) => .Some(a.initiated_event_id),
+        .Some(.ChildWorkflowExecutionStartedEventAttributes(a)) => .Some(a.initiated_event_id),
+        .Some(.ChildWorkflowExecutionCompletedEventAttributes(a)) => .Some(a.initiated_event_id),
+        .Some(.ChildWorkflowExecutionFailedEventAttributes(a)) => .Some(a.initiated_event_id),
+        .Some(.ChildWorkflowExecutionCanceledEventAttributes(a)) => .Some(a.initiated_event_id),
+        .Some(.ChildWorkflowExecutionTimedOutEventAttributes(a)) => .Some(a.initiated_event_id),
+        .Some(.ChildWorkflowExecutionTerminatedEventAttributes(a)) => .Some(a.initiated_event_id),
         .Some(.WorkflowTaskStartedEventAttributes(a)) => .Some(a.scheduled_event_id),
         .Some(.WorkflowTaskCompletedEventAttributes(a)) => .Some(a.scheduled_event_id),
         .Some(.WorkflowTaskTimedOutEventAttributes(a)) => .Some(a.scheduled_event_id),
@@ -210,6 +221,10 @@ pub struct WorkflowMachines {
     pub workflow_type: str,
     pub run_id: str,
     pub task_queue: str,
+    /// Their `WorkflowMachines.worker_config.namespace` (a plain field here — Blood's machines
+    /// hold flat state, no `Arc<WorkerConfig>`). A `ChildWorkflowId`-targeted signal-external
+    /// command is signalled *in* this namespace. M5b-1.
+    pub r#namespace: str,
     // History / replay.
     pub last_history_from_server: HistoryUpdate,
     pub replaying: bool,
@@ -266,6 +281,7 @@ pub fn wm_new(move basics: RunBasics) -> WorkflowMachines {
         workflow_type: basics.workflow_type,
         run_id: basics.run_id,
         task_queue: basics.task_queue,
+        r#namespace: basics.r#namespace,
         last_history_from_server: basics.history,
         replaying: replaying,
         preparing_legacy_query: false,
@@ -973,6 +989,64 @@ pub fn wm_cancel_activity(
     wm_process_machine_responses(mut wfm, mkey, responses)
 }
 
+/// Their `cancel_machine!` macro for signal external — `SignalExternalMachine::cancel` on the
+/// machine the command id maps to, then `process_machine_responses` with its responses. Their
+/// macro passes *no* annotations to this cancel (the machine holds only `seq`, and its
+/// `Cancelled` command resolves lang with a fixed cancellation failure).
+pub fn wm_cancel_signal_external(
+    mut wfm: WorkflowMachines,
+    seq: u32,
+) -> std.Result<(), WFMachinesError> {
+    let mkey = wm_get_machine_key(wfm, .SignalExternal { seq: seq })?
+    let machine = wm_machine(wfm, mkey)?
+    let sm = match machine {
+        .SignalExternal { machine: s } => s,
+        _ => {
+            return .Err(nondeterminism(
+                "Machine was not a SignalExternalMachine when it should have been during cancellation",
+            ))
+        },
+    }
+    let responses = signal_external_machine_cancel(mut sm)?
+    let _ = wfm.all_machines.insert(mkey, .SignalExternal { machine: sm })
+    wm_process_machine_responses(mut wfm, mkey, responses)
+}
+
+/// Their `cancel_machine!` macro for the child workflow — `ChildWorkflowMachine::cancel(reason,
+/// annotations, replaying)` on the machine the command id maps to, then
+/// `process_machine_responses` with its responses (same shape as `wm_cancel_timer`). The
+/// child's cancel takes the lang reason + the command's annotations + whether the orchestrator
+/// is replaying (which decides flag adoption) — their `CancelChild` arm. M5b-1.
+pub fn wm_cancel_child_workflow(
+    mut wfm: WorkflowMachines,
+    seq: u32,
+    move reason: str,
+    move annotations: CommandAnnotations,
+    replaying: bool,
+) -> std.Result<(), WFMachinesError> {
+    let mkey = wm_get_machine_key(wfm, .ChildWorkflowStart { seq: seq })?
+    let machine = wm_machine(wfm, mkey)?
+    let cw = match machine {
+        .ChildWorkflow { machine: c } => c,
+        _ => {
+            return .Err(nondeterminism(
+                "Machine was not a ChildWorkflowMachine when it should have been during cancellation",
+            ))
+        },
+    }
+    // Their `InternalFlagsRef` is *one shared object* between the orchestrator and its
+    // machines; here the machine owns a copy (taken when it was created), so the cancel call
+    // site refreshes it from the orchestrator's observed flags — the one point after
+    // creation where their `cancel` reads the flags
+    // (`try_use(ChildWorkflowCancelOnRequest, !replaying)`). A machine's own adoption writes
+    // (`core_since_last_complete`) are lost here; only the orchestrator's copy feeds WFT
+    // completion, and `can_write` is false in every canned test, so nothing diverges.
+    cw.shared.internal_flags = wfm.observed_internal_flags.clone()
+    let responses = child_workflow_machine_cancel(mut cw, reason, annotations, replaying)?
+    let _ = wfm.all_machines.insert(mkey, .ChildWorkflow { machine: cw })
+    wm_process_machine_responses(mut wfm, mkey, responses)
+}
+
 /// Their `determine_use_compatible_flag` — whether a command should set the flag for attempting
 /// to stick within the compatible version set. `Compatible` always, `Default` never, and
 /// `Unspecified` (plus unknown wire values — their enum has no such variant) when the target TQ
@@ -991,10 +1065,11 @@ pub fn wf_determine_use_compatible_flag(
 
 /// Their `handle_driven_results` — apply lang's workflow commands to the machines.
 ///
-/// **M4c scope.** The timer (AddTimer/CancelTimer), activity (AddActivity/RequestCancelActivity)
-/// and complete/fail terminal commands map to machines that exist. Local activities, child
-/// workflows, signals, patches, updates and Nexus are their lines 1588–1800 and return a
-/// nondeterminism error until their machines land.
+/// **M5b-1 scope.** The timer (AddTimer/CancelTimer), activity (AddActivity/
+/// RequestCancelActivity), signal-external (SignalExternalWorkflow/CancelSignalWorkflow),
+/// cancel-external (RequestCancelExternalWorkflow) and complete/fail terminal commands map to
+/// machines that exist. Local activities, child workflows, patches, updates and Nexus are their
+/// lines 1588–1800 and return a nondeterminism error until their machines land.
 pub fn wm_handle_driven_results(
     mut wfm: WorkflowMachines,
     results: std.Vec<WFCommand>,
@@ -1056,6 +1131,88 @@ pub fn wm_handle_driven_results(
             .RequestCancelActivity(attrs) => {
                 // Their `cancel_machine!(self, CommandID::Activity(attrs.seq), ActivityMachine, cancel, annotations)`.
                 wm_cancel_activity(mut wfm, attrs.seq, cmd.annotations.clone())?
+            },
+            .SignalExternalWorkflowExecution(attrs) => {
+                // Their `WFCommandVariant::SignalExternalWorkflow(attrs)`:
+                // `new_external_signal(attrs, &self.worker_config.namespace)` +
+                // `add_cmd_to_wf_task(…, CommandID::SignalExternal(seq))`. The target resolution
+                // can fail (an empty target is their `fatal!`), hence the `?`.
+                let seq = attrs.seq
+                let annotations = cmd.annotations.clone()
+                let nmc = signal_external_new_scheduled(attrs.clone(), wfm.r#namespace.clone())?
+                let _ = wm_add_cmd_to_wf_task(
+                    mut wfm,
+                    nmc,
+                    annotations,
+                    .LangIssued { id: .SignalExternal { seq: seq } },
+                )
+            },
+            .CancelSignalWorkflow(attrs) => {
+                // Their `cancel_machine!(self, CommandID::SignalExternal(attrs.seq),
+                // SignalExternalMachine, cancel)` — no annotations (see `wm_cancel_signal_external`).
+                wm_cancel_signal_external(mut wfm, attrs.seq)?
+            },
+            .RequestCancelExternalWorkflowExecution(attrs) => {
+                // Their `WFCommandVariant::RequestCancelExternalWorkflow(attrs)`: the target is
+                // required (`fatal!` when unset) and the reason is composed from *this* run's id
+                // + lang's reason; `only_child` is false (the command targets an external wf by
+                // full execution).
+                let seq = attrs.seq
+                let reason = attrs.reason.clone()
+                let we = match attrs.workflow_execution.clone() {
+                    .Some(we) => we,
+                    .None => {
+                        return .Err(fatal("Cancel external workflow command had no workflow_execution field"))
+                    },
+                }
+                let annotations = cmd.annotations.clone()
+                let composed =
+                    "Cancel requested by workflow with run id ${wfm.run_id} with reason: ${reason}"
+                let nmc = cancel_external_new_scheduled(seq, we, false, composed)
+                let _ = wm_add_cmd_to_wf_task(
+                    mut wfm,
+                    nmc,
+                    annotations,
+                    .LangIssued { id: .CancelExternal { seq: seq } },
+                )
+            },
+            .StartChildWorkflowExecution(attrs) => {
+                // Their `WFCommandVariant::AddChildWorkflow(attrs)`:
+                // `determine_use_compatible_flag` + `ChildWorkflowMachine::new_scheduled` +
+                // `add_cmd_to_wf_task(…, CommandID::ChildWorkflowStart(seq))`. Their
+                // `observed_internal_flags.clone()` feeds the machine's id/type determinism
+                // check. M5b-1.
+                let seq = attrs.seq
+                let use_compat = wf_determine_use_compatible_flag(
+                    attrs.versioning_intent,
+                    attrs.task_queue.clone(),
+                    wfm.task_queue.clone(),
+                )
+                let annotations = cmd.annotations.clone()
+                let nmc = child_new_scheduled(
+                    attrs.clone(),
+                    wfm.observed_internal_flags.clone(),
+                    use_compat,
+                    annotations.clone(),
+                )
+                let _ = wm_add_cmd_to_wf_task(
+                    mut wfm,
+                    nmc,
+                    annotations,
+                    .LangIssued { id: .ChildWorkflowStart { seq: seq } },
+                )
+            },
+            .CancelChildWorkflowExecution(attrs) => {
+                // Their `WFCommandVariant::CancelChild(attrs)`: `cancel_machine!(self,
+                // CommandID::ChildWorkflowStart(attrs.child_workflow_seq), ChildWorkflowMachine,
+                // cancel, attrs.reason, annotations, self.replaying)`. M5b-1.
+                wm_cancel_child_workflow(
+                    mut wfm,
+                    attrs.child_workflow_seq,
+                    attrs.reason.clone(),
+                    cmd.annotations.clone(),
+                    wfm.replaying,
+                )?
             },
             _ => {
                 return .Err(nondeterminism("Workflow command not yet supported by the M4c machines"))
