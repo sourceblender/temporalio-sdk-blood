@@ -32,6 +32,30 @@ Add or update tests for changed behavior.
 Ported slices should mirror the corresponding temporalio/sdk-rust tests where
 those tests still describe the intended behavior.
 
+### Keep the README's Status block honest
+
+The [README](README.md)'s Status table carries five numbers that every landing
+invalidates — the offline/live test counts, the WorkflowService RPC count, and
+the state-machine table + coverage-row counts. **They are generated. Never edit
+that table by hand.** Refresh it with:
+
+```sh
+sh tools/status.sh --write    # rewrite the block from a fresh measurement
+sh tools/status.sh --check    # fail if the block disagrees with the measurement
+sh tools/status.sh --print    # print the block without touching the README
+```
+
+CI runs `--check` (and a self-test that proves the check rejects a wrong
+number), so a README whose numbers have drifted **fails the build**. Refresh the
+block in the same commit as the change that moved the numbers — not in a
+follow-up.
+
+`--write` measures the live suite when a Temporal dev server answers on
+`127.0.0.1:7233` and derives it otherwise; the block records which
+(`<!-- live numbers: measured -->` or `<!-- live numbers: derived -->`).
+If you have a dev server running, refresh with it up so the committed block
+says `measured`.
+
 Live tests need a local Temporal server:
 
 ```sh
