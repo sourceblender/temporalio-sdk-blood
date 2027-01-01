@@ -3165,3 +3165,134 @@ The Lane 5b service-membership pin moved from 14 / 109 missing to **27 / 96 miss
   `async_activity_handle.rs`. Blood's package boundary is the crate boundary, and the Lane 5b
   test (and the next handle lane) call it by name. The derivation matches: `workflow:<id>`, else
   `activity:<id>`, else empty.
+
+## Schedules client surface (2027-01-01, `packages/client`, branch `feat/schedules-surface`)
+
+The user-facing layer on the seven schedule RPCs. There is no `ScheduleClient` and no
+`ScheduleListHandle` in sdk-rust: create / get-handle / list are methods on `Client`, and
+describe / update / pause / unpause / trigger / backfill / delete are methods on `ScheduleHandle`.
+`ListScheduleMatchingTimes` stays an RPC wrapper — their `schedules.rs` has no method for it.
+The proto `ScheduleAction` oneof, and their enum, have only `StartWorkflow`. Nexus action is not
+a thing to port.
+
+`blood check` clean. `blood lint` 130 (baseline, 0 new). Offline **726 passed / 24 skipped / 0
+failed** (was 684 passed on `origin/main` @ `c236a17`; +42 scripted tests). Live leg green
+against `127.0.0.1:7233`.
+
+| file | their source |
+|---|---|
+| `packages/client/schedule.blood` | `schedules.rs` types: action, spec, calendar, interval, overlap, backfill, description, summary, update |
+| `packages/client/schedule_handle.blood` | `ScheduleHandle` + `Client::create_schedule` / `get_schedule_handle` / `list_schedules` |
+| `packages/client/schedule_tests.blood` | `schedules.rs` `mod tests`, client-side legs, by name |
+| `packages/client/schedule_live_tests.blood` | one live create → describe → trigger → list → delete |
+| `packages/client/errors.blood` | `ScheduleError` |
+
+### Surface mapping
+
+| theirs | ours |
+|---|---|
+| `Client::create_schedule` | `Client.create_schedule_handle` — the RPC already owns `Client.create_schedule` |
+| `Client::get_schedule_handle` | `Client.get_schedule_handle` |
+| `Client::list_schedules` → `ListSchedulesStream` | `Client.list_schedule_summaries` → `Vec<ScheduleSummary>` (pages until an empty token; the RPC owns `list_schedules`) |
+| `ScheduleHandle::{describe, update, send_update, delete, pause, unpause, trigger, backfill}` | same names on `ScheduleHandle` |
+| `ScheduleAction::start_workflow<W: HasWorkflowDefinition>` | `ScheduleAction.start_workflow(UntypedWorkflow, RawValue, ...)` |
+| `ScheduleWorkflowInput` trait object | `RawValue`, encoded at create / replacement |
+| `SearchAttributes` | `ScheduleSearchAttributes` emptiness view (typed search attributes still deferred) |
+| `args<MultiArgs2>` | `args<T: std.Json>` — one JSON value |
+| pause/unpause `.None` note | `"Paused via Rust SDK"` / `"Unpaused via Rust SDK"` |
+| create `trigger_immediately` | initial patch overlap is `AllowAll`, not `opts.overlap_policy` (their code, not the comment) |
+| `update` closure `&mut ScheduleUpdate` | closure returns `ScheduleUpdate`; argument order puts the closure last |
+
+### Parity — `schedules.rs` `mod tests` (43)
+
+| their test | ours | status |
+|---|---|---|
+| `schedule_handle_exposes_namespace_and_id` | same name | matched |
+| `schedule_describe_returns_response_fields` | same name | matched (also pins namespace, id, 30s deadline) |
+| `schedule_description_exposes_typed_memo` | same name | different (identity codec; no `XorCodec`) |
+| `schedule_summary_exposes_typed_memo` | same name | matched |
+| `list_schedules_continues_after_empty_page` | same name | matched (2 list RPCs, second-page id) |
+| `list_schedules_yields_codec_error_then_ends` | same name | different (`PayloadCodec.fail_encode` stands in for `FailingCodec`; the call fails instead of yielding a stream item, and does not fetch the next page) |
+| `schedule_update_preserves_encoded_action` | same name | different (distinctive payload metadata instead of XOR; action, header and memo are sent back untouched) |
+| `schedule_update_describes_then_sends` | same name | matched |
+| `schedule_update_does_not_nest_describe_or_send_update_hooks` | same name | different (one describe + one update; hook counts need the interceptor chain) |
+| `schedule_multiple_updates_each_call_service` | same name | matched |
+| `schedule_delete_calls_service` | same name | matched (also pins identity and schedule id) |
+| `schedule_pause_calls_patch` | same name | matched (note `"taking a break"`) |
+| `schedule_pause_with_none_uses_default` | same name | matched (`"Paused via Rust SDK"`) |
+| `schedule_unpause_calls_patch` | same name | matched |
+| `schedule_trigger_calls_patch` | same name | matched (`Unspecified`, no scheduled time) |
+| `schedule_backfill_calls_patch` | same name | matched (Skip then BufferOne) |
+| `schedule_describe_propagates_rpc_errors` | same name | matched |
+| `schedule_update_propagates_rpc_errors` | same name | matched |
+| `schedule_delete_propagates_rpc_errors` | same name | matched |
+| `schedule_patch_operations_propagate_rpc_errors` | same name | matched |
+| `schedule_all_patch_operations_call_service` | same name | matched |
+| `schedule_describe_accessors_with_populated_fields` | same name | matched |
+| `schedule_describe_defaults_when_nested_fields_are_none` | same name | matched |
+| `schedule_note_returns_none_for_empty_string` | same name | matched |
+| `schedule_summary_note_returns_none_for_empty_string` | same name | matched |
+| `schedule_summary_accessors` | same name | matched |
+| `schedule_summary_defaults_when_info_is_none` | same name | matched |
+| `schedule_description_raw_round_trip` | same name | matched |
+| `schedule_description_action_decodes_start_workflow_args` | same name | different (one JSON string, not `MultiArgs2`) |
+| `schedule_description_start_workflow_args_returns_none_without_input` | same name | matched |
+| `schedule_description_start_workflow_args_propagates_decode_errors` | same name | matched (`EncodingError`) |
+| `schedule_describe_leaves_argument_references_to_args` | same name | different (raw args left untouched; decode fails as payload conversion, not `ExternalStorage(NotConfigured)`) |
+| `schedule_updates_send_argument_references_back_untouched` | same name | matched |
+| `schedule_updates_do_not_store_a_retained_action_again` | — | deferred (`experimental` external storage) |
+| `schedule_update_stores_a_replacement_action` | — | deferred (`experimental` external storage) |
+| `schedule_describe_errors_when_required_field_is_missing` | same name | matched (all three rstest reasons) |
+| `schedule_summary_raw_round_trip` | same name | matched |
+| `schedule_into_update_preserves_schedule` | same name | matched |
+| `schedule_update_setters_are_chainable` | same name | matched |
+| `schedule_recent_action_from_proto_with_timestamps` | same name | matched |
+| `schedule_recent_action_panics_without_workflow_result` | same name | different (fails with their expect message; Blood does not panic) |
+| `schedule_overlap_policy_default_is_unspecified` | same name | matched |
+| `schedule_action_start_workflow_with_input_into_proto` | same name | matched |
+
+**41 / 43 by name. 34 matched, 7 different, 2 deferred.** Extra pin, not in their `mod tests`:
+`create_schedule_sends_the_definition_and_defaults` (paused, note, Skip policies, AllowAll initial
+trigger, memo unset, rpc metadata and the 250ms deadline).
+
+### Live
+
+`TEMPORAL_LIVE=1`: created paused `blood-sched-38cc3cd8-23cc-4908-8d6c-8fa6f562c448`, described
+(paused, note `blood-live-paused`, workflow type `ScheduleLiveWorkflow`), triggered `AllowAll`,
+list contained the id, deleted. No sleep, no worker.
+
+### What stays blocked
+
+- **Worker execution of a fired schedule.** `crates/sdk-core/tests/integ_tests/schedule_tests.rs`
+  (`create_schedule_with_calendar_spec`, `create_schedule_with_trigger_immediately`,
+  `get_schedule_handle_for_existing_schedule`, `list_schedules`, `create_schedule_with_workflow_input`,
+  and any leg that waits for the schedule to start a workflow on a worker). Named follow-up.
+- **External payload store / retrieve** (`store_external_payloads`, `retrieve_external_payloads`).
+  The two `experimental` tests above, and the `ExternalStorage(NotConfigured)` arm of
+  `schedule_describe_leaves_argument_references_to_args`.
+- **Interceptor hook counts** on describe / update / send_update. Standing interceptor divergence.
+- **`XorCodec` / a transforming `PayloadCodec`.** Identity and `fail_encode` are the value codec.
+- **`MultiArgs2` schedule args.** Tuple decoding stays with the converter trait.
+- **Typed `SearchAttributes`.** Emptiness only.
+- **Conflict-token retry.** Their `update` has the same TODO; we do not add it. `UpdateSchedule`
+  leaves `conflict_token` empty, matching their `send_update_raw`.
+- **`ListScheduleMatchingTimes` as a handle method.** RPC only; they have no client method.
+
+### Divergences
+
+- 2027-01-01 — **No `ScheduleClient`.** Their surface is `Client` + `ScheduleHandle`. The two
+  names that collide with the typed RPCs are `create_schedule_handle` and `list_schedule_summaries`.
+- 2027-01-01 — **List is a collected `Vec`, not a stream.** Empty pages with a non-empty token are
+  followed. A codec rejection fails the call and stops, which is their "yield the error, then end"
+  when the error is the first item.
+- 2027-01-01 — **Schedule input is a `RawValue`, not `Arc<dyn SerializableScheduleInput>`.** Same
+  reduction as `Client.start_workflow`. Encoded through `DataConverter` at create and when a
+  replacement action is sent. A retained action is not re-encoded.
+- 2027-01-01 — **`fail_encode` stands in for a codec whose decode fails** on schedule memo decode
+  and `args()`. `PayloadCodec.decode` cannot fail. Not a change to `packages/common`.
+- 2027-01-01 — **A missing `start_workflow_result` fails instead of panicking.** The message is
+  their `expect` text: `unsupported schedule action: start_workflow_result should be present`.
+- 2027-01-01 — **Interceptors are not wrapped around schedule RPCs.** The handle calls the RPC
+  directly, the way `start_workflow` does.
+- 2027-01-01 — **`ScheduleUpdate` setters take and return the update.** Theirs return `&mut Self`.
+  The `update` closure is last so it can be a trailing closure; theirs takes the closure first.
