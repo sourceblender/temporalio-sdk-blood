@@ -1147,3 +1147,117 @@ lang, like all the existing live tests — and completions carry
   namespace `temporalio.core`) counts the markers of a given name in a fetched history; both legs'
   marker assertions (`core_patch` / `core_local_activity` == 1) ride it, next to the existing
   `live_count` / `live_has_event` / `live_event_summary` helpers.
+
+## Phase-2 step 5, M5b-2b — the update protocol + legacy queries (2026-12-31, `packages/core`)
+
+The LAST big machinery slice: the update protocol (protocol messages + `UpdateMachine` + the
+orchestrator's protocol-message plumbing), then the legacy queries (M2), the paging carry-over
+(M3), and the live acceptance (M4). Shipped in this milestone (M1): the protocol messages + the
+update machine + the orchestrator plumbing — `blood check` clean, `blood lint` 129 (baseline,
+0 new), **347 workspace tests pass** (up from 333), with the 17 gated skips.
+
+| file | their source |
+|---|---|
+| `protocol_messages.blood` (new, 214 LOC) | `protosext/protocol_messages.rs` — `IncomingProtocolMessage` (+ `processable_after_event_id`, `TryFrom<Message>`, `TryFrom<&HistoryEvent>`), `IncomingProtocolMessageBody` (+ `TryFrom<Option<Any>>`), `UpdateRequest` (+ `name` / `headers` / `input` / `meta`, `TryFrom<update::v1::Request>`) |
+| `update_machine.blood` (new, 470 LOC) | `machines/update_state_machine.rs` — the `fsm!` block (11 states / 6 events / 15 transitions), `UpdateMachineCommand`, `SharedState`, `init`, `handle_response`, `build_msg` / `build_command_msg`, `UpdateMsg` (+ `pack`, `REJECTION_TYPE_URL`), both `TryFrom` conversions, `adapt_response` |
+| `machines.blood` | `NewMachineWithResponse`; `MachineResponse::IssueNewMessage`; the `Machines::Update` variant + its five dispatch arms; `UPDATE_TRANSITIONS` (15 rows) |
+| `workflow_machines.blood` | the orchestrator's protocol plumbing: the `protocol_msgs` / `machines_by_protocol_instance_id` / `message_outbox` / `update_only_task` fields; `wm_new_work_from_server`'s signature (+ protocol messages) and `wm_new_history_from_server`; `wm_handle_protocol_message` (SEQIDERR); the UpdateAdmitted stash + the processable-message filter + the `DelayedAction::ProtocolMessage` lookahead leg + the `update_only_task` computation + the LA `encountered_non_replay_wft` pass in `wm_apply_next_wft_from_history`; the update-only gate in `wm_iterate_machines`; the `UpdateResponse` + `RespondToQuery` (fatal) arms of `wm_handle_driven_results`; the `IssueNewMessage` arm of `wm_process_machine_responses`; `wm_get_machine_by_msg` / `wm_add_new_protocol_machine` / `wm_has_messages` / `wm_only_rejects_updates` / `wm_drain_messages` / `wm_reset_last_started_id` |
+| `workflows.blood` | the poll `messages` → `wm_new_work_from_server`; the outbox drain → `WorkflowTaskCompletion.messages`; `reset_history_event_id` → `wm_reset_last_started_id` on the retained machines |
+| `protosext.blood` | the protocol messages decoded at validation (`WftValidationError::BadProtocolMessage`; `ValidPollWFTQResponse.messages` is now `Vec<IncomingProtocolMessage>`) |
+| `wft_extraction.blood` | `PreparedWFT.messages: Vec<IncomingProtocolMessage>` |
+| `history_builder.blood` | `add_update_accepted` records the `accepted_request`; `add_update_completed` records the (empty) success outcome |
+| tests | `machines_tests.blood` (8 tests, +410 LOC) + `workflow_machines_tests.blood` (6 tests, +594 LOC) — see the parity table |
+
+Parity oracle — their tests by name:
+
+| their test | the port | status |
+|---|---|---|
+| `core_tests/updates.rs::replay_with_empty_first_task` | `workflow_machines_tests.blood::replay_with_empty_first_task` | matched |
+| `core_tests/updates.rs::initial_request_sent_back` (rstest `reject` ∈ {false, true}) | `workflow_machines_tests.blood::initial_request_sent_back` (both cases via `initial_request_sent_back_case`) | matched |
+| `core_tests/updates.rs::speculative_wft_with_command_event` | `workflow_machines_tests.blood::speculative_wft_with_command_event` | matched (the reset is `wm_reset_last_started_id` directly — see the divergences) |
+| `core_tests/updates.rs::replay_with_signal_and_update_same_task` | `workflow_machines_tests.blood::replay_with_signal_and_update_same_task` | matched |
+| `core_tests/updates.rs::update_activation_has_update_id` | `workflow_machines_tests.blood::update_activation_has_update_id` | matched |
+| `core_tests/updates.rs::update_activation_has_propagated_nexus_serialization_context` | `workflow_machines_tests.blood::update_activation_has_propagated_nexus_serialization_context` | matched |
+| `update_state_machine.rs`'s `fsm!` rows | `machines_tests.blood::update_machine_transition_coverage` + `UPDATE_TRANSITIONS` (15 rows, 11 states, 6 events, every row both directions) | matched |
+| `update_state_machine.rs` (no unit `mod test`) | `update_machine_init_emits_do_update_job` + `update_machine_handle_response_accept_emits_message_and_command` + `update_machine_handle_response_reject_before_accept` + `update_machine_handle_response_complete_after_accept` + `update_machine_handle_response_empty_result_is_fatal` + `update_machine_handle_response_invalid_transition` + `update_machine_handle_command_and_event` | matched (the convention for machines without unit tests: coverage + constructor + adapt ports) |
+| `protosext/protocol_messages.rs` (no unit `mod test`) | the message-decode legs of `initial_request_sent_back` + `replay_with_empty_first_task` (the lookahead decodes the UpdateAccepted event via `incoming_protocol_message_from_event`) | matched |
+
+Deferred to M2 / M3 / later (dated):
+
+- 2026-12-31 — **The three discarded-first-task tests of `updates.rs` are deferred**
+  (`patch_after_discarded_first_task_rejection_replays`,
+  `lang_flag_selection_after_discarded_first_task_rejection_matches_replay`,
+  `cached_replay_of_other_workers_task_ignores_discarded_lang_flags`): they need eviction
+  (`evict_after_report` — the harness has no cache eviction), the replay worker
+  (`init_replay_worker`), and completion-metadata capture. The machinery they exercise
+  (`only_rejects_updates`, `wm_reset_last_started_id`, the flag-adoption path) is ported.
+- 2026-12-31 — **The e2e-latency metric stays deferred** (inherited from M5b-2a-2 — no
+  `MetricsContext`).
+- 2026-12-31 — **The M5b-2a-2 deferrals "protocol-message command handling + the
+  `update_only_task` computation" are now shipped** (this milestone). Still deferred from that
+  entry: the replay-latency metric, and the `replay_only` WorkerConfig field (the
+  `encountered_non_replay_wft` condition omits it).
+
+Divergences:
+
+- 2026-12-31 — **The `fsm!` block is hand-rolled** (core-evaluation §5): `UpdateState` /
+  `UpdateEvent` enums + one `match (state, event)` in `update_on_event` + the declarative
+  `UPDATE_TRANSITIONS` table + a coverage driver exercising every row both directions. Their
+  `RequestInitiated` carries its `original_request` payload, so the state variant carries it too
+  (the child machine's `Cancelled` pattern); the machine's value types are NOT `@derive(Copy)`
+  (states hold the request; events hold failures + payloads) — unlike the signal-external / child
+  machines, whose payloads were Copy.
+- 2026-12-31 — **`UpdateMsg::pack` writes the `Any` by hand** (no prost registry):
+  `{type_url, value: encode}` for the three type URLs (Acceptance / Rejection / Response);
+  `REJECTION_TYPE_URL` is a const.
+- 2026-12-31 — **Their `handle_response`'s `InvalidTransition` mapping is preserved** — the
+  `on_event` fallback is a nondeterminism, and `handle_response` rewrites it to "Invalid
+  transition while handling update response (id {id}) in state {state}". Their `MachineError`
+  split collapses into one `WFMachinesError`.
+- 2026-12-31 — **The Reject asymmetry is faithful**: a rejection ships its message WITHOUT a
+  `ProtocolMessage` command (the server needs no recorded id for it); accept / complete / fail
+  ship both.
+- 2026-12-31 — **Their `unimplemented!("Query responses should not make it down into the
+  machines")` arm becomes `.Err(fatal(...))`** — same message.
+- 2026-12-31 — **`DelayedAction` is a single ordered enum** (LA marker + protocol message),
+  replacing M5b-2a-2's LA-only `peeked_la_events` vec, preserving their scan-order application
+  (the LA leg needs `self` mutated; the protocol-message leg needs the stashed admitted messages).
+- 2026-12-31 — **`protocol_messages.rs`'s `anyhow::Error`s become `WFMachinesError`s** (no
+  `fails`); the `Any` body decode is a type-url dispatch (`UPDATE_REQUEST_TYPE_URL`) since Blood's
+  generated protos carry no registry; `headers()` returns the proto entry list (the
+  `DoUpdate_HeadersEntry` shape, like `header_to_signal_headers`); the accessors' `expect`s are
+  unreachable-by-construction (`TryFrom<Request>` validates `input` + `meta`, so the `.None` legs
+  stand in for their `panic!`s).
+- 2026-12-31 — **Protocol messages are decoded at validation** (`protosext.blood`): their `TryFrom`
+  runs `messages.into_iter().map(TryInto::try_into).try_collect()?`, so an undecodable message
+  fails the whole poll response — here `.BadProtocolMessage`. `PreparedWFT.messages` /
+  `ValidPollWFTQResponse.messages` are now `Vec<IncomingProtocolMessage>`.
+- 2026-12-31 — **The completion path drains the outbox + consumes `reset_history_event_id`**
+  (`workflows.blood`): the drain happens before the retention clone (the retained machines keep
+  the now-empty outbox); the reset lands on the retained machines (their `mark_wft_complete`
+  resets the live machines — an unretained finished run has nothing to reset). The eviction leg
+  (`evict_after_report`) stays deferred with the harness's cache eviction.
+- 2026-12-31 — **`add_update_accepted` / `add_update_completed` now record the request + outcome**
+  (their versions do; the lookahead's protocol-message leg decodes `accepted_request` back into
+  the message the server would have sent).
+- 2026-12-31 — **The `updates.rs` ports are orchestrator-level** (the canned-history convention):
+  their harness drives the mock worker (poll batches, completion mocks, the
+  `reset_history_event_id` completion response); the ports drive the same state transitions
+  through `wm_new_work_from_server` / `wm_get_wf_activation` / `wm_iterate_machines` +
+  `wm_reset_last_started_id`.
+
+M6 targets (parity-sweep fan-out) — the remaining deferred test groups:
+
+- `core_tests/queries.rs` (19 tests) + `core_tests/event_groups.rs` — M2 (query machinery);
+  prerequisites: the query leg of `handle_driven_results`, `put_queries_in_act`, the
+  `RespondLegacyQuery` → `respond_query_task_completed` RPC, and the `WftFailureKind` legs of
+  `failed_completion`.
+- `core_tests/local_activity_workflow_task.rs::failed_tasks_from_every_history_page_are_named` —
+  M3 (the paging carry-over); prerequisites: `add_wfe_started_with_wft_timeout` + a paged mock
+  client (the sole coverage of `failed_wft_started_ids` across pages).
+- The three discarded-first-task tests of `updates.rs` — prerequisites: eviction + replay worker
+  + metadata capture.
+- The remaining `core_tests` groups (`activity_tasks`, `child_workflows` beyond the two
+  cancel-wait ports, `local_activity_eviction`, `nexus_operations`, `query_eviction`,
+  `replay_flag`, `workers`, `workflow_cancels`, and the bulk of `workflow_tasks`) — the M6
+  fan-out, per-group prerequisites TBD.

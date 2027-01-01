@@ -26,6 +26,15 @@ namespace temporalio.core
 //  * `upserting_change_version_directly` (their
 //    `machines/upsert_search_attributes_state_machine.rs` rstest) — the upsert-SA leg, ported by
 //    name with all four `flag_in_history` × `with_patched_cmd` combinations (M5b-2a-1).
+//  * `replay_with_empty_first_task` / `initial_request_sent_back` /
+//    `speculative_wft_with_command_event` / `replay_with_signal_and_update_same_task` /
+//    `update_activation_has_update_id` /
+//    `update_activation_has_propagated_nexus_serialization_context` (their
+//    `core_tests/updates.rs`) — the update-protocol legs, ported by name (M5b-2b). The three
+//    discarded-first-task tests (`patch_after_discarded_first_task_rejection_replays`,
+//    `lang_flag_selection_after_discarded_first_task_rejection_matches_replay`,
+//    `cached_replay_of_other_workers_task_ignores_discarded_lang_flags`) need eviction + a replay
+//    worker + completion-metadata capture — deferred (docs/CLONE-MAP.md).
 // The worker-level histories here are single `HistoryUpdate`s applied in WFT sequences (the
 // reference delivers them in response batches), which is exactly what `new_work_from_server`
 // does per poll. Their `poll_and_reply` asserts the *shipped* activation, so these tests run
@@ -106,7 +115,7 @@ test "workflow_machines_hello_world_completes" {
         let _ = TestHistoryBuilder.add_workflow_task_started(mut t)
         let hist = wm_test_update(t)
         let wfm = wm_new(wm_test_basics(hist.clone()))
-        let applied = wm_new_work_from_server(mut wfm, hist, false)
+        let applied = wm_new_work_from_server(mut wfm, hist, [], false)
         assert applied is .Ok(_)
 
         let activation = wm_get_wf_activation(mut wfm)
@@ -160,7 +169,7 @@ test "workflow_machines_complete_round_trip" {
         let _ = TestHistoryBuilder.add_workflow_execution_completed(mut t)
         let hist = wm_test_update(t)
         let wfm = wm_new(wm_test_basics(hist.clone()))
-        let _ = wm_new_work_from_server(mut wfm, hist.clone(), false)
+        let _ = wm_new_work_from_server(mut wfm, hist.clone(), [], false)
         let _ = wm_get_wf_activation(mut wfm)
 
         let done = WFCommand {
@@ -171,7 +180,7 @@ test "workflow_machines_complete_round_trip" {
         let complete_key: i64 = wfm.commands[0].machine
 
         // The next WFT sequence carries WFTC + WEC.
-        let _ = wm_new_work_from_server(mut wfm, hist.clone(), false)
+        let _ = wm_new_work_from_server(mut wfm, hist.clone(), [], false)
         assert wfm.have_seen_terminal_event == true
 
         // The WFT machine reached `Completed` ...
@@ -212,7 +221,7 @@ test "signal_activation_has_originating_event_id" {
     let _ = TestHistoryBuilder.add_workflow_execution_completed(mut t)
     let hist = wm_test_update(t)
     let wfm = wm_new(wm_test_basics(hist.clone()))
-    let _ = wm_new_work_from_server(mut wfm, hist.clone(), false)
+    let _ = wm_new_work_from_server(mut wfm, hist.clone(), [], false)
     let act1 = wm_get_wf_activation(mut wfm)
     assert act1.jobs.len() == 1u64
     if act1.jobs[0].variant is .Some(.InitializeWorkflow(_)) {
@@ -222,7 +231,7 @@ test "signal_activation_has_originating_event_id" {
     }
 
     // The second WFT sequence is WFTC + Signaled + WTFS + WFTS.
-    let _ = wm_new_work_from_server(mut wfm, hist.clone(), false)
+    let _ = wm_new_work_from_server(mut wfm, hist.clone(), [], false)
     let act2 = wm_get_wf_activation(mut wfm)
     assert act2.jobs.len() == 1u64
     if act2.jobs[0].variant is .Some(.SignalWorkflow(sig)) {
@@ -245,7 +254,7 @@ test "workflow_update_random_seed_on_workflow_reset" {
         let wfm = wm_new(wm_test_basics(hist.clone()))
 
         // First WFT: init only; lang starts the timer the history will fire.
-        let _ = wm_new_work_from_server(mut wfm, hist.clone(), false)
+        let _ = wm_new_work_from_server(mut wfm, hist.clone(), [], false)
         let act1 = wm_get_wf_activation(mut wfm)
         wf_prepare_to_ship_activation(mut act1)
         assert_init_job(act1)
@@ -258,7 +267,7 @@ test "workflow_update_random_seed_on_workflow_reset" {
 
         // The second WFT sequence carries WFTC + the timer + the second task + the reset failure:
         // the timer fires and the reset re-seeds lang.
-        let _ = wm_new_work_from_server(mut wfm, hist.clone(), false)
+        let _ = wm_new_work_from_server(mut wfm, hist.clone(), [], false)
         let act2 = wm_get_wf_activation(mut wfm)
         wf_prepare_to_ship_activation(mut act2)
         assert act2.jobs.len() == 2u64
@@ -295,14 +304,14 @@ test "simple_timer_fail_wf_execution" {
         let t = canned_single_timer("1")
         let hist = wm_test_update(t)
         let wfm = wm_new(wm_test_basics(hist.clone()))
-        let _ = wm_new_work_from_server(mut wfm, hist.clone(), false)
+        let _ = wm_new_work_from_server(mut wfm, hist.clone(), [], false)
         let act1 = wm_get_wf_activation(mut wfm)
         wf_prepare_to_ship_activation(mut act1)
         assert_init_job(act1)
         let _ = wm_iterate_machines(mut wfm, [start_timer_cmd(1u32)])
 
         // The next WFT sequence fires the timer.
-        let _ = wm_new_work_from_server(mut wfm, hist.clone(), false)
+        let _ = wm_new_work_from_server(mut wfm, hist.clone(), [], false)
         let act2 = wm_get_wf_activation(mut wfm)
         wf_prepare_to_ship_activation(mut act2)
         assert act2.jobs.len() == 1u64
@@ -347,7 +356,7 @@ test "single_timer" {
         let t = canned_single_timer("1")
         let hist = wm_test_update(t)
         let wfm = wm_new(wm_test_basics(hist.clone()))
-        let _ = wm_new_work_from_server(mut wfm, hist.clone(), false)
+        let _ = wm_new_work_from_server(mut wfm, hist.clone(), [], false)
         let act1 = wm_get_wf_activation(mut wfm)
         wf_prepare_to_ship_activation(mut act1)
         assert_init_job(act1)
@@ -364,7 +373,7 @@ test "single_timer" {
         }
 
         // The next WFT sequence carries WFTC + TimerStarted + TimerFired + WFT + WFTS.
-        let _ = wm_new_work_from_server(mut wfm, hist.clone(), false)
+        let _ = wm_new_work_from_server(mut wfm, hist.clone(), [], false)
         let act2 = wm_get_wf_activation(mut wfm)
         wf_prepare_to_ship_activation(mut act2)
         assert act2.jobs.len() == 1u64
@@ -386,7 +395,7 @@ test "single_timer_replay_loop_applies_the_next_sequence_without_a_new_fetch" {
         let t = canned_single_timer("1")
         let hist = wm_test_update(t)
         let wfm = wm_new(wm_test_basics(hist.clone()))
-        let _ = wm_new_work_from_server(mut wfm, hist.clone(), false)
+        let _ = wm_new_work_from_server(mut wfm, hist.clone(), [], false)
         let act1 = wm_get_wf_activation(mut wfm)
         wf_prepare_to_ship_activation(mut act1)
         assert_init_job(act1)
@@ -424,7 +433,7 @@ test "timer_cancel" {
         let t = canned_cancel_timer("1", "2")
         let hist = wm_test_update(t)
         let wfm = wm_new(wm_test_basics(hist.clone()))
-        let _ = wm_new_work_from_server(mut wfm, hist.clone(), false)
+        let _ = wm_new_work_from_server(mut wfm, hist.clone(), [], false)
         let act1 = wm_get_wf_activation(mut wfm)
         wf_prepare_to_ship_activation(mut act1)
         assert_init_job(act1)
@@ -439,7 +448,7 @@ test "timer_cancel" {
 
         // The next WFT sequence: WFTC + both TimerStarteds + the wait timer's TimerFired + WFT +
         // WFTS — the wait timer (seq 1) fires.
-        let _ = wm_new_work_from_server(mut wfm, hist.clone(), false)
+        let _ = wm_new_work_from_server(mut wfm, hist.clone(), [], false)
         let act2 = wm_get_wf_activation(mut wfm)
         wf_prepare_to_ship_activation(mut act2)
         assert act2.jobs.len() == 1u64
@@ -469,7 +478,7 @@ test "cancel_timer_before_sent_wf_bridge" {
         let _ = TestHistoryBuilder.add_workflow_execution_completed(mut t)
         let hist = wm_test_update(t)
         let wfm = wm_new(wm_test_basics(hist.clone()))
-        let _ = wm_new_work_from_server(mut wfm, hist.clone(), false)
+        let _ = wm_new_work_from_server(mut wfm, hist.clone(), [], false)
         let act1 = wm_get_wf_activation(mut wfm)
         wf_prepare_to_ship_activation(mut act1)
         assert_init_job(act1)
@@ -508,7 +517,7 @@ test "parallel_timer_test_across_wf_bridge" {
         let t = canned_parallel_timer("1", "2")
         let hist = wm_test_update(t)
         let wfm = wm_new(wm_test_basics(hist.clone()))
-        let _ = wm_new_work_from_server(mut wfm, hist.clone(), false)
+        let _ = wm_new_work_from_server(mut wfm, hist.clone(), [], false)
         let act1 = wm_get_wf_activation(mut wfm)
         wf_prepare_to_ship_activation(mut act1)
         assert_init_job(act1)
@@ -518,7 +527,7 @@ test "parallel_timer_test_across_wf_bridge" {
         assert cmds.len() == 2u64
 
         // The next WFT sequence: WFTC + both TimerStarteds + both TimerFireds + WFT + WFTS.
-        let _ = wm_new_work_from_server(mut wfm, hist.clone(), false)
+        let _ = wm_new_work_from_server(mut wfm, hist.clone(), [], false)
         let act2 = wm_get_wf_activation(mut wfm)
         wf_prepare_to_ship_activation(mut act2)
         assert act2.jobs.len() == 2u64
@@ -569,7 +578,7 @@ test "single_activity_completion" {
         let t = canned_single_activity("fake_activity")
         let hist = wm_test_update(t)
         let wfm = wm_new(wm_test_basics(hist.clone()))
-        let _ = wm_new_work_from_server(mut wfm, hist.clone(), false)
+        let _ = wm_new_work_from_server(mut wfm, hist.clone(), [], false)
         let act1 = wm_get_wf_activation(mut wfm)
         wf_prepare_to_ship_activation(mut act1)
         assert_init_job(act1)
@@ -580,7 +589,7 @@ test "single_activity_completion" {
         assert cmds[0].command_type is .ScheduleActivityTask
 
         // The next WFT sequence: WFTC + ATS + ATStarted + ATCompleted + WTFS + WFTS.
-        let _ = wm_new_work_from_server(mut wfm, hist.clone(), false)
+        let _ = wm_new_work_from_server(mut wfm, hist.clone(), [], false)
         let act2 = wm_get_wf_activation(mut wfm)
         wf_prepare_to_ship_activation(mut act2)
         assert act2.jobs.len() == 1u64
@@ -617,7 +626,7 @@ test "single_activity_completion_failure" {
         let t = canned_single_failed_activity("fake_activity")
         let hist = wm_test_update(t)
         let wfm = wm_new(wm_test_basics(hist.clone()))
-        let _ = wm_new_work_from_server(mut wfm, hist.clone(), false)
+        let _ = wm_new_work_from_server(mut wfm, hist.clone(), [], false)
         let act1 = wm_get_wf_activation(mut wfm)
         wf_prepare_to_ship_activation(mut act1)
         assert_init_job(act1)
@@ -627,7 +636,7 @@ test "single_activity_completion_failure" {
         assert cmds.len() == 1u64
         assert cmds[0].command_type is .ScheduleActivityTask
 
-        let _ = wm_new_work_from_server(mut wfm, hist.clone(), false)
+        let _ = wm_new_work_from_server(mut wfm, hist.clone(), [], false)
         let act2 = wm_get_wf_activation(mut wfm)
         wf_prepare_to_ship_activation(mut act2)
         assert act2.jobs.len() == 1u64
@@ -732,7 +741,7 @@ test "sends_signal" {
             let t = canned_sends_signal(fails)
             let hist = wm_test_update(t)
             let wfm = wm_new(wm_test_basics(hist.clone()))
-            let _ = wm_new_work_from_server(mut wfm, hist.clone(), false)
+            let _ = wm_new_work_from_server(mut wfm, hist.clone(), [], false)
             let act1 = wm_get_wf_activation(mut wfm)
             wf_prepare_to_ship_activation(mut act1)
             assert_init_job(act1)
@@ -765,7 +774,7 @@ test "sends_signal" {
             }
 
             // WFT#2 carries the signal-initiated + the external resolve; lang is notified.
-            let _ = wm_new_work_from_server(mut wfm, hist.clone(), false)
+            let _ = wm_new_work_from_server(mut wfm, hist.clone(), [], false)
             let act2 = wm_get_wf_activation(mut wfm)
             wf_prepare_to_ship_activation(mut act2)
             assert act2.jobs.len() == 1u64
@@ -820,7 +829,7 @@ test "cancels_before_sending" {
         let _ = TestHistoryBuilder.add_workflow_execution_completed(mut t)
         let hist = wm_test_update(t)
         let wfm = wm_new(wm_test_basics(hist.clone()))
-        let _ = wm_new_work_from_server(mut wfm, hist.clone(), false)
+        let _ = wm_new_work_from_server(mut wfm, hist.clone(), [], false)
         let act1 = wm_get_wf_activation(mut wfm)
         wf_prepare_to_ship_activation(mut act1)
         assert_init_job(act1)
@@ -927,7 +936,7 @@ test "sends_cancel_canned" {
             let t = canned_sends_cancel(fails)
             let hist = wm_test_update(t)
             let wfm = wm_new(wm_test_basics(hist.clone()))
-            let _ = wm_new_work_from_server(mut wfm, hist.clone(), false)
+            let _ = wm_new_work_from_server(mut wfm, hist.clone(), [], false)
             let act1 = wm_get_wf_activation(mut wfm)
             wf_prepare_to_ship_activation(mut act1)
             assert_init_job(act1)
@@ -947,7 +956,7 @@ test "sends_cancel_canned" {
             }
 
             // WFT#2 carries the cancel-initiated + the external resolve; lang is notified.
-            let _ = wm_new_work_from_server(mut wfm, hist.clone(), false)
+            let _ = wm_new_work_from_server(mut wfm, hist.clone(), [], false)
             let act2 = wm_get_wf_activation(mut wfm)
             wf_prepare_to_ship_activation(mut act2)
             assert act2.jobs.len() == 1u64
@@ -1156,7 +1165,7 @@ test "child_cancel_wait_requested_resolves_on_acknowledgment" {
             let wfm = wm_new(wm_test_basics(hist.clone()))
 
             // Their `gen_assert_and_reply` step 1: InitializeWorkflow; lang starts the child.
-            let _ = wm_new_work_from_server(mut wfm, hist.clone(), false)
+            let _ = wm_new_work_from_server(mut wfm, hist.clone(), [], false)
             let act1 = wm_get_wf_activation(mut wfm)
             wf_prepare_to_ship_activation(mut act1)
             assert_init_job(act1)
@@ -1164,7 +1173,7 @@ test "child_cancel_wait_requested_resolves_on_acknowledgment" {
 
             // Step 2: the start is initiated + the child starts → the start resolves with the
             // child's run id; lang cancels the child.
-            let _ = wm_new_work_from_server(mut wfm, hist.clone(), false)
+            let _ = wm_new_work_from_server(mut wfm, hist.clone(), [], false)
             let act2 = wm_get_wf_activation(mut wfm)
             wf_prepare_to_ship_activation(mut act2)
             assert act2.jobs.len() == 1u64
@@ -1199,13 +1208,13 @@ test "child_cancel_wait_requested_resolves_on_acknowledgment" {
             let second: str = if case.finish_before_ack { "ack" } else { "outcome" }
 
             // Step 3: the cancel-acknowledgment events + the first signal.
-            let _ = wm_new_work_from_server(mut wfm, hist.clone(), false)
+            let _ = wm_new_work_from_server(mut wfm, hist.clone(), [], false)
             let act3 = wm_get_wf_activation(mut wfm)
             wf_prepare_to_ship_activation(mut act3)
             assert_child_notification(act3, first, expect_first_resolution)
 
             // Step 4: the remaining event + the second signal; lang completes.
-            let _ = wm_new_work_from_server(mut wfm, hist.clone(), false)
+            let _ = wm_new_work_from_server(mut wfm, hist.clone(), [], false)
             let act4 = wm_get_wf_activation(mut wfm)
             wf_prepare_to_ship_activation(mut act4)
             assert_child_notification(act4, second, !expect_first_resolution)
@@ -1251,7 +1260,7 @@ test "child_cancel_wait_requested_acknowledged_before_start" {
         let wfm = wm_new(wm_test_basics(hist.clone()))
 
         // Step 1: InitializeWorkflow; lang starts the child.
-        let _ = wm_new_work_from_server(mut wfm, hist.clone(), false)
+        let _ = wm_new_work_from_server(mut wfm, hist.clone(), [], false)
         let act1 = wm_get_wf_activation(mut wfm)
         wf_prepare_to_ship_activation(mut act1)
         assert_init_job(act1)
@@ -1259,7 +1268,7 @@ test "child_cancel_wait_requested_acknowledged_before_start" {
 
         // Step 2: the start is initiated; the *parent* is cancelled → lang is told to cancel the
         // workflow, and cancels the child.
-        let _ = wm_new_work_from_server(mut wfm, hist.clone(), false)
+        let _ = wm_new_work_from_server(mut wfm, hist.clone(), [], false)
         let act2 = wm_get_wf_activation(mut wfm)
         wf_prepare_to_ship_activation(mut act2)
         assert act2.jobs.len() == 1u64
@@ -1281,7 +1290,7 @@ test "child_cancel_wait_requested_acknowledged_before_start" {
         }
 
         // Step 3: the server acknowledges → the child's *start* resolves with a cancellation.
-        let _ = wm_new_work_from_server(mut wfm, hist.clone(), false)
+        let _ = wm_new_work_from_server(mut wfm, hist.clone(), [], false)
         let act3 = wm_get_wf_activation(mut wfm)
         wf_prepare_to_ship_activation(mut act3)
         assert act3.jobs.len() == 1u64
@@ -1299,7 +1308,7 @@ test "child_cancel_wait_requested_acknowledged_before_start" {
 
         // Step 4: the child starts + completes + the "finish" signal → the late events are
         // ignored (the start was resolved on cancellation); lang completes.
-        let _ = wm_new_work_from_server(mut wfm, hist.clone(), false)
+        let _ = wm_new_work_from_server(mut wfm, hist.clone(), [], false)
         let act4 = wm_get_wf_activation(mut wfm)
         wf_prepare_to_ship_activation(mut act4)
         assert act4.jobs.len() == 1u64
@@ -1359,7 +1368,7 @@ test "jobless_replay_fetch_preserves_patch_lookahead" {
             info1.workflow_task_started_event_id,
         )
         let wfm = wm_new(wm_test_basics(hist.clone()))
-        let _ = wm_new_work_from_server(mut wfm, hist.clone(), false)
+        let _ = wm_new_work_from_server(mut wfm, hist.clone(), [], false)
 
         // Their `initial`: the first activation initializes; lang's StartTimer(1) becomes the
         // timer's server command.
@@ -1375,9 +1384,9 @@ test "jobless_replay_fetch_preserves_patch_lookahead" {
         // `SignalWorkflow`, and the lookahead scan over the next sequence finds the patch marker →
         // `NotifyHasPatch`. Their `resumed` is still replaying and is
         // `[NotifyHasPatch, SignalWorkflow]` after the ship sort.
-        let _ = wm_new_work_from_server(mut wfm, hist.clone(), false)
-        let _ = wm_new_work_from_server(mut wfm, hist.clone(), false)
-        let _ = wm_new_work_from_server(mut wfm, hist.clone(), false)
+        let _ = wm_new_work_from_server(mut wfm, hist.clone(), [], false)
+        let _ = wm_new_work_from_server(mut wfm, hist.clone(), [], false)
+        let _ = wm_new_work_from_server(mut wfm, hist.clone(), [], false)
         let act2 = wm_get_wf_activation(mut wfm)
         wf_prepare_to_ship_activation(mut act2)
         assert act2.is_replaying
@@ -1467,7 +1476,7 @@ priv fn upserting_change_version_case(flag_in_history: bool, with_patched_cmd: b
         task_queue: "tq",
         r#namespace: "default",
     })
-    let _ = wm_new_work_from_server(mut wfm, batch1, false)
+    let _ = wm_new_work_from_server(mut wfm, batch1, [], false)
     let act1 = wm_get_wf_activation(mut wfm)
     wf_prepare_to_ship_activation(mut act1)
     assert_init_job(act1)
@@ -1517,7 +1526,7 @@ priv fn upserting_change_version_case(flag_in_history: bool, with_patched_cmd: b
 
     // "Now ensure that encountering the upsert in history works fine" — the second activation
     // carries only the signal job.
-    let _ = wm_new_work_from_server(mut wfm, batch2, false)
+    let _ = wm_new_work_from_server(mut wfm, batch2, [], false)
     let act2 = wm_get_wf_activation(mut wfm)
     wf_prepare_to_ship_activation(mut act2)
     assert act2.jobs.len() == 1u64
@@ -1537,5 +1546,510 @@ test "upserting_change_version_directly" {
         upserting_change_version_case(true, false)
         upserting_change_version_case(false, true)
         upserting_change_version_case(false, false)
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Updates (M5b-2b) — the `core_tests/updates.rs` ports
+// ---------------------------------------------------------------------------------------------
+
+/// Their `add_update_request` (`PollWFTRespExt`, `integ_helpers.rs`) — the update-request protocol
+/// message a poll response carries, decoded here (their validation runs the `TryFrom`).
+fn wm_update_request_message_ctx(
+    move update_id: str,
+    after_event_id: i64,
+    move ctx: std.Option<temporal.api.nexus.v1.PropagatedSerializationContext>,
+) -> IncomingProtocolMessage {
+    let request = temporal.api.update.v1.Request {
+        meta: .Some(temporal.api.update.v1.Meta {
+            update_id: update_id.clone(),
+            identity: "agent_id",
+        }),
+        input: .Some(temporal.api.update.v1.Input { name: "update_fn" }),
+        propagated_nexus_serialization_context: ctx,
+    }
+    let message = temporal.api.protocol.v1.Message {
+        id: "update-${update_id}",
+        protocol_instance_id: update_id,
+        body: .Some(google.protobuf.Any {
+            type_url: UPDATE_REQUEST_TYPE_URL,
+            value: temporal.api.update.v1.Request.encode(request),
+        }),
+        sequencing_id: .Some(.EventId(after_event_id)),
+    }
+    let .Ok(im) = incoming_protocol_message_from_message(message) else { assert false }
+    im
+}
+
+fn wm_update_request_message(move update_id: str, after_event_id: i64) -> IncomingProtocolMessage {
+    wm_update_request_message_ctx(update_id, after_event_id, .None)
+}
+
+/// Lang's `UpdateResponse` as a workflow command (their `UpdateResponse { .. }.into()`).
+fn update_response_cmd(
+    move instance_id: str,
+    move resp: coresdk.workflow_commands.UpdateResponse_Response,
+) -> WFCommand {
+    WFCommand {
+        variant: .UpdateResponse(coresdk.workflow_commands.UpdateResponse {
+            protocol_instance_id: instance_id,
+            response: .Some(resp),
+        }),
+        annotations: empty_annotations(),
+    }
+}
+
+/// One `initial_request_sent_back` rstest case (their `reject` ∈ {false, true}).
+priv fn initial_request_sent_back_case(reject: bool) -> () needs { std.sys.Clock } {
+    // Their `initial_request_sent_back`: WES + a scheduled/started task; the poll response carries
+    // an update request message. The activation carries the `DoUpdate` job; lang's accept / reject
+    // ships the request back — their completion mock asserts the message's request is the
+    // original.
+    //
+    // Divergence: their harness drives this through the mock worker (the completion mock pops the
+    // message). The orchestrator port exercises the machines' half: the message queues the
+    // `DoUpdate` job, and the accept / reject response fills the message outbox.
+    let t = TestHistoryBuilder {}
+    let _ = TestHistoryBuilder.add_by_type(mut t, .WorkflowExecutionStarted)
+    TestHistoryBuilder.add_workflow_task_scheduled_and_started(mut t)
+    let hist = wm_test_update(t)
+    let msgs: std.Vec<IncomingProtocolMessage> = [wm_update_request_message("upd-1", 1i64)]
+    let wfm = wm_new(wm_test_basics(hist.clone()))
+    let _ = wm_new_work_from_server(mut wfm, hist.clone(), msgs, false)
+
+    // The init job ships alongside the `DoUpdate` job (their test completes the activation with
+    // the `UpdateResponse` alone).
+    let act = wm_get_wf_activation(mut wfm)
+    wf_prepare_to_ship_activation(mut act)
+    assert act.jobs.len() == 2u64
+    let found_update = false
+    let ai: u64 = 0
+    while ai < act.jobs.len() {
+        if act.jobs[ai].variant is .Some(.DoUpdate(du)) {
+            found_update = true
+            assert du.id == "upd-1"
+            assert du.protocol_instance_id == "upd-1"
+            assert du.name == "update_fn"
+            // Live → the validator runs.
+            assert du.run_validator
+        }
+        ai += 1
+    }
+    assert found_update
+
+    let resp_variant: coresdk.workflow_commands.UpdateResponse_Response = match reject {
+        true => .Rejected(temporal.api.failure.v1.Failure {}),
+        false => .Accepted(google.protobuf.Empty {}),
+    }
+    let iterated = wm_iterate_machines(mut wfm, [update_response_cmd("upd-1", resp_variant)])
+    assert iterated is .Ok(_)
+
+    // The ship-back message; their completion mock asserts the request it carries is the
+    // original.
+    assert wm_has_messages(wfm)
+    let messages = wm_drain_messages(mut wfm)
+    assert messages.len() == 1u64
+    let m = messages[0]
+    if reject {
+        assert m.id == "update-upd-1/reject"
+        if m.body is .Some(body) {
+            assert body.type_url == REJECTION_TYPE_URL
+            let decoded: std.Result<temporal.api.update.v1.Rejection, proto.Error> = try {
+                temporal.api.update.v1.Rejection.decode(
+                    body.value.view_of(),
+                    proto.Options.standard(),
+                )?
+            }
+            if decoded is .Ok(rej) {
+                if rej.rejected_request is .Some(r) {
+                    if r.meta is .Some(mt) {
+                        assert mt.update_id == "upd-1"
+                        assert mt.identity == "agent_id"
+                    } else {
+                        assert false
+                    }
+                    if r.input is .Some(inp) {
+                        assert inp.name == "update_fn"
+                    } else {
+                        assert false
+                    }
+                } else {
+                    assert false
+                }
+            } else {
+                assert false
+            }
+        } else {
+            assert false
+        }
+    } else {
+        assert m.id == "update-upd-1/accept"
+        if m.body is .Some(body) {
+            assert body.type_url == "type.googleapis.com/temporal.api.update.v1.Acceptance"
+            let decoded: std.Result<temporal.api.update.v1.Acceptance, proto.Error> = try {
+                temporal.api.update.v1.Acceptance.decode(
+                    body.value.view_of(),
+                    proto.Options.standard(),
+                )?
+            }
+            if decoded is .Ok(acc) {
+                assert acc.accepted_request_message_id == "update-upd-1"
+                assert acc.accepted_request_sequencing_event_id == 1i64
+                if acc.accepted_request is .Some(r) {
+                    if r.meta is .Some(mt) {
+                        assert mt.update_id == "upd-1"
+                        assert mt.identity == "agent_id"
+                    } else {
+                        assert false
+                    }
+                    if r.input is .Some(inp) {
+                        assert inp.name == "update_fn"
+                    } else {
+                        assert false
+                    }
+                } else {
+                    assert false
+                }
+            } else {
+                assert false
+            }
+        } else {
+            assert false
+        }
+    }
+}
+
+test "initial_request_sent_back" {
+    provide { std.sys.Clock.Fixed } {
+        initial_request_sent_back_case(false)
+        initial_request_sent_back_case(true)
+    }
+}
+
+test "update_activation_has_update_id" {
+    provide { std.sys.Clock.Fixed } {
+        // Their `update_activation_has_update_id`: the `DoUpdate` job's `id` is the update id.
+        let t = TestHistoryBuilder {}
+        let _ = TestHistoryBuilder.add_by_type(mut t, .WorkflowExecutionStarted)
+        TestHistoryBuilder.add_workflow_task_scheduled_and_started(mut t)
+        let hist = wm_test_update(t)
+        let msgs: std.Vec<IncomingProtocolMessage> = [wm_update_request_message("upd-1", 1i64)]
+        let wfm = wm_new(wm_test_basics(hist.clone()))
+        let _ = wm_new_work_from_server(mut wfm, hist.clone(), msgs, false)
+        let act = wm_get_wf_activation(mut wfm)
+        let found_update = false
+        let ai: u64 = 0
+        while ai < act.jobs.len() {
+            if act.jobs[ai].variant is .Some(.DoUpdate(du)) {
+                found_update = true
+                assert du.id == "upd-1"
+            }
+            ai += 1
+        }
+        assert found_update
+        let _ = wm_iterate_machines(
+            mut wfm,
+            [update_response_cmd("upd-1", .Accepted(google.protobuf.Empty {}))],
+        )
+    }
+}
+
+test "update_activation_has_propagated_nexus_serialization_context" {
+    provide { std.sys.Clock.Fixed } {
+        // Their `update_activation_has_propagated_nexus_serialization_context`: the update
+        // request's nexus context reaches the `DoUpdate` job.
+        let ctx = temporal.api.nexus.v1.PropagatedSerializationContext {
+            endpoint: "my-endpoint",
+            r#service: "my-service",
+            operation: "my-operation",
+        }
+        let t = TestHistoryBuilder {}
+        let _ = TestHistoryBuilder.add_by_type(mut t, .WorkflowExecutionStarted)
+        TestHistoryBuilder.add_workflow_task_scheduled_and_started(mut t)
+        let hist = wm_test_update(t)
+        let msgs: std.Vec<IncomingProtocolMessage> =
+            [wm_update_request_message_ctx("upd-1", 1i64, .Some(ctx))]
+        let wfm = wm_new(wm_test_basics(hist.clone()))
+        let _ = wm_new_work_from_server(mut wfm, hist.clone(), msgs, false)
+        let act = wm_get_wf_activation(mut wfm)
+        let found_update = false
+        let ai: u64 = 0
+        while ai < act.jobs.len() {
+            if act.jobs[ai].variant is .Some(.DoUpdate(du)) {
+                found_update = true
+                if du.propagated_nexus_serialization_context is .Some(got) {
+                    assert got.endpoint == "my-endpoint"
+                    assert got.r#service == "my-service"
+                    assert got.operation == "my-operation"
+                } else {
+                    assert false
+                }
+            }
+            ai += 1
+        }
+        assert found_update
+        let _ = wm_iterate_machines(
+            mut wfm,
+            [update_response_cmd("upd-1", .Accepted(google.protobuf.Empty {}))],
+        )
+    }
+}
+
+test "replay_with_empty_first_task" {
+    provide { std.sys.Clock.Fixed } {
+        // Their `replay_with_empty_first_task`: WES + two full (empty) tasks + an update
+        // accepted + a signal + a full task + the update completed + WEC. On replay the first
+        // activation is init only; the second carries the `DoUpdate` job (the lookahead over the
+        // next sequence makes the protocol message from the recorded UpdateAccepted event); the
+        // third carries the `SignalWorkflow` job.
+        let t = TestHistoryBuilder {}
+        let _ = TestHistoryBuilder.add_by_type(mut t, .WorkflowExecutionStarted)
+        TestHistoryBuilder.add_full_wf_task(mut t)
+        TestHistoryBuilder.add_full_wf_task(mut t)
+        let accept_id = TestHistoryBuilder.add_update_accepted(mut t, "upd1", "update")
+        let _ = TestHistoryBuilder.add_we_signaled(mut t, "hi", [])
+        TestHistoryBuilder.add_full_wf_task(mut t)
+        let _ = TestHistoryBuilder.add_update_completed(mut t, accept_id)
+        let _ = TestHistoryBuilder.add_workflow_execution_completed(mut t)
+        let hist = wm_test_update(t)
+        let wfm = wm_new(wm_test_basics(hist.clone()))
+
+        // The first WFT sequence: init only.
+        let _ = wm_new_work_from_server(mut wfm, hist.clone(), [], false)
+        let act1 = wm_get_wf_activation(mut wfm)
+        wf_prepare_to_ship_activation(mut act1)
+        assert_init_job(act1)
+        let _ = wm_iterate_machines(mut wfm, [])
+
+        // The second sequence is the empty task; the lookahead over the third finds the
+        // UpdateAccepted event and makes the protocol message — the `DoUpdate` job ships.
+        let _ = wm_new_work_from_server(mut wfm, hist.clone(), [], false)
+        let act2 = wm_get_wf_activation(mut wfm)
+        wf_prepare_to_ship_activation(mut act2)
+        assert act2.jobs.len() == 1u64
+        if act2.jobs[0].variant is .Some(.DoUpdate(du)) {
+            assert du.id == "upd1"
+            assert du.protocol_instance_id == "upd1"
+            assert du.name == "update"
+            // Replaying → the validator does not run.
+            assert !du.run_validator
+        } else {
+            assert false
+        }
+        let _ = wm_iterate_machines(
+            mut wfm,
+            [update_response_cmd("upd1", .Accepted(google.protobuf.Empty {}))],
+        )
+
+        // The third sequence carries the signal.
+        let _ = wm_new_work_from_server(mut wfm, hist.clone(), [], false)
+        let act3 = wm_get_wf_activation(mut wfm)
+        wf_prepare_to_ship_activation(mut act3)
+        assert act3.jobs.len() == 1u64
+        if act3.jobs[0].variant is .Some(.SignalWorkflow(sw)) {
+            assert sw.signal_name == "hi"
+        } else {
+            assert false
+        }
+        let _ = wm_iterate_machines(
+            mut wfm,
+            [
+                update_response_cmd("upd1", .Completed(temporal.api.common.v1.Payload {})),
+                complete_workflow_cmd(),
+            ],
+        )
+
+        // The fourth sequence: the UpdateCompleted event consumes the complete command and the
+        // WEC consumes the completion — the update machine ends in its recorded (final) state.
+        let _ = wm_new_work_from_server(mut wfm, hist.clone(), [], false)
+        assert wfm.have_seen_terminal_event == true
+        let ukey = wfm.machines_by_protocol_instance_id.lookup("upd1")
+        assert ukey is .Some(_)
+        if ukey is .Some(k) {
+            let m = wm_machine(wfm, k)
+            assert m is .Ok(_)
+            if m is .Ok(.Update { machine: um }) {
+                assert update_state_name(um.state) == "CompletedCommandRecorded"
+                assert update_machine_is_final_state(um)
+            } else {
+                assert false
+            }
+        }
+    }
+}
+
+test "replay_with_signal_and_update_same_task" {
+    provide { std.sys.Clock.Fixed } {
+        // Their `replay_with_signal_and_update_same_task` — imitating a signal creating a command
+        // before the update validator runs: WES + full task + signal + full task + TimerStarted +
+        // UpdateAccepted + TimerFired + full task + UpdateCompleted + WEC. The second activation
+        // carries `[SignalWorkflow, DoUpdate]` (the lookahead makes the update message); lang's
+        // timer + accept ship; the third activation fires the timer.
+        let t = TestHistoryBuilder {}
+        let _ = TestHistoryBuilder.add_by_type(mut t, .WorkflowExecutionStarted)
+        TestHistoryBuilder.add_full_wf_task(mut t)
+        let _ = TestHistoryBuilder.add_we_signaled(mut t, "hi", [])
+        TestHistoryBuilder.add_full_wf_task(mut t)
+        let timer_id = TestHistoryBuilder.add_timer_started(mut t, "1")
+        let accept_id = TestHistoryBuilder.add_update_accepted(mut t, "upd1", "update")
+        let _ = TestHistoryBuilder.add_timer_fired(mut t, timer_id, "1")
+        TestHistoryBuilder.add_full_wf_task(mut t)
+        let _ = TestHistoryBuilder.add_update_completed(mut t, accept_id)
+        let _ = TestHistoryBuilder.add_workflow_execution_completed(mut t)
+        let hist = wm_test_update(t)
+        let wfm = wm_new(wm_test_basics(hist.clone()))
+
+        let _ = wm_new_work_from_server(mut wfm, hist.clone(), [], false)
+        let act1 = wm_get_wf_activation(mut wfm)
+        wf_prepare_to_ship_activation(mut act1)
+        assert_init_job(act1)
+        let _ = wm_iterate_machines(mut wfm, [])
+
+        // The second sequence: the signal + the lookahead's `DoUpdate`.
+        let _ = wm_new_work_from_server(mut wfm, hist.clone(), [], false)
+        let act2 = wm_get_wf_activation(mut wfm)
+        wf_prepare_to_ship_activation(mut act2)
+        assert act2.jobs.len() == 2u64
+        if act2.jobs[0].variant is .Some(.SignalWorkflow(sw)) {
+            assert sw.signal_name == "hi"
+        } else {
+            assert false
+        }
+        if act2.jobs[1].variant is .Some(.DoUpdate(du)) {
+            assert du.id == "upd1"
+        } else {
+            assert false
+        }
+        // Their completion: the timer command + the update accept.
+        let _ = wm_iterate_machines(
+            mut wfm,
+            [
+                start_timer_cmd(1u32),
+                update_response_cmd("upd1", .Accepted(google.protobuf.Empty {})),
+            ],
+        )
+
+        // The third sequence: the timer fires.
+        let _ = wm_new_work_from_server(mut wfm, hist.clone(), [], false)
+        let act3 = wm_get_wf_activation(mut wfm)
+        wf_prepare_to_ship_activation(mut act3)
+        assert act3.jobs.len() == 1u64
+        if act3.jobs[0].variant is .Some(.FireTimer(ft)) {
+            assert ft.seq == 1u32
+        } else {
+            assert false
+        }
+        let _ = wm_iterate_machines(
+            mut wfm,
+            [
+                update_response_cmd("upd1", .Completed(temporal.api.common.v1.Payload {})),
+                complete_workflow_cmd(),
+            ],
+        )
+
+        // The fourth sequence consumes the update completed + WEC.
+        let _ = wm_new_work_from_server(mut wfm, hist.clone(), [], false)
+        assert wfm.have_seen_terminal_event == true
+        let ukey = wfm.machines_by_protocol_instance_id.lookup("upd1")
+        assert ukey is .Some(_)
+        if ukey is .Some(k) {
+            let m = wm_machine(wfm, k)
+            assert m is .Ok(_)
+            if m is .Ok(.Update { machine: um }) {
+                assert update_state_name(um.state) == "CompletedCommandRecorded"
+                assert update_machine_is_final_state(um)
+            } else {
+                assert false
+            }
+        }
+    }
+}
+
+test "speculative_wft_with_command_event" {
+    provide { std.sys.Clock.Fixed } {
+        // Their `speculative_wft_with_command_event`: a speculative workflow task (the
+        // schedule-to-start timeout replacement) carries an update the worker rejects; the server
+        // drops that completion and reports `reset_history_event_id`, and the next task carries
+        // the real history (a signal).
+        //
+        // Divergence: their harness drives the batches + the reset through the mock client's
+        // completion response (`reset_history_event_id = 3` on the second completion). The
+        // orchestrator port drives the same state transitions: the speculative task's `DoUpdate`
+        // + reject, then `wm_reset_last_started_id` (their `mark_wft_complete`'s reset leg), then
+        // the real history's signal.
+        let base = TestHistoryBuilder {}
+        let _ = TestHistoryBuilder.add_by_type(mut base, .WorkflowExecutionStarted)
+        TestHistoryBuilder.add_full_wf_task(mut base)
+        let _ = TestHistoryBuilder.add_activity_task_scheduled(mut base, "act1")
+
+        // Their first batch: `ToTaskNum(1)` — the base through its first task.
+        let info1 = TestHistoryBuilder.history_info(base, 1u64)
+        let hist1 = HistoryUpdate.new_from_events(
+            info1.events.clone(),
+            info1.previous_started_event_id,
+            info1.workflow_task_started_event_id,
+        )
+        // The speculative task: the base + a scheduled/started task + the update message.
+        let spec = base.clone()
+        TestHistoryBuilder.add_workflow_task_scheduled_and_started(mut spec)
+        let info2 = TestHistoryBuilder.full_history_info(spec)
+        let hist2 = HistoryUpdate.new_from_events(
+            info2.events.clone(),
+            info2.previous_started_event_id,
+            info2.workflow_task_started_event_id,
+        )
+        // The real history: the base + a signal + a scheduled/started task.
+        let real = base.clone()
+        let _ = TestHistoryBuilder.add_we_signaled(mut real, "hi", [])
+        TestHistoryBuilder.add_workflow_task_scheduled_and_started(mut real)
+        let info3 = TestHistoryBuilder.full_history_info(real)
+        let hist3 = HistoryUpdate.new_from_events(
+            info3.events.clone(),
+            info3.previous_started_event_id,
+            info3.workflow_task_started_event_id,
+        )
+
+        let wfm = wm_new(wm_test_basics(hist1.clone()))
+        let _ = wm_new_work_from_server(mut wfm, hist1, [], false)
+        let act1 = wm_get_wf_activation(mut wfm)
+        wf_prepare_to_ship_activation(mut act1)
+        assert_init_job(act1)
+        // Lang schedules the activity the speculative history records.
+        let _ = wm_iterate_machines(mut wfm, [schedule_activity_cmd(1u32, "act1")])
+
+        // The speculative task: the update's `DoUpdate` job; lang rejects it.
+        let msgs: std.Vec<IncomingProtocolMessage> = [wm_update_request_message("upd-1", 1i64)]
+        let _ = wm_new_work_from_server(mut wfm, hist2, msgs, false)
+        let act2 = wm_get_wf_activation(mut wfm)
+        let found_update = false
+        let ai: u64 = 0
+        while ai < act2.jobs.len() {
+            if act2.jobs[ai].variant is .Some(.DoUpdate(_)) {
+                found_update = true
+            }
+            ai += 1
+        }
+        assert found_update
+        let _ = wm_iterate_machines(
+            mut wfm,
+            [update_response_cmd("upd-1", .Rejected(temporal.api.failure.v1.Failure {}))],
+        )
+
+        // Their completion mock's `reset_history_event_id = 3` — the second completion (the
+        // rejection) undoes the speculative task.
+        wm_reset_last_started_id(mut wfm, 3i64)
+        assert wfm.current_started_event_id == 3i64
+
+        // The real history: the signal job.
+        let _ = wm_new_work_from_server(mut wfm, hist3, [], false)
+        let act3 = wm_get_wf_activation(mut wfm)
+        wf_prepare_to_ship_activation(mut act3)
+        assert act3.jobs.len() == 1u64
+        if act3.jobs[0].variant is .Some(.SignalWorkflow(sw)) {
+            assert sw.signal_name == "hi"
+        } else {
+            assert false
+        }
+        let _ = wm_iterate_machines(mut wfm, [complete_workflow_cmd()])
     }
 }

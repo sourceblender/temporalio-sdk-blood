@@ -58,6 +58,9 @@ pub enum MachineResponse {
     PushWFJob { job: OutgoingJob },
     /// Push a new command into the list sent with the workflow-task completion.
     IssueNewCommand { command: temporal.api.command.v1.Command },
+    /// Push a new protocol message into the list sent with the workflow-task completion. Their
+    /// `IssueNewMessage` — the update machine's accept / reject / complete / fail messages.
+    IssueNewMessage { message: temporal.api.protocol.v1.Message },
     /// A *new* command the machine originates itself (not lang's), turned into its own machine by
     /// the orchestrator. Their `NewCoreOriginatedCommand { attrs, annotations }` — the requesting
     /// machine supplies the annotations, since it is the only thing that knows which lang command
@@ -270,13 +273,21 @@ pub struct NewMachineWithCommand {
     pub machine: Machines,
 }
 
+/// Their `NewMachineWithResponse` — a machine plus its first response (the update machine's
+/// `init` produces the `DoUpdate` lang job this way), as produced by `UpdateMachine::init`.
+pub struct NewMachineWithResponse {
+    pub machine: Machines,
+    pub response: MachineResponse,
+}
+
 // ---------------------------------------------------------------------------------------------
 // The `Machines` enum + dispatch
 // ---------------------------------------------------------------------------------------------
 
 /// Their `Machines` enum. Grows one variant per machine (workflow_task in M4a, complete/fail in
 /// M4a, timer in M4b, activity in M4c, signal_external in M5b-1, cancel_external in M5b-1,
-/// child_workflow in M5b-1, patch + upsert_search_attributes in M5b-2a-1).
+/// child_workflow in M5b-1, patch + upsert_search_attributes in M5b-2a-1, local_activity in
+/// M5b-2a-2, update in M5b-2b).
 pub enum Machines {
     WorkflowTask { machine: WorkflowTaskMachine },
     CompleteWorkflow { machine: CompleteWorkflowMachine },
@@ -289,6 +300,7 @@ pub enum Machines {
     Patch { machine: PatchMachine },
     UpsertSearchAttributes { machine: UpsertSearchAttributesMachine },
     LocalActivity { machine: LocalActivityMachine },
+    Update { machine: UpdateMachine },
 }
 
 /// Their `TemporalStateMachine::handle_event` — one explicit `match` over the enum (their
@@ -351,6 +363,11 @@ pub fn machines_handle_event(
         .LocalActivity { machine: lam } => {
             let res = la_machine_handle_event(mut lam, event_dat)
             m = .LocalActivity { machine: lam }
+            res
+        },
+        .Update { machine: um } => {
+            let res = update_machine_handle_event(mut um, event_dat)
+            m = .Update { machine: um }
             res
         },
     }
@@ -418,6 +435,11 @@ pub fn machines_handle_command(
             m = .LocalActivity { machine: lam }
             res
         },
+        .Update { machine: um } => {
+            let res = update_machine_handle_command(mut um, command_type)
+            m = .Update { machine: um }
+            res
+        },
     }
 }
 
@@ -437,6 +459,7 @@ pub fn machines_is_final_state(m: view Machines) -> bool {
             upsert_search_attrs_machine_is_final_state(um)
         },
         .LocalActivity { machine: lam } => la_machine_is_final_state(lam),
+        .Update { machine: um } => update_machine_is_final_state(um),
     }
 }
 
@@ -454,6 +477,7 @@ pub fn machines_name(m: view Machines) -> str {
         .Patch { .. } => "PatchMachine",
         .UpsertSearchAttributes { .. } => "UpsertSearchAttributesMachine",
         .LocalActivity { .. } => "LocalActivityMachine",
+        .Update { .. } => "UpdateMachine",
     }
 }
 
@@ -475,6 +499,7 @@ pub fn machines_was_cancelled_before_sent(m: view Machines) -> bool {
         .Patch { .. } => false,
         .UpsertSearchAttributes { .. } => false,
         .LocalActivity { machine: lam } => la_was_cancelled_before_sent(lam),
+        .Update { .. } => false,
     }
 }
 
@@ -730,4 +755,28 @@ pub const LA_TRANSITIONS: std.Vec<CoveredTransition> = [
     covered_transition("MarkerCommandCreated", "MarkerCommandCreated", "HandleResult"),
     covered_transition("ResultNotified", "ResultNotified", "HandleResult"),
     covered_transition("MarkerCommandRecorded", "MarkerCommandRecorded", "HandleResult"),
+]
+
+// UpdateMachine: 11 states / 6 events / 15 transitions (M5b-2b). The two `Accepted`/
+// `AcceptCommandCreated` --Reject--> rows differ from their `--Complete-->` siblings only in the
+// event (the reject fails an already-accepted update); the three `CompletedImmediately*` legs are
+// the immediate-completion path (two messages in a row, then back to the normal complete path
+// once the accepted event is seen in history). Final states: `Rejected` +
+// `CompletedCommandRecorded` (no outgoing transitions).
+pub const UPDATE_TRANSITIONS: std.Vec<CoveredTransition> = [
+    covered_transition("RequestInitiated", "Accepted", "Accept"),
+    covered_transition("RequestInitiated", "Rejected", "Reject"),
+    covered_transition("Accepted", "CompletedImmediately", "Complete"),
+    covered_transition("Accepted", "CompletedImmediately", "Reject"),
+    covered_transition("Accepted", "AcceptCommandCreated", "CommandProtocolMessage"),
+    covered_transition("AcceptCommandCreated", "AcceptCommandRecorded", "WorkflowExecutionUpdateAccepted"),
+    covered_transition("AcceptCommandCreated", "CompletedImmediatelyAcceptCreated", "Complete"),
+    covered_transition("AcceptCommandCreated", "CompletedImmediatelyAcceptCreated", "Reject"),
+    covered_transition("AcceptCommandRecorded", "Completed", "Complete"),
+    covered_transition("AcceptCommandRecorded", "Completed", "Reject"),
+    covered_transition("Completed", "CompletedCommandCreated", "CommandProtocolMessage"),
+    covered_transition("CompletedCommandCreated", "CompletedCommandRecorded", "WorkflowExecutionUpdateCompleted"),
+    covered_transition("CompletedImmediately", "CompletedImmediatelyAcceptCreated", "CommandProtocolMessage"),
+    covered_transition("CompletedImmediatelyAcceptCreated", "CompletedImmediatelyCompleteCreated", "CommandProtocolMessage"),
+    covered_transition("CompletedImmediatelyCompleteCreated", "CompletedCommandCreated", "WorkflowExecutionUpdateAccepted"),
 ]

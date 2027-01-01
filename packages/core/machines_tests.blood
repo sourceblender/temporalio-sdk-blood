@@ -2678,3 +2678,413 @@ test "local_activity_machine_transition_coverage" {
         j += 1
     }
 }
+
+// ---------------------------------------------------------------------------------------------
+// UpdateMachine — 11 states / 6 events / 15 transitions (M5b-2b)
+// ---------------------------------------------------------------------------------------------
+//
+// Their `update_state_machine.rs` has no unit `mod test`, so the parity test is the coverage
+// driver (split legs for EFBIG, like the child machine's) plus the `handle_response` /
+// `adapt_response` message shapes and the two error messages (the empty-result fatal and the
+// invalid-transition nondeterminism).
+
+fn update_test_request() -> temporal.api.update.v1.Request {
+    temporal.api.update.v1.Request {
+        meta: .Some(temporal.api.update.v1.Meta { update_id: "update-1", identity: "worker" }),
+        input: .Some(temporal.api.update.v1.Input { name: "update_fn" }),
+    }
+}
+
+fn update_test_failure() -> temporal.api.failure.v1.Failure {
+    temporal.api.failure.v1.Failure { message: "boom" }
+}
+
+fn update_test_payload() -> temporal.api.common.v1.Payload {
+    temporal.api.common.v1.Payload { data: [1u8, 2u8] }
+}
+
+fn update_test_machine() -> UpdateMachine {
+    UpdateMachine {
+        state: .RequestInitiated { original_request: update_test_request() },
+        shared: UpdateSharedState {
+            message_id: "update-1",
+            instance_id: "instance-1",
+            event_seq_id: 3i64,
+            meta: temporal.api.update.v1.Meta { update_id: "update-1", identity: "worker" },
+        },
+    }
+}
+
+fn update_apply(
+    mut machine: UpdateMachine,
+    move ev: UpdateEvent,
+    mut observed: std.Vec<CoveredTransition>,
+) -> () {
+    let from_name = update_state_name(machine.state)
+    let event_name = update_event_name(ev)
+    let tr = update_on_event(mut machine, ev)
+    if tr is .Ok(t) {
+        let to_name = update_state_name(t.next)
+        machine.state = t.next
+        observed.push(covered_transition(from_name, to_name, event_name))
+    }
+}
+
+fn update_coverage_leg_a(mut observed: std.Vec<CoveredTransition>) -> () {
+    // The happy leg: accept → the accept command is recorded → complete → the complete command
+    // is recorded → the final state.
+    let a = update_test_machine()
+    update_apply(mut a, .Accept, mut observed)
+    assert a.state is .Accepted
+    update_apply(mut a, .CommandProtocolMessage, mut observed)
+    assert a.state is .AcceptCommandCreated
+    update_apply(mut a, .WorkflowExecutionUpdateAccepted, mut observed)
+    assert a.state is .AcceptCommandRecorded
+    update_apply(mut a, .Complete { payload: update_test_payload() }, mut observed)
+    assert a.state is .Completed
+    update_apply(mut a, .CommandProtocolMessage, mut observed)
+    assert a.state is .CompletedCommandCreated
+    update_apply(mut a, .WorkflowExecutionUpdateCompleted, mut observed)
+    assert a.state is .CompletedCommandRecorded
+    assert update_machine_is_final_state(a)
+
+    // The reject-before-accept leg → the other final state.
+    let b = update_test_machine()
+    update_apply(mut b, .Reject { failure: update_test_failure() }, mut observed)
+    assert b.state is .Rejected
+    assert update_machine_is_final_state(b)
+
+    // Complete / fail right after accept → the immediate-completion state.
+    let c = update_test_machine()
+    update_apply(mut c, .Accept, mut observed)
+    update_apply(mut c, .Complete { payload: update_test_payload() }, mut observed)
+    assert c.state is .CompletedImmediately
+    let d = update_test_machine()
+    update_apply(mut d, .Accept, mut observed)
+    update_apply(mut d, .Reject { failure: update_test_failure() }, mut observed)
+    assert d.state is .CompletedImmediately
+
+    // Complete / fail after the accept command is created but before its event is seen (an LA
+    // inside the update handler) → the created state's immediate-completion variant.
+    let e = update_test_machine()
+    update_apply(mut e, .Accept, mut observed)
+    update_apply(mut e, .CommandProtocolMessage, mut observed)
+    update_apply(mut e, .Complete { payload: update_test_payload() }, mut observed)
+    assert e.state is .CompletedImmediatelyAcceptCreated
+    let f = update_test_machine()
+    update_apply(mut f, .Accept, mut observed)
+    update_apply(mut f, .CommandProtocolMessage, mut observed)
+    update_apply(mut f, .Reject { failure: update_test_failure() }, mut observed)
+    assert f.state is .CompletedImmediatelyAcceptCreated
+}
+
+fn update_coverage_leg_b(mut observed: std.Vec<CoveredTransition>) -> () {
+    // Reject after the accept command is recorded → Completed (the accept already shipped).
+    let a = update_test_machine()
+    update_apply(mut a, .Accept, mut observed)
+    update_apply(mut a, .CommandProtocolMessage, mut observed)
+    update_apply(mut a, .WorkflowExecutionUpdateAccepted, mut observed)
+    update_apply(mut a, .Reject { failure: update_test_failure() }, mut observed)
+    assert a.state is .Completed
+
+    // The immediate-completion path: two protocol messages in a row, then back to the normal
+    // complete path once the accepted event is seen in history.
+    let b = update_test_machine()
+    update_apply(mut b, .Accept, mut observed)
+    update_apply(mut b, .Complete { payload: update_test_payload() }, mut observed)
+    assert b.state is .CompletedImmediately
+    update_apply(mut b, .CommandProtocolMessage, mut observed)
+    assert b.state is .CompletedImmediatelyAcceptCreated
+    update_apply(mut b, .CommandProtocolMessage, mut observed)
+    assert b.state is .CompletedImmediatelyCompleteCreated
+    update_apply(mut b, .WorkflowExecutionUpdateAccepted, mut observed)
+    assert b.state is .CompletedCommandCreated
+
+    // Events the final states don't handle are simply unrecorded (the `_` fallback).
+    let c = update_test_machine()
+    update_apply(mut c, .Accept, mut observed)
+    update_apply(mut c, .CommandProtocolMessage, mut observed)
+    update_apply(mut c, .WorkflowExecutionUpdateAccepted, mut observed)
+    update_apply(mut c, .Complete { payload: update_test_payload() }, mut observed)
+    update_apply(mut c, .CommandProtocolMessage, mut observed)
+    update_apply(mut c, .WorkflowExecutionUpdateCompleted, mut observed)
+    assert c.state is .CompletedCommandRecorded
+    update_apply(mut c, .Accept, mut observed)
+    assert c.state is .CompletedCommandRecorded
+    update_apply(mut c, .Complete { payload: update_test_payload() }, mut observed)
+    assert c.state is .CompletedCommandRecorded
+}
+
+test "update_machine_transition_coverage" {
+    let observed: std.Vec<CoveredTransition> = []
+    update_coverage_leg_a(mut observed)
+    update_coverage_leg_b(mut observed)
+
+    // Every table row was exercised, and nothing extra was observed.
+    let i: u64 = 0
+    while i < UPDATE_TRANSITIONS.len() {
+        let row = UPDATE_TRANSITIONS[i]
+        assert ct_has(observed, row.from_state, row.to_state, row.event)
+        i += 1
+    }
+    let j: u64 = 0
+    while j < observed.len() {
+        let o = observed[j]
+        assert ct_has(UPDATE_TRANSITIONS, o.from_state, o.to_state, o.event)
+        j += 1
+    }
+}
+
+test "update_machine_init_emits_do_update_job" {
+    // Their `UpdateMachine::init` — the machine starts in `RequestInitiated` with the shared
+    // protocol state, and its first response is the `DoUpdate` lang job.
+    let live = update_machine_init(
+        "update-1",
+        "instance-1",
+        3i64,
+        UpdateRequest { original: update_test_request() },
+        false,
+    )
+    if live.machine is .Update { machine: um } {
+        assert update_state_name(um.state) == "RequestInitiated"
+        assert um.shared.message_id == "update-1"
+        assert um.shared.instance_id == "instance-1"
+        assert um.shared.event_seq_id == 3i64
+        assert um.shared.meta.update_id == "update-1"
+    } else {
+        assert false
+    }
+    if live.response is .PushWFJob { job } {
+        if job.variant is .DoUpdate(du) {
+            assert du.id == "update-1"
+            assert du.protocol_instance_id == "instance-1"
+            assert du.name == "update_fn"
+            // run_validator is true unless replaying.
+            assert du.run_validator == true
+            if du.meta is .Some(meta) {
+                assert meta.update_id == "update-1"
+            } else {
+                assert false
+            }
+        } else {
+            assert false
+        }
+    } else {
+        assert false
+    }
+
+    // Replaying → the validator does not run.
+    let replay = update_machine_init(
+        "update-1",
+        "instance-1",
+        3i64,
+        UpdateRequest { original: update_test_request() },
+        true,
+    )
+    if replay.response is .PushWFJob { job: job2 } {
+        if job2.variant is .DoUpdate(du2) {
+            assert du2.run_validator == false
+        } else {
+            assert false
+        }
+    } else {
+        assert false
+    }
+}
+
+test "update_machine_handle_response_accept_emits_message_and_command" {
+    // Their accept leg: the `{message_id}/accept` message + the `ProtocolMessage` command that
+    // records it.
+    let m = update_test_machine()
+    let resp = coresdk.workflow_commands.UpdateResponse {
+        protocol_instance_id: "instance-1",
+        response: .Some(.Accepted(google.protobuf.Empty {})),
+    }
+    let res = update_machine_handle_response(mut m, resp)
+    let .Ok(resps) = res else { assert false }
+    assert m.state is .Accepted
+    assert resps.len() == 2u64
+    if resps[0] is .IssueNewMessage { message } {
+        assert message.id == "update-1/accept"
+        assert message.protocol_instance_id == "instance-1"
+        assert message.sequencing_id is .None
+        if message.body is .Some(body) {
+            assert body.type_url == "type.googleapis.com/temporal.api.update.v1.Acceptance"
+        } else {
+            assert false
+        }
+    } else {
+        assert false
+    }
+    if resps[1] is .IssueNewCommand { command } {
+        assert command.command_type is .ProtocolMessage
+        if command.attributes is .Some(.ProtocolMessageCommandAttributes(atts)) {
+            assert atts.message_id == "update-1/accept"
+        } else {
+            assert false
+        }
+    } else {
+        assert false
+    }
+}
+
+test "update_machine_handle_response_reject_before_accept" {
+    // Their reject leg ships the rejection message WITHOUT a `ProtocolMessage` command — the
+    // faithful asymmetry vs accept / complete / fail.
+    let m = update_test_machine()
+    let resp = coresdk.workflow_commands.UpdateResponse {
+        protocol_instance_id: "instance-1",
+        response: .Some(.Rejected(update_test_failure())),
+    }
+    let res = update_machine_handle_response(mut m, resp)
+    let .Ok(resps) = res else { assert false }
+    assert m.state is .Rejected
+    assert resps.len() == 1u64
+    if resps[0] is .IssueNewMessage { message } {
+        assert message.id == "update-1/reject"
+        if message.body is .Some(body) {
+            assert body.type_url == REJECTION_TYPE_URL
+        } else {
+            assert false
+        }
+    } else {
+        assert false
+    }
+}
+
+test "update_machine_handle_response_complete_after_accept" {
+    // `Accepted --Complete--> CompletedImmediately` ships the `{id}/complete` response message
+    // (a Success outcome) + the command.
+    let observed: std.Vec<CoveredTransition> = []
+    let m = update_test_machine()
+    update_apply(mut m, .Accept, mut observed)
+    let resp = coresdk.workflow_commands.UpdateResponse {
+        protocol_instance_id: "instance-1",
+        response: .Some(.Completed(update_test_payload())),
+    }
+    let res = update_machine_handle_response(mut m, resp)
+    let .Ok(resps) = res else { assert false }
+    assert m.state is .CompletedImmediately
+    assert resps.len() == 2u64
+    if resps[0] is .IssueNewMessage { message } {
+        assert message.id == "update-1/complete"
+        if message.body is .Some(body) {
+            assert body.type_url == "type.googleapis.com/temporal.api.update.v1.Response"
+        } else {
+            assert false
+        }
+    } else {
+        assert false
+    }
+    if resps[1] is .IssueNewCommand { command } {
+        assert command.command_type is .ProtocolMessage
+    } else {
+        assert false
+    }
+}
+
+test "update_machine_handle_response_empty_result_is_fatal" {
+    // Their `handle_response`'s empty-result fatal.
+    let m = update_test_machine()
+    let resp = coresdk.workflow_commands.UpdateResponse {
+        protocol_instance_id: "instance-1",
+        response: .None,
+    }
+    let res = update_machine_handle_response(mut m, resp)
+    if res is .Err(e) {
+        match move e {
+            .Fatal { message } =>
+                assert message ==
+                "Update response for update update-1 had an empty result, this is a lang layer bug.",
+            _ => assert false,
+        }
+    } else {
+        assert false
+    }
+}
+
+test "update_machine_handle_response_invalid_transition" {
+    // Their `handle_response`'s `InvalidTransition` leg — the specific message. Drive to the
+    // final `CompletedCommandRecorded` state; any lang response is now invalid.
+    let observed: std.Vec<CoveredTransition> = []
+    let m = update_test_machine()
+    update_apply(mut m, .Accept, mut observed)
+    update_apply(mut m, .CommandProtocolMessage, mut observed)
+    update_apply(mut m, .WorkflowExecutionUpdateAccepted, mut observed)
+    update_apply(mut m, .Complete { payload: update_test_payload() }, mut observed)
+    update_apply(mut m, .CommandProtocolMessage, mut observed)
+    update_apply(mut m, .WorkflowExecutionUpdateCompleted, mut observed)
+    assert m.state is .CompletedCommandRecorded
+    let resp = coresdk.workflow_commands.UpdateResponse {
+        protocol_instance_id: "instance-1",
+        response: .Some(.Completed(update_test_payload())),
+    }
+    let res = update_machine_handle_response(mut m, resp)
+    if res is .Err(e) {
+        match move e {
+            .Nondeterminism { message } =>
+                assert message ==
+                "Invalid transition while handling update response (id update-1) in state CompletedCommandRecorded",
+            _ => assert false,
+        }
+    } else {
+        assert false
+    }
+}
+
+test "update_machine_handle_command_and_event" {
+    // Their `handle_command` — only `ProtocolMessage` maps (to `CommandProtocolMessage`); any
+    // other command type is a nondeterminism.
+    let observed: std.Vec<CoveredTransition> = []
+    let m = update_test_machine()
+    update_apply(mut m, .Accept, mut observed)
+    let res = update_machine_handle_command(mut m, .ProtocolMessage)
+    let .Ok(resps) = res else { assert false }
+    assert resps.len() == 0u64
+    assert m.state is .AcceptCommandCreated
+    let res2 = update_machine_handle_command(mut m, .CompleteWorkflowExecution)
+    if res2 is .Err(e) {
+        match move e {
+            .Nondeterminism { message } =>
+                assert message == "Unexpected command produced an invalid transition in UpdateMachine",
+            _ => assert false,
+        }
+    } else {
+        assert false
+    }
+
+    // Their `handle_event` — the two update history events; no command (their `on_event`
+    // handlers for these carry none). A non-update event type is a nondeterminism.
+    let ev_dat = HistEventData {
+        event: temporal.api.history.v1.HistoryEvent {
+            event_id: 10i64,
+            event_type: .WorkflowExecutionUpdateAccepted,
+            attributes: .None,
+        },
+        replaying: false,
+        current_task_is_last_in_history: false,
+    }
+    let res3 = update_machine_handle_event(mut m, ev_dat)
+    let .Ok(resps3) = res3 else { assert false }
+    assert resps3.len() == 0u64
+    assert m.state is .AcceptCommandRecorded
+    let ev_dat2 = HistEventData {
+        event: temporal.api.history.v1.HistoryEvent {
+            event_id: 11i64,
+            event_type: .WorkflowTaskStarted,
+            attributes: .None,
+        },
+        replaying: false,
+        current_task_is_last_in_history: false,
+    }
+    let res4 = update_machine_handle_event(mut m, ev_dat2)
+    if res4 is .Err(e2) {
+        match move e2 {
+            .Nondeterminism { message } =>
+                assert message == "Update machine does not handle this event",
+            _ => assert false,
+        }
+    } else {
+        assert false
+    }
+}

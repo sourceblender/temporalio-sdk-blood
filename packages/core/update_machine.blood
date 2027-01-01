@@ -1,0 +1,470 @@
+namespace temporalio.core
+
+// The update state machine: drives one update request from `RequestInitiated` (a protocol message
+// or a durable `WorkflowExecutionUpdateAdmitted` history event) through accept / reject and
+// complete / fail, tracking the protocol messages and `ProtocolMessage` commands the server
+// expects. The machine is created by the orchestrator's `handle_protocol_message` (never from a
+// lang command), so its lifecycle is message-driven: `DoUpdate` jobs go to lang, the lang
+// `UpdateResponse` commands come back through `handle_response`, and history events
+// (`WorkflowExecutionUpdateAccepted` / `WorkflowExecutionUpdateCompleted`) resolve the recorded
+// transitions.
+//
+// Ported from temporalio/sdk-rust
+// `crates/sdk-core/src/worker/workflow/machines/update_state_machine.rs` @ 5aee6c9 — the `fsm!`
+// block (11 states / 6 events / 15 transitions), `UpdateMachineCommand`, `SharedState`,
+// `init`, `handle_response`, `build_command_msg` / `build_msg`, `UpdateMsg` (+ `pack`,
+// `REJECTION_TYPE_URL`), the `TryFrom<HistEventData>` / `TryFrom<CommandType>` conversions and
+// `WFMachinesAdapter::adapt_response`.
+//
+// Divergences (docs/CLONE-MAP.md, 2026-12-31):
+//
+// * **The `fsm!` block is hand-rolled** (core-evaluation §5): an `UpdateState`/`UpdateEvent` enum
+//   (their `RequestInitiated` carries its `original_request` payload, so the state variant
+//   carries it too — the child machine's `Cancelled` pattern), one `match (state, event)` in
+//   `update_on_event`, and the `UPDATE_TRANSITIONS` const table.
+// * **`UpdateMsg::pack` writes the `Any` by hand** (no prost registry): `{type_url, value:
+//   encode}` — the three type URLs are their `pack_any` targets.
+// * **Their `handle_response`'s `InvalidTransition` mapping is preserved** — the `on_event`
+//   fallback is a nondeterminism, and `handle_response` rewrites it to their
+//   "Invalid transition while handling update response (id X) in state Y" message.
+// * **The machine's value types are NOT `@derive(Copy)`** (their states hold the original
+//   request; the events carry failures + payloads) — unlike the signal-external / child
+//   machines, whose payloads were Copy.
+
+/// Their `REJECTION_TYPE_URL` — the `Any` type URL of a rejection message body (the
+/// `only_rejects_updates` check keys on it).
+pub const REJECTION_TYPE_URL: str = "type.googleapis.com/temporal.api.update.v1.Rejection"
+
+/// Their `UpdateMachineCommand` — the four commands a transition produces.
+pub enum UpdateMachineCommand {
+    /// Accept the request: ships the `{id}/accept` message + a `ProtocolMessage` command.
+    Accept { request: temporal.api.update.v1.Request },
+    /// Reject the request: ships the `{id}/reject` message (no command — a rejection needs no
+    /// server-recorded protocol message id of its own).
+    Reject { request: temporal.api.update.v1.Request, failure: temporal.api.failure.v1.Failure },
+    /// Complete the update: ships the `{id}/complete` message + a `ProtocolMessage` command.
+    Complete { payload: temporal.api.common.v1.Payload },
+    /// Fail the update: ships the `{id}/complete` message (a failure outcome) + a command.
+    Fail { failure: temporal.api.failure.v1.Failure },
+}
+
+/// Their `UpdateSharedState`.
+pub struct UpdateSharedState {
+    pub message_id: str,
+    pub instance_id: str,
+    pub event_seq_id: i64,
+    pub meta: temporal.api.update.v1.Meta,
+}
+
+/// Their `UpdateMachine` states. `RequestInitiated` carries the original request (their state
+/// payload); the rest are unit. Final states (no outgoing transitions): `Rejected` and
+/// `CompletedCommandRecorded`.
+pub enum UpdateState {
+    RequestInitiated { original_request: temporal.api.update.v1.Request },
+    Accepted,
+    Rejected,
+    AcceptCommandCreated,
+    AcceptCommandRecorded,
+    Completed,
+    CompletedCommandCreated,
+    CompletedCommandRecorded,
+    CompletedImmediately,
+    CompletedImmediatelyAcceptCreated,
+    CompletedImmediatelyCompleteCreated,
+}
+
+/// Their `UpdateMachine` events. `Accept` / `Reject` / `Complete` come from lang's
+/// `UpdateResponse`; `CommandProtocolMessage` from the machine's own `ProtocolMessage` command
+/// being recorded; the two history events resolve the recorded transitions.
+pub enum UpdateEvent {
+    Accept,
+    Reject { failure: temporal.api.failure.v1.Failure },
+    Complete { payload: temporal.api.common.v1.Payload },
+    CommandProtocolMessage,
+    WorkflowExecutionUpdateAccepted,
+    WorkflowExecutionUpdateCompleted,
+}
+
+/// The transition an update event produces (their `TransitionResult`).
+pub struct UpdateTransition {
+    pub commands: std.Vec<UpdateMachineCommand>,
+    pub next: UpdateState,
+}
+
+/// Their `UpdateMachine` — state + shared state.
+pub struct UpdateMachine {
+    pub state: UpdateState,
+    pub shared: UpdateSharedState,
+}
+
+/// Their `UpdateMachine`'s name (the visualizer / coverage key).
+pub fn update_machine_name() -> str {
+    "UpdateMachine"
+}
+
+pub fn update_state_name(s: view UpdateState) -> str {
+    match s {
+        .RequestInitiated { .. } => "RequestInitiated",
+        .Accepted => "Accepted",
+        .Rejected => "Rejected",
+        .AcceptCommandCreated => "AcceptCommandCreated",
+        .AcceptCommandRecorded => "AcceptCommandRecorded",
+        .Completed => "Completed",
+        .CompletedCommandCreated => "CompletedCommandCreated",
+        .CompletedCommandRecorded => "CompletedCommandRecorded",
+        .CompletedImmediately => "CompletedImmediately",
+        .CompletedImmediatelyAcceptCreated => "CompletedImmediatelyAcceptCreated",
+        .CompletedImmediatelyCompleteCreated => "CompletedImmediatelyCompleteCreated",
+    }
+}
+
+pub fn update_event_name(ev: view UpdateEvent) -> str {
+    match ev {
+        .Accept => "Accept",
+        .Reject { .. } => "Reject",
+        .Complete { .. } => "Complete",
+        .CommandProtocolMessage => "CommandProtocolMessage",
+        .WorkflowExecutionUpdateAccepted => "WorkflowExecutionUpdateAccepted",
+        .WorkflowExecutionUpdateCompleted => "WorkflowExecutionUpdateCompleted",
+    }
+}
+
+/// Their `is_final_state` — the `fsm!` macro's rule is "a state with no outgoing transitions":
+/// `Rejected` and `CompletedCommandRecorded` have none, so the machine leaves the arena once it
+/// reaches either.
+pub fn update_machine_is_final_state(m: view UpdateMachine) -> bool {
+    m.state is .Rejected || m.state is .CompletedCommandRecorded
+}
+
+/// The single `match (state, event)` — their generated `on_event` plus the state-data handlers
+/// (`on_accept`, `on_reject`, `on_complete`, `on_fail`). The three `Reject` legs differ per state:
+/// from `RequestInitiated` they reject (the machine is done), from the accepted / created /
+/// recorded states they fail (the accept was already sent).
+pub fn update_on_event(
+    mut m: UpdateMachine,
+    move ev: UpdateEvent,
+) -> std.Result<UpdateTransition, WFMachinesError> {
+    match (m.state, ev) {
+        // RequestInitiated --(Accept, on_accept)--> Accepted
+        (.RequestInitiated { original_request }, .Accept) => {
+            .Ok(UpdateTransition { commands: [.Accept { request: original_request.clone() }], next: .Accepted })
+        },
+        // RequestInitiated --(Reject(Failure), on_reject)--> Rejected
+        (.RequestInitiated { original_request }, .Reject { failure }) => {
+            .Ok(UpdateTransition {
+                commands: [.Reject { request: original_request.clone(), failure: failure.clone() }],
+                next: .Rejected,
+            })
+        },
+        // Accepted --(Complete(Payload), on_complete)--> CompletedImmediately
+        (.Accepted, .Complete { payload }) => {
+            .Ok(UpdateTransition { commands: [.Complete { payload: payload.clone() }], next: .CompletedImmediately })
+        },
+        // Accepted --(Reject(Failure), on_fail)--> CompletedImmediately
+        (.Accepted, .Reject { failure }) => {
+            .Ok(UpdateTransition { commands: [.Fail { failure: failure.clone() }], next: .CompletedImmediately })
+        },
+        // Accepted --(CommandProtocolMessage)--> AcceptCommandCreated
+        (.Accepted, .CommandProtocolMessage) => {
+            .Ok(UpdateTransition { commands: [], next: .AcceptCommandCreated })
+        },
+        // AcceptCommandCreated --(WorkflowExecutionUpdateAccepted)--> AcceptCommandRecorded
+        (.AcceptCommandCreated, .WorkflowExecutionUpdateAccepted) => {
+            .Ok(UpdateTransition { commands: [], next: .AcceptCommandRecorded })
+        },
+        // These transitions may be taken after we've sent the command, but not seen the event,
+        // such as during local activity execution inside of an update handler.
+        // AcceptCommandCreated --(Complete(Payload), on_complete)--> CompletedImmediatelyAcceptCreated
+        (.AcceptCommandCreated, .Complete { payload }) => {
+            .Ok(UpdateTransition {
+                commands: [.Complete { payload: payload.clone() }],
+                next: .CompletedImmediatelyAcceptCreated,
+            })
+        },
+        // AcceptCommandCreated --(Reject(Failure), on_fail)--> CompletedImmediatelyAcceptCreated
+        (.AcceptCommandCreated, .Reject { failure }) => {
+            .Ok(UpdateTransition { commands: [.Fail { failure: failure.clone() }], next: .CompletedImmediatelyAcceptCreated })
+        },
+        // AcceptCommandRecorded --(Complete(Payload), on_complete)--> Completed
+        (.AcceptCommandRecorded, .Complete { payload }) => {
+            .Ok(UpdateTransition { commands: [.Complete { payload: payload.clone() }], next: .Completed })
+        },
+        // AcceptCommandRecorded --(Reject(Failure), on_fail)--> Completed
+        (.AcceptCommandRecorded, .Reject { failure }) => {
+            .Ok(UpdateTransition { commands: [.Fail { failure: failure.clone() }], next: .Completed })
+        },
+        // Completed --(CommandProtocolMessage)--> CompletedCommandCreated
+        (.Completed, .CommandProtocolMessage) => {
+            .Ok(UpdateTransition { commands: [], next: .CompletedCommandCreated })
+        },
+        // CompletedCommandCreated --(WorkflowExecutionUpdateCompleted)--> CompletedCommandRecorded
+        (.CompletedCommandCreated, .WorkflowExecutionUpdateCompleted) => {
+            .Ok(UpdateTransition { commands: [], next: .CompletedCommandRecorded })
+        },
+        // When the update is immediately completed, we create two messages in a row, and both
+        // will produce another transition for us
+        // CompletedImmediately --(CommandProtocolMessage)--> CompletedImmediatelyAcceptCreated
+        (.CompletedImmediately, .CommandProtocolMessage) => {
+            .Ok(UpdateTransition { commands: [], next: .CompletedImmediatelyAcceptCreated })
+        },
+        // CompletedImmediatelyAcceptCreated --(CommandProtocolMessage)--> CompletedImmediatelyCompleteCreated
+        (.CompletedImmediatelyAcceptCreated, .CommandProtocolMessage) => {
+            .Ok(UpdateTransition { commands: [], next: .CompletedImmediatelyCompleteCreated })
+        },
+        // Then once we've seen the accepted event in history, we go back to the normal complete
+        // path
+        // CompletedImmediatelyCompleteCreated --(WorkflowExecutionUpdateAccepted)--> CompletedCommandCreated
+        (.CompletedImmediatelyCompleteCreated, .WorkflowExecutionUpdateAccepted) => {
+            .Ok(UpdateTransition { commands: [], next: .CompletedCommandCreated })
+        },
+        _ => .Err(nondeterminism("Update machine does not handle this event")),
+    }
+}
+
+/// Their `TryFrom<HistEventData> for UpdateMachineEvents`.
+pub fn update_event_from_history(ev: HistEventData) -> std.Result<UpdateEvent, WFMachinesError> {
+    match ev.event.event_type {
+        .WorkflowExecutionUpdateAccepted => .Ok(.WorkflowExecutionUpdateAccepted),
+        .WorkflowExecutionUpdateCompleted => .Ok(.WorkflowExecutionUpdateCompleted),
+        _ => .Err(nondeterminism("Update machine does not handle this event")),
+    }
+}
+
+/// Their `TryFrom<CommandType> for UpdateMachineEvents` — only `ProtocolMessage` maps.
+pub fn update_event_from_command(
+    ct: temporal.api.enums.v1.CommandType,
+) -> std.Result<UpdateEvent, ()> {
+    match ct {
+        .ProtocolMessage => .Ok(.CommandProtocolMessage),
+        _ => .Err(()),
+    }
+}
+
+/// Their `UpdateMsg` — the packed message bodies.
+pub enum UpdateMsg {
+    Accept { acceptance: temporal.api.update.v1.Acceptance },
+    Reject { rejection: temporal.api.update.v1.Rejection },
+    Response { response: temporal.api.update.v1.Response },
+}
+
+/// Their `UpdateMsg::pack` — the `Any` for the message body (hand-rolled: no prost registry).
+pub fn update_msg_pack(move msg: UpdateMsg) -> google.protobuf.Any {
+    match move msg {
+        .Accept { acceptance } => google.protobuf.Any {
+            type_url: "type.googleapis.com/temporal.api.update.v1.Acceptance",
+            value: temporal.api.update.v1.Acceptance.encode(acceptance),
+        },
+        .Reject { rejection } => google.protobuf.Any {
+            type_url: REJECTION_TYPE_URL,
+            value: temporal.api.update.v1.Rejection.encode(rejection),
+        },
+        .Response { response } => google.protobuf.Any {
+            type_url: "type.googleapis.com/temporal.api.update.v1.Response",
+            value: temporal.api.update.v1.Response.encode(response),
+        },
+    }
+}
+
+/// Their `UpdateMachine::build_msg` — an outgoing protocol message (`IssueNewMessage`).
+pub fn update_build_msg(
+    m: view UpdateMachine,
+    move outgoing_id: str,
+    move msg: UpdateMsg,
+) -> MachineResponse {
+    .IssueNewMessage {
+        message: temporal.api.protocol.v1.Message {
+            id: outgoing_id,
+            protocol_instance_id: m.shared.instance_id.clone(),
+            sequencing_id: .None,
+            body: .Some(update_msg_pack(msg)),
+        },
+    }
+}
+
+/// Their `UpdateMachine::build_command_msg` — the message PLUS the `ProtocolMessage` command that
+/// records it.
+pub fn update_build_command_msg(
+    m: view UpdateMachine,
+    outgoing_id: str,
+    move msg: UpdateMsg,
+) -> std.Vec<MachineResponse> {
+    [
+        update_build_msg(m, outgoing_id.clone(), msg),
+        .IssueNewCommand {
+            command: temporal.api.command.v1.Command {
+                command_type: .ProtocolMessage,
+                user_metadata: .None,
+                event_group_markers: [],
+                attributes: .Some(
+                    .ProtocolMessageCommandAttributes(
+                        temporal.api.command.v1.ProtocolMessageCommandAttributes {
+                            message_id: outgoing_id.clone(),
+                        },
+                    ),
+                ),
+            },
+        },
+    ]
+}
+
+/// Their `WFMachinesAdapter::adapt_response` for the update machine. Note the asymmetry: a
+/// rejection ships its message WITHOUT a `ProtocolMessage` command (the server needs no recorded
+/// id for it); accept / complete / fail ship both.
+pub fn adapt_update_command(
+    move cmd: UpdateMachineCommand,
+    m: view UpdateMachine,
+) -> std.Result<std.Vec<MachineResponse>, WFMachinesError> {
+    match move cmd {
+        .Accept { request } => .Ok(update_build_command_msg(
+            m,
+            "${m.shared.message_id}/accept",
+            .Accept {
+                acceptance: temporal.api.update.v1.Acceptance {
+                    accepted_request_message_id: m.shared.message_id.clone(),
+                    accepted_request_sequencing_event_id: m.shared.event_seq_id,
+                    accepted_request: .Some(request),
+                },
+            },
+        )),
+        .Reject { request, failure } => .Ok([update_build_msg(
+            m,
+            "${m.shared.message_id}/reject",
+            .Reject {
+                rejection: temporal.api.update.v1.Rejection {
+                    rejected_request_message_id: m.shared.message_id.clone(),
+                    rejected_request_sequencing_event_id: m.shared.event_seq_id,
+                    rejected_request: .Some(request),
+                    failure: .Some(failure),
+                },
+            },
+        )]),
+        .Complete { payload } => .Ok(update_build_command_msg(
+            m,
+            "${m.shared.message_id}/complete",
+            .Response {
+                response: temporal.api.update.v1.Response {
+                    meta: .Some(m.shared.meta.clone()),
+                    outcome: .Some(temporal.api.update.v1.Outcome {
+                        value: .Some(
+                            .Success(temporal.api.common.v1.Payloads { payloads: [payload] }),
+                        ),
+                    }),
+                },
+            },
+        )),
+        .Fail { failure } => .Ok(update_build_command_msg(
+            m,
+            "${m.shared.message_id}/complete",
+            .Response {
+                response: temporal.api.update.v1.Response {
+                    meta: .Some(m.shared.meta.clone()),
+                    outcome: .Some(temporal.api.update.v1.Outcome {
+                        value: .Some(.Failure(failure)),
+                    }),
+                },
+            },
+        )),
+    }
+}
+
+/// Their `UpdateMachine::init` — build the machine in `RequestInitiated` and produce its first
+/// response: the `DoUpdate` lang job. `run_validator` is true unless replaying.
+pub fn update_machine_init(
+    move message_id: str,
+    move instance_id: str,
+    event_seq_id: i64,
+    move request: UpdateRequest,
+    replaying: bool,
+) -> NewMachineWithResponse {
+    let meta = update_request_meta(request)
+    let do_update = coresdk.workflow_activation.DoUpdate {
+        id: meta.update_id.clone(),
+        protocol_instance_id: instance_id.clone(),
+        name: update_request_name(request),
+        input: update_request_input(request),
+        headers: update_request_headers(request),
+        meta: .Some(meta.clone()),
+        run_validator: !replaying,
+        propagated_nexus_serialization_context: request.original.propagated_nexus_serialization_context.clone(),
+    }
+    let machine = UpdateMachine {
+        state: .RequestInitiated { original_request: request.original.clone() },
+        shared: UpdateSharedState {
+            message_id: message_id,
+            instance_id: instance_id,
+            event_seq_id: event_seq_id,
+            meta: meta,
+        },
+    }
+    NewMachineWithResponse {
+        machine: .Update { machine: machine },
+        response: .PushWFJob { job: outgoing_job(.DoUpdate(do_update)) },
+    }
+}
+
+/// Their `UpdateMachine::handle_response` — lang's `UpdateResponse` drives the machine's event
+/// side. The empty-result `fatal` and the `InvalidTransition` → nondeterminism mapping are
+/// preserved (their `MachineError` split collapses into one `WFMachinesError`).
+pub fn update_machine_handle_response(
+    mut m: UpdateMachine,
+    move resp: coresdk.workflow_commands.UpdateResponse,
+) -> std.Result<std.Vec<MachineResponse>, WFMachinesError> {
+    let ev = match resp.response {
+        .None => {
+            return .Err(fatal("Update response for update ${m.shared.meta.update_id} had an empty result, this is a lang layer bug."))
+        },
+        .Some(.Accepted(_)) => UpdateEvent.Accept,
+        .Some(.Rejected(f)) => UpdateEvent.Reject { failure: f.clone() },
+        .Some(.Completed(p)) => UpdateEvent.Complete { payload: p.clone() },
+    }
+    let tr = match update_on_event(mut m, ev) {
+        .Ok(tr) => tr,
+        // Their `MachineError::InvalidTransition` leg — the specific message.
+        .Err(_) => {
+            return .Err(nondeterminism("Invalid transition while handling update response (id ${m.shared.meta.update_id}) in state ${update_state_name(m.state)}"))
+        },
+    }
+    m.state = tr.next
+    let responses: std.Vec<MachineResponse> = []
+    let i: u64 = 0
+    while i < tr.commands.len() {
+        let adapted = adapt_update_command(tr.commands[i].clone(), m)?
+        let ai: u64 = 0
+        while ai < adapted.len() {
+            responses.push(adapted[ai].clone())
+            ai += 1
+        }
+        i += 1
+    }
+    .Ok(responses)
+}
+
+/// Their `TemporalStateMachine::handle_event` for the update machine.
+pub fn update_machine_handle_event(
+    mut m: UpdateMachine,
+    event_dat: HistEventData,
+) -> std.Result<std.Vec<MachineResponse>, WFMachinesError> {
+    let ev = update_event_from_history(event_dat)?
+    let tr = update_on_event(mut m, ev)?
+    m.state = tr.next
+    // No transition from a history event produces a command (their `on_event` handlers for the
+    // two history events carry none), so the response list is empty — but the adapt loop is kept
+    // for the house shape.
+    .Ok([])
+}
+
+/// Their `TemporalStateMachine::handle_command` for the update machine.
+pub fn update_machine_handle_command(
+    mut m: UpdateMachine,
+    command_type: temporal.api.enums.v1.CommandType,
+) -> std.Result<std.Vec<MachineResponse>, WFMachinesError> {
+    let ev = match update_event_from_command(command_type) {
+        .Ok(ev) => ev,
+        .Err(()) => {
+            return .Err(nondeterminism("Unexpected command produced an invalid transition in UpdateMachine"))
+        },
+    }
+    let tr = update_on_event(mut m, ev)?
+    m.state = tr.next
+    .Ok([])
+}

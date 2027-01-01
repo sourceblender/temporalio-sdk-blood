@@ -362,7 +362,12 @@ pub layer Workflows.Stub(
                         },
                         .None => wm_new(basics),
                     }
-                    let applied = wm_new_work_from_server(mut wfm, permitted.work.update.clone(), false)
+                    let applied = wm_new_work_from_server(
+                        mut wfm,
+                        permitted.work.update.clone(),
+                        permitted.work.messages.clone(),
+                        false,
+                    )
                     if applied is .Err(e) {
                         let _ = dbg("blood-core: machines failed on first history: ${wm_error_message(e)}")
                         UsedMeteredSemPermit.release(move permitted.permit)
@@ -675,6 +680,10 @@ pub layer Workflows.Stub(
                 commands = [keep]
             }
         }
+        // Their `prepare_complete_resp` drains the protocol-message outbox into the completion
+        // (`machines_wft_response.messages()`). The drain happens before the retention clone —
+        // the retained machines keep the (now-empty) outbox. M5b-2b.
+        let messages = wm_drain_messages(mut wfm)
         // Run retention (the harness's stand-in for their `RunCache`): a run whose workflow is
         // unfinished keeps its machines for the next WFT sequence. The clone happens before
         // `wm_metadata_for_wft_complete(move wfm)` consumes the machines; the retained entry
@@ -691,7 +700,7 @@ pub layer Workflows.Stub(
         let request = WorkflowTaskCompletion {
             task_token: task.task_token,
             commands: commands,
-            messages: [],
+            messages: messages,
             sticky_attributes: .None,
             query_responses: [],
             return_new_workflow_task: false,
@@ -711,11 +720,26 @@ pub layer Workflows.Stub(
         // dropped when the `ManagedRun` entry is removed. The extracted history update and paginator
         // go with it — step 4 consumes them before this point.
         UsedMeteredSemPermit.release(move task.permit)
+        // Their `mark_wft_complete`: a server completion response's `reset_history_event_id`
+        // undoes a speculative workflow task (an update rejection the server discarded without
+        // persisting it). The reset lands on the retained machines — an unretained (finished)
+        // run has nothing left to reset. M5b-2b.
+        let reset_to: std.Option<i64> = .None
+        if sent is .Ok(resp) {
+            if resp.reset_history_event_id > 0i64 {
+                reset_to = .Some(resp.reset_history_event_id)
+            }
+        }
         // Retention lands here — outside the outstanding map, so no permit rides with it.
         match move retained_machines {
             .Some(m) => {
+                let m2 = m
+                match reset_to {
+                    .Some(id) => wm_reset_last_started_id(mut m2, id),
+                    .None => (),
+                }
                 let _ = std.sync.Shared.with_mutex(state, { mut s => {
-                    s.retained.insert(run_id.clone(), m)
+                    s.retained.insert(run_id.clone(), m2)
                 } })
             },
             .None => (),

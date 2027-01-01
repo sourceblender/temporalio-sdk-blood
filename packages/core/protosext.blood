@@ -22,12 +22,11 @@ namespace temporalio.core
 // * **A `fails` row, not `anyhow::Error`.** Their `TryFrom` returns `anyhow::Error` and the poller
 //   turns it into a `DataLoss` status. Here `validate_wft` fails with a `WftValidationError` whose
 //   `message` is the same string.
-// * **Protocol messages are carried raw.** Their `TryFrom` also runs
+// * **Protocol messages are decoded at validation** (their `TryFrom` runs
 //   `messages.into_iter().map(TryInto::try_into).try_collect()?`, so a protocol message core cannot
-//   decode fails the whole poll response. Decoding them means the update protocol
-//   (`protosext/protocol_messages.rs`), which is deferred with updates (docs/core-evaluation.md §4
-//   step 6), so `messages` keeps the wire `temporal.api.protocol.v1.Message` values and validation
-//   does not reject them.
+//   decode fails the whole poll response). The decoding landed with the update machinery
+//   (M5b-2b, `protocol_messages.blood`); an undecodable message fails with
+//   `.BadProtocolMessage`.
 // * **`started_time` stays a `google.protobuf.Timestamp`.** Theirs converts to `SystemTime` and
 //   drops an out-of-range value; the activation's `timestamp` field is a proto timestamp anyway, so
 //   the conversion (and its range check) is deferred to whoever needs a `std.time.Timestamp`.
@@ -240,6 +239,7 @@ pub enum WftValidationError {
     MissingWorkflowType,
     MissingTaskQueue,
     MissingHistory,
+    BadProtocolMessage,
 }
 
 /// The failure message their `TryFrom` produces.
@@ -250,6 +250,7 @@ pub fn WftValidationError.message(e: WftValidationError) -> str {
         .MissingWorkflowType => "Unable to interpret poll response: missing workflow type",
         .MissingTaskQueue => "Unable to interpret poll response: missing workflow execution task queue",
         .MissingHistory => "Unable to interpret poll response: missing history",
+        .BadProtocolMessage => "Unable to interpret poll response: undecodable protocol message",
     }
 }
 
@@ -270,8 +271,9 @@ pub struct ValidPollWFTQResponse {
     pub legacy_query: std.Option<temporal.api.query.v1.WorkflowQuery> = .None,
     /// Query requests from the `queries` field, as activation jobs.
     pub query_requests: std.Vec<coresdk.workflow_activation.QueryWorkflow> = [],
-    /// Protocol messages, undecoded (see the module docs).
-    pub messages: std.Vec<temporal.api.protocol.v1.Message> = [],
+    /// Protocol messages, decoded (their `TryFrom` runs
+    /// `messages.into_iter().map(TryInto::try_into).try_collect()?`). M5b-2b.
+    pub messages: std.Vec<IncomingProtocolMessage> = [],
 }
 
 /// Validate a workflow-task poll response (their `validate_wft`, which is
@@ -298,6 +300,19 @@ pub fn validate_wft(
         i += 1
     }
 
+    // Their `messages.into_iter().map(TryInto::try_into).try_collect()?` — a protocol message Core
+    // cannot decode fails the whole poll response.
+    let decoded_messages: std.Vec<IncomingProtocolMessage> = []
+    let mi: u64 = 0
+    while mi < resp.messages.len() {
+        let decoded = match incoming_protocol_message_from_message(resp.messages[mi].clone()) {
+            .Ok(im) => im,
+            .Err(_) => fail .BadProtocolMessage,
+        }
+        decoded_messages.push(decoded)
+        mi += 1
+    }
+
     ValidPollWFTQResponse {
         task_token: temporalio.common.TaskToken.new(resp.task_token),
         task_queue: task_queue.name,
@@ -311,7 +326,7 @@ pub fn validate_wft(
         started_time: resp.started_time,
         legacy_query: resp.query,
         query_requests: query_requests,
-        messages: resp.messages,
+        messages: decoded_messages,
     }
 }
 
