@@ -1,0 +1,113 @@
+namespace temporalio.core
+
+// A workflow that completes must not take a follow-up query task with it.
+//
+// Their `process_post_activation` applies a WFT returned on the completion before it
+// requests the WorkflowExecutionEnding eviction (`workflow_stream.rs`). Their
+// `_check_more_activations` then emits `ReadyForQueries` so the query rides its own
+// activation (`managed_run.rs`). Requesting the eviction first made the next poll issue
+// `RemoveFromCache` and the query left with the run.
+
+fn gq_followup_history() -> TestHistoryBuilder {
+    let t = TestHistoryBuilder {}
+    let _ = TestHistoryBuilder.add_by_type(mut t, .WorkflowExecutionStarted)
+    TestHistoryBuilder.add_full_wf_task(mut t)
+    TestHistoryBuilder.add_workflow_task_scheduled_and_started(mut t)
+    t
+}
+
+fn gq_query() -> temporal.api.query.v1.WorkflowQuery {
+    temporal.api.query.v1.WorkflowQuery {
+        query_type: "get_counter",
+        query_args: .Some(temporal.api.common.v1.Payloads {
+            payloads: [temporal.api.common.v1.Payload { data: std.bytes.of_str("\"\"") }],
+        }),
+    }
+}
+
+fn gq_answer(move run_id: str) -> coresdk.workflow_completion.WorkflowActivationCompletion {
+    coresdk.workflow_completion.WorkflowActivationCompletion {
+        run_id: run_id,
+        status: .Some(.Successful(coresdk.workflow_completion.Success {
+            commands: [
+                coresdk.workflow_commands.WorkflowCommand {
+                    variant: .Some(.RespondToQuery(coresdk.workflow_commands.QueryResult {
+                        query_id: "q1",
+                        variant: .Some(.Succeeded(coresdk.workflow_commands.QuerySuccess {
+                            response: .Some(temporal.api.common.v1.Payload {
+                                data: std.bytes.of_str("\"1\""),
+                            }),
+                        })),
+                    })),
+                },
+            ],
+            used_internal_flags: [],
+            versioning_behavior: .Unspecified,
+        })),
+    }
+}
+
+test "completion_returned_query_ships_before_ending_eviction" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let cfg = MockPollCfg.from_resp_batches("fake_wf_id", gq_followup_history(), [.ToTaskNum { n: 1u64 }])
+        cfg.enforce_correct_number_of_polls = false
+        let holder = build_mock_pollers(move cfg)
+        defer MocksHolder.release(move holder)
+        // Cache 0 drops a finished run. Their ending eviction only exists at a nonzero cache,
+        // which is also when a sticky completion can carry the query's next task.
+        let _ = std.sync.Shared.with_mutex(holder.workflows, { mut s => {
+            s.max_cached_workflows = 10u64
+        } })
+        let follow = hist_to_poll_resp(gq_followup_history(), "fake_wf_id", .OneTask { n: 2u64 })
+        follow.resp.task_token = std.bytes.of_str("query-task-token")
+        follow.resp.queries = [
+            temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse_QueriesEntry {
+                key: "q1",
+                value: .Some(gq_query()),
+            },
+        ]
+        let with_query = temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedResponse.encode(
+            temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedResponse {
+                workflow_task: .Some(follow.resp),
+            },
+        )
+        let empty = temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedResponse.encode(
+            temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedResponse {},
+        )
+        let _ = std.sync.Shared.with_mutex(holder.script, { mut s => {
+            temporalio.client.Script.override(mut s, "RespondWorkflowTaskCompleted", [
+                .Reply { proto: with_query },
+                .Reply { proto: empty },
+            ])
+        } })
+        provide {
+            Shutdown.Source(new_shutdown_state(), new_shutdown_wake()),
+            SlotDealer.Fixed(holder.counters.share()),
+            PollerCountObserver.None,
+            WorkflowTaskPollSource.MockPoll(holder.poll.share()),
+            WorkflowTaskPollBuffer.Permitted,
+            Workflows.Stub(holder.workflows.share(), WorkerClient.duplicate(holder.client), NamespaceCapabilities {}),
+            temporalio.client.GrpcCaller.Scripted(holder.script.share()),
+        } {
+            let act = Worker.poll_workflow_activation(holder.worker)?
+            Worker.complete_workflow_activation(holder.worker, complete_workflow_completion(act.run_id.clone()))?
+            // Their post-activation applies the returned task before ending eviction.
+            // The next activation is the query, not RemoveFromCache.
+            let query_act = Worker.poll_workflow_activation(holder.worker)?
+            assert query_act.jobs.len() == 1u64
+            if query_act.jobs[0].variant is .Some(.QueryWorkflow(q)) {
+                assert q.query_id == "q1"
+                assert q.query_type == "get_counter"
+            } else {
+                assert false
+            }
+            Worker.complete_workflow_activation(holder.worker, gq_answer(query_act.run_id.clone()))?
+            // The held completion (the workflow's complete command) plus the query result
+            // is the one report after the first. Eviction may follow; the query already shipped.
+            let calls = std.sync.Shared.with_mutex(holder.script, { s => {
+                temporalio.client.Script.calls(s, "RespondWorkflowTaskCompleted")
+            } })
+            assert calls == 2u64
+        }
+    }
+}

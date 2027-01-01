@@ -13,16 +13,18 @@ and depend on the workspace packages.
 
 ## Status
 
-Verified 2027-01-01 on `main` (`ecfcc1b`), Blood 0.0.28:
+Verified 2027-01-01 on `main` (`9ad41b7`), Blood 0.0.28:
 
 | | count | how |
 |---|---|---|
-| Offline tests | **858 passed**, 43 skipped, 0 failed (901 executed) | `blood test` |
-| WorkflowService RPCs | **28** of 123 | `git grep -h -o 'rpc: "[A-Za-z0-9]+"' -- 'packages/client/*.blood' ':!*_tests.blood' \| sort -u`; proto `rpc ` lines in `service.proto` |
-| State machines | **13** (`*_TRANSITIONS` tables, 164 rows) | `rg '_TRANSITIONS' packages/core/machines.blood` |
+| Offline tests | **971 passed**, 45 skipped, 0 failed (1016 declared) | `blood test` |
+| Live tests | **1011 passed**, 5 skipped, 0 failed | `TEMPORAL_LIVE=1 blood test` (needs `temporal server start-dev`) |
+| WorkflowService RPCs | **28** of 123 | `git grep -h -o 'rpc: "[A-Za-z0-9]\+"' -- 'packages/client/*.blood' ':!*_tests.blood' \| sort -u`; proto `rpc ` lines in `service.proto` |
+| State machines | **14** `pub const *_TRANSITIONS` tables · **168** coverage rows | `rg -c 'pub const [A-Z_]+_TRANSITIONS' packages/core/machines.blood` · `rg -c 'covered_transition\(' packages/core/machines.blood` |
 
-The 43 skips are live-gated. This pass did not re-run them. The parity roll-up is
-[docs/COUNTS.md](docs/COUNTS.md).
+The 45 offline skips are live-gated; the 5 live skips are the sdk-rust
+`hello-world-worker` interop legs (they need `TEMPORAL_RUST_WORKER=1`). The parity
+roll-up is [docs/COUNTS.md](docs/COUNTS.md).
 
 ## Packages
 
@@ -31,7 +33,7 @@ The 43 skips are live-gated. This pass did not re-run them. The parity roll-up i
 | [`packages/protos`](packages/protos) | Vendored Temporal schemas and checked-in `bproto` output |
 | [`packages/common`](packages/common) | Shared types: payloads, retry policy, task tokens, failure decode |
 | [`packages/client`](packages/client) | gRPC client, workflow handles, the 28 ported RPCs |
-| [`packages/core`](packages/core) | Worker engine: pollers, the 13 task machines, replay |
+| [`packages/core`](packages/core) | Worker engine: pollers, the 14 task machines, replay |
 | [`packages/workflow`](packages/workflow) | Workflow determinism and the workflow-task runner |
 | [`packages/sdk`](packages/sdk) | User-facing SDK layer (worker, lang executor, replayer) |
 | [`packages/streams`](packages/streams) | Experimental Temporal Streams protocol (deferred) |
@@ -50,37 +52,71 @@ blood --version   # 0.0.28
 
 ## Quick start
 
-The checked-in example is the hello-world starter
-([examples/](examples/README.md)), ported from sdk-rust
-`crates/sdk/examples/hello_world/starter.rs`. It starts `HelloWorldWorkflow` on the
-`hello-world` task queue. That sample's worker step is still the Rust
-`hello-world-worker`; a Blood worker lives in `packages/sdk` and is covered by the
-test suite, not by the example binary.
-
 ```sh
 git clone https://github.com/sourceblender/temporalio-sdk-blood.git
 cd temporalio-sdk-blood
 blood test
 ```
 
-To run the starter against a dev server and the Rust worker, follow
-[examples/README.md](examples/README.md).
+### Run an example
+
+The `examples/` directory holds one runnable program per headline capability of the
+lang SDK. Each one starts a workflow, runs a `Worker` against it, and prints the
+result — the whole loop, not a fragment.
+
+```sh
+temporal server start-dev                       # in another terminal
+blood run temporalio.examples.signal_handler.main
+```
+
+| example | what it shows |
+|---|---|
+| [`examples/signal_handler`](examples/signal_handler) | a workflow waits for a signal, then completes |
+| [`examples/query`](examples/query) | a running workflow answers a query |
+| [`examples/update`](examples/update) | a workflow accepts an update (with a validator) |
+| [`examples/timer`](examples/timer) | a workflow waits on a server-side timer |
+| [`examples/child_workflow`](examples/child_workflow) | a parent starts a child and awaits its result |
+
+Each program reads `TEMPORAL_ADDRESS` (default `http://localhost:7233`) and
+`TEMPORAL_NAMESPACE` (default `default`). To build one as a binary instead:
+
+```sh
+blood build temporalio.examples.signal_handler.main -o ./signal-handler
+TEMPORAL_ADDRESS=http://127.0.0.1:7233 ./signal-handler
+```
+
+The hello-world starter ([examples/README.md](examples/README.md)) is ported from
+sdk-rust `crates/sdk/examples/hello_world/starter.rs`; that sample's worker step is
+still the Rust `hello-world-worker`, which is the interop acceptance bar.
 
 ## Testing
 
 ```sh
 blood test                                          # offline; live tests skip
-TEMPORAL_LIVE=1 blood test -k live                  # dev server on 127.0.0.1:7233
+TEMPORAL_LIVE=1 blood test                          # dev server on 127.0.0.1:7233
+TEMPORAL_LIVE=1 blood test -k live                  # only the live-gated tests
 TEMPORAL_LIVE=1 TEMPORAL_RUST_WORKER=1 blood test -k live
 ```
 
-`TEMPORAL_RUST_WORKER=1` is the sdk-rust `hello-world-worker` interop gate. Build that
-worker from a copy of the reference checkout. The recorded run is
+`TEMPORAL_LIVE=1` runs the live suite against a dev server on `127.0.0.1:7233`
+(`temporal server start-dev`); without it those tests skip. `TEMPORAL_RUST_WORKER=1`
+is the sdk-rust `hello-world-worker` interop gate. Build that worker from a copy of
+the reference checkout. The recorded run is
 [parity/interop/2026-12-31-rust-worker.md](parity/interop/2026-12-31-rust-worker.md).
 
 ```sh
 blood check
 blood lint    # 3 intentional advice findings; generated unmarked_copy is excluded
+```
+
+CI also **builds** every entry point — `blood check`, `blood test` and `blood lint`
+all pass on a tree whose `blood build` is broken, because Blood excludes a
+`*_tests.blood` file from a build but includes it in `check`. The gate is
+[`tools/build-examples.sh`](tools/build-examples.sh):
+
+```sh
+tools/build-examples.sh          # builds all six example programs
+tools/build-examples.sh --list-targets
 ```
 
 ## Divergence ledger
@@ -93,18 +129,34 @@ The lane parity roll-up is [docs/COUNTS.md](docs/COUNTS.md). Contributor workflo
 ## Known limitations
 
 - Sends are capped at 4 MiB (`grpc` hardcodes `max_send_body`); Temporal's 128 MiB cap is unreachable — upstream Blood gap ([CLONE-MAP](docs/CLONE-MAP.md) spike results, ENVELOPE BLOCKER).
-- No Nexus: no Nexus machine, no Nexus client, worker-command polling stays off ([CLONE-MAP](docs/CLONE-MAP.md) worker-heartbeat divergences; Lane 5 deferred ledger).
+- No Nexus: no Nexus machine, no Nexus client, worker-command polling stays off ([CLONE-MAP](docs/CLONE-MAP.md) worker-heartbeat divergences; Lane 5 deferred ledger). The scope and cost of porting it are sized in [docs/NEXUS-SCOPE.md](docs/NEXUS-SCOPE.md).
 - Resource-based slot supplier is not implemented (`blood pkg search sysinfo` is empty); `SlotSupplierOptions.ResourceBased` fails `ResourceBasedNotImplemented` ([CLONE-MAP](docs/CLONE-MAP.md) M6 L0-d).
 - Lang polls are sequential: `fn` is not `Portable` in Blood 0.0.28, measured ([CLONE-MAP](docs/CLONE-MAP.md) poll-shutdown section).
-- `envconfig` is deferred; only `TEMPORAL_ADDRESS` and `TEMPORAL_NAMESPACE` are read ([CLONE-MAP](docs/CLONE-MAP.md) divergence log, 2026-12-31).
+- `envconfig` is ported: `ClientOptions.load_from_config` reads `TEMPORAL_CONFIG_FILE` / `TEMPORAL_PROFILE` and a TOML profile, plus `TEMPORAL_ADDRESS`, `TEMPORAL_NAMESPACE`, `TEMPORAL_API_KEY` and the `TEMPORAL_TLS_*` family from the environment. The TLS material it parses is carried on `ConnectionOptions.tls_options` but is **not yet used at connect** (see "Known limitations"). The examples still read `TEMPORAL_ADDRESS` / `TEMPORAL_NAMESPACE` directly, so a stray `temporal.toml` cannot change the hello-world ([CLONE-MAP](docs/CLONE-MAP.md) divergence log, 2026-12-31; PR #72).
 - Plugins are deferred (`ClientPlugin`, `worker_plugin`); the replayer's eager plugin is the only seed ([CLONE-MAP](docs/CLONE-MAP.md) Lane 5 deferred ledger; Lane 8 stage 5 builder table).
 - Deployment versioning is the build-id arm only (`WorkerVersioningStrategy::None { build_id }`); `WorkerDeploymentBased` is absent ([CLONE-MAP](docs/CLONE-MAP.md) worker-heartbeat divergences; Lane 8 stage 5 builder table).
+- TLS is not wired at connect: `Connection.channel_config` only ever builds `grpc.ChannelConfig.cleartext_url(...)`, so the `tls_options` that `envconfig` parses (cert, key, CA, SNI) are carried but inert, and a Temporal Cloud target cannot be reached yet. The transport still takes a `tls.Tls` service, so the seam is where the fix goes ([CLONE-MAP](docs/CLONE-MAP.md) `ConnectionOptions` divergence; POLISH #8).
 
 ## Security
 
 This SDK talks to a Temporal server and runs with the permissions of the user who
 starts it. Read [SECURITY.md](SECURITY.md) before reporting a vulnerability. Do not
 open a public issue for security reports.
+
+### `allow_private_ips` defaults to `true`
+
+`ConnectionOptions.allow_private_ips` defaults to `true`. It has **no upstream
+counterpart** (sdk-rust reaches the same behavior through `ChannelConfig`, not through
+an option), and it is deliberate here: the dev server listens on loopback and the
+`grpc` stack refuses loopback/private-IP targets unless they are opted in, so a
+plain `http://localhost:7233` would otherwise be rejected.
+
+The consequence is that by default this SDK will open a channel to a private or
+loopback address. Set `allow_private_ips: false` for a target that is a public
+address, and treat a target URL as untrusted input if it comes from configuration
+you did not write. The divergence is logged in
+[docs/CLONE-MAP.md](docs/CLONE-MAP.md) (divergence log, 2026-12-31) and is tracked as
+POLISH #9.
 
 ## License
 

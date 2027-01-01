@@ -10,12 +10,13 @@ namespace temporalio.core
 // throttled by `ActivityHeartbeatManager` (first report immediate, later ones aggregated until
 // 80% of `heartbeat_timeout`), the latest lang details ride a failure request even when they
 // were not flushed, and local heartbeat / start-to-close timers are deadlines the next `poll`
-// turns into a timeout cancel. Still deferred:
+// turns into a timeout cancel. A set `grace_period_ns` does the same for worker shutdown:
+// `initiate_shutdown` stamps a deadline, and the next poll after it elapses hands lang a
+// `WorkerShutdown` cancel. Still deferred:
 //
 // * the per-worker activity rate limit and metrics. Eager activities returned on a workflow-task
 //   completion are stashed by `Workflows` and issued from `Worker.poll_activity_task`
 //   (`accept_eager`). The rate-limit check their `reserve_slot` TODO names is still open.
-// * graceful-shutdown cancellation of outstanding activities (`graceful_shutdown_period`).
 //
 // Payload limits: an oversized heartbeat/result/cancel is rejected by `WorkerClient` before send
 // (`guard_activity_blob`). The manager then fails the activity itself with `PayloadsTooLarge`
@@ -46,8 +47,12 @@ pub struct OutstandingActivity {
     pub heartbeat_timeout: std.Option<google.protobuf.Duration> = .None,
     /// Local heartbeat / start-to-close deadlines. `None` when both timeouts were unset or zero.
     pub local_timers: std.Option<ActivityLocalTimers> = .None,
-    /// A cancel (timeout, heartbeat response, not-found) has already been handed to lang.
+    /// A cancel (timeout, heartbeat response, not-found, worker shutdown) has already been
+    /// handed to lang.
     pub issued_cancel: bool = false,
+    /// Why that cancel was issued. A `WorkerShutdown` completion is reported as a failure,
+    /// not a cancel (their `issued_cancel_to_lang` match).
+    pub issued_cancel_reason: std.Option<coresdk.activity_task.ActivityCancelReason> = .None,
     /// The server no longer has this attempt (not-found, or a local timeout which their stream
     /// marks `is_not_found`). Completion must not report it.
     pub known_not_found: bool = false,
@@ -72,6 +77,15 @@ pub struct ActivityTaskManagerState {
     pub default_heartbeat_throttle_ns: u64 = 30_000_000_000,
     /// Their `local_timeout_buffer_for_activities` (5s). Tests override this.
     pub local_timeout_buffer_ns: u64 = 5_000_000_000,
+    /// Completions that have left `outstanding` but have not finished reporting to the server
+    /// (their `completions_in_flight`). Shutdown must not treat an empty map as "all activities
+    /// finished" while this is nonzero — the completion still owns its slot and still needs the
+    /// heartbeat manager.
+    pub completions_in_flight: u64 = 0,
+    /// Set while a task has `take_heartbeats`'d the manager (an in-flight heartbeat RPC). A
+    /// completion's evict and shutdown wait for it to be put back, matching their evict that
+    /// returns only after the in-flight report has been sent.
+    pub heartbeats_checked_out: bool = false,
     /// Completion-time payload error limits, overriding `WorkerClient.payload_error_limits`.
     ///
     /// Their mock reports limits via `payload_error_limits()` while `record_activity_heartbeat`
@@ -79,6 +93,16 @@ pub struct ActivityTaskManagerState {
     /// is accepted, and the failure report still replaces oversized final details. Production
     /// leaves it `.None` and reads the client.
     pub payload_error_limits: std.Option<temporalio.common.PayloadErrorLimits> = .None,
+    /// Their `ActivityTaskStream.grace_period`. `None` (the default) never cancels outstanding
+    /// activities on shutdown. Tests and the SDK worker set this from
+    /// `WorkerConfig.graceful_shutdown_period`. The SDK copy is not wired yet.
+    pub grace_period_ns: std.Option<u64> = .None,
+    /// Set by `initiate_shutdown` to `now + grace_period_ns`. The next poll that sees it elapsed
+    /// enqueues worker-shutdown cancels (their spawned sleep).
+    pub grace_deadline_ns: std.Option<u64> = .None,
+    /// Their `should_issue_immediate_cancel`. A start that arrives after the grace elapsed is
+    /// still returned, and a shutdown cancel is queued for the next poll.
+    pub immediate_shutdown_cancel: bool = false,
 }
 
 /// The activity subsystem (their `WorkerActivityTasks`).
@@ -262,8 +286,11 @@ pub layer ActivityTaskManager.Live(
         // Their heartbeat sleep fires on its own. A poll is one of the points we pump deadlines,
         // so a due throttle flushes before a local timeout is issued.
         activity_heartbeat_pump(state, client)
-        // Cancels (heartbeat responses, local timeouts) beat a new server poll — their stream
-        // prefers the cancel source.
+        // Their grace sleep: once shutdown has been initiated and the period has elapsed, every
+        // outstanding activity gets a worker-shutdown cancel before a new server poll.
+        pump_grace_cancels(state)
+        // Cancels (heartbeat responses, local timeouts, shutdown) beat a new server poll — their
+        // stream prefers the cancel source.
         let early = take_due_activity_task(state, std.sys.Clock.now())
         if early is .Some(task) { return task }
         let got = ActPollStream.next(stream)
@@ -291,13 +318,20 @@ pub layer ActivityTaskManager.Live(
         }
         let resource_id = activity_resource_id(item.resp)
         let now_ns = std.sys.Clock.now()
+        let immediate: bool = std.sync.Shared.with_mutex(state, { s => { s.immediate_shutdown_cancel } })
         let buffer_ns: u64 = std.sync.Shared.with_mutex(state, { s => { s.local_timeout_buffer_ns } })
-        let timers = activity_local_timers_arm(
-            item.resp.heartbeat_timeout,
-            item.resp.start_to_close_timeout,
-            buffer_ns,
-            now_ns,
-        )
+        // A start that arrives after grace elapsed is still returned. Local timers are skipped;
+        // a shutdown cancel is queued for the next poll (their `should_issue_immediate_cancel`).
+        let timers: std.Option<ActivityLocalTimers> = if immediate {
+            .None
+        } else {
+            activity_local_timers_arm(
+                item.resp.heartbeat_timeout,
+                item.resp.start_to_close_timeout,
+                buffer_ns,
+                now_ns,
+            )
+        }
         let heartbeat_timeout = item.resp.heartbeat_timeout
         // Their `into_used(ActivitySlotInfo { … })`.
         let permit = OwnedMeteredSemPermit.into_used(
@@ -321,6 +355,13 @@ pub layer ActivityTaskManager.Live(
                     local_timers: timers,
                 },
             )
+            if immediate {
+                s.pending_cancels.push(PendingActivityCancel {
+                    task_token: item.resp.task_token.clone(),
+                    reason: .WorkerShutdown,
+                    details: la_cancel_details(.WorkerShutdown),
+                })
+            }
         } })
         task
     }
@@ -346,13 +387,18 @@ pub layer ActivityTaskManager.Live(
         }
         let resource_id = activity_resource_id(resp)
         let now_ns = std.sys.Clock.now()
+        let immediate: bool = std.sync.Shared.with_mutex(state, { s => { s.immediate_shutdown_cancel } })
         let buffer_ns: u64 = std.sync.Shared.with_mutex(state, { s => { s.local_timeout_buffer_ns } })
-        let timers = activity_local_timers_arm(
-            resp.heartbeat_timeout,
-            resp.start_to_close_timeout,
-            buffer_ns,
-            now_ns,
-        )
+        let timers: std.Option<ActivityLocalTimers> = if immediate {
+            .None
+        } else {
+            activity_local_timers_arm(
+                resp.heartbeat_timeout,
+                resp.start_to_close_timeout,
+                buffer_ns,
+                now_ns,
+            )
+        }
         let heartbeat_timeout = resp.heartbeat_timeout
         let permit = OwnedMeteredSemPermit.into_used(
             move delivery.permit,
@@ -375,6 +421,13 @@ pub layer ActivityTaskManager.Live(
                     local_timers: timers,
                 },
             )
+            if immediate {
+                s.pending_cancels.push(PendingActivityCancel {
+                    task_token: resp.task_token.clone(),
+                    reason: .WorkerShutdown,
+                    details: la_cancel_details(.WorkerShutdown),
+                })
+            }
         } })
         task
     }
@@ -399,10 +452,25 @@ pub layer ActivityTaskManager.Live(
             return
         }
         let .Some(info) = outstanding else { return }
+        // Counted before any RPC so shutdown can see a completion that has left the map but has
+        // not finished reporting. `defer` covers every exit, including a failing RPC.
+        let _ = std.sync.Shared.with_mutex(state, { mut s => {
+            s.completions_in_flight = s.completions_in_flight + 1u64
+        } })
+        defer {
+            let _ = std.sync.Shared.with_mutex(state, { mut s => {
+                if s.completions_in_flight > 0u64 {
+                    s.completions_in_flight = s.completions_in_flight - 1u64
+                }
+            } })
+        }
         // Cancellation cannot carry heartbeat details, so flush them first. Failure and success
         // do not — the failure request carries `last_heartbeat_details` itself.
-        let should_flush = activity_completion_should_flush(status, info.known_not_found)
+        let should_flush = activity_completion_should_flush(status, info.known_not_found, info.issued_cancel_reason)
         let token_bytes = temporalio.common.TaskToken.bytes(task_token).to_vec()
+        // Their evict returns after any in-flight heartbeat report has been sent. The report
+        // holds the manager; wait for it to be put back before taking it.
+        wait_heartbeats_checked_in(state)
         let mgr = take_heartbeats(state)
         hb_evict(mut mgr, token_bytes.clone(), should_flush, client)
         put_heartbeats(state, move mgr)
@@ -496,33 +564,53 @@ pub layer ActivityTaskManager.Live(
                 }
             },
             .Cancelled(cancellation) => {
-                let details = cancellation_payload_details(cancellation.failure)
-                let out: std.Result<temporal.api.workflowservice.v1.RespondActivityTaskCanceledResponse, WorkerRpcError> = try {
-                    WorkerClient.cancel_activity_task(
-                        client,
-                        activity_task_info(token_bytes.view_of(), resource_id.clone()),
-                        move details,
-                    )?
-                }
-                match move out {
-                    .Ok(_) => {
-                        let _ = too_large
-                        let _ = report_details
-                        .None
-                    },
-                    .Err(e) => {
-                        // A worker-shutdown cancel is reported as a failure. That arm is still
-                        // deferred (`graceful_shutdown_period`); an oversized cancel payload is
-                        // not, and follows the success path's self-fail.
-                        let _ = too_large
-                        recover_payload_limit(
+                // Their `issued_cancel_to_lang == WorkerShutdown` arm: the cancel lang just
+                // completed is reported as a failure, not a cancel. Heartbeats are not flushed
+                // first (`should_flush` is false for this reason); the latest details ride the
+                // failure. An oversized-details violation still replaces the body.
+                if info.issued_cancel_reason is .Some(.WorkerShutdown) {
+                    let cause: temporal.api.enums.v1.ActivityTaskFailedCause = .ActivityWorkerUnhandledFailure
+                    let body: temporal.api.failure.v1.Failure = worker_shutdown_failure()
+                    if too_large is .Some(replacement) {
+                        cause = .PayloadsTooLarge
+                        body = replacement
+                    }
+                    let out: std.Result<temporal.api.workflowservice.v1.RespondActivityTaskFailedResponse, WorkerRpcError> = try {
+                        WorkerClient.fail_activity_task(
+                            client,
+                            activity_task_info(token_bytes.view_of(), resource_id.clone()),
+                            cause,
+                            .Some(body),
+                            report_details.clone(),
+                        )?
+                    }
+                    match move out {
+                        .Ok(_) => .None,
+                        .Err(e) => .Some(e),
+                    }
+                } else {
+                    let details = cancellation_payload_details(cancellation.failure)
+                    let out: std.Result<temporal.api.workflowservice.v1.RespondActivityTaskCanceledResponse, WorkerRpcError> = try {
+                        WorkerClient.cancel_activity_task(
+                            client,
+                            activity_task_info(token_bytes.view_of(), resource_id.clone()),
+                            move details,
+                        )?
+                    }
+                    match move out {
+                        .Ok(_) => {
+                            let _ = too_large
+                            let _ = report_details
+                            .None
+                        },
+                        .Err(e) => recover_payload_limit(
                             client,
                             token_bytes.view_of(),
                             resource_id.clone(),
                             move e,
                             report_details.clone(),
-                        )
-                    },
+                        ),
+                    }
                 }
             },
         } }
@@ -580,7 +668,15 @@ pub layer ActivityTaskManager.Live(
     }
 
     fn initiate_shutdown() -> () {
-        let _ = std.sync.Shared.with_mutex(state, { mut s => { s.shutdown_initiated = true } })
+        let now = std.sys.Clock.now()
+        let _ = std.sync.Shared.with_mutex(state, { mut s => {
+            s.shutdown_initiated = true
+            // Their grace future starts when the shutdown token is cancelled, not at construction.
+            // `None` stamps nothing — outstanding activities are not cancelled.
+            if s.grace_period_ns is .Some(gp) {
+                s.grace_deadline_ns = .Some(now + gp)
+            }
+        } })
         SlotDealer.close(.Activity)
     }
 
@@ -588,6 +684,10 @@ pub layer ActivityTaskManager.Live(
         // Their `initiate_shutdown` (inlined: a layer cannot call its own service).
         let _ = std.sync.Shared.with_mutex(state, { mut s => { s.shutdown_initiated = true } })
         SlotDealer.close(.Activity)
+        // Their shutdown loop: an empty outstanding map is not "finished" while a completion is
+        // still flushing, or while a heartbeat RPC still holds the manager. Wait before tearing
+        // the manager down — that teardown is what stranded the completion.
+        wait_activity_flushes(state)
         // In-flight heartbeat RPCs finish; throttled details are not flushed.
         let mgr = take_heartbeats(state)
         hb_shutdown(mut mgr, client)
@@ -714,13 +814,68 @@ priv fn cancellation_payload_details(
 }
 
 /// Their `should_flush`: only a cancellation that is not a worker-shutdown failure flushes.
-/// Worker-shutdown cancels are not issued yet, so every `Cancelled` completion flushes.
+/// A `WorkerShutdown` completion is reported as a failure and carries the latest details itself.
 fn activity_completion_should_flush(
     status: coresdk.activity_result.ActivityExecutionResult_Status,
     known_not_found: bool,
+    issued_reason: std.Option<coresdk.activity_task.ActivityCancelReason>,
 ) -> bool {
     if known_not_found { return false }
+    if issued_reason is .Some(.WorkerShutdown) { return false }
     if status is .Cancelled(_) { true } else { false }
+}
+
+/// Their `worker_shutdown_failure`.
+fn worker_shutdown_failure() -> temporal.api.failure.v1.Failure {
+    temporal.api.failure.v1.Failure {
+        message: "Worker is shutting down and this activity did not complete in time",
+        failure_info: .Some(.ApplicationFailureInfo(temporal.api.failure.v1.ApplicationFailureInfo {
+            r#type: "WorkerShutdown",
+            non_retryable: false,
+        })),
+    }
+}
+
+/// Their grace future, pulled to the poll: once shutdown has started and the deadline has
+/// elapsed, enqueue a worker-shutdown cancel for every outstanding activity that has not
+/// already been cancelled. A later start sees `immediate_shutdown_cancel` and queues its own.
+priv fn pump_grace_cancels(
+    state: std.sync.Shared<std.sync.Mutex<ActivityTaskManagerState>>,
+) -> () needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    let _ = std.sync.Shared.with_mutex(state, { mut s => {
+        if !s.shutdown_initiated || s.immediate_shutdown_cancel { return }
+        let due: bool = match s.grace_deadline_ns {
+            .Some(dl) => now >= dl,
+            .None => false,
+        }
+        if !due { return }
+        s.immediate_shutdown_cancel = true
+        let keys: std.Vec<str> = []
+        for k in s.outstanding.keys_view() { keys.push(k.clone()) }
+        let i: u64 = 0
+        while i < keys.len() {
+            let key = keys[i].clone()
+            let already: bool = match s.outstanding.get_view(key) {
+                .Some(info) => info.issued_cancel,
+                .None => true,
+            }
+            if !already {
+                let token: std.Vec<u8> = match s.outstanding.get_view(key) {
+                    .Some(info) => temporalio.common.TaskToken.bytes(info.task_token).to_vec(),
+                    .None => [],
+                }
+                if token.len() > 0u64 {
+                    s.pending_cancels.push(PendingActivityCancel {
+                        task_token: token,
+                        reason: .WorkerShutdown,
+                        details: la_cancel_details(.WorkerShutdown),
+                    })
+                }
+            }
+            i += 1
+        }
+    } })
 }
 
 /// Pump heartbeat throttle deadlines (their spawned sleep). Tests advance `Clock.Test` and call
@@ -742,6 +897,7 @@ priv fn take_heartbeats(
     state: std.sync.Shared<std.sync.Mutex<ActivityTaskManagerState>>,
 ) -> ActivityHeartbeatManager {
     std.sync.Shared.with_mutex(state, { mut s => {
+        s.heartbeats_checked_out = true
         let mgr = s.heartbeats
         s.heartbeats = ActivityHeartbeatManager {}
         mgr
@@ -752,7 +908,49 @@ priv fn put_heartbeats(
     state: std.sync.Shared<std.sync.Mutex<ActivityTaskManagerState>>,
     move mgr: ActivityHeartbeatManager,
 ) -> () {
-    let _ = std.sync.Shared.with_mutex(state, { mut s => { s.heartbeats = mgr } })
+    let _ = std.sync.Shared.with_mutex(state, { mut s => {
+        s.heartbeats = mgr
+        s.heartbeats_checked_out = false
+    } })
+}
+
+/// Spin until a checked-out heartbeat manager is put back. One sleeper, no channel race.
+priv fn wait_heartbeats_checked_in(
+    state: std.sync.Shared<std.sync.Mutex<ActivityTaskManagerState>>,
+) -> () needs { std.tasks.Tasks } {
+    let spins: u64 = 0
+    while spins < (SHUTDOWN_PERMIT_WAIT_MS / 5u64) {
+        let busy: bool = std.sync.Shared.with_mutex(state, { s => { s.heartbeats_checked_out } })
+        if !busy { return }
+        let _slept: bool = try {
+            std.tasks.sleep(std.time.millis(5))?
+            true
+        } catch {
+            std.tasks.Cancelled { .. } => false,
+        }
+        spins += 1
+    }
+}
+
+/// Their shutdown join: outstanding tasks gone, no completion still flushing, no heartbeat RPC
+/// still holding the manager.
+priv fn wait_activity_flushes(
+    state: std.sync.Shared<std.sync.Mutex<ActivityTaskManagerState>>,
+) -> () needs { std.tasks.Tasks } {
+    let spins: u64 = 0
+    while spins < (SHUTDOWN_PERMIT_WAIT_MS / 5u64) {
+        let done: bool = std.sync.Shared.with_mutex(state, { s => {
+            s.outstanding.len() == 0u64 && s.completions_in_flight == 0u64 && !s.heartbeats_checked_out
+        } })
+        if done { return }
+        let _slept: bool = try {
+            std.tasks.sleep(std.time.millis(5))?
+            true
+        } catch {
+            std.tasks.Cancelled { .. } => false,
+        }
+        spins += 1
+    }
 }
 
 /// Store the latest lang details and return the throttle inputs. `None` when the token is unknown.
@@ -853,6 +1051,7 @@ priv fn take_queued_cancel(
         return .None
     }
     info.issued_cancel = true
+    info.issued_cancel_reason = .Some(cancel.reason)
     if cancel.reason is .NotFound || cancel.details.is_not_found {
         info.known_not_found = true
     }
@@ -891,6 +1090,7 @@ priv fn take_local_timeout(
         }
         if due {
             info.issued_cancel = true
+            info.issued_cancel_reason = .Some(.TimedOut)
             // Their local-timeout cancel sets `is_not_found`, which marks the attempt
             // known-not-found so completion does not report it.
             info.known_not_found = true

@@ -145,6 +145,10 @@ pub struct OutstandingWft {
     /// Their `completing_la_heartbeat`: this entry is the heartbeat autocomplete, so the completion
     /// reports even though local activities are still outstanding (`due_to_heartbeat_timeout`).
     pub heartbeat_autocomplete: bool = false,
+    /// Their `lang_versioning_behavior`. Core completes a WFT heartbeat without lang, so the
+    /// heartbeat must reuse the behavior lang last reported — otherwise a pinned workflow runs
+    /// under the worker default.
+    pub lang_versioning_behavior: temporal.api.enums.v1.VersioningBehavior = .Unspecified,
 }
 
 /// `Workflows`' mutable state.
@@ -206,6 +210,13 @@ pub struct WorkflowsState {
     /// returning the evicted run's buffered tasks first): when it re-buffers a task, the pop
     /// prefers that entry over the queue's front. Cleared on the next pop. M6 L0-b.
     pub evict_hint: std.Option<str> = .None,
+    /// Query tasks the streaming mock delivered while their run still held a workflow task
+    /// (their `BufferedTasks.query_only_tasks`). The harness enqueues them; the poll loop
+    /// applies the front one only once that run is neither outstanding nor evicting, so a
+    /// legacy query can arrive alongside outstanding work without superseding it. Normal
+    /// polls never land here — the scripted sequence is undisturbed. Flagged: the query-task
+    /// delivery path their streaming mock needs. 2027-01-01.
+    pub query_inbox: std.Vec<temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse> = [],
     /// Activations a completion produced for the run it completed (their WFStream: "completions
     /// can return more than one activation" — the multi-sequence replay loop queues the next
     /// sequence's activation). They ship on the next `next_workflow_activation` *before* any new
@@ -616,6 +627,62 @@ priv fn wf_autofail_history_apply(
     wf_issue_next_eviction(state)
 }
 
+/// Their `handle_activation_completed_success`'s `Err` arm: a completion the server (or the
+/// client, before send) rejected for size is also a workflow-task failure. The first attempt
+/// reports it; later attempts of the same task are dropped (`report_wft_failure`'s
+/// `attempt > 1` rule) so a retry does not spam `RespondWorkflowTaskFailed`. The caller still
+/// evicts via `wf_handle_wft_reporting_errs`.
+priv fn wf_report_completion_size_failure(
+    move client: WorkerClient,
+    move task_token: temporalio.common.TaskToken,
+    move workflow_id: str,
+    attempt: u32,
+    e: WorkerRpcError,
+) -> ()
+    needs { temporalio.client.GrpcCaller, std.sys.Clock, std.sys.Random } {
+    let cause: temporal.api.enums.v1.WorkflowTaskFailedCause = .Unspecified
+    let failure: temporal.api.failure.v1.Failure = temporal.api.failure.v1.Failure {}
+    let classified: bool = false
+    if e.request_too_large {
+        cause = .RequestTooLarge
+        failure = request_too_large_api_failure()
+        classified = true
+    } else if e.message_too_large {
+        cause = .GrpcMessageTooLarge
+        failure = grpc_message_too_large_api_failure()
+        classified = true
+    } else if e.payload_limit is .Some(_) {
+        // Rebuild from the status message so this borrow does not move `e` (the caller still
+        // evicts with it). Class/severity are all `make_payloads_too_large_failure` reads.
+        let rebuilt = payload_limit_from_status_message(e.status.message)
+        let violation = match rebuilt {
+            .Some(v) => v,
+            .None => temporalio.common.PayloadLimitViolation {
+                path: "",
+                class: .Blob,
+                severity: .Error,
+                size: 0u64,
+                limit: 0u64,
+            },
+        }
+        cause = .PayloadsTooLarge
+        failure = temporalio.common.make_payloads_too_large_failure(violation)
+        classified = true
+    }
+    if !classified { return }
+    let _ = report_wft_failure(
+        client,
+        FailedActivationWFTReport {
+            task_token: task_token,
+            workflow_id: workflow_id,
+            attempt: attempt,
+            cause: cause,
+            failure: failure,
+            kind: .Task,
+        },
+    )
+}
+
 /// Their `Workflows::handle_wft_reporting_errs`: a server error from completing or failing a
 /// workflow task evicts the run instead of surfacing to lang. `InvalidArgument` +
 /// "UnhandledCommand" and `NotFound` are named reasons; anything else is `Fatal`. The completion
@@ -709,9 +776,20 @@ pub layer Workflows.Stub(
             // is applied before any buffered or polled task — their `wft_from_complete` wins
             // over a new poll. The run is already cached, so this is not a cache-slot pop.
             let from_complete: std.Option<PermittedWFT> = wf_pop_completion_wft(state)
+            // A query the streaming mock delivered while this run was outstanding waits here
+            // until the run is free (their `BufferedTasks.get_next_wft` returns query-only
+            // tasks before the next real WFT). Completion-returned tasks still win.
+            let from_query: std.Option<PermittedWFT> = if from_complete is .None {
+                wf_take_ready_query(state, WorkerClient.duplicate(client))
+            } else {
+                .None
+            }
             let popped: std.Option<PermittedWFT> = match from_complete {
                 .Some(p) => .Some(p),
-                .None => wf_pop_buffered_for_slot(state),
+                .None => match from_query {
+                    .Some(p) => .Some(p),
+                    .None => wf_pop_buffered_for_slot(state),
+                },
             }
             let extracted: std.Option<WFTExtractorOutput> = .None
             match move popped {
@@ -1180,6 +1258,7 @@ pub layer Workflows.Stub(
             for k in pending_keys {
                 let _ = s.pending.remove(k)
             }
+            s.query_inbox = []
             let buffered_keys: std.Vec<str> = []
             for k in s.buffered.keys_view() {
                 buffered_keys.push(k.clone())
@@ -2002,7 +2081,11 @@ priv fn wf_activation_completed(
     // Their `completing_la_heartbeat`: the WFT-timeout heartbeat reports the held completion
     // even though local activities are still outstanding (`due_to_heartbeat_timeout`).
     let heartbeat_autocomplete: bool = task.heartbeat_autocomplete
-    if !should_respond && !has_query_responses && !heartbeat_autocomplete {
+    // A heartbeat must not report while queries are still unanswered — that completion
+    // consumes the task token, and the follow-up `ReadyForQueries` activation never ships.
+    // Their `_check_more_activations` emits the query activation before the report.
+    let hold_unanswered_queries: bool = task.pending_queries.len() > 0u64 && query_responses.len() == 0u64
+    if (!should_respond && !has_query_responses && !heartbeat_autocomplete) || (heartbeat_autocomplete && hold_unanswered_queries) {
         // Their `DoNothing`: the activation is removed, but the run keeps its outstanding
         // WFT — the harness keeps the task outstanding with the updated machines.
         task.machines = wfm
@@ -2061,15 +2144,31 @@ priv fn wf_activation_completed(
         // No activation is outstanding to lang — the run waits (local activities, a query
         // playback). An eviction activation may issue from this state. M6 L0-b.
         task.activation_outstanding = false
+        // Remember what lang reported, so a later heartbeat autocomplete can carry it.
+        if !heartbeat_autocomplete {
+            task.lang_versioning_behavior = match completion.status {
+                .Some(.Successful(success)) => success.versioning_behavior,
+                _ => task.lang_versioning_behavior,
+            }
+        }
         // Their `sink_heartbeat_timeout_start`: a completion held for outstanding local
         // activities arms a heartbeat at 80% of the WFT timeout. The next poll fires it
         // (their spawned sleep) and reports the completion. Gap-fixes-3.
+        let armed: std.Option<u64> = .None
         if wm_outstanding_local_activity_count(task.machines) > 0u64
             && task.la_heartbeat_deadline_ns is .None
         {
-            task.la_heartbeat_deadline_ns = wf_la_heartbeat_deadline(task.machines)
+            armed = wf_la_heartbeat_deadline(task.machines)
+            task.la_heartbeat_deadline_ns = armed
         }
-        let _ = std.sync.Shared.with_mutex(state, { mut s => { s.outstanding.insert(run_id.clone(), task) } })
+        let _ = std.sync.Shared.with_mutex(state, { mut s => {
+            s.outstanding.insert(run_id.clone(), task)
+            // Their `sink_heartbeat_timeout_start`: the LA manager owns the timer. The field
+            // above is the "already armed" mark so a later hold does not restart it.
+            if armed is .Some(at) {
+                let _ = la_enqueue(mut s.la, [.StartHeartbeatTimeout { run_id: run_id.clone(), deadline_ns: at }])
+            }
+        } })
         wf_replay_evict_if_finished(state, run_id, replay_finished)
         return
     }
@@ -2133,10 +2232,22 @@ priv fn wf_activation_completed(
         if !workflow_finished || max_cached > 0u64 { .Some(wfm.clone()) } else { .None }
     let sdk_metadata = wm_metadata_for_wft_complete(move wfm)
 
-    let versioning_behavior: temporal.api.enums.v1.VersioningBehavior = match completion.status {
-        .Some(.Successful(success)) => success.versioning_behavior,
-        _ => .Unspecified,
+    // Their autocomplete arm: a heartbeat core sends without lang reuses the behavior lang
+    // last reported, not the synthetic completion's Unspecified (which the worker default
+    // would otherwise fill in).
+    let versioning_behavior: temporal.api.enums.v1.VersioningBehavior = if heartbeat_autocomplete {
+        task.lang_versioning_behavior
+    } else {
+        match completion.status {
+            .Some(.Successful(success)) => success.versioning_behavior,
+            _ => .Unspecified,
+        }
     }
+    // Copied before the request consumes the token. A size rejection reports a task failure
+    // with these (their `FailedActivationWFTReport` built from the completion's task info).
+    let fail_token = copy_task_token(task.task_token)
+    let fail_wf_id = task.workflow_id.clone()
+    let fail_attempt = task.attempt
 
     // M6 L0-c: sticky attributes + return_new_workflow_task when a sticky queue is configured
     // (their `handle_activation_completed_success`). `.None` keeps both at the no-sticky
@@ -2245,14 +2356,31 @@ priv fn wf_activation_completed(
     // was reported requests the WorkflowExecutionEnding eviction — the run leaves the cache
     // when that activation completes. At 0 the run is simply dropped (the M4c stand-in —
     // hello-world asserts `retained == 0` after the final completion). M6 L0-b.
-    if workflow_finished && max_cached > 0u64 && sent is .Ok(_) {
+    //
+    // Their same function applies a WFT returned on the completion (and a buffered query)
+    // BEFORE that check. Requesting the eviction here would make the next poll issue
+    // `RemoveFromCache` before the follow-up task is applied, and a query on that task
+    // would leave with the run. Hold the request until the follow-up is gone.
+    let defer_ending: bool = std.sync.Shared.with_mutex(state, { s => {
+        wf_run_has_queued_followup(s, run_id.clone())
+    } })
+    if workflow_finished && max_cached > 0u64 && sent is .Ok(_) && !defer_ending {
         let _ = wf_request_eviction(state, run_id.clone(), "Workflow completed", .WorkflowExecutionEnding, .None)
     }
     if sent is .Err(e) {
+        // Their size-rejection arm reports the task failure (once) before the eviction. A
+        // plain server error still only evicts.
+        wf_report_completion_size_failure(
+            WorkerClient.duplicate(client),
+            fail_token,
+            fail_wf_id,
+            fail_attempt,
+            e,
+        )
         // Their `handle_wft_reporting_errs`: the rejection evicts the run (NotFound →
         // TaskNotFound, UnhandledCommand → UnhandledCommand, else Fatal) and lang sees `Ok`.
         // An unfinished run was retained above, so the request finds it.
-        wf_handle_wft_reporting_errs(state, run_id.clone(), e)
+        wf_handle_wft_reporting_errs(state, run_id.clone(), move e)
     }
 }
 
@@ -2400,6 +2528,21 @@ priv fn wf_fire_due_la_heartbeats(
     let now = std.sys.Clock.now()
     let due: std.Vec<str> = []
     let _ = std.sync.Shared.with_mutex(state, { mut s => {
+        // Their spawned sleep, pulled here: a due `StartHeartbeatTimeout` becomes a
+        // notification. An abort (eviction boundary) has already removed the deadline, so
+        // this scan does not reopen processing.
+        la_scan_heartbeat_timeouts(mut s.la)
+        let notes = la_drain_notifications(mut s.la)
+        let notified: std.Vec<str> = []
+        let ni: u64 = 0
+        while ni < notes.len() {
+            let note = notes[ni].clone()
+            match move note {
+                .HeartbeatTimeout(rid) => notified.push(rid),
+                .CancelProcessed(rid) => s.la.notifications.push(.CancelProcessed(rid)),
+            }
+            ni += 1
+        }
         let keys: std.Vec<str> = []
         for k in s.outstanding.keys_view() { keys.push(k.clone()) }
         let i: u64 = 0
@@ -2408,11 +2551,23 @@ priv fn wf_fire_due_la_heartbeats(
             let task_opt = s.outstanding.remove(rid.clone())
             match task_opt {
                 .Some(task) => {
-                    let elapsed: bool = match task.la_heartbeat_deadline_ns {
-                        .Some(at) => now >= at && !task.activation_outstanding,
+                    let from_mgr: bool = false
+                    let nj: u64 = 0
+                    while nj < notified.len() {
+                        if notified[nj] == rid { from_mgr = true }
+                        nj += 1
+                    }
+                    let field_due: bool = match task.la_heartbeat_deadline_ns {
+                        .Some(at) => now >= at,
                         .None => false,
                     }
-                    if elapsed {
+                    // Aborted: the field is still set, but the manager no longer has the
+                    // deadline and did not just notify. Do not fire.
+                    let aborted: bool = task.la_heartbeat_deadline_ns is .Some(_) && !from_mgr && !s.la.hb_deadlines.contains(rid.clone())
+                    if aborted {
+                        task.la_heartbeat_deadline_ns = .None
+                    }
+                    if (from_mgr || field_due) && !aborted && !task.activation_outstanding {
                         task.heartbeat_autocomplete = true
                         task.la_heartbeat_deadline_ns = .None
                         due.push(rid.clone())
@@ -2656,6 +2811,35 @@ priv fn wf_issue_next_eviction(
     .None
 }
 
+/// True when a follow-up task for `run_id` is already queued: a WFT the completion response
+/// carried, a query the streaming mock buffered, or a task held for this run. Their
+/// `process_post_activation` applies those before the ending-eviction check. The next poll
+/// must see the query (or the partial task) before `RemoveFromCache`.
+priv fn wf_run_has_queued_followup(s: view WorkflowsState, run_id: str) -> bool {
+    let i: u64 = 0
+    while i < s.completion_wfts.len() {
+        if s.completion_wfts[i].work.execution.run_id == run_id {
+            return true
+        }
+        i += 1
+    }
+    i = 0
+    while i < s.query_inbox.len() {
+        let rid: str = match s.query_inbox[i].workflow_execution {
+            .Some(e) => e.run_id.clone(),
+            .None => "",
+        }
+        if rid == run_id {
+            return true
+        }
+        i += 1
+    }
+    match s.buffered.lookup(run_id) {
+        .Some(_) => true,
+        .None => false,
+    }
+}
+
 /// One candidate of the issuance loop: their `update_to_acts`'s None branch — the run has no
 /// outstanding work, so its `RemoveFromCache` activation ships now. The LA-cancel hold is
 /// ported: `CancelAllInRun` sinks first, and the issuance withholds while a queued cancel is
@@ -2681,6 +2865,10 @@ priv fn wf_issue_for_run(
                         .None
                     } else {
                         let _ = la_enqueue(mut s.la, [.CancelAllInRun(run_id.clone())])
+                        // Their eviction boundary aborts the heartbeat so a later deadline
+                        // cannot reopen normal processing while the cancel is undelivered.
+                        la_abort_heartbeat_timeout(mut s.la, run_id.clone())
+                        task.la_heartbeat_deadline_ns = .None
                         if la_has_undelivered_cancels(s.la, run_id.clone()) {
                             let _ = s.outstanding.insert(run_id.clone(), task)
                             .None
@@ -2714,6 +2902,7 @@ priv fn wf_issue_for_run(
                         .None
                     } else {
                         let _ = la_enqueue(mut s.la, [.CancelAllInRun(run_id.clone())])
+                        la_abort_heartbeat_timeout(mut s.la, run_id.clone())
                         if la_has_undelivered_cancels(s.la, run_id.clone()) {
                             .None
                         } else {
@@ -2736,6 +2925,84 @@ priv fn wf_issue_for_run(
             }
         }
     } })
+}
+
+/// Enqueue a legacy-query poll the streaming mock delivered while its run still held a
+/// workflow task (their `BufferedTasks.buffer` of a query-only task). The poll loop applies
+/// it once the run is free. Flagged: query-task delivery alongside outstanding work.
+pub fn workflows_enqueue_query_alongside(
+    state: std.sync.Shared<std.sync.Mutex<WorkflowsState>>,
+    move resp: temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse,
+) -> () {
+    let _ = std.sync.Shared.with_mutex(state, { mut s => { s.query_inbox.push(move resp) } })
+}
+
+/// How many query tasks are waiting to be applied (their buffered query-only count).
+pub fn workflows_query_inbox_len(state: std.sync.Shared<std.sync.Mutex<WorkflowsState>>) -> u64 {
+    std.sync.Shared.with_mutex(state, { s => { s.query_inbox.len() } })
+}
+
+/// Pop the front buffered query if its run is neither outstanding nor evicting, and turn it
+/// into a `PermittedWFT` the poll loop applies as a normal NewWFT. A blocked front stays
+/// put — their `get_next_wft` does not apply a query while the run still has work. A missing
+/// slot also leaves it put, so a full dealer cannot drop it.
+priv fn wf_take_ready_query(
+    state: std.sync.Shared<std.sync.Mutex<WorkflowsState>>,
+    move client: WorkerClient,
+) -> std.Option<PermittedWFT>
+    needs { SlotDealer, temporalio.client.GrpcCaller, std.sys.Clock, std.sys.Random } {
+    let ready: bool = std.sync.Shared.with_mutex(state, { s => {
+        if s.query_inbox.len() == 0u64 {
+            false
+        } else {
+            let run_id: str = match s.query_inbox[0].workflow_execution {
+                .Some(e) => e.run_id.clone(),
+                .None => "",
+            }
+            let evicting: bool = match s.evictions.lookup(run_id) { .Some(_) => true, .None => false }
+            let holding: bool = match s.outstanding.lookup(run_id) { .Some(_) => true, .None => false }
+            !evicting && !holding
+        }
+    } })
+    if !ready { return .None }
+    let .Some(slot) = SlotDealer.acquire(.Workflow) else { return .None }
+    let permit = OwnedMeteredSemPermit { kind: .Workflow, slot: slot }
+    let resp: temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse =
+        std.sync.Shared.with_mutex(state, { mut s => {
+            let kept: std.Vec<temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse> = []
+            let chosen = s.query_inbox[0].clone()
+            let i: u64 = 1
+            while i < s.query_inbox.len() {
+                kept.push(s.query_inbox[i].clone())
+                i += 1
+            }
+            s.query_inbox = kept
+            chosen
+        } })
+    if is_empty_wft(resp) {
+        OwnedMeteredSemPermit.release(move permit)
+        return .None
+    }
+    let validated: std.Result<ValidPollWFTQResponse, WftValidationError> = try { validate_wft(resp.clone())? }
+    let wft: ValidPollWFTQResponse = match move validated {
+        .Ok(wft) => wft,
+        .Err(_) => {
+            OwnedMeteredSemPermit.release(move permit)
+            return .None
+        },
+    }
+    let fetch_client = WorkerClient.duplicate(client)
+    let extracted = extract_new_wft(move wft, move permit, move client)
+    match move extracted {
+        .NewWFT { wft: permitted } => .Some(permitted),
+        .FailedFetch { run_id: fr, err, auto_reply_fail } => {
+            wf_handle_failed_fetch(state, fetch_client, fr, err, auto_reply_fail)
+            .None
+        },
+        .FetchResult { .. } => .None,
+        .NextPage { .. } => .None,
+        .PollerDead => .None,
+    }
 }
 
 /// Their `process_post_activation`'s buffered instantiation + `reconcile_buffered`, pulled to

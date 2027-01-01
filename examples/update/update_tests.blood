@@ -1,0 +1,104 @@
+namespace temporalio.examples.update
+
+// Offline tests for the `update` example: the workflow definition is driven through the lang
+// executor directly (no server), so the example's shape is proven without a dev server.
+//
+// Parity oracle: temporalio/sdk-rust `crates/sdk-core/tests/integ_tests/workflow_tests/updates.rs`
+// @ 5aee6c9 — their `ConditionEvaluationWf` and its `finish` update + validator.
+
+/// The `InitializeWorkflow` job for the example's workflow.
+fn ex_init_job(move workflow_type: str, move workflow_id: str) -> coresdk.workflow_activation.WorkflowActivationJob {
+    coresdk.workflow_activation.WorkflowActivationJob {
+        variant: .Some(.InitializeWorkflow(coresdk.workflow_activation.InitializeWorkflow {
+            workflow_type: workflow_type,
+            workflow_id: workflow_id,
+            arguments: [temporalio.common.to_json_payload("start")],
+            randomness_seed: 1u64,
+        })),
+    }
+}
+
+/// The `DoUpdate` job carrying the `finish` update.
+fn ex_update_job(move update_id: str, move name: str, move input: std.Vec<temporal.api.common.v1.Payload>) -> coresdk.workflow_activation.WorkflowActivationJob {
+    coresdk.workflow_activation.WorkflowActivationJob {
+        variant: .Some(.DoUpdate(coresdk.workflow_activation.DoUpdate {
+            id: update_id,
+            name: name,
+            input: input,
+            run_validator: true,
+        })),
+    }
+}
+
+fn ex_activation(move run_id: str, move job: coresdk.workflow_activation.WorkflowActivationJob) -> coresdk.workflow_activation.WorkflowActivation {
+    coresdk.workflow_activation.WorkflowActivation { run_id: run_id, is_replaying: false, jobs: [job] }
+}
+
+/// The registry with the example's workflow in it.
+fn ex_defs() -> temporalio.sdk.WorkflowDefinitions fails { temporalio.sdk.WorkflowRegistrationError } {
+    temporalio.sdk.WorkflowDefinitions.register(
+        temporalio.sdk.WorkflowDefinitions.new(),
+        update_workflow(),
+    )?
+}
+
+test "the example workflow parks until the update is accepted, then completes" {
+    let defs = ex_defs()?
+    let state = temporalio.sdk.WorkflowRunState {}
+
+    let first = temporalio.sdk.drive_activation_for(
+        defs,
+        state,
+        ex_activation("run-1", ex_init_job(move UPDATE_WORKFLOW_TYPE, "wf-1")),
+        "example-update",
+    )
+    assert !first.unknown_workflow
+    assert !first.missing_init
+    assert !first.finished
+
+    // The update job: the validator accepts (`true`), the handler runs, the delivery is
+    // recorded, and the run completes.
+    let second = temporalio.sdk.drive_activation_for(
+        defs,
+        first.state,
+        ex_activation("run-1", ex_update_job("u-1", "finish", [temporalio.common.to_json_payload(true)])),
+        "example-update",
+    )
+    assert second.state.updates.len() == 1u64
+    assert second.finished
+}
+
+test "the example validator rejects an update that asks it to" {
+    let defs = ex_defs()?
+    let state = temporalio.sdk.WorkflowRunState {}
+    let first = temporalio.sdk.drive_activation_for(
+        defs,
+        state,
+        ex_activation("run-1", ex_init_job(move UPDATE_WORKFLOW_TYPE, "wf-1")),
+        "example-update",
+    )
+    // Their `validate_finish`: `if *accept { Ok(()) } else { Err("rejected") }` — a rejection
+    // means the update never reaches the handler, so no delivery is recorded.
+    let second = temporalio.sdk.drive_activation_for(
+        defs,
+        first.state,
+        ex_activation("run-1", ex_update_job("u-1", "finish", [temporalio.common.to_json_payload(false)])),
+        "example-update",
+    )
+    assert second.state.updates.len() == 0u64
+}
+
+test "the example registers the update with its validator" {
+    let registered = update_workflow()
+    assert registered.workflow_type == UPDATE_WORKFLOW_TYPE
+    assert registered.updates.len() == 1u64
+    assert registered.updates[0].name == "finish"
+    // The validator is present — theirs is `#[update_validator(finish)]`.
+    if registered.updates[0].validate is .Some(_validator) {
+        assert true
+    } else {
+        assert false
+    }
+    assert registered.signals.len() == 0u64
+    assert registered.queries.len() == 0u64
+}

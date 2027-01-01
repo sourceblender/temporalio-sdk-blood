@@ -1,0 +1,78 @@
+namespace temporalio.examples.child_workflow
+
+// Offline tests for the `child-workflow` example: the workflow definitions are driven through the
+// lang executor directly (no server), so the example's shape is proven without a dev server.
+//
+// Parity oracle: temporalio/sdk-rust `crates/sdk/src/workflow.rs` @ 5aee6c9 — their
+// `Workflow::child_workflow` + `ChildWorkflowHandle::result` pair.
+
+/// The `InitializeWorkflow` job for a workflow.
+fn ex_init_job(move workflow_type: str, move workflow_id: str) -> coresdk.workflow_activation.WorkflowActivationJob {
+    coresdk.workflow_activation.WorkflowActivationJob {
+        variant: .Some(.InitializeWorkflow(coresdk.workflow_activation.InitializeWorkflow {
+            workflow_type: workflow_type,
+            workflow_id: workflow_id,
+            arguments: [temporalio.common.to_json_payload("start")],
+            randomness_seed: 1u64,
+        })),
+    }
+}
+
+fn ex_activation(move run_id: str, move job: coresdk.workflow_activation.WorkflowActivationJob) -> coresdk.workflow_activation.WorkflowActivation {
+    coresdk.workflow_activation.WorkflowActivation { run_id: run_id, is_replaying: false, jobs: [job] }
+}
+
+/// The registry with BOTH the parent and the child in it — the child's result resolves
+/// through the same worker.
+fn ex_defs() -> temporalio.sdk.WorkflowDefinitions fails { temporalio.sdk.WorkflowRegistrationError } {
+    let defs = temporalio.sdk.WorkflowDefinitions.register(
+        temporalio.sdk.WorkflowDefinitions.new(),
+        child_workflow(),
+    )?
+    temporalio.sdk.WorkflowDefinitions.register(defs, parent_workflow())?
+}
+
+test "the example parent starts a child and waits for its result" {
+    let defs = ex_defs()?
+    let state = temporalio.sdk.WorkflowRunState {}
+
+    // The init job: the parent starts the child (a `StartChildWorkflowExecution` command rides
+    // out) and then parks on the child's result.
+    let first = temporalio.sdk.drive_activation_for(
+        defs,
+        state,
+        ex_activation("run-1", ex_init_job(move PARENT_WORKFLOW_TYPE, "wf-parent")),
+        "example-child",
+    )
+    assert !first.unknown_workflow
+    assert !first.missing_init
+    // Not finished — the child's result has not arrived.
+    assert !first.finished
+    // The `StartChildWorkflowExecution` command rode out on the activation.
+    assert first.commands.len() == 1u64
+}
+
+test "the example child returns the greeting the parent expects" {
+    let defs = ex_defs()?
+    let state = temporalio.sdk.WorkflowRunState {}
+    let outcome = temporalio.sdk.drive_activation_for(
+        defs,
+        state,
+        ex_activation("run-child", ex_init_job(move CHILD_WORKFLOW_TYPE, "wf-child")),
+        "example-child",
+    )
+    assert !outcome.unknown_workflow
+    // The child's run returns immediately — its result is the greeting.
+    assert outcome.finished
+    // The only command is the workflow-completion command — the child schedules nothing else.
+    assert outcome.commands.len() == 1u64
+}
+
+test "the example registers both workflows under the types the starter starts" {
+    let parent = parent_workflow()
+    assert parent.workflow_type == PARENT_WORKFLOW_TYPE
+    let child = child_workflow()
+    assert child.workflow_type == CHILD_WORKFLOW_TYPE
+    // The parent and the child are DIFFERENT types — the parent starts the child by name.
+    assert parent.workflow_type != child.workflow_type
+}

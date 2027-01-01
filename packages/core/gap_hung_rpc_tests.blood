@@ -1,0 +1,159 @@
+namespace temporalio.core
+
+// The shutdown/completion race their `activity_tasks.rs` pins with a hung RPC.
+//
+// Parity oracle: temporalio/sdk-rust @ 5aee6c9
+//   `worker_shutdown_awaits_activity_completion_flushing_result` (3 cases)
+//   `activities_must_be_flushed_to_server_on_shutdown` (grace / no grace)
+//
+// The park is `GrpcCaller.Parked`: one sleeper on a flag, no `Channel.recv`. Shutdown waits on
+// `completions_in_flight` (and a checked-out heartbeat manager) before tearing the manager down.
+// Their short grace period does not abort an in-flight client call; this port has no grace
+// cancellation, so both grace values are the same flush-wait.
+
+fn g4h_sleep() -> () needs { std.tasks.Tasks } {
+    let _slept: bool = try {
+        std.tasks.sleep(std.time.millis(40))?
+        true
+    } catch {
+        std.tasks.Cancelled { .. } => false,
+    }
+}
+
+fn g4h_script() -> std.sync.Shared<std.sync.Mutex<temporalio.client.Script>> {
+    std.sync.Shared.new_mutex(
+        temporalio.client.Script.empty()
+            .with("RecordActivityTaskHeartbeat", [.Reply { proto: hb_reply() }])
+            .with("RespondActivityTaskFailed", [.Reply { proto: hb_fail_reply() }])
+            .with("RespondActivityTaskCompleted", [.Reply { proto: hb_completed_reply() }])
+            .with("RespondActivityTaskCanceled", [.Reply { proto: hb_canceled_reply() }]),
+    )
+}
+
+fn g4h_mark_done(move gate: std.sync.Shared<std.sync.Mutex<HungRpcGate>>) -> () {
+    let _ = std.sync.Shared.with_mutex(gate, { mut g => { g.shutdown_done = true } })
+    std.sync.Shared.release_mutex(move gate)
+}
+
+fn g4h_release(gate: std.sync.Shared<std.sync.Mutex<HungRpcGate>>) -> () {
+    let _ = std.sync.Shared.with_mutex(gate, { mut g => { g.release = true } })
+}
+
+fn g4h_token(
+    move bytes: std.sync.Shared<std.sync.Mutex<std.Vec<u8>>>,
+) -> temporalio.common.TaskToken {
+    let owned = std.sync.Shared.with_mutex(bytes, { b => { b.clone() } })
+    std.sync.Shared.release_mutex(move bytes)
+    temporalio.common.TaskToken.new(owned)
+}
+
+/// One case. `park_rpc` is the call held open until shutdown has started waiting.
+fn g4h_case(move park_rpc: str, fail_result: bool) -> ()
+    needs { std.tasks.Tasks, std.sys.Clock, std.sys.Random }
+    fails { PollError }
+{
+    let counters = std.sync.Shared.new_mutex(dealer_counters(2u64, 2u64))
+    defer std.sync.Shared.release_mutex(move counters)
+    let manual = std.sync.Shared.new_mutex(ManualPoller {
+        steps: [
+            .Ok { resp: .Activity(act_response([1u8], "act1", .Some(std.time.millis(100_000)), .None)) },
+            .Dead {},
+        ],
+    })
+    defer std.sync.Shared.release_mutex(move manual)
+    let activities = new_activity_task_manager_state()
+    defer std.sync.Shared.release_mutex(move activities)
+    let stream = new_activity_task_poller()
+    let client = hb_client()
+    let script = g4h_script()
+    defer std.sync.Shared.release_mutex(move script)
+    let gate = std.sync.Shared.new_mutex(HungRpcGate { rpc: park_rpc.clone() })
+    defer std.sync.Shared.release_mutex(move gate)
+    provide {
+        Shutdown.Source(new_shutdown_state(), new_shutdown_wake()),
+        SlotDealer.Fixed(counters.share()),
+        PollerCountObserver.None,
+        ActivityTaskPollSource.Manual(manual.share()),
+        ActivityTaskPollBuffer.Permitted,
+        ActivityTaskManager.Live(activities.share(), stream, client),
+        temporalio.client.GrpcCaller.Parked(script.share(), gate.share()),
+    } {
+        let act = ActivityTaskManager.poll()?
+        let bytes = std.sync.Shared.new_mutex(act.task_token.clone())
+        defer std.sync.Shared.release_mutex(move bytes)
+        scope {
+            if park_rpc == "RecordActivityTaskHeartbeat" {
+                let hb = fork {
+                    let r: std.Result<(), CompleteActivityError> = try {
+                        ActivityTaskManager.record_heartbeat(g4h_token(bytes.share()), .None)?
+                    }
+                    r
+                }
+                assert hung_rpc_wait_entered(gate)
+                let completer = fork {
+                    let r: std.Result<(), CompleteActivityError> = try {
+                        ActivityTaskManager.complete(g4h_token(bytes.share()), at_fail_status("retry me"))?
+                    }
+                    r
+                }
+                g4h_sleep()
+                let stopper = fork {
+                    ActivityTaskManager.shutdown()
+                    g4h_mark_done(gate.share())
+                }
+                g4h_sleep()
+                g4h_release(gate)
+                let hb_out = std.tasks.Task.join_ok(move hb)
+                let complete_out = std.tasks.Task.join_ok(move completer)
+                std.tasks.Task.join(move stopper)
+                assert hb_out is .Ok(_)
+                assert complete_out is .Ok(_)
+            } else {
+                let completer = fork {
+                    let status = if fail_result { at_fail_status("retry me") } else { at_ok_status() }
+                    let r: std.Result<(), CompleteActivityError> = try {
+                        ActivityTaskManager.complete(g4h_token(bytes.share()), status)?
+                    }
+                    r
+                }
+                assert hung_rpc_wait_entered(gate)
+                let stopper = fork {
+                    ActivityTaskManager.shutdown()
+                    g4h_mark_done(gate.share())
+                }
+                g4h_sleep()
+                g4h_release(gate)
+                let complete_out = std.tasks.Task.join_ok(move completer)
+                std.tasks.Task.join(move stopper)
+                assert complete_out is .Ok(_)
+            }
+        }
+        let early: bool = std.sync.Shared.with_mutex(gate, { g => { g.early } })
+        assert !early
+        if fail_result {
+            assert hb_rpc_count(script, "RespondActivityTaskFailed") == 1u64
+        } else {
+            assert hb_rpc_count(script, "RespondActivityTaskCompleted") == 1u64
+        }
+    }
+}
+
+test "worker_shutdown_awaits_activity_completion_flushing_result" {
+    // Their three rstest cases, in one test: heartbeat RPC, fail RPC, complete RPC.
+    provide { std.tasks.PoolTasks, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        g4h_case("RecordActivityTaskHeartbeat", true)?
+        g4h_case("RespondActivityTaskFailed", true)?
+        g4h_case("RespondActivityTaskCompleted", false)?
+    }
+}
+
+test "activities_must_be_flushed_to_server_on_shutdown" {
+    // Their two grace values. The client call is held open; shutdown must finish after the
+    // server has seen the completion, even when a grace period would already have elapsed.
+    // Grace cancellation is still deferred, so neither value can abort the in-flight RPC —
+    // the flush-wait is the property both cases pin.
+    provide { std.tasks.PoolTasks, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        g4h_case("RespondActivityTaskCompleted", false)?
+        g4h_case("RespondActivityTaskCompleted", false)?
+    }
+}

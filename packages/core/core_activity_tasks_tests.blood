@@ -970,3 +970,132 @@ test "cant_complete_activity_with_unset_result_payload" {
         assert std.sync.Shared.with_mutex(script, { s => { temporalio.client.Script.requests(s).len() } }) == 0u64
     }
 }
+
+test "graceful_shutdown" {
+    // Their `graceful_shutdown` (both `at_max_outstanding` values). Grace is 200ms. A sleep
+    // longer than that *before* initiate_shutdown must not cancel. After initiate + the grace,
+    // the three outstanding tasks come back as WorkerShutdown cancels, and completing them
+    // reports failures (not cancels). Token [1]'s failure carries the latest heartbeat details.
+    provide { std.tasks.PoolTasks, std.sys.Clock.Test, std.sys.Random.Fixed } {
+        let slots: std.Vec<u64> = [3u64, 100u64]
+        assert slots.len() == 2u64
+        let si: u64 = 0
+        while si < slots.len() {
+            let counters = std.sync.Shared.new_mutex(dealer_counters(2u64, slots[si]))
+            defer std.sync.Shared.release_mutex(move counters)
+            let manual = std.sync.Shared.new_mutex(ManualPoller {
+                steps: [
+                    .Ok { resp: .Activity(act_response([1u8], "act1", .None, .None)) },
+                    .Ok { resp: .Activity(act_response([2u8], "act2", .None, .None)) },
+                    .Ok { resp: .Activity(act_response([3u8], "act3", .None, .None)) },
+                    .Dead {},
+                ],
+            })
+            defer std.sync.Shared.release_mutex(move manual)
+            let activities = new_activity_task_manager_state()
+            defer std.sync.Shared.release_mutex(move activities)
+            let _ = std.sync.Shared.with_mutex(activities, { mut s => {
+                s.grace_period_ns = .Some(200_000_000)
+            } })
+            let stream = new_activity_task_poller()
+            let client = hb_client()
+            let script = at_script([.Reply { proto: at_hb_flags(false, false, false) }])
+            defer std.sync.Shared.release_mutex(move script)
+            provide {
+                Shutdown.Source(new_shutdown_state(), new_shutdown_wake()),
+                SlotDealer.Fixed(counters.share()),
+                PollerCountObserver.None,
+                ActivityTaskPollSource.Manual(manual.share()),
+                ActivityTaskPollBuffer.Permitted,
+                ActivityTaskManager.Live(activities.share(), stream, client),
+                temporalio.client.GrpcCaller.Scripted(script.share()),
+            } {
+                let first = ActivityTaskManager.poll()?
+                ActivityTaskManager.record_heartbeat(at_token(first), at_details_byte(1u8))?
+                ActivityTaskManager.record_heartbeat(
+                    temporalio.common.TaskToken.new(first.task_token.clone()),
+                    at_details_byte(2u8),
+                )?
+                // Longer than grace, before shutdown: still starts.
+                hb_advance(220)
+                let second = ActivityTaskManager.poll()?
+                let third = ActivityTaskManager.poll()?
+                assert second.variant is .Some(.Start(_))
+                assert third.variant is .Some(.Start(_))
+                ActivityTaskManager.initiate_shutdown()
+                hb_advance(200)
+                let seen: std.Vec<std.Vec<u8>> = []
+                let n: u64 = 0
+                while n < 3u64 {
+                    let cancel = ActivityTaskManager.poll()?
+                    assert cancel.variant is .Some(.Cancel(_))
+                    let assert .Some(.Cancel(c)) = cancel.variant
+                    assert c.reason is .WorkerShutdown
+                    let assert .Some(d) = c.details
+                    assert d.is_worker_shutdown
+                    seen.push(cancel.task_token.clone())
+                    ActivityTaskManager.complete(
+                        temporalio.common.TaskToken.new(cancel.task_token.clone()),
+                        at_cancel_status(),
+                    )?
+                    n += 1
+                }
+                let found1: bool = false
+                let found2: bool = false
+                let found3: bool = false
+                let ti: u64 = 0
+                while ti < seen.len() {
+                    if seen[ti] == [1u8] { found1 = true }
+                    if seen[ti] == [2u8] { found2 = true }
+                    if seen[ti] == [3u8] { found3 = true }
+                    ti += 1
+                }
+                assert found1 && found2 && found3
+                let requests = hb_requests(script)
+                let heartbeats: u64 = 0
+                let fails: u64 = 0
+                let cancels: u64 = 0
+                let ri: u64 = 0
+                while ri < requests.len() {
+                    if requests[ri].rpc == "RecordActivityTaskHeartbeat" {
+                        heartbeats += 1
+                        let hb = at_decode_hb(requests[ri].clone())
+                        if hb.details is .Some(payloads) {
+                            assert payloads.payloads[0].data == [1u8]
+                        } else {
+                            assert false
+                        }
+                    }
+                    if requests[ri].rpc == "RespondActivityTaskCanceled" { cancels += 1 }
+                    if requests[ri].rpc == "RespondActivityTaskFailed" {
+                        fails += 1
+                        let decoded: std.Result<temporal.api.workflowservice.v1.RespondActivityTaskFailedRequest, proto.Error> = try {
+                            temporal.api.workflowservice.v1.RespondActivityTaskFailedRequest.decode(
+                                requests[ri].proto.view_of(),
+                                proto.Options.standard(),
+                            )?
+                        }
+                        if decoded is .Ok(req) {
+                            if req.task_token == [1u8] {
+                                if req.last_heartbeat_details is .Some(payloads) {
+                                    assert payloads.payloads[0].data == [2u8]
+                                } else {
+                                    assert false
+                                }
+                            } else {
+                                assert req.last_heartbeat_details is .None
+                            }
+                        } else {
+                            assert false
+                        }
+                    }
+                    ri += 1
+                }
+                assert heartbeats == 1u64
+                assert fails == 3u64
+                assert cancels == 0u64
+            }
+            si += 1
+        }
+    }
+}

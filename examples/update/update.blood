@@ -1,0 +1,189 @@
+namespace temporalio.examples.update
+
+// `update` — a workflow that accepts an update.
+//
+// The headline capability: **a workflow accepts an update and reacts to it.**
+//
+// Upstream's oracle is temporalio/sdk-rust `crates/sdk-core/tests/integ_tests/
+// workflow_tests/updates.rs` @ 5aee6c9 — their `ConditionEvaluationWf`, whose
+// `finish` update validator accepts or rejects and whose `finish` handler
+// sets `done = true`.
+//
+// What this port does differently (docs/CLONE-MAP.md):
+//   * Upstream's handler mutates the workflow struct; Blood has no proc
+//     macros and no mutable workflow struct, so the handler's effect IS the
+//     delivery record the runner keeps. `has_delivered_update` reads it.
+//   * Their handler takes `_accept: bool` and IGNORES it (the validator is the
+//     one that reads the argument), so the port's handler is argument-less.
+//
+// The interlock: the `start_update` RPC blocks until the update is ACCEPTED,
+// and only the worker accepts it — so the RPC and the worker ride ONE `all`,
+// exactly like the port's own live leg.
+//
+// Run it against a dev server:
+//
+//   temporal server start-dev
+//   blood run temporalio.examples.update.main
+
+/// The workflow type this example registers and starts.
+pub const UPDATE_WORKFLOW_TYPE: str = "ExampleUpdateWorkflow"
+
+/// Their `ConditionEvaluationWf::run`: `wait_condition(|s| s.done)`.
+pub fn update_workflow_run(mut ctx: temporalio.sdk.WorkflowContext, _input: str) -> std.Result<str, temporalio.sdk.WorkflowYield> {
+    if !temporalio.sdk.WorkflowContext.has_delivered_update(ctx, "finish") {
+        return .Err(.Pending)
+    }
+    .Ok("update accepted")
+}
+
+/// Their `ConditionEvaluationWf::validate_finish`: `if *accept { Ok(()) } else { Err("rejected") }`.
+pub fn update_workflow_validate(mut ctx: temporalio.sdk.WorkflowContext, accept: bool) -> std.Result<(), temporalio.sdk.WorkflowYield> {
+    if accept {
+        .Ok(())
+    } else {
+        .Err(.Failed { message: "rejected" })
+    }
+}
+
+/// Their `ConditionEvaluationWf::finish`: `self.done = true;` — the delivery the runner records
+/// is the state change; the handler's result payload (their `()` — JSON has no unit) is
+/// `"done"`.
+pub fn update_workflow_finish(mut ctx: temporalio.sdk.WorkflowContext) -> std.Result<str, temporalio.sdk.WorkflowYield> {
+    .Ok("done")
+}
+
+pub fn update_workflow_erased(
+    move ctx: temporalio.sdk.WorkflowContext,
+    move args: std.Vec<temporal.api.common.v1.Payload>,
+) -> temporalio.sdk.WorkflowFinish {
+    let value = temporalio.sdk.json_workflow_call(update_workflow_run, mut ctx, args)
+    temporalio.sdk.WorkflowFinish { commands: std.mem.take(mut ctx.commands), value: value }
+}
+
+pub fn update_workflow_validate_erased(
+    move ctx: temporalio.sdk.WorkflowContext,
+    move args: std.Vec<temporal.api.common.v1.Payload>,
+) -> std.Result<(), temporalio.sdk.WorkflowYield> {
+    temporalio.sdk.json_update_validate_call(update_workflow_validate, mut ctx, args)
+}
+
+pub fn update_workflow_finish_erased(
+    move ctx: temporalio.sdk.WorkflowContext,
+    move args: std.Vec<temporal.api.common.v1.Payload>,
+) -> std.Result<temporal.api.common.v1.Payload, temporalio.sdk.WorkflowYield> {
+    let _ = args
+    temporalio.sdk.json_update_call0(update_workflow_finish, mut ctx)
+}
+
+/// The registered workflow — the descriptor's `updates` list carries `finish` with a validator
+/// (their `#[update_validator(finish)]`).
+pub fn update_workflow() -> temporalio.sdk.RegisteredWorkflow {
+    temporalio.sdk.RegisteredWorkflow {
+        workflow_type: UPDATE_WORKFLOW_TYPE,
+        run: update_workflow_erased,
+        updates: [temporalio.sdk.UpdateHandler {
+            name: "finish",
+            validate: .Some(update_workflow_validate_erased),
+            run: update_workflow_finish_erased,
+        }],
+    }
+}
+
+/// The example body: start the workflow, send the update, run the worker, read the result.
+///
+/// Returns the workflow result so a test (or a caller) can assert on it.
+pub fn run_update_example() -> str
+    needs {
+    temporalio.client.GrpcCaller,
+    std.sys.Clock,
+    std.sys.Env,
+    std.sys.Random,
+    std.sys.Stdio,
+    std.tasks.Tasks,
+} fails {
+    temporalio.client.ClientConnectError,
+    temporalio.client.WorkflowStartError,
+    temporalio.client.WorkflowGetResultError,
+    temporalio.client.WorkflowUpdateError,
+    temporalio.common.PayloadConversionError,
+    temporalio.sdk.WorkflowRegistrationError,
+    temporalio.sdk.WorkerCreateError,
+    temporalio.sdk.WorkerRunError,
+    std.sys.IoError,
+} {
+    let connection_options = temporalio.examples.shared.connection_options()
+    let client_options = temporalio.examples.shared.client_options()
+
+    let connection = temporalio.client.Connection.connect(move connection_options)?
+    let client = temporalio.client.Client.new(move connection, move client_options)
+
+    let task_queue = temporalio.examples.shared.unique_task_queue("example-update")
+    let workflow_id = temporalio.examples.shared.unique_workflow_id("example-update")
+    let handle = temporalio.client.Client.start_workflow(
+        client.clone(),
+        temporalio.client.UntypedWorkflow.new(move UPDATE_WORKFLOW_TYPE),
+        temporalio.common.RawValue.from_json("start"),
+        temporalio.client.WorkflowStartOptions.new(task_queue.clone(), workflow_id),
+    )?
+    temporalio.examples.shared.print_line(
+        "Started workflow, run_id: ${temporalio.client.WorkflowHandle.run_id(handle)}",
+    )?
+
+    // The interlock: the `start_update` RPC blocks until the update is ACCEPTED, and only the
+    // worker accepts it — so the RPC and the worker ride ONE `all`.
+    let (_updated, _driven) = all {
+        {
+            let _handle = temporalio.client.WorkflowHandle.start_update(
+                handle,
+                temporalio.client.UntypedUpdate.new("finish"),
+                temporalio.common.RawValue.from_json(true),
+                temporalio.client.WorkflowStartUpdateOptions.default(),
+            )?
+            temporalio.examples.shared.print_line("Update 'finish' was accepted")?
+            0u64
+        },
+        {
+            let worker_options = temporalio.sdk.WorkerOptions.register_workflow(
+                temporalio.sdk.WorkerOptions.new(task_queue.clone()),
+                update_workflow(),
+            )?
+            let worker = temporalio.sdk.Worker.new(temporalio.sdk.Runtime.from_current(), client, move worker_options)?
+            temporalio.sdk.Worker.run_until_completions(move worker, 1u64)?
+            0u64
+        },
+    }
+
+    let raw = temporalio.client.WorkflowHandle.get_result(
+        handle,
+        temporalio.client.WorkflowGetResultOptions.default(),
+    )?
+    let result: str = temporalio.common.RawValue.to_json<str>(move raw)?
+    temporalio.examples.shared.print_line("Workflow result: ${result}")?
+    result
+}
+
+/// The program entry: wire the host, the transport and the call layer, then run the example.
+pub fn main() -> u8
+    fails {
+    temporalio.client.ClientConnectError,
+    temporalio.client.WorkflowStartError,
+    temporalio.client.WorkflowGetResultError,
+    temporalio.client.WorkflowUpdateError,
+    temporalio.common.PayloadConversionError,
+    temporalio.sdk.WorkflowRegistrationError,
+    temporalio.sdk.WorkerCreateError,
+    temporalio.sdk.WorkerRunError,
+    std.sys.IoError,
+} {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, tls.Disabled } {
+        let connection_options = temporalio.examples.shared.connection_options()
+        let pool_config = temporalio.client.Connection.from_options(connection_options.clone())
+        provide {
+            temporalio.client.ChannelPool.Live(pool_config),
+            temporalio.client.GrpcCaller.Network,
+        } {
+            let _ = run_update_example()?
+        }
+    }
+    0
+}
