@@ -107,6 +107,60 @@ jobs:
       - name: package.lock must not drift
         run: git diff --exit-code -- package.lock workspace.blood
 
+  # The build gate. `blood check`, `blood test` and `blood lint` all PASS on a tree
+  # whose `blood build` is broken: Blood EXCLUDES a `*_tests.blood` file from a build but
+  # INCLUDES it in `check`, so a helper defined in a `*_tests.blood` file is out of the
+  # build's scope while the file that calls it is in scope. That is how `main` @ 791a27f
+  # carried 27 `unbound_name` rejections into the README's quickstart (fixed in e8af8c8,
+  # which renamed four `core_tests_*.blood` files to `core_*_tests.blood`). No CI job
+  # built a binary, so the class of bug was unguarded.
+  #
+  # A separate job, not a step in `test`: the `test` matrix is [ubuntu, macos], so the
+  # build would compile everything twice for an OS-agnostic compile check. This job runs
+  # once on ubuntu and gives the gate its OWN required check name, so a build regression
+  # reports as `build` failing rather than as a confusing `test` failure.
+  #
+  # Cheap by construction: no dev server, no Temporal CLI, and the six targets cost ~4s
+  # warm. It reuses the same pinned toolchain (`tools/ci-setup.sh blood`, the same
+  # `workspace.blood` pin as every other job) and the same `blood pkg fetch` cache.
+  build:
+    name: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+
+      - name: Install the pinned Blood toolchain
+        run: tools/ci-setup.sh blood
+
+      - name: Fetch locked dependencies
+        run: blood pkg fetch
+
+      # Every entry point in the workspace must build. `tools/build-examples.sh` keeps its
+      # target list in sync with the packages' `entry:` fields, so a NEW example cannot
+      # quietly skip the gate.
+      - name: blood build every entry point
+        run: tools/build-examples.sh "$RUNNER_TEMP/serum-builds"
+
+      # A green build step that produced nothing would be a lie: `blood build` can report
+      # success without emitting a binary if the target name is wrong (it then builds the
+      # package's default entry instead of the one that was asked for).
+      - name: Every build target produced an executable
+        shell: bash
+        run: |
+          set -euo pipefail
+          expected=$(tools/build-examples.sh --list-targets | wc -l | tr -d ' ')
+          found=$(find "$RUNNER_TEMP/serum-builds" -type f -perm -u+x | wc -l | tr -d ' ')
+          echo "expected $expected executable(s), found $found"
+          if [ "$found" -ne "$expected" ]; then
+            echo "::error title=Build produced the wrong number of binaries::expected $expected, found $found. A target name that does not resolve makes 'blood build' fall back to the package's default entry and still report success."
+            ls -la "$RUNNER_TEMP/serum-builds" || true
+            exit 1
+          fi
+
   codegen-reproducible:
     name: codegen-reproducible
     runs-on: ubuntu-latest
