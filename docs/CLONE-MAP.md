@@ -4014,3 +4014,98 @@ remaining instance legs are the init-failure / failure-conversion shapes, stage 
 `nexus/tests.rs` + 5 `event_groups.rs` + 1 `options/nexus.rs` → stage 6; the 4
 `workflow_interceptors.rs` → stage 5; the 4 `cancellation.rs` → 2d; the 3 `runtime/mod.rs` +
 1 `runtime/model.rs` → 2d/3 (the model types are the result enums — `TimerResult` DONE in stage 1).
+
+## M6 Lane 8 stage 2a+2b — SIGNALS + QUERIES in the lang workflow executor (2027-01-01, branch `feat/m6-lane8-signals-queries`)
+
+**Stage 2a** lands the signal dispatch (the descriptor's `signals` list + the `SignalWorkflow` job
+→ handler), **stage 2b** the query dispatch (the `QueryWorkflow` job → the `QueryResult` command,
+including their `should_poll_routines` query-only activation shape). Both ride stage 1's executor
+core; both land together because the query-only activation shape and the signal dispatch share the
+`drive_activation_for` restructure (one landing beats two rebases on the same function).
+
+### What landed where
+
+| file | surface |
+|---|---|
+| `packages/sdk/workflows.blood` | `SignalHandler` / `QueryHandler` (name + erased fn) on `RegisteredWorkflow.signals` / `.queries` (default `[]` — stage-1 registrations unchanged); `ReceivedSignal` + `WorkflowRunState.signals` (delivered) / `.pending_signals` (apply_jobs buffer); `WorkflowContext.signals` + `has_delivered_signal` / `delivered_signal`; `json_signal_call` / `json_signal_call0` / `json_query_call0`; `apply_jobs` buffers `SignalWorkflow`; the `drive_activation_for` restructure — `activation_should_poll_routines` + `collect_query_jobs` BEFORE the jobs are applied, `dispatch_signals` before the run, `dispatch_queries` after it (mixed case) or instead of it (query-only) |
+| `packages/sdk/signal_query_tests.blood` (new) | the nine proofs: the seven executor legs, the replayer leg (signal-carrying canned history), and the ONE live leg (signal → dev-server history → handler → result) |
+
+### Their dispatch → ours
+
+| their surface | ours |
+|---|---|
+| `WorkflowDefinitionDescriptor.signals` / `.queries` (`runtime/types.rs:32`) — `Vec<String>` names + the `#[signal]` / `#[query]` macro dispatch | `RegisteredWorkflow.signals` / `.queries` — name + the erased handler fn (no proc macros: the registration data IS the handler, the `RegisteredWorkflow.run` shape stage 1 established) |
+| `start_signal_routine` (`instance.rs:543`) — the signal routine spawned per buffered signal | `dispatch_signals` — `apply_jobs` buffers the `SignalWorkflow` jobs into `pending_signals` (no defs needed; the drive resolves the registered workflow after the init job sets the type), the drive dispatches after `find` |
+| `decode_signal_input` → `Ok(None)` for an unhandled name (`ActivationJobResult::None`) | an unknown signal name is DROPPED — no handler lookup match, no delivery recorded |
+| `RoutineCompletion::Signal(Ok(()))` / `Signal(Err(failure))` → `fail_wft` (`workflow_future.rs:481-482`) | a successful handler records a `ReceivedSignal` delivery; a handler error fails the workflow TASK (`failed_task` + `task_failure_message` — the same path the panic leg rides) |
+| `received = true` / `wait_condition(\|s\| s.received)` (the `SignalReceiver` shape) | the delivery record: `WorkflowContext.signals` is copied in before each execution; the run side reads it via `has_delivered_signal(ctx, name)` (+ `delivered_signal` for the payload) |
+| `WorkflowInstance::query` (`instance.rs:723`) + `ActivationJobContext::Query { query_id }` | `dispatch_queries` — each query runs its handler against the run state; the handler's recorded commands are DROPPED (a query is read-only — their `enter_read_only`); an unknown name is answered with a failure ("No query handler for '<name>'") |
+| `translate_activation`'s `should_poll_routines` (`workflow_future.rs:244`) | `activation_should_poll_routines` — a query/update-only activation (all jobs `QueryWorkflow` \| `DoUpdate`) answers the queries and does NOT re-execute the workflow's routines; the classification is read off the activation BEFORE `apply_jobs` consumes it |
+| `put_queries_in_act` (core) — non-legacy queries ship in their OWN activation AFTER the main one | consumed as-is: the current core ships query-only activations, so the query-only path is the live shape; a MIXED activation dispatches the queries AFTER the run advance (their `non_legacy_query_should_see_state_after_workflow_advances` fallback) |
+| `QueryResult` proto — `Succeeded(QuerySuccess { response })` / `Failed(Failure)` | `query_success_command` / `query_failure_command` — the `RespondToQuery` commands ride the drive's command log |
+| the per-execution context build | `workflow_context_from` — the inline ctx build factored out; the activation timestamp is cloned per call (the clock rides into every handler's context) |
+
+### Parity — legs touched (their name → ours; `signal_query_tests.blood` unless noted)
+
+| # | their test | ours | notes |
+|---|---|---|---|
+| 1 | `signals.rs`'s `SignalReceiver` shape (`wait_condition` + `#[signal]`) | `a signal job runs its handler and the delivery unblocks the workflow` | the init activation leaves the run waiting; the `SignalWorkflow` job runs the handler, records the delivery, and the re-executed function completes with `"received"` |
+| 2 | `workflow_tests.rs::signal_workflow_signal_not_handled_on_workflow_completion` (the lang side) | `an unhandled signal is dropped and the workflow keeps waiting` | their `decode_signal_input` → `Ok(None)`; the delivery list stays empty |
+| 3 | `workflow_future.rs:481`'s `Signal(Err)` → `fail_wft` | `a failing signal handler fails the workflow task` | the handler's `Failed` yield becomes `failed_task` + the message |
+| 4 | `queries.rs::query_only_activation_should_not_advance_workflow` (`CompleteOnSecondPollWf`) | `a query-only activation does not advance the workflow` | the query-only activation answers `get_value` and the workflow stays pending |
+| 5 | `queries.rs::nonexistent_query_should_not_advance_workflow` | `a nonexistent query does not advance the workflow` | the unknown name is answered with a failure; the workflow still does not advance |
+| 6 | `queries.rs::non_legacy_query_should_see_state_after_workflow_advances` (`CounterWf`, queries.rs:186) | `a non-legacy query sees the state after the workflow advances` | q1 = `1` (before the signal), q2 = `2` (after the signal advances the run) — the counter DERIVED from the delivery record (see divergence) |
+| 7 | the replayer legs' `waiting` query | `the waiting query reports the wait state and flips as the workflow advances` | the core replay historator injects no queries into its poll responses (a CORE gap — deferred-with-name), so the leg rides `drive_activation_for` directly against the replayer's registered-workflow shape |
+| 8 | `workflow_replayer_tests.rs`'s signal-carrying replay leg | `replay: a signal-carrying history replays through the registered signal handler` | the stage-1 `replay_using_wf_function` pattern extended: WES + first WFT (waiting) + `WorkflowExecutionSignaled` + second WFT (handler runs from history) + completion — a clean replay (no failure) is the proof |
+| 9 | the live oracle (their `signal_workflow` canned history's source workflow) | `live: a lang signal handler runs when the server delivers the signal` | the signal sent right after `start_workflow` lands in the first WFT or a later one (the run yields `Pending` until delivery; `run_until_completions` handles either); the dev-server result `"received"` proves the lang handler ran |
+
+**The `workflow_context.rs` signal/query groups are THIN** — the dedicated signal/query dispatch
+legs ride `queries.rs` / `signals.rs` / `workflow_tests.rs::signal_workflow` (the legs above). The
+one context leg not covered here is #24 (the OUTBOUND signal — `ctx.signal_workflow`), which is
+stage 3/5 territory (the command surface), not inbound dispatch.
+
+### Divergences
+
+- 2027-01-01 — **the handler lists are name + fn, not just names.** Their descriptor carries
+  `Vec<String>` and the `#[workflow]` macro generates the name-based dispatch; Blood has no proc
+  macros, so the registration data IS the handler (the `RegisteredWorkflow.run` shape).
+- 2027-01-01 — **the workflow struct `W` has no Blood analogue; the persisted state is the SIGNAL
+  DELIVERY RECORD.** Their `#[signal]` / `#[query]` handlers mutate and read a struct
+  (`received`, `counter`, `polled_once`, `waiting`); a replay-from-the-start function re-executes
+  from the top, so `WorkflowRunState.signals` (the deliveries) + values derived from it are the
+  persisted state. A general persisted-state slot is DEFERRED-WITH-NAME: SET-mutations would fit a
+  slot, INCREMENT-mutations don't replay from the start cleanly — `CounterWf`'s counter is
+  therefore DERIVED (1 base increment + 1 per delivered signal).
+- 2027-01-01 — **the handlers are synchronous.** Their signal routines can await (the handler is a
+  spawned routine); our erased fns are sync, so a `.Pending` yield from a handler fails the
+  dispatch ("a signal/query handler yielded pending"). No oracle test needs an awaiting handler in
+  this slice.
+- 2027-01-01 — **the query handler's commands are dropped.** Their `enter_read_only` makes a query
+  unable to record commands; ours drops whatever the handler's context recorded (the query leg's
+  handlers record nothing).
+- 2027-01-01 — **`CounterWf::my_signal` and the query-wait legs' `go` are no-op handlers.** Their
+  struct-field mutation (`self.got_signal = true`) IS the delivery the runner records; the port's
+  handlers carry no body beyond `.Ok(())` (the delivery record carries the state change).
+- 2027-01-01 — **the `waiting`-query leg rides the executor, not the replay worker.** The core
+  replay historator injects no queries into its poll responses (their historator does); the leg
+  drives the query-only activation through `drive_activation_for` instead. The core gap is
+  deferred-with-name (a core-side fix would land the leg through `WorkflowReplayer` directly).
+- 2027-01-01 — **the live leg's signal timing is either-or by design.** A signal sent right after
+  `start_workflow` lands in the first WFT or a later one; the workflow yields `Pending` until the
+  delivery, so `run_until_completions(worker, 1)` proves the handler ran in both shapes.
+
+### The apply_jobs skip list after this stage
+
+`SignalWorkflow` is BUFFERED + dispatched (2a) and `QueryWorkflow` is DISPATCHED (2b). The
+remaining skipped job kinds: `DoUpdate` (2c), `CancelWorkflow` (2d), `NotifyHasPatch` (2e), and
+the child-workflow / external-workflow / nexus resolve jobs (stage 3 — the command surface).
+
+### What 2c/2d/2e inherit
+
+- **The dispatch pattern**: a buffered job → a named handler on the registered workflow → a
+  delivery/failure outcome; `dispatch_signals` is the template (the update's response protocol and
+  the cancellation's token land on the same shape).
+- **The query-only activation shape**: `activation_should_poll_routines` already classifies
+  `DoUpdate` jobs as non-polling — 2c only needs the update handler + the `UpdateResponse` command.
+- **`workflow_context_from`**: the factored ctx build is the single place a handler's context comes
+  from — 2c/2d/2e add their state there, not per-handler.
