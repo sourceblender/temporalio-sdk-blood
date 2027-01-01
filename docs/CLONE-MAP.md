@@ -3854,3 +3854,115 @@ local activity-poll pace, not the tuner. The L0-d note that left
 - 2027-01-01 — **one poller loop, so the shared cell is the buffer started-cell rate mutex, not an `Arc` cloned into N spawned pollers.** `SimpleMaximum(n)` and autoscaling still pass through the same pre-permit delay. A layer method cannot mutate `PollSourceConfig`, and the channel mutex is held across `recv`, so `next_allowed_at` cannot live in either.
 - 2027-01-01 — **`from_secs_f64` truncates via `f64.to_u64`.** Exact for the rates their tests use. `worker_acts_rate_ok` is their `is_normal && !is_sign_negative`.
 - 2027-01-01 — **SDK `WorkerOptions` does not yet copy `max_worker_activities_per_second`.** Core `activity_poll_config` does, and `packages/sdk` already calls it. The lang option is another lane's file. A core `WorkerConfig` that sets the field is paced.
+
+## M6 Lane 8 stage 1 — the lang SDK: the workflow executor core + TIMER lang support (2027-01-01, branch `feat/m6-lane8-lang-sdk`)
+
+Lane 8 is the plan's declared critical path (M6-PLAN §Lane 8 — "not a parity sweep, a separate
+milestone"). **Stage 1** lands the lang WORKFLOW EXECUTOR core — the dispatch that turns the
+replayer's "registered workflow" into a REAL user function — and TIMER lang support, the named
+blocker for the 12 `workflow_tests/replay.rs` integ legs. Stages 2+ are the split plan at the end
+of this entry (the gatekeeper fans it out; this lane is stage 1 only).
+
+### What landed where
+
+| file | surface |
+|---|---|
+| `packages/sdk/workflows.blood` | the executor core: the `apply_jobs` dispatch (InitializeWorkflow / ResolveActivity / **FireTimer** / **UpdateRandomSeed**), `WorkflowContext.timer` + `TimerResult`, `workflow_time`, `random`, the split seq counters, the deterministic-context fields (`next_timer_seq` / `randomness_seed` / `timestamp` / `random` / `fired_timers`) |
+| `packages/sdk/replay_tests.blood` | the `say_hello` nondeterminism leg rides the real `timer()` API — the hand-pushed `StartTimer` command is gone (proof a: the upgraded replayer leg) |
+| `packages/sdk/timer_tests.blood` (new) | the proofs: the executor legs (init → `StartTimer` → `FireTimer` → complete through the REAL fn), `replay_using_wf_function` (the replayer × `canned_long_sequential_timers(10)`), the workflow-time + random-stream legs, and the LIVE timer leg (proof b) |
+
+### Executor mapping (their dispatch → ours)
+
+| their surface | ours |
+|---|---|
+| `WorkflowExecutionFactory` (`workflow_registry.rs`) — `Arc<dyn Fn(WorkflowExecutionInput) -> Box<dyn WorkflowInstance>>` | `RegisteredWorkflow.run` — the erased `fn(move WorkflowContext, move Vec<Payload>) -> WorkflowFinish` (no proc macros: the registration data IS the factory) |
+| `WorkflowDefinitionDescriptor` (`runtime/types.rs`) — workflow_type + has_init + signals/queries/updates lists | `RegisteredWorkflow.workflow_type` only — the descriptor's handler lists land with their handlers (stage 2+) |
+| `WorkflowInstance::activate(activation, waker) -> ActivationResult` (`runtime/guest.rs`) | `drive_activation_for` — apply-then-drive: every job is applied to `WorkflowRunState` FIRST (`apply_jobs`), then the function re-executes from the top. The proto's job-ordering guarantee is core's to make; the lang side is the "apply all jobs to state FIRST" shape the `workflow_activation.proto` comment describes |
+| `translate_activation`'s job classification (`workflow_future.rs:244`) | `apply_jobs`' arms: InitializeWorkflow / ResolveActivity / FireTimer / UpdateRandomSeed APPLIED; SignalWorkflow / QueryWorkflow / DoUpdate / CancelWorkflow / NotifyHasPatch / the child + external + nexus resolves SKIPPED (no lang handler yet — stage 2+) |
+| `TimerOptions::into_command` → `StartTimer { seq, start_to_fire_timeout }` | `WorkflowContext.timer` — the same command; the seq comes from the independent `next_timer_seq` counter |
+| `UnblockEvent::Timer(seq, TimerResult::Fired)` | the `FireTimer` job → `WorkflowRunState.fired_timers` → the re-executed function's `timer()` returns `.Ok(.Fired)` |
+| `workflow_time()` = `activation.timestamp` (`try_into_or_none`) | `WorkflowContext.workflow_time` — the activation timestamp (cloned into the ctx BEFORE `apply_jobs` consumes it) via `temporalio.common.proto_ts_to_system_time`. The clock's SOURCE is the history: core's `wm_task_started` sets it from the WFT started events |
+| `WorkflowRandomState::new(randomness_seed)` / `reseed` | `WorkflowRunState.randomness_seed` (from `InitializeWorkflow.randomness_seed`, updated by `UpdateRandomSeed`) + `WorkflowContext.random` (`std.rand.seeded`) |
+| `WfCtxProtectedDat { next_timer_sequence_number, next_activity_sequence_number }` | `WorkflowContext.next_timer_seq` / `next_activity_seq` — TWO counters, both starting at 1 (the old shared `next_seq` is renamed to the activity counter; their two `RefCell` counters are independent) |
+| the completion → commands path | UNCHANGED (Lane 7's `WorkflowFinish` → `DriveOutcome` → `successful_activation`); the timer commands ride the same `ctx.commands` log |
+
+### Parity — legs touched (their name → ours; `timer_tests.blood` unless noted)
+
+| # | their test | ours | notes |
+|---|---|---|---|
+| 1 | `workflow_tests/replay.rs::replay_using_wf_function` | same name | matched shape: the replayer × `TimersWf` × `canned_long_sequential_timers(10)` — ten sequential timers, each firing in its own workflow task, replayed through the REAL user fn. Their leg runs a full SDK worker over the core replay worker; ours the lang `WorkflowReplayer` (the same drive loop) |
+| 2 | `core_tests/workflow_tasks.rs::single_timer` (the `wt_single_timer` shape) | `timers_wf schedules a timer, FireTimer unblocks it, the loop schedules the next` | their core leg HAND-PLAYS the commands; ours drives the real fn through `drive_activation_for` (init → `StartTimer(seq=1)` → `FireTimer(1)` → `StartTimer(seq=2)` → `FireTimer(2)` → complete with `"2 timers fired"`) |
+| 3 | `workflow_context.rs`'s `workflow_time()` API (no dedicated test) | `workflow_time is the activation's workflow-time clock` | the clock is the activation timestamp (proto round-trip asserted: `1767225600`), `.None` before the first WFT start |
+| 4 | `workflow_context.rs`'s `random()` / `WorkflowRandomState` | `the random stream is deterministic from the randomness seed` | same seed → same draws; a different seed → different draws; `UpdateRandomSeed` overrides the init seed |
+| 5 | the live oracle (their `timer_workflow_history.bin`'s source workflow) | `live: a timer workflow runs end-to-end and the result proves the timers fired` | 2 sequential timers on the dev server (3 WFTs, `NewWFT` ×3 in the transcript); `get_result` = `"2 timers fired"` — the workflow completes only after BOTH `FireTimer` jobs |
+| 6 | `workflow_replayer_tests.rs::workflow_replayer_reports_nondeterminism` (UPGRADED) | same name (`replay_tests.blood`) | the nondeterminism branch now calls the real `timer()` API instead of pushing `StartTimer` by hand — the NDE still lands (the recorded history has no timer), and the timer seq is now their timer counter's 1, not the activity counter's 2 |
+
+### Divergences
+
+- 2027-01-01 — **`TimerResult.Cancelled` is unreachable in this slice.** Their timer future resolves
+  `Fired` or `Cancelled`; cancellation (`TimerOptions.cancellation_token`, the `CancelTimer`
+  command, the `TimerCanceled` history event) is deferred with the cancellation slice (stage 2+).
+  The variant exists because their enum has it; `timer()` only ever returns `.Fired` here.
+- 2027-01-01 — **the random stream is `std.rand`, not their PCG.** Their `Pcg64Mcg` draws and our
+  SplitMix-family `std.rand` draws differ in VALUES; the determinism property holds because the
+  seed is the run's `randomness_seed` (from the WES run id — `str_to_randomness_seed`), so every
+  replay of a run draws the same sequence. Their `random<T>` is generic over the sealed
+  `WorkflowRandomValue` trait (u8..u128, f32, f64); this slice reduces it to `u64` draws.
+- 2027-01-01 — **a reseed RESTARTS the stream, it does not splice it.** Their
+  `WorkflowRandomState::reseed` resets the stream of a CACHED future mid-execution; ours is a
+  replay-from-the-start function, so the new seed applies at the next execution's first draw and
+  the pre-reseed draws replay from the new seed. Determinism holds either way; only a workflow
+  that draws randomness both BEFORE and AFTER a reseed observes a difference.
+- 2027-01-01 — **the `TimersWf` wire type is `DEFAULT_WORKFLOW_TYPE`.** Their
+  `#[run(name = DEFAULT_WORKFLOW_TYPE)]` macro attribute makes the wire name `"default_wf_type"`;
+  the port's registration data carries the same wire name, and `default_wes_attribs()` already
+  defaults the history's `WorkflowExecutionStarted` to it — no `set_wf_type` needed.
+- 2027-01-01 — **`TimersWf`'s result is a `str`, not `()`.** Their `WorkflowResult<()>`; JSON has
+  no unit in this slice's one-JSON-payload convention, and the live leg's `get_result` proof needs
+  a value (`"2 timers fired"`).
+- 2027-01-01 — **the 12 `replay.rs` legs stay deferred, but their named blocker is GONE.** What
+  remains for them: the fake-sdk harness (their `build_fake_sdk_intercepted_with_options` — a lang
+  `Worker` over a MockPoll core worker, i.e. a `Worker::new_from_core_options`-shaped entry) and
+  the `WorkerInterceptor` surface (ActivationAssertionsInterceptor / UniqueRunsCounter /
+  UniqueShutdownWorker — one interceptor struct per assertion, the Lane 7 `ReplayLifecycleInterceptor`
+  pattern). Stage 4 of the split plan below.
+- 2027-01-01 — **`apply_jobs` skips the handler-shaped jobs** (SignalWorkflow / QueryWorkflow /
+  DoUpdate / CancelWorkflow / NotifyHasPatch / the child + external + nexus resolves). Their
+  `translate_activation` classifies every job; ours applies the four the executor core needs and
+  skips the rest — a skipped job is inert until its handler lands (stage 2+), which is the honest
+  assertion for a registration shape with no handler lists yet.
+
+### The stages 2+ split plan (the fleet's fan-out)
+
+Stage 1 proved the executor shape; everything below extends it. Parallelism note: stages 2a–2e
+are independent FEATURES but all touch `packages/sdk/workflows.blood` (`apply_jobs` + the context)
+— same serialisation rule as core's four shared files: each stage lands its own PR, the gatekeeper
+merges in order, the next rebases.
+
+| stage | scope | their surface | prerequisites | parallelizable? |
+|---|---|---|---|---|
+| **2a — signals** | `SignalWorkflow` job dispatch + signal handler registration (the descriptor's `signals` list) + the signal payload decode | `workflow_context.rs`'s signal legs (of the 44) | stage 1 | yes, but owns `workflows.blood` |
+| **2b — queries** | `QueryWorkflow` job → the `QueryResult` command (the core's query path is LANDED: `worker_client.query_responses`, `has_non_legacy_query_response`) + the query-only activation shape (queries come in their own activation — `should_poll_routines` false) | the query legs + the `waiting` query of the replayer legs | stage 1; core queries (M5b-2b) landed | yes, disjoint job arms |
+| **2c — updates** | `DoUpdate` job + the update handler + the `UpdateResponse` protocol command (the core's update machine is LANDED: M5b-2b + Lane 3b's 17 worker legs) | the update legs + M5b-2b's deferred `waiting`-style legs | stage 1; core updates landed | yes, disjoint job arms |
+| **2d — cancellation** | `CancelWorkflow` job + the cancellation token + `ctx.cancelled()` + `TimerResult.Cancelled` reachable (the `CancelTimer` command) + `ActivityCancellationType.WaitCancellationCompleted` | `cancellation.rs` (4) + the cancellation legs of `workflow_context.rs` (of the 44) | stage 1; the timer machine's cancel path is LANDED | yes |
+| **2e — patches** | `NotifyHasPatch` job + `ctx.has_patch` / the patched API (the core's patch machine + lookahead are LANDED: M5b-2a-1) | the patch legs | stage 1; core patches landed | yes |
+| **3 — the command surface** | child workflows (`StartChildWorkflowExecution` + the two resolve jobs), signal-external, cancel-external (the core machines are LANDED: the external-resolve machines + `child_workflow_machine`), `continue_as_new` | the child/external legs of `workflow_context.rs` + `options.rs` (11) | stages 2a–2e (they share the context) | after 2 |
+| **4 — the fake-sdk harness + the 12 replay legs** | the lang `Worker` over a MockPoll core worker (their `build_fake_sdk_intercepted_with_options` / `Worker::new_from_core_options`) + the `WorkerInterceptor` struct surface + the 12 `replay.rs` legs by name (the timer blocker is GONE) + the replayer's `waiting`-query legs once 2b lands | `replay.rs` (12) + the `workflow_replayer_tests.rs` query legs | stage 1 (done); 2b for the query legs | the harness is independent of 2a–2e; the legs ride after |
+| **5 — the interceptors + plugins breadth** | the `WorkerInterceptor` / `WorkflowInterceptor` surfaces (their `interceptors.rs` 310 + `workflow_interceptors.rs`), the plugin breadth (their `plugins.rs` 849 — the replayer's eager plugin is the seed), `WorkerBuilder` breadth (deployment options, the tuner wiring) | `workflow_interceptors.rs` (4) + the plugin/interceptor legs | stage 4 (the interceptor struct pattern) | yes |
+| **6 — nexus + event groups (context side)** | the context's nexus APIs + event groups (the CORE side is LANDED: L0-j event groups, the nexus machines, Lane 6) | `nexus/tests.rs` (9) + `event_groups.rs` (5) + `options/nexus.rs` (1) | L0-f/L0-j (landed); stage 3 | yes — the Lane 6 fleet's territory |
+| **7 — the `packages/workflow` migration** | MOVE the context types from `packages/sdk` to `packages/workflow` (their crate boundary — M6-PLAN §Lane 8's split table), with the re-export the sdk keeps | — | stages 2–6 (the full context surface first — migrating a half-moved context churns every file twice) | last |
+
+**What does NOT need a stage:** the sync codec / payload-converter tuples (the DataConverter seam
+landed 2027-01-01 — the single-JSON convention stands until the converter trait lands; no test
+blocks on it), the testing server (`WorkflowEnvironment` — M6-PLAN open question 3, Lane 10
+candidate), OpenTelemetry (their `opentelemetry.rs` 1502 — no oracle test in the 94; deferrable
+indefinitely), WASM workflows (no Blood analogue expected).
+
+**The 94 grouped by prerequisite** (their crates/workflow tests): the 44 `workflow_context.rs`
+split across 2a–2e + 3 (by API area — timers DONE in stage 1); the 11 `options.rs` ride 3 (the
+options surface) + 6 (nexus options); the 11 `instance.rs` (the `GuestWorkflowInstance` lifecycle)
+ride stage 1's executor core (the lifecycle IS `drive_activation_for` + `WorkflowRunState` — the
+remaining instance legs are the init-failure / failure-conversion shapes, stage 2+); the 9
+`nexus/tests.rs` + 5 `event_groups.rs` + 1 `options/nexus.rs` → stage 6; the 4
+`workflow_interceptors.rs` → stage 5; the 4 `cancellation.rs` → 2d; the 3 `runtime/mod.rs` +
+1 `runtime/model.rs` → 2d/3 (the model types are the result enums — `TimerResult` DONE in stage 1).
