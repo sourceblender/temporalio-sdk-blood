@@ -1,0 +1,533 @@
+namespace temporalio.core
+
+// Smoke tests for the canned-history fixtures (their `replay/canned_histories.rs`).
+//
+// Each family gets one leg that proves:
+//   1. the fixture builds (no trap, no empty history),
+//   2. the builder's own invariants hold — event ids are sequential from 1, and the
+//      workflow-task pairs are balanced (every `WorkflowTaskStarted` has the
+//      `WorkflowTaskScheduled` before it, and every `WorkflowTaskCompleted` has the
+//      `WorkflowTaskStarted` before it),
+//   3. the fixture's *shape* matches the reference — the event-type sequence, compared
+//      against the sequence the reference's doc-comment lists.
+//
+// The reference's event-type lists are transcribed verbatim from
+// `crates/sdk-core/src/replay/canned_histories.rs`.
+
+/// The event types of a builder's history, in order.
+priv fn ch_event_types(t: TestHistoryBuilder) -> std.Vec<temporal.api.enums.v1.EventType> {
+    let out: std.Vec<temporal.api.enums.v1.EventType> = []
+    let i: u64 = 0
+    while i < t.events.len() {
+        let ev = t.events.get_view(i)
+        if ev is .Some(e) { out.push(e.event_type) }
+        i += 1
+    }
+    out
+}
+
+/// Assert the builder's own invariants: event ids are `1..=len` in order, and the workflow-task
+/// triples are balanced (scheduled → started → completed, in that order, with no interleaving
+/// that leaves a dangling one).
+priv fn ch_assert_invariants(t: TestHistoryBuilder) -> u64 {
+    let count: u64 = t.events.len()
+    assert count > 0u64
+    let i: u64 = 0
+    while i < count {
+        let ev = t.events.get_view(i)
+        if ev is .Some(e) {
+            assert e.event_id == (i + 1u64).to_i64()
+        }
+        i += 1
+    }
+    // WFT balance: a `WorkflowTaskStarted` must follow a `WorkflowTaskScheduled`, and the task
+    // must then be closed by exactly one of completed / failed / timed-out.
+    let phase: u32 = 0u32
+    // 0 = no open scheduled, 1 = scheduled (awaiting started), 2 = started (awaiting an outcome)
+    let i: u64 = 0
+    while i < count {
+        let ev = t.events.get_view(i)
+        if ev is .Some(e) {
+            if e.event_type is .WorkflowTaskScheduled {
+                assert phase == 0u32
+                phase = 1u32
+            }
+            if e.event_type is .WorkflowTaskStarted {
+                assert phase == 1u32
+                phase = 2u32
+            }
+            if e.event_type is .WorkflowTaskCompleted {
+                assert phase == 2u32
+                phase = 0u32
+            }
+            if e.event_type is .WorkflowTaskFailed {
+                assert phase == 2u32
+                phase = 0u32
+            }
+            if e.event_type is .WorkflowTaskTimedOut {
+                assert phase == 2u32
+                phase = 0u32
+            }
+        }
+        i += 1
+    }
+    // A history may end mid-task (the last `WorkflowTaskStarted` with no outcome) — that is the
+    // reference's shape for the "scheduled and started" endings. It may not end with an open
+    // *scheduled*.
+    assert phase != 1u32
+    count
+}
+
+/// Assert the builder's event types equal the expected sequence.
+priv fn ch_assert_types(
+    t: TestHistoryBuilder,
+    move expected: std.Vec<temporal.api.enums.v1.EventType>,
+) -> () {
+    let actual = ch_event_types(t)
+    assert actual.len() == expected.len()
+    let i: u64 = 0
+    while i < expected.len() {
+        let got = actual.get_view(i)
+        let want = expected.get_view(i)
+        if got is .Some(g) {
+            if want is .Some(w) {
+                assert g == w
+            } else {
+                assert false
+            }
+        } else {
+            assert false
+        }
+        i += 1
+    }
+}
+
+/// The reference's event-type sequence for `single_timer_wf_completes`:
+/// WES, WFTScheduled, WFTStarted, WFTCompleted, TimerStarted, TimerFired, WFTScheduled,
+/// WFTStarted, WFTCompleted, WorkflowExecutionCompleted.
+test "canned_single_timer_wf_completes_builds_a_balanced_history" {
+    let t = canned_single_timer_wf_completes("timer-1")
+    let n = ch_assert_invariants(t)
+    assert n == 10u64
+    ch_assert_types(t, [
+        .WorkflowExecutionStarted,
+        .WorkflowTaskScheduled,
+        .WorkflowTaskStarted,
+        .WorkflowTaskCompleted,
+        .TimerStarted,
+        .TimerFired,
+        .WorkflowTaskScheduled,
+        .WorkflowTaskStarted,
+        .WorkflowTaskCompleted,
+        .WorkflowExecutionCompleted,
+    ])
+}
+
+/// The reference's event-type sequence for `workflow_fails_with_failure_two_different_points`:
+/// WES, WFTScheduled, WFTStarted, WFTCompleted, TimerStarted, TimerFired, WFTScheduled,
+/// WFTStarted, WorkflowTaskFailed, WFTScheduled, WFTStarted, WFTCompleted, TimerStarted,
+/// TimerFired, WFTScheduled, WFTStarted, WorkflowTaskFailed, WFTScheduled, WFTStarted.
+test "canned_workflow_fails_with_failure_two_different_points_builds_a_balanced_history" {
+    let t = canned_workflow_fails_with_failure_two_different_points("timer-1", "timer-2")
+    let n = ch_assert_invariants(t)
+    assert n == 19u64
+    ch_assert_types(t, [
+        .WorkflowExecutionStarted,
+        .WorkflowTaskScheduled,
+        .WorkflowTaskStarted,
+        .WorkflowTaskCompleted,
+        .TimerStarted,
+        .TimerFired,
+        .WorkflowTaskScheduled,
+        .WorkflowTaskStarted,
+        .WorkflowTaskFailed,
+        .WorkflowTaskScheduled,
+        .WorkflowTaskStarted,
+        .WorkflowTaskCompleted,
+        .TimerStarted,
+        .TimerFired,
+        .WorkflowTaskScheduled,
+        .WorkflowTaskStarted,
+        .WorkflowTaskFailed,
+        .WorkflowTaskScheduled,
+        .WorkflowTaskStarted,
+    ])
+}
+
+/// The reference's event-type sequence for `single_local_activity`:
+/// WES, WFTScheduled, WFTStarted, WFTCompleted, MarkerRecorded, WFTScheduled, WFTStarted.
+test "canned_single_local_activity_builds_a_balanced_history" {
+    let t = canned_single_local_activity("la-1")
+    let n = ch_assert_invariants(t)
+    assert n == 7u64
+    ch_assert_types(t, [
+        .WorkflowExecutionStarted,
+        .WorkflowTaskScheduled,
+        .WorkflowTaskStarted,
+        .WorkflowTaskCompleted,
+        .MarkerRecorded,
+        .WorkflowTaskScheduled,
+        .WorkflowTaskStarted,
+    ])
+    // The marker is the local-activity result marker.
+    let last = t.events.get_view(4)
+    if last is .Some(e) {
+        if e.attributes is .Some(.MarkerRecordedEventAttributes(a)) {
+            assert a.marker_name == LOCAL_ACTIVITY_MARKER_NAME
+        } else {
+            assert false
+        }
+    } else {
+        assert false
+    }
+}
+
+/// The reference's event-type sequence for `lots_of_big_signals` with one task:
+/// WES, WFTScheduled, WFTStarted, WFTCompleted, then five `WorkflowExecutionSignaled`, then
+/// WFTScheduled, WFTStarted, WFTCompleted, then WorkflowExecutionCompleted.
+test "canned_lots_of_big_signals_builds_a_balanced_history" {
+    let t = canned_lots_of_big_signals(1u64)
+    let n = ch_assert_invariants(t)
+    assert n == 13u64
+    ch_assert_types(t, [
+        .WorkflowExecutionStarted,
+        .WorkflowTaskScheduled,
+        .WorkflowTaskStarted,
+        .WorkflowTaskCompleted,
+        .WorkflowExecutionSignaled,
+        .WorkflowExecutionSignaled,
+        .WorkflowExecutionSignaled,
+        .WorkflowExecutionSignaled,
+        .WorkflowExecutionSignaled,
+        .WorkflowTaskScheduled,
+        .WorkflowTaskStarted,
+        .WorkflowTaskCompleted,
+        .WorkflowExecutionCompleted,
+    ])
+    // The payloads are large — that is the point of the fixture.
+    let ev = t.events.get_view(4)
+    if ev is .Some(e) {
+        if e.attributes is .Some(.WorkflowExecutionSignaledEventAttributes(a)) {
+            if a.input is .Some(inp) {
+                assert inp.payloads.len() == 1u64
+                assert inp.payloads[0].data.len() == 1024u64 * 1000u64
+            } else {
+                assert false
+            }
+        } else {
+            assert false
+        }
+    } else {
+        assert false
+    }
+}
+
+/// The reference's event-type sequence for `timer_then_continue_as_new`:
+/// WES, WFTScheduled, WFTStarted, WFTCompleted, TimerStarted, TimerFired, WFTScheduled,
+/// WFTStarted, WFTCompleted, WorkflowExecutionContinuedAsNew.
+test "canned_timer_then_continue_as_new_builds_a_balanced_history" {
+    let t = canned_timer_then_continue_as_new("timer-1")
+    let n = ch_assert_invariants(t)
+    assert n == 10u64
+    ch_assert_types(t, [
+        .WorkflowExecutionStarted,
+        .WorkflowTaskScheduled,
+        .WorkflowTaskStarted,
+        .WorkflowTaskCompleted,
+        .TimerStarted,
+        .TimerFired,
+        .WorkflowTaskScheduled,
+        .WorkflowTaskStarted,
+        .WorkflowTaskCompleted,
+        .WorkflowExecutionContinuedAsNew,
+    ])
+}
+
+/// The reference's event-type sequence for `activity_double_resolve_repro`:
+/// WES, WFTScheduled, WFTStarted, WFTCompleted, ActivityTaskScheduled, WorkflowExecutionSignaled,
+/// WFTScheduled, WFTStarted, WFTCompleted, ActivityTaskCancelRequested, TimerStarted,
+/// ActivityTaskStarted, ActivityTaskTimedOut, WFTScheduled, WorkflowExecutionSignaled,
+/// WFTStarted, WorkflowTaskTimedOut, TimerFired, WFTScheduled, WFTStarted, WFTCompleted,
+/// WorkflowExecutionCompleted.
+test "canned_activity_double_resolve_repro_builds_a_balanced_history" {
+    let t = canned_activity_double_resolve_repro()
+    let n = ch_assert_invariants(t)
+    assert n == 22u64
+    ch_assert_types(t, [
+        .WorkflowExecutionStarted,
+        .WorkflowTaskScheduled,
+        .WorkflowTaskStarted,
+        .WorkflowTaskCompleted,
+        .ActivityTaskScheduled,
+        .WorkflowExecutionSignaled,
+        .WorkflowTaskScheduled,
+        .WorkflowTaskStarted,
+        .WorkflowTaskCompleted,
+        .ActivityTaskCancelRequested,
+        .TimerStarted,
+        .ActivityTaskStarted,
+        .ActivityTaskTimedOut,
+        .WorkflowTaskScheduled,
+        .WorkflowExecutionSignaled,
+        .WorkflowTaskStarted,
+        .WorkflowTaskTimedOut,
+        .TimerFired,
+        .WorkflowTaskScheduled,
+        .WorkflowTaskStarted,
+        .WorkflowTaskCompleted,
+        .WorkflowExecutionCompleted,
+    ])
+}
+
+/// The reference's event-type sequence for the child-workflow family (their
+/// `start_child_wf_preamble`): WES, WFTScheduled, WFTStarted, WFTCompleted,
+/// StartChildWorkflowExecutionInitiated, ChildWorkflowExecutionStarted, WFTScheduled,
+/// WFTStarted, WFTCompleted — then the family's own tail.
+test "canned_single_child_workflow_builds_a_balanced_history" {
+    let t = canned_single_child_workflow("child-1")
+    let n = ch_assert_invariants(t)
+    assert n == 14u64
+    ch_assert_types(t, [
+        .WorkflowExecutionStarted,
+        .WorkflowTaskScheduled,
+        .WorkflowTaskStarted,
+        .WorkflowTaskCompleted,
+        .StartChildWorkflowExecutionInitiated,
+        .ChildWorkflowExecutionStarted,
+        .WorkflowTaskScheduled,
+        .WorkflowTaskStarted,
+        .WorkflowTaskCompleted,
+        .ChildWorkflowExecutionCompleted,
+        .WorkflowTaskScheduled,
+        .WorkflowTaskStarted,
+        .WorkflowTaskCompleted,
+        .WorkflowExecutionCompleted,
+    ])
+}
+
+/// `single_child_workflow_fail` — the preamble plus a `ChildWorkflowExecutionFailed`.
+test "canned_single_child_workflow_fail_builds_a_balanced_history" {
+    let t = canned_single_child_workflow_fail("child-1")
+    let n = ch_assert_invariants(t)
+    assert n == 14u64
+    ch_assert_types(t, [
+        .WorkflowExecutionStarted,
+        .WorkflowTaskScheduled,
+        .WorkflowTaskStarted,
+        .WorkflowTaskCompleted,
+        .StartChildWorkflowExecutionInitiated,
+        .ChildWorkflowExecutionStarted,
+        .WorkflowTaskScheduled,
+        .WorkflowTaskStarted,
+        .WorkflowTaskCompleted,
+        .ChildWorkflowExecutionFailed,
+        .WorkflowTaskScheduled,
+        .WorkflowTaskStarted,
+        .WorkflowTaskCompleted,
+        .WorkflowExecutionCompleted,
+    ])
+}
+
+/// `single_child_workflow_signaled` — the preamble plus a signal-external + its acknowledgment,
+/// then the child's completion.
+test "canned_single_child_workflow_signaled_builds_a_balanced_history" {
+    let t = canned_single_child_workflow_signaled("child-1", "sig-1")
+    let n = ch_assert_invariants(t)
+    assert n == 16u64
+    ch_assert_types(t, [
+        .WorkflowExecutionStarted,
+        .WorkflowTaskScheduled,
+        .WorkflowTaskStarted,
+        .WorkflowTaskCompleted,
+        .StartChildWorkflowExecutionInitiated,
+        .ChildWorkflowExecutionStarted,
+        .WorkflowTaskScheduled,
+        .WorkflowTaskStarted,
+        .WorkflowTaskCompleted,
+        .SignalExternalWorkflowExecutionInitiated,
+        .ExternalWorkflowExecutionSignaled,
+        .ChildWorkflowExecutionCompleted,
+        .WorkflowTaskScheduled,
+        .WorkflowTaskStarted,
+        .WorkflowTaskCompleted,
+        .WorkflowExecutionCompleted,
+    ])
+}
+
+/// `single_child_workflow_cancelled` — the preamble plus a cancel-external + its acknowledgment,
+/// then the child's cancellation.
+test "canned_single_child_workflow_cancelled_builds_a_balanced_history" {
+    let t = canned_single_child_workflow_cancelled("child-1")
+    let n = ch_assert_invariants(t)
+    assert n == 16u64
+    ch_assert_types(t, [
+        .WorkflowExecutionStarted,
+        .WorkflowTaskScheduled,
+        .WorkflowTaskStarted,
+        .WorkflowTaskCompleted,
+        .StartChildWorkflowExecutionInitiated,
+        .ChildWorkflowExecutionStarted,
+        .WorkflowTaskScheduled,
+        .WorkflowTaskStarted,
+        .WorkflowTaskCompleted,
+        .RequestCancelExternalWorkflowExecutionInitiated,
+        .ExternalWorkflowExecutionCancelRequested,
+        .ChildWorkflowExecutionCanceled,
+        .WorkflowTaskScheduled,
+        .WorkflowTaskStarted,
+        .WorkflowTaskCompleted,
+        .WorkflowExecutionCompleted,
+    ])
+}
+
+/// `single_child_workflow_abandon_cancelled` — the preamble plus the workflow execution
+/// completed (the parent abandons the child).
+test "canned_single_child_workflow_abandon_cancelled_builds_a_balanced_history" {
+    let t = canned_single_child_workflow_abandon_cancelled("child-1")
+    let n = ch_assert_invariants(t)
+    assert n == 10u64
+    ch_assert_types(t, [
+        .WorkflowExecutionStarted,
+        .WorkflowTaskScheduled,
+        .WorkflowTaskStarted,
+        .WorkflowTaskCompleted,
+        .StartChildWorkflowExecutionInitiated,
+        .ChildWorkflowExecutionStarted,
+        .WorkflowTaskScheduled,
+        .WorkflowTaskStarted,
+        .WorkflowTaskCompleted,
+        .WorkflowExecutionCompleted,
+    ])
+}
+
+/// `single_child_workflow_try_cancelled` — the preamble plus a cancel-external + its
+/// acknowledgment, then a full workflow task and the workflow execution completed.
+test "canned_single_child_workflow_try_cancelled_builds_a_balanced_history" {
+    let t = canned_single_child_workflow_try_cancelled("child-1")
+    let n = ch_assert_invariants(t)
+    assert n == 15u64
+    ch_assert_types(t, [
+        .WorkflowExecutionStarted,
+        .WorkflowTaskScheduled,
+        .WorkflowTaskStarted,
+        .WorkflowTaskCompleted,
+        .StartChildWorkflowExecutionInitiated,
+        .ChildWorkflowExecutionStarted,
+        .WorkflowTaskScheduled,
+        .WorkflowTaskStarted,
+        .WorkflowTaskCompleted,
+        .RequestCancelExternalWorkflowExecutionInitiated,
+        .ExternalWorkflowExecutionCancelRequested,
+        .WorkflowTaskScheduled,
+        .WorkflowTaskStarted,
+        .WorkflowTaskCompleted,
+        .WorkflowExecutionCompleted,
+    ])
+}
+
+/// `cancel_child_workflow_before_started_event` — the cancel request arrives before the child's
+/// started event.
+test "canned_cancel_child_workflow_before_started_event_builds_a_balanced_history" {
+    let t = canned_cancel_child_workflow_before_started_event("child-1")
+    let n = ch_assert_invariants(t)
+    assert n == 17u64
+    ch_assert_types(t, [
+        .WorkflowExecutionStarted,
+        .WorkflowTaskScheduled,
+        .WorkflowTaskStarted,
+        .WorkflowTaskCompleted,
+        .StartChildWorkflowExecutionInitiated,
+        .WorkflowExecutionCancelRequested,
+        .WorkflowTaskScheduled,
+        .WorkflowTaskStarted,
+        .WorkflowTaskCompleted,
+        .ChildWorkflowExecutionStarted,
+        .RequestCancelExternalWorkflowExecutionInitiated,
+        .ExternalWorkflowExecutionCancelRequested,
+        .ChildWorkflowExecutionCanceled,
+        .WorkflowTaskScheduled,
+        .WorkflowTaskStarted,
+        .WorkflowTaskCompleted,
+        .WorkflowExecutionCanceled,
+    ])
+}
+
+/// `two_local_activities_one_wft` — two local-activity result markers in one workflow task.
+/// The parallel and sequential variants differ only in the second marker's completion time.
+test "canned_two_local_activities_one_wft_builds_a_balanced_history" {
+    let parallel = canned_two_local_activities_one_wft(true)
+    let n = ch_assert_invariants(parallel)
+    assert n == 8u64
+    ch_assert_types(parallel, [
+        .WorkflowExecutionStarted,
+        .WorkflowTaskScheduled,
+        .WorkflowTaskStarted,
+        .WorkflowTaskCompleted,
+        .MarkerRecorded,
+        .MarkerRecorded,
+        .WorkflowTaskScheduled,
+        .WorkflowTaskStarted,
+    ])
+    let sequential = canned_two_local_activities_one_wft(false)
+    let n2 = ch_assert_invariants(sequential)
+    assert n2 == n
+    ch_assert_types(sequential, [
+        .WorkflowExecutionStarted,
+        .WorkflowTaskScheduled,
+        .WorkflowTaskStarted,
+        .WorkflowTaskCompleted,
+        .MarkerRecorded,
+        .MarkerRecorded,
+        .WorkflowTaskScheduled,
+        .WorkflowTaskStarted,
+    ])
+}
+
+/// Their `core_tests/activity_tasks.rs::activity_timeout_no_double_resolve` — the leg the
+/// deferred ledger blocked on the missing `activity_double_resolve_repro` fixture.
+///
+/// The activity is cancelled *and* times out; lang must see exactly one resolution (the
+/// cancellation), never a second one when the timeout arrives.
+test "activity_timeout_no_double_resolve" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let holder = wt_fake_worker(
+            "fake_wf_id",
+            canned_activity_double_resolve_repro(),
+            [.ToTaskNum { n: 3u64 }],
+        )
+        defer MocksHolder.release(move holder)
+        provide {
+            Shutdown.Source(new_shutdown_state(), new_shutdown_wake()),
+            SlotDealer.Fixed(holder.counters.share()),
+            PollerCountObserver.None,
+            WorkflowTaskPollSource.MockPoll(holder.poll.share()),
+            WorkflowTaskPollBuffer.Permitted,
+            Workflows.Stub(holder.workflows.share(), WorkerClient.duplicate(holder.client), NamespaceCapabilities {}),
+            temporalio.client.GrpcCaller.Scripted(holder.script.share()),
+        } {
+            let run = wt_drive(holder, [
+                wt_step(
+                    ["InitializeWorkflow"],
+                    [WtCmd.ScheduleActivityWithCancelType {
+                        seq: 1u32,
+                        activity_id: "1",
+                        cancel_type: .TryCancel,
+                    }],
+                ),
+                wt_step(
+                    ["SignalWorkflow"],
+                    [WtCmd.RequestCancelActivity { seq: 1u32 }, WtCmd.StartTimer { seq: 2u32 }],
+                ),
+                wt_step(["ResolveActivity"], []),
+                wt_step(["SignalWorkflow", "FireTimer"], [WtCmd.CompleteWorkflow]),
+            ])?
+            // Four activations: initialize, signal, the activity's cancellation, then the
+            // second signal with the timer firing. The activity resolves *once* — the timeout
+            // that also lands in the history does not produce a second `ResolveActivity`.
+            assert run.jobs.len() == 4u64
+            let done = MocksHolder.finish(holder)
+            assert done.message == ""
+            assert done.ok
+        }
+    }
+}

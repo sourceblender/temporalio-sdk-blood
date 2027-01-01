@@ -1844,6 +1844,89 @@ Divergences:
   the id the fired/canceled event will carry, which is what the stamp also repairs for the
   remaining `add_by_type` call sites.
 
+## M6 L0-k tail — the last canned histories (2027-01-01, `packages/core`)
+
+Shipped: the 15 canned histories L0-k left, plus the canonicalization of Lane 3's local child
+fixtures. `blood check` clean, `blood lint` 130 (baseline, 0 new), **698 workspace tests pass**
+(684 + the 14 new smoke legs). Offline. Branch: `feat/l0k-tail`.
+
+| file | their source |
+|---|---|
+| `history_builder.blood` | the 15 remaining `replay/canned_histories.rs` fixtures + `add_child_wf_failed` / `add_child_wf_cancelled` / `wft_start_time` |
+| `canned_histories_tests.blood` (new) | one smoke leg per fixture family (the fixture builds; the builder's invariants hold; the event-type sequence matches their doc-comment list) |
+| `core_tests_child_workflows.blood` | fixture-call lines only — the lane's local child fixtures deleted |
+| `event_groups_tests.blood` | fixture-call line only — `eg_try_cancelled_child_history` deleted |
+
+Fixture count: **41/42** of their `pub fn` canned histories (was 27/42). The only one left is
+`write_hist_to_binfile` — file IO (serialized proto bytes to a path), another lane's.
+`canned_three_wfts_then_heartbeats` is ours alone (their `history_update` test helper), so the
+file holds 42 `canned_*` functions. Every `add_*` of their `history_builder.rs` (39/39) is present,
+plus ten the canned histories need (`add_activity_task_canceled` / `_failed` / `_timed_out`,
+`add_child_wf_cancelled` / `_completed` / `_failed` / `_started`, `add_local_activity_marker_at`,
+`add_start_child_wf_initiated`, `add_timer_canceled`).
+
+Bonus leg — the deferred ledger's `activity_timeout_no_double_resolve`
+(`core_tests/activity_tasks.rs`) was blocked on exactly the unported `activity_double_resolve_repro`
+fixture ("the unported `activity_double_resolve_repro` canned history + a workflow activation").
+With the fixture landed, the leg ports: the activity is cancelled *and* times out, and lang must
+see exactly one resolution. It lives in `canned_histories_tests.blood` (it is the fixture's leg,
+not an activity-worker leg) and drives the same `wt_drive` harness the workflow-task legs use.
+The other deferred `activity_tasks.rs` legs are blocked on other gaps (the heartbeat manager,
+the run cache, eager activities, the hung-RPC seam), not on fixtures.
+
+Ported (by name):
+
+| fixture | their source |
+|---|---|
+| `single_timer_wf_completes` | `canned_histories::single_timer_wf_completes` |
+| `single_local_activity` | `canned_histories::single_local_activity` |
+| `timer_then_continue_as_new` | `canned_histories::timer_then_continue_as_new` |
+| `lots_of_big_signals` | `canned_histories::lots_of_big_signals` |
+| `activity_double_resolve_repro` | `canned_histories::activity_double_resolve_repro` |
+| `two_local_activities_one_wft` | `canned_histories::two_local_activities_one_wft` |
+| `single_child_workflow` | `canned_histories::single_child_workflow` |
+| `single_child_workflow_fail` | `canned_histories::single_child_workflow_fail` |
+| `single_child_workflow_signaled` | `canned_histories::single_child_workflow_signaled` |
+| `single_child_workflow_cancelled` | `canned_histories::single_child_workflow_cancelled` |
+| `single_child_workflow_abandon_cancelled` | `canned_histories::single_child_workflow_abandon_cancelled` |
+| `single_child_workflow_try_cancelled` | `canned_histories::single_child_workflow_try_cancelled` |
+| `cancel_child_workflow_before_started_event` | `canned_histories::cancel_child_workflow_before_started_event` |
+
+Already-had: `workflow_fails_with_failure_two_different_points` (L0-k landed it with the Lane-1
+canonicalization; the event sequence matches theirs exactly).
+
+Canonicalized (lane-local → canonical, "move, don't duplicate"):
+
+| local | canonical |
+|---|---|
+| `cw_single_child_workflow` (`core_tests_child_workflows.blood`) | `canned_single_child_workflow` |
+| `cw_single_child_workflow_fail` | `canned_single_child_workflow_fail` |
+| `cw_single_child_workflow_cancelled` | `canned_single_child_workflow_cancelled` |
+| `cw_single_child_workflow_try_cancelled` (dead code there) | `canned_single_child_workflow_try_cancelled` |
+| `eg_try_cancelled_child_history` (`event_groups_tests.blood`) | `canned_single_child_workflow_try_cancelled` |
+
+Left in the lane files: `cw_cancel_ack_history` (their `child_cancel_wait_requested_resolves_on_acknowledgment`
+builds the history *inline*, parameterized by three flags — not a canned history),
+`cw_single_child_workflow_start_fail` (their `integ_tests/workflow_tests/child_workflows.rs`,
+not `replay/canned_histories.rs`), and `eg_cancel_timer_history` / `eg_cancel_activity_history`
+(the same lane's own shapes).
+
+Divergences:
+
+- 2027-01-01 — **`lots_of_big_signals` fills its payloads deterministically.** Theirs draws
+  random bytes from a thread-local RNG for each of the five ~1 MiB payloads per workflow task;
+  ours cycles a fixed byte pattern (seeded per signal) so the history is reproducible. The
+  payload *size* (1 MiB) matches — the fixture only needs large payloads.
+- 2027-01-01 — **The child-workflow fixtures record the child's run id as `"child-run"`.**
+  Their `canned_histories::start_child_wf_preamble` leaves it empty
+  (`WorkflowExecution { workflow_id, ..Default::default() }`), but their
+  `core_tests/child_workflows.rs` builds the *same* child-started shape inline with
+  `run_id: "child-run"`, and the lane's worker-driven leg asserts that run id. The canonical
+  fixtures carry it (`CANNED_CHILD_RUN_ID`) so the lane's assertion still holds.
+- 2027-01-01 — **`add_child_wf_failed` / `add_child_wf_cancelled` / `wft_start_time` are ours.**
+  Their `history_builder.rs` has no such methods (their canned histories inline the
+  attributes); the fixtures need the names.
+
 ## M6 L0-g — activity heartbeat machinery (2027-01-01, `packages/core` + `packages/client`)
 
 The activity heartbeat stack: throttle state, the lang → worker → `RecordActivityTaskHeartbeat`
@@ -2465,7 +2548,7 @@ edits — `workflows.blood` / `workflow_machines.blood` / `run_cache.blood` were
   third task stays inside the 8s throttle and is flushed by the cancellation, matching their
   `times` on the heartbeat RPC.
 
-### Parity — the 10 ported legs (their name → ours; all by name)
+### Parity — the 11 ported legs (their name → ours; all by name)
 
 | # | their test | ours (`core_tests_activity_tasks.blood`) | rstest cases | status |
 |---|---|---|---|---|
@@ -2479,13 +2562,14 @@ edits — `workflows.blood` / `workflow_machines.blood` / `run_cache.blood` were
 | 8 | `activity_poll_timeout_retries` | same name | — | matched |
 | 9 | `activity_cancel_interrupts_poll` | same name | — | different (pull preference, not an in-flight wake) |
 | 10 | `activity_rpcs_carry_resource_id` | same name | 2/2 | matched |
+| 11 | `activity_timeout_no_double_resolve` | same name (`canned_histories_tests.blood`) | — | matched (L0-k tail, 2027-01-01) |
 
 ### Deferred (blocked) — `activity_tasks.rs` sweep
 
 | their leg | blocked on |
 |---|---|
 | `activity_not_found_returns_ok` | gap 3: an untracked completion is `MalformedActivityCompletion`, not `Ok` with the RPC uncalled |
-| `activity_timeout_no_double_resolve` | the unported `activity_double_resolve_repro` canned history + a workflow activation. Replay worker (L0-i) is in flight in the main tree; `workflows.blood` was not edited |
+| `activity_timeout_no_double_resolve` | **shipped** (L0-k tail, 2027-01-01): the `activity_double_resolve_repro` fixture landed, and the leg ports on it — `canned_histories_tests.blood::activity_timeout_no_double_resolve` |
 | `worker_shutdown_awaits_activity_completion_flushing_result` | a hung in-flight RPC. `GrpcCaller.Scripted` answers synchronously; no seam to park a call and release it after shutdown starts |
 | `max_tq_acts_set_passed_to_poll_properly` | gap 4: `WorkerConfig.max_task_queue_activities_per_second` is not copied onto `PollSourceConfig` when the SDK starts the activity poller (`PollSourceConfig.new(task_queue)` only). The client encodes the field when a caller sets `PollActivityOptions.max_tasks_per_sec` |
 | `max_worker_acts_per_second_respected` | the activity rate limiter (`PollRateLimiter`), deferred with the tuner |
