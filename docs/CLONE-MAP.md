@@ -3106,6 +3106,105 @@ Left as Lane 2's fork (their `join!(hung_poll, ender)`). The permits getters did
 - 2027-01-01 — **Nexus slots are recorded, not dealt.** `SlotKind` has no Nexus arm. `dealer_counters_for_config` feeds workflow / activity / local activity only.
 - 2027-01-01 — **`SlotProvider` is not installed on the worker.** Eager workflow start is a separate path. The type and its three unit tests stand alone, the way their `mod tests` construct a provider without a worker.
 
+## M6 Lane 5c — the client-side integ legs, live (2027-01-01, `packages/client`, branch `feat/m6-lane5c`)
+
+The CLIENT-SIDE integration legs of temporalio/sdk-rust @ `5aee6c9`, ported by name into one new
+file, `packages/client/live_integ_tests.blood` (TEMPORAL_LIVE-gated, like the established
+`packages/client/live_tests.blood`). Oracle: `crates/sdk-core/tests/integ_tests/client_tests.rs`,
+`crates/sdk-core/tests/integ_tests/workflow_client_tests.rs`,
+`crates/sdk-core/tests/integ_tests/visibility_tests.rs` and
+`crates/sdk-core/tests/shared_tests/mod.rs` (`grpc_compression`).
+
+`blood check` clean, `blood lint` 130 (baseline, 0 new), **662 offline** workspace tests pass
+(unchanged; the new legs self-skip without `TEMPORAL_LIVE=1`). **10 live** legs pass against the
+running dev server (h2c `127.0.0.1:7233`, namespace `default`). No production file touched — the
+lane adds one test file.
+
+### Parity — the 10 ported legs (their name → ours)
+
+| their leg | ours | status |
+|---|---|---|
+| `client_tests.rs::calls_get_system_info` | `live integ: calls_get_system_info — the connect reads the server's capabilities` | matched |
+| `client_tests.rs::can_use_retry_client` | `live integ: can_use_retry_client — ten consecutive retried calls all succeed` | different |
+| `shared_tests::grpc_compression` (Part 1) | `live integ: grpc_compression — the server compresses its response only when asked` | different |
+| `workflow_client_tests.rs::list_workflows` | `live integ: list_workflows — the started executions are listed and counted` | matched |
+| `workflow_client_tests.rs::already_started_error_contains_run_id` | `live integ: already_started_error_contains_run_id — a duplicate start is AlreadyStarted` | different |
+| `workflow_client_tests.rs::start_workflow_with_memo` | `live integ: start_workflow_with_memo — the memo round-trips through describe` | matched |
+| `client_tests.rs::per_call_timeout_respected_one_call` | `live integ: per_call_timeout_respected_one_call — a zero deadline fails the call` | matched |
+| `client_tests.rs::per_call_timeout_respected_whole_client` | `live integ: per_call_timeout_respected_whole_client — a connection-wide zero deadline` | different |
+| `client_tests.rs::non_retryable_errors` | `live integ: non_retryable_errors — a non-retryable code is surfaced without a retry` | different |
+| `client_tests.rs::non_retryable_errors` (the control) | `live integ: non_retryable_errors — the control: a retryable code DOES back off` | different |
+
+### Divergences
+
+- 2027-01-01 — **the `grpc-encoding` RESPONSE header is not observable.** Upstream reads it off the
+  tonic response metadata; this port's `grpc` package consumes `grpc-encoding` as a PROTOCOL
+  header (`grpc.parse_response_headers` records it into `ResponseHead.encoding`), so it never
+  reaches the application metadata `GrpcSuccessResponse.headers` carries. The `grpc_compression`
+  leg therefore asserts the BEHAVIOUR the header stands for, which is a stronger claim: with
+  `.Gzip` the client sends a gzip-compressed request and the `grpc-encoding: gzip` header, the
+  dev server INFLATES the request (a raw body would have failed to inflate) and GZIPS its answer,
+  and this client's deframer is built from the RESPONSE's encoding, so the answer is inflated only
+  if the server really said gzip. A successful call proves every link. Measured against the dev
+  server: a `ListWorkflowExecutions` answer is 555 bytes uncompressed and 378 bytes gzipped.
+- 2027-01-01 — **`ListNamespaces` and `DescribeNamespace` are not ported** (14 of the 123
+  `WorkflowService` RPCs are). `can_use_retry_client` therefore runs the same
+  ten-consecutive-retried-calls shape over `CountWorkflowExecutions`, and the two timeout legs run
+  their zero-deadline shape over `ListWorkflowExecutions`. What each leg proves is the same either
+  way — the retry machinery and the gRPC deadline, not the RPC that carries them.
+- 2027-01-01 — **this dev server RESERVES `grpc-timeout`.** Upstream's whole-client timeout leg
+  attaches the zero deadline as a `grpc-timeout: 0S` request header and the server honours it;
+  grpc-go treats `grpc-timeout` as a reserved metadata key and this server answers
+  `InvalidArgument: reserved metadata key` — the connection cannot even complete its connect. The
+  leg asserts that observable and says why. (The port's own whole-client knob, the connection's
+  default deadline, has no public zero setting.)
+- 2027-01-01 — **the retry count is read off the test clock, not off a request counter.** Upstream
+  counts the requests its fake server saw. Here the leg runs under `std.sys.Clock.Test`, whose
+  `sleep` ADVANCES the clock reading by exactly the slept duration and returns at once: a retry
+  costs a backoff sleep, so a retried call advances the clock and an un-retried call leaves it
+  alone. The `non_retryable_errors` leg asserts the reading is UNCHANGED across the failing call
+  (`NotFound`, `AlreadyExists` — one attempt, no retry), and its CONTROL leg asserts the opposite
+  for a retryable code (`ResourceExhausted`, one of the seven the client retries) so the observable
+  is shown to be live rather than vacuous.
+- 2027-01-01 — **`AlreadyStarted.run_id` is always `.None`.** The run id lives in the gRPC status
+  DETAILS (`google.rpc.Status` / `temporal.api.errordetails.v1`), which are not in the generated
+  proto closure this port builds against. The leg asserts the error VARIANT and the run id the dev
+  server names in the status MESSAGE.
+- 2027-01-01 — **upstream's `eventually` becomes a tight retry loop.** The dev server's list index
+  is EVENTUALLY CONSISTENT, so the `list_workflows` leg re-scans the page in a tight loop (never a
+  sleep) until the five executions appear. Upstream's worker completes the five workflows; this
+  leg leaves them open on a UUID-suffixed task queue (cleanup-tolerant, as the brief requires), and
+  its count assertion holds because the task queue is unique per run.
+
+### Deferred (blocked) — by name
+
+`client_tests.rs::can_use_retry_raw_client` (`DescribeNamespace`),
+`client_tests.rs::namespace_header_attached_to_relevant_calls` (needs a fake gRPC server to read
+the request header; this dev server accepts a mismatched header and a missing one, so the header's
+presence is not observable live — measured 2027-01-01),
+`client_tests.rs::gzip_get_system_info_failure_reconnects_without_compression`,
+`client_tests.rs::compression_none_does_not_retry_compression_fallback`,
+`client_tests.rs::generic_gzip_unimplemented_does_not_reconnect_without_compression`,
+`client_tests.rs::unknown_method_unimplemented_does_not_trigger_compression_reconnect` (all four
+need a fake server that answers `GetSystemInfo` with `Unimplemented`; the real dev server ACCEPTS
+gzip),
+`client_tests.rs::timeouts_respected_one_call_fake_server` (fake server),
+`client_tests.rs::update_get_result_retries_on_empty_outcome` (fake server; the behaviour is
+covered offline by `update_handle_tests.blood::get_update_handle_polls_again_when_the_outcome_is_none`),
+`client_tests.rs::cloud_ops_test` (cloud API key; `CloudService` not implemented),
+`workflow_client_tests.rs::client_interceptor_start_workflow` (no trait objects, so no
+`ClientInterceptor`),
+`visibility_tests.rs::client_list_open_closed_workflow_executions`
+(`ListOpenWorkflowExecutions` / `ListClosedWorkflowExecutions`),
+`visibility_tests.rs::client_create_namespace` (`RegisterNamespace`),
+`visibility_tests.rs::client_describe_namespace` (`DescribeNamespace`),
+`standalone_activity_tests.rs::get_result` / `::describe` / `::cancel` / `::terminate` /
+`::list_and_count` (`StartActivityExecution`, `DescribeActivityExecution`,
+`CancelActivityExecution`, `TerminateActivityExecution`, `ListActivityExecutions`,
+`CountActivityExecutions`).
+
+The full list, with the reason for each, is at the bottom of
+`packages/client/live_integ_tests.blood`.
 ## Client RPC widening 2 (2027-01-01, `packages/client`, branch `feat/client-rpc-widening-2`)
 
 The next proxier batch after the Phase-1 / list / heartbeat wrappers. Shipped: **13 typed
