@@ -705,3 +705,45 @@ tests pass**, up from 244 — with 10 gated skips):
   `wm_iterate_machines` + `wm_get_wf_activation` / `wm_get_commands` over the same canned
   histories; the `user_metadata` summary assertion rides `proto_command`'s
   `annotations.metadata → user_metadata`.
+
+## Phase-2 step 5, M5b-1 — the cancel-external machine (2026-12-31, `packages/core`)
+
+Second EXTERNAL-RESOLVE machine. Shipped (`blood check` clean, `blood lint` 0 new findings — 129
+total — **254 workspace tests pass**, up from 250 — with 10 gated skips):
+
+| file | their source |
+|---|---|
+| `cancel_external_machine.blood` (new) | `machines/cancel_external_state_machine.rs` — the `fsm!` block (5 states / 5 events / 5 transitions), `CancelExternalCommand`, `SharedState`, `new_external_cancel`, both `TryFrom` conversions, `adapt_response` |
+| `machines.blood` | the `Machines::CancelExternal` variant + its five dispatch arms (the `was_cancelled_before_sent` arm is `false` — their match has no arm for it, `_ => false`); `CANCEL_EXTERNAL_TRANSITIONS` |
+| `workflow_machines.blood` | the `RequestCancelExternalWorkflowExecution` arm of `handle_driven_results` (target required — `fatal!` when unset — and the reason composed from *this* run's id: `"Cancel requested by workflow with run id {run_id} with reason: {reason}"`); the two `get_initial_command_event_id` arms (`RequestCancelExternalWorkflowExecutionFailed` / `ExternalWorkflowExecutionCancelRequested` → `initiated_event_id`) |
+| `history_builder.blood` | `add_cancel_external_wf` / `add_cancel_external_wf_completed` / `add_cancel_external_wf_failed` / `add_workflow_execution_failed` (their `replay/history_builder.rs`) |
+| tests | `machines_tests.blood` (+3: coverage incl. the two final states, the constructor port, the adapt port's both legs), `workflow_machines_tests.blood` (+1: `sends_cancel_canned` (both rstest cases) — their canned test ported by name) |
+
+- 2026-12-31 — **The `fsm!` block is hand-rolled** (core-evaluation §5): a `CancelExternalState` /
+  `CancelExternalEvent` enum, one `match (state, event)` in `cancel_external_on_event`, a
+  non-generic `CancelExternalTransition`, and the `CANCEL_EXTERNAL_TRANSITIONS` const table.
+- 2026-12-31 — **`is_final_state` is real here** — the first machine of the slice whose states *are*
+  final: `CancelRequested` and `RequestCancelFailed` have no outgoing transitions (their macro's
+  rule), so the machine leaves the arena once the target answers. (The signal-external machine's
+  states all self-loop and are never final.)
+- 2026-12-31 — **`f.to_string()` is an explicit name function** (`cancel_external_failed_cause_name`),
+  and their exhaustive reason match (`Unspecified` → "unknown", the two NotFound causes →
+  "not found") has no arm for Blood's `Unknown(i32)` — it lands with `Unspecified`'s "unknown".
+- 2026-12-31 — **Their typo'd fatal is kept verbatim**: "Cancelworkflow failed attributes were
+  unset" (no space, lowercase w) — `cancel_external_event_from_history`.
+- 2026-12-31 — **No cancel method, no before-sent flag.** Their `cancel_machine!` macro is never
+  invoked for this machine (lang cancels the *command*, and the orchestrator's
+  `prepare_commands` / `handle_command_event` drop it — the same machinery the timer introduced);
+  `machines_was_cancelled_before_sent` reports `false`, matching their `_ => false` arm.
+- 2026-12-31 — **The reason is composed by the orchestrator, not the machine**: their
+  `handle_driven_results` formats `"Cancel requested by workflow with run id {} with reason: {}"`
+  from `self.run_id` (the *parent's* run id — the target's run id rides the command attributes
+  untouched) + lang's reason. The port asserts the composed string in `sends_cancel_canned`
+  (their canned test asserts only the command type; the composition is the one orchestrator line
+  this machine owns).
+- 2026-12-31 — **The machine's value types are `@derive(Copy)`** (lint's `unmarked_copy` advice;
+  every payload is a Copy enum) — a Blood-only difference, no behavioral one.
+- 2026-12-31 — **Their canned test has no unit-test counterpart**, so the machine-level ports are
+  the coverage driver (asserting the two final states) + the constructor port + an adapt port of
+  both resolve legs — the timer / activity convention for machines without unit tests. Their
+  `add_workflow_execution_failed` (the `fails` case ends on WFEF, not WEC) joins the builder.

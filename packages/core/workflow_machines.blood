@@ -113,6 +113,8 @@ pub fn get_initial_command_event_id(
         .Some(.TimerCanceledEventAttributes(a)) => .Some(a.started_event_id),
         .Some(.SignalExternalWorkflowExecutionFailedEventAttributes(a)) => .Some(a.initiated_event_id),
         .Some(.ExternalWorkflowExecutionSignaledEventAttributes(a)) => .Some(a.initiated_event_id),
+        .Some(.RequestCancelExternalWorkflowExecutionFailedEventAttributes(a)) => .Some(a.initiated_event_id),
+        .Some(.ExternalWorkflowExecutionCancelRequestedEventAttributes(a)) => .Some(a.initiated_event_id),
         .Some(.WorkflowTaskStartedEventAttributes(a)) => .Some(a.scheduled_event_id),
         .Some(.WorkflowTaskCompletedEventAttributes(a)) => .Some(a.scheduled_event_id),
         .Some(.WorkflowTaskTimedOutEventAttributes(a)) => .Some(a.scheduled_event_id),
@@ -1022,10 +1024,10 @@ pub fn wf_determine_use_compatible_flag(
 /// Their `handle_driven_results` — apply lang's workflow commands to the machines.
 ///
 /// **M5b-1 scope.** The timer (AddTimer/CancelTimer), activity (AddActivity/
-/// RequestCancelActivity), signal-external (SignalExternalWorkflow/CancelSignalWorkflow) and
-/// complete/fail terminal commands map to machines that exist. Local activities, child
-/// workflows, cancel-external, patches, updates and Nexus are their lines 1588–1800 and return a
-/// nondeterminism error until their machines land.
+/// RequestCancelActivity), signal-external (SignalExternalWorkflow/CancelSignalWorkflow),
+/// cancel-external (RequestCancelExternalWorkflow) and complete/fail terminal commands map to
+/// machines that exist. Local activities, child workflows, patches, updates and Nexus are their
+/// lines 1588–1800 and return a nondeterminism error until their machines land.
 pub fn wm_handle_driven_results(
     mut wfm: WorkflowMachines,
     results: std.Vec<WFCommand>,
@@ -1107,6 +1109,30 @@ pub fn wm_handle_driven_results(
                 // Their `cancel_machine!(self, CommandID::SignalExternal(attrs.seq),
                 // SignalExternalMachine, cancel)` — no annotations (see `wm_cancel_signal_external`).
                 wm_cancel_signal_external(mut wfm, attrs.seq)?
+            },
+            .RequestCancelExternalWorkflowExecution(attrs) => {
+                // Their `WFCommandVariant::RequestCancelExternalWorkflow(attrs)`: the target is
+                // required (`fatal!` when unset) and the reason is composed from *this* run's id
+                // + lang's reason; `only_child` is false (the command targets an external wf by
+                // full execution).
+                let seq = attrs.seq
+                let reason = attrs.reason.clone()
+                let we = match attrs.workflow_execution.clone() {
+                    .Some(we) => we,
+                    .None => {
+                        return .Err(fatal("Cancel external workflow command had no workflow_execution field"))
+                    },
+                }
+                let annotations = cmd.annotations.clone()
+                let composed =
+                    "Cancel requested by workflow with run id ${wfm.run_id} with reason: ${reason}"
+                let nmc = cancel_external_new_scheduled(seq, we, false, composed)
+                let _ = wm_add_cmd_to_wf_task(
+                    mut wfm,
+                    nmc,
+                    annotations,
+                    .LangIssued { id: .CancelExternal { seq: seq } },
+                )
             },
             _ => {
                 return .Err(nondeterminism("Workflow command not yet supported by the M4c machines"))

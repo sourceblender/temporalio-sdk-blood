@@ -16,6 +16,8 @@ namespace temporalio.core
 //    test below).
 //  * `sends_signal` / `cancels_before_sending` (their `integ_tests/workflow_tests/signals.rs`
 //    canned tests) — the signal-external legs, ported by name (M5b-1).
+//  * `sends_cancel_canned` (their `integ_tests/workflow_tests/cancel_external.rs` canned test) —
+//    the cancel-external leg, ported by name (M5b-1).
 // The worker-level histories here are single `HistoryUpdate`s applied in WFT sequences (the
 // reference delivers them in response batches), which is exactly what `new_work_from_server`
 // does per poll. Their `poll_and_reply` asserts the *shipped* activation, so these tests run
@@ -824,5 +826,131 @@ test "cancels_before_sending" {
         }
     } else {
         assert false
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// The cancel-external leg (their `integ_tests/workflow_tests/cancel_external.rs` canned test)
+// ---------------------------------------------------------------------------------------------
+
+/// Their `CancelSenderCanned`'s cancel command — `ctx.external_workflow("fake_wid",
+/// Some("fake_rid"))` + `.cancel(None)`.
+fn cancel_external_cmd(seq: u32) -> WFCommand {
+    WFCommand {
+        variant: .RequestCancelExternalWorkflowExecution(coresdk.workflow_commands.RequestCancelExternalWorkflowExecution {
+            seq: seq,
+            workflow_execution: .Some(coresdk.common.NamespacedWorkflowExecution {
+                r#namespace: "default",
+                workflow_id: "fake_wid",
+                run_id: "fake_rid",
+            }),
+            reason: "",
+        }),
+        annotations: empty_annotations(),
+    }
+}
+
+/// Their `sends_cancel_canned`'s history: WES + full WFT + cancel-external-initiated +
+/// (completed | failed) + full WFT + WEC | WFEF.
+fn canned_sends_cancel(fails: bool) -> TestHistoryBuilder {
+    let t = TestHistoryBuilder {}
+    let _ = TestHistoryBuilder.add_by_type(mut t, .WorkflowExecutionStarted)
+    TestHistoryBuilder.add_full_wf_task(mut t)
+    let id = TestHistoryBuilder.add_cancel_external_wf(
+        mut t,
+        coresdk.common.NamespacedWorkflowExecution {
+            r#namespace: "some_namespace",
+            workflow_id: "fake_wid",
+            run_id: "fake_rid",
+        },
+    )
+    if fails {
+        let _ = TestHistoryBuilder.add_cancel_external_wf_failed(mut t, id)
+    } else {
+        let _ = TestHistoryBuilder.add_cancel_external_wf_completed(mut t, id)
+    }
+    TestHistoryBuilder.add_full_wf_task(mut t)
+    if fails {
+        let _ = TestHistoryBuilder.add_workflow_execution_failed(mut t)
+    } else {
+        let _ = TestHistoryBuilder.add_workflow_execution_completed(mut t)
+    }
+    t
+}
+
+test "sends_cancel_canned" {
+    // Their `sends_cancel_canned` canned test (`succeeds` / `fails` cases): lang's cancel command
+    // becomes the `RequestCancelExternalWorkflowExecution` server command (with the reason the
+    // orchestrator composes from this run's id), the external resolve ships as a
+    // `ResolveRequestCancelExternalWorkflow` job, and lang then completes (or fails) the workflow.
+    let fails_values: std.Vec<bool> = [false, true]
+    // Their rstest's case enumeration: the `succeeds` / `fails` cases.
+    assert fails_values.len() == 2u64
+    let vi: u64 = 0
+    while vi < fails_values.len() {
+        let fails = fails_values[vi]
+        let t = canned_sends_cancel(fails)
+        let hist = wm_test_update(t)
+        let wfm = wm_new(wm_test_basics(hist.clone()))
+        let _ = wm_new_work_from_server(mut wfm, hist.clone(), false)
+        let act1 = wm_get_wf_activation(mut wfm)
+        wf_prepare_to_ship_activation(mut act1)
+        assert_init_job(act1)
+
+        // WFT#1's command: the cancel command with the composed reason.
+        let _ = wm_iterate_machines(mut wfm, [cancel_external_cmd(1u32)])
+        let cmds = wm_get_commands(mut wfm)
+        assert cmds.len() == 1u64
+        assert cmds[0].command_type is .RequestCancelExternalWorkflowExecution
+        if cmds[0].attributes is .Some(.RequestCancelExternalWorkflowExecutionCommandAttributes(attrs)) {
+            // Their `format!("Cancel requested by workflow with run id {} with reason: {}",
+            // self.run_id, attrs.reason)` — this run's id is "run-1", lang's reason is "".
+            assert attrs.reason == "Cancel requested by workflow with run id run-1 with reason: "
+            assert attrs.child_workflow_only == false
+        } else {
+            assert false
+        }
+
+        // WFT#2 carries the cancel-initiated + the external resolve; lang is notified.
+        let _ = wm_new_work_from_server(mut wfm, hist.clone(), false)
+        let act2 = wm_get_wf_activation(mut wfm)
+        wf_prepare_to_ship_activation(mut act2)
+        assert act2.jobs.len() == 1u64
+        if act2.jobs[0].variant is .Some(.ResolveRequestCancelExternalWorkflow(rce)) {
+            assert rce.seq == 1u32
+            if fails {
+                // Their `add_cancel_external_wf_failed` leaves the cause `Unspecified` → "unknown".
+                if rce.failure is .Some(f) {
+                    assert f.message == "Unable to cancel external workflow because unknown"
+                } else {
+                    assert false
+                }
+            } else {
+                assert rce.failure is .None
+            }
+        } else {
+            assert false
+        }
+
+        // WFT#2's command: the completion (or, when the cancel failed, the failure).
+        let final_cmd: WFCommand = if fails {
+            WFCommand {
+                variant: .FailWorkflowExecution(coresdk.workflow_commands.FailWorkflowExecution {
+                    failure: .Some(temporal.api.failure.v1.Failure { message: "Cancel fail!" }),
+                }),
+                annotations: empty_annotations(),
+            }
+        } else {
+            complete_workflow_cmd()
+        }
+        let _ = wm_iterate_machines(mut wfm, [final_cmd])
+        let cmds2 = wm_get_commands(mut wfm)
+        assert cmds2.len() == 1u64
+        if fails {
+            assert cmds2[0].command_type is .FailWorkflowExecution
+        } else {
+            assert cmds2[0].command_type is .CompleteWorkflowExecution
+        }
+        vi += 1
     }
 }

@@ -1,12 +1,13 @@
 namespace temporalio.core
 
 // Machine tests: the workflow-task / complete-workflow / fail-workflow / timer / activity /
-// signal-external machines' transition tables exercised row by row, plus the workflow-task
-// machine's reset-seed behaviour (the machine-level counterpart of their
+// signal-external / cancel-external machines' transition tables exercised row by row, plus the
+// workflow-task machine's reset-seed behaviour (the machine-level counterpart of their
 // `core_tests/workflow_tasks.rs::workflow_update_random_seed_on_workflow_reset`) and the timer /
 // activity / signal-external machines' unit tests (`cancels_ignored_terminal`,
 // `cancel_in_schedule_command_created_for_abandon`, `late_events_after_cancellation`,
-// `cancels_ignored_after_signal_failure`, ported by name).
+// `cancels_ignored_after_signal_failure`, ported by name). The cancel-external machine has no
+// unit tests of its own — its coverage test asserts the two final states.
 //
 // Parity oracle: temporalio/sdk-rust
 //  * `crates/sdk-core/src/worker/workflow/machines/transition_coverage.rs` — the coverage harness
@@ -1322,6 +1323,176 @@ test "signal_external_cancel_resolves_with_cancellation" {
             } else {
                 assert false
             }
+        } else {
+            assert false
+        }
+    } else {
+        assert false
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// CancelExternalMachine — 5 states / 5 events / 5 transitions
+// ---------------------------------------------------------------------------------------------
+
+fn cancel_external_apply(
+    mut machine: CancelExternalMachine,
+    ev: CancelExternalEvent,
+    mut observed: std.Vec<CoveredTransition>,
+) -> () {
+    let from_name = cancel_external_state_name(machine.state)
+    let event_name = cancel_external_event_name(ev)
+    let tr = cancel_external_on_event(mut machine, ev)
+    if tr is .Ok(t) {
+        let to_name = cancel_external_state_name(t.next)
+        machine.state = t.next
+        observed.push(covered_transition(from_name, to_name, event_name))
+    }
+}
+
+test "cancel_external_machine_transition_coverage" {
+    let observed: std.Vec<CoveredTransition> = []
+
+    // A: the happy leg — schedule → command → recorded → cancel-requested (a FINAL state).
+    let m = cancel_external_new(1u32)
+    cancel_external_apply(mut m, .Schedule, mut observed)
+    assert m.state is .RequestCancelExternalCommandCreated
+    cancel_external_apply(mut m, .CommandRequestCancelExternalWorkflowExecution, mut observed)
+    assert m.state is .RequestCancelExternalCommandCreated
+    cancel_external_apply(mut m, .RequestCancelExternalWorkflowExecutionInitiated, mut observed)
+    assert m.state is .RequestCancelExternalCommandRecorded
+    cancel_external_apply(mut m, .ExternalWorkflowExecutionCancelRequested, mut observed)
+    assert m.state is .CancelRequested
+    assert cancel_external_machine_is_final_state(m)
+
+    // B: the failure leg — recorded → request-cancel-failed (the other FINAL state).
+    let m2 = cancel_external_new(2u32)
+    cancel_external_apply(mut m2, .Schedule, mut observed)
+    cancel_external_apply(mut m2, .RequestCancelExternalWorkflowExecutionInitiated, mut observed)
+    cancel_external_apply(
+        mut m2,
+        .RequestCancelExternalWorkflowExecutionFailed(.ExternalWorkflowExecutionNotFound),
+        mut observed,
+    )
+    assert m2.state is .RequestCancelFailed
+    assert cancel_external_machine_is_final_state(m2)
+
+    // The first three states are not final.
+    let m3 = cancel_external_new(3u32)
+    assert cancel_external_machine_is_final_state(m3) == false
+    cancel_external_apply(mut m3, .Schedule, mut observed)
+    assert cancel_external_machine_is_final_state(m3) == false
+    cancel_external_apply(mut m3, .RequestCancelExternalWorkflowExecutionInitiated, mut observed)
+    assert cancel_external_machine_is_final_state(m3) == false
+
+    // Every table row was exercised, and nothing extra was observed.
+    let i: u64 = 0
+    while i < CANCEL_EXTERNAL_TRANSITIONS.len() {
+        let row = CANCEL_EXTERNAL_TRANSITIONS[i]
+        assert ct_has(observed, row.from_state, row.to_state, row.event)
+        i += 1
+    }
+    let j: u64 = 0
+    while j < observed.len() {
+        let o = observed[j]
+        assert ct_has(CANCEL_EXTERNAL_TRANSITIONS, o.from_state, o.to_state, o.event)
+        j += 1
+    }
+}
+
+test "cancel_external_new_scheduled_extracts_the_command" {
+    // Their `new_external_cancel`: build in `Created`, fire `Schedule`, and return the machine
+    // (now in `RequestCancelExternalCommandCreated`) with its first command's attributes.
+    let nmc = cancel_external_new_scheduled(
+        3u32,
+        coresdk.common.NamespacedWorkflowExecution {
+            r#namespace: "ns",
+            workflow_id: "fake_wid",
+            run_id: "fake_rid",
+        },
+        false,
+        "cancel reason",
+    )
+    assert nmc.machine is .CancelExternal { .. }
+    if nmc.command is .RequestCancelExternalWorkflowExecutionCommandAttributes(attrs) {
+        assert attrs.r#namespace == "ns"
+        assert attrs.workflow_id == "fake_wid"
+        assert attrs.run_id == "fake_rid"
+        assert attrs.child_workflow_only == false
+        assert attrs.reason == "cancel reason"
+    } else {
+        assert false
+    }
+    if nmc.machine is .CancelExternal { machine: cm } {
+        assert cm.state is .RequestCancelExternalCommandCreated
+        assert cancel_external_machine_is_final_state(cm) == false
+    } else {
+        assert false
+    }
+}
+
+test "cancel_external_adapt_resolves_both_legs" {
+    // Their `adapt_response`: `Requested` resolves lang with no failure; `Failed(cause)` carries
+    // the reason-mapped `Failure` ("not found" for the two NotFound causes, "unknown" otherwise).
+    let m = cancel_external_new(1u32)
+    m.state = .RequestCancelExternalCommandRecorded
+
+    let .Ok(resps) = adapt_cancel_external_command(.Requested, m) else { assert false }
+    assert resps.len() == 1u64
+    if resps[0] is .PushWFJob { job } {
+        if job.variant is .ResolveRequestCancelExternalWorkflow(rce) {
+            assert rce.seq == 1u32
+            assert rce.failure is .None
+            assert rce.cause is .Unspecified
+        } else {
+            assert false
+        }
+    } else {
+        assert false
+    }
+
+    let .Ok(resps2) = adapt_cancel_external_command(
+        .Failed(.ExternalWorkflowExecutionNotFound),
+        m,
+    ) else { assert false }
+    assert resps2.len() == 1u64
+    if resps2[0] is .PushWFJob { job } {
+        if job.variant is .ResolveRequestCancelExternalWorkflow(rce2) {
+            assert rce2.seq == 1u32
+            if rce2.failure is .Some(f) {
+                assert f.message == "Unable to cancel external workflow because not found"
+                if f.failure_info is .Some(.ApplicationFailureInfo(fi)) {
+                    assert fi.r#type == "ExternalWorkflowExecutionNotFound"
+                } else {
+                    assert false
+                }
+            } else {
+                assert false
+            }
+            assert rce2.cause is .ExternalWorkflowExecutionNotFound
+        } else {
+            assert false
+        }
+    } else {
+        assert false
+    }
+
+    // The `Unspecified` cause maps to "unknown".
+    let .Ok(resps3) = adapt_cancel_external_command(.Failed(.Unspecified), m) else { assert false }
+    assert resps3.len() == 1u64
+    if resps3[0] is .PushWFJob { job } {
+        if job.variant is .ResolveRequestCancelExternalWorkflow(rce3) {
+            if rce3.failure is .Some(f3) {
+                assert f3.message == "Unable to cancel external workflow because unknown"
+                if f3.failure_info is .Some(.ApplicationFailureInfo(fi3)) {
+                    assert fi3.r#type == "Unspecified"
+                } else {
+                    assert false
+                }
+            } else {
+                assert false
+            }
+            assert rce3.cause is .Unspecified
         } else {
             assert false
         }
