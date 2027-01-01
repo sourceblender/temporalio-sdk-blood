@@ -5485,3 +5485,67 @@ Divergences:
 Not this slice: Nexus (`NexusOperationMachine`, still phased). The sprint-5 residual
 `a_cached_run_takes_the_next_task_after_a_legacy_query_fails_to_catch_up` was not re-opened —
 `complete_failed_activation`'s `LegacyQuery` arm is unchanged.
+||||||| parent of 13c720d (docs(ledger-audit): the overstatement sweep + the dated CLONE-MAP corrections)
+
+## Ledger integrity sweep — the overstatement corrections (2027-01-01, branch `feat/ledger-audit`, docs-only)
+
+A verification pass over this map's completion claims — the same class of stale
+overstatement as the Nexus one above, swept systematically. Every claim was checked against
+the tree with `rg` / `git grep` / `blood map --sig`; the full method, the 43 claim sites,
+the verdicts and the reproduction commands live in
+**[docs/LEDGER-AUDIT.md](LEDGER-AUDIT.md)**. The machine inventory that anchors it is
+**[docs/MACHINE-INV.md](MACHINE-INV.md)**.
+
+**This section is append-only.** No prose above was rewritten; each entry below points at
+the line it corrects.
+
+- **2027-01-01 — `docs/CLONE-MAP.md:4973`'s blocker for `continue_as_new_preserves_some_values`
+  is stale: the ContinueAsNew machine IS in `origin/main`.** The row says the machine "is on
+  the Lane 8 branch (`c537734`), **NOT in `origin/main`**", and that "the port's workflow
+  machines still answer 'Workflow command not yet supported by the M5b-2a-2 machines' for
+  `ContinueAsNewWorkflowExecution`". Neither is true today:
+  `git merge-base --is-ancestor c537734 origin/main` succeeds; `c537734` is the commit
+  "M6 Lane 8 stage 3 — the ContinueAsNew machine + its dispatch arms";
+  `packages/core/machines.blood:593` carries `CONTINUE_AS_NEW_TRANSITIONS`; and the
+  `augment_continue_as_new_with_current_values` helper is at
+  `packages/core/workflow_machines.blood:535-560`. **The row's verdict (deferred) still
+  stands** — the upstream leg (`crates/sdk-core/src/core_tests/workflow_tasks.rs:3474`) is
+  not ported and no test of that name exists in our tree — but its *reason* names a
+  blocker that a merge already removed. **What is actually missing** is a test leg only: the
+  memo / search-attributes / retry-policy preservation assertions on the ContinueAsNew
+  command. The seam it needs (`augment_continue_as_new_with_current_values`) is already
+  ported, so this is a `packages/core` test slice with no production change. Owner: the
+  core lane.
+- **2027-01-01 — `docs/CLONE-MAP.md:4146` (the Nexus overstatement) is scoped here.** The
+  PR #80 entry above already corrects it; this entry adds what the correction did not say.
+  The missing machine is **one**, not two, and it is **43 upstream legs**
+  (`crates/sdk-core/src/worker/workflow/machines/nexus_operation_state_machine.rs`, 877 LOC) —
+  a 5-lane / 2,650–4,200 LOC core slice per `docs/NEXUS-SCOPE.md` §4. The inventory of
+  all 17 upstream machines (16 live, `cancel_nexus_op_state_machine.rs` commented out at
+  `machines/mod.rs:7`) and the 14 tables we do have is in `docs/MACHINE-INV.md`; the 14
+  match upstream leg for leg. The prose at `:4146` is still unedited, so the contradiction
+  is still visible to a reader of the table — a **docs** fix, not a code one. Owner: the
+  Nexus core slice (Lane 6).
+- **2027-01-01 — `docs/CLONE-MAP.md:2757`'s heading count is behind.** The heading reads
+  "### Parity — the 55 ported tests" but the table under it has **63** rows (numbered
+  1–59 plus `41a`–`41d`, one upstream test split into four legs), all carrying a verdict
+  (48 matched + 15 different). The heading was accurate at `6d89862` ("55 client-crate
+  unit tests"); later lanes appended rows 56–59 and the `41a`–`41d` split without
+  re-reading it. `docs/COUNTS.md` counts this table as 48 matched + 15 different = 63
+  rows, which **agrees with the table** and disagrees with the heading. The work is real;
+  the number is behind. (The other eight "the N ported" headings — `:2175`, `:2325`,
+  `:2570`, `:2657`, `:2923`, `:3101`, `:3233`, `:3433` — were checked and **match** their
+  tables exactly.)
+- **2027-01-01 — the "168 coverage rows" figure is one too many.** `rg -c 'covered_transition('
+  packages/core/machines.blood` returns **168**, but `rg -c` counts *lines that match*, and
+  `packages/core/machines.blood:551` is the helper **definition**
+  (`pub fn covered_transition(...)`). The true row count is **167**, across **14** tables.
+  All 14 tables match their upstream machine leg for leg; see `docs/MACHINE-INV.md` §2 and
+  §4a for the count that reproduces.
+- **2027-01-01 — the machine inventory itself is now recorded.** Upstream has **17**
+  `*_state_machine.rs` files, **16 live** (214 transitions written, 212 live); we have
+  **14** tables / **167** rows. The two live machines we do not have are
+  `nexus_operation_state_machine.rs` (43 legs, deferred — see the Nexus entries above) and
+  `modify_workflow_properties_state_machine.rs` (2 legs, **in flight** on
+  `feat/modify-workflow-properties`; not counted here because it has not merged).
+

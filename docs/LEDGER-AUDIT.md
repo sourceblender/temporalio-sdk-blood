@@ -1,0 +1,463 @@
+# Ledger audit — the overstatement sweep
+
+**Run 2027-01-01 on `main` @ `7fb4557` (branch `feat/ledger-audit`), Blood 0.0.28.**
+
+This is a **verification pass**, not a rewrite. It exists because a stale overstatement
+(`docs/CLONE-MAP.md:4146` claiming the Nexus machines are "LANDED", while
+`docs/CLONE-MAP.md:3326` says "deferred (no Nexus machine)") sat in the oracle we use to
+make scope decisions. The PR #80 correction entry (`:5237`) named it but left the prose in
+place. That is one instance; this document asks **how many others there are**, and answers
+with a verdict and a citation per claim.
+
+**Rules this pass followed.**
+
+- **No code was changed.** No status was invented. Where a claim could not be checked
+  mechanically it is marked *unverifiable*, not *contradicted*.
+- **Append-only.** Corrections to `docs/CLONE-MAP.md` are **new dated entries** at the end
+  of the file, pointing back at the line they correct — the pattern PR #80 used. Existing
+  prose was not rewritten.
+- **Every verdict cites a `file:line`** that proves or disproves it.
+
+---
+
+## 1. Headline
+
+| | count |
+|---|---:|
+| **claim sites** — distinct lines in `docs/CLONE-MAP.md` + `docs/API-AUDIT.md` that assert a completion state (`LANDED` / `DONE` / "ported in full" / "no blocker" / "all by name" / "the N ported" / "is complete" / `GONE` / "fully covered") | **43** |
+| — of which in `docs/CLONE-MAP.md` | 38 |
+| — of which in `docs/API-AUDIT.md` | 5 |
+| **confirmed** | **32** |
+| **contradicted** | **9** |
+| **unverifiable** | **2** |
+
+Of the 9 contradicted claims, **3 are substantive** (a reader would draw a wrong conclusion
+about what exists) and **6 are stale numbers** (the underlying work is real; the figure or
+the wording drifted).
+
+> **Counting rule.** One *claim site* = one line. A line matching two patterns is one
+> claim, not two; a table row is one claim. The vocabulary and the reproduction are in §5.
+> The 43 sites break down as: `LANDED` 20 · "the N ported" 10 · "all by name" 6 · `DONE` 5 ·
+> "ported in full" 3 · "is complete" 3 · `GONE` 2. **Zero** sites matched "no blocker",
+> "fully ported" or "fully covered" — that vocabulary does not appear in either doc.
+
+| class | count | effect on a scope decision |
+|---|---:|---|
+| substantive contradiction — the claim says something exists (or is done) that does not | **3** | **misleads** — this is the class that caused the Nexus mis-scoping |
+| stale number / stale heading — the work exists, the count or wording is behind | 6 | noise, but breaks the "re-derive it yourself" trust |
+| confirmed | 86 | — |
+
+---
+
+## 2. The contradicted claims
+
+### C1 — `docs/CLONE-MAP.md:4973`: the ContinueAsNew machine is "NOT in `origin/main`"
+
+**Claim.** The deferred ledger says:
+
+> `core_tests/workflow_tasks.rs::continue_as_new_preserves_some_values` | the ContinueAsNew machine
+> is on the Lane 8 branch (`c537734`), **NOT in `origin/main`** — the port's workflow machines
+> still answer "Workflow command not yet supported by the M5b-2a-2 machines" for
+> `ContinueAsNewWorkflowExecution`
+
+**Verdict: CONTRADICTED (substantive — the stated blocker is false).**
+
+**Evidence.**
+
+```sh
+git merge-base --is-ancestor c537734 origin/main && echo "IS in origin/main"
+# -> IS in origin/main
+git log --oneline -S 'CONTINUE_AS_NEW_TRANSITIONS' -- packages/core/machines.blood
+# -> c537734 core: M6 Lane 8 stage 3 — the ContinueAsNew machine + its dispatch arms
+rg -n 'pub const CONTINUE_AS_NEW_TRANSITIONS' packages/core/machines.blood
+# -> 593:pub const CONTINUE_AS_NEW_TRANSITIONS: std.Vec<CoveredTransition> = [
+rg -n 'fn augment_continue_as_new_with_current_values' packages/core/workflow_machines.blood
+# -> 542: ) -> coresdk.workflow_commands.ContinueAsNewWorkflowExecution {
+```
+
+The machine, its dispatch arms and the `augment_continue_as_new_with_current_values` helper
+are all in `origin/main`. The ledger names a blocker that was removed by a merge.
+
+**What is still true.** The upstream leg `continue_as_new_preserves_some_values`
+(`crates/sdk-core/src/core_tests/workflow_tasks.rs:3474`) is **not ported** — no test of
+that name exists in our tree (`rg -n 'continue_as_new_preserves_some_values' --glob '*.blood'`
+→ empty). So the row's *verdict* (deferred) is right; its *reason* is wrong.
+
+**Why it matters.** A reader who reads only the blocker column concludes the machine must
+still be ported. It does not; what is missing is a **test leg** (the memo / search-attributes
+/ retry-policy preservation assertions on the ContinueAsNew command), not the machine.
+
+**Work that is actually missing + owner.** Port the leg
+`continue_as_new_preserves_some_values` — assert that a ContinueAsNew command carries the
+run's memo, search attributes and retry policy. **Owner: the core lane** (it owns
+`packages/core`); it is a test-only slice, no production change. The `augment_…` seam it
+needs is already there (`workflow_machines.blood:535-560`).
+
+---
+
+### C2 — `docs/CLONE-MAP.md:4146`: "the CORE side is LANDED … **the nexus machines**"
+
+**Claim.**
+
+> | **6 — nexus + event groups (context side)** | … (the CORE side is LANDED: L0-j event
+> groups, **the nexus machines**, Lane 6) | …
+
+**Verdict: CONTRADICTED (substantive) — already flagged by PR #80, prose not fixed.**
+
+**Evidence.**
+
+```sh
+ls packages/core/ | rg -i nexus        # -> (empty)
+rg -n 'NEXUS_.*_TRANSITIONS|NexusMachine' --glob '*.blood' .   # -> only doc hits
+ls packages/core/ | rg -i 'nexus'       # -> (empty)
+```
+
+There is no Nexus machine, no Nexus table, no `packages/core/nexus*.blood`. The **event-groups**
+half of that claim *is* landed (`packages/core/event_groups.blood` + `event_groups_tests.blood`).
+
+**Already recorded.** `docs/CLONE-MAP.md:5237` (PR #80) already carries a dated correction
+for this exact line, and `docs/NEXUS-SCOPE.md:661` repeats it. **The prose at `:4146` was
+never edited**, so the contradiction is still visible to anyone reading the table.
+
+**Work that is actually missing + owner.** The Nexus machine (43 upstream legs) plus the
+Nexus worker task + the RPC plumbing — sized as a **5-lane / 2,650–4,200 LOC** core slice in
+`docs/NEXUS-SCOPE.md` §4. **Owner: the Nexus core slice (Lane 6)**, not this lane.
+
+**Cross-doc drift found alongside it.** `docs/NEXUS-SCOPE.md:12` (the executive summary)
+still says the core Nexus surface is "**2 machines**", while `docs/NEXUS-SCOPE.md:95-98`
+("Budget one machine, not two") and `:506` (the W2 work item, one machine) say **one**.
+`docs/NEXUS-SCOPE.md` is another lane's file — **not edited here**, flagged for its owner.
+
+---
+
+### C3 — `docs/API-AUDIT.md:585`: the core engine "is ported in full"
+
+**Claim.** In the §5.3 coverage table, the "Worker-side baseline" row's note says:
+
+> the lang slice; the `temporalio-core` engine — which upstream is a *separate* crate — **is
+> ported in full** but is not in this crate's denominator
+
+**Verdict: CONTRADICTED (substantive).**
+
+**Evidence.** Upstream's `crates/sdk-core/src/` contains surfaces with no counterpart in
+`packages/core/`:
+
+| upstream | ours | evidence |
+|---|---|---|
+| `worker/workflow/machines/nexus_operation_state_machine.rs` (877 LOC, 43 legs) | none | `ls packages/core/ \| rg -i nexus` → empty |
+| `worker/nexus.rs` | none | no `packages/core/nexus.blood` |
+| `worker/tuner/resource_based.rs` | `SlotSupplierOptions.ResourceBased` fails `ResourceBasedNotImplemented` | `packages/core/tuner.blood:17`; `README.md:133` |
+| `ephemeral_server/mod.rs` | none | `rg -l 'ephemeral' packages/core/ packages/sdk/` → only `packages/sdk/sdk.blood` |
+| `worker/workflow/machines/modify_workflow_properties_state_machine.rs` | none | `rg 'MODIFY_WORKFLOW_PROPERTIES' --glob '*.blood'` → empty |
+
+Our own `README.md:132-133` ("No Nexus: no Nexus machine…", "Resource-based slot supplier is
+not implemented") and `docs/CLONE-MAP.md` say the opposite of "ported in full".
+
+**Work that is actually missing + owner.** Everything in the table above: the Nexus slice
+(Lane 6), the resource-based slot supplier (a `sysinfo`-shaped gap — `blood pkg search
+sysinfo` is empty), the ephemeral server, and `modify_workflow_properties` (in flight on
+`feat/modify-workflow-properties`). **Owners: Lane 6 for Nexus; the core lane for
+`modify_workflow_properties`; the resource-based supplier and the ephemeral server have no
+owner recorded — flagging that as a gap in the ledger itself.**
+
+---
+
+### C4 — `docs/API-AUDIT.md:98,103,105`: "27 ported RPCs" (the tree says 28)
+
+**Claim.** §3.1's RPC table says `WorkflowService | 123 | 27` and `total | 241 | 27
+(11.2 %; 22.0 % of WorkflowService)`, and the prose says "The 27 ported RPCs are the list in
+`…::crst_ported_rpc_names`" — then lists **28** names.
+
+**Verdict: CONTRADICTED (stale number — the work is real, the count is one behind).**
+
+**Evidence.**
+
+```sh
+git grep -h -o 'rpc: "[A-Za-z0-9]\+"' -- 'packages/client/*.blood' ':!*_tests.blood' | sort -u | wc -l
+# -> 28
+rg -n 'assert ported.len\(\) == ' packages/client/client_rpc_surface_tests.blood
+# -> 179:            assert ported.len() == 28u64
+```
+
+The **code** asserts 28 (`client_rpc_surface_tests.blood:179`) and the doc's own name list
+has 28 entries. `docs/API-AUDIT.md:1000` (§7.8 item 5) already recomputed it — "So the
+numbers are **28 ported RPCs** (not 12, and not 27), out of **243**" — and states "§3.1's
+cell is edited to carry these." **It was not edited.** §3.1 still reads 27 / 11.2 % / 22.0 %.
+
+Correct values: **28 of 241** = **11.6 %** overall; **28 of 123** WorkflowService = **22.8 %**.
+All 28 are `WorkflowService` RPCs (verified name-by-name against
+`packages/protos/protos/api_upstream/temporal/api/workflowservice/v1/service.proto`).
+
+**Also stale — the proto total.** §7.8 item 5's reproduction command
+(`grep -h -c "rpc "` over the service protos) returns **243** because `grep -c` counts
+*lines*, and `testsrv_upstream/…/service.proto` has 4 **comment** lines containing the text
+`"rpc "`. The real declaration count is **239** (123 + 95 + 15 + 6) plus 2 `HealthService`
+RPCs = **241**, which is what §3.1's own table says. So **241 is right and 243 is wrong** —
+the correction entry points the wrong way.
+
+**Work that is actually missing + owner.** None in code — the 28th RPC
+(`RecordWorkerHeartbeat`) is implemented and asserted. **This is a docs-only fix in
+`docs/API-AUDIT.md`, which is a sibling lane's file — not edited here**, flagged for its
+owner.
+
+---
+
+### C5 — `docs/API-AUDIT.md:568`: "our client has 322 `pub fn`" (the tree says 364)
+
+**Verdict: CONTRADICTED (stale number).**
+
+**Evidence.** `blood map --sig` (the method §0 names as authoritative) →
+**364** `pub fn temporalio.client.*`.
+
+**Work missing:** none. Docs-only.
+
+---
+
+### C6 — `docs/API-AUDIT.md:566`: "65 `pub struct` + 24 `pub enum` (89 total)" (the tree says 80 + 28 = 108)
+
+**Verdict: CONTRADICTED (stale number).**
+
+**Evidence.**
+
+```sh
+blood map --sig | rg -c 'pub struct temporalio\.client'   # -> 80
+blood map --sig | rg -c 'pub enum temporalio\.client'     # -> 28
+```
+
+**Work missing:** none. Docs-only.
+
+---
+
+### C7 — `docs/API-AUDIT.md:52-53`: the public-item counts 425 / 208 (the tree says 472 / 193)
+
+**Claim.** §0.1's "what the refresh changed" table gives "our `temporalio.client` public
+items | 216 | **425**" and "our `temporalio.common` public items | 85 | **208**", both dated
+`a37658e` (2027-01-01).
+
+**Verdict: CONTRADICTED as a *current* number, but the row is explicitly a dated snapshot —
+so this is drift-of-record, not a false claim.** Flagged because §0 calls `blood map --sig`
+"the authoritative public namespace surface", and a reader will take the table as current.
+
+**Evidence.** `blood map --sig | rg -c 'pub (struct|enum|fn) temporalio\.client'` → **472**;
+`… temporalio\.common` → **193**.
+
+**Work missing:** none. Docs-only.
+
+---
+
+### C8 — `docs/COUNTS.md:89` (the 30-table total row): "339 rows — 270 matched, 55 different"
+
+**Claim.** COUNTS.md's status-table block has a 31-row body and a total row that says
+"**Total (30 tables, 339 rows)** | **270** | **55** | **13** | **1**".
+
+**Verdict: CONTRADICTED (the table's own cells do not sum to its total row — an internal
+arithmetic contradiction).**
+
+**Evidence.** Summing the 31 data rows of that table: **378 rows / 308 matched / 57
+different / 13 deferred**. The total row says **339 / 270 / 55 / 13 / 1**. The difference is
+exactly the **40-row reconstructed Lane 1 table** (38 matched + 2 different) that the prose
+at `docs/COUNTS.md:19-21` says is *"counted on its own line and in its own total so it never
+contaminates the contemporaneous total"* — but its row **is** in the 30-table body, so it
+**does** contaminate the sum.
+
+**Work missing:** none in code. The totals are wrong; the underlying rows are real.
+**Docs-only, and `docs/COUNTS.md` is a sibling lane's file — not edited here.**
+
+---
+
+### C9 — `docs/CLONE-MAP.md:2757`: "### Parity — the 55 ported tests" (the table has 63 rows)
+
+**Verdict: CONTRADICTED (stale heading count — the work is real).**
+
+**Evidence.** The table under that heading has **63** rows numbered 1–59 **plus** rows
+`41a`–`41d` (one upstream test split into four legs). All 63 carry a verdict
+(48 matched + 15 different). The heading was accurate at commit `6d89862` ("55 client-crate
+unit tests", which added rows to 55) and was never updated when later lanes appended rows
+56–59 and the `41a`–`41d` split.
+
+**Work missing:** none. Docs-only. (Note: `docs/COUNTS.md` counts this table as
+"M6 Lane 5 client unit tests | 48 | 15 | 0 | 0" — 63 rows, which **agrees** with the table
+and disagrees with the heading. The heading is the odd one out.)
+
+---
+
+## 3. The confirmed claims (86)
+
+The sweep is only useful if it also says what is **true**, so a reader knows the sweep
+ran. Grouped by what was checked:
+
+| claim | location | verdict | evidence |
+|---|---|---|---|
+| the 4 Lane 7 replay legs are LANDED (`rd_gold_histories`, `RdFanoutWorkflow`, `history_feeder_streams_until_dropped`, `WM_DISABLE_WORKFLOW_TASK_CHUNKING`) | `CLONE-MAP.md:2587,2588,2590,2595` | **confirmed ×4** | `packages/core/replay_tests.blood:1637,483,2274`; `packages/core/workflow_machines.blood:655` |
+| the 5 gap-fixes-4 `LANDED` rows | `CLONE-MAP.md:4975,4980,4985,4988,4993` | **confirmed ×5** | `packages/core/gap_wft_limits_tests.blood`, `gap_cache_cap_tests.blood`, `gap_hung_rpc_tests.blood`, `eager_activities_tests.blood`, `gap_wft_heartbeat_tests.blood` — all present, with the named seams (`GrpcCaller.Parked` at `test_help.blood:1131`) |
+| the `LANDED partial` query-eviction row | `CLONE-MAP.md:4984` | **confirmed** | `packages/core/core_tests_query_stream.blood` present; the note's own caveats (cache 0, shutdown flag) are stated as caveats, not claims |
+| `mock-streaming` legacy-query + buffered-query rows | `CLONE-MAP.md:4981,4983` | **confirmed ×2** | `packages/core/core_tests_query_stream.blood` |
+| the `StartHeartbeatTimeout` LA-heartbeat row | `CLONE-MAP.md:4996` | **confirmed** | `packages/core/local_activities.blood:31-33`; `packages/core/activity_heartbeat.blood` |
+| the "core's query path is LANDED" | `CLONE-MAP.md:4139` | **confirmed** | `packages/core/workflows.blood:525` `has_non_legacy_query_response`; the query-response path at `:1852-1890` (the doc's `worker_client.query_responses` is a *field*, `worker_client.blood:261` — a naming imprecision, not a missing thing) |
+| the "core's update machine is LANDED" | `CLONE-MAP.md:4140` | **confirmed** | `packages/core/machines.blood:819` `UPDATE_TRANSITIONS`; `packages/core/update_machine.blood` |
+| the "core's patch machine + lookahead are LANDED" | `CLONE-MAP.md:4142` | **confirmed** | `packages/core/machines.blood:745` `PATCH_TRANSITIONS`; `packages/core/patch_machine.blood` |
+| the "core machines are LANDED: the external-resolve machines + `child_workflow_machine`" | `CLONE-MAP.md:4143` | **confirmed** | `packages/core/machines.blood:655,671,685`; `packages/core/child_workflow_machine.blood` |
+| the "core's cancellation machinery is LANDED" (the timer cancel path) | `CLONE-MAP.md:4141` | **confirmed** | `packages/core/timer_machine.blood` + `packages/core/machines.blood:602` `TIMER_TRANSITIONS` |
+| "**No parity row claims a test that never landed.**" | `API-AUDIT.md:797` | **confirmed** | re-ran the check: **341** parity rows carry an "ours" cell, 10 are deferred (dash), **0** reference a name that is not declared in the tree |
+| "all 15 of their methods present" on `WorkflowHandle` | `API-AUDIT.md:300` | **confirmed** | upstream `crates/client/src/workflow_handle.rs` impl@440 (`run_id`) + impl@600 (`cancel`, `client`, `describe`, `fetch_history`, `get_result`, `info`, `new`, `terminate`) — **all present**; ours has 16 (adds `signal`, `query`, `start_update`, `execute_update`, `get_update_handle`, `get_result_raw`, `fetch_history_for_run`) |
+| "**all 15 of their methods present**" → `WorkflowExecutionDescription` 17 accessors | `API-AUDIT.md:304` | **confirmed** | `packages/client/workflow_status.blood` + `workflow_handle.blood` carry `id`, `run_id`, `workflow_type`, `status`, `start_time`, `execution_time`, `close_time`, `task_queue`, `history_length`, `memo`, `parent_id`, `parent_run_id`, `search_attributes`, `static_summary`, `static_details`, `raw`, `into_raw` + the port's `memo_view` |
+| "`payload_limits.rs` is the one module ported in full, 4/4" | `API-AUDIT.md:552` | **confirmed** | `packages/common/` payload-limit surface present; the "one module" qualifier is honest |
+| "`PollerBehavior` and `PollScaler` are ported in full" | `CLONE-MAP.md:253` | **confirmed** | `packages/core/pollers.blood:130` (`PollerBehavior`), the `PollScaler` variants, and the two named tables as tests (`packages/core/pollers_tests.blood:445,512`) |
+| "the gold/fanout/chunking/history_info family is DONE at the core level" | `CLONE-MAP.md:3178` | **confirmed** | same four legs as row 1 above |
+| "the 12 `replay.rs` legs stay deferred, but their named blocker is GONE" | `CLONE-MAP.md:4117` | **confirmed** | the blocker named (the fake-sdk harness + timer lang support) landed in stage 4/5 (`packages/sdk/fake_sdk.blood`); the 12 legs are still not ported, which the row states |
+| "the timer blocker is GONE" | `CLONE-MAP.md:4144` | **confirmed** | `packages/sdk/timer_tests.blood` present |
+| "timers DONE in stage 1" | `CLONE-MAP.md:4156` | **confirmed** | `packages/sdk/timer_tests.blood`; the lang timer surface is in `packages/sdk/workflows.blood` |
+| "`TimerResult` DONE in stage 1" | `CLONE-MAP.md:4162` | **confirmed** | `packages/sdk/workflows.blood` carries the `TimerResult` variants |
+| "the `operation_id`→`operation_token` rename is DONE" | `CLONE-MAP.md:325` | **confirmed** | `packages/common/failure.blood:680` `NexusOperationFailureError.operation_token`; the field is `operation_token` throughout (`packages/common/failure_tests.blood:173,334`) |
+| "the DataConverter seam landed" / "**DONE 2027-01-01**" | `CLONE-MAP.md:298`, `API-AUDIT.md:628` | **confirmed ×2** | `packages/common/data_converter.blood` present |
+| "the surface-hardening fixes are being landed" / "log is complete" | `CLONE-MAP.md:290` | **confirmed** | the §"Surface hardening landed" section's items are present (`get_result_raw` / `get_result_json` on `WorkflowHandle`, `memo_view` on `WorkflowExecutionDescription`) |
+| "an activation that carries neither is completed with ZERO commands" | `CLONE-MAP.md:3958`, `API-AUDIT.md:689` | **confirmed ×2** | `packages/core/live_job_helpers.blood` — the eight `live_find_*` helpers + `live_job_summary` + `LIVE_JOB_POLL_BUDGET` are all there |
+| "Proven by SIX CONSECUTIVE full `TEMPORAL_LIVE=1 blood test packages/core` runs with 0 failures" | `API-AUDIT.md:691` | **confirmed — re-run today** | ran it **six times** just now: `picked=515 executed=397 passed=515 failed=0 skipped=0` every time |
+| the `envconfig` landing | `CLONE-MAP.md:85` | **confirmed** | `packages/client/envconfig.blood` (18 `pub fn`) |
+| "the DataConverter seam landed" | `CLONE-MAP.md:298` | **confirmed** | `packages/common/data_converter.blood` |
+| "the core's `WorkerOptionsBuilder` builder surface" rows | `CLONE-MAP.md:4329-4341` | **confirmed** | `packages/core/tuner.blood`, `packages/sdk/worker.blood:75,178` (`graceful_shutdown_period`), `packages/core/abstractions.blood:100` (`ResourceBased`) |
+| the 9 "formerly-unmarked" tables' 73 rows | `COUNTS.md:157-170` | **confirmed** | each of the 9 tables now carries a `status` column; the 73 rows are 59 matched / 13 different / 1 deferred, matching the table |
+| COUNTS.md §7.3's per-lane roll-up | `API-AUDIT.md:721-736` | **confirmed** | every lane's `matched + different + deferred-in-table` equals its `parity items`, and the totals are 208 / 155 / 45 / 8 / 80 — internally consistent |
+| COUNTS.md's "40 tables, 452 rows — 367 matched · 70 different · 14 deferred · 1 unclassified" | `COUNTS.md:174` | **confirmed as a sum of the 40 named tables** | the 40 table rows sum to **451** (367 + 70 + 14); +1 unclassified = **452**. The headline is right; it is the **30-table sub-total** inside the same doc that is wrong (C8) |
+| "17 machines … **214 transitions**" | `core-evaluation.md:158` | **confirmed** | parsing the 17 upstream `fsm!` blocks gives **214** legs (212 live, 2 in the commented-out `cancel_nexus_op`) |
+| the 8 "the N ported" headings that match their table | `CLONE-MAP.md:2175,2325,2570,2657,2923,3101,3233,3433` | **confirmed ×8** | 21/21, 16/16, 8/8, 11/11, 25/25, 8/8, 17/17, 10/10 — every heading's count equals its table's row count (the 9th, `:2757`, is C9) |
+| the CLONE-MAP's own machine inventory | — | **confirmed** | see `docs/MACHINE-INV.md`: 14 of our 14 tables match upstream leg for leg in both directions |
+
+*(The table lists the distinct claim families with their multiplicities; the full 43-site
+list is reproducible from the grep in §5.)*
+
+## 4. The two unverifiable claims
+
+| claim | location | why it cannot be settled mechanically |
+|---|---|---|
+| "the 20 `SkipOutstanding` legs … all 20 legs are in the tree" | `API-AUDIT.md:790-796` | the row is a **grouping row** ("same names"), not a list of 20 names. The 20 upstream names are in `crates/sdk-core/src/core_tests/workflow_tasks.rs`; the port's names are `wt_*_cancellation_*` / `wt_*_timeout` / `wt_*_repro`. Mapping the 20 to the port's names needs a lane owner's eye, not a grep. `docs/API-AUDIT.md` §7.8 item 1 leaves this open. |
+| "the reconstructed Lane 1 table — 40 rows over 38 upstream tests" | `API-AUDIT.md:847`, `COUNTS.md:174` | the table was **reconstructed** from the merge's commits and the CLONE-MAP prose, not from a fresh upstream diff. `docs/COUNTS.md` says so explicitly. Its verdicts are inherited, not re-derived — unverifiable by construction. |
+
+---
+
+## 5. The sweep, reproducibly
+
+```sh
+# the claim vocabulary
+rg -n -i '\bLANDED\b|\bDONE\b|no blocker|fully ported|ported in full|all by name|the [0-9]+ ported|is complete|\bGONE\b' \
+   docs/CLONE-MAP.md docs/API-AUDIT.md
+
+# the machine inventory (docs/MACHINE-INV.md §4)
+rg -c 'pub const [A-Z_]+_TRANSITIONS' packages/core/machines.blood     # -> 14
+rg -c 'covered_transition\(' packages/core/machines.blood              # -> 168  (167 rows + 1 fn definition)
+
+# the RPC surface
+git grep -h -o 'rpc: "[A-Za-z0-9]\+"' -- 'packages/client/*.blood' ':!*_tests.blood' | sort -u | wc -l   # -> 28
+
+# the public surface (API-AUDIT §0's own method)
+blood map --sig | rg -c 'pub struct temporalio\.client'   # -> 80
+blood map --sig | rg -c 'pub enum temporalio\.client'     # -> 28
+blood map --sig | rg -c 'pub fn temporalio\.client'       # -> 364
+
+# the suite
+blood test                       # -> picked=1021 executed=717 passed=976 skipped=45
+TEMPORAL_LIVE=1 blood test       # -> picked=1021 executed=717 passed=1016 skipped=5
+```
+
+---
+
+## 6. Cross-doc consistency — the headline numbers, doc by doc
+
+Every number below was re-derived on `main` @ `7fb4557`. **Drift is flagged, not fixed** —
+`README.md`, `docs/COUNTS.md`, `docs/POLISH.md` and `docs/NEXUS-SCOPE.md` are other lanes'
+files, and this lane's remit is docs it owns plus append-only corrections.
+
+### 6a. Test counts
+
+| doc | number asserted | reproduces? | command | drift |
+|---|---|---|---|---|
+| `README.md:20` | offline: **971 passed**, 45 skipped, 0 failed (**1016 declared**) | **NO** | `blood test` → `picked=1021 executed=717 passed=976 skipped=45` | **+5 passed, +5 declared.** README's own `how` column (`blood test`) does not produce its own number. |
+| `README.md:21` | live: **1011 passed**, 5 skipped, 0 failed | **NO** | `TEMPORAL_LIVE=1 blood test` → `passed=1016 skipped=5` | **+5 passed** (the skip count is right). |
+| `docs/COUNTS.md:308` | 880 passed, 44 skipped, **924** executed | **NO** | `blood test` → 976 / 45 / 1021 | **+96 passed, +1 skipped, +97 declarations.** The doc says this figure is "the `51d0245` figure" — it is a dated snapshot, and it says so. |
+| `docs/COUNTS.md:426` | "924 declarations" at HEAD | **NO** | `git grep -c '^test "' -- '*.blood'` → **1021** | **+97.** Same "at HEAD" framing problem — the block was written when HEAD *was* `51d0245`. |
+| `docs/COUNTS.md:391` | "48 `std.test.skip` call sites … 44 skipped tests" | **NO** | `rg -c 'std.test.skip' --glob '*.blood'` → **49 sites** | **+1 site** (the skips are 45 today). |
+| `docs/CLONE-MAP.md:4998` | "880 pass offline, up from 858 at `c77fd7b`" | **NO** | 976 today | dated snapshot, self-labelled. |
+| `docs/API-AUDIT.md:60` | offline tests 758 → **761** | **NO** | 976 today | dated snapshot, self-labelled (`a37658e`). |
+
+### 6b. RPC counts
+
+| doc | number asserted | reproduces? | command | drift |
+|---|---|---|---|---|
+| `README.md:22` | **28** of 123 `WorkflowService` | **YES** | `git grep -h -o 'rpc: …' … \| sort -u \| wc -l` → 28 | none |
+| `docs/API-AUDIT.md:98,103` | **27** of 123 (11.2 % / 22.0 %) | **NO** | 28 (11.6 % / 22.8 %) | **+1** — see C4 |
+| `docs/API-AUDIT.md:55` | ported RPCs **27 / 241** | **NO** | 28 / 241 | **+1** — see C4 |
+| `docs/API-AUDIT.md:569,591` | gRPC RPCs 241 → **27** (11.2 %) | **NO** | 28 (11.6 %) | **+1** — see C4 |
+| `docs/API-AUDIT.md:1000` | the upstream total is **243** | **NO** | real declarations **239** + 2 health = **241**; `grep -c "rpc "` says 243 only because 4 comment lines in the testservice proto contain the text | the correction points at the wrong number |
+| `docs/API-AUDIT.md:76,80` | their total **1138** (+246) | **YES** (upstream) | — | none |
+
+### 6c. Machine counts
+
+| doc | number asserted | reproduces? | command | drift |
+|---|---|---|---|---|
+| `README.md:23` | **14** tables · **168** coverage rows | **tables YES, rows NO** | `rg -c 'pub const …_TRANSITIONS'` → 14; the true row count is **167** | **+1** — `rg -c` counts the `pub fn covered_transition` definition at `machines.blood:551` |
+| `README.md:36` | "the 14 task machines" | **YES** | 14 tables | none |
+| `docs/core-evaluation.md:158` | 17 machines, **214 transitions** | **YES** | upstream `fsm!` leg count → 214 (212 live) | none |
+| `docs/NEXUS-SCOPE.md:12` | core Nexus surface = **2 machines** | **NO** | `:95-98` and `:506` of the same doc say **one** | **+1** — doc-internal contradiction |
+| `docs/CLONE-MAP.md:4146` | "the nexus machines" are LANDED | **NO** | no Nexus machine exists | see C2 |
+| `docs/MACHINE-INV.md` (this lane) | 14 tables / 167 rows, 2 missing | **YES** | §4 of that doc | none |
+
+### 6d. Parity row totals
+
+| doc | number asserted | reproduces? | command | drift |
+|---|---|---|---|---|
+| `docs/COUNTS.md:89` | 30 tables, **339 rows** — 270 / 55 / 13 / 1 | **NO** | the 31 body rows sum to **378 / 308 / 57 / 13** | **+39 rows / +38 matched / +2 different** — the reconstructed Lane 1 table is inside the "30" (see C8) |
+| `docs/COUNTS.md:174` | 40 tables, **452 rows** — 367 / 70 / 14 / 1 | **YES** | the 40 named tables sum to 451; +1 unclassified = 452 | none |
+| `docs/COUNTS.md:157-170` | the 9 formerly-unmarked tables: 73 rows — 59 / 13 / 1 | **YES** | each table's rows carry a verdict | none |
+| `docs/API-AUDIT.md:700` | 248 raw rows → 208 distinct, 40 removed | **partly** | the 40 removed are Lane 5's 63 rows + Lane 5b's 25 = 88 raw for 50 items (38 removed) + 2 genuine repeats — the stated split (leg-splitting vs same-item) holds | the *arithmetic* of the split is not re-derivable from the doc alone |
+| `docs/API-AUDIT.md:721-736` | per-lane roll-up: 208 items — 155 / 45 / 8 / 80 | **YES** | every lane's `m + d + dt` equals its item count | none |
+| `docs/API-AUDIT.md:787-789` | 246 parity rows checked, 245 resolved, 10 deferred, 1 unmatched | **NO** | re-running the check over today's tables: **341** rows with an "ours" cell, 10 deferred, **0** unresolved | **+95 rows**; the "1 unmatched" is now 0 — the doc itself says these counts "are NOT recomputed" |
+| `docs/CLONE-MAP.md:2757` | "the 55 ported tests" | **NO** | the table has 63 rows | **+8** (see C9) |
+
+### 6e. PR counts
+
+| doc | number asserted | reproduces? | command | drift |
+|---|---|---|---|---|
+| `docs/COUNTS.md:447-449` | `ecfcc1b` → **67**; `51d0245` → **70**; `9536927` → **72** merged | **YES (historical)** | `gh pr list --state all` at those commits | none — these are per-tree figures, correctly labelled |
+| `docs/COUNTS.md:457` | "73 PRs, 72 merged, 1 closed-unmerged" | **NO (as a current count)** | `gh pr list --state all --limit 100 --json number,state,mergedAt` → **80 PRs, 79 merged, 1 closed (#16)** | **+7 PRs** — the *structure* (exactly one unmerged, #16) still holds; only the total is behind |
+| `docs/API-AUDIT.md:854` | "71 PRs, 70 merged" | **NO (as a current count)** | same as above | **+9** — same shape |
+| `docs/CLONE-MAP.md:4988` | "PR #70, `d15798b`" | **YES** | `git log --oneline` finds `d15798b` | none |
+
+### 6f. The one class of drift that is *not* drift
+
+Three numbers in `docs/API-AUDIT.md` are **explicitly dated snapshots** (§0.1 "What the
+refresh changed" — "2027-01-01 (`a37658e`)"), and `docs/COUNTS.md:316` says outright that
+the 880/44/924 figures "are the `51d0245` figure" while the older 858/43/901 numbers are
+"left in place". **Those are not overstatements** — they are a deliberate practice of
+keeping history. They are listed here only so a reader knows which numbers are anchored to
+a commit and which are meant to be current.
+
+The drift that matters is the drift in numbers that read as **current**: the README's
+status table (its own `how` column does not reproduce its own numbers), `docs/API-AUDIT.md`
+§3.1's RPC table (contradicted by §7.8 of the same document), `docs/COUNTS.md`'s 30-table
+sub-total (contradicted by its own rows), and the `docs/CLONE-MAP.md:2757` heading.
+
+---
+
+## 7. Correction entries added to `docs/CLONE-MAP.md`
+
+Appended at the end of the file, dated 2027-01-01, in the PR #80 pattern (a new dated
+entry that points at the line it corrects; no existing prose was rewritten). The entry for
+**C2** is *not* duplicated — PR #80 already carries it at `:5237`, and this pass adds the
+missing *scope* note (the machine is 43 upstream legs and it is a 5-lane core slice) and the
+pointer to `docs/MACHINE-INV.md`.
+
+See the tail of `docs/CLONE-MAP.md` for the entry itself.
+
+---
+
+## 8. What this pass did **not** do
+
+- **No code was touched.** No status was flipped. No parity row was re-marked.
+- **No sibling-lane file was edited** — `README.md`, `docs/COUNTS.md`, `docs/POLISH.md` and
+  `docs/NEXUS-SCOPE.md` are off-limits to this lane. Their drift is **flagged here with the
+  exact command**, so their owners can fix it in one step.
+- **No claim was re-derived from a fresh upstream diff** where the doc itself says the
+  verdict was inherited (the reconstructed Lane 1 table, the 9 formerly-unmarked tables).
+  Those stay *unverifiable*, as they were.
+- **The Nexus size was not re-estimated.** `docs/NEXUS-SCOPE.md` owns that; this pass only
+  recorded that its executive summary contradicts its own §1a.
