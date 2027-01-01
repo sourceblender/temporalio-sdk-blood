@@ -1684,7 +1684,9 @@ Divergences:
   divergence in SETUP, assertions unchanged. GAP-9.
 - 2027-01-01 — **Fixture bug found while porting: `add_by_type(.TimerStarted)` drops the timer
   id**, which breaks `TimerFired` matching — lane used a local helper with the id; L0-k should
-  fix `history_builder.blood` proper.
+  fix `history_builder.blood` proper. **Fixed in L0-k** (section below): `add_timer_fired` /
+  `add_timer_canceled` stamp the id back onto that started event, and the canned histories that
+  know the id call `add_timer_started`.
 - 2027-01-01 — Deferred-by-gap ledger (exact): CancelWorkflow machine (GAP-1, landed in the following section), eviction job (GAP-2/6, L0-b), `get_next_activation` lookahead (GAP-3),
   `preprocess_command_sequence` old-behavior branch + `try_use_flag` (GAP-4), `saw_final`
   (GAP-5), `fanout_tasks`/interminable stream (GAP-7, `lots_of_workflows`), NDE→fail shortcut
@@ -1753,3 +1755,91 @@ Divergences:
 - 2027-01-01 — **The machine's value types are `@derive(Copy)`** (lint's `unmarked_copy` advice).
   `Created` carries no payload, so the state, the event, and the machine are all Copy — a
   Blood-only difference, no behavioral one.
+
+## M6 L0-k — history fixture substrate (2027-01-01, `packages/core`)
+
+Shipped: the history-builder gaps Lane 1 had copied locally, plus the `TimerStarted` id stamp.
+`blood check` clean, `blood lint` 130 (baseline, 0 new), **425 workspace tests pass** (424 + the
+regression), 22 gated skips. Offline. Branch: `feat/l0k-fixtures`.
+
+| file | their source |
+|---|---|
+| `history_builder.blood` | `replay/history_builder.rs` (`add_*` gaps) + the Lane 1 subset of `replay/canned_histories.rs` |
+| `history_builder_tests.blood` | the `TimerStarted` id regression (`add_by_type` + `add_timer_fired("7")` → FireTimer seq 7) |
+| `core_tests_workflow_tasks.blood` / `core_tests_workflow_cancels.blood` | call sites only — local `wt_canned_*` copies deleted |
+
+`add_*` gap (the nine names from M6-PLAN):
+
+| name | status |
+|---|---|
+| `add_activity_task_cancel_requested` | ported (sets `workflow_task_completed_event_id`, their method) |
+| `add_cancelled` | ported |
+| `add_continued_as_new` | ported |
+| `add_local_activity_cancel_marker` | ported |
+| `add_local_activity_fail_marker` | ported |
+| `add_local_activity_marker` | ported — the result-marker body was already the success case; it now calls this |
+| `add_local_activity_result_marker_with_time` | ported |
+| `add_wfe_started_with_wft_timeout` | already-had |
+| `add_workflow_execution_timed_out` | ported |
+
+Two extra helpers the canned histories inline in Rust (not `history_builder.rs` methods):
+`add_activity_task_canceled`, `add_activity_task_timed_out`.
+
+Fixture count for the M6-PLAN refresh: **27/42** of their `pub fn` canned histories (was 8/42
+on this base, counting only names that exist in `canned_histories.rs`). Ours also has
+`canned_three_wfts_then_heartbeats` (their `history_update` test helper, not a canned history),
+so the file has 28 `canned_*` functions. Not ported (ride with their lanes): `single_timer_wf_completes`,
+`workflow_fails_with_failure_two_different_points`, `single_local_activity`, `lots_of_big_signals`,
+`timer_then_continue_as_new`, `activity_double_resolve_repro`, the six `single_child_workflow*`,
+`cancel_child_workflow_before_started_event`, `two_local_activities_one_wft`, `write_hist_to_binfile`.
+
+Moved (Lane 1 local name → canonical):
+
+| local | canonical |
+|---|---|
+| `wt_add_cancelled` | `add_cancelled` |
+| `wt_add_activity_task_cancel_requested` | `add_activity_task_cancel_requested` |
+| `wt_add_activity_task_canceled` | `add_activity_task_canceled` |
+| `wt_add_activity_task_timed_out` | `add_activity_task_timed_out` |
+| `wt_canned_two_signals` | `canned_two_signals` |
+| `wt_canned_workflow_fails_with_failure_after_timer` | `canned_workflow_fails_with_failure_after_timer` |
+| `wt_canned_timer_cancel_req_base` | `canned_timer_cancel_req_base` (priv; their `timer_cancel_req_then`) |
+| `wt_canned_timer_wf_cancel_req_cancelled` | `canned_timer_wf_cancel_req_cancelled` |
+| `wt_canned_timer_wf_cancel_req_completed` | `canned_timer_wf_cancel_req_completed` |
+| `wt_canned_timer_wf_cancel_req_failed` | `canned_timer_wf_cancel_req_failed` |
+| `wt_canned_timer_wf_cancel_req_do_another_timer_then_cancelled` | `canned_timer_wf_cancel_req_do_another_timer_then_cancelled` |
+| `wt_canned_immediate_wf_cancel` | `canned_immediate_wf_cancel` |
+| `wt_canned_cancel_scheduled_activity` | `canned_cancel_scheduled_activity` |
+| `wt_canned_scheduled_activity_timeout` | `canned_scheduled_activity_timeout` |
+| `wt_canned_started_activity_timeout` | `canned_started_activity_timeout` |
+| `wt_canned_scheduled_cancelled_activity_timeout` | `canned_scheduled_cancelled_activity_timeout` |
+| `wt_canned_cancel_scheduled_activity_abandon` | `canned_cancel_scheduled_activity_abandon` |
+| `wt_canned_cancel_started_activity_abandon` | `canned_cancel_started_activity_abandon` |
+| `wt_canned_cancel_scheduled_activity_with_activity_task_cancel` | `canned_cancel_scheduled_activity_with_activity_task_cancel` |
+| `wt_canned_cancel_started_activity_with_activity_task_cancel` | `canned_cancel_started_activity_with_activity_task_cancel` |
+| `wt_canned_cancel_scheduled_activity_with_signal_and_activity_task_cancel` | `canned_cancel_scheduled_activity_with_signal_and_activity_task_cancel` |
+| `wt_canned_cancel_started_activity_with_signal_and_activity_task_cancel` | `canned_cancel_started_activity_with_signal_and_activity_task_cancel` |
+| `wt_canned_cancel_not_sent_when_also_complete_repro` | `canned_cancel_not_sent_when_also_complete_repro` |
+| `wt_canned_unsent_at_cancel_repro` | `canned_unsent_at_cancel_repro` |
+
+Left in the lane file: `wt_canned_timer_then_wf_completed` (not a `canned_histories` function —
+the inline history of `cancel_timer_before_sent_wf_bridge`), plus `wt_add_activity_task_failed_with`
+/ `wt_add_activity_task_timed_out_with` / `wt_modify_event` (test-body mutators, not fixtures).
+
+Divergences:
+
+- 2027-01-01 — **`add_by_type(.TimerStarted)` still builds an empty `timer_id`** (their
+  `default_attribs` does too). Our timer machine matches `TimerFired.timer_id` to the command
+  seq; a server copies that id onto `TimerStarted` as well. `add_timer_fired` and
+  `add_timer_canceled` stamp the id onto the started event when it is empty, so a history built
+  the reference's way (`add_by_type` then `add_timer_fired(id, id)`) carries the id on both
+  events. Callers that already know the id use `add_timer_started`. Proof:
+  `add_by_type_timer_started_keeps_id_for_fired_matching` — bare `add_by_type` stays `""`, after
+  `add_timer_fired(..., "7")` the started event is `"7"`, and the machines emit `FireTimer` seq 7.
+- 2027-01-01 — **`add_local_activity_marker` takes `complete_time` instead of a `FnOnce` mutator.**
+  Blood cannot store a capturing closure. The only named caller that mutates sets `complete_time`;
+  the other fields stay at the same defaults their closure starts from.
+- 2027-01-01 — **Canned timer histories call `add_timer_started` rather than `add_by_type`.**
+  Their `canned_histories` use `add_by_type(TimerStarted)` and rely on an empty id. Ours record
+  the id the fired/canceled event will carry, which is what the stamp also repairs for the
+  remaining `add_by_type` call sites.
