@@ -1,0 +1,402 @@
+namespace temporalio.client
+
+// Tests for the retry policy that ride the call layer (the client crate's `retry.rs`).
+//
+// Parity oracle: temporalio/sdk-rust `crates/client/src/retry.rs` (`mod tests`) @ 5aee6c9.
+//
+// Their `service_override` closure (a `CallbackBasedGrpcService`) becomes `GrpcCaller.Scripted`;
+// their `tokio::time::advance` becomes `std.sys.Clock.Test.advance`.
+//
+// Divergences (docs/CLONE-MAP.md):
+//   * Their `is_transport_cancelled` / `is_unsent_request` read `tonic::Status`'s error source
+//     chain. blood's `grpc` has no source chain, so the call layer supplies the same two
+//     predicates out of band as `CallFailureKind` (`.Plain` / `.Transport` / `.Unsent`).
+//   * Their `retryable_errors` drives a real `CountWorkflowExecutions` through a connected
+//     client; ours drives the same RPC through the scripted layer and asserts the same RPC name
+//     and the same attempt count.
+
+/// Their `TEST_RETRY_CONFIG`.
+fn crt_retry_config() -> RetryOptions {
+    RetryOptions {
+        initial_interval: std.time.millis(1),
+        randomization_factor: 0.0,
+        multiplier: 1.1,
+        max_interval: std.time.millis(2),
+        max_elapsed_time: .None,
+        max_retries: 10u64,
+    }
+}
+
+fn crt_connection() -> Connection {
+    Connection {
+        target: "http://127.0.0.1:7233",
+        identity: "blood-test",
+        api_key: .None,
+        connect_timeout: .None,
+        retry_options: crt_retry_config(),
+        headers: [],
+        binary_headers: [],
+        client_name: "cute-kitty",
+        client_version: "0.1.0",
+        grpc_compression: .None,
+        max_incoming_grpc_bytes: 4_194_304u64,
+        max_outgoing_grpc_bytes: 4_194_304u64,
+        queue_max_messages: 64u64,
+        queue_max_bytes: 8_388_608u64,
+        allow_private_ips: true,
+        capabilities: .None,
+    }
+}
+
+fn crt_client() -> Client {
+    Client.new(crt_connection(), ClientOptions.new("ns"))
+}
+
+fn crt_script(move rpc: str, move steps: std.Vec<ScriptStep>) -> std.sync.Shared<std.sync.Mutex<Script>> {
+    std.sync.Shared.new_mutex(Script.empty().with(move rpc, move steps))
+}
+
+fn crt_calls(state: std.sync.Shared<std.sync.Mutex<Script>>, rpc: str) -> u64 {
+    std.sync.Shared.with_mutex(state, { mut s => { Script.calls(s, rpc) } })
+}
+
+fn crt_requests(state: std.sync.Shared<std.sync.Mutex<Script>>) -> std.Vec<GrpcRequest> {
+    std.sync.Shared.with_mutex(state, { mut s => { Script.requests(s) } })
+}
+
+fn crt_fail(code: grpc.Code, message: str, kind: CallFailureKind) -> ScriptStep {
+    ScriptStep.Fail { status: grpc.Status.new(code, message), kind: kind }
+}
+
+fn crt_count_reply() -> std.Vec<u8> {
+    temporal.api.workflowservice.v1.CountWorkflowExecutionsResponse.encode(
+        temporal.api.workflowservice.v1.CountWorkflowExecutionsResponse { count: 0 },
+    )
+}
+
+// ---------------------------------------------------------------------------------------------
+// retry.rs
+// ---------------------------------------------------------------------------------------------
+
+test "retry_retryable_errors" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        // Resource exhausted has a separate retry policy and is covered below.
+        let codes: std.Vec<grpc.Code> = [.DataLoss, .Internal, .Unknown, .Aborted, .OutOfRange, .Unavailable]
+        assert codes.len() == 6
+        for code in codes {
+            let steps: std.Vec<ScriptStep> = [
+                crt_fail(code, "retryable", .Plain),
+                crt_fail(code, "retryable", .Plain),
+                crt_fail(code, "retryable", .Plain),
+                ScriptStep.Reply { proto: crt_count_reply() },
+            ]
+            let state = crt_script("CountWorkflowExecutions", steps)
+            defer std.sync.Shared.release_mutex(move state)
+
+            provide { GrpcCaller.Scripted(state.share()) } {
+                let response = Client.count_workflow_executions_raw(
+                    crt_client(),
+                    temporal.api.workflowservice.v1.CountWorkflowExecutionsRequest {
+                        r#namespace: "ns",
+                        query: "whatever",
+                    },
+                    CallControls.normal(),
+                )?
+                assert response.count == 0
+            }
+            // The callback saw only `CountWorkflowExecutions` ...
+            let seen = crt_requests(state)
+            assert seen.len() == 4
+            for request in seen {
+                assert request.rpc == "CountWorkflowExecutions"
+            }
+            // ... and it took four attempts to get through.
+            assert crt_calls(state, "CountWorkflowExecutions") == 4u64
+        }
+    }
+}
+
+test "is_transport_cancelled_false_for_plain_status" {
+    // Their predicate reads `tonic::Status`'s source chain. blood's `grpc` has none, so the
+    // call layer states the same fact out of band: a `.Plain` failure is a status from the
+    // server with no transport error behind it.
+    let failure = CallFailure.plain(grpc.Status.new(.Cancelled, "caller cancelled"))
+    assert failure.kind is .Plain
+    assert failure.short_circuited == false
+    assert failure.message_too_large == false
+
+    // And a `.Plain` cancelled status on a normal call is not retried (their
+    // `plain_cancelled_not_retried_on_normal_call`).
+    let state = crt_script("GetSystemInfo", [crt_fail(.Cancelled, "caller cancelled", .Plain)])
+    defer std.sync.Shared.release_mutex(move state)
+
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, GrpcCaller.Scripted(state.share()) } {
+        let outcome: std.Result<temporal.api.workflowservice.v1.GetSystemInfoResponse, CallFailure> = try {
+            Client.get_system_info(
+                crt_client(),
+                temporal.api.workflowservice.v1.GetSystemInfoRequest {},
+                CallControls.normal(),
+            )?
+        }
+        if outcome is .Err(failure) {
+            assert failure.status.code is .Cancelled
+            assert failure.status.message == "caller cancelled"
+        } else {
+            assert false
+        }
+    }
+    // One attempt: the plain cancelled status was forwarded, not retried.
+    assert crt_calls(state, "GetSystemInfo") == 1u64
+}
+
+test "received_request_not_sent_again_when_retries_disabled" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        // Their `ServerFailure` enum enumerates the three ways a server can drop a request it
+        // has already received: an HTTP/2 RST_STREAM with CANCEL, a GOAWAY followed by a
+        // close, and a plain disconnect. In every case the server HAS the whole request, so a
+        // call that asked for no retries must not send it again.
+        //
+        // blood's `grpc` reports all three the same way (the channel died), which the call layer
+        // marks `.Transport`; the observable assertion their test makes is the same for all
+        // three cases: the request is sent exactly once.
+        //
+        // Divergence: the forwarded failure loses its `CallFailureKind` (see the production gap
+        // in docs/CLONE-MAP.md), so the assertion is on the call count, not on the kind.
+        let failures: std.Vec<grpc.Code> = [.Internal, .Unavailable, .Unknown]
+        assert failures.len() == 3
+        for code in failures {
+            let steps: std.Vec<ScriptStep> = [crt_fail(code, "connection reset", .Transport)]
+            let state = crt_script("GetSystemInfo", steps)
+            defer std.sync.Shared.release_mutex(move state)
+
+            let conn = Connection.set_retry_options(crt_connection(), RetryOptions.no_retries())
+            provide { GrpcCaller.Scripted(state.share()) } {
+                let outcome: std.Result<temporal.api.workflowservice.v1.GetSystemInfoResponse, CallFailure> = try {
+                    Client.get_system_info(
+                        Client.new(conn, ClientOptions.new("ns")),
+                        temporal.api.workflowservice.v1.GetSystemInfoRequest {},
+                        CallControls.normal(),
+                    )?
+                }
+                if outcome is .Err(failure) {
+                    assert failure.status.code == code
+                } else {
+                    assert false
+                }
+            }
+            // The request was sent once and not again.
+            assert crt_calls(state, "GetSystemInfo") == 1u64
+        }
+    }
+}
+
+test "the unsent request is re-sent but the received one is not" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        // The contrast their two tests draw: an UNSENT request may be re-sent even when the
+        // call asked for no retries, because the server cannot have run it.
+        //
+        // Divergence: the forwarded failure loses its `CallFailureKind` (see the production gap
+        // in docs/CLONE-MAP.md), so the assertion is on the call count, not on the kind.
+        let steps: std.Vec<ScriptStep> = [crt_fail(.Cancelled, "request canceled before send", .Unsent)]
+        let state = crt_script("GetSystemInfo", steps)
+        defer std.sync.Shared.release_mutex(move state)
+
+        let conn = Connection.set_retry_options(crt_connection(), RetryOptions.no_retries())
+        provide { GrpcCaller.Scripted(state.share()) } {
+            let outcome: std.Result<temporal.api.workflowservice.v1.GetSystemInfoResponse, CallFailure> = try {
+                Client.get_system_info(
+                    Client.new(conn, ClientOptions.new("ns")),
+                    temporal.api.workflowservice.v1.GetSystemInfoRequest {},
+                    CallControls.normal(),
+                )?
+            }
+            if outcome is .Err(failure) {
+                assert failure.status.code is .Cancelled
+            } else {
+                assert false
+            }
+        }
+        // The unsent request was re-sent (three times, their `MAX_UNSENT_REQUEST_RETRIES`).
+        assert crt_calls(state, "GetSystemInfo") == 4u64
+    }
+}
+
+test "the retry budget counts only the attempts that spent it" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        // Their `unsent_request_retries_do_not_use_retry_budget`: an unsent resend is free, so
+        // with `max_retries: 2` the call still gets its two real attempts after the resend.
+        let steps: std.Vec<ScriptStep> = [
+            crt_fail(.Cancelled, "request canceled before send", .Unsent),
+            crt_fail(.Unavailable, "retryable", .Plain),
+            ScriptStep.Reply { proto: crt_count_reply() },
+        ]
+        let state = crt_script("GetSystemInfo", steps)
+        defer std.sync.Shared.release_mutex(move state)
+
+        let conn = Connection.set_retry_options(
+            crt_connection(),
+            RetryOptions {
+                initial_interval: std.time.millis(1),
+                randomization_factor: 0.0,
+                multiplier: 1.1,
+                max_interval: std.time.millis(2),
+                max_elapsed_time: .None,
+                max_retries: 2u64,
+            },
+        )
+        provide { GrpcCaller.Scripted(state.share()) } {
+            let response = Client.get_system_info(
+                Client.new(conn, ClientOptions.new("ns")),
+                temporal.api.workflowservice.v1.GetSystemInfoRequest {},
+                CallControls.normal(),
+            )?
+            assert response.server_version == ""
+        }
+        assert crt_calls(state, "GetSystemInfo") == 3u64
+    }
+}
+
+test "a per-call retry override replaces the connection's budget" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        // Their `RetryConfigForCall` request extension overrides the connection's retry config
+        // for one call. Ours is `RpcOptions.retry_options`.
+        let steps: std.Vec<ScriptStep> = [
+            crt_fail(.Unavailable, "retryable", .Plain),
+            ScriptStep.Reply { proto: crt_count_reply() },
+        ]
+        let state = crt_script("GetSystemInfo", steps)
+        defer std.sync.Shared.release_mutex(move state)
+
+        // The connection asks for no retries at all ...
+        let conn = Connection.set_retry_options(crt_connection(), RetryOptions.no_retries())
+        let controls = CallControls.with_rpc_options(
+            CallControls.normal(),
+            RpcOptions {
+                metadata: RpcMetadata.new(),
+                timeout: .None,
+                retry_options: .Some(crt_retry_config()),
+            },
+        )
+        provide { GrpcCaller.Scripted(state.share()) } {
+            let _ = Client.get_system_info(
+                Client.new(conn, ClientOptions.new("ns")),
+                temporal.api.workflowservice.v1.GetSystemInfoRequest {},
+                controls,
+            )?
+        }
+        // ... but the per-call override retries it.
+        assert crt_calls(state, "GetSystemInfo") == 2u64
+    }
+}
+
+test "a per-call retry override can also forbid retries" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        // The mirror of the previous test: a generous connection budget plus a per-call
+        // "no retries" override must not retry.
+        let steps: std.Vec<ScriptStep> = [crt_fail(.Unavailable, "retryable", .Plain)]
+        let state = crt_script("GetSystemInfo", steps)
+        defer std.sync.Shared.release_mutex(move state)
+
+        let controls = CallControls.with_rpc_options(
+            CallControls.normal(),
+            RpcOptions {
+                metadata: RpcMetadata.new(),
+                timeout: .None,
+                retry_options: .Some(RetryOptions.no_retries()),
+            },
+        )
+        provide { GrpcCaller.Scripted(state.share()) } {
+            let outcome: std.Result<temporal.api.workflowservice.v1.GetSystemInfoResponse, CallFailure> = try {
+                Client.get_system_info(
+                    crt_client(),
+                    temporal.api.workflowservice.v1.GetSystemInfoRequest {},
+                    controls,
+                )?
+            }
+            if outcome is .Err(failure) {
+                assert failure.status.code is .Unavailable
+            } else {
+                assert false
+            }
+        }
+        assert crt_calls(state, "GetSystemInfo") == 1u64
+    }
+}
+
+test "every attempt re-sends the same request bytes" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        // Their `update_waits_for_acceptance` asserts "every submission carries the SAME
+        // request bytes"; the retry loop makes the same promise for the requests it re-sends.
+        let steps: std.Vec<ScriptStep> = [
+            crt_fail(.Unavailable, "retryable", .Plain),
+            crt_fail(.Unavailable, "retryable", .Plain),
+            ScriptStep.Reply { proto: crt_count_reply() },
+        ]
+        let state = crt_script("CountWorkflowExecutions", steps)
+        defer std.sync.Shared.release_mutex(move state)
+
+        provide { GrpcCaller.Scripted(state.share()) } {
+            let _ = Client.count_workflow_executions_raw(
+                crt_client(),
+                temporal.api.workflowservice.v1.CountWorkflowExecutionsRequest {
+                    r#namespace: "ns",
+                    query: "WorkflowType='t'",
+                },
+                CallControls.normal(),
+            )?
+        }
+        let seen = crt_requests(state)
+        assert seen.len() == 3
+        let first: std.Vec<u8> = seen[0].proto.clone()
+        let i: u64 = 1
+        while i < seen.len() {
+            assert seen[i].proto == first
+            i += 1
+        }
+    }
+}
+
+test "a retryable status keeps its code and message" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        // When the budget runs out the status the caller sees is the last one the server sent.
+        // `max_retries: 3` buys three attempts in total (their
+        // `max_retries_gives_up_and_zero_means_unlimited`: the attempt count reaches
+        // `max_retries` and the error is forwarded).
+        let steps: std.Vec<ScriptStep> = [
+            crt_fail(.Unavailable, "first", .Plain),
+            crt_fail(.Unavailable, "second", .Plain),
+            crt_fail(.Unavailable, "third", .Plain),
+            crt_fail(.Unavailable, "fourth", .Plain),
+        ]
+        let state = crt_script("GetSystemInfo", steps)
+        defer std.sync.Shared.release_mutex(move state)
+
+        let conn = Connection.set_retry_options(
+            crt_connection(),
+            RetryOptions {
+                initial_interval: std.time.millis(1),
+                randomization_factor: 0.0,
+                multiplier: 1.1,
+                max_interval: std.time.millis(2),
+                max_elapsed_time: .None,
+                max_retries: 3u64,
+            },
+        )
+        provide { GrpcCaller.Scripted(state.share()) } {
+            let outcome: std.Result<temporal.api.workflowservice.v1.GetSystemInfoResponse, CallFailure> = try {
+                Client.get_system_info(
+                    Client.new(conn, ClientOptions.new("ns")),
+                    temporal.api.workflowservice.v1.GetSystemInfoRequest {},
+                    CallControls.normal(),
+                )?
+            }
+            if outcome is .Err(failure) {
+                assert failure.status.code is .Unavailable
+                assert failure.status.message == "third"
+            } else {
+                assert false
+            }
+        }
+        assert crt_calls(state, "GetSystemInfo") == 3u64
+    }
+}

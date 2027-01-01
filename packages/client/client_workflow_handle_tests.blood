@@ -1,0 +1,355 @@
+namespace temporalio.client
+
+// Tests for the workflow-handle surface: the history stream's workflow id, the page walk, the
+// result details and the description.
+//
+// Parity oracle: temporalio/sdk-rust `crates/client/src/workflow_handle.rs` (`mod tests`) @ 5aee6c9.
+//
+// Divergences (docs/CLONE-MAP.md):
+//   * Their `WorkflowHistory` is a lazy `Stream` of pages; this port fetches every page
+//     eagerly and hands back the events. The lazy-vs-eager difference is pinned by the tests
+//     below (the page walk happens either way; only the timing differs).
+//   * Their `WorkflowExecutionDescription::new` is private and reached through `describe`;
+//     ours is the same.
+
+fn cwht_connection() -> Connection {
+    Connection {
+        target: "http://127.0.0.1:7233",
+        identity: "blood-test",
+        api_key: .None,
+        connect_timeout: .None,
+        retry_options: RetryOptions {
+            initial_interval: std.time.millis(1),
+            randomization_factor: 0.0,
+            multiplier: 1.1,
+            max_interval: std.time.millis(2),
+            max_elapsed_time: .None,
+            max_retries: 10u64,
+        },
+        headers: [],
+        binary_headers: [],
+        client_name: "cute-kitty",
+        client_version: "0.1.0",
+        grpc_compression: .None,
+        max_incoming_grpc_bytes: 4_194_304u64,
+        max_outgoing_grpc_bytes: 4_194_304u64,
+        queue_max_messages: 64u64,
+        queue_max_bytes: 8_388_608u64,
+        allow_private_ips: true,
+        capabilities: .None,
+    }
+}
+
+fn cwht_handle(move run_id: str) -> WorkflowHandle {
+    WorkflowHandle.new(
+        Client.new(cwht_connection(), ClientOptions.new("test-namespace")),
+        WorkflowExecutionInfo.new("test-namespace", "workflow-id", .Some(run_id), .None),
+    )
+}
+
+fn cwht_script(move steps: std.Vec<ScriptStep>) -> std.sync.Shared<std.sync.Mutex<Script>> {
+    std.sync.Shared.new_mutex(Script.empty().with("GetWorkflowExecutionHistory", move steps))
+}
+
+fn cwht_calls(state: std.sync.Shared<std.sync.Mutex<Script>>) -> u64 {
+    std.sync.Shared.with_mutex(state, { mut s => { Script.calls(s, "GetWorkflowExecutionHistory") } })
+}
+
+fn cwht_requests(state: std.sync.Shared<std.sync.Mutex<Script>>) -> std.Vec<GrpcRequest> {
+    std.sync.Shared.with_mutex(state, { mut s => { Script.requests(s) } })
+}
+
+fn cwht_history_reply(
+    move event_ids: std.Vec<i64>,
+    move next_page_token: std.Vec<u8>,
+) -> std.Vec<u8> {
+    let events: std.Vec<temporal.api.history.v1.HistoryEvent> = []
+    for id in event_ids {
+        events.push(temporal.api.history.v1.HistoryEvent { event_id: id })
+    }
+    temporal.api.workflowservice.v1.GetWorkflowExecutionHistoryResponse.encode(
+        temporal.api.workflowservice.v1.GetWorkflowExecutionHistoryResponse {
+            history: .Some(temporal.api.history.v1.History { events: events }),
+            next_page_token: next_page_token,
+        },
+    )
+}
+
+// ---------------------------------------------------------------------------------------------
+// workflow_handle.rs
+// ---------------------------------------------------------------------------------------------
+
+test "workflow_history_workflow_id_roundtrips" {
+    // Their test: a history carrying a `WorkflowExecutionStarted` event round-trips its
+    // workflow id.
+    let event = temporal.api.history.v1.HistoryEvent {
+        event_id: 1,
+        attributes: .Some(.WorkflowExecutionStartedEventAttributes(
+            temporal.api.history.v1.WorkflowExecutionStartedEventAttributes {
+                workflow_id: "workflow-id",
+                original_execution_run_id: "run-id",
+            },
+        )),
+    }
+    let history = WorkflowHistory {
+        events: [event],
+        workflow_id: .None,
+    }
+    assert history.workflow_id == .None
+
+    // The round-trip goes through the events, which is where the id is read from.
+    let events = WorkflowHistory.into_events(history)
+    let workflow_id = history_workflow_id(events)
+    if workflow_id is .Some(id) {
+        assert id == "workflow-id"
+    } else {
+        assert false
+    }
+}
+
+test "workflow_history_fetches_pages_lazily" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        // Their test walks three pages (one empty, then two with events) and asserts the call
+        // count after each `next()`. This port fetches every page eagerly, so the call count
+        // is 3 up front; the page walk itself is identical.
+        let steps: std.Vec<ScriptStep> = [
+            ScriptStep.Reply { proto: cwht_history_reply([], std.bytes.of_str("second-page")) },
+            ScriptStep.Reply { proto: cwht_history_reply([1i64, 2i64], std.bytes.of_str("third-page")) },
+            ScriptStep.Reply { proto: cwht_history_reply([3i64], []) },
+        ]
+        let state = cwht_script(steps)
+        defer std.sync.Shared.release_mutex(move state)
+
+        provide { GrpcCaller.Scripted(state.share()) } {
+            let history = WorkflowHandle.fetch_history(
+                cwht_handle("run-id"),
+                WorkflowFetchHistoryOptions.default(),
+            )?
+            let events = WorkflowHistory.into_events(move history)
+            assert events.len() == 3
+            assert events[0].event_id == 1
+            assert events[1].event_id == 2
+            assert events[2].event_id == 3
+        }
+        // Three pages, three calls.
+        assert cwht_calls(state) == 3u64
+
+        // Each request after the first carries the previous page's token.
+        let seen = cwht_requests(state)
+        assert seen.len() == 3
+        let first = temporal.api.workflowservice.v1.GetWorkflowExecutionHistoryRequest.decode(
+            seen[0].proto.view_of(),
+            proto.Options.standard(),
+        )?
+        assert first.next_page_token.len() == 0
+        let second = temporal.api.workflowservice.v1.GetWorkflowExecutionHistoryRequest.decode(
+            seen[1].proto.view_of(),
+            proto.Options.standard(),
+        )?
+        assert second.next_page_token == std.bytes.of_str("second-page")
+        let third = temporal.api.workflowservice.v1.GetWorkflowExecutionHistoryRequest.decode(
+            seen[2].proto.view_of(),
+            proto.Options.standard(),
+        )?
+        assert third.next_page_token == std.bytes.of_str("third-page")
+    }
+}
+
+test "workflow_history_yields_page_error_then_ends" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        // Their test: the first page arrives, the second fails, and the stream then ends. This
+        // port's fetch is eager, so the failing page aborts the whole fetch with the same
+        // `.Rpc` error the stream would have yielded.
+        //
+        // Divergence: their mock client sits BELOW the retry layer (it is a `WorkflowService`
+        // trait mock), so `calls == 2` there. This port's history fetch goes through the
+        // retrying call layer, and `Unavailable` is a retryable code, so the failing page is
+        // retried until the budget runs out (1 + `max_retries` attempts) before the error
+        // surfaces.
+        let steps: std.Vec<ScriptStep> = [
+            ScriptStep.Reply { proto: cwht_history_reply([1i64], std.bytes.of_str("second-page")) },
+            ScriptStep.Fail {
+                status: grpc.Status.unavailable("history unavailable"),
+                kind: .Plain,
+            },
+        ]
+        let state = cwht_script(steps)
+        defer std.sync.Shared.release_mutex(move state)
+
+        provide { GrpcCaller.Scripted(state.share()) } {
+            let outcome: std.Result<WorkflowHistory, WorkflowInteractionError> = try {
+                WorkflowHandle.fetch_history(
+                    cwht_handle("run-id"),
+                    WorkflowFetchHistoryOptions.default(),
+                )?
+            }
+            if outcome is .Err(.Rpc { status }) {
+                assert status.code is .Unavailable
+                assert status.message == "history unavailable"
+            } else {
+                assert false
+            }
+        }
+        // The good page, then the failing one retried until the budget runs out.
+        assert cwht_calls(state) == 11u64
+    }
+}
+
+test "workflow_result_details_support_typed_decoding" {
+    // Their test: the details deserialize through the converter that produced them, and
+    // `into_raw` hands back the decoded payloads.
+    let converter = temporalio.common.DataConverter.default()
+    let payload = converter.to_payload("workflow-result-details")?
+    let details = WorkflowResultDetails.with_converter([payload], converter)
+
+    let decoded: str = WorkflowResultDetails.deserialize(details)?
+    assert decoded == "workflow-result-details"
+
+    // `raw` and `into_raw` hand back the payload list.
+    let raw = WorkflowResultDetails.raw(details)
+    assert raw.len() == 1
+    let consumed = WorkflowResultDetails.into_raw(details)
+    assert consumed.len() == 1
+}
+
+test "workflow_result_detail_conversion_errors_are_reported" {
+    // Their test: a default payload cannot be decoded as a string, and the error is reported
+    // rather than swallowed.
+    let details = WorkflowResultDetails.new([temporal.api.common.v1.Payload {}])
+    let outcome: std.Result<str, temporalio.common.PayloadConversionError> = try {
+        WorkflowResultDetails.deserialize(details)?
+    }
+    if outcome is .Err(_) {
+        assert true
+    } else {
+        assert false
+    }
+    // The raw payload is still there.
+    assert WorkflowResultDetails.raw(details).len() == 1
+}
+
+test "workflow_description_memo_uses_saved_converter" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        // Their test: the description's memo decodes through the converter the description
+        // carries.
+        let converter = temporalio.common.DataConverter.default()
+        let encoded = converter.to_payload("memo-value")?
+        let reply = temporal.api.workflowservice.v1.DescribeWorkflowExecutionResponse.encode(
+            temporal.api.workflowservice.v1.DescribeWorkflowExecutionResponse {
+                workflow_execution_info: .Some(temporal.api.workflow.v1.WorkflowExecutionInfo {
+                    execution: .Some(temporal.api.common.v1.WorkflowExecution {
+                        workflow_id: "workflow-id",
+                        run_id: "run-id",
+                    }),
+                    r#type: .Some(temporal.api.common.v1.WorkflowType { name: "wf-type" }),
+                    status: temporal.api.enums.v1.WorkflowExecutionStatus.Completed,
+                    task_queue: "task-queue",
+                    history_length: 3,
+                    memo: .Some(temporal.api.common.v1.Memo {
+                        fields: [temporal.api.common.v1.Memo_FieldsEntry {
+                            key: "memo-key",
+                            value: .Some(encoded),
+                        }],
+                    }),
+                }),
+            },
+        )
+        let state = std.sync.Shared.new_mutex(
+            Script.empty().with("DescribeWorkflowExecution", [ScriptStep.Reply { proto: reply }]),
+        )
+        defer std.sync.Shared.release_mutex(move state)
+
+        provide { GrpcCaller.Scripted(state.share()) } {
+            let description = WorkflowHandle.describe(
+                cwht_handle("run-id"),
+                WorkflowDescribeOptions.default(),
+            )?
+            let memo = WorkflowExecutionDescription.memo_view(description)
+            assert memo.len() == 1
+            let decoded: std.Option<str> = memo.get("memo-key")?
+            if decoded is .Some(value) {
+                assert value == "memo-value"
+            } else {
+                assert false
+            }
+        }
+    }
+}
+
+test "workflow_description_user_metadata_uses_codec" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        // Their test writes the summary / details with a byte-swapping codec and reads them
+        // back through the same codec. This port's converter is JSON-only (no codec layer),
+        // so the round-trip goes through the JSON encoding instead.
+        let converter = temporalio.common.DataConverter.default()
+        let reply = temporal.api.workflowservice.v1.DescribeWorkflowExecutionResponse.encode(
+            temporal.api.workflowservice.v1.DescribeWorkflowExecutionResponse {
+                execution_config: .Some(temporal.api.workflow.v1.WorkflowExecutionConfig {
+                    user_metadata: .Some(temporal.api.sdk.v1.UserMetadata {
+                        summary: .Some(converter.to_payload("workflow summary")?),
+                        details: .Some(converter.to_payload("workflow details")?),
+                    }),
+                }),
+            },
+        )
+        let state = std.sync.Shared.new_mutex(
+            Script.empty().with("DescribeWorkflowExecution", [ScriptStep.Reply { proto: reply }]),
+        )
+        defer std.sync.Shared.release_mutex(move state)
+
+        provide { GrpcCaller.Scripted(state.share()) } {
+            let description = WorkflowHandle.describe(
+                cwht_handle("run-id"),
+                WorkflowDescribeOptions.default(),
+            )?
+            if WorkflowExecutionDescription.static_summary(description) is .Some(summary) {
+                assert summary == "workflow summary"
+            } else {
+                assert false
+            }
+            if WorkflowExecutionDescription.static_details(description) is .Some(details) {
+                assert details == "workflow details"
+            } else {
+                assert false
+            }
+        }
+    }
+}
+
+test "workflow_description_rejects_negative_history_length" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        // Their test: a negative `history_length` is rejected when the description is built.
+        let reply = temporal.api.workflowservice.v1.DescribeWorkflowExecutionResponse.encode(
+            temporal.api.workflowservice.v1.DescribeWorkflowExecutionResponse {
+                workflow_execution_info: .Some(temporal.api.workflow.v1.WorkflowExecutionInfo {
+                    execution: .Some(temporal.api.common.v1.WorkflowExecution {
+                        workflow_id: "workflow-id",
+                        run_id: "run-id",
+                    }),
+                    r#type: .Some(temporal.api.common.v1.WorkflowType { name: "wf-type" }),
+                    status: temporal.api.enums.v1.WorkflowExecutionStatus.Completed,
+                    task_queue: "task-queue",
+                    history_length: -1,
+                }),
+            },
+        )
+        let state = std.sync.Shared.new_mutex(
+            Script.empty().with("DescribeWorkflowExecution", [ScriptStep.Reply { proto: reply }]),
+        )
+        defer std.sync.Shared.release_mutex(move state)
+
+        provide { GrpcCaller.Scripted(state.share()) } {
+            let outcome: std.Result<WorkflowExecutionDescription, WorkflowInteractionError> = try {
+                WorkflowHandle.describe(
+                    cwht_handle("run-id"),
+                    WorkflowDescribeOptions.default(),
+                )?
+            }
+            if outcome is .Err(.PayloadConversion { .. }) {
+                assert true
+            } else {
+                assert false
+            }
+        }
+    }
+}

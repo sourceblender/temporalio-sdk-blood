@@ -2284,3 +2284,158 @@ eviction + `do_release` driver legs. Still deferred: CancelWorkflow machine (GAP
 its own section), `fanout_tasks`/interminable stream (GAP-7, `lots_of_workflows`), NDE→fail
 shortcut (3 tests), LA+versioning legs (L0-h), the sticky queues (L0-c), the replay worker
 (L0-i), the worker tuner (L0-d), and the ~22 run-cache legs waiting on them (the table above).
+
+## M6 Lane 5 — the client crate's unit tests (2027-01-01, `packages/client`, branch `feat/m6-lane5`)
+
+Shipped: **55 client-crate unit tests** ported by name into four new test files. Oracle:
+temporalio/sdk-rust `crates/client/src` @ `5aee6c9`, the `#[cfg(test)] mod tests` blocks of
+`retry.rs`, `grpc.rs`, `lib.rs`, `errors.rs` and `workflow_handle.rs`. `blood check` clean,
+`blood lint` 130 (baseline, 0 new), **565 offline** workspace tests pass (was 510). No production
+file touched — the lane adds test files only.
+
+| file | their source | tests |
+|---|---|---|
+| `packages/client/client_retry_tests.blood` (new) | `crates/client/src/retry.rs` (`mod tests`) | 9 |
+| `packages/client/client_grpc_tests.blood` (new) | `crates/client/src/grpc.rs` (`mod tests`) | 12 |
+| `packages/client/client_lib_tests.blood` (new) | `crates/client/src/lib.rs` (`mod tests`) — the `start_workflow_interceptor_tests` + `list_workflows_tests` modules | 18 |
+| `packages/client/client_errors_tests.blood` (new) | `crates/client/src/errors.rs` (`mod tests`) — the status → variant attribution | 8 |
+| `packages/client/client_workflow_handle_tests.blood` (new) | `crates/client/src/workflow_handle.rs` (`mod tests`) | 8 |
+
+### Divergences
+
+- 2027-01-01 — **the forwarded `CallFailure` loses its `CallFailureKind`.** `retry.blood`'s
+  `call_bytes` builds the forwarded failure with `kind: .Plain` unconditionally; theirs forwards
+  the original `tonic::Status`, whose source chain survives. A caller therefore cannot tell a
+  transport death from a server status after the retry budget runs out. **Production gap** (not
+  fixed in this lane — production edits are out of Lane 5's scope): `call_bytes` should carry the
+  incoming `CallFailure.kind` into the `ForwardError`. The two ports that would assert on the
+  kind (`received_request_not_sent_again_when_retries_disabled`,
+  `the unsent request is re-sent but the received one is not`) assert the call count instead.
+- 2027-01-01 — **`WorkflowStartError.PayloadConversion` is unreachable from `start_workflow`.**
+  Their `MemoValues` holds unserialized values and `start_workflow` serializes them, so a
+  serialization failure surfaces as `.PayloadConversion` and the request is never sent. This
+  port's `MemoField.value` is an already-encoded payload (the caller's conversion happens
+  before the call), and the only conversion `start_workflow` performs itself is the static
+  summary / details encoding — which cannot fail, because the converter is JSON-only with an
+  identity codec. **Production gap**: the `.PayloadConversion` arm of `WorkflowStartError` has
+  no reachable producer from `start_workflow`; a non-identity codec (deferred with the codec
+  trait-object story) would restore it.
+- 2027-01-01 — **`list_workflows` is page-shaped, not a stream.** Their `list_workflows` returns a
+  lazy `Stream` that follows pages and honours a `limit`; this port returns ONE page
+  (`WorkflowListPage`) and the caller loops on `next_page_token` (the empty token means
+  "exhausted"). Their `limit` maps onto the server's `page_size`. This is the standing
+  `workflow_list.blood` divergence, now pinned by the ports.
+- 2027-01-01 — **`WorkflowHistory` is eager.** Their `WorkflowHistory` is a lazy `Stream` of
+  pages; this port fetches every page eagerly and hands back the events. The page walk is the
+  same; only the timing differs.
+- 2027-01-01 — **the history fetch goes through the retry layer.** Their history mock is a
+  `WorkflowService` trait mock, i.e. it sits BELOW the retrying client, so a failing page costs
+  exactly one call. This port's fetch goes through the retrying call layer, so a `Unavailable`
+  page is retried until the budget runs out before the `.Rpc` error surfaces.
+- 2027-01-01 — **no codec layer in the converter.** Their
+  `workflow_description_user_metadata_uses_codec` writes the summary / details with a
+  byte-swapping codec; this port's converter is JSON-only, so the round-trip goes through the
+  JSON encoding. Same property asserted (the metadata decodes to the strings the server sent).
+- 2027-01-01 — **the timeout rides on the request, not on a `grpc-timeout` header.** Their
+  `rpc_options_reach_the_request` reads `grpc-timeout` out of the request metadata; this port's
+  per-call deadline is the `GrpcRequest.timeout_ms` field. Same value, different carrier.
+- 2027-01-01 — **`tonic::Status`'s source chain has no blood equivalent.** Their
+  `is_transport_cancelled` / `is_unsent_request` read the source chain; blood's `grpc` has none,
+  so the call layer supplies the same two predicates out of band as `CallFailureKind`
+  (`.Plain` / `.Transport` / `.Unsent`) — the standing `callback_based.blood` divergence.
+
+### Parity — the 55 ported tests (their name → ours)
+
+| # | their test (module) | ours | status |
+|---|---|---|---|
+| 1 | `retryable_errors` (retry.rs) | `client_retry_tests.blood::retry_retryable_errors` | matched (name prefixed: `call_tests.blood` already had `retryable_errors_through_the_call_layer`) |
+| 2 | `is_transport_cancelled_false_for_plain_status` (retry.rs) | `client_retry_tests.blood::is_transport_cancelled_false_for_plain_status` | matched (the source chain is the `CallFailureKind` seam) |
+| 3 | `received_request_not_sent_again_when_retries_disabled` (retry.rs, rstest 3 cases) | `client_retry_tests.blood::received_request_not_sent_again_when_retries_disabled` | different (the three server failures collapse into one `.Transport` kind; asserted on the call count) |
+| 4 | `unsent_request_retries_do_not_use_retry_budget` (retry.rs) | `client_retry_tests.blood::the retry budget counts only the attempts that spent it` | matched |
+| 5 | `unsent_request_retried_when_retries_disabled` (retry.rs) | `client_retry_tests.blood::the unsent request is re-sent but the received one is not` | different (the forwarded failure loses its kind — production gap above) |
+| 6 | `task_poll_retries_forever` / `task_poll_retries_deadline_exceeded` (retry.rs) | `retry.blood` (already landed) | matched |
+| 7 | `plain_cancelled_not_retried_on_normal_call` (retry.rs) | `retry.blood` (already landed) | matched |
+| 8 | `message_too_large_not_retried` (retry.rs) | `retry.blood` (already landed) | matched |
+| 9 | `retry_short_circuit` (retry.rs) | `retry.blood` (already landed) | matched |
+| 10 | `retry_resource_exhausted` (retry.rs) | `retry.blood` (already landed) | matched |
+| 11 | `long_poll_non_retryable_errors` / `long_poll_retryable_errors_never_fatal` (retry.rs) | `retry.blood` (already landed) | matched |
+| 12 | `RetryConfigForCall` override (retry.rs, `grpc.rs`) | `client_retry_tests.blood::a per-call retry override replaces the connection's budget` | matched |
+| 13 | `RetryConfigForCall` override (retry.rs, `grpc.rs`) | `client_retry_tests.blood::a per-call retry override can also forbid retries` | matched |
+| 14 | the same-request-bytes rule (retry.rs) | `client_retry_tests.blood::every attempt re-sends the same request bytes` | matched |
+| 15 | the last status the server sent (retry.rs) | `client_retry_tests.blood::a retryable status keeps its code and message` | matched |
+| 16 | `namespaced_request!` (grpc.rs) | `client_grpc_tests.blood::the namespace header rides on a namespaced request` | matched |
+| 17 | `namespaced_request!` (grpc.rs) | `client_grpc_tests.blood::a namespaced request carries the request's namespace` | matched |
+| 18 | `IsUserLongPoll` on `get_workflow_execution_history` (grpc.rs) | `client_grpc_tests.blood::get_workflow_execution_history_is_a_user_long_poll_only_when_waiting_for_a_new_event` | matched |
+| 19 | no `IsUserLongPoll` on `poll_workflow_execution_update` (grpc.rs) | `client_grpc_tests.blood::poll_workflow_execution_update_is_not_a_user_long_poll` | matched |
+| 20 | `IsUserLongPoll` on `update_workflow_execution` (grpc.rs) | `client_grpc_tests.blood::update_workflow_execution_is_a_user_long_poll` | matched |
+| 21 | the untagged RPCs (grpc.rs) | `client_grpc_tests.blood::the plain rpcs are_not_user_long_polls` | matched |
+| 22 | `set_default_timeout` (grpc.rs) | `client_grpc_tests.blood::an explicit timeout overrides the tag's deadline` | matched |
+| 23 | the per-call metadata (grpc.rs) | `client_grpc_tests.blood::the per-call metadata reaches the wire` | matched |
+| 24 | `verify_all_workflow_service_methods_implemented` (grpc.rs) | `client_grpc_tests.blood::the ported rpc names are all workflow service rpcs` | different (the upstream proto is not vendored here; the ported RPC set is pinned instead) |
+| 25 | `verify_all_workflow_service_methods_implemented` (grpc.rs) | `client_grpc_tests.blood::every ported rpc reaches the wire under its upstream name` | different (as above) |
+| 26 | the list request shape (lib.rs) | `client_grpc_tests.blood::the count request carries the query and the namespace` | matched |
+| 27 | the list request shape (lib.rs) | `client_grpc_tests.blood::the list request carries the page size and the page token` | matched |
+| 28 | `list_workflows_paginates_through_all_results` (lib.rs) | `client_lib_tests.blood::list_workflows_paginates_through_all_results` | different (page-shaped, not a stream) |
+| 29 | `list_workflows_continues_after_empty_page` (lib.rs) | `client_lib_tests.blood::list_workflows_continues_after_empty_page` | different (page-shaped) |
+| 30 | `list_workflows_respects_limit` (lib.rs) | `client_lib_tests.blood::list_workflows_respects_limit` | different (the cap is the page size) |
+| 31 | `list_workflows_limit_less_than_page_size` (lib.rs) | `client_lib_tests.blood::list_workflows_limit_less_than_page_size` | different (the cap is the page size) |
+| 32 | `list_workflows_empty_results` (lib.rs) | `client_lib_tests.blood::list_workflows_empty_results` | matched |
+| 33 | the page-token walk (lib.rs) | `client_lib_tests.blood::list_workflows_passes_the_next_page_token` | matched (the port's caller-loop shape) |
+| 34 | `list_workflows_exposes_typed_memo` (lib.rs) | `client_lib_tests.blood::list_workflows_exposes_typed_memo` | matched |
+| 35 | `count_workflows` (lib.rs) | `client_lib_tests.blood::count_workflows_returns_the_count` | matched |
+| 36 | `count_aggregation_group_gets_typed_value` (lib.rs) | `client_lib_tests.blood::count_workflows_reports_the_aggregation_groups` | different (the typed `get::<i64>` accessor needs the search-attribute machinery; the raw payloads + the count are asserted) |
+| 37 | `start_workflow` request shape (lib.rs) | `client_lib_tests.blood::start_workflow_sends_the_workflow_type_and_task_queue` | matched |
+| 38 | `start_workflow_without_memo_sends_none` (lib.rs) | `client_lib_tests.blood::start_workflow_without_memo_sends_none` | matched |
+| 39 | `rpc_options_reach_the_request` (lib.rs) | `client_lib_tests.blood::rpc_options_reach_the_request` | matched (the timeout rides on the request) |
+| 40 | `rpc_options_reach_the_request` (lib.rs) | `client_lib_tests.blood::rpc_options_reach_the_list_request` | matched |
+| 41 | `rpc_options_reach_the_request` (lib.rs) | `client_lib_tests.blood::a per-call retry config reaches_the_list_request` | matched |
+| 41a | `start_workflow_encodes_memo_with_payload_converter_and_codec` (lib.rs) | `client_lib_tests.blood::start_workflow_encodes_memo_with_payload_converter_and_codec` | matched (no codec layer) |
+| 41b | `start_workflow_encodes_user_metadata_with_codec` (lib.rs) | `client_lib_tests.blood::start_workflow_encodes_user_metadata_with_codec` | matched (the `signal_with_start: true` case is DEFERRED — the `SignalWithStartWorkflowExecution` RPC is not ported) |
+| 41c | `start_workflow_reports_memo_serialization_errors` (lib.rs) | `client_lib_tests.blood::start_workflow_reports_memo_serialization_errors` | different (unreachable here — see the production gap below) |
+| 41d | `list_workflows_yields_codec_error_then_ends` (lib.rs) | `client_lib_tests.blood::list_workflows_yields_codec_error_then_ends` | different (the error surfaces from the page's accessor, not from a stream item) |
+| 42 | `WorkflowStartError::from_status` (errors.rs) | `client_errors_tests.blood::the start error attributes an already_exists_status` | matched |
+| 43 | `WorkflowStartError::from_status` (errors.rs) | `client_errors_tests.blood::the start error attributes_any_other_status_to_rpc` | matched |
+| 44 | `WorkflowQueryError::from_status` (errors.rs) | `client_errors_tests.blood::the query error attributes_a_not_found_status` | matched |
+| 45 | `WorkflowUpdateError::from_status` (errors.rs) | `client_errors_tests.blood::the update error attributes_a_not_found_status` | matched |
+| 46 | `WorkflowInteractionError::from_status` (errors.rs) | `client_errors_tests.blood::the interaction error attributes_a_not_found_status` | matched |
+| 47 | `update_with_start_error_without_details_is_rpc` (errors.rs) | `client_errors_tests.blood::a_status_without_details_is_an_rpc_error` | different (the multi-operation reconstruction is deferred — see the ledger) |
+| 48 | `From<WorkflowInteractionError> for WorkflowGetResultError` (errors.rs) | `client_errors_tests.blood::the get_result_error_converts_from_an_interaction_error` | matched |
+| 49 | `WorkflowGetResultError::is_workflow_outcome` (errors.rs) | `client_errors_tests.blood::the workflow outcome errors are_told_apart_from_the_rpc_ones` | matched |
+| 50 | `workflow_history_workflow_id_roundtrips` (workflow_handle.rs) | `client_workflow_handle_tests.blood::workflow_history_workflow_id_roundtrips` | matched |
+| 51 | `workflow_history_fetches_pages_lazily` (workflow_handle.rs) | `client_workflow_handle_tests.blood::workflow_history_fetches_pages_lazily` | different (eager fetch) |
+| 52 | `workflow_history_yields_page_error_then_ends` (workflow_handle.rs) | `client_workflow_handle_tests.blood::workflow_history_yields_page_error_then_ends` | different (eager fetch; the retry layer is above the mock) |
+| 53 | `workflow_result_details_support_typed_decoding` (workflow_handle.rs) | `client_workflow_handle_tests.blood::workflow_result_details_support_typed_decoding` | matched |
+| 54 | `workflow_result_detail_conversion_errors_are_reported` (workflow_handle.rs) | `client_workflow_handle_tests.blood::workflow_result_detail_conversion_errors_are_reported` | matched |
+| 55 | `workflow_description_memo_uses_saved_converter` (workflow_handle.rs) | `client_workflow_handle_tests.blood::workflow_description_memo_uses_saved_converter` | matched |
+| 56 | `workflow_description_user_metadata_uses_codec` (workflow_handle.rs) | `client_workflow_handle_tests.blood::workflow_description_user_metadata_uses_codec` | different (no codec layer) |
+| 57 | `workflow_description_rejects_negative_history_length` (workflow_handle.rs) | `client_workflow_handle_tests.blood::workflow_description_rejects_negative_history_length` | matched |
+| 58 | `workflow_description_accessors_expose_decoded_fields` (workflow_handle.rs) | `workflow_handle_tests.blood::describe_accessors_expose_the_decoded_fields` (already landed) | matched |
+| 59 | `metadata_validates_and_exposes_values` (rpc_options.rs) | `options_tests.blood::metadata_validates_and_exposes_values` (already landed) | matched |
+
+### Deferred (blocked)
+
+| their test (module) | blocked on |
+|---|---|
+| `update_with_start_error_attributes_start_already_started` (errors.rs) | the `google.rpc.Status` + `temporal.api.errordetails.v1.WorkflowExecutionAlreadyStartedFailure` protos, which are not in this port's generated proto closure (`packages/protos/tools/closure.txt` pins the WorkflowService + coresdk + grpc-health closure) — adding them is a `bproto` regeneration, not a test-only change. The `WorkflowUpdateWithStartError` type is not ported either. |
+| `update_with_start_error_attributes_update_failure` (errors.rs) | as above, plus `NotFoundFailure` and the `Any` packing helpers |
+| `update_with_start_error_skips_successful_start` (errors.rs) | as above |
+| `count_aggregation_group_gets_typed_value`'s typed accessor (lib.rs) | the search-attribute machinery (`SearchAttributes` / `SearchAttributeKey` / `SearchAttributeValue`) — deferred with the search-attribute update work; the raw payloads + the count are ported |
+| `nexus_start_claims_the_request_id_for_starts_and_signals` (lib.rs) | the `SignalWithStartWorkflowExecution` RPC + the Nexus request-id machinery (`__internal::scope_nexus_links` / `claim_nexus_request_id`) |
+| `keep_alive_defaults` (lib.rs) | `ClientKeepAliveOptions` (blood's `grpc` has no keep-alive knob) |
+| `connect_timeout_bounds_connection_attempt` (lib.rs) | a live socket — it measures the wall clock against a blackholed address |
+| the ten `tls_custom_verifier_tests` (lib.rs) | the TLS surface (`TlsOptions` / `ClientCertResolver` / `ServerCertVerifier`); blood's `tls` package has no rustls-style custom verifier seam |
+| the ten `dns.rs` tests | `DnsLoadBalancingOptions` + `validate_and_get_dns_lb` + `endpoint_uri` — the DNS-load-balancing subsystem is not ported |
+| the three `proxy.rs` tests | `HttpConnectProxyOptions` + the CONNECT proxy transport — the HTTP-connect-proxy subsystem is not ported |
+| the three `replaceable.rs` tests | `SharedReplaceableClient` (their `Cow`-returning, generation-counting client wrapper) — not ported |
+| `plugins_follow_target_lifecycles` (plugins.rs) | the `ClientPlugin` trait + `apply_connection_plugins` / `apply_client_plugins` — not ported |
+| the ~19 `envconfig.rs` tests | the `envconfig` subsystem (config-file / TOML profile loading) — deferred since Phase 1 |
+| the ~21 `worker.rs` tests | `ClientWorkerSet` / `NamespaceDescriptionSource` / the slot-reservation registry — the client-side worker registry is not ported |
+| the ~43 `schedules.rs` tests | the `DescribeSchedule` / `UpdateSchedule` / `DeleteSchedule` / `PatchSchedule` / `ListSchedules` RPCs + the schedule handle — none of the five schedule RPCs is ported |
+| `by_id_requests_carry_resource_id` (async_activity_handle.rs, rstest 2 cases) | `AsyncActivityHandle` + the `RespondActivityTaskCompletedById` / `RespondActivityTaskFailedById` / `RespondActivityTaskCanceledById` RPCs (only `RecordActivityTaskHeartbeatById` is ported) |
+| `result_decodes_failure_attributes_with_codec` / `describe_decodes_failure_attributes_with_codec` / `describe_leaves_references_to_the_accessor_that_reads_them` (activity/activity_handle.rs) | the `PollActivityExecution` / `DescribeActivityExecution` RPCs + the standalone-activity handle + the external-storage reference machinery |
+| `payload_limits_warn_only_vs_error` (grpc.rs) | already ported in `packages/common/payload_limits_tests.blood` |
+| `start_workflow_sends_versioning_override` (lib.rs) | `VersioningOverride` is not on this port's `WorkflowStartOptions` (the versioning-override surface is deferred with the worker-versioning work) |
+| `signal_with_start_workflow_encodes_memo` (lib.rs) | the `SignalWithStartWorkflowExecution` RPC is not ported |
+| the four `signal_with_start_*` interceptor legs (lib.rs) | the `SignalWithStartWorkflowExecution` RPC + the `ClientInterceptor` chain |
+| the five `interceptors_*` / `custom_client_defaults_to_empty_chain` / `payload_conversion_waits_for_next_future_poll` legs (lib.rs) | the `ClientInterceptor` chain (deferred — see the standing interceptor divergence) |
+| the seven `update_with_start_*` legs (lib.rs) | the `ExecuteMultiOperation` RPC + the `WorkflowUpdateWithStartError` type + the multi-operation protos |
