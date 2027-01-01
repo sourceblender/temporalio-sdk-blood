@@ -4163,3 +4163,52 @@ the child-workflow / external-workflow / nexus resolve jobs (stage 3 — the com
   `DoUpdate` jobs as non-polling — 2c only needs the update handler + the `UpdateResponse` command.
 - **`workflow_context_from`**: the factored ctx build is the single place a handler's context comes
   from — 2c/2d/2e add their state there, not per-handler.
+
+## M6 Lane 8 stage 5 — interceptor surfaces + WorkerBuilder breadth (2027-01-01, branch `feat/lane8-stage5`)
+
+Extends stage 4's interceptors-as-data. No trait objects, no `packages/sdk/workflows.blood`, no
+`packages/core` production, no `packages/client`. `blood check` clean. Plugins deferred (below).
+
+| file | their source |
+|---|---|
+| `packages/sdk/interceptors.blood` | `crates/sdk/src/interceptors.rs` (`WorkerInterceptor` hooks) + `crates/workflow/src/workflow_interceptors.rs` (the cancellable outbound the 4 tests assert through) + the `client_interceptor_start_workflow` wrap |
+| `packages/sdk/interceptor_tests.blood` | the 4 `workflow_interceptors.rs` tests + the start-workflow wrap |
+| `packages/sdk/fake_sdk.blood` | registration-order chain on the existing drive (`fs_note_activation` / completion / shutdown) + per-run `run_worker` / `with_workflow_replay_worker` counters |
+| `packages/sdk/worker.blood` | `WorkerOptions` fields `Worker.new` was leaving at core defaults, for fields core already consumes |
+
+### Builder surface (their `WorkerOptionsBuilder` → `Worker.new`)
+
+| field | status |
+|---|---|
+| `max_worker_activities_per_second` | **landed** — forwarded; the activity poll rate limiter reads it. Zero fails `WorkerConfig.validate` at create |
+| `max_outstanding_local_activities` | **landed** — forwarded; `Worker.run` passes it to the LA manager (unset stays 100) |
+| `tuner` (`TunerHolder`, fixed-size) | **landed** — dealer uses the tuner's slots; mutually exclusive with `max_outstanding_*`. Unset still uses the 2-slot hello-world default, not their 100 |
+| `evict_cached_workflows_on_shutdown` | **landed** — forwarded and copied onto the workflow stream at run |
+| `versioning_build_id` | **landed subset** — `WorkerVersioningStrategy::None { build_id }` only |
+| `WorkerDeploymentOptions` / `WorkerDeploymentBased` | **deferred 2027-01-01** — core's enum has no deployment variant |
+| plugins (`worker_plugin`) | **deferred 2027-01-01** — proc-macro surface, no oracle without the macro. The replayer's eager plugin (Lane 7) stays the seed |
+| heartbeat throttle, eager-activity reservations, `workflow_failure_errors` sets, Nexus poller, WASM | **deferred 2027-01-01** — not on core `WorkerConfig`, or core rejects `enable_nexus` |
+| `enable_local_activities` auto-on when both are registered | **deferred 2027-01-01** — their `to_core_options` sets it; the activity poller has no local-activity branch, so turning the flag on would lie |
+| `{pid}@{hostname}` when connection identity is empty | **deferred 2027-01-01** — no hostname API without adding `Env` to `Worker.new`; live callers set an identity |
+| activity-inbound / client interceptor trait objects | **deferred 2027-01-01** — data hooks only. Client RPC wiring is `packages/client` |
+
+### Parity
+
+| # | their test | ours | status |
+|---|---|---|---|
+| 1 | `pending_cancellable_future_observes_token_cancellation` | same name | matched — pending registration fires on cancel (count 1) |
+| 2 | `completed_cancellable_future_unregisters_from_token` | same name | matched — a ready poll unregisters; cancel fires 0 |
+| 3 | `mapped_cancellable_future_unregisters_from_token` | same name | matched — map keeps the registration on the inner; poll yields 2 and unregisters |
+| 4 | `shared_cancellable_future_unregisters_from_token` | same name | matched — shared poll yields 1 and unregisters |
+| 5 | `client_interceptor_start_workflow` | same name | matched observation (calls 2, unit args, `integration-interceptor=present`). The live RPC is not wired |
+| 6 | `workflow_replayer_applies_plugins` sibling (per-run `replay_calls`) | `workflow_replayer_interceptor_bumps_per_replay_run` | matched on the harness — one `replay_sdk_run` with two histories is 1; a second run is 2; `run_calls` stays 0. The replayer still bumps at registration (Lane 7) |
+| 7 | `WorkerInterceptor` registration order (`for i in &worker_interceptors`) | `worker_interceptors_observe_activations_in_registration_order` | matched — `fake_sdk_run` records outer then inner on activation, completion, and shutdown |
+
+### Divergences
+
+- 2027-01-01 — **no interceptor trait object.** Stage 4's data reduction stands. The chain is a `Vec<str>` of names; the drive appends one `WorkerHookEvent` per name, in registration order. Outbound workflow interceptors (activity / child / signal mutate-and-replace) are not this slice — they need `workflows.blood`, which stage 2c–2e owns.
+- 2027-01-01 — **the four `workflow_interceptors.rs` tests are the cancellation-registration unit tests, not the integ `interceptors.rs` suite.** Those integ legs (mutate inputs, wrap execute, poll-once, per-instance constructors) need handler dispatch this stage does not own. The unit tests' observable — register, poll-unregisters, cancel fires only what is still live — is data.
+- 2027-01-01 — **`client_interceptor_start_workflow` does not call the server.** The wrap their interceptor asserts (before/after bump, unit args, metadata insert) is `observe_start_workflow`. Inserting that into `Client.start_workflow` is a `packages/client` edit.
+- 2027-01-01 — **plugins stay deferred.** `crates/sdk/src/plugins.rs` is a proc-macro configure surface. No oracle runs without it. One line, dated here.
+- 2027-01-01 — **the replayer's `replay_calls` bump stays at registration.** Moving it onto the replayer would make `WorkflowReplayer` hold a `Shared` and become linear (Lane 7 consumed the interceptor so the options stay affine). `replay_sdk_run` is the per-run hook the sibling asserts through.
+- 2027-01-01 — **unset tuner still means 2 slots, not 100.** Their `TunerBuilder` defaults an unset supplier to 100. `Worker.run` only consults the tuner when one is set, so hello-world's proved slot count does not move.
