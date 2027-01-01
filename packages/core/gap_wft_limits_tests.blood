@@ -1,0 +1,151 @@
+namespace temporalio.core
+
+// The WFT-completion size-rejection legs of their `core_tests/workflow_tasks.rs`.
+//
+// Parity oracle: temporalio/sdk-rust @ 5aee6c9
+//   `grpc_message_too_large_doesnt_spam_task_fails`
+//   `payloads_too_large_doesnt_spam_task_fails`
+//
+// Their meter counts every attempt (`workflow_task_execution_failed` == 5), including the ones
+// left to time out. Workflow-task execution metrics are still deferred; the mock's fail tally
+// (their `num_expected_fails = 1` + the cause matcher) is the "doesn't spam" oracle.
+
+/// WES + one scheduled-and-started task, handed out six times (their six `AllHistory` batches).
+fn g4_started_history() -> TestHistoryBuilder {
+    let t = TestHistoryBuilder {}
+    let _ = TestHistoryBuilder.add_by_type(mut t, .WorkflowExecutionStarted)
+    TestHistoryBuilder.add_workflow_task_scheduled_and_started(mut t)
+    t
+}
+
+fn g4_six_batches() -> std.Vec<ResponseType> {
+    [
+        .AllHistory,
+        .AllHistory,
+        .AllHistory,
+        .AllHistory,
+        .AllHistory,
+        .AllHistory,
+    ]
+}
+
+fn g4_empty(move run_id: str) -> coresdk.workflow_completion.WorkflowActivationCompletion {
+    coresdk.workflow_completion.WorkflowActivationCompletion {
+        run_id: run_id,
+        status: .Some(.Successful(coresdk.workflow_completion.Success {
+            commands: [],
+            used_internal_flags: [],
+            versioning_behavior: .Unspecified,
+        })),
+    }
+}
+
+/// Five failing completions, then a success (their `times <= 5` mock). The trailing success is
+/// appended by `mock_completion_script_with_fails` so the script's last-step repeat does not
+/// keep failing.
+fn g4_five_fails(message_too_large: bool) -> std.Vec<CompletionFail> {
+    let fails: std.Vec<CompletionFail> = []
+    let n: u64 = 0
+    while n < 5u64 {
+        let status = if message_too_large {
+            grpc.Status.resource_exhausted("received message larger than max")
+        } else {
+            grpc.Status.invalid_argument(
+                "[TMPRL1103] Attempted to upload payloads with size that exceeded the error limit.",
+            )
+        }
+            fails.push(CompletionFail { nth: n, status: status })
+        n += 1
+    }
+        fails
+}
+
+fn g4_provide_and_run(
+    holder: MocksHolder,
+    want: temporal.api.enums.v1.WorkflowTaskFailedCause,
+) -> ()
+    needs { Workflows }
+    fails { PollError, CompleteWfError } {
+    // Five rejected completions, each followed by the eviction their reporting-error path
+    // requests. The sixth completion is accepted.
+    let cycle: u64 = 0
+    while cycle < 5u64 {
+        let act = Worker.poll_workflow_activation(holder.worker)?
+        Worker.complete_workflow_activation(holder.worker, g4_empty(act.run_id.clone()))?
+        MocksHolder.sync(holder)
+        let evict = Worker.poll_workflow_activation(holder.worker)?
+        assert activation_is_only_eviction(evict)
+        Worker.complete_workflow_activation(holder.worker, g4_empty(evict.run_id.clone()))?
+        MocksHolder.sync(holder)
+        cycle += 1
+    }
+    let act = Worker.poll_workflow_activation(holder.worker)?
+    Worker.complete_workflow_activation(holder.worker, complete_workflow_completion(act.run_id.clone()))?
+    MocksHolder.sync(holder)
+    let done = MocksHolder.finish(holder)
+    assert done.message == ""
+    assert done.ok
+    let fail_ok: bool = std.sync.Shared.with_mutex(holder.poll, { st => {
+        if st.fails.len() != 1u64 { return false }
+        st.fails[0].cause == want
+    } })
+    assert fail_ok
+}
+
+test "grpc_message_too_large_doesnt_spam_task_fails" {
+    // Their test of the same name: five completions rejected as message-too-large report ONE
+    // task failure (`GrpcMessageTooLarge`); the sixth succeeds. Their metadata key is this
+    // port's status-message prefix (the standing `message_too_large` adaptation).
+    provide { std.tasks.PoolTasks, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let cfg = MockPollCfg.from_resp_batches("fake_wf_id", g4_started_history(), g4_six_batches())
+        cfg.num_expected_fails = 1u64
+        cfg.completion_fails = g4_five_fails(true)
+        let holder = build_mock_pollers(move cfg)
+        let holder = g4_set_cache(move holder, 1u64)
+        defer MocksHolder.release(move holder)
+        provide {
+            Shutdown.Source(new_shutdown_state(), new_shutdown_wake()),
+            SlotDealer.Fixed(holder.counters.share()),
+            PollerCountObserver.None,
+            WorkflowTaskPollSource.MockPoll(holder.poll.share()),
+            WorkflowTaskPollBuffer.Permitted,
+            Workflows.Stub(holder.workflows.share(), WorkerClient.duplicate(holder.client), NamespaceCapabilities {}),
+            temporalio.client.GrpcCaller.Scripted(holder.script.share()),
+        } {
+            g4_provide_and_run(holder, .GrpcMessageTooLarge)?
+        }
+    }
+}
+
+test "payloads_too_large_doesnt_spam_task_fails" {
+    // Their test of the same name: the completion mock returns a payload-limit violation as the
+    // status source. Blood's `grpc.Status` has no source chain, so the `[TMPRL1103]` error
+    // message is that source (`WorkerRpcError.from_call`). One `PayloadsTooLarge` fail, then
+    // the sixth completion succeeds.
+    provide { std.tasks.PoolTasks, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let cfg = MockPollCfg.from_resp_batches("fake_wf_id", g4_started_history(), g4_six_batches())
+        cfg.num_expected_fails = 1u64
+        cfg.completion_fails = g4_five_fails(false)
+        let holder = build_mock_pollers(move cfg)
+        let holder = g4_set_cache(move holder, 1u64)
+        defer MocksHolder.release(move holder)
+        provide {
+            Shutdown.Source(new_shutdown_state(), new_shutdown_wake()),
+            SlotDealer.Fixed(holder.counters.share()),
+            PollerCountObserver.None,
+            WorkflowTaskPollSource.MockPoll(holder.poll.share()),
+            WorkflowTaskPollBuffer.Permitted,
+            Workflows.Stub(holder.workflows.share(), WorkerClient.duplicate(holder.client), NamespaceCapabilities {}),
+            temporalio.client.GrpcCaller.Scripted(holder.script.share()),
+        } {
+            g4_provide_and_run(holder, .PayloadsTooLarge)?
+        }
+    }
+}
+
+fn g4_set_cache(move h: MocksHolder, max_cached_workflows: u64) -> MocksHolder {
+    let _ = std.sync.Shared.with_mutex(h.workflows, { mut s => {
+        s.max_cached_workflows = max_cached_workflows
+    } })
+    h
+}

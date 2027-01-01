@@ -4972,17 +4972,17 @@ was missing when the ledger was written.
 | `core_tests/mod.rs`'s `ignores_workflow_options_updated_event`'s sibling — none | — (landed) |
 | `core_tests/workflow_tasks.rs::continue_as_new_preserves_some_values` | the ContinueAsNew machine is on the Lane 8 branch (`c537734`), NOT in `origin/main` — the port's workflow machines still answer "Workflow command not yet supported by the M5b-2a-2 machines" for `ContinueAsNewWorkflowExecution` |
 | `core_tests/workflow_tasks.rs::jobless_replay_autocompletions_resume_in_fetch_completion_order`, `jobless_replay_fetch_does_not_hold_other_runs_activations`, `paginated_replay_forced_failure_does_not_request_history` | the replay worker's PAGE-FETCH interaction — the port fetches every page eagerly (the `WorkflowHistory` divergence), so the "fetch in the middle of a replay, at a specific page, with a GATED second page" seam the three legs need does not exist. (`fetching_to_continue_replay_works` and `paginated_replay_runs_cancellation_activation_before_advancing` DID port: their fetches are the whole remaining history, which the eager fetch covers — the two-page scripted reply cycles through the `Script`'s steps.) |
-| `core_tests/workflow_tasks.rs::payloads_too_large_doesnt_spam_task_fails`, `grpc_message_too_large_doesnt_spam_task_fails` | the port's WFT-completion path does not detect a payload-limit rejection (only the ACTIVITY path does — `activities.blood`'s `recover_payload_limit`); the leg needs that production change |
+| `core_tests/workflow_tasks.rs::payloads_too_large_doesnt_spam_task_fails`, `grpc_message_too_large_doesnt_spam_task_fails` | ✓ **LANDED** (`feat/gap-fixes-4`) — `gap_wft_limits_tests.blood`. The completion path reports the size rejection once (`report_wft_failure`'s attempt > 1 drop) then evicts. Their status-source downcast is the `[TMPRL1103]` message (`WorkerRpcError.from_call`); the meter count of 5 is deferred with workflow-task metrics |
 | `core_tests/workflow_tasks.rs::buffered_work_drained_on_shutdown` | the 50-task streaming poll (`stream::iter`) — the mock poller hands out a bounded list, and their claim needs the poll loop to spin and buffer |
-| `core_tests/workflow_tasks.rs::no_race_acquiring_permits`, `reserve_slot` | a `tokio::sync::Barrier` seam for two concurrent polls — the port's poll source is a single-threaded scripted list |
-| `core_tests/workflow_tasks.rs::ignores_reload_for_timed_out_task_after_retry_advances_cache` | the WFT-timeout RETRY path (the port's WFT timeout reporting is one-shot) |
+| `core_tests/workflow_tasks.rs::no_race_acquiring_permits`, `reserve_slot` | **dissolved** (`feat/gap-fixes-4`). A counter barrier needs no racing `Channel.recv` (measured: a losing recv drops the loser's pending task). It still cannot reproduce the race: the pull buffer acquires the permit before the poll RPC returns, so two polls cannot observe "two tasks, one permit". `reserve_slot` is not a separate test — the harvest paired the `SlotSupplier` method with this barrier. No trait object, so a custom supplier cannot park inside `reserve_slot` either |
+| `core_tests/workflow_tasks.rs::ignores_reload_for_timed_out_task_after_retry_advances_cache` | **dissolved** (`feat/gap-fixes-4`). `reload_is_superseded` drops a *failed* fetch the run has moved past; a *successful* stale page is still applied. The leg parks that page until the retry advances the cache. The park seam exists (`GrpcCaller.Parked`); the discard of a late successful reload does not |
 | `core_tests/workflow_tasks.rs::replay_persisted_update_completion` | the persisted-update completion's replay shape (their `managed_run.rs` unit harness) |
-| `core_tests/workflow_tasks.rs::slot_provider_cant_hand_out_more_permits_than_cache_size` | the tuner's cache-size cap (the tuner landed, but not this cap) |
+| `core_tests/workflow_tasks.rs::slot_provider_cant_hand_out_more_permits_than_cache_size` | ✓ **LANDED** (`feat/gap-fixes-4`) — `gap_cache_cap_tests.blood`. No trait object, so EndlessSupplier is a fixed supplier of 50; `dealer_counters_for_config` still caps at `max(2, cache)` and the 11th poll does not take a task |
 | `core_tests/queries.rs::legacy_query_after_complete`, `queries_arent_lost_in_buffer_void`, `query_replay_with_continue_as_new_doesnt_reply_empty_command`, `legacy_query_combined_with_timer_fire_repro` | the query legs' step order depends on the STREAMING mock (their `stream::iter` + `join!`): the pull harness cannot produce the "query task arrives while the run is being torn down" interleaving. Attempted and abandoned — the port's pull harness hands out the next task only when the run has no outstanding task, so the query task is never delivered while the eviction is outstanding |
 | `core_tests/queries.rs::build_id_set_properly_on_query_on_first_task` | `deployment_version_for_current_task` is hard-coded `.None` in `workflow_machines.blood` — the port never fills it |
 | `core_tests/query_eviction.rs::preserves_queries_buffered_during_same_run_eviction` (36 rstest combos) | the same streaming-mock gap (the 36 combos need the buffered-query channel under a live eviction) |
 | `core_tests/queries.rs::a_cached_run_takes_the_next_task_after_a_legacy_query_fails_to_catch_up` | the same streaming-mock gap plus two `Notify` seams (the heartbeat and the failure) |
-| `core_tests/activity_tasks.rs::worker_shutdown_awaits_activity_completion_flushing_result`, `activities_must_be_flushed_to_server_on_shutdown` | the hung in-flight RPC seam — `GrpcCaller.Scripted` answers synchronously; there is no way to park a call and release it after the shutdown starts |
+| `core_tests/activity_tasks.rs::worker_shutdown_awaits_activity_completion_flushing_result`, `activities_must_be_flushed_to_server_on_shutdown` | ✓ **LANDED** (`feat/gap-fixes-4`) — `gap_hung_rpc_tests.blood`. `GrpcCaller.Parked` holds one RPC until release (one sleeper, no racing recv). Shutdown waits on `completions_in_flight` and a checked-out heartbeat manager. Grace cancellation is still deferred, so both grace values pin the flush-wait |
 | `core_tests/activity_tasks.rs::graceful_shutdown` | `graceful_shutdown_period` is on `WorkerConfig` but the outstanding activities are NOT cancelled on shutdown (`activities.blood` lists it) |
 | `core_tests/activity_tasks.rs::retryable_net_error_exhaustion_is_nonfatal` | the port's retryable `Internal` on an activity completion is retried by the CLIENT's retry layer; the leg needs the exhaustion (no retries left) to be non-fatal |
 | `core_tests/activity_tasks.rs::no_eager_activities_requested_when_worker_options_disable_it`, `activity_tasks_from_completion_are_delivered` | ✓ **LANDED (PR #70, `d15798b`)** — `packages/core/eager_activities_tests.blood` (the eager-activity delivery + the client worker registry) |
@@ -4990,7 +4990,7 @@ was missing when the ledger was written.
 | `core_tests/nexus_operations.rs` (4 legs) + `core_tests/workers.rs`'s 13 Nexus legs | the Nexus machinery (not ported) |
 | `core_tests/workers.rs::test_task_type_combinations_unified` | the four task types' combinations (Nexus + local activities) |
 | `core_tests/workflow_tasks.rs::both_normal_and_sticky_pollers_poll_concurrently` | the sticky divergence stands — one poller task per queue, not their concurrent pool |
-| `core_tests/workflow_tasks.rs::wft_heartbeat_carries_lang_versioning_behavior` | the WFT-heartbeat manager (`RecordWorkflowTaskHeartbeat` is not ported) |
+| `core_tests/workflow_tasks.rs::wft_heartbeat_carries_lang_versioning_behavior` | ✓ **LANDED** (`feat/gap-fixes-4`) — `gap_wft_heartbeat_tests.blood`. The heartbeat is the held completion with `force_create_new_workflow_task` (their mock reads that flag, not a separate RPC). It carries `lang_versioning_behavior`, not Unspecified |
 | `core_tests/workflow_tasks.rs::la_resolution_after_wft_not_found_during_eviction` | the `Notify` sync + the concurrently spawned completion (the failing-completion seam now exists — `core_tests_worker_evictions.blood` uses it — but the leg's concurrent shape does not) |
 | `core_tests/local_activity_workflow_task.rs::failed_tasks_from_every_history_page_are_named` | the paged mock client (the `Script` returns the LAST entry per RPC name, so a second + a last page cannot be scripted) |
 | the `StartHeartbeatTimeout` (LA heartbeat) legs | the LA heartbeat timeout (`LocalActivityNotification::HeartbeatTimeout` is deferred — `local_activities.blood` accepts the request and ignores it) |
@@ -4998,3 +4998,73 @@ was missing when the ledger was written.
 `blood check` clean; `blood lint` 3 (baseline, 0 new). The seven legs are offline — they need no
 server. (The workspace's offline count after this branch also includes PR #70's eager-activity
 legs: 880 pass offline, up from 858 at `c77fd7b`.)
+
+## Gap sprint 4 — WFT completion size rejection (2027-01-01, `feat/gap-fixes-4`)
+
+`wf_activation_completed` now classifies a failed `complete_workflow_task` the way their
+`handle_activation_completed_success` does: `request_too_large` → `RequestTooLarge`,
+`message_too_large` → `GrpcMessageTooLarge`, `payload_limit` → `PayloadsTooLarge`. The report
+goes through `report_wft_failure` (first attempt only); the existing eviction still runs.
+
+- 2027-01-01 — **Their status-source downcast is the `[TMPRL1103]` message.** `grpc.Status` has
+  no source chain. `WorkerRpcError.from_call` sets `payload_limit` when the message is the
+  error-limit display. Path/size/limit are not on the wire; the failure text only needs class
+  and severity.
+- 2027-01-01 — **The meter count of 5 is not asserted.** `workflow_task_execution_failed` is
+  still deferred with the workflow-task metric set. The mock fail tally (1, with the cause)
+  is their `num_expected_fails` + matcher.
+
+## Gap sprint 4 — hung activity RPC (2027-01-01, `feat/gap-fixes-4`)
+
+`GrpcCaller.Parked` (test_help) parks one named RPC until `HungRpcGate.release`. The waiter
+sleeps on the flag; there is no `Channel.recv`, so the measured racing-recv loss does not
+apply. It answers from the same `Script` through `Script.answer`.
+
+Shutdown waits until outstanding activities are gone, `completions_in_flight` is 0, and the
+heartbeat manager is not checked out, before `hb_shutdown`. A completion increments the
+counter when it leaves the map and drops it when it returns, including a hung result RPC.
+An in-flight heartbeat holds `heartbeats_checked_out` until `put_heartbeats`; the completion's
+evict waits for that, matching their "evict returns after the in-flight report".
+
+- 2027-01-01 — **Grace does not cancel outstanding activities.** Both values of
+  `activities_must_be_flushed_to_server_on_shutdown` pin the flush-wait. Their short grace
+  still lets the client call finish; we have no grace cancellation to abort it.
+
+## Gap sprint 4 — WFT heartbeat versioning (2027-01-01, `feat/gap-fixes-4`)
+
+A completion held for an outstanding local activity stores `lang_versioning_behavior`.
+The timeout heartbeat (`heartbeat_autocomplete`) reports that behavior on the completion
+instead of the synthetic Unspecified. Their test's mock reads `force_create_new_workflow_task`
+on `RespondWorkflowTaskCompleted`; there is no separate `RecordWorkflowTaskHeartbeat` call
+in the completion path they assert. The RPC is not added.
+
+- 2027-01-01 — **The heartbeat is pull-fired.** Their spawned sleep becomes a clock advance
+  plus the next workflow poll, the same adaptation as the LA heartbeat pump.
+
+## Gap sprint 4 — permit-acquire barrier (2027-01-01, dissolved)
+
+`no_race_acquiring_permits` and the harvest's paired `reserve_slot` stay deferred.
+
+A counter barrier (N sleepers on a shared count, one release flag) needs no racing
+`Channel.recv`. Measured constraint: a losing `Channel.recv` fails `ChannelClosed` while the
+channel is open, and the next wait never sees the task. That is why the barrier must not be
+two racing recvs.
+
+It still does not reproduce their race. Their stream polls, then reserves when the task
+arrives; the barrier lets two polls return together so a missing reservation panics. This
+port's `WorkflowTaskPollBuffer.Permitted` acquires the permit before the poll RPC returns a
+task, so two polls cannot observe "two tasks, one permit". `reserve_slot` is not a test name
+in `workflow_tasks.rs`; the harvest paired the `SlotSupplier` method with this barrier. No
+trait object, so a custom supplier cannot park inside `reserve_slot` either.
+
+## Gap sprint 4 — stale WFT reload (2027-01-01, dissolved)
+
+`ignores_reload_for_timed_out_task_after_retry_advances_cache` stays deferred.
+
+`wf_handle_failed_fetch` drops a failed reload whose started id the run has already passed
+(`reload_is_superseded`). A successful page that arrives after the retry has advanced the
+cache is still applied. Their three cases park that page (`oneshot`) until the retry
+completes, then assert the page produces no activation and requests no further page. The
+park seam (`GrpcCaller.Parked`) can hold `GetWorkflowExecutionHistory`; the discard of a late
+successful reload is the missing production path, and it is not a one-line check on the
+failed-fetch arm.

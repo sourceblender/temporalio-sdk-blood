@@ -1,0 +1,92 @@
+namespace temporalio.core
+
+// Their `wft_heartbeat_carries_lang_versioning_behavior`.
+//
+// Parity oracle: temporalio/sdk-rust `core_tests/workflow_tasks.rs` @ 5aee6c9.
+//
+// Core heartbeats a WFT while a local activity is still running. The heartbeat is a completion
+// with `force_create_new_workflow_task`, and it must carry the versioning behavior lang reported
+// (Pinned), not the worker default. Their `RecordWorkflowTaskHeartbeat` RPC is this completion
+// in the port — the mock reads `force_create_new_workflow_task` on `RespondWorkflowTaskCompleted`.
+
+fn g4v_pinned_la(move run_id: str) -> coresdk.workflow_completion.WorkflowActivationCompletion {
+    coresdk.workflow_completion.WorkflowActivationCompletion {
+        run_id: run_id,
+        status: .Some(.Successful(coresdk.workflow_completion.Success {
+            commands: [
+                coresdk.workflow_commands.WorkflowCommand {
+                    variant: .Some(.ScheduleLocalActivity(coresdk.workflow_commands.ScheduleLocalActivity {
+                        seq: 1u32,
+                        activity_id: "1",
+                        activity_type: DEFAULT_ACTIVITY_TYPE,
+                        schedule_to_close_timeout: .Some(google.protobuf.Duration { seconds: 60, nanos: 0 }),
+                        start_to_close_timeout: .Some(google.protobuf.Duration { seconds: 60, nanos: 0 }),
+                        cancellation_type: .TryCancel,
+                        ..coresdk.workflow_commands.ScheduleLocalActivity {}
+                    })),
+                },
+            ],
+            used_internal_flags: [],
+            versioning_behavior: .Pinned,
+        })),
+    }
+}
+
+test "wft_heartbeat_carries_lang_versioning_behavior" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Test, std.sys.Random.Fixed } {
+        let t = TestHistoryBuilder {}
+        let _ = TestHistoryBuilder.add_wfe_started_with_wft_timeout(
+            mut t,
+            google.protobuf.Duration { seconds: 1, nanos: 0 },
+        )
+        TestHistoryBuilder.add_full_wf_task(mut t)
+        let cfg = MockPollCfg.from_resp_batches("fake_wf_id", t, [.AllHistory])
+        cfg.enforce_correct_number_of_polls = false
+        let holder = build_mock_pollers(move cfg)
+        let holder = wk_set_cache(move holder, 1u64)
+        defer MocksHolder.release(move holder)
+        provide {
+            Shutdown.Source(new_shutdown_state(), new_shutdown_wake()),
+            SlotDealer.Fixed(holder.counters.share()),
+            PollerCountObserver.None,
+            WorkflowTaskPollSource.MockPoll(holder.poll.share()),
+            WorkflowTaskPollBuffer.Permitted,
+            Workflows.Stub(holder.workflows.share(), WorkerClient.duplicate(holder.client), NamespaceCapabilities {}),
+            temporalio.client.GrpcCaller.Scripted(holder.script.share()),
+        } {
+            let act = Worker.poll_workflow_activation(holder.worker)?
+            Worker.complete_workflow_activation(holder.worker, g4v_pinned_la(act.run_id.clone()))?
+            MocksHolder.sync(holder)
+            // 80% of the 1s timeout is 800ms. Past that, the next poll heartbeats.
+            hb_advance(900)
+            let second: std.Result<coresdk.workflow_activation.WorkflowActivation, PollError> = try {
+                Worker.poll_workflow_activation(holder.worker)?
+            }
+            let _ = second
+            MocksHolder.sync(holder)
+            let reqs = std.sync.Shared.with_mutex(holder.script, { s => {
+                temporalio.client.Script.requests(s)
+            } })
+            let found: bool = false
+            let i: u64 = 0
+            while i < reqs.len() {
+                if reqs[i].rpc == "RespondWorkflowTaskCompleted" {
+                    let decoded: std.Result<temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedRequest, proto.Error> = try {
+                        temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedRequest.decode(
+                            reqs[i].proto.view_of(),
+                            proto.Options.standard(),
+                        )?
+                    }
+                    if decoded is .Ok(req) {
+                        if req.force_create_new_workflow_task {
+                            assert req.versioning_behavior == .Pinned
+                            found = true
+                        }
+                    }
+                }
+                i += 1
+            }
+            assert found
+        }
+    }
+}
