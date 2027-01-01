@@ -170,14 +170,21 @@ pub struct WorkflowsState {
     /// after an activation completed with the workflow unfinished, keyed by run id. The next WFT
     /// for that run reuses them instead of bootstrapping fresh. Retained entries hold no permit;
     /// `shutdown` drains them. With `max_cached_workflows > 0` these entries are the idle half of
-    /// the run cache and evict by LRU (M6 L0-b); at 0 the retention is unbounded (the M4c
-    /// stand-in — see docs/CLONE-MAP.md).
+    /// the run cache and evict by LRU (M6 L0-b); at 0 the retention of an *unfinished* run is
+    /// unbounded (the M4c stand-in — see docs/CLONE-MAP.md). A *finished* run at 0 is dropped
+    /// unless `evict_finished_at_zero` is set.
     pub retained: std.Map<str, WorkflowMachines> = std.Map.new<str, WorkflowMachines>(),
     /// The worker's run-cache capacity (their `WorkerConfig.max_cached_workflows`): the bound of
-    /// the LRU over `outstanding` + `retained` runs. 0 = the harness's no-cache mode — the
-    /// retention stays unbounded and no eviction activation is ever issued on the cache's
-    /// behalf. M6 L0-b.
+    /// the LRU over `outstanding` + `retained` runs. 0 = the harness's no-cache mode — unfinished
+    /// runs stay retained and no cache-full eviction is issued. M6 L0-b.
     pub max_cached_workflows: u64 = 0u64,
+    /// Their `process_post_activation` ending eviction at a zero-size cache. Their `0` evicts a
+    /// finished run (`WorkflowExecutionEnding`) the same as a nonzero cache; the harness's default
+    /// `0` does not, because hello-world and the redelivery legs assert `retained == 0` the moment
+    /// the completion returns (the M4c stand-in). Set this to engage their ending eviction without
+    /// turning on zero-mode auto-eviction of every WFT (`request_eviction_of_lru_run` /
+    /// `CacheFull`), which those legs still depend on not happening. Gap-fixes-7.
+    pub evict_finished_at_zero: bool = false,
     /// The replay worker's flag (their `WorkerConfig.replay_only`): the engine replays canned
     /// histories — activations come purely from history, the run's `RemoveFromCache` is
     /// requested as soon as its replay finishes (`wf_replay_post_activate`), and the machines
@@ -214,9 +221,10 @@ pub struct WorkflowsState {
     /// (their `BufferedTasks.query_only_tasks`). The harness enqueues them; the poll loop
     /// applies the front one only once that run is neither outstanding nor evicting, so a
     /// legacy query can arrive alongside outstanding work without superseding it. Normal
-    /// polls never land here — the scripted sequence is undisturbed. Flagged: the query-task
-    /// delivery path their streaming mock needs. 2027-01-01.
-    pub query_inbox: std.Vec<temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse> = [],
+    /// polls never land here — the scripted sequence is undisturbed. The permit is taken at
+    /// enqueue (their pull buffer acquires before the task enters the stream), so a later
+    /// `initiate_shutdown` — which closes the dealer — cannot strand the query. 2027-01-01.
+    pub query_inbox: std.Vec<InboxQuery> = [],
     /// Activations a completion produced for the run it completed (their WFStream: "completions
     /// can return more than one activation" — the multi-sequence replay loop queues the next
     /// sequence's activation). They ship on the next `next_workflow_activation` *before* any new
@@ -1258,6 +1266,14 @@ pub layer Workflows.Stub(
             for k in pending_keys {
                 let _ = s.pending.remove(k)
             }
+            let qi: u64 = 0
+            while qi < s.query_inbox.len() {
+                match s.query_inbox[qi].permit.clone() {
+                    .Some(p) => OwnedMeteredSemPermit.release(move p),
+                    .None => (),
+                }
+                qi += 1
+            }
             s.query_inbox = []
             let buffered_keys: std.Vec<str> = []
             for k in s.buffered.keys_view() {
@@ -1864,14 +1880,19 @@ priv fn wf_activation_completed(
         && query_responses[0].query_id == LEGACY_QUERY_ID
     // The worker's run-cache capacity — read once for this completion's eviction
     // decisions (their `WorkerConfig.max_cached_workflows`). M6 L0-b.
+    // `evict_finished_at_zero` is their ending eviction at cache 0 (process_post_activation
+    // does not check the cache size). The default leaves it off — see the field. Gap-fixes-7.
     let max_cached: u64 = std.sync.Shared.with_mutex(state, { s => { s.max_cached_workflows } })
+    let evict_finished_at_zero: bool = std.sync.Shared.with_mutex(state, { s => { s.evict_finished_at_zero } })
+    let keep_finished: bool = max_cached > 0u64 || evict_finished_at_zero
     if is_legacy_only {
         // Their `process_post_activation`'s ending eviction applies here too: a finished
-        // run at a nonzero cache stays cached until its WorkflowExecutionEnding eviction
-        // completes. M6 L0-b.
+        // run stays cached until its WorkflowExecutionEnding eviction completes. At cache 0
+        // that is `evict_finished_at_zero` (their zero-size mode); the default drops it.
+        // M6 L0-b / gap-fixes-7.
         let workflow_finished: bool = wm_workflow_is_finished(wfm)
         let retained_machines: std.Option<WorkflowMachines> =
-            if !workflow_finished || max_cached > 0u64 { .Some(wfm.clone()) } else { .None }
+            if !workflow_finished || keep_finished { .Some(wfm.clone()) } else { .None }
         task.machines = wfm
         let legacy_qr = query_responses[0].clone()
         respond_legacy_query_wrapped(
@@ -1895,7 +1916,7 @@ priv fn wf_activation_completed(
                 } })
             },
         }
-        if workflow_finished && max_cached > 0u64 {
+        if workflow_finished && keep_finished {
             let _ = wf_request_eviction(state, run_id.clone(), "Workflow completed", .WorkflowExecutionEnding, .None)
         }
         return
@@ -2225,11 +2246,13 @@ priv fn wf_activation_completed(
     // unfinished keeps its machines for the next WFT sequence. The clone happens before
     // `wm_metadata_for_wft_complete(move wfm)` consumes the machines; the retained entry
     // holds no permit (the task's permit is released below, like their `ManagedRun`'s).
-    // At a nonzero cache a FINISHED run is retained too — their `process_post_activation`
-    // keeps it cached until its WorkflowExecutionEnding eviction completes. M6 L0-b.
+    // A FINISHED run is retained when the cache is nonzero, or when zero-size ending
+    // eviction is on — their `process_post_activation` keeps it cached until its
+    // WorkflowExecutionEnding eviction completes. The default cache-0 drop is the M4c
+    // stand-in. M6 L0-b / gap-fixes-7.
     let workflow_finished: bool = wm_workflow_is_finished(wfm)
     let retained_machines: std.Option<WorkflowMachines> =
-        if !workflow_finished || max_cached > 0u64 { .Some(wfm.clone()) } else { .None }
+        if !workflow_finished || keep_finished { .Some(wfm.clone()) } else { .None }
     let sdk_metadata = wm_metadata_for_wft_complete(move wfm)
 
     // Their autocomplete arm: a heartbeat core sends without lang reuses the behavior lang
@@ -2354,8 +2377,10 @@ priv fn wf_activation_completed(
     }
     // Their process_post_activation's ending eviction: a finished run whose WFT completion
     // was reported requests the WorkflowExecutionEnding eviction — the run leaves the cache
-    // when that activation completes. At 0 the run is simply dropped (the M4c stand-in —
-    // hello-world asserts `retained == 0` after the final completion). M6 L0-b.
+    // when that activation completes. Their check does not look at the cache size
+    // (workflow_stream.rs `process_post_activation`). The harness's default cache 0 still
+    // drops the run (hello-world asserts `retained == 0` the moment the completion returns);
+    // `evict_finished_at_zero` is that check, for the cache-0 rows. M6 L0-b / gap-fixes-7.
     //
     // Their same function applies a WFT returned on the completion (and a buffered query)
     // BEFORE that check. Requesting the eviction here would make the next poll issue
@@ -2364,7 +2389,7 @@ priv fn wf_activation_completed(
     let defer_ending: bool = std.sync.Shared.with_mutex(state, { s => {
         wf_run_has_queued_followup(s, run_id.clone())
     } })
-    if workflow_finished && max_cached > 0u64 && sent is .Ok(_) && !defer_ending {
+    if workflow_finished && keep_finished && sent is .Ok(_) && !defer_ending {
         let _ = wf_request_eviction(state, run_id.clone(), "Workflow completed", .WorkflowExecutionEnding, .None)
     }
     if sent is .Err(e) {
@@ -2825,7 +2850,7 @@ priv fn wf_run_has_queued_followup(s: view WorkflowsState, run_id: str) -> bool 
     }
     i = 0
     while i < s.query_inbox.len() {
-        let rid: str = match s.query_inbox[i].workflow_execution {
+        let rid: str = match s.query_inbox[i].resp.workflow_execution {
             .Some(e) => e.run_id.clone(),
             .None => "",
         }
@@ -2927,14 +2952,32 @@ priv fn wf_issue_for_run(
     } })
 }
 
+/// A legacy query waiting to be applied, plus the slot taken when it was buffered.
+///
+/// Their pull buffer acquires the permit before the task enters the stream. `initiate_shutdown`
+/// closes the workflow dealer (`worker.blood`) and `SlotDealer.acquire` refuses once `Shutdown`
+/// is triggered — a query that waited until delivery to take a slot would be stranded. The
+/// permit is therefore taken here, at enqueue, and released if the query is never applied.
+/// Gap-fixes-7.
+pub struct InboxQuery {
+    pub resp: temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse,
+    pub permit: std.Option<OwnedMeteredSemPermit> = .None,
+}
+
 /// Enqueue a legacy-query poll the streaming mock delivered while its run still held a
 /// workflow task (their `BufferedTasks.buffer` of a query-only task). The poll loop applies
-/// it once the run is free. Flagged: query-task delivery alongside outstanding work.
+/// it once the run is free. The slot is taken now — see `InboxQuery`.
 pub fn workflows_enqueue_query_alongside(
     state: std.sync.Shared<std.sync.Mutex<WorkflowsState>>,
     move resp: temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse,
-) -> () {
-    let _ = std.sync.Shared.with_mutex(state, { mut s => { s.query_inbox.push(move resp) } })
+) -> () needs { SlotDealer } {
+    let permit: std.Option<OwnedMeteredSemPermit> = match SlotDealer.try_acquire(.Workflow) {
+        .Some(slot) => .Some(OwnedMeteredSemPermit { kind: .Workflow, slot: slot }),
+        .None => .None,
+    }
+    let _ = std.sync.Shared.with_mutex(state, { mut s => {
+        s.query_inbox.push(InboxQuery { resp: resp, permit: permit })
+    } })
 }
 
 /// How many query tasks are waiting to be applied (their buffered query-only count).
@@ -2955,7 +2998,7 @@ priv fn wf_take_ready_query(
         if s.query_inbox.len() == 0u64 {
             false
         } else {
-            let run_id: str = match s.query_inbox[0].workflow_execution {
+            let run_id: str = match s.query_inbox[0].resp.workflow_execution {
                 .Some(e) => e.run_id.clone(),
                 .None => "",
             }
@@ -2965,12 +3008,23 @@ priv fn wf_take_ready_query(
         }
     } })
     if !ready { return .None }
-    let .Some(slot) = SlotDealer.acquire(.Workflow) else { return .None }
-    let permit = OwnedMeteredSemPermit { kind: .Workflow, slot: slot }
+    // A permit taken at enqueue survives `initiate_shutdown` (the dealer is closed; `acquire`
+    // returns None). A query that arrived without one still tries here, and stays put if the
+    // dealer refuses — their stream never drops a buffered query for lack of a slot.
+    let held: std.Option<OwnedMeteredSemPermit> = std.sync.Shared.with_mutex(state, { s => {
+        s.query_inbox[0].permit.clone()
+    } })
+    let permit: OwnedMeteredSemPermit = match held {
+        .Some(p) => p,
+        .None => {
+            let .Some(slot) = SlotDealer.acquire(.Workflow) else { return .None }
+            OwnedMeteredSemPermit { kind: .Workflow, slot: slot }
+        },
+    }
     let resp: temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse =
         std.sync.Shared.with_mutex(state, { mut s => {
-            let kept: std.Vec<temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse> = []
-            let chosen = s.query_inbox[0].clone()
+            let kept: std.Vec<InboxQuery> = []
+            let chosen = s.query_inbox[0].resp.clone()
             let i: u64 = 1
             while i < s.query_inbox.len() {
                 kept.push(s.query_inbox[i].clone())
