@@ -492,6 +492,28 @@ pub fn json_signal_call<In: std.Json>(
     f(mut ctx, input)
 }
 
+/// Call a signal handler that takes NO input (their `#[signal]` method with no argument, e.g.
+/// `CounterWf::my_signal`). The runner records the delivery. M6 Lane 8 stage 2a.
+pub fn json_signal_call0(
+    f: fn(mut WorkflowContext) -> std.Result<(), WorkflowYield>,
+    mut ctx: WorkflowContext,
+) -> std.Result<(), WorkflowYield> {
+    f(mut ctx)
+}
+
+/// Call a query handler that takes NO input (their `#[query]` method with no argument, e.g.
+/// `CounterWf::get_counter`), and encode its result. M6 Lane 8 stage 2b.
+pub fn json_query_call0<Out: std.Json>(
+    f: fn(mut WorkflowContext) -> std.Result<Out, WorkflowYield>,
+    mut ctx: WorkflowContext,
+) -> std.Result<temporal.api.common.v1.Payload, WorkflowYield> {
+    let value: Out = match f(mut ctx) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    .Ok(temporalio.common.to_json_payload(value))
+}
+
 /// A payload remembered across activations without requiring `Payload` to be `Clone`.
 pub struct StoredPayload {
     /// `json/plain` or `binary/null`.
@@ -760,12 +782,11 @@ fn dispatch_signals(
 ) -> (WorkflowRunState, std.Option<str>) {
     let state = applied
     let failure: std.Option<str> = .None
-    let pending: std.Vec<ReceivedSignal> = state.pending_signals.clone()
-    state.pending_signals = []
+    let pending: std.Vec<ReceivedSignal> = std.mem.take(mut state.pending_signals)
     let pi: u64 = 0
     while pi < pending.len() {
         let signal: ReceivedSignal = pending[pi].clone()
-        let handler: std.Option<SignalHandler> = find_signal_handler(registered, signal.name.clone())
+        let handler: std.Option<SignalHandler> = find_signal_handler(registered, signal.name)
         if handler is .None {
             // Their `Ok(None)` — an unhandled signal is dropped.
             pi += 1u64
@@ -775,15 +796,15 @@ fn dispatch_signals(
             .Some(x) => x,
             .None => continue,
         }
-        let handler_ctx = workflow_context_from(state, run_id.clone(), replaying, timestamp.clone(), task_queue.clone())
-        let payloads: std.Vec<temporal.api.common.v1.Payload> = restore_payloads(signal.input.clone())
+        let handler_ctx = workflow_context_from(state, run_id, replaying, timestamp, task_queue)
+        let payloads: std.Vec<temporal.api.common.v1.Payload> = restore_payloads(signal.input)
         let handler_run = h.run
         let result: std.Result<(), WorkflowYield> = handler_run(move handler_ctx, move payloads)
         match move result {
             .Ok(()) => state.signals.push(signal),
             .Err(.Failed { message }) => failure = .Some(message),
             .Err(.FailedTask { message }) => failure = .Some(message),
-            .Err(.Pending) => failure = .Some("a signal handler yielded pending".clone()),
+            .Err(.Pending) => failure = .Some("a signal handler yielded pending"),
         }
         pi += 1u64
     }
@@ -809,7 +830,7 @@ fn dispatch_queries(
     while qi < query_jobs.len() {
         let query = query_jobs[qi].clone()
         let query_id: str = query.query_id.clone()
-        let handler: std.Option<QueryHandler> = find_query_handler(registered, query.query_type.clone())
+        let handler: std.Option<QueryHandler> = find_query_handler(registered, query.query_type)
         if handler is .None {
             out.push(query_failure_command(query_id, "No query handler for '${query.query_type}'"))
             qi += 1u64
@@ -819,7 +840,7 @@ fn dispatch_queries(
             .Some(x) => x,
             .None => continue,
         }
-        let query_ctx = workflow_context_from(applied, run_id.clone(), replaying, timestamp.clone(), task_queue.clone())
+        let query_ctx = workflow_context_from(applied, run_id, replaying, timestamp, task_queue)
         // The query job's `arguments` are already `Payload`s (their `WorkflowQuery.query_args`).
         let payloads: std.Vec<temporal.api.common.v1.Payload> = query.arguments.clone()
         let query_run = h.run
