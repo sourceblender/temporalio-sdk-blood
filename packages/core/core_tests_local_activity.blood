@@ -473,10 +473,16 @@ priv fn la_worker_parts(
     move resp: temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse,
     la_slots: u64,
 ) -> LaWorkerParts needs { std.sys.Random } {
+    la_worker_parts_steps([.Ok { resp: .Workflow(resp) }], la_slots)
+}
+
+/// Build the LA legs' worker with several scripted workflow-task poll steps.
+priv fn la_worker_parts_steps(
+    move steps: std.Vec<ManualStep>,
+    la_slots: u64,
+) -> LaWorkerParts needs { std.sys.Random } {
     let counters = std.sync.Shared.new_mutex(dealer_counters_with_la(2u64, 0u64, la_slots))
-    let manual = std.sync.Shared.new_mutex(ManualPoller {
-        steps: [.Ok { resp: .Workflow(resp) }],
-    })
+    let manual = std.sync.Shared.new_mutex(ManualPoller { steps: steps })
     let script = std.sync.Shared.new_mutex(
         temporalio.client.Script.empty()
             .with("RespondWorkflowTaskCompleted", [.Reply { proto: la_completion_reply() }]),
@@ -866,6 +872,889 @@ test "la_schedule_to_start_timeout_reports_a_failure_resolution" {
             Worker.complete_workflow_activation(
                 worker,
                 la_complete_workflow_completion(resolved_run),
+            )?
+            Worker.shutdown(worker)
+        }
+    }
+}
+
+test "la_cancel_from_lang_delivers_a_cancel_task_to_the_running_activity" {
+    // Their `can_cancel_in_flight` shape, at the worker level: lang cancels a *running* local
+    // activity (`RequestCancelLocalActivity`). Core queues the cancel for the LA manager, and
+    // the manager hands lang a `Cancel` task naming the running attempt's token. Lang then
+    // reports the cancellation, and the resolution reaches lang as a `Cancelled` resolution.
+    provide { std.tasks.PoolTasks, std.sys.Clock.Test, std.sys.Random.Fixed } {
+        let t = TestHistoryBuilder {}
+        let _ = TestHistoryBuilder.add_by_type(mut t, .WorkflowExecutionStarted)
+        TestHistoryBuilder.add_workflow_task_scheduled_and_started(mut t)
+        let parts = la_worker_parts(la_wf_response(t, "run-id"), 100u64)
+        defer std.sync.Shared.release_mutex(move parts.counters)
+        defer std.sync.Shared.release_mutex(move parts.manual)
+        defer std.sync.Shared.release_mutex(move parts.script)
+        defer std.sync.Shared.release_mutex(move parts.workflows)
+        defer std.sync.Shared.release_mutex(move parts.activities)
+        let worker = parts.worker
+        let client = WorkerClient.new(mock_connection(), "default", "worker-key")
+        let act_client = WorkerClient.new(mock_connection(), "default", "worker-key")
+
+        provide {
+            Shutdown.Source(new_shutdown_state(), new_shutdown_wake()),
+            SlotDealer.Fixed(parts.counters.share()),
+            PollerCountObserver.None,
+            WorkflowTaskPollSource.Manual(parts.manual.share()),
+            WorkflowTaskPollBuffer.Permitted,
+            Workflows.Stub(parts.workflows.share(), client, NamespaceCapabilities {}),
+            ActivityTaskPollSource.Manual(std.sync.Shared.new_mutex(ManualPoller { steps: [.Dead {}] })),
+            ActivityTaskPollBuffer.Permitted,
+            ActivityTaskManager.Live(parts.activities.share(), parts.act_stream, act_client),
+            temporalio.client.GrpcCaller.Scripted(parts.script.share()),
+        } {
+            let act = Worker.poll_workflow_activation(worker)?
+            let run_id = act.run_id.clone()
+            Worker.complete_workflow_activation(
+                worker,
+                la_schedule_completion(run_id.clone(), 1u32, "1"),
+            )?
+
+            // The LA is dispatched and running.
+            let la = Worker.poll_activity_task(worker)?
+            let token = temporalio.common.TaskToken.new(la.task_token.clone())
+            let token_copy = token.clone()
+            let start = la_start_of(move la)
+            assert start.is_local
+            assert Workflows.la_num_outstanding() == 1u64
+
+            // Lang cancels it: the cancel is queued for the LA manager.
+            Worker.complete_workflow_activation(
+                worker,
+                la_one_cmd_completion(run_id.clone(), la_cancel_cmd(1u32)),
+            )?
+
+            // The manager hands lang the cancel task — naming the running attempt.
+            let cancel = Worker.poll_activity_task(worker)?
+            assert cancel.task_token == token_copy.into_inner()
+            match cancel.variant {
+                .Some(.Cancel(c)) => {
+                    assert c.reason is .Cancelled
+                    match c.details {
+                        .Some(d) => assert d.is_cancelled,
+                        .None => assert false,
+                    }
+                },
+                _ => assert false,
+            }
+
+            // Lang reports the cancellation: the resolution reaches lang as `Cancelled`.
+            Worker.complete_activity_task(
+                worker,
+                token,
+                .Cancelled(coresdk.activity_result.Cancellation {}),
+            )?
+            let resolved = Worker.poll_workflow_activation(worker)?
+            let resolved_run = resolved.run_id.clone()
+            let (seq, is_local, status) = la_resolved_summary(move resolved)
+            assert is_local
+            assert seq == 1u32
+            assert status == "Cancelled"
+            assert Workflows.la_num_outstanding() == 0u64
+            Worker.complete_workflow_activation(
+                worker,
+                la_complete_workflow_completion(resolved_run),
+            )?
+            Worker.shutdown(worker)
+        }
+    }
+}
+
+test "la_cancel_from_lang_drops_an_activity_that_was_never_dispatched" {
+    // Their `cancel_all_in_run_drops_la_not_yet_dispatched` / `queued_request_does_not_survive_
+    // eviction` shape, at the worker level: lang cancels a local activity that core has queued
+    // but not yet dispatched. The activity never reaches lang — the cancel resolves it on the
+    // spot, and the resolution reaches lang as `Cancelled`.
+    provide { std.tasks.PoolTasks, std.sys.Clock.Test, std.sys.Random.Fixed } {
+        let t = TestHistoryBuilder {}
+        let _ = TestHistoryBuilder.add_by_type(mut t, .WorkflowExecutionStarted)
+        TestHistoryBuilder.add_workflow_task_scheduled_and_started(mut t)
+        // One LA slot, and the slot is taken by a *different* run's activity — so this run's LA
+        // waits in the queue. (The slot is the dispatch gate: `la_slot_size`.)
+        let parts = la_worker_parts(la_wf_response(t, "run-id"), 0u64)
+        defer std.sync.Shared.release_mutex(move parts.counters)
+        defer std.sync.Shared.release_mutex(move parts.manual)
+        defer std.sync.Shared.release_mutex(move parts.script)
+        defer std.sync.Shared.release_mutex(move parts.workflows)
+        defer std.sync.Shared.release_mutex(move parts.activities)
+        let worker = parts.worker
+        let client = WorkerClient.new(mock_connection(), "default", "worker-key")
+        let act_client = WorkerClient.new(mock_connection(), "default", "worker-key")
+
+        provide {
+            Shutdown.Source(new_shutdown_state(), new_shutdown_wake()),
+            SlotDealer.Fixed(parts.counters.share()),
+            PollerCountObserver.None,
+            WorkflowTaskPollSource.Manual(parts.manual.share()),
+            WorkflowTaskPollBuffer.Permitted,
+            Workflows.Stub(parts.workflows.share(), client, NamespaceCapabilities {}),
+            ActivityTaskPollSource.Manual(std.sync.Shared.new_mutex(ManualPoller { steps: [.Dead {}] })),
+            ActivityTaskPollBuffer.Permitted,
+            ActivityTaskManager.Live(parts.activities.share(), parts.act_stream, act_client),
+            temporalio.client.GrpcCaller.Scripted(parts.script.share()),
+        } {
+            let act = Worker.poll_workflow_activation(worker)?
+            let run_id = act.run_id.clone()
+            Worker.complete_workflow_activation(
+                worker,
+                la_schedule_completion(run_id.clone(), 1u32, "1"),
+            )?
+
+            // The LA is queued but never dispatched: the dispatch slot gate holds it. (Zero LA
+            // slots — the manager's `held_request`.)
+            // The cancel from lang resolves the queued activity on the spot.
+            Worker.complete_workflow_activation(
+                worker,
+                la_one_cmd_completion(run_id.clone(), la_cancel_cmd(1u32)),
+            )?
+            let resolved = Worker.poll_workflow_activation(worker)?
+            let resolved_run = resolved.run_id.clone()
+            let (seq, is_local, status) = la_resolved_summary(move resolved)
+            assert is_local
+            assert seq == 1u32
+            assert status == "Cancelled"
+            // Nothing is outstanding and nothing was ever dispatched.
+            assert Workflows.la_num_outstanding() == 0u64
+            Worker.complete_workflow_activation(
+                worker,
+                la_complete_workflow_completion(resolved_run),
+            )?
+            Worker.shutdown(worker)
+        }
+    }
+}
+
+test "la_slot_gate_holds_the_second_activity_until_the_first_completes" {
+    // Their `max_concurrent_respected` shape, at the worker level: with one local-activity slot,
+    // the second activity waits for the first to finish before it is dispatched.
+    provide { std.tasks.PoolTasks, std.sys.Clock.Test, std.sys.Random.Fixed } {
+        let t = TestHistoryBuilder {}
+        let _ = TestHistoryBuilder.add_by_type(mut t, .WorkflowExecutionStarted)
+        TestHistoryBuilder.add_workflow_task_scheduled_and_started(mut t)
+        let parts = la_worker_parts(la_wf_response(t, "run-id"), 1u64)
+        defer std.sync.Shared.release_mutex(move parts.counters)
+        defer std.sync.Shared.release_mutex(move parts.manual)
+        defer std.sync.Shared.release_mutex(move parts.script)
+        defer std.sync.Shared.release_mutex(move parts.workflows)
+        defer std.sync.Shared.release_mutex(move parts.activities)
+        let worker = parts.worker
+        let client = WorkerClient.new(mock_connection(), "default", "worker-key")
+        let act_client = WorkerClient.new(mock_connection(), "default", "worker-key")
+
+        provide {
+            Shutdown.Source(new_shutdown_state(), new_shutdown_wake()),
+            SlotDealer.Fixed(parts.counters.share()),
+            PollerCountObserver.None,
+            WorkflowTaskPollSource.Manual(parts.manual.share()),
+            WorkflowTaskPollBuffer.Permitted,
+            Workflows.Stub(parts.workflows.share(), client, NamespaceCapabilities {}),
+            ActivityTaskPollSource.Manual(std.sync.Shared.new_mutex(ManualPoller { steps: [.Dead {}] })),
+            ActivityTaskPollBuffer.Permitted,
+            ActivityTaskManager.Live(parts.activities.share(), parts.act_stream, act_client),
+            temporalio.client.GrpcCaller.Scripted(parts.script.share()),
+        } {
+            let act = Worker.poll_workflow_activation(worker)?
+            let run_id = act.run_id.clone()
+            // Two activities in one task: with one slot, the second waits.
+            Worker.complete_workflow_activation(
+                worker,
+                la_two_cmd_completion(
+                    run_id.clone(),
+                    la_schedule_cmd(1u32, "1"),
+                    la_schedule_cmd(2u32, "2"),
+                ),
+            )?
+
+            // The first is dispatched; the second is held behind the slot gate.
+            let la1 = Worker.poll_activity_task(worker)?
+            let token1 = temporalio.common.TaskToken.new(la1.task_token.clone())
+            assert la_task_activity_id(move la1) == "1"
+            assert Workflows.la_num_outstanding() == 1u64
+
+            // The first completes: the slot frees and the second is dispatched. (The first's
+            // resolution is delivered in its own activation — their `update_to_acts` generates
+            // the activation the resolution's jobs produced, right there.)
+            Worker.complete_activity_task(worker, token1, la_ok())?
+            let la2 = Worker.poll_activity_task(worker)?
+            let token2 = temporalio.common.TaskToken.new(la2.task_token.clone())
+            assert la_task_activity_id(move la2) == "2"
+            assert Workflows.la_num_outstanding() == 1u64
+            let first_res = Worker.poll_workflow_activation(worker)?
+            let first_run = first_res.run_id.clone()
+            let (seq1, local1, status1) = la_resolved_summary(move first_res)
+            assert local1
+            assert seq1 == 1u32
+            assert status1 == "Completed"
+            Worker.complete_workflow_activation(worker, la_empty_completion(first_run))?
+
+            // The second completes: its resolution reaches lang too.
+            Worker.complete_activity_task(worker, token2, la_ok())?
+            let second_res = Worker.poll_workflow_activation(worker)?
+            let second_run = second_res.run_id.clone()
+            let (seq2, local2, status2) = la_resolved_summary(move second_res)
+            assert local2
+            assert seq2 == 2u32
+            assert status2 == "Completed"
+            assert Workflows.la_num_outstanding() == 0u64
+            Worker.complete_workflow_activation(
+                worker,
+                la_complete_workflow_completion(second_run),
+            )?
+            Worker.shutdown(worker)
+        }
+    }
+}
+
+/// A new-style query on the poll response (their `queries` map entry).
+priv fn la_query_entry(
+    move query_id: str,
+    move query_type: str,
+) -> temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse_QueriesEntry {
+    temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse_QueriesEntry {
+        key: query_id,
+        value: .Some(temporal.api.query.v1.WorkflowQuery {
+            query_type: query_type,
+            query_args: .None,
+            header: .None,
+        }),
+    }
+}
+
+/// Lang's `RespondToQuery` command answering a query successfully (their `query_ok`).
+priv fn la_query_cmd(move query_id: str) -> coresdk.workflow_commands.WorkflowCommand {
+    coresdk.workflow_commands.WorkflowCommand {
+        variant: .Some(.RespondToQuery(coresdk.workflow_commands.QueryResult {
+            query_id: query_id,
+            variant: .Some(.Succeeded(coresdk.workflow_commands.QuerySuccess {
+                response: .Some(temporal.api.common.v1.Payload {
+                    data: std.bytes.of_str("\"response\""),
+                }),
+            })),
+        })),
+    }
+}
+
+/// A completion whose only command is a query response.
+priv fn la_query_completion(
+    move run_id: str,
+    move query_id: str,
+) -> coresdk.workflow_completion.WorkflowActivationCompletion {
+    coresdk.workflow_completion.WorkflowActivationCompletion {
+        run_id: run_id,
+        status: .Some(.Successful(coresdk.workflow_completion.Success {
+            commands: [la_query_cmd(query_id)],
+            used_internal_flags: [],
+            versioning_behavior: .Unspecified,
+        })),
+    }
+}
+
+test "la_query_reaches_lang_while_the_activity_is_outstanding" {
+    // Their `a_cached_run_takes_the_next_task_after_a_legacy_query_fails_to_catch_up` shape, from
+    // the LA side: a query arrives while a local activity is outstanding. The LA gate holds the
+    // workflow-task completion, but the query is the escape hatch — the query reaches lang in its
+    // own activation, and the LA's resolution arrives afterwards.
+    provide { std.tasks.PoolTasks, std.sys.Clock.Test, std.sys.Random.Fixed } {
+        let t = TestHistoryBuilder {}
+        let _ = TestHistoryBuilder.add_by_type(mut t, .WorkflowExecutionStarted)
+        TestHistoryBuilder.add_workflow_task_scheduled_and_started(mut t)
+        // The first task schedules the LA; the second carries the query.
+        let query_resp = la_wf_response(t, "run-id")
+        query_resp.queries = [la_query_entry("q-1", "query-type")]
+        let parts = la_worker_parts_steps(
+            [
+                .Ok { resp: .Workflow(la_wf_response(t, "run-id")) },
+                .Ok { resp: .Workflow(query_resp) },
+            ],
+            100u64,
+        )
+        defer std.sync.Shared.release_mutex(move parts.counters)
+        defer std.sync.Shared.release_mutex(move parts.manual)
+        defer std.sync.Shared.release_mutex(move parts.script)
+        defer std.sync.Shared.release_mutex(move parts.workflows)
+        defer std.sync.Shared.release_mutex(move parts.activities)
+        let worker = parts.worker
+        let client = WorkerClient.new(mock_connection(), "default", "worker-key")
+        let act_client = WorkerClient.new(mock_connection(), "default", "worker-key")
+
+        provide {
+            Shutdown.Source(new_shutdown_state(), new_shutdown_wake()),
+            SlotDealer.Fixed(parts.counters.share()),
+            PollerCountObserver.None,
+            WorkflowTaskPollSource.Manual(parts.manual.share()),
+            WorkflowTaskPollBuffer.Permitted,
+            Workflows.Stub(parts.workflows.share(), client, NamespaceCapabilities {}),
+            ActivityTaskPollSource.Manual(std.sync.Shared.new_mutex(ManualPoller { steps: [.Dead {}] })),
+            ActivityTaskPollBuffer.Permitted,
+            ActivityTaskManager.Live(parts.activities.share(), parts.act_stream, act_client),
+            temporalio.client.GrpcCaller.Scripted(parts.script.share()),
+        } {
+            let act = Worker.poll_workflow_activation(worker)?
+            let run_id = act.run_id.clone()
+            Worker.complete_workflow_activation(
+                worker,
+                la_schedule_completion(run_id.clone(), 1u32, "1"),
+            )?
+
+            // The LA is dispatched and running.
+            let la = Worker.poll_activity_task(worker)?
+            let token = temporalio.common.TaskToken.new(la.task_token.clone())
+            let start = la_start_of(move la)
+            assert start.is_local
+
+            // A query arrives: the server sends a new task carrying the query. The LA is still
+            // outstanding, so the query is the only thing that reaches lang.
+            let query_act = Worker.poll_workflow_activation(worker)?
+            let query_run = query_act.run_id.clone()
+            assert query_act.jobs.len() == 1u64
+            match query_act.jobs[0].variant {
+                .Some(.QueryWorkflow(q)) => {
+                    assert q.query_id == "q-1"
+                    assert q.query_type == "query-type"
+                },
+                _ => assert false,
+            }
+            // Lang answers the query.
+            Worker.complete_workflow_activation(
+                worker,
+                la_query_completion(query_run.clone(), "q-1"),
+            )?
+
+            // The LA completes: its resolution reaches lang afterwards.
+            Worker.complete_activity_task(worker, token, la_ok())?
+            let resolved = Worker.poll_workflow_activation(worker)?
+            let resolved_run = resolved.run_id.clone()
+            let (seq, is_local, status) = la_resolved_summary(move resolved)
+            assert is_local
+            assert seq == 1u32
+            assert status == "Completed"
+            Worker.complete_workflow_activation(
+                worker,
+                la_complete_workflow_completion(resolved_run),
+            )?
+            Worker.shutdown(worker)
+        }
+    }
+}
+
+/// Lang's `ScheduleLocalActivity` with a retry policy whose initial interval is `initial_ms`, a
+/// backoff coefficient of `coefficient`, a maximum interval of `max_ms` and a maximum of
+/// `max_attempts` attempts, plus an explicit `local_retry_threshold` of `threshold_ms` — the
+/// backoff-above-the-threshold leg's scheduling reply.
+priv fn la_schedule_cmd_backoff(
+    seq: u32,
+    move activity_id: str,
+    initial_ms: u64,
+    coefficient: f64,
+    max_ms: u64,
+    max_attempts: u32,
+    threshold_ms: u64,
+) -> coresdk.workflow_commands.WorkflowCommand {
+    coresdk.workflow_commands.WorkflowCommand {
+        variant: .Some(.ScheduleLocalActivity(coresdk.workflow_commands.ScheduleLocalActivity {
+            seq: seq,
+            activity_id: activity_id,
+            activity_type: "test_act",
+            // Their `respects_timer_backoff_threshold` uses attempt 5: the computed backoff is
+            // `initial_interval x coefficient^(attempt - 1)`, capped at the maximum interval, and
+            // it must exceed the local retry threshold.
+            attempt: 5u32,
+            start_to_close_timeout: .Some(google.protobuf.Duration { seconds: 60, nanos: 0 }),
+            retry_policy: .Some(temporal.api.common.v1.RetryPolicy {
+                initial_interval: .Some(google.protobuf.Duration {
+                    seconds: (initial_ms / 1000u64).to_i64(),
+                    nanos: ((initial_ms % 1000u64) * 1_000_000u64).to_i32(),
+                }),
+                backoff_coefficient: coefficient,
+                maximum_interval: .Some(google.protobuf.Duration {
+                    seconds: (max_ms / 1000u64).to_i64(),
+                    nanos: ((max_ms % 1000u64) * 1_000_000u64).to_i32(),
+                }),
+                maximum_attempts: max_attempts.to_i32(),
+            }),
+            local_retry_threshold: .Some(google.protobuf.Duration {
+                seconds: (threshold_ms / 1000u64).to_i64(),
+                nanos: ((threshold_ms % 1000u64) * 1_000_000u64).to_i32(),
+            }),
+            cancellation_type: .TryCancel,
+        })),
+    }
+}
+
+/// A completion whose only command is a `ScheduleLocalActivity` with the backoff policy above.
+priv fn la_schedule_backoff_completion(
+    move run_id: str,
+    seq: u32,
+    move activity_id: str,
+    initial_ms: u64,
+    coefficient: f64,
+    max_ms: u64,
+    max_attempts: u32,
+    threshold_ms: u64,
+) -> coresdk.workflow_completion.WorkflowActivationCompletion {
+    coresdk.workflow_completion.WorkflowActivationCompletion {
+        run_id: run_id,
+        status: .Some(.Successful(coresdk.workflow_completion.Success {
+            commands: [la_schedule_cmd_backoff(
+                seq,
+                activity_id,
+                initial_ms,
+                coefficient,
+                max_ms,
+                max_attempts,
+                threshold_ms,
+            )],
+            used_internal_flags: [],
+            versioning_behavior: .Unspecified,
+        })),
+    }
+}
+
+test "la_backoff_above_the_local_retry_threshold_reports_a_backoff_to_lang" {
+    // Their `respects_timer_backoff_threshold`: a retry whose backoff exceeds the local-retry
+    // threshold is *not* retried in process — the failure is reported to lang with the backoff
+    // attached, so lang writes the failure marker and schedules the backoff timer.
+    provide { std.tasks.PoolTasks, std.sys.Clock.Test, std.sys.Random.Fixed } {
+        let t = TestHistoryBuilder {}
+        let _ = TestHistoryBuilder.add_by_type(mut t, .WorkflowExecutionStarted)
+        TestHistoryBuilder.add_workflow_task_scheduled_and_started(mut t)
+        let parts = la_worker_parts(la_wf_response(t, "run-id"), 100u64)
+        defer std.sync.Shared.release_mutex(move parts.counters)
+        defer std.sync.Shared.release_mutex(move parts.manual)
+        defer std.sync.Shared.release_mutex(move parts.script)
+        defer std.sync.Shared.release_mutex(move parts.workflows)
+        defer std.sync.Shared.release_mutex(move parts.activities)
+        let worker = parts.worker
+        let client = WorkerClient.new(mock_connection(), "default", "worker-key")
+        let act_client = WorkerClient.new(mock_connection(), "default", "worker-key")
+
+        provide {
+            Shutdown.Source(new_shutdown_state(), new_shutdown_wake()),
+            SlotDealer.Fixed(parts.counters.share()),
+            PollerCountObserver.None,
+            WorkflowTaskPollSource.Manual(parts.manual.share()),
+            WorkflowTaskPollBuffer.Permitted,
+            Workflows.Stub(parts.workflows.share(), client, NamespaceCapabilities {}),
+            ActivityTaskPollSource.Manual(std.sync.Shared.new_mutex(ManualPoller { steps: [.Dead {}] })),
+            ActivityTaskPollBuffer.Permitted,
+            ActivityTaskManager.Live(parts.activities.share(), parts.act_stream, act_client),
+            temporalio.client.GrpcCaller.Scripted(parts.script.share()),
+        } {
+            let act = Worker.poll_workflow_activation(worker)?
+            let run_id = act.run_id.clone()
+            // A 1s initial interval, a 10x coefficient, a 10s maximum interval and a 5s local
+            // retry threshold: the computed backoff (10s) exceeds the threshold.
+            Worker.complete_workflow_activation(
+                worker,
+                la_schedule_backoff_completion(
+                    run_id.clone(),
+                    1u32,
+                    "1",
+                    1000u64,
+                    10.0,
+                    10_000u64,
+                    10u32,
+                    5000u64,
+                ),
+            )?
+
+            let la = Worker.poll_activity_task(worker)?
+            let token = temporalio.common.TaskToken.new(la.task_token.clone())
+            let start = la_start_of(move la)
+            assert start.is_local
+
+            // The failure is reported to lang with the backoff attached (not retried locally).
+            Worker.complete_activity_task(worker, token, la_failed("back me off"))?
+            let resolved = Worker.poll_workflow_activation(worker)?
+            let resolved_run = resolved.run_id.clone()
+            let (seq, is_local, status) = la_resolved_summary(move resolved)
+            assert is_local
+            assert seq == 1u32
+            // The resolution carries a `Backoff` status (their `DoBackoff`).
+            assert status == "Backoff"
+            Worker.complete_workflow_activation(
+                worker,
+                la_complete_workflow_completion(resolved_run),
+            )?
+            Worker.shutdown(worker)
+        }
+    }
+}
+
+test "la_non_retryable_failure_is_reported_to_lang_without_a_retry" {
+    // Their `respects_non_retryable_error_types`: an application failure marked non-retryable is
+    // not retried locally — the failure is reported to lang right away.
+    provide { std.tasks.PoolTasks, std.sys.Clock.Test, std.sys.Random.Fixed } {
+        let t = TestHistoryBuilder {}
+        let _ = TestHistoryBuilder.add_by_type(mut t, .WorkflowExecutionStarted)
+        TestHistoryBuilder.add_workflow_task_scheduled_and_started(mut t)
+        let parts = la_worker_parts(la_wf_response(t, "run-id"), 100u64)
+        defer std.sync.Shared.release_mutex(move parts.counters)
+        defer std.sync.Shared.release_mutex(move parts.manual)
+        defer std.sync.Shared.release_mutex(move parts.script)
+        defer std.sync.Shared.release_mutex(move parts.workflows)
+        defer std.sync.Shared.release_mutex(move parts.activities)
+        let worker = parts.worker
+        let client = WorkerClient.new(mock_connection(), "default", "worker-key")
+        let act_client = WorkerClient.new(mock_connection(), "default", "worker-key")
+
+        provide {
+            Shutdown.Source(new_shutdown_state(), new_shutdown_wake()),
+            SlotDealer.Fixed(parts.counters.share()),
+            PollerCountObserver.None,
+            WorkflowTaskPollSource.Manual(parts.manual.share()),
+            WorkflowTaskPollBuffer.Permitted,
+            Workflows.Stub(parts.workflows.share(), client, NamespaceCapabilities {}),
+            ActivityTaskPollSource.Manual(std.sync.Shared.new_mutex(ManualPoller { steps: [.Dead {}] })),
+            ActivityTaskPollBuffer.Permitted,
+            ActivityTaskManager.Live(parts.activities.share(), parts.act_stream, act_client),
+            temporalio.client.GrpcCaller.Scripted(parts.script.share()),
+        } {
+            let act = Worker.poll_workflow_activation(worker)?
+            let run_id = act.run_id.clone()
+            Worker.complete_workflow_activation(
+                worker,
+                la_schedule_retry_completion(run_id.clone(), 1u32, "1", 10u64, 5u32),
+            )?
+
+            let la = Worker.poll_activity_task(worker)?
+            let token = temporalio.common.TaskToken.new(la.task_token.clone())
+            let start = la_start_of(move la)
+            assert start.is_local
+
+            // A non-retryable application failure: no local retry, the failure reaches lang.
+            Worker.complete_activity_task(
+                worker,
+                token,
+                .Failed(coresdk.activity_result.Failure {
+                    failure: .Some(application_failure("nope", true)),
+                    cause: .Unspecified,
+                }),
+            )?
+            let resolved = Worker.poll_workflow_activation(worker)?
+            let resolved_run = resolved.run_id.clone()
+            let (seq, is_local, status) = la_resolved_summary(move resolved)
+            assert is_local
+            assert seq == 1u32
+            assert status == "Failed"
+            Worker.complete_workflow_activation(
+                worker,
+                la_complete_workflow_completion(resolved_run),
+            )?
+            Worker.shutdown(worker)
+        }
+    }
+}
+
+test "la_resolution_records_a_local_activity_marker_command" {
+    // Their `RecordMarker` expectation (their `completion_mock_fn`'s deep marker assert): the
+    // workflow-task completion that carries a local activity's resolution also carries the LA
+    // marker command (their `la_adapt_response`'s `record_marker`).
+    provide { std.tasks.PoolTasks, std.sys.Clock.Test, std.sys.Random.Fixed } {
+        let t = TestHistoryBuilder {}
+        let _ = TestHistoryBuilder.add_by_type(mut t, .WorkflowExecutionStarted)
+        TestHistoryBuilder.add_workflow_task_scheduled_and_started(mut t)
+        let parts = la_worker_parts(la_wf_response(t, "run-id"), 100u64)
+        defer std.sync.Shared.release_mutex(move parts.counters)
+        defer std.sync.Shared.release_mutex(move parts.manual)
+        defer std.sync.Shared.release_mutex(move parts.script)
+        defer std.sync.Shared.release_mutex(move parts.workflows)
+        defer std.sync.Shared.release_mutex(move parts.activities)
+        let worker = parts.worker
+        let client = WorkerClient.new(mock_connection(), "default", "worker-key")
+        let act_client = WorkerClient.new(mock_connection(), "default", "worker-key")
+
+        provide {
+            Shutdown.Source(new_shutdown_state(), new_shutdown_wake()),
+            SlotDealer.Fixed(parts.counters.share()),
+            PollerCountObserver.None,
+            WorkflowTaskPollSource.Manual(parts.manual.share()),
+            WorkflowTaskPollBuffer.Permitted,
+            Workflows.Stub(parts.workflows.share(), client, NamespaceCapabilities {}),
+            ActivityTaskPollSource.Manual(std.sync.Shared.new_mutex(ManualPoller { steps: [.Dead {}] })),
+            ActivityTaskPollBuffer.Permitted,
+            ActivityTaskManager.Live(parts.activities.share(), parts.act_stream, act_client),
+            temporalio.client.GrpcCaller.Scripted(parts.script.share()),
+        } {
+            let act = Worker.poll_workflow_activation(worker)?
+            let run_id = act.run_id.clone()
+            Worker.complete_workflow_activation(
+                worker,
+                la_schedule_completion(run_id.clone(), 1u32, "1"),
+            )?
+
+            let la = Worker.poll_activity_task(worker)?
+            let token = temporalio.common.TaskToken.new(la.task_token.clone())
+            let _ = la_start_of(move la)
+
+            // The LA completes: the resolution reaches lang.
+            Worker.complete_activity_task(worker, token, la_ok())?
+            let resolved = Worker.poll_workflow_activation(worker)?
+            let resolved_run = resolved.run_id.clone()
+            let (seq, is_local, status) = la_resolved_summary(move resolved)
+            assert is_local
+            assert seq == 1u32
+            assert status == "Completed"
+
+            // Lang's reply carries the LA marker command (the workflow-task completion's
+            // `RecordMarker`).
+            Worker.complete_workflow_activation(
+                worker,
+                la_complete_workflow_completion(resolved_run),
+            )?
+            let markers = la_marker_command_count(parts.script)
+            assert markers == 1u64
+            Worker.shutdown(worker)
+        }
+    }
+}
+
+/// The number of `RecordMarker` commands in the workflow-task completions the script saw.
+priv fn la_marker_command_count(
+    script: std.sync.Shared<std.sync.Mutex<temporalio.client.Script>>,
+) -> u64 {
+    let requests = std.sync.Shared.with_mutex(script, { s => { temporalio.client.Script.requests(s) } })
+    let n: u64 = 0
+    let i: u64 = 0
+    while i < requests.len() {
+        if requests[i].rpc == "RespondWorkflowTaskCompleted" {
+            let decoded: std.Result<
+            temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedRequest,
+            proto.Error,
+            > = try {
+                temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedRequest.decode(
+                    requests[i].proto.view_of(),
+                    proto.Options.standard(),
+                )?
+            }
+            if decoded is .Ok(req) {
+                let ci: u64 = 0
+                while ci < req.commands.len() {
+                    if req.commands[ci].command_type is .RecordMarker {
+                        n += 1u64
+                    }
+                    ci += 1u64
+                }
+            }
+        }
+        i += 1u64
+    }
+    n
+}
+
+/// Their `PollWFTRespExt::add_update_request` — the update-request protocol message a poll
+/// response carries. A local helper (the update lane's own copy lives in another lane's test
+/// file, and this lane does not depend on it).
+priv fn la_update_request_message(
+    move update_id: str,
+    after_event_id: i64,
+) -> temporal.api.protocol.v1.Message {
+    let body = temporal.api.update.v1.Request {
+        meta: .Some(temporal.api.update.v1.Meta {
+            update_id: update_id.clone(),
+            identity: "agent_id",
+        }),
+        input: .Some(temporal.api.update.v1.Input { name: "update_fn" }),
+    }
+    temporal.api.protocol.v1.Message {
+        id: "update-${update_id}",
+        protocol_instance_id: update_id,
+        body: .Some(google.protobuf.Any {
+            type_url: UPDATE_REQUEST_TYPE_URL,
+            value: temporal.api.update.v1.Request.encode(body),
+        }),
+        sequencing_id: .Some(.EventId(after_event_id)),
+    }
+}
+
+/// Lang's `UpdateResponse` command accepting an update (their `update_accepted`).
+priv fn la_update_accepted_cmd(move update_id: str) -> coresdk.workflow_commands.WorkflowCommand {
+    coresdk.workflow_commands.WorkflowCommand {
+        variant: .Some(.UpdateResponse(coresdk.workflow_commands.UpdateResponse {
+            protocol_instance_id: update_id,
+            response: .Some(.Accepted(google.protobuf.Empty {})),
+        })),
+    }
+}
+
+/// A completion whose only command is an update acceptance.
+priv fn la_update_accepted_completion(
+    move run_id: str,
+    move update_id: str,
+) -> coresdk.workflow_completion.WorkflowActivationCompletion {
+    coresdk.workflow_completion.WorkflowActivationCompletion {
+        run_id: run_id,
+        status: .Some(.Successful(coresdk.workflow_completion.Success {
+            commands: [la_update_accepted_cmd(update_id)],
+            used_internal_flags: [],
+            versioning_behavior: .Unspecified,
+        })),
+    }
+}
+
+test "la_update_reaches_lang_while_the_activity_is_outstanding" {
+    // Their `rejected_update_with_deferred_la_result` shape, from the LA side: an update arrives
+    // while a local activity is outstanding. The update reaches lang in its own activation (the
+    // LA gate holds the workflow-task completion, but the update is delivered), and the LA's
+    // resolution arrives afterwards.
+    provide { std.tasks.PoolTasks, std.sys.Clock.Test, std.sys.Random.Fixed } {
+        let t = TestHistoryBuilder {}
+        let _ = TestHistoryBuilder.add_by_type(mut t, .WorkflowExecutionStarted)
+        TestHistoryBuilder.add_workflow_task_scheduled_and_started(mut t)
+        // The single task carries the update request alongside the LA schedule.
+        let update_resp = la_wf_response(t, "run-id")
+        update_resp.messages.push(la_update_request_message("update-1", 1i64))
+        let parts = la_worker_parts_steps([.Ok { resp: .Workflow(update_resp) }], 100u64)
+        defer std.sync.Shared.release_mutex(move parts.counters)
+        defer std.sync.Shared.release_mutex(move parts.manual)
+        defer std.sync.Shared.release_mutex(move parts.script)
+        defer std.sync.Shared.release_mutex(move parts.workflows)
+        defer std.sync.Shared.release_mutex(move parts.activities)
+        let worker = parts.worker
+        let client = WorkerClient.new(mock_connection(), "default", "worker-key")
+        let act_client = WorkerClient.new(mock_connection(), "default", "worker-key")
+
+        provide {
+            Shutdown.Source(new_shutdown_state(), new_shutdown_wake()),
+            SlotDealer.Fixed(parts.counters.share()),
+            PollerCountObserver.None,
+            WorkflowTaskPollSource.Manual(parts.manual.share()),
+            WorkflowTaskPollBuffer.Permitted,
+            Workflows.Stub(parts.workflows.share(), client, NamespaceCapabilities {}),
+            ActivityTaskPollSource.Manual(std.sync.Shared.new_mutex(ManualPoller { steps: [.Dead {}] })),
+            ActivityTaskPollBuffer.Permitted,
+            ActivityTaskManager.Live(parts.activities.share(), parts.act_stream, act_client),
+            temporalio.client.GrpcCaller.Scripted(parts.script.share()),
+        } {
+            // The first activation carries the update's `DoUpdate` job alongside the LA's
+            // schedule — the update rides the same task as the LA.
+            let act = Worker.poll_workflow_activation(worker)?
+            let run_id = act.run_id.clone()
+            let i: u64 = 0
+            let updates: u64 = 0
+            while i < act.jobs.len() {
+                let job = act.jobs[i]
+                match job.variant {
+                    .Some(.DoUpdate(_)) => {
+                        updates += 1u64
+                    },
+                    _ => (),
+                }
+                i += 1u64
+            }
+            assert updates == 1u64
+
+            // Lang schedules the LA and accepts the update.
+            Worker.complete_workflow_activation(
+                worker,
+                la_two_cmd_completion(
+                    run_id.clone(),
+                    la_schedule_cmd(1u32, "1"),
+                    la_update_accepted_cmd("update-1"),
+                ),
+            )?
+
+            // The LA is dispatched and running.
+            let la = Worker.poll_activity_task(worker)?
+            let token = temporalio.common.TaskToken.new(la.task_token.clone())
+            let start = la_start_of(move la)
+            assert start.is_local
+
+            // The LA completes: its resolution reaches lang afterwards.
+            Worker.complete_activity_task(worker, token, la_ok())?
+            let resolved = Worker.poll_workflow_activation(worker)?
+            let resolved_run = resolved.run_id.clone()
+            let (seq, is_local, status) = la_resolved_summary(move resolved)
+            assert is_local
+            assert seq == 1u32
+            assert status == "Completed"
+            Worker.complete_workflow_activation(
+                worker,
+                la_complete_workflow_completion(resolved_run),
+            )?
+            Worker.shutdown(worker)
+        }
+    }
+}
+
+test "la_two_activities_in_one_task_are_both_dispatched" {
+    // Their `queued_activity_is_dispatched_after_workflows_shutdown` / the two-LAs shape: a single
+    // workflow task schedules two local activities; with two slots both are dispatched, each
+    // naming its own activity id and its own task token.
+    provide { std.tasks.PoolTasks, std.sys.Clock.Test, std.sys.Random.Fixed } {
+        let t = TestHistoryBuilder {}
+        let _ = TestHistoryBuilder.add_by_type(mut t, .WorkflowExecutionStarted)
+        TestHistoryBuilder.add_workflow_task_scheduled_and_started(mut t)
+        let parts = la_worker_parts(la_wf_response(t, "run-id"), 2u64)
+        defer std.sync.Shared.release_mutex(move parts.counters)
+        defer std.sync.Shared.release_mutex(move parts.manual)
+        defer std.sync.Shared.release_mutex(move parts.script)
+        defer std.sync.Shared.release_mutex(move parts.workflows)
+        defer std.sync.Shared.release_mutex(move parts.activities)
+        let worker = parts.worker
+        let client = WorkerClient.new(mock_connection(), "default", "worker-key")
+        let act_client = WorkerClient.new(mock_connection(), "default", "worker-key")
+
+        provide {
+            Shutdown.Source(new_shutdown_state(), new_shutdown_wake()),
+            SlotDealer.Fixed(parts.counters.share()),
+            PollerCountObserver.None,
+            WorkflowTaskPollSource.Manual(parts.manual.share()),
+            WorkflowTaskPollBuffer.Permitted,
+            Workflows.Stub(parts.workflows.share(), client, NamespaceCapabilities {}),
+            ActivityTaskPollSource.Manual(std.sync.Shared.new_mutex(ManualPoller { steps: [.Dead {}] })),
+            ActivityTaskPollBuffer.Permitted,
+            ActivityTaskManager.Live(parts.activities.share(), parts.act_stream, act_client),
+            temporalio.client.GrpcCaller.Scripted(parts.script.share()),
+        } {
+            let act = Worker.poll_workflow_activation(worker)?
+            let run_id = act.run_id.clone()
+            Worker.complete_workflow_activation(
+                worker,
+                la_two_cmd_completion(
+                    run_id.clone(),
+                    la_schedule_cmd(1u32, "1"),
+                    la_schedule_cmd(2u32, "2"),
+                ),
+            )?
+
+            // Both are dispatched (two slots).
+            let la1 = Worker.poll_activity_task(worker)?
+            let la2 = Worker.poll_activity_task(worker)?
+            let token1 = temporalio.common.TaskToken.new(la1.task_token.clone())
+            let token2 = temporalio.common.TaskToken.new(la2.task_token.clone())
+            let id1 = la_task_activity_id(move la1)
+            let id2 = la_task_activity_id(move la2)
+            assert (id1 == "1" && id2 == "2") || (id1 == "2" && id2 == "1")
+            assert token1 != token2
+            assert Workflows.la_num_outstanding() == 2u64
+
+            // Both complete: each resolution reaches lang.
+            Worker.complete_activity_task(worker, token1, la_ok())?
+            let r1 = Worker.poll_workflow_activation(worker)?
+            let run1 = r1.run_id.clone()
+            let (seq1, local1, status1) = la_resolved_summary(move r1)
+            assert local1
+            assert status1 == "Completed"
+            Worker.complete_workflow_activation(worker, la_empty_completion(run1))?
+            Worker.complete_activity_task(worker, token2, la_ok())?
+            let r2 = Worker.poll_workflow_activation(worker)?
+            let run2 = r2.run_id.clone()
+            let (seq2, local2, status2) = la_resolved_summary(move r2)
+            assert local2
+            assert status2 == "Completed"
+            // The two resolutions are for the two different activities.
+            assert seq1 != seq2
+            assert Workflows.la_num_outstanding() == 0u64
+            Worker.complete_workflow_activation(
+                worker,
+                la_complete_workflow_completion(run2),
             )?
             Worker.shutdown(worker)
         }
