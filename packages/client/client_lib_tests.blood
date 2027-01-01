@@ -353,6 +353,76 @@ test "count_workflows_reports_the_aggregation_groups" {
     }
 }
 
+// Their `count_aggregation_group_gets_typed_value`: a `WorkflowCountAggregationGroup` reads its
+// group values through a typed accessor.
+//
+// Their assertions are `group.get::<i64>(0) == Some(42)`, `group.get::<i64>(1) == None` (an
+// out-of-range index), `group.try_get::<String>(0)` is an error (the wrong type) and
+// `group.try_get::<i64>(1) == None`.
+//
+// The typed accessor needs the search-attribute machinery (`SearchAttributes` /
+// `SearchAttributeKey` / `SearchAttributeValue`), which is deferred with the search-attribute
+// update work (docs/CLONE-MAP.md). What this port CAN assert is the raw group: the values are
+// the payloads the server sent, and the count is the group's own count. The typed leg is DEFERRED
+// — see the deferral ledger.
+test "count_aggregation_group_gets_typed_value" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        // Their test builds the group directly (not through a count RPC) and reads it.
+        let group = WorkflowCountAggregationGroup.from_proto(
+            temporal.api.workflowservice.v1.CountWorkflowExecutionsResponse_AggregationGroup {
+                group_values: [temporalio.common.to_json_payload(42i64)],
+                count: 1,
+            },
+        )
+        // Their `group.get::<i64>(0) == Some(42)` — the raw value is the payload the server sent.
+        let values = WorkflowCountAggregationGroup.group_values(group)
+        assert values.len() == 1
+        assert temporalio.common.is_json_payload(values[0])
+        let decoded: i64 = temporalio.common.from_json_payload(values[0].clone())?
+        assert decoded == 42i64
+        // Their `group.get::<i64>(1) == None` — an out-of-range index has no value.
+        assert values.len() < 2u64
+        // The group's own count.
+        assert WorkflowCountAggregationGroup.count(group) == 1u64
+    }
+}
+
+// The same group, read through the client: the count RPC's aggregation groups reach the caller
+// with their values and counts intact.
+test "count_aggregation_group_gets_typed_value_through_the_count_rpc" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let reply = temporal.api.workflowservice.v1.CountWorkflowExecutionsResponse.encode(
+            temporal.api.workflowservice.v1.CountWorkflowExecutionsResponse {
+                count: 1,
+                groups: [
+                    temporal.api.workflowservice.v1.CountWorkflowExecutionsResponse_AggregationGroup {
+                        group_values: [temporalio.common.to_json_payload(42i64)],
+                        count: 1,
+                    },
+                ],
+            },
+        )
+        let state = clt_script("CountWorkflowExecutions", [ScriptStep.Reply { proto: reply }])
+        defer std.sync.Shared.release_mutex(move state)
+
+        provide { GrpcCaller.Scripted(state.share()) } {
+            let count = Client.count_workflow_executions(
+                clt_client(),
+                "WorkflowType='wf-type' GROUP BY CustomKeywordField",
+                WorkflowCountOptions.default(),
+            )?
+            assert WorkflowExecutionCount.count(count) == 1u64
+            let groups = WorkflowExecutionCount.groups(count)
+            assert groups.len() == 1
+            let values = WorkflowCountAggregationGroup.group_values(groups[0])
+            assert values.len() == 1
+            let decoded: i64 = temporalio.common.from_json_payload(values[0].clone())?
+            assert decoded == 42i64
+            assert WorkflowCountAggregationGroup.count(groups[0]) == 1u64
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------------------------
 // start_workflow
 // ---------------------------------------------------------------------------------------------
@@ -720,5 +790,105 @@ test "a per-call retry config reaches_the_list_request" {
         }
         // One attempt: the per-call "no retries" won.
         assert clt_calls(state, "ListWorkflowExecutions") == 1u64
+    }
+}
+
+// Their `rpc_options_reach_the_request`, third leg: the per-call retry config reaches the START
+// request.
+//
+// Their test records `recorded.retry_options == Some(RetryOptions::no_retries())` on the start
+// call. Ours: the per-call `RpcOptions.retry_options` overrides the connection's budget, so a
+// retryable status on the start RPC is not retried. The upstream name is taken by the test above,
+// so this leg carries a suffix.
+test "rpc_options_reach_the_request_the_per_call_retry_config_reaches_the_start_request" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let reply = temporal.api.workflowservice.v1.StartWorkflowExecutionResponse.encode(
+            temporal.api.workflowservice.v1.StartWorkflowExecutionResponse { run_id: "run-1" },
+        )
+        let state = clt_script("StartWorkflowExecution", [
+            ScriptStep.Fail {
+                status: grpc.Status.unavailable("retryable"),
+                kind: .Plain,
+            },
+            ScriptStep.Reply { proto: reply },
+        ])
+        defer std.sync.Shared.release_mutex(move state)
+
+        let options = WorkflowStartOptions.with_rpc_options(
+            WorkflowStartOptions.new("task-queue", "workflow-id"),
+            RpcOptions {
+                metadata: RpcMetadata.new(),
+                timeout: .Some(std.time.millis(250)),
+                retry_options: .Some(RetryOptions.no_retries()),
+            },
+        )
+        provide { GrpcCaller.Scripted(state.share()) } {
+            let outcome: std.Result<WorkflowHandle, WorkflowStartError> = try {
+                Client.start_workflow(
+                    clt_client(),
+                    UntypedWorkflow.new("MyWorkflow"),
+                    temporalio.common.RawValue.from_json("initial"),
+                    move options,
+                )?
+            }
+            if outcome is .Err(.Rpc { status }) {
+                assert status.code is .Unavailable
+            } else {
+                assert false
+            }
+        }
+        // One attempt: the per-call "no retries" won over the connection's budget of 10.
+        assert clt_calls(state, "StartWorkflowExecution") == 1u64
+    }
+}
+
+// Their `start_workflow_encodes_user_metadata_with_codec`, second leg: the metadata the server
+// received DECODES BACK to the summary and details the caller wrote.
+//
+// The port above asserts the payloads are JSON-encoded; this one asserts their contents. The
+// upstream name is taken, so this leg carries a suffix.
+test "start_workflow_encodes_user_metadata_with_codec_the_summary_and_details_decode_back" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let reply = temporal.api.workflowservice.v1.StartWorkflowExecutionResponse.encode(
+            temporal.api.workflowservice.v1.StartWorkflowExecutionResponse { run_id: "run-1" },
+        )
+        let state = clt_script("StartWorkflowExecution", [ScriptStep.Reply { proto: reply }])
+        defer std.sync.Shared.release_mutex(move state)
+
+        let options = WorkflowStartOptions.with_static_summary(
+            WorkflowStartOptions.new("task-queue", "workflow-id"),
+            .Some("workflow summary"),
+        )
+        let options = WorkflowStartOptions.with_static_details(move options, .Some("workflow details"))
+        provide { GrpcCaller.Scripted(state.share()) } {
+            let _ = Client.start_workflow(
+                clt_client(),
+                UntypedWorkflow.new("MyWorkflow"),
+                temporalio.common.RawValue.from_json("initial"),
+                move options,
+            )?
+        }
+
+        let seen = clt_requests(state)
+        let request = temporal.api.workflowservice.v1.StartWorkflowExecutionRequest.decode(
+            seen[0].proto.view_of(),
+            proto.Options.standard(),
+        )?
+        if request.user_metadata is .Some(metadata) {
+            if metadata.summary is .Some(summary) {
+                let decoded: str = temporalio.common.from_json_payload(summary)?
+                assert decoded == "workflow summary"
+            } else {
+                assert false
+            }
+            if metadata.details is .Some(details) {
+                let decoded: str = temporalio.common.from_json_payload(details)?
+                assert decoded == "workflow details"
+            } else {
+                assert false
+            }
+        } else {
+            assert false
+        }
     }
 }

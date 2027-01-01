@@ -212,6 +212,27 @@ test "workflow_result_details_support_typed_decoding" {
     assert consumed.len() == 1
 }
 
+// Their `workflow_result_details_support_typed_decoding`, second leg: the CODEC is applied to the
+// payloads, so the details' raw payloads differ from the ones the caller handed in.
+//
+// Their test asserts `assert_ne!(details.raw(), payloads)` — their `XorCodec` rewrites every
+// byte. This port's codec is the identity one (a value type with no trait-object seam, see
+// docs/CLONE-MAP.md), so the raw payloads are the caller's payloads unchanged. The upstream name
+// is taken by the test above, so this leg carries a suffix.
+test "workflow_result_details_support_typed_decoding_the_identity_codec_leaves_the_payloads_alone" {
+    let converter = temporalio.common.DataConverter.default()
+    let payload = converter.to_payload("workflow-result-details")?
+    let details = WorkflowResultDetails.with_converter([payload.clone()], converter)
+
+    // Their `assert_ne!(details.raw(), payloads)` — with the identity codec the two are equal.
+    let raw = WorkflowResultDetails.raw(details)
+    assert raw.len() == 1
+    assert raw[0].data == payload.data
+    // The decode still works.
+    let decoded: str = WorkflowResultDetails.deserialize(details)?
+    assert decoded == "workflow-result-details"
+}
+
 test "workflow_result_detail_conversion_errors_are_reported" {
     // Their test: a default payload cannot be decoded as a string, and the error is reported
     // rather than swallowed.
@@ -350,6 +371,85 @@ test "workflow_description_rejects_negative_history_length" {
             } else {
                 assert false
             }
+        }
+    }
+}
+
+// Their `workflow_description_rejects_negative_history_length`, second leg: the error's own text.
+//
+// Upstream asserts the whole message:
+//   "Encoding error: workflow history_length must be non-negative, got -1"
+// The `Encoding error: ` prefix is their `PayloadConversionError::EncodingError` Display, and the
+// rest is the description builder's message. The upstream name is taken by the test above, so
+// this leg carries a suffix.
+test "workflow_description_rejects_negative_history_length_the_error_text_names_the_bad_length" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let reply = temporal.api.workflowservice.v1.DescribeWorkflowExecutionResponse.encode(
+            temporal.api.workflowservice.v1.DescribeWorkflowExecutionResponse {
+                workflow_execution_info: .Some(temporal.api.workflow.v1.WorkflowExecutionInfo {
+                    history_length: -1,
+                }),
+            },
+        )
+        let state = std.sync.Shared.new_mutex(
+            Script.empty().with("DescribeWorkflowExecution", [ScriptStep.Reply { proto: reply }]),
+        )
+        defer std.sync.Shared.release_mutex(move state)
+
+        provide { GrpcCaller.Scripted(state.share()) } {
+            let outcome: std.Result<WorkflowExecutionDescription, WorkflowInteractionError> = try {
+                WorkflowHandle.describe(
+                    cwht_handle("run-id"),
+                    WorkflowDescribeOptions.default(),
+                )?
+            }
+            if outcome is .Err(.PayloadConversion { error }) {
+                // Their `err.to_string()`.
+                assert "${error}" == "Encoding error: workflow history_length must be non-negative, got -1"
+            } else {
+                assert false
+            }
+        }
+    }
+}
+
+// Their `workflow_description_accessors_expose_decoded_fields`, second leg: a status the client
+// does not know is reported as `WorkflowExecutionStatus::Unknown`.
+//
+// Upstream mutates the description's raw status to `123_456` and asserts `Unknown`. The upstream
+// name is free in this file (the lane's other port of that test lives in
+// `workflow_handle_tests.blood` under a different name), so this leg carries it.
+test "workflow_description_accessors_expose_decoded_fields_the_unknown_status_is_reported_as_unknown" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let reply = temporal.api.workflowservice.v1.DescribeWorkflowExecutionResponse.encode(
+            temporal.api.workflowservice.v1.DescribeWorkflowExecutionResponse {
+                workflow_execution_info: .Some(temporal.api.workflow.v1.WorkflowExecutionInfo {
+                    execution: .Some(temporal.api.common.v1.WorkflowExecution {
+                        workflow_id: "wf-id",
+                        run_id: "run-id",
+                    }),
+                    status: temporal.api.enums.v1.WorkflowExecutionStatus.Unknown(123_456i32),
+                    task_queue: "task-queue",
+                    history_length: 42,
+                }),
+            },
+        )
+        let state = std.sync.Shared.new_mutex(
+            Script.empty().with("DescribeWorkflowExecution", [ScriptStep.Reply { proto: reply }]),
+        )
+        defer std.sync.Shared.release_mutex(move state)
+
+        provide { GrpcCaller.Scripted(state.share()) } {
+            let d = WorkflowHandle.describe(
+                cwht_handle("run-id"),
+                WorkflowDescribeOptions.default(),
+            )?
+            assert WorkflowExecutionDescription.status(d) == .Unknown
+            // The other accessors still read the description the server sent.
+            assert WorkflowExecutionDescription.id(d) == "wf-id"
+            assert WorkflowExecutionDescription.run_id(d) == "run-id"
+            assert WorkflowExecutionDescription.task_queue(d) == "task-queue"
+            assert WorkflowExecutionDescription.history_length(d) == 42u64
         }
     }
 }
