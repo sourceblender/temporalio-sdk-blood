@@ -4678,12 +4678,39 @@ memo + retry policy + search attributes inherit).
 
 ### The signal / cancel-external legs
 
-| # | their test | ours | notes |
-|---|---|---|---|
-| 19 | `signal_workflow`'s target mapping (`SignalWorkflowTarget`) | `signal_workflow maps child and external targets to commands` | `Child` → `ChildWorkflowId`; `External` → `WorkflowExecution(NamespacedWorkflowExecution)`; `run_id.unwrap_or_default()` |
-| 20 | `ExternalWorkflowHandle` (`external_workflow` + `signal` / `cancel`) | `an external workflow handle signals and cancels its target` | the handle carries the worker's namespace; the cancel counter is independent of the signal counter |
-| 21 | the `register_unblocker(SignalExternal / RequestCancelExternal)` replay re-execution | `recorded signal and cancel-external resolutions answer the calls` | ok + failed legs for both families |
-| 22 | `cancelled_operations`' `CancellableID::SignalExternalWorkflow` idempotency | `cancel_signal_workflow is idempotent` | the second call is a no-op |
+| # | their test | ours | notes | status |
+|---|---|---|---|---|
+| 19 | `signal_workflow`'s target mapping (`SignalWorkflowTarget`) | `signal_workflow maps child and external targets to commands` | `Child` → `ChildWorkflowId`; `External` → `WorkflowExecution(NamespacedWorkflowExecution)`; `run_id.unwrap_or_default()` | matched |
+| 20 | `ExternalWorkflowHandle` (`external_workflow` + `signal` / `cancel`) | `an external workflow handle signals and cancels its target` | the handle carries the worker's namespace; the cancel counter is independent of the signal counter | matched |
+| 21 | the `register_unblocker(SignalExternal / RequestCancelExternal)` replay re-execution | `recorded signal and cancel-external resolutions answer the calls` | ok + failed legs for both families | matched |
+| 22 | `cancelled_operations`' `CancellableID::SignalExternalWorkflow` idempotency | `cancel_signal_workflow is idempotent` | the second call is a no-op | matched |
+
+> **2027-01-02 (the M3 marking lane) — the status column, and why these verdicts.**
+> The 4 rows of this table were UNMARKED (the last cell was prose). All four are `matched`,
+> and each rests on the TREE plus the upstream source it ports:
+>
+> - **row 19** — `packages/sdk/command_surface_tests.blood:586` declares
+>   `test "signal_workflow maps child and external targets to commands"`, and the upstream
+>   mapping it ports is IDENTICAL, not merely similar: upstream's `signal_workflow` builds
+>   `SignalWorkflowTarget::Child { workflow_id }` → `Target::ChildWorkflowId` and
+>   `External { namespace, workflow_id, run_id }` → `Target::WorkflowExecution(
+>   NamespacedWorkflowExecution { .., run_id: run_id.unwrap_or_default() })`
+>   (`crates/workflow/src/workflow_context.rs` @1654-1670) — the same `unwrap_or_default()`
+>   the row's note names, and the same `SignalWorkflowTarget` enum shape
+>   (`workflow_interceptors.rs` @1269).
+> - **row 20** — `command_surface_tests.blood:667` declares the leg. The upstream surface
+>   carries a namespace too: `pub struct ExternalWorkflowHandle { workflow_id, run_id,
+>   namespace, .. }` (@3942) — so the observable (the handle's namespace reaching the
+>   target) is the same on both sides.
+> - **row 21** — `command_surface_tests.blood:725` declares the leg. The upstream surface is
+>   `fn register_unblocker(&self, id: PendingCommandId, unblocker: oneshot::Sender<UnblockEvent>)`
+>   (@706); the observable — a recorded resolve job answers the call and NO command rides
+>   that execution — is what ours asserts (ok + failed, both families).
+> - **row 22** — `command_surface_tests.blood:801` declares the leg. The dated divergence
+>   states the SAME observable: "the cancel dedupe lists are full write-backs … `cancel_child`
+>   is first-reason-wins; `cancel_signal_workflow(seq)` is idempotent" (2027-01-01). The
+>   mechanism differs (upstream's `cancelled_operations.insert` returning false; ours a
+>   write-back list), the observable does not.
 
 ### The continue-as-new legs (sdk side)
 
