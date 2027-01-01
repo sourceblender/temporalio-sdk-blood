@@ -45,23 +45,23 @@ Our side: **15 tables / 169 rows** today.
 
 | # | upstream file (`machines/`) | upstream machine | upstream legs | our table (`pub const …_TRANSITIONS` in `packages/core/machines.blood`) | our rows | status |
 |---:|---|---|---:|---|---:|---|
-| 1 | `activity_state_machine.rs` | `ActivityMachine` | 29 | `ACTIVITY_TRANSITIONS` (`:620`) | 29 | **ported — exact** |
-| 2 | `cancel_external_state_machine.rs` | `CancelExternalMachine` | 5 | `CANCEL_EXTERNAL_TRANSITIONS` (`:671`) | 5 | **ported — exact** |
+| 1 | `activity_state_machine.rs` | `ActivityMachine` | 29 | `ACTIVITY_TRANSITIONS` (`:638`) | 29 | **ported — exact** |
+| 2 | `cancel_external_state_machine.rs` | `CancelExternalMachine` | 5 | `CANCEL_EXTERNAL_TRANSITIONS` (`:689`) | 5 | **ported — exact** |
 | 3 | `cancel_nexus_op_state_machine.rs` | `CancelNexusOpMachine` | 2 | — | — | **N/A — commented out upstream** (`mod.rs:7`); the cancel path lives inside `NexusOperationMachine` (its `Cancel` event / `Started::on_issue_cancel`) |
-| 4 | `cancel_workflow_state_machine.rs` | `CancelWorkflowMachine` | 3 | `CANCEL_WORKFLOW_TRANSITIONS` (`:583`) | 3 | **ported — exact** |
-| 5 | `child_workflow_state_machine.rs` | `ChildWorkflowMachine` | 52 | `CHILD_WORKFLOW_TRANSITIONS` (`:685`) | 52 | **ported — exact** |
-| 6 | `complete_workflow_state_machine.rs` | `CompleteWorkflowMachine` | 3 | `COMPLETE_WF_TRANSITIONS` (`:567`) | 3 | **ported — exact** |
-| 7 | `continue_as_new_workflow_state_machine.rs` | `ContinueAsNewWorkflowMachine` | 3 | `CONTINUE_AS_NEW_TRANSITIONS` (`:593`) | 3 | **ported — exact** |
-| 8 | `fail_workflow_state_machine.rs` | `FailWorkflowMachine` | 3 | `FAIL_WF_TRANSITIONS` (`:574`) | 3 | **ported — exact** |
-| 9 | `local_activity_state_machine.rs` | `LocalActivityMachine` | 19 | `LA_TRANSITIONS` (`:767`) | 19 | **ported — exact** |
+| 4 | `cancel_workflow_state_machine.rs` | `CancelWorkflowMachine` | 3 | `CANCEL_WORKFLOW_TRANSITIONS` (`:601`) | 3 | **ported — exact** |
+| 5 | `child_workflow_state_machine.rs` | `ChildWorkflowMachine` | 52 | `CHILD_WORKFLOW_TRANSITIONS` (`:703`) | 52 | **ported — exact** |
+| 6 | `complete_workflow_state_machine.rs` | `CompleteWorkflowMachine` | 3 | `COMPLETE_WF_TRANSITIONS` (`:585`) | 3 | **ported — exact** |
+| 7 | `continue_as_new_workflow_state_machine.rs` | `ContinueAsNewWorkflowMachine` | 3 | `CONTINUE_AS_NEW_TRANSITIONS` (`:611`) | 3 | **ported — exact** |
+| 8 | `fail_workflow_state_machine.rs` | `FailWorkflowMachine` | 3 | `FAIL_WF_TRANSITIONS` (`:592`) | 3 | **ported — exact** |
+| 9 | `local_activity_state_machine.rs` | `LocalActivityMachine` | 19 | `LA_TRANSITIONS` (`:793`) | 19 | **ported — exact** |
 | 10 | `modify_workflow_properties_state_machine.rs` | `ModifyWorkflowPropertiesMachine` | 2 | `MODIFY_WORKFLOW_PROPERTIES_TRANSITIONS` (`:781`) | 2 | **ported — exact** (landed by PR #82, `15099f5`) |
 | 11 | `nexus_operation_state_machine.rs` | `NexusOperationMachine` | 43 | — | — | **MISSING — phased-nexus** (deferred by decision; sized in `docs/NEXUS-SCOPE.md`) |
-| 12 | `patch_state_machine.rs` | `PatchMachine` | 5 | `PATCH_TRANSITIONS` (`:745`) | 5 | **ported — exact** |
-| 13 | `signal_external_state_machine.rs` | `SignalExternalMachine` | 10 | `SIGNAL_EXTERNAL_TRANSITIONS` (`:655`) | 10 | **ported — exact** |
-| 14 | `timer_state_machine.rs` | `TimerMachine` | 11 | `TIMER_TRANSITIONS` (`:602`) | 11 | **ported — exact** |
-| 15 | `update_state_machine.rs` | `UpdateMachine` | 15 | `UPDATE_TRANSITIONS` (`:819`) | 15 | **ported — exact** |
-| 16 | `upsert_search_attributes_state_machine.rs` | `UpsertSearchAttributesMachine` | 2 | `UPSERT_SEARCH_ATTRS_TRANSITIONS` (`:755`) | 2 | **ported — exact** |
-| 17 | `workflow_task_state_machine.rs` | `WorkflowTaskMachine` | 7 | `WF_TASK_TRANSITIONS` (`:556`) | 7 | **ported — exact** |
+| 12 | `patch_state_machine.rs` | `PatchMachine` | 5 | `PATCH_TRANSITIONS` (`:763`) | 5 | **ported — exact** |
+| 13 | `signal_external_state_machine.rs` | `SignalExternalMachine` | 10 | `SIGNAL_EXTERNAL_TRANSITIONS` (`:673`) | 10 | **ported — exact** |
+| 14 | `timer_state_machine.rs` | `TimerMachine` | 11 | `TIMER_TRANSITIONS` (`:620`) | 11 | **ported — exact** |
+| 15 | `update_state_machine.rs` | `UpdateMachine` | 15 | `UPDATE_TRANSITIONS` (`:845`) | 15 | **ported — exact** |
+| 16 | `upsert_search_attributes_state_machine.rs` | `UpsertSearchAttributesMachine` | 2 | `UPSERT_SEARCH_ATTRS_TRANSITIONS` (`:773`) | 2 | **ported — exact** |
+| 17 | `workflow_task_state_machine.rs` | `WorkflowTaskMachine` | 7 | `WF_TASK_TRANSITIONS` (`:574`) | 7 | **ported — exact** |
 
 ### Totals
 
@@ -85,7 +85,7 @@ ours is extra.
 Upstream event names carry a payload type and an optional handler; ours carry the bare
 event name. That normalisation is the only concession in the comparison.
 
-## 3. The two missing rows
+## 3. The gap rows (one missing, one recently landed)
 
 ### 3a. `modify_workflow_properties` — ported (PR #82)
 
