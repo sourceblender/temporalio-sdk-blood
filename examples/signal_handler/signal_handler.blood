@@ -1,0 +1,165 @@
+namespace temporalio.examples.signal_handler
+
+// `signal-handler` — a workflow that waits for a signal, then completes.
+//
+// The headline capability: **a workflow receives a signal and reacts to it.**
+//
+// Upstream's oracle is temporalio/sdk-rust `crates/sdk-core/tests/integ_tests/
+// workflow_tests/signals.rs` @ 5aee6c9 — their `SignalReceiver` workflow, whose
+// `run` waits on `ctx.wait_condition(|s| s.received)` and whose `#[signal]`
+// handler sets `received = true`.
+//
+// What this port does differently (docs/CLONE-MAP.md):
+//   * Upstream's handler mutates the workflow struct; Blood has no proc
+//     macros and no mutable workflow struct, so the handler's effect IS the
+//     delivery record the runner keeps. `has_delivered_signal` reads it.
+//   * Upstream's `wait_condition` blocks the workflow; the port's `run`
+//     returns `.Err(.Pending)`, which parks the run until the next
+//     activation delivers the signal.
+//
+// Run it against a dev server:
+//
+//   temporal server start-dev
+//   blood run temporalio.examples.signal_handler.main
+
+/// The workflow type this example registers and starts.
+pub const SIGNAL_WORKFLOW_TYPE: str = "ExampleSignalWorkflow"
+
+/// Their `SignalReceiver::run`: wait for the signal, then complete.
+///
+/// Returns `.Err(.Pending)` until the signal is delivered — that is the port's
+/// `wait_condition`.
+pub fn signal_workflow_run(mut ctx: temporalio.sdk.WorkflowContext, _input: str) -> std.Result<str, temporalio.sdk.WorkflowYield> {
+    if !temporalio.sdk.WorkflowContext.has_delivered_signal(ctx, "greet") {
+        return .Err(.Pending)
+    }
+    .Ok("signal received")
+}
+
+/// Their `SignalReceiver::handle_signal`: assert the payload, then let the
+/// runner record the delivery.
+pub fn signal_workflow_handle(mut ctx: temporalio.sdk.WorkflowContext, input: str) -> std.Result<(), temporalio.sdk.WorkflowYield> {
+    if input != "hello" {
+        return .Err(.Failed { message: "signal input was not hello" })
+    }
+    .Ok(())
+}
+
+pub fn signal_workflow_erased(
+    move ctx: temporalio.sdk.WorkflowContext,
+    move args: std.Vec<temporal.api.common.v1.Payload>,
+) -> temporalio.sdk.WorkflowFinish {
+    let value = temporalio.sdk.json_workflow_call(signal_workflow_run, mut ctx, args)
+    temporalio.sdk.WorkflowFinish { commands: std.mem.take(mut ctx.commands), value: value }
+}
+
+pub fn signal_workflow_handle_erased(
+    move ctx: temporalio.sdk.WorkflowContext,
+    move args: std.Vec<temporal.api.common.v1.Payload>,
+) -> std.Result<(), temporalio.sdk.WorkflowYield> {
+    temporalio.sdk.json_signal_call(signal_workflow_handle, mut ctx, args)
+}
+
+/// The registered workflow — the descriptor's `signals` list carries `greet`.
+pub fn signal_workflow() -> temporalio.sdk.RegisteredWorkflow {
+    temporalio.sdk.RegisteredWorkflow {
+        workflow_type: SIGNAL_WORKFLOW_TYPE,
+        run: signal_workflow_erased,
+        signals: [temporalio.sdk.SignalHandler { name: "greet", run: signal_workflow_handle_erased }],
+    }
+}
+
+/// The example body: start the workflow, signal it, run the worker, read the result.
+///
+/// Returns the workflow result so a test (or a caller) can assert on it.
+pub fn run_signal_example() -> str
+    needs {
+    temporalio.client.GrpcCaller,
+    std.sys.Clock,
+    std.sys.Env,
+    std.sys.Random,
+    std.sys.Stdio,
+    std.tasks.Tasks,
+} fails {
+    temporalio.client.WorkflowInteractionError,
+    temporalio.client.ClientConnectError,
+    temporalio.client.WorkflowStartError,
+    temporalio.client.WorkflowGetResultError,
+    temporalio.common.PayloadConversionError,
+    temporalio.sdk.WorkflowRegistrationError,
+    temporalio.sdk.WorkerCreateError,
+    temporalio.sdk.WorkerRunError,
+    std.sys.IoError,
+} {
+    let connection_options = temporalio.examples.shared.connection_options()
+    let client_options = temporalio.examples.shared.client_options()
+
+    let connection = temporalio.client.Connection.connect(move connection_options)?
+    let client = temporalio.client.Client.new(move connection, move client_options)
+
+    let task_queue = temporalio.examples.shared.unique_task_queue("example-signal")
+    let workflow_id = temporalio.examples.shared.unique_workflow_id("example-signal")
+    let handle = temporalio.client.Client.start_workflow(
+        client.clone(),
+        temporalio.client.UntypedWorkflow.new(move SIGNAL_WORKFLOW_TYPE),
+        temporalio.common.RawValue.from_json("start"),
+        temporalio.client.WorkflowStartOptions.new(task_queue.clone(), workflow_id),
+    )?
+    temporalio.examples.shared.print_line(
+        "Started workflow, run_id: ${temporalio.client.WorkflowHandle.run_id(handle)}",
+    )?
+
+    // The signal lands in the first WFT or a later one (the workflow parks until the
+    // delivery), so the worker is started AFTER the signal is sent — the worker picks the
+    // workflow up on its first poll and the signal arrives with it.
+    temporalio.client.WorkflowHandle.signal(
+        handle,
+        temporalio.client.UntypedSignal.new("greet"),
+        temporalio.common.RawValue.from_json("hello"),
+        temporalio.client.WorkflowSignalOptions.default(),
+    )?
+    temporalio.examples.shared.print_line("Sent signal 'greet'")?
+
+    let worker_options = temporalio.sdk.WorkerOptions.register_workflow(
+        temporalio.sdk.WorkerOptions.new(task_queue),
+        signal_workflow(),
+    )?
+    let worker = temporalio.sdk.Worker.new(temporalio.sdk.Runtime.from_current(), client, move worker_options)?
+    temporalio.sdk.Worker.run_until_completions(move worker, 1u64)?
+
+    let raw = temporalio.client.WorkflowHandle.get_result(
+        handle,
+        temporalio.client.WorkflowGetResultOptions.default(),
+    )?
+    let result: str = temporalio.common.RawValue.to_json<str>(move raw)?
+    temporalio.examples.shared.print_line("Workflow result: ${result}")?
+    result
+}
+
+/// The program entry: wire the host, the transport and the call layer, then run the example.
+pub fn main() -> u8
+    fails {
+    temporalio.client.WorkflowInteractionError,
+    temporalio.client.ClientConnectError,
+    temporalio.client.WorkflowStartError,
+    temporalio.client.WorkflowGetResultError,
+    temporalio.common.PayloadConversionError,
+    temporalio.sdk.WorkflowRegistrationError,
+    temporalio.sdk.WorkerCreateError,
+    temporalio.sdk.WorkerRunError,
+    std.sys.IoError,
+} {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, tls.Disabled } {
+        // `Connection` is configuration only, so the pool can be built before `connect` makes its
+        // `get_system_info` call — the pool is keyed by this connection's channel config.
+        let connection_options = temporalio.examples.shared.connection_options()
+        let pool_config = temporalio.client.Connection.from_options(connection_options.clone())
+        provide {
+            temporalio.client.ChannelPool.Live(pool_config),
+            temporalio.client.GrpcCaller.Network,
+        } {
+            let _ = run_signal_example()?
+        }
+    }
+    0
+}

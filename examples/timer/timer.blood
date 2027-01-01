@@ -1,0 +1,139 @@
+namespace temporalio.examples.timer
+
+// `timer` — a workflow that sleeps on a timer.
+//
+// The headline capability: **a workflow waits on a server-side timer and
+// resumes when it fires.**
+//
+// Upstream's oracle is temporalio/sdk-rust `crates/sdk-core/src/replay.rs` @ 5aee6c9
+// — their `TimersWf`, whose `run` loops `ctx.timer(Duration::from_secs(1)).await`.
+//
+// What this port does differently (docs/CLONE-MAP.md):
+//   * Their result is `WorkflowResult<()>` — JSON has no unit, so the port
+//     returns a string that counts the timers (the same divergence the port's
+//     own `TimersWf` leg uses).
+//
+// The timer is a SERVER-side timer: the workflow schedules it, the server
+// fires it, and the workflow resumes on the next workflow task. The port's
+// `WorkflowContext.timer` yields `.Pending` until the `FireTimer` job arrives.
+//
+// Run it against a dev server:
+//
+//   temporal server start-dev
+//   blood run temporalio.examples.timer.main
+
+/// The workflow type this example registers and starts.
+pub const TIMER_WORKFLOW_TYPE: str = "ExampleTimerWorkflow"
+
+/// Their `TimersWf::run`: `for _ in 1..=num_timers { ctx.timer(Duration::from_secs(1)).await; }`.
+pub fn timer_workflow_run(mut ctx: temporalio.sdk.WorkflowContext, _input: str) -> std.Result<str, temporalio.sdk.WorkflowYield> {
+    let num_timers: u32 = 2u32
+    let i: u32 = 0u32
+    while i < num_timers {
+        let _ = temporalio.sdk.WorkflowContext.timer(
+            mut ctx,
+            temporalio.sdk.TimerOptions.from_duration(std.time.seconds(1)),
+        )?
+        i += 1u32
+    }
+    .Ok("${num_timers} timers fired")
+}
+
+pub fn timer_workflow_erased(
+    move ctx: temporalio.sdk.WorkflowContext,
+    move args: std.Vec<temporal.api.common.v1.Payload>,
+) -> temporalio.sdk.WorkflowFinish {
+    let value = temporalio.sdk.json_workflow_call(timer_workflow_run, mut ctx, args)
+    temporalio.sdk.WorkflowFinish { commands: std.mem.take(mut ctx.commands), value: value }
+}
+
+/// The registered workflow.
+pub fn timer_workflow() -> temporalio.sdk.RegisteredWorkflow {
+    temporalio.sdk.RegisteredWorkflow {
+        workflow_type: TIMER_WORKFLOW_TYPE,
+        run: timer_workflow_erased,
+    }
+}
+
+/// The example body: start the workflow, run the worker, read the result.
+///
+/// The workflow completes only after BOTH timers have fired, so the result
+/// proves the timers fired.
+///
+/// Returns the workflow result so a test (or a caller) can assert on it.
+pub fn run_timer_example() -> str
+    needs {
+    temporalio.client.GrpcCaller,
+    std.sys.Clock,
+    std.sys.Env,
+    std.sys.Random,
+    std.sys.Stdio,
+    std.tasks.Tasks,
+} fails {
+    temporalio.client.ClientConnectError,
+    temporalio.client.WorkflowStartError,
+    temporalio.client.WorkflowGetResultError,
+    temporalio.common.PayloadConversionError,
+    temporalio.sdk.WorkflowRegistrationError,
+    temporalio.sdk.WorkerCreateError,
+    temporalio.sdk.WorkerRunError,
+    std.sys.IoError,
+} {
+    let connection_options = temporalio.examples.shared.connection_options()
+    let client_options = temporalio.examples.shared.client_options()
+
+    let connection = temporalio.client.Connection.connect(move connection_options)?
+    let client = temporalio.client.Client.new(move connection, move client_options)
+
+    let task_queue = temporalio.examples.shared.unique_task_queue("example-timer")
+    let workflow_id = temporalio.examples.shared.unique_workflow_id("example-timer")
+    let handle = temporalio.client.Client.start_workflow(
+        client.clone(),
+        temporalio.client.UntypedWorkflow.new(move TIMER_WORKFLOW_TYPE),
+        temporalio.common.RawValue.from_json("start"),
+        temporalio.client.WorkflowStartOptions.new(task_queue.clone(), workflow_id),
+    )?
+    temporalio.examples.shared.print_line(
+        "Started workflow, run_id: ${temporalio.client.WorkflowHandle.run_id(handle)}",
+    )?
+
+    let worker_options = temporalio.sdk.WorkerOptions.register_workflow(
+        temporalio.sdk.WorkerOptions.new(task_queue),
+        timer_workflow(),
+    )?
+    let worker = temporalio.sdk.Worker.new(temporalio.sdk.Runtime.from_current(), client, move worker_options)?
+    temporalio.sdk.Worker.run_until_completions(move worker, 1u64)?
+
+    let raw = temporalio.client.WorkflowHandle.get_result(
+        handle,
+        temporalio.client.WorkflowGetResultOptions.default(),
+    )?
+    let result: str = temporalio.common.RawValue.to_json<str>(move raw)?
+    temporalio.examples.shared.print_line("Workflow result: ${result}")?
+    result
+}
+
+/// The program entry: wire the host, the transport and the call layer, then run the example.
+pub fn main() -> u8
+    fails {
+    temporalio.client.ClientConnectError,
+    temporalio.client.WorkflowStartError,
+    temporalio.client.WorkflowGetResultError,
+    temporalio.common.PayloadConversionError,
+    temporalio.sdk.WorkflowRegistrationError,
+    temporalio.sdk.WorkerCreateError,
+    temporalio.sdk.WorkerRunError,
+    std.sys.IoError,
+} {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, tls.Disabled } {
+        let connection_options = temporalio.examples.shared.connection_options()
+        let pool_config = temporalio.client.Connection.from_options(connection_options.clone())
+        provide {
+            temporalio.client.ChannelPool.Live(pool_config),
+            temporalio.client.GrpcCaller.Network,
+        } {
+            let _ = run_timer_example()?
+        }
+    }
+    0
+}

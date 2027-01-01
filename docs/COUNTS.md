@@ -74,7 +74,7 @@ Neither is added on top of the status-table total.
 | M6 L0-g activity heartbeat machinery | 13 | 0 | 0 | 1 |
 | Payload limits | 6 | 0 | 0 | 0 |
 | M6 L2 worker-lifecycle | 15 | 1 | 0 | 0 |
-| M6 L0-c sticky queues | 3 | 1 | 3 | 1 |
+| M6 L0-c sticky queues | 3 | 2 | 3 | 0 |
 | M6 Lane 1 — worker-driven core_tests (RECONSTRUCTED 2027-01-01) | 38 | 2 | 0 | 0 |
 | M6 Lane 1 GAP-3/4/5 | 7 | 0 | 0 | 0 |
 | M6 Lane 4 activity-task core_tests | 10 | 1 | 0 | 0 |
@@ -93,12 +93,22 @@ Neither is added on top of the status-table total.
 | Lane 8 stage 4 replay.rs | 12 | 0 | 1 | 0 |
 | Lane 8 stage 5 interceptor tests | 7 | 0 | 0 | 0 |
 | Worker heartbeat | 2 | 1 | 2 | 0 |
-| **Total (30 tables, 339 rows)** | **270** | **54** | **13** | **2** |
+| **Total (30 tables, 339 rows)** | **270** | **55** | **13** | **1** |
 
 **Total including the reconstructed Lane 1 table (31 tables, 379 rows): 308 matched ·
-56 different · 13 deferred · 2 unclassified.** The reconstruction is listed in the
+57 different · 13 deferred · 1 unclassified.** The reconstruction is listed in the
 table above with a `RECONSTRUCTED` marker so it can never be read as contemporaneous;
 this total is the only place the two are added together.
+
+**The L0-c row's verdict changed on 2027-01-01** (docs/API-AUDIT.md §7.8 item 2): the
+`wft_poller.rs` timeout / shutdown / poll-error row's status cell was a prose note
+("not sticky-specific; the existing poller tests cover the same stream behavior"),
+so it counted as **unlabeled**. It now carries the verdict **different** — the three
+behaviors are covered by named port tests, but upstream's `new_wft_poller` stream
+wrapper is not ported. That moves one row from `unclassified` to `different`; the
+matched / deferred counts are unchanged. The one remaining `unclassified` row is
+L0-g's `per_worker_ratelimit` ("not this slice (rate limiter, not heartbeats)") — an
+exclusion note, not a verdict, and not a row to mark.
 
 ### The 9 formerly-unmarked tables (marked 2027-01-01, M7 bookkeeping)
 
@@ -119,8 +129,9 @@ contemporaneous total above is never disturbed.
 | Lane 8 stage 2c replay + live | 2 | 0 | 0 | 0 |
 | **Total (9 tables, 73 rows)** | **59** | **13** | **1** | **0** |
 
-**Everything the roll-up knows, at `51d0245`: 40 tables, 452 rows — 367 matched ·
-69 different · 14 deferred · 2 unclassified.** 367 + 69 + 14 + 2 = 452. This is
+**Everything the roll-up knows, at `51d0245` + the M7 submission-prep pass: 40 tables,
+452 rows — 367 matched · 70 different · 14 deferred · 1 unclassified.**
+367 + 70 + 14 + 1 = 452. This is
 still a sum of rows, not of unique upstream tests (the same caveat as the
 339-row total), and it now includes the 40 reconstruction rows, which are marked
 as such in the table above.

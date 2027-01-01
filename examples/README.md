@@ -1,3 +1,44 @@
+# Examples
+
+Runnable programs that double as this port's acceptance scripts. Each one is its
+own workspace member (Blood allows one `pub fn main` per package) and runs the
+whole loop: connect, start a workflow, run a `Worker` against it, read the result.
+
+| example | what it shows | upstream oracle |
+|---|---|---|
+| [`signal_handler/`](signal_handler) | a workflow waits for a signal, then completes | `crates/sdk-core/tests/integ_tests/workflow_tests/signals.rs` |
+| [`query/`](query) | a running workflow answers a query | `crates/sdk-core/tests/integ_tests/workflow_tests/queries.rs` |
+| [`update/`](update) | a workflow accepts an update (with a validator) | `crates/sdk-core/tests/integ_tests/workflow_tests/updates.rs` |
+| [`timer/`](timer) | a workflow waits on a server-side timer | `crates/sdk-core/src/replay.rs` |
+| [`child_workflow/`](child_workflow) | a parent starts a child and awaits its result | `crates/sdk/src/workflow.rs` |
+
+Each program reads `TEMPORAL_ADDRESS` (default `http://localhost:7233`) and
+`TEMPORAL_NAMESPACE` (default `default`):
+
+```sh
+temporal server start-dev                       # in another terminal
+blood run temporalio.examples.signal_handler.main
+```
+
+or build one as a binary:
+
+```sh
+blood build temporalio.examples.signal_handler.main -o ./signal-handler
+TEMPORAL_ADDRESS=http://127.0.0.1:7233 ./signal-handler
+```
+
+Every example has an offline test that drives its workflow definition through the
+lang executor directly (no server), so `blood test` proves the example's shape:
+
+```sh
+blood test examples
+```
+
+`shared/` holds the plumbing the programs share (the env-var config, the uuid
+helpers, the print helper).
+
+---
+
 # Hello World
 
 This sample shows a basic workflow that calls a single activity and returns the result.
@@ -20,6 +61,7 @@ wire — same server, same task queue, same payloads — which is the interop ac
    (`cargo` writes `target/`):
 
    ```bash
+   TMP=$(mktemp -d)
    rsync -a --exclude target ~/Projects/sdk-rust/ "$TMP/sdk-rust-build/"
    cd "$TMP/sdk-rust-build"
    TEMPORAL_ADDRESS=http://127.0.0.1:7233 \
@@ -30,10 +72,9 @@ wire — same server, same task queue, same payloads — which is the interop ac
    `http://localhost:7233` (`crates/client/src/envconfig.rs:45`) and the dev server listens on
    IPv4 only.
 
-3. In another terminal, run the workflow:
+3. In another terminal, run the workflow (from the repository root):
 
    ```bash
-   cd /Users/ericmey/Projects/temporalio-sdk-blood
    TEMPORAL_ADDRESS=http://127.0.0.1:7233 blood run temporalio.examples.main
    ```
 

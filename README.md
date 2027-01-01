@@ -13,16 +13,18 @@ and depend on the workspace packages.
 
 ## Status
 
-Verified 2027-01-01 on `main` (`ecfcc1b`), Blood 0.0.28:
+Verified 2027-01-01 on `main` (`afb98c4`), Blood 0.0.28:
 
 | | count | how |
 |---|---|---|
-| Offline tests | **858 passed**, 43 skipped, 0 failed (901 executed) | `blood test` |
-| WorkflowService RPCs | **28** of 123 | `git grep -h -o 'rpc: "[A-Za-z0-9]+"' -- 'packages/client/*.blood' ':!*_tests.blood' \| sort -u`; proto `rpc ` lines in `service.proto` |
-| State machines | **13** (`*_TRANSITIONS` tables, 164 rows) | `rg '_TRANSITIONS' packages/core/machines.blood` |
+| Offline tests | **968 passed**, 45 skipped, 0 failed (1013 declared) | `blood test` |
+| Live tests | **1008 passed**, 5 skipped, 0 failed | `TEMPORAL_LIVE=1 blood test` (needs `temporal server start-dev`) |
+| WorkflowService RPCs | **28** of 123 | `git grep -h -o 'rpc: "[A-Za-z0-9]\+"' -- 'packages/client/*.blood' ':!*_tests.blood' \| sort -u`; proto `rpc ` lines in `service.proto` |
+| State machines | **14** (`*_TRANSITIONS` tables, 167 rows) | `rg '_TRANSITIONS' packages/core/machines.blood` |
 
-The 43 skips are live-gated. This pass did not re-run them. The parity roll-up is
-[docs/COUNTS.md](docs/COUNTS.md).
+The 45 offline skips are live-gated; the 5 live skips are the sdk-rust
+`hello-world-worker` interop legs (they need `TEMPORAL_RUST_WORKER=1`). The parity
+roll-up is [docs/COUNTS.md](docs/COUNTS.md).
 
 ## Packages
 
@@ -31,7 +33,7 @@ The 43 skips are live-gated. This pass did not re-run them. The parity roll-up i
 | [`packages/protos`](packages/protos) | Vendored Temporal schemas and checked-in `bproto` output |
 | [`packages/common`](packages/common) | Shared types: payloads, retry policy, task tokens, failure decode |
 | [`packages/client`](packages/client) | gRPC client, workflow handles, the 28 ported RPCs |
-| [`packages/core`](packages/core) | Worker engine: pollers, the 13 task machines, replay |
+| [`packages/core`](packages/core) | Worker engine: pollers, the 14 task machines, replay |
 | [`packages/workflow`](packages/workflow) | Workflow determinism and the workflow-task runner |
 | [`packages/sdk`](packages/sdk) | User-facing SDK layer (worker, lang executor, replayer) |
 | [`packages/streams`](packages/streams) | Experimental Temporal Streams protocol (deferred) |
@@ -50,32 +52,56 @@ blood --version   # 0.0.28
 
 ## Quick start
 
-The checked-in example is the hello-world starter
-([examples/](examples/README.md)), ported from sdk-rust
-`crates/sdk/examples/hello_world/starter.rs`. It starts `HelloWorldWorkflow` on the
-`hello-world` task queue. That sample's worker step is still the Rust
-`hello-world-worker`; a Blood worker lives in `packages/sdk` and is covered by the
-test suite, not by the example binary.
-
 ```sh
 git clone https://github.com/sourceblender/temporalio-sdk-blood.git
 cd temporalio-sdk-blood
 blood test
 ```
 
-To run the starter against a dev server and the Rust worker, follow
-[examples/README.md](examples/README.md).
+### Run an example
+
+The `examples/` directory holds one runnable program per headline capability of the
+lang SDK. Each one starts a workflow, runs a `Worker` against it, and prints the
+result — the whole loop, not a fragment.
+
+```sh
+temporal server start-dev                       # in another terminal
+blood run temporalio.examples.signal_handler.main
+```
+
+| example | what it shows |
+|---|---|
+| [`examples/signal_handler`](examples/signal_handler) | a workflow waits for a signal, then completes |
+| [`examples/query`](examples/query) | a running workflow answers a query |
+| [`examples/update`](examples/update) | a workflow accepts an update (with a validator) |
+| [`examples/timer`](examples/timer) | a workflow waits on a server-side timer |
+| [`examples/child_workflow`](examples/child_workflow) | a parent starts a child and awaits its result |
+
+Each program reads `TEMPORAL_ADDRESS` (default `http://localhost:7233`) and
+`TEMPORAL_NAMESPACE` (default `default`). To build one as a binary instead:
+
+```sh
+blood build temporalio.examples.signal_handler.main -o ./signal-handler
+TEMPORAL_ADDRESS=http://127.0.0.1:7233 ./signal-handler
+```
+
+The hello-world starter ([examples/README.md](examples/README.md)) is ported from
+sdk-rust `crates/sdk/examples/hello_world/starter.rs`; that sample's worker step is
+still the Rust `hello-world-worker`, which is the interop acceptance bar.
 
 ## Testing
 
 ```sh
 blood test                                          # offline; live tests skip
-TEMPORAL_LIVE=1 blood test -k live                  # dev server on 127.0.0.1:7233
+TEMPORAL_LIVE=1 blood test                          # dev server on 127.0.0.1:7233
+TEMPORAL_LIVE=1 blood test -k live                  # only the live-gated tests
 TEMPORAL_LIVE=1 TEMPORAL_RUST_WORKER=1 blood test -k live
 ```
 
-`TEMPORAL_RUST_WORKER=1` is the sdk-rust `hello-world-worker` interop gate. Build that
-worker from a copy of the reference checkout. The recorded run is
+`TEMPORAL_LIVE=1` runs the live suite against a dev server on `127.0.0.1:7233`
+(`temporal server start-dev`); without it those tests skip. `TEMPORAL_RUST_WORKER=1`
+is the sdk-rust `hello-world-worker` interop gate. Build that worker from a copy of
+the reference checkout. The recorded run is
 [parity/interop/2026-12-31-rust-worker.md](parity/interop/2026-12-31-rust-worker.md).
 
 ```sh

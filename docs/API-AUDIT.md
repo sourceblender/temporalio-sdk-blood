@@ -301,7 +301,7 @@ clamped…" and "Zero means unlimited attempts" sentences are preserved.
 | `WorkflowExecutionInfo` (4 fields) | `WorkflowExecutionInfo` (4 fields) | **matched** — `namespace` → `r#namespace` (logged, CLONE-MAP 121-122). Doc comment on `first_execution_run_id` **truncated**: theirs has a 3-line explanation ("Run ID used for cancellation and termination to ensure they happen on a workflow starting with this run ID. This can be set when getting a workflow handle. When starting a workflow, this is set as the resulting run ID if no start signal was provided."); ours keeps 1 line. |
 | `WorkflowExecutionResult<T>` | `WorkflowExecutionResult` (non-generic, `RawValue`) | **renamed** — `T` → `RawValue`; logged (CLONE-MAP 154-155). All 6 variants matched. |
 | `WorkflowResultDetails` (4 methods) | `WorkflowResultDetails` (4 methods) | **subset** — `into_raw` returns `Vec<Payload>` where theirs returns `RawValue`; `deserialize<T>` reads `payloads[0]` only (theirs goes through `DecodablePayloads`). **Unlogged.** |
-| `WorkflowExecutionDescription` (17 accessors) | `WorkflowExecutionDescription` (4: `new`, `history_length`, `raw`, `into_raw`) | **subset — 13 of 17 accessors missing, UNLOGGED.** Missing: `id`, `run_id`, `workflow_type`, `status`, `start_time`, `execution_time`, `close_time`, `task_queue`, `memo`, `parent_id`, `parent_run_id`, `search_attributes`, `static_summary`, `static_details`. Also: ours **validates** `history_length >= 0` and fails with `PayloadConversionError.EncodingError`; theirs does not. `docs/client-evaluation.md:29` still lists `describe` as deferred, so the eval doc and the code disagree. *(The 13 accessors were restored in the surface-hardening pass — see §"Surface hardening landed"; `memo()` still returns the raw proto and `memo_view()` was added 2027-01-01 for their `Memo` shape.)* |
+| `WorkflowExecutionDescription` (17 accessors) | `WorkflowExecutionDescription` (18: their 17 — `id`, `run_id`, `workflow_type`, `status`, `start_time`, `execution_time`, `close_time`, `task_queue`, `history_length`, `memo`, `parent_id`, `parent_run_id`, `search_attributes`, `static_summary`, `static_details`, `raw`, `into_raw` — plus the port's `memo_view`) | **matched (2027-01-01)** — the 13 accessors §4 R2 called missing were restored by the surface-hardening pass (see §"Surface hardening landed"); `memo()` returns the raw proto and `memo_view()` is the port's addition, returning their `Memo` shape. **R2's "no log entry" claim is closed**: the CLONE-MAP's surface-hardening and data-converter entries record the shape. Two residual differences: ours **validates** `history_length >= 0` and fails with `PayloadConversionError.EncodingError` (theirs does not), and ours has the extra `memo_view`. |
 | `WorkflowHistory` (lazy `Stream`, 4 methods) | `WorkflowHistory` (eager `Vec`, 2 methods) | **subset** — lazy→eager logged (CLONE-MAP 153-154). Missing: `from_json`, `to_json`, and `WorkflowHistoryError`. **Unlogged** as a gap. |
 | `WorkflowHistoryError` (2 variants) | — | **absent** — unlogged |
 | `UntypedSignal<W>` / `UntypedQuery<W>` | `UntypedSignal` / `UntypedQuery` | **matched** (non-generic; `PhantomData<W>` dropped) |
@@ -309,7 +309,7 @@ clamped…" and "Zero means unlimited attempts" sentences are preserved.
 | `UntypedUpdate`, `WorkflowUpdateHandle` | `UntypedUpdate` + `WorkflowUpdateHandle` (non-generic) | **matched** (2027-01-01 — M5b-2b Follow-up #1): generics dropped per the untyped-handle divergence — the handle carries the client by value, results are `RawValue`; their `get_update_handle(update, id)` drops the update-definition param (their body is `let _ = update;`); their `pub(crate) new` is `pub` here (Blood's package boundary is the crate boundary). |
 | `WorkflowExecutionStatus` (11 variants) | `WorkflowExecutionStatus` (11 variants) | **matched** — all 11 variants + `from_raw` + `from_proto` |
 | `WorkflowExecution` (list-workflows, 13 accessors), `ListWorkflowsStream`, `WorkflowExecutionCount`, `WorkflowCountAggregationGroup` | — | **absent** — deferred with list/count (logged at crate level) |
-| `WorkflowService` (123 RPCs) / `OperatorService` (15) / `CloudService` (95) / `TestService` (6) / `HealthService` (2) | 12 hand-written `Client.*` wrappers (2027-01-01: + `UpdateWorkflowExecution` / `PollWorkflowExecutionUpdate` / cancel / terminate / list / count since the 6-wrapper snapshot) | **subset — 12 / 241 RPCs (5.0%); 12 / 123 WorkflowService (9.8%).** Deferred (logged, `call.blood` header + `client-evaluation.md` §4). |
+| `WorkflowService` (123 RPCs) / `OperatorService` (15) / `CloudService` (95) / `TestService` (10) | **28 hand-written `Client.*` RPC wrappers** (the 2026-12-31 reading said 12; recomputed 2027-01-01) | **subset — 28 / 243 RPCs (11.5 %); 28 / 123 WorkflowService (22.8 %).** Deferred (logged, `call.blood` header + `client-evaluation.md` §4). The count is the number of distinct `rpc:` names the client package's wrappers name: `git grep -h -o 'rpc: "[A-Za-z0-9]\+"' -- 'packages/client/*.blood' ':!*_tests.blood' \| sort -u \| wc -l` → 28. The upstream total is the five vendored `service.proto` files' `rpc ` lines (123 + 15 + 95 + 10 = 243). Note the `Client.*` **function** count is 47 — the extra 19 are accessors (`namespace`, `identity`, `options`, `connection`, `data_converter`) or convenience wrappers over the same RPC (`start_workflow` / `start_workflow_execution`, `list_workflow_executions` / `..._raw`). See §7.8 item 5. |
 | `ServiceCallInterceptor`, `TemporalServiceClient`, `PayloadLimitsClient` | `Connection.call_metadata`, `call_bytes`, `ChannelPool` | **renamed** — internal in theirs (`ServiceCallInterceptor` is `pub` but not re-exported); logged for the interceptor part. |
 | `CallbackBasedGrpcService` + `service_override` | `GrpcCaller` service + `GrpcCaller.Scripted` layer | **renamed** — logged (CLONE-MAP 65-66) |
 | `GrpcRequest`, `GrpcSuccessResponse` (in `pub mod callback_based`) | `GrpcRequest`, `GrpcSuccessResponse` (in `temporalio.client` root) | **matched name, module flattened — UNLOGGED** |
@@ -802,6 +802,10 @@ files). **No parity row claims a test that never landed.**
 > added a table to the CLONE-MAP, so every line below shifted). The line numbers are
 > current as of `51d0245` + the M7 bookkeeping branch; the **section names** are the
 > durable reference.
+>
+> **Items 1, 2, 5 and 6 were closed on 2027-01-01** by the M7 submission-prep pass
+> (§7.8). The text below is left as it was written, so a reader can see what was
+> flagged and then read §7.8 for what was done about it.
 
 1. **CLONE-MAP:2461** (M6 Lane 1 GAP-3/4/5) — the Lane 1 summary row claims "same names"
    for 20 legs but names none of them. Verifiable by hand; not by name. **Fix:** list the
@@ -858,6 +862,176 @@ isn't): §7.6 item 1 (the 20 `SkipOutstanding` names), §7.6 item 2 (the L0-c
 `wft_poller.rs` prose cell), §7.6 items 5 and 6 (the §1–§4 narrative and the
 `WorkflowExecutionDescription` shape question), and the COUNTS.md appendix's
 lane-owner list.
+
+**All four of those §7.6 items were closed on 2027-01-01** by the M7 submission-prep
+pass — see §7.8. The COUNTS.md appendix's lane-owner list is still open: it asks
+lane owners to confirm the rows whose status rests on an inference, and that is
+their call, not a mechanical recomputation.
+
+---
+
+### 7.8 The M7 submission-prep pass (2027-01-01, branch `feat/m7-verify`)
+
+§7.7 closed five inconsistencies the parity roll-up flagged. This pass closes the
+**four §7.6 items that were still open** — items 1, 2, 5 and 6 — plus one that
+§7.7 did not list: the README's quickstart was not runnable (see the last row).
+
+Items 3 and 4 of §7.6 were already settled (they are "no fix needed" notes, and
+the "(name, leg)" keying the roll-up uses). **Item 3 is the only §7.6 item left
+open** — it never needed a fix.
+
+| # | §7.6 item | resolution |
+|---|---|---|
+| 1 | the 20 `SkipOutstanding` names | **RESOLVED** — the 20 names are listed below, and the CLONE-MAP's summary row now names them |
+| 2 | the L0-c `wft_poller.rs` prose cell | **RESOLVED** — the cell now carries a verdict (`different`), and the CLONE-MAP says which two port tests cover the legs |
+| 5 | the §3.1 "12 wrappers / 12 of 241 RPCs" | **RESOLVED** — the numbers are recomputed against the tree (§3.1 is edited); the recomputation is below |
+| 6 | the `WorkflowExecutionDescription` shape question | **RESOLVED** — the 13 accessors ARE present; §3.1's cell is edited and the "no log entry" claim is closed |
+| — | the README's quickstart | **RESOLVED** — `blood build` was broken (a `blood build` failure, fixed in `e8af8c8`); the README's counts were stale and its quickstart pointed at no runnable program. Both are fixed and every command in the README was run |
+
+#### Item 1 — the 20 `SkipOutstanding` names
+
+`SkipOutstanding` is a **port-invented** marker, not an upstream identifier: upstream's
+sdk-rust @ `5aee6c9` has no such name anywhere (`grep -rni skipoutstanding` over the
+reference checkout returns nothing). It was the port's own way of saying "skip the
+closing 'no outstanding workflow tasks' assertion" for the tests whose histories end in
+a terminal event — their `complete_wft`'s `saw_final` branch (workflow_stream.rs:549)
+was not ported, so the port's engine left the task outstanding where upstream cleared
+it.
+
+**GAP-5** (`957fd90`) ported `saw_final` and removed the marker, flipping the 20 call
+sites to the plain driver. The names are recoverable from that commit's diff:
+
+```sh
+git show 957fd90 -- packages/core/core_tests_workflow_tasks.blood \
+                  packages/core/core_tests_workflow_cancels.blood \
+  | awk '/^@@/{ctx=$0} /SkipOutstanding/{print ctx}' \
+  | grep -o 'test "[a-z_0-9]*"' | sed 's/test "//;s/"//' | uniq
+```
+
+(That yields exactly 20 names; `git show 957fd90` is the authoritative source. The
+two `core_tests_*.blood` files were renamed on 2027-01-01 — see the note below — so
+the paths in the command are now `core_workflow_tasks_tests.blood` and
+`core_workflow_cancels_tests.blood`.)
+
+The 20 names:
+
+1. `wt_timer_then_cancel_req`
+2. `wt_timer_then_cancel_req_replay`
+3. `wt_timer_then_cancel_req_then_timer_then_cancelled`
+4. `wt_signal_activation_has_origining_event_id`
+5. `wt_scheduled_activity_cancellation_try_cancel`
+6. `wt_scheduled_activity_cancellation_abandon`
+7. `wt_started_activity_cancellation_abandon`
+8. `wt_scheduled_activity_timeout`
+9. `wt_started_activity_timeout`
+10. `wt_cancelled_activity_timeout`
+11. `wt_scheduled_activity_cancellation_try_cancel_task_canceled`
+12. `wt_started_activity_cancellation_try_cancel_task_canceled`
+13. `wt_scheduled_activity_cancellation_wait_for_cancellation`
+14. `wt_started_activity_cancellation_wait_for_cancellation`
+15. `wt_abandoned_activity_ignores_late_events`
+16. `wt_activity_not_canceled_when_also_completed_repro`
+17. `wt_activity_not_canceled_on_replay_repro`
+18. `wt_tries_cancel_of_completed_activity`
+19. `wt_wft_timeout_repro`
+20. `wt_completions_carry_workflow_resource_id`
+
+All 20 are present in the tree today (verified by `grep -c 'test "<name>"'` against
+the two files). They are the "activity/timer-cancel + timeout + repro families" the
+summary row names — so the row's "same names" claim is now checkable by name.
+
+**A note on the file names.** Two of the files named in the command above were
+renamed on 2027-01-01 by the M7 submission-prep pass: `core_tests_activity_tasks.blood`
+→ `core_activity_tasks_tests.blood`, `core_tests_queries.blood` →
+`core_queries_tests.blood`, `core_tests_updates.blood` →
+`core_updates_tests.blood`, `core_tests_workflow_tasks_ledger.blood` →
+`core_workflow_tasks_ledger_tests.blood`. Blood excludes a `*_tests.blood` file from a
+build, and those four were named `core_tests_*.blood` — which does **not** match
+`*_tests.blood` — so they were built, and their `test` blocks referenced helpers
+defined in real `*_tests.blood` files. That made `blood build` fail outright (27
+`unbound_name` rejections). The rename is a pure file move; no test body changed.
+The other seven `core_tests_*.blood` files do not break the build and were left alone.
+
+#### Item 2 — the L0-c `wft_poller.rs` prose cell
+
+The row's status cell was a prose note ("not sticky-specific; the existing poller
+tests cover the same stream behavior"), which is why the roll-up counted it as
+**unlabeled**. It now carries the verdict **different**, with the evidence:
+
+The upstream legs are `crates/sdk-core/src/worker/workflow/wft_poller.rs`'s
+`poll_timeouts_do_not_produce_responses`, `poller_returning_none_terminates_wft_stream`
+and `poll_errors_do_produce_responses` — all three drive upstream's `new_wft_poller`
+**stream wrapper**. The port has no such wrapper: its poller is a task feeding a
+`std.sync.Sink` channel (`packages/core/pollers.blood`'s `run_workflow_task_poller` /
+`wft_poll_step`), so there is no `Stream::next()` to assert on.
+
+The **behaviors** are ported, in `wft_poll_step` (`packages/core/pollers.blood`):
+
+| upstream leg | the port's behavior | the port's test |
+|---|---|---|
+| `poller_returning_none_terminates_wft_stream` | a poll that returns `.None` (shutdown) sets `forward: false` → the stream ends | `parked empty buffer poll returns promptly when the sink closes` (`pollers_tests.blood`) |
+| `poll_timeouts_do_not_produce_responses` | an empty response after shutdown is not forwarded (`empty_after_shutdown`) | `empty_response_after_shutdown_terminates_stream` (`pollers_tests.blood`) |
+| `poll_errors_do_produce_responses` | a poll that returns `.Some(.Err(f))` IS forwarded | `parked buffer poll keeps a task when shutdown closes the sink` (`pollers_tests.blood`) |
+
+So the verdict is **different**: the behaviors are covered by named port tests, but the
+upstream legs' own `new_wft_poller` shape is not ported, and there is no same-named
+test. The CLONE-MAP's cell now says so.
+
+#### Item 5 — the §3.1 numbers
+
+§3.1 said *"12 hand-written `Client.*` wrappers"* and *"12 / 241 RPCs (5.0 %)"*. Both
+were stale. Recomputed against the tree on 2027-01-01:
+
+```sh
+# the ported RPCs (the `rpc:` field each wrapper names)
+git grep -h -o 'rpc: "[A-Za-z0-9]\+"' -- 'packages/client/*.blood' ':!*_tests.blood' | sort -u | wc -l
+#   -> 28
+
+# the upstream RPC total (the five vendored service protos)
+find packages/protos/protos -name "service.proto" -exec grep -h -c "rpc " {} \; \
+  | python3 -c "import sys; print(sum(int(l) for l in sys.stdin))"
+#   -> 243   (workflowservice 123, cloudservice 95, operatorservice 15, testservice 10)
+
+# the WorkflowService share
+grep -c "rpc " packages/protos/protos/api_upstream/temporal/api/workflowservice/v1/service.proto
+#   -> 123
+```
+
+So the numbers are **28 ported RPCs** (not 12, and not 27), out of **243** across the
+five services (not 241 — the proto sum is 243), and **28 of 123** WorkflowService
+RPCs (22.8 %). §3.1's cell is edited to carry these.
+
+**Two traps worth recording.** (a) The `git grep` above must use `\+` or `*`, not
+`+`: git's default is a *basic* regex, where `+` is a literal. The pattern
+`'rpc: "[A-Za-z0-9]+"'` matches nothing and returns **0** — the README quoted that
+broken form's output, which is how the drift survived. (b) The `Client.*` **function**
+count is 47, not 28: many are accessors (`Client.namespace`, `Client.identity`,
+`Client.options`, `Client.connection`) or convenience wrappers over the same RPC
+(`Client.start_workflow` / `Client.start_workflow_execution`,
+`Client.list_workflow_executions` / `Client.list_workflow_executions_raw`). The
+`rpc:`-named count (28) is the one that measures ported RPCs.
+
+#### Item 6 — the `WorkflowExecutionDescription` shape question
+
+§4 R2 said the type is *"4/17 of theirs, with no log entry"*. The 13-accessor question
+is now answerable from the tree — **they are present**. §3.1's cell already carries
+the correction in parentheses; this pass rewrites it as the cell's own status (rather
+than a parenthetical), and closes R2's "no log entry" claim by pointing at the
+CLONE-MAP entries that do log the shape.
+
+#### The README's quickstart (not a §7.6 item)
+
+§7.6's list is about the parity roll-up. The submission-prep pass found one more
+thing that matters more than any of them: **`blood build` did not work.** The README's
+quickstart says `blood build temporalio.examples.main -o ./hello-world-starter`; on
+`main` @ `791a27f` that command produced **no binary** and printed 27
+`unbound_name` rejections. The cause and the fix are in CLONE-MAP §"M7
+submission-prep — `blood build` unblocked" (`e8af8c8`).
+
+The README's counts were also stale (it quoted `ecfcc1b`'s 858 / 43 / 901; the tree
+runs 962 / 45 / 1007, and 1002 pass live), and its `git grep` command was the broken
+basic-regex form above. All three are fixed, and every command the README shows was
+run end to end.
 
 ---
 
