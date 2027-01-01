@@ -1560,6 +1560,12 @@ priv fn wf_activation_completed(
     // token report rides `replay_reports` (the replay poll source drains them on the next
     // poll). Their hook also fires on the lang-`Failed` and query-only exits above — there the
     // fail/query RPC's token carries the report instead (CLONE-MAP divergence).
+    // The token report can fire here. The eviction cannot: the run was removed from
+    // outstanding at the start of this completion and is not retained yet, so
+    // `wf_request_eviction` would miss it ("eviction requested for unknown run"). Their
+    // post-activate hook runs against the run cache, where the run is still present. The
+    // eviction is requested at each exit that puts the run back.
+    let replay_finished: bool = !wfm.replaying
     wf_replay_post_activate(state, run_id.clone(), copy_task_token(task.task_token), wfm.replaying)
     if applied is .Err(e) {
         // Their `update_to_acts(Err(fail))` → `failed_completion`: a machine error (bad
@@ -1579,6 +1585,7 @@ priv fn wf_activation_completed(
         let failure = application_failure(move msg, false)
         task.machines = wfm
         let _ = complete_failed_activation(move task, cause, failure, WorkerClient.duplicate(client), state, true, reason)
+        wf_replay_evict_if_finished(state, run_id.clone(), replay_finished)
         return
     }
 
@@ -1604,6 +1611,7 @@ priv fn wf_activation_completed(
                 s.outstanding.insert(run_id.clone(), task)
                 s.pending.insert(run_id.clone(), act)
             } })
+            wf_replay_evict_if_finished(state, run_id.clone(), replay_finished)
             return
         }
         if !forced_failure && !wm_ready_to_apply_next_wft(wfm) {
@@ -1633,6 +1641,7 @@ priv fn wf_activation_completed(
                         let failure = application_failure(wm_error_message(e2), false)
                         task.machines = wfm
                         let _ = complete_failed_activation(move task, cause, failure, WorkerClient.duplicate(client), state, true, reason)
+                        wf_replay_evict_if_finished(state, run_id.clone(), replay_finished)
                         return
                     }
                 },
@@ -1653,6 +1662,7 @@ priv fn wf_activation_completed(
                         true,
                         .PaginationOrHistoryFetch,
                     )
+                    wf_replay_evict_if_finished(state, run_id.clone(), replay_finished)
                     return
                 },
                 _ => {
@@ -1705,6 +1715,7 @@ priv fn wf_activation_completed(
                 s.outstanding.insert(run_id.clone(), task)
                 s.pending.insert(run_id.clone(), qact2)
             } })
+            wf_replay_evict_if_finished(state, run_id.clone(), replay_finished)
             return
         }
         // ---- Their `complete_wft`'s saw_final leg (workflow_stream.rs:549): the WFT
@@ -1736,12 +1747,14 @@ priv fn wf_activation_completed(
                     } })
                 },
             }
+            wf_replay_evict_if_finished(state, run_id.clone(), replay_finished)
             return
         }
         // No activation is outstanding to lang — the run waits (local activities, a query
         // playback). An eviction activation may issue from this state. M6 L0-b.
         task.activation_outstanding = false
-        let _ = std.sync.Shared.with_mutex(state, { mut s => { s.outstanding.insert(run_id, task) } })
+        let _ = std.sync.Shared.with_mutex(state, { mut s => { s.outstanding.insert(run_id.clone(), task) } })
+        wf_replay_evict_if_finished(state, run_id, replay_finished)
         return
     }
 
@@ -1883,6 +1896,7 @@ priv fn wf_activation_completed(
             } })
         },
     }
+    wf_replay_evict_if_finished(state, run_id.clone(), replay_finished)
     // Their `evict_after_report`: the activation is done and the run is retained, so the
     // eviction can be found. A later server rejection overwrites this Unspecified reason.
     if only_rejects_updates {
@@ -2112,12 +2126,28 @@ priv fn wf_replay_post_activate(
     if !active {
         return
     }
-    if !replaying {
-        let _ = wf_request_eviction(state, run_id, "Always evict workflows after replay", .LangRequested, .None)
-    }
+    // The eviction itself is `wf_replay_evict_if_finished`, called once the run is back in
+    // the outstanding or retained map. Requesting it here races the completion's remove.
+    let _ = replaying
     let _ = std.sync.Shared.with_mutex(state, { mut s => {
         s.replay_reports.push(task_token)
     } })
+}
+
+/// Their post-activate hook's eviction, issued only once the run is findable again.
+priv fn wf_replay_evict_if_finished(
+    state: std.sync.Shared<std.sync.Mutex<WorkflowsState>>,
+    move run_id: str,
+    replay_finished: bool,
+) -> () {
+    if !replay_finished {
+        return
+    }
+    let active: bool = std.sync.Shared.with_mutex(state, { s => { s.replay_only } })
+    if !active {
+        return
+    }
+    let _ = wf_request_eviction(state, run_id, "Always evict workflows after replay", .LangRequested, .None)
 }
 
 /// Their `update_to_acts`'s None branch + the `LocalActivityCancelProcessed` wake, pulled to
