@@ -4572,7 +4572,7 @@ New files:
 | file | legs | oracle |
 |---|---|---|
 | `packages/core/core_tests_module_legs.blood` (new) | 3 | their `crates/sdk-core/src/core_tests/mod.rs` — the module-level worker tests that are NOT in any per-feature file |
-| `packages/core/core_tests_workflow_tasks_ledger.blood` (new) | 3 | their `crates/sdk-core/src/core_tests/workflow_tasks.rs` — the stragglers the lanes never named |
+| `packages/core/core_tests_workflow_tasks_ledger.blood` (new) | 4 | their `crates/sdk-core/src/core_tests/workflow_tasks.rs` — the stragglers the lanes never named |
 
 | leg | their oracle | status |
 |---|---|---|
@@ -4582,6 +4582,7 @@ New files:
 | `autocompletes_wft_no_work` | `core_tests/workflow_tasks.rs` | matched — a workflow task with nothing to do is AUTOCOMPLETED by the worker; no activation reaches lang and the poll ends in `ShutDown` |
 | `a_nondeterminism_failure_in_a_later_activation_of_a_live_task_keeps_its_commands` | `core_tests/workflow_tasks.rs` | matched — the LIVE sibling of the port's replayed-task leg: exactly ONE completion reaches the server, carrying the live task's `StartTimer` FOLLOWED BY the `FailWorkflowExecution` with lang's error ("changed") — the live task's commands are KEPT |
 | `fetching_to_continue_replay_works` | `core_tests/workflow_tasks.rs` | matched — a replay that runs out of history FETCHES the next page and CONTINUES: the signal (then the timer fire) reaches lang instead of the run stalling |
+| `paginated_replay_runs_cancellation_activation_before_advancing` | `core_tests/workflow_tasks.rs` | matched — a PAGINATED replay (two pages) carries an activity cancellation: the "cancel" signal's workflow task arrives, and the cancellation's `ResolveActivity` activation runs BEFORE the replay advances past it |
 
 **Pull-harness adaptations.** Their tests drive a tokio stream and interleave a poll with a
 completion via `tokio::join!`; the port's mock poller hands out the next task whose run has no
@@ -4598,7 +4599,7 @@ was missing when the ledger was written.
 |---|---|
 | `core_tests/mod.rs`'s `ignores_workflow_options_updated_event`'s sibling — none | — (landed) |
 | `core_tests/workflow_tasks.rs::continue_as_new_preserves_some_values` | the ContinueAsNew machine is on the Lane 8 branch (`c537734`), NOT in `origin/main` — the port's workflow machines still answer "Workflow command not yet supported by the M5b-2a-2 machines" for `ContinueAsNewWorkflowExecution` |
-| `core_tests/workflow_tasks.rs::jobless_replay_autocompletions_resume_in_fetch_completion_order`, `jobless_replay_fetch_does_not_hold_other_runs_activations`, `paginated_replay_forced_failure_does_not_request_history`, `paginated_replay_runs_cancellation_activation_before_advancing` | the replay worker's PAGE-FETCH interaction — the port fetches every page eagerly (the `WorkflowHistory` divergence), so the "fetch in the middle of a replay, at a specific page" seam the four legs need does not exist. (`fetching_to_continue_replay_works` DID port: its fetch is the whole remaining history, which the eager fetch covers.) |
+| `core_tests/workflow_tasks.rs::jobless_replay_autocompletions_resume_in_fetch_completion_order`, `jobless_replay_fetch_does_not_hold_other_runs_activations`, `paginated_replay_forced_failure_does_not_request_history` | the replay worker's PAGE-FETCH interaction — the port fetches every page eagerly (the `WorkflowHistory` divergence), so the "fetch in the middle of a replay, at a specific page, with a GATED second page" seam the three legs need does not exist. (`fetching_to_continue_replay_works` and `paginated_replay_runs_cancellation_activation_before_advancing` DID port: their fetches are the whole remaining history, which the eager fetch covers — the two-page scripted reply cycles through the `Script`'s steps.) |
 | `core_tests/workflow_tasks.rs::payloads_too_large_doesnt_spam_task_fails`, `grpc_message_too_large_doesnt_spam_task_fails` | the port's WFT-completion path does not detect a payload-limit rejection (only the ACTIVITY path does — `activities.blood`'s `recover_payload_limit`); the leg needs that production change |
 | `core_tests/workflow_tasks.rs::buffered_work_drained_on_shutdown` | the 50-task streaming poll (`stream::iter`) — the mock poller hands out a bounded list, and their claim needs the poll loop to spin and buffer |
 | `core_tests/workflow_tasks.rs::no_race_acquiring_permits`, `reserve_slot` | a `tokio::sync::Barrier` seam for two concurrent polls — the port's poll source is a single-threaded scripted list |
@@ -4622,6 +4623,6 @@ was missing when the ledger was written.
 | `core_tests/local_activity_workflow_task.rs::failed_tasks_from_every_history_page_are_named` | the paged mock client (the `Script` returns the LAST entry per RPC name, so a second + a last page cannot be scripted) |
 | the `StartHeartbeatTimeout` (LA heartbeat) legs | the LA heartbeat timeout (`LocalActivityNotification::HeartbeatTimeout` is deferred — `local_activities.blood` accepts the request and ignores it) |
 
-`blood check` clean; `blood lint` 3 (baseline, 0 new). The six legs are offline — they need no
+`blood check` clean; `blood lint` 3 (baseline, 0 new). The seven legs are offline — they need no
 server. (The workspace's offline count after this branch also includes PR #70's eager-activity
-legs: 879 pass offline, up from 858 at `c77fd7b`.)
+legs: 880 pass offline, up from 858 at `c77fd7b`.)

@@ -374,3 +374,167 @@ fn wt_ledger_page_reply(
     }
     .Reply { proto: temporal.api.workflowservice.v1.GetWorkflowExecutionHistoryResponse.encode(resp) }
 }
+
+// ---------------------------------------------------------------------------------------------
+// Leg 4 — `paginated_replay_runs_cancellation_activation_before_advancing` (their
+// `core_tests/workflow_tasks.rs`).
+//
+// A PAGINATED replay (the history arrives in two pages) that carries an activity cancellation
+// must run the cancellation activation BEFORE advancing past it — the cancellation is not lost
+// because the replay crossed a page boundary.
+//
+// **Adaptation.** Their paginator walks the pages one `GetWorkflowExecutionHistory` at a time;
+// the port's `WorkflowHistory` is EAGER (the standing divergence), so the two pages are fetched
+// back to back. The leg's observable is the same: the cancellation activation ran, and the
+// replay advanced past it.
+// ---------------------------------------------------------------------------------------------
+
+test "wt_paginated_replay_runs_cancellation_activation_before_advancing" {
+    // Their `paginated_replay_runs_cancellation_activation_before_advancing`: the cancellation
+    // activation runs before the replay advances.
+    provide { std.tasks.PoolTasks, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let t = TestHistoryBuilder {}
+        let _ = TestHistoryBuilder.add_by_type(mut t, .WorkflowExecutionStarted)
+        TestHistoryBuilder.add_full_wf_task(mut t)
+        let scheduled = TestHistoryBuilder.add_activity_task_scheduled(mut t, "1")
+        let _ = TestHistoryBuilder.add_activity_task_started(mut t, scheduled)
+        let no_payloads: std.Vec<temporal.api.common.v1.Payload> = []
+        let _ = TestHistoryBuilder.add_we_signaled(mut t, "stale", no_payloads.clone())
+        TestHistoryBuilder.add_workflow_task_scheduled_and_started(mut t)
+        // The STALE task: the incremental history up to WFT #2 (it carries the activity's start
+        // but not its cancellation).
+        let stale = wt_ledger_one_task_response(t, 2u64)
+        let _ = TestHistoryBuilder.add_workflow_task_timed_out(mut t)
+        let _ = TestHistoryBuilder.add_we_signaled(mut t, "cancel", no_payloads.clone())
+        TestHistoryBuilder.add_full_wf_task(mut t)
+        let _ = TestHistoryBuilder.add_activity_task_cancel_requested(mut t, scheduled)
+        let _ = TestHistoryBuilder.add_timer_started(mut t, "1")
+        let _ = TestHistoryBuilder.add_we_signaled(mut t, "after", no_payloads)
+        TestHistoryBuilder.add_full_wf_task(mut t)
+        let page_end = TestHistoryBuilder.add_timer_started(mut t, "2")
+        TestHistoryBuilder.add_workflow_task_scheduled_and_started(mut t)
+
+        // The two pages: the first ends at `page_end` and says "more is coming"; the second is
+        // the rest.
+        let page1 = wt_ledger_split_page(t.clone(), page_end, [1u8])
+        let page2 = wt_ledger_rest_page(t.clone(), page_end)
+        let holder = wt_fake_worker("wfid", t, [.Raw { resp: stale }])
+        let holder = wt_ledger_set_cache(holder, 10u64)
+        defer MocksHolder.release(move holder)
+        let _ = std.sync.Shared.with_mutex(holder.script, { mut s => {
+            s = temporalio.client.Script.with(
+                move s,
+                "GetWorkflowExecutionHistory",
+                [page1, page2],
+            )
+        } })
+        provide {
+            Shutdown.Source(new_shutdown_state(), new_shutdown_wake()),
+            SlotDealer.Fixed(holder.counters.share()),
+            PollerCountObserver.None,
+            WorkflowTaskPollSource.MockPoll(holder.poll.share()),
+            WorkflowTaskPollBuffer.Permitted,
+            Workflows.Stub(holder.workflows.share(), WorkerClient.duplicate(holder.client), NamespaceCapabilities {}),
+            temporalio.client.GrpcCaller.Scripted(holder.script.share()),
+        } {
+            // 1. The replay starts: lang schedules the activity.
+            let act1 = Worker.poll_workflow_activation(holder.worker)?
+            assert act1.jobs.len() == 1u64
+            if act1.jobs[0].variant is .Some(.InitializeWorkflow(_)) { () } else { assert false }
+            Worker.complete_workflow_activation(
+                holder.worker,
+                wt_completion_with(
+                    act1.run_id.clone(),
+                    wt_cmds_build([WtCmd.ScheduleActivityWithCancelType {
+                        seq: 1u32,
+                        activity_id: "1",
+                        cancel_type: .TryCancel,
+                    }]),
+                ),
+            )?
+            MocksHolder.sync(holder)
+
+            // 2. The "cancel" signal's workflow task: the replay advanced past the page
+            //    boundary and reached it.
+            let act2 = Worker.poll_workflow_activation(holder.worker)?
+            // Their assertion: the activation carries a `SignalWorkflow` named "cancel" (the
+            // stale signal rides along — the replay reached the page boundary and the signals
+            // that came after it).
+            let saw_cancel_signal = false
+            let i: u64 = 0
+            while i < act2.jobs.len() {
+                if act2.jobs[i].variant is .Some(.SignalWorkflow(sig)) {
+                    if sig.signal_name == "cancel" { saw_cancel_signal = true }
+                }
+                i += 1
+            }
+            assert saw_cancel_signal
+            Worker.complete_workflow_activation(
+                holder.worker,
+                wt_completion_with(act2.run_id.clone(), wt_cmds_build([WtCmd.RequestCancelActivity { seq: 1u32 }])),
+            )?
+            MocksHolder.sync(holder)
+
+            // 3. The cancellation RESOLVED: the activation carries the activity's resolution —
+            //    the cancellation ran BEFORE the replay advanced past it.
+            let act3 = Worker.poll_workflow_activation(holder.worker)?
+            assert act3.jobs.len() == 1u64
+            if act3.jobs[0].variant is .Some(.ResolveActivity(_)) { () } else { assert false }
+        }
+    }
+}
+
+/// A poll response for one incremental WFT's history (their `ResponseType::OneTask(n)`).
+fn wt_ledger_one_task_response(
+    t: TestHistoryBuilder,
+    from_wft_number: u64,
+) -> temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse {
+    let info = TestHistoryBuilder.one_wft(t, from_wft_number)
+    let resp = HistoryInfo.as_poll_wft_response(info)
+    resp.task_token = std.bytes.of_str("wft-token")
+    resp.workflow_execution = .Some(temporal.api.common.v1.WorkflowExecution {
+        workflow_id: "wf-id",
+        run_id: TEST_ORIGINAL_RUN_ID,
+    })
+    resp.workflow_execution_task_queue = .Some(temporal.api.taskqueue.v1.TaskQueue { name: "tq" })
+    resp
+}
+
+/// The first page of the two-page history: the events up to `page_end`, plus a next-page token.
+fn wt_ledger_split_page(
+    move t: TestHistoryBuilder,
+    page_end: i64,
+    move token: std.Vec<u8>,
+) -> temporalio.client.ScriptStep {
+    let events = TestHistoryBuilder.into_events(t)
+    let kept: std.Vec<temporal.api.history.v1.HistoryEvent> = []
+    let i: u64 = 0
+    while i < events.len() {
+        if events[i].event_id <= page_end { kept.push(events[i].clone()) }
+        i += 1
+    }
+    let resp = temporal.api.workflowservice.v1.GetWorkflowExecutionHistoryResponse {
+        history: .Some(temporal.api.history.v1.History { events: kept }),
+        next_page_token: token,
+    }
+    .Reply { proto: temporal.api.workflowservice.v1.GetWorkflowExecutionHistoryResponse.encode(resp) }
+}
+
+/// The second page: the events AFTER `page_end`.
+fn wt_ledger_rest_page(
+    move t: TestHistoryBuilder,
+    page_end: i64,
+) -> temporalio.client.ScriptStep {
+    let events = TestHistoryBuilder.into_events(t)
+    let rest: std.Vec<temporal.api.history.v1.HistoryEvent> = []
+    let i: u64 = 0
+    while i < events.len() {
+        if events[i].event_id > page_end { rest.push(events[i].clone()) }
+        i += 1
+    }
+    let resp = temporal.api.workflowservice.v1.GetWorkflowExecutionHistoryResponse {
+        history: .Some(temporal.api.history.v1.History { events: rest }),
+        next_page_token: [],
+    }
+    .Reply { proto: temporal.api.workflowservice.v1.GetWorkflowExecutionHistoryResponse.encode(resp) }
+}
