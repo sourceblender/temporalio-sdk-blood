@@ -259,7 +259,8 @@ pub struct NewMachineWithCommand {
 // ---------------------------------------------------------------------------------------------
 
 /// Their `Machines` enum. Grows one variant per machine (workflow_task in M4a, complete/fail in
-/// M4a, timer in M4b, activity in M4c, signal_external in M5b-1, cancel_external in M5b-1).
+/// M4a, timer in M4b, activity in M4c, signal_external in M5b-1, cancel_external in M5b-1,
+/// child_workflow in M5b-1).
 pub enum Machines {
     WorkflowTask { machine: WorkflowTaskMachine },
     CompleteWorkflow { machine: CompleteWorkflowMachine },
@@ -268,6 +269,7 @@ pub enum Machines {
     Activity { machine: ActivityMachine },
     SignalExternal { machine: SignalExternalMachine },
     CancelExternal { machine: CancelExternalMachine },
+    ChildWorkflow { machine: ChildWorkflowMachine },
 }
 
 /// Their `TemporalStateMachine::handle_event` — one explicit `match` over the enum (their
@@ -310,6 +312,11 @@ pub fn machines_handle_event(
         .CancelExternal { machine: cm } => {
             let res = cancel_external_machine_handle_event(mut cm, event_dat)
             m = .CancelExternal { machine: cm }
+            res
+        },
+        .ChildWorkflow { machine: cw } => {
+            let res = child_machine_handle_event(mut cw, event_dat)
+            m = .ChildWorkflow { machine: cw }
             res
         },
     }
@@ -357,6 +364,11 @@ pub fn machines_handle_command(
             m = .CancelExternal { machine: cm }
             res
         },
+        .ChildWorkflow { machine: cw } => {
+            let res = child_machine_handle_command(mut cw, command_type)
+            m = .ChildWorkflow { machine: cw }
+            res
+        },
     }
 }
 
@@ -370,6 +382,7 @@ pub fn machines_is_final_state(m: view Machines) -> bool {
         .Activity { machine: am } => activity_machine_is_final_state(am),
         .SignalExternal { machine: sm } => signal_external_machine_is_final_state(sm),
         .CancelExternal { machine: cm } => cancel_external_machine_is_final_state(cm),
+        .ChildWorkflow { machine: cw } => child_workflow_machine_is_final_state(cw),
     }
 }
 
@@ -383,13 +396,14 @@ pub fn machines_name(m: view Machines) -> str {
         .Activity { .. } => "ActivityMachine",
         .SignalExternal { .. } => "SignalExternalMachine",
         .CancelExternal { .. } => "CancelExternalMachine",
+        .ChildWorkflow { .. } => "ChildWorkflowMachine",
     }
 }
 
 /// Their `Machines::was_cancelled_before_sent_to_server` — true for cancellable machines whose
-/// cancel beat the send. The timer, activity and signal-external machines report it; complete/fail,
-/// the workflow-task machine and cancel-external always report false (their match has no
-/// cancel-external arm — `_ => false`).
+/// cancel beat the send. The timer, activity, signal-external and child-workflow machines report
+/// it; complete/fail, the workflow-task machine and cancel-external always report false (their
+/// match has no cancel-external arm — `_ => false`).
 pub fn machines_was_cancelled_before_sent(m: view Machines) -> bool {
     match m {
         .WorkflowTask { .. } => false,
@@ -399,6 +413,7 @@ pub fn machines_was_cancelled_before_sent(m: view Machines) -> bool {
         .Activity { machine: am } => activity_was_cancelled_before_sent(am),
         .SignalExternal { machine: sm } => signal_external_was_cancelled_before_sent(sm),
         .CancelExternal { .. } => false,
+        .ChildWorkflow { machine: cw } => child_was_cancelled_before_sent(cw),
     }
 }
 
@@ -520,4 +535,65 @@ pub const CANCEL_EXTERNAL_TRANSITIONS: std.Vec<CoveredTransition> = [
     covered_transition("RequestCancelExternalCommandCreated", "RequestCancelExternalCommandRecorded", "RequestCancelExternalWorkflowExecutionInitiated"),
     covered_transition("RequestCancelExternalCommandRecorded", "CancelRequested", "ExternalWorkflowExecutionCancelRequested"),
     covered_transition("RequestCancelExternalCommandRecorded", "RequestCancelFailed", "RequestCancelExternalWorkflowExecutionFailed"),
+]
+
+// ChildWorkflowMachine: 10 states / 15 events / 52 transitions — the slice's largest table.
+// The four dual-destination pairs (StartEventRecorded/Started --Cancel--> stay | Cancelled and
+// StartEventRecorded/Started --ExternalWorkflowExecutionCancelRequested--> stay | Cancelled) are
+// two rows each, as their `fsm!` block writes them; the coverage driver reaches both legs of
+// each with different cancellation types / `resolve_on_cancel_request` values. No state is final
+// (every resolved state still ignores `Cancel` + the cancel-acknowledgment events).
+pub const CHILD_WORKFLOW_TRANSITIONS: std.Vec<CoveredTransition> = [
+    covered_transition("Created", "StartCommandCreated", "Schedule"),
+    covered_transition("StartCommandCreated", "StartCommandCreated", "CommandStartChildWorkflowExecution"),
+    covered_transition("StartCommandCreated", "StartEventRecorded", "StartChildWorkflowExecutionInitiated"),
+    covered_transition("StartCommandCreated", "Cancelled", "Cancel"),
+    covered_transition("StartEventRecorded", "Started", "ChildWorkflowExecutionStarted"),
+    covered_transition("StartEventRecorded", "StartFailed", "StartChildWorkflowExecutionFailed"),
+    covered_transition("StartEventRecorded", "StartEventRecorded", "Cancel"),
+    covered_transition("StartEventRecorded", "Cancelled", "Cancel"),
+    covered_transition("StartEventRecorded", "StartEventRecorded", "CommandRequestCancelExternalWorkflowExecution"),
+    covered_transition("StartEventRecorded", "StartEventRecorded", "RequestCancelExternalWorkflowExecutionInitiated"),
+    covered_transition("StartEventRecorded", "StartEventRecorded", "ExternalWorkflowExecutionCancelRequested"),
+    covered_transition("StartEventRecorded", "Cancelled", "ExternalWorkflowExecutionCancelRequested"),
+    covered_transition("StartEventRecorded", "StartEventRecorded", "RequestCancelExternalWorkflowExecutionFailed"),
+    covered_transition("Started", "Completed", "ChildWorkflowExecutionCompleted"),
+    covered_transition("Started", "Failed", "ChildWorkflowExecutionFailed"),
+    covered_transition("Started", "TimedOut", "ChildWorkflowExecutionTimedOut"),
+    covered_transition("Started", "Cancelled", "ChildWorkflowExecutionCancelled"),
+    covered_transition("Started", "Terminated", "ChildWorkflowExecutionTerminated"),
+    covered_transition("Started", "Started", "Cancel"),
+    covered_transition("Started", "Cancelled", "Cancel"),
+    covered_transition("Started", "Started", "CommandRequestCancelExternalWorkflowExecution"),
+    covered_transition("Started", "Started", "RequestCancelExternalWorkflowExecutionInitiated"),
+    covered_transition("Started", "Started", "ExternalWorkflowExecutionCancelRequested"),
+    covered_transition("Started", "Cancelled", "ExternalWorkflowExecutionCancelRequested"),
+    covered_transition("Started", "Started", "RequestCancelExternalWorkflowExecutionFailed"),
+    covered_transition("Cancelled", "Cancelled", "RequestCancelExternalWorkflowExecutionInitiated"),
+    covered_transition("Cancelled", "Cancelled", "ExternalWorkflowExecutionCancelRequested"),
+    covered_transition("Cancelled", "Cancelled", "RequestCancelExternalWorkflowExecutionFailed"),
+    covered_transition("Failed", "Failed", "ExternalWorkflowExecutionCancelRequested"),
+    covered_transition("Failed", "Failed", "RequestCancelExternalWorkflowExecutionFailed"),
+    covered_transition("StartFailed", "StartFailed", "ExternalWorkflowExecutionCancelRequested"),
+    covered_transition("StartFailed", "StartFailed", "RequestCancelExternalWorkflowExecutionFailed"),
+    covered_transition("TimedOut", "TimedOut", "ExternalWorkflowExecutionCancelRequested"),
+    covered_transition("TimedOut", "TimedOut", "RequestCancelExternalWorkflowExecutionFailed"),
+    covered_transition("Completed", "Completed", "ExternalWorkflowExecutionCancelRequested"),
+    covered_transition("Completed", "Completed", "RequestCancelExternalWorkflowExecutionFailed"),
+    covered_transition("Terminated", "Terminated", "ExternalWorkflowExecutionCancelRequested"),
+    covered_transition("Terminated", "Terminated", "RequestCancelExternalWorkflowExecutionFailed"),
+    covered_transition("Cancelled", "Cancelled", "Cancel"),
+    covered_transition("Cancelled", "Cancelled", "ChildWorkflowExecutionStarted"),
+    covered_transition("Cancelled", "Cancelled", "StartChildWorkflowExecutionFailed"),
+    covered_transition("Cancelled", "Cancelled", "CommandRequestCancelExternalWorkflowExecution"),
+    covered_transition("Cancelled", "Cancelled", "ChildWorkflowExecutionCancelled"),
+    covered_transition("Cancelled", "Cancelled", "ChildWorkflowExecutionCompleted"),
+    covered_transition("Cancelled", "Cancelled", "ChildWorkflowExecutionFailed"),
+    covered_transition("Cancelled", "Cancelled", "ChildWorkflowExecutionTimedOut"),
+    covered_transition("Cancelled", "Cancelled", "ChildWorkflowExecutionTerminated"),
+    covered_transition("Failed", "Failed", "Cancel"),
+    covered_transition("StartFailed", "StartFailed", "Cancel"),
+    covered_transition("TimedOut", "TimedOut", "Cancel"),
+    covered_transition("Completed", "Completed", "Cancel"),
+    covered_transition("Terminated", "Terminated", "Cancel"),
 ]

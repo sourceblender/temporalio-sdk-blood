@@ -1,0 +1,1258 @@
+namespace temporalio.core
+
+// The child-workflow state machine: one `StartChildWorkflowExecution` command through
+// start-command-created → start-event-recorded → started → (completed | failed | cancelled |
+// terminated | timed out | start-failed), with the cancel beats that make it the slice's most
+// complex machine: a cancel before the send resolves lang immediately, a cancel after the start
+// issues a `RequestCancelExternalWorkflowExecution` and waits for the server's acknowledgment
+// (optionally resolving on the request alone, via the `ChildWorkflowCancelOnRequest` internal
+// flag), and every resolved state ignores late terminal events.
+//
+// Ported from temporalio/sdk-rust
+// `crates/sdk-core/src/worker/workflow/machines/child_workflow_state_machine.rs` @ 5aee6c9 —
+// the `fsm!` block (10 states / 15 events / 52 transitions), `ChildWorkflowCommand`,
+// `ChildWorkflowInitiatedData`, `ChildWorkflowExecutionStartedEvent`, the `Cancelled` state's
+// payload + handlers, `SharedState`, `ChildWorkflowMachine::new_scheduled` / `cancel` /
+// `was_cancelled_before_sent_to_server`, the `TryFrom<HistEventData>` / `TryFrom<CommandType>`
+// conversions, `WFMachinesAdapter::adapt_response`, and its six unit tests.
+//
+// Divergences (docs/CLONE-MAP.md, 2026-12-31):
+//
+// * **The `fsm!` block is hand-rolled** (core-evaluation §5, as for the timer / activity /
+//   signal / cancel machines): a `ChildWorkflowState` / `ChildWorkflowEvent` enum, one
+//   `match (state, event)` in `child_on_event`, a non-generic `ChildWorkflowTransition`, and the
+//   `CHILD_WORKFLOW_TRANSITIONS` const table. Their dual-destination rows (the same
+//   `(from, event)` pair with two `-->` destinations, decided inside the shared handler) are two
+//   table rows; the single `match` arm picks the destination at runtime, and the coverage driver
+//   exercises both with different cancellation types / `resolve_on_cancel_request` values.
+// * **`Cancelled`'s payload is a state variant** (`Cancelled { seen_cancelled_event: bool }`),
+//   the slice's first payload-bearing state outside `Created { attribs }` — their
+//   `Cancelled { seen_cancelled_event }` struct collapses into the enum variant.
+// * **`InternalFlagsRef` (`Rc<RefCell<InternalFlags>>`) is a plain field** (the M4b-era
+//   divergence): `try_use` is a `mut`-method call on the machine's own copy.
+// * **Their `panic!`s (`dbg_panic!` + `panic!("Invalid cancel event response {x:?}")`) are
+//   `fatal`s** — `cancel` only ever sees `StartCancel` / `IssueCancelAfterStarted` (and no
+//   commands at all from a resolved state), so the branch is unreachable; the Debug payload has
+//   no Blood counterpart.
+// * **The api→lang `StartChildWorkflowExecutionFailedCause` mapping** carries Blood's
+//   `Unknown(i32)` through as `Unknown(i32)`; their exhaustive prost match cannot produce it.
+// * **`start_child_workflow_cmd_to_api` is a standalone function**
+//   (`start_child_workflow_command_attributes`) taking the lang command + `inherit_build_id`,
+//   with the `Into` conversions (headers / memo / task queue / `into_payloads`) ported
+//   explicitly — `input` is `None` on empty args, `header` / `memo` / `task_queue` are always
+//   `Some`.
+
+/// Their `ChildWorkflowMachine` states. `Cancelled` carries the `Cancelled` struct's
+/// `seen_cancelled_event` flag (their `Cancelled { seen_cancelled_event: bool }`). Copy: every
+/// variant is unit or carries a `bool` (the lint's `unmarked_copy` advice; the activity / timer
+/// state enums are Copy the same way — their unit-only states).
+@derive(Copy)
+pub enum ChildWorkflowState {
+    Created,
+    StartCommandCreated,
+    StartEventRecorded,
+    Started,
+    Completed,
+    Failed,
+    Cancelled { seen_cancelled_event: bool },
+    Terminated,
+    TimedOut,
+    StartFailed,
+}
+
+/// Their `ChildWorkflowInitiatedData` — the `StartChildWorkflowExecutionInitiated` event's
+/// payload (the event id + the scheduled wf id/type + whether the task is last in history, which
+/// gates the id/type determinism check).
+pub struct ChildWorkflowInitiatedData {
+    pub event_id: i64,
+    pub wf_type: str,
+    pub wf_id: str,
+    pub last_task_in_history: bool,
+}
+
+/// Their `ChildWorkflowExecutionStartedEvent` — the `ChildWorkflowExecutionStarted` event's
+/// payload (the child's execution + the started event's id).
+pub struct ChildWorkflowExecutionStartedEvent {
+    pub workflow_execution: temporal.api.common.v1.WorkflowExecution,
+    pub started_event_id: i64,
+}
+
+/// Their `ChildWorkflowMachine` events. `Schedule` is core-internal (fired once at
+/// construction); the `*External*` / `ChildWorkflow*` events come from history; the two
+/// `Command*` events come from the command's own `CommandType`; `Cancel(reason)` comes from lang.
+/// Not `Copy` — the payloads carry attrs structs (unlike the signal / cancel machines).
+pub enum ChildWorkflowEvent {
+    Schedule,
+    CommandStartChildWorkflowExecution,
+    StartChildWorkflowExecutionInitiated(ChildWorkflowInitiatedData),
+    Cancel(str),
+    ChildWorkflowExecutionStarted(ChildWorkflowExecutionStartedEvent),
+    StartChildWorkflowExecutionFailed(temporal.api.enums.v1.StartChildWorkflowExecutionFailedCause),
+    CommandRequestCancelExternalWorkflowExecution,
+    RequestCancelExternalWorkflowExecutionInitiated,
+    ExternalWorkflowExecutionCancelRequested,
+    RequestCancelExternalWorkflowExecutionFailed,
+    ChildWorkflowExecutionCompleted(std.Option<temporal.api.common.v1.Payloads>),
+    ChildWorkflowExecutionFailed(temporal.api.history.v1.ChildWorkflowExecutionFailedEventAttributes),
+    ChildWorkflowExecutionTimedOut(temporal.api.enums.v1.RetryState),
+    ChildWorkflowExecutionCancelled(std.Option<temporal.api.common.v1.Payloads>),
+    ChildWorkflowExecutionTerminated,
+}
+
+/// Their `ChildWorkflowCommand` — seven variants; `Start` / `StartFail` / `StartCancel` resolve
+/// the *start* (`ResolveChildWorkflowExecutionStart`), `Complete` / `Fail` / `Cancel` resolve the
+/// *result* (`ResolveChildWorkflowExecution`), and `IssueCancelAfterStarted` is the only variant
+/// that can become a server command (a `RequestCancelExternalWorkflowExecution` for the child).
+pub enum ChildWorkflowCommand {
+    Start(temporal.api.common.v1.WorkflowExecution),
+    Complete(std.Option<temporal.api.common.v1.Payloads>),
+    Fail(temporal.api.failure.v1.Failure),
+    Cancel(std.Option<temporal.api.common.v1.Payloads>),
+    StartFail(temporal.api.enums.v1.StartChildWorkflowExecutionFailedCause),
+    StartCancel(temporal.api.failure.v1.Failure),
+    IssueCancelAfterStarted(str),
+}
+
+/// The non-generic transition a child-workflow event produces (their `TransitionResult`).
+pub struct ChildWorkflowTransition {
+    pub commands: std.Vec<ChildWorkflowCommand>,
+    pub next: ChildWorkflowState,
+}
+
+/// Their `ChildWorkflowSharedState` — the fsm's `SharedState`. Not `Copy` (strings, an
+/// `InternalFlags`, and `CommandAnnotations`).
+pub struct ChildWorkflowSharedState {
+    pub initiated_event_id: i64,
+    pub started_event_id: i64,
+    pub lang_sequence_number: u32,
+    pub r#namespace: str,
+    pub workflow_id: str,
+    pub run_id: str,
+    pub workflow_type: str,
+    pub cancelled_before_sent: bool,
+    pub cancel_type: coresdk.child_workflow.ChildWorkflowCancellationType,
+    /// Fixed when the cancel command is issued so a worker upgrade before the acknowledgment
+    /// cannot change replay (their comment).
+    pub resolve_on_cancel_request: bool,
+    pub internal_flags: InternalFlags,
+    pub annotations: CommandAnnotations,
+}
+
+/// Their `ChildWorkflowMachine` — state + shared state (their `FromParts`).
+pub struct ChildWorkflowMachine {
+    pub state: ChildWorkflowState,
+    pub shared: ChildWorkflowSharedState,
+}
+
+/// Their `ChildWorkflowMachine`'s name (the visualizer / coverage key).
+pub fn child_workflow_machine_name() -> str {
+    "ChildWorkflowMachine"
+}
+
+pub fn child_workflow_state_name(s: view ChildWorkflowState) -> str {
+    match s {
+        .Created => "Created",
+        .StartCommandCreated => "StartCommandCreated",
+        .StartEventRecorded => "StartEventRecorded",
+        .Started => "Started",
+        .Completed => "Completed",
+        .Failed => "Failed",
+        .Cancelled { .. } => "Cancelled",
+        .Terminated => "Terminated",
+        .TimedOut => "TimedOut",
+        .StartFailed => "StartFailed",
+    }
+}
+
+pub fn child_workflow_event_name(ev: view ChildWorkflowEvent) -> str {
+    match ev {
+        .Schedule => "Schedule",
+        .CommandStartChildWorkflowExecution => "CommandStartChildWorkflowExecution",
+        .StartChildWorkflowExecutionInitiated(_) => "StartChildWorkflowExecutionInitiated",
+        .Cancel(_) => "Cancel",
+        .ChildWorkflowExecutionStarted(_) => "ChildWorkflowExecutionStarted",
+        .StartChildWorkflowExecutionFailed(_) => "StartChildWorkflowExecutionFailed",
+        .CommandRequestCancelExternalWorkflowExecution => "CommandRequestCancelExternalWorkflowExecution",
+        .RequestCancelExternalWorkflowExecutionInitiated => "RequestCancelExternalWorkflowExecutionInitiated",
+        .ExternalWorkflowExecutionCancelRequested => "ExternalWorkflowExecutionCancelRequested",
+        .RequestCancelExternalWorkflowExecutionFailed => "RequestCancelExternalWorkflowExecutionFailed",
+        .ChildWorkflowExecutionCompleted(_) => "ChildWorkflowExecutionCompleted",
+        .ChildWorkflowExecutionFailed(_) => "ChildWorkflowExecutionFailed",
+        .ChildWorkflowExecutionTimedOut(_) => "ChildWorkflowExecutionTimedOut",
+        .ChildWorkflowExecutionCancelled(_) => "ChildWorkflowExecutionCancelled",
+        .ChildWorkflowExecutionTerminated => "ChildWorkflowExecutionTerminated",
+    }
+}
+
+/// Their `is_final_state` — always false: every child state has an outgoing transition (the
+/// resolved states all ignore `Cancel` + the cancel-acknowledgment events), so the machine never
+/// leaves the arena on its own.
+pub fn child_workflow_machine_is_final_state(m: view ChildWorkflowMachine) -> bool {
+    false
+}
+
+/// Their `SharedState::resolves_immediately_on_cancel` — `Abandon` & `TryCancel` modes resolve
+/// lang the moment the cancel is issued; the two `Wait*` modes wait for the child.
+pub fn child_resolves_immediately_on_cancel(m: view ChildWorkflowMachine) -> bool {
+    m.shared.cancel_type is .Abandon || m.shared.cancel_type is .TryCancel
+}
+
+/// Their `SharedState::cancellation_failure` — the cancellation `Failure` lang sees (the
+/// `CanceledFailureInfo` cause carries the event's details, when any).
+pub fn child_cancellation_failure(
+    m: view ChildWorkflowMachine,
+    move details: std.Option<temporal.api.common.v1.Payloads>,
+) -> temporal.api.failure.v1.Failure {
+    temporal.api.failure.v1.Failure {
+        message: "Child Workflow execution cancelled",
+        cause: .Some(std.Box.new(temporal.api.failure.v1.Failure {
+            failure_info: .Some(
+                .CanceledFailureInfo(
+                    temporal.api.failure.v1.CanceledFailureInfo { details: details },
+                ),
+            ),
+        })),
+        failure_info: child_failure_info_from_state(m, .NonRetryableFailure),
+    }
+}
+
+/// Their `failure_info_from_state` — the `ChildWorkflowExecutionFailureInfo` carried by every
+/// child resolution failure (the child's namespace / type / ids + the retry state).
+pub fn child_failure_info_from_state(
+    m: view ChildWorkflowMachine,
+    retry_state: temporal.api.enums.v1.RetryState,
+) -> std.Option<temporal.api.failure.v1.Failure_FailureInfo> {
+    .Some(
+        .ChildWorkflowExecutionFailureInfo(
+            temporal.api.failure.v1.ChildWorkflowExecutionFailureInfo {
+                r#namespace: m.shared.r#namespace.clone(),
+                workflow_type: .Some(temporal.api.common.v1.WorkflowType {
+                    name: m.shared.workflow_type.clone(),
+                }),
+                initiated_event_id: m.shared.initiated_event_id,
+                started_event_id: m.shared.started_event_id,
+                retry_state: retry_state,
+                workflow_execution: .Some(temporal.api.common.v1.WorkflowExecution {
+                    workflow_id: m.shared.workflow_id.clone(),
+                    run_id: m.shared.run_id.clone(),
+                }),
+            },
+        ),
+    )
+}
+
+/// Their `Cancelled::ignores_late_outcome` — cancellation can resolve the child in lang before
+/// its terminal event arrives; a late outcome is ignored unless the child already saw its
+/// cancellation event *and* the mode waits for completion.
+pub fn child_cancelled_ignores_late_outcome(
+    seen_cancelled_event: bool,
+    m: view ChildWorkflowMachine,
+) -> bool {
+    !seen_cancelled_event || child_resolves_immediately_on_cancel(m)
+}
+
+/// Their `completion_after_non_immediate_cancel_err`.
+pub fn child_completion_after_non_immediate_cancel_err() -> WFMachinesError {
+    nondeterminism(
+        "Child workflows which don't resolve immediately on cancellation cannot complete after being cancelled.",
+    )
+}
+
+/// Their `resolve_cancelled_msg` — the `ResolveChildWorkflowExecution` job resolving lang with a
+/// cancellation (the `Cancelled` status carries the machine's cancellation failure).
+pub fn child_resolve_cancelled_msg(
+    m: view ChildWorkflowMachine,
+    move details: std.Option<temporal.api.common.v1.Payloads>,
+) -> coresdk.workflow_activation.ResolveChildWorkflowExecution {
+    coresdk.workflow_activation.ResolveChildWorkflowExecution {
+        seq: m.shared.lang_sequence_number,
+        result: .Some(coresdk.child_workflow.ChildWorkflowResult {
+            status: .Some(
+                .Cancelled(coresdk.child_workflow.Cancellation {
+                    failure: .Some(child_cancellation_failure(m, details)),
+                }),
+            ),
+        }),
+    }
+}
+
+/// Their `Cancelled::on_child_workflow_execution_cancelled`'s double-apply fatal.
+pub fn child_already_seen_cancelled_err() -> WFMachinesError {
+    fatal(
+        "Child workflow has already seen a ChildWorkflowExecutionCanceledEvent, and now another is being applied! This is a bug, please report.",
+    )
+}
+
+/// Their `StartCommandCreated::on_cancelled`'s `StartCancel` failure — the before-sent
+/// cancellation ("cancelled before scheduled: {reason}").
+pub fn child_cancelled_before_sent_failure(
+    m: view ChildWorkflowMachine,
+    move reason: str,
+) -> temporal.api.failure.v1.Failure {
+    temporal.api.failure.v1.Failure {
+        message: "Child Workflow Execution cancelled before scheduled: ${reason}",
+        cause: .Some(std.Box.new(temporal.api.failure.v1.Failure {
+            failure_info: .Some(
+                .CanceledFailureInfo(temporal.api.failure.v1.CanceledFailureInfo {}),
+            ),
+        })),
+        failure_info: child_failure_info_from_state(m, .NonRetryableFailure),
+    }
+}
+
+/// Their `Started::on_child_workflow_execution_failed`'s failure (the event's failure is the
+/// cause).
+pub fn child_new_failed_failure(
+    m: view ChildWorkflowMachine,
+    move attrs: temporal.api.history.v1.ChildWorkflowExecutionFailedEventAttributes,
+) -> temporal.api.failure.v1.Failure {
+    let cause: std.Option<std.Box<temporal.api.failure.v1.Failure>> = match attrs.failure {
+        .Some(f) => .Some(std.Box.new(f.clone())),
+        .None => .None,
+    }
+    temporal.api.failure.v1.Failure {
+        message: "Child Workflow execution failed",
+        cause: cause,
+        failure_info: child_failure_info_from_state(m, attrs.retry_state),
+    }
+}
+
+/// Their `Started::on_child_workflow_execution_timed_out`'s failure (a `TimeoutFailureInfo`
+/// cause, `StartToClose`).
+pub fn child_new_timed_out_failure(
+    m: view ChildWorkflowMachine,
+    retry_state: temporal.api.enums.v1.RetryState,
+) -> temporal.api.failure.v1.Failure {
+    temporal.api.failure.v1.Failure {
+        message: "Child Workflow execution timed out",
+        cause: .Some(std.Box.new(temporal.api.failure.v1.Failure {
+            message: "Timed out",
+            failure_info: .Some(
+                .TimeoutFailureInfo(
+                    temporal.api.failure.v1.TimeoutFailureInfo {
+                        last_heartbeat_details: .None,
+                        timeout_type: temporal.api.enums.v1.TimeoutType.StartToClose,
+                    },
+                ),
+            ),
+        })),
+        failure_info: child_failure_info_from_state(m, retry_state),
+    }
+}
+
+/// Their `Started::on_child_workflow_execution_terminated`'s failure (a `TerminatedFailureInfo`
+/// cause).
+pub fn child_new_terminated_failure(m: view ChildWorkflowMachine) -> temporal.api.failure.v1.Failure {
+    temporal.api.failure.v1.Failure {
+        message: "Child Workflow execution terminated",
+        cause: .Some(std.Box.new(temporal.api.failure.v1.Failure {
+            message: "Terminated",
+            failure_info: .Some(
+                .TerminatedFailureInfo(temporal.api.failure.v1.TerminatedFailureInfo {}),
+            ),
+        })),
+        failure_info: child_failure_info_from_state(m, .NonRetryableFailure),
+    }
+}
+
+/// Their `start_child_workflow_cmd_to_api`'s headers conversion —
+/// `Vec<StartChildWorkflowExecution_HeadersEntry>` → `Header.fields`.
+fn child_headers_to_header_fields(
+    move headers: std.Vec<coresdk.workflow_commands.StartChildWorkflowExecution_HeadersEntry>,
+) -> std.Vec<temporal.api.common.v1.Header_FieldsEntry> {
+    let out: std.Vec<temporal.api.common.v1.Header_FieldsEntry> = []
+    let i: u64 = 0
+    while i < headers.len() {
+        let entry = headers[i]
+        out.push(temporal.api.common.v1.Header_FieldsEntry {
+            key: entry.key.clone(),
+            value: entry.value.clone(),
+        })
+        i += 1
+    }
+    out
+}
+
+/// Their `start_child_workflow_cmd_to_api`'s memo conversion —
+/// `Vec<StartChildWorkflowExecution_MemoEntry>` → `Memo.fields`.
+fn child_memo_to_memo_fields(
+    move memo: std.Vec<coresdk.workflow_commands.StartChildWorkflowExecution_MemoEntry>,
+) -> std.Vec<temporal.api.common.v1.Memo_FieldsEntry> {
+    let out: std.Vec<temporal.api.common.v1.Memo_FieldsEntry> = []
+    let i: u64 = 0
+    while i < memo.len() {
+        let entry = memo[i]
+        out.push(temporal.api.common.v1.Memo_FieldsEntry {
+            key: entry.key.clone(),
+            value: entry.value.clone(),
+        })
+        i += 1
+    }
+    out
+}
+
+/// Their `attrs.input.into_payloads()` — `None` on empty input, else `Some(Payloads)` (their
+/// `IntoPayloadsExt`).
+fn child_input_to_payloads(
+    move input: std.Vec<temporal.api.common.v1.Payload>,
+) -> std.Option<temporal.api.common.v1.Payloads> {
+    if input.len() == 0u64 {
+        return .None
+    }
+    .Some(temporal.api.common.v1.Payloads { payloads: input })
+}
+
+/// Their `start_child_workflow_cmd_to_api` assigns `s.parent_close_policy` straight through (the
+/// coresdk proto reuses the API enum); Blood generates a separate `coresdk.child_workflow` enum
+/// with the same variants, so the mapping is explicit.
+fn child_parent_close_policy_to_api(
+    p: coresdk.child_workflow.ParentClosePolicy,
+) -> temporal.api.enums.v1.ParentClosePolicy {
+    match p {
+        .Unspecified => .Unspecified,
+        .Terminate => .Terminate,
+        .Abandon => .Abandon,
+        .RequestCancel => .RequestCancel,
+        .Unknown(n) => .Unknown(n),
+    }
+}
+
+/// Their `start_child_workflow_cmd_to_api(s, inherit_build_id)` — the
+/// `StartChildWorkflowExecution` server command attributes lang's child-start command produces.
+pub fn start_child_workflow_command_attributes(
+    move s: coresdk.workflow_commands.StartChildWorkflowExecution,
+    inherit_build_id: bool,
+) -> temporal.api.command.v1.Command_Attributes {
+    let header_fields = child_headers_to_header_fields(s.headers)
+    let memo_fields = child_memo_to_memo_fields(s.memo)
+    let input = child_input_to_payloads(s.input)
+    .StartChildWorkflowExecutionCommandAttributes(
+        temporal.api.command.v1.StartChildWorkflowExecutionCommandAttributes {
+            workflow_id: s.workflow_id,
+            workflow_type: .Some(temporal.api.common.v1.WorkflowType { name: s.workflow_type }),
+            control: "",
+            r#namespace: s.r#namespace,
+            task_queue: .Some(temporal.api.taskqueue.v1.TaskQueue {
+                name: s.task_queue,
+                kind: .Normal,
+                normal_name: "",
+            }),
+            header: .Some(temporal.api.common.v1.Header { fields: header_fields }),
+            memo: .Some(temporal.api.common.v1.Memo { fields: memo_fields }),
+            search_attributes: s.search_attributes,
+            input: input,
+            workflow_id_reuse_policy: s.workflow_id_reuse_policy,
+            workflow_execution_timeout: s.workflow_execution_timeout,
+            workflow_run_timeout: s.workflow_run_timeout,
+            workflow_task_timeout: s.workflow_task_timeout,
+            retry_policy: s.retry_policy,
+            cron_schedule: s.cron_schedule,
+            parent_close_policy: child_parent_close_policy_to_api(s.parent_close_policy),
+            inherit_build_id: inherit_build_id,
+            priority: s.priority,
+            versioning_override: s.versioning_override,
+        },
+    )
+}
+
+/// Their `ChildWorkflowMachine::new` — a child in `Created` with its shared state.
+fn child_new(
+    move attribs: coresdk.workflow_commands.StartChildWorkflowExecution,
+    move internal_flags: InternalFlags,
+    move annotations: CommandAnnotations,
+) -> ChildWorkflowMachine {
+    ChildWorkflowMachine {
+        state: .Created,
+        shared: ChildWorkflowSharedState {
+            initiated_event_id: 0,
+            started_event_id: 0,
+            lang_sequence_number: attribs.seq,
+            r#namespace: attribs.r#namespace,
+            workflow_id: attribs.workflow_id,
+            run_id: "",
+            workflow_type: attribs.workflow_type,
+            cancelled_before_sent: false,
+            cancel_type: attribs.cancellation_type,
+            resolve_on_cancel_request: false,
+            internal_flags: internal_flags,
+            annotations: annotations,
+        },
+    }
+}
+
+/// Their `ChildWorkflowMachine::new_scheduled` — a new, scheduled child as a
+/// `NewMachineWithCommand`: `new` + `Schedule` (which never fails, their `.expect`), with the
+/// first command from `start_child_workflow_cmd_to_api`.
+pub fn child_new_scheduled(
+    move attribs: coresdk.workflow_commands.StartChildWorkflowExecution,
+    move internal_flags: InternalFlags,
+    use_compatible_version: bool,
+    move annotations: CommandAnnotations,
+) -> NewMachineWithCommand {
+    let command = start_child_workflow_command_attributes(attribs.clone(), use_compatible_version)
+    let machine = child_new(attribs, internal_flags, annotations)
+    let tr = child_on_event(mut machine, .Schedule)
+    // The `Schedule` transition never fails and carries no commands — their `new_scheduled`
+    // extracts the command from the attribs, not from the transition.
+    let next_state: ChildWorkflowState = match tr {
+        .Ok(t) => t.next,
+        .Err(_) => .StartCommandCreated,
+    }
+    machine.state = next_state
+    NewMachineWithCommand { command: command, machine: .ChildWorkflow { machine: machine } }
+}
+
+/// The single `match (state, event)` — their generated `on_event` plus every per-state handler
+/// (`on_schedule`, `on_start_child_workflow_execution_initiated`, `on_cancelled` (three states),
+/// `on_child_workflow_execution_started`, `on_start_child_workflow_execution_failed`,
+/// `on_external_workflow_execution_cancel_requested` (two states), the five
+/// `on_child_workflow_execution_*` result handlers, and the `Cancelled` state's five
+/// late-outcome handlers). `mut` because the shared handlers write the shared state.
+///
+/// Their dual-destination rows (two `-->` for one `(from, event)` pair) are single arms whose
+/// `next` is decided at runtime: the `Cancel` arms by `resolves_immediately_on_cancel`, the
+/// `ExternalWorkflowExecutionCancelRequested` arms by `resolve_on_cancel_request`.
+pub fn child_on_event(
+    mut m: ChildWorkflowMachine,
+    move ev: ChildWorkflowEvent,
+) -> std.Result<ChildWorkflowTransition, WFMachinesError> {
+    match (m.state, ev) {
+        // Created --(Schedule, on_schedule)--> StartCommandCreated
+        (.Created, .Schedule) => {
+            .Ok(ChildWorkflowTransition { commands: [], next: .StartCommandCreated })
+        },
+        // StartCommandCreated --(CommandStartChildWorkflowExecution)--> (self)
+        (.StartCommandCreated, .CommandStartChildWorkflowExecution) => {
+            .Ok(ChildWorkflowTransition { commands: [], next: .StartCommandCreated })
+        },
+        // StartCommandCreated
+        // --(StartChildWorkflowExecutionInitiated,
+        //    on_start_child_workflow_execution_initiated)--> StartEventRecorded — the id/type
+        //    determinism check gates on `IdAndTypeDeterminismChecks` (their
+        //    `internal_flags.borrow_mut().try_use(…, last_task_in_history)`).
+        (.StartCommandCreated, .StartChildWorkflowExecutionInitiated(dat)) => {
+            let use_checks = InternalFlags.try_use(
+                mut m.shared.internal_flags,
+                .IdAndTypeDeterminismChecks,
+                dat.last_task_in_history,
+            )
+            if use_checks {
+                if dat.wf_id != m.shared.workflow_id {
+                    return .Err(nondeterminism(
+                        "Child workflow id of scheduled event '${dat.wf_id}' does not match child workflow id of command '${m.shared.workflow_id}'",
+                    ))
+                }
+                if dat.wf_type != m.shared.workflow_type {
+                    return .Err(nondeterminism(
+                        "Child workflow type of scheduled event '${dat.wf_type}' does not match child workflow type of command '${m.shared.workflow_type}'",
+                    ))
+                }
+            }
+            m.shared.initiated_event_id = dat.event_id
+            .Ok(ChildWorkflowTransition { commands: [], next: .StartEventRecorded })
+        },
+        // StartCommandCreated --(Cancel(reason), shared on_cancelled)--> Cancelled: cancelled
+        // before sent; the `StartCancel` failure resolves lang immediately.
+        (.StartCommandCreated, .Cancel(reason)) => {
+            m.shared.cancelled_before_sent = true
+            .Ok(ChildWorkflowTransition {
+                commands: [.StartCancel(child_cancelled_before_sent_failure(m, reason.clone()))],
+                next: .Cancelled { seen_cancelled_event: false },
+            })
+        },
+        // StartEventRecorded --(ChildWorkflowExecutionStarted(data), shared
+        // on_child_workflow_execution_started)--> Started — records the started id + run id and
+        // resolves lang's start with the child's run id.
+        (.StartEventRecorded, .ChildWorkflowExecutionStarted(dat)) => {
+            m.shared.started_event_id = dat.started_event_id
+            m.shared.run_id = dat.workflow_execution.run_id.clone()
+            .Ok(ChildWorkflowTransition {
+                commands: [.Start(dat.workflow_execution)],
+                next: .Started,
+            })
+        },
+        // StartEventRecorded
+        // --(StartChildWorkflowExecutionFailed(cause),
+        //    on_start_child_workflow_execution_failed)--> StartFailed
+        (.StartEventRecorded, .StartChildWorkflowExecutionFailed(cause)) => {
+            .Ok(ChildWorkflowTransition { commands: [.StartFail(cause)], next: .StartFailed })
+        },
+        // StartEventRecorded --(Cancel(reason), shared on_cancelled)-->
+        // StartEventRecorded | Cancelled — the cancel may arrive before
+        // ChildWorkflowExecutionStarted if the parent is cancelled while the child start is
+        // still in flight; the issue-cancel command ships either way.
+        (.StartEventRecorded, .Cancel(reason)) => {
+            let next: ChildWorkflowState = if child_resolves_immediately_on_cancel(m) {
+                .Cancelled { seen_cancelled_event: false }
+            } else {
+                .StartEventRecorded
+            }
+            .Ok(ChildWorkflowTransition {
+                commands: [.IssueCancelAfterStarted(reason.clone())],
+                next: next,
+            })
+        },
+        // StartEventRecorded --(CommandRequestCancelExternalWorkflowExecution)--> (self)
+        (.StartEventRecorded, .CommandRequestCancelExternalWorkflowExecution) => {
+            .Ok(ChildWorkflowTransition { commands: [], next: .StartEventRecorded })
+        },
+        // StartEventRecorded --(RequestCancelExternalWorkflowExecutionInitiated)--> (self)
+        (.StartEventRecorded, .RequestCancelExternalWorkflowExecutionInitiated) => {
+            .Ok(ChildWorkflowTransition { commands: [], next: .StartEventRecorded })
+        },
+        // StartEventRecorded
+        // --(ExternalWorkflowExecutionCancelRequested, shared
+        //    on_external_workflow_execution_cancel_requested)-->
+        // StartEventRecorded | Cancelled — with `resolve_on_cancel_request` the
+        // server's acknowledgment resolves lang immediately (a `StartCancel` of the *start*).
+        (.StartEventRecorded, .ExternalWorkflowExecutionCancelRequested) => {
+            if m.shared.resolve_on_cancel_request {
+                .Ok(ChildWorkflowTransition {
+                    commands: [.StartCancel(child_cancellation_failure(m, .None))],
+                    next: .Cancelled { seen_cancelled_event: false },
+                })
+            } else {
+                .Ok(ChildWorkflowTransition { commands: [], next: .StartEventRecorded })
+            }
+        },
+        // StartEventRecorded --(RequestCancelExternalWorkflowExecutionFailed)--> (self)
+        (.StartEventRecorded, .RequestCancelExternalWorkflowExecutionFailed) => {
+            .Ok(ChildWorkflowTransition { commands: [], next: .StartEventRecorded })
+        },
+        // Started --(ChildWorkflowExecutionCompleted(result),
+        // on_child_workflow_execution_completed)--> Completed
+        (.Started, .ChildWorkflowExecutionCompleted(result)) => {
+            .Ok(ChildWorkflowTransition { commands: [.Complete(result)], next: .Completed })
+        },
+        // Started --(ChildWorkflowExecutionFailed(attrs), shared
+        // on_child_workflow_execution_failed)--> Failed
+        (.Started, .ChildWorkflowExecutionFailed(attrs)) => {
+            .Ok(ChildWorkflowTransition {
+                commands: [.Fail(child_new_failed_failure(m, attrs.clone()))],
+                next: .Failed,
+            })
+        },
+        // Started --(ChildWorkflowExecutionTimedOut(retry_state), shared
+        // on_child_workflow_execution_timed_out)--> TimedOut
+        (.Started, .ChildWorkflowExecutionTimedOut(retry_state)) => {
+            .Ok(ChildWorkflowTransition {
+                commands: [.Fail(child_new_timed_out_failure(m, retry_state))],
+                next: .TimedOut,
+            })
+        },
+        // Started
+        // --(ChildWorkflowExecutionCancelled(details),
+        //    on_child_workflow_execution_cancelled)--> Cancelled{seen}
+        (.Started, .ChildWorkflowExecutionCancelled(details)) => {
+            .Ok(ChildWorkflowTransition {
+                commands: [.Cancel(details)],
+                next: .Cancelled { seen_cancelled_event: true },
+            })
+        },
+        // Started --(ChildWorkflowExecutionTerminated, shared
+        // on_child_workflow_execution_terminated)--> Terminated
+        (.Started, .ChildWorkflowExecutionTerminated) => {
+            .Ok(ChildWorkflowTransition {
+                commands: [.Fail(child_new_terminated_failure(m))],
+                next: .Terminated,
+            })
+        },
+        // Started --(Cancel(reason), shared on_cancelled)--> Started | Cancelled —
+        // if cancelled after started, the issue-cancel command ships and the child resolves
+        // somehow, so we wait; Abandon & TryCancel modes move to Cancelled immediately.
+        (.Started, .Cancel(reason)) => {
+            let next: ChildWorkflowState = if child_resolves_immediately_on_cancel(m) {
+                .Cancelled { seen_cancelled_event: false }
+            } else {
+                .Started
+            }
+            .Ok(ChildWorkflowTransition {
+                commands: [.IssueCancelAfterStarted(reason.clone())],
+                next: next,
+            })
+        },
+        // Started --(CommandRequestCancelExternalWorkflowExecution)--> (self)
+        (.Started, .CommandRequestCancelExternalWorkflowExecution) => {
+            .Ok(ChildWorkflowTransition { commands: [], next: .Started })
+        },
+        // Started --(RequestCancelExternalWorkflowExecutionInitiated)--> (self)
+        (.Started, .RequestCancelExternalWorkflowExecutionInitiated) => {
+            .Ok(ChildWorkflowTransition { commands: [], next: .Started })
+        },
+        // Started --(ExternalWorkflowExecutionCancelRequested, shared
+        // on_external_workflow_execution_cancel_requested)--> Started | Cancelled — with
+        // `resolve_on_cancel_request` the acknowledgment resolves lang with the *result*
+        // cancellation (`Cancel(None)`).
+        (.Started, .ExternalWorkflowExecutionCancelRequested) => {
+            if m.shared.resolve_on_cancel_request {
+                .Ok(ChildWorkflowTransition {
+                    commands: [.Cancel(.None)],
+                    next: .Cancelled { seen_cancelled_event: false },
+                })
+            } else {
+                .Ok(ChildWorkflowTransition { commands: [], next: .Started })
+            }
+        },
+        // Started --(RequestCancelExternalWorkflowExecutionFailed)--> (self)
+        (.Started, .RequestCancelExternalWorkflowExecutionFailed) => {
+            .Ok(ChildWorkflowTransition { commands: [], next: .Started })
+        },
+        // The child can resolve while the server is delivering the cancellation request, and
+        // lang is never told whether delivery failed: `Cancelled` ignores the three
+        // cancel-acknowledgment events and `Cancel` (a spurious cancel after resolution).
+        (.Cancelled { seen_cancelled_event }, .RequestCancelExternalWorkflowExecutionInitiated) => {
+            .Ok(ChildWorkflowTransition {
+                commands: [],
+                next: .Cancelled { seen_cancelled_event: seen_cancelled_event },
+            })
+        },
+        (.Cancelled { seen_cancelled_event }, .ExternalWorkflowExecutionCancelRequested) => {
+            .Ok(ChildWorkflowTransition {
+                commands: [],
+                next: .Cancelled { seen_cancelled_event: seen_cancelled_event },
+            })
+        },
+        (.Cancelled { seen_cancelled_event }, .RequestCancelExternalWorkflowExecutionFailed) => {
+            .Ok(ChildWorkflowTransition {
+                commands: [],
+                next: .Cancelled { seen_cancelled_event: seen_cancelled_event },
+            })
+        },
+        (.Cancelled { seen_cancelled_event }, .Cancel(_)) => {
+            .Ok(ChildWorkflowTransition {
+                commands: [],
+                next: .Cancelled { seen_cancelled_event: seen_cancelled_event },
+            })
+        },
+        // ChildWorkflowExecutionStarted may arrive after we cancelled from StartEventRecorded.
+        (.Cancelled { seen_cancelled_event }, .ChildWorkflowExecutionStarted(_)) => {
+            .Ok(ChildWorkflowTransition {
+                commands: [],
+                next: .Cancelled { seen_cancelled_event: seen_cancelled_event },
+            })
+        },
+        (.Cancelled { seen_cancelled_event }, .StartChildWorkflowExecutionFailed(_)) => {
+            .Ok(ChildWorkflowTransition {
+                commands: [],
+                next: .Cancelled { seen_cancelled_event: seen_cancelled_event },
+            })
+        },
+        (.Cancelled { seen_cancelled_event }, .CommandRequestCancelExternalWorkflowExecution) => {
+            .Ok(ChildWorkflowTransition {
+                commands: [],
+                next: .Cancelled { seen_cancelled_event: seen_cancelled_event },
+            })
+        },
+        // Cancelled --(ChildWorkflowExecutionCancelled(details),
+        // on_child_workflow_execution_cancelled)--> Cancelled{seen} — a second cancellation
+        // event is their double-apply fatal.
+        (.Cancelled { seen_cancelled_event }, .ChildWorkflowExecutionCancelled(_)) => {
+            if seen_cancelled_event {
+                .Err(child_already_seen_cancelled_err())
+            } else {
+                .Ok(ChildWorkflowTransition {
+                    commands: [],
+                    next: .Cancelled { seen_cancelled_event: true },
+                })
+            }
+        },
+        // Late terminal events cannot affect children whose result was resolved on cancellation
+        // (their `ignores_late_outcome` check).
+        (.Cancelled { seen_cancelled_event }, .ChildWorkflowExecutionCompleted(_)) => {
+            if !child_cancelled_ignores_late_outcome(seen_cancelled_event, m) {
+                .Err(child_completion_after_non_immediate_cancel_err())
+            } else {
+                .Ok(ChildWorkflowTransition {
+                    commands: [],
+                    next: .Cancelled { seen_cancelled_event: seen_cancelled_event },
+                })
+            }
+        },
+        (.Cancelled { seen_cancelled_event }, .ChildWorkflowExecutionFailed(_)) => {
+            if !child_cancelled_ignores_late_outcome(seen_cancelled_event, m) {
+                .Err(child_completion_after_non_immediate_cancel_err())
+            } else {
+                .Ok(ChildWorkflowTransition {
+                    commands: [],
+                    next: .Cancelled { seen_cancelled_event: seen_cancelled_event },
+                })
+            }
+        },
+        (.Cancelled { seen_cancelled_event }, .ChildWorkflowExecutionTimedOut(_)) => {
+            if !child_cancelled_ignores_late_outcome(seen_cancelled_event, m) {
+                .Err(child_completion_after_non_immediate_cancel_err())
+            } else {
+                .Ok(ChildWorkflowTransition {
+                    commands: [],
+                    next: .Cancelled { seen_cancelled_event: seen_cancelled_event },
+                })
+            }
+        },
+        (.Cancelled { seen_cancelled_event }, .ChildWorkflowExecutionTerminated) => {
+            if !child_cancelled_ignores_late_outcome(seen_cancelled_event, m) {
+                .Err(child_completion_after_non_immediate_cancel_err())
+            } else {
+                .Ok(ChildWorkflowTransition {
+                    commands: [],
+                    next: .Cancelled { seen_cancelled_event: seen_cancelled_event },
+                })
+            }
+        },
+        // Ignore any spurious cancellations after resolution.
+        (.Failed, .Cancel(_)) => {
+            .Ok(ChildWorkflowTransition { commands: [], next: .Failed })
+        },
+        (.StartFailed, .Cancel(_)) => {
+            .Ok(ChildWorkflowTransition { commands: [], next: .StartFailed })
+        },
+        (.TimedOut, .Cancel(_)) => {
+            .Ok(ChildWorkflowTransition { commands: [], next: .TimedOut })
+        },
+        (.Completed, .Cancel(_)) => {
+            .Ok(ChildWorkflowTransition { commands: [], next: .Completed })
+        },
+        (.Terminated, .Cancel(_)) => {
+            .Ok(ChildWorkflowTransition { commands: [], next: .Terminated })
+        },
+        // The resolved states still track the cancel-acknowledgment events (the server may
+        // deliver the cancellation request after the child resolved).
+        (.Failed, .ExternalWorkflowExecutionCancelRequested) => {
+            .Ok(ChildWorkflowTransition { commands: [], next: .Failed })
+        },
+        (.Failed, .RequestCancelExternalWorkflowExecutionFailed) => {
+            .Ok(ChildWorkflowTransition { commands: [], next: .Failed })
+        },
+        (.StartFailed, .ExternalWorkflowExecutionCancelRequested) => {
+            .Ok(ChildWorkflowTransition { commands: [], next: .StartFailed })
+        },
+        (.StartFailed, .RequestCancelExternalWorkflowExecutionFailed) => {
+            .Ok(ChildWorkflowTransition { commands: [], next: .StartFailed })
+        },
+        (.TimedOut, .ExternalWorkflowExecutionCancelRequested) => {
+            .Ok(ChildWorkflowTransition { commands: [], next: .TimedOut })
+        },
+        (.TimedOut, .RequestCancelExternalWorkflowExecutionFailed) => {
+            .Ok(ChildWorkflowTransition { commands: [], next: .TimedOut })
+        },
+        (.Completed, .ExternalWorkflowExecutionCancelRequested) => {
+            .Ok(ChildWorkflowTransition { commands: [], next: .Completed })
+        },
+        (.Completed, .RequestCancelExternalWorkflowExecutionFailed) => {
+            .Ok(ChildWorkflowTransition { commands: [], next: .Completed })
+        },
+        (.Terminated, .ExternalWorkflowExecutionCancelRequested) => {
+            .Ok(ChildWorkflowTransition { commands: [], next: .Terminated })
+        },
+        (.Terminated, .RequestCancelExternalWorkflowExecutionFailed) => {
+            .Ok(ChildWorkflowTransition { commands: [], next: .Terminated })
+        },
+        _ => .Err(nondeterminism("Child workflow machine does not handle this event")),
+    }
+}
+
+/// Their `TryFrom<HistEventData> for ChildWorkflowMachineEvents`. (Their
+/// `EventType::try_from(e.event_type)` is a no-op here — Blood's `HistoryEvent.event_type` is
+/// already the enum.)
+pub fn child_event_from_history(ev: HistEventData) -> std.Result<ChildWorkflowEvent, WFMachinesError> {
+    let last_task_in_history = ev.current_task_is_last_in_history
+    let e = ev.event
+    match e.event_type {
+        .StartChildWorkflowExecutionInitiated => {
+            match e.attributes {
+                .Some(.StartChildWorkflowExecutionInitiatedEventAttributes(attrs)) => {
+                    let wf_type: str = match attrs.workflow_type {
+                        .Some(wt) => wt.name.clone(),
+                        .None => "",
+                    }
+                    .Ok(
+                        .StartChildWorkflowExecutionInitiated(
+                            ChildWorkflowInitiatedData {
+                                event_id: e.event_id,
+                                wf_type: wf_type,
+                                wf_id: attrs.workflow_id.clone(),
+                                last_task_in_history: last_task_in_history,
+                            },
+                        ),
+                    )
+                },
+                _ => .Err(fatal("StartChildWorkflowExecutionInitiated attributes were unset")),
+            }
+        },
+        .StartChildWorkflowExecutionFailed => {
+            match e.attributes {
+                .Some(.StartChildWorkflowExecutionFailedEventAttributes(attrs)) => {
+                    .Ok(.StartChildWorkflowExecutionFailed(attrs.cause))
+                },
+                _ => .Err(fatal("StartChildWorkflowExecutionFailed attributes were unset")),
+            }
+        },
+        .ChildWorkflowExecutionStarted => {
+            match e.attributes {
+                .Some(.ChildWorkflowExecutionStartedEventAttributes(attrs)) => {
+                    match attrs.workflow_execution {
+                        .Some(we) => .Ok(
+                            .ChildWorkflowExecutionStarted(
+                                ChildWorkflowExecutionStartedEvent {
+                                    workflow_execution: we.clone(),
+                                    started_event_id: e.event_id,
+                                },
+                            ),
+                        ),
+                        .None => .Err(fatal("ChildWorkflowExecutionStarted attributes were unset or malformed")),
+                    }
+                },
+                _ => .Err(fatal("ChildWorkflowExecutionStarted attributes were unset or malformed")),
+            }
+        },
+        .ChildWorkflowExecutionCompleted => {
+            match e.attributes {
+                .Some(.ChildWorkflowExecutionCompletedEventAttributes(attrs)) => {
+                    .Ok(.ChildWorkflowExecutionCompleted(attrs.result.clone()))
+                },
+                _ => .Err(fatal("ChildWorkflowExecutionCompleted attributes were unset or malformed")),
+            }
+        },
+        .ChildWorkflowExecutionFailed => {
+            match e.attributes {
+                .Some(.ChildWorkflowExecutionFailedEventAttributes(attrs)) => {
+                    .Ok(.ChildWorkflowExecutionFailed(attrs.clone()))
+                },
+                _ => .Err(fatal("ChildWorkflowExecutionFailed attributes were unset")),
+            }
+        },
+        .ChildWorkflowExecutionTimedOut => {
+            match e.attributes {
+                .Some(.ChildWorkflowExecutionTimedOutEventAttributes(attrs)) => {
+                    .Ok(.ChildWorkflowExecutionTimedOut(attrs.retry_state))
+                },
+                _ => .Err(fatal("ChildWorkflowExecutionTimedOut attributes were unset or malformed")),
+            }
+        },
+        .ChildWorkflowExecutionTerminated => .Ok(.ChildWorkflowExecutionTerminated),
+        .ChildWorkflowExecutionCanceled => {
+            match e.attributes {
+                .Some(.ChildWorkflowExecutionCanceledEventAttributes(attrs)) => {
+                    .Ok(.ChildWorkflowExecutionCancelled(attrs.details.clone()))
+                },
+                _ => .Err(fatal("ChildWorkflowExecutionCanceled attributes were unset")),
+            }
+        },
+        .RequestCancelExternalWorkflowExecutionInitiated => {
+            .Ok(.RequestCancelExternalWorkflowExecutionInitiated)
+        },
+        .ExternalWorkflowExecutionCancelRequested => {
+            .Ok(.ExternalWorkflowExecutionCancelRequested)
+        },
+        .RequestCancelExternalWorkflowExecutionFailed => {
+            .Ok(.RequestCancelExternalWorkflowExecutionFailed)
+        },
+        _ => .Err(nondeterminism("Child workflow machine does not handle this event")),
+    }
+}
+
+/// Their `TryFrom<CommandType> for ChildWorkflowMachineEvents`.
+pub fn child_event_from_command(
+    ct: temporal.api.enums.v1.CommandType,
+) -> std.Result<ChildWorkflowEvent, ()> {
+    match ct {
+        .StartChildWorkflowExecution => .Ok(.CommandStartChildWorkflowExecution),
+        .RequestCancelExternalWorkflowExecution => .Ok(.CommandRequestCancelExternalWorkflowExecution),
+        _ => .Err(()),
+    }
+}
+
+/// Their `ConvertPayloadsErr`'s message — their `TryFrom<Payloads> for Payload` pops the last
+/// payload: exactly one is the result, zero is `NoPayload`, two or more are
+/// `MoreThanOnePayload` (the last payload is dropped).
+pub fn child_convert_payloads(
+    event_info: std.Option<EventInfo>,
+    move result: std.Option<temporal.api.common.v1.Payloads>,
+) -> std.Result<std.Option<temporal.api.common.v1.Payload>, WFMachinesError> {
+    match result {
+        .None => .Ok(.None),
+        .Some(plys) => {
+            if plys.payloads.len() == 1u64 {
+                .Ok(.Some(plys.payloads[0].clone()))
+            } else {
+                let kind: str = if plys.payloads.len() == 0u64 { "NoPayload" } else { "MoreThanOnePayload" }
+                let info: str = match event_info {
+                    .Some(info) => "EventInfo { event_id: ${info.event_id}, event_type: ${std.text.show(info.event_type)} }",
+                    .None => "None",
+                }
+                .Err(fatal("Not exactly one payload in child workflow result (${kind}) for event: ${info}"))
+            }
+        },
+    }
+}
+
+/// Their api→lang `StartChildWorkflowExecutionFailedCause` mapping (their
+/// `adapt_response`'s exhaustive prost match). Blood's `Unknown(i32)` has no prost counterpart;
+/// it maps through as `Unknown(i32)`.
+fn child_start_fail_cause_to_lang(
+    cause: temporal.api.enums.v1.StartChildWorkflowExecutionFailedCause,
+) -> coresdk.child_workflow.StartChildWorkflowExecutionFailedCause {
+    match cause {
+        .Unspecified => .Unspecified,
+        .WorkflowAlreadyExists => .WorkflowAlreadyExists,
+        .NamespaceNotFound => .NamespaceNotFound,
+        .InvalidVersioningOverride => .InvalidVersioningOverride,
+        .Unknown(n) => .Unknown(n),
+    }
+}
+
+/// Their `WFMachinesAdapter::adapt_response` for the child machine: `Start` / `StartFail` /
+/// `StartCancel` resolve the *start*; `Complete` / `Fail` / `Cancel` resolve the *result*;
+/// `IssueCancelAfterStarted` becomes a `RequestCancelExternalWorkflowExecution` server command
+/// (for every mode but `Abandon`) + an immediate cancellation resolve for the immediate modes.
+pub fn adapt_child_command(
+    move cmd: ChildWorkflowCommand,
+    m: view ChildWorkflowMachine,
+    event_info: std.Option<EventInfo>,
+) -> std.Result<std.Vec<MachineResponse>, WFMachinesError> {
+    match move cmd {
+        .Start(we) => {
+            .Ok([
+                .PushWFJob {
+                    job: outgoing_job(
+                        .ResolveChildWorkflowExecutionStart(
+                            coresdk.workflow_activation.ResolveChildWorkflowExecutionStart {
+                                seq: m.shared.lang_sequence_number,
+                                status: .Some(
+                                    .Succeeded(
+                                        coresdk.workflow_activation.ResolveChildWorkflowExecutionStartSuccess {
+                                            run_id: we.run_id,
+                                        },
+                                    ),
+                                ),
+                            },
+                        ),
+                    ),
+                },
+            ])
+        },
+        .StartFail(cause) => {
+            .Ok([
+                .PushWFJob {
+                    job: outgoing_job(
+                        .ResolveChildWorkflowExecutionStart(
+                            coresdk.workflow_activation.ResolveChildWorkflowExecutionStart {
+                                seq: m.shared.lang_sequence_number,
+                                status: .Some(
+                                    .Failed(
+                                        coresdk.workflow_activation.ResolveChildWorkflowExecutionStartFailure {
+                                            workflow_id: m.shared.workflow_id.clone(),
+                                            workflow_type: m.shared.workflow_type.clone(),
+                                            cause: child_start_fail_cause_to_lang(cause),
+                                        },
+                                    ),
+                                ),
+                            },
+                        ),
+                    ),
+                },
+            ])
+        },
+        .StartCancel(failure) => {
+            .Ok([
+                .PushWFJob {
+                    job: outgoing_job(
+                        .ResolveChildWorkflowExecutionStart(
+                            coresdk.workflow_activation.ResolveChildWorkflowExecutionStart {
+                                seq: m.shared.lang_sequence_number,
+                                status: .Some(
+                                    .Cancelled(
+                                        coresdk.workflow_activation.ResolveChildWorkflowExecutionStartCancelled {
+                                            failure: .Some(failure),
+                                        },
+                                    ),
+                                ),
+                            },
+                        ),
+                    ),
+                },
+            ])
+        },
+        .Complete(result) => {
+            let single = child_convert_payloads(event_info, result)?
+            .Ok([
+                .PushWFJob {
+                    job: outgoing_job(
+                        .ResolveChildWorkflowExecution(
+                            coresdk.workflow_activation.ResolveChildWorkflowExecution {
+                                seq: m.shared.lang_sequence_number,
+                                result: .Some(
+                                    coresdk.child_workflow.ChildWorkflowResult {
+                                        status: .Some(
+                                            .Completed(
+                                                coresdk.child_workflow.Success { result: single },
+                                            ),
+                                        ),
+                                    },
+                                ),
+                            },
+                        ),
+                    ),
+                },
+            ])
+        },
+        .Fail(failure) => {
+            .Ok([
+                .PushWFJob {
+                    job: outgoing_job(
+                        .ResolveChildWorkflowExecution(
+                            coresdk.workflow_activation.ResolveChildWorkflowExecution {
+                                seq: m.shared.lang_sequence_number,
+                                result: .Some(
+                                    coresdk.child_workflow.ChildWorkflowResult {
+                                        status: .Some(
+                                            .Failed(
+                                                coresdk.child_workflow.Failure {
+                                                    failure: .Some(failure),
+                                                },
+                                            ),
+                                        ),
+                                    },
+                                ),
+                            },
+                        ),
+                    ),
+                },
+            ])
+        },
+        .Cancel(details) => {
+            .Ok([
+                .PushWFJob {
+                    job: outgoing_job(.ResolveChildWorkflowExecution(
+                        child_resolve_cancelled_msg(m, details),
+                    )),
+                },
+            ])
+        },
+        .IssueCancelAfterStarted(r) => {
+            let resps: std.Vec<MachineResponse> = []
+            if !(m.shared.cancel_type is .Abandon) {
+                // The cancel request targets the child by id (no run id — the run id recorded
+                // at start may be stale after the child continues-as-new).
+                let cancel_cmd = proto_command(
+                    .RequestCancelExternalWorkflowExecutionCommandAttributes(
+                        temporal.api.command.v1.RequestCancelExternalWorkflowExecutionCommandAttributes {
+                            r#namespace: m.shared.r#namespace.clone(),
+                            workflow_id: m.shared.workflow_id.clone(),
+                            child_workflow_only: true,
+                            reason: r,
+                        },
+                    ),
+                    m.shared.annotations.clone(),
+                )
+                resps.push(.IssueNewCommand { command: cancel_cmd })
+            }
+            if child_resolves_immediately_on_cancel(m) {
+                resps.push(.PushWFJob {
+                    job: outgoing_job(.ResolveChildWorkflowExecution(
+                        child_resolve_cancelled_msg(m, .None),
+                    )),
+                })
+            }
+            .Ok(resps)
+        },
+    }
+}
+
+/// Adapt every command a transition produced (their generated `on_event` + `adapt_response`
+/// loop).
+fn adapt_child_commands(
+    m: view ChildWorkflowMachine,
+    tr: ChildWorkflowTransition,
+    event_info: std.Option<EventInfo>,
+) -> std.Result<std.Vec<MachineResponse>, WFMachinesError> {
+    let responses: std.Vec<MachineResponse> = []
+    let i: u64 = 0
+    while i < tr.commands.len() {
+        let cmd = tr.commands[i].clone()
+        let adapted = adapt_child_command(cmd, m, event_info)?
+        std.Vec.append_cloned(mut responses, adapted)
+        i += 1
+    }
+    .Ok(responses)
+}
+
+/// Their `TemporalStateMachine::handle_event` for the child machine.
+pub fn child_machine_handle_event(
+    mut m: ChildWorkflowMachine,
+    event_dat: HistEventData,
+) -> std.Result<std.Vec<MachineResponse>, WFMachinesError> {
+    let event_id = event_dat.event.event_id
+    let event_type = event_dat.event.event_type
+    let ev = child_event_from_history(event_dat)?
+    let event_info = EventInfo { event_id: event_id, event_type: event_type }
+    let tr = child_on_event(mut m, ev)?
+    m.state = tr.next
+    adapt_child_commands(m, tr, .Some(event_info))
+}
+
+/// Their `TemporalStateMachine::handle_command` for the child machine.
+pub fn child_machine_handle_command(
+    mut m: ChildWorkflowMachine,
+    command_type: temporal.api.enums.v1.CommandType,
+) -> std.Result<std.Vec<MachineResponse>, WFMachinesError> {
+    let ev = match child_event_from_command(command_type) {
+        .Ok(ev) => ev,
+        .Err(()) => {
+            return .Err(nondeterminism("Unexpected command produced an invalid transition in ChildWorkflowMachine"))
+        },
+    }
+    let tr = child_on_event(mut m, ev)?
+    m.state = tr.next
+    adapt_child_commands(m, tr, .None)
+}
+
+/// Their `ChildWorkflowMachine::cancel` — override the annotations (their
+/// `CommandAnnotations::override_with`), fix `resolve_on_cancel_request` when the mode is
+/// `WaitCancellationRequested` and the child hasn't started resolving yet (their
+/// `internal_flags.borrow_mut().try_use(ChildWorkflowCancelOnRequest, !replaying)`), then apply
+/// `Cancel(reason)` and build the responses: a `StartCancel` / `IssueCancelAfterStarted` becomes
+/// its `adapt_response`; anything else is their `panic!("Invalid cancel event response {x:?}")`
+/// — here a `fatal` (unreachable).
+pub fn child_workflow_machine_cancel(
+    mut m: ChildWorkflowMachine,
+    move reason: str,
+    move annotations: CommandAnnotations,
+    replaying: bool,
+) -> std.Result<std.Vec<MachineResponse>, WFMachinesError> {
+    annotations_override_with(mut m.shared.annotations, annotations)
+    let in_flight: bool = m.state is .StartEventRecorded || m.state is .Started
+    if m.shared.cancel_type is .WaitCancellationRequested && in_flight {
+        m.shared.resolve_on_cancel_request = InternalFlags.try_use(
+            mut m.shared.internal_flags,
+            .ChildWorkflowCancelOnRequest,
+            !replaying,
+        )
+    }
+    let tr = child_on_event(mut m, .Cancel(reason))?
+    m.state = tr.next
+    let responses: std.Vec<MachineResponse> = []
+    let i: u64 = 0
+    while i < tr.commands.len() {
+        let cmd = tr.commands[i].clone()
+        match cmd {
+            .StartCancel(f) => {
+                let rs = adapt_child_command(.StartCancel(f), m, .None)?
+                std.Vec.append_cloned(mut responses, rs)
+            },
+            .IssueCancelAfterStarted(r) => {
+                let rs = adapt_child_command(.IssueCancelAfterStarted(r), m, .None)?
+                std.Vec.append_cloned(mut responses, rs)
+            },
+            _ => {
+                return .Err(fatal("Invalid cancel event response"))
+            },
+        }
+        i += 1
+    }
+    .Ok(responses)
+}
+
+/// Their `ChildWorkflowMachine::was_cancelled_before_sent_to_server`.
+pub fn child_was_cancelled_before_sent(m: view ChildWorkflowMachine) -> bool {
+    m.shared.cancelled_before_sent
+}

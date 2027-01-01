@@ -747,3 +747,72 @@ total — **254 workspace tests pass**, up from 250 — with 10 gated skips):
   the coverage driver (asserting the two final states) + the constructor port + an adapt port of
   both resolve legs — the timer / activity convention for machines without unit tests. Their
   `add_workflow_execution_failed` (the `fails` case ends on WFEF, not WEC) joins the builder.
+
+## Phase-2 step 5, M5b-1 — the child-workflow machine (2026-12-31, `packages/core`)
+
+Third and largest EXTERNAL-RESOLVE machine. Shipped (`blood check` clean, `blood lint` 0 new
+findings — 129 total — **263 workspace tests pass**, up from 254 — with 10 gated skips):
+
+| file | their source |
+|---|---|
+| `child_workflow_machine.blood` (new, 1258 LOC) | `machines/child_workflow_state_machine.rs` — the `fsm!` block (10 states / 15 events / 52 transitions), `ChildWorkflowCommand`, `ChildWorkflowInitiatedData`, `ChildWorkflowExecutionStartedEvent`, the `Cancelled` state's payload + its five late-outcome handlers, `SharedState`, `new_scheduled` / `cancel` / `was_cancelled_before_sent_to_server`, both `TryFrom` conversions, `adapt_response`, `failure_info_from_state` / `cancellation_failure` / `resolve_cancelled_msg` / `convert_payloads`, `start_child_workflow_cmd_to_api`, and its six unit tests |
+| `machines.blood` | the `Machines::ChildWorkflow` variant + its five dispatch arms; `machines_was_cancelled_before_sent` gains a real arm (their `mod.rs` routes it to the machine — unlike cancel-external's `_ => false`); `CHILD_WORKFLOW_TRANSITIONS` (52 rows) |
+| `workflow_machines.blood` | the `AddChildWorkflow` / `CancelChild` arms of `handle_driven_results` (the former clones `observed_internal_flags` into `new_scheduled` + `determine_use_compatible_flag`; the latter is their `cancel_machine!` with `reason` + `annotations` + `replaying`); `wm_cancel_child_workflow`; the seven child arms of `get_initial_command_event_id` (StartChildWorkflowExecutionFailed / ChildWorkflowExecutionStarted/Completed/Failed/Canceled/TimedOut/Terminated → `initiated_event_id`) |
+| `history_builder.blood` | `add_start_child_wf_initiated` / `add_child_wf_started` / `add_child_wf_completed` (their `core_tests/child_workflows.rs` builds these inline via `t.add(...)`) + `add_cancel_requested` (their builder's helper — `WorkflowExecutionCancelRequestedEventAttributes::default()`) |
+| tests | `machines_tests.blood` (+7: the 52-row coverage driver split into two legs, the six unit tests ported by name), `workflow_machines_tests.blood` (+2: `child_cancel_wait_requested_resolves_on_acknowledgment` — all six rstest cases — and `child_cancel_wait_requested_acknowledged_before_start`) |
+
+- 2026-12-31 — **The `fsm!` block is hand-rolled** (core-evaluation §5): a `ChildWorkflowState` /
+  `ChildWorkflowEvent` enum, one `match (state, event)` in `child_on_event`, a non-generic
+  `ChildWorkflowTransition`, and the `CHILD_WORKFLOW_TRANSITIONS` const table. Their four
+  **dual-destination rows** (the same `(from, event)` pair with two `-->` destinations —
+  `StartEventRecorded`/`Started` × `Cancel` / `ExternalWorkflowExecutionCancelRequested`) are two
+  table rows each, but a single `match` arm decides the destination at runtime (by
+  `resolves_immediately_on_cancel` / `resolve_on_cancel_request`); the coverage driver reaches both
+  legs of each pair with different cancellation types / `resolve_on_cancel_request` values, so all
+  52 rows are exercised.
+- 2026-12-31 — **`Cancelled`'s payload is a state variant** (`Cancelled { seen_cancelled_event: bool
+  }`) — the slice's second payload-bearing state (after complete-workflow's `Created { attribs }`),
+  and the first payload-state enum that is `@derive(Copy)` (the payload is a `bool`; their
+  `Cancelled` struct collapses into the variant). `ChildWorkflowState` is Copy like the activity /
+  timer state enums; the machine is not (its shared state holds strings, an `InternalFlags` and
+  `CommandAnnotations`).
+- 2026-12-31 — **`InternalFlagsRef` is a plain field — plus a refresh at the cancel call site.**
+  Their `Rc<RefCell<InternalFlags>>` is *one shared object* between the orchestrator and its
+  machines, so a machine's `cancel` sees flags the orchestrator observed mid-run (the
+  `ChildWorkflowCancelOnRequest` adoption). Here the machine owns a copy taken at creation, so
+  `wm_cancel_child_workflow` refreshes it from `observed_internal_flags` before calling
+  `child_workflow_machine_cancel` — the one point after creation where their `cancel` reads the
+  flags. A machine's own adoption writes (`core_since_last_complete`) are lost in the refresh;
+  nothing diverges because `can_write_sdk_metadata` is false in every canned test and the
+  orchestrator's copy is the one that feeds WFT completion.
+- 2026-12-31 — **Their `panic!`s are `fatal`s** (`cancel`'s `dbg_panic!` +
+  `panic!("Invalid cancel event response {x:?}")` — unreachable: only `StartCancel` /
+  `IssueCancelAfterStarted` come out of a `Cancel` event, and a resolved state produces no
+  commands; the Debug payload has no Blood counterpart).
+- 2026-12-31 — **The api→lang `StartChildWorkflowExecutionFailedCause` mapping** (their
+  `adapt_response`'s exhaustive prost match) carries Blood's `Unknown(i32)` through as
+  `Unknown(i32)` — the one case their match cannot produce.
+- 2026-12-31 — **`coresdk.child_workflow.ParentClosePolicy` ≠ `temporal.api.enums.v1.ParentClosePolicy`**
+  — their coresdk proto reuses the API enum, so `start_child_workflow_cmd_to_api` assigns it
+  straight through; Blood generates two separate enums with the same variants, so
+  `child_parent_close_policy_to_api` maps them explicitly.
+- 2026-12-31 — **Their child machine's `cancels_ignored_terminal` shares its name with the timer
+  machine's** (both `mod test`s have one; the timer's is ported under the bare name in M4b) — the
+  child's carries the `child_` prefix.
+- 2026-12-31 — **The orchestrator ports drop the mock-worker harness**: their
+  `poll_and_reply` / `gen_assert_and_reply` / `build_fake_worker` become the canned-history
+  stepping the signal / cancel legs established (`wm_new_work_from_server` per WFT +
+  `wm_iterate_machines` for lang's replies), and their `check_notification` closure becomes
+  `assert_child_notification`. Their `replay` rstest cases run under `ResponseType::AllHistory`
+  (replaying from the first WFT); here `replaying` is always false in the canned harness —
+  behaviorally identical, because flag adoption is gated on `can_write_sdk_metadata` (false) and
+  `ChildWorkflowCancelOnRequest`'s adoption target (0.15) is above the pinned core release line
+  (0.13), so a live worker never adopts it: the flag reaches the machine only via history
+  (`set_flags_last_wft` → `add_from_complete` → the cancel-site refresh). Their
+  `legacy_cancel = legacy_cancel || (!replay && !flag.allows_new_adoption())` is ported verbatim
+  (it makes the live case always legacy here, as there).
+- 2026-12-31 — **The coverage driver is split into two legs** (`child_coverage_leg_a` /
+  `child_coverage_leg_b`) inside one test — the 52-row driver is the suite's largest function and
+  the EFBIG window (CLONE-MAP §step-4 note) argues for keeping each leg compact; both legs feed
+  the same `observed` vec, and the test asserts the table ⇄ observed bijection exactly as the
+  activity machine's driver does.

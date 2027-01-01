@@ -1,13 +1,18 @@
 namespace temporalio.core
 
 // Machine tests: the workflow-task / complete-workflow / fail-workflow / timer / activity /
-// signal-external / cancel-external machines' transition tables exercised row by row, plus the
-// workflow-task machine's reset-seed behaviour (the machine-level counterpart of their
-// `core_tests/workflow_tasks.rs::workflow_update_random_seed_on_workflow_reset`) and the timer /
-// activity / signal-external machines' unit tests (`cancels_ignored_terminal`,
+// signal-external / cancel-external / child-workflow machines' transition tables exercised row
+// by row, plus the workflow-task machine's reset-seed behaviour (the machine-level counterpart
+// of their `core_tests/workflow_tasks.rs::workflow_update_random_seed_on_workflow_reset`) and the
+// timer / activity / signal-external / child machines' unit tests (`cancels_ignored_terminal`,
 // `cancel_in_schedule_command_created_for_abandon`, `late_events_after_cancellation`,
-// `cancels_ignored_after_signal_failure`, ported by name). The cancel-external machine has no
-// unit tests of its own — its coverage test asserts the two final states.
+// `cancels_ignored_after_signal_failure`, `child_versioning_override_command`,
+// `child_start_failure_activation`, `cancel_after_started_targets_latest_run`,
+// `child_cancels_ignored_terminal`, `immediately_cancelled_ok_with_terminal_events`,
+// `cancel_in_start_event_recorded`, ported by name — the child machine's
+// `cancels_ignored_terminal` shares its name with the timer's and carries the `child_` prefix).
+// The cancel-external machine has no unit tests of its own — its coverage test asserts the two
+// final states.
 //
 // Parity oracle: temporalio/sdk-rust
 //  * `crates/sdk-core/src/worker/workflow/machines/transition_coverage.rs` — the coverage harness
@@ -1499,4 +1504,592 @@ test "cancel_external_adapt_resolves_both_legs" {
     } else {
         assert false
     }
+}
+
+// ---------------------------------------------------------------------------------------------
+// ChildWorkflowMachine — 10 states / 15 events / 52 transitions
+// ---------------------------------------------------------------------------------------------
+
+fn child_dat(event_id: i64, move wf_id: str, move wf_type: str, last_task_in_history: bool) -> ChildWorkflowInitiatedData {
+    ChildWorkflowInitiatedData {
+        event_id: event_id,
+        wf_type: wf_type,
+        wf_id: wf_id,
+        last_task_in_history: last_task_in_history,
+    }
+}
+
+fn child_started_dat(move wf_id: str, move run_id: str, started_event_id: i64) -> ChildWorkflowExecutionStartedEvent {
+    ChildWorkflowExecutionStartedEvent {
+        workflow_execution: temporal.api.common.v1.WorkflowExecution {
+            workflow_id: wf_id,
+            run_id: run_id,
+        },
+        started_event_id: started_event_id,
+    }
+}
+
+fn child_failed_attrs() -> temporal.api.history.v1.ChildWorkflowExecutionFailedEventAttributes {
+    temporal.api.history.v1.ChildWorkflowExecutionFailedEventAttributes {
+        retry_state: temporal.api.enums.v1.RetryState.NonRetryableFailure,
+    }
+}
+
+/// A child machine in `state` with their unit tests' shared state (namespace "namespace",
+/// ids "child-id"/"child-type", seq 7, initiated 10 / started 11, run id "first-run-id" —
+/// their `from_parts(_, SharedState { … })` calls; their `InternalFlags::default()` is
+/// `InternalFlags.new(.None, …)` here — `can_write_sdk_metadata` false either way).
+fn child_machine(state: ChildWorkflowState, cancel_type: coresdk.child_workflow.ChildWorkflowCancellationType) -> ChildWorkflowMachine {
+    ChildWorkflowMachine {
+        state: state,
+        shared: ChildWorkflowSharedState {
+            initiated_event_id: 10,
+            started_event_id: 11,
+            lang_sequence_number: 7,
+            r#namespace: "namespace",
+            workflow_id: "child-id",
+            run_id: "first-run-id",
+            workflow_type: "child-type",
+            cancelled_before_sent: false,
+            cancel_type: cancel_type,
+            resolve_on_cancel_request: false,
+            internal_flags: InternalFlags.new(.None, "blood", "0.0.0"),
+            annotations: empty_annotations(),
+        },
+    }
+}
+
+/// A child machine genuinely `Started` — their `from_parts(Started {}, …)` tests build it
+/// directly; this one drives Schedule → initiated → started so the shared ids are real.
+fn child_started_machine(cancel_type: coresdk.child_workflow.ChildWorkflowCancellationType) -> ChildWorkflowMachine {
+    let m = child_machine(.Created, cancel_type)
+    let _ = child_on_event(mut m, .Schedule)
+    m.state = .StartCommandCreated
+    let _ = child_on_event(mut m, .StartChildWorkflowExecutionInitiated(child_dat(3, "child-id", "child-type", false)))
+    m.state = .StartEventRecorded
+    let _ = child_on_event(mut m, .ChildWorkflowExecutionStarted(child_started_dat("child-id", "child-run", 5)))
+    m.state = .Started
+    m
+}
+
+fn child_apply(
+    mut machine: ChildWorkflowMachine,
+    move ev: ChildWorkflowEvent,
+    mut observed: std.Vec<CoveredTransition>,
+) -> () {
+    let from_name = child_workflow_state_name(machine.state)
+    let event_name = child_workflow_event_name(ev)
+    let tr = child_on_event(mut machine, ev)
+    if tr is .Ok(t) {
+        let to_name = child_workflow_state_name(t.next)
+        machine.state = t.next
+        observed.push(covered_transition(from_name, to_name, event_name))
+    }
+}
+
+/// Coverage leg A — the happy + terminal legs: schedule → command → initiated → started →
+/// completed / failed / timed out / terminated, each resolved state ignoring the
+/// cancel-acknowledgment events and a spurious cancel, and the start-failed leg.
+fn child_coverage_leg_a(mut observed: std.Vec<CoveredTransition>) -> () {
+    // The happy leg, then the completed state's ignores.
+    let a = child_machine(.Created, .WaitCancellationCompleted)
+    child_apply(mut a, .Schedule, mut observed)
+    assert a.state is .StartCommandCreated
+    child_apply(mut a, .CommandStartChildWorkflowExecution, mut observed)
+    assert a.state is .StartCommandCreated
+    child_apply(mut a, .StartChildWorkflowExecutionInitiated(child_dat(3, "child-id", "child-type", false)), mut observed)
+    assert a.state is .StartEventRecorded
+    assert a.shared.initiated_event_id == 3i64
+    child_apply(mut a, .ChildWorkflowExecutionStarted(child_started_dat("child-id", "child-run", 5)), mut observed)
+    assert a.state is .Started
+    assert a.shared.started_event_id == 5i64
+    assert a.shared.run_id == "child-run"
+    child_apply(mut a, .ChildWorkflowExecutionCompleted(.None), mut observed)
+    assert a.state is .Completed
+    child_apply(mut a, .ExternalWorkflowExecutionCancelRequested, mut observed)
+    assert a.state is .Completed
+    child_apply(mut a, .RequestCancelExternalWorkflowExecutionFailed, mut observed)
+    assert a.state is .Completed
+    child_apply(mut a, .Cancel("late"), mut observed)
+    assert a.state is .Completed
+
+    // The failure leg, then the failed state's ignores.
+    let b = child_machine(.Created, .WaitCancellationCompleted)
+    child_apply(mut b, .Schedule, mut observed)
+    child_apply(mut b, .StartChildWorkflowExecutionInitiated(child_dat(3, "child-id", "child-type", false)), mut observed)
+    child_apply(mut b, .ChildWorkflowExecutionStarted(child_started_dat("child-id", "child-run", 5)), mut observed)
+    child_apply(mut b, .ChildWorkflowExecutionFailed(child_failed_attrs()), mut observed)
+    assert b.state is .Failed
+    child_apply(mut b, .ExternalWorkflowExecutionCancelRequested, mut observed)
+    assert b.state is .Failed
+    child_apply(mut b, .RequestCancelExternalWorkflowExecutionFailed, mut observed)
+    assert b.state is .Failed
+    child_apply(mut b, .Cancel("late"), mut observed)
+    assert b.state is .Failed
+
+    // The timed-out leg, then the TimedOut state's ignores.
+    let c = child_started_machine(.WaitCancellationCompleted)
+    child_apply(mut c, .ChildWorkflowExecutionTimedOut(temporal.api.enums.v1.RetryState.NonRetryableFailure), mut observed)
+    assert c.state is .TimedOut
+    child_apply(mut c, .ExternalWorkflowExecutionCancelRequested, mut observed)
+    assert c.state is .TimedOut
+    child_apply(mut c, .RequestCancelExternalWorkflowExecutionFailed, mut observed)
+    assert c.state is .TimedOut
+    child_apply(mut c, .Cancel("late"), mut observed)
+    assert c.state is .TimedOut
+
+    // The terminated leg, then the Terminated state's ignores.
+    let d = child_started_machine(.WaitCancellationCompleted)
+    child_apply(mut d, .ChildWorkflowExecutionTerminated, mut observed)
+    assert d.state is .Terminated
+    child_apply(mut d, .ExternalWorkflowExecutionCancelRequested, mut observed)
+    assert d.state is .Terminated
+    child_apply(mut d, .RequestCancelExternalWorkflowExecutionFailed, mut observed)
+    assert d.state is .Terminated
+    child_apply(mut d, .Cancel("late"), mut observed)
+    assert d.state is .Terminated
+
+    // The start-failed leg, then the StartFailed state's ignores.
+    let e = child_machine(.StartEventRecorded, .WaitCancellationCompleted)
+    child_apply(mut e, .StartChildWorkflowExecutionFailed(temporal.api.enums.v1.StartChildWorkflowExecutionFailedCause.WorkflowAlreadyExists), mut observed)
+    assert e.state is .StartFailed
+    child_apply(mut e, .ExternalWorkflowExecutionCancelRequested, mut observed)
+    assert e.state is .StartFailed
+    child_apply(mut e, .RequestCancelExternalWorkflowExecutionFailed, mut observed)
+    assert e.state is .StartFailed
+    child_apply(mut e, .Cancel("late"), mut observed)
+    assert e.state is .StartFailed
+}
+
+/// Coverage leg B — the cancel legs: the before-sent beat, the Cancelled state's ignores +
+/// late-outcome handling, both dual-destination `Cancel` arms (immediate vs. waiting modes),
+/// both dual-destination `ExternalWorkflowExecutionCancelRequested` arms (with and without
+/// `resolve_on_cancel_request`), and the Started state's remaining rows.
+fn child_coverage_leg_b(mut observed: std.Vec<CoveredTransition>) -> () {
+    // Cancel before the send: the before-sent beat + the Cancelled state's ignores.
+    let f = child_machine(.Created, .WaitCancellationCompleted)
+    child_apply(mut f, .Schedule, mut observed)
+    child_apply(mut f, .Cancel("parent gone"), mut observed)
+    assert f.state is .Cancelled { seen_cancelled_event: false }
+    assert child_was_cancelled_before_sent(f)
+    child_apply(mut f, .RequestCancelExternalWorkflowExecutionInitiated, mut observed)
+    assert f.state is .Cancelled { seen_cancelled_event: false }
+    child_apply(mut f, .ExternalWorkflowExecutionCancelRequested, mut observed)
+    assert f.state is .Cancelled { seen_cancelled_event: false }
+    child_apply(mut f, .RequestCancelExternalWorkflowExecutionFailed, mut observed)
+    assert f.state is .Cancelled { seen_cancelled_event: false }
+    child_apply(mut f, .Cancel("again"), mut observed)
+    assert f.state is .Cancelled { seen_cancelled_event: false }
+    child_apply(mut f, .ChildWorkflowExecutionStarted(child_started_dat("child-id", "child-run", 5)), mut observed)
+    assert f.state is .Cancelled { seen_cancelled_event: false }
+    child_apply(mut f, .StartChildWorkflowExecutionFailed(temporal.api.enums.v1.StartChildWorkflowExecutionFailedCause.WorkflowAlreadyExists), mut observed)
+    assert f.state is .Cancelled { seen_cancelled_event: false }
+    child_apply(mut f, .CommandRequestCancelExternalWorkflowExecution, mut observed)
+    assert f.state is .Cancelled { seen_cancelled_event: false }
+    // Late terminal events are ignored while `seen_cancelled_event` is false (cancellation
+    // can resolve the child in lang before its terminal event arrives)…
+    child_apply(mut f, .ChildWorkflowExecutionCompleted(.None), mut observed)
+    child_apply(mut f, .ChildWorkflowExecutionFailed(child_failed_attrs()), mut observed)
+    child_apply(mut f, .ChildWorkflowExecutionTimedOut(temporal.api.enums.v1.RetryState.NonRetryableFailure), mut observed)
+    child_apply(mut f, .ChildWorkflowExecutionTerminated, mut observed)
+    assert f.state is .Cancelled { seen_cancelled_event: false }
+    // …and a cancellation event flips `seen_cancelled_event`.
+    child_apply(mut f, .ChildWorkflowExecutionCancelled(.None), mut observed)
+    assert f.state is .Cancelled { seen_cancelled_event: true }
+
+    // A non-immediate child that already saw its cancellation event errors on a late
+    // terminal event (their `completion_after_non_immediate_cancel_err`); an immediate
+    // mode ignores it.
+    let g = child_machine(.Cancelled { seen_cancelled_event: true }, .WaitCancellationCompleted)
+    let gerr = child_on_event(mut g, .ChildWorkflowExecutionCompleted(.None))
+    assert gerr is .Err(_)
+    let g2 = child_machine(.Cancelled { seen_cancelled_event: true }, .Abandon)
+    child_apply(mut g2, .ChildWorkflowExecutionCompleted(.None), mut observed)
+    assert child_workflow_state_name(g2.state) == "Cancelled"
+
+    // Cancel in StartEventRecorded: the waiting mode stays (the issue-cancel command ships);
+    // the ack events it then waits for keep it there until `resolve_on_cancel_request`.
+    let h = child_machine(.StartEventRecorded, .WaitCancellationCompleted)
+    child_apply(mut h, .Cancel("parent gone"), mut observed)
+    assert h.state is .StartEventRecorded
+    child_apply(mut h, .CommandRequestCancelExternalWorkflowExecution, mut observed)
+    assert h.state is .StartEventRecorded
+    child_apply(mut h, .RequestCancelExternalWorkflowExecutionInitiated, mut observed)
+    assert h.state is .StartEventRecorded
+    child_apply(mut h, .ExternalWorkflowExecutionCancelRequested, mut observed)
+    assert h.state is .StartEventRecorded
+    child_apply(mut h, .RequestCancelExternalWorkflowExecutionFailed, mut observed)
+    assert h.state is .StartEventRecorded
+    h.shared.resolve_on_cancel_request = true
+    child_apply(mut h, .ExternalWorkflowExecutionCancelRequested, mut observed)
+    assert h.state is .Cancelled { seen_cancelled_event: false }
+
+    // The immediate modes move to Cancelled from StartEventRecorded.
+    let i = child_machine(.StartEventRecorded, .TryCancel)
+    child_apply(mut i, .Cancel("parent gone"), mut observed)
+    assert i.state is .Cancelled { seen_cancelled_event: false }
+
+    // Cancel in Started: same dual destinations; the waiting mode waits for the child's own
+    // resolution (the cancellation event), the immediate modes resolve at once.
+    let j = child_started_machine(.WaitCancellationCompleted)
+    child_apply(mut j, .Cancel("parent gone"), mut observed)
+    assert j.state is .Started
+    child_apply(mut j, .CommandRequestCancelExternalWorkflowExecution, mut observed)
+    assert j.state is .Started
+    child_apply(mut j, .RequestCancelExternalWorkflowExecutionInitiated, mut observed)
+    assert j.state is .Started
+    child_apply(mut j, .ExternalWorkflowExecutionCancelRequested, mut observed)
+    assert j.state is .Started
+    child_apply(mut j, .RequestCancelExternalWorkflowExecutionFailed, mut observed)
+    assert j.state is .Started
+    j.shared.resolve_on_cancel_request = true
+    child_apply(mut j, .ExternalWorkflowExecutionCancelRequested, mut observed)
+    assert j.state is .Cancelled { seen_cancelled_event: false }
+
+    let k = child_started_machine(.Abandon)
+    child_apply(mut k, .Cancel("parent gone"), mut observed)
+    assert k.state is .Cancelled { seen_cancelled_event: false }
+
+    // The Started state's cancellation-event row.
+    let l = child_started_machine(.WaitCancellationCompleted)
+    child_apply(mut l, .ChildWorkflowExecutionCancelled(.None), mut observed)
+    assert l.state is .Cancelled { seen_cancelled_event: true }
+}
+
+test "child_workflow_machine_transition_coverage" {
+    // Their `transition_coverage.rs` harness: the 52 table rows (the four dual-destination
+    // pairs count twice, as their `fsm!` block writes them) driven through two legs — the
+    // immediate modes reach one leg of each pair, the waiting modes the other.
+    let observed: std.Vec<CoveredTransition> = []
+    child_coverage_leg_a(mut observed)
+    child_coverage_leg_b(mut observed)
+    let i: u64 = 0
+    while i < CHILD_WORKFLOW_TRANSITIONS.len() {
+        let row = CHILD_WORKFLOW_TRANSITIONS[i]
+        assert ct_has(observed, row.from_state, row.to_state, row.event)
+        i += 1
+    }
+    let j: u64 = 0
+    while j < observed.len() {
+        let o = observed[j]
+        assert ct_has(CHILD_WORKFLOW_TRANSITIONS, o.from_state, o.to_state, o.event)
+        j += 1
+    }
+}
+
+test "child_versioning_override_command" {
+    // Their `child_versioning_override_command` (pinned / auto_upgrade / one_time / unset ×
+    // inherit_build_id): the server command carries the override + the flag verbatim, and the
+    // command + the initiated event apply cleanly (their `handle_command` + `handle_event`
+    // assertions — the id/type determinism check passes because the event mirrors the
+    // command's ids).
+    let case: u64 = 0
+    while case < 4u64 {
+        let versioning_override: std.Option<temporal.api.workflow.v1.VersioningOverride> = match case {
+            0u64 => .Some(temporal.api.workflow.v1.VersioningOverride {
+                override: .Some(.Pinned(temporal.api.workflow.v1.VersioningOverride_PinnedOverride {
+                    behavior: temporal.api.workflow.v1.VersioningOverride_PinnedOverrideBehavior.Pinned,
+                    version: .Some(temporal.api.deployment.v1.WorkerDeploymentVersion {
+                        deployment_name: "child-deployment",
+                        build_id: "child-build",
+                    }),
+                })),
+            }),
+            1u64 => .Some(temporal.api.workflow.v1.VersioningOverride {
+                override: .Some(.AutoUpgrade(true)),
+            }),
+            2u64 => .Some(temporal.api.workflow.v1.VersioningOverride {
+                override: .Some(.OneTime(temporal.api.workflow.v1.VersioningOverride_OneTimeOverride {
+                    target_deployment_version: .Some(temporal.api.deployment.v1.WorkerDeploymentVersion {
+                        deployment_name: "child-deployment",
+                        build_id: "child-build",
+                    }),
+                })),
+            }),
+            _ => .None,
+        }
+        let inherit_values: std.Vec<bool> = [false, true]
+        // Their rstest's `#[values(false, true)]` case enumeration.
+        assert inherit_values.len() == 2u64
+        let vi: u64 = 0
+        while vi < inherit_values.len() {
+            let inherit_build_id = inherit_values[vi]
+            let attribs = coresdk.workflow_commands.StartChildWorkflowExecution {
+                seq: 7,
+                r#namespace: "namespace",
+                workflow_id: "child-id",
+                workflow_type: "child-type",
+                task_queue: "child-queue",
+                versioning_override: versioning_override.clone(),
+            }
+            let nmc = child_new_scheduled(
+                attribs.clone(),
+                InternalFlags.new(.None, "blood", "0.0.0"),
+                inherit_build_id,
+                empty_annotations(),
+            )
+            let command = nmc.command
+            if command is .StartChildWorkflowExecutionCommandAttributes(attrs) {
+                assert attrs.versioning_override == versioning_override
+                assert attrs.inherit_build_id == inherit_build_id
+                if attrs.task_queue is .Some(tq) {
+                    assert tq.name == "child-queue"
+                } else {
+                    assert false
+                }
+                assert attrs.workflow_id == "child-id"
+            } else {
+                assert false
+            }
+            // Their `handle_command(StartChildWorkflowExecution)` — the SCC self-loop, no
+            // responses.
+            let machine = nmc.machine
+            if machine is .ChildWorkflow { machine: cw } {
+                // `is` pattern bindings hold a copy — mutate an explicit local.
+                let cw_mut = cw
+                let resps = child_machine_handle_command(mut cw_mut, temporal.api.enums.v1.CommandType.StartChildWorkflowExecution)
+                assert resps is .Ok(_)
+                if resps is .Ok(rs) {
+                    assert rs.len() == 0u64
+                }
+                // Their `handle_event` with an initiated event mirroring the command's ids
+                // (last in history → the determinism check would run on a flag-writing
+                // worker; here it passes either way).
+                let dat = HistEventData {
+                    event: temporal.api.history.v1.HistoryEvent {
+                        event_id: 10,
+                        event_type: temporal.api.enums.v1.EventType.StartChildWorkflowExecutionInitiated,
+                        attributes: .Some(
+                            .StartChildWorkflowExecutionInitiatedEventAttributes(
+                                temporal.api.history.v1.StartChildWorkflowExecutionInitiatedEventAttributes {
+                                    // Their `attrs.workflow_id` / `attrs.workflow_type` /
+                                    // `attrs.versioning_override` — the command's own ids, which
+                                    // the determinism check compares against the machine's.
+                                    workflow_id: attribs.workflow_id,
+                                    workflow_type: .Some(temporal.api.common.v1.WorkflowType {
+                                        name: attribs.workflow_type,
+                                    }),
+                                    versioning_override: versioning_override.clone(),
+                                },
+                            ),
+                        ),
+                    },
+                    replaying: true,
+                    current_task_is_last_in_history: true,
+                }
+                let resps2 = child_machine_handle_event(mut cw_mut, dat)
+                assert resps2 is .Ok(_)
+                if resps2 is .Ok(rs2) {
+                    assert rs2.len() == 0u64
+                }
+                machine = .ChildWorkflow { machine: cw_mut }
+            } else {
+                assert false
+            }
+            vi += 1
+        }
+        case += 1
+    }
+}
+
+test "child_start_failure_activation" {
+    // Their `child_start_failure_activation` (already_exists / namespace_not_found /
+    // invalid_versioning_override / unspecified × replaying): the start-failure event moves
+    // the machine to `StartFailed` and resolves lang's start with the failed status + the
+    // mapped cause.
+    let api_causes: std.Vec<temporal.api.enums.v1.StartChildWorkflowExecutionFailedCause> = [
+        temporal.api.enums.v1.StartChildWorkflowExecutionFailedCause.WorkflowAlreadyExists,
+        temporal.api.enums.v1.StartChildWorkflowExecutionFailedCause.NamespaceNotFound,
+        temporal.api.enums.v1.StartChildWorkflowExecutionFailedCause.InvalidVersioningOverride,
+        temporal.api.enums.v1.StartChildWorkflowExecutionFailedCause.Unspecified,
+    ]
+    let lang_causes: std.Vec<coresdk.child_workflow.StartChildWorkflowExecutionFailedCause> = [
+        coresdk.child_workflow.StartChildWorkflowExecutionFailedCause.WorkflowAlreadyExists,
+        coresdk.child_workflow.StartChildWorkflowExecutionFailedCause.NamespaceNotFound,
+        coresdk.child_workflow.StartChildWorkflowExecutionFailedCause.InvalidVersioningOverride,
+        coresdk.child_workflow.StartChildWorkflowExecutionFailedCause.Unspecified,
+    ]
+    // Their rstest's case enumeration.
+    assert api_causes.len() == 4u64
+    assert lang_causes.len() == 4u64
+    let ci: u64 = 0
+    while ci < api_causes.len() {
+        let replay_values: std.Vec<bool> = [false, true]
+        assert replay_values.len() == 2u64
+        let ri: u64 = 0
+        while ri < replay_values.len() {
+            let machine = child_machine(.StartEventRecorded, coresdk.child_workflow.ChildWorkflowCancellationType.WaitCancellationCompleted)
+            let dat = HistEventData {
+                event: temporal.api.history.v1.HistoryEvent {
+                    event_id: 11,
+                    event_type: temporal.api.enums.v1.EventType.StartChildWorkflowExecutionFailed,
+                    attributes: .Some(
+                        .StartChildWorkflowExecutionFailedEventAttributes(
+                            temporal.api.history.v1.StartChildWorkflowExecutionFailedEventAttributes {
+                                initiated_event_id: 10,
+                                cause: api_causes[ci],
+                            },
+                        ),
+                    ),
+                },
+                replaying: replay_values[ri],
+                current_task_is_last_in_history: true,
+            }
+            let responses = child_machine_handle_event(mut machine, dat)
+            assert responses is .Ok(_)
+            assert machine.state is .StartFailed
+            if responses is .Ok(rs) {
+                assert rs.len() == 1u64
+                if rs[0] is .PushWFJob { job } {
+                    // `OutgoingJob.variant` is the bare job variant.
+                    if job.variant is .ResolveChildWorkflowExecutionStart(start) {
+                        assert start.seq == 7u32
+                        if start.status is .Some(.Failed(failure)) {
+                            assert failure.workflow_id == "child-id"
+                            assert failure.workflow_type == "child-type"
+                            assert failure.cause == lang_causes[ci]
+                        } else {
+                            assert false
+                        }
+                    } else {
+                        assert false
+                    }
+                } else {
+                    assert false
+                }
+            }
+            ri += 1
+        }
+        ci += 1
+    }
+}
+
+test "cancel_after_started_targets_latest_run" {
+    // The run id recorded at start may be stale after the child continues-as-new, so the
+    // cancel request must not pin it (their `cancel_after_started_targets_latest_run`).
+    let machine = child_started_machine(coresdk.child_workflow.ChildWorkflowCancellationType.WaitCancellationCompleted)
+    let responses = child_workflow_machine_cancel(mut machine, "cancel reason", empty_annotations(), false)
+    assert responses is .Ok(_)
+    assert machine.state is .Started
+    if responses is .Ok(rs) {
+        assert rs.len() == 1u64
+        if rs[0] is .IssueNewCommand { command } {
+            if command.attributes is .Some(.RequestCancelExternalWorkflowExecutionCommandAttributes(attrs)) {
+                assert attrs.workflow_id == "child-id"
+                assert attrs.child_workflow_only
+                assert attrs.run_id == ""
+            } else {
+                assert false
+            }
+        } else {
+            assert false
+        }
+    }
+}
+
+test "child_cancels_ignored_terminal" {
+    // Their child machine's `cancels_ignored_terminal` (their loop over the six resolved
+    // states): a cancel in a resolved state produces no commands and leaves the state alone.
+    // (Their timer machine has a same-named test, ported above under the bare name — the
+    // child's carries the prefix.)
+    let states: std.Vec<ChildWorkflowState> = [
+        .Cancelled { seen_cancelled_event: false },
+        .Failed,
+        .StartFailed,
+        .TimedOut,
+        .Completed,
+        .Terminated,
+    ]
+    assert states.len() == 6u64
+    let si: u64 = 0
+    while si < states.len() {
+        let machine = child_machine(states[si], coresdk.child_workflow.ChildWorkflowCancellationType.Abandon)
+        let before = child_workflow_state_name(machine.state)
+        let responses = child_workflow_machine_cancel(mut machine, "cancel reason", empty_annotations(), false)
+        assert responses is .Ok(_)
+        if responses is .Ok(rs) {
+            assert rs.len() == 0u64
+        }
+        assert child_workflow_state_name(machine.state) == before
+        si += 1
+    }
+}
+
+test "immediately_cancelled_ok_with_terminal_events" {
+    // Their `immediately_cancelled_ok_with_terminal_events` (Abandon / TryCancel): a child
+    // that resolves immediately on cancellation accepts every late terminal event with no
+    // commands (their `Cancelled::on_child_workflow_execution_*` handlers).
+    let cancel_types: std.Vec<coresdk.child_workflow.ChildWorkflowCancellationType> = [
+        coresdk.child_workflow.ChildWorkflowCancellationType.Abandon,
+        coresdk.child_workflow.ChildWorkflowCancellationType.TryCancel,
+    ]
+    assert cancel_types.len() == 2u64
+    let ti: u64 = 0
+    while ti < cancel_types.len() {
+        let cancel_type = cancel_types[ti]
+        let machine = child_machine(.Cancelled { seen_cancelled_event: false }, cancel_type)
+        // Completed.
+        let r1 = child_on_event(mut machine, .ChildWorkflowExecutionCompleted(.None))
+        if r1 is .Ok(t1) {
+            assert t1.commands.len() == 0u64
+            assert child_workflow_state_name(t1.next) == "Cancelled"
+        } else {
+            assert false
+        }
+        // Failed.
+        let r2 = child_on_event(mut machine, .ChildWorkflowExecutionFailed(child_failed_attrs()))
+        if r2 is .Ok(t2) {
+            assert t2.commands.len() == 0u64
+            assert child_workflow_state_name(t2.next) == "Cancelled"
+        } else {
+            assert false
+        }
+        // Timed out.
+        let r3 = child_on_event(mut machine, .ChildWorkflowExecutionTimedOut(temporal.api.enums.v1.RetryState.NonRetryableFailure))
+        if r3 is .Ok(t3) {
+            assert t3.commands.len() == 0u64
+            assert child_workflow_state_name(t3.next) == "Cancelled"
+        } else {
+            assert false
+        }
+        // Terminated.
+        let r4 = child_on_event(mut machine, .ChildWorkflowExecutionTerminated)
+        if r4 is .Ok(t4) {
+            assert t4.commands.len() == 0u64
+            assert child_workflow_state_name(t4.next) == "Cancelled"
+        } else {
+            assert false
+        }
+        ti += 1
+    }
+}
+
+test "cancel_in_start_event_recorded" {
+    // Their `cancel_in_start_event_recorded` (WaitCancellationCompleted stays in
+    // StartEventRecorded; TryCancel / Abandon move to Cancelled): a cancel while the child
+    // start is in flight always produces a response.
+    // case 0: the waiting mode stays.
+    let m1 = child_machine(.StartEventRecorded, coresdk.child_workflow.ChildWorkflowCancellationType.WaitCancellationCompleted)
+    let r1 = child_workflow_machine_cancel(mut m1, "parent cancelled", empty_annotations(), false)
+    assert r1 is .Ok(_)
+    if r1 is .Ok(rs1) {
+        assert rs1.len() != 0u64
+    }
+    assert m1.state is .StartEventRecorded
+    // case 1: TryCancel moves to Cancelled.
+    let m2 = child_machine(.StartEventRecorded, coresdk.child_workflow.ChildWorkflowCancellationType.TryCancel)
+    let r2 = child_workflow_machine_cancel(mut m2, "parent cancelled", empty_annotations(), false)
+    assert r2 is .Ok(_)
+    if r2 is .Ok(rs2) {
+        assert rs2.len() != 0u64
+    }
+    assert m2.state is .Cancelled { seen_cancelled_event: false }
+    // case 2: Abandon moves to Cancelled.
+    let m3 = child_machine(.StartEventRecorded, coresdk.child_workflow.ChildWorkflowCancellationType.Abandon)
+    let r3 = child_workflow_machine_cancel(mut m3, "parent cancelled", empty_annotations(), false)
+    assert r3 is .Ok(_)
+    if r3 is .Ok(rs3) {
+        assert rs3.len() != 0u64
+    }
+    assert m3.state is .Cancelled { seen_cancelled_event: false }
 }
