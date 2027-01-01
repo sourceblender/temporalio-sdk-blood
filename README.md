@@ -20,7 +20,7 @@ Verified 2027-01-01 on `main` (`9ad41b7`), Blood 0.0.28:
 | Offline tests | **971 passed**, 45 skipped, 0 failed (1016 declared) | `blood test` |
 | Live tests | **1011 passed**, 5 skipped, 0 failed | `TEMPORAL_LIVE=1 blood test` (needs `temporal server start-dev`) |
 | WorkflowService RPCs | **28** of 123 | `git grep -h -o 'rpc: "[A-Za-z0-9]\+"' -- 'packages/client/*.blood' ':!*_tests.blood' \| sort -u`; proto `rpc ` lines in `service.proto` |
-| State machines | **14** (`*_TRANSITIONS` tables, 168 rows) | `rg '_TRANSITIONS' packages/core/machines.blood` |
+| State machines | **14** `pub const *_TRANSITIONS` tables · **168** coverage rows | `rg -c 'pub const [A-Z_]+_TRANSITIONS' packages/core/machines.blood` · `rg -c 'covered_transition\(' packages/core/machines.blood` |
 
 The 45 offline skips are live-gated; the 5 live skips are the sdk-rust
 `hello-world-worker` interop legs (they need `TEMPORAL_RUST_WORKER=1`). The parity
