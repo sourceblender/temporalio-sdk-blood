@@ -1,0 +1,165 @@
+namespace temporalio.client
+
+// Tests for the error mapping: the status → error-variant attribution their `errors.rs` does.
+//
+// Parity oracle: temporalio/sdk-rust `crates/client/src/errors.rs` (`mod tests`) @ 5aee6c9.
+//
+// Their `WorkflowUpdateWithStartError::from_status` reads the multi-operation failure out of
+// the status's `google.rpc.Status` detail and attributes it to the start operation (index 0) or
+// the update operation (index 1). Their four tests are:
+//
+//   * `update_with_start_error_attributes_start_already_started`
+//   * `update_with_start_error_attributes_update_failure`
+//   * `update_with_start_error_skips_successful_start`
+//   * `update_with_start_error_without_details_is_rpc`
+//
+// DEFERRED — all four need the `google.rpc.Status` proto and the
+// `temporal.api.errordetails.v1` protos (`MultiOperationExecutionFailure`,
+// `WorkflowExecutionAlreadyStartedFailure`, `NotFoundFailure`,
+// `MultiOperationExecutionAborted`) plus the `Any` packing helpers. None of those schemas are
+// in this port's generated proto closure (`packages/protos/tools/closure.txt` pins the
+// WorkflowService + coresdk + grpc-health closure); adding them is a `bproto` regeneration, not
+// a test-only change. Their `WorkflowUpdateWithStartError` type is not ported either.
+//
+// What IS ported below is the observable half of the same attribution rule — the per-error-type
+// `from_status` mapping this port does have — so the port's own status → variant mapping is
+// pinned even while the multi-operation reconstruction waits on the protos.
+
+test "the start error attributes an already_exists_status" {
+    // Their `WorkflowStartError::from_status`: `AlreadyExists` → `.AlreadyStarted`.
+    let status = grpc.Status.already_exists("workflow already started")
+    let err = WorkflowStartError.from_status(status)
+    if err is .AlreadyStarted { run_id, .. } {
+        // The run id comes from the status details, which are not decoded in this slice.
+        if run_id is .None {
+            assert true
+        } else {
+            assert false
+        }
+    } else {
+        assert false
+    }
+}
+
+test "the start error attributes_any_other_status_to_rpc" {
+    // Their `WorkflowStartError::from_status`: anything else → `.Rpc`.
+    let codes: std.Vec<grpc.Code> = [.Internal, .NotFound, .ResourceExhausted, .Unimplemented]
+    assert codes.len() == 4
+    for code in codes {
+        let err = WorkflowStartError.from_status(grpc.Status.new(code, "boom"))
+        if err is .Rpc { status } {
+            assert status.code == code
+            assert status.message == "boom"
+        } else {
+            assert false
+        }
+    }
+}
+
+test "the query error attributes_a_not_found_status" {
+    // Their `WorkflowQueryError::from_status`: `NotFound` → `.NotFound`, else `.Rpc`.
+    let err = WorkflowQueryError.from_status(grpc.Status.not_found("no such workflow"))
+    if err is .NotFound { status } {
+        assert status.code is .NotFound
+    } else {
+        assert false
+    }
+
+    let err = WorkflowQueryError.from_status(grpc.Status.internal("boom"))
+    if err is .Rpc { status } {
+        assert status.code is .Internal
+    } else {
+        assert false
+    }
+}
+
+test "the update error attributes_a_not_found_status" {
+    // Their `WorkflowUpdateError::from_status`: `NotFound` → `.NotFound`, else `.Rpc`.
+    let err = WorkflowUpdateError.from_status(grpc.Status.not_found("no such workflow"))
+    if err is .NotFound { status } {
+        assert status.code is .NotFound
+    } else {
+        assert false
+    }
+
+    let err = WorkflowUpdateError.from_status(grpc.Status.internal("boom"))
+    if err is .Rpc { status } {
+        assert status.code is .Internal
+    } else {
+        assert false
+    }
+}
+
+test "the interaction error attributes_a_not_found_status" {
+    // Their `WorkflowInteractionError::from_status`: `NotFound` → `.NotFound`, else `.Rpc`.
+    let err = WorkflowInteractionError.from_status(grpc.Status.not_found("no such workflow"))
+    if err is .NotFound { status } {
+        assert status.code is .NotFound
+    } else {
+        assert false
+    }
+
+    let err = WorkflowInteractionError.from_status(grpc.Status.internal("boom"))
+    if err is .Rpc { status } {
+        assert status.code is .Internal
+    } else {
+        assert false
+    }
+}
+
+test "a_status_without_details_is_an_rpc_error" {
+    // Their `update_with_start_error_without_details_is_rpc`: a plain status carries no
+    // multi-operation failure, so the error cannot be attributed to either operation and stays
+    // an RPC error. The per-type `from_status` mapping this port has is the same rule, one
+    // type at a time.
+    let status = grpc.Status.new(.Internal, "boom")
+    let err = WorkflowStartError.from_status(status)
+    if err is .Rpc { status } {
+        assert status.code is .Internal
+        assert status.message == "boom"
+    } else {
+        assert false
+    }
+}
+
+test "the get_result_error_converts_from_an_interaction_error" {
+    // Their `From<WorkflowInteractionError> for WorkflowGetResultError`.
+    let not_found = WorkflowGetResultError.from_interaction(
+        WorkflowInteractionError.from_status(grpc.Status.not_found("no such workflow")),
+    )
+    if not_found is .NotFound { status } {
+        assert status.code is .NotFound
+    } else {
+        assert false
+    }
+
+    let rpc = WorkflowGetResultError.from_interaction(
+        WorkflowInteractionError.from_status(grpc.Status.internal("boom")),
+    )
+    if rpc is .Rpc { status } {
+        assert status.code is .Internal
+    } else {
+        assert false
+    }
+}
+
+test "the workflow outcome errors are_told_apart_from_the_rpc_ones" {
+    // Their `WorkflowGetResultError::is_workflow_outcome`: the five workflow-level outcomes
+    // are not infrastructure errors.
+    assert WorkflowGetResultError.is_workflow_outcome(.TimedOut)
+    assert WorkflowGetResultError.is_workflow_outcome(.ContinuedAsNew)
+    assert WorkflowGetResultError.is_workflow_outcome(
+        .Cancelled { details: WorkflowResultDetails.new([]) },
+    )
+    assert WorkflowGetResultError.is_workflow_outcome(
+        .Terminated { details: WorkflowResultDetails.new([]) },
+    )
+
+    // An RPC error is not a workflow outcome.
+    assert !WorkflowGetResultError.is_workflow_outcome(
+        .Rpc { status: grpc.Status.internal("boom") },
+    )
+    assert !WorkflowGetResultError.is_workflow_outcome(
+        .NotFound { status: grpc.Status.not_found("nope") },
+    )
+}
