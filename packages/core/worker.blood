@@ -97,8 +97,10 @@ pub struct WorkerConfig {
     /// host name is a good default. If set, overrides the identity set (if any) on the client used
     /// by this worker.
     pub client_identity_override: std.Option<str> = .None,
-    /// If set nonzero, workflows will be cached and sticky task queues will be used. **Must stay 0
-    /// in this slice** — there is no sticky poller (docs/core-evaluation.md §3 item 3).
+    /// If set nonzero, workflows will be cached: the worker keeps up to this many runs
+    /// (outstanding + idle) and evicts the least-recently-used one when the cache is full. The
+    /// sticky poller is still unimplemented (L0-c) — the cache works non-sticky; the sdk worker
+    /// rejects `> 0` until then (docs/core-evaluation.md §3 item 3). M6 L0-b.
     pub max_cached_workflows: u64 = 0u64,
     /// Maximum number of concurrent poll workflow task requests. When left unset (`.None`), the
     /// effective behavior is resolved at worker start: pollers enroll into autoscaling when the
@@ -182,12 +184,14 @@ pub fn WorkerConfig.validate(c: WorkerConfig) -> () fails { WorkerConfigError } 
         if v == 0u64 { fail .Invalid { message: "`max_outstanding_local_activities` must be > 0" } }
     }
     if c.max_cached_workflows > 0u64 {
+        // Their rule: a nonzero cache needs room for the cached run plus the task in flight.
+        // Sticky queues are still unimplemented (L0-c) — the run cache works non-sticky; the
+        // sdk worker keeps rejecting `> 0` until the sticky poller lands. M6 L0-b.
         if c.max_outstanding_workflow_tasks is .Some(max_wft) {
             if max_wft < 2u64 {
                 fail .Invalid { message: "`max_cached_workflows` > 0 requires `max_outstanding_workflow_tasks` >= 2" }
             }
         }
-        fail .Invalid { message: "sticky queues are not implemented in this slice (`max_cached_workflows` must be 0)" }
     }
 }
 
@@ -414,8 +418,21 @@ pub fn Worker.record_activity_heartbeat(
     ActivityTaskManager.record_heartbeat(move task_token, move details)?
 }
 
-/// Returns number of currently cached workflows (their `cached_workflows`), always 0 with
-/// `max_cached_workflows = 0`.
+/// Request a workflow's eviction (their `Worker::request_workflow_eviction`): the run stops
+/// serving work and its `RemoveFromCache` activation ships once the run's outstanding work is
+/// done. The run is "not *actually* evicted until lang replies to that activation". M6 L0-b.
+pub fn Worker.request_workflow_eviction(w: Worker, run_id: str) -> EvictionRequestResult
+    needs { Workflows }
+{
+    if !w.config.task_types.enable_workflows {
+        return EvictionRequestResult.NotFound
+    }
+    Workflows.request_eviction(run_id, "Eviction explicitly requested by lang", .LangRequested)
+}
+
+/// Returns number of currently cached workflows (their `cached_workflows` — every run the worker
+/// holds: outstanding tasks and retained runs together; always 0 with
+/// `max_cached_workflows = 0` and nothing retained). M6 L0-b.
 pub fn Worker.cached_workflows(w: Worker) -> u64 needs { Workflows } {
     if !w.config.task_types.enable_workflows { return 0u64 }
     Workflows.cached_workflows()
