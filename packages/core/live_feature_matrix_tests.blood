@@ -291,7 +291,7 @@ test "live: child workflow — a parent starts a child, the child completes, the
                 }
                 let child_history: temporal.api.workflowservice.v1.GetWorkflowExecutionHistoryResponse =
                     temporalio.client.Client.get_workflow_execution_history(
-                        client.clone(),
+                        client,
                         child_history_request,
                         temporalio.client.CallControls.normal(),
                     )?
@@ -495,7 +495,7 @@ test "live: external signal to a child — the parent signals its child, the chi
                     // client signal, so the external signal is issued only after the child's
                     // WFT #1 is safely completed.
                     temporalio.client.WorkflowHandle.signal(
-                        parent_handle.clone(),
+                        parent_handle,
                         temporalio.client.UntypedSignal.new("go"),
                         temporalio.common.RawValue.from_json("go"),
                         temporalio.client.WorkflowSignalOptions.default(),
@@ -503,39 +503,131 @@ test "live: external signal to a child — the parent signals its child, the chi
                     let _ = dbg("child-signal: the test signalled the parent to issue the external signal")
 
                     // The parent's WFT #3 carries the `SignalWorkflow("go")` job; lang issues
-                    // the external signal at the child. The child's WFT #2 then carries the
-                    // `SignalWorkflow("signame")` job, the parent's WFT #4 the signal-external
-                    // machine's `Signaled` leg and the parent's WFT #5 the child's result.
-                    // They land in either order.
-                    //
-                    // The parent AWAITS the child's result before completing: the server
-                    // refuses a `CompleteWorkflowExecution` while the workflow still has a
-                    // running child (that workflow task's history snapshot does not carry the
-                    // child's terminal event yet, and the server answers `UnhandledCommand`).
-                    // The parent's WFT #5 — scheduled only after the child's completion is
-                    // recorded — carries `ResolveChildWorkflowExecution`, and THAT completion
-                    // closes the parent.
+                    // the external signal at the child.
                     let signal_sent = false
-                    let child_signalled = false
-                    let signal_resolved = false
-                    let child_resolved = false
-                    while !(child_resolved) {
+                    let child_acknowledged = false
+
+                    // ---- PHASE B1: the parent's WFT #3 (the external signal) and the child's
+                    // WFT #2 (the signal arrived). The child's WFT #2 completes with ZERO
+                    // commands — the child acknowledges the signal but does NOT complete yet.
+                    // That keeps the child's completion (which adds an event to the PARENT's
+                    // history) out of the way until the parent's next workflow task has been
+                    // completed (see PHASE B2).
+                    while !(signal_sent && child_acknowledged) {
                         let act3 = Worker.poll_workflow_activation(worker)?
                         if act3.run_id == parent_run_id {
-                            if child_resolved {
+                            assert act3.jobs.len() == 1u64
+                            if act3.jobs[0].variant is .Some(.SignalWorkflow(go_sig)) {
+                                assert go_sig.signal_name == "go"
+                                let _ = dbg("child-signal: parent WFT #3 delivered SignalWorkflow(go); signalling the child")
+                            } else {
                                 assert false
-                            } else if signal_resolved {
-                                // The parent's WFT #5: the child's result resolved lang — the
-                                // parent completes.
-                                assert act3.jobs.len() == 1u64
-                                if act3.jobs[0].variant is .Some(.ResolveChildWorkflowExecution(rce)) {
+                            }
+                            let signal_cmd = coresdk.workflow_commands.WorkflowCommand {
+                                variant: .Some(.SignalExternalWorkflowExecution(
+                                    coresdk.workflow_commands.SignalExternalWorkflowExecution {
+                                        seq: 1u32,
+                                        target: .Some(.WorkflowExecution(coresdk.common.NamespacedWorkflowExecution {
+                                            r#namespace: "default",
+                                            workflow_id: child_id.clone(),
+                                            run_id: child_run_id.clone(),
+                                        })),
+                                        signal_name: "signame",
+                                        args: [temporalio.common.to_json_payload("hi!")],
+                                    },
+                                )),
+                            }
+                            Worker.complete_workflow_activation(
+                                worker,
+                                live_wf_completion(parent_run_id.clone(), [signal_cmd]),
+                            )?
+                            signal_sent = true
+                        } else {
+                            // The child's WFT #2: the signal arrived.
+                            assert act3.jobs.len() == 1u64
+                            if act3.jobs[0].variant is .Some(.SignalWorkflow(signal)) {
+                                assert signal.signal_name == "signame"
+                                assert signal.input.len() == 1u64
+                                let payload = temporalio.common.from_json_payload<str>(signal.input[0])?
+                                assert payload == "hi!"
+                                let _ = dbg("child-signal: the child's WFT #2 delivered SignalWorkflow(signame, \"hi!\"); the child acknowledges it")
+                                Worker.complete_workflow_activation(
+                                    worker,
+                                    live_wf_completion(act3.run_id.clone(), []),
+                                )?
+                                child_acknowledged = true
+                            } else {
+                                assert false
+                            }
+                        }
+                    }
+
+                    // ---- PHASE B2 + C: the parent's remaining workflow tasks and the child's
+                    // completion.
+                    //
+                    // The test signals the parent AGAIN. The RPC returns only after the server
+                    // persisted the parent's WFT #3 completion (with the external signal's
+                    // events), so the parent's next workflow task carries
+                    // `SignalExternalWorkflowExecutionInitiated` in its history — the
+                    // signal-external machine's command is POPPED there and is NOT re-sent.
+                    // Without this, the parent's next workflow task could be scheduled by the
+                    // CHILD's completion instead (its history would then lack the signal's
+                    // events) and the command would be sent twice.
+                    temporalio.client.WorkflowHandle.signal(
+                        parent_handle,
+                        temporalio.client.UntypedSignal.new("go2"),
+                        temporalio.common.RawValue.from_json("go2"),
+                        temporalio.client.WorkflowSignalOptions.default(),
+                    )?
+                    let _ = dbg("child-signal: the test signalled the parent a second time")
+
+                    // The test tells the CHILD to finish. The child's completion adds
+                    // `ChildWorkflowExecutionCompleted` to the PARENT's history, and the server
+                    // schedules the parent's next workflow task — which carries the
+                    // `ResolveChildWorkflowExecution` job. THAT completion closes the parent,
+                    // with the child's terminal event already in the parent's history (the
+                    // server refuses a `CompleteWorkflowExecution` while the workflow still has
+                    // a running child — the child's completion adds an event to the parent's
+                    // history that this workflow task has not seen, and the server answers
+                    // `UnhandledCommand`).
+                    let child_handle = temporalio.client.WorkflowHandle.new(
+                        client.clone(),
+                        temporalio.client.WorkflowExecutionInfo.new(
+                            "default",
+                            child_id.clone(),
+                            .Some(child_run_id.clone()),
+                            .Some(child_run_id.clone()),
+                        ),
+                    )
+                    temporalio.client.WorkflowHandle.signal(
+                        child_handle,
+                        temporalio.client.UntypedSignal.new("bye"),
+                        temporalio.common.RawValue.from_json("bye"),
+                        temporalio.client.WorkflowSignalOptions.default(),
+                    )?
+                    let _ = dbg("child-signal: the test told the child to finish")
+
+                    // The parent's remaining workflow tasks (the second client's signal, the
+                    // signal-external machine's `Signaled` leg and the child's result) and the
+                    // child's last workflow task land in either order. The parent's
+                    // `ResolveChildWorkflowExecution` is the last one.
+                    let signal_resolved = false
+                    let child_done = false
+                    let child_resolved = false
+                    while !(child_resolved) {
+                        let act5 = Worker.poll_workflow_activation(worker)?
+                        if act5.run_id == parent_run_id {
+                            let found_child_resolve = false
+                            let found_signal_resolve = false
+                            let ji: u64 = 0
+                            while ji < act5.jobs.len() {
+                                if act5.jobs[ji].variant is .Some(.ResolveChildWorkflowExecution(rce)) {
                                     assert rce.seq == 1u32
                                     if rce.result is .Some(res) {
                                         if res.status is .Some(.Completed(success)) {
                                             if success.result is .Some(p) {
                                                 let child_out: str = temporalio.common.from_json_payload<str>(p)?
                                                 assert child_out == "child done"
-                                                let _ = dbg("child-signal: parent WFT #5 delivered ResolveChildWorkflowExecution(Completed \"child done\"); completing the parent")
                                             } else {
                                                 assert false
                                             }
@@ -545,84 +637,56 @@ test "live: external signal to a child — the parent signals its child, the chi
                                     } else {
                                         assert false
                                     }
-                                    Worker.complete_workflow_activation(
-                                        worker,
-                                        live_wf_completion(parent_run_id.clone(), [live_complete_cmd("parent done")]),
-                                    )?
-                                    child_resolved = true
-                                } else {
-                                    assert false
+                                    found_child_resolve = true
                                 }
-                            } else if signal_sent {
-                                // The parent's WFT #4: the signal-external machine's `Signaled`
-                                // leg → `ResolveSignalExternalWorkflow` (no failure). The parent
-                                // awaits the child's result — zero commands.
-                                assert act3.jobs.len() == 1u64
-                                if act3.jobs[0].variant is .Some(.ResolveSignalExternalWorkflow(rse)) {
+                                if act5.jobs[ji].variant is .Some(.ResolveSignalExternalWorkflow(rse)) {
+                                    // The signal-external machine's `Signaled` leg — no failure.
                                     assert rse.seq == 1u32
                                     assert rse.failure is .None
-                                    let _ = dbg("child-signal: parent WFT #4 delivered ResolveSignalExternalWorkflow (no failure); the parent awaits the child's result")
-                                    Worker.complete_workflow_activation(
-                                        worker,
-                                        live_wf_completion(parent_run_id.clone(), []),
-                                    )?
-                                    signal_resolved = true
-                                } else {
-                                    assert false
+                                    found_signal_resolve = true
                                 }
-                            } else {
-                                // The parent's WFT #3: the client's "go" signal — lang now
-                                // signals the child.
-                                assert act3.jobs.len() == 1u64
-                                if act3.jobs[0].variant is .Some(.SignalWorkflow(go_sig)) {
-                                    assert go_sig.signal_name == "go"
-                                    let _ = dbg("child-signal: parent WFT #3 delivered SignalWorkflow(go); signalling the child")
-                                } else {
-                                    assert false
-                                }
-                                let signal_cmd = coresdk.workflow_commands.WorkflowCommand {
-                                    variant: .Some(.SignalExternalWorkflowExecution(
-                                        coresdk.workflow_commands.SignalExternalWorkflowExecution {
-                                            seq: 1u32,
-                                            target: .Some(.WorkflowExecution(coresdk.common.NamespacedWorkflowExecution {
-                                                r#namespace: "default",
-                                                workflow_id: child_id.clone(),
-                                                run_id: child_run_id.clone(),
-                                            })),
-                                            signal_name: "signame",
-                                            args: [temporalio.common.to_json_payload("hi!")],
-                                        },
-                                    )),
-                                }
+                                ji += 1
+                            }
+                            if found_child_resolve {
+                                let _ = dbg("child-signal: the parent's workflow task delivered ResolveChildWorkflowExecution(Completed \"child done\"); completing the parent")
                                 Worker.complete_workflow_activation(
                                     worker,
-                                    live_wf_completion(parent_run_id.clone(), [signal_cmd]),
+                                    live_wf_completion(parent_run_id.clone(), [live_complete_cmd("parent done")]),
                                 )?
-                                signal_sent = true
+                                child_resolved = true
+                            } else {
+                                // The parent's intermediate workflow task (the client's second
+                                // signal and/or the signal-external machine's `Signaled` leg) —
+                                // the parent awaits the child's result, so zero commands.
+                                let _ = dbg("child-signal: the parent's intermediate workflow task (signal_resolve=${found_signal_resolve}); the parent awaits the child's result")
+                                Worker.complete_workflow_activation(
+                                    worker,
+                                    live_wf_completion(parent_run_id.clone(), []),
+                                )?
+                                if found_signal_resolve { signal_resolved = true }
                             }
                         } else {
-                            // The child's WFT #2: the signal arrived.
-                            assert act3.jobs.len() == 1u64
-                            if act3.jobs[0].variant is .Some(.SignalWorkflow(signal)) {
-                                assert signal.signal_name == "signame"
-                                assert signal.input.len() == 1u64
-                                let payload = temporalio.common.from_json_payload<str>(signal.input[0])?
-                                assert payload == "hi!"
-                                let _ = dbg("child-signal: the child's WFT #2 delivered SignalWorkflow(signame, \"hi!\"); completing the child")
-                                Worker.complete_workflow_activation(
-                                    worker,
-                                    live_wf_completion(act3.run_id.clone(), [live_complete_cmd("child done")]),
-                                )?
-                                child_signalled = true
+                            // The child's last workflow task: the "bye" signal — the child
+                            // completes.
+                            assert act5.jobs.len() == 1u64
+                            if act5.jobs[0].variant is .Some(.SignalWorkflow(bye_sig)) {
+                                assert bye_sig.signal_name == "bye"
+                                let _ = dbg("child-signal: the child's workflow task delivered SignalWorkflow(bye); completing the child")
                             } else {
                                 assert false
                             }
+                            Worker.complete_workflow_activation(
+                                worker,
+                                live_wf_completion(act5.run_id.clone(), [live_complete_cmd("child done")]),
+                            )?
+                            child_done = true
                         }
                     }
                     assert child_ready
                     assert parent_started
                     assert signal_sent
-                    assert child_signalled
+                    assert signal_resolved
+                    assert child_done
                     let _ = dbg("child-signal: both runs finished; nothing retained")
                     assert Workflows.retained_workflows() == 0u64
 
@@ -654,7 +718,8 @@ test "live: external signal to a child — the parent signals its child, the chi
                 assert live_count(parent_events, .SignalExternalWorkflowExecutionFailed) == 0u64
                 assert live_has_event(parent_events, .WorkflowExecutionCompleted)
 
-                // The CHILD's history: the signal was RECEIVED — the proof of the leg.
+                // The CHILD's history: the signal was RECEIVED — the proof of the leg. TWO
+                // signals: the parent's external "signame" and the test's "bye".
                 assert child_run_id != ""
                 let child_history_request = temporal.api.workflowservice.v1.GetWorkflowExecutionHistoryRequest {
                     r#namespace: "default",
@@ -665,7 +730,7 @@ test "live: external signal to a child — the parent signals its child, the chi
                 }
                 let child_history: temporal.api.workflowservice.v1.GetWorkflowExecutionHistoryResponse =
                     temporalio.client.Client.get_workflow_execution_history(
-                        client.clone(),
+                        client,
                         child_history_request,
                         temporalio.client.CallControls.normal(),
                     )?
@@ -674,7 +739,7 @@ test "live: external signal to a child — the parent signals its child, the chi
                     .None => [],
                 }
                 let _ = dbg("child-signal: child history = ${live_event_summary(child_events)}")
-                assert live_count(child_events, .WorkflowExecutionSignaled) == 1u64
+                assert live_count(child_events, .WorkflowExecutionSignaled) == 2u64
                 assert live_has_event(child_events, .WorkflowExecutionCompleted)
             }
         }
@@ -869,37 +934,131 @@ test "live: external cancel of a child — the parent cancels its child, the chi
                     // client signal, so the cancellation is issued only after the child's
                     // WFT #1 is safely completed.
                     temporalio.client.WorkflowHandle.signal(
-                        parent_handle.clone(),
+                        parent_handle,
                         temporalio.client.UntypedSignal.new("go"),
                         temporalio.common.RawValue.from_json("go"),
                         temporalio.client.WorkflowSignalOptions.default(),
                     )?
                     let _ = dbg("child-cancel: the test signalled the parent to request the cancellation")
 
-                    // The parent's WFT #3 carries the `SignalWorkflow("go")` job; lang requests
-                    // the child's cancellation. The child's WFT #2 then carries the
-                    // `CancelWorkflow` job, the parent's WFT #4 the cancel-external machine's
-                    // `CancelRequested` leg and the parent's WFT #5 the child's cancelled
-                    // result. They land in either order.
-                    //
-                    // The parent AWAITS the child's result before completing: the server
-                    // refuses a `CompleteWorkflowExecution` while the workflow still has a
-                    // running child (that workflow task's history snapshot does not carry the
-                    // child's terminal event yet, and the server answers `UnhandledCommand`).
+                    // ---- PHASE B1: the parent's WFT #3 (the cancellation request) and the
+                    // child's WFT #2 (the cancellation landed). The child's WFT #2 completes
+                    // with ZERO commands — the child acknowledges the cancellation but does NOT
+                    // complete yet. That keeps the child's completion (which adds an event to
+                    // the PARENT's history) out of the way until the parent's next workflow
+                    // task has been completed (see PHASE B2).
                     let cancel_sent = false
                     let child_cancelled = false
                     let cancel_resolved = false
                     let child_resolved = false
-                    while !(child_resolved) {
+                    while !(cancel_sent && child_cancelled) {
                         let act3 = Worker.poll_workflow_activation(worker)?
                         if act3.run_id == parent_run_id {
-                            if child_resolved {
+                            // The parent's WFT #3: the client's "go" signal — lang now requests
+                            // the child's cancellation.
+                            assert act3.jobs.len() == 1u64
+                            if act3.jobs[0].variant is .Some(.SignalWorkflow(go_sig)) {
+                                assert go_sig.signal_name == "go"
+                                let _ = dbg("child-cancel: parent WFT #3 delivered SignalWorkflow(go); cancelling the child")
+                            } else {
                                 assert false
-                            } else if cancel_resolved {
-                                // The parent's WFT #5: the child's cancellation resolved lang —
-                                // the parent completes.
-                                assert act3.jobs.len() == 1u64
-                                if act3.jobs[0].variant is .Some(.ResolveChildWorkflowExecution(rce)) {
+                            }
+                            let cancel_cmd = coresdk.workflow_commands.WorkflowCommand {
+                                variant: .Some(.RequestCancelExternalWorkflowExecution(
+                                    coresdk.workflow_commands.RequestCancelExternalWorkflowExecution {
+                                        seq: 1u32,
+                                        workflow_execution: .Some(coresdk.common.NamespacedWorkflowExecution {
+                                            r#namespace: "default",
+                                            workflow_id: child_id.clone(),
+                                            run_id: child_run_id.clone(),
+                                        }),
+                                        reason: "cancel-reason",
+                                    },
+                                )),
+                            }
+                            Worker.complete_workflow_activation(
+                                worker,
+                                live_wf_completion(parent_run_id.clone(), [cancel_cmd]),
+                            )?
+                            cancel_sent = true
+                        } else {
+                            // The child's WFT #2: the cancellation landed.
+                            assert act3.jobs.len() == 1u64
+                            if act3.jobs[0].variant is .Some(.CancelWorkflow(cw)) {
+                                // The reason the orchestrator composes for the cancel-external
+                                // machine.
+                                let expected =
+                                    "Cancel requested by workflow with run id ${parent_run_id} with reason: cancel-reason"
+                                assert cw.reason == expected
+                                let _ = dbg("child-cancel: the child's WFT #2 delivered CancelWorkflow(reason=${cw.reason}); the child acknowledges it")
+                                Worker.complete_workflow_activation(
+                                    worker,
+                                    live_wf_completion(act3.run_id.clone(), []),
+                                )?
+                                child_cancelled = true
+                            } else {
+                                assert false
+                            }
+                        }
+                    }
+
+                    // ---- PHASE B2 + C: the parent's remaining workflow tasks and the child's
+                    // completion.
+                    //
+                    // The test signals the parent AGAIN. The RPC returns only after the server
+                    // persisted the parent's WFT #3 completion (with the cancellation's
+                    // events), so the parent's next workflow task carries
+                    // `RequestCancelExternalWorkflowExecutionInitiated` in its history — the
+                    // cancel-external machine's command is POPPED there and is NOT re-sent.
+                    // Without this, the parent's next workflow task could be scheduled by the
+                    // CHILD's completion instead (its history would then lack the
+                    // cancellation's events) and the command would be sent twice.
+                    temporalio.client.WorkflowHandle.signal(
+                        parent_handle,
+                        temporalio.client.UntypedSignal.new("go2"),
+                        temporalio.common.RawValue.from_json("go2"),
+                        temporalio.client.WorkflowSignalOptions.default(),
+                    )?
+                    let _ = dbg("child-cancel: the test signalled the parent a second time")
+
+                    // The test tells the CHILD to finish. The child's completion adds
+                    // `ChildWorkflowExecutionCompleted` to the PARENT's history, and the server
+                    // schedules the parent's next workflow task — which carries the
+                    // `ResolveChildWorkflowExecution` job. THAT completion closes the parent,
+                    // with the child's terminal event already in the parent's history (the
+                    // server refuses a `CompleteWorkflowExecution` while the workflow still has
+                    // a running child — the child's completion adds an event to the parent's
+                    // history that this workflow task has not seen, and the server answers
+                    // `UnhandledCommand`).
+                    let child_handle = temporalio.client.WorkflowHandle.new(
+                        client.clone(),
+                        temporalio.client.WorkflowExecutionInfo.new(
+                            "default",
+                            child_id.clone(),
+                            .Some(child_run_id.clone()),
+                            .Some(child_run_id.clone()),
+                        ),
+                    )
+                    temporalio.client.WorkflowHandle.signal(
+                        child_handle,
+                        temporalio.client.UntypedSignal.new("bye"),
+                        temporalio.common.RawValue.from_json("bye"),
+                        temporalio.client.WorkflowSignalOptions.default(),
+                    )?
+                    let _ = dbg("child-cancel: the test told the child to finish")
+
+                    // The parent's remaining workflow tasks (the second client's signal, the
+                    // cancel-external machine's `CancelRequested` leg and the child's result)
+                    // and the child's last workflow task land in either order. The parent's
+                    // `ResolveChildWorkflowExecution` is the last one.
+                    while !(child_resolved) {
+                        let act4 = Worker.poll_workflow_activation(worker)?
+                        if act4.run_id == parent_run_id {
+                            let found_child_resolve = false
+                            let found_cancel_resolve = false
+                            let ji: u64 = 0
+                            while ji < act4.jobs.len() {
+                                if act4.jobs[ji].variant is .Some(.ResolveChildWorkflowExecution(rce)) {
                                     assert rce.seq == 1u32
                                     if rce.result is .Some(res) {
                                         // The child resolved the cancellation ITSELF: its lang
@@ -912,7 +1071,6 @@ test "live: external cancel of a child — the parent cancels its child, the chi
                                             if success.result is .Some(p) {
                                                 let child_out: str = temporalio.common.from_json_payload<str>(p)?
                                                 assert child_out == "child cancelled"
-                                                let _ = dbg("child-cancel: parent WFT #5 delivered ResolveChildWorkflowExecution(Completed \"child cancelled\"); completing the parent")
                                             } else {
                                                 assert false
                                             }
@@ -922,84 +1080,56 @@ test "live: external cancel of a child — the parent cancels its child, the chi
                                     } else {
                                         assert false
                                     }
-                                    Worker.complete_workflow_activation(
-                                        worker,
-                                        live_wf_completion(parent_run_id.clone(), [live_complete_cmd("parent done")]),
-                                    )?
-                                    child_resolved = true
-                                } else {
-                                    assert false
+                                    found_child_resolve = true
                                 }
-                            } else if cancel_sent {
-                                // The parent's WFT #4: the cancel-external machine's
-                                // `CancelRequested` leg → `ResolveRequestCancelExternalWorkflow`.
-                                // The parent awaits the child's result — zero commands.
-                                assert act3.jobs.len() == 1u64
-                                if act3.jobs[0].variant is .Some(.ResolveRequestCancelExternalWorkflow(rce)) {
+                                if act4.jobs[ji].variant is .Some(.ResolveRequestCancelExternalWorkflow(rce)) {
+                                    // The cancel-external machine's `CancelRequested` leg — no
+                                    // failure.
                                     assert rce.seq == 1u32
                                     assert rce.failure is .None
-                                    let _ = dbg("child-cancel: parent WFT #4 delivered ResolveRequestCancelExternalWorkflow (no failure); the parent awaits the child's result")
-                                    Worker.complete_workflow_activation(
-                                        worker,
-                                        live_wf_completion(parent_run_id.clone(), []),
-                                    )?
-                                    cancel_resolved = true
-                                } else {
-                                    assert false
+                                    found_cancel_resolve = true
                                 }
-                            } else {
-                                // The parent's WFT #3: the client's "go" signal — lang now
-                                // requests the child's cancellation.
-                                assert act3.jobs.len() == 1u64
-                                if act3.jobs[0].variant is .Some(.SignalWorkflow(go_sig)) {
-                                    assert go_sig.signal_name == "go"
-                                    let _ = dbg("child-cancel: parent WFT #3 delivered SignalWorkflow(go); cancelling the child")
-                                } else {
-                                    assert false
-                                }
-                                let cancel_cmd = coresdk.workflow_commands.WorkflowCommand {
-                                    variant: .Some(.RequestCancelExternalWorkflowExecution(
-                                        coresdk.workflow_commands.RequestCancelExternalWorkflowExecution {
-                                            seq: 1u32,
-                                            workflow_execution: .Some(coresdk.common.NamespacedWorkflowExecution {
-                                                r#namespace: "default",
-                                                workflow_id: child_id.clone(),
-                                                run_id: child_run_id.clone(),
-                                            }),
-                                            reason: "cancel-reason",
-                                        },
-                                    )),
-                                }
+                                ji += 1
+                            }
+                            if found_child_resolve {
+                                let _ = dbg("child-cancel: the parent's workflow task delivered ResolveChildWorkflowExecution(Completed \"child cancelled\"); completing the parent")
                                 Worker.complete_workflow_activation(
                                     worker,
-                                    live_wf_completion(parent_run_id.clone(), [cancel_cmd]),
+                                    live_wf_completion(parent_run_id.clone(), [live_complete_cmd("parent done")]),
                                 )?
-                                cancel_sent = true
+                                child_resolved = true
+                            } else {
+                                // The parent's intermediate workflow task (the client's second
+                                // signal and/or the cancel-external machine's `CancelRequested`
+                                // leg) — the parent awaits the child's result, so zero commands.
+                                let _ = dbg("child-cancel: the parent's intermediate workflow task (cancel_resolve=${found_cancel_resolve}); the parent awaits the child's result")
+                                Worker.complete_workflow_activation(
+                                    worker,
+                                    live_wf_completion(parent_run_id.clone(), []),
+                                )?
+                                if found_cancel_resolve { cancel_resolved = true }
                             }
                         } else {
-                            // The child's WFT #2: the cancellation landed.
-                            assert act3.jobs.len() == 1u64
-                            if act3.jobs[0].variant is .Some(.CancelWorkflow(cw)) {
-                                // The reason the orchestrator composes for the cancel-external
-                                // machine.
-                                let expected =
-                                    "Cancel requested by workflow with run id ${parent_run_id} with reason: cancel-reason"
-                                assert cw.reason == expected
-                                let _ = dbg("child-cancel: the child's WFT #2 delivered CancelWorkflow(reason=${cw.reason}); completing the child")
-                                Worker.complete_workflow_activation(
-                                    worker,
-                                    live_wf_completion(act3.run_id.clone(), [live_complete_cmd("child cancelled")]),
-                                )?
-                                child_cancelled = true
+                            // The child's last workflow task: the "bye" signal — the child
+                            // completes.
+                            assert act4.jobs.len() == 1u64
+                            if act4.jobs[0].variant is .Some(.SignalWorkflow(bye_sig)) {
+                                assert bye_sig.signal_name == "bye"
+                                let _ = dbg("child-cancel: the child's workflow task delivered SignalWorkflow(bye); completing the child")
                             } else {
                                 assert false
                             }
+                            Worker.complete_workflow_activation(
+                                worker,
+                                live_wf_completion(act4.run_id.clone(), [live_complete_cmd("child cancelled")]),
+                            )?
                         }
                     }
                     assert child_ready
                     assert parent_started
                     assert cancel_sent
                     assert child_cancelled
+                    assert cancel_resolved
                     let _ = dbg("child-cancel: both runs finished; nothing retained")
                     assert Workflows.retained_workflows() == 0u64
 
@@ -1042,7 +1172,7 @@ test "live: external cancel of a child — the parent cancels its child, the chi
                 }
                 let child_history: temporal.api.workflowservice.v1.GetWorkflowExecutionHistoryResponse =
                     temporalio.client.Client.get_workflow_execution_history(
-                        client.clone(),
+                        client,
                         child_history_request,
                         temporalio.client.CallControls.normal(),
                     )?
