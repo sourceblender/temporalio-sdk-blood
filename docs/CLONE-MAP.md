@@ -5485,7 +5485,6 @@ Divergences:
 Not this slice: Nexus (`NexusOperationMachine`, still phased). The sprint-5 residual
 `a_cached_run_takes_the_next_task_after_a_legacy_query_fails_to_catch_up` was not re-opened —
 `complete_failed_activation`'s `LegacyQuery` arm is unchanged.
-||||||| parent of 13c720d (docs(ledger-audit): the overstatement sweep + the dated CLONE-MAP corrections)
 
 ## Ledger integrity sweep — the overstatement corrections (2027-01-01, branch `feat/ledger-audit`, docs-only)
 
@@ -5552,3 +5551,29 @@ the line it corrects.
   Nexus entries above). (`modify_workflow_properties_state_machine.rs` was the second gap
   when this inventory was first written; PR #82 landed it, and it is now the 15th table.)
 
+
+## Scope decision — Nexus is PHASED for the submission (2027-01-01)
+
+Decided by the maintainer on the numbers in [NEXUS-SCOPE.md](NEXUS-SCOPE.md), not on vibes. This is a **chosen difference**, not a port bug: a future session finding
+Nexus absent should stop here, not start porting.
+
+- **What ships:** everything except Nexus. 15 of upstream's 16 live workflow machines (the missing one is
+  `NexusOperationMachine`), 28 of 123 WorkflowService RPCs (the 11 Nexus RPCs are among the unpicked), and the
+  `apply_jobs` skip list keeps exactly the two Nexus resolve jobs.
+- **What is deferred, by name:** the 54 Nexus-named tests tabulated in NEXUS-SCOPE.md, plus the ledger rows
+  `cancel_nexus_operation_command_is_annotated`, `nexus_start_claims_the_request_id_for_starts_and_signals`,
+  `test_task_type_combinations_unified`, and the 4 `core_tests/nexus_operations.rs` + 13 `workers.rs` legs.
+- **Cost if we later change our mind, measured:** the core slice is 4-5 bounded lanes (~2,650-4,200 LOC);
+  the typed-SDK half is ~4,000-7,000 LOC and is a proc-macro/codegen problem, not a porting one. Substrate
+  already in the tree: 4,027 LOC generated Nexus protos, all 9 history event types, all 11 typed gRPC stubs.
+- **Known coupling, so the phasing is honest:** upstream delivers server-initiated activity cancellation
+  (`WorkerCommandType::CancelActivity`) over the Nexus task queue (`heartbeat.rs:310-326`), so
+  `worker_command_cancel_activity` is blocked by this decision even though it is not a Nexus feature. It is
+  listed here rather than quietly dropped.
+- **Why phasing is defensible upstream's own terms:** the typed Nexus SDK sits behind their `experimental`
+  Cargo feature (`client/Cargo.toml:22`, `workflow/Cargo.toml:18`, `sdk/Cargo.toml:85`; `sdk/src/nexus.rs:3`
+  "may change without notice"). The core machinery is not gated, which is the strongest argument against this
+  decision — recorded so the counter-case survives the decision it loses to.
+
+The other missing machine, `ModifyWorkflowPropertiesMachine`, was NOT part of this decision and landed
+immediately after it (PR #82, 15th transition table).
