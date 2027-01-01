@@ -2659,3 +2659,18 @@ file touched — the lane adds test files only.
 | the four `signal_with_start_*` interceptor legs (lib.rs) | the `SignalWithStartWorkflowExecution` RPC + the `ClientInterceptor` chain |
 | the five `interceptors_*` / `custom_client_defaults_to_empty_chain` / `payload_conversion_waits_for_next_future_poll` legs (lib.rs) | the `ClientInterceptor` chain (deferred — see the standing interceptor divergence) |
 | the seven `update_with_start_*` legs (lib.rs) | the `ExecuteMultiOperation` RPC + the `WorkflowUpdateWithStartError` type + the multi-operation protos |
+
+### M6 L0-i gate fix — config validation moved to the build boundary (2027-01-01)
+
+- 2027-01-01 — **`Worker.validate` no longer runs `WorkerConfig.validate`.** Their
+  `Worker::validate` (worker/mod.rs:668) is async-only (describe namespace + payload limits +
+  eager pollers); the config rules live in `WorkerConfigBuilder::build` (worker/mod.rs:354, the
+  SimpleMaximum>=2 rule at :406). Our port had folded the build rules into `validate`, which the
+  sticky lane's new SimpleMaximum rule made fatal for the REPLAY worker: their
+  `replay/mod.rs:79-80` sets `max_cached_workflows = 1` + `SimpleMaximum(1)` AFTER build, and
+  `Worker::new` (pub(crate), :633) validates nothing. Caught by the L0-i merge gate
+  (`client_override_describe_namespace_precedes_fallback` — InvalidConfig on the replay path).
+- 2027-01-01 — **core `WorkerValidationError` drops the `InvalidConfig` variant** (theirs has
+  only `NamespaceDescribeError`, worker/mod.rs:1807). The lang boundary gains
+  `WorkerCreateError.InvalidConfig` — their build error is an anyhow string; typing it is our
+  divergence, at the same lifecycle point (create, not run).
