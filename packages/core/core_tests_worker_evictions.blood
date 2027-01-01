@@ -831,27 +831,72 @@ test "wev_history_byte_size_and_can_suggestion_in_activation" {
 // Deferred legs
 // ---------------------------------------------------------------------------------------------
 
-// Their `core_tests/workers.rs` `shutdown_evicts_cached_runs_only_when_enabled` — DEFERRED.
-//
-// The leg needs their `WorkerConfig.evict_cached_workflows_on_shutdown` (the bool that switches
-// the shutdown's eviction of the cached runs). The port's `WorkerConfig` has no such field: the
-// M6 L0-b run cache landed the eviction *machinery* (a run's `RemoveFromCache` activation, the
-// LRU, the eviction request) but not the shutdown-time switch, so there is nothing to set.
-//
-// Upstream's leg (their `core_tests/workers.rs`):
-//
-// ```ignore
-// mh.worker_cfg(|w| {
-//     w.max_cached_workflows = 1;
-//     w.evict_cached_workflows_on_shutdown = enabled;
-// });
-// ```
-//
-// The port needs (a) the `evict_cached_workflows_on_shutdown: bool` field on `WorkerConfig`, and
-// (b) the shutdown path that requests every cached run's eviction with the
-// `RemoveFromCache_EvictionReason.WorkerShutdown` reason. Until (a) exists the leg cannot even
-// be written, so it is deferred rather than half-ported.
-//
-// The nearest ported legs are `shutdown_waits_for_eviction_completion` and
-// `complete_eviction_after_shutdown_doesnt_panic` (in `core_tests_workers.blood`), which cover
-// the eviction's lifetime around a shutdown.
+test "shutdown_evicts_cached_runs_only_when_enabled" {
+    // Their `shutdown_evicts_cached_runs_only_when_enabled` — the four `rstest` cases
+    // (`enabled` × `activation_outstanding`). Their `tokio::join!(shutdown, poll)` is
+    // pull-driven: shutdown is initiated, a still-busy run completes its task, then the poll
+    // either returns the `WorkerShutdown` eviction (flag on) or `ShutDown` (flag off).
+    provide { std.tasks.PoolTasks, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let enabled_cases: std.Vec<bool> = [true, true, false, false]
+        let outstanding_cases: std.Vec<bool> = [false, true, false, true]
+        let ci: u64 = 0
+        while ci < enabled_cases.len() {
+            let enabled = enabled_cases[ci]
+            let activation_outstanding = outstanding_cases[ci]
+            let holder = build_fake_worker("fakeid", canned_single_timer("1"), [.ToTaskNum { n: 1u64 }])
+            defer MocksHolder.release(move holder)
+            let _ = std.sync.Shared.with_mutex(holder.workflows, { mut s => {
+                s.max_cached_workflows = 1u64
+                s.evict_cached_workflows_on_shutdown = enabled
+            } })
+            holder.worker.config.evict_cached_workflows_on_shutdown = enabled
+            provide {
+                Shutdown.Source(new_shutdown_state(), new_shutdown_wake()),
+                SlotDealer.Fixed(holder.counters.share()),
+                PollerCountObserver.None,
+                WorkflowTaskPollSource.MockPoll(holder.poll.share()),
+                WorkflowTaskPollBuffer.Permitted,
+                Workflows.Stub(holder.workflows.share(), WorkerClient.duplicate(holder.client), NamespaceCapabilities {}),
+                ActivityTaskPollSource.Manual(std.sync.Shared.new_mutex(ManualPoller { steps: [.Dead {}] })),
+                ActivityTaskPollBuffer.Permitted,
+                ActivityTaskManager.Live(new_activity_task_manager_state(), new_activity_task_poller(), WorkerClient.duplicate(holder.client)),
+                temporalio.client.GrpcCaller.Scripted(holder.script.share()),
+            } {
+                let res = Worker.poll_workflow_activation(holder.worker)?
+                if !activation_outstanding {
+                    Worker.complete_workflow_activation(
+                        holder.worker,
+                        wt_completion_with(res.run_id.clone(), wt_cmds_build([WtCmd.StartTimer { seq: 1u32 }])),
+                    )?
+                    MocksHolder.sync(holder)
+                }
+                Worker.initiate_shutdown(holder.worker)
+                if activation_outstanding {
+                    Worker.complete_workflow_activation(
+                        holder.worker,
+                        wt_completion_with(res.run_id.clone(), wt_cmds_build([WtCmd.StartTimer { seq: 1u32 }])),
+                    )?
+                    MocksHolder.sync(holder)
+                }
+                if enabled {
+                    let eviction = Worker.poll_workflow_activation(holder.worker)?
+                    assert eviction.run_id == res.run_id
+                    assert eviction.jobs.len() == 1u64
+                    if eviction.jobs[0].variant is .Some(.RemoveFromCache(r)) {
+                        assert r.reason is .WorkerShutdown
+                    } else {
+                        assert false
+                    }
+                    Worker.complete_workflow_activation(holder.worker, wt_completion_with(eviction.run_id.clone(), []))?
+                }
+                let done: std.Result<coresdk.workflow_activation.WorkflowActivation, PollError> = try {
+                    Worker.poll_workflow_activation(holder.worker)?
+                }
+                assert done is .Err(.ShutDown)
+                Worker.shutdown(holder.worker)
+                Worker.finalize_shutdown(holder.worker)
+            }
+            ci += 1
+        }
+    }
+}

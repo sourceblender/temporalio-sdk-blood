@@ -218,6 +218,9 @@ pub struct WorkflowsState {
     /// `WorkerConfig::should_fail_workflow(_, Nondeterminism)`; the per-workflow-type map is not
     /// ported. M5b-2a-2.
     pub fail_workflow_on_nondeterminism: bool = false,
+    /// Their `WorkerConfig.evict_cached_workflows_on_shutdown`, copied onto the stream. When set,
+    /// a poll after shutdown has started evicts idle cached runs with `WorkerShutdown`.
+    pub evict_cached_workflows_on_shutdown: bool = false,
     /// Sticky queue name advertised on WFT completions (their `Workflows.sticky_attrs`'s task
     /// queue). `.None` is the no-sticky equivalent: completions omit `sticky_attributes` and do
     /// not ask for a returned task. M6 L0-c.
@@ -648,6 +651,11 @@ pub layer Workflows.Stub(
                 return a
             }
         }
+        // ---- Their `evict_idle_runs_on_shutdown`: after shutdown starts, and only when the
+        // config asks, idle cached runs (no outstanding workflow task) are evicted with
+        // `WorkerShutdown` before the poll looks for new work. A run still holding a task
+        // finishes that task first — the next poll, after the completion retains it, evicts it.
+        wf_evict_idle_on_shutdown(state)
         // ---- M6 L0-b: eviction issuance (their `update_to_acts`'s None branch + the
         // `LocalActivityCancelProcessed` wake), pulled to the top of the poll. It runs after
         // the pending drain — their comment: "Drain normal activations before cancellation so
@@ -2148,6 +2156,46 @@ priv fn wf_replay_evict_if_finished(
         return
     }
     let _ = wf_request_eviction(state, run_id, "Always evict workflows after replay", .LangRequested, .None)
+}
+
+/// Their `WFStream::evict_idle_runs_on_shutdown`. A retained run has no workflow task, so it
+/// is idle. An outstanding run still holds its task and is left alone until that task
+/// completes. Runs already evicting are not requested again (`has_any_pending_work` counts
+/// `trying_to_evict`).
+priv fn wf_evict_idle_on_shutdown(
+    state: std.sync.Shared<std.sync.Mutex<WorkflowsState>>,
+) -> () needs { Shutdown } {
+    if !Shutdown.is_triggered() {
+        return
+    }
+    let enabled: bool = std.sync.Shared.with_mutex(state, { s => { s.evict_cached_workflows_on_shutdown } })
+    if !enabled {
+        return
+    }
+    let idle: std.Vec<str> = std.sync.Shared.with_mutex(state, { s => {
+        let out: std.Vec<str> = []
+        for k in s.retained.keys_view() {
+            let already: bool = match s.evictions.lookup(k) {
+                .Some(_) => true,
+                .None => false,
+            }
+            if !already {
+                out.push(k.clone())
+            }
+        }
+        out
+    } })
+    let i: u64 = 0
+    while i < idle.len() {
+        let _ = wf_request_eviction(
+            state,
+            idle[i].clone(),
+            "Worker is shutting down",
+            .WorkerShutdown,
+            .None,
+        )
+        i += 1
+    }
 }
 
 /// Their `update_to_acts`'s None branch + the `LocalActivityCancelProcessed` wake, pulled to
