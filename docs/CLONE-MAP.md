@@ -4212,3 +4212,148 @@ Extends stage 4's interceptors-as-data. No trait objects, no `packages/sdk/workf
 - 2027-01-01 — **plugins stay deferred.** `crates/sdk/src/plugins.rs` is a proc-macro configure surface. No oracle runs without it. One line, dated here.
 - 2027-01-01 — **the replayer's `replay_calls` bump stays at registration.** Moving it onto the replayer would make `WorkflowReplayer` hold a `Shared` and become linear (Lane 7 consumed the interceptor so the options stay affine). `replay_sdk_run` is the per-run hook the sibling asserts through.
 - 2027-01-01 — **unset tuner still means 2 slots, not 100.** Their `TunerBuilder` defaults an unset supplier to 100. `Worker.run` only consults the tuner when one is set, so hello-world's proved slot count does not move.
+
+## M6 Lane 8 stage 2c+2d+2e — lang updates, cancellation, patches (2027-01-01, branch `feat/m6-lane8-updates-cancels-patches`)
+
+The update protocol, the cancellation machinery, and the patch dispatch land in the lang executor.
+`workflows.blood` carries the executor surface (+840/-34); `update_cancel_patch_tests.blood` is new
+(1232 lines — 20 offline legs + 1 live leg). `timer_tests.blood` + `replay_tests.blood` migrate one
+line each to the new `TimerOptions` signature. Suite: **878 passed / 0 failed / 5 skipped** with
+`TEMPORAL_LIVE=1` (841 offline / 42 skipped); lint holds the **130** baseline (0 NEW).
+
+Merged `origin/main` mid-run (stage 4+5 landed as PR #64 + #65 — `fake_sdk.blood`,
+`fake_sdk_tests.blood`, `interceptors.blood`, `interceptor_tests.blood`, `histories/*.bin`,
+`worker.blood` +162, `sdk.blood` +6). **No hunk overlap**: their side left `workflows.blood` and
+the timer/replay test files untouched (`d081702..origin/main` over those four files is empty); the
+merge (`c92420d`) was clean and the merged tree is green.
+
+| file | their source |
+|---|---|
+| `packages/sdk/workflows.blood` | `crates/sdk/src/workflow_future.rs` (the update protocol + the cancellation dispatch), `crates/workflow/src/workflow_context.rs` (the timer-cancel + patch paths, `patch_impl`), `crates/workflow/src/cancellation.rs` (the token), `crates/sdk-core/src/lib.rs`'s activation-job arms (`DoUpdate` / `CancelWorkflow` / `NotifyHasPatch`) |
+| `packages/sdk/update_cancel_patch_tests.blood` | the legs below |
+
+### Stage 2c — the update dispatch
+
+Their surfaces: `update_tests.rs`'s protocol legs, `workflow_future.rs`'s
+`process_activation_results` (the routine's `Accepted` ships when the routine STARTS — even for a
+synchronously-failing handler; the core's update machine models Accept→Complete/Fail as
+`CompletedImmediately`), and the `rejection_for_missing_update_handler` rejection.
+
+| # | their test | ours | notes |
+|---|---|---|---|
+| 1 | `update_tests.rs::handle_update` / `update_workflow` (the accept→complete protocol) | `an accepted update answers accepted then completed and the delivery unblocks the workflow` | `Accepted` THEN `Completed` ride the drive; the handler's payload rides the completion; the delivery record unblocks the run |
+| 2 | `update_tests.rs::update_rejection_sdk` | `an update whose validator rejects is rejected without running the handler` | the validator is read-only (its ctx commands dropped); the rejection ships WITHOUT an acceptance and the update-only activation does not poll the routines |
+| 3 | `update_tests.rs::unknown_update_rejected_sdk` | `an update with no registered handler is rejected` | `No update handler registered for update name {name}` |
+| 4 | `update_tests.rs::update_fail_sdk` | `an update handler failure is rejected after acceptance` | `Accepted` then `Rejected` — the acceptance still polls the routines (`should_poll_routines |= update_accepted`), but the run has no delivery and keeps waiting |
+| 5 | `update_tests.rs::rejected_update_does_not_evaluate_conditions_sdk` (`ConditionEvaluationWf` gate) | `a rejected update does not advance the workflow and an accepted one does` | the rejected `finish(false)` leaves the run waiting; the accepted `finish(true)` delivers and completes it |
+
+### Stage 2d — the cancellation machinery
+
+Their surfaces: `cancel_wf.rs`'s `CancelledWf` + `cancel_during_timer` + the shield leg,
+`workflow_context.rs`'s timer-cancel paths (`notify_cancel` / the `timer` cancel branch /
+`locally_cancelled_timers`), and `cancellation.rs`'s four token tests.
+
+| # | their test | ours | notes |
+|---|---|---|---|
+| 6 | `cancel_wf.rs`'s `CancelledWf` (the cancel job + the waiting run) | `a cancel job cancels the run and a waiting function observes it` | the `CancelWorkflow` job cancels the run (first reason wins, idempotent, empty reason → `.None`); the failure carries the reason |
+| 7 | `cancel_wf.rs::cancel_during_timer` (the timer-cancel family) | `a cancelled timer resolves TimerResult.Cancelled with a CancelTimer command` | stage 1's divergence RESOLVES — `TimerResult.Cancelled` is reachable; the `CancelTimer` command ships |
+| 8 | `workflow_context.rs::cancelled_timer_accepts_only_one_late_fire` | `a cancelled timer accepts only one late fire` | the late `FireTimer` is SWALLOWED (the `apply_jobs` FireTimer arm checks `cancelled_timers`); the timer stays cancelled |
+| 9 | `workflow_context.rs::fired_timer_does_not_accept_another_fire_after_cancel` | `a fired timer does not accept a cancel` | the fired check precedes the cancel path — a fired timer never re-resolves, no `CancelTimer` ships |
+| 10 | `cancel_wf.rs::detached_token_shields_work_after_workflow_cancellation` (`ShieldedCancellationWf`) | `a detached cancellation token shields the timer from the workflow cancellation` | the explicit `TimerOptions.cancellation_token` REPLACES the root inheritance — the workflow's cancellation does not resolve the timer; it still fires |
+| 11 | `cancellation.rs::child_cancellation_is_downward_and_first_reason_wins` | `a child token's cancellation is downward and the first reason wins` | each token keeps its OWN first reason; the propagation is downward |
+| 12 | `cancellation.rs::child_inherits_reason` | `a child token inherits its parent's reason` | the parent's cancellation reaches the child (the pull link) |
+| 13 | `cancellation.rs::parent_cancellation_ignores_dropped_child_with_callback` | `a parent cancellation reaches the child on read, not by callback` | the divergence — the leg ports the observable (the child reads the parent's cancellation), not the dropped-child callback |
+| 14 | `cancellation.rs::detached_token_does_not_follow_an_unrelated_token` | `a detached token does not follow an unrelated token` | — |
+
+### Stage 2e — the patch dispatch
+
+Their surfaces: `workflow_context.rs`'s four `patch_activation_*` legs + `patch_impl` (the
+memo → replay/notified rule → callback → `SetPatchMarker` order) + the `NotifyHasPatch` job.
+
+| # | their test | ours | notes |
+|---|---|---|---|
+| 15 | `workflow_context.rs::patch_activation_callback_activates_and_memoizes` | `a patch activation callback activates and memoizes` | one callback invocation, one marker; the callback sees the workflow identity |
+| 16 | `workflow_context.rs::patch_activation_callback_can_decline_and_memoizes` | `a patch activation callback can decline and memoizes` | the declining memo sticks — one invocation, no marker |
+| 17 | `workflow_context.rs::patch_activation_callback_bypasses_history_and_deprecation` | `a patch activation callback bypasses history and deprecation` | replay/notified follow history; deprecations always activate — the callback is consulted for NONE (their `panic!("callback must not run")` becomes the zero-invocation assertion) |
+| 18 | `workflow_context.rs::patch_activation_defaults_to_active` | `a patch defaults to active` | no callback — a fresh patch activates |
+| 19 | the `NotifyHasPatch` executor leg (their `base.notify_patch`) | `a notify-has-patch job replays the patch as present` | the job records the notified patch; the re-executed function's `patched` reads it |
+
+### Replay + live
+
+| # | their test | ours | notes |
+|---|---|---|---|
+| 20 | core `replay_with_empty_first_task`'s sdk complement | `replay: an update-carrying history replays through the registered update handler` | the canned history through the REAL `WorkflowReplayer` — the builder sequences the accepted event off the MOST RECENT WFT-scheduled id, so the update rides the SECOND full task (the port's handler is synchronous — Accepted + Completed + the completion all ship in that WFT's activation) |
+| 21 | the M4 live interlock | `live: a lang update handler runs when the server delivers the update` | `start_update` RPC + `Worker` in ONE `all` — the RPC blocks until ACCEPTED and only the worker drives the lang that accepts. The sdk `Worker` is built INSIDE the arm (its `WorkflowDefinitions` store fns — not plain bits); the arm captures the `Client` + the task-queue name (the client live-test's capture shape) |
+
+### Divergences
+
+- 2027-01-01 — **the update handlers are synchronous.** Their `#[update]` method is an async
+  routine (`Accepted` ships when the routine STARTS, `Completed`/`Rejected` when it finishes —
+  same or a later activation). The port's erased handler is sync, so `Accepted` +
+  `Completed`/`Rejected` ship in ONE activation — the core's update machine models exactly that
+  (`CompletedImmediately` via Accept → Complete/Fail).
+- 2027-01-01 — **the workflow struct `W` has no Blood analogue; the persisted state is the UPDATE
+  DELIVERY RECORD** (the stage-2a divergence's SET slot — the delivery record IS the state change).
+- 2027-01-01 — **the token propagates by PULL, not PUSH.** Their `child_token` registers push
+  callbacks on the parent (a `BTreeMap<u64, Rc<dyn Fn>>` with a `Weak` child upgrade — cancelling
+  the parent WRITES the child's state). Blood stores no capturing closure, so the child's cell
+  holds a SHARE of the parent's LIVE cell (`std.sync.Shared<Mutex<TokenState>>`) and propagation is
+  observed on read (`is_cancelled` / `reason` walk the chain — the first cancelled cell's reason is
+  the observable their push model writes into the child's cell). The chain covers arbitrary depth;
+  a cancel AFTER `child_token` still propagates (the snapshot-clone first cut missed it). The
+  weak-upgrade / dropped-child callback has no analogue. The token is LINEAR (an atomic-RC cell) —
+  `TimerOptions` is linear, so `WorkflowContext.timer` consumes its `cancellation_token` before
+  the branches, and the legs release their tokens.
+- 2027-01-01 — **the cancellation termination is a workflow FAILURE.** Their `CancelledWf` fails
+  with a `WorkflowCancellationError` (the server classifies the run `Canceled`); the port's
+  `WorkflowYield.Failed` carries the reason message — the server-side status has no lang-side
+  oracle leg.
+- 2027-01-01 — **the patch callback is a capture-free fn + an atomic counter.** Their
+  `Arc<dyn Fn(PatchActivationInput) -> bool>` captures; the port splits the fn
+  (`WorkflowContext.patch_activation_callback`) from the invocation counter
+  (`patch_callback_calls` — their `AtomicUsize`; an `Atomic` refuses `.clone()`, so fn + counter
+  can't ride one matchable struct), and the callback's input assertions fold into the decision.
+  Their callback's `workflow_info` carries the random streams; the port's `PatchActivationInput`
+  carries the identity triple.
+- 2027-01-01 — **the patch memo is per-execution.** Their `changes` memo persists on the workflow
+  instance; the port re-executes the function from the top, so the cross-activation state
+  re-derives (notified_patches + the replaying flag decide identically) and the memo needs no
+  run-state counterpart.
+- 2027-01-01 — **the completion arm's commands ride in history order**: the job responses (the
+  update responses + the query answers) first, then the execution's own recorded commands (their
+  `host.take_commands()` carries everything — e.g. a `SetPatchMarker` recorded before completion),
+  then the completion last (their history's terminal event).
+
+### Deferred-with-reason
+
+- **Worker-options patch-callback threading** (their `WorkerOptions.patch_activation_callback` →
+  the context build): the context API + the `NotifyHasPatch` dispatch land here; the four oracle
+  legs build the context directly (their `patch_test_context`), and the executor paths
+  (replay / notified / default) never consult the callback.
+- **`TimerOptions.summary` / `event_groups`**: no oracle leg reads them.
+- **A timer first scheduled AFTER run cancellation records `CancelTimer` without `StartTimer`**
+  (their shape records both): no oracle leg needs it.
+- **Handler-side timer cancellations lose `cancelled_timers`** (the handler ctx is consumed):
+  the handler's timer cancellations do not persist — no oracle leg needs it.
+- **`PatchActivationInput` carries the identity triple only** (their `workflow_info.random_stream`
+  has no analogue until the named random streams land).
+
+### The apply_jobs skip list after this stage
+
+`SignalWorkflow` (2a), `QueryWorkflow` (2b), `DoUpdate` (2c), `CancelWorkflow` (2d), and
+`NotifyHasPatch` (2e) are all dispatched. The remaining skipped job kinds: the
+**child-workflow / external-workflow / nexus resolve jobs — stage 3** (the command surface).
+
+### What stage 3 inherits
+
+- **The child/external/nexus resolve jobs** — the buffered-job → named-handler → outcome pattern is
+  established (`dispatch_signals` / `dispatch_updates` are the templates); the resolve jobs arrive
+  and are skipped until the command surface lands.
+- **The outbound signal** (`ctx.signal_workflow`) — the stage-2b handoff called it stage 3/5
+  territory (the command surface).
+- **The outbound workflow interceptors** — stage 5's divergence note needed `workflows.blood`; it
+  now exists, so they can ride the dispatch surface.
+- **The cancellation bookkeeping** — the token + `cancelled_timers` + the `CancelTimer` command
+  are the child-workflow cancellation path's ingredients (the parent cancellation cascades).
+- **The completion-arm ordering** — the child-workflow completion commands follow the same
+  ride-then-recorded-then-completion shape.
