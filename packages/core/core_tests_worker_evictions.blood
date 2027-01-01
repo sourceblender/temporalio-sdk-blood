@@ -410,3 +410,79 @@ test "wev_lang_slower_than_wft_timeouts" {
         }
     }
 }
+
+// ---------------------------------------------------------------------------------------------
+// Leg 4: their `single_timer` with the sticky machinery on
+// ---------------------------------------------------------------------------------------------
+
+test "wev_single_timer_sticky" {
+    // Their `single_timer` (the `incremental` case: `hist_batches = &[1, 2]`), with the sticky
+    // machinery enabled — the M6 L0-c surface (`workflows_enable_sticky`).
+    //
+    // Their worker derives the sticky queue name from `max_cached_workflows > 0`; the port keeps
+    // the worker non-sticky until `workflows_enable_sticky` runs (docs/CLONE-MAP.md, M6 L0-c), so
+    // this leg turns it on explicitly. The observable difference from the plain `wt_single_timer`
+    // leg is the completion: it now carries the sticky execution attributes and asks for a new
+    // workflow task (their `handle_activation_completed_success`: "a returned task is always
+    // partial", so only a caching worker may ask for one).
+    provide { std.tasks.PoolTasks, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let holder = wt_fake_worker(
+            "fake_wf_id",
+            canned_single_timer("1"),
+            [.ToTaskNum { n: 1u64 }, .ToTaskNum { n: 2u64 }],
+        )
+        defer MocksHolder.release(move holder)
+        workflows_enable_sticky(
+            holder.workflows.share(),
+            10u64,
+            "sticky-test-tq",
+            "test-tq",
+            .Some(temporalio.common.duration_to_proto_duration(std.time.seconds(10))),
+        )
+        provide {
+            Shutdown.Source(new_shutdown_state(), new_shutdown_wake()),
+            SlotDealer.Fixed(holder.counters.share()),
+            PollerCountObserver.None,
+            WorkflowTaskPollSource.MockPoll(holder.poll.share()),
+            WorkflowTaskPollBuffer.Permitted,
+            Workflows.Stub(holder.workflows.share(), WorkerClient.duplicate(holder.client), NamespaceCapabilities {}),
+            temporalio.client.GrpcCaller.Scripted(holder.script.share()),
+        } {
+            let run = wt_drive(holder, [
+                wt_step(["InitializeWorkflow"], [WtCmd.StartTimer { seq: 1u32 }]),
+                wt_step(["FireTimer"], [WtCmd.CompleteWorkflow]),
+            ])?
+            assert run.jobs.len() == 2u64
+            assert run.run_ids[0] == TEST_ORIGINAL_RUN_ID
+            assert MocksHolder.polls(holder) == 2u64
+            // The completion carries the sticky attributes and asks for a new workflow task.
+            let requests = std.sync.Shared.with_mutex(holder.script, { s => { temporalio.client.Script.requests(s) } })
+            assert requests.len() >= 1u64
+            let decoded: std.Result<temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedRequest, proto.Error> = try {
+                temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedRequest.decode(
+                    requests[0].proto.view_of(),
+                    proto.Options.standard(),
+                )?
+            }
+            if decoded is .Ok(req) {
+                assert req.return_new_workflow_task
+                if req.sticky_attributes is .Some(attrs) {
+                    if attrs.worker_task_queue is .Some(tq) {
+                        assert tq.name == "sticky-test-tq"
+                        assert tq.kind is .Sticky
+                        assert tq.normal_name == "test-tq"
+                    } else {
+                        assert false
+                    }
+                } else {
+                    assert false
+                }
+            } else {
+                assert false
+            }
+            let done = MocksHolder.finish(holder)
+            assert done.message == ""
+            assert done.ok
+        }
+    }
+}
