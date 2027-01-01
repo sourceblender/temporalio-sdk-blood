@@ -5,6 +5,28 @@ lint/README commits on `feat/m7-docs`. Rows were not edited to make the totals
 add up. Where a later sprint flipped a row and left the earlier cell alone,
 both facts are kept.
 
+**M7 bookkeeping pass (2027-01-01, `main` @ `51d0245`).** This document was
+re-checked against the tree at `51d0245` and five inconsistencies were closed
+or explained. What changed and what did not:
+
+- The 30 contemporaneous status tables and their 339 rows are **unchanged** — the
+  totals below still say `ecfcc1b`, and they still do.
+- **One table was added**: the M6 Lane 1 parity table, **reconstructed** on
+  2027-01-01 from the PR #31 commits and the CLONE-MAP sections the lane's work
+  landed in. It is counted on its own line and in its own total so it never
+  contaminates the contemporaneous total.
+- The 73 unmarked rows are now **categorized** by *why* they are unmarked, and
+  the rows whose status is unambiguous from context are marked in place. The
+  rest are listed in an appendix that asks the lane owner, rather than guessed.
+- The `~378` vs `386` plan discrepancy is **explained** (it is a lane-4
+  estimate, not double-counting).
+- The PR #16 closed-unmerged fact is **verified** against `gh`, and the merge
+  count is restated for `51d0245`.
+- The `841 offline` sentence is **explained** — it was a declaration count at
+  an earlier commit, not a pass count.
+
+See each section for the detail. The original numbers were not rewritten.
+
 ## How a row was counted
 
 A **status table** is a CLONE-MAP markdown table whose last cell is
@@ -48,6 +70,7 @@ Neither is added on top of the status-table total.
 | Payload limits | 6 | 0 | 0 | 0 |
 | M6 L2 worker-lifecycle | 15 | 1 | 0 | 0 |
 | M6 L0-c sticky queues | 3 | 1 | 3 | 1 |
+| M6 Lane 1 — worker-driven core_tests (RECONSTRUCTED 2027-01-01) | 38 | 2 | 0 | 0 |
 | M6 Lane 1 GAP-3/4/5 | 7 | 0 | 0 | 0 |
 | M6 Lane 4 activity-task core_tests | 10 | 1 | 0 | 0 |
 | M6 Lane 5 client unit tests | 48 | 15 | 0 | 0 |
@@ -66,6 +89,11 @@ Neither is added on top of the status-table total.
 | Lane 8 stage 5 interceptor tests | 7 | 0 | 0 | 0 |
 | Worker heartbeat | 2 | 1 | 2 | 0 |
 | **Total (30 tables, 339 rows)** | **270** | **54** | **13** | **2** |
+
+**Total including the reconstructed Lane 1 table (31 tables, 379 rows): 308 matched ·
+56 different · 13 deferred · 2 unclassified.** The reconstruction is listed in the
+table above with a `RECONSTRUCTED` marker so it can never be read as contemporaneous;
+this total is the only place the two are added together.
 
 270 + 54 + 13 + 2 = 339. This is a sum of rows, not of unique upstream tests.
 The same name appears in more than one table (live legs re-cite machine-level
@@ -97,10 +125,24 @@ not a verdict. Not added to the 270.
 | Lane 8 stage 2c replay + live | 2 | notes, no verdict word |
 | **Total** | **73** | |
 
-**M6 Lane 1 (PR #31) has no parity table.** The section is prose plus a
-gap ledger. The plan's ~30 worker-driven tests are not in the 339. The
-GAP-3/4/5 table later records 7 of those legs as matched once the workarounds
-came out. Those 7 are in the status total; the rest of Lane 1 is not.
+### M6 Lane 1 (PR #31) — RECONSTRUCTED 2027-01-01
+
+The Lane 1 section had no parity table; it was prose plus a gap ledger, and the plan's
+~30 worker-driven tests were not in the 339. A table was **reconstructed** on 2027-01-01
+(M7 bookkeeping) from the merge's own six commits, the CLONE-MAP sections the lane's work
+landed in (the GAP-3/4/5 table, the cancel-workflow machine table, the deferred-ledger
+harvest) and the test names in the tree. It is now the
+`M6 Lane 1 — worker-driven core_tests` row of the status table: **40 rows, 38 matched,
+2 different, 0 deferred**, over 38 upstream tests.
+
+**This is a reconstruction, and it is counted separately from the 30 contemporaneous
+tables.** The 38 matched rows are inherited verdicts, not a fresh upstream diff; two of
+them carry caveats the table spells out (the GAP-9 run-retention setup on 7 legs, and
+`use_compatible_version_flag` being a partial port). The 7 GAP-3/4/5 rows remain a
+**separate, contemporaneous** table — they are a later sprint's verdict on 7 legs Lane 1
+never gave a status cell, so they are not a second count of the reconstruction. See
+[CLONE-MAP.md](CLONE-MAP.md) §"M6 Lane 1 — worker-driven core_tests via the mock harness"
+for the row-by-row evidence and the open caveat (the GAP-9 seven-name list).
 
 ## different → matched flips
 

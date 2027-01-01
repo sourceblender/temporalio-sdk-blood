@@ -1710,6 +1710,91 @@ Divergences:
   (GAP-5), `fanout_tasks`/interminable stream (GAP-7, `lots_of_workflows`), NDE→fail shortcut
   (3 tests, logged earlier), LA+versioning legs (L0-h), ~40 cache/eviction legs (L0-b/c).
 
+### Parity — the 38 worker-driven legs (RECONSTRUCTED 2027-01-01, M7 bookkeeping)
+
+**This table is a reconstruction, not a contemporaneous record.** PR #31 shipped the 38
+tests and the gap ledger above but **no parity table**; this table was rebuilt on
+2027-01-01 from the merge's own commits, the CLONE-MAP sections the lane's work landed in
+(the GAP-3/4/5 table below, the cancel-workflow machine table below, the deferred-ledger
+harvest below), and the test names in the tree. The `status` column is therefore
+**inherited from those sections, not re-derived from a fresh upstream diff.** Rows whose
+status is a `different` are divergences the CLONE-MAP already records (the GAP-9
+run-retention setup, the `use_compatible_version_flag` legs that are not ported, the
+British-spelling rename). Rows marked `matched` are the ones a named CLONE-MAP section
+already recorded as matched.
+
+Reconstructed from the six commits of PR #31 (`35e45ca`, `5eab012`, `6c13de2`, `06ccb25`,
+`36b383a`, `ec406d9`) — 36 legs in `core_tests_workflow_tasks.blood` + 2 in
+`core_tests_workflow_cancels.blood`.
+
+| # | their test | ours | status | evidence |
+|---|---|---|---|---|
+| 1 | `single_timer` (incremental case) | `wt_single_timer` | matched | Lane 1; the upstream rstest has 4 cases → 2 Blood tests |
+| 2 | `single_timer` (replay case) | `wt_single_timer_replay` | matched | Lane 1 (case split, see row 1) |
+| 3 | `parallel_timer_test_across_wf_bridge` | `wt_parallel_timer_test_across_wf_bridge` | matched | Lane 1 |
+| 4 | `timer_cancel` | `wt_timer_cancel` | matched | Lane 1 |
+| 5 | `cancel_timer_before_sent_wf_bridge` | `wt_cancel_timer_before_sent_wf_bridge` | matched | Lane 1 |
+| 6 | `simple_timer_fail_wf_execution` | `wt_simple_timer_fail_wf_execution` | matched | Lane 1 |
+| 7 | `single_activity_completion` (incremental case) | `wt_single_activity_completion` | matched | Lane 1 |
+| 8 | `single_activity_completion` (`incremental_activity_failure` case) | `wt_single_activity_completion_failure` | matched | Lane 1 (case split, see row 7) |
+| 9 | `signal_activation_has_originating_event_id` | `wt_signal_activation_has_origining_event_id` | different (name) | Lane 1 — ours spells *origining*; upstream spells *originating*. Same leg, renamed because the bare name is shared with the package namespace |
+| 10 | `two_signals` | `wt_two_signals` | matched | Lane 1 |
+| 11 | `complete_activation_with_failure` | `wt_complete_activation_with_failure` | matched | the GAP-3/4/5 table below — "reshapes to their 3-action list" |
+| 12 | `scheduled_activity_cancellation_try_cancel` | `wt_scheduled_activity_cancellation_try_cancel` | matched | GAP-5 (the `SkipOutstanding` family) |
+| 13 | `scheduled_activity_cancellation_abandon` | `wt_scheduled_activity_cancellation_abandon` | matched | GAP-5 (the `SkipOutstanding` family) |
+| 14 | `started_activity_cancellation_abandon` | `wt_started_activity_cancellation_abandon` | matched | GAP-5 (the `SkipOutstanding` family) |
+| 15 | `scheduled_activity_timeout` | `wt_scheduled_activity_timeout` | matched | GAP-5 (the `SkipOutstanding` family) |
+| 16 | `started_activity_timeout` | `wt_started_activity_timeout` | matched | GAP-5 (the `SkipOutstanding` family) |
+| 17 | `cancelled_activity_timeout` | `wt_cancelled_activity_timeout` | matched | GAP-5 (the `SkipOutstanding` family) |
+| 18 | `scheduled_activity_cancellation_try_cancel_task_canceled` | `wt_scheduled_activity_cancellation_try_cancel_task_canceled` | matched | GAP-5 (the `SkipOutstanding` family) |
+| 19 | `started_activity_cancellation_try_cancel_task_canceled` | `wt_started_activity_cancellation_try_cancel_task_canceled` | matched | GAP-5 (the `SkipOutstanding` family) |
+| 20 | `scheduled_activity_cancellation_wait_for_cancellation` | `wt_scheduled_activity_cancellation_wait_for_cancellation` | matched | GAP-5 (the `SkipOutstanding` family) |
+| 21 | `started_activity_cancellation_wait_for_cancellation` | `wt_started_activity_cancellation_wait_for_cancellation` | matched | GAP-5 (the `SkipOutstanding` family) |
+| 22 | `abandoned_activity_ignores_late_events` | `wt_abandoned_activity_ignores_late_events` | matched | the GAP-3/4/5 table below — "workaround step removed" (the upstream rstest cases fold into one test) |
+| 23 | `activity_not_canceled_when_also_completed_repro` | `wt_activity_not_canceled_when_also_completed_repro` | matched | Lane 1 |
+| 24 | `activity_not_canceled_on_replay_repro` | `wt_activity_not_canceled_on_replay_repro` | matched | Lane 1 |
+| 25 | `tries_cancel_of_completed_activity` | `wt_tries_cancel_of_completed_activity` | matched | Lane 1 |
+| 26 | `jobs_are_in_appropriate_order` | `wt_jobs_are_in_appropriate_order` | matched | Lane 1 |
+| 27 | `ignorable_events_are_ok` | `wt_ignorable_events_are_ok` | matched | Lane 1 |
+| 28 | `lang_internal_flags` | `wt_lang_internal_flags` | matched | Lane 1 |
+| 29 | `core_internal_flags` | `wt_core_internal_flags` | matched | Lane 1 — **note**: Lane 7 (`b533a55`) changed the expected flag count 4 → 5; the mirror-test was updated, the verdict unchanged |
+| 30 | `post_terminal_commands_are_retained_when_not_replaying` | `wt_post_terminal_commands_are_retained_when_not_replaying` | matched | the GAP-3/4/5 table below — the flag-set / not-replaying case |
+| 31 | `post_terminal_commands_are_retained_when_replaying_and_flag_set` | `wt_post_terminal_commands_are_retained_when_replaying_and_flag_set` | matched | the GAP-3/4/5 table below — the flag-set / replaying case |
+| 32 | `post_terminal_commands_are_not_retained_when_replaying_and_flag_not_set` | `wt_post_terminal_commands_are_not_retained_when_replaying_and_flag_not_set` | matched | the GAP-3/4/5 table below — the GAP-4 oracle (added by `4f49aef`, after PR #31) |
+| 33 | `workflow_update_random_seed_on_workflow_reset` | `wt_workflow_update_random_seed_on_workflow_reset` | matched | Lane 1 |
+| 34 | `wft_timeout_repro` | `wt_wft_timeout_repro` | matched | Lane 1 |
+| 35 | `default_wft_fail_cause_is_worker_unhandled` | `wt_default_wft_fail_cause_is_worker_unhandled` | matched | Lane 1 |
+| 36 | `completions_carry_workflow_resource_id` | `wt_completions_carry_workflow_resource_id` | matched | Lane 1 |
+| 37 | `use_compatible_version_flag` (the activity leg) | `wt_use_compatible_version_flag` | different (partial) | Lane 1 — the upstream rstest is 3 intents × 2 task queues × 3 command types; only the **activity** leg is ported. The `ContinueAsNew` and `StartChildWorkflowExecution` legs are deferred (those machines are not in the tree) |
+| 38 | `timer_then_cancel_req` | `wt_timer_then_cancel_req` | matched | the cancel-workflow machine table below — "matched — the `Cancel` ending now issues `CancelWorkflowExecution`". The replay `Fail` ending is **still deferred** (that section says so) |
+| 39 | `timer_then_cancel_req` (the replay `AllHistory` case) | `wt_timer_then_cancel_req_replay` | matched | the cancel-workflow machine table below — matched for `Complete` and `Cancel`; the `Fail` ending is deferred |
+| 40 | `workflow_failures_only_reported_once` | `wt_workflow_failures_only_reported_once` | matched | the GAP-3/4/5 table below — "driver restart semantics + attempt-dedup ported" (added by `5309504`, after PR #31) |
+
+**Reconstruction totals: 38 matched · 2 different · 0 deferred**, over 40 rows.
+
+The 40 rows are 38 upstream tests: `single_timer` (4 rstest cases → 2 rows),
+`single_activity_completion` (2 cases → 2 rows), `timer_then_cancel_req` (2 cases → 2 rows)
+and 36 one-case tests. The `post_terminal_commands_*` family is 3 upstream tests and 3 rows.
+
+**Caveats a reader must carry:**
+
+- **7 legs run against run-retention, not `max_cached_workflows = 1`** (GAP-9, the divergence
+  note above). Their SETUP differs; their assertions do not. The GAP-9 count of "7 tests" is
+  the CLONE-MAP's own number, taken from the Lane 1 divergence note; the reconstruction does
+  not re-derive which seven from the tree. Only three carry an explicit "their test sets
+  `max_cached_workflows = 1`" comment in `core_tests_workflow_tasks.blood`:
+  `wt_signal_activation_has_origining_event_id`, `wt_tries_cancel_of_completed_activity` and
+  `wt_jobs_are_in_appropriate_order`. They are counted as `matched` here because the
+  CLONE-MAP's own verdict is "assertions unchanged"; the setup divergence is recorded above,
+  not folded into the status. **The seven-name list needs the lane owner to confirm.**
+- **`use_compatible_version_flag` is counted `different (partial)`**, not `matched`: one of the
+  three upstream command families is ported, two are deferred. The upstream row is a *leg*
+  (the activity one) and the port covers it; the deferred siblings are named in the commit
+  that shipped it (`ec406d9`).
+- **`wt_timer_then_cancel_req_replay` is `matched` for two of its three endings**; the
+  upstream rstest has a third (`Fail`) ending that is still deferred. Counting it `matched`
+  follows the cancel-workflow machine section, which is the lane's own verdict.
+
 ## M6 — the cancel-workflow command machine (2027-01-01, `packages/core`)
 
 The command half of workflow cancellation. The engine already turned
