@@ -53,6 +53,12 @@ provide, ordering trap impossible), `get_result_json<T>()`, `start_workflow_borr
 proof: transport → connect_live → borrowed start → `get_result_json=Hello, Temporal!` in 16 ms
 against the real Rust worker. Divergences logged in CLONE-MAP §"Client ergonomics".
 
+2027-01-01: **#7 CLOSED** (`feat/envconfig`): TOML profiles, env precedence, api_key, grpc_meta, and
+the address scheme are live via `ClientOptions.load_from_config`. TLS cert/CA/SNI bytes are
+parsed and carried on `ConnectionOptions.tls_options` and are inert at connect (still #8).
+Examples still hand-roll `TEMPORAL_ADDRESS`/`TEMPORAL_NAMESPACE` — not switched, to avoid
+changing hello-world when a `temporal.toml` or `TEMPORAL_API_KEY` is present.
+
 2027-01-01: converter seam LANDED (additive DataConverter value type + ClientOptions field) —
 get_result_json's "tied to deferred seam" wording now points at the existing type. Audit
 "runner-up" fix done; memo()/search_attributes() typed wrappers remain a follow-up (raw-proto
