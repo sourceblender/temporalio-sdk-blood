@@ -1656,3 +1656,37 @@ Divergences:
   Eviction helpers need L0-b; the update-request packer needs a protocol `Any` pack the query lane
   can add beside its tests. `EnsuresWorkDoneWFTStream`'s drop-panic is `MocksHolder.finish`
   (`"Not all workflow tasks were taken from mock"`).
+
+## M6 Lane 1 — worker-driven core_tests via the mock harness (2027-01-01, PR #31)
+
+- 2027-01-01 — **`poll_and_reply` re-expressed as data.** Their driver takes `(asserter, reply)`
+  closures; Blood cannot store a closure, so steps are `WtStep` rows naming the job variants the
+  activation must carry (in order) + `WtCmd` command descriptors (replayable — `WorkflowCommand`
+  is not `Clone`). Driver lives in `core_tests_workflow_tasks.blood` (the harness itself is
+  unmodified). Ported driver behaviors: eviction-only activation → empty completion → step-list
+  restart; failing step runs once (`executed_failures` analog) so a fail reports exactly once;
+  closing assertions (failure count + no outstanding WFTs).
+- 2027-01-01 — **`wt_` test-name prefix** where the bare name is owned by an earlier
+  machine-level port (test names share the package fn namespace).
+- 2027-01-01 — **Closing outstanding-tasks assertion skipped where our engine lacks
+  `complete_wft`'s `saw_final` branch** (their workflow_stream.rs:549 — clear the task when the
+  completion wasn't sent but the final event was seen). `WtDriveCheck.SkipOutstanding` marks
+  exactly those tests; the other closing assertions are ported unchanged. GAP-5.
+- 2027-01-01 — **Replay-with-lookahead produces one extra empty activation** in
+  `abandoned_activity_ignores_late_events`: our `wm_get_wf_activation` lacks their
+  `ManagedRun::get_next_activation` lookahead leg (managed_run.rs:1676 — apply the next ready
+  WFT sequence before polling). Explicit `wt_step_any(0, [])` step documents it. GAP-3.
+- 2027-01-01 — **`complete_activation_with_failure` step list is one longer** (the
+  eviction-restart is spelled out as steps 3–4) — our engine drops failed runs without a
+  `RemoveFromCache` job; lands with L0-b. GAP-2.
+- 2027-01-01 — **Sticky-run variants run against run-retention instead of
+  `max_cached_workflows = 1`** (7 tests): same activations surface, no sticky queue; deliberate
+  divergence in SETUP, assertions unchanged. GAP-9.
+- 2027-01-01 — **Fixture bug found while porting: `add_by_type(.TimerStarted)` drops the timer
+  id**, which breaks `TimerFired` matching — lane used a local helper with the id; L0-k should
+  fix `history_builder.blood` proper.
+- 2027-01-01 — Deferred-by-gap ledger (exact): CancelWorkflow machine (GAP-1, 3 tests —
+  in flight), eviction job (GAP-2/6, L0-b), `get_next_activation` lookahead (GAP-3),
+  `preprocess_command_sequence` old-behavior branch + `try_use_flag` (GAP-4), `saw_final`
+  (GAP-5), `fanout_tasks`/interminable stream (GAP-7, `lots_of_workflows`), NDE→fail shortcut
+  (3 tests, logged earlier), LA+versioning legs (L0-h), ~40 cache/eviction legs (L0-b/c).
