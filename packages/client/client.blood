@@ -398,13 +398,23 @@ pub fn build_start_workflow_request(
 }
 
 /// Their `WorkflowStartOptions::encoded_memo`.
-pub fn encode_memo(memo: std.Option<std.Vec<MemoField>>) -> std.Option<temporal.api.common.v1.Memo> {
+///
+/// Each already-encoded field is run through the client's codec, the same `encode_payloads` pass
+/// their `encoded_memo` performs after serializing memo values. A codec rejection is
+/// `PayloadConversionError` and the caller must not send the request.
+pub fn encode_memo(
+    memo: std.Option<std.Vec<MemoField>>,
+    data_converter: temporalio.common.DataConverter,
+) -> std.Option<temporal.api.common.v1.Memo>
+    fails { temporalio.common.PayloadConversionError } {
     match memo {
         .None => .None,
         .Some(fields) => {
             let entries: std.Vec<temporal.api.common.v1.Memo_FieldsEntry> = []
             for f in fields {
-                entries.push(temporal.api.common.v1.Memo_FieldsEntry { key: f.key.clone(), value: .Some(f.value.clone()) })
+                let encoded = data_converter.codec.try_encode([f.value.clone()])?
+                if encoded.len() == 0 { fail .WrongEncoding }
+                entries.push(temporal.api.common.v1.Memo_FieldsEntry { key: f.key.clone(), value: .Some(encoded[0].clone()) })
             }
             .Some(temporal.api.common.v1.Memo { fields: entries })
         },
@@ -464,9 +474,14 @@ pub fn Client.start_workflow(
     let identity: str = c.connection.identity.clone()
     let rpc_options: RpcOptions = options.rpc_options.clone()
     let workflow_id: str = options.workflow_id.clone()
-    let memo = encode_memo(options.memo)
+    let data_converter = Client.data_converter(c)
+    let memo = try {
+        encode_memo(options.memo, data_converter)?
+    } catch {
+        e => fail .PayloadConversion { error: e },
+    }
     let user_metadata = try {
-        encode_user_metadata_with(options.static_summary, options.static_details, Client.data_converter(c))?
+        encode_user_metadata_with(options.static_summary, options.static_details, data_converter)?
     } catch {
         e => fail .PayloadConversion { error: e },
     }

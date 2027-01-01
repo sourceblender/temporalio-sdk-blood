@@ -1,0 +1,167 @@
+namespace temporalio.client
+
+// Regression tests for the production gaps fixed on `feat/gap-fixes`.
+//
+// Lane 5b owns the other `packages/client/*_tests.blood` files; these live here so the
+// call-layer kind and the start-workflow conversion failure can be pinned without editing them.
+//
+// Parity oracle: temporalio/sdk-rust `crates/client/src/retry.rs` (`unsent_request_retried_when_retries_disabled`,
+// `received_request_not_sent_again_when_retries_disabled`) and `crates/client/src/lib.rs`
+// (`start_workflow_reports_memo_serialization_errors`) @ 5aee6c9.
+
+fn gf_retry_config() -> RetryOptions {
+    RetryOptions {
+        initial_interval: std.time.millis(1),
+        randomization_factor: 0.0,
+        multiplier: 1.1,
+        max_interval: std.time.millis(2),
+        max_elapsed_time: .None,
+        max_retries: 10u64,
+    }
+}
+
+fn gf_connection() -> Connection {
+    Connection {
+        target: "http://127.0.0.1:7233",
+        identity: "blood-test",
+        api_key: .None,
+        connect_timeout: .None,
+        retry_options: gf_retry_config(),
+        headers: [],
+        binary_headers: [],
+        client_name: "cute-kitty",
+        client_version: "0.1.0",
+        grpc_compression: .None,
+        max_incoming_grpc_bytes: 4_194_304u64,
+        max_outgoing_grpc_bytes: 4_194_304u64,
+        queue_max_messages: 64u64,
+        queue_max_bytes: 8_388_608u64,
+        allow_private_ips: true,
+        capabilities: .None,
+    }
+}
+
+fn gf_script(move rpc: str, move steps: std.Vec<ScriptStep>) -> std.sync.Shared<std.sync.Mutex<Script>> {
+    std.sync.Shared.new_mutex(Script.empty().with(move rpc, move steps))
+}
+
+fn gf_calls(state: std.sync.Shared<std.sync.Mutex<Script>>, rpc: str) -> u64 {
+    std.sync.Shared.with_mutex(state, { mut s => { Script.calls(s, rpc) } })
+}
+
+fn gf_fail(code: grpc.Code, message: str, kind: CallFailureKind) -> ScriptStep {
+    ScriptStep.Fail { status: grpc.Status.new(code, message), kind: kind }
+}
+
+test "forwarded_transport_failure_keeps_its_kind" {
+    // Their `received_request_not_sent_again_when_retries_disabled`: a request the server already
+    // received is not sent again when retries are off, and the forwarded status still answers
+    // the transport predicate. Blood's stand-in is `CallFailureKind.Transport`.
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let steps: std.Vec<ScriptStep> = [gf_fail(.Internal, "connection reset", .Transport)]
+        let state = gf_script("GetSystemInfo", steps)
+        defer std.sync.Shared.release_mutex(move state)
+
+        let conn = Connection.set_retry_options(gf_connection(), RetryOptions.no_retries())
+        provide { GrpcCaller.Scripted(state.share()) } {
+            let outcome: std.Result<temporal.api.workflowservice.v1.GetSystemInfoResponse, CallFailure> = try {
+                Client.get_system_info(
+                    Client.new(conn, ClientOptions.new("ns")),
+                    temporal.api.workflowservice.v1.GetSystemInfoRequest {},
+                    CallControls.normal(),
+                )?
+            }
+            if outcome is .Err(failure) {
+                assert failure.status.code is .Internal
+                assert failure.kind is .Transport
+            } else {
+                assert false
+            }
+        }
+        assert gf_calls(state, "GetSystemInfo") == 1u64
+    }
+}
+
+test "forwarded_unsent_failure_keeps_its_kind" {
+    // Their `unsent_request_retried_when_retries_disabled`: an unsent cancel is re-sent even when
+    // retries are off, and the status that finally comes back is still an unsent cancel.
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let steps: std.Vec<ScriptStep> = [gf_fail(.Cancelled, "request canceled before send", .Unsent)]
+        let state = gf_script("GetSystemInfo", steps)
+        defer std.sync.Shared.release_mutex(move state)
+
+        let conn = Connection.set_retry_options(gf_connection(), RetryOptions.no_retries())
+        provide { GrpcCaller.Scripted(state.share()) } {
+            let outcome: std.Result<temporal.api.workflowservice.v1.GetSystemInfoResponse, CallFailure> = try {
+                Client.get_system_info(
+                    Client.new(conn, ClientOptions.new("ns")),
+                    temporal.api.workflowservice.v1.GetSystemInfoRequest {},
+                    CallControls.normal(),
+                )?
+            }
+            if outcome is .Err(failure) {
+                assert failure.status.code is .Cancelled
+                assert failure.kind is .Unsent
+            } else {
+                assert false
+            }
+        }
+        // One send plus their `MAX_UNSENT_REQUEST_RETRIES` (3).
+        assert gf_calls(state, "GetSystemInfo") == 4u64
+    }
+}
+
+test "gf_start_workflow_reports_memo_serialization_errors" {
+    // Their `start_workflow_reports_memo_serialization_errors`: a memo the converter cannot encode
+    // surfaces as `WorkflowStartError.PayloadConversion` and the request is never sent.
+    //
+    // Their failure is a user type whose `to_payload` returns `EncodingError`. This port's memo
+    // fields are already payloads, so the reachable producer is the codec pass `encoded_memo`
+    // runs (`PayloadCodec.failing` — a Copy stand-in for a codec whose `encode` returns `Err`).
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let reply = temporal.api.workflowservice.v1.StartWorkflowExecutionResponse.encode(
+            temporal.api.workflowservice.v1.StartWorkflowExecutionResponse { run_id: "run-1" },
+        )
+        let state = gf_script("StartWorkflowExecution", [ScriptStep.Reply { proto: reply }])
+        defer std.sync.Shared.release_mutex(move state)
+
+        let dc = temporalio.common.DataConverter.new(
+            temporalio.common.PayloadConverter.default(),
+            temporalio.common.FailureConverter.default(),
+            temporalio.common.PayloadCodec.failing(),
+        )
+        let client = Client.new(
+            gf_connection(),
+            ClientOptions.set_data_converter(ClientOptions.new("ns"), .Some(dc)),
+        )
+        let options = WorkflowStartOptions.with_memo(
+            WorkflowStartOptions.new("task-queue", "workflow-id"),
+            .Some([MemoField { key: "invalid", value: temporal.api.common.v1.Payload { data: [1u8] } }]),
+        )
+        provide { GrpcCaller.Scripted(state.share()) } {
+            let outcome: std.Result<WorkflowHandle, WorkflowStartError> = try {
+                Client.start_workflow(
+                    client,
+                    UntypedWorkflow.new("MyWorkflow"),
+                    temporalio.common.RawValue.from_json("initial"),
+                    move options,
+                )?
+            }
+            if outcome is .Err(err) {
+                if err is .PayloadConversion { error } {
+                    if error is .EncodingError { message } {
+                        assert message == temporalio.common.CODEC_ENCODE_ERROR
+                    } else {
+                        assert false
+                    }
+                    assert std.text.show(err).contains("memo serialization failure")
+                } else {
+                    assert false
+                }
+            } else {
+                assert false
+            }
+        }
+        assert gf_calls(state, "StartWorkflowExecution") == 0u64
+    }
+}

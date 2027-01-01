@@ -2660,6 +2660,77 @@ file touched — the lane adds test files only.
 | the five `interceptors_*` / `custom_client_defaults_to_empty_chain` / `payload_conversion_waits_for_next_future_poll` legs (lib.rs) | the `ClientInterceptor` chain (deferred — see the standing interceptor divergence) |
 | the seven `update_with_start_*` legs (lib.rs) | the `ExecuteMultiOperation` RPC + the `WorkflowUpdateWithStartError` type + the multi-operation protos |
 
+## Gap fixes — call_bytes keeps CallFailureKind (2027-01-01, `feat/gap-fixes`)
+
+- 2027-01-01 — **`call_bytes` forwards the incoming `CallFailure.kind`.** Their
+  `RetryPolicy::ForwardError(e)` returns the original `tonic::Status`, so the source chain still
+  answers `is_transport_cancelled` / `is_unsent_request` after the budget runs out. The port had
+  rebuilt the failure with `kind: .Plain`. `RetryDecision.ForwardError` now carries `kind`, and
+  `call_bytes` fails with that kind. The two Lane 5 rows that were `different` only because the
+  kind was dropped are now **matched**:
+  `received_request_not_sent_again_when_retries_disabled` and
+  `unsent_request_retried_when_retries_disabled` (ported as
+  `the unsent request is re-sent but the received one is not`). The kind itself is pinned by
+  `gap_fixes_tests.blood::forwarded_transport_failure_keeps_its_kind` and
+  `forwarded_unsent_failure_keeps_its_kind` (Lane 5b owns the existing `*_tests.blood` files).
+
+## Gap fixes — start_workflow surfaces a codec rejection (2027-01-01, `feat/gap-fixes`)
+
+- 2027-01-01 — **`WorkflowStartError.PayloadConversion` is reachable from `start_workflow`.** Their
+  `encoded_memo` serializes memo values and then runs `encode_payloads` through the codec; a
+  failure is `PayloadConversion` and the request is not sent. This port's `MemoField.value` is
+  already a payload, so the producer is the codec pass: `encode_memo` now calls
+  `PayloadCodec.try_encode`, and `DataConverter.to_payload` does too (static summary / details).
+  A user codec is still not a trait object (`DataConverter` is `Copy`); `PayloadCodec.failing`
+  is the value that makes `encode` return `Err`, reporting the fixed `CODEC_ENCODE_ERROR`
+  (`"memo serialization failure"`). Pinned by
+  `gap_fixes_tests.blood::gf_start_workflow_reports_memo_serialization_errors` (the Lane 5 name
+  is already taken by the weaker port in `client_lib_tests.blood`, which this session does not
+  edit). Status: **matched** for the failure path; the pre-encoded memo field remains the
+  standing reduction.
+
+## Gap fixes — empty activity poll releases its slot (2027-01-01, `feat/gap-fixes`)
+
+- 2027-01-01 — **An empty activity poll drops its permit.** Their `TaskPollerStream` `continue`s
+  on a long-poll timeout and the `permit` goes out of scope (`Drop`). Blood has no `Drop`, and
+  `ActPollStream.poll_once` continued without `OwnedMeteredSemPermit.release`, so each timeout
+  held a slot. A worker whose outstanding cap was ≤ the number of consecutive timeouts blocked
+  the retry. The release is now explicit on that arm (the shutdown arm already released).
+  `activity_poll_timeout_retries` runs at a cap of 1 and is **matched** — the four-slot workaround
+  is gone.
+
+## Gap fixes — untracked activity complete returns Ok (2027-01-01, `feat/gap-fixes`)
+
+- 2027-01-01 — **Completing an untracked activity returns `Ok`.** Their `WorkerActivityTasks::complete`
+  warns and returns when the token is not in the outstanding map; the public
+  `complete_activity_task` then returns `Ok(())` and the mock expects zero completion RPCs. The
+  port failed `MalformedActivityCompletion`. It now increments `unknown_completions` and returns.
+  `activity_not_found_returns_ok` is **matched**. `activity_manager_ignores_a_completion_for_an_untracked_token`
+  asserted the old error; it now asserts `Ok` and the counter.
+
+## Gap fixes — task-queue activity rate reaches the poll (2027-01-01, `feat/gap-fixes`)
+
+- 2027-01-01 — **`max_task_queue_activities_per_second` is copied onto the activity poll.** Their
+  `LongPollBuffer::new_activity_task` sets `ActivityTaskOptions.max_tps` from
+  `config.max_task_queue_activities_per_second`, and the client encodes it as
+  `task_queue_metadata.max_tasks_per_second`. The port's client already encoded
+  `PollActivityOptions.max_tasks_per_sec`, but `sdk` worker start built
+  `PollSourceConfig.new(task_queue)` and dropped the rate. `activity_poll_config` is that copy;
+  `Worker.run_for` uses it. `max_tq_acts_set_passed_to_poll_properly` is **matched** (rate 9.28
+  on the decoded poll request).
+
+## Gap fixes — unset activity success payload is rejected (2027-01-01, `feat/gap-fixes`)
+
+- 2027-01-01 — **A successful completion with an unset result is not sent.** Their
+  `validate_activity_completion` rejects `Completed { result: None }` as
+  `MalformedActivityCompletion` ("Activity completions must contain a `result` payload (which may
+  be empty)") before any RPC. The port forwarded `None` as an empty `Payloads`.
+  `reject_unset_activity_result` runs at the start of `ActivityTaskManager.complete`, before the
+  outstanding-map removal, so a rejection keeps the slot. `cant_complete_activity_with_unset_result_payload`
+  is **matched**. Their check also covers local activities (it sits on `Worker::complete_activity_task`
+  before the local/remote split); this port's local-activity completions still accept an unset
+  result, because the stamp tests complete local activities with `Success {}` and that path does
+  not send a result RPC.
 ### M6 L0-i gate fix — config validation moved to the build boundary (2027-01-01)
 
 - 2027-01-01 — **`Worker.validate` no longer runs `WorkerConfig.validate`.** Their
