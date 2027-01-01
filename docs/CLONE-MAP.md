@@ -1554,3 +1554,105 @@ Divergences:
   convention, `sleep_in_test` lint). Cancel assertion goes through the
   `WorkflowExecutionCancelRequested` HISTORY event: the proto status enum has no
   `CancelRequested` (a cancel-requested run still reports `Running`).
+
+## M6 L0-a — mock poll harness (2027-01-01, `packages/core`)
+
+Shipped: the canned-history → poll-response harness their `core_tests` drive a `Worker` through.
+`blood check` clean, `blood lint` 129 (baseline, 0 new), harness tests offline (no server). Branch:
+`feat/mock-poll-harness`.
+
+| file | their source |
+|---|---|
+| `packages/core/test_help.blood` | `crates/sdk-core/src/test_help/integ_helpers.rs` (`hist_to_poll_resp`, `MockPollCfg`, `build_mock_pollers`, `mock_worker`, `OutstandingWFTMap`, `CompletionAssertsBuilder`, `FakeWfResponses`, `ResponseType`, `build_fake_worker`) + `worker/client/mocks.rs` (`mock_worker_client`'s completion / fail / legacy-query expectations, as `GrpcCaller.Scripted` rows) |
+| `packages/core/test_help_tests.blood` | the unlock proof: their `single_timer` incremental + replay, and `task_failures_carry_workflow_resource_id` |
+
+Test support sits next to `history_builder.blood` (a library file the tests `provide`, not a
+`*_tests` module). The plan's `mock_poll.blood` name is this file — lanes should import
+`test_help.blood`. It builds on `GrpcCaller.Scripted` (the call-layer fake since step 1) and
+`HistoryInfo.as_poll_wft_response`; it does not replace either.
+
+Parity oracle — their tests by name (the proof, not the lane-1 sweep):
+
+| their test | the port | status |
+|---|---|---|
+| `core_tests/workflow_tasks.rs::single_timer` (`incremental`, `hist_batches=&[1, 2]`) | `test_help_tests.blood::mock_poll_single_timer_incremental` | matched |
+| `core_tests/workflow_tasks.rs::single_timer` (`replay`, `hist_batches=&[2]`) | `test_help_tests.blood::mock_poll_single_timer_replay` | matched |
+| `core_tests/workflow_tasks.rs::task_failures_carry_workflow_resource_id` | `test_help_tests.blood::mock_poll_task_failures_carry_workflow_resource_id` | matched |
+
+The `mock_poll_` prefix is because `test "single_timer"` already exists as the machine-level port
+in `workflow_machines_tests.blood` (test names share the package's fn namespace). The incremental
+proof is the unlock: the second history chunk is not delivered while the run is outstanding, the
+completion RPC releases it, and the next poll is `FireTimer`. The replay proof is one poll, a
+pending `FireTimer`, and a single `CompleteWorkflowExecution` completion. The failure proof is the
+fail tally (`num_expected_fails = 1`) plus `resource_id = workflow:resource-wf`.
+
+What L1–L4 can port now (the harness is necessary; it is not every prerequisite):
+
+- **Lane 1** (machine/orchestrator, worker-driven variants): the legs whose canned histories
+  already exist — `timer_cancel`, `parallel_timer_test_across_wf_bridge`,
+  `single_activity_completion` (+ the failed-activity case), `cancel_timer_before_sent_wf_bridge`.
+  The activity-cancel family still needs the missing `canned_*` fixtures (L0-k, or a helper in the
+  lane's own test file). ~5 worker-driven legs unblocked on top of the 3 proved here; the pure
+  machine ports of these names already exist and did not need this harness.
+- **Lane 2** (worker/cache/eviction, ~55): still blocked on **L0-b** (run cache). Shutdown legs
+  that do not evict (`worker_can_shutdown_after_never_polling_ok`, `after_shutdown_server_is_not_polled`)
+  can start; the ~43 cache/eviction names cannot.
+- **Lane 3** (queries/updates/replay-flag, ~27): M5b-2b is on this base, and the harness records
+  `RespondQueryTaskCompleted` (legacy-query tally + token release). Legs that evict or miss the
+  cache still need **L0-b**. The seven `queries.rs` names already ported in `queries_tests.blood`
+  did not use this harness.
+- **Lane 4** (activity worker, ~54): `MockPollCfg.activity_responses` feeds
+  `ActivityTaskPollSource.Manual`, so non-heartbeat activity-poll legs can start. The heartbeat
+  manager, worker heartbeat, and the heartbeat legs of `activity_tasks.rs` still need **L0-g**.
+
+Net: of the ~150 `core_tests` the plan gated on L0-a, the ones that also need a run cache (~43),
+sticky queues (L0-c), Nexus (L0-f), or the heartbeat manager (L0-g) stay blocked. The rest — worker
+poll → activation → completion against a canned history, including fail tallies and a scripted
+activity poller — is reachable offline.
+
+Divergences:
+
+- 2027-01-01 — **mockall closures are data.** `CompletionAssertsBuilder::then(FnOnce)` is
+  `CompletionExpect` rows (`then_commands` / `then_resource_id`) checked when the scripted
+  completion is drained. `expect_fail_wft_matcher` / `expect_legacy_query_matcher` are recorded
+  `RecordedFail` rows plus the `num_expected_*` tallies `MocksHolder.finish` checks (their mockall
+  `times` panic on drop). Blood cannot store a `Box<dyn Fn>`.
+- 2027-01-01 — **The call layer is `GrpcCaller.Scripted`, not a `MockWorkerClient`.**
+  `build_mock_pollers` builds the script (completed / failed / legacy-query / describe-namespace,
+  last step repeats). `single_hist_mock_sg` drops their `MockWorkerClient` argument; extra RPCs are
+  steps on `MocksHolder.script`. There is no `expect_*` registration order.
+- 2027-01-01 — **Outstanding-task release is pull-based.** Their feeder task wakes on a `Notify`
+  from inside the mock client's completion future. `Scripted` has no completion hook, so
+  `mock_poll_take` / `MocksHolder.sync` drain `Script.requests()` and release tokens before the
+  next response is chosen. A test that inspects the map the instant `complete` returns must call
+  `sync` first (the proof driver does). `OutstandingWFTMap` is a list of `(run_id, token)` pairs,
+  not a `BiMap` — no `Hash` key for the token bytes, and tests hold one or two rows.
+- 2027-01-01 — **A poll with remaining work but every run outstanding returns `.None`**, not a
+  60 s wait. Their stream blocks on the `Notify`. Returning an empty poll would spin
+  `Workflows.Stub`'s empty-response loop. Through the worker that `.None` is `PollError.ShutDown`;
+  `mock_poll_take` returns `.None` and increments `blocked_polls`.
+- 2027-01-01 — **`UntilResolved` / `UntilResolvedRaw` / `QueueResponse.delay_until` are not
+  ported.** They wait on a `BoxFuture`. Callers poll again after the completion that would have
+  resolved the future.
+- 2027-01-01 — **`make_poll_stream_interminable` is recorded and not applied.** Their stream chains
+  `pending()` so running out of mock responses does not end the poll. An empty response here would
+  busy-loop the stub, so a poll past the end is still `.None`.
+- 2027-01-01 — **Task tokens are `wft-token-N`, not random.** `HistoryInfo.as_poll_wft_response`
+  stamps one fixed `test-task-token` (their `as_poll_wft_response` draws 16 random bytes per call).
+  `hist_to_poll_resp` leaves that token; `build_mock_pollers` overwrites it so the outstanding map
+  can tell tasks apart. Attempt numbers still start at 1 and increment per repeated response key,
+  matching their `attempts_at_task_num`.
+- 2027-01-01 — **`mock_worker` returns the `MocksHolder`, not a `Worker` with pollers installed.**
+  Pollers and the call layer are `provide`d. The test provides `WorkflowTaskPollSource.MockPoll`
+  and `GrpcCaller.Scripted` from the holder. `Worker` stays config + client.
+- 2027-01-01 — **`test_worker_cfg` does not enable Nexus or local activities, and the task queue is
+  `test-tq`.** `WorkerConfig.validate` rejects Nexus in this slice; a uuid task queue never reaches
+  a server in these tests. Identity is the connection's `blood-test-identity`, not their
+  mockall `test-identity`.
+- 2027-01-01 — **Multi-history queues keep caller order**, not `BTreeMap` key order. One-workflow
+  tests (every proof here) are unaffected.
+- 2027-01-01 — **Not in this slice:** `WorkerExt` / `WorkerTestHelpers` (`drain_pollers_and_shutdown`,
+  `complete_timer`, `handle_eviction`), `advance_fut!`, `prost_dur!`, `PollWFTRespExt::add_update_request`.
+  Eviction helpers need L0-b; the update-request packer needs a protocol `Any` pack the query lane
+  can add beside its tests. `EnsuresWorkDoneWFTStream`'s drop-panic is `MocksHolder.finish`
+  (`"Not all workflow tasks were taken from mock"`).
