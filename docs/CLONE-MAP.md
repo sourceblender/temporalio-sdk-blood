@@ -2569,3 +2569,14 @@ file touched — the lane adds test files only.
   port failed `MalformedActivityCompletion`. It now increments `unknown_completions` and returns.
   `activity_not_found_returns_ok` is **matched**. `activity_manager_ignores_a_completion_for_an_untracked_token`
   asserted the old error; it now asserts `Ok` and the counter.
+
+## Gap fixes — task-queue activity rate reaches the poll (2027-01-01, `feat/gap-fixes`)
+
+- 2027-01-01 — **`max_task_queue_activities_per_second` is copied onto the activity poll.** Their
+  `LongPollBuffer::new_activity_task` sets `ActivityTaskOptions.max_tps` from
+  `config.max_task_queue_activities_per_second`, and the client encodes it as
+  `task_queue_metadata.max_tasks_per_second`. The port's client already encoded
+  `PollActivityOptions.max_tasks_per_sec`, but `sdk` worker start built
+  `PollSourceConfig.new(task_queue)` and dropped the rate. `activity_poll_config` is that copy;
+  `Worker.run_for` uses it. `max_tq_acts_set_passed_to_poll_properly` is **matched** (rate 9.28
+  on the decoded poll request).
