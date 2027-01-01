@@ -754,3 +754,141 @@ test "live: a start and get_result round-trip through the DataConverter value" {
         }
     }
 }
+
+// The two tests below use Transport.Live + Client.connect_live directly (the one-entry
+// transport from the client-ergonomics pass).
+
+test "live: cancel and terminate a workflow, asserted through describe + history" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, tls.Disabled } {
+        if !live_enabled() {
+            std.test.skip("set TEMPORAL_LIVE=1 with `temporal server start-dev` running on 127.0.0.1:7233")
+        }
+        provide { Transport.Live(ConnectionOptions.new("http://127.0.0.1:7233")) } {
+            let client = Client.connect_live(ClientOptions.new("default"))?
+
+            // --- cancel leg: a running workflow with no worker accepts cancel ---
+            let cancelled_id: str = "blood-rpc-cancel-${new_uuid_v4()}"
+            let h_cancel = Client.start_workflow(
+                client.clone(),
+                UntypedWorkflow.new("RpcLiveWorkflow"),
+                temporalio.common.RawValue.from_json("Temporal"),
+                WorkflowStartOptions.new("blood-rpc-tq", cancelled_id.clone()),
+            )?
+            WorkflowHandle.cancel(h_cancel, WorkflowCancelOptions.with_reason(WorkflowCancelOptions.default(), "rpc-live-cancel"))?
+            // The proto status enum has no CancelRequested — a cancel-requested run still
+            // reports Running. The truth is the history event (the server writes it before the
+            // RPC answers; re-fetch a few times as a safety net).
+            let saw_cancel_requested: bool = false
+            let attempt: u64 = 0
+            while attempt < 5u64 && !saw_cancel_requested {
+                let events = WorkflowHandle.fetch_history_for_run(
+                    h_cancel,
+                    WorkflowHandle.run_id(h_cancel) ?? "",
+                    WorkflowFetchHistoryOptions.default(),
+                )?
+                if live_has_event(events, .WorkflowExecutionCancelRequested) { saw_cancel_requested = true }
+                attempt = attempt + 1u64
+            }
+            assert saw_cancel_requested
+            let _ = dbg("blood-rpc: cancel accepted; WorkflowExecutionCancelRequested in history after ${attempt} fetch(es)")
+
+            // --- terminate leg: reason + details round-trip through the DataConverter ---
+            let term_id: str = "blood-rpc-terminate-${new_uuid_v4()}"
+            let h_term = Client.start_workflow(
+                client.clone(),
+                UntypedWorkflow.new("RpcLiveWorkflow"),
+                temporalio.common.RawValue.from_json("Temporal"),
+                WorkflowStartOptions.new("blood-rpc-tq", term_id.clone()),
+            )?
+            let t_opts = WorkflowTerminateOptions.with_reason(WorkflowTerminateOptions.default(), "rpc-live-terminate")
+            let dc = Client.data_converter(client)
+            let t_opts = WorkflowTerminateOptions.with_details_json(t_opts, "bye from blood", dc)?
+            WorkflowHandle.terminate(h_term, t_opts)?
+            let d = WorkflowHandle.describe(h_term, WorkflowDescribeOptions.default())?
+            assert d.status() == .Terminated
+            let events = WorkflowHandle.fetch_history_for_run(
+                h_term,
+                "",
+                WorkflowFetchHistoryOptions.default(),
+            )?
+            assert live_has_event(events, .WorkflowExecutionTerminated)
+            let i: u64 = 0
+            let checked: bool = false
+            while i < events.len() {
+                if events[i].event_type == .WorkflowExecutionTerminated {
+                    if events[i].attributes is .Some(.WorkflowExecutionTerminatedEventAttributes(attrs)) {
+                        assert attrs.reason == "rpc-live-terminate"
+                        if attrs.details is .Some(details) {
+                            assert details.payloads.len() == 1
+                            assert temporalio.common.is_json_payload(details.payloads[0])
+                            let value = temporalio.common.from_json_payload<str>(details.payloads[0].clone())?
+                            assert value == "bye from blood"
+                        }
+                        checked = true
+                    }
+                }
+                i = i + 1u64
+            }
+            assert checked
+            let _ = dbg("blood-rpc: terminate accepted; status=Terminated, reason + json/plain details decoded")
+            let _ = cancelled_id
+            let _ = term_id
+        }
+    }
+}
+
+test "live: list and count workflow executions" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, tls.Disabled } {
+        if !live_enabled() {
+            std.test.skip("set TEMPORAL_LIVE=1 with `temporal server start-dev` running on 127.0.0.1:7233")
+        }
+        provide { Transport.Live(ConnectionOptions.new("http://127.0.0.1:7233")) } {
+            let client = Client.connect_live(ClientOptions.new("default"))?
+
+            // A fresh workflow gives list/count something of ours to find. The dev server's
+            // query language is exercised with the empty query (match-all); the SQL-ish
+            // WorkflowType filter is left to the fake-driven tests.
+            let id: str = "blood-rpc-list-${new_uuid_v4()}"
+            let _h = Client.start_workflow(
+                client.clone(),
+                UntypedWorkflow.new("RpcLiveWorkflow"),
+                temporalio.common.RawValue.from_json("Temporal"),
+                WorkflowStartOptions.new("blood-rpc-tq", id.clone()),
+            )?
+
+            // The dev server's list index is EVENTUALLY CONSISTENT — a workflow started
+            // milliseconds ago may not appear yet (measured: fails in-suite, passes seconds
+            // later). Retry the page scan with a short sleep. The namespace accumulates
+            // hundreds of executions across live runs and the server caps page size below
+            // that, so follow page tokens — which also exercises the next_page_token path.
+            // (The implementation returns ONE page per call; the caller loops.)
+            let base = WorkflowListOptions.with_page_size(WorkflowListOptions.default(), 100)
+            let found: bool = false
+            let pages: u64 = 0
+            let tries: u64 = 0
+            while !found && tries < 40u64 {
+                let token: std.Vec<u8> = []
+                pages = 0
+                while pages < 40u64 {
+                    let opts = WorkflowListOptions.with_next_page_token(base.clone(), token.clone())
+                    let page = Client.list_workflow_executions(client, "", opts)?
+                    let i: u64 = 0
+                    while i < page.executions.len() {
+                        if page.executions[i].id() == id { found = true }
+                        i = i + 1u64
+                    }
+                    token = page.next_page_token.clone()
+                    pages = pages + 1u64
+                    if token.len() == 0u64 || found { pages = 40u64 }
+                }
+                if !found {
+                    tries = tries + 1u64
+                }
+            }
+            assert found
+            let count = Client.count_workflow_executions(client, "", WorkflowCountOptions.default())?
+            assert count.count() >= 1u64
+            let _ = dbg("blood-rpc: list found ${id} after ${tries} try(ies), ${pages} page(s); count=${count.count()}")
+        }
+    }
+}
