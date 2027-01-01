@@ -1,0 +1,298 @@
+namespace temporalio.core
+
+// Sticky task queues.
+//
+// Ported from temporalio/sdk-rust `crates/sdk-core/src/pollers/sticky.rs` (`sticky_poller_behavior`,
+// `calc_max_nonsticky`, `StickyPollerShared::wait_if_needed`'s allow predicate) and
+// `crates/sdk-core/src/lib.rs` (`sticky_q_name_for_worker`) @ 5aee6c9, plus the completion-protocol
+// half of `worker/workflow/mod.rs` (`sticky_attrs` on `WorkflowTaskCompletion`,
+// `return_new_workflow_task` cleared when there is no cache) and `worker/mod.rs`'s
+// `StickyExecutionAttributes` build.
+//
+// Divergences (docs/CLONE-MAP.md, M6 L0-c):
+//
+// * **No `no_sticky` field.** Their sticky switch is `max_cached_workflows > 0`, which yields a
+//   sticky queue name and `StickyExecutionAttributes`. Cache 0 is the no-sticky equivalent
+//   (`sticky_attributes` unset, `return_new_workflow_task` false — returned tasks are always
+//   partial, and a worker that will not cache them must not ask for one).
+// * **One poller task per queue, not a sized pool.** Their `StickyTaskPoller` is
+//   `tokio::select!` over two `LongPollBuffer`s whose `SimpleMaximum` was split by
+//   `nonsticky_to_sticky_poll_ratio`. Blood's poller is one loop per source (a `race` does not
+//   cancel an in-flight gRPC long poll — measured, `Worker.initiate_shutdown`). The ratio split
+//   is ported and tested; the live worker forks one normal loop and, when sticky is on, one
+//   sticky loop. The async `watch` half of `StickyPollerShared` (wake on target change) is not
+//   ported — the allow predicate is.
+// * **The harness does not auto-enable sticky when a test only sets `max_cached_workflows`.**
+//   Their `mock_worker` derives a sticky queue name whenever the cache is nonzero. Ours stays
+//   non-sticky until `workflows_enable_sticky` runs, so the L0-b cache legs and the Lane-1
+//   gap-9 stand-ins keep their current completions.
+
+/// Default non-sticky share of workflow-task polls (their `nonsticky_to_sticky_poll_ratio`
+/// builder default, 0.2).
+pub const DEFAULT_NONSTICKY_TO_STICKY_POLL_RATIO: f32 = 0.2
+
+/// Default sticky schedule-to-start timeout (their `sticky_queue_schedule_to_start_timeout`,
+/// 10 seconds).
+pub fn default_sticky_schedule_to_start() -> std.time.Duration {
+    std.time.seconds(10)
+}
+
+/// `(max_polls * ratio)` floored, at least 1 (their `calc_max_nonsticky`).
+pub fn calc_max_nonsticky(max_polls: u64, ratio: f32) -> u64 {
+    let scaled: u64 = (max_polls.to_f32() * ratio).to_u64()
+    if scaled < 1u64 { 1u64 } else { scaled }
+}
+
+/// Split a resolved `SimpleMaximum` across the sticky and non-sticky pollers (their
+/// `sticky_poller_behavior`). Autoscaling and any other behavior are returned unchanged.
+pub fn sticky_poller_behavior(
+    behavior: PollerBehavior,
+    ratio: f32,
+    is_sticky: bool,
+) -> PollerBehavior {
+    match behavior {
+        .SimpleMaximum { maximum } => {
+            let nonsticky: u64 = calc_max_nonsticky(maximum, ratio)
+            if !is_sticky {
+                .SimpleMaximum { maximum: nonsticky }
+            } else {
+                let sticky: u64 = if maximum > nonsticky { maximum - nonsticky } else { 0u64 }
+                let at_least: u64 = if sticky < 1u64 { 1u64 } else { sticky }
+                .SimpleMaximum { maximum: at_least }
+            }
+        },
+        .Autoscaling { minimum, maximum, initial } => .Autoscaling {
+            minimum: minimum,
+            maximum: maximum,
+            initial: initial,
+        },
+    }
+}
+
+/// A unique sticky queue name when the cache is on, otherwise `.None` (their
+/// `sticky_q_name_for_worker`). The uuid is their `Uuid::new_v4().simple()` (no hyphens).
+pub fn sticky_q_name_for_worker(
+    process_identity: str,
+    max_cached_workflows: u64,
+) -> std.Option<str>
+    needs { std.sys.Random } {
+    if max_cached_workflows == 0u64 {
+        return .None
+    }
+    let raw: str = temporalio.client.new_uuid_v4()
+    let simple: str = raw.replace("-", "")
+    .Some("${process_identity}-${simple}")
+}
+
+/// Their `StickyExecutionAttributes` build (`worker/mod.rs`'s `task_subsystems`).
+pub fn sticky_execution_attributes(
+    move sticky_queue_name: str,
+    move normal_name: str,
+    move timeout: std.Option<google.protobuf.Duration>,
+) -> temporal.api.taskqueue.v1.StickyExecutionAttributes {
+    let schedule: std.Option<google.protobuf.Duration> = match timeout {
+        .Some(d) => .Some(d),
+        .None => .Some(temporalio.common.duration_to_proto_duration(default_sticky_schedule_to_start())),
+    }
+    temporal.api.taskqueue.v1.StickyExecutionAttributes {
+        worker_task_queue: .Some(temporal.api.taskqueue.v1.TaskQueue {
+            name: sticky_queue_name,
+            kind: .Sticky,
+            normal_name: normal_name,
+        }),
+        schedule_to_start_timeout: schedule,
+    }
+}
+
+/// Completion fields when sticky may be on (their `handle_activation_completed_success`:
+/// `sticky_attributes = sticky_attrs`; `return_new_workflow_task` stays true only when we would
+/// cache, because a returned task is always partial).
+pub fn sticky_completion_fields(
+    move sticky_queue_name: std.Option<str>,
+    move normal_name: str,
+    move timeout: std.Option<google.protobuf.Duration>,
+) -> (std.Option<temporal.api.taskqueue.v1.StickyExecutionAttributes>, bool) {
+    match sticky_queue_name {
+        .None => (.None, false),
+        .Some(name) => (.Some(sticky_execution_attributes(move name, move normal_name, move timeout)), true),
+    }
+}
+
+/// The numbers `StickyPollerShared::wait_if_needed` reads before deciding whether this poller
+/// may take a slot. Their async wait (park until a watch channel changes) is not ported; this is
+/// the allow predicate.
+@derive(Copy)
+pub struct StickyPollerView {
+    pub is_sticky: bool = false,
+    pub max_slots: u64 = 0u64,
+    pub num_sticky_active: u64 = 0u64,
+    pub num_sticky_target: u64 = 0u64,
+    pub num_non_sticky_active: u64 = 0u64,
+    pub num_sticky_backlog: u64 = 0u64,
+}
+
+/// Their `wait_if_needed`'s `allow` closure. `max_slots == 0` means the balancer was not
+/// installed (their `max_slots: None` short-circuits to allow).
+pub fn sticky_allow_poll(v: StickyPollerView) -> bool {
+    if v.max_slots == 0u64 {
+        return true
+    }
+    let sticky_should_be_chosen: bool = v.num_sticky_backlog > 1u64
+        && v.num_sticky_backlog > v.num_sticky_active
+        && v.num_sticky_active < v.num_sticky_target
+    if !v.is_sticky {
+        if v.num_non_sticky_active == 0u64 {
+            return true
+        }
+        if v.num_sticky_active == 0u64 && v.num_non_sticky_active + 1u64 >= v.max_slots {
+            return false
+        }
+        if sticky_should_be_chosen {
+            return false
+        }
+    } else {
+        if v.num_sticky_active == 0u64 {
+            return true
+        }
+        if v.num_sticky_active >= v.num_sticky_target {
+            return false
+        }
+        if v.num_non_sticky_active == 0u64 && v.num_sticky_active + 1u64 >= v.max_slots {
+            return false
+        }
+        if sticky_should_be_chosen {
+            return true
+        }
+    }
+    v.num_sticky_active + v.num_non_sticky_active < v.max_slots
+}
+
+/// Turn a WFT the server returned inside a completion (always partial) into a `PermittedWFT`
+/// the cache can apply (their `wft_from_complete` → `instantiate_or_update`). The permit is the
+/// one the completed task held — their transfer, not a release-and-reacquire. On failure the
+/// permit is released and the reason is logged; the completion itself already reached the server.
+pub fn permitted_from_returned_wft(
+    move resp: temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse,
+    move permit: UsedMeteredSemPermit,
+    move client: WorkerClient,
+) -> std.Option<PermittedWFT>
+    needs { temporalio.client.GrpcCaller, std.sys.Clock, std.sys.Random, SlotDealer } {
+    let validated: std.Result<ValidPollWFTQResponse, WftValidationError> = try {
+        validate_wft(move resp)?
+    }
+    let wft: ValidPollWFTQResponse = match move validated {
+        .Ok(w) => w,
+        .Err(e) => {
+            let _ = dbg("blood-core: completion returned an unparseable workflow task: ${WftValidationError.message(e)}")
+            UsedMeteredSemPermit.release(move permit)
+            return .None
+        },
+    }
+    let built: std.Result<(HistoryPaginator, PreparedWFT), WorkerRpcError> = try {
+        HistoryPaginator.from_poll(move wft, move client)?
+    }
+    match move built {
+        .Ok(pair) => {
+            let (paginator, prepared) = pair
+            .Some(PermittedWFT { work: prepared, permit: permit, paginator: paginator })
+        },
+        .Err(err) => {
+            let _ = dbg("blood-core: completion-returned workflow task could not be paginated: ${err.status.message}")
+            UsedMeteredSemPermit.release(move permit)
+            .None
+        },
+    }
+}
+
+/// Queue a permitted WFT the completion response carried, so the next activation applies it
+/// before polling (their `wft_from_complete`). Tests use this for the partial-history path; the
+/// completion handler calls it when the server returns a task.
+pub fn workflows_queue_permitted_wft(
+    move state: std.sync.Shared<std.sync.Mutex<WorkflowsState>>,
+    move wft: PermittedWFT,
+) -> () {
+    let _ = std.sync.Shared.with_mutex(state, { mut s => {
+        s.completion_wfts.push(wft)
+    } })
+    std.sync.Shared.release_mutex(move state)
+}
+
+/// Record the sticky queue on a `Workflows` state (their `Workflows { sticky_attrs }` when
+/// `max_cached_workflows > 0`). Cache 0, or a missing name, leaves completions non-sticky.
+pub fn workflows_enable_sticky(
+    move state: std.sync.Shared<std.sync.Mutex<WorkflowsState>>,
+    max_cached_workflows: u64,
+    move sticky_queue_name: str,
+    move normal_queue: str,
+    move timeout: std.Option<google.protobuf.Duration>,
+) -> () {
+    let _ = std.sync.Shared.with_mutex(state, { mut s => {
+        s.max_cached_workflows = max_cached_workflows
+        s.sticky_queue_name = .Some(sticky_queue_name)
+        s.sticky_normal_queue = normal_queue
+        s.sticky_schedule_to_start = timeout
+    } })
+    std.sync.Shared.release_mutex(move state)
+}
+
+/// One sticky-queue long poll, pushed onto the same sink the normal poller fills (their
+/// `StickyTaskPoller`'s sticky `LongPollBuffer`, one task). Does not close the sink — the normal
+/// poller owns that. Returns when shutdown fires or the slot dealer closes.
+pub fn run_sticky_workflow_task_poller(
+    sink: std.sync.Sink<std.Result<PermittedWft, grpc.Status>>,
+    move sticky_queue_name: str,
+    move task_queue: str,
+    client: WorkerClient,
+) -> ()
+    needs {
+    WorkflowTaskPollBuffer,
+    SlotDealer,
+    Shutdown,
+    temporalio.client.GrpcCaller,
+    std.sys.Clock,
+    std.sys.Random,
+    std.tasks.Tasks,
+} {
+    while !WorkflowTaskPollBuffer.started() {
+        if Shutdown.is_triggered() {
+            return
+        }
+        let _slept: bool = try {
+            std.tasks.sleep(std.time.millis(STARTER_POLL_MS.to_i64()))?
+            true
+        } catch {
+            std.tasks.Cancelled { .. } => false,
+        }
+    }
+    let keep: bool = true
+    while keep {
+        if Shutdown.is_triggered() {
+            return
+        }
+        let .Some(slot) = SlotDealer.acquire(.Workflow) else { return }
+        let permit = OwnedMeteredSemPermit { kind: .Workflow, slot: slot }
+        let polled: std.Result<temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse, WorkerRpcError> = try {
+            WorkerClient.poll_workflow_task(
+                client,
+                PollOptions.new(task_queue.clone()),
+                PollWorkflowOptions { sticky_queue_name: .Some(sticky_queue_name.clone()) },
+            )?
+        }
+        match move polled {
+            .Err(e) => {
+                OwnedMeteredSemPermit.release(move permit)
+                if Shutdown.is_triggered() {
+                    return
+                }
+                let _ = std.sync.Sink.send(sink, .Err(e.status))
+            },
+            .Ok(resp) => {
+                if is_empty_wft(resp) {
+                    OwnedMeteredSemPermit.release(move permit)
+                } else {
+                    let _ = std.sync.Sink.send(sink, .Ok(PermittedWft { resp: resp, permit: permit }))
+                }
+            },
+        }
+    }
+}

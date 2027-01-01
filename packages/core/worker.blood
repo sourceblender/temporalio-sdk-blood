@@ -21,8 +21,9 @@ namespace temporalio.core
 //   the shutdown signal and waits for the subsystems and permits.
 // * **Fixed slots, no tuner** (docs/core-evaluation.md §3 item 4): `max_outstanding_*` feed a
 //   fixed-size `SlotDealer`; `tuner`, `resource_based`, `fixed_size` and `slot_provider` are not
-//   ported. `max_cached_workflows` must stay 0 (no sticky queues).
-// * **Deferred config**: `nonsticky_to_sticky_poll_ratio`, `sticky_queue_schedule_to_start_timeout`,
+//   ported. Sticky queues (L0-c) are the poll-ratio split plus one sticky poller task, not their
+//   sized pool.
+// * **Deferred config**:
 //   `max_heartbeat_throttle_interval`, `default_heartbeat_throttle_interval`,
 //   `max_worker_activities_per_second`, `max_eager_activity_reservations_per_workflow_task`,
 //   `fetching_concurrency`, `local_timeout_buffer_for_activities`, `workflow_failure_errors`,
@@ -97,11 +98,21 @@ pub struct WorkerConfig {
     /// host name is a good default. If set, overrides the identity set (if any) on the client used
     /// by this worker.
     pub client_identity_override: std.Option<str> = .None,
-    /// If set nonzero, workflows will be cached: the worker keeps up to this many runs
-    /// (outstanding + idle) and evicts the least-recently-used one when the cache is full. The
-    /// sticky poller is still unimplemented (L0-c) — the cache works non-sticky; the sdk worker
-    /// rejects `> 0` until then (docs/core-evaluation.md §3 item 3). M6 L0-b.
+    /// If set nonzero, workflows will be cached and sticky task queues will be used, meaning that
+    /// history updates are applied incrementally to suspended instances of workflow execution.
+    /// Workflows are evicted according to a least-recently-used policy once the cache maximum is
+    /// reached. `0` is the no-sticky equivalent (their switch — there is no `no_sticky` field).
+    /// M6 L0-b / L0-c.
     pub max_cached_workflows: u64 = 0u64,
+    /// Only applies when using `PollerBehavior::SimpleMaximum`.
+    ///
+    /// (max workflow task polls * this number) = the number of max pollers allowed for the
+    /// nonsticky queue when sticky tasks are enabled. Default 0.2, so a maximum of 5 yields 1
+    /// non-sticky poller and 4 sticky. M6 L0-c.
+    pub nonsticky_to_sticky_poll_ratio: f32 = 0.2,
+    /// How long a workflow task is allowed to sit on the sticky queue before it is timed out
+    /// and moved to the non-sticky queue. Their default is 10 seconds. M6 L0-c.
+    pub sticky_queue_schedule_to_start_timeout: std.time.Duration = std.time.seconds(10),
     /// Maximum number of concurrent poll workflow task requests. When left unset (`.None`), the
     /// effective behavior is resolved at worker start: pollers enroll into autoscaling when the
     /// namespace advertises `poller_autoscaling_auto_enroll`, otherwise
@@ -184,12 +195,19 @@ pub fn WorkerConfig.validate(c: WorkerConfig) -> () fails { WorkerConfigError } 
         if v == 0u64 { fail .Invalid { message: "`max_outstanding_local_activities` must be > 0" } }
     }
     if c.max_cached_workflows > 0u64 {
-        // Their rule: a nonzero cache needs room for the cached run plus the task in flight.
-        // Sticky queues are still unimplemented (L0-c) — the run cache works non-sticky; the
-        // sdk worker keeps rejecting `> 0` until the sticky poller lands. M6 L0-b.
+        // Their rule: a nonzero cache needs room for the cached run plus the task in flight,
+        // and a SimpleMaximum poller of at least 2 so the normal and sticky queues can both
+        // be polled. M6 L0-b / L0-c.
         if c.max_outstanding_workflow_tasks is .Some(max_wft) {
             if max_wft < 2u64 {
                 fail .Invalid { message: "`max_cached_workflows` > 0 requires `max_outstanding_workflow_tasks` >= 2" }
+            }
+        }
+        // Their rule: a SimpleMaximum below 2 cannot cover both the normal queue and the sticky
+        // queue. Unset behavior is resolved later and is not rejected here. M6 L0-c.
+        if c.workflow_task_poller_behavior is .Some(.SimpleMaximum { maximum }) {
+            if maximum < 2u64 {
+                fail .Invalid { message: "`max_cached_workflows` > 0 requires `workflow_task_poller_behavior` to be at least 2" }
             }
         }
     }
@@ -218,6 +236,9 @@ pub struct Worker {
     /// The namespace capabilities discovered during worker initialization.
     pub capabilities: NamespaceCapabilities,
     pub tracker: AllPermitsTracker,
+    /// Sticky queue name when `max_cached_workflows > 0` (their `sticky_q_name_for_worker`).
+    /// `.None` is the no-sticky equivalent. M6 L0-c.
+    pub sticky_queue_name: std.Option<str> = .None,
 }
 
 /// Create a worker (their `Worker::new`).
@@ -231,12 +252,15 @@ pub fn Worker.new(
         mut_connection.identity = identity
     }
     let ns: str = config.r#namespace.clone()
+    let identity: str = mut_connection.identity.clone()
+    let cached: u64 = config.max_cached_workflows
     Worker {
         client: WorkerClient.new(mut_connection, ns, temporalio.client.new_uuid_v4()),
         config: config,
         worker_instance_key: "",
         capabilities: NamespaceCapabilities {},
         tracker: AllPermitsTracker {},
+        sticky_queue_name: sticky_q_name_for_worker(identity, cached),
     }
 }
 
