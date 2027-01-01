@@ -1,0 +1,176 @@
+namespace temporalio.examples.child_workflow
+
+// `child-workflow` — a parent workflow that starts a child and awaits it.
+//
+// The headline capability: **a workflow starts a child workflow and awaits its
+// result.**
+//
+// Upstream's oracle is temporalio/sdk-rust `crates/sdk/src/workflow.rs` @ 5aee6c9
+// — their `Workflow::child_workflow` + `ChildWorkflowHandle::result` pair.
+//
+// What this port does differently (docs/CLONE-MAP.md):
+//   * Upstream's `child_workflow` takes a typed workflow fn; the port's
+//     `start_child_workflow` takes a `ChildWorkflowRef` (the wire type name).
+//   * The port's `await_child_result` is a yield: it returns `.Err(.Pending)`
+//     until the child's result arrives, so the parent is re-executed on the
+//     child's completion.
+//
+// BOTH workflows are registered on the worker — the child's result resolves
+// through the same worker.
+//
+// Run it against a dev server:
+//
+//   temporal server start-dev
+//   blood run temporalio.examples.child_workflow.main
+
+/// The parent workflow type this example registers and starts.
+pub const PARENT_WORKFLOW_TYPE: str = "ExampleParentWorkflow"
+/// The child workflow type the parent starts.
+pub const CHILD_WORKFLOW_TYPE: str = "ExampleChildWorkflow"
+
+/// Their `ChildWorkflow`'s run: greet and return the greeting.
+pub fn child_workflow_run(mut ctx: temporalio.sdk.WorkflowContext, input: str) -> std.Result<str, temporalio.sdk.WorkflowYield> {
+    .Ok("child says ${input}")
+}
+
+pub fn child_workflow_erased(
+    move ctx: temporalio.sdk.WorkflowContext,
+    move args: std.Vec<temporal.api.common.v1.Payload>,
+) -> temporalio.sdk.WorkflowFinish {
+    let value = temporalio.sdk.json_workflow_call(child_workflow_run, mut ctx, args)
+    temporalio.sdk.WorkflowFinish { commands: std.mem.take(mut ctx.commands), value: value }
+}
+
+/// The registered child workflow.
+pub fn child_workflow() -> temporalio.sdk.RegisteredWorkflow {
+    temporalio.sdk.RegisteredWorkflow {
+        workflow_type: CHILD_WORKFLOW_TYPE,
+        run: child_workflow_erased,
+    }
+}
+
+/// Their parent's run: start the child, await its result, return it.
+pub fn parent_workflow_run(mut ctx: temporalio.sdk.WorkflowContext, _input: str) -> std.Result<str, temporalio.sdk.WorkflowYield> {
+    let started = temporalio.sdk.WorkflowContext.start_child_workflow(
+        mut ctx,
+        temporalio.sdk.child_workflow_ref(move CHILD_WORKFLOW_TYPE),
+        [temporalio.common.to_json_payload("hi")],
+        temporalio.sdk.ChildWorkflowOptions.default(),
+    )
+    match move started {
+        .Ok(child) => {
+            match temporalio.sdk.WorkflowContext.await_child_result<str>(mut ctx, child) {
+                .Ok(value) => .Ok("parent saw ${value}"),
+                .Err(.Pending) => .Err(.Pending),
+                .Err(.Failed { message }) => .Err(.Failed { message: "child failed: ${message}" }),
+                .Err(.Cancelled { message }) => .Err(.Failed { message: message }),
+            }
+        },
+        .Err(.Pending) => .Err(.Pending),
+        .Err(.StartFailed { workflow_id, .. }) => .Err(.Failed { message: "child start failed: ${workflow_id}" }),
+        .Err(.Cancelled { message }) => .Err(.Failed { message: message }),
+    }
+}
+
+pub fn parent_workflow_erased(
+    move ctx: temporalio.sdk.WorkflowContext,
+    move args: std.Vec<temporal.api.common.v1.Payload>,
+) -> temporalio.sdk.WorkflowFinish {
+    let value = temporalio.sdk.json_workflow_call(parent_workflow_run, mut ctx, args)
+    temporalio.sdk.WorkflowFinish { commands: std.mem.take(mut ctx.commands), value: value }
+}
+
+/// The registered parent workflow.
+pub fn parent_workflow() -> temporalio.sdk.RegisteredWorkflow {
+    temporalio.sdk.RegisteredWorkflow {
+        workflow_type: PARENT_WORKFLOW_TYPE,
+        run: parent_workflow_erased,
+    }
+}
+
+/// The example body: start the parent, run the worker, read the result.
+///
+/// The parent's result carries the child's result — the chain is the proof.
+///
+/// Returns the workflow result so a test (or a caller) can assert on it.
+pub fn run_child_workflow_example() -> str
+    needs {
+    temporalio.client.GrpcCaller,
+    std.sys.Clock,
+    std.sys.Env,
+    std.sys.Random,
+    std.sys.Stdio,
+    std.tasks.Tasks,
+} fails {
+    temporalio.client.ClientConnectError,
+    temporalio.client.WorkflowStartError,
+    temporalio.client.WorkflowGetResultError,
+    temporalio.common.PayloadConversionError,
+    temporalio.sdk.WorkflowRegistrationError,
+    temporalio.sdk.WorkerCreateError,
+    temporalio.sdk.WorkerRunError,
+    std.sys.IoError,
+} {
+    let connection_options = temporalio.examples.shared.connection_options()
+    let client_options = temporalio.examples.shared.client_options()
+
+    let connection = temporalio.client.Connection.connect(move connection_options)?
+    let client = temporalio.client.Client.new(move connection, move client_options)
+
+    let task_queue = temporalio.examples.shared.unique_task_queue("example-child")
+    let workflow_id = temporalio.examples.shared.unique_workflow_id("example-child")
+    let handle = temporalio.client.Client.start_workflow(
+        client.clone(),
+        temporalio.client.UntypedWorkflow.new(move PARENT_WORKFLOW_TYPE),
+        temporalio.common.RawValue.from_json("start"),
+        temporalio.client.WorkflowStartOptions.new(task_queue.clone(), workflow_id),
+    )?
+    temporalio.examples.shared.print_line(
+        "Started workflow, run_id: ${temporalio.client.WorkflowHandle.run_id(handle)}",
+    )?
+
+    // BOTH workflows are registered — the child's result resolves through the same worker.
+    let worker_options = temporalio.sdk.WorkerOptions.register_workflow(
+        temporalio.sdk.WorkerOptions.register_workflow(
+            temporalio.sdk.WorkerOptions.new(task_queue),
+            child_workflow(),
+        )?,
+        parent_workflow(),
+    )?
+    let worker = temporalio.sdk.Worker.new(temporalio.sdk.Runtime.from_current(), client, move worker_options)?
+    // Two completions: the child, then the parent (the parent's result needs the child's).
+    temporalio.sdk.Worker.run_until_completions(move worker, 2u64)?
+
+    let raw = temporalio.client.WorkflowHandle.get_result(
+        handle,
+        temporalio.client.WorkflowGetResultOptions.default(),
+    )?
+    let result: str = temporalio.common.RawValue.to_json<str>(move raw)?
+    temporalio.examples.shared.print_line("Workflow result: ${result}")?
+    result
+}
+
+/// The program entry: wire the host, the transport and the call layer, then run the example.
+pub fn main() -> u8
+    fails {
+    temporalio.client.ClientConnectError,
+    temporalio.client.WorkflowStartError,
+    temporalio.client.WorkflowGetResultError,
+    temporalio.common.PayloadConversionError,
+    temporalio.sdk.WorkflowRegistrationError,
+    temporalio.sdk.WorkerCreateError,
+    temporalio.sdk.WorkerRunError,
+    std.sys.IoError,
+} {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, tls.Disabled } {
+        let connection_options = temporalio.examples.shared.connection_options()
+        let pool_config = temporalio.client.Connection.from_options(connection_options.clone())
+        provide {
+            temporalio.client.ChannelPool.Live(pool_config),
+            temporalio.client.GrpcCaller.Network,
+        } {
+            let _ = run_child_workflow_example()?
+        }
+    }
+    0
+}

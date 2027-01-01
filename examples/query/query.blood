@@ -1,0 +1,191 @@
+namespace temporalio.examples.query
+
+// `query` — a workflow that answers a query while it runs.
+//
+// The headline capability: **a running workflow answers a query without being
+// advanced.**
+//
+// Upstream's oracle is temporalio/sdk-rust `crates/sdk-core/tests/integ_tests/
+// workflow_tests/queries.rs` @ 5aee6c9 — their `CounterWf`, whose `get_counter`
+// query reads a struct field the run incremented, and whose
+// `query_only_activation_should_not_advance_workflow` leg proves a query-only
+// activation does NOT advance the workflow.
+//
+// What this port does differently (docs/CLONE-MAP.md):
+//   * Upstream's query reads a workflow struct field; Blood has no proc macros
+//     and no mutable workflow struct, so the counter is DERIVED from the
+//     delivery record the runner keeps (1 base increment + 1 per delivered
+//     signal) — the same derivation the port's own `CounterWf` leg uses.
+//   * A query-only activation does not re-execute the workflow (their
+//     `should_poll_routines` false): the query is answered against the
+//     retained state. That is the core's M5b-2b query path.
+//
+// Run it against a dev server:
+//
+//   temporal server start-dev
+//   blood run temporalio.examples.query.main
+
+/// The workflow type this example registers and starts.
+pub const QUERY_WORKFLOW_TYPE: str = "ExampleQueryWorkflow"
+
+/// Their `CounterWf::run`: `counter += 1; wait_condition(got_signal); counter += 1;`.
+///
+/// The port's run waits for the `tick` signal — the signal is what lets the
+/// counter reach 2.
+pub fn query_workflow_run(mut ctx: temporalio.sdk.WorkflowContext, _input: str) -> std.Result<str, temporalio.sdk.WorkflowYield> {
+    if !temporalio.sdk.WorkflowContext.has_delivered_signal(ctx, "tick") {
+        return .Err(.Pending)
+    }
+    .Ok("counter reached 2")
+}
+
+/// Their `CounterWf::get_counter`: the counter the run incremented.
+pub fn query_workflow_get_counter(mut ctx: temporalio.sdk.WorkflowContext) -> std.Result<u32, temporalio.sdk.WorkflowYield> {
+    let started: u32 = 1u32
+    if temporalio.sdk.WorkflowContext.has_delivered_signal(ctx, "tick") {
+        return .Ok(started + 1u32)
+    }
+    .Ok(started)
+}
+
+/// Their `CounterWf::my_signal`: the signal that lets the run finish.
+pub fn query_workflow_tick(mut ctx: temporalio.sdk.WorkflowContext) -> std.Result<(), temporalio.sdk.WorkflowYield> {
+    .Ok(())
+}
+
+pub fn query_workflow_erased(
+    move ctx: temporalio.sdk.WorkflowContext,
+    move args: std.Vec<temporal.api.common.v1.Payload>,
+) -> temporalio.sdk.WorkflowFinish {
+    let value = temporalio.sdk.json_workflow_call(query_workflow_run, mut ctx, args)
+    temporalio.sdk.WorkflowFinish { commands: std.mem.take(mut ctx.commands), value: value }
+}
+
+pub fn query_workflow_get_counter_erased(
+    move ctx: temporalio.sdk.WorkflowContext,
+    move args: std.Vec<temporal.api.common.v1.Payload>,
+) -> std.Result<temporal.api.common.v1.Payload, temporalio.sdk.WorkflowYield> {
+    let _ = args
+    temporalio.sdk.json_query_call0(query_workflow_get_counter, mut ctx)
+}
+
+pub fn query_workflow_tick_erased(
+    move ctx: temporalio.sdk.WorkflowContext,
+    move args: std.Vec<temporal.api.common.v1.Payload>,
+) -> std.Result<(), temporalio.sdk.WorkflowYield> {
+    let _ = args
+    temporalio.sdk.json_signal_call0(query_workflow_tick, mut ctx)
+}
+
+/// The registered workflow — the descriptor's `queries` list carries `get_counter`.
+pub fn query_workflow() -> temporalio.sdk.RegisteredWorkflow {
+    temporalio.sdk.RegisteredWorkflow {
+        workflow_type: QUERY_WORKFLOW_TYPE,
+        run: query_workflow_erased,
+        signals: [temporalio.sdk.SignalHandler { name: "tick", run: query_workflow_tick_erased }],
+        queries: [temporalio.sdk.QueryHandler { name: "get_counter", run: query_workflow_get_counter_erased }],
+    }
+}
+
+/// The example body: start the workflow, query it, signal it, run the worker, read the result.
+///
+/// Returns the workflow result so a test (or a caller) can assert on it.
+pub fn run_query_example() -> str
+    needs {
+    temporalio.client.GrpcCaller,
+    std.sys.Clock,
+    std.sys.Env,
+    std.sys.Random,
+    std.sys.Stdio,
+    std.tasks.Tasks,
+} fails {
+    temporalio.client.WorkflowInteractionError,
+    temporalio.client.ClientConnectError,
+    temporalio.client.WorkflowStartError,
+    temporalio.client.WorkflowGetResultError,
+    temporalio.client.WorkflowQueryError,
+    temporalio.common.PayloadConversionError,
+    temporalio.sdk.WorkflowRegistrationError,
+    temporalio.sdk.WorkerCreateError,
+    temporalio.sdk.WorkerRunError,
+    std.sys.IoError,
+} {
+    let connection_options = temporalio.examples.shared.connection_options()
+    let client_options = temporalio.examples.shared.client_options()
+
+    let connection = temporalio.client.Connection.connect(move connection_options)?
+    let client = temporalio.client.Client.new(move connection, move client_options)
+
+    let task_queue = temporalio.examples.shared.unique_task_queue("example-query")
+    let workflow_id = temporalio.examples.shared.unique_workflow_id("example-query")
+    let handle = temporalio.client.Client.start_workflow(
+        client.clone(),
+        temporalio.client.UntypedWorkflow.new(move QUERY_WORKFLOW_TYPE),
+        temporalio.common.RawValue.from_json("start"),
+        temporalio.client.WorkflowStartOptions.new(task_queue.clone(), workflow_id),
+    )?
+    temporalio.examples.shared.print_line(
+        "Started workflow, run_id: ${temporalio.client.WorkflowHandle.run_id(handle)}",
+    )?
+
+    // The worker is up FIRST, so the workflow's first activation has run and the query has a
+    // live workflow to answer. A query-only activation does not advance the workflow.
+    let worker_options = temporalio.sdk.WorkerOptions.register_workflow(
+        temporalio.sdk.WorkerOptions.new(task_queue),
+        query_workflow(),
+    )?
+    let worker = temporalio.sdk.Worker.new(temporalio.sdk.Runtime.from_current(), client, move worker_options)?
+
+    let answered = temporalio.client.WorkflowHandle.query(
+        handle,
+        temporalio.client.UntypedQuery.new("get_counter"),
+        temporalio.common.RawValue.from_json(""),
+        temporalio.client.WorkflowQueryOptions.default(),
+    )?
+    let counter: u32 = temporalio.common.RawValue.to_json<u32>(move answered)?
+    temporalio.examples.shared.print_line("Query 'get_counter' answered: ${counter}")?
+
+    // The signal releases the parked workflow so it completes.
+    temporalio.client.WorkflowHandle.signal(
+        handle,
+        temporalio.client.UntypedSignal.new("tick"),
+        temporalio.common.RawValue.from_json(""),
+        temporalio.client.WorkflowSignalOptions.default(),
+    )?
+    temporalio.sdk.Worker.run_until_completions(move worker, 1u64)?
+
+    let raw = temporalio.client.WorkflowHandle.get_result(
+        handle,
+        temporalio.client.WorkflowGetResultOptions.default(),
+    )?
+    let result: str = temporalio.common.RawValue.to_json<str>(move raw)?
+    temporalio.examples.shared.print_line("Workflow result: ${result}")?
+    result
+}
+
+/// The program entry: wire the host, the transport and the call layer, then run the example.
+pub fn main() -> u8
+    fails {
+    temporalio.client.WorkflowInteractionError,
+    temporalio.client.ClientConnectError,
+    temporalio.client.WorkflowStartError,
+    temporalio.client.WorkflowGetResultError,
+    temporalio.client.WorkflowQueryError,
+    temporalio.common.PayloadConversionError,
+    temporalio.sdk.WorkflowRegistrationError,
+    temporalio.sdk.WorkerCreateError,
+    temporalio.sdk.WorkerRunError,
+    std.sys.IoError,
+} {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, tls.Disabled } {
+        let connection_options = temporalio.examples.shared.connection_options()
+        let pool_config = temporalio.client.Connection.from_options(connection_options.clone())
+        provide {
+            temporalio.client.ChannelPool.Live(pool_config),
+            temporalio.client.GrpcCaller.Network,
+        } {
+            let _ = run_query_example()?
+        }
+    }
+    0
+}

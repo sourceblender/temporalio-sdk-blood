@@ -1,0 +1,110 @@
+namespace temporalio.examples.query
+
+// Offline tests for the `query` example: the workflow definition is driven through the lang
+// executor directly (no server), so the example's shape is proven without a dev server.
+//
+// Parity oracle: temporalio/sdk-rust `crates/sdk-core/tests/integ_tests/workflow_tests/queries.rs`
+// @ 5aee6c9 — their `CounterWf` and its `query_only_activation_should_not_advance_workflow` leg.
+
+/// The `InitializeWorkflow` job for the example's workflow.
+fn ex_init_job(move workflow_type: str, move workflow_id: str) -> coresdk.workflow_activation.WorkflowActivationJob {
+    coresdk.workflow_activation.WorkflowActivationJob {
+        variant: .Some(.InitializeWorkflow(coresdk.workflow_activation.InitializeWorkflow {
+            workflow_type: workflow_type,
+            workflow_id: workflow_id,
+            arguments: [temporalio.common.to_json_payload("start")],
+            randomness_seed: 1u64,
+        })),
+    }
+}
+
+/// The `QueryWorkflow` job for the `get_counter` query.
+fn ex_query_job(move query_id: str, move query_type: str) -> coresdk.workflow_activation.WorkflowActivationJob {
+    coresdk.workflow_activation.WorkflowActivationJob {
+        variant: .Some(.QueryWorkflow(coresdk.workflow_activation.QueryWorkflow {
+            query_id: query_id,
+            query_type: query_type,
+        })),
+    }
+}
+
+/// The `SignalWorkflow` job carrying the `tick` signal.
+fn ex_signal_job(move signal_name: str, move input: std.Vec<temporal.api.common.v1.Payload>) -> coresdk.workflow_activation.WorkflowActivationJob {
+    coresdk.workflow_activation.WorkflowActivationJob {
+        variant: .Some(.SignalWorkflow(coresdk.workflow_activation.SignalWorkflow {
+            signal_name: signal_name,
+            input: input,
+        })),
+    }
+}
+
+fn ex_activation(move run_id: str, move job: coresdk.workflow_activation.WorkflowActivationJob) -> coresdk.workflow_activation.WorkflowActivation {
+    coresdk.workflow_activation.WorkflowActivation { run_id: run_id, is_replaying: false, jobs: [job] }
+}
+
+/// The registry with the example's workflow in it.
+fn ex_defs() -> temporalio.sdk.WorkflowDefinitions fails { temporalio.sdk.WorkflowRegistrationError } {
+    temporalio.sdk.WorkflowDefinitions.register(
+        temporalio.sdk.WorkflowDefinitions.new(),
+        query_workflow(),
+    )?
+}
+
+test "the example query answers the counter without advancing the workflow" {
+    let defs = ex_defs()?
+    let state = temporalio.sdk.WorkflowRunState {}
+
+    let first = temporalio.sdk.drive_activation_for(
+        defs,
+        state,
+        ex_activation("run-1", ex_init_job(move QUERY_WORKFLOW_TYPE, "wf-1")),
+        "example-query",
+    )
+    assert !first.unknown_workflow
+    assert !first.missing_init
+    // The run is parked (no signal yet), so it is retained.
+    assert !first.finished
+
+    // A query-only activation does NOT advance the workflow (their
+    // `query_only_activation_should_not_advance_workflow`): the run stays parked and the
+    // query's answer rides the activation's own reply, not a new workflow task.
+    let queried = temporalio.sdk.drive_activation_for(
+        defs,
+        first.state,
+        ex_activation("run-1", ex_query_job("q-1", "get_counter")),
+        "example-query",
+    )
+    assert !queried.finished
+    assert queried.state.signals.len() == 0u64
+}
+
+test "the example workflow completes once the tick signal arrives" {
+    let defs = ex_defs()?
+    let state = temporalio.sdk.WorkflowRunState {}
+    let first = temporalio.sdk.drive_activation_for(
+        defs,
+        state,
+        ex_activation("run-1", ex_init_job(move QUERY_WORKFLOW_TYPE, "wf-1")),
+        "example-query",
+    )
+    assert !first.finished
+
+    let second = temporalio.sdk.drive_activation_for(
+        defs,
+        first.state,
+        ex_activation("run-1", ex_signal_job("tick", [temporalio.common.to_json_payload("")])),
+        "example-query",
+    )
+    assert second.state.signals.len() == 1u64
+    assert second.finished
+}
+
+test "the example registers the query under the name the starter sends" {
+    let registered = query_workflow()
+    assert registered.workflow_type == QUERY_WORKFLOW_TYPE
+    assert registered.queries.len() == 1u64
+    assert registered.queries[0].name == "get_counter"
+    assert registered.signals.len() == 1u64
+    assert registered.signals[0].name == "tick"
+    assert registered.updates.len() == 0u64
+}

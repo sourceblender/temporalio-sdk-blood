@@ -1,0 +1,101 @@
+namespace temporalio.examples.signal_handler
+
+// Offline tests for the `signal-handler` example: the workflow definition is driven through the
+// lang executor directly (no server), so the example's shape is proven without a dev server.
+//
+// Parity oracle: temporalio/sdk-rust `crates/sdk-core/tests/integ_tests/workflow_tests/signals.rs`
+// @ 5aee6c9 — their `SignalReceiver` workflow.
+
+/// The `InitializeWorkflow` job for the example's workflow.
+fn ex_init_job(move workflow_type: str, move workflow_id: str) -> coresdk.workflow_activation.WorkflowActivationJob {
+    coresdk.workflow_activation.WorkflowActivationJob {
+        variant: .Some(.InitializeWorkflow(coresdk.workflow_activation.InitializeWorkflow {
+            workflow_type: workflow_type,
+            workflow_id: workflow_id,
+            arguments: [temporalio.common.to_json_payload("start")],
+            randomness_seed: 1u64,
+        })),
+    }
+}
+
+/// The `SignalWorkflow` job carrying the `greet` signal.
+fn ex_signal_job(move signal_name: str, move input: std.Vec<temporal.api.common.v1.Payload>) -> coresdk.workflow_activation.WorkflowActivationJob {
+    coresdk.workflow_activation.WorkflowActivationJob {
+        variant: .Some(.SignalWorkflow(coresdk.workflow_activation.SignalWorkflow {
+            signal_name: signal_name,
+            input: input,
+        })),
+    }
+}
+
+fn ex_activation(move run_id: str, move job: coresdk.workflow_activation.WorkflowActivationJob) -> coresdk.workflow_activation.WorkflowActivation {
+    coresdk.workflow_activation.WorkflowActivation { run_id: run_id, is_replaying: false, jobs: [job] }
+}
+
+/// The registry with the example's workflow in it.
+fn ex_defs() -> temporalio.sdk.WorkflowDefinitions fails { temporalio.sdk.WorkflowRegistrationError } {
+    temporalio.sdk.WorkflowDefinitions.register(
+        temporalio.sdk.WorkflowDefinitions.new(),
+        signal_workflow(),
+    )?
+}
+
+test "the example workflow parks until the signal arrives, then completes" {
+    let defs = ex_defs()?
+    let state = temporalio.sdk.WorkflowRunState {}
+
+    // The init job alone: the run yields `Pending` — the port's `wait_condition`.
+    let first = temporalio.sdk.drive_activation_for(
+        defs,
+        state,
+        ex_activation("run-1", ex_init_job(move SIGNAL_WORKFLOW_TYPE, "wf-1")),
+        "example-signal",
+    )
+    assert !first.unknown_workflow
+    assert !first.missing_init
+    // The run did NOT complete: the value is still pending, so the run is retained.
+    assert !first.finished
+    assert first.state.signals.len() == 0u64
+
+    // The signal job: the handler runs, the delivery is recorded, and the run completes.
+    let second = temporalio.sdk.drive_activation_for(
+        defs,
+        first.state,
+        ex_activation("run-1", ex_signal_job("greet", [temporalio.common.to_json_payload("hello")])),
+        "example-signal",
+    )
+    assert second.state.signals.len() == 1u64
+    // The workflow returned — the run is finished and dropped.
+    assert second.finished
+}
+
+test "the example workflow rejects a signal payload it does not expect" {
+    let defs = ex_defs()?
+    let state = temporalio.sdk.WorkflowRunState {}
+    let first = temporalio.sdk.drive_activation_for(
+        defs,
+        state,
+        ex_activation("run-1", ex_init_job(move SIGNAL_WORKFLOW_TYPE, "wf-1")),
+        "example-signal",
+    )
+    // Their `handle_signal` asserts the payload is `hi!`; the port's handler fails the workflow.
+    let second = temporalio.sdk.drive_activation_for(
+        defs,
+        first.state,
+        ex_activation("run-1", ex_signal_job("greet", [temporalio.common.to_json_payload("nope")])),
+        "example-signal",
+    )
+    // The delivery was NOT recorded — the handler failed.
+    assert second.state.signals.len() == 0u64
+    // The run failed, not finished — the workflow task reported the failure.
+    assert second.failed_task
+}
+
+test "the example registers the workflow under the type the starter starts" {
+    let registered = signal_workflow()
+    assert registered.workflow_type == SIGNAL_WORKFLOW_TYPE
+    assert registered.signals.len() == 1u64
+    assert registered.signals[0].name == "greet"
+    assert registered.queries.len() == 0u64
+    assert registered.updates.len() == 0u64
+}
