@@ -4986,14 +4986,14 @@ was missing when the ledger was written.
 | `core_tests/activity_tasks.rs::graceful_shutdown` | `graceful_shutdown_period` is on `WorkerConfig` but the outstanding activities are NOT cancelled on shutdown (`activities.blood` lists it) |
 | `core_tests/activity_tasks.rs::retryable_net_error_exhaustion_is_nonfatal` | the port's retryable `Internal` on an activity completion is retried by the CLIENT's retry layer; the leg needs the exhaustion (no retries left) to be non-fatal |
 | `core_tests/activity_tasks.rs::no_eager_activities_requested_when_worker_options_disable_it`, `activity_tasks_from_completion_are_delivered` | ✓ **LANDED (PR #70, `d15798b`)** — `packages/core/eager_activities_tests.blood` (the eager-activity delivery + the client worker registry) |
-| `core_tests/queries.rs::query_replay_with_continue_as_new_doesnt_reply_empty_command`, `legacy_query_combined_with_timer_fire_repro`, `a_cached_run_takes_the_next_task_after_a_legacy_query_fails_to_catch_up` | the query-alongside pump now exists. These three were checked and not re-ported: `query_replay` is one gated task with a new-style `queries` map plus an activity-cancel + ContinueAsNew local resolution; `legacy_query_combined` is that cancel plus a timer-fire activation that must not carry the query; `a_cached_run` still needs the heartbeat and fail `Notify`s the lang loop races (push_poll can deliver the query, the join cannot) |
+| `core_tests/queries.rs::query_replay_with_continue_as_new_doesnt_reply_empty_command`, `legacy_query_combined_with_timer_fire_repro`, `a_cached_run_takes_the_next_task_after_a_legacy_query_fails_to_catch_up` | **sub-blockers dissolved** (`feat/gap-fixes-5`, checked, not re-ported). ContinueAsNew + same-completion cancel resolution exist (`workflow_machines.blood` terminal arm, `activity_machine.blood` `cancelled_before_sent`). `put_queries_in_act` already refuses a legacy query on a non-empty activation. The heartbeat is pull-fired (`wf_fire_due_la_heartbeats`) before the same poll takes a task — no `Notify`/`join`. Residual for `a_cached_run`: `complete_failed_activation` may answer a legacy query (`report_wft_failure`'s LegacyQuery arm) where the test expects zero query RPCs |
 | `core_tests/nexus_operations.rs` (4 legs) + `core_tests/workers.rs`'s 13 Nexus legs | the Nexus machinery (not ported) |
 | `core_tests/workers.rs::test_task_type_combinations_unified` | the four task types' combinations (Nexus + local activities) |
-| `core_tests/workflow_tasks.rs::both_normal_and_sticky_pollers_poll_concurrently` | the sticky divergence stands — one poller task per queue, not their concurrent pool |
+| `core_tests/workflow_tasks.rs::both_normal_and_sticky_pollers_poll_concurrently` | ✓ **different** (`feat/gap-fixes-5`) — both queues polled with two slots outstanding. Not their ratio balancer; one task per queue |
 | `core_tests/workflow_tasks.rs::wft_heartbeat_carries_lang_versioning_behavior` | ✓ **LANDED** (`feat/gap-fixes-4`) — `gap_wft_heartbeat_tests.blood`. The heartbeat is the held completion with `force_create_new_workflow_task` (their mock reads that flag, not a separate RPC). It carries `lang_versioning_behavior`, not Unspecified |
 | `core_tests/workflow_tasks.rs::la_resolution_after_wft_not_found_during_eviction` | the `Notify` sync + the concurrently spawned completion (the failing-completion seam now exists — `core_tests_worker_evictions.blood` uses it — but the leg's concurrent shape does not) |
 | `core_tests/local_activity_workflow_task.rs::failed_tasks_from_every_history_page_are_named` | **dissolved** (`feat/mock-streaming`). The leg is already `worker_tests.blood::failed_tasks_from_every_history_page_are_named` and it passes. `Script.next` indexes steps by call count inside the last matching entry (`taken` clamped to the last step), so a second page and a last page in one `GetWorkflowExecutionHistory` entry are distinct replies. The old "returns the LAST entry" note described `override` replacing a previous entry, not steps within one entry |
-| the `StartHeartbeatTimeout` (LA heartbeat) legs | the LA heartbeat timeout (`LocalActivityNotification::HeartbeatTimeout` is deferred — `local_activities.blood` accepts the request and ignores it) |
+| the `StartHeartbeatTimeout` (LA heartbeat) legs | ✓ **LANDED** (`feat/gap-fixes-5`) — the manager records the deadline and emits `HeartbeatTimeout`; an eviction boundary aborts it. `after_heartbeat_deadline` does not report. `unchunked_local_activity_heartbeats_do_not_activate_lang` still needs the Fanout driver |
 
 `blood check` clean; `blood lint` 3 (baseline, 0 new). The seven legs are offline — they need no
 server. (The workspace's offline count after this branch also includes PR #70's eager-activity
@@ -5153,6 +5153,65 @@ query-alongside seam and against a repeat-count:
 
 Not landed. The missing piece is a poll loop that keeps pulling while an activation is
 outstanding — their stream, not a script row.
+
+## Gap sprint 5 — sticky poll overlap (2027-01-01, `feat/gap-fixes-5`)
+
+`both_normal_and_sticky_pollers_poll_concurrently` is **different**, not matched and not
+"cannot express". Their `SimpleMaximum(2)` at ratio 0.2 is one poller per queue. This port
+forks one loop per queue onto the same sink (`run_workflow_task_poller` +
+`run_sticky_workflow_task_poller`). The test parks the first `PollWorkflowTaskQueue`, waits
+until `SlotDealer.outstanding(.Workflow) == 2`, then checks the request log for both
+`TaskQueueKind.Normal` and `TaskQueueKind.Sticky`.
+
+- 2027-01-01 — **Not their ratio balancer.** `sticky_poller_behavior` / `sticky_allow_poll`
+  are not consulted by the live loops. The 1+1 split is "we forked one of each". A pool
+  larger than one task per queue is still not expressed. The lang-loop `Channel.recv` loss
+  is a different seam and is not this test.
+
+## Gap sprint 5 — LA StartHeartbeatTimeout (2027-01-01, `feat/gap-fixes-5`)
+
+`StartHeartbeatTimeout { run_id, deadline_ns }` records a deadline on the LA manager.
+`la_scan_heartbeat_timeouts` emits `HeartbeatTimeout` when it elapses (their spawned
+sleep). `la_abort_heartbeat_timeout` is the abort handle: the eviction boundary drops the
+deadline and any notification already queued, so advancing the clock cannot report the
+held completion while the cancel is undelivered.
+
+- 2027-01-01 — **The deadline is also mirrored on the outstanding task.** The poll fires
+  from the notification or from that field, but not if the manager no longer has the
+  deadline. One fire per elapsed deadline.
+
+## Gap sprint 5 — graceful activity shutdown (2027-01-01, `feat/gap-fixes-5`)
+
+`ActivityTaskManagerState.grace_period_ns` is their `ActivityTaskStream.grace_period`.
+`initiate_shutdown` stamps `now + period`. The next poll after that deadline enqueues a
+`WorkerShutdown` cancel for every outstanding activity (`pump_grace_cancels`). A start that
+arrives after the flag is set is still returned, and a shutdown cancel is queued for the
+following poll. Completing that cancel reports `fail_activity_task` with
+`worker_shutdown_failure`, not `cancel_activity_task`. `None` (the default) cancels nothing.
+
+- 2027-01-01 — **The SDK worker does not copy `WorkerConfig.graceful_shutdown_period` onto
+  the activity state.** The field is public; tests set it. The one-line copy sits next to
+  the `evict_cached_workflows_on_shutdown` assignment in `packages/sdk/worker.blood`, which
+  this sprint does not touch. Nexus has no grace path.
+
+## Gap sprint 5 — query before ending eviction (2027-01-01, `feat/gap-fixes-5`)
+
+A finished run at a nonzero cache used to request `WorkflowExecutionEnding` in the same
+completion that queued a follow-up WFT. The next poll issued `RemoveFromCache` before
+applying that task, so a query the server returned on the completion left with the run.
+Their `process_post_activation` applies `wft_from_complete` (and a buffered query) before
+the ending-eviction check; `_check_more_activations` then emits `ReadyForQueries`.
+
+The port now holds the ending-eviction request while a completion-returned task, a
+query-inbox task, or a buffered task for that run is queued (`wf_run_has_queued_followup`).
+A heartbeat autocomplete also holds when queries are still unanswered, so that report
+cannot consume the task token first.
+
+- 2027-01-01 — **The follow-up is applied on the next poll, not inside the completion.**
+  Their stream applies it before returning. The pull harness pops `completion_wfts` at
+  the top of the next activation, after pending activations and before a new poll. The
+  observable is the same: the query activation ships, then the held completion, and only
+  then may the ending eviction issue.
 
 ## Mock streaming — paged history client (2027-01-01, dissolved)
 
