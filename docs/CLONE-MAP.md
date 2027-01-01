@@ -59,6 +59,20 @@ follow theirs; see AGENTS.md.
 
 ## Divergence log
 
+- 2027-01-01 — **Generated code is excluded from copy-mark advice.** `blood-lint.json`
+  `affine` lists the 127 generated declarations `unmarked_copy` flags (125 empty
+  `*Decoder` structs, `grpc_health.v1.HealthWatchStream`,
+  `temporal.api.protocol.v1.Message_SequencingId`). Blood 0.0.28 matches that key
+  as an exact qualified-name set (`LintConfig.keeps_affine`); namespace, `.*`,
+  trailing-dot, and `packages/protos/gen` probes each left all 127 findings in
+  place, and one exact name dropped exactly one. `packages/protos/tools/regen-lint-affine.py`
+  regenerates the list from `gen/` — do not hand-edit `gen/` or the list.
+  The hand-written baseline is **3 intentional findings**, kept for faithful
+  signatures: `bool_param_flag` on `HistoryUpdate.from_events` and
+  `find_end_index_of_next_wft_seq` (their two-bool history-update signatures),
+  and `swappable_str_params` on `build_update_workflow_request` (their consecutive
+  `str` builder; logged again under the update-handle slice). `blood lint` reports
+  exactly those 3.
 - 2026-12-31 — Initial: no C-bridge crate (Blood compiles natively); `macros` → hand-rolled flat
   FSMs (faithful *behavior*, not syntax); wasm deferred.
 - 2026-12-31 — tonic request extensions (`IsUserLongPoll` etc.) → explicit per-call options struct.
@@ -97,7 +111,9 @@ follow theirs; see AGENTS.md.
   `max_send_body` via `ChannelConfig`) cites this repo — working gRPC client + worker against a
   real Temporal server — as its evidence. Do not block any phase on it.**
 - **Lint noise upstream:** 124 `unmarked_copy` advisories on generated decoders — belongs to
-  `proto.gen`, not our tree; don't hand-edit `gen/`.
+  `proto.gen`, not our tree; don't hand-edit `gen/`. **Superseded 2027-01-01** (divergence
+  log): the count is 127, and those names are listed under `affine` in `blood-lint.json`
+  so `blood lint` no longer reports them. The fix still belongs upstream in `proto.gen`.
 - 2026-12-31 — codegen: `grpc.health.v1` namespace collides with Blood's `grpc` package →
   post-generation rewrite to `grpc_health.v1` for Blood namespaces ONLY; wire paths
   (`/grpc.health.v1.Health/Check`) and proto package names unchanged. `--check` = generate →

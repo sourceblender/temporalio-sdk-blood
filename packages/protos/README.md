@@ -203,12 +203,13 @@ delta is the four new round-trip tests executing real codecs, not check time. (T
 run recorded 2.9 / 0.8 / 3.2 / 2.2 / 1.5 s for the same five commands; its "warm" figures came from
 a different cache regime than today's 0.03 s content-hash hits.)
 
-`blood lint packages/protos` exits 0 with 127 **advice**-level `unmarked_copy` notes
-(124 before: 123 `*ResponseDecoder` structs in `service.grpc.blood` + the `Message_SequencingId`
-oneof enum in `protocol/v1`; +3 from the new health sidecar —
-`HealthCheckRequestDecoder`, `HealthCheckResponseDecoder`, `HealthWatchStream`). They come from
-the generator not emitting `@derive(Copy)`; generated code is DO-NOT-EDIT, so the fix belongs
-upstream in `proto.gen`, not here.
+`blood lint packages/protos` is clean. The generator still emits 127 copy-shaped
+declarations without `@derive(Copy)` (125 empty `*Decoder` structs, `HealthWatchStream`,
+and `Message_SequencingId`). Those names are listed under `affine` in the repo-root
+`blood-lint.json` so `unmarked_copy` does not advise on them. Generated code stays
+DO-NOT-EDIT; the marker belongs upstream in `proto.gen`. After `tools/generate.sh`,
+regenerate the list with `tools/regen-lint-affine.py` (it reads `gen/`; `--check`
+fails if `blood-lint.json` drifted).
 
 ## Not here yet (hand-written glue, see docs/protos-grpc-evaluation.md §5)
 
