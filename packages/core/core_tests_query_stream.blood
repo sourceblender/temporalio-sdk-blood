@@ -1,0 +1,353 @@
+namespace temporalio.core
+
+// Worker-driven ports of the query legs their STREAMING mock (`from_wft_stream` /
+// `stream::iter`) drives: a legacy query task arrives while a workflow task for the same
+// run is still outstanding. The pull harness's `take_next` will not hand that task out;
+// `MocksHolder.pump_query_alongside` is the seam (their stream delivering the query into
+// `BufferedTasks` while the run has work).
+//
+// Parity oracle: temporalio/sdk-rust @ 5aee6c9,
+//   `crates/sdk-core/src/core_tests/queries.rs`,
+//   `crates/sdk-core/src/core_tests/query_eviction.rs`.
+
+/// A legacy query for a poll response's `query` field.
+fn qs_query(move query_type: str) -> temporal.api.query.v1.WorkflowQuery {
+    temporal.api.query.v1.WorkflowQuery {
+        query_type: query_type,
+        query_args: .Some(temporal.api.common.v1.Payloads {
+            payloads: [temporal.api.common.v1.Payload { data: std.bytes.of_str("\"hi\"") }],
+        }),
+    }
+}
+
+/// One `RespondToQuery` command (their `query_ok`).
+fn qs_query_ok(move run_id: str, move query_id: str) -> coresdk.workflow_completion.WorkflowActivationCompletion {
+    coresdk.workflow_completion.WorkflowActivationCompletion {
+        run_id: run_id,
+        status: .Some(.Successful(coresdk.workflow_completion.Success {
+            commands: [
+                coresdk.workflow_commands.WorkflowCommand {
+                    variant: .Some(.RespondToQuery(coresdk.workflow_commands.QueryResult {
+                        query_id: query_id,
+                        variant: .Some(.Succeeded(coresdk.workflow_commands.QuerySuccess {
+                            response: .Some(temporal.api.common.v1.Payload {
+                                data: std.bytes.of_str("\"hi\""),
+                            }),
+                        })),
+                    })),
+                },
+            ],
+            used_internal_flags: [],
+            versioning_behavior: .Unspecified,
+        })),
+    }
+}
+
+fn qs_empty(move run_id: str) -> coresdk.workflow_completion.WorkflowActivationCompletion {
+    coresdk.workflow_completion.WorkflowActivationCompletion {
+        run_id: run_id,
+        status: .Some(.Successful(coresdk.workflow_completion.Success {
+            commands: [],
+            used_internal_flags: [],
+            versioning_behavior: .Unspecified,
+        })),
+    }
+}
+
+/// Their `mock.worker_cfg(|wc| wc.max_cached_workflows = N)`.
+fn qs_set_cache(h: MocksHolder, max_cached_workflows: u64) -> () {
+    let _ = std.sync.Shared.with_mutex(h.workflows, { mut s => {
+        s.max_cached_workflows = max_cached_workflows
+    } })
+}
+
+/// The `queries_arent_lost_in_buffer_void` history: started, a full task, a signal, a full
+/// task, completed.
+fn qs_signal_history() -> TestHistoryBuilder {
+    let t = TestHistoryBuilder {}
+    let _ = TestHistoryBuilder.add_by_type(mut t, .WorkflowExecutionStarted)
+    TestHistoryBuilder.add_full_wf_task(mut t)
+    let _ = TestHistoryBuilder.add_we_signaled(mut t, "sig", [])
+    TestHistoryBuilder.add_full_wf_task(mut t)
+    let _ = TestHistoryBuilder.add_workflow_execution_completed(mut t)
+    t
+}
+
+/// A sticky legacy query (their `started_event_id = 0` query task).
+///
+/// Names the task the run last completed as `previous_started_event_id` and carries no history
+/// — their `cached_legacy_query_sees_lang_flags_not_yet_in_history` comment: a direct query on
+/// the sticky queue has no history and no started event of its own. Without that previous id
+/// the run treats the query as expired (`previous < last started`).
+fn qs_legacy_query_task(
+    t: TestHistoryBuilder,
+    move wf_id: str,
+    previous_started: i64,
+    move query_type: str,
+) -> temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse {
+    let built = hist_to_poll_resp(t, wf_id, .ToTaskNum { n: 1u64 })
+    let resp = built.resp
+    resp.query = .Some(qs_query(move query_type))
+    resp.started_event_id = 0
+    resp.previous_started_event_id = previous_started
+    resp.history = .Some(temporal.api.history.v1.History { events: [] })
+    resp
+}
+
+test "queries_arent_lost_in_buffer_void" {
+    // Their `queries_arent_lost_in_buffer_void(buffered_because_cache = false)`: while WFT 1
+    // is outstanding the stream delivers two legacy queries and then WFT 2. The queries must
+    // reach lang (they are not discarded when the next real task is buffered) before the signal.
+    provide { std.tasks.PoolTasks, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let t = qs_signal_history()
+        let wft1 = hist_to_poll_resp(t, "fake_wf_id", .ToTaskNum { n: 1u64 }).resp
+        let q1 = qs_legacy_query_task(t, "fake_wf_id", wft1.started_event_id, "1")
+        let q2 = qs_legacy_query_task(t, "fake_wf_id", wft1.started_event_id, "2")
+        let wft2 = hist_to_poll_resp(t, "fake_wf_id", .ToTaskNum { n: 2u64 }).resp
+        let cfg = MockPollCfg.from_resp_batches("fake_wf_id", t, [
+            .Raw { resp: wft1 },
+            .Raw { resp: q1 },
+            .Raw { resp: q2 },
+            .Raw { resp: wft2 },
+        ])
+        cfg.num_expected_legacy_query_resps = 2u64
+        let holder = build_mock_pollers(move cfg)
+        defer MocksHolder.release(move holder)
+        qs_set_cache(holder, 1u64)
+        provide {
+            Shutdown.Source(new_shutdown_state(), new_shutdown_wake()),
+            SlotDealer.Fixed(holder.counters.share()),
+            PollerCountObserver.None,
+            WorkflowTaskPollSource.MockPoll(holder.poll.share()),
+            WorkflowTaskPollBuffer.Permitted,
+            Workflows.Stub(holder.workflows.share(), WorkerClient.duplicate(holder.client), NamespaceCapabilities {}),
+            temporalio.client.GrpcCaller.Scripted(holder.script.share()),
+        } {
+            let act = Worker.poll_workflow_activation(holder.worker)?
+            // Their stream has already delivered the queries by the time lang completes WFT 1.
+            let pumped = MocksHolder.pump_query_alongside(holder)
+            assert pumped == 2u64
+            Worker.complete_workflow_activation(holder.worker, qs_empty(act.run_id.clone()))?
+            MocksHolder.sync(holder)
+
+            let qact = Worker.poll_workflow_activation(holder.worker)?
+            assert qact.jobs.len() == 1u64
+            if qact.jobs[0].variant is .Some(.QueryWorkflow(q)) {
+                assert q.query_type == "1"
+            } else {
+                assert false
+            }
+            Worker.complete_workflow_activation(holder.worker, qs_query_ok(qact.run_id.clone(), LEGACY_QUERY_ID.clone()))?
+            MocksHolder.sync(holder)
+
+            let qact2 = Worker.poll_workflow_activation(holder.worker)?
+            assert qact2.jobs.len() == 1u64
+            if qact2.jobs[0].variant is .Some(.QueryWorkflow(q)) {
+                assert q.query_type == "2"
+            } else {
+                assert false
+            }
+            Worker.complete_workflow_activation(holder.worker, qs_query_ok(qact2.run_id.clone(), LEGACY_QUERY_ID.clone()))?
+            MocksHolder.sync(holder)
+
+            let sig = Worker.poll_workflow_activation(holder.worker)?
+            if sig.jobs[0].variant is .Some(.SignalWorkflow(_)) { () } else { assert false }
+            Worker.complete_workflow_activation(holder.worker, complete_workflow_completion(sig.run_id.clone()))?
+            MocksHolder.sync(holder)
+            let done = MocksHolder.finish(holder)
+            assert done.ok
+        }
+    }
+}
+
+/// A completed-workflow history (their `preserves_queries` builder): started, one full task, completed.
+fn qs_completed_history() -> TestHistoryBuilder {
+    let t = TestHistoryBuilder {}
+    let _ = TestHistoryBuilder.add_by_type(mut t, .WorkflowExecutionStarted)
+    TestHistoryBuilder.add_full_wf_task(mut t)
+    let _ = TestHistoryBuilder.add_workflow_execution_completed(mut t)
+    t
+}
+
+fn qs_query_type_is(job: coresdk.workflow_activation.WorkflowActivationJob, move want: str) -> bool {
+    if job.variant is .Some(.QueryWorkflow(q)) {
+        q.query_type == want
+    } else {
+        false
+    }
+}
+
+test "preserves_queries_buffered_during_same_run_eviction" {
+    // Their `preserves_queries_buffered_during_same_run_eviction`, the nonzero-cache half:
+    // counts 1..3 × cache 1 and 10 × both fetch flags (12 of 36). Cache 0 does not ship a
+    // `RemoveFromCache` (the finished run is dropped). Shutdown-during-eviction needs an
+    // `ActivityTaskManager` in the provide and was not wired. Their channel sends the queries
+    // after the eviction is in lang's hands; the pump runs after the completion and before the
+    // eviction is acknowledged, while the mock still holds the run.
+    provide { std.tasks.PoolTasks, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+    let counts: [u64] = [1u64, 2u64, 3u64]
+    let caches: [u64] = [1u64, 10u64]
+    let fetches: [bool] = [false, true]
+    let ci: u64 = 0
+    while ci < counts.len() {
+    let query_count: u64 = counts[ci]
+    let ki: u64 = 0
+    while ki < caches.len() {
+    let cache_capacity: u64 = caches[ki]
+    let fi: u64 = 0
+    while fi < fetches.len() {
+    let first_needs_fetch: bool = fetches[fi]
+    let t = qs_completed_history()
+    let first = hist_to_poll_resp(t, "evicted", .ToTaskNum { n: 1u64 }).resp
+    let batches: std.Vec<ResponseType> = [.Raw { resp: first }]
+    let n: u64 = 0
+    while n < query_count {
+        let q = hist_to_poll_resp(t, "evicted", .AllHistory).resp
+        q.started_event_id = 0
+        q.query = .Some(qs_query("${n}"))
+        if first_needs_fetch && n == 0u64 {
+            q.history = .Some(temporal.api.history.v1.History { events: [] })
+        }
+        batches.push(.Raw { resp: q })
+        n += 1
+    }
+    let fetch_info = TestHistoryBuilder.full_history_info(t)
+    let fetch_reply = HistoryInfo.into_get_history_response(fetch_info)
+    let fetch_bytes = temporal.api.workflowservice.v1.GetWorkflowExecutionHistoryResponse.encode(fetch_reply)
+    let cfg = MockPollCfg.from_resp_batches("evicted", t, move batches)
+    cfg.num_expected_legacy_query_resps = query_count
+    cfg.enforce_correct_number_of_polls = true
+    let holder = build_mock_pollers(move cfg)
+    defer MocksHolder.release(move holder)
+    qs_set_cache(holder, cache_capacity)
+    if first_needs_fetch {
+        let _ = std.sync.Shared.with_mutex(holder.script, { mut s => {
+            temporalio.client.Script.override(mut s, "GetWorkflowExecutionHistory", [.Reply { proto: fetch_bytes }])
+        } })
+    }
+    provide {
+        Shutdown.Source(new_shutdown_state(), new_shutdown_wake()),
+        SlotDealer.Fixed(holder.counters.share()),
+        PollerCountObserver.None,
+        WorkflowTaskPollSource.MockPoll(holder.poll.share()),
+        WorkflowTaskPollBuffer.Permitted,
+        Workflows.Stub(holder.workflows.share(), WorkerClient.duplicate(holder.client), NamespaceCapabilities {}),
+        temporalio.client.GrpcCaller.Scripted(holder.script.share()),
+    } {
+        let task = Worker.poll_workflow_activation(holder.worker)?
+        let run_id = task.run_id.clone()
+        Worker.complete_workflow_activation(holder.worker, complete_workflow_completion(run_id.clone()))?
+        // Queries arrive while the completion's eviction is still outstanding.
+        let pumped = MocksHolder.pump_query_alongside(holder)
+        assert pumped == query_count
+        let eviction = Worker.poll_workflow_activation(holder.worker)?
+        if eviction.jobs[0].variant is .Some(.RemoveFromCache(_)) { () } else { assert false }
+        Worker.complete_workflow_activation(holder.worker, qs_empty(eviction.run_id.clone()))?
+        MocksHolder.release_run(holder, run_id.clone())
+        MocksHolder.sync(holder)
+
+        let replay = Worker.poll_workflow_activation(holder.worker)?
+        if replay.jobs[0].variant is .Some(.InitializeWorkflow(_)) { () } else { assert false }
+        Worker.complete_workflow_activation(holder.worker, complete_workflow_completion(replay.run_id.clone()))?
+        MocksHolder.sync(holder)
+
+        let seen: std.Vec<str> = []
+        let qi: u64 = 0
+        while qi < query_count {
+            let found: bool = false
+            let spins: u64 = 0
+            while spins < 3u64 && !found {
+                let next = Worker.poll_workflow_activation(holder.worker)?
+                assert next.run_id == run_id
+                if next.jobs[0].variant is .Some(.RemoveFromCache(_)) {
+                    Worker.complete_workflow_activation(holder.worker, qs_empty(next.run_id.clone()))?
+                    MocksHolder.release_run(holder, next.run_id.clone())
+                } else if next.jobs[0].variant is .Some(.InitializeWorkflow(_)) {
+                    Worker.complete_workflow_activation(holder.worker, complete_workflow_completion(next.run_id.clone()))?
+                } else if next.jobs[0].variant is .Some(.QueryWorkflow(q)) {
+                    let ty = q.query_type.clone()
+                    assert !seen.contains(ty)
+                    seen.push(ty.clone())
+                    if !first_needs_fetch {
+                        assert ty == "${qi}"
+                    }
+                    Worker.complete_workflow_activation(holder.worker, qs_query_ok(next.run_id.clone(), LEGACY_QUERY_ID.clone()))?
+                    found = true
+                } else {
+                    assert false
+                }
+                MocksHolder.sync(holder)
+                spins += 1
+            }
+            assert found
+            qi += 1
+        }
+        let done = MocksHolder.finish(holder)
+        assert done.ok
+    }
+    fi += 1
+    }
+    ki += 1
+    }
+    ci += 1
+    }
+    assert ci == 3u64
+    }
+}
+
+test "legacy_query_after_complete" {
+    // Their `legacy_query_after_complete(full_history = true)`: the only tasks are two copies of
+    // the completed history, each carrying a legacy query. Lang replays the timer and the
+    // completion, then answers each query. Between the queries the finished run is evicted and
+    // replayed again — the second query must still arrive.
+    provide { std.tasks.PoolTasks, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let t = canned_single_timer_wf_completes("1")
+        let q = hist_to_poll_resp(t, "fake_wf_id", .AllHistory).resp
+        q.query = .Some(qs_query("query-type"))
+        let cfg = MockPollCfg.from_resp_batches("fake_wf_id", t, [
+            .Raw { resp: q.clone() },
+            .Raw { resp: q },
+        ])
+        cfg.num_expected_legacy_query_resps = 2u64
+        let holder = build_mock_pollers(move cfg)
+        defer MocksHolder.release(move holder)
+        qs_set_cache(holder, 10u64)
+        provide {
+            Shutdown.Source(new_shutdown_state(), new_shutdown_wake()),
+            SlotDealer.Fixed(holder.counters.share()),
+            PollerCountObserver.None,
+            WorkflowTaskPollSource.MockPoll(holder.poll.share()),
+            WorkflowTaskPollBuffer.Permitted,
+            Workflows.Stub(holder.workflows.share(), WorkerClient.duplicate(holder.client), NamespaceCapabilities {}),
+            temporalio.client.GrpcCaller.Scripted(holder.script.share()),
+        } {
+            let act = Worker.poll_workflow_activation(holder.worker)?
+            Worker.complete_workflow_activation(holder.worker, start_timer_completion(act.run_id.clone(), 1u32))?
+            MocksHolder.sync(holder)
+            let done_act = Worker.poll_workflow_activation(holder.worker)?
+            Worker.complete_workflow_activation(holder.worker, complete_workflow_completion(done_act.run_id.clone()))?
+            MocksHolder.sync(holder)
+            let i: u64 = 0
+            while i < 2u64 {
+                let qact = Worker.poll_workflow_activation(holder.worker)?
+                if qact.jobs[0].variant is .Some(.RemoveFromCache(_)) {
+                    Worker.complete_workflow_activation(holder.worker, qs_empty(qact.run_id.clone()))?
+                    MocksHolder.release_run(holder, qact.run_id.clone())
+                    MocksHolder.sync(holder)
+                    let again = Worker.poll_workflow_activation(holder.worker)?
+                    Worker.complete_workflow_activation(holder.worker, start_timer_completion(again.run_id.clone(), 1u32))?
+                    let again2 = Worker.poll_workflow_activation(holder.worker)?
+                    Worker.complete_workflow_activation(holder.worker, complete_workflow_completion(again2.run_id.clone()))?
+                    MocksHolder.sync(holder)
+                    continue
+                }
+                if qact.jobs[0].variant is .Some(.QueryWorkflow(_)) { () } else { assert false }
+                Worker.complete_workflow_activation(holder.worker, qs_query_ok(qact.run_id.clone(), LEGACY_QUERY_ID.clone()))?
+                MocksHolder.sync(holder)
+                i += 1
+            }
+            let done = MocksHolder.finish(holder)
+            assert done.ok
+        }
+    }
+}

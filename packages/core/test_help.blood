@@ -348,6 +348,68 @@ pub fn MocksHolder.polls(h: MocksHolder) -> u64 {
     std.sync.Shared.with_mutex(h.poll, { st => { st.polls } })
 }
 
+/// True when `resp` carries a legacy query (their `PollWorkflowTaskQueueResponse.query`).
+///
+/// A task with that field may be delivered while its run still holds a workflow task — their
+/// streaming mock's query-only tasks. A normal history task is not: the scripted sequence stays
+/// gated on the outstanding map.
+pub fn poll_is_query_alongside(
+    resp: temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse,
+) -> bool {
+    resp.query is .Some(_)
+}
+
+/// Append a poll response to the workflow's queue (their `from_wft_stream` channel `send`).
+///
+/// Does not disturb tasks already queued. Clears `all_work_delivered` so a late send is still
+/// required to be taken.
+pub fn MocksHolder.push_poll(
+    h: MocksHolder,
+    resp: temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse,
+) -> () {
+    let wf_id: str = match resp.workflow_execution {
+        .Some(e) => e.workflow_id.clone(),
+        .None => "",
+    }
+    let _ = std.sync.Shared.with_mutex(h.poll, { mut st => {
+        st.outstanding.all_work_delivered = false
+        let found: bool = false
+        let i: u64 = 0
+        while i < st.queues.len() {
+            if st.queues[i].wf_id == wf_id {
+                st.queues[i].tasks.push(resp.clone())
+                found = true
+            }
+            i += 1
+        }
+        if !found {
+            st.queues.push(MockWfQueue { wf_id: wf_id, tasks: [resp.clone()] })
+        }
+    } })
+}
+
+/// Move every head query-alongside task whose run is still outstanding into the worker's
+/// query inbox (their stream delivering a query while a WFT is outstanding).
+///
+/// Only a head that normal `take_next` would have *skipped* is taken, and its token is not
+/// written into the outstanding map — the real WFT keeps the gate, so the scripted sequence
+/// of normal tasks is undisturbed. Returns how many queries were enqueued.
+pub fn MocksHolder.pump_query_alongside(h: MocksHolder) -> u64 {
+    let n: u64 = 0
+    let more: bool = true
+    while more {
+        let got = std.sync.Shared.with_mutex(h.poll, { mut st => { MockPollState.take_query_alongside(mut st) } })
+        match move got {
+            .Some(resp) => {
+                workflows_enqueue_query_alongside(h.workflows, resp)
+                n += 1
+            },
+            .None => more = false,
+        }
+    }
+    n
+}
+
 /// The serial-poll worker config their `test_worker_cfg` builds.
 ///
 /// Nexus stays off: `WorkerConfig.validate` rejects it in this slice. The task queue is the fixed
@@ -624,6 +686,32 @@ pub fn MockPollState.take_next(
         s.blocked_polls = s.blocked_polls + 1u64
     }
     if found { .Some(chosen) } else { .None }
+}
+
+/// Pop the next legacy-query head whose run already holds a workflow task.
+///
+/// Their streaming mock (`from_wft_stream`) delivers a query task while a WFT for the same run
+/// is outstanding. The pull harness's `take_next` will not — that gate is what keeps the
+/// scripted sequence. This pop is the exception: it takes only a head `take_next` would skip,
+/// and it does not replace the outstanding token, so the next normal task stays gated.
+pub fn MockPollState.take_query_alongside(
+    mut s: MockPollState,
+) -> std.Option<temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse> {
+    let q: u64 = 0
+    while q < s.queues.len() {
+        if s.queues[q].next < s.queues[q].tasks.len() {
+            let run_id = queue_head_run_id(s.queues[q])
+            if poll_is_query_alongside(s.queues[q].tasks[s.queues[q].next]) && OutstandingWFTMap.has_run(s.outstanding, run_id) {
+                let at = s.queues[q].next
+                let resp = dup_poll(s.queues[q].tasks[at])
+                s.queues[q].next = at + 1u64
+                mark_delivered(mut s)
+                return .Some(resp)
+            }
+        }
+        q += 1
+    }
+    .None
 }
 
 /// Check the tallies (their mockall `times` checks).
