@@ -1379,3 +1379,72 @@ Divergences:
 - 2027-01-01 — **Their `finish`'s `complete_execution` + `drain_pollers_and_shutdown` become the
   stamp test's completion sequence** (complete the LA → poll the resolution activation →
   CompleteWorkflow → `Worker.shutdown`) — the harness's Worker has no drain-and-shutdown helper.
+
+## Phase-2 step 5, M5b-2b M4 — LIVE acceptance: the update + legacy-query round-trip (2027-01-01, `packages/core`, `packages/client`)
+
+Shipped in M4: the slice's acceptance on the dev server (127.0.0.1:7233, server 1.33.0) — a
+workflow receives a legacy query AND an update, each round-tripping through its OWN activation —
+plus the raw `Client.update_workflow_execution` RPC that makes the round-trip real (+343 LOC:
+29 client, 314 test). `blood check` clean, `blood lint` 129 (baseline, 0 new), **355 workspace
+tests pass offline** (18 gated skips), **368 pass with `TEMPORAL_LIVE=1`** (the 5
+`TEMPORAL_RUST_WORKER` skips). Branch: `phase2-step5-update-queries`.
+
+| file | what |
+|---|---|
+| `client.blood` | `Client.update_workflow_execution` + `decode_update_workflow_execution_response` — the raw update RPC, the tier their `SignalWorkflowExecution` / `QueryWorkflow` live on |
+| `hello_world_live_tests.blood` | the M4 acceptance test |
+
+The flow (transcript of the passing run):
+
+1. WFT #1 → `InitializeWorkflow`; zero-command completion (the run waits).
+2. The QUERY leg: the `QueryWorkflow` RPC blocks until answered → the server schedules a
+   legacy-query task → the activation carries `QueryWorkflow { query_id: "legacy_query",
+   query_type: "query-type" }` → answered via `RespondToQuery(QuerySuccess "query-answered")` →
+   the query RPC returns the answer. The query task adds NO history events (their documented
+   legacy-query shape).
+3. The UPDATE leg: the `UpdateWorkflowExecution` RPC (wait stage `Completed`) → the activation
+   carries `DoUpdate { id, name: "greet" }` → completed with `[UpdateResponse(Accepted),
+   UpdateResponse(Completed "update done"), CompleteWorkflow("wf done")]` → the update RPC
+   returns `Success("update done")`.
+4. Clean shutdown (all slots returned, both pollers joined), `get_result == "wf done"`, and the
+   history assertions: `UpdateAccepted` ×1, `UpdateCompleted` ×1, `WorkflowExecutionCompleted`
+   present, `UpdateAdmitted` ×0 (see the divergences).
+
+Parity oracle — their tests by name:
+
+| their test | the port | status |
+|---|---|---|
+| `core_tests/queries.rs::legacy_query` (rstest `include_history` ∈ {false, true}) | the M4 query leg replays the `include_history: false` shape live (the query task carries no history); the machine-level port is `queries_tests.blood::legacy_query` (M2c) | matched |
+| `core_tests/updates.rs::update_activation_has_update_id` | the M4 update leg's `DoUpdate` job (id + name legs) live; the machine-level port is `workflow_machines_tests.blood::update_activation_has_update_id` (M1) | matched |
+
+Follow-up #1 (numbered, deferred): **the handle-level update API** — their `start_update` /
+`execute_update` / `WorkflowUpdateHandle` (`crates/client/src/workflow_handle.rs`:
+`build_update_workflow_request`; `start_update` = stage `Accepted`, `execute_update` = stage
+`Completed` + result). The M4 test drives the raw RPC; the handle API lands with the M6
+client-ergonomics fan-out.
+
+Divergences:
+
+- 2027-01-01 — **The client's update path is the raw `UpdateWorkflowExecution` RPC** (the tier
+  `SignalWorkflowExecution` / `QueryWorkflow` live on): the handle-level API is Follow-up #1
+  above. The acceptance wording ("if the client has no update path, document it as a numbered
+  follow-up") is satisfied by this split.
+- 2027-01-01 — **The two blocking RPCs + the worker driving are ONE `all`, not two sequential
+  `all`s**: BIR's `UseUninit` ("reading from an uninitialized or already-moved slot") refuses
+  the SECOND of two sequential destructuring `all`s whose first branch reads a by-value
+  worker-side value — a compiler quirk (a minimal repro with plain structs + a service +
+  `scope`/`fork`/`defer` scaffolding compiles; the real `Worker` + RPC shape does not, and
+  re-binding the value before the second `all` does not help). Branch 1 sends the RPCs in
+  sequence (query → update), branch 2 drives the activations in sequence (query task → update
+  task); the interlock is deadlock-free — branch 2's second poll waits for the update task that
+  branch 1's RPC creates, and branch 1's update RPC returns only when branch 2 completes it.
+  Their live tests carry no such constraint (the Rust worker drives from separate tasks).
+- 2027-01-01 — **`WorkflowExecutionUpdateAdmitted` is asserted ×0**: server 1.33.0 writes that
+  event only for DURABLY admitted updates (reset / history-replication conflicts — their
+  persistence docs: updates in the Admitted state are "typically non-durable"); a normally
+  admitted update shows only `UpdateAccepted` + `UpdateCompleted`. Their machine reads the
+  admitted event only on the durable-replay path (the `update_admitted_event_messages` stash);
+  the M1 ports construct it where their histories carry it.
+- 2027-01-01 — **The M4 test is the first live test with a client RPC in flight while the worker
+  drives** — the earlier live tests complete their RPCs before the next activation. The `all`
+  structure is the harness's answer to a blocking RPC.
