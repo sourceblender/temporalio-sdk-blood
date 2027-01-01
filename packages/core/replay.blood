@@ -8,12 +8,25 @@ namespace temporalio.core
 //   * `crates/sdk-core/src/replay/history_info.rs` — the `HistoryInfo` validation + the
 //     poll-response construction (`HistoryInfo` itself lives in `history_builder.blood`).
 //
+// M6 Lane 7 additions (the gold-fixture substrate + the lang feed side):
+//   * `crates/sdk-core/src/replay/history_builder.rs:55` — `TestHistoryBuilder::from_history`
+//     (the gold fixtures' events → a builder).
+//   * the gold `.bin`'s `History::decode_length_delimited` loop (prost's `Message` trait — a
+//     varint length prefix then that many bytes, repeated; their test asserts the buffer is
+//     empty after the last decode) → `LengthDelimitedReader`.
+//   * `TestHistoryBuilder::add_marker_recorded` — the fanout test's
+//     `history.add(MarkerRecordedEventAttributes { .. })` (the marker details come from the
+//     machines' recorded commands, not from the builder's own construction).
+//   * `crates/sdk-core/src/replay/mod.rs:214-249` — the `HistoryFeeder`/`HistoryFeederStream`
+//     mpsc pair → a `std.sync.Channel` (the decisions below).
+//
 // Divergences (docs/CLONE-MAP.md, 2027-01-01):
 //
 // * **The history stream is a `Vec`, not a `Stream`.** Their `ReplayWorkerInput` consumes a
 //   `Stream<Item = HistoryForReplay>`; Blood's harness is pull-driven, so the stream is the
-//   data. `HistoryFeeder`/`HistoryFeederStream` (their mpsc pair, the lang SDK's feed side)
-//   are deferred to the lang lane with the `WorkflowReplayer` that feeds them.
+//   data. The `HistoryFeeder`/`HistoryFeederStream` pair (their mpsc pair, the lang SDK's feed
+//   side) lands with Lane 7 below — mapped onto `std.sync.Channel`, consumed by the feed legs
+//   rather than by the replay worker (whose input stays the `Vec`).
 // * **The worker auto-shutdown is a dead poll source.** Their `Historator` cancels a
 //   `CancellationToken` when the histories run out; the worker's poll loop then ends. Here
 //   the exhausted historator makes `WorkflowTaskPollSource.Replay.poll` return `.None`, which
@@ -390,4 +403,199 @@ priv fn free_replay_poll(
     std.sync.Shared.release_mutex(move historator)
     std.sync.Shared.release_mutex(move workflows)
     std.sync.Shared.release_mutex(move script)
+}
+
+// ---------------------------------------------------------------------------------------------
+// M6 Lane 7 — `TestHistoryBuilder::from_history` (their history_builder.rs:55)
+// ---------------------------------------------------------------------------------------------
+
+/// Construct from a pre-existing list of history events (their `TestHistoryBuilder::from_history`).
+///
+/// The builder's id cursor is the last event's id; the three WFT id fields take the LAST event of
+/// each matching type (their `find_matching_id` scans in reverse and defaults to 0).
+/// `original_run_id` comes from the workflow execution started event's
+/// `original_execution_run_id` — their `expect("Run id must be discoverable")` becomes the `""`
+/// fallback the `HistoryForReplay.orig_run_id` divergence already records.
+pub fn TestHistoryBuilder.from_history(
+    move events: std.Vec<temporal.api.history.v1.HistoryEvent>,
+) -> TestHistoryBuilder {
+    let scheduled_id: i64 = 0i64
+    let started_id: i64 = 0i64
+    let completed_id: i64 = 0i64
+    let original_run_id: str = ""
+    let count: u64 = events.len()
+    let i: u64 = 0
+    while i < count {
+        let e: temporal.api.history.v1.HistoryEvent =
+            events.get_cloned(i) ?? temporal.api.history.v1.HistoryEvent {}
+        if e.event_type is .WorkflowTaskScheduled {
+            scheduled_id = e.event_id
+        }
+        if e.event_type is .WorkflowTaskStarted {
+            started_id = e.event_id
+        }
+        if e.event_type is .WorkflowTaskCompleted {
+            completed_id = e.event_id
+        }
+        if i == 0u64 {
+            match e.attributes {
+                .Some(.WorkflowExecutionStartedEventAttributes(a)) => {
+                    original_run_id = a.original_execution_run_id.clone()
+                },
+                _ => (),
+            }
+        }
+        i += 1u64
+    }
+    let last_id: i64 = if count == 0u64 {
+        0i64
+    } else {
+        events[count - 1u64].event_id
+    }
+    TestHistoryBuilder {
+        events: events,
+        current_event_id: last_id,
+        workflow_task_scheduled_event_id: scheduled_id,
+        final_workflow_task_started_event_id: started_id,
+        previous_task_completed_id: completed_id,
+        original_run_id: original_run_id,
+    }
+}
+
+/// Add a marker event from ready-made attributes (their `history.add(MarkerRecordedEventAttributes
+/// { .. })` in the fanout test — the recorded commands' marker details go in verbatim, with the
+/// workflow-task-completed id the test pins).
+pub fn TestHistoryBuilder.add_marker_recorded(
+    mut t: TestHistoryBuilder,
+    move attrs: temporal.api.history.v1.MarkerRecordedEventAttributes,
+) -> i64 {
+    TestHistoryBuilder.push_event(mut t, .MarkerRecorded, .MarkerRecordedEventAttributes(attrs))
+}
+
+// ---------------------------------------------------------------------------------------------
+// M6 Lane 7 — the length-delimited History reader (the gold `.bin` fixture)
+// ---------------------------------------------------------------------------------------------
+
+/// A cursor over a buffer of length-delimited protos — their `History::decode_length_delimited`
+/// loop over the `include_bytes!` buffer (prost reads a varint length prefix, then that many
+/// bytes; their test asserts the buffer is empty after the last decode).
+pub struct LengthDelimitedReader {
+    pub data: std.Vec<u8>,
+    pub pos: u64,
+}
+
+pub fn LengthDelimitedReader.new(move data: std.Vec<u8>) -> LengthDelimitedReader {
+    LengthDelimitedReader { data: data, pos: 0u64 }
+}
+
+/// Their `assert!(histories.is_empty())` — no bytes left after the last History.
+pub fn LengthDelimitedReader.is_empty(r: LengthDelimitedReader) -> bool {
+    r.pos >= r.data.len()
+}
+
+/// Decode the next length-delimited `History`, or `.None` at the end of the buffer (their
+/// `History::decode_length_delimited(&mut histories).unwrap()`).
+pub fn LengthDelimitedReader.next_history(
+    mut r: LengthDelimitedReader,
+) -> std.Option<temporal.api.history.v1.History> fails { proto.Error } {
+    if r.pos >= r.data.len() {
+        return .None
+    }
+    // The varint length prefix (base-128, little-endian groups — at most 10 bytes for a u64).
+    let cursor: u64 = r.pos
+    let length: u64 = 0u64
+    let shift: u64 = 0u64
+    loop {
+        let b: u8 = r.data[cursor]
+        cursor = cursor + 1u64
+        let piece: u64 = (b & 0x7fu8).to_u64()
+        length = length + (piece << shift)
+        if b < 0x80u8 {
+            break
+        }
+        shift = shift + 7u64
+    }
+    let start: u64 = cursor
+    let end: u64 = start + length
+    let chunk: std.Vec<u8> = r.data.clone().slice(start, end)
+    let history: temporal.api.history.v1.History =
+        temporal.api.history.v1.History.decode(chunk.view_of(), proto.Options.standard())?
+    r.pos = end
+    .Some(history)
+}
+
+// ---------------------------------------------------------------------------------------------
+// M6 Lane 7 — `HistoryFeeder` / `HistoryFeederStream` (their replay/mod.rs:214-249)
+// ---------------------------------------------------------------------------------------------
+
+/// The shared block of a feeder pair — the mpsc channel both halves hold a reference to.
+pub struct HistoryFeederState {
+    pub channel: std.sync.Channel<HistoryForReplay>,
+}
+
+/// Allows lang to feed histories into the replayer one at a time. Simply drop the feeder to
+/// signal to the worker that you're done and it should initiate shutdown (their `HistoryFeeder`).
+///
+/// The mpsc pair becomes a `std.sync.Channel`: the feeder half owns the producer `Sink` (the
+/// blocking `tx.send` is `Sink.send`, which waits for room), and the stream half owns the shared
+/// channel reference (their `poll_recv` is `Channel.recv`, which fails `ChannelClosed` once empty
+/// and closed). Dropping the last live `Sink` closes the channel — their "drop the feeder to
+/// signal shutdown".
+pub struct HistoryFeeder {
+    pub state: std.sync.Shared<std.sync.Mutex<HistoryFeederState>>,
+    pub sink: std.sync.Sink<HistoryForReplay>,
+}
+
+/// The stream half of a [HistoryFeeder] (their `HistoryFeederStream`).
+pub struct HistoryFeederStream {
+    pub state: std.sync.Shared<std.sync.Mutex<HistoryFeederState>>,
+}
+
+/// Make a new history feeder, which will store at most `buffer_size` histories before `feed`
+/// blocks. Returns a feeder which will be used to feed in histories, and a stream you can pass
+/// to one of the replay worker init functions (their `HistoryFeeder::new`).
+pub fn HistoryFeeder.new(buffer_size: u64) -> (HistoryFeeder, HistoryFeederStream) {
+    let channel: std.sync.Channel<HistoryForReplay> = std.sync.Channel.new<HistoryForReplay>(buffer_size)
+    let sink: std.sync.Sink<HistoryForReplay> = std.sync.Channel.sink(channel)
+    let state: std.sync.Shared<std.sync.Mutex<HistoryFeederState>> =
+        std.sync.Shared.new_mutex(HistoryFeederState { channel: channel })
+    let stream_state: std.sync.Shared<std.sync.Mutex<HistoryFeederState>> = state.share()
+    (
+        HistoryFeeder { state: state, sink: sink },
+        HistoryFeederStream { state: stream_state },
+    )
+}
+
+/// Feed a new history into the replayer, blocking if there is not room to accept another history
+/// (their `HistoryFeeder::feed` — the blocking `tx.send`; the send error is their `?`).
+pub fn HistoryFeeder.feed(
+    f: HistoryFeeder,
+    move history: HistoryForReplay,
+) -> std.Result<(), std.sync.SendError<HistoryForReplay>> {
+    std.sync.Sink.send(f.sink, move history)
+}
+
+/// Release the feeder — dropping the last live `Sink` closes the channel, which is their "drop
+/// the feeder to signal shutdown" (the stream's next `recv` then fails `ChannelClosed`).
+pub fn HistoryFeeder.release(move f: HistoryFeeder) -> () {
+    std.sync.Sink.release(move f.sink)
+    std.sync.Shared.release_mutex_with(move f.state) { move s => std.sync.Channel.release(move s.channel) }
+}
+
+/// The next history, or `.None` when the feeder was dropped and the buffer is empty (their
+/// `HistoryFeederStream`'s `Stream::poll_next` returning `None` — the replay worker ends).
+pub fn HistoryFeederStream.next(s: HistoryFeederStream) -> std.Option<HistoryForReplay> {
+    let got: std.Result<HistoryForReplay, std.sync.ChannelClosed> = try {
+        std.sync.Shared.with_mutex(s.state, { st => { std.sync.Channel.recv(st.channel)? } })
+    }
+    match move got {
+        .Ok(history) => .Some(history),
+        .Err(_) => .None,
+    }
+}
+
+/// Release the stream half. The channel itself is released by the last holder (the feeder or
+/// the stream) through `release_mutex_with`.
+pub fn HistoryFeederStream.release(move s: HistoryFeederStream) -> () {
+    std.sync.Shared.release_mutex_with(move s.state) { move st => std.sync.Channel.release(move st.channel) }
 }

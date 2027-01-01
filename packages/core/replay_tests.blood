@@ -17,11 +17,15 @@ namespace temporalio.core
 //
 // Divergences (docs/CLONE-MAP.md, 2027-01-01):
 //
-// * **The two gold tests + `local_activity_fanout_replay` are deferred** (CLONE-MAP): the
-//   gold fixtures need `TestHistoryBuilder::from_history`, a length-delimited `History`
-//   reader and the first file-reading test in the tree (a cwd-relative `include_str!`
-//   analogue); the Fanout workflow rides on them. The same machinery they exercise
-//   (LA replay against recorded markers) is covered by the ported legs below.
+// * **The two gold tests + `local_activity_fanout_replay` + `chunking_mode_is_chosen_only_on_
+//   first_completion` + the two `history_info` tests landed with M6 Lane 7.** The gold
+//   fixtures ride on `TestHistoryBuilder::from_history` + the length-delimited `History`
+//   reader (replay.blood) and the workspace-file walk-up (the `crst_workspace_file` precedent
+//   — their `include_str!`/`include_bytes!` analogue). The chunking leg's feature is pinned
+//   `true` (`WM_DISABLE_WORKFLOW_TASK_CHUNKING` — their `cfg!(feature = ...)`).
+// * **The `HistoryFeeder` leg is substrate, not a ported test** — its only upstream consumer
+//   (`replay.rs:334`) is one of the twelve deferred `integ_tests/workflow_tests/replay.rs`
+//   legs, so the feeder pair gets a small feed/stream/close leg of its own.
 // * **`job_names`'s panic arm is `""`** — their matcher is exhaustive over the job set;
 //   the ported legs never see another variant.
 // * **`replay_matches_live_activations` compares job names + resolution identity**, not
@@ -1564,5 +1568,727 @@ test "local_activity_queued_before_eviction_runs_only_for_rebuilt_run" {
             }
             ei += 1u64
         }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// M6 Lane 7 — the gold fixtures (their `histories_without_activation_indices_*` tests)
+// ---------------------------------------------------------------------------------------------
+
+/// The gold fixture files, relative to the workspace root (their `include_str!` /
+/// `include_bytes!` of `tests/histories/la_replay_without_activation_index.{json,bin}`).
+const RD_GOLD_JSON: str = "packages/core/histories/la_replay_without_activation_index.json"
+const RD_GOLD_BIN: str = "packages/core/histories/la_replay_without_activation_index.bin"
+const RD_GOLD_BIN_MAX: u64 = 10_000_000
+
+/// Find a text file relative to the workspace root, walking up from the CWD (the
+/// `crst_workspace_file` precedent — the tests may run from the workspace root or from a
+/// package directory).
+fn rd_workspace_file(move rel: str) -> std.Option<str> needs { std.sys.Fs } {
+    let dir: str = "."
+    let i: u64 = 0
+    while i < 6u64 {
+        let candidate: str = std.path.join(dir, rel)
+        if std.sys.Fs.exists(candidate) ?? false {
+            return .Some(std.sys.Fs.read_text(candidate) ?? "")
+        }
+        dir = std.path.join(dir, "..")
+        i += 1u64
+    }
+    .None
+}
+
+/// The same walk-up for the binary fixture (their `include_bytes!`).
+fn rd_workspace_bytes(move rel: str) -> std.Option<std.Vec<u8>> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let dir: str = "."
+    let i: u64 = 0
+    while i < 6u64 {
+        let candidate: str = std.path.join(dir, rel)
+        if std.sys.Fs.exists(candidate) ?? false {
+            return .Some(std.bytes.Bytes.into_vec(std.sys.Fs.read_regular_bounded(candidate, RD_GOLD_BIN_MAX)?))
+        }
+        dir = std.path.join(dir, "..")
+        i += 1u64
+    }
+    .None
+}
+
+/// One gold fixture entry's JSON side (their `gold["name"]` / `gold["workflow"]` /
+/// `gold["activations"]`).
+@derive(std.Json)
+pub struct RdGoldJson {
+    pub name: str,
+    pub workflow: str,
+    pub activations: std.Vec<std.Vec<str>>,
+}
+
+/// A gold fixture entry (their `Gold`): the name, the workflow ("Fanout" for
+/// `FanoutWorkflow`, otherwise the `OnFirstResult` name), the recorded events, and the
+/// activations Core produced when replaying them.
+pub struct RdGold {
+    pub name: str,
+    pub workflow: str,
+    pub events: std.Vec<temporal.api.history.v1.HistoryEvent>,
+    pub activations: std.Vec<std.Vec<str>>,
+}
+
+/// The gold fixtures: the JSON list zipped with the length-delimited `History` buffer, in the
+/// file's order (their `histories_without_activation_indices`).
+pub fn rd_gold_histories() -> std.Vec<RdGold> needs { std.sys.Fs }
+    fails { std.sys.IoError, proto.Error, std.json.Bad } {
+    let text: str = rd_workspace_file(move RD_GOLD_JSON) ?? ""
+    let golds: std.Vec<RdGoldJson> = std.json.decode(text)?
+    let maybe_bytes: std.Option<std.Vec<u8>> = rd_workspace_bytes(move RD_GOLD_BIN)?
+    let no_bytes: std.Vec<u8> = []
+    let bytes: std.Vec<u8> = match maybe_bytes {
+        .Some(v) => v,
+        .None => no_bytes,
+    }
+    let reader = LengthDelimitedReader.new(bytes)
+    let out: std.Vec<RdGold> = []
+    let i: u64 = 0
+    while i < golds.len() {
+        let g = golds[i]
+        let history: std.Option<temporal.api.history.v1.History> = reader.next_history()?
+        let events: std.Vec<temporal.api.history.v1.HistoryEvent> = match history {
+            .Some(h) => h.events.clone(),
+            .None => [],
+        }
+        out.push(RdGold {
+            name: g.name.clone(),
+            workflow: g.workflow.clone(),
+            events: events,
+            activations: g.activations.clone(),
+        })
+        i += 1u64
+    }
+    // Their `assert!(histories.is_empty())` — the buffer is empty after the last decode.
+    assert LengthDelimitedReader.is_empty(reader)
+    out
+}
+
+/// Their `on_first_result_named` — the `OnFirstResult` whose debug format is the name.
+pub fn rd_on_first_result_named(move name: str) -> RdOnFirstResult {
+    if name == "CancelActivity" {
+        return .CancelActivity
+    }
+    if name == "CancelLaThenActivity" {
+        return .CancelLaThenActivity
+    }
+    if name == "Nothing" {
+        return .Nothing
+    }
+    // Their `.unwrap()` panics on an unknown name.
+    assert false
+    .Nothing
+}
+
+test "histories_without_activation_indices_replay_unchanged" {
+    // Their gold test: every fixture replays to the recorded activations.
+    provide { std.tasks.PoolTasks, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.SystemFs } {
+        let golds = rd_gold_histories()?
+        let i: u64 = 0
+        while i < golds.len() {
+            let gold = golds[i]
+            let t = TestHistoryBuilder.from_history(gold.events.clone())
+            let mode: RdReplayMode = if gold.workflow == "Fanout" {
+                .Fanout
+            } else {
+                .Respond { on_first: rd_on_first_result_named(gold.workflow.clone()) }
+            }
+            let activations = rd_replay(t, mode)?
+            // Their `assert_eq!(activations.unwrap(), expected, "{name}")`.
+            assert rp_activations_eq(activations, gold.activations)
+            i += 1u64
+        }
+    }
+}
+
+test "histories_without_activation_indices_continue_and_replay" {
+    // Their second gold test: a worker picks up a workflow at its latest WFT, after an older
+    // Core recorded the earlier ones. Only the fixtures with at least two WFT starts continue
+    // (the three "Nothing" golds — the Fanout fixtures have one).
+    provide { std.tasks.PoolTasks, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.SystemFs } {
+        let golds = rd_gold_histories()?
+        let continued: u64 = 0
+        let i: u64 = 0
+        while i < golds.len() {
+            let gold = golds[i]
+            // Their `wft_starts` collection + the `[_, .., last_wft_started]` pattern.
+            let wft_starts: std.Vec<i64> = []
+            let ei: u64 = 0
+            while ei < gold.events.len() {
+                let e = gold.events[ei]
+                if e.event_type is .WorkflowTaskStarted {
+                    wft_starts.push(e.event_id)
+                }
+                ei += 1u64
+            }
+            if wft_starts.len() >= 2u64 {
+                let last_wft_started: i64 = wft_starts[wft_starts.len() - 1u64]
+                let truncated: std.Vec<temporal.api.history.v1.HistoryEvent> = []
+                let ti: u64 = 0
+                while ti < gold.events.len() {
+                    let e = gold.events[ti]
+                    if e.event_id <= last_wft_started {
+                        truncated.push(e.clone())
+                    }
+                    ti += 1u64
+                }
+                let on_first = rd_on_first_result_named(gold.workflow.clone())
+                let t = TestHistoryBuilder.from_history(truncated)
+                // The live leg: drive the truncated history; an activation with no jobs means
+                // Core wants the queued LAs resolved (their `requested.is_empty()` break).
+                let live = rd_manager(t.clone())
+                let live_activations: std.Vec<std.Vec<str>> = []
+                loop {
+                    let activation = ReplayManager.get_next_activation(mut live)?
+                    if activation.jobs.len() == 0u64 {
+                        let drained = ReplayManager.drain_queued_local_activities(mut live)
+                        let requested: std.Vec<u32> = []
+                        let di: u64 = 0
+                        while di < drained.len() {
+                            match drained[di] {
+                                .New(nla) => requested.push(nla.schedule_cmd.seq),
+                                _ => (),
+                            }
+                            di += 1u64
+                        }
+                        if requested.len() == 0u64 {
+                            break
+                        }
+                        let ri: u64 = 0
+                        while ri < requested.len() {
+                            let _ = rp_resolve(mut live, requested[ri])?
+                            ri += 1u64
+                        }
+                        continue
+                    }
+                    let jobs = rd_job_names(activation)
+                    let cmds = rd_respond(on_first, jobs)
+                    let _ = ReplayManager.push_commands_and_iterate(mut live, cmds)?
+                    live_activations.push(jobs)
+                }
+                let hist = rd_record_wft_completion(t, mut live)
+                // Their `assert!(live.machines.workflow_is_finished(), "{name}")`.
+                assert wm_workflow_is_finished(live.wfm)
+                let replay_activations = rd_replay(hist, .Respond { on_first })?
+                assert rp_activations_eq(replay_activations, live_activations)
+                continued = continued + 1u64
+            }
+            i += 1u64
+        }
+        // Their `assert!(continued > 0)`.
+        assert continued > 0u64
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// M6 Lane 7 — `local_activity_fanout_replay` (the rstest case enumeration loops over the cases)
+// ---------------------------------------------------------------------------------------------
+
+/// All ordered selections of `size` elements from `xs` (Rust's `permutations(size)` — the
+/// batch enumeration of the fanout test).
+pub fn rd_ordered_selections(move xs: std.Vec<u32>, size: u64) -> std.Vec<std.Vec<u32>> {
+    if size == 0u64 {
+        let empty: std.Vec<u32> = []
+        return [empty]
+    }
+    let out: std.Vec<std.Vec<u32>> = []
+    let i: u64 = 0
+    while i < xs.len() {
+        // `xs` without index `i`.
+        let rest: std.Vec<u32> = []
+        let j: u64 = 0
+        while j < xs.len() {
+            if j != i {
+                rest.push(xs[j])
+            }
+            j += 1u64
+        }
+        let subs = rd_ordered_selections(move rest, size - 1u64)
+        let si: u64 = 0
+        while si < subs.len() {
+            let sel: std.Vec<u32> = [xs[i]]
+            let ki: u64 = 0
+            while ki < subs[si].len() {
+                sel.push(subs[si][ki])
+                ki += 1u64
+            }
+            out.push(sel)
+            si += 1u64
+        }
+        i += 1u64
+    }
+    out
+}
+
+pub fn rd_u32_vec_eq(a: std.Vec<u32>, b: std.Vec<u32>) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let i: u64 = 0
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// The pending payload for `seq` (their `workflow.outstanding[seq].result()`).
+pub fn rd_outstanding_payload(w: view RdFanoutWorkflow, seq: u32) -> temporal.api.common.v1.Payload {
+    let idx: u64 = 0
+    while idx < w.seqs.len() {
+        if w.seqs[idx] == seq {
+            return rd_activity_payload(w.kinds[idx])
+        }
+        idx += 1u64
+    }
+    // Their `.unwrap()` panics on an unknown seq.
+    temporalio.common.to_json_payload("")
+}
+
+/// A completed LA resolution (their `notify_of_local_result(LocalResolution::LocalActivity(..))`).
+pub fn rd_la_resolution(
+    seq: u32,
+    move payload: temporal.api.common.v1.Payload,
+) -> LocalResolution {
+    LocalResolution.LocalActivity(LocalActivityResolution {
+        seq: seq,
+        result: LocalActivityExecutionResult.Completed(coresdk.activity_result.Success {
+            result: .Some(payload),
+        }),
+        runtime: std.time.nanos(0u64),
+        attempt: 1u32,
+        backoff: .None,
+        original_schedule_time: .None,
+    })
+}
+
+/// Their legacy strip: the marker's `data` payload round-trips through
+/// `LocalActivityMarkerDataJson` with `activation_index` / `activation_sub_index` removed.
+pub fn rd_marker_details_without_activation_indices(
+    details: std.Vec<temporal.api.history.v1.MarkerRecordedEventAttributes_DetailsEntry>,
+) -> std.Vec<temporal.api.history.v1.MarkerRecordedEventAttributes_DetailsEntry>
+    fails { temporalio.common.PayloadConversionError } {
+    let out: std.Vec<temporal.api.history.v1.MarkerRecordedEventAttributes_DetailsEntry> = []
+    let i: u64 = 0
+    while i < details.len() {
+        let e = details[i].clone()
+        // The replacement entry, when this is a `data` payload with a body.
+        let replaced: std.Option<temporal.api.history.v1.MarkerRecordedEventAttributes_DetailsEntry> = .None
+        let value: std.Option<temporal.api.common.v1.Payloads> = e.value.clone()
+        match value {
+            .Some(v) => {
+                if e.key == "data" && v.payloads.len() > 0u64 {
+                    let j: LocalActivityMarkerDataJson =
+                        temporalio.common.from_json_payload(v.payloads[0].clone())?
+                    let stripped = LocalActivityMarkerDataJson {
+                        seq: j.seq,
+                        attempt: j.attempt,
+                        activity_id: j.activity_id,
+                        activity_type: j.activity_type,
+                        complete_time: j.complete_time,
+                        backoff: j.backoff,
+                        original_schedule_time: j.original_schedule_time,
+                        activation_index: .None,
+                        local_activity_origin: j.local_activity_origin,
+                        activation_sub_index: .None,
+                    }
+                    replaced = .Some(temporal.api.history.v1.MarkerRecordedEventAttributes_DetailsEntry {
+                        key: "data",
+                        value: .Some(temporal.api.common.v1.Payloads {
+                            payloads: [temporalio.common.to_json_payload(stripped)],
+                        }),
+                    })
+                }
+            },
+            .None => (),
+        }
+        match replaced {
+            .Some(r) => out.push(r),
+            .None => out.push(e),
+        }
+        i += 1u64
+    }
+    out
+}
+
+/// One enumeration path (their `paths` entry): the workflow state, the batches taken so far,
+/// and how much of the work order is consumed.
+pub struct RdFanoutPath {
+    pub workflow: RdFanoutWorkflow,
+    pub batches: std.Vec<std.Vec<u32>>,
+    pub work_done: u64,
+}
+
+/// One `local_activity_fanout_replay` case: enumerate every legal completion order and
+/// activation partition for `work_order`, then drive each plan live, record it, and replay it.
+pub fn rp_fanout_case(
+    move work_order: std.Vec<u32>,
+    legacy: bool,
+) -> std.Result<(), WFMachinesError> needs { std.sys.Clock }
+    fails { temporalio.common.PayloadConversionError } {
+    let start = rp_start_history()
+    // The enumeration phase: a stack of workflow states (their `paths.pop()` is LIFO).
+    let initial = RdFanoutWorkflow {}
+    let first_manager = rd_manager(start.clone())
+    let first_activation = ReplayManager.get_next_activation(mut first_manager)?
+    let _ = rd_fanout_activate(mut initial, first_activation)
+    let paths: std.Vec<RdFanoutPath> = [
+        RdFanoutPath { workflow: initial, batches: [], work_done: 0u64 },
+    ]
+    let plans: std.Vec<std.Vec<std.Vec<u32>>> = []
+    while paths.len() > 0u64 {
+        let path: RdFanoutPath = std.Vec.pop(mut paths)
+            ?? RdFanoutPath { workflow: RdFanoutWorkflow {}, batches: [], work_done: 0u64 }
+        if path.workflow.finished {
+            plans.push(path.batches)
+            continue
+        }
+        // Every legal completion order + activation partition from here.
+        let seqs: std.Vec<u32> = path.workflow.seqs.clone()
+        let size: u64 = 1u64
+        while size <= seqs.len() {
+            let selections = rd_ordered_selections(seqs.clone(), size)
+            let si: u64 = 0
+            while si < selections.len() {
+                let batch: std.Vec<u32> = selections[si].clone()
+                // The batch's work seqs (their `filter(|seq| *seq <= 3)`).
+                let work: std.Vec<u32> = []
+                let wi: u64 = 0
+                while wi < batch.len() {
+                    if batch[wi] <= 3u32 {
+                        work.push(batch[wi])
+                    }
+                    wi += 1u64
+                }
+                let next_work_done: u64 = path.work_done + work.len()
+                let expected: std.Vec<u32> = work_order.slice(path.work_done, next_work_done)
+                if !rd_u32_vec_eq(work, expected) {
+                    si += 1u64
+                    continue
+                }
+                // The activation resolving the batch, and the workflow state after it.
+                let jobs: std.Vec<coresdk.workflow_activation.WorkflowActivationJob> = []
+                let ji: u64 = 0
+                while ji < batch.len() {
+                    let seq = batch[ji]
+                    let payload = rd_outstanding_payload(path.workflow, seq)
+                    jobs.push(coresdk.workflow_activation.WorkflowActivationJob {
+                        variant: .Some(.ResolveActivity(coresdk.workflow_activation.ResolveActivity {
+                            seq: seq,
+                            is_local: true,
+                            result: .Some(coresdk.activity_result.ActivityResolution {
+                                status: .Some(.Completed(coresdk.activity_result.Success {
+                                    result: .Some(payload),
+                                })),
+                            }),
+                        })),
+                    })
+                    ji += 1u64
+                }
+                let next = path.workflow.clone()
+                let _ = rd_fanout_activate(
+                    mut next,
+                    coresdk.workflow_activation.WorkflowActivation { jobs: jobs },
+                )
+                let batches = path.batches.clone()
+                batches.push(batch)
+                paths.push(RdFanoutPath { workflow: next, batches: batches, work_done: next_work_done })
+                si += 1u64
+            }
+            size = size + 1u64
+        }
+    }
+
+    // The execution phase: every plan runs live, gets recorded, and must replay.
+    let pi: u64 = 0
+    while pi < plans.len() {
+        let plan: std.Vec<std.Vec<u32>> = plans[pi].clone()
+        // Their `if legacy && plan[0].len() != 3 { continue; }`.
+        if legacy && plan.len() > 0u64 && plan[0].len() != 3u64 {
+            pi += 1u64
+            continue
+        }
+        let live = rd_manager(start.clone())
+        let live_workflow = RdFanoutWorkflow {}
+        let first_act = ReplayManager.get_next_activation(mut live)?
+        let first_cmds = rd_fanout_activate(mut live_workflow, first_act)
+        let _ = ReplayManager.push_commands_and_iterate(mut live, first_cmds)?
+        let bti: u64 = 0
+        while bti < plan.len() {
+            let batch: std.Vec<u32> = plan[bti].clone()
+            let _ = ReplayManager.drain_queued_local_activities(mut live)
+            let si: u64 = 0
+            while si < batch.len() {
+                let payload = rd_outstanding_payload(live_workflow, batch[si])
+                let _ = ReplayManager.notify_of_local_result(
+                    mut live,
+                    rd_la_resolution(batch[si], payload),
+                )?
+                si += 1u64
+            }
+            let act = ReplayManager.get_next_activation(mut live)?
+            let cmds = rd_fanout_activate(mut live_workflow, act)
+            let _ = ReplayManager.push_commands_and_iterate(mut live, cmds)?
+            bti += 1u64
+        }
+        // Their `assert!(workflow.finished)`.
+        assert live_workflow.finished
+
+        // Record the live run: the WFT-completed event, then the machines' commands. Their
+        // `workflow_task_completed_event_id: 4` is the completed event's id (the `start`
+        // history has three events).
+        let history = start.clone()
+        let _ = TestHistoryBuilder.add_workflow_task_completed(mut history)
+        let wft_completed_id = TestHistoryBuilder.current_event_id(history)
+        let commands = wm_get_commands(mut live.wfm)
+        let ci: u64 = 0
+        while ci < commands.len() {
+            let cmd = commands[ci].clone()
+            match cmd.attributes {
+                .Some(.RecordMarkerCommandAttributes(m)) => {
+                    let details: std.Vec<temporal.api.history.v1.MarkerRecordedEventAttributes_DetailsEntry> = []
+                    let di: u64 = 0
+                    while di < m.details.len() {
+                        let e = m.details[di]
+                        details.push(temporal.api.history.v1.MarkerRecordedEventAttributes_DetailsEntry {
+                            key: e.key.clone(),
+                            value: e.value.clone(),
+                        })
+                        di += 1u64
+                    }
+                    let final_details = if legacy {
+                        rd_marker_details_without_activation_indices(details)?
+                    } else {
+                        details
+                    }
+                    let attrs = temporal.api.history.v1.MarkerRecordedEventAttributes {
+                        marker_name: m.marker_name.clone(),
+                        details: final_details,
+                        header: m.header,
+                        failure: m.failure,
+                        workflow_task_completed_event_id: wft_completed_id,
+                    }
+                    let _ = TestHistoryBuilder.add_marker_recorded(mut history, attrs)
+                },
+                .Some(.CompleteWorkflowExecutionCommandAttributes(_)) => {
+                    let _ = TestHistoryBuilder.add_workflow_execution_completed(mut history)
+                },
+                // Their `panic!("unexpected command: {unexpected:?}")`.
+                _ => assert false,
+            }
+            ci += 1u64
+        }
+
+        // The replay leg: the recorded history must replay to the same finish.
+        let replay = rd_manager(history)
+        let replay_workflow = RdFanoutWorkflow {}
+        let guard: u64 = 0
+        while guard <= plan.len() {
+            let activation = ReplayManager.get_next_activation(mut replay)?
+            // Their `assert!(!activation.jobs.is_empty(), "replay stalled for {plan:?}")`.
+            assert activation.jobs.len() > 0u64
+            let cmds = rd_fanout_activate(mut replay_workflow, activation)
+            let _ = ReplayManager.push_commands_and_iterate(mut replay, cmds)?
+            if replay_workflow.finished {
+                break
+            }
+            guard = guard + 1u64
+        }
+        // Their `assert!(workflow.finished, "replay failed to finish for {plan:?}")`.
+        assert replay_workflow.finished
+        pi += 1u64
+    }
+    .Ok(())
+}
+
+test "local_activity_fanout_replay" {
+    // Their rstest cases: the six work orders × `legacy(false|true)`.
+    provide { std.tasks.PoolTasks, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let work_orders: std.Vec<std.Vec<u32>> = [
+            [1u32, 2u32, 3u32],
+            [1u32, 3u32, 2u32],
+            [2u32, 1u32, 3u32],
+            [2u32, 3u32, 1u32],
+            [3u32, 1u32, 2u32],
+            [3u32, 2u32, 1u32],
+        ]
+        let legacy_flags: std.Vec<bool> = [false, true]
+        let wi: u64 = 0
+        while wi < work_orders.len() {
+            let li: u64 = 0
+            while li < legacy_flags.len() {
+                let _ = rp_fanout_case(work_orders[wi].clone(), legacy_flags[li])?
+                li += 1u64
+            }
+            wi += 1u64
+        }
+        // The case enumeration ran (the checks live in `rp_fanout_case`).
+        assert wi == work_orders.len()
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// M6 Lane 7 — `chunking_mode_is_chosen_only_on_first_completion`
+// ---------------------------------------------------------------------------------------------
+
+/// A manager over `t` with the server's `sdk_metadata` capability set (their `manager_of`'s
+/// `Capabilities { sdk_metadata }`) — `rd_manager_of` hardcodes `false`.
+pub fn rd_manager_with_sdk_metadata(
+    move t: TestHistoryBuilder,
+    move config: WorkerConfig,
+    sdk_metadata: bool,
+) -> ReplayManager {
+    let run_id: str = t.original_run_id.clone()
+    let info = TestHistoryBuilder.full_history_info(t)
+    let update = HistoryUpdate.new_from_events(
+        info.events.clone(),
+        info.previous_started_event_id,
+        info.workflow_task_started_event_id,
+    )
+    ReplayManager.new(RunBasics {
+        workflow_id: "fanout",
+        workflow_type: DEFAULT_WORKFLOW_TYPE,
+        run_id: run_id,
+        history: update,
+        capabilities: .Some(temporal.api.workflowservice.v1.GetSystemInfoResponse_Capabilities {
+            sdk_metadata: sdk_metadata,
+        }),
+        sdk_name: "test",
+        sdk_version: "test",
+        task_queue: "test-tq",
+        r#namespace: NAMESPACE,
+        replay_only: config.replay_only,
+    })
+}
+
+/// The chunking test's history: WES, an optionally completed first WFT + a signal, then a
+/// scheduled and started WFT (their per-case `history`).
+pub fn rp_chunking_history(already_completed_task: bool) -> TestHistoryBuilder {
+    let t = TestHistoryBuilder {}
+    let _ = TestHistoryBuilder.add_by_type(mut t, .WorkflowExecutionStarted)
+    if already_completed_task {
+        TestHistoryBuilder.add_full_wf_task(mut t)
+        let _ = TestHistoryBuilder.add_we_signaled(mut t, "start", [])
+    }
+    TestHistoryBuilder.add_workflow_task_scheduled_and_started(mut t)
+    t
+}
+
+/// One `chunking_mode_is_chosen_only_on_first_completion` case: the chunking flag's presence
+/// in the completion metadata must be exactly `!already_completed_task && sdk_metadata &&
+/// feature && allows_new_adoption` (their `assert_eq!` on `flags.contains(...)`).
+priv fn rp_chunking_case(
+    move t: TestHistoryBuilder,
+    sdk_metadata: bool,
+    already_completed_task: bool,
+) -> std.Result<(), WFMachinesError> needs { std.sys.Clock } {
+    let live = rd_manager_with_sdk_metadata(move t, test_worker_cfg(), sdk_metadata)
+    if already_completed_task {
+        let _ = ReplayManager.get_next_activation(mut live)?
+        let _ = ReplayManager.push_commands_and_iterate(mut live, [])?
+    }
+    let _ = ReplayManager.get_next_activation(mut live)?
+    let workflow = RdFanoutWorkflow {}
+    let _ = ReplayManager.push_commands_and_iterate(
+        mut live,
+        [rd_fanout_schedule(mut workflow, .Work { index: 1u32 })],
+    )?
+    let _ = ReplayManager.drain_queued_local_activities(mut live)
+    let metadata = wm_metadata_for_wft_complete(move live.wfm)
+    let has_flag: bool = false
+    let flag_id: u32 = CoreInternalFlags.to_u32(.DisableWorkflowTaskChunking)
+    let fi: u64 = 0
+    while fi < metadata.core_used_flags.len() {
+        if metadata.core_used_flags[fi] == flag_id {
+            has_flag = true
+        }
+        fi += 1u64
+    }
+    let expected: bool = !already_completed_task
+        && sdk_metadata
+        && WM_DISABLE_WORKFLOW_TASK_CHUNKING
+        && CoreInternalFlags.allows_new_adoption(.DisableWorkflowTaskChunking)
+    assert has_flag == expected
+    .Ok(())
+}
+
+test "chunking_mode_is_chosen_only_on_first_completion" {
+    // Their rstest cases: `sdk_metadata(true|false)` × `already_completed_task(false|true)`.
+    provide { std.tasks.PoolTasks, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let cases: std.Vec<bool> = [false, true]
+        let ci: u64 = 0
+        while ci < cases.len() {
+            let sdk_metadata = cases[ci]
+            let cj: u64 = 0
+            while cj < cases.len() {
+                let already_completed_task = cases[cj]
+                let _ = rp_chunking_case(
+                    rp_chunking_history(already_completed_task),
+                    sdk_metadata,
+                    already_completed_task,
+                )?
+                cj += 1u64
+            }
+            ci += 1u64
+        }
+        // The case enumeration ran (the checks live in `rp_chunking_case`).
+        assert ci == cases.len()
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// M6 Lane 7 — the two `history_info.rs` tests
+// ---------------------------------------------------------------------------------------------
+
+test "history_info_constructs_properly" {
+    // Their `history_info_constructs_properly`: the WFT-limit constructor keeps exactly the
+    // events up to the requested task number.
+    provide { std.sys.Clock.Fixed } {
+        let t = canned_single_timer("timer1")
+        let hi1 = TestHistoryBuilder.history_info(t, 1u64)
+        assert hi1.events.len() == 3u64
+        let hi2 = TestHistoryBuilder.history_info(t, 2u64)
+        assert hi2.events.len() == 8u64
+    }
+}
+
+test "incremental_works" {
+    // Their `incremental_works`: the incremental view starts at the last WFT completion.
+    provide { std.sys.Clock.Fixed } {
+        let t = canned_single_timer("timer1")
+        let hi = TestHistoryBuilder.one_wft(t, 2u64)
+        assert hi.events.len() == 5u64
+        assert hi.events[0].event_id == 4i64
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// M6 Lane 7 — the `HistoryFeeder` substrate leg (their only consumer is deferred)
+// ---------------------------------------------------------------------------------------------
+
+test "history_feeder_streams_until_dropped" {
+    // The mpsc pair's legs: `feed` delivers, `next` receives, and dropping the feeder (their
+    // "drop the feeder to signal shutdown") ends the stream with `.None`.
+    provide { std.tasks.PoolTasks, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let (feeder, stream) = HistoryFeeder.new(2u64)
+        let fed = HistoryFeeder.feed(feeder, HistoryForReplay.from_builder(canned_single_timer("1")))
+        match fed {
+            .Ok(_) => (),
+            .Err(_) => assert false,
+        }
+        let first: std.Option<HistoryForReplay> = HistoryFeederStream.next(stream)
+        match first {
+            .Some(_) => (),
+            .None => assert false,
+        }
+        HistoryFeeder.release(move feeder)
+        let second: std.Option<HistoryForReplay> = HistoryFeederStream.next(stream)
+        assert second is .None
+        HistoryFeederStream.release(move stream)
     }
 }

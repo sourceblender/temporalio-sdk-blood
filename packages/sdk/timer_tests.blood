@@ -1,0 +1,434 @@
+namespace temporalio.sdk
+
+// M6 Lane 8 — the timer lang support + the deterministic context (workflow-time clock,
+// randomness seed, random stream).
+//
+// Parity oracles:
+// * their `crates/sdk-core/tests/integ_tests/workflow_tests/replay.rs` — `TimersWf` (the
+//   sequential-timers workflow) + `replay_using_wf_function` + the timer legs of the replay
+//   suite that the timer lang support unblocks.
+// * their `crates/workflow/src/workflow_context.rs` — `timer()`, `workflow_time()`, `random()`
+//   (the `WorkflowRandomState` slice).
+// * the live oracle extends `packages/sdk/hello_world_live_tests.blood`: a lang-defined timer
+//   workflow runs end-to-end on the dev server and `get_result` proves the timers fired.
+//
+// Divergences (docs/CLONE-MAP.md, 2027-01-01):
+//
+// * **`TimerResult.Cancelled` is unreachable** — timer cancellation (their
+//   `TimerOptions.cancellation_token` + the `CancelTimer` command) is deferred with the
+//   cancellation slice; only `Fired` can leave `timer()` here.
+// * **The random stream is `std.rand`, not their PCG** — the seed is the run's `randomness_seed`
+//   (deterministic across replays), but the stream algorithm differs, so the VALUES differ from
+//   their `Pcg64Mcg` draws. Their `random<T>` is generic over a sealed trait; this slice reduces
+//   it to `u64` draws.
+// * **A reseed restarts the stream, it does not splice it** — their `WorkflowRandomState::reseed`
+//   resets the stream of a CACHED future mid-execution; ours is a replay-from-the-start function,
+//   so the new seed applies at the next execution's first draw. Determinism holds either way;
+//   only a workflow that draws randomness both before AND after a reseed observes a difference.
+// * **The `TimersWf` wire type is `DEFAULT_WORKFLOW_TYPE`** — their `#[run(name =
+//   DEFAULT_WORKFLOW_TYPE)]` macro attribute; the port's registration data carries the same wire
+//   name, and the canned history's `WorkflowExecutionStarted` already defaults to it.
+
+// ---------------------------------------------------------------------------------------------
+// The TimersWf workflow (their `TimersWf` in replay.rs)
+// ---------------------------------------------------------------------------------------------
+
+/// The workflow input (their `TimersWf { num_timers }` via `#[init]`).
+@derive(std.Json, Copy)
+pub struct TimersInput {
+    pub num_timers: u32,
+}
+
+/// Their `TimersWf::run`: `for _ in 1..=num_timers { ctx.timer(Duration::from_secs(1)).await; }`.
+///
+/// Their result is `WorkflowResult<()>` — JSON has no unit, so the port returns a string that
+/// counts the timers (the live leg's `get_result` proof).
+pub fn timers_wf_run(mut ctx: WorkflowContext, input: TimersInput) -> std.Result<str, WorkflowYield> {
+    let num_timers: u32 = input.num_timers
+    let i: u32 = 0u32
+    while i < num_timers {
+        let _ = WorkflowContext.timer(mut ctx, std.time.seconds(1))?
+        i += 1u32
+    }
+    .Ok("${num_timers} timers fired")
+}
+
+pub fn timers_wf_erased(
+    move ctx: WorkflowContext,
+    move args: std.Vec<temporal.api.common.v1.Payload>,
+) -> WorkflowFinish {
+    let value = json_workflow_call(timers_wf_run, mut ctx, args)
+    WorkflowFinish { commands: std.mem.take(mut ctx.commands), value: value }
+}
+
+/// The registered `TimersWf` — under their `DEFAULT_WORKFLOW_TYPE` wire name (see above).
+pub fn timers_wf() -> RegisteredWorkflow {
+    RegisteredWorkflow {
+        workflow_type: temporalio.core.DEFAULT_WORKFLOW_TYPE.clone(),
+        run: timers_wf_erased,
+    }
+}
+
+/// The `TimersWf` history: their `canned_long_sequential_timers(num_timers)` + the input. The
+/// history's `WorkflowExecutionStarted` already defaults to `DEFAULT_WORKFLOW_TYPE`, matching the
+/// registration above.
+fn timers_history(move num_timers: u32, move wf_id: str) -> temporalio.client.WorkflowHistory {
+    let t = temporalio.core.canned_long_sequential_timers(num_timers.to_u64())
+    let payloads = temporal.api.common.v1.Payloads {
+        payloads: [temporalio.common.to_json_payload(TimersInput { num_timers: num_timers })],
+    }
+    temporalio.core.TestHistoryBuilder.set_wf_input(mut t, payloads)
+    let events = temporalio.core.TestHistoryBuilder.into_events(t)
+    temporalio.client.WorkflowHistory { events: events, workflow_id: .Some(wf_id) }
+}
+
+// ---------------------------------------------------------------------------------------------
+// The executor legs: activation job → user function → commands
+// ---------------------------------------------------------------------------------------------
+
+pub fn timers_defs() -> WorkflowDefinitions fails { WorkflowRegistrationError } {
+    WorkflowDefinitions.register(WorkflowDefinitions.new(), timers_wf())?
+}
+
+/// The executor core through a REAL user function: `InitializeWorkflow` → `StartTimer`; the
+/// `FireTimer` job unblocks timer 1 and the loop schedules timer 2; the second `FireTimer`
+/// completes the workflow. Their `wt_single_timer` shape (core, hand-played commands) driven
+/// through the registered `TimersWf` instead.
+test "timers_wf schedules a timer, FireTimer unblocks it, the loop schedules the next" {
+    {
+        let defs = timers_defs()?
+        let init_job: coresdk.workflow_activation.WorkflowActivationJob =
+            coresdk.workflow_activation.WorkflowActivationJob {
+                variant: .Some(.InitializeWorkflow(coresdk.workflow_activation.InitializeWorkflow {
+                    workflow_type: temporalio.core.DEFAULT_WORKFLOW_TYPE.clone(),
+                    workflow_id: "wf-timers",
+                    arguments: [temporalio.common.to_json_payload(TimersInput { num_timers: 2u32 })],
+                    randomness_seed: 42u64,
+                })),
+            }
+        let first = coresdk.workflow_activation.WorkflowActivation {
+            run_id: "run-timers",
+            jobs: [init_job],
+        }
+        let outcome = drive_activation_for(defs, WorkflowRunState {}, move first, "timers-tq")
+        assert !outcome.finished
+        assert !outcome.missing_init
+        assert !outcome.unknown_workflow
+        assert outcome.commands.len() == 1u64
+        if outcome.commands[0].variant is .Some(.StartTimer(start)) {
+            assert start.seq == 1u32
+            if start.start_to_fire_timeout is .Some(timeout) {
+                assert timeout.seconds == 1
+                assert timeout.nanos == 0
+            } else {
+                assert false
+            }
+        } else {
+            assert false
+        }
+
+        // The timer machine fires timer 1: the re-executed function sees it in `fired_timers`,
+        // skips its `StartTimer`, and schedules timer 2.
+        let second = coresdk.workflow_activation.WorkflowActivation {
+            run_id: "run-timers",
+            is_replaying: true,
+            jobs: [coresdk.workflow_activation.WorkflowActivationJob {
+                variant: .Some(.FireTimer(coresdk.workflow_activation.FireTimer { seq: 1u32 })),
+            }],
+        }
+        let done = drive_activation_for(defs, outcome.state, move second, "timers-tq")
+        assert !done.finished
+        assert done.commands.len() == 1u64
+        if done.commands[0].variant is .Some(.StartTimer(start)) {
+            assert start.seq == 2u32
+        } else {
+            assert false
+        }
+
+        // Timer 2 fires: both timers have fired, the loop ends, the workflow completes.
+        let third = coresdk.workflow_activation.WorkflowActivation {
+            run_id: "run-timers",
+            is_replaying: true,
+            jobs: [coresdk.workflow_activation.WorkflowActivationJob {
+                variant: .Some(.FireTimer(coresdk.workflow_activation.FireTimer { seq: 2u32 })),
+            }],
+        }
+        let finished = drive_activation_for(defs, done.state, move third, "timers-tq")
+        assert finished.finished
+        assert finished.commands.len() == 1u64
+        if finished.commands[0].variant is .Some(.CompleteWorkflowExecution(complete)) {
+            if complete.result is .Some(payload) {
+                let result: str = temporalio.common.from_json_payload<str>(payload)?
+                assert result == "2 timers fired"
+            } else {
+                assert false
+            }
+        } else {
+            assert false
+        }
+    }
+}
+
+/// Their `replay_using_wf_function`: the replayer drives the registered `TimersWf` through
+/// `canned_long_sequential_timers(10)` — ten sequential timers, each firing in its own workflow
+/// task. The whole history replays through the REAL user function (no hand-played commands).
+test "replay_using_wf_function" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let opts = WorkflowReplayerOptions.new()
+        let opts = WorkflowReplayerOptions.register_workflow(opts, timers_wf())?
+        let replayer = WorkflowReplayer.new(opts)?
+        let history = timers_history(10u32, "timers-replay")
+        let _ = WorkflowReplayer.replay_workflow(replayer, move history)?
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// The deterministic context: workflow time + the random stream
+// ---------------------------------------------------------------------------------------------
+
+/// A workflow whose result IS its `workflow_time()` reading, round-tripped back to proto seconds.
+pub fn workflow_time_wf_run(mut ctx: WorkflowContext, _input: str) -> std.Result<str, WorkflowYield> {
+    match WorkflowContext.workflow_time(ctx) {
+        .Some(st) => .Ok(std.text.show(temporalio.common.system_time_to_proto_ts(st).seconds)),
+        .None => .Ok("none"),
+    }
+}
+
+pub fn workflow_time_wf_erased(
+    move ctx: WorkflowContext,
+    move args: std.Vec<temporal.api.common.v1.Payload>,
+) -> WorkflowFinish {
+    let value = json_workflow_call(workflow_time_wf_run, mut ctx, args)
+    WorkflowFinish { commands: std.mem.take(mut ctx.commands), value: value }
+}
+
+pub fn workflow_time_wf() -> RegisteredWorkflow {
+    RegisteredWorkflow { workflow_type: "WorkflowTimeWf", run: workflow_time_wf_erased }
+}
+
+/// The workflow-time clock (their `workflow_time()`): the activation's `timestamp`, not wall
+/// clock. `.None` before the first WFT start; the proto timestamp round-trips through the
+/// context unchanged.
+test "workflow_time is the activation's workflow-time clock" {
+    {
+        let defs: std.Result<WorkflowDefinitions, WorkflowRegistrationError> = try {
+            WorkflowDefinitions.register(WorkflowDefinitions.new(), workflow_time_wf())?
+        }
+        let time_wf_defs = match move defs {
+            .Ok(d) => d,
+            .Err(e) => {
+                let _ = e
+                WorkflowDefinitions.new()
+            },
+        }
+        let init_job: coresdk.workflow_activation.WorkflowActivationJob =
+            coresdk.workflow_activation.WorkflowActivationJob {
+                variant: .Some(.InitializeWorkflow(coresdk.workflow_activation.InitializeWorkflow {
+                    workflow_type: "WorkflowTimeWf",
+                    workflow_id: "wf-time",
+                    arguments: [temporalio.common.to_json_payload("x")],
+                    randomness_seed: 7u64,
+                })),
+            }
+        // No timestamp yet: the clock is `.None` (their `try_into_or_none` on an unset proto).
+        let without = coresdk.workflow_activation.WorkflowActivation {
+            run_id: "run-time",
+            jobs: [init_job],
+        }
+        let none_outcome = drive_activation_for(time_wf_defs, WorkflowRunState {}, move without, "time-tq")
+        assert none_outcome.finished
+        if none_outcome.commands[0].variant is .Some(.CompleteWorkflowExecution(complete)) {
+            if complete.result is .Some(payload) {
+                let reading: str = temporalio.common.from_json_payload<str>(payload)?
+                assert reading == "none"
+            } else {
+                assert false
+            }
+        } else {
+            assert false
+        }
+        // The WFT-started timestamp: the clock is that time.
+        let with = coresdk.workflow_activation.WorkflowActivation {
+            run_id: "run-time",
+            timestamp: .Some(google.protobuf.Timestamp { seconds: 1_767_225_600i64, nanos: 0i32 }),
+            jobs: [coresdk.workflow_activation.WorkflowActivationJob {
+                variant: .Some(.InitializeWorkflow(coresdk.workflow_activation.InitializeWorkflow {
+                    workflow_type: "WorkflowTimeWf",
+                    workflow_id: "wf-time",
+                    arguments: [temporalio.common.to_json_payload("x")],
+                    randomness_seed: 7u64,
+                })),
+            }],
+        }
+        let some_outcome = drive_activation_for(time_wf_defs, WorkflowRunState {}, move with, "time-tq")
+        assert some_outcome.finished
+        if some_outcome.commands[0].variant is .Some(.CompleteWorkflowExecution(complete)) {
+            if complete.result is .Some(payload) {
+                let reading: str = temporalio.common.from_json_payload<str>(payload)?
+                assert reading == "1767225600"
+            } else {
+                assert false
+            }
+        } else {
+            assert false
+        }
+    }
+}
+
+/// A workflow whose result IS two draws from the deterministic random stream.
+pub fn random_wf_run(mut ctx: WorkflowContext, _input: str) -> std.Result<str, WorkflowYield> {
+    let first: u64 = WorkflowContext.random(mut ctx)
+    let second: u64 = WorkflowContext.random(mut ctx)
+    .Ok("${first}-${second}")
+}
+
+pub fn random_wf_erased(
+    move ctx: WorkflowContext,
+    move args: std.Vec<temporal.api.common.v1.Payload>,
+) -> WorkflowFinish {
+    let value = json_workflow_call(random_wf_run, mut ctx, args)
+    WorkflowFinish { commands: std.mem.take(mut ctx.commands), value: value }
+}
+
+pub fn random_wf() -> RegisteredWorkflow {
+    RegisteredWorkflow { workflow_type: "RandomWf", run: random_wf_erased }
+}
+
+fn random_drive(seed: u64) -> std.Result<str, WorkflowRegistrationError> {
+    let registered: std.Result<WorkflowDefinitions, WorkflowRegistrationError> = try {
+        WorkflowDefinitions.register(WorkflowDefinitions.new(), random_wf())?
+    }
+    let defs: WorkflowDefinitions = match move registered {
+        .Ok(d) => d,
+        .Err(e) => return .Err(e),
+    }
+    let activation = coresdk.workflow_activation.WorkflowActivation {
+        run_id: "run-random",
+        jobs: [coresdk.workflow_activation.WorkflowActivationJob {
+            variant: .Some(.InitializeWorkflow(coresdk.workflow_activation.InitializeWorkflow {
+                workflow_type: "RandomWf",
+                workflow_id: "wf-random",
+                arguments: [temporalio.common.to_json_payload("x")],
+                randomness_seed: seed,
+            })),
+        }],
+    }
+    let outcome = drive_activation_for(defs, WorkflowRunState {}, move activation, "random-tq")
+    assert outcome.finished
+    if outcome.commands[0].variant is .Some(.CompleteWorkflowExecution(complete)) {
+        if complete.result is .Some(payload) {
+            let reading: std.Result<str, temporalio.common.PayloadConversionError> = try {
+                temporalio.common.from_json_payload<str>(payload)?
+            }
+            return .Ok(match move reading {
+                .Ok(v) => v,
+                .Err(_) => "",
+            })
+        }
+    }
+    .Ok("")
+}
+
+/// The random stream is deterministic from the run's randomness seed (their
+/// `WorkflowRandomState::new(randomness_seed)`): the same seed draws the same values, a different
+/// seed draws different ones, and an `UpdateRandomSeed` job (a reset) overrides the init seed.
+test "the random stream is deterministic from the randomness seed" {
+    {
+        let a = random_drive(99u64)?
+        let b = random_drive(99u64)?
+        assert a == b
+        let c = random_drive(100u64)?
+        assert a != c
+        // Two draws in one execution differ (the stream advances).
+        let parts = a.split("-")
+        assert parts.len() == 2u64
+        let first: u64 = std.num.parse_u64(parts[0])?
+        let second: u64 = std.num.parse_u64(parts[1])?
+        assert first != second
+
+        // An UpdateRandomSeed job in the same activation overrides the init seed: the execution
+        // draws from the NEW seed (their `reseed` before the routines are driven).
+        let defs = WorkflowDefinitions.register(WorkflowDefinitions.new(), random_wf())?
+        let activation = coresdk.workflow_activation.WorkflowActivation {
+            run_id: "run-random-reseed",
+            jobs: [
+                coresdk.workflow_activation.WorkflowActivationJob {
+                    variant: .Some(.InitializeWorkflow(coresdk.workflow_activation.InitializeWorkflow {
+                        workflow_type: "RandomWf",
+                        workflow_id: "wf-random",
+                        arguments: [temporalio.common.to_json_payload("x")],
+                        randomness_seed: 99u64,
+                    })),
+                },
+                coresdk.workflow_activation.WorkflowActivationJob {
+                    variant: .Some(.UpdateRandomSeed(coresdk.workflow_activation.UpdateRandomSeed {
+                        randomness_seed: 100u64,
+                    })),
+                },
+            ],
+        }
+        let outcome = drive_activation_for(defs, WorkflowRunState {}, move activation, "random-tq")
+        assert outcome.finished
+        if outcome.commands[0].variant is .Some(.CompleteWorkflowExecution(complete)) {
+            if complete.result is .Some(payload) {
+                let reading: str = temporalio.common.from_json_payload<str>(payload)?
+                assert reading == c
+            } else {
+                assert false
+            }
+        } else {
+            assert false
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// The live leg — the hello-world live pattern extended to a timer workflow
+// ---------------------------------------------------------------------------------------------
+
+test "live: a timer workflow runs end-to-end and the result proves the timers fired" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, tls.Disabled } {
+        if !sdk_live_enabled() {
+            std.test.skip("set TEMPORAL_LIVE=1 with `temporal server start-dev` running on 127.0.0.1:7233")
+        }
+        let options = temporalio.client.ConnectionOptions.new(sdk_live_address())
+        let options = temporalio.client.ConnectionOptions.set_client_name(move options, "temporal-blood-sdk-timers")
+        let options = temporalio.client.ConnectionOptions.with_compression(move options, .None)
+        let options = temporalio.client.ConnectionOptions.set_identity(move options, "blood-sdk-timers")
+        let pool_config: temporalio.client.Connection = temporalio.client.Connection.from_options(options.clone())
+        provide {
+            temporalio.client.ChannelPool.Live(pool_config),
+            temporalio.client.GrpcCaller.Network,
+            std.sys.Clock.Live,
+            std.sys.Random.Live,
+        } {
+            let conn: temporalio.client.Connection = temporalio.client.Connection.connect(move options)?
+            let starter = temporalio.client.Client.new(conn.clone(), temporalio.client.ClientOptions.new("default"))
+            let worker_client = temporalio.client.Client.new(conn, temporalio.client.ClientOptions.new("default"))
+            let task_queue: str = "sdk-timers-${temporalio.client.new_uuid_v4()}"
+            let workflow_id: str = "sdk-timers-${temporalio.client.new_uuid_v4()}"
+            let handle = temporalio.client.Client.start_workflow(
+                starter,
+                temporalio.client.UntypedWorkflow.new(temporalio.core.DEFAULT_WORKFLOW_TYPE.clone()),
+                temporalio.common.RawValue.from_json(TimersInput { num_timers: 2u32 }),
+                temporalio.client.WorkflowStartOptions.new(task_queue.clone(), workflow_id),
+            )?
+            let _ = dbg("sdk timers: started ${task_queue}")
+            let worker_options = WorkerOptions.register_workflow(
+                WorkerOptions.new(task_queue),
+                timers_wf(),
+            )?
+            let worker = Worker.new(Runtime.from_current(), worker_client, move worker_options)?
+            Worker.run_until_completions(move worker, 1u64)?
+            // The workflow completes only after BOTH timers have fired (each `timer()` yields
+            // `Pending` until its `FireTimer` job), so the result proves the timers fired.
+            let result = temporalio.client.WorkflowHandle.get_result(
+                handle,
+                temporalio.client.WorkflowGetResultOptions.default(),
+            )?
+            let outcome: str = temporalio.common.RawValue.to_json<str>(move result)?
+            let _ = dbg("sdk timers: result = ${outcome}")
+            assert outcome == "2 timers fired"
+        }
+    }
+}

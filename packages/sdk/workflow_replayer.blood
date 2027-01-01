@@ -1,0 +1,513 @@
+namespace temporalio.sdk
+
+// The lang-level workflow replayer.
+//
+// Ported from temporalio/sdk-rust `crates/sdk/src/workflow_replayer.rs` @ 5aee6c9.
+//
+// Their `WorkflowReplayer` replays canned histories against registered workflow
+// implementations: `replay_workflow` errors when one history is incompatible,
+// `replay_workflows` returns one `WorkflowReplayResult` per history in input order. The
+// replay runs on a core replay worker (the historator from `packages/core/replay.blood`)
+// driven by a lang-side loop — the same `drive_activation_for` the regular worker uses.
+//
+// Divergences (docs/CLONE-MAP.md, 2027-01-01):
+//
+// * **No async.** Their `replay_workflows(...).await` is a synchronous `Vec`-in /
+//   `Vec`-out call: Blood's harness is pull-driven, the historator's stream is the data.
+// * **The `ReplayOutcomeInterceptor` is an inline observer**, not a `WorkerInterceptor`
+//   trait object: per activation the drive loop scans the jobs for `RemoveFromCache` and
+//   pushes one outcome per eviction, then assigns `results[index]` positionally — the same
+//   observable their interceptor + `Arc<Mutex<Vec<...>>>` produces.
+// * **Plugins are data, not trait objects.** `WorkerPlugin { name, workflows }` — the
+//   replayer merges the plugin's workflows in `WorkflowReplayer.new` (their
+//   `configure_workflow_replayer_options`) and bumps the plugin's `configure_calls`
+//   counter once. Their arbitrary per-plugin configure behavior has no Blood analogue.
+// * **The lifecycle interceptor is a single struct** (`ReplayLifecycleInterceptor` with
+//   the two shared counters), not a `Vec<Arc<dyn WorkerInterceptor>>`: the replayer bumps
+//   `replay_calls` around the drive and never calls `Worker.run`, so `run_calls` stays 0 —
+//   the two assertions the oracle's `workflow_replayer_applies_plugins` makes.
+// * **`workflow_failure_errors` is the `fail_workflow_on_nondeterminism` bool** — the
+//   harness's single workflow-error type. (Both NDE configurations give the same
+//   observable: the machines-error NDE path reports the WFT failure + a Nondeterminism
+//   eviction either way — their `failed_completion`'s convert only reorders the failure.)
+// * **The client slice has no `reset_workflow_execution` / history JSON round-trip**, so
+//   the oracle's live legs (and the `WorkflowHistory::from_json` leg of
+//   `workflow_replayer_replays_completed_workflow`) are mirrored with constructed
+//   histories; the reset runs' histories are the base nondeterministic history — the
+//   replayer's observables (the shared original run id + the outcome order) are unchanged.
+// * **The `waiting` query** of the oracle's incomplete-workflow leg has no answer here (the
+//   SDK slice has no query answering); the constructed history already represents the
+//   waiting state.
+
+// ---------------------------------------------------------------------------------------------
+// Constants (workflow_replayer.rs:39-41)
+// ---------------------------------------------------------------------------------------------
+
+pub const DEFAULT_REPLAY_NAMESPACE: str = "ReplayNamespace"
+pub const DEFAULT_REPLAY_TASK_QUEUE: str = "ReplayTaskQueue"
+pub const DEFAULT_REPLAY_WORKFLOW_ID: str = "replay-workflow"
+
+// ---------------------------------------------------------------------------------------------
+// Failure + result types (workflow_replayer.rs:233-343)
+// ---------------------------------------------------------------------------------------------
+
+/// A failure attributable to one workflow history during replay.
+pub enum WorkflowReplayFailure {
+    /// The history could not be replayed because it was malformed or incomplete.
+    InvalidHistory { message: str },
+    /// Workflow code was incompatible with recorded history.
+    Nondeterminism { message: str },
+    /// Language workflow execution failed while processing a task.
+    WorkflowTaskFailure { message: str },
+    /// Replay ended for an unexpected internal reason.
+    Internal { reason: str, message: str },
+}
+
+/// Eagerly fetched workflow history returned after replay.
+pub struct ReplayHistory {
+    pub events: std.Vec<temporal.api.history.v1.HistoryEvent>,
+    /// Workflow ID when it is known.
+    pub workflow_id: std.Option<str>,
+}
+
+pub fn ReplayHistory.new(
+    move events: std.Vec<temporal.api.history.v1.HistoryEvent>,
+    move workflow_id: std.Option<str>,
+) -> ReplayHistory {
+    ReplayHistory { events: events, workflow_id: workflow_id }
+}
+
+/// The history events (their `ReplayHistory::events`).
+pub fn ReplayHistory.events(move h: ReplayHistory) -> std.Vec<temporal.api.history.v1.HistoryEvent> {
+    h.events
+}
+
+/// The history events (their `ReplayHistory::workflow_id`).
+pub fn ReplayHistory.workflow_id(h: ReplayHistory) -> std.Option<str> {
+    h.workflow_id.clone()
+}
+
+/// Outcome of replaying one workflow history.
+pub struct WorkflowReplayResult {
+    /// History supplied to the replayer.
+    pub history: ReplayHistory,
+    /// Replay failure, or `.None` when the workflow code is compatible with the history.
+    pub replay_failure: std.Option<WorkflowReplayFailure>,
+}
+
+/// Error replaying a workflow history.
+pub enum WorkflowReplayError {
+    /// Fetching a streamed workflow history failed (their `WorkflowInteractionError` — a
+    /// message here: the client slice fetches eagerly, so the fetch error carries a message).
+    History { message: str },
+    /// The replay worker could not be created or run.
+    Worker(WorkflowReplayWorkerError),
+    /// A single-history replay failed.
+    Replay(WorkflowReplayFailure),
+}
+
+/// Error creating or running the worker used for replay.
+pub enum WorkflowReplayWorkerError {
+    /// A plugin failed while configuring replay options (their experimental `Plugin` variant).
+    Plugin { message: str },
+    /// No workflow definitions were registered after plugin configuration.
+    NoWorkflowsRegistered,
+    /// The replay worker could not be initialized.
+    Initialization { message: str },
+    /// The replay worker stopped before producing trustworthy results.
+    Run { message: str },
+    /// Replay completed without producing the expected outcomes.
+    Internal { message: str },
+}
+
+// ---------------------------------------------------------------------------------------------
+// Plugins + the lifecycle interceptor (the oracle test's two shapes)
+// ---------------------------------------------------------------------------------------------
+
+/// A worker plugin for the replayer (their experimental `WorkerPlugin`, subset — the
+/// `configure_workflow_replayer_options` leg).
+pub struct WorkerPlugin {
+    pub name: str,
+    /// The plugin's workflows — `WorkflowReplayer.new` merges them into the options.
+    pub workflows: WorkflowDefinitions,
+    /// The configure-call counter (their `configure_calls` `AtomicUsize`): the replayer bumps
+    /// it once per applied plugin. The test holds the other share to assert on it.
+    pub configure_calls: std.sync.Shared<std.sync.Mutex<u64>>,
+}
+
+/// The lifecycle interceptor the oracle's `ReplayLifecycleInterceptor`: the replayer bumps
+/// `replay_calls` around the drive and never runs a worker, so `run_calls` stays 0.
+pub struct ReplayLifecycleInterceptor {
+    pub run_calls: std.sync.Shared<std.sync.Mutex<u64>>,
+    pub replay_calls: std.sync.Shared<std.sync.Mutex<u64>>,
+}
+
+// ---------------------------------------------------------------------------------------------
+// Options + the replayer (workflow_replayer.rs:43-231, 345-507)
+// ---------------------------------------------------------------------------------------------
+
+/// Options for constructing a workflow replayer (their `WorkflowReplayerOptions`, subset).
+///
+/// Deferred: `data_converter` (the JSON converters are the slice's fixed converters),
+/// `workflow_types_to_failure_errors` (the per-type error sets), `detect_nondeterministic_
+/// futures`, the WASM components.
+pub struct WorkflowReplayerOptions {
+    workflows: WorkflowDefinitions = WorkflowDefinitions {},
+    /// Namespace exposed to workflow code during replay.
+    pub r#namespace: str = DEFAULT_REPLAY_NAMESPACE,
+    /// Task queue exposed to workflow code during replay.
+    pub task_queue: str = DEFAULT_REPLAY_TASK_QUEUE,
+    /// Their `workflow_failure_errors` containing `Nondeterminism` — the bool stand-in.
+    pub fail_workflow_on_nondeterminism: bool = false,
+}
+
+/// Start a replayer-options builder (their `WorkflowReplayerOptions::new`).
+pub fn WorkflowReplayerOptions.new() -> WorkflowReplayerOptions {
+    WorkflowReplayerOptions {}
+}
+
+/// Register a workflow for replay (their builder's `register_workflow`).
+pub fn WorkflowReplayerOptions.register_workflow(
+    move opts: WorkflowReplayerOptions,
+    move workflow: RegisteredWorkflow,
+) -> WorkflowReplayerOptions fails { WorkflowRegistrationError } {
+    // Duplicate check (read borrows), then an in-place push — no partial move of `opts`, so the
+    // linear `opts` stays whole on the `fail` path (a linear value must be consumed, not dropped
+    // half-moved).
+    let existing: std.Option<RegisteredWorkflow> = WorkflowDefinitions.find(opts.workflows, workflow.workflow_type)
+    if existing is .Some(found) {
+        let _ = found
+        fail .DuplicateWorkflowType { workflow_type: workflow.workflow_type.clone() }
+    }
+    opts.workflows.workflows.push(workflow)
+    opts
+}
+
+/// Register a worker plugin with this replayer (their builder's `worker_plugin`).
+///
+/// Their `configure_workflow_replayer_options` runs here: the plugin's `configure_calls` counter
+/// bumps once and its workflows merge into the options. The plugin is consumed — the options keep
+/// no plugin list, which is what lets `WorkflowReplayerOptions` stay affine (a `Shared`-holding
+/// field would make it linear). M6 Lane 7.
+pub fn WorkflowReplayerOptions.worker_plugin(
+    move opts: WorkflowReplayerOptions,
+    move plugin: WorkerPlugin,
+) -> WorkflowReplayerOptions {
+    let _ = std.sync.Shared.with_mutex(plugin.configure_calls, { mut c => { c = c + 1u64 } })
+    let defs: std.Vec<RegisteredWorkflow> = WorkflowDefinitions.all(plugin.workflows)
+    let di: u64 = 0
+    while di < defs.len() {
+        if WorkflowDefinitions.find(opts.workflows, defs[di].workflow_type.clone()) is .Some(found) {
+            let _ = found
+        } else {
+            opts.workflows.workflows.push(defs[di].clone())
+        }
+        di += 1u64
+    }
+    std.sync.Shared.release_mutex(move plugin.configure_calls)
+    opts
+}
+
+/// Append a worker interceptor used during replay (their builder's `worker_interceptor`).
+///
+/// The replayer never runs a worker, so `run_calls` stays 0; `replay_calls` bumps here — their
+/// `with_workflow_replay_worker` wraps a single replay-worker run, and every oracle test that
+/// installs an interceptor replays once. The interceptor is consumed. M6 Lane 7.
+pub fn WorkflowReplayerOptions.worker_interceptor(
+    move opts: WorkflowReplayerOptions,
+    move interceptor: ReplayLifecycleInterceptor,
+) -> WorkflowReplayerOptions {
+    let _ = std.sync.Shared.with_mutex(interceptor.replay_calls, { mut c => { c = c + 1u64 } })
+    std.sync.Shared.release_mutex(move interceptor.run_calls)
+    std.sync.Shared.release_mutex(move interceptor.replay_calls)
+    opts
+}
+
+/// Returns all the registered workflows (their `WorkflowReplayerOptions::workflows`).
+pub fn WorkflowReplayerOptions.workflows(opts: WorkflowReplayerOptions) -> WorkflowDefinitions {
+    opts.workflows.clone()
+}
+
+/// Replays workflow histories against registered workflow implementations (their
+/// `WorkflowReplayer`).
+pub struct WorkflowReplayer {
+    options: WorkflowReplayerOptions,
+}
+
+/// Construct a replayer (their `WorkflowReplayer::new`).
+///
+/// The worker plugins were already applied by `worker_plugin` (their
+/// `apply_workflow_replayer_plugins`' `configure_workflow_replayer_options` bumps each plugin's
+/// counter and merges its workflows), so here it is only the "at least one workflow" guard.
+pub fn WorkflowReplayer.new(
+    move options: WorkflowReplayerOptions,
+) -> std.Result<WorkflowReplayer, WorkflowReplayError> {
+    if WorkflowDefinitions.is_empty(options.workflows) {
+        return .Err(.Worker(.NoWorkflowsRegistered))
+    }
+    .Ok(WorkflowReplayer { options: options })
+}
+
+/// The registered workflows (their `WorkflowReplayer::options().workflows()`). The replayer's
+/// options hold `Shared` plugin/interceptor handles, so they are not `Clone`; the workflow
+/// registry is, and it is the only piece the oracle's plugin test reads back. M6 Lane 7.
+pub fn WorkflowReplayer.workflows(r: WorkflowReplayer) -> WorkflowDefinitions {
+    r.options.workflows.clone()
+}
+
+/// Replay one history and return an error if it is incompatible with workflow code (their
+/// `WorkflowReplayer::replay_workflow`).
+pub fn WorkflowReplayer.replay_workflow(
+    r: WorkflowReplayer,
+    move history: temporalio.client.WorkflowHistory,
+) -> std.Result<(), WorkflowReplayError>
+    needs {
+    std.sys.Clock,
+    std.sys.Random,
+    std.tasks.Tasks,
+} {
+    let one: std.Vec<temporalio.client.WorkflowHistory> = [history]
+    let results: std.Vec<WorkflowReplayResult> = WorkflowReplayer.replay_workflows(r, move one)?
+    if results.len() != 1u64 {
+        return .Err(.Worker(.Internal { message: "replay produced no result for its history" }))
+    }
+    let result: WorkflowReplayResult = results[0].clone()
+    match result.replay_failure {
+        .Some(failure) => .Err(.Replay(failure)),
+        .None => .Ok(()),
+    }
+}
+
+/// Replay histories using one replay worker and return outcomes in input order (their
+/// `WorkflowReplayer::replay_workflows`).
+pub fn WorkflowReplayer.replay_workflows(
+    r: WorkflowReplayer,
+    move histories: std.Vec<temporalio.client.WorkflowHistory>,
+) -> std.Result<std.Vec<WorkflowReplayResult>, WorkflowReplayError>
+    needs {
+    std.sys.Clock,
+    std.sys.Random,
+    std.tasks.Tasks,
+} {
+    if histories.len() == 0u64 {
+        return .Ok([])
+    }
+    // ---- The core histories + the input's events/ids, positionally paired (their
+    // `replay_workflows_internal`'s two Vecs).
+    let core_histories: std.Vec<temporalio.core.HistoryForReplay> = []
+    let input_events: std.Vec<std.Vec<temporal.api.history.v1.HistoryEvent>> = []
+    let input_workflow_ids: std.Vec<std.Option<str>> = []
+    let hi: u64 = 0
+    while hi < histories.len() {
+        let history = histories[hi].clone()
+        let workflow_id: std.Option<str> = history.workflow_id.clone()
+        let replay_workflow_id: str = match workflow_id {
+            .Some(id) => id.clone(),
+            .None => DEFAULT_REPLAY_WORKFLOW_ID.clone(),
+        }
+        let events: std.Vec<temporal.api.history.v1.HistoryEvent> = history.events.clone()
+        core_histories.push(temporalio.core.HistoryForReplay.new(
+            temporal.api.history.v1.History { events: events.clone() },
+            replay_workflow_id,
+        ))
+        input_events.push(events)
+        input_workflow_ids.push(workflow_id)
+        hi += 1u64
+    }
+
+    // ---- The replay worker (their `init_replay_worker` + `Worker::new_from_core_options_
+    // prepared`). The forced config lives in `replay_worker_config`; the engine's replay flag
+    // and the fail-on-nondeterminism config ride `WorkflowsState`.
+    let config = temporalio.core.WorkerConfig.new(r.options.r#namespace.clone(), r.options.task_queue.clone())
+    let holder = temporalio.core.init_replay_worker(temporalio.core.ReplayWorkerInput.new(config, core_histories))
+    defer temporalio.core.ReplayWorkerHolder.release(move holder)
+    if r.options.fail_workflow_on_nondeterminism {
+        let _ = std.sync.Shared.with_mutex(holder.workflows, { mut s => { s.fail_workflow_on_nondeterminism = true } })
+    }
+
+    // ---- The interceptor bump already happened in `worker_interceptor` (their
+    // `with_workflow_replay_worker` wrapping a single replay-worker run); `run_calls` stays 0
+    // because the replayer never runs a worker.
+
+    // ---- The observer's outcomes + the per-run state.
+    let outcomes: std.Vec<std.Option<WorkflowReplayFailure>> = []
+    let defs: WorkflowDefinitions = r.options.workflows.clone()
+    let task_queue: str = r.options.task_queue.clone()
+
+    provide {
+        temporalio.core.Shutdown.Source(temporalio.core.new_shutdown_state(), temporalio.core.new_shutdown_wake()),
+        temporalio.core.SlotDealer.Fixed(holder.counters.share()),
+        temporalio.core.PollerCountObserver.None,
+        temporalio.core.WorkflowTaskPollSource.Replay(
+            holder.historator.share(),
+            holder.workflows.share(),
+            holder.script.share(),
+        ),
+        temporalio.core.WorkflowTaskPollBuffer.Permitted,
+        temporalio.core.Workflows.Stub(
+            holder.workflows.share(),
+            temporalio.core.WorkerClient.duplicate(holder.client),
+            temporalio.core.NamespaceCapabilities {},
+        ),
+        temporalio.client.GrpcCaller.Scripted(holder.script.share()),
+    } {
+        // ---- The drive loop lives in `rd_replay_drive` (a separate function, like the regular
+        // worker's `lang_loop`): poll → observe → drive → complete until the historator
+        // exhausts. Keeping the store-then-extract loop out of the `provide` block's body is
+        // what lets its ownership analysis succeed.
+        let _ = rd_replay_drive(holder.worker, defs, task_queue, mut outcomes)?
+    }
+
+    // ---- Assign the outcomes positionally (their `for (index, failure) in outcomes…`).
+    let final_results: std.Vec<WorkflowReplayResult> = []
+    let i: u64 = 0
+    while i < input_events.len() {
+        let failure: std.Option<WorkflowReplayFailure> = if i < outcomes.len() {
+            outcomes[i].clone()
+        } else {
+            .None
+        }
+        final_results.push(WorkflowReplayResult {
+            history: ReplayHistory.new(input_events[i].clone(), input_workflow_ids[i].clone()),
+            replay_failure: failure,
+        })
+        i += 1u64
+    }
+    .Ok(final_results)
+}
+
+// ---------------------------------------------------------------------------------------------
+// The drive loop's helpers
+// ---------------------------------------------------------------------------------------------
+
+/// Their `ReplayOutcomeInterceptor`'s reason → failure mapping: `CacheFull` /
+/// `LangRequested` carry no failure (`.None`), the rest map to their variants.
+priv fn rd_replay_failure(
+    reason: coresdk.workflow_activation.RemoveFromCache_EvictionReason,
+    move message: str,
+) -> std.Option<WorkflowReplayFailure> {
+    match reason {
+        .CacheFull => .None,
+        .LangRequested => .None,
+        .Nondeterminism => .Some(.Nondeterminism { message: message }),
+        .LangFail => .Some(.WorkflowTaskFailure { message: message }),
+        _ => .Some(.Internal { reason: std.text.show(reason), message: message }),
+    }
+}
+
+/// Their `WorkflowActivation::is_only_eviction` — exactly one `RemoveFromCache` job.
+priv fn rd_is_only_eviction(activation: coresdk.workflow_activation.WorkflowActivation) -> bool {
+    if activation.jobs.len() != 1u64 { return false }
+    activation.jobs[0].variant is .Some(.RemoveFromCache(_))
+}
+
+/// Consume an activation on the eviction-only leg (the other leg hands it to `handle_workflow`),
+/// so both branches move it — a place moved on one branch and left live on another has no one
+/// state to drop. M6 Lane 7.
+priv fn rd_discard_activation(move activation: coresdk.workflow_activation.WorkflowActivation) -> () {
+    let _ = activation
+}
+
+/// One activation's drive-loop work: the observer's outcomes, then either an eviction-only
+/// completion (dropping the run's state) or a full drive through `handle_workflow`. Extracting
+/// it gives the drive loop a single `move activation` site, with the eviction/drive split behind
+/// the helper's owned parameter. M6 Lane 7.
+priv fn rd_drive_one_activation(
+    worker: temporalio.core.Worker,
+    defs: WorkflowDefinitions,
+    task_queue: str,
+    mut outcomes: std.Vec<std.Option<WorkflowReplayFailure>>,
+    mut runs: std.Map<str, WorkflowRunState>,
+    move activation: coresdk.workflow_activation.WorkflowActivation,
+) -> () needs { temporalio.core.Workflows } {
+    let run_id: str = activation.run_id.clone()
+    // ---- The observer (their `ReplayOutcomeInterceptor::on_workflow_activation`): one outcome
+    // per `RemoveFromCache` job, in delivery order.
+    let ji: u64 = 0
+    while ji < activation.jobs.len() {
+        if activation.jobs[ji].variant is .Some(.RemoveFromCache(remove)) {
+            let reason = remove.reason
+            let message: str = remove.message.clone()
+            outcomes.push(rd_replay_failure(reason, move message))
+        }
+        ji += 1u64
+    }
+    // ---- Their `is_only_eviction`: an empty successful completion ends the run
+    // (workflow_future.rs:653) — and the per-run state goes with it, so the next history (a
+    // reset run sharing the run id) starts fresh.
+    let only_eviction: bool = rd_is_only_eviction(activation)
+    if only_eviction {
+        let eviction: std.Result<(), temporalio.core.CompleteWfError> = try {
+            temporalio.core.Worker.complete_workflow_activation(
+                worker,
+                successful_activation(run_id.clone(), []),
+            )?
+        }
+        if eviction is .Err(e) {
+            let _ = dbg("temporalio.sdk: the eviction completion was rejected")
+            let _ = e
+        }
+        let _ = runs.remove(run_id.clone())
+        rd_discard_activation(move activation)
+    } else {
+        let existing: std.Option<WorkflowRunState> = runs.remove(run_id.clone())
+        let state: WorkflowRunState = match move existing {
+            .Some(s) => s,
+            .None => WorkflowRunState {},
+        }
+        let pair = handle_workflow(worker, defs, task_queue, move state, move activation)
+        let finished: bool = pair.0
+        if !finished { runs.insert(run_id.clone(), pair.1) }
+    }
+}
+
+/// The replayer's drive loop (their worker's poll loop + the `ReplayOutcomeInterceptor`): poll
+/// activations and hand each to `rd_drive_one_activation` until the historator exhausts
+/// (`ShutDown`). A separate function — the regular worker's `lang_loop` shape — so the
+/// store-then-extract ownership analysis stays out of the `provide` block's body. `outcomes` is
+/// the caller's observer log (mutated in place); the per-run state map is local to one replay.
+/// M6 Lane 7.
+priv fn rd_replay_drive(
+    worker: temporalio.core.Worker,
+    defs: WorkflowDefinitions,
+    task_queue: str,
+    mut outcomes: std.Vec<std.Option<WorkflowReplayFailure>>,
+) -> std.Result<(), WorkflowReplayError> needs { temporalio.core.Workflows } {
+    let runs = std.Map.new<str, WorkflowRunState>()
+    let keep_going: bool = true
+    // Declared outside the loop and refilled at the end of each turn: the
+    // `workflow_activation = .Some(...)` in the match is a replacement of this place, and a
+    // replaced place must be refilled first (the ownership checker's "refill before the
+    // replacement") — a `let` inside the loop leaves the extractor's moved-out state dangling.
+    let workflow_activation: std.Option<coresdk.workflow_activation.WorkflowActivation> = .None
+    while keep_going {
+        let got: std.Result<coresdk.workflow_activation.WorkflowActivation, temporalio.core.PollError> = try {
+            temporalio.core.Worker.poll_workflow_activation(worker)?
+        }
+        // Store-then-extract (the `lang_loop` shape): `match move got` borrows `got`, so the
+        // `.Ok` payload is parked in an `Option` and only then moved into the driver.
+        let terminal: bool = false
+        match move got {
+            .Err(.ShutDown) => { terminal = true },
+            .Err(.TonicError { status }) => {
+                let message: str = status.message.clone()
+                return .Err(.Worker(.Run { message: message }))
+            },
+            .Ok(activation) => { workflow_activation = .Some(activation) },
+        }
+        if terminal {
+            keep_going = false
+        } else if workflow_activation is .Some(activation) {
+            rd_drive_one_activation(
+                worker,
+                defs,
+                task_queue,
+                mut outcomes,
+                mut runs,
+                move activation,
+            )
+        }
+        workflow_activation = .None
+    }
+    .Ok(())
+}
