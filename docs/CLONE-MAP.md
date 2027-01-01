@@ -150,6 +150,8 @@ start → `WorkflowExecutionStarted` → signal → `WorkflowExecutionSignaled` 
 - 2026-12-31 — `decode_status_detail` deferred: `google.rpc.Status` and
   `temporal.api.errordetails.v1` are not in the generated closure, so
   `WorkflowStartError.AlreadyStarted.run_id` is always `.None`.
+  **Closed 2027-01-01** (`feat/proto-status-details`): both schemas were already vendored;
+  `closure.txt` now emits them and `from_status` fills `run_id`.
 - 2026-12-31 — `WorkflowHistory` is a lazy `Stream` in sdk-rust; this slice fetches every page eagerly
   and hands back the events. `WorkflowExecutionResult<T>`'s `T` is `RawValue` (the untyped handle);
   typed handles arrive with `temporalio-workflow`.
@@ -2720,9 +2722,9 @@ file touched — the lane adds test files only.
 
 | their test (module) | blocked on |
 |---|---|
-| `update_with_start_error_attributes_start_already_started` (errors.rs) | the `google.rpc.Status` + `temporal.api.errordetails.v1.WorkflowExecutionAlreadyStartedFailure` protos, which are not in this port's generated proto closure (`packages/protos/tools/closure.txt` pins the WorkflowService + coresdk + grpc-health closure) — adding them is a `bproto` regeneration, not a test-only change. The `WorkflowUpdateWithStartError` type is not ported either. |
-| `update_with_start_error_attributes_update_failure` (errors.rs) | as above, plus `NotFoundFailure` and the `Any` packing helpers |
-| `update_with_start_error_skips_successful_start` (errors.rs) | as above |
+| `update_with_start_error_attributes_start_already_started` (errors.rs) | **closed 2027-01-01** — see "Proto status-details closure". Was blocked on `google.rpc.Status` + `errordetails` not being in `closure.txt`. |
+| `update_with_start_error_attributes_update_failure` (errors.rs) | **closed 2027-01-01** — same closure |
+| `update_with_start_error_skips_successful_start` (errors.rs) | **closed 2027-01-01** — same closure |
 | `count_aggregation_group_gets_typed_value`'s typed accessor (lib.rs) | the search-attribute machinery (`SearchAttributes` / `SearchAttributeKey` / `SearchAttributeValue`) — deferred with the search-attribute update work; the raw payloads + the count are ported |
 | `nexus_start_claims_the_request_id_for_starts_and_signals` (lib.rs) | the `SignalWithStartWorkflowExecution` RPC + the Nexus request-id machinery (`__internal::scope_nexus_links` / `claim_nexus_request_id`) |
 | `keep_alive_defaults` (lib.rs) | `ClientKeepAliveOptions` (blood's `grpc` has no keep-alive knob) |
@@ -2854,8 +2856,8 @@ lane adds test files only.
 | `start_workflow_sends_versioning_override` (lib.rs) | `VersioningOverride` is not on this port's `WorkflowStartOptions` |
 | `signal_with_start_workflow_encodes_memo` (lib.rs) | the `SignalWithStartWorkflowExecution` RPC has no typed client wrapper |
 | the five `interceptors_*` / `custom_client_defaults_to_empty_chain` / `payload_conversion_waits_for_next_future_poll` legs (lib.rs) | the `ClientInterceptor` chain (the standing interceptor divergence) |
-| the seven `update_with_start_*` legs (lib.rs) | the `ExecuteMultiOperation` RPC + the `WorkflowUpdateWithStartError` type + the multi-operation protos |
-| the three `update_with_start_error_*` legs (errors.rs) | the `google.rpc.Status` + `temporal.api.errordetails.v1.*` protos + the `Any` packing helpers (unchanged from Lane 5's ledger) |
+| the seven `update_with_start_*` legs (lib.rs) | **partially closed 2027-01-01** — acceptance loop + error type landed; versioning-override cases and the interceptor leg remain (see "Proto status-details closure") |
+| the three `update_with_start_error_*` legs (errors.rs) | **closed 2027-01-01** — `google.rpc.Status` + `errordetails` are in the closure |
 | the ten `tls_custom_verifier_tests` (lib.rs) + `tls_tests.rs` | the TLS surface (`TlsOptions` / `ClientCertResolver` / `ServerCertVerifier`) — unchanged from Lane 5's ledger |
 | the ten `dns.rs` tests | the DNS-load-balancing subsystem — unchanged from Lane 5's ledger |
 | the three `proxy.rs` tests | the HTTP-connect-proxy subsystem — unchanged from Lane 5's ledger |
@@ -3374,6 +3376,8 @@ lane adds one test file.
   DETAILS (`google.rpc.Status` / `temporal.api.errordetails.v1`), which are not in the generated
   proto closure this port builds against. The leg asserts the error VARIANT and the run id the dev
   server names in the status MESSAGE.
+  **Closed 2027-01-01** (`feat/proto-status-details`): the leg now asserts `run_id == Some(first_run_id)`,
+  matching upstream. Offline proof is `update_with_start_error_attributes_start_already_started`.
 - 2027-01-01 — **upstream's `eventually` becomes a tight retry loop.** The dev server's list index
   is EVENTUALLY CONSISTENT, so the `list_workflows` leg re-scans the page in a tight loop (never a
   sleep) until the five executions appear. Upstream's worker completes the five workflows; this
@@ -3444,7 +3448,7 @@ convention as the earlier wrappers. A server status is forwarded unchanged.
 |---|---|---|
 | the ~43 `schedules.rs` tests | the seven schedule RPCs | `ScheduleHandle` / `ScheduleDescription` / `ScheduleSummary` (24 schedule types). Not this lane |
 | signal-with-start (4): `signal_with_start_workflow_encodes_memo`, the four interceptor legs, the Nexus request-id claim | the RPC + the composer (memo reaches the request; a codec rejection does not send) | the `ClientInterceptor` chain; Nexus `__internal::scope_nexus_links` / `claim_nexus_request_id` |
-| update-with-start (10) | `ExecuteMultiOperation` + `build_update_with_start_request` (uses `build_update_workflow_request`) | the acceptance loop and `WorkflowUpdateWithStartError` — `google.rpc.Status` and `temporal.api.errordetails.v1` are not generated |
+| update-with-start (10) | `ExecuteMultiOperation` + acceptance loop + `WorkflowUpdateWithStartError` (2027-01-01) | versioning-override cases (3) and the interceptor leg — `VersioningOverride` / `ClientInterceptor` still absent |
 | async-activity by-id (the rstest, 2 cases) | the three by-id respond RPCs + production `activity_resource_id` | `AsyncActivityHandle` itself (codec, external payloads, interceptors). The Lane 5b test now calls the production helper |
 | eager-reservations worker legs | **not unlocked** | the slot reservation is the second closure on `start_workflow_execution`, not on signal-with-start. Still needs the client worker registry (`packages/core` owns the slot provider) |
 
@@ -4212,3 +4216,26 @@ Extends stage 4's interceptors-as-data. No trait objects, no `packages/sdk/workf
 - 2027-01-01 — **plugins stay deferred.** `crates/sdk/src/plugins.rs` is a proc-macro configure surface. No oracle runs without it. One line, dated here.
 - 2027-01-01 — **the replayer's `replay_calls` bump stays at registration.** Moving it onto the replayer would make `WorkflowReplayer` hold a `Shared` and become linear (Lane 7 consumed the interceptor so the options stay affine). `replay_sdk_run` is the per-run hook the sibling asserts through.
 - 2027-01-01 — **unset tuner still means 2 slots, not 100.** Their `TunerBuilder` defaults an unset supplier to 100. `Worker.run` only consults the tuner when one is set, so hello-world's proved slot count does not move.
+
+## Proto status-details closure (2027-01-01, `packages/protos` + `packages/client`, branch `feat/proto-status-details`)
+
+`google/rpc/status.proto` and `temporal/api/errordetails/v1/message.proto` were already vendored
+(sdk-rust include roots). They were excluded from `tools/closure.txt`, so `bproto` never emitted
+them. Adding the two paths and regenerating with the pinned `bproto` is the whole codegen change.
+`BPROTO=… packages/protos/tools/generate.sh --check` is byte-identical.
+
+Wired: `WorkflowUpdateWithStartError` + `from_status` (the four `errors.rs` tests, by name),
+`WorkflowStartError.AlreadyStarted.run_id` from `WorkflowExecutionAlreadyStartedFailure`, and the
+update-with-start acceptance loop on the existing `ExecuteMultiOperation` RPC.
+
+### Still deferred
+
+| their test | blocker |
+|---|---|
+| `update_with_start_builds_multi_operation_request` pinned / auto_upgrade / one_time | `VersioningOverride` is not on `WorkflowStartOptions` (standing deferral; the unset case is ported under the same name) |
+| `update_with_start_interceptor_can_mutate_args` | no `ClientInterceptor` chain |
+
+- 2027-01-01 — **`UpdateWithStartCall` groups the method arguments.** Their
+  `start_update_with_start_workflow` takes the workflow, both inputs, options, and a wait stage
+  as separate parameters. The call struct keeps the swappable-`str` lint off the new entry. The
+  wait stage stays a parameter so `execute_update_with_start_workflow` can force `Completed`.

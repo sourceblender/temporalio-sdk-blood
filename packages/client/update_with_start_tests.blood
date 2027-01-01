@@ -1,0 +1,309 @@
+namespace temporalio.client
+
+// Their `lib.rs` `mod update_with_start_tests` @ 5aee6c9, for the legs the existing RPCs can
+// carry. `ExecuteMultiOperation` is the call. The acceptance loop and
+// `WorkflowUpdateWithStartError` are what these tests exercise.
+//
+// Still deferred, by name:
+//   * `update_with_start_builds_multi_operation_request` pinned / auto_upgrade / one_time —
+//     `VersioningOverride` is not on `WorkflowStartOptions` (standing deferral).
+//   * `update_with_start_interceptor_can_mutate_args` — no `ClientInterceptor` chain.
+
+fn uws_connection() -> Connection {
+    Connection {
+        target: "http://127.0.0.1:7233",
+        identity: "test-identity",
+        api_key: .None,
+        connect_timeout: .None,
+        retry_options: RetryOptions.default(),
+        headers: [],
+        binary_headers: [],
+        client_name: "temporal-blood",
+        client_version: "0.1.0",
+        grpc_compression: .None,
+        max_incoming_grpc_bytes: 4_194_304u64,
+        max_outgoing_grpc_bytes: 4_194_304u64,
+        queue_max_messages: 64u64,
+        queue_max_bytes: 8_388_608u64,
+        allow_private_ips: true,
+        capabilities: .None,
+    }
+}
+
+fn uws_client() -> Client {
+    Client.new(uws_connection(), ClientOptions.new("test-namespace"))
+}
+
+fn uws_script(move steps: std.Vec<ScriptStep>) -> std.sync.Shared<std.sync.Mutex<Script>> {
+    std.sync.Shared.new_mutex(Script.empty().with("ExecuteMultiOperation", move steps))
+}
+
+fn uws_calls(state: std.sync.Shared<std.sync.Mutex<Script>>) -> u64 {
+    std.sync.Shared.with_mutex(state, { mut s => { Script.calls(s, "ExecuteMultiOperation") } })
+}
+
+fn uws_requests(state: std.sync.Shared<std.sync.Mutex<Script>>) -> std.Vec<GrpcRequest> {
+    std.sync.Shared.with_mutex(state, { mut s => { Script.requests(s) } })
+}
+
+fn uws_reply(response: temporal.api.workflowservice.v1.ExecuteMultiOperationResponse) -> ScriptStep {
+    ScriptStep.Reply { proto: temporal.api.workflowservice.v1.ExecuteMultiOperationResponse.encode(response) }
+}
+
+fn uws_outcome() -> temporal.api.update.v1.Outcome {
+    temporal.api.update.v1.Outcome {
+        value: .Some(.Success(temporal.api.common.v1.Payloads {
+            payloads: [temporalio.common.to_json_payload("update-result")],
+        })),
+    }
+}
+
+fn uws_success(
+    stage: temporal.api.enums.v1.UpdateWorkflowExecutionLifecycleStage,
+) -> temporal.api.workflowservice.v1.ExecuteMultiOperationResponse {
+    let outcome: std.Option<temporal.api.update.v1.Outcome> = if stage is .Completed {
+        .Some(uws_outcome())
+    } else {
+        .None
+    }
+    temporal.api.workflowservice.v1.ExecuteMultiOperationResponse {
+        responses: [
+            temporal.api.workflowservice.v1.ExecuteMultiOperationResponse_Response {
+                response: .Some(.StartWorkflow(temporal.api.workflowservice.v1.StartWorkflowExecutionResponse {
+                    run_id: "started-run-id",
+                    first_execution_run_id: "first-run-id",
+                    started: true,
+                })),
+            },
+            temporal.api.workflowservice.v1.ExecuteMultiOperationResponse_Response {
+                response: .Some(.UpdateWorkflow(temporal.api.workflowservice.v1.UpdateWorkflowExecutionResponse {
+                    update_ref: .Some(temporal.api.update.v1.UpdateRef {
+                        workflow_execution: .Some(temporal.api.common.v1.WorkflowExecution {
+                            workflow_id: "workflow-id",
+                            run_id: "update-run-id",
+                        }),
+                        update_id: "server-update-id",
+                    }),
+                    outcome: outcome,
+                    stage: stage,
+                })),
+            },
+        ],
+    }
+}
+
+fn uws_call(move update_id: std.Option<str>) -> UpdateWithStartCall {
+    let start = WorkflowStartOptions.new("task-queue", "workflow-id")
+    UpdateWithStartCall {
+        workflow: UntypedWorkflow.new("test-workflow"),
+        workflow_input: temporalio.common.RawValue.from_json("workflow-input"),
+        update: UntypedUpdate.new("test-update"),
+        update_input: temporalio.common.RawValue.from_json("update-input"),
+        start: start,
+        update_id: update_id,
+        update_header: .None,
+    }
+}
+
+test "update_with_start_builds_multi_operation_request" {
+    // Their unset versioning case. The pinned / auto_upgrade / one_time cases stay deferred:
+    // `VersioningOverride` is not on `WorkflowStartOptions`.
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let state = uws_script([uws_reply(uws_success(.Accepted))])
+        defer std.sync.Shared.release_mutex(move state)
+        let start_header = temporal.api.common.v1.Header {
+            fields: [temporal.api.common.v1.Header_FieldsEntry {
+                key: "start-header",
+                value: .Some(temporal.api.common.v1.Payload {}),
+            }],
+        }
+        let update_header = temporal.api.common.v1.Header {
+            fields: [temporal.api.common.v1.Header_FieldsEntry {
+                key: "update-header",
+                value: .Some(temporal.api.common.v1.Payload {}),
+            }],
+        }
+        let start = WorkflowStartOptions.with_header(
+            WorkflowStartOptions.with_id_conflict_policy(
+                WorkflowStartOptions.new("task-queue", "workflow-id"),
+                .UseExisting,
+            ),
+            .Some(start_header),
+        )
+        provide { GrpcCaller.Scripted(state.share()) } {
+            let handle = Client.start_update_with_start_workflow(
+                uws_client(),
+                UpdateWithStartCall {
+                    workflow: UntypedWorkflow.new("test-workflow"),
+                    workflow_input: temporalio.common.RawValue.from_json("workflow-input"),
+                    update: UntypedUpdate.new("test-update"),
+                    update_input: temporalio.common.RawValue.from_json("update-input"),
+                    start: start,
+                    update_id: .Some("my-update-id"),
+                    update_header: .Some(update_header),
+                },
+                .Accepted,
+            )?
+            assert WorkflowUpdateHandle.id(handle) == "my-update-id"
+            if WorkflowUpdateHandle.workflow_run_id(handle) is .Some(run_id) {
+                assert run_id == "update-run-id"
+            } else {
+                assert false
+            }
+        }
+        let seen = uws_requests(state)
+        assert seen.len() == 1u64
+        let decoded = temporal.api.workflowservice.v1.ExecuteMultiOperationRequest.decode(
+            seen[0].proto.view_of(),
+            proto.Options.standard(),
+        )?
+        assert decoded.r#namespace == "test-namespace"
+        assert decoded.resource_id == "workflow-id"
+        assert decoded.operations.len() == 2u64
+        if decoded.operations[0].operation is .Some(op) {
+            if op is .StartWorkflow(start_req) {
+                assert start_req.workflow_id == "workflow-id"
+                assert start_req.identity == "test-identity"
+                assert start_req.workflow_id_conflict_policy is .UseExisting
+                if start_req.workflow_type is .Some(wt) { assert wt.name == "test-workflow" } else { assert false }
+                if start_req.task_queue is .Some(tq) { assert tq.name == "task-queue" } else { assert false }
+                if start_req.header is .Some(header) {
+                    assert header.fields.len() == 1u64
+                    assert header.fields[0].key == "start-header"
+                } else {
+                    assert false
+                }
+            } else {
+                assert false
+            }
+        } else {
+            assert false
+        }
+        if decoded.operations[1].operation is .Some(op) {
+            if op is .UpdateWorkflow(update_req) {
+                if update_req.workflow_execution is .Some(exec) {
+                    assert exec.workflow_id == "workflow-id"
+                    assert exec.run_id == ""
+                } else {
+                    assert false
+                }
+                if update_req.wait_policy is .Some(policy) {
+                    assert policy.lifecycle_stage is .Accepted
+                } else {
+                    assert false
+                }
+                if update_req.request is .Some(req) {
+                    if req.meta is .Some(meta) {
+                        assert meta.update_id == "my-update-id"
+                        assert meta.identity == "test-identity"
+                    } else {
+                        assert false
+                    }
+                    if req.input is .Some(input) {
+                        assert input.name == "test-update"
+                        if input.header is .Some(header) {
+                            assert header.fields.len() == 1u64
+                            assert header.fields[0].key == "update-header"
+                        } else {
+                            assert false
+                        }
+                    } else {
+                        assert false
+                    }
+                } else {
+                    assert false
+                }
+            } else {
+                assert false
+            }
+        } else {
+            assert false
+        }
+    }
+}
+
+test "execute_update_with_start_requests_completion" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let state = uws_script([uws_reply(uws_success(.Completed))])
+        defer std.sync.Shared.release_mutex(move state)
+        provide { GrpcCaller.Scripted(state.share()) } {
+            let result = Client.execute_update_with_start_workflow(uws_client(), uws_call(.None))?
+            let value: str = temporalio.common.RawValue.to_json(move result)?
+            assert value == "update-result"
+        }
+        assert uws_calls(state) == 1u64
+        let seen = uws_requests(state)
+        let decoded = temporal.api.workflowservice.v1.ExecuteMultiOperationRequest.decode(
+            seen[0].proto.view_of(),
+            proto.Options.standard(),
+        )?
+        if decoded.operations[1].operation is .Some(op) {
+            if op is .UpdateWorkflow(request) {
+                if request.wait_policy is .Some(policy) {
+                    assert policy.lifecycle_stage is .Completed
+                } else {
+                    assert false
+                }
+            } else {
+                assert false
+            }
+        } else {
+            assert false
+        }
+    }
+}
+
+test "update_with_start_retries_until_update_is_accepted" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let state = uws_script([
+            uws_reply(uws_success(.Unspecified)),
+            uws_reply(uws_success(.Accepted)),
+        ])
+        defer std.sync.Shared.release_mutex(move state)
+        provide { GrpcCaller.Scripted(state.share()) } {
+            let handle = Client.start_update_with_start_workflow(
+                uws_client(),
+                uws_call(.Some("upd-retry")),
+                .Accepted,
+            )?
+            if WorkflowUpdateHandle.workflow_run_id(handle) is .Some(run_id) {
+                assert run_id == "update-run-id"
+            } else {
+                assert false
+            }
+        }
+        assert uws_calls(state) == 2u64
+    }
+}
+
+test "update_with_start_rejects_malformed_operation_responses" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let missing = uws_success(.Accepted)
+        missing.responses[0] = temporal.api.workflowservice.v1.ExecuteMultiOperationResponse_Response {}
+        let extra = uws_success(.Accepted)
+        extra.responses.push(temporal.api.workflowservice.v1.ExecuteMultiOperationResponse_Response {})
+        let wrong = uws_success(.Accepted)
+        let swapped = wrong.responses[0].clone()
+        wrong.responses[0] = wrong.responses[1].clone()
+        wrong.responses[1] = swapped
+        let cases: std.Vec<temporal.api.workflowservice.v1.ExecuteMultiOperationResponse> = [missing, extra, wrong]
+        for response in cases {
+            let state = uws_script([uws_reply(response)])
+            defer std.sync.Shared.release_mutex(move state)
+            provide { GrpcCaller.Scripted(state.share()) } {
+                let outcome: std.Result<WorkflowUpdateHandle, WorkflowUpdateWithStartError> = try {
+                    Client.start_update_with_start_workflow(uws_client(), uws_call(.Some("upd-bad")), .Accepted)?
+                }
+                if outcome is .Err(err) {
+                    if err is .Other { .. } {
+                        assert true
+                    } else {
+                        assert false
+                    }
+                } else {
+                    assert false
+                }
+            }
+        }
+    }
+}
