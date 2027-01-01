@@ -4973,26 +4973,26 @@ was missing when the ledger was written.
 | `core_tests/workflow_tasks.rs::continue_as_new_preserves_some_values` | the ContinueAsNew machine is on the Lane 8 branch (`c537734`), NOT in `origin/main` — the port's workflow machines still answer "Workflow command not yet supported by the M5b-2a-2 machines" for `ContinueAsNewWorkflowExecution` |
 | `core_tests/workflow_tasks.rs::jobless_replay_autocompletions_resume_in_fetch_completion_order`, `jobless_replay_fetch_does_not_hold_other_runs_activations`, `paginated_replay_forced_failure_does_not_request_history` | the replay worker's PAGE-FETCH interaction — the port fetches every page eagerly (the `WorkflowHistory` divergence), so the "fetch in the middle of a replay, at a specific page, with a GATED second page" seam the three legs need does not exist. (`fetching_to_continue_replay_works` and `paginated_replay_runs_cancellation_activation_before_advancing` DID port: their fetches are the whole remaining history, which the eager fetch covers — the two-page scripted reply cycles through the `Script`'s steps.) |
 | `core_tests/workflow_tasks.rs::payloads_too_large_doesnt_spam_task_fails`, `grpc_message_too_large_doesnt_spam_task_fails` | ✓ **LANDED** (`feat/gap-fixes-4`) — `gap_wft_limits_tests.blood`. The completion path reports the size rejection once (`report_wft_failure`'s attempt > 1 drop) then evicts. Their status-source downcast is the `[TMPRL1103]` message (`WorkerRpcError.from_call`); the meter count of 5 is deferred with workflow-task metrics |
-| `core_tests/workflow_tasks.rs::buffered_work_drained_on_shutdown` | the 50-task streaming poll (`stream::iter`) — the mock poller hands out a bounded list, and their claim needs the poll loop to spin and buffer |
+| `core_tests/workflow_tasks.rs::buffered_work_drained_on_shutdown` | **still blocked** (`feat/mock-streaming`). Checked: Gap 1's query inbox does not cover it (the 50 tasks are ordinary WFTs, not legacy queries), and a repeat-count on the script does not either. Their poller spins and buffers while the first activation is outstanding; this port polls only when lang asks for the next activation, so the 50 tasks stay gated on the outstanding token and are never buffered for shutdown to drain |
 | `core_tests/workflow_tasks.rs::no_race_acquiring_permits`, `reserve_slot` | **dissolved** (`feat/gap-fixes-4`). A counter barrier needs no racing `Channel.recv` (measured: a losing recv drops the loser's pending task). It still cannot reproduce the race: the pull buffer acquires the permit before the poll RPC returns, so two polls cannot observe "two tasks, one permit". `reserve_slot` is not a separate test — the harvest paired the `SlotSupplier` method with this barrier. No trait object, so a custom supplier cannot park inside `reserve_slot` either |
 | `core_tests/workflow_tasks.rs::ignores_reload_for_timed_out_task_after_retry_advances_cache` | **dissolved** (`feat/gap-fixes-4`). `reload_is_superseded` drops a *failed* fetch the run has moved past; a *successful* stale page is still applied. The leg parks that page until the retry advances the cache. The park seam exists (`GrpcCaller.Parked`); the discard of a late successful reload does not |
 | `core_tests/workflow_tasks.rs::replay_persisted_update_completion` | the persisted-update completion's replay shape (their `managed_run.rs` unit harness) |
 | `core_tests/workflow_tasks.rs::slot_provider_cant_hand_out_more_permits_than_cache_size` | ✓ **LANDED** (`feat/gap-fixes-4`) — `gap_cache_cap_tests.blood`. No trait object, so EndlessSupplier is a fixed supplier of 50; `dealer_counters_for_config` still caps at `max(2, cache)` and the 11th poll does not take a task |
-| `core_tests/queries.rs::legacy_query_after_complete`, `queries_arent_lost_in_buffer_void`, `query_replay_with_continue_as_new_doesnt_reply_empty_command`, `legacy_query_combined_with_timer_fire_repro` | the query legs' step order depends on the STREAMING mock (their `stream::iter` + `join!`): the pull harness cannot produce the "query task arrives while the run is being torn down" interleaving. Attempted and abandoned — the port's pull harness hands out the next task only when the run has no outstanding task, so the query task is never delivered while the eviction is outstanding |
+| `core_tests/queries.rs::legacy_query_after_complete` | ✓ **LANDED** (`feat/mock-streaming`, `full_history = true`) — `core_tests_query_stream.blood`. The `full_history = false` value was not re-run this pass |
 | `core_tests/queries.rs::build_id_set_properly_on_query_on_first_task` | `deployment_version_for_current_task` is hard-coded `.None` in `workflow_machines.blood` — the port never fills it |
-| `core_tests/query_eviction.rs::preserves_queries_buffered_during_same_run_eviction` (36 rstest combos) | the same streaming-mock gap (the 36 combos need the buffered-query channel under a live eviction) |
-| `core_tests/queries.rs::a_cached_run_takes_the_next_task_after_a_legacy_query_fails_to_catch_up` | the same streaming-mock gap plus two `Notify` seams (the heartbeat and the failure) |
+| `core_tests/queries.rs::queries_arent_lost_in_buffer_void` | ✓ **LANDED** (`feat/mock-streaming`, `buffered_because_cache = false`) — the pump takes the two legacy queries while WFT 1 is outstanding. The cache-full value is still blocked: the cache-slot buffer holds one task per run, and the pump will not skip a non-query head |
+| `core_tests/query_eviction.rs::preserves_queries_buffered_during_same_run_eviction` | ✓ **LANDED partial** (`feat/mock-streaming`) — 12 of 36: counts 1–3 × cache 1 and 10 × both fetch flags. Cache 0 does not ship `RemoveFromCache` (zero-cache drop). The shutdown-during-eviction flag was not wired (the provide would need `ActivityTaskManager`) |
 | `core_tests/activity_tasks.rs::worker_shutdown_awaits_activity_completion_flushing_result`, `activities_must_be_flushed_to_server_on_shutdown` | ✓ **LANDED** (`feat/gap-fixes-4`) — `gap_hung_rpc_tests.blood`. `GrpcCaller.Parked` holds one RPC until release (one sleeper, no racing recv). Shutdown waits on `completions_in_flight` and a checked-out heartbeat manager. Grace cancellation is still deferred, so both grace values pin the flush-wait |
 | `core_tests/activity_tasks.rs::graceful_shutdown` | `graceful_shutdown_period` is on `WorkerConfig` but the outstanding activities are NOT cancelled on shutdown (`activities.blood` lists it) |
 | `core_tests/activity_tasks.rs::retryable_net_error_exhaustion_is_nonfatal` | the port's retryable `Internal` on an activity completion is retried by the CLIENT's retry layer; the leg needs the exhaustion (no retries left) to be non-fatal |
 | `core_tests/activity_tasks.rs::no_eager_activities_requested_when_worker_options_disable_it`, `activity_tasks_from_completion_are_delivered` | ✓ **LANDED (PR #70, `d15798b`)** — `packages/core/eager_activities_tests.blood` (the eager-activity delivery + the client worker registry) |
-| `core_tests/queries.rs::legacy_query_combined_with_timer_fire_repro` | the cache-hit + attached-query + activity-cancel interleaving — the same streaming-mock gap |
+| `core_tests/queries.rs::query_replay_with_continue_as_new_doesnt_reply_empty_command`, `legacy_query_combined_with_timer_fire_repro`, `a_cached_run_takes_the_next_task_after_a_legacy_query_fails_to_catch_up` | the query-alongside pump now exists. These three were checked and not re-ported: `query_replay` is one gated task with a new-style `queries` map plus an activity-cancel + ContinueAsNew local resolution; `legacy_query_combined` is that cancel plus a timer-fire activation that must not carry the query; `a_cached_run` still needs the heartbeat and fail `Notify`s the lang loop races (push_poll can deliver the query, the join cannot) |
 | `core_tests/nexus_operations.rs` (4 legs) + `core_tests/workers.rs`'s 13 Nexus legs | the Nexus machinery (not ported) |
 | `core_tests/workers.rs::test_task_type_combinations_unified` | the four task types' combinations (Nexus + local activities) |
 | `core_tests/workflow_tasks.rs::both_normal_and_sticky_pollers_poll_concurrently` | the sticky divergence stands — one poller task per queue, not their concurrent pool |
 | `core_tests/workflow_tasks.rs::wft_heartbeat_carries_lang_versioning_behavior` | ✓ **LANDED** (`feat/gap-fixes-4`) — `gap_wft_heartbeat_tests.blood`. The heartbeat is the held completion with `force_create_new_workflow_task` (their mock reads that flag, not a separate RPC). It carries `lang_versioning_behavior`, not Unspecified |
 | `core_tests/workflow_tasks.rs::la_resolution_after_wft_not_found_during_eviction` | the `Notify` sync + the concurrently spawned completion (the failing-completion seam now exists — `core_tests_worker_evictions.blood` uses it — but the leg's concurrent shape does not) |
-| `core_tests/local_activity_workflow_task.rs::failed_tasks_from_every_history_page_are_named` | the paged mock client (the `Script` returns the LAST entry per RPC name, so a second + a last page cannot be scripted) |
+| `core_tests/local_activity_workflow_task.rs::failed_tasks_from_every_history_page_are_named` | **dissolved** (`feat/mock-streaming`). The leg is already `worker_tests.blood::failed_tasks_from_every_history_page_are_named` and it passes. `Script.next` indexes steps by call count inside the last matching entry (`taken` clamped to the last step), so a second page and a last page in one `GetWorkflowExecutionHistory` entry are distinct replies. The old "returns the LAST entry" note described `override` replacing a previous entry, not steps within one entry |
 | the `StartHeartbeatTimeout` (LA heartbeat) legs | the LA heartbeat timeout (`LocalActivityNotification::HeartbeatTimeout` is deferred — `local_activities.blood` accepts the request and ignores it) |
 
 `blood check` clean; `blood lint` 3 (baseline, 0 new). The seven legs are offline — they need no
@@ -5068,3 +5068,57 @@ completes, then assert the page produces no activation and requests no further p
 park seam (`GrpcCaller.Parked`) can hold `GetWorkflowExecutionHistory`; the discard of a late
 successful reload is the missing production path, and it is not a one-line check on the
 failed-fetch arm.
+
+## Mock streaming — query alongside an outstanding WFT (2027-01-01, `feat/mock-streaming`)
+
+Their `from_wft_stream` / `stream::iter` delivers a legacy-query poll while a workflow task for
+the same run is still outstanding. The pull harness's `take_next` will not: it skips a run that
+holds a token, which is what keeps the scripted sequence. Two additive seams, and one flagged
+production path:
+
+- `poll_is_query_alongside` / `MockPollState.take_query_alongside` / `MocksHolder.pump_query_alongside`
+  — pop only a head whose `query` field is set AND whose run is already outstanding. The outstanding
+  token is not replaced, and a non-query head is not skipped, so normal tasks stay in order.
+- `MocksHolder.push_poll` — append a response (their channel `send`).
+- `WorkflowsState.query_inbox` + `workflows_enqueue_query_alongside` + `wf_take_ready_query` —
+  the poll loop applies the front query only once the run is neither outstanding nor evicting
+  (their `BufferedTasks.get_next_wft`). Flagged: this is the delivery path their streaming mock
+  needs; a normal poll never lands here.
+
+Pull adaptation: the test pumps after the run is outstanding and before the eviction is
+acknowledged. Their background poller has already buffered by then; the observables (query
+types, order, legacy-query tally) are the same.
+
+Landed in `packages/core/core_tests_query_stream.blood`:
+
+| leg | status |
+|---|---|
+| `queries_arent_lost_in_buffer_void` | matched for `buffered_because_cache = false` |
+| `preserves_queries_buffered_during_same_run_eviction` | matched for 12 of 36 (counts 1–3 × cache 1, 10 × both fetch flags) |
+| `legacy_query_after_complete` | matched for `full_history = true` |
+
+Not re-ported this pass (checked, blocker restated above): `query_replay_with_continue_as_new_doesnt_reply_empty_command`, `legacy_query_combined_with_timer_fire_repro`, `a_cached_run_takes_the_next_task_after_a_legacy_query_fails_to_catch_up`, the cache-full value of `queries_arent_lost`, `legacy_query_after_complete(false)`, cache 0 and shutdown-during-eviction of `preserves_queries`.
+
+## Mock streaming — 50-task shutdown drain (2027-01-01, still blocked)
+
+`buffered_work_drained_on_shutdown` streams 50 copies of WFT 2 while lang still holds the
+first activation, then shuts down and expects the buffer to drain. Checked against the
+query-alongside seam and against a repeat-count:
+
+- The 50 tasks are ordinary history tasks. `pump_query_alongside` will not take them.
+- A repeat on the script would hand the same reply out 50 times only when polled. The
+  worker polls when lang asks for the next activation, and `take_next` still refuses a
+  second task for a run that holds a token. Nothing spins in the background, so the 50
+  tasks are never buffered for shutdown to drain.
+
+Not landed. The missing piece is a poll loop that keeps pulling while an activation is
+outstanding — their stream, not a script row.
+
+## Mock streaming — paged history client (2027-01-01, dissolved)
+
+`failed_tasks_from_every_history_page_are_named` was listed as blocked on a paged mock
+client. Checked before adding one: `worker_tests.blood` already ports the leg, and
+`blood test -k failed_tasks_from_every_history_page_are_named` passes. The script answers
+`GetWorkflowExecutionHistory` with two `.Reply` steps (page token `[2]`, then the last
+page). `Script.next` walks those steps by call count and only repeats the last step once
+they are exhausted. No new seam.
