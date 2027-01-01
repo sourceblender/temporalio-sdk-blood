@@ -82,7 +82,7 @@ left as written (they are the historical record of the friction).
 | 5 | **CLOSED** (docs-only) | the convention is now written down: one `temporalio.<crate>` namespace per package (`package.blood`'s `name:`), the packages table in README.md, and the per-call-site `ActivityRef<In, Out>` (`packages/sdk/activities.blood:84`) hides the stringly activity type. The wall is Blood's, and the convention is documented rather than fought. | PR #15 (`f72f043`, commit `9d2899c`) + README.md |
 | 6 | **PARTIAL** | `ActivityRef` hides the stringly *activity* type (PR #15), but **typed workflows are not ported**: `packages/workflow/workflow.blood` is still a placeholder (`crate_name()` only), and `start_workflow` still takes a stringly `UntypedWorkflow` (`packages/client/workflow_handle.blood:111`). Blocker: the `temporalio.workflow` crate slice. **Owner: a `packages/workflow` lane** (not core, not sdk). | — |
 | 7 | **CLOSED** | `ClientOptions.load_from_config` — `packages/client/envconfig.blood:1099`; reads `TEMPORAL_CONFIG_FILE`/`TEMPORAL_PROFILE`/TOML profiles plus `TEMPORAL_ADDRESS`, `TEMPORAL_NAMESPACE`, `TEMPORAL_API_KEY` and 9 `TEMPORAL_TLS_*` vars (`packages/client/envconfig.blood:373-396`) | PR #72 (`d661c01`, commit `cda355e`) |
-| 8 | **OPEN** | `ConnectionOptions.tls_options` is parsed and carried (`packages/client/envconfig.blood:1016` `build_tls_options`), but **never consumed at connect**: `Connection.channel_config` only ever builds `grpc.ChannelConfig.cleartext_url(...)` (`packages/client/connection.blood:381`) — there is no `.tls(host, port, roots)` anywhere. The transport still binds a `tls.Tls` service (`packages/client/transport.blood:50`), which is where the fix goes. Blocker: `grpc.ChannelConfig.tls` must be reachable from `ConnectionOptions`, and `envconfig`'s parsed material must reach it. **Owner: a `packages/client` lane.** | — |
+| 8 | **PARTIAL** | Expressible half is live (`feat/gap-fixes-6`): `Connection.channel_config` opens `grpc.ChannelConfig.tls_url` when the target is `https://` or `tls_options` is set. Field status below. Still not expressible: client certs, a SNI that differs from the connect host, disabling host verification. | this pass |
 | 9 | **CLOSED** (docs-only) | `allow_private_ips` defaults to `true` (`packages/client/connection.blood:176`) and is a deliberate divergence (CLONE-MAP divergence log, 2026-12-31). It is now **called out in the submission README** — a new `### allow_private_ips defaults to true` subsection under Security, with the consequence (a private/loopback target is reachable by default) and the mitigation (`allow_private_ips: false`). | this pass (README.md) |
 | 10 | **CLOSED** (docs-only) | the runnable commands are documented where a reviewer looks: README.md's "Run an example" table + `examples/README.md` both give `blood run temporalio.examples.<name>.main` and `blood build … -o ./<name>`. The two remaining sub-claims are Blood-language facts, not defects: `blood build` has no `--example` shorthand (`blood help build` lists none), and examples must be workspace members for host authority (documented in `examples/package.blood`). | this pass + PR #77 (`9ad41b7`) |
 
@@ -94,11 +94,30 @@ change is left as a **named follow-up** for the owning lane:
 - **#6 typed workflows** → a `packages/workflow` slice must port the `temporalio.workflow`
   crate (workflow determinism + the typed workflow handle) before `start_workflow` can stop
   taking an `UntypedWorkflow`.
-- **#8 TLS at connect** → a `packages/client` lane must route `ConnectionOptions.tls_options`
-  into `grpc.ChannelConfig.tls(...)`; the `tls.Tls` service is already bound on the transport
-  path, so this is a config-plumbing change, not a new dependency.
+- **#8 TLS at connect** → the expressible half landed (`feat/gap-fixes-6`). Remaining gaps are
+  Blood's: no client-certificate slot on `grpc.ChannelConfig` / `tls.ClientConfig`, no SNI
+  separate from `url.host`, host verification cannot be disabled. See the field table below.
 - **memo()/search_attributes() typed wrappers** (carried over from the converter-seam note)
   → still open: `packages/client` raw-proto accessors + `memo_view`.
+
+### #8 field status (2027-01-01, `feat/gap-fixes-6`)
+
+Their `add_tls_to_channel` (`crates/client/src/lib.rs`) applies tonic TLS when `tls_options` is
+`Some`: custom CA or native roots, optional `domain_name`, optional client identity. Blood's
+`grpc.ChannelConfig.tls_url` takes a `tls.TrustStore`, requires `https://`, and verifies
+`url.host`. `http.H2Socket.connect` takes that store and no client certificate.
+`tls.ClientConfig` has no identity field (`tls.ServerIdentity` is server-only).
+
+| field | status |
+|---|---|
+| scheme `https` / `tls_options` present | **consumed** — `tls_url` instead of `cleartext_url`. An `http://` target with `tls_options` is rewritten to `https` keeping host and port (their `tls_config` upgrades the endpoint). Proven: private-CA handshake in `tls_connect_tests.blood`, and a live spot-check that `https://127.0.0.1:7233` does not fall back to cleartext against the dev server |
+| `server_root_ca_cert` | **consumed** — PEM → `tls.TrustStore.from_pem`, the only roots passed to `tls_url`. Empty or unparseable fails with their "none could be parsed" / "Failed to parse CA certificate PEM" texts |
+| no CA (TLS on) | **consumed** — `tls.TrustStore.system()` (their `with_native_roots`). Needs `std.sys.TlsRoots`, which `std.sys.Host` already provides |
+| `domain` | **consumed when it equals the connect host** (case-insensitive, brackets ignored) — that is the name `tls_url` already verifies. **Refused when it differs**: no separate SNI / origin override, so connecting would verify the wrong name |
+| `client_tls_options` (cert + key) | **refused** — no client-certificate slot. Connecting without the cert would silently drop mTLS. Their `Identity::from_pem` path has no Blood equivalent on the client channel |
+| `disable_host_verification` | **still dropped** at `build_tls_options`, matching their drop. Not expressible anyway: `tls_url` always verifies `url.host` |
+| `server_cert_verifier` | **not ported** (not on our `TlsOptions`; their custom rustls verifier) |
+| `client_cert_resolver` | **not ported** (`dynamic-tls` feature; tonic cannot do it either without a custom connector) |
 
 ### The CI build gate (new, 2027-01-01)
 

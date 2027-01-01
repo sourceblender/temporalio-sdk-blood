@@ -59,6 +59,17 @@ follow theirs; see AGENTS.md.
 
 ## Divergence log
 
+- 2027-01-01 — **TLS at connect is the expressible half of their `add_tls_to_channel`.**
+  `Connection.channel_config` uses `grpc.ChannelConfig.tls_url` when the target is `https://`
+  or `tls_options` is set (an `http://` target is rewritten to `https`, port kept). The CA PEM
+  is `tls.TrustStore.from_pem`; no CA uses `tls.TrustStore.system()` (their `with_native_roots`).
+  A `domain` equal to the connect host is a no-op (grpc verifies `url.host`). A differing
+  domain and any `client_tls_options` fail the connect: `tls.ClientConfig` has no client
+  identity, and `http.H2Socket.connect` takes only a trust store — dropping them would be a
+  silent mTLS / SNI miss. `disable_host_verification` stays dropped, matching their
+  `build_tls_options`. Field table: docs/POLISH.md #8. Proof: `tls_connect_tests.blood`
+  (private-CA handshake) and a live spot-check that `https://127.0.0.1:7233` does not fall
+  back to cleartext against the dev server.
 - 2027-01-01 — **Generated code is excluded from copy-mark advice.** `blood-lint.json`
   `affine` lists the 127 generated declarations `unmarked_copy` flags (125 empty
   `*Decoder` structs, `grpc_health.v1.HealthWatchStream`,
@@ -4857,7 +4868,7 @@ Oracle: temporalio/sdk-rust `crates/common/src/envconfig.rs` + `crates/client/sr
 |---|---|
 | `packages/client/envconfig.blood` | `crates/common/src/envconfig.rs` (loader) + `crates/client/src/envconfig.rs` (conversion) |
 | `packages/client/envconfig_tests.blood` | their client `mod tests` (13 names; rstest cases unrolled) + their common `mod tests` (24 names) |
-| `packages/client/connection.blood` | additive `TlsOptions` / `ClientTlsOptions` / `ConnectionOptions.tls_options` (carried, not applied) |
+| `packages/client/connection.blood` | additive `TlsOptions` / `ClientTlsOptions` / `ConnectionOptions.tls_options` (applied at channel open for the expressible half; see POLISH #8) |
 
 ### Substrate mapping
 
@@ -4871,13 +4882,21 @@ Oracle: temporalio/sdk-rust `crates/common/src/envconfig.rs` + `crates/client/sr
 | `ClientConfigExtension` (`experimental`, trait object → `ErasedClientPlugin`) | not ported. `ext` tables are carried as `Map<str, toml.Value>`. Plugin registration stays deferred with `ClientPlugin` |
 | `ClientOptions::load_from_config` → `Client::connect` | returns `(ConnectionOptions, ClientOptions)`. Caller passes the first to `Transport.Live` and the second to `Client.connect_live`. `connect_live`'s signature is unchanged |
 
-### Inert fields (POLISH #8 — parsed and carried, not read by `connect` / `Transport.Live` / channel open)
+### TLS fields (POLISH #8 — updated 2027-01-01, `feat/gap-fixes-6`)
 
-- `ConnectionOptions.tls_options.server_root_ca_cert`
-- `ConnectionOptions.tls_options.domain` (SNI / `server_name`)
+Consumed at channel open (`Connection.channel_config` → `grpc.ChannelConfig.tls_url`):
+
+- `ConnectionOptions.tls_options.server_root_ca_cert` — PEM trust store; absent → system roots
+- `ConnectionOptions.tls_options.domain` — consumed when it equals the connect host; refused when it differs (no separate SNI)
+
+Refused at channel open (Blood grpc has no slot; connecting without them would be a silent miss):
+
 - `ConnectionOptions.tls_options.client_tls_options.client_cert`
 - `ConnectionOptions.tls_options.client_tls_options.client_private_key`
-- `ClientConfigTLS.disable_host_verification` — not copied onto `TlsOptions`. Their `build_tls_options` drops it too
+
+Still dropped, matching their `build_tls_options` (and not expressible: `tls_url` always verifies `url.host`):
+
+- `ClientConfigTLS.disable_host_verification` — not copied onto `TlsOptions`
 - `ClientConfigCodec.endpoint` / `.auth` — on the profile only. Their `TryFrom` ignores `codec` the same way
 
 Live: the target string (a missing scheme becomes `https` when TLS will be enabled, else `http`),

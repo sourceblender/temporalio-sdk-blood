@@ -1,0 +1,385 @@
+namespace temporalio.client
+
+// TLS at connect. Their `add_tls_to_channel` (`crates/client/src/lib.rs`) turns encryption on
+// when `tls_options` is set, and an `https://` target does the same via tonic. Blood's
+// `grpc.ChannelConfig.tls_url` is the expressible half: a trust store, host verification of
+// `url.host`, ALPN `h2`. No client certificate, no SNI separate from the connect host.
+//
+// The handshake test is the transport proof (dev server is cleartext, so it cannot be). The
+// live test is the spot-check against `127.0.0.1:7233`: cleartext still connects, `https`
+// does not fall back to cleartext.
+
+priv fn tls_key(tag: u8) -> [u8; 32] {
+    let key: [u8; 32] = [0u8; 32]
+    key[0] = tag
+    key[31] = tag
+    key
+}
+
+priv fn tls_serial(tag: u8) -> [u8; 16] {
+    let serial: [u8; 16] = [0u8; 16]
+    serial[0] = 0x80u8
+    serial[15] = tag
+    serial
+}
+
+priv fn tls_validity() -> tls.CertValidity {
+    tls.CertValidity {
+        not_before: std.time.Timestamp { ns: 1_600_000_000i64 * 1_000_000_000i64 },
+        not_after: std.time.Timestamp { ns: 2_000_000_000i64 * 1_000_000_000i64 },
+    }
+}
+
+/// A private CA PEM the client trusts, plus the server identity that presents a leaf for
+/// `127.0.0.1`. Same key tags as each other, so either side can rebuild them.
+priv fn tls_test_root_pem() -> std.Vec<u8> fails { tls.CertWriteError } {
+    let root: std.Vec<u8> = tls.cert_ca_p256(tls.CertAuthority {
+        common_name: "serum tls connect root",
+        key: tls_key(1u8),
+        serial: tls_serial(0u8),
+        validity: tls_validity(),
+    })?
+    tls.cert_pem(root.view_of())
+}
+
+priv fn tls_show_cert(e: tls.CertWriteError) -> str {
+    let detail: str = ""
+    e.show(mut detail)
+    detail
+}
+
+priv fn tls_show_cfg(e: tls.ServerConfigError) -> str {
+    let detail: str = ""
+    e.show(mut detail)
+    detail
+}
+
+priv fn tls_test_server() -> std.Result<tls.Server, str>
+    needs { tls.Tls } {
+    let root: std.Vec<u8> = try {
+        tls.cert_ca_p256(tls.CertAuthority {
+            common_name: "serum tls connect root",
+            key: tls_key(1u8),
+            serial: tls_serial(0u8),
+            validity: tls_validity(),
+        })?
+    } catch {
+        e => return .Err("ca: ${tls_show_cert(e)}"),
+    }
+    let leaf: std.Vec<u8> = try {
+        tls.cert_leaf_p256(
+            "127.0.0.1",
+            tls_validity(),
+            root.view_of(),
+            tls_key(1u8),
+            tls_key(2u8),
+            tls_serial(1u8),
+        )?
+    } catch {
+        e => return .Err("leaf: ${tls_show_cert(e)}"),
+    }
+    let chain = tls.cert_pem(leaf.view_of())
+    let root_pem = tls.cert_pem(root.view_of())
+    chain.push_bytes(root_pem.view_of())
+    let key_pem: std.Vec<u8> = try {
+        tls.p256_pkcs8_pem(tls_key(2u8))?
+    } catch {
+        e => return .Err("key: ${tls_show_cert(e)}"),
+    }
+    defer { std.crypto.Wipe.wipe_in_place(mut key_pem) }
+    let identity: tls.ServerIdentity = try {
+        tls.ServerIdentity.from_pem(chain.view_of(), key_pem.view_of(), ["localhost"])?
+    } catch {
+        e => return .Err("identity: ${tls_show_cfg(e)}"),
+    }
+    try {
+        .Ok(tls.Tls.open_server(tls.ServerConfig { identities: [identity], alpn: ["h2"] })?)
+    } catch {
+        tls.Error.Disabled => .Err("open: disabled"),
+        tls.Error.Cert { .. } => .Err("open: cert"),
+        tls.Error.Alert { .. } => .Err("open: alert"),
+        tls.Error.Protocol { .. } => .Err("open: protocol"),
+        tls.Error.Truncated { .. } => .Err("open: truncated"),
+        tls.Error.Io { .. } => .Err("open: io"),
+        tls.ServerConfigError.EmptyChain => .Err("open: empty chain"),
+        tls.ServerConfigError.ChainTooLarge => .Err("open: chain too large"),
+        tls.ServerConfigError.BadPem => .Err("open: bad pem"),
+        tls.ServerConfigError.EncryptedKey => .Err("open: encrypted key"),
+        tls.ServerConfigError.UnsupportedKey => .Err("open: unsupported key"),
+        tls.ServerConfigError.KeyMismatch => .Err("open: key mismatch"),
+        tls.ServerConfigError.BadChain { .. } => .Err("open: bad chain"),
+        tls.ServerConfigError.BadFallback => .Err("open: bad fallback"),
+        tls.ServerConfigError.BadName => .Err("open: bad name"),
+    }
+}
+
+priv fn tls_options_with_ca(move pem: std.Vec<u8>, move domain: std.Option<str>) -> TlsOptions {
+    TlsOptions {
+        server_root_ca_cert: .Some(pem),
+        domain: domain,
+        client_tls_options: .None,
+    }
+}
+
+priv fn tls_conn(move target: str, move tls_options: std.Option<TlsOptions>) -> Connection
+    needs { std.sys.Env } {
+    let options = ConnectionOptions.new(move target)
+    options.tls_options = tls_options
+    options.allow_private_ips = true
+    Connection.from_options(move options)
+}
+
+/// Open one already-built channel. `Ok` means the HTTP/2 connection, including the TLS
+/// handshake when the config asked for it, completed.
+///
+/// Config is built on the calling thread: `channel_config` needs `std.sys.TlsRoots`, and that
+/// service is not shareable, so a `fork` must not call it.
+priv fn tls_open_cfg(move cfg: grpc.ChannelConfig) -> std.Result<(), grpc.Status>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, tls.Tls } {
+    try {
+        let ch = grpc.Channel.open(move cfg)?
+        grpc.Channel.close(move ch)
+        .Ok(())
+    } catch {
+        st => .Err(st),
+    }
+}
+
+/// Accept one connection and finish the server TLS handshake. `Ok` is ALPN `h2`.
+priv fn tls_accept_server(listener: std.os.Fd) -> std.Result<(), str>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } {
+    let peer: std.os.Fd = try {
+        std.sys.Net.accept(listener)?
+    } catch {
+        _ => return .Err("accept"),
+    }
+    let server: tls.Server = match tls_test_server() {
+        .Ok(server) => server,
+        .Err(detail) => {
+            std.sys.Net.close(move peer) ?? ()
+            return .Err("server: ${detail}")
+        },
+    }
+    let deadline: u64 = http.read_deadline(std.sys.Clock.now(), 5_000u64)
+    let negotiated: http.Negotiated = try {
+        http.accept_tls(move peer, server, http.H2Config.streaming(), deadline)?
+    } catch {
+        _ => {
+            tls.Tls.close_server(move server)
+            return .Err("accept_tls")
+        },
+    }
+    tls.Tls.close_server(move server)
+    match move negotiated {
+        .Http2 { peer } => {
+            http.H2Socket.close(move peer)
+            .Ok(())
+        },
+        .Http1 { peer } => {
+            http.H1Server.close(move peer)
+            .Err("http1")
+        },
+    }
+}
+
+priv fn tls_status_has(st: grpc.Status, needle: str) -> bool {
+    st.code is .InvalidArgument && st.message.contains(needle)
+}
+
+test "an https target with a CA is not forced through cleartext_url" {
+    // `ChannelConfig.cleartext_url` rejects `https://`. A successful config is the TLS branch.
+    provide { std.sys.Host, tls.Unaudited } {
+        let pem = tls_test_root_pem()?
+        let conn = tls_conn("https://127.0.0.1:7233", .Some(tls_options_with_ca(pem, .Some("127.0.0.1"))))
+        let cfg = Connection.channel_config(conn)?
+        let _ = cfg
+    }
+}
+
+test "http plus tls_options is not forced through cleartext_url" {
+    // Their `tls_config` upgrades an `http://` endpoint. We rewrite the scheme and keep the port.
+    provide { std.sys.Host, tls.Unaudited } {
+        let pem = tls_test_root_pem()?
+        let conn = tls_conn("http://127.0.0.1:7233", .Some(tls_options_with_ca(pem, .None)))
+        let cfg = Connection.channel_config(conn)?
+        let _ = cfg
+    }
+}
+
+test "a domain that is not the connect host is refused" {
+    provide { std.sys.Host } {
+        let conn = tls_conn(
+            "https://127.0.0.1:7233",
+            .Some(TlsOptions {
+                server_root_ca_cert: .None,
+                domain: .Some("temporal.example"),
+                client_tls_options: .None,
+            }),
+        )
+        let outcome: std.Result<grpc.ChannelConfig, grpc.Status> = try {
+            Connection.channel_config(conn)?
+        }
+        let .Err(st) = outcome else { assert false; return }
+        assert tls_status_has(st, "does not match connect host")
+    }
+}
+
+test "client certificates are refused rather than silently dropped" {
+    provide { std.sys.Host } {
+        let conn = tls_conn(
+            "https://127.0.0.1:7233",
+            .Some(TlsOptions {
+                server_root_ca_cert: .None,
+                domain: .None,
+                client_tls_options: .Some(ClientTlsOptions {
+                    client_cert: b"cert".to_vec(),
+                    client_private_key: b"key".to_vec(),
+                }),
+            }),
+        )
+        let outcome: std.Result<grpc.ChannelConfig, grpc.Status> = try {
+            Connection.channel_config(conn)?
+        }
+        let .Err(st) = outcome else { assert false; return }
+        assert tls_status_has(st, "client certificate")
+    }
+}
+
+test "an unparseable CA is refused" {
+    provide { std.sys.Host } {
+        let conn = tls_conn(
+            "https://127.0.0.1:7233",
+            .Some(TlsOptions {
+                server_root_ca_cert: .Some(b"not a certificate".to_vec()),
+                domain: .None,
+                client_tls_options: .None,
+            }),
+        )
+        let outcome: std.Result<grpc.ChannelConfig, grpc.Status> = try {
+            Connection.channel_config(conn)?
+        }
+        let .Err(st) = outcome else { assert false; return }
+        assert tls_status_has(st, "CA certificate")
+    }
+}
+
+test "tls_options with the server CA completes an encrypted handshake" {
+    // Transport proof: a private CA is trusted only because `server_root_ca_cert` was consumed,
+    // and `Channel.open` returns only after the TLS handshake (ALPN h2) completes.
+    provide { std.sys.Host, std.tasks.PoolTasks, http.LiteralLookup, tls.Unaudited } {
+        let pem = tls_test_root_pem()?
+        let listener: std.os.Fd = std.sys.Net.listen(
+            std.sys.SocketAddr.localhost(0u16),
+            std.sys.ListenOptions { backlog: 4 },
+        )?
+        defer { std.sys.Net.close(move listener) ?? () }
+        let port: u16 = std.sys.Net.local_port(listener)?
+        let cfg = Connection.channel_config(tls_conn(
+            "https://127.0.0.1:${port}",
+            .Some(tls_options_with_ca(pem, .Some("127.0.0.1"))),
+        ))?
+        // The server runs in the fork. `TlsRoots` (used while building `cfg`) is not shareable,
+        // so the client stays on this thread — the same split their h2 TLS tests use, reversed.
+        let both: bool = scope {
+            let server = fork { tls_accept_server(listener) }
+            let client_ok = tls_open_cfg(move cfg)
+            let server_ok = std.tasks.Task.join_ok(move server)
+            server_ok is .Ok(()) && client_ok is .Ok(())
+        }
+        assert both
+    }
+}
+
+test "an http target with tls_options completes an encrypted handshake" {
+    // `tls.enable` / a set `tls_options` encrypts even when the caller wrote `http://`.
+    provide { std.sys.Host, std.tasks.PoolTasks, http.LiteralLookup, tls.Unaudited } {
+        let pem = tls_test_root_pem()?
+        let listener: std.os.Fd = std.sys.Net.listen(
+            std.sys.SocketAddr.localhost(0u16),
+            std.sys.ListenOptions { backlog: 4 },
+        )?
+        defer { std.sys.Net.close(move listener) ?? () }
+        let port: u16 = std.sys.Net.local_port(listener)?
+        let cfg = Connection.channel_config(tls_conn(
+            "http://127.0.0.1:${port}",
+            .Some(tls_options_with_ca(pem, .None)),
+        ))?
+        let both: bool = scope {
+            let server = fork { tls_accept_server(listener) }
+            let client_ok = tls_open_cfg(move cfg)
+            let server_ok = std.tasks.Task.join_ok(move server)
+            server_ok is .Ok(()) && client_ok is .Ok(())
+        }
+        assert both
+    }
+}
+
+test "a TLS channel without the test CA does not trust the listener" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.LiteralLookup, tls.Unaudited } {
+        let listener: std.os.Fd = std.sys.Net.listen(
+            std.sys.SocketAddr.localhost(0u16),
+            std.sys.ListenOptions { backlog: 4 },
+        )?
+        defer { std.sys.Net.close(move listener) ?? () }
+        let port: u16 = std.sys.Net.local_port(listener)?
+        // No CA: system roots must not accept this private leaf. Built here so the fork
+        // does not call `TlsRoots` itself.
+        let cfg = Connection.channel_config(tls_conn("https://127.0.0.1:${port}", .Some(TlsOptions.default())))?
+        let client_failed: bool = scope {
+            let server = fork { tls_accept_server(listener) }
+            let client_ok = tls_open_cfg(move cfg)
+            let _server_ok = std.tasks.Task.join_ok(move server)
+            client_ok is .Err(_)
+        }
+        assert client_failed
+    }
+}
+
+fn tls_live_enabled() -> bool needs { std.sys.Env } {
+    if std.sys.Env.var("TEMPORAL_LIVE") is .Some(v) {
+        v == "1" || v == "true"
+    } else {
+        false
+    }
+}
+
+test "live: https against the cleartext dev server does not fall back to cleartext" {
+    // Spot-check at 127.0.0.1:7233. The dev server speaks h2c. A cleartext open succeeds; an
+    // https open must fail. If channel_config still used cleartext_url, https would either be
+    // rejected as "cleartext_url requires an http:// URL" or — worse — connect in cleartext.
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, tls.Unaudited } {
+        if !tls_live_enabled() {
+            std.test.skip("set TEMPORAL_LIVE=1 with `temporal server start-dev` running on 127.0.0.1:7233")
+        }
+        let clear = tls_conn("http://127.0.0.1:7233", .None)
+        let clear_ch = grpc.Channel.open(Connection.channel_config(clear)?)?
+        grpc.Channel.close(move clear_ch)
+
+        let secure = tls_conn("https://127.0.0.1:7233", .Some(TlsOptions.default()))
+        let built: std.Result<grpc.ChannelConfig, grpc.Status> = try {
+            Connection.channel_config(secure)?
+        }
+        match move built {
+            .Err(st) => {
+                // cleartext_url would reject https before any handshake. That is not this test.
+                assert !st.message.contains("cleartext_url")
+                assert false
+            },
+            .Ok(cfg) => {
+                let opened: std.Result<grpc.Channel, grpc.Status> = try {
+                    grpc.Channel.open(move cfg)?
+                }
+                match move opened {
+                    .Ok(ch) => {
+                        grpc.Channel.close(move ch)
+                        assert false
+                    },
+                    .Err(st) => {
+                        assert st.code is .Unavailable
+                        assert !st.message.contains("cleartext_url")
+                    },
+                }
+            },
+        }
+    }
+}
