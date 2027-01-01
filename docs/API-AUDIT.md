@@ -682,6 +682,15 @@ So `blood test` picks **800** tests: **761 pass offline**, **39 self-skip** with
 > activation arrives with the *external* command still queued. Not a code change in this
 > pass — flagged here and left to the M7 lane.
 
+> **RESOLVED (2027-01-01, `feat/m3-hard-harvest`).** The external-signal and external-cancel
+> legs failed the MERGE GATE three times since `a37658e` for exactly this reason. They are
+> fixed: the legs now WAIT FOR THE OBSERVABLE — each activation's jobs are SCANNED for the one
+> the leg is waiting for (new `packages/core/live_job_helpers.blood`), an activation that
+> carries neither is completed with zero commands, and the resolution jobs are recorded
+> wherever they land. The loop is bounded by a POLL BUDGET (no sleeps — the `sleep_in_test`
+> lint). Proven by SIX CONSECUTIVE full `TEMPORAL_LIVE=1 blood test packages/core` runs with
+> 0 failures. See the CLONE-MAP's "The live legs WAIT FOR THE OBSERVABLE" section.
+
 ### 7.2 The parity roll-up
 
 The CLONE-MAP carries a per-lane parity table per lane (13 lanes). Aggregating them:
@@ -763,7 +772,7 @@ Two items deserve a note because they are *not* flips and could be mistaken for 
   are counted, once each.
 * `verify_all_workflow_service_methods_implemented` — **different** in both Lane 5 and
   Lane 5b. It is the same upstream test described twice, and it stays **different**: the
-  port implements 27 of the 123 `WorkflowService` RPCs, so upstream's "every RPC is
+  port implements 28 of the 123 `WorkflowService` RPCs, so upstream's "every RPC is"
   implemented" assertion is inverted in the port (the ported names must be a *subset* of the
   proto's). One item, one count.
 

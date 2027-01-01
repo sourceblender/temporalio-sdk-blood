@@ -1,0 +1,651 @@
+namespace temporalio.client
+
+// Parity oracle: temporalio/sdk-rust `crates/client/src/envconfig.rs` `mod tests` @ 5aee6c9
+// (the ledger's ~19 envconfig tests; rstest cases run inside the parent name, per the repo
+// convention) and `crates/common/src/envconfig.rs` `mod tests` (profile loading, precedence,
+// error texts).
+//
+// File legs use `std.test.TempDir` — their tests write configs with `tempfile`, and that is
+// the same shape. Env overrides are a `Map` or `std.sys.Env.Fixed`, never the process env:
+// `blood test` is parallel (`BLOOD_JOBS`), so set/unset of the process env would race.
+
+fn header_of(headers: std.Vec<HeaderPair>, key: str) -> std.Option<str> {
+    let i: u64 = 0
+    while i < headers.len() {
+        if headers[i].key == key {
+            return .Some(headers[i].value.clone())
+        }
+        i += 1
+    }
+    .None
+}
+
+fn bytes_are(data: std.Vec<u8>, text: str) -> bool {
+    data == std.bytes.of_str(text)
+}
+
+fn empty_env() -> std.Map<str, str> {
+    std.Map.new<str, str>()
+}
+
+fn put(move map: std.Map<str, str>, move key: str, move value: str) -> std.Map<str, str> {
+    map.insert(move key, move value)
+    map
+}
+
+// --- crates/client/src/envconfig.rs mod tests ---
+
+fn address_case(move address: std.Option<str>, enable_tls: bool) -> str
+    needs { std.sys.Env, std.sys.Fs }
+    fails { ConfigError } {
+    let tls: std.Option<ClientConfigTLS> = if enable_tls { .Some(ClientConfigTLS.default()) } else { .None }
+    let profile = ClientConfigProfile { address: address, tls: tls }
+    let conn = connection_options_from_profile(move profile)?
+    conn.target
+}
+
+test "address_parsing" {
+    // Their rstest cases: default, with_scheme, without_scheme, without_scheme_tls,
+    // explicit_http_with_tls. Unrolled so each assertion always runs.
+    provide { std.sys.Env.Empty, std.sys.MemFs } {
+        assert address_case(.None, false)? == "http://localhost:7233/"
+        assert address_case(.Some("https://my-server:7233"), false)? == "https://my-server:7233/"
+        assert address_case(.Some("localhost:7233"), false)? == "http://localhost:7233/"
+        assert address_case(.Some("localhost:7233"), true)? == "https://localhost:7233/"
+        assert address_case(.Some("http://my-server:7233"), true)? == "http://my-server:7233/"
+    }
+}
+
+test "invalid_address_errors" {
+    provide { std.sys.Env.Empty, std.sys.MemFs } {
+        let profile = ClientConfigProfile { address: .Some("://bad") }
+        let result: std.Result<ConnectionOptions, ConfigError> = try {
+            connection_options_from_profile(move profile)?
+        }
+        assert result is .Err(_)
+    }
+}
+
+test "empty_profile_defaults" {
+    provide { std.sys.Env.Empty, std.sys.MemFs } {
+        let opts = LoadClientConfigProfileOptions { disable_file: true }
+        let (conn, client) = ClientOptions.load_from_config_with_env(opts, .Some(empty_env()))?
+        assert conn.target == "http://localhost:7233/"
+        assert client.r#namespace == "default"
+        // Their `headers` / `tls_options` / `api_key` are `Option`. Ours is a vec for headers;
+        // empty is their `None`. tls_options and api_key stay `Option`.
+        assert conn.tls_options is .None
+        assert conn.headers.len() == 0
+        assert conn.api_key is .None
+    }
+}
+
+test "namespace_override" {
+    provide { std.sys.Env.Empty, std.sys.MemFs } {
+        let env = put(empty_env(), "TEMPORAL_NAMESPACE", "my-namespace")
+        let opts = LoadClientConfigProfileOptions { disable_file: true }
+        let (_, client) = ClientOptions.load_from_config_with_env(opts, .Some(env))?
+        assert client.r#namespace == "my-namespace"
+    }
+}
+
+test "grpc_metadata_passthrough" {
+    provide { std.sys.Env.Empty, std.sys.MemFs } {
+        let meta = put(put(empty_env(), "x-custom", "value"), "another", "header")
+        let profile = ClientConfigProfile { grpc_meta: meta }
+        let conn = connection_options_from_profile(move profile)?
+        assert conn.headers.len() == 2
+        assert header_of(conn.headers, "x-custom") is .Some(v) && v == "value"
+        assert header_of(conn.headers, "another") is .Some(v) && v == "header"
+    }
+}
+
+test "api_key_populates_field" {
+    provide { std.sys.Env.Empty, std.sys.MemFs } {
+        let profile = ClientConfigProfile { api_key: .Some("my-key") }
+        let conn = connection_options_from_profile(move profile)?
+        assert conn.api_key is .Some(key) && key == "my-key"
+    }
+}
+
+test "tls_enablement" {
+    // Their rstest cases, in order.
+    provide { std.sys.Env.Empty, std.sys.MemFs } {
+        let none_none = connection_options_from_profile(move ClientConfigProfile {})?
+        assert none_none.tls_options is .None
+
+        let none_key = connection_options_from_profile(move ClientConfigProfile { api_key: .Some("key") })?
+        assert none_key.tls_options is .Some(_)
+
+        let enabled = connection_options_from_profile(move ClientConfigProfile {
+            tls: .Some(ClientConfigTLS { disabled: .Some(false) }),
+        })?
+        assert enabled.tls_options is .Some(_)
+
+        let disabled = connection_options_from_profile(move ClientConfigProfile {
+            tls: .Some(ClientConfigTLS { disabled: .Some(true) }),
+        })?
+        assert disabled.tls_options is .None
+
+        let section = connection_options_from_profile(move ClientConfigProfile {
+            tls: .Some(ClientConfigTLS {}),
+        })?
+        assert section.tls_options is .Some(_)
+
+        let key_disabled = connection_options_from_profile(move ClientConfigProfile {
+            api_key: .Some("key"),
+            tls: .Some(ClientConfigTLS { disabled: .Some(true) }),
+        })?
+        assert key_disabled.tls_options is .None
+
+        let key_enabled = connection_options_from_profile(move ClientConfigProfile {
+            api_key: .Some("key"),
+            tls: .Some(ClientConfigTLS { disabled: .Some(false) }),
+        })?
+        assert key_enabled.tls_options is .Some(_)
+    }
+}
+
+test "data_source_certs" {
+    provide { std.sys.Env.Empty, std.sys.MemFs } {
+        let profile = ClientConfigProfile {
+            tls: .Some(ClientConfigTLS {
+                client_cert: .Some(.Data { data: std.bytes.of_str("cert-data") }),
+                client_key: .Some(.Data { data: std.bytes.of_str("key-data") }),
+            }),
+        }
+        let conn = connection_options_from_profile(move profile)?
+        let tls = conn.tls_options ?? fail ConfigError.InvalidConfig { message: "expected tls" }
+        let mtls = tls.client_tls_options ?? fail ConfigError.InvalidConfig { message: "expected client tls" }
+        assert bytes_are(mtls.client_cert, "cert-data")
+        assert bytes_are(mtls.client_private_key, "key-data")
+    }
+}
+
+test "path_source_certs" {
+    // Their fixture writes cert.pem / key.pem into a TempDir. Same choice here.
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("temporal-envconfig")?
+        let root = std.test.TempDir.path(dir).clone()
+        defer std.test.TempDir.close_quiet(move dir)
+        let cert_path = std.path.join(root, "cert.pem")
+        let key_path = std.path.join(root, "key.pem")
+        std.sys.Fs.write(cert_path, std.bytes.of_str("file-cert"))?
+        std.sys.Fs.write(key_path, std.bytes.of_str("file-key"))?
+        let profile = ClientConfigProfile {
+            tls: .Some(ClientConfigTLS {
+                client_cert: .Some(.Path { path: cert_path.clone() }),
+                client_key: .Some(.Path { path: key_path.clone() }),
+            }),
+        }
+        let conn = connection_options_from_profile(move profile)?
+        let tls = conn.tls_options ?? fail ConfigError.InvalidConfig { message: "expected tls" }
+        let mtls = tls.client_tls_options ?? fail ConfigError.InvalidConfig { message: "expected client tls" }
+        assert bytes_are(mtls.client_cert, "file-cert")
+        assert bytes_are(mtls.client_private_key, "file-key")
+    }
+}
+
+test "server_ca_cert" {
+    provide { std.sys.Env.Empty, std.sys.MemFs } {
+        let profile = ClientConfigProfile {
+            tls: .Some(ClientConfigTLS {
+                server_ca_cert: .Some(.Data { data: std.bytes.of_str("ca-data") }),
+            }),
+        }
+        let conn = connection_options_from_profile(move profile)?
+        let tls = conn.tls_options ?? fail ConfigError.InvalidConfig { message: "expected tls" }
+        let ca = tls.server_root_ca_cert ?? fail ConfigError.InvalidConfig { message: "expected ca" }
+        assert bytes_are(ca, "ca-data")
+    }
+}
+
+test "server_name_sni" {
+    provide { std.sys.Env.Empty, std.sys.MemFs } {
+        let profile = ClientConfigProfile {
+            tls: .Some(ClientConfigTLS { server_name: .Some("my.server.com") }),
+        }
+        let conn = connection_options_from_profile(move profile)?
+        let tls = conn.tls_options ?? fail ConfigError.InvalidConfig { message: "expected tls" }
+        assert tls.domain is .Some(name) && name == "my.server.com"
+    }
+}
+
+test "partial_tls_errors" {
+    // Their two rstest cases: cert without key, key without cert.
+    provide { std.sys.Env.Empty, std.sys.MemFs } {
+        let cert_only = ClientConfigProfile {
+            tls: .Some(ClientConfigTLS {
+                client_cert: .Some(.Data { data: std.bytes.of_str("cert") }),
+            }),
+        }
+        let cert_result: std.Result<ConnectionOptions, ConfigError> = try {
+            connection_options_from_profile(move cert_only)?
+        }
+        assert cert_result is .Err(_)
+
+        let key_only = ClientConfigProfile {
+            tls: .Some(ClientConfigTLS {
+                client_key: .Some(.Data { data: std.bytes.of_str("key") }),
+            }),
+        }
+        let key_result: std.Result<ConnectionOptions, ConfigError> = try {
+            connection_options_from_profile(move key_only)?
+        }
+        assert key_result is .Err(_)
+    }
+}
+
+test "load_from_config_from_toml" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("temporal-envconfig")?
+        let root = std.test.TempDir.path(dir).clone()
+        defer std.test.TempDir.close_quiet(move dir)
+        let config_path = std.path.join(root, "temporal.toml")
+        std.sys.write_text(config_path, "[profile.default]\naddress = \"toml-server:7233\"\nnamespace = \"toml-ns\"\napi_key = \"toml-key\"\n\n[profile.default.grpc_meta]\nx-custom = \"value\"\n\n[profile.custom]\naddress = \"custom-server:9090\"\nnamespace = \"custom-ns\"\n")?
+
+        let opts = LoadClientConfigProfileOptions {
+            config_source: .Some(.Path { path: config_path.clone() }),
+            disable_env: true,
+        }
+        // disable_env so a developer's TEMPORAL_* cannot change the file profile. Their call is
+        // `ClientOptions::load_from_config`, which reads the process env only to find a file
+        // when config_source is unset — here the path is explicit.
+        let (conn, client) = ClientOptions.load_from_config(opts)?
+        assert conn.target == "https://toml-server:7233/"
+        assert client.r#namespace == "toml-ns"
+        assert conn.api_key is .Some(key) && key == "toml-key"
+        assert conn.tls_options is .Some(_)
+        assert header_of(conn.headers, "x-custom") is .Some(v) && v == "value"
+
+        let custom = LoadClientConfigProfileOptions {
+            config_source: .Some(.Path { path: config_path.clone() }),
+            config_file_profile: .Some("custom"),
+            disable_env: true,
+        }
+        let (conn2, client2) = ClientOptions.load_from_config(custom)?
+        assert conn2.target == "http://custom-server:9090/"
+        assert client2.r#namespace == "custom-ns"
+    }
+}
+
+// --- crates/common/src/envconfig.rs mod tests (precedence + error texts) ---
+
+fn parse(text: str) -> ClientConfig fails { ConfigError } {
+    ClientConfig.from_toml_str(text, ClientConfigFromTOMLOptions {})?
+}
+
+fn parse_strict(text: str) -> ClientConfig fails { ConfigError } {
+    ClientConfig.from_toml_str(text, ClientConfigFromTOMLOptions { strict: true })?
+}
+
+test "test_client_config_toml_multiple_profiles" {
+    let config = parse("[profile.default]\naddress = \"localhost:7233\"\nnamespace = \"default\"\napi_key = \"test-key\"\n\n[profile.default.tls]\ndisabled = false\nclient_cert_path = \"/path/to/cert\"\n\n[profile.prod]\naddress = \"prod.temporal.io:7233\"\nnamespace = \"production\"\n")?
+    let default_profile = config.profiles.get("default")?
+    assert default_profile.address is .Some(v) && v == "localhost:7233"
+    assert default_profile.r#namespace is .Some(v) && v == "default"
+    assert default_profile.api_key is .Some(v) && v == "test-key"
+    let tls = default_profile.tls ?? fail ConfigError.InvalidConfig { message: "expected tls" }
+    assert tls.disabled == .Some(false)
+    assert tls.client_cert is .Some(.Path { path }) && path == "/path/to/cert"
+    let prod = config.profiles.get("prod")?
+    assert prod.address is .Some(v) && v == "prod.temporal.io:7233"
+    assert prod.r#namespace is .Some(v) && v == "production"
+}
+
+test "test_client_config_toml_roundtrip" {
+    let meta = put(empty_env(), "k", "v")
+    let profile = ClientConfigProfile {
+        address: .Some("addr"),
+        r#namespace: .Some("ns"),
+        api_key: .Some("key"),
+        tls: .Some(ClientConfigTLS {
+            client_cert: .Some(.Data { data: std.bytes.of_str("cert") }),
+            server_ca_cert: .Some(.Data { data: std.bytes.of_str("ca") }),
+        }),
+        grpc_meta: meta,
+    }
+    let config = with_profile("default", move profile)
+    let again = parse(ClientConfig.to_toml(config))?
+    let back = again.profiles.get("default")?
+    assert back.address is .Some(v) && v == "addr"
+    assert back.r#namespace is .Some(v) && v == "ns"
+    assert back.api_key is .Some(v) && v == "key"
+    assert back.grpc_meta.lookup("k") is .Some(v) && v == "v"
+    let tls = back.tls ?? fail ConfigError.InvalidConfig { message: "expected tls" }
+    assert tls.client_cert is .Some(.Data { data }) && bytes_are(data, "cert")
+    assert tls.server_ca_cert is .Some(.Data { data: ca }) && bytes_are(ca, "ca")
+}
+
+fn with_profile(move name: str, move profile: ClientConfigProfile) -> ClientConfig {
+    let profiles = std.Map.new<str, ClientConfigProfile>()
+    profiles.insert(move name, move profile)
+    ClientConfig { profiles: profiles }
+}
+
+test "test_load_client_config_profile_from_file" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("temporal-envconfig")?
+        let root = std.test.TempDir.path(dir).clone()
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = std.path.join(root, "temporal.toml")
+        std.sys.write_text(path, "[profile.default]\naddress = \"my-address\"\nnamespace = \"my-namespace\"\n")?
+        let opts = LoadClientConfigProfileOptions { config_source: .Some(.Path { path: path.clone() }) }
+        let profile = load_client_config_profile(opts, .None)?
+        assert profile.address is .Some(v) && v == "my-address"
+        assert profile.r#namespace is .Some(v) && v == "my-namespace"
+    }
+}
+
+test "test_load_client_config_profile_from_env_file_path" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("temporal-envconfig")?
+        let root = std.test.TempDir.path(dir).clone()
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = std.path.join(root, "temporal.toml")
+        std.sys.write_text(path, "[profile.default]\naddress = \"my-address\"\nnamespace = \"my-namespace\"\n")?
+        let env = put(empty_env(), "TEMPORAL_CONFIG_FILE", path.clone())
+        let profile = load_client_config_profile(LoadClientConfigProfileOptions {}, .Some(env))?
+        assert profile.address is .Some(v) && v == "my-address"
+        assert profile.r#namespace is .Some(v) && v == "my-namespace"
+    }
+}
+
+test "test_load_client_config_profile_with_env_overrides" {
+    provide { std.sys.Env.Empty, std.sys.MemFs } {
+        let text = "[profile.default]\naddress = \"my-address\"\nnamespace = \"my-namespace\"\napi_key = \"my-api-key\"\n\n[profile.default.tls]\ndisabled = true\nclient_cert_path = \"my-client-cert-path\"\nclient_key_path = \"my-client-key-path\"\nserver_name = \"my-server-name\"\ndisable_host_verification = true\n\n[profile.default.codec]\nendpoint = \"my-codec-endpoint\"\nauth = \"my-codec-auth\"\n\n[profile.default.grpc_meta]\nsome-header = \"some-value\"\nsome-other-header = \"some-value2\"\n"
+        let env = put(put(put(put(put(put(put(put(put(put(put(put(empty_env(), "TEMPORAL_ADDRESS", "my-address-new"), "TEMPORAL_NAMESPACE", "my-namespace-new"), "TEMPORAL_API_KEY", "my-api-key-new"), "TEMPORAL_TLS", "true"), "TEMPORAL_TLS_CLIENT_CERT_PATH", "my-client-cert-path-new"), "TEMPORAL_TLS_CLIENT_KEY_PATH", "my-client-key-path-new"), "TEMPORAL_TLS_SERVER_NAME", "my-server-name-new"), "TEMPORAL_TLS_DISABLE_HOST_VERIFICATION", "false"), "TEMPORAL_CODEC_ENDPOINT", "my-codec-endpoint-new"), "TEMPORAL_CODEC_AUTH", "my-codec-auth-new"), "TEMPORAL_GRPC_META_SOME_HEADER", "some-value-new"), "TEMPORAL_GRPC_META_SOME_THIRD_HEADER", "some-value3-new")
+        let env = put(env, "TEMPORAL_GRPC_META_some_value4", "some-value4-new")
+        let opts = LoadClientConfigProfileOptions {
+            config_source: .Some(.Data { data: std.bytes.of_str(text) }),
+            config_file_profile: .Some("default"),
+        }
+        let profile = load_client_config_profile(opts, .Some(env))?
+        assert profile.address is .Some(v) && v == "my-address-new"
+        assert profile.r#namespace is .Some(v) && v == "my-namespace-new"
+        assert profile.api_key is .Some(v) && v == "my-api-key-new"
+        let tls = profile.tls ?? fail ConfigError.InvalidConfig { message: "expected tls" }
+        assert tls.disabled == .Some(false)
+        assert tls.client_cert is .Some(.Path { path }) && path == "my-client-cert-path-new"
+        assert tls.client_key is .Some(.Path { path: key }) && key == "my-client-key-path-new"
+        assert tls.server_name is .Some(v) && v == "my-server-name-new"
+        assert tls.disable_host_verification == false
+        let codec = profile.codec ?? fail ConfigError.InvalidConfig { message: "expected codec" }
+        assert codec.endpoint is .Some(v) && v == "my-codec-endpoint-new"
+        assert codec.auth is .Some(v) && v == "my-codec-auth-new"
+        assert profile.grpc_meta.lookup("some-header") is .Some(v) && v == "some-value-new"
+        assert profile.grpc_meta.lookup("some-other-header") is .Some(v) && v == "some-value2"
+        assert profile.grpc_meta.lookup("some-third-header") is .Some(v) && v == "some-value3-new"
+        assert profile.grpc_meta.lookup("some-value4") is .Some(v) && v == "some-value4-new"
+    }
+}
+
+test "test_client_config_toml_full" {
+    let config = parse("[profile.foo]\naddress = \"my-address\"\nnamespace = \"my-namespace\"\napi_key = \"my-api-key\"\nsome_future_key = \"some future value not handled\"\n\n[profile.foo.tls]\ndisabled = true\nclient_cert_path = \"my-client-cert-path\"\nclient_key_path = \"my-client-key-path\"\nserver_ca_cert_path = \"my-server-ca-cert-path\"\nserver_name = \"my-server-name\"\ndisable_host_verification = true\n\n[profile.foo.codec]\nendpoint = \"my-endpoint\"\nauth = \"my-auth\"\n\n[profile.foo.grpc_meta]\nsOme-hEader_key = \"some-value\"\n")?
+    let profile = config.profiles.get("foo")?
+    assert profile.address is .Some(v) && v == "my-address"
+    assert profile.api_key is .Some(v) && v == "my-api-key"
+    let codec = profile.codec ?? fail ConfigError.InvalidConfig { message: "expected codec" }
+    assert codec.endpoint is .Some(v) && v == "my-endpoint"
+    assert codec.auth is .Some(v) && v == "my-auth"
+    let tls = profile.tls ?? fail ConfigError.InvalidConfig { message: "expected tls" }
+    assert tls.disabled == .Some(true)
+    assert tls.client_cert is .Some(.Path { path }) && path == "my-client-cert-path"
+    assert tls.server_ca_cert is .Some(.Path { path: ca }) && ca == "my-server-ca-cert-path"
+    assert tls.server_name is .Some(v) && v == "my-server-name"
+    assert tls.disable_host_verification
+    assert profile.grpc_meta.len() == 1
+    assert profile.grpc_meta.lookup("some-header-key") is .Some(v) && v == "some-value"
+    let again = parse(ClientConfig.to_toml(config))?
+    let back = again.profiles.get("foo")?
+    assert back.grpc_meta.lookup("some-header-key") is .Some(v) && v == "some-value"
+    assert back.tls is .Some(back_tls) && back_tls.disabled == .Some(true) && back_tls.disable_host_verification
+}
+
+test "test_client_config_toml_partial" {
+    let config = parse("[profile.foo]\napi_key = \"my-api-key\"\n\n[profile.foo.tls]\n")?
+    let profile = config.profiles.get("foo")?
+    assert profile.address is .None
+    assert profile.r#namespace is .None
+    assert profile.api_key is .Some(v) && v == "my-api-key"
+    assert profile.codec is .None
+    assert profile.tls is .Some(tls) && tls.disabled is .None && tls.client_cert is .None
+}
+
+test "test_client_config_toml_empty" {
+    let config = parse("")?
+    assert config.profiles.len() == 0
+    let again = parse(ClientConfig.to_toml(config))?
+    assert again.profiles.len() == 0
+}
+
+test "test_profile_not_found" {
+    provide { std.sys.Env.Empty, std.sys.MemFs } {
+        let opts = LoadClientConfigProfileOptions {
+            config_source: .Some(.Data { data: std.bytes.of_str("[profile.existing]\naddress = \"localhost:7233\"\n") }),
+            config_file_profile: .Some("nonexistent"),
+        }
+        let result: std.Result<ClientConfigProfile, ConfigError> = try {
+            load_client_config_profile(opts, .None)?
+        }
+        match result {
+            .Err(.ProfileNotFound { name }) => assert name == "nonexistent",
+            _ => assert false,
+        }
+    }
+}
+
+test "test_client_config_toml_strict_unrecognized_field" {
+    let result: std.Result<ClientConfig, ConfigError> = try {
+        parse_strict("[profile.default]\nunrecognized_field = \"is-bad\"\n")?
+    }
+    assert result is .Err(err) && std.text.show(err).contains("unrecognized_field")
+}
+
+test "test_client_config_toml_strict_unrecognized_table" {
+    let result: std.Result<ClientConfig, ConfigError> = try {
+        parse_strict("[unrecognized_table]\nfoo = \"bar\"\n")?
+    }
+    assert result is .Err(err) && std.text.show(err).contains("unrecognized_table")
+}
+
+test "test_client_config_toml_ext" {
+    let text = "[profile.default]\naddress = \"localhost:7233\"\n\n[profile.default.ext.foo]\nsome_field = \"value\"\nnested = { unknown_key = 1 }\n\n[profile.default.ext.bar]\nlist = [1, 2]\n\n[profile.other.ext.foo]\nsome_field = \"other\"\n"
+    let loose = parse(text)?
+    let strict = parse_strict(text)?
+    assert ext_field(loose, "default", "foo", "some_field") == "value"
+    assert ext_field(strict, "default", "foo", "some_field") == "value"
+    assert ext_nested_int(loose, "default", "foo") == 1
+    assert ext_list_len(loose, "default", "bar") == 2
+    assert ext_field(loose, "other", "foo", "some_field") == "other"
+    let again = parse(ClientConfig.to_toml(loose))?
+    assert ext_field(again, "default", "foo", "some_field") == "value"
+    assert ext_nested_int(again, "default", "foo") == 1
+    assert ext_list_len(again, "default", "bar") == 2
+}
+
+fn ext_field(config: ClientConfig, profile: str, ext: str, field: str) -> str {
+    let table = config.profiles.get(profile) ?? return ""
+    let node = table.ext.lookup(ext) ?? return ""
+    node.get_str(field) ?? ""
+}
+
+fn ext_nested_int(config: ClientConfig, profile: str, ext: str) -> i64 {
+    let table = config.profiles.get(profile) ?? return 0
+    let node = table.ext.lookup(ext) ?? return 0
+    let nested = node.get_table("nested") ?? return 0
+    nested.get_int("unknown_key") ?? 0
+}
+
+fn ext_list_len(config: ClientConfig, profile: str, ext: str) -> u64 {
+    let table = config.profiles.get(profile) ?? return 0
+    let node = table.ext.lookup(ext) ?? return 0
+    let items = node.get_array("list") ?? return 0
+    items.len()
+}
+
+test "test_load_client_config_profile_ext_with_env" {
+    provide { std.sys.Env.Empty, std.sys.MemFs } {
+        let opts = LoadClientConfigProfileOptions {
+            config_source: .Some(.Data { data: std.bytes.of_str("[profile.default.ext.foo]\nsome_field = \"value\"\n") }),
+        }
+        let env = put(empty_env(), "TEMPORAL_EXT_FOO_SOME_FIELD", "env-value")
+        let profile = load_client_config_profile(opts, .Some(env))?
+        let node = profile.ext.lookup("foo") ?? fail ConfigError.InvalidConfig { message: "expected ext" }
+        assert node.get_str("some_field") is .Some(v) && v == "value"
+    }
+}
+
+test "test_client_config_both_path_and_data_fails" {
+    provide { std.sys.Env.Empty, std.sys.MemFs } {
+        let env = put(put(empty_env(), "TEMPORAL_TLS_CLIENT_CERT_PATH", "some-path"), "TEMPORAL_TLS_CLIENT_CERT_DATA", "some-data")
+        let result: std.Result<ClientConfigProfile, ConfigError> = try {
+            load_client_config_profile(LoadClientConfigProfileOptions { disable_file: true }, .Some(env))?
+        }
+        assert result is .Err(err) && std.text.show(err).contains("Cannot specify both")
+    }
+    let toml_result: std.Result<ClientConfig, ConfigError> = try {
+        parse("[profile.default.tls]\nclient_cert_path = \"some-path\"\nclient_cert_data = \"some-data\"\n")?
+    }
+    assert toml_result is .Err(err) && std.text.show(err).contains("Cannot specify both")
+}
+
+test "test_client_config_path_data_conflict_across_sources" {
+    provide { std.sys.Env.Empty, std.sys.MemFs } {
+        let path_then_data = LoadClientConfigProfileOptions {
+            config_source: .Some(.Data { data: std.bytes.of_str("[profile.default.tls]\nclient_cert_path = \"some-path\"\n") }),
+        }
+        let env = put(empty_env(), "TEMPORAL_TLS_CLIENT_CERT_DATA", "some-data")
+        let result: std.Result<ClientConfigProfile, ConfigError> = try {
+            load_client_config_profile(path_then_data, .Some(env))?
+        }
+        assert result is .Err(err) && std.text.show(err).contains("when cert path is already specified")
+
+        let data_then_path = LoadClientConfigProfileOptions {
+            config_source: .Some(.Data { data: std.bytes.of_str("[profile.default.tls]\nclient_cert_data = \"some-data\"\n") }),
+        }
+        let env2 = put(empty_env(), "TEMPORAL_TLS_CLIENT_CERT_PATH", "some-path")
+        let result2: std.Result<ClientConfigProfile, ConfigError> = try {
+            load_client_config_profile(data_then_path, .Some(env2))?
+        }
+        assert result2 is .Err(err) && std.text.show(err).contains("when cert data is already specified")
+    }
+}
+
+test "test_default_profile_not_found_is_ok" {
+    provide { std.sys.Env.Empty, std.sys.MemFs } {
+        let opts = LoadClientConfigProfileOptions {
+            config_source: .Some(.Data { data: std.bytes.of_str("[profile.existing]\naddress = \"localhost:7233\"\n") }),
+        }
+        let profile = load_client_config_profile(opts, .Some(empty_env()))?
+        assert profile.address is .None
+        assert profile.r#namespace is .None
+        assert profile.api_key is .None
+        assert profile.tls is .None
+    }
+}
+
+test "test_normalize_grpc_meta_key" {
+    assert normalize_grpc_meta_key("SOME_HEADER") == "some-header"
+    assert normalize_grpc_meta_key("some_header") == "some-header"
+    assert normalize_grpc_meta_key("Some_Header") == "some-header"
+}
+
+test "test_env_var_to_bool" {
+    assert env_var_to_bool("true") == .Some(true)
+    assert env_var_to_bool("TRUE") == .Some(true)
+    assert env_var_to_bool("1") == .Some(true)
+    assert env_var_to_bool("false") == .Some(false)
+    assert env_var_to_bool("FALSE") == .Some(false)
+    assert env_var_to_bool("0") == .Some(false)
+    assert env_var_to_bool("invalid") is .None
+    assert env_var_to_bool("yes") is .None
+    assert env_var_to_bool("no") is .None
+}
+
+test "test_load_client_config_profile_disables_are_an_error" {
+    provide { std.sys.Env.Empty, std.sys.MemFs } {
+        let opts = LoadClientConfigProfileOptions { disable_file: true, disable_env: true }
+        let result: std.Result<ClientConfigProfile, ConfigError> = try {
+            load_client_config_profile(opts, .None)?
+        }
+        assert result is .Err(err) && std.text.show(err).contains("Cannot disable both file and environment")
+    }
+}
+
+test "test_load_client_config_profile_from_env_only" {
+    provide { std.sys.Env.Empty, std.sys.MemFs } {
+        let env = put(put(empty_env(), "TEMPORAL_ADDRESS", "env-address"), "TEMPORAL_NAMESPACE", "env-namespace")
+        let opts = LoadClientConfigProfileOptions { disable_file: true }
+        let profile = load_client_config_profile(opts, .Some(env))?
+        assert profile.address is .Some(v) && v == "env-address"
+        assert profile.r#namespace is .Some(v) && v == "env-namespace"
+    }
+}
+
+test "test_no_api_key_no_tls_is_none" {
+    provide { std.sys.Env.Empty, std.sys.MemFs } {
+        let opts = LoadClientConfigProfileOptions {
+            config_source: .Some(.Data { data: std.bytes.of_str("[profile.default]\naddress = \"some-address\"\n") }),
+        }
+        let profile = load_client_config_profile(opts, .Some(empty_env()))?
+        assert profile.tls is .None
+    }
+}
+
+test "test_load_client_config_profile_from_system_env" {
+    // Their test spawns a subprocess so it can set the process env without racing the suite.
+    // `blood test` is parallel (`BLOOD_JOBS`). This port reads `std.sys.Env`, so the same
+    // assertion runs against `Env.Fixed` and never touches the process env.
+    let map = std.sys.EnvMap.from([
+        ("TEMPORAL_ADDRESS", "system-address"),
+        ("TEMPORAL_NAMESPACE", "system-namespace"),
+    ])?
+    provide { std.sys.Env.Fixed(move map), std.sys.MemFs } {
+        let opts = LoadClientConfigProfileOptions { disable_file: true }
+        let profile = load_client_config_profile(opts, .None)?
+        assert profile.address is .Some(v) && v == "system-address"
+        assert profile.r#namespace is .Some(v) && v == "system-namespace"
+    }
+}
+
+test "test_tls_disabled_tri_state_behavior" {
+    let unset = with_profile("test", ClientConfigProfile {
+        address: .Some("localhost:7233"),
+        tls: .Some(ClientConfigTLS {}),
+    })
+    let unset_text = ClientConfig.to_toml(unset)
+    assert !unset_text.contains("disabled")
+    let parsed_unset = parse(unset_text)?
+    let unset_tls = parsed_unset.profiles.get("test")?.tls ?? fail ConfigError.InvalidConfig { message: "expected tls" }
+    assert unset_tls.disabled is .None
+
+    let enabled = with_profile("test", ClientConfigProfile {
+        address: .Some("localhost:7233"),
+        tls: .Some(ClientConfigTLS { disabled: .Some(false) }),
+    })
+    let enabled_text = ClientConfig.to_toml(enabled)
+    assert enabled_text.contains("disabled = false")
+    let parsed_enabled = parse(enabled_text)?
+    let enabled_tls = parsed_enabled.profiles.get("test")?.tls ?? fail ConfigError.InvalidConfig { message: "expected tls" }
+    assert enabled_tls.disabled == .Some(false)
+
+    let disabled = with_profile("test", ClientConfigProfile {
+        address: .Some("localhost:7233"),
+        tls: .Some(ClientConfigTLS { disabled: .Some(true) }),
+    })
+    let disabled_text = ClientConfig.to_toml(disabled)
+    assert disabled_text.contains("disabled = true")
+    let parsed_disabled = parse(disabled_text)?
+    let disabled_tls = parsed_disabled.profiles.get("test")?.tls ?? fail ConfigError.InvalidConfig { message: "expected tls" }
+    assert disabled_tls.disabled == .Some(true)
+}
+
+test "test_load_default_config_path_not_exist" {
+    // Their inner helper passes `default_config_file_path: None`. An empty env service has no
+    // HOME, so `config_dir` / `home_dir` are unset and the default path is not consulted.
+    provide { std.sys.Env.Empty, std.sys.MemFs } {
+        let config = load_client_config(LoadClientConfigOptions {}, .Some(empty_env()))?
+        assert config.profiles.len() == 0
+    }
+}

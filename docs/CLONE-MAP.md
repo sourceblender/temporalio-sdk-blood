@@ -7,7 +7,7 @@ follow theirs; see AGENTS.md.
 | Crate (rust) | LOC | Blood crate | Plan |
 |---|---|---|---|
 | `temporalio-protos` | 103 .proto (25.1k) + 3.5k hand glue | `packages/protos` | **Decided 2026-12-31: codegen via `proto.gen`/`bproto --grpc`, not a port.** Generated code checked in. ~1.2k LOC hand glue (`sdk_helpers`, proto-JSON). Phase 1 moved WKT bridges, `TaskToken`, and payload-key constants into `packages/common`. Blockers + workarounds in docs/protos-grpc-evaluation.md. |
-| `temporalio-common` | 10,975 | `packages/common` | Mostly re-exports from `common-wasm` (below). Telemetry → `std.Log`+`metrics` (~80 shim). envconfig/external_storage/payload_limits deferred. |
+| `temporalio-common` | 10,975 | `packages/common` | Mostly re-exports from `common-wasm` (below). Telemetry → `std.Log`+`metrics` (~80 shim). external_storage/payload_limits deferred. envconfig landed 2027-01-01 in `packages/client` (this lane owns client only). |
 | `temporalio-common-wasm` | 9,006 | → `packages/common` | **Promoted 2026-12-31 from "deferred" — Phase 1 dependency**: `RetryPolicy` (wire type, ~120 LOC — `schedule` does NOT replace it), `data_converters` (JSON-only converter ~250), `error`/failure decode (~200). |
 | `temporalio-client` | 26,561 | `packages/client` | **Port first (Phase 1, ~3.1k LOC + ~900 tests).** `grpc.rs` (2.5k of proxied RPCs) replaced by `grpc`+codegen; port Connection/retry-on-`schedule`/WorkflowHandle subset. Full classification in docs/client-evaluation.md. |
 | `temporalio-sdk-core` | 110k raw / **~33.6k prod** | `packages/core` | The engine; ~14k LOC to write fully, ~5.5k for hello-world slice. Sequencing per docs/core-evaluation.md §4. |
@@ -59,6 +59,20 @@ follow theirs; see AGENTS.md.
 
 ## Divergence log
 
+- 2027-01-01 — **Generated code is excluded from copy-mark advice.** `blood-lint.json`
+  `affine` lists the 127 generated declarations `unmarked_copy` flags (125 empty
+  `*Decoder` structs, `grpc_health.v1.HealthWatchStream`,
+  `temporal.api.protocol.v1.Message_SequencingId`). Blood 0.0.28 matches that key
+  as an exact qualified-name set (`LintConfig.keeps_affine`); namespace, `.*`,
+  trailing-dot, and `packages/protos/gen` probes each left all 127 findings in
+  place, and one exact name dropped exactly one. `packages/protos/tools/regen-lint-affine.py`
+  regenerates the list from `gen/` — do not hand-edit `gen/` or the list.
+  The hand-written baseline is **3 intentional findings**, kept for faithful
+  signatures: `bool_param_flag` on `HistoryUpdate.from_events` and
+  `find_end_index_of_next_wft_seq` (their two-bool history-update signatures),
+  and `swappable_str_params` on `build_update_workflow_request` (their consecutive
+  `str` builder; logged again under the update-handle slice). `blood lint` reports
+  exactly those 3.
 - 2026-12-31 — Initial: no C-bridge crate (Blood compiles natively); `macros` → hand-rolled flat
   FSMs (faithful *behavior*, not syntax); wasm deferred.
 - 2026-12-31 — tonic request extensions (`IsUserLongPoll` etc.) → explicit per-call options struct.
@@ -68,6 +82,9 @@ follow theirs; see AGENTS.md.
   erasure story; header injection maps to plain `grpc.CallOptions.with_metadata`.
 - 2026-12-31 — `envconfig` deferred; Phase 1 reads `TEMPORAL_ADDRESS`/`TEMPORAL_NAMESPACE` via
   `std.sys.Env`.
+- 2027-01-01 — `envconfig` landed (`packages/client/envconfig.blood`). The Phase-1 example still
+  hand-rolls those two variables; `ClientOptions.load_from_config` is the replacement. See
+  §"envconfig".
 - 2026-12-31 — gRPC retry/interceptor/reconnect/envelope-limit policy lives in `temporalio.client`
   (on `schedule`), not in the `grpc` package — `grpc` has no retry/reconnect (sticky
   `Channel.failure()` → retry loop must open a new Channel).
@@ -97,7 +114,9 @@ follow theirs; see AGENTS.md.
   `max_send_body` via `ChannelConfig`) cites this repo — working gRPC client + worker against a
   real Temporal server — as its evidence. Do not block any phase on it.**
 - **Lint noise upstream:** 124 `unmarked_copy` advisories on generated decoders — belongs to
-  `proto.gen`, not our tree; don't hand-edit `gen/`.
+  `proto.gen`, not our tree; don't hand-edit `gen/`. **Superseded 2027-01-01** (divergence
+  log): the count is 127, and those names are listed under `affine` in `blood-lint.json`
+  so `blood lint` no longer reports them. The fix still belongs upstream in `proto.gen`.
 - 2026-12-31 — codegen: `grpc.health.v1` namespace collides with Blood's `grpc` package →
   post-generation rewrite to `grpc_health.v1` for Blood namespaces ONLY; wire paths
   (`/grpc.health.v1.Health/Check`) and proto package names unchanged. `--check` = generate →
@@ -2734,7 +2753,7 @@ file touched — the lane adds test files only.
 | the three `proxy.rs` tests | `HttpConnectProxyOptions` + the CONNECT proxy transport — the HTTP-connect-proxy subsystem is not ported |
 | the three `replaceable.rs` tests | `SharedReplaceableClient` (their `Cow`-returning, generation-counting client wrapper) — not ported |
 | `plugins_follow_target_lifecycles` (plugins.rs) | the `ClientPlugin` trait + `apply_connection_plugins` / `apply_client_plugins` — not ported |
-| the ~19 `envconfig.rs` tests | the `envconfig` subsystem (config-file / TOML profile loading) — deferred since Phase 1 |
+| the ~19 `envconfig.rs` tests | **closed 2027-01-01** — see §"envconfig" |
 | the ~21 `worker.rs` tests | `ClientWorkerSet` / `NamespaceDescriptionSource` / the slot-reservation registry — the client-side worker registry is not ported |
 | the ~43 `schedules.rs` tests | the `DescribeSchedule` / `UpdateSchedule` / `DeleteSchedule` / `PatchSchedule` / `ListSchedules` RPCs + the schedule handle — none of the five schedule RPCs is ported |
 | `by_id_requests_carry_resource_id` (async_activity_handle.rs, rstest 2 cases) | `AsyncActivityHandle` + the `RespondActivityTaskCompletedById` / `RespondActivityTaskFailedById` / `RespondActivityTaskCanceledById` RPCs (only `RecordActivityTaskHeartbeatById` is ported) |
@@ -2863,7 +2882,7 @@ lane adds test files only.
 | the three `proxy.rs` tests | the HTTP-connect-proxy subsystem — unchanged from Lane 5's ledger |
 | the three `replaceable.rs` tests | `SharedReplaceableClient` — unchanged from Lane 5's ledger |
 | `plugins_follow_target_lifecycles` (plugins.rs) | the `ClientPlugin` trait — unchanged from Lane 5's ledger |
-| the ~19 `envconfig.rs` tests | the `envconfig` subsystem — unchanged from Lane 5's ledger |
+| the ~19 `envconfig.rs` tests | **closed 2027-01-01** — see §"envconfig" |
 | the ~21 `worker.rs` tests | `ClientWorkerSet` / `NamespaceDescriptionSource` / the slot-reservation registry — unchanged from Lane 5's ledger |
 | the ~43 `schedules.rs` tests | the schedule handle + the `ScheduleDescription` / `ScheduleSummary` types (24 schedule types are absent; the five schedule RPCs have no client wrapper) — unchanged from Lane 5's ledger |
 | `result_decodes_failure_attributes_with_codec` / `describe_decodes_failure_attributes_with_codec` / `describe_leaves_references_to_the_accessor_that_reads_them` (activity/activity_handle.rs) | the `PollActivityExecution` / `DescribeActivityExecution` RPCs + the standalone-activity handle — unchanged from Lane 5's ledger |
@@ -3570,10 +3589,10 @@ list contained the id, deleted. No sleep, no worker.
 
 ### What stays blocked
 
-- **Worker execution of a fired schedule.** `crates/sdk-core/tests/integ_tests/schedule_tests.rs`
-  (`create_schedule_with_calendar_spec`, `create_schedule_with_trigger_immediately`,
-  `get_schedule_handle_for_existing_schedule`, `list_schedules`, `create_schedule_with_workflow_input`,
-  and any leg that waits for the schedule to start a workflow on a worker). Named follow-up.
+- **Worker execution of a fired schedule.** Closed 2027-01-01 — see "Schedule fired by a
+  mini worker" below. The other `schedule_tests.rs` integ legs (`create_schedule_with_calendar_spec`,
+  `get_schedule_handle_for_existing_schedule`, `list_schedules`, `create_schedule_with_workflow_input`)
+  are still not ported; they do not need a worker.
 - **External payload store / retrieve** (`store_external_payloads`, `retrieve_external_payloads`).
   The two `experimental` tests above, and the `ExternalStorage(NotConfigured)` arm of
   `schedule_describe_leaves_argument_references_to_args`.
@@ -3826,6 +3845,44 @@ deterministic (each leg was run 5+ times live):
 - 2027-01-01 — **The child's history is fetched by the raw `GetWorkflowExecutionHistory` RPC**,
   not by `WorkflowHandle.fetch_history_for_run` — the parent's handle carries the PARENT's
   workflow id, so the handle-level fetch would look up the wrong run.
+### The live legs WAIT FOR THE OBSERVABLE (2027-01-01, `feat/m3-hard-harvest`)
+
+The external-signal and external-cancel legs failed at the MERGE GATE three times since PR #57
+(`a37658e`) — the `assert false` sites at `live_feature_matrix_tests.blood:524` (the signal leg)
+and `:964` (the cancel leg): the leg asserted that a SPECIFIC poll carried a SPECIFIC job at
+job index 0, and the dev server's task ordering does not promise that.
+
+**The root cause** is ordering 2 above ("the parent's next workflow task can be scheduled by the
+CHILD's completion instead of the parent's own"): the activation carrying the parent's
+`SignalWorkflow("go")` job can arrive at ANY poll — after another activation that carries
+something else — and the resolution job (`ResolveSignalExternalWorkflow` /
+`ResolveRequestCancelExternalWorkflow`) can land in a DIFFERENT activation than the one that
+carried the command.
+
+**The fix** (the repo's "no sleeps" convention — `std.time.sleep` trips the `sleep_in_test`
+lint, so the legs loop on the observable, never on a clock):
+
+- New file `packages/core/live_job_helpers.blood`: the job-scanning helpers
+  (`live_find_signal_job`, `live_find_cancel_job`, `live_find_initialize_job`,
+  `live_find_child_start_job`, `live_find_child_resolve_job`,
+  `live_find_signal_resolve_job`, `live_find_cancel_resolve_job`,
+  `live_find_fire_timer_job`) + `live_job_summary` (the diagnostic a failed leg prints — the
+  activation's job names) + `LIVE_JOB_POLL_BUDGET` (the poll budget that turns a hang into a
+  legible assertion failure; each poll is already paced by the server's long poll).
+- Every live leg now SCANS the activation's jobs for the one it is waiting for. An activation
+  that carries neither is completed with ZERO commands (the parent awaits its child anyway) and
+  the loop continues.
+- The resolution jobs are recorded WHEREVER they appear — including in the SAME activation that
+  carries the child's result (the closing one) — so the leg does not depend on which task
+  carried them. (Before the fix, the `signal_resolved` / `cancel_resolved` flags were set only
+  in the "intermediate task" branch, so a resolution that landed in the closing activation was
+  lost — a latent bug the scan exposed.)
+- The timer-chain leg got the same treatment (`FireTimer` for a SPECIFIC timer sequence).
+
+**Proof:** six CONSECUTIVE full `TEMPORAL_LIVE=1 blood test packages/core` runs, 487 passed /
+0 failed each (against `temporal server start-dev` 1.33.0 on 127.0.0.1:7233). Offline stays at
+858 green; `blood lint` stays at the 3-finding baseline (0 new).
+
 ## Poll rate limiter — `PollRateLimiter` (2027-01-01, `packages/core`, branch `feat/rate-limiter`)
 
 Un-deferred from L0-d / Lane 4 / L0-g. Their `PollRateLimiter` in `pollers/poll_buffer.rs` is the
@@ -4570,3 +4627,277 @@ update-with-start acceptance loop on the existing `ExecuteMultiOperation` RPC.
   `start_update_with_start_workflow` takes the workflow, both inputs, options, and a wait stage
   as separate parameters. The call struct keeps the swappable-`str` lint off the new entry. The
   wait stage stays a parameter so `execute_update_with_start_workflow` can force `Completed`.
+
+## Worker heartbeat loop (2027-01-01, `packages/core` + `packages/client`, branch `feat/worker-heartbeat`)
+
+The L0-g deferral of `worker/heartbeat.rs`. Verified against their source: the loop is
+**not** deployment-gated. `SharedNamespaceWorker::new` describes the namespace and returns
+only when `worker_heartbeats` is not advertised, describe fails, `RecordWorkerHeartbeat`
+answers `Unimplemented`, or the last worker unregisters. A deployment version is a field
+on the payload (`WorkerConfig::computed_deployment_version`), not a gate. `RecordWorkerHeartbeat`
+was not in our client; it is now, with their `proxier!` tag (`namespaced_request!` only,
+30s deadline, not `IsUserLongPoll`).
+
+| file | their source |
+|---|---|
+| `packages/client/worker_heartbeat_rpc.blood` | `grpc.rs` `proxier!` entry `record_worker_heartbeat` |
+| `packages/client/worker_heartbeat_rpc_tests.blood` | the tag: not `IsUserLongPoll` |
+| `packages/core/worker_client.blood` | `WorkerClient::record_worker_heartbeat` (`resource_id = worker:{grouping_key}`) |
+| `packages/core/worker_heartbeat.blood` | `SharedNamespaceWorker` + `tick_heartbeat` + `computed_deployment_version` + `worker_control_task_queue` |
+| `packages/core/worker_heartbeat_tests.blood` | `heartbeat.rs` `mod tests`, by name where the machinery exists |
+
+### Parity — `heartbeat.rs` `mod tests`
+
+| their test | the port | status |
+|---|---|---|
+| `heartbeat_only_includes_started_workers` | same name | matched |
+| `worker_heartbeat_basic` | same name | different (host/pid are the slot snapshot, not `gethostname` / `process::id`; no in-memory meter fields; environment is a presence flag, not `environment::detect`) |
+| `heartbeat_reports_auto_enroll_after_worker_starts` | — | deferred (their `activity_poller_info` is filled only when an in-memory meter exists; we have no meter) |
+| `worker_commands_not_polled_when_capability_disabled` | same name | matched (control queue stays disabled; no `PollNexusTaskQueue`) |
+| `worker_command_cancel_activity` | — | deferred (nexus command poller; `WorkerConfig.validate` still rejects `enable_nexus`) |
+
+Extra pins, not in their `mod tests`: `worker_heartbeat_cadence_follows_the_interval` (Clock.Test: inside the interval does not send, the boundary does), `heartbeat_deployment_version_follows_build_id` (their `None { build_id }` arm), `worker_heartbeat_does_not_start_without_the_capability`, `worker_heartbeat_stops_on_unimplemented`, `heartbeat_interval_must_be_between_1s_and_60s` (their `RuntimeOptionsBuilder::build`, 1s..=60s; the loop itself does not enforce it, matching `SharedNamespaceWorker::new`).
+
+`worker_heartbeat_tests.rs` (9 integ legs) stays blocked: it needs a live worker that heartbeats on its own, plus `ListWorkers` / metrics exporters. Not this slice.
+
+### Divergences
+
+- 2027-01-01 — **The loop is a pump, not a spawned task.** Their `tokio::spawn` + `tokio::time::interval` is `SharedNamespaceWorker.pump` on `std.sys.Clock`. The first pump describes and ticks immediately (their interval's first tick). A pump inside the interval is a no-op. One pump fires one tick, even if the clock jumped several intervals. Same precedent as the activity heartbeat manager.
+- 2027-01-01 — **Not wired into `Worker.poll`.** Their loop is owned by the client worker set, not by each poll. `Worker` still does not start it. A caller registers slots and pumps. Existing poll paths do not send `RecordWorkerHeartbeat`, so the 849 suite does not grow an RPC.
+- 2027-01-01 — **`WorkerDeploymentBased` is still absent.** `computed_deployment_version` implements their `None { build_id }` arm only: a non-empty build id is a version with an empty deployment name; an empty build id is `None`. A deployment name never appears until that variant lands. The loop still runs without it.
+- 2027-01-01 — **Nexus worker-command polling is not started.** When `worker_commands` is advertised, their spawn builds a nexus-only worker on `temporal-sys/worker-commands/{namespace}/{grouping_key}`. We record the capability and leave `worker_control_task_queue_enabled` false. `worker_control_task_queue` is ported so the name is ready.
+- 2027-01-01 — **No in-memory heartbeat metrics.** Slot info, poller info, sticky-cache counters, cpu/mem, plugins, and drivers stay unset. `environment` is a one-shot presence flag cleared on the first successful send (their success callback), not `environment::detect()`.
+- 2027-01-01 — **Host name and process id are caller-supplied.** No `gethostname` in std. The slot carries the snapshot the payload copies. Grouping key lives on the shared loop, not on `Connection` (their `worker_grouping_key()`).
+- 2027-01-01 — **`RecordWorkerHeartbeat` is RPC 28 of 123.** The surface pins moved from 27/96 missing to 28/95 missing.
+
+## Schedule fired by a mini worker (2027-01-01, `packages/core`, branch `feat/worker-heartbeat`)
+
+Closes the schedules-ledger item "worker execution of a fired schedule".
+
+Verified against the dev server, not guessed: a schedule action is started by the **server**.
+`ScheduleHandle.trigger` on a paused schedule records `action_count >= 1` and a running
+workflow within tens of milliseconds. There is no worker-side schedule executor. The
+remaining work is an ordinary workflow poll on the action's task queue.
+
+`packages/core/schedule_worker_live_tests.blood` — `live: a triggered paused schedule is
+executed by a mini worker`. Unique ids, no sleeps. Describe retries until the server lists
+the fired run, the hello-world mini worker completes that WFT with
+`CompleteWorkflowExecution`, history is
+`WorkflowExecutionStarted, WorkflowTaskScheduled, WorkflowTaskStarted, WorkflowTaskCompleted, WorkflowExecutionCompleted`,
+then the schedule is deleted.
+
+Live, `TEMPORAL_LIVE=1`, 127.0.0.1:7233, twice:
+`blood-sched-fire-4907bd6a-083c-48a6-a6e1-738129c33a6f` and
+`blood-sched-fire-088412c8-40c6-4e29-a741-4c61cc3e0780`. Offline the leg skips.
+
+- 2027-01-01 — **The server appends `-{nominal time}` to the action's workflow id.** Their
+  default does not set `keep_original_workflow_id`. The fired id is
+  `configured-{rfc3339}`, not the configured id. The test matches that prefix. Not a missing
+  executor.
+- 2027-01-01 — **Still not ported from `schedule_tests.rs`:** the calendar / list / input integ
+  legs. They do not need a worker. External payload store, interceptor hook counts, `XorCodec`,
+  `MultiArgs2`, typed search attributes, and conflict-token retry stay as the schedules ledger
+  left them.
+
+## Client worker registry + eager activities (2027-01-01, `packages/client` + `packages/core`, branch `feat/worker-registry`)
+
+Their eager path is two machines, not one.
+
+`ClientWorkerSet` (`crates/client/src/worker.rs`) is a multi-worker registry on the client,
+keyed by namespace + task queue. `StartWorkflowExecution`'s proxier closure reserves a
+workflow-task slot, attaches `eager_worker_deployment_options`, and clears
+`request_eager_execution` when no slot is free. The response's `eager_workflow_task` is
+`schedule_wft`'d onto that slot. A missing worker set leaves the flag alone.
+
+Eager *activities* are not that registry. `Workflows::reserve_activity_slots_for_outgoing_commands`
+turns `request_eager_execution` off on schedule commands unless the activity is on this
+worker's queue, under `max_eager_activity_reservations_per_workflow_task` (default 3), and an
+activity slot was reserved. The handle is absent when remote activities are off or
+`max_task_queue_activities_per_second > 0`. `RespondWorkflowTaskCompletedResponse.activity_tasks`
+is zipped with those permits and pushed on `eager_activities_tx` — a channel into the activity
+poller, not a poll RPC. Start responses do not carry activity tasks.
+
+This port's workers are not registered on the client. `Worker.new` consumes a `Client` value;
+core `Worker` is configuration. There is no multi-worker-per-client map.
+
+- 2027-01-01 — **`ClientWorkerSet` holds one worker.** Their set is a map, shuffled in
+  production, deterministic in tests, with heartbeat callbacks and a per-namespace
+  `NamespaceDescriptionSource`. A second `register` fails even when task types would not
+  overlap and even when `skip_client_worker_set_check` is set. The set is a `Shared` the
+  caller passes to `Client.start_workflow_execution_with_workers`. It is not a field of
+  `Client`: Blood has no `Drop`, and a `Shared` on every client would leak in the existing
+  tests. `Client.start_workflow` stays the no-worker-set path (flag unchanged). SDK
+  `Worker.run` does not register yet (`packages/sdk` is another session).
+- 2027-01-01 — **eager activities are installed explicitly.** `install_eager_activities` is
+  their `at_task_mgr.and_then` (remote activities on, task-queue rate not positive, cap > 0).
+  Until that call, the stream has no handle and clears `request_eager_execution`, which is
+  what their code does when the handle is `None`. Completions stash returned activity tasks;
+  `Worker.poll_activity_task` issues them before the next poll RPC. The rate-limit check
+  their `reserve_slot` TODO names is still open. SDK `Worker.run` does not call install yet.
+
+### Parity
+
+| their test | ours | status |
+|---|---|---|
+| `eager_reservations_attach_deployment_options` (no worker set) | `client_lib_tests.blood` same name | matched (unchanged) |
+| the same, with a worker set (both versioning modes) | `worker_registry_tests.blood::eager_reservations_attach_deployment_options_when_a_worker_is_registered` | matched (single worker) |
+| no slot clears the flag | `eager_reservations_clear_the_flag_when_the_worker_has_no_slot` | matched |
+| `connection_eager_start_dispatches_wft` | `connection_eager_start_dispatches_wft_to_the_registered_worker` | matched (dispatch is a vec on the worker, not a trait object) |
+| `no_eager_activities_requested_when_worker_options_disable_it` | same name, both rstest reasons | matched |
+| `activity_tasks_from_completion_are_delivered` | same name | matched (cap 2, different queue cleared, two tasks polled without an activity poll) |
+
+Deferred with the multi-worker set: the ~21 `worker.rs` tests that need a second worker,
+heartbeat callbacks, or `NamespaceDescriptionSource`; shuffle order; SDK auto-registration.
+
+## envconfig (2027-01-01, `packages/client`, branch `feat/envconfig`)
+
+Shipped: the profile loader and the `ClientOptions::load_from_config` conversion.
+Oracle: temporalio/sdk-rust `crates/common/src/envconfig.rs` + `crates/client/src/envconfig.rs`
+@ `5aee6c9`. `blood check` clean, `blood lint` 3 (baseline, 0 new), **910 passed / 44 skipped /
+0 failed** (was 873 passed on `b6bb293`; +37). Examples were not switched.
+
+| file | their source |
+|---|---|
+| `packages/client/envconfig.blood` | `crates/common/src/envconfig.rs` (loader) + `crates/client/src/envconfig.rs` (conversion) |
+| `packages/client/envconfig_tests.blood` | their client `mod tests` (13 names; rstest cases unrolled) + their common `mod tests` (24 names) |
+| `packages/client/connection.blood` | additive `TlsOptions` / `ClientTlsOptions` / `ConnectionOptions.tls_options` (carried, not applied) |
+
+### Substrate mapping
+
+| theirs | ours |
+|---|---|
+| `temporalio_common::envconfig` + client re-exports | `temporalio.client` (this lane owns `packages/client` only; a later split can move the loader) |
+| `std::env` / `HashMap` override | `std.sys.Env` when the override map is `.None`; the map otherwise. Tests use `Env.Fixed` or the map |
+| `std::fs` | `std.sys.Fs` |
+| `dirs::config_dir()` | macOS: `$HOME/Library/Application Support` (their `dirs` path). Linux/Windows: `std.sys.config_dir` (XDG / APPDATA), which is what `dirs` uses there |
+| `toml` crate + serde deny-unknown | `toml.parse` + a key walk. Strict errors include the unknown key name |
+| `ClientConfigExtension` (`experimental`, trait object → `ErasedClientPlugin`) | not ported. `ext` tables are carried as `Map<str, toml.Value>`. Plugin registration stays deferred with `ClientPlugin` |
+| `ClientOptions::load_from_config` → `Client::connect` | returns `(ConnectionOptions, ClientOptions)`. Caller passes the first to `Transport.Live` and the second to `Client.connect_live`. `connect_live`'s signature is unchanged |
+
+### Inert fields (POLISH #8 — parsed and carried, not read by `connect` / `Transport.Live` / channel open)
+
+- `ConnectionOptions.tls_options.server_root_ca_cert`
+- `ConnectionOptions.tls_options.domain` (SNI / `server_name`)
+- `ConnectionOptions.tls_options.client_tls_options.client_cert`
+- `ConnectionOptions.tls_options.client_tls_options.client_private_key`
+- `ClientConfigTLS.disable_host_verification` — not copied onto `TlsOptions`. Their `build_tls_options` drops it too
+- `ClientConfigCodec.endpoint` / `.auth` — on the profile only. Their `TryFrom` ignores `codec` the same way
+
+Live: the target string (a missing scheme becomes `https` when TLS will be enabled, else `http`),
+`api_key` (already the authorization header), `grpc_meta` → `headers`, and the namespace.
+
+### Env race
+
+`blood test` workers are parallel (`BLOOD_JOBS`, default from RAM). Process-global set/unset
+would race. This slice never mutates the process env: overrides are a `Map`, and the
+system-env leg provides `std.sys.Env.Fixed`. No race observed.
+
+### File fixtures
+
+Their tests write `temporal.toml` / certs with `tempfile::TempDir`. Ours use
+`std.test.TempDir` (real `std.sys.Fs` under `Host`), not the walk-up reader — these tests
+create files, they do not search for a vendored one.
+
+### Parity — client `mod tests` (the ~19 block; 13 names, rstest cases inside the name)
+
+| their test | ours | status |
+|---|---|---|
+| `address_parsing` (5 cases) | `address_parsing` | matched |
+| `invalid_address_errors` | same | matched |
+| `empty_profile_defaults` | same | different (their `headers: Option` is our empty `Vec`; tls/api_key `None` matched) |
+| `namespace_override` | same | matched |
+| `grpc_metadata_passthrough` | same | matched |
+| `api_key_populates_field` | same | matched |
+| `tls_enablement` (7 cases) | same | matched (on the carried field; connect does not apply it) |
+| `data_source_certs` | same | matched (carried bytes) |
+| `path_source_certs` | same | matched |
+| `server_ca_cert` | same | matched (carried) |
+| `server_name_sni` | same | matched (carried `domain`) |
+| `partial_tls_errors` (2 cases) | same | matched |
+| `load_from_config_from_toml` | same | matched |
+
+The common `mod tests` (24, including `test_load_client_config_profile_with_env_overrides`,
+the path/data conflict texts, strict unknown keys, and `test_profile_not_found`) are ported
+under the same names. `test_load_client_config_profile_from_system_env` is the `Env.Fixed`
+leg, not their cargo subprocess. The experimental `extensions` submodule (plugin trait
+objects) is not ported.
+
+### Divergences
+
+- 2027-01-01 — **loader lives in `temporalio.client`, not `temporalio.common`.** Ownership of
+  this lane is `packages/client`. Upstream's client module already re-exports the types callers
+  use. A later common split can move the file without changing names.
+- 2027-01-01 — **`namespace` field is `r#namespace`.** `namespace` is a keyword (same escape as
+  `ClientOptions` and the protos). TOML key stays `namespace`.
+- 2027-01-01 — **`load_from_config_with_env` is public.** Theirs is a private test seam. Sibling
+  test files cannot see a file-private item, and callers need the map injection.
+- 2027-01-01 — **no `ClientConfigExtension`.** Experimental, and it returns `ErasedClientPlugin`,
+  which this port does not have. `ext` tables are still parsed and left untouched by env overrides.
+- 2027-01-01 — **TLS material is inert** (list above). The scheme written into `target` is not.
+## The deferred-ledger harvest — the module-level stragglers (2027-01-01, `packages/core`, branch `feat/m3-hard-harvest`)
+
+The ledgers name the legs a lane had a USE for. The module-level stragglers — the legs in the
+reference's `core_tests/mod.rs` and the `workflow_tasks.rs` names no lane ever listed — were
+never on any lane's list, so they were never ported, even though the machinery they need has
+since landed. This pass sweeps them: each leg was CHECKED in the tree with `rg` before porting
+(and before deferring).
+
+New files:
+
+| file | legs | oracle |
+|---|---|---|
+| `packages/core/core_tests_module_legs.blood` (new) | 3 | their `crates/sdk-core/src/core_tests/mod.rs` — the module-level worker tests that are NOT in any per-feature file |
+| `packages/core/core_tests_workflow_tasks_ledger.blood` (new) | 4 | their `crates/sdk-core/src/core_tests/workflow_tasks.rs` — the stragglers the lanes never named |
+
+| leg | their oracle | status |
+|---|---|---|
+| `ignores_workflow_options_updated_event` | `core_tests/mod.rs` | matched — a `worker_may_ignore` `WorkflowExecutionOptionsUpdated` event does not stop the workflow from starting (the port's ignorable-event machinery, `workflow_machines.blood`'s `is_ignorable`) |
+| `after_shutdown_server_is_not_polled` | `core_tests/mod.rs` | matched — after the shutdown the workflow poll answers `PollError.ShutDown` rather than asking the server again |
+| `shutdown_interrupts_both_polls` | `core_tests/mod.rs` | matched — the shutdown interrupts the workflow poll AND the activity poll (both answer `ShutDown`) |
+| `autocompletes_wft_no_work` | `core_tests/workflow_tasks.rs` | matched — a workflow task with nothing to do is AUTOCOMPLETED by the worker; no activation reaches lang and the poll ends in `ShutDown` |
+| `a_nondeterminism_failure_in_a_later_activation_of_a_live_task_keeps_its_commands` | `core_tests/workflow_tasks.rs` | matched — the LIVE sibling of the port's replayed-task leg: exactly ONE completion reaches the server, carrying the live task's `StartTimer` FOLLOWED BY the `FailWorkflowExecution` with lang's error ("changed") — the live task's commands are KEPT |
+| `fetching_to_continue_replay_works` | `core_tests/workflow_tasks.rs` | matched — a replay that runs out of history FETCHES the next page and CONTINUES: the signal (then the timer fire) reaches lang instead of the run stalling |
+| `paginated_replay_runs_cancellation_activation_before_advancing` | `core_tests/workflow_tasks.rs` | matched — a PAGINATED replay (two pages) carries an activity cancellation: the "cancel" signal's workflow task arrives, and the cancellation's `ResolveActivity` activation runs BEFORE the replay advances past it |
+
+**Pull-harness adaptations.** Their tests drive a tokio stream and interleave a poll with a
+completion via `tokio::join!`; the port's mock poller hands out the next task whose run has no
+outstanding task, and the `wt_drive` driver in `core_tests_workflow_tasks.blood` walks the
+(expectation, reply) list. Names and the asserted observables are kept; the step order is
+adapted.
+
+### Still deferred — with the CURRENT blocker
+
+Each was checked in the tree (`rg`) on this branch; the blocker is what is missing NOW, not what
+was missing when the ledger was written.
+
+| their leg | current blocker (2027-01-01) |
+|---|---|
+| `core_tests/mod.rs`'s `ignores_workflow_options_updated_event`'s sibling — none | — (landed) |
+| `core_tests/workflow_tasks.rs::continue_as_new_preserves_some_values` | the ContinueAsNew machine is on the Lane 8 branch (`c537734`), NOT in `origin/main` — the port's workflow machines still answer "Workflow command not yet supported by the M5b-2a-2 machines" for `ContinueAsNewWorkflowExecution` |
+| `core_tests/workflow_tasks.rs::jobless_replay_autocompletions_resume_in_fetch_completion_order`, `jobless_replay_fetch_does_not_hold_other_runs_activations`, `paginated_replay_forced_failure_does_not_request_history` | the replay worker's PAGE-FETCH interaction — the port fetches every page eagerly (the `WorkflowHistory` divergence), so the "fetch in the middle of a replay, at a specific page, with a GATED second page" seam the three legs need does not exist. (`fetching_to_continue_replay_works` and `paginated_replay_runs_cancellation_activation_before_advancing` DID port: their fetches are the whole remaining history, which the eager fetch covers — the two-page scripted reply cycles through the `Script`'s steps.) |
+| `core_tests/workflow_tasks.rs::payloads_too_large_doesnt_spam_task_fails`, `grpc_message_too_large_doesnt_spam_task_fails` | the port's WFT-completion path does not detect a payload-limit rejection (only the ACTIVITY path does — `activities.blood`'s `recover_payload_limit`); the leg needs that production change |
+| `core_tests/workflow_tasks.rs::buffered_work_drained_on_shutdown` | the 50-task streaming poll (`stream::iter`) — the mock poller hands out a bounded list, and their claim needs the poll loop to spin and buffer |
+| `core_tests/workflow_tasks.rs::no_race_acquiring_permits`, `reserve_slot` | a `tokio::sync::Barrier` seam for two concurrent polls — the port's poll source is a single-threaded scripted list |
+| `core_tests/workflow_tasks.rs::ignores_reload_for_timed_out_task_after_retry_advances_cache` | the WFT-timeout RETRY path (the port's WFT timeout reporting is one-shot) |
+| `core_tests/workflow_tasks.rs::replay_persisted_update_completion` | the persisted-update completion's replay shape (their `managed_run.rs` unit harness) |
+| `core_tests/workflow_tasks.rs::slot_provider_cant_hand_out_more_permits_than_cache_size` | the tuner's cache-size cap (the tuner landed, but not this cap) |
+| `core_tests/queries.rs::legacy_query_after_complete`, `queries_arent_lost_in_buffer_void`, `query_replay_with_continue_as_new_doesnt_reply_empty_command`, `legacy_query_combined_with_timer_fire_repro` | the query legs' step order depends on the STREAMING mock (their `stream::iter` + `join!`): the pull harness cannot produce the "query task arrives while the run is being torn down" interleaving. Attempted and abandoned — the port's pull harness hands out the next task only when the run has no outstanding task, so the query task is never delivered while the eviction is outstanding |
+| `core_tests/queries.rs::build_id_set_properly_on_query_on_first_task` | `deployment_version_for_current_task` is hard-coded `.None` in `workflow_machines.blood` — the port never fills it |
+| `core_tests/query_eviction.rs::preserves_queries_buffered_during_same_run_eviction` (36 rstest combos) | the same streaming-mock gap (the 36 combos need the buffered-query channel under a live eviction) |
+| `core_tests/queries.rs::a_cached_run_takes_the_next_task_after_a_legacy_query_fails_to_catch_up` | the same streaming-mock gap plus two `Notify` seams (the heartbeat and the failure) |
+| `core_tests/activity_tasks.rs::worker_shutdown_awaits_activity_completion_flushing_result`, `activities_must_be_flushed_to_server_on_shutdown` | the hung in-flight RPC seam — `GrpcCaller.Scripted` answers synchronously; there is no way to park a call and release it after the shutdown starts |
+| `core_tests/activity_tasks.rs::graceful_shutdown` | `graceful_shutdown_period` is on `WorkerConfig` but the outstanding activities are NOT cancelled on shutdown (`activities.blood` lists it) |
+| `core_tests/activity_tasks.rs::retryable_net_error_exhaustion_is_nonfatal` | the port's retryable `Internal` on an activity completion is retried by the CLIENT's retry layer; the leg needs the exhaustion (no retries left) to be non-fatal |
+| `core_tests/activity_tasks.rs::no_eager_activities_requested_when_worker_options_disable_it`, `activity_tasks_from_completion_are_delivered` | ✓ **LANDED (PR #70, `d15798b`)** — `packages/core/eager_activities_tests.blood` (the eager-activity delivery + the client worker registry) |
+| `core_tests/queries.rs::legacy_query_combined_with_timer_fire_repro` | the cache-hit + attached-query + activity-cancel interleaving — the same streaming-mock gap |
+| `core_tests/nexus_operations.rs` (4 legs) + `core_tests/workers.rs`'s 13 Nexus legs | the Nexus machinery (not ported) |
+| `core_tests/workers.rs::test_task_type_combinations_unified` | the four task types' combinations (Nexus + local activities) |
+| `core_tests/workflow_tasks.rs::both_normal_and_sticky_pollers_poll_concurrently` | the sticky divergence stands — one poller task per queue, not their concurrent pool |
+| `core_tests/workflow_tasks.rs::wft_heartbeat_carries_lang_versioning_behavior` | the WFT-heartbeat manager (`RecordWorkflowTaskHeartbeat` is not ported) |
+| `core_tests/workflow_tasks.rs::la_resolution_after_wft_not_found_during_eviction` | the `Notify` sync + the concurrently spawned completion (the failing-completion seam now exists — `core_tests_worker_evictions.blood` uses it — but the leg's concurrent shape does not) |
+| `core_tests/local_activity_workflow_task.rs::failed_tasks_from_every_history_page_are_named` | the paged mock client (the `Script` returns the LAST entry per RPC name, so a second + a last page cannot be scripted) |
+| the `StartHeartbeatTimeout` (LA heartbeat) legs | the LA heartbeat timeout (`LocalActivityNotification::HeartbeatTimeout` is deferred — `local_activities.blood` accepts the request and ignores it) |
+
+`blood check` clean; `blood lint` 3 (baseline, 0 new). The seven legs are offline — they need no
+server. (The workspace's offline count after this branch also includes PR #70's eager-activity
+legs: 880 pass offline, up from 858 at `c77fd7b`.)

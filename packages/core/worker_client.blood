@@ -19,13 +19,15 @@ namespace temporalio.core
 //   and the test seam is the client's `GrpcCaller` service (`GrpcCaller.Scripted`), which is
 //   exactly what their `CallbackBasedGrpcService` override already was for the client slice.
 // * **Ten RPCs, not sixteen.** docs/core-evaluation.md §3 item 2. Deferred with their subsystems:
-//   `poll_nexus_task`, `complete_nexus_task`, `fail_nexus_task`,
-//   `cancel_activity_task`, `shutdown_worker` and `record_worker_heartbeat`.
-//   (`respond_legacy_query` landed with the query machinery, M5b-2b.)
+//   `poll_nexus_task`, `complete_nexus_task`, `fail_nexus_task`.
+//   (`respond_legacy_query` landed with the query machinery, M5b-2b. `cancel_activity_task` and
+//   `shutdown_worker` landed with their callers. `record_worker_heartbeat` landed with the
+//   worker heartbeat loop.)
 // * **No worker versioning.** `WorkerVersioningStrategy` is fixed at their
 //   `WorkerVersioningStrategy::None { build_id: "" }` default, so `binary_checksum`,
 //   `worker_version_capabilities`, `deployment_options` and `worker_version_stamp` are empty /
-//   absent, and `worker_control_task_queue` is `""` (the shared-namespace worker is deferred).
+//   absent. `worker_control_task_queue` is named in `worker_heartbeat.blood`; the nexus command
+//   poller that would use it is deferred.
 // * **Sequential completion pages.** Their intermediate pages go out through
 //   `buffer_unordered(MAX_CONCURRENT_WFT_COMPLETION_PAGES)`; `std.tasks.all_n`'s callback takes no
 //   captures, so the pages are sent in order instead. Ordering is what the server requires
@@ -1180,6 +1182,42 @@ pub fn WorkerClient.shutdown_worker(
     )?
     let out: std.Result<temporal.api.workflowservice.v1.ShutdownWorkerResponse, proto.Error> = try {
         temporal.api.workflowservice.v1.ShutdownWorkerResponse.decode(reply.view_of(), decode_options(c))?
+    }
+    match out {
+        .Ok(v) => v,
+        .Err(_) => fail WorkerRpcError { status: grpc.Status.internal("invalid response message") },
+    }
+}
+
+/// Record worker heartbeats (their `WorkerClient::record_worker_heartbeat`).
+///
+/// `grouping_key` is their `worker_grouping_key()`, which lives on the connection upstream.
+/// This bag has no shared grouping key, so the shared-namespace loop passes its own.
+pub fn WorkerClient.record_worker_heartbeat(
+    c: WorkerClient,
+    move r#namespace: str,
+    move worker_heartbeat: std.Vec<temporal.api.worker.v1.WorkerHeartbeat>,
+    move grouping_key: str,
+) -> temporal.api.workflowservice.v1.RecordWorkerHeartbeatResponse
+    needs { temporalio.client.GrpcCaller, std.sys.Clock, std.sys.Random }
+    fails { WorkerRpcError } {
+    let request = temporal.api.workflowservice.v1.RecordWorkerHeartbeatRequest {
+        r#namespace: r#namespace.clone(),
+        identity: WorkerClient.identity(c),
+        worker_heartbeat: worker_heartbeat,
+        resource_id: "worker:${grouping_key}",
+    }
+    let body = temporal.api.workflowservice.v1.RecordWorkerHeartbeatRequest.encode(request)
+    let reply = rpc(
+        c,
+        r#namespace,
+        "record_worker_heartbeat",
+        "RecordWorkerHeartbeat",
+        move body,
+        temporalio.client.CallControls.normal(),
+    )?
+    let out: std.Result<temporal.api.workflowservice.v1.RecordWorkerHeartbeatResponse, proto.Error> = try {
+        temporal.api.workflowservice.v1.RecordWorkerHeartbeatResponse.decode(reply.view_of(), decode_options(c))?
     }
     match out {
         .Ok(v) => v,

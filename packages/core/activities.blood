@@ -12,7 +12,9 @@ namespace temporalio.core
 // were not flushed, and local heartbeat / start-to-close timers are deadlines the next `poll`
 // turns into a timeout cancel. Still deferred:
 //
-// * eager activities (`eager_activities_tx`), the per-worker activity rate limit, metrics,
+// * the per-worker activity rate limit and metrics. Eager activities returned on a workflow-task
+//   completion are stashed by `Workflows` and issued from `Worker.poll_activity_task`
+//   (`accept_eager`). The rate-limit check their `reserve_slot` TODO names is still open.
 // * graceful-shutdown cancellation of outstanding activities (`graceful_shutdown_period`).
 //
 // Payload limits: an oversized heartbeat/result/cancel is rejected by `WorkerClient` before send
@@ -83,6 +85,9 @@ pub struct ActivityTaskManagerState {
 pub shareable service ActivityTaskManager {
     /// Their `poll`.
     fn poll() -> coresdk.activity_task.ActivityTask fails { PollError };
+    /// Track an activity the server returned on a workflow-task completion (their
+    /// `add_tasks` + the stream issuing it). The slot was already reserved.
+    fn accept_eager(move delivery: EagerActivityDelivery) -> coresdk.activity_task.ActivityTask;
     /// Their `complete`.
     fn complete(
         move task_token: temporalio.common.TaskToken,
@@ -306,6 +311,60 @@ pub layer ActivityTaskManager.Live(
                 key,
                 OutstandingActivity {
                     task_token: temporalio.common.TaskToken.new(item.resp.task_token.clone()),
+                    permit: permit,
+                    resource_id: resource_id,
+                    activity_type: activity_type,
+                    workflow_type: workflow_type,
+                    workflow_id: workflow_id,
+                    workflow_run_id: run_id,
+                    heartbeat_timeout: heartbeat_timeout,
+                    local_timers: timers,
+                },
+            )
+        } })
+        task
+    }
+
+    fn accept_eager(move delivery: EagerActivityDelivery) -> coresdk.activity_task.ActivityTask {
+        let resp = delivery.resp
+        let task = build_activity_task(resp.clone())
+        let activity_type: str = match resp.activity_type {
+            .Some(at) => at.name.clone(),
+            .None => "",
+        }
+        let workflow_type: str = match resp.workflow_type {
+            .Some(wt) => wt.name.clone(),
+            .None => "",
+        }
+        let workflow_id: str = match resp.workflow_execution {
+            .Some(execution) => execution.workflow_id.clone(),
+            .None => "",
+        }
+        let run_id: str = match resp.workflow_execution {
+            .Some(execution) => execution.run_id.clone(),
+            .None => "",
+        }
+        let resource_id = activity_resource_id(resp)
+        let now_ns = std.sys.Clock.now()
+        let buffer_ns: u64 = std.sync.Shared.with_mutex(state, { s => { s.local_timeout_buffer_ns } })
+        let timers = activity_local_timers_arm(
+            resp.heartbeat_timeout,
+            resp.start_to_close_timeout,
+            buffer_ns,
+            now_ns,
+        )
+        let heartbeat_timeout = resp.heartbeat_timeout
+        let permit = OwnedMeteredSemPermit.into_used(
+            move delivery.permit,
+            .Activity(ActivitySlotInfo { activity_type: activity_type.clone() }),
+        )
+        let key = temporalio.common.format_task_token(resp.task_token.view_of())
+        let _ = std.sync.Shared.with_mutex(state, { mut s => {
+            s.tasks_polled = s.tasks_polled + 1u64
+            s.outstanding.insert(
+                key,
+                OutstandingActivity {
+                    task_token: temporalio.common.TaskToken.new(resp.task_token.clone()),
                     permit: permit,
                     resource_id: resource_id,
                     activity_type: activity_type,

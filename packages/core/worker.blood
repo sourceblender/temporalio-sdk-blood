@@ -28,14 +28,14 @@ namespace temporalio.core
 //   their sized pool.
 // * **Deferred config**:
 //   `max_heartbeat_throttle_interval`, `default_heartbeat_throttle_interval`,
-//   `max_eager_activity_reservations_per_workflow_task`,
 //   `fetching_concurrency`, `local_timeout_buffer_for_activities`, `workflow_failure_errors`,
 //   `workflow_types_to_failure_errors`, `plugins`, `storage_drivers`, `stream_runtimes`,
 //   `disable_payload_error_limit`,
 //   `skip_client_worker_set_check` and `nexus_task_poller_behavior` are absent with their subsystems.
-// * **No `ShutdownWorker` RPC and no worker heartbeat.** Neither is in docs/core-evaluation.md §3's
-//   nine RPCs; shutdown is local (the pollers' long polls are cancelled), which is their
-//   non-graceful path.
+// * **Worker heartbeat lives in `worker_heartbeat.blood`.** Their `SharedNamespaceWorker` is a
+//   spawned interval, not a field of `Worker`. This file does not start it. A caller registers
+//   slots and pumps; the loop is capability-gated on `worker_heartbeats`, not on deployment
+//   versioning. Nexus worker-command polling stays off.
 // * **`poll_activity_task` has no local-activity branch**, so it is their `activity_poll` without
 //   the `tokio::select!` over the local-activity manager.
 
@@ -128,8 +128,14 @@ pub struct WorkerConfig {
     /// Note: at least one task type must be specified or the worker will fail validation.
     pub task_types: WorkerTaskTypes = WorkerTaskTypes {},
     /// Sets the maximum number of activities per second the task queue will dispatch, controlled
-    /// server-side. Note that this only takes effect upon an activity poll request.
+    /// server-side. Note that this only takes effect upon an activity poll request. A value
+    /// greater than zero also disables eager activity execution (their
+    /// `max_task_queue_activities_per_second` docs).
     pub max_task_queue_activities_per_second: std.Option<f64> = .None,
+    /// Activity slots reserved for eager execution when completing one workflow task. Their
+    /// default is 3. Zero disables eager activity execution. The workflow stream only honors this
+    /// after `install_eager_activities` — the SDK worker does not call that yet.
+    pub max_eager_activity_reservations_per_workflow_task: u64 = 3,
     /// Limits the number of activities per second that this worker will process. The worker will
     /// not poll for new activities if by doing so it might receive and execute an activity which
     /// would cause it to exceed this limit. Negative, zero, or NaN values fail validation.
@@ -443,6 +449,12 @@ pub fn Worker.poll_activity_task(w: Worker) -> coresdk.activity_task.ActivityTas
             }
         }
         if !w.config.task_types.enable_remote_activities { fail .ShutDown }
+        // Their eager channel is merged ahead of the poll stream. A task the last workflow-task
+        // completion returned is issued here, without another poll RPC.
+        let eager = Workflows.take_eager_activity()
+        if eager is .Some(delivery) {
+            return ActivityTaskManager.accept_eager(move delivery)
+        }
         ActivityTaskManager.poll()?
     }
 }
@@ -623,8 +635,9 @@ pub fn Worker.shutdown(w: Worker)
 
 /// Completes shutdown and frees all resources (their `finalize_shutdown`).
 ///
-/// Their version also unregisters the worker from the shared-namespace worker set; worker
-/// heartbeating is deferred, so this is `shutdown`.
+/// Their version also unregisters the worker from the shared-namespace worker set
+/// (`SharedNamespaceWorker.unregister`). This `Worker` does not own that set — the caller
+/// unregisters — so this remains `shutdown`.
 pub fn Worker.finalize_shutdown(w: Worker)
     needs {
     Shutdown,

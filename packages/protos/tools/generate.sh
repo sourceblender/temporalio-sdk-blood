@@ -4,6 +4,10 @@
 #   BPROTO=/path/to/bproto tools/generate.sh           # generate + write gen/
 #   BPROTO=/path/to/bproto tools/generate.sh --check   # verify gen/ byte for byte
 #
+# After a successful generate, regenerate the unmarked_copy exclusion list:
+#   python3 tools/regen-lint-affine.py
+# (`affine` is an exact-name set; gen/ is still DO-NOT-EDIT.)
+#
 # bproto is an *app in the Blood repo*, not a package, so it has to be built from a
 # checkout pinned to the workspace toolchain (0.0.28):
 #
