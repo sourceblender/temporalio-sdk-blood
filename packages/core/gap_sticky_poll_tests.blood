@@ -1,0 +1,122 @@
+namespace temporalio.core
+
+// Their `both_normal_and_sticky_pollers_poll_concurrently`, adapted.
+//
+// Upstream runs one normal poller and one sticky poller (SimpleMaximum(2) at ratio 0.2 is
+// 1+1) and asserts both queues are polled with two slots outstanding at once. This port forks
+// one loop per queue onto the same sink — not their ratio balancer, and not a pool larger
+// than one per queue. The overlap is real: two permits held while both `PollWorkflowTaskQueue`
+// calls are in flight, and the request log contains both task-queue kinds.
+//
+// Status: different. Do not mark matched.
+
+fn g5s_sleep(ms: u64) -> () needs { std.tasks.Tasks } {
+    let _slept: bool = try {
+        std.tasks.sleep(std.time.millis(ms.to_i64()))?
+        true
+    } catch {
+        std.tasks.Cancelled { .. } => false,
+    }
+}
+
+fn g5s_poll_reply() -> std.Vec<u8> {
+    temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse.encode(
+        temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse { task_token: [1u8] },
+    )
+}
+
+test "both_normal_and_sticky_pollers_poll_concurrently" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let counters = std.sync.Shared.new_mutex(dealer_counters(2u64, 1u64))
+        defer std.sync.Shared.release_mutex(move counters)
+        let scaler = std.sync.Shared.new_mutex(new_poll_scaler_state(.SimpleMaximum { maximum: 2u64 }, false))
+        defer std.sync.Shared.release_mutex(move scaler)
+        let script = std.sync.Shared.new_mutex(
+            temporalio.client.Script.empty().with("PollWorkflowTaskQueue", [.Reply { proto: g5s_poll_reply() }]),
+        )
+        defer std.sync.Shared.release_mutex(move script)
+        let gate = std.sync.Shared.new_mutex(HungRpcGate { rpc: "PollWorkflowTaskQueue" })
+        defer std.sync.Shared.release_mutex(move gate)
+        let ch = std.sync.Channel.unbounded<std.Result<PermittedWft, grpc.Status>>()
+        let sink = std.sync.Channel.sink(ch)
+        let buffer = std.sync.Shared.new_mutex(WftBufferState { channel: ch })
+        let started = new_started_cell()
+        // Lang has asked for work. Setting this before the pollers fork avoids a buffer
+        // `poll` that would consume the first task (and win a race against the sleep).
+        StartedCell.set(started)
+        let config = WorkerConfig.new("default", "test-tq")
+        config.max_cached_workflows = 10u64
+        let worker = Worker.new(config, mock_connection())
+        let client = WorkerClient.duplicate(worker.client)
+        provide {
+            Shutdown.Source(new_shutdown_state(), new_shutdown_wake()),
+            SlotDealer.Fixed(counters.share()),
+            PollerCountObserver.None,
+            PollScaler.Fixed(scaler.share()),
+            WorkflowTaskPollSource.Network(client, PollSourceConfig.new("test-tq")),
+            WorkflowTaskPollBuffer.Live(buffer.share(), started),
+            temporalio.client.GrpcCaller.Parked(script.share(), gate.share()),
+        } {
+            scope {
+                let normal = fork { run_workflow_task_poller(sink, true) }
+                let sticky = fork {
+                    let name: str = match worker.sticky_queue_name.clone() {
+                        .Some(n) => n,
+                        .None => "",
+                    }
+                    let tq: str = worker.config.task_queue.clone()
+                    let sticky_client = WorkerClient.duplicate(worker.client)
+                    run_sticky_workflow_task_poller(sink, name, tq, sticky_client)
+                }
+                assert hung_rpc_wait_entered(gate)
+                let spins: u64 = 0
+                while spins < 40u64 && SlotDealer.outstanding(.Workflow) < 2u64 {
+                    g5s_sleep(5u64)
+                    spins += 1
+                }
+                // Both pollers hold a workflow slot at once — the upstream peak of 2.
+                assert SlotDealer.outstanding(.Workflow) == 2u64
+                let _ = std.sync.Shared.with_mutex(gate, { mut g => { g.release = true } })
+                let waited: u64 = 0
+                while waited < 40u64 {
+                    let n = std.sync.Shared.with_mutex(script, { s => {
+                        temporalio.client.Script.calls(s, "PollWorkflowTaskQueue")
+                    } })
+                    if n >= 2u64 { break }
+                    g5s_sleep(5u64)
+                    waited += 1
+                }
+                let requests = std.sync.Shared.with_mutex(script, { s => {
+                    temporalio.client.Script.requests(s)
+                } })
+                let saw_normal: bool = false
+                let saw_sticky: bool = false
+                let i: u64 = 0
+                while i < requests.len() {
+                    if requests[i].rpc == "PollWorkflowTaskQueue" {
+                        let decoded: std.Result<temporal.api.workflowservice.v1.PollWorkflowTaskQueueRequest, proto.Error> = try {
+                            temporal.api.workflowservice.v1.PollWorkflowTaskQueueRequest.decode(
+                                requests[i].proto.view_of(),
+                                proto.Options.standard(),
+                            )?
+                        }
+                        if decoded is .Ok(req) {
+                            if req.task_queue is .Some(tq) {
+                                if tq.kind is .Normal { saw_normal = true }
+                                if tq.kind is .Sticky { saw_sticky = true }
+                            }
+                        }
+                    }
+                    i += 1
+                }
+                assert saw_normal
+                assert saw_sticky
+                Shutdown.trigger()
+                std.tasks.Task.join_ok(move normal)
+                std.tasks.Task.join_ok(move sticky)
+            }
+        }
+        std.sync.Sink.release(move sink)
+        std.sync.Shared.release_mutex_with(move buffer) { move s => std.sync.Channel.release(move s.channel) }
+    }
+}

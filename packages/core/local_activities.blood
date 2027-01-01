@@ -28,8 +28,11 @@ namespace temporalio.core
 //   carries both (`schedule_time` for the proto fields, `schedule_mono_ns` for `elapsed()`);
 //   runtimes and deadlines are monotonic.
 // * **`dbg_panic!` is `dbg`** (the repo's standing divergence).
-// * **`LocalActivityNotification::HeartbeatTimeout` is deferred** with the WFT-timeout heartbeat;
-//   the `StartHeartbeatTimeout` request variant is accepted and ignored.
+// * **`StartHeartbeatTimeout` is a deadline, not a spawned sleep.** The request records
+//   `run_id → deadline`. `la_scan_heartbeat_timeouts` (from `la_scan_deadlines` and the
+//   workflow poll) emits `HeartbeatTimeout` when it elapses. `la_abort_heartbeat_timeout`
+//   is their `AbortHandle` — an eviction boundary drops it so the timeout cannot reopen
+//   processing.
 // * **The manager lives in `WorkflowsState.la`** (one per worker, like their worker-level
 //   `local_act_mgr`), so every operation is a plain function over `LaManagerState`; the `Workflows`
 //   service exposes them to the worker and the orchestrator.
@@ -90,8 +93,9 @@ pub struct LocalActivityResolution {
     pub original_schedule_time: std.Option<google.protobuf.Timestamp>,
 }
 
-/// Their `LocalActRequest`. `StartHeartbeatTimeout` carries only the run id (their
-/// `HeartbeatTimeoutMsg { run_id, span }`; the span and the abort registration are deferred).
+/// Their `LocalActRequest`. `StartHeartbeatTimeout` carries the run id and the monotonic
+/// deadline (their `HeartbeatTimeoutMsg { run_id }` plus `deadline`; the span and the abort
+/// registration are a later `la_abort_heartbeat_timeout` for that run).
 pub enum LocalActRequest {
     New(NewLocalAct),
     Cancel(ExecutingLAId),
@@ -100,7 +104,7 @@ pub enum LocalActRequest {
     /// activate lang with a cancellation the eviction or completion itself caused.
     CancelAllInRun(str),
     InvalidateRun(str),
-    StartHeartbeatTimeout(str),
+    StartHeartbeatTimeout { run_id: str, deadline_ns: u64 },
     /// Tell the LA manager that a workflow task was responded to (completed or failed) for a
     /// certain run id.
     IndicateWorkflowTaskCompleted(str),
@@ -134,7 +138,7 @@ pub enum NextPendingLAAction {
 
 /// Their `LocalActivityNotification` — messages the manager pushes into the workflow stream.
 pub enum LocalActivityNotification {
-    /// Deferred with the WFT-timeout heartbeat.
+    /// The WFT heartbeat deadline elapsed. The workflow poll turns this into an autocomplete.
     HeartbeatTimeout(str),
     /// A queued local activity cancel was handed to lang. Recheck whether the run can evict.
     CancelProcessed(str),
@@ -257,6 +261,9 @@ pub struct LaManagerState {
     pub workflows_have_shut_down: bool = false,
     /// Their `shutdown_complete_tok`.
     pub shutdown_complete: bool = false,
+    /// WFT heartbeat deadlines by run id (their abortable `sleep_until`). A new request for the
+    /// same run replaces the previous deadline — that is the abort-and-restart.
+    pub hb_deadlines: std.Map<str, u64> = std.Map.new<str, u64>(),
 }
 
 /// A fresh manager (their `LocalActivityManager::test(max_concurrent)` / `::new(namespace, …)`).
@@ -273,6 +280,7 @@ pub fn la_new_manager_state(move r#namespace: str, la_slot_size: u64) -> LaManag
         held_request: .None,
         workflows_have_shut_down: false,
         shutdown_complete: false,
+        hb_deadlines: std.Map.new<str, u64>(),
     }
 }
 
@@ -370,6 +378,47 @@ pub fn la_has_undelivered_cancels(s: view LaManagerState, move run_id: str) -> b
 /// Their `complete_notify.notify_one()` + the WF-stream side: drain the notification queue.
 pub fn la_drain_notifications(mut s: LaManagerState) -> std.Vec<LocalActivityNotification> {
     std.mem.take(mut s.notifications)
+}
+
+/// Their `AbortHandle::abort` for a run's WFT heartbeat. Also drops a notification already
+/// queued for that run, so a scan that fired before the abort cannot still complete the task.
+pub fn la_abort_heartbeat_timeout(mut s: LaManagerState, run_id: str) -> () {
+    let _ = s.hb_deadlines.remove(run_id)
+    let kept: std.Vec<LocalActivityNotification> = []
+    let i: u64 = 0
+    while i < s.notifications.len() {
+        let note = s.notifications[i].clone()
+        let drop_it: bool = match note {
+            .HeartbeatTimeout(rid) => rid == run_id,
+            .CancelProcessed(_) => false,
+        }
+        if !drop_it {
+            kept.push(note)
+        }
+        i += 1
+    }
+    s.notifications = kept
+}
+
+/// Their spawned `sleep_until`: a due heartbeat deadline becomes a `HeartbeatTimeout`
+/// notification and leaves the map, so it fires once.
+pub fn la_scan_heartbeat_timeouts(mut s: LaManagerState) -> () needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    let keys: std.Vec<str> = []
+    for k in s.hb_deadlines.keys_view() { keys.push(k.clone()) }
+    let i: u64 = 0
+    while i < keys.len() {
+        let rid = keys[i].clone()
+        let due: bool = match s.hb_deadlines.lookup(rid) {
+            .Some(at) => at <= now,
+            .None => false,
+        }
+        if due {
+            let _ = s.hb_deadlines.remove(rid.clone())
+            s.notifications.push(.HeartbeatTimeout(rid))
+        }
+        i += 1
+    }
 }
 
 /// Their `workflows_have_shutdown`.
@@ -824,9 +873,10 @@ pub fn la_enqueue(
                 }
                 let _ = la_set_shutdown_complete_if_ready(mut s)
             },
-            .StartHeartbeatTimeout(run_id) => {
-                // Deferred with the WFT-timeout heartbeat: their `tokio::spawn` + sleep.
-                let _ = run_id
+            .StartHeartbeatTimeout { run_id, deadline_ns } => {
+                // Their abortable sleep: a new request for this run replaces the previous
+                // deadline. `la_scan_heartbeat_timeouts` emits the notification when it elapses.
+                s.hb_deadlines.insert(run_id, deadline_ns)
             },
             .IndicateWorkflowTaskCompleted(run_id) => {
                 let keys: std.Vec<ExecutingLAId> = []
@@ -870,6 +920,7 @@ pub fn la_enqueue(
 /// `CancelOrTimeout::Timeout` send), a due backoff into the act queue (as their `JoinHandle`'s
 /// `NewOrRetry::Retry` send). Returns whether a cancel-side item was pushed.
 priv fn la_scan_deadlines(mut s: LaManagerState) -> bool needs { std.sys.Clock } {
+    la_scan_heartbeat_timeouts(mut s)
     let now = std.sys.Clock.now()
     let pushed: bool = false
     let keys: std.Vec<ExecutingLAId> = []
