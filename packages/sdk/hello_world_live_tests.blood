@@ -1,0 +1,62 @@
+namespace temporalio.sdk
+
+// Live acceptance: a lang-defined workflow and a lang-defined activity run through
+// `temporalio.core`'s real machinery. The test does not play lang — `HelloWorldWorkflow` and
+// `GreetingActivities::greet` are the functions in `hello_world_tests.blood`, registered on a
+// `Worker` and driven by `Worker.run_until_completions`.
+//
+// Parity oracle: temporalio/sdk-rust `crates/sdk/examples/hello_world/` @ 5aee6c9.
+// Enabled with `TEMPORAL_LIVE=1`, like `packages/core/live_tests.blood`.
+
+fn sdk_live_enabled() -> bool needs { std.sys.Env } {
+    if std.sys.Env.var("TEMPORAL_LIVE") is .Some(v) { v == "1" } else { false }
+}
+
+fn sdk_live_address() -> str needs { std.sys.Env } {
+    if std.sys.Env.var("TEMPORAL_ADDRESS") is .Some(v) { v } else { "http://127.0.0.1:7233" }
+}
+
+test "live: lang-defined hello-world runs through core without the test playing lang" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, tls.Disabled } {
+        if !sdk_live_enabled() {
+            std.test.skip("set TEMPORAL_LIVE=1 with `temporal server start-dev` running on 127.0.0.1:7233")
+        }
+        let options = temporalio.client.ConnectionOptions.new(sdk_live_address())
+        let options = temporalio.client.ConnectionOptions.set_client_name(move options, "temporal-blood-sdk")
+        let options = temporalio.client.ConnectionOptions.with_compression(move options, .None)
+        let options = temporalio.client.ConnectionOptions.set_identity(move options, "blood-sdk-hello-world")
+        let pool_config: temporalio.client.Connection = temporalio.client.Connection.from_options(options.clone())
+        provide {
+            temporalio.client.ChannelPool.Live(pool_config),
+            temporalio.client.GrpcCaller.Network,
+            std.sys.Clock.Live,
+            std.sys.Random.Live,
+        } {
+            let conn: temporalio.client.Connection = temporalio.client.Connection.connect(move options)?
+            let starter = temporalio.client.Client.new(conn.clone(), temporalio.client.ClientOptions.new("default"))
+            let worker_client = temporalio.client.Client.new(conn, temporalio.client.ClientOptions.new("default"))
+            let task_queue: str = "sdk-hello-${temporalio.client.new_uuid_v4()}"
+            let workflow_id: str = "sdk-hello-${temporalio.client.new_uuid_v4()}"
+            let handle = temporalio.client.Client.start_workflow(
+                starter,
+                temporalio.client.UntypedWorkflow.new("HelloWorldWorkflow"),
+                temporalio.common.RawValue.from_json("Temporal"),
+                temporalio.client.WorkflowStartOptions.new(task_queue.clone(), workflow_id),
+            )?
+            let _ = dbg("sdk hello-world: started ${task_queue}")
+            let worker_options = WorkerOptions.register_activity(
+                move WorkerOptions.register_workflow(move WorkerOptions.new(task_queue), hello_world_workflow())?,
+                greet_activity(),
+            )
+            let worker = Worker.new(Runtime.from_current(), worker_client, move worker_options)?
+            Worker.run_until_completions(move worker, 1u64)?
+            let result = temporalio.client.WorkflowHandle.get_result(
+                handle,
+                temporalio.client.WorkflowGetResultOptions.default(),
+            )?
+            let greeting: str = temporalio.common.RawValue.to_json<str>(move result)?
+            let _ = dbg("sdk hello-world: result = ${greeting}")
+            assert greeting == "Hello, Temporal!"
+        }
+    }
+}

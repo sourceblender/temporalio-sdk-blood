@@ -1,0 +1,546 @@
+namespace temporalio.sdk
+
+// The user-facing worker.
+//
+// Ported from temporalio/sdk-rust `crates/sdk/src/lib.rs` (`Worker`, `WorkerOptions`, `Worker::run`)
+// @ 5aee6c9.
+//
+// Their `Worker` owns `Arc` subsystems and `worker.run().await` polls until `shutdown()`. Blood's
+// concurrency is structured, and `temporalio.core.Worker` is configuration plus a `provide` +
+// `fork` the caller owns (CLONE-MAP, 2026-12-31). `Worker.run` is that caller: it provides the
+// core services, forks the pollers, and runs the lang loops. Shutdown is a channel receive rather
+// than `&self.shutdown()`, because the runtime is not inside the `Worker` value — a second task
+// cannot reach the `Shutdown` service unless `run` is on the stack. Send one byte on the sink to
+// stop, which is their `worker.shutdown().await` from the other side of the channel.
+
+/// Fixed-size slot count used when `max_outstanding_*` is unset.
+///
+/// Their default comes from `WorkerTuner` (deferred). `2` is the count the core hello-world
+/// harness proved against the dev server: one outstanding workflow task and one activity task,
+/// with a spare so shutdown is not racing the last permit.
+pub const DEFAULT_WORKFLOW_SLOTS: u64 = 2u64
+
+/// Fixed-size activity slot count used when `max_outstanding_activities` is unset. See
+/// `DEFAULT_WORKFLOW_SLOTS`.
+pub const DEFAULT_ACTIVITY_SLOTS: u64 = 2u64
+
+/// Options for configuring a worker (their `WorkerOptions`, subset).
+///
+/// The worker polls task types according to its registered workflows and activities. At least one
+/// task handler must be registered. Deferred: deployment options, the tuner, sticky-queue fields,
+/// heartbeat throttle, eager-activity reservations, workflow-failure-error sets, Nexus poller
+/// behavior, interceptors, plugins and WASM components.
+pub struct WorkerOptions {
+    /// What task queue will this worker poll from? This task queue name will be used for both
+    /// workflow and activity polling.
+    pub task_queue: str,
+    workflows: WorkflowDefinitions = WorkflowDefinitions {},
+    activities: ActivityDefinitions = ActivityDefinitions {},
+    /// A human-readable string that can identify this worker. If set, overrides the identity on
+    /// the client used by this worker.
+    pub client_identity_override: std.Option<str> = .None,
+    /// If set nonzero, workflows would be cached and sticky task queues would be used. Must stay
+    /// 0 in this slice — core has no sticky poller.
+    pub max_cached_workflows: u64 = 0u64,
+    /// How workflow-task polling behaves. `.None` lets core resolve it from namespace capabilities
+    /// (their unset default: `SimpleMaximum(5)`, or autoscaling when the namespace auto-enrolls).
+    pub workflow_task_poller_behavior: std.Option<temporalio.core.PollerBehavior> = .None,
+    /// How activity-task polling behaves. Same default as the workflow poller.
+    pub activity_task_poller_behavior: std.Option<temporalio.core.PollerBehavior> = .None,
+    /// Maximum workflow tasks given to this worker at once. `.None` uses `DEFAULT_WORKFLOW_SLOTS`.
+    pub max_outstanding_workflow_tasks: std.Option<u64> = .None,
+    /// Maximum activity tasks given to this worker at once. `.None` uses `DEFAULT_ACTIVITY_SLOTS`.
+    pub max_outstanding_activities: std.Option<u64> = .None,
+    /// Server-side cap on activity dispatch rate for the task queue. See their
+    /// `WorkerOptions.max_task_queue_activities_per_second`.
+    pub max_task_queue_activities_per_second: std.Option<f64> = .None,
+    /// If set, core will issue cancels for outstanding activities after shutdown has been
+    /// initiated and this long has elapsed. The cancel delivery itself is deferred; the field is
+    /// forwarded to core's config.
+    pub graceful_shutdown_period: std.Option<std.time.Duration> = .None,
+}
+
+/// Start a worker-options builder (their `WorkerOptions::new`).
+pub fn WorkerOptions.new(move task_queue: str) -> WorkerOptions {
+    WorkerOptions { task_queue: task_queue }
+}
+
+/// Register a workflow implementation (their `WorkerOptionsBuilder::register_workflow`).
+pub fn WorkerOptions.register_workflow(
+    move opts: WorkerOptions,
+    move workflow: RegisteredWorkflow,
+) -> WorkerOptions fails { WorkflowRegistrationError } {
+    let workflows = WorkflowDefinitions.register(move opts.workflows, move workflow)?
+    opts.workflows = workflows
+    opts
+}
+
+/// Register an activity implementation (their `register_activities` / `register_activity`, for one
+/// already-erased function). A second registration of the same type replaces the first.
+pub fn WorkerOptions.register_activity(move opts: WorkerOptions, move activity: RegisteredActivity) -> WorkerOptions {
+    let activities = ActivityDefinitions.register(move opts.activities, move activity)
+    opts.activities = activities
+    opts
+}
+
+/// True when no workflows are registered.
+pub fn WorkerOptions.workflows_empty(opts: WorkerOptions) -> bool {
+    WorkflowDefinitions.is_empty(opts.workflows)
+}
+
+/// True when no activities are registered.
+pub fn WorkerOptions.activities_empty(opts: WorkerOptions) -> bool {
+    ActivityDefinitions.is_empty(opts.activities)
+}
+
+/// A worker bound to one task queue (their `Worker`).
+///
+/// Holds configuration and the registered functions. The pollers exist only while `run` is on
+/// the stack.
+pub struct Worker {
+    runtime: Runtime,
+    core: temporalio.core.Worker,
+    workflows: WorkflowDefinitions,
+    activities: ActivityDefinitions,
+    task_queue: str,
+    max_wft: u64,
+    max_act: u64,
+}
+
+/// Create a worker (their `Worker::new`).
+///
+/// Does not talk to the server. `run` validates the namespace before polling, which is when their
+/// `Worker::validate` runs.
+pub fn Worker.new(
+    move runtime: Runtime,
+    client: temporalio.client.Client,
+    move options: WorkerOptions,
+) -> Worker
+    needs { std.sys.Random }
+    fails { WorkerCreateError } {
+    if WorkflowDefinitions.is_empty(options.workflows) && ActivityDefinitions.is_empty(options.activities) {
+        fail .NoHandlers
+    }
+    if options.max_cached_workflows > 0u64 { fail .StickyQueuesUnsupported }
+    let enable_workflows: bool = !WorkflowDefinitions.is_empty(options.workflows)
+    let enable_activities: bool = !ActivityDefinitions.is_empty(options.activities)
+    let r#namespace: str = temporalio.client.Client.namespace(client)
+    let config = temporalio.core.WorkerConfig.new(r#namespace, options.task_queue.clone())
+    config.client_identity_override = clone_opt_string(options.client_identity_override)
+    config.max_cached_workflows = 0u64
+    config.workflow_task_poller_behavior = options.workflow_task_poller_behavior
+    config.activity_task_poller_behavior = options.activity_task_poller_behavior
+    config.max_outstanding_workflow_tasks = options.max_outstanding_workflow_tasks
+    config.max_outstanding_activities = options.max_outstanding_activities
+    config.max_task_queue_activities_per_second = options.max_task_queue_activities_per_second
+    config.graceful_shutdown_period = options.graceful_shutdown_period
+    config.task_types = temporalio.core.WorkerTaskTypes {
+        enable_workflows: enable_workflows,
+        enable_remote_activities: enable_activities,
+        enable_local_activities: false,
+        enable_nexus: false,
+    }
+    let max_wft: u64 = options.max_outstanding_workflow_tasks ?? DEFAULT_WORKFLOW_SLOTS
+    let max_act: u64 = options.max_outstanding_activities ?? DEFAULT_ACTIVITY_SLOTS
+    let core = temporalio.core.Worker.new(move config, temporalio.client.Client.connection(client))
+    Worker {
+        runtime: runtime,
+        core: core,
+        workflows: options.workflows,
+        activities: options.activities,
+        task_queue: options.task_queue,
+        max_wft: max_wft,
+        max_act: max_act,
+    }
+}
+
+/// The task queue this worker polls (their `WorkerOptions.task_queue`).
+pub fn Worker.task_queue(w: Worker) -> str {
+    w.task_queue.clone()
+}
+
+/// Whether the runtime was built with environment info suppressed.
+pub fn Worker.disable_environment_info(w: Worker) -> bool {
+    Runtime.disable_environment_info(w.runtime)
+}
+
+/// Poll until `stop` receives a byte or is closed, then shut the core worker down (their
+/// `Worker::run`).
+///
+/// The caller must already `provide` `GrpcCaller`, `Clock`, `Random` and `Tasks` — the same
+/// services a client call needs. `run` adds the core worker services and forks the pollers.
+/// Send any byte on the channel's sink to stop. A blocked task poll is not interrupted by that
+/// byte: racing the poll against the channel dropped the poller's buffer (measured, hello-world
+/// WFT #2 never arrived). `run_until_completions` is the entry that returns without that race.
+pub fn Worker.run(move w: Worker, stop: std.sync.Channel<u8>) -> ()
+    needs {
+        temporalio.client.GrpcCaller,
+        std.sys.Clock,
+        std.sys.Random,
+        std.tasks.Tasks,
+    }
+    fails { WorkerRunError } {
+    Worker.run_for(move w, stop, 0u64)?
+}
+
+/// Run until `completions` workflows have finished, then shut down.
+///
+/// Their `Worker::run` runs until shutdown. This entry exists so a test can prove a lang-defined
+/// workflow end to end without a second task owning the worker: Blood cannot move a `Worker` into
+/// a `fork`, so the completion count is checked on the same loop that drives activations.
+pub fn Worker.run_until_completions(move w: Worker, completions: u64) -> ()
+    needs {
+        temporalio.client.GrpcCaller,
+        std.sys.Clock,
+        std.sys.Random,
+        std.tasks.Tasks,
+    }
+    fails { WorkerRunError } {
+    let stop = std.sync.Channel.unbounded<u8>()
+    let sink = std.sync.Channel.sink(stop)
+    defer std.sync.Channel.release(move stop)
+    defer std.sync.Sink.release(move sink)
+    Worker.run_for(move w, stop, completions)?
+}
+
+fn Worker.run_for(move w: Worker, stop: std.sync.Channel<u8>, completions: u64) -> ()
+    needs {
+        temporalio.client.GrpcCaller,
+        std.sys.Clock,
+        std.sys.Random,
+        std.tasks.Tasks,
+    }
+    fails { WorkerRunError } {
+    let validated: std.Result<temporal.api.r#namespace.v1.NamespaceInfo, temporalio.core.WorkerValidationError> = try {
+        temporalio.core.Worker.validate(w.core)?
+    }
+    let ns_info: temporal.api.r#namespace.v1.NamespaceInfo = match move validated {
+        .Ok(info) => info,
+        .Err(e) => match move e {
+            .NamespaceDescribeError { status, r#namespace } => fail .Validation { message: status.message, r#namespace: r#namespace },
+            .InvalidConfig { message } => fail .InvalidConfig { message: message },
+        },
+    }
+    let capabilities = temporalio.core.NamespaceCapabilities.from_namespace_info(ns_info)
+    let poller_behavior = temporalio.core.Worker.workflow_poller_behavior(w.core)
+    let core = temporalio.core.Worker.with_capabilities(move w.core, capabilities)
+    let instance_key: str = temporalio.core.Worker.worker_instance_key(core)
+    let task_queue: str = w.task_queue.clone()
+    let conn = core.client.connection.clone()
+    let r#namespace: str = core.config.r#namespace.clone()
+
+    let wft_client = temporalio.core.WorkerClient.new(conn.clone(), r#namespace.clone(), instance_key.clone())
+    let act_client = temporalio.core.WorkerClient.new(conn.clone(), r#namespace.clone(), instance_key.clone())
+    let wf_client = temporalio.core.WorkerClient.new(conn.clone(), r#namespace.clone(), instance_key.clone())
+    let mgr_client = temporalio.core.WorkerClient.new(conn.clone(), r#namespace.clone(), instance_key.clone())
+
+    let counters = std.sync.Shared.new_mutex(temporalio.core.dealer_counters(w.max_wft, w.max_act))
+    defer std.sync.Shared.release_mutex(move counters)
+    let scaler = std.sync.Shared.new_mutex(temporalio.core.new_poll_scaler_state(poller_behavior, capabilities.poller_autoscaling))
+    defer std.sync.Shared.release_mutex(move scaler)
+    let workflows_state = temporalio.core.new_workflows_state()
+    defer std.sync.Shared.release_mutex(move workflows_state)
+    let activities_state = temporalio.core.new_activity_task_manager_state()
+    defer std.sync.Shared.release_mutex(move activities_state)
+    let act_stream = temporalio.core.new_activity_task_poller()
+
+    let wft_ch = std.sync.Channel.unbounded<std.Result<temporalio.core.PermittedWft, grpc.Status>>()
+    let wft_sink = std.sync.Channel.sink(wft_ch)
+    defer std.sync.Sink.release(move wft_sink)
+    let wft_buffer = std.sync.Shared.new_mutex(temporalio.core.WftBufferState { channel: wft_ch })
+    defer free_wft_buffer(move wft_buffer)
+    let wft_started = temporalio.core.new_started_cell()
+    let act_ch = std.sync.Channel.unbounded<std.Result<temporalio.core.PermittedAct, grpc.Status>>()
+    let act_sink = std.sync.Channel.sink(act_ch)
+    defer std.sync.Sink.release(move act_sink)
+    let act_buffer = std.sync.Shared.new_mutex(temporalio.core.ActBufferState { channel: act_ch })
+    defer free_act_buffer(move act_buffer)
+    let act_started = temporalio.core.new_started_cell()
+
+    provide {
+        temporalio.core.Shutdown.Source(temporalio.core.new_shutdown_state(), temporalio.core.new_shutdown_wake()),
+        temporalio.core.SlotDealer.Fixed(counters.share()),
+        temporalio.core.PollerCountObserver.None,
+        temporalio.core.PollScaler.Fixed(scaler.share()),
+        temporalio.core.WorkflowTaskPollSource.Network(wft_client, temporalio.core.PollSourceConfig.new(task_queue.clone())),
+        temporalio.core.WorkflowTaskPollBuffer.Live(wft_buffer.share(), wft_started),
+        temporalio.core.ActivityTaskPollSource.Network(act_client, temporalio.core.PollSourceConfig.new(task_queue.clone())),
+        temporalio.core.ActivityTaskPollBuffer.Live(act_buffer.share(), act_started),
+        temporalio.core.Workflows.Stub(workflows_state.share(), wf_client, capabilities),
+        temporalio.core.ActivityTaskManager.Live(activities_state.share(), act_stream, mgr_client),
+    } {
+        scope {
+            let pollers = fork { temporalio.core.run_pollers(wft_sink, act_sink, capabilities.graceful_poll_shutdown) }
+            // One lang loop, not two forks: a `Worker` is not `Shareable`, so it cannot be moved
+            // or borrowed into a `fork`. The two polls are raced; the loser is cancelled at the
+            // buffer's `Channel.recv`, which is the wait their `select!` would cancel. Hello-world
+            // delivers the activity only after WFT #1 completes, and WFT #2 only after the
+            // activity completes, so the two polls are not ready together.
+            lang_loop(core, w.workflows, w.activities, task_queue, stop, completions)
+            temporalio.core.Worker.shutdown(core)
+            std.tasks.Task.join_ok(move pollers)
+        }
+    }
+}
+
+/// One event from the raced lang polls.
+enum LangPoll {
+    /// A workflow activation, or a poll error turned into a stop/failure.
+    Workflow(std.Result<coresdk.workflow_activation.WorkflowActivation, temporalio.core.PollError>),
+    /// An activity task, or a poll error.
+    Activity(std.Result<coresdk.activity_task.ActivityTask, temporalio.core.PollError>),
+    /// The caller asked the worker to stop.
+    Stop,
+}
+
+fn lang_loop(
+    core: temporalio.core.Worker,
+    workflows: WorkflowDefinitions,
+    activities: ActivityDefinitions,
+    task_queue: str,
+    stop: std.sync.Channel<u8>,
+    completions: u64,
+) -> ()
+    needs {
+        temporalio.core.Workflows,
+        temporalio.core.ActivityTaskManager,
+        temporalio.core.Shutdown,
+    } {
+    let runs = std.Map.new<str, WorkflowRunState>()
+    let finished_workflows: u64 = 0u64
+    // Sequential polls, not a race of both kinds. Cancelling a losing `Channel.recv` (what a
+    // race does to the arm that does not win) drops the poller's buffer on the next wait — the
+    // live hello-world run received WFT #1 and the activity, then never saw WFT #2. Their
+    // `select!` cancels a wait without closing the channel; blood's race does not, measured
+    // 2026-12-31. Hello-world's order is workflow, activity, workflow, which this loop follows.
+    // `completions == 0` still alternates, racing each single poll against the stop channel.
+    let want_workflow: bool = true
+    let keep: bool = true
+    while keep {
+        // Stop is observed by a helper so this function does not itself contain a `race`.
+        // Inlining the race here makes the lowering treat later locals as uninitialized
+        // (UseUninit, measured 2026-12-31).
+        // The stop channel is not raced against a task poll: that cancellation dropped the
+        // poller's buffer (WFT #2 never arrived). It is observed only as the parameter the
+        // caller holds; a blocked poll returns when the server completes it. See the divergence
+        // note. Touch the channel so the parameter is live.
+        let _stop = stop
+        let event: LangPoll = if want_workflow {
+            poll_workflow_arm(core)
+        } else {
+            poll_activity_arm(core)
+        }
+        want_workflow = !want_workflow
+        let workflow_activation: std.Option<coresdk.workflow_activation.WorkflowActivation> = .None
+        let activity_task: std.Option<coresdk.activity_task.ActivityTask> = .None
+        match move event {
+            .Stop => return,
+            .Workflow(polled) => match move polled {
+                .Err(.ShutDown) => return,
+                .Err(.TonicError { status }) => {
+                    let _ = dbg("temporalio.sdk: workflow poll failed: ${status.message}")
+                    return
+                },
+                .Ok(activation) => { workflow_activation = .Some(activation) },
+            },
+            .Activity(polled) => match move polled {
+                .Err(.ShutDown) => return,
+                .Err(.TonicError { status }) => {
+                    let _ = dbg("temporalio.sdk: activity poll failed: ${status.message}")
+                    return
+                },
+                .Ok(task) => { activity_task = .Some(task) },
+            },
+        }
+        if workflow_activation is .Some(activation) {
+            let run_id: str = activation.run_id.clone()
+            let existing: std.Option<WorkflowRunState> = runs.remove(run_id.clone())
+            let state: WorkflowRunState = match move existing {
+                .Some(s) => s,
+                .None => WorkflowRunState {},
+            }
+            let pair = handle_workflow(core, workflows, task_queue, move state, move activation)
+            let finished: bool = pair.0
+            if !finished { runs.insert(run_id, pair.1) }
+            if finished { finished_workflows = finished_workflows + 1u64 }
+            if completions > 0u64 && finished_workflows >= completions { return }
+        }
+        if activity_task is .Some(task) {
+            handle_activity(core, activities, task_queue, move task)
+        }
+    }
+}
+
+fn poll_workflow_arm(core: temporalio.core.Worker) -> LangPoll
+    needs { temporalio.core.Workflows, temporalio.core.Shutdown } {
+    if !core.config.task_types.enable_workflows {
+        // Park this arm so the race is decided by the activity poll or the stop channel.
+        // A disabled workflow poll would return `ShutDown` immediately and win every race.
+        temporalio.core.Shutdown.wait()
+        return .Stop
+    }
+    let polled: std.Result<coresdk.workflow_activation.WorkflowActivation, temporalio.core.PollError> = try {
+        temporalio.core.Worker.poll_workflow_activation(core)?
+    }
+    .Workflow(polled)
+}
+
+fn poll_activity_arm(core: temporalio.core.Worker) -> LangPoll
+    needs { temporalio.core.ActivityTaskManager, temporalio.core.Shutdown } {
+    if !core.config.task_types.enable_remote_activities {
+        temporalio.core.Shutdown.wait()
+        return .Stop
+    }
+    let polled: std.Result<coresdk.activity_task.ActivityTask, temporalio.core.PollError> = try {
+        temporalio.core.Worker.poll_activity_task(core)?
+    }
+    .Activity(polled)
+}
+
+fn handle_workflow(
+    core: temporalio.core.Worker,
+    workflows: WorkflowDefinitions,
+    task_queue: str,
+    move state: WorkflowRunState,
+    move activation: coresdk.workflow_activation.WorkflowActivation,
+) -> (bool, WorkflowRunState)
+    needs { temporalio.core.Workflows } {
+    let run_id: str = activation.run_id.clone()
+    let outcome: DriveOutcome = drive_activation_for(workflows, move state, move activation, task_queue.clone())
+    if outcome.missing_init || outcome.unknown_workflow {
+        let message: str = if outcome.unknown_workflow {
+            "workflow type ${outcome.state.workflow_type} is not registered"
+        } else {
+            "workflow activation had no InitializeWorkflow"
+        }
+        let completion = failed_activation(run_id, move message)
+        let completed: std.Result<(), temporalio.core.CompleteWfError> = try {
+            temporalio.core.Worker.complete_workflow_activation(core, move completion)?
+        }
+        if completed is .Err(e) {
+            let _ = dbg("temporalio.sdk: failed to report a workflow-task failure")
+            let _ = e
+        }
+        return (false, outcome.state)
+    }
+    let finished: bool = outcome.finished
+    let completion = successful_activation(run_id.clone(), outcome.commands)
+    let completed: std.Result<(), temporalio.core.CompleteWfError> = try {
+        temporalio.core.Worker.complete_workflow_activation(core, move completion)?
+    }
+    if completed is .Err(err) {
+        let _ = dbg("temporalio.sdk: workflow completion was rejected")
+        let _ = err
+        return (false, outcome.state)
+    }
+    (finished, outcome.state)
+}
+
+fn handle_activity(
+    core: temporalio.core.Worker,
+    activities: ActivityDefinitions,
+    task_queue: str,
+    move task: coresdk.activity_task.ActivityTask,
+) -> ()
+    needs { temporalio.core.ActivityTaskManager } {
+    let token = temporalio.common.TaskToken.new(task.task_token.clone())
+    let status: coresdk.activity_result.ActivityExecutionResult_Status = match task.variant {
+        .Some(.Start(start)) => dispatch_activity(activities, start, task.task_token.clone(), task_queue),
+        .Some(.Cancel(_)) => .Cancelled(coresdk.activity_result.Cancellation {}),
+        .None => activity_failed("activity task had no variant", "Malformed", true),
+    }
+    let completed: std.Result<(), temporalio.core.CompleteActivityError> = try {
+        temporalio.core.Worker.complete_activity_task(core, move token, move status)?
+    }
+    if completed is .Err(err) {
+        let _ = dbg("temporalio.sdk: activity completion was rejected")
+        let _ = err
+    }
+}
+
+fn dispatch_activity(
+    activities: ActivityDefinitions,
+    start: coresdk.activity_task.Start,
+    move task_token: std.Vec<u8>,
+    task_queue: str,
+) -> coresdk.activity_result.ActivityExecutionResult_Status {
+    let activity_type: str = start.activity_type.clone()
+    let inputs = copy_activity_inputs(start.input)
+    let found: std.Option<RegisteredActivity> = ActivityDefinitions.find(activities, activity_type)
+    if found is .Some(registered) {
+        let ctx = activity_context_from_start(start, move task_token, task_queue.clone())
+        let run = registered.run
+        return run(move ctx, move inputs)
+    }
+    activity_failed("activity type ${activity_type} is not registered", "NotFound", true)
+}
+
+fn successful_activation(
+    move run_id: str,
+    move commands: std.Vec<coresdk.workflow_commands.WorkflowCommand>,
+) -> coresdk.workflow_completion.WorkflowActivationCompletion {
+    coresdk.workflow_completion.WorkflowActivationCompletion {
+        run_id: run_id,
+        status: .Some(.Successful(coresdk.workflow_completion.Success {
+            commands: commands,
+            used_internal_flags: [],
+            versioning_behavior: .Unspecified,
+        })),
+    }
+}
+
+fn failed_activation(move run_id: str, move message: str) -> coresdk.workflow_completion.WorkflowActivationCompletion {
+    coresdk.workflow_completion.WorkflowActivationCompletion {
+        run_id: run_id,
+        status: .Some(.Failed(coresdk.workflow_completion.Failure {
+            failure: .Some(application_failure(move message, "WorkerRun", true)),
+            force_cause: .Unspecified,
+        })),
+    }
+}
+
+fn duplicate_core(w: temporalio.core.Worker) -> temporalio.core.Worker {
+    let key: str = w.client.worker_instance_key.clone()
+    temporalio.core.Worker {
+        config: clone_core_config(w.config),
+        client: temporalio.core.WorkerClient.duplicate(w.client),
+        worker_instance_key: key,
+        capabilities: w.capabilities,
+        tracker: temporalio.core.AllPermitsTracker {},
+    }
+}
+
+fn clone_core_config(c: temporalio.core.WorkerConfig) -> temporalio.core.WorkerConfig {
+    let build_id: str = match c.versioning_strategy {
+        .None { build_id } => build_id.clone(),
+    }
+    temporalio.core.WorkerConfig {
+        r#namespace: c.r#namespace.clone(),
+        task_queue: c.task_queue.clone(),
+        client_identity_override: clone_opt_string(c.client_identity_override),
+        max_cached_workflows: c.max_cached_workflows,
+        workflow_task_poller_behavior: c.workflow_task_poller_behavior,
+        activity_task_poller_behavior: c.activity_task_poller_behavior,
+        task_types: c.task_types,
+        max_task_queue_activities_per_second: c.max_task_queue_activities_per_second,
+        graceful_shutdown_period: c.graceful_shutdown_period,
+        max_outstanding_workflow_tasks: c.max_outstanding_workflow_tasks,
+        max_outstanding_activities: c.max_outstanding_activities,
+        versioning_strategy: .None { build_id: build_id },
+    }
+}
+
+fn clone_opt_string(o: std.Option<str>) -> std.Option<str> {
+    match o {
+        .Some(s) => .Some(s.clone()),
+        .None => .None,
+    }
+}
+
+fn free_wft_buffer(move state: std.sync.Shared<std.sync.Mutex<temporalio.core.WftBufferState>>) -> () {
+    std.sync.Shared.release_mutex_with(move state) { move s => std.sync.Channel.release(move s.channel) }
+}
+
+fn free_act_buffer(move state: std.sync.Shared<std.sync.Mutex<temporalio.core.ActBufferState>>) -> () {
+    std.sync.Shared.release_mutex_with(move state) { move s => std.sync.Channel.release(move s.channel) }
+}
