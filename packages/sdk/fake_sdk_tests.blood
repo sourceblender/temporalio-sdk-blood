@@ -1,0 +1,417 @@
+namespace temporalio.sdk
+
+// M6 Lane 8 stage 4 — the 12 `workflow_tests/replay.rs` legs, by name, through the
+// fake-sdk harness.
+//
+// Parity oracle: temporalio/sdk-rust `crates/sdk-core/tests/integ_tests/workflow_tests/replay.rs`
+// @ 5aee6c9. `replay_using_wf_function` already lives in `timer_tests.blood` (stage 1,
+// the same drive through `WorkflowReplayer`); the package fn namespace owns the name,
+// so it is not duplicated here. `replay_old_patch_format` needs `ChangesWf` /
+// `ctx.patched` (stage 2e) and is deferred — not reimplemented.
+//
+// No leg in this file needs lang query dispatch. The replayer's `waiting` query stays
+// with stage 2b.
+
+// ---------------------------------------------------------------------------------------------
+// Shared workflow + history builders
+// ---------------------------------------------------------------------------------------------
+
+fn fs_timers_payloads(num_timers: u32) -> temporal.api.common.v1.Payloads {
+    temporal.api.common.v1.Payloads {
+        payloads: [temporalio.common.to_json_payload(TimersInput { num_timers: num_timers })],
+    }
+}
+
+fn fs_named_timers(move name: str) -> RegisteredWorkflow {
+    RegisteredWorkflow { workflow_type: name, run: timers_wf_erased }
+}
+
+fn fs_timers_defs() -> WorkflowDefinitions fails { WorkflowRegistrationError } {
+    WorkflowDefinitions.register(WorkflowDefinitions.new(), timers_wf())?
+}
+
+fn fs_two_timer_defs() -> WorkflowDefinitions fails { WorkflowRegistrationError } {
+    let defs = WorkflowDefinitions.register(WorkflowDefinitions.new(), fs_named_timers("onetimer"))?
+    WorkflowDefinitions.register(move defs, fs_named_timers("seqtimer"))?
+}
+
+fn fs_one_timer_defs() -> WorkflowDefinitions fails { WorkflowRegistrationError } {
+    WorkflowDefinitions.register(WorkflowDefinitions.new(), fs_named_timers("onetimer"))?
+}
+
+/// Their `fire_happy_hist`: `long_sequential_timers(n)` with the workflow's timer count
+/// as input, delivered as one `AllHistory` batch.
+fn fs_happy_cfg(num_timers: u32) -> temporalio.core.MockPollCfg {
+    let t = temporalio.core.canned_long_sequential_timers(num_timers.to_u64())
+    temporalio.core.TestHistoryBuilder.set_wf_input(mut t, fs_timers_payloads(num_timers))
+    temporalio.core.MockPollCfg.from_resps(move t, [.AllHistory])
+}
+
+fn fs_expect_replaying(n: u64, flag: bool) -> FakeSdkInterceptors {
+    let a = ActivationAssertionsInterceptor {}
+    let i: u64 = 0
+    while i < n {
+        a.expect_replaying.push(flag)
+        i += 1
+    }
+    FakeSdkInterceptors { activations: a }
+}
+
+/// Their `test_hist_to_replay`: the builder's full history under workflow id `"fake"`.
+fn fs_hist(move t: temporalio.core.TestHistoryBuilder) -> temporalio.core.HistoryForReplay {
+    temporalio.core.HistoryForReplay.from_builder(move t)
+}
+
+/// Their builders mint a fresh uuid per history. Ours stamp `TEST_ORIGINAL_RUN_ID` on every
+/// started event, so two histories are one run to the engine unless the id is rewritten.
+/// `multiple_histories_replay` needs two run ids; the dupe-run leg keeps the shared one.
+fn fs_with_run_id(
+    move t: temporalio.core.TestHistoryBuilder,
+    move run_id: str,
+) -> temporalio.core.TestHistoryBuilder {
+    let first = t.events.get_cloned(0u64) ?? temporal.api.history.v1.HistoryEvent {}
+    let patched: std.Option<temporal.api.history.v1.HistoryEvent> = .None
+    if first.attributes is .Some(.WorkflowExecutionStartedEventAttributes(a)) {
+        let updated = temporal.api.history.v1.WorkflowExecutionStartedEventAttributes {
+            workflow_type: a.workflow_type,
+            parent_workflow_namespace: a.parent_workflow_namespace,
+            parent_workflow_namespace_id: a.parent_workflow_namespace_id,
+            parent_workflow_execution: a.parent_workflow_execution,
+            parent_initiated_event_id: a.parent_initiated_event_id,
+            task_queue: a.task_queue,
+            input: a.input,
+            workflow_execution_timeout: a.workflow_execution_timeout,
+            workflow_run_timeout: a.workflow_run_timeout,
+            workflow_task_timeout: a.workflow_task_timeout,
+            continued_execution_run_id: a.continued_execution_run_id,
+            initiator: a.initiator,
+            continued_failure: a.continued_failure,
+            last_completion_result: a.last_completion_result,
+            original_execution_run_id: run_id.clone(),
+            identity: a.identity,
+            first_execution_run_id: a.first_execution_run_id,
+            retry_policy: a.retry_policy,
+            attempt: a.attempt,
+            workflow_execution_expiration_time: a.workflow_execution_expiration_time,
+            cron_schedule: a.cron_schedule,
+            first_workflow_task_backoff: a.first_workflow_task_backoff,
+            memo: a.memo,
+            search_attributes: a.search_attributes,
+            prev_auto_reset_points: a.prev_auto_reset_points,
+            header: a.header,
+            parent_initiated_event_version: a.parent_initiated_event_version,
+            workflow_id: a.workflow_id,
+            source_version_stamp: a.source_version_stamp,
+            completion_callbacks: a.completion_callbacks,
+            root_workflow_execution: a.root_workflow_execution,
+            inherited_build_id: a.inherited_build_id,
+            versioning_override: a.versioning_override,
+            parent_pinned_worker_deployment_version: a.parent_pinned_worker_deployment_version,
+            priority: a.priority,
+            inherited_pinned_version: a.inherited_pinned_version,
+            inherited_auto_upgrade_info: a.inherited_auto_upgrade_info,
+            eager_execution_accepted: a.eager_execution_accepted,
+            declined_target_version_upgrade: a.declined_target_version_upgrade,
+            time_skipping_config: a.time_skipping_config,
+            time_skipping_state_propagation: a.time_skipping_state_propagation,
+            propagated_nexus_serialization_context: a.propagated_nexus_serialization_context,
+            inherited_session_info: a.inherited_session_info,
+            unknown: a.unknown,
+        }
+        patched = .Some(temporal.api.history.v1.HistoryEvent {
+            event_id: first.event_id,
+            event_time: first.event_time,
+            event_type: first.event_type,
+            version: first.version,
+            task_id: first.task_id,
+            worker_may_ignore: first.worker_may_ignore,
+            user_metadata: first.user_metadata,
+            links: first.links,
+            principal: first.principal,
+            event_group_markers: first.event_group_markers,
+            attributes: .Some(.WorkflowExecutionStartedEventAttributes(updated)),
+            unknown: first.unknown,
+        })
+    }
+    if patched is .Some(event) {
+        let events: std.Vec<temporal.api.history.v1.HistoryEvent> = []
+        events.push(event)
+        let i: u64 = 1
+        while i < t.events.len() {
+            events.push(t.events.get_cloned(i) ?? temporal.api.history.v1.HistoryEvent {})
+            i += 1
+        }
+        t.events = events
+        t.original_run_id = run_id
+    }
+    t
+}
+
+fn fs_long_builder(num_timers: u32, move wf_type: str) -> temporalio.core.TestHistoryBuilder {
+    let t = temporalio.core.canned_long_sequential_timers(num_timers.to_u64())
+    if wf_type != "" {
+        temporalio.core.TestHistoryBuilder.set_wf_type(mut t, wf_type)
+    }
+    temporalio.core.TestHistoryBuilder.set_wf_input(mut t, fs_timers_payloads(num_timers))
+    t
+}
+
+fn fs_one_timer_builder(move wf_type: str) -> temporalio.core.TestHistoryBuilder {
+    let t = temporalio.core.canned_single_timer("1")
+    if wf_type != "" {
+        temporalio.core.TestHistoryBuilder.set_wf_type(mut t, wf_type)
+    }
+    temporalio.core.TestHistoryBuilder.set_wf_input(mut t, fs_timers_payloads(1u32))
+    t
+}
+
+fn fs_one_timer_hist(move wf_type: str) -> temporalio.core.HistoryForReplay {
+    fs_hist(fs_one_timer_builder(wf_type))
+}
+
+fn fs_abrupt_hist(terminated: bool) -> temporalio.core.HistoryForReplay {
+    let t = temporalio.core.canned_single_timer("1")
+    temporalio.core.TestHistoryBuilder.set_wf_input(mut t, fs_timers_payloads(1u32))
+    if terminated {
+        let _ = temporalio.core.TestHistoryBuilder.add_workflow_execution_terminated(mut t)
+    } else {
+        let _ = temporalio.core.TestHistoryBuilder.add_workflow_execution_timed_out(mut t)
+    }
+    fs_hist(move t)
+}
+
+/// Their `replay_ending_wft_complete_with_commands_but_no_scheduled_started` history:
+/// a started execution, a full task, then two timer-fired rounds each closed by a
+/// full task. Input asks for three timers — the last completed task has no following
+/// `TimerStarted`.
+fn fs_ending_no_scheduled_hist() -> temporalio.core.HistoryForReplay {
+    let t = temporalio.core.TestHistoryBuilder {}
+    let _ = temporalio.core.TestHistoryBuilder.add_by_type(mut t, .WorkflowExecutionStarted)
+    temporalio.core.TestHistoryBuilder.add_full_wf_task(mut t)
+    let i: u64 = 1
+    while i <= 2u64 {
+        let started = temporalio.core.TestHistoryBuilder.add_by_type(mut t, .TimerStarted)
+        let _ = temporalio.core.TestHistoryBuilder.add_timer_fired(mut t, started, "${i}")
+        temporalio.core.TestHistoryBuilder.add_full_wf_task(mut t)
+        i += 1
+    }
+    temporalio.core.TestHistoryBuilder.set_wf_input(mut t, fs_timers_payloads(3u32))
+    fs_hist(move t)
+}
+
+const FS_TIMER_HIST: str = "packages/sdk/histories/timer_workflow_history.bin"
+const FS_EMPTY_WFT_HIST: str = "packages/sdk/histories/ends_empty_wft_complete.bin"
+const FS_HIST_MAX: u64 = 1_000_000
+
+fn fs_workspace_bytes(move rel: str) -> std.Option<std.Vec<u8>>
+    needs { std.sys.Fs }
+    fails { std.sys.IoError } {
+    let dir: str = "."
+    let i: u64 = 0
+    while i < 6u64 {
+        let candidate: str = std.path.join(dir, rel)
+        if std.sys.Fs.exists(candidate) ?? false {
+            return .Some(std.bytes.Bytes.into_vec(std.sys.Fs.read_regular_bounded(candidate, FS_HIST_MAX)?))
+        }
+        dir = std.path.join(dir, "..")
+        i += 1
+    }
+    .None
+}
+
+fn fs_binary_history(move rel: str, move workflow_id: str) -> temporalio.core.HistoryForReplay
+    needs { std.sys.Fs }
+    fails { FakeSdkError, std.sys.IoError } {
+    let maybe = fs_workspace_bytes(rel.clone())?
+    if maybe is .None {
+        fail .History { message: "missing history fixture ${rel}" }
+    }
+    let .Some(bytes) = maybe else { fail .History { message: "missing history fixture ${rel}" } }
+    let decoded: std.Result<temporal.api.history.v1.History, proto.Error> = try {
+        temporal.api.history.v1.History.decode(bytes.view_of(), proto.Options.standard())?
+    }
+    let history: temporal.api.history.v1.History = match move decoded {
+        .Ok(h) => h,
+        .Err(_) => fail .History { message: "could not decode ${rel}" },
+    }
+    temporalio.core.HistoryForReplay.new(history, workflow_id)
+}
+
+// ---------------------------------------------------------------------------------------------
+// The legs
+// ---------------------------------------------------------------------------------------------
+
+test "replay_flag_is_correct" {
+    // Their rstest cases `one_timer` / `five_timers`, folded. A complete history is
+    // always replaying. `num_timers + 1` activations carry the flag; an eviction
+    // after that is not asserted (their queue is empty).
+    provide { std.tasks.PoolTasks, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        // #[case::one_timer]
+        let one = fake_sdk_run(fs_happy_cfg(1u32), fs_timers_defs()?, fs_expect_replaying(2u64, true))?
+        assert one.activations.used
+        assert one.activations.seen_replaying.len() >= 2u64
+        // #[case::five_timers]
+        let five = fake_sdk_run(fs_happy_cfg(5u32), fs_timers_defs()?, fs_expect_replaying(6u64, true))?
+        assert five.activations.used
+        assert five.activations.seen_replaying.len() >= 6u64
+    }
+}
+
+test "replay_flag_is_correct_partial_history" {
+    // One batch of a two-timer history, workflow input asks for one timer. The
+    // first activation is live.
+    provide { std.tasks.PoolTasks, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let t = temporalio.core.canned_long_sequential_timers(2u64)
+        temporalio.core.TestHistoryBuilder.set_wf_input(mut t, fs_timers_payloads(1u32))
+        let cfg = temporalio.core.MockPollCfg.from_resps(move t, [.ToTaskNum { n: 1u64 }])
+        let icept = fs_expect_replaying(1u64, false)
+        let done = fake_sdk_run(move cfg, fs_timers_defs()?, move icept)?
+        assert done.activations.used
+        assert done.activations.seen_replaying[0] == false
+    }
+}
+
+test "timer_workflow_replay" {
+    // Hand-played core replay of `timer_workflow_history.bin`. Their concurrent
+    // activity-poll / eviction-poll / complete_execution is sequential: the
+    // completion unblocks the eviction, and a replay worker's activity poll is
+    // `ShutDown` without a race.
+    provide { std.tasks.PoolTasks, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.SystemFs } {
+        let history = fs_binary_history(FS_TIMER_HIST.clone(), "fake")?
+        let log = replay_core_run("timer_workflow_replay", [history], [
+            .PollWorkflow,
+            .CompleteStartTimer { seq: 0u32 },
+            .PollWorkflow,
+            .CompleteExecution,
+            .ExpectActivityShutdown,
+            .ExpectEviction { reason: .None },
+            .CompleteEmpty,
+            .ExpectWorkflowShutdown,
+            .Shutdown,
+            .ExpectWorkflowShutdown,
+        ])?
+        assert log.saw_eviction
+        assert log.polls >= 2u64
+    }
+}
+
+test "workflow_nondeterministic_replay" {
+    // The same history, completed with `ScheduleActivity` instead of `StartTimer`.
+    // The next activation is a nondeterminism eviction; shutdown sticks.
+    provide { std.tasks.PoolTasks, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.SystemFs } {
+        let history = fs_binary_history(FS_TIMER_HIST.clone(), "fake")?
+        let log = replay_core_run("timer_workflow_replay", [history], [
+            .PollWorkflow,
+            .CompleteScheduleActivity { seq: 0u32, activity_id: "0", activity_type: "fake_act" },
+            .ExpectEviction { reason: .Some(.Nondeterminism) },
+            .CompleteEmpty,
+            .Shutdown,
+            .ExpectWorkflowShutdown,
+        ])?
+        assert log.saw_eviction
+    }
+}
+
+test "replay_ending_wft_complete_with_commands_but_no_scheduled_started" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let icept = FakeSdkInterceptors { fail_on_nondeterminism: true }
+        let _ = replay_sdk_run([fs_ending_no_scheduled_hist()], fs_timers_defs()?, move icept)?
+    }
+}
+
+test "replay_ok_ending_with_terminated" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let icept = FakeSdkInterceptors { fail_on_nondeterminism: true }
+        let _ = replay_sdk_run([fs_abrupt_hist(true)], fs_timers_defs()?, move icept)?
+    }
+}
+
+test "replay_ok_ending_with_timed_out" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let icept = FakeSdkInterceptors { fail_on_nondeterminism: true }
+        let _ = replay_sdk_run([fs_abrupt_hist(false)], fs_timers_defs()?, move icept)?
+    }
+}
+
+test "replay_shutdown_worker" {
+    // Their `UniqueShutdownWorker`: one task queue recorded at shutdown.
+    provide { std.tasks.PoolTasks, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let icept = FakeSdkInterceptors {}
+        let done = replay_sdk_run([fs_one_timer_hist("")], fs_timers_defs()?, move icept)?
+        assert done.shutdown.runs.len() == 1u64
+    }
+}
+
+/// Drain a feeder of buffer 2 into a vec. Their `use_feeder` arm feeds while the
+/// worker runs (buffer 1). The historator is preloaded, so the feed is collected
+/// first and then replayed — the assertion (two distinct run ids) is the same.
+fn fs_fed_pair(
+    move one: temporalio.core.HistoryForReplay,
+    move seq: temporalio.core.HistoryForReplay,
+) -> std.Vec<temporalio.core.HistoryForReplay> fails { FakeSdkError } {
+    let pair = temporalio.core.HistoryFeeder.new(2u64)
+    let feeder = pair.0
+    let stream = pair.1
+    defer temporalio.core.HistoryFeeder.release(move feeder)
+    defer temporalio.core.HistoryFeederStream.release(move stream)
+    let sent1 = temporalio.core.HistoryFeeder.feed(feeder, move one)
+    if sent1 is .Err(_) { fail .Assert { message: "feeder rejected the first history" } }
+    let sent2 = temporalio.core.HistoryFeeder.feed(feeder, move seq)
+    if sent2 is .Err(_) { fail .Assert { message: "feeder rejected the second history" } }
+    let out: std.Vec<temporalio.core.HistoryForReplay> = []
+    let first = temporalio.core.HistoryFeederStream.next(stream)
+    let second = temporalio.core.HistoryFeederStream.next(stream)
+    if first is .Some(h) { out.push(h) }
+    if second is .Some(h) { out.push(h) }
+    if out.len() != 2u64 { fail .Assert { message: "feeder did not yield two histories" } }
+    out
+}
+
+test "multiple_histories_replay" {
+    // Their `#[values(false, true)] use_feeder`, folded. Two workflow types, two
+    // run ids. The counter is their `UniqueRunsCounter`.
+    provide { std.tasks.PoolTasks, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let preloaded = replay_sdk_run(
+            [
+                fs_hist(fs_with_run_id(fs_one_timer_builder("onetimer"), "run-onetimer")),
+                fs_hist(fs_with_run_id(fs_long_builder(10u32, "seqtimer"), "run-seqtimer")),
+            ],
+            fs_two_timer_defs()?,
+            FakeSdkInterceptors {},
+        )?
+        assert preloaded.runs.runs.len() == 2u64
+        let fed = fs_fed_pair(
+            fs_hist(fs_with_run_id(fs_one_timer_builder("onetimer"), "run-onetimer")),
+            fs_hist(fs_with_run_id(fs_long_builder(10u32, "seqtimer"), "run-seqtimer")),
+        )?
+        let streamed = replay_sdk_run(move fed, fs_two_timer_defs()?, FakeSdkInterceptors {})?
+        assert streamed.runs.runs.len() == 2u64
+    }
+}
+
+test "multiple_histories_can_handle_dupe_run_ids" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let icept = FakeSdkInterceptors { fail_on_nondeterminism: true }
+        let _ = replay_sdk_run(
+            [fs_one_timer_hist("onetimer"), fs_one_timer_hist("onetimer"), fs_one_timer_hist("onetimer")],
+            fs_one_timer_defs()?,
+            move icept,
+        )?
+    }
+}
+
+test "replay_ends_with_empty_wft" {
+    // `ends_empty_wft_complete.bin`: schedule the activity, complete the next
+    // activation empty, and the one after that is an eviction.
+    provide { std.tasks.PoolTasks, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.SystemFs } {
+        let history = fs_binary_history(FS_EMPTY_WFT_HIST.clone(), "fake")?
+        let log = replay_core_run("SayHelloWorkflow", [history], [
+            .PollWorkflow,
+            .CompleteScheduleActivity { seq: 1u32, activity_id: "1", activity_type: "say_hello" },
+            .PollWorkflow,
+            .CompleteEmpty,
+            .ExpectEviction { reason: .None },
+        ])?
+        assert log.saw_eviction
+    }
+}
