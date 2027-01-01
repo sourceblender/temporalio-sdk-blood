@@ -1,0 +1,538 @@
+namespace temporalio.core
+
+// Live legs from temporalio/sdk-rust `crates/sdk-core/tests/integ_tests/worker_heartbeat_tests.rs`
+// @ 5aee6c9. The server is the oracle: `ListWorkers` / `DescribeWorker` on the dev server
+// (h2c, 127.0.0.1:7233). Unique ids. No sleeps — list retries until the heartbeat the pump
+// just sent is visible, which is the observable.
+//
+// Enabled with `TEMPORAL_LIVE=1`. Legs that still need an unported counter skip with that
+// symbol even when the server is up.
+
+priv struct DrivenWorker {
+    key: str,
+    snapshot: HeartbeatSlotSnapshot,
+}
+
+priv fn lw_list(
+    client: temporalio.client.Client,
+    move query: str,
+) -> temporal.api.workflowservice.v1.ListWorkersResponse
+    needs { temporalio.client.GrpcCaller, std.sys.Clock, std.sys.Random }
+    fails { temporalio.client.CallFailure } {
+    temporalio.client.Client.list_workers(
+        client,
+        temporal.api.workflowservice.v1.ListWorkersRequest {
+            r#namespace: temporalio.client.Client.namespace(client),
+            page_size: 200,
+            query: query,
+            include_system_workers: false,
+        },
+        temporalio.client.CallControls.normal(),
+    )?
+}
+
+priv fn lw_found(resp: temporal.api.workflowservice.v1.ListWorkersResponse, key: str) -> bool {
+    let i: u64 = 0
+    while i < resp.workers_info.len() {
+        if resp.workers_info[i].worker_heartbeat is .Some(hb) {
+            if hb.worker_instance_key == key { return true }
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn lw_status_is(
+    resp: temporal.api.workflowservice.v1.ListWorkersResponse,
+    key: str,
+    status: temporal.api.enums.v1.WorkerStatus,
+) -> bool {
+    let i: u64 = 0
+    while i < resp.workers_info.len() {
+        if resp.workers_info[i].worker_heartbeat is .Some(hb) {
+            if hb.worker_instance_key == key && hb.status == status { return true }
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn lw_assert_environment(env: temporal.api.worker.v1.EnvironmentInfo) -> () {
+    assert env.runtimes.len() == 1u64
+    assert env.runtimes[0].r#type == .Native
+    assert env.runtimes[0].version == ""
+    let want: temporal.api.worker.v1.EnvironmentInfo_Architecture = match std.os.host_cpu() {
+        .Aarch64 => .Arm64,
+        .X86_64 => .Amd64,
+    }
+    if env.platform is .Some(platform) {
+        if platform.variant is .Some(.Macos(mac)) {
+            assert mac.architecture == want
+        } else if platform.variant is .Some(.Linux(linux)) {
+            assert linux.architecture == want
+        } else {
+            assert false
+        }
+    } else {
+        assert false
+    }
+}
+
+/// Drive one workflow to completion on a fresh task queue and return the worker key plus the
+/// dealer/scaler snapshot taken after the poll. Does not heartbeat — the caller pumps.
+priv fn lw_drive_one(
+    conn: temporalio.client.Connection,
+    move task_queue: str,
+    move workflow_id: str,
+    move workflow_type: str,
+) -> DrivenWorker
+    needs { temporalio.client.GrpcCaller, std.sys.Clock, std.sys.Random, std.tasks.Tasks }
+    fails {
+    temporalio.client.WorkflowStartError,
+    WorkerValidationError,
+    PollError,
+    CompleteWfError,
+} {
+    let starter = temporalio.client.Client.new(conn.clone(), temporalio.client.ClientOptions.new("default"))
+    let handle = temporalio.client.Client.start_workflow(
+        starter,
+        temporalio.client.UntypedWorkflow.new(workflow_type.clone()),
+        temporalio.common.RawValue.from_json("ok"),
+        temporalio.client.WorkflowStartOptions.new(task_queue.clone(), workflow_id.clone()),
+    )?
+    let run_id: str = temporalio.client.WorkflowHandle.run_id(handle) ?? ""
+    assert run_id != ""
+
+    let worker_config = WorkerConfig.new("default", task_queue.clone())
+    let worker = Worker.new(worker_config, conn.clone())
+    let ns_info = Worker.validate(worker)?
+    let capabilities = NamespaceCapabilities.from_namespace_info(ns_info)
+    let poller_behavior = Worker.workflow_poller_behavior(worker)
+    let worker = Worker.with_capabilities(move worker, capabilities)
+    let instance_key: str = Worker.worker_instance_key(worker)
+    let wft_client = WorkerClient.new(conn.clone(), "default", instance_key.clone())
+    let act_client = WorkerClient.new(conn.clone(), "default", instance_key.clone())
+    let wf_client = WorkerClient.new(conn.clone(), "default", instance_key.clone())
+    let mgr_client = WorkerClient.new(conn.clone(), "default", instance_key.clone())
+
+    let counters = std.sync.Shared.new_mutex(dealer_counters(2u64, 2u64))
+    defer std.sync.Shared.release_mutex(move counters)
+    let scaler = std.sync.Shared.new_mutex(
+        new_poll_scaler_state(poller_behavior, capabilities.poller_autoscaling),
+    )
+    defer std.sync.Shared.release_mutex(move scaler)
+    let workflows = new_workflows_state("default", 100u64)
+    defer std.sync.Shared.release_mutex(move workflows)
+    let activities = new_activity_task_manager_state()
+    defer std.sync.Shared.release_mutex(move activities)
+    let act_stream = new_activity_task_poller()
+
+    let wft_ch = std.sync.Channel.unbounded<std.Result<PermittedWft, grpc.Status>>()
+    let wft_sink = std.sync.Channel.sink(wft_ch)
+    defer std.sync.Sink.release(move wft_sink)
+    let wft_buffer = std.sync.Shared.new_mutex(WftBufferState { channel: wft_ch })
+    defer live_free_wft_buffer(move wft_buffer)
+    let wft_started = new_started_cell()
+    let act_ch = std.sync.Channel.unbounded<std.Result<PermittedAct, grpc.Status>>()
+    let act_sink = std.sync.Channel.sink(act_ch)
+    defer std.sync.Sink.release(move act_sink)
+    let act_buffer = std.sync.Shared.new_mutex(ActBufferState { channel: act_ch })
+    defer live_free_act_buffer(move act_buffer)
+    let act_started = new_started_cell()
+
+    let snap = HeartbeatSlotSnapshot {}
+    provide {
+        Shutdown.Source(new_shutdown_state(), new_shutdown_wake()),
+        SlotDealer.Fixed(counters.share()),
+        PollerCountObserver.None,
+        PollScaler.Fixed(scaler.share()),
+        WorkflowTaskPollSource.Network(wft_client, PollSourceConfig.new(task_queue.clone())),
+        WorkflowTaskPollBuffer.Live(wft_buffer.share(), wft_started),
+        ActivityTaskPollSource.Network(act_client, PollSourceConfig.new(task_queue.clone())),
+        ActivityTaskPollBuffer.Live(act_buffer.share(), act_started),
+        Workflows.Stub(workflows.share(), wf_client, capabilities),
+        ActivityTaskManager.Live(activities.share(), act_stream, mgr_client),
+    } {
+        scope {
+            let pollers = fork { run_pollers(wft_sink, act_sink, capabilities.graceful_poll_shutdown) }
+            defer live_stop_pollers(move pollers)
+            let activation = Worker.poll_workflow_activation(worker)?
+            assert activation.run_id == run_id
+            assert activation.jobs.len() == 1u64
+            if activation.jobs[0].variant is .Some(.InitializeWorkflow(job)) {
+                assert job.workflow_id == workflow_id
+                assert job.workflow_type == workflow_type
+            } else {
+                assert false
+            }
+            let complete = coresdk.workflow_commands.WorkflowCommand {
+                variant: .Some(.CompleteWorkflowExecution(
+                    coresdk.workflow_commands.CompleteWorkflowExecution {
+                        result: .Some(temporalio.common.to_json_payload("ok")),
+                    },
+                )),
+            }
+            let completion = coresdk.workflow_completion.WorkflowActivationCompletion {
+                run_id: run_id.clone(),
+                status: .Some(.Successful(coresdk.workflow_completion.Success {
+                    commands: [complete],
+                    used_internal_flags: [],
+                    versioning_behavior: .Unspecified,
+                })),
+            }
+            Worker.complete_workflow_activation(worker, move completion)?
+            snap = capture_heartbeat_snapshot(0u64, 0u64)
+            Worker.shutdown(worker)
+        }
+    }
+    DrivenWorker { key: instance_key, snapshot: snap }
+}
+
+priv fn lw_slot(move key: str, move task_queue: str, detect: bool) -> WorkerHeartbeatSlot {
+    WorkerHeartbeatSlot {
+        worker_instance_key: key,
+        task_queue: task_queue,
+        host_name: "blood-worker",
+        process_id: "${std.os.current_pid()}",
+        environment_pending: detect,
+        detect_environment: detect,
+        status: .Running,
+    }
+}
+
+priv fn lw_wait_found(
+    client: temporalio.client.Client,
+    move query: str,
+    key: str,
+) -> bool
+    needs { temporalio.client.GrpcCaller, std.sys.Clock, std.sys.Random }
+    fails { temporalio.client.CallFailure } {
+    let started: i64 = std.time.wall_ns()
+    let found = false
+    while (std.time.wall_ns() - started) < 10_000_000_000i64 && !found {
+        let resp = lw_list(client, query.clone())?
+        found = lw_found(resp, key)
+    }
+    found
+}
+
+test "worker_heartbeat_no_runtime_heartbeat" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, tls.Disabled } {
+        if !live_enabled() {
+            std.test.skip("set TEMPORAL_LIVE=1 with `temporal server start-dev` running on 127.0.0.1:7233")
+        }
+        let options = temporalio.client.ConnectionOptions.new(live_address())
+        let options = temporalio.client.ConnectionOptions.set_client_name(move options, "temporal-blood")
+        let options = temporalio.client.ConnectionOptions.set_identity(move options, "integ_tester")
+        let pool_config: temporalio.client.Connection = temporalio.client.Connection.from_options(options.clone())
+        provide {
+            temporalio.client.ChannelPool.Live(pool_config),
+            temporalio.client.GrpcCaller.Network,
+            std.sys.Clock.Live,
+            std.sys.Random.Live,
+        } {
+            let conn = temporalio.client.Connection.connect(move options)?
+            let id: str = temporalio.client.new_uuid_v4()
+            let task_queue: str = "worker-heartbeat-no-runtime-${id}"
+            let workflow_id: str = "worker-heartbeat-no-runtime-wf-${id}"
+            let driven = lw_drive_one(conn, task_queue, workflow_id, "NoRuntimeHeartbeatWf")?
+            let reader = temporalio.client.Client.new(conn, temporalio.client.ClientOptions.new("default"))
+            let resp = lw_list(reader, "WorkerInstanceKey=\"${driven.key}\"")?
+            assert !lw_found(resp, driven.key)
+            let _ = dbg("worker-heartbeat-no-runtime: ${driven.key} ran and did not heartbeat")
+        }
+    }
+}
+
+test "worker_heartbeat_skip_client_worker_set_check" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, tls.Disabled } {
+        if !live_enabled() {
+            std.test.skip("set TEMPORAL_LIVE=1 with `temporal server start-dev` running on 127.0.0.1:7233")
+        }
+        let options = temporalio.client.ConnectionOptions.new(live_address())
+        let options = temporalio.client.ConnectionOptions.set_client_name(move options, "temporal-blood")
+        let options = temporalio.client.ConnectionOptions.set_identity(move options, "integ_tester")
+        let pool_config: temporalio.client.Connection = temporalio.client.Connection.from_options(options.clone())
+        provide {
+            temporalio.client.ChannelPool.Live(pool_config),
+            temporalio.client.GrpcCaller.Network,
+            std.sys.Clock.Live,
+            std.sys.Random.Live,
+        } {
+            let conn = temporalio.client.Connection.connect(move options)?
+            let id: str = temporalio.client.new_uuid_v4()
+            let task_queue: str = "worker-heartbeat-skip-check-${id}"
+            let workflow_id: str = "worker-heartbeat-skip-check-wf-${id}"
+            let driven = lw_drive_one(conn, task_queue.clone(), workflow_id, "SkipClientWorkerSetCheckWf")?
+            let expect_wf_available = driven.snapshot.workflow_available
+            let expect_wf_used = driven.snapshot.workflow_used
+            let expect_act_available = driven.snapshot.activity_available
+            let expect_pollers = driven.snapshot.workflow_pollers
+            let set = temporalio.client.ClientWorkerSet.new()
+            defer temporalio.client.ClientWorkerSet.release(move set)
+            temporalio.client.ClientWorkerSet.register(
+                set,
+                temporalio.client.RegisteredClientWorker.workflow("default", task_queue.clone(), driven.key.clone(), 2u64),
+                true,
+            )?
+            let hb_client = WorkerClient.new(conn.clone(), "default", driven.key.clone())
+            let loop_ = SharedNamespaceWorker.new(hb_client, "default", 1_000_000_000u64, "group-${id}")
+            SharedNamespaceWorker.register(mut loop_, lw_slot(driven.key.clone(), task_queue.clone(), false))
+            SharedNamespaceWorker.mark_started(mut loop_, driven.key)
+            SharedNamespaceWorker.attach_snapshot(mut loop_, driven.key, move driven.snapshot)
+            assert !SharedNamespaceWorker.pump(mut loop_)
+            let reader = temporalio.client.Client.new(conn, temporalio.client.ClientOptions.new("default"))
+            let query: str = "WorkerInstanceKey=\"${driven.key}\""
+            assert lw_wait_found(reader, query.clone(), driven.key)?
+            let resp = lw_list(reader, query)?
+            let i: u64 = 0
+            while i < resp.workers_info.len() {
+                if resp.workers_info[i].worker_heartbeat is .Some(hb) {
+                    if hb.worker_instance_key == driven.key {
+                        assert hb.environment is .None
+                        assert hb.task_queue == task_queue
+                        assert hb.worker_identity == "integ_tester"
+                        assert hb.status == .Running
+                        if hb.workflow_task_slots_info is .Some(slots) {
+                            assert slots.slot_supplier_kind == "Fixed"
+                            assert slots.current_available_slots == expect_wf_available
+                            assert slots.current_used_slots == expect_wf_used
+                        } else {
+                            assert false
+                        }
+                        if hb.activity_task_slots_info is .Some(slots) {
+                            assert slots.slot_supplier_kind == "Fixed"
+                            assert slots.current_available_slots == expect_act_available
+                        } else {
+                            assert false
+                        }
+                        if hb.workflow_poller_info is .Some(poller) {
+                            assert !poller.is_autoscaling
+                            assert poller.current_pollers == expect_pollers
+                        } else {
+                            assert false
+                        }
+                        assert hb.total_sticky_cache_hit == 0
+                        assert hb.current_sticky_cache_size == 0
+                        if hb.host_info is .Some(host) {
+                            assert host.host_name == "blood-worker"
+                            assert host.process_id != ""
+                            assert host.worker_grouping_key == "group-${id}"
+                        } else {
+                            assert false
+                        }
+                    }
+                }
+                i += 1
+            }
+            let described = temporalio.client.Client.describe_worker(
+                reader,
+                temporal.api.workflowservice.v1.DescribeWorkerRequest {
+                    r#namespace: "default",
+                    worker_instance_key: driven.key.clone(),
+                },
+                temporalio.client.CallControls.normal(),
+            )?
+            if described.worker_info is .Some(info) {
+                if info.worker_heartbeat is .Some(hb) {
+                    assert hb.worker_instance_key == driven.key
+                    assert hb.task_queue == task_queue
+                    assert hb.environment is .None
+                    assert hb.worker_identity == "integ_tester"
+                } else {
+                    assert false
+                }
+            } else {
+                assert false
+            }
+            let _ = dbg("worker-heartbeat-skip-check: listed and described ${driven.key}")
+        }
+    }
+}
+
+test "worker_heartbeat_multiple_workers" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, tls.Disabled } {
+        if !live_enabled() {
+            std.test.skip("set TEMPORAL_LIVE=1 with `temporal server start-dev` running on 127.0.0.1:7233")
+        }
+        let options = temporalio.client.ConnectionOptions.new(live_address())
+        let options = temporalio.client.ConnectionOptions.set_client_name(move options, "temporal-blood")
+        let options = temporalio.client.ConnectionOptions.set_identity(move options, "integ_tester")
+        let pool_config: temporalio.client.Connection = temporalio.client.Connection.from_options(options.clone())
+        provide {
+            temporalio.client.ChannelPool.Live(pool_config),
+            temporalio.client.GrpcCaller.Network,
+            std.sys.Clock.Live,
+            std.sys.Random.Live,
+        } {
+            let conn = temporalio.client.Connection.connect(move options)?
+            let id: str = temporalio.client.new_uuid_v4()
+            let grouping: str = "group-${id}"
+            let hb_client = WorkerClient.new(conn.clone(), "default", "loop-${id}")
+            let loop_ = SharedNamespaceWorker.new(hb_client, "default", 1_000_000_000u64, grouping.clone())
+
+            let tq_a: str = "worker-heartbeat-multi-a-${id}"
+            let driven_a = lw_drive_one(conn, tq_a.clone(), "worker-heartbeat-multi-a-wf-${id}", "MultiWorkersWf")?
+            SharedNamespaceWorker.register(mut loop_, lw_slot(driven_a.key.clone(), tq_a.clone(), true))
+            SharedNamespaceWorker.mark_started(mut loop_, driven_a.key)
+            SharedNamespaceWorker.attach_snapshot(mut loop_, driven_a.key, move driven_a.snapshot)
+            SharedNamespaceWorker.set_detect_environment(mut loop_, driven_a.key, true)
+
+            let tq_b: str = "worker-heartbeat-multi-b-${id}"
+            let driven_b = lw_drive_one(conn, tq_b.clone(), "worker-heartbeat-multi-b-wf-${id}", "MultiWorkersWf")?
+            SharedNamespaceWorker.register(mut loop_, lw_slot(driven_b.key.clone(), tq_b.clone(), true))
+            SharedNamespaceWorker.mark_started(mut loop_, driven_b.key)
+            SharedNamespaceWorker.attach_snapshot(mut loop_, driven_b.key, move driven_b.snapshot)
+            SharedNamespaceWorker.set_detect_environment(mut loop_, driven_b.key, true)
+            assert !SharedNamespaceWorker.pump(mut loop_)
+
+            let reader = temporalio.client.Client.new(conn, temporalio.client.ClientOptions.new("default"))
+            let query_a: str = "WorkerInstanceKey=\"${driven_a.key}\""
+            let query_b: str = "WorkerInstanceKey=\"${driven_b.key}\""
+            assert lw_wait_found(reader, query_a.clone(), driven_a.key)?
+            assert lw_wait_found(reader, query_b.clone(), driven_b.key)?
+            let listed_a = lw_list(reader, query_a.clone())?
+            let i: u64 = 0
+            while i < listed_a.workers_info.len() {
+                if listed_a.workers_info[i].worker_heartbeat is .Some(hb) {
+                    if hb.worker_instance_key == driven_a.key {
+                        assert hb.task_queue == tq_a
+                        if hb.environment is .Some(env) { lw_assert_environment(env) } else { assert false }
+                        if hb.host_info is .Some(host) {
+                            assert host.worker_grouping_key == grouping
+                        } else {
+                            assert false
+                        }
+                    }
+                }
+                i += 1
+            }
+            let listed_b = lw_list(reader, query_b)?
+            let j: u64 = 0
+            while j < listed_b.workers_info.len() {
+                if listed_b.workers_info[j].worker_heartbeat is .Some(hb) {
+                    if hb.worker_instance_key == driven_b.key {
+                        assert hb.task_queue == tq_b
+                        if hb.environment is .Some(env) { lw_assert_environment(env) } else { assert false }
+                        if hb.host_info is .Some(host) {
+                            assert host.worker_grouping_key == grouping
+                        } else {
+                            assert false
+                        }
+                    }
+                }
+                j += 1
+            }
+            let described_a = temporalio.client.Client.describe_worker(
+                reader,
+                temporal.api.workflowservice.v1.DescribeWorkerRequest {
+                    r#namespace: "default",
+                    worker_instance_key: driven_a.key.clone(),
+                },
+                temporalio.client.CallControls.normal(),
+            )?
+            if described_a.worker_info is .Some(info) {
+                if info.worker_heartbeat is .Some(hb) {
+                    assert hb.worker_instance_key == driven_a.key
+                    assert hb.task_queue == tq_a
+                    assert hb.worker_identity == "integ_tester"
+                    if hb.environment is .Some(env) { lw_assert_environment(env) } else { assert false }
+                } else {
+                    assert false
+                }
+            } else {
+                assert false
+            }
+            let spaced = lw_list(reader, "WorkerInstanceKey = \"${driven_b.key}\"")?
+            assert lw_found(spaced, driven_b.key)
+            let described_b = temporalio.client.Client.describe_worker(
+                reader,
+                temporal.api.workflowservice.v1.DescribeWorkerRequest {
+                    r#namespace: "default",
+                    worker_instance_key: driven_b.key.clone(),
+                },
+                temporalio.client.CallControls.normal(),
+            )?
+            if described_b.worker_info is .Some(info) {
+                if info.worker_heartbeat is .Some(hb) {
+                    assert hb.worker_instance_key == driven_b.key
+                    assert hb.task_queue == tq_b
+                } else {
+                    assert false
+                }
+            } else {
+                assert false
+            }
+
+            SharedNamespaceWorker.set_status(mut loop_, driven_a.key, .ShuttingDown)
+            SharedNamespaceWorker.set_status(mut loop_, driven_b.key, .ShuttingDown)
+            let started: i64 = std.time.wall_ns()
+            let shut_a = false
+            let shut_b = false
+            while (std.time.wall_ns() - started) < 15_000_000_000i64 && !(shut_a && shut_b) {
+                let _ = SharedNamespaceWorker.pump(mut loop_)
+                let again_a = lw_list(reader, query_a.clone())?
+                let again_b = lw_list(reader, "WorkerInstanceKey=\"${driven_b.key}\"")?
+                shut_a = lw_status_is(again_a, driven_a.key, .ShuttingDown)
+                shut_b = lw_status_is(again_b, driven_b.key, .ShuttingDown)
+            }
+            assert shut_a
+            assert shut_b
+            let _ = dbg("worker-heartbeat-multi: ${driven_a.key} and ${driven_b.key} listed, described, shutting down")
+        }
+    }
+}
+
+test "docker_worker_heartbeat_basic" {
+    provide { std.sys.Host } {
+        if !live_enabled() {
+            std.test.skip("set TEMPORAL_LIVE=1 with `temporal server start-dev` running on 127.0.0.1:7233")
+        }
+        std.test.skip("blocked on WorkerHeartbeat.current_sticky_cache_size and WorkerHeartbeat.total_sticky_cache_hit (WorkerHeartbeatMetrics); also PluginInfo / StorageDriverInfo and the docker OTEL exporter")
+    }
+}
+
+test "worker_heartbeat_without_exporter" {
+    provide { std.sys.Host } {
+        if !live_enabled() {
+            std.test.skip("set TEMPORAL_LIVE=1 with `temporal server start-dev` running on 127.0.0.1:7233")
+        }
+        std.test.skip("blocked on WorkerHeartbeat.total_sticky_cache_hit and WorkerHeartbeat.current_sticky_cache_size (WorkerHeartbeatMetrics); also WorkerSlotsInfo.total_processed_tasks, PluginInfo, and StorageDriverInfo")
+    }
+}
+
+test "docker_worker_heartbeat_tuner" {
+    provide { std.sys.Host } {
+        if !live_enabled() {
+            std.test.skip("set TEMPORAL_LIVE=1 with `temporal server start-dev` running on 127.0.0.1:7233")
+        }
+        std.test.skip("blocked on ResourceBasedSlotSupplier / TunerError.ResourceBasedNotImplemented; docker OTEL exporter is the other gate")
+    }
+}
+
+test "worker_heartbeat_sticky_cache_miss" {
+    provide { std.sys.Host } {
+        if !live_enabled() {
+            std.test.skip("set TEMPORAL_LIVE=1 with `temporal server start-dev` running on 127.0.0.1:7233")
+        }
+        std.test.skip("blocked on WorkerHeartbeat.total_sticky_cache_miss (WorkerHeartbeatMetrics.total_sticky_cache_miss)")
+    }
+}
+
+test "worker_heartbeat_failure_metrics" {
+    provide { std.sys.Host } {
+        if !live_enabled() {
+            std.test.skip("set TEMPORAL_LIVE=1 with `temporal server start-dev` running on 127.0.0.1:7233")
+        }
+        std.test.skip("blocked on WorkerSlotsInfo.last_interval_failure_tasks and WorkerSlotsInfo.total_failed_tasks (WorkerHeartbeatMetrics activity_execution_failed / workflow_task_execution_failed)")
+    }
+}
+
+test "worker_heartbeat_reports_storage_driver_types" {
+    provide { std.sys.Host } {
+        if !live_enabled() {
+            std.test.skip("set TEMPORAL_LIVE=1 with `temporal server start-dev` running on 127.0.0.1:7233")
+        }
+        std.test.skip("blocked on WorkerConfig.storage_drivers / StorageDriverInfo (ExternalStorage driver types are not collected onto the heartbeat)")
+    }
+}

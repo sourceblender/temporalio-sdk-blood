@@ -6405,3 +6405,46 @@ the table that owns it**, and inventing either verdict would be wrong: it is nei
 by this lane nor deferred by it. It stays **unclassified** — a cross-reference, not a
 parity row — and `tools/count-parity.py` reports it as such, which is the correct outcome.
 **Recorded 2027-01-02 so nobody re-litigates it.**
+
+## Worker-descriptor RPCs (2027-01-01, `packages/client` + `packages/core`, branch `feat/list-workers`)
+
+`ListWorkers` and `DescribeWorker` are the `proxier!` entries their `worker_heartbeat_tests.rs`
+integ legs call. Both tags are `namespaced_request!` only (30s deadline, not `IsUserLongPoll`).
+The proto types were already generated. `RecordWorkerHeartbeat` was already landed; the pump
+now copies a caller-attached `HeartbeatSlotSnapshot` (dealer available/used, supplier kind
+`"Fixed"`, the one `PollScaler`'s poller reading) onto the payload so the server echoes real
+worker data.
+
+| file | their source |
+|---|---|
+| `packages/client/worker_descriptor_rpc.blood` | `grpc.rs` `list_workers`, `describe_worker` |
+| `packages/client/worker_descriptor_rpc_tests.blood` | the tag: not `IsUserLongPoll` |
+| `packages/core/worker_heartbeat.blood` | snapshot copy + `detect_worker_environment` (the fields `assert_worker_environment` reads) |
+| `packages/core/worker_heartbeat_live_tests.blood` | `integ_tests/worker_heartbeat_tests.rs`, by name |
+
+### Parity — the 9 integ legs
+
+| their test | status |
+|---|---|
+| `docker_worker_heartbeat_basic` | blocked on `WorkerHeartbeat.current_sticky_cache_size` / `total_sticky_cache_hit` (`WorkerHeartbeatMetrics`); also `PluginInfo`, `StorageDriverInfo`, docker OTEL |
+| `worker_heartbeat_without_exporter` | blocked on the same sticky-cache counters, plus `WorkerSlotsInfo.total_processed_tasks` |
+| `docker_worker_heartbeat_tuner` | blocked on `ResourceBasedSlotSupplier` / `TunerError.ResourceBasedNotImplemented` |
+| `worker_heartbeat_sticky_cache_miss` | blocked on `WorkerHeartbeat.total_sticky_cache_miss` |
+| `worker_heartbeat_multiple_workers` | matched (environment, shared grouping key, key filter, describe vs list, `ShuttingDown`) |
+| `worker_heartbeat_failure_metrics` | blocked on `WorkerSlotsInfo.last_interval_failure_tasks` / `total_failed_tasks` |
+| `worker_heartbeat_no_runtime_heartbeat` | matched |
+| `worker_heartbeat_skip_client_worker_set_check` | matched (environment absent; slot kind `Fixed` and the workflow poller reading echoed) |
+| `worker_heartbeat_reports_storage_driver_types` | blocked on `WorkerConfig.storage_drivers` / `StorageDriverInfo` |
+
+Live, `TEMPORAL_LIVE=1`, 127.0.0.1:7233, the three matched legs green twice (second with
+`BLOOD_NO_VERDICT_CACHE=1`). The six blocked legs skip with the symbol above even when the
+server is up. Offline they skip on `TEMPORAL_LIVE`.
+
+### Divergences
+
+- 2027-01-01 — **Slot and poller info are a snapshot the caller attaches, not an in-memory meter.** `capture_heartbeat_snapshot` reads `SlotDealer` and the one `PollScaler` this provide holds. Their callback closes over four `PollerHeartbeatState`s and `WorkerHeartbeatMetrics`. Sticky and nexus poller info stay unset. Sticky-cache hit/miss/size stay 0 — `WorkerHeartbeatMetrics.total_sticky_cache_hit` / `total_sticky_cache_miss` / `sticky_cache_size` are not ported.
+- 2027-01-01 — **`detect_worker_environment` is opt-in.** Native runtime, empty version, platform architecture from `std.os.host_cpu`, macos vs linux from `std.os.macos`. OS version, libc, and hosting environments (docker / k8s / lambda) stay unset — no `sysinfo`, no `/.dockerenv`. The unit-test presence flag is still an empty `EnvironmentInfo` unless the slot sets `detect_environment`.
+- 2027-01-01 — **Host name is still caller-supplied** (`"blood-worker"` in the live legs). Process id is `std.os.current_pid`, not `gethostname` / `process::id`.
+- 2027-01-01 — **`skip_client_worker_set_check` still does not admit a second worker.** The flag is accepted; the single-worker registry rejects overlap anyway. The integ leg starts one worker, so the server-visible claim (a heartbeat with no environment) holds.
+- 2027-01-01 — **Describe vs list is field-wise**, not prost `Eq`. We do not hold both decoded heartbeats as owned values at once. Compared: instance key, task queue, identity, environment, status.
+- 2027-01-01 — **`ListWorkers` and `DescribeWorker` are RPCs 29 and 30 of 123.** `git grep` only sees tracked files, so `status.sh` reports 30 once these wrappers are committed.

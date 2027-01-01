@@ -1,0 +1,133 @@
+namespace temporalio.client
+
+// The worker-descriptor RPC proxies. Their `proxier!` tags each `namespaced_request!` only —
+// not `IsUserLongPoll` — so a normal call uses the 30s deadline, not the 70s long-poll one.
+
+fn wdr_connection() -> Connection {
+    Connection {
+        target: "http://127.0.0.1:7233",
+        identity: "blood-test",
+        api_key: .None,
+        connect_timeout: .None,
+        retry_options: RetryOptions.default(),
+        headers: [],
+        binary_headers: [],
+        client_name: "temporal-blood",
+        client_version: "0.1.0",
+        grpc_compression: .None,
+        max_incoming_grpc_bytes: 4_194_304u64,
+        max_outgoing_grpc_bytes: 4_194_304u64,
+        queue_max_messages: 64u64,
+        queue_max_bytes: 8_388_608u64,
+        allow_private_ips: true,
+        capabilities: .None,
+    }
+}
+
+fn wdr_client() -> Client {
+    Client.new(wdr_connection(), ClientOptions.new("default"))
+}
+
+test "list_workers_is_not_a_long_poll" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let reply = temporal.api.workflowservice.v1.ListWorkersResponse.encode(
+            temporal.api.workflowservice.v1.ListWorkersResponse {
+                workers_info: [temporal.api.worker.v1.WorkerInfo {
+                    worker_heartbeat: .Some(temporal.api.worker.v1.WorkerHeartbeat {
+                        worker_instance_key: "wk-1",
+                        task_queue: "tq",
+                    }),
+                }],
+            },
+        )
+        let state = std.sync.Shared.new_mutex(
+            Script.empty().with("ListWorkers", [.Reply { proto: reply }]),
+        )
+        defer std.sync.Shared.release_mutex(move state)
+        provide { GrpcCaller.Scripted(state.share()) } {
+            let resp = Client.list_workers(
+                wdr_client(),
+                temporal.api.workflowservice.v1.ListWorkersRequest {
+                    r#namespace: "default",
+                    page_size: 200,
+                    query: "WorkerInstanceKey=\"wk-1\"",
+                    include_system_workers: false,
+                },
+                CallControls.normal(),
+            )?
+            assert resp.workers_info.len() == 1u64
+            if resp.workers_info[0].worker_heartbeat is .Some(hb) {
+                assert hb.worker_instance_key == "wk-1"
+                assert hb.task_queue == "tq"
+            } else {
+                assert false
+            }
+        }
+        let seen = std.sync.Shared.with_mutex(state, { mut s => { Script.requests(s) } })
+        assert seen.len() == 1u64
+        assert seen[0].service == WORKFLOW_SERVICE
+        assert seen[0].rpc == "ListWorkers"
+        // Their `proxier!` does not tag this RPC `IsUserLongPoll`.
+        assert seen[0].timeout_ms == OTHER_CALL_TIMEOUT_MS
+        let request = temporal.api.workflowservice.v1.ListWorkersRequest.decode(
+            seen[0].proto.view_of(),
+            proto.Options.standard(),
+        )?
+        assert request.r#namespace == "default"
+        assert request.page_size == 200
+        assert request.query == "WorkerInstanceKey=\"wk-1\""
+        assert !request.include_system_workers
+    }
+}
+
+test "describe_worker_is_not_a_long_poll" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let reply = temporal.api.workflowservice.v1.DescribeWorkerResponse.encode(
+            temporal.api.workflowservice.v1.DescribeWorkerResponse {
+                worker_info: .Some(temporal.api.worker.v1.WorkerInfo {
+                    worker_heartbeat: .Some(temporal.api.worker.v1.WorkerHeartbeat {
+                        worker_instance_key: "wk-1",
+                        worker_identity: "integ_tester",
+                        task_queue: "tq",
+                    }),
+                }),
+            },
+        )
+        let state = std.sync.Shared.new_mutex(
+            Script.empty().with("DescribeWorker", [.Reply { proto: reply }]),
+        )
+        defer std.sync.Shared.release_mutex(move state)
+        provide { GrpcCaller.Scripted(state.share()) } {
+            let resp = Client.describe_worker(
+                wdr_client(),
+                temporal.api.workflowservice.v1.DescribeWorkerRequest {
+                    r#namespace: "default",
+                    worker_instance_key: "wk-1",
+                },
+                CallControls.normal(),
+            )?
+            if resp.worker_info is .Some(info) {
+                if info.worker_heartbeat is .Some(hb) {
+                    assert hb.worker_instance_key == "wk-1"
+                    assert hb.worker_identity == "integ_tester"
+                    assert hb.task_queue == "tq"
+                } else {
+                    assert false
+                }
+            } else {
+                assert false
+            }
+        }
+        let seen = std.sync.Shared.with_mutex(state, { mut s => { Script.requests(s) } })
+        assert seen.len() == 1u64
+        assert seen[0].service == WORKFLOW_SERVICE
+        assert seen[0].rpc == "DescribeWorker"
+        assert seen[0].timeout_ms == OTHER_CALL_TIMEOUT_MS
+        let request = temporal.api.workflowservice.v1.DescribeWorkerRequest.decode(
+            seen[0].proto.view_of(),
+            proto.Options.standard(),
+        )?
+        assert request.r#namespace == "default"
+        assert request.worker_instance_key == "wk-1"
+    }
+}
