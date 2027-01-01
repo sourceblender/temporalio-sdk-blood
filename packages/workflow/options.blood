@@ -1,0 +1,771 @@
+namespace temporalio.workflow
+
+// The command options (their `crates/workflow/src/workflow_context/options.rs`).
+//
+// Ported from temporalio/sdk-rust @ 5aee6c9 (MIT, © Temporal Technologies). STAGE-7 MOVE:
+// the options types + the enums the options parameterise on move to the workflow crate —
+// their `workflow_context/options.rs` sits in `crates/workflow`, and their `temporalio-sdk`
+// re-exports every one of them (`pub use temporalio_workflow::{ActivityOptions, ...}`).
+// Their `ActivityCloseTimeouts` lives in common-wasm and is re-exported by the workflow
+// crate; the port keeps it next to the options it parameterises (a dated divergence in
+// docs/CLONE-MAP.md).
+//
+// The four proto-bridge helpers at the bottom (`proto_timeout`, `split_close_timeouts`,
+// `cancellation_to_proto`, `versioning_to_proto`) + `release_child_token` are their
+// `From<Options> for Proto` impls / private builder helpers — PRIVATE in their options.rs.
+// They are `pub` here because the port's context methods (which ride the boundary with the
+// stage-7 context move) call them; a dated divergence in docs/CLONE-MAP.md.
+/// Selects the worker versioning behavior intended for a command (their `VersioningIntent`).
+@derive(Copy, std.Eq, std.Show)
+pub enum VersioningIntent {
+    /// Let Core choose the appropriate behavior.
+    Unspecified,
+    /// Prefer a worker compatible with the current worker.
+    Compatible,
+    /// Use the target task queue's default worker version.
+    Default,
+}
+
+/// Their `#[derive(Default)]` / `#[default] Unspecified` — the SDK-default versioning intent.
+/// M6 Lane 8 stage 3.
+pub fn VersioningIntent.default() -> VersioningIntent {
+    .Unspecified
+}
+
+/// Represents Activity schedule-to-close and start-to-close timeouts for the purposes of
+/// specifying Activity options. Specifying at least one of them is required, but specifying
+/// both is also allowed. Note that this type does not cover all available timeout options for
+/// an Activity.
+@derive(Copy)
+pub enum ActivityCloseTimeouts {
+    /// Total time the Activity is allowed to run, including retries.
+    ScheduleToClose(std.time.Duration),
+    /// Maximum time of a single Activity execution attempt. Note that the Temporal Server doesn't
+    /// detect Worker process failures directly. It relies on this timeout to detect that an
+    /// Activity that didn't complete on time. So this timeout should be as short as the longest
+    /// possible execution of the Activity body. Potentially long running Activities must specify
+    /// `heartbeat_timeout` in options and heartbeat from the activity periodically for timely
+    /// failure detection.
+    StartToClose(std.time.Duration),
+    /// Applies both execution-attempt and overall-completion bounds.
+    ScheduleAndStartToClose {
+        /// Total time the Activity is allowed to run, including retries.
+        schedule_to_close: std.time.Duration,
+        /// Maximum time of a single Activity execution attempt.
+        start_to_close: std.time.Duration,
+    },
+}
+
+/// How the SDK reacts when an Activity is cancelled (their `ActivityCancellationType`).
+@derive(Copy, std.Eq, std.Show)
+pub enum ActivityCancellationType {
+    /// Request cancellation and wait for the activity to acknowledge it. This is their default
+    /// (`TryCancel` — the name is the proto's).
+    TryCancel,
+    /// Wait until the activity has completed cancellation before resolving the activity.
+    WaitCancellationCompleted,
+    /// Do not wait. The activity is abandoned from the workflow's point of view.
+    Abandon,
+}
+
+/// Their `#[derive(Default)]` / `#[default] TryCancel` — the SDK-default activity cancellation.
+/// M6 Lane 8 stage 3.
+pub fn ActivityCancellationType.default() -> ActivityCancellationType {
+    .TryCancel
+}
+
+/// Options for scheduling an activity (their `ActivityOptions`, subset).
+///
+/// Deferred: `cancellation_token`, `summary`, `priority`, and the experimental `event_groups`.
+/// None of those are read by the hello-world command.
+pub struct ActivityOptions {
+    /// Timeouts for activity completion. See `ActivityCloseTimeouts`.
+    pub close_timeouts: ActivityCloseTimeouts,
+    /// Identifier used to track the activity in workflow history. The activity function can read
+    /// it. Does not need to be unique. `.None` uses the context's sequence number
+    /// (`seq.to_string()`), which is what their `ActivityOptions::into_command` fills in.
+    pub activity_id: std.Option<str> = .None,
+    /// Task queue to schedule the activity in. `.None` uses the same task queue as the parent
+    /// workflow — the server rejects a schedule command with an empty task queue name.
+    pub task_queue: std.Option<str> = .None,
+    /// Time that the Activity Task can stay in the Task Queue before it is picked up by a Worker.
+    /// Do not specify this timeout unless host-specific task queues are being used for routing.
+    /// `schedule_to_start_timeout` is always non-retryable.
+    pub schedule_to_start_timeout: std.Option<std.time.Duration> = .None,
+    /// Heartbeat interval. The activity must heartbeat before this interval passes after the last
+    /// heartbeat or the activity start.
+    pub heartbeat_timeout: std.Option<std.time.Duration> = .None,
+    /// Determines what the SDK does when the Activity is cancelled.
+    pub cancellation_type: ActivityCancellationType = .TryCancel,
+    /// Activity retry policy.
+    pub retry_policy: std.Option<temporalio.common.RetryPolicy> = .None,
+    /// If true, disable eager execution for this activity.
+    pub do_not_eagerly_execute: bool = false,
+    /// Worker versioning intent for the schedule command.
+    pub versioning_intent: VersioningIntent = .Unspecified,
+    /// Their `ActivityOptions.cancellation_token` — `.None` inherits the workflow's root
+    /// cancellation. M6 Lane 8 stage 6.
+    pub cancellation_token: std.Option<WorkflowCancellationToken> = .None,
+    /// Their experimental `ActivityOptions.event_groups` — markers attached to the
+    /// `ScheduleActivity` command in addition to the enclosing scope's groups. M6 Lane 8 stage 6.
+    pub event_groups: std.Vec<EventGroup> = [],
+}
+
+/// Options with only `start_to_close_timeout` set (their `ActivityOptions::start_to_close_timeout`).
+pub fn ActivityOptions.start_to_close_timeout(d: std.time.Duration) -> ActivityOptions {
+    ActivityOptions { close_timeouts: .StartToClose(d) }
+}
+
+/// Options with only `schedule_to_close_timeout` set (their
+/// `ActivityOptions::schedule_to_close_timeout`).
+pub fn ActivityOptions.schedule_to_close_timeout(d: std.time.Duration) -> ActivityOptions {
+    ActivityOptions { close_timeouts: .ScheduleToClose(d) }
+}
+
+/// Their `ActivityOptions::into_command` — the `ScheduleActivity` command.
+///
+/// Divergences: their `headers` / `priority` / `summary` legs are deferred (no oracle leg
+/// reads them); their `task_queue.unwrap_or_default()` leaves an EMPTY queue — the port's
+/// `execute_activity` fills the parent's task queue instead (the server rejects an empty queue
+/// name), so this leg asserts the timeout + cancellation mapping only. The experimental
+/// `event_groups` leg landed in stage 6 (the command carries the group markers; the runner's
+/// `record_command` merges the enclosing scope on top).
+pub fn ActivityOptions.into_command(
+    move opts: ActivityOptions,
+    seq: u32,
+    move activity_type: str,
+    move args: std.Vec<temporal.api.common.v1.Payload>,
+) -> coresdk.workflow_commands.WorkflowCommand {
+    // The cancellation token never rides the command (the cached future holds it) — consume the
+    // linear handle (their `.take()` happens in `execute_activity`, not in `into_command`). M6
+    // Lane 8 stage 6.
+    WorkflowCancellationToken.release_opt(move opts.cancellation_token)
+    let activity_id: str = match opts.activity_id {
+        .Some(id) => id.clone(),
+        .None => std.text.show(seq),
+    }
+    let task_queue: str = match opts.task_queue {
+        .Some(q) => q.clone(),
+        .None => "",
+    }
+    let heartbeat: std.Option<std.time.Duration> = match opts.heartbeat_timeout {
+        .Some(h) => .Some(h),
+        .None => .None,
+    }
+    let (schedule_to_close, start_to_close) = split_close_timeouts(move opts.close_timeouts)
+    let cancellation: ActivityCancellationType = opts.cancellation_type
+    let retry: std.Option<temporal.api.common.v1.RetryPolicy> = match opts.retry_policy {
+        .Some(p) => .Some(temporalio.common.RetryPolicy.into_raw(move p)),
+        .None => .None,
+    }
+    let eager_disabled: bool = opts.do_not_eagerly_execute
+    let versioning: VersioningIntent = opts.versioning_intent
+    let markers = EventGroup.to_markers(move opts.event_groups)
+    coresdk.workflow_commands.WorkflowCommand {
+        event_group_markers: markers,
+        variant: .Some(.ScheduleActivity(coresdk.workflow_commands.ScheduleActivity {
+            seq: seq,
+            activity_id: activity_id,
+            activity_type: activity_type,
+            task_queue: task_queue,
+            arguments: args,
+            schedule_to_close_timeout: proto_timeout(schedule_to_close),
+            schedule_to_start_timeout: proto_timeout(opts.schedule_to_start_timeout),
+            start_to_close_timeout: proto_timeout(start_to_close),
+            heartbeat_timeout: proto_timeout(heartbeat),
+            cancellation_type: cancellation_to_proto(cancellation),
+            do_not_eagerly_execute: eager_disabled,
+            versioning_intent: versioning_to_proto(versioning),
+            retry_policy: retry,
+        })),
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// M6 Lane 8 stage 3 — the command surface: child workflows, signal/cancel-external,
+// continue-as-new. Ported from temporalio/sdk-rust `crates/workflow/src/workflow_context.rs`
+// (the child + external legs) and `crates/workflow/src/workflow_context/options.rs`
+// (`ChildWorkflowOptions` / `ContinueAsNewOptions` / `SignalWorkflowOptions` /
+// `CancelExternalWorkflowOptions` / `LocalActivityOptions` + their enums) @ 5aee6c9.
+// ---------------------------------------------------------------------------------------------
+
+/// When child-workflow cancellation is reported to its parent (their
+/// `ChildWorkflowCancellationType`, `workflow_context/options.rs`).
+@derive(Copy, std.Eq, std.Show)
+pub enum ChildWorkflowCancellationType {
+    /// Do not request cancellation.
+    Abandon,
+    /// Request cancellation and report it immediately.
+    TryCancel,
+    /// Wait until cancellation has completed (their `#[default]`).
+    WaitCancellationCompleted,
+    /// Wait until the cancellation request is acknowledged.
+    WaitCancellationRequested,
+}
+
+/// Their `From<ChildWorkflowCancellationType> for ProtoChildWorkflowCancellationType`.
+pub fn ChildWorkflowCancellationType.into_proto(
+    c: ChildWorkflowCancellationType,
+) -> coresdk.child_workflow.ChildWorkflowCancellationType {
+    match c {
+        .Abandon => .Abandon,
+        .TryCancel => .TryCancel,
+        .WaitCancellationCompleted => .WaitCancellationCompleted,
+        .WaitCancellationRequested => .WaitCancellationRequested,
+    }
+}
+
+/// Their `#[derive(Default)]` / `#[default] WaitCancellationCompleted` — the SDK-default child
+/// cancellation. M6 Lane 8 stage 3.
+pub fn ChildWorkflowCancellationType.default() -> ChildWorkflowCancellationType {
+    .WaitCancellationCompleted
+}
+
+/// Controls what happens to a child workflow when its parent closes (their `ParentClosePolicy`).
+@derive(Copy, std.Eq, std.Show)
+pub enum ParentClosePolicy {
+    /// Let the server choose its default (their `#[default]`).
+    Unspecified,
+    /// Terminate the child workflow.
+    Terminate,
+    /// Leave the child workflow running.
+    Abandon,
+    /// Request cancellation of the child workflow.
+    RequestCancel,
+}
+
+/// Their `From<ParentClosePolicy> for ProtoParentClosePolicy`.
+pub fn ParentClosePolicy.into_proto(p: ParentClosePolicy) -> coresdk.child_workflow.ParentClosePolicy {
+    match p {
+        .Unspecified => .Unspecified,
+        .Terminate => .Terminate,
+        .Abandon => .Abandon,
+        .RequestCancel => .RequestCancel,
+    }
+}
+
+/// Their `#[derive(Default)]` / `#[default] Unspecified`. M6 Lane 8 stage 3.
+pub fn ParentClosePolicy.default() -> ParentClosePolicy {
+    .Unspecified
+}
+
+/// Controls whether a closed workflow ID may be reused (their `WorkflowIdReusePolicy`).
+@derive(Copy, std.Eq, std.Show)
+pub enum WorkflowIdReusePolicy {
+    /// Use the SDK default of allowing duplicate IDs (their `#[default]`).
+    Unspecified,
+    /// Allow the workflow ID to be reused.
+    AllowDuplicate,
+    /// Allow reuse only when the previous execution failed.
+    AllowDuplicateFailedOnly,
+    /// Reject reuse of the workflow ID.
+    RejectDuplicate,
+    /// Terminate a running execution before reusing the ID.
+    TerminateIfRunning,
+}
+
+/// Their `From<WorkflowIdReusePolicy> for ProtoWorkflowIdReusePolicy`.
+pub fn WorkflowIdReusePolicy.into_proto(
+    p: WorkflowIdReusePolicy,
+) -> temporal.api.enums.v1.WorkflowIdReusePolicy {
+    match p {
+        .Unspecified => .Unspecified,
+        .AllowDuplicate => .AllowDuplicate,
+        .AllowDuplicateFailedOnly => .AllowDuplicateFailedOnly,
+        .RejectDuplicate => .RejectDuplicate,
+        .TerminateIfRunning => .TerminateIfRunning,
+    }
+}
+
+/// Their `#[derive(Default)]` / `#[default] Unspecified`. M6 Lane 8 stage 3.
+pub fn WorkflowIdReusePolicy.default() -> WorkflowIdReusePolicy {
+    .Unspecified
+}
+
+/// Options for scheduling a child workflow (their `ChildWorkflowOptions`).
+///
+/// Deferred: `search_attributes`, `priority`, the experimental `versioning_override` (the
+/// versioning override needs the `WorkerDeploymentVersion` type the standing deferral owns). The
+/// `event_groups` field LANDED in stage 6.
+pub struct ChildWorkflowOptions {
+    /// Workflow ID. If unset or empty, the parent workflow generates a deterministic UUIDv4
+    /// (their `base_ctx.uuid4()` — drawn from the run's random stream).
+    pub workflow_id: std.Option<str> = .None,
+    /// Task queue to schedule the workflow in. `.None` uses the parent's task queue.
+    pub task_queue: std.Option<str> = .None,
+    /// Cancellation strategy for the child workflow (their `cancel_type`).
+    pub cancel_type: ChildWorkflowCancellationType = .WaitCancellationCompleted,
+    /// Their `ChildWorkflowOptions.cancellation_token` — `.None` inherits the workflow's root
+    /// cancellation (their `unwrap_or_else(|| base_ctx.cancellation_token())`).
+    pub cancellation_token: std.Option<WorkflowCancellationToken> = .None,
+    /// How to respond to the parent workflow ending.
+    pub parent_close_policy: ParentClosePolicy = .Unspecified,
+    /// Static summary of the child workflow (the command's user metadata).
+    pub static_summary: std.Option<str> = .None,
+    /// Static details of the child workflow (the command's user metadata).
+    pub static_details: std.Option<str> = .None,
+    /// Set the policy for reusing the workflow id.
+    pub id_reuse_policy: WorkflowIdReusePolicy = .Unspecified,
+    /// Optionally set the execution timeout for the workflow.
+    pub execution_timeout: std.Option<std.time.Duration> = .None,
+    /// Optionally indicates the default run timeout for a workflow run.
+    pub run_timeout: std.Option<std.time.Duration> = .None,
+    /// Optionally indicates the default task timeout for a workflow run.
+    pub task_timeout: std.Option<std.time.Duration> = .None,
+    /// Optionally set a cron schedule for the workflow.
+    pub cron_schedule: std.Option<str> = .None,
+    /// Optionally set a retry policy for the child workflow.
+    pub retry_policy: std.Option<temporalio.common.RetryPolicy> = .None,
+    /// Their experimental `ChildWorkflowOptions.event_groups` — markers attached to the
+    /// `StartChildWorkflowExecution` command IN ADDITION to the enclosing scope's groups. M6
+    /// Lane 8 stage 6.
+    pub event_groups: std.Vec<EventGroup> = [],
+}
+
+/// Their `ChildWorkflowOptions::workflow_id` — a shorthand constructor.
+pub fn ChildWorkflowOptions.workflow_id(move workflow_id: str) -> ChildWorkflowOptions {
+    ChildWorkflowOptions { workflow_id: .Some(workflow_id) }
+}
+
+/// Their `ChildWorkflowOptions::default()` (the builder's all-defaults build) — the
+/// SDK-default child options. M6 Lane 8 stage 3.
+pub fn ChildWorkflowOptions.default() -> ChildWorkflowOptions {
+    ChildWorkflowOptions {}
+}
+
+/// Consume a `ChildWorkflowOptions`'s linear token without building a command — the
+/// resolution-found exit path of `start_child_workflow` (their `.take()` leaves no token on the
+/// command). M6 Lane 8 stage 3.
+pub fn release_child_token(move opts: ChildWorkflowOptions) -> () {
+    let token: std.Option<WorkflowCancellationToken> = opts.cancellation_token
+    WorkflowCancellationToken.release_opt(move token)
+}
+
+/// Their `ChildWorkflowOptions::into_command` — the `StartChildWorkflowExecution` command.
+///
+/// Divergences: their `headers: HashMap<String, Payload>` has no analogue (the one-JSON
+/// convention); their `id_reuse_policy`'s `Unspecified` maps to the command's `AllowDuplicate`
+/// (their match INSIDE `into_command`, not the enum's `From`); their `versioning_override` is
+/// deferred. The experimental `event_groups` leg landed in stage 6 (the command carries the
+/// group markers; the runner's `record_command` merges the enclosing scope on top).
+pub fn ChildWorkflowOptions.into_command(
+    move opts: ChildWorkflowOptions,
+    seq: u32,
+    move workflow_type: str,
+    move args: std.Vec<temporal.api.common.v1.Payload>,
+    move workflow_id: str,
+) -> coresdk.workflow_commands.WorkflowCommand {
+    // Their `start_child_workflow` takes the token OFF the options before `into_command`
+    // (`opts.cancellation_token.take()`) and wires it to the child's result future; the command
+    // never carries it. The port consumes it here so `opts` is fully consumed.
+    let token: std.Option<WorkflowCancellationToken> = opts.cancellation_token
+    WorkflowCancellationToken.release_opt(move token)
+    let markers: std.Vec<temporal.api.sdk.v1.EventGroupMarker> =
+        EventGroup.to_markers(opts.event_groups)
+    let task_queue: str = match opts.task_queue {
+        .Some(q) => q.clone(),
+        .None => "",
+    }
+    let cron: str = match opts.cron_schedule {
+        .Some(c) => c.clone(),
+        .None => "",
+    }
+    let cancel_type: coresdk.child_workflow.ChildWorkflowCancellationType =
+        ChildWorkflowCancellationType.into_proto(opts.cancel_type)
+    let parent_close: coresdk.child_workflow.ParentClosePolicy =
+        ParentClosePolicy.into_proto(opts.parent_close_policy)
+    // Their `into_command`'s id-reuse match: `Unspecified => AllowDuplicate`.
+    let id_reuse: temporal.api.enums.v1.WorkflowIdReusePolicy = match opts.id_reuse_policy {
+        .Unspecified => .AllowDuplicate,
+        .AllowDuplicate => .AllowDuplicate,
+        .AllowDuplicateFailedOnly => .AllowDuplicateFailedOnly,
+        .RejectDuplicate => .RejectDuplicate,
+        .TerminateIfRunning => .TerminateIfRunning,
+    }
+    let retry: std.Option<temporal.api.common.v1.RetryPolicy> = match opts.retry_policy {
+        .Some(p) => .Some(temporalio.common.RetryPolicy.into_raw(move p)),
+        .None => .None,
+    }
+    coresdk.workflow_commands.WorkflowCommand {
+        user_metadata: command_user_metadata(opts.static_summary, opts.static_details),
+        event_group_markers: markers,
+        variant: .Some(.StartChildWorkflowExecution(coresdk.workflow_commands.StartChildWorkflowExecution {
+            seq: seq,
+            workflow_id: workflow_id,
+            workflow_type: workflow_type,
+            task_queue: task_queue,
+            input: args,
+            cancellation_type: cancel_type,
+            parent_close_policy: parent_close,
+            workflow_id_reuse_policy: id_reuse,
+            workflow_execution_timeout: proto_timeout(opts.execution_timeout),
+            workflow_run_timeout: proto_timeout(opts.run_timeout),
+            workflow_task_timeout: proto_timeout(opts.task_timeout),
+            cron_schedule: cron,
+            retry_policy: retry,
+        })),
+    }
+}
+
+/// Their `command_with_metadata`'s user-metadata leg — `.None` when neither summary nor details
+/// is set, else a `UserMetadata` carrying the two JSON payloads.
+pub fn command_user_metadata(
+    move summary: std.Option<str>,
+    move details: std.Option<str>,
+) -> std.Option<temporal.api.sdk.v1.UserMetadata> {
+    if summary is .None && details is .None {
+        return .None
+    }
+    .Some(temporal.api.sdk.v1.UserMetadata {
+        summary: match move summary {
+            .Some(s) => .Some(temporalio.common.to_json_payload(s)),
+            .None => .None,
+        },
+        details: match move details {
+            .Some(d) => .Some(temporalio.common.to_json_payload(d)),
+            .None => .None,
+        },
+    })
+}
+
+/// Options for continuing a workflow as a new execution (their `ContinueAsNewOptions`).
+///
+/// Unset fields inherit the current workflow's values where applicable. Deferred: `headers` (no
+/// analogue — the one-JSON convention). The `memo` / `search_attributes` /
+/// `initial_versioning_behavior` / `event_groups` legs LANDED in stage 6 at the PROTO level
+/// (their typed `MemoValues` / `SearchAttributes` need the common package's typed keys — the
+/// proto-level entries serve the stage-6 legs; their `sync_workflow_context_continue_as_new_
+/// applies_options` leg reads the proto mapping).
+pub struct ContinueAsNewOptions {
+    /// Override the workflow type for the new execution. `.None` reuses the current type.
+    pub workflow_type: std.Option<str> = .None,
+    /// Task queue for the new execution. `.None` reuses the current task queue.
+    pub task_queue: std.Option<str> = .None,
+    /// Timeout for a single run of the new workflow.
+    pub run_timeout: std.Option<std.time.Duration> = .None,
+    /// Timeout of a single workflow task.
+    pub task_timeout: std.Option<std.time.Duration> = .None,
+    /// Delay before the first workflow task of the continued run is scheduled.
+    pub backoff_start_interval: std.Option<std.time.Duration> = .None,
+    /// Retry policy for the new execution. `.None` reuses the current policy.
+    pub retry_policy: std.Option<temporalio.common.RetryPolicy> = .None,
+    /// Whether the new workflow should run on a worker with a compatible build id.
+    pub versioning_intent: std.Option<VersioningIntent> = .None,
+    /// Their `ContinueAsNewOptions.memo` — the continued run's memo entries (their `MemoValues`
+    /// at the proto level: key + payload). M6 Lane 8 stage 6.
+    pub memo: std.Vec<ContinueAsNewMemoEntry> = [],
+    /// Their `ContinueAsNewOptions.search_attributes` — `.Some` overrides the new run's search
+    /// attributes (an `Some(empty)` PRESERVES the empty override — their
+    /// `continue_as_new_preserves_explicit_empty_search_attributes`). M6 Lane 8 stage 6.
+    pub search_attributes: std.Option<temporal.api.common.v1.SearchAttributes> = .None,
+    /// Their `ContinueAsNewOptions.initial_versioning_behavior`. `.None` → the proto's
+    /// `Unspecified` (their `unwrap_or(Default::default())`). M6 Lane 8 stage 6.
+    pub initial_versioning_behavior: std.Option<temporal.api.enums.v1.ContinueAsNewVersioningBehavior> = .None,
+    /// Their experimental `ContinueAsNewOptions.event_groups` — markers attached to the
+    /// continue-as-new command IN ADDITION to the enclosing scope's groups (the merge happens in
+    /// `continue_as_new`; the markers ride the `WorkflowYield.ContinueAsNew`). M6 Lane 8 stage 6.
+    pub event_groups: std.Vec<EventGroup> = [],
+}
+
+/// One proto-level memo entry of a continue-as-new (their `MemoValues`' key + `MemoValue`). M6
+/// Lane 8 stage 6.
+pub struct ContinueAsNewMemoEntry {
+    /// The memo key.
+    pub key: str,
+    /// The memo value's payload.
+    pub value: temporal.api.common.v1.Payload,
+}
+
+/// Their `ContinueAsNewOptions::default()` (the struct's `#[derive(Default)]`) — every field
+/// inherits the current workflow's values. M6 Lane 8 stage 3.
+pub fn ContinueAsNewOptions.default() -> ContinueAsNewOptions {
+    ContinueAsNewOptions {}
+}
+
+/// Their `ContinueAsNewOptions::into_request` — the `ContinueAsNewWorkflowExecution` command
+/// attributes.
+///
+/// Divergences: their `headers` leg has no analogue here (deferred); their `payload_converter` is
+/// the one-JSON convention. The memo / search-attribute / initial-versioning-behavior legs landed
+/// in stage 6 at the proto level.
+pub fn ContinueAsNewOptions.into_request(
+    move opts: ContinueAsNewOptions,
+    move workflow_type: str,
+    move arguments: std.Vec<temporal.api.common.v1.Payload>,
+) -> coresdk.workflow_commands.ContinueAsNewWorkflowExecution {
+    let task_queue: str = match opts.task_queue {
+        .Some(q) => q.clone(),
+        .None => "",
+    }
+    let retry: std.Option<temporal.api.common.v1.RetryPolicy> = match opts.retry_policy {
+        .Some(p) => .Some(temporalio.common.RetryPolicy.into_raw(move p)),
+        .None => .None,
+    }
+    // Their `unwrap_or(VersioningIntent::Unspecified)` → the proto.
+    let versioning: coresdk.common.VersioningIntent = match opts.versioning_intent {
+        .Some(v) => versioning_to_proto(v),
+        .None => .Unspecified,
+    }
+    // Their `initial_versioning_behavior.unwrap_or(Default::default())` — the proto enum's
+    // default is `Unspecified`.
+    let initial_behavior: temporal.api.enums.v1.ContinueAsNewVersioningBehavior =
+        match opts.initial_versioning_behavior {
+            .Some(b) => b,
+            .None => .Unspecified,
+        }
+    let memo_entries: std.Vec<coresdk.workflow_commands.ContinueAsNewWorkflowExecution_MemoEntry> = []
+    let mi: u64 = 0
+    while mi < opts.memo.len() {
+        let entry = opts.memo[mi].clone()
+        memo_entries.push(coresdk.workflow_commands.ContinueAsNewWorkflowExecution_MemoEntry {
+            key: entry.key,
+            value: .Some(entry.value),
+        })
+        mi += 1
+    }
+    coresdk.workflow_commands.ContinueAsNewWorkflowExecution {
+        workflow_type: match opts.workflow_type {
+            .Some(t) => t,
+            .None => workflow_type,
+        },
+        task_queue: task_queue,
+        arguments: arguments,
+        workflow_run_timeout: proto_timeout(opts.run_timeout),
+        workflow_task_timeout: proto_timeout(opts.task_timeout),
+        memo: memo_entries,
+        search_attributes: opts.search_attributes,
+        retry_policy: retry,
+        versioning_intent: versioning,
+        initial_versioning_behavior: initial_behavior,
+        backoff_start_interval: proto_timeout(opts.backoff_start_interval),
+    }
+}
+
+/// Options for signaling a workflow from another workflow (their `SignalWorkflowOptions`).
+///
+/// Deferred: `summary` (the command's user metadata). The `event_groups` field LANDED in stage 6.
+pub struct SignalWorkflowOptions {
+    /// Cancellation token for this signal. `.None` inherits the workflow's root cancellation.
+    pub cancellation_token: std.Option<WorkflowCancellationToken> = .None,
+    /// Their experimental `SignalWorkflowOptions.event_groups` — markers attached to the
+    /// `SignalExternalWorkflowExecution` command IN ADDITION to the enclosing scope's groups. M6
+    /// Lane 8 stage 6.
+    pub event_groups: std.Vec<EventGroup> = [],
+}
+
+/// Options for requesting cancellation of an external workflow (their
+/// `CancelExternalWorkflowOptions`). The `event_groups` field LANDED in stage 6.
+pub struct CancelExternalWorkflowOptions {
+    /// Cancellation reason sent with the request.
+    pub reason: std.Option<str> = .None,
+    /// Their experimental `CancelExternalWorkflowOptions.event_groups` — markers attached to
+    /// the `RequestCancelExternalWorkflowExecution` command IN ADDITION to the enclosing scope's
+    /// groups. M6 Lane 8 stage 6.
+    pub event_groups: std.Vec<EventGroup> = [],
+}
+
+/// Options for scheduling a local activity (their `LocalActivityOptions`, subset).
+///
+/// The OPTIONS mapping (the `include_arguments_in_marker` leg their `options.rs` test reads + the
+/// 100s `schedule_to_close` normalization their `into_command` runs) landed in stage 3; the
+/// `execute_local_activity` lang surface + the cancellation token + the experimental
+/// `event_groups` + the backoff-leg timeouts landed in stage 6. Deferred: `summary`,
+/// `priority`, the `local_activity_origin` on the INITIAL command (their `into_command` sets
+/// `None`; the retry command carries the backoff's origin).
+pub struct LocalActivityOptions {
+    /// Identifier used to track the activity in workflow history. `.None` uses the context's
+    /// sequence number (their `into_command`'s `unwrap_or_else(|| seq.to_string())`).
+    pub activity_id: std.Option<str> = .None,
+    /// Activity retry policy.
+    pub retry_policy: std.Option<temporalio.common.RetryPolicy> = .None,
+    /// How the activity will cancel.
+    pub cancel_type: ActivityCancellationType = .TryCancel,
+    /// Whether to record the local activity's serialized arguments in the marker.
+    pub include_arguments_in_marker: bool = false,
+    /// How long the caller is willing to wait for local activity completion.
+    pub schedule_to_close_timeout: std.Option<std.time.Duration> = .None,
+    /// How long the LA may stay unscheduled. M6 Lane 8 stage 6.
+    pub schedule_to_start_timeout: std.Option<std.time.Duration> = .None,
+    /// How long one LA attempt may run. M6 Lane 8 stage 6.
+    pub start_to_close_timeout: std.Option<std.time.Duration> = .None,
+    /// The backoff threshold the LA machine reads (their `LocalActivityOptions.
+    /// timer_backoff_threshold` — beyond it the machine resolves `.Backoff` instead of
+    /// retrying inline, and `execute_local_activity` runs the `LATimerBackoffFut` chain). M6
+    /// Lane 8 stage 6.
+    pub timer_backoff_threshold: std.Option<std.time.Duration> = .None,
+    /// Cancellation token for this LA. `.None` inherits the workflow's root cancellation. M6
+    /// Lane 8 stage 6.
+    pub cancellation_token: std.Option<WorkflowCancellationToken> = .None,
+    /// Their experimental `LocalActivityOptions.event_groups` — markers attached to the
+    /// `ScheduleLocalActivity` command IN ADDITION to the enclosing scope's groups. The
+    /// `LATimerBackoffFut` clones them onto the backoff timer. M6 Lane 8 stage 6.
+    pub event_groups: std.Vec<EventGroup> = [],
+}
+
+/// Their `LocalActivityOptions::default()` (the builder's all-defaults build). M6 Lane 8
+/// stage 3.
+pub fn LocalActivityOptions.default() -> LocalActivityOptions {
+    LocalActivityOptions {}
+}
+
+/// Their `LocalActivityOptions::into_command` — the `ScheduleLocalActivity` command.
+///
+/// Their first act normalizes an omitted `schedule_to_close_timeout` to 100s ("tests and some
+/// workflow code rely on the historical SDK behavior where omitted local activity timeouts are
+/// normalized before the command is emitted").
+pub fn LocalActivityOptions.into_command(
+    move opts: LocalActivityOptions,
+    seq: u32,
+    move activity_type: str,
+    move args: std.Vec<temporal.api.common.v1.Payload>,
+) -> coresdk.workflow_commands.WorkflowCommand {
+    // Their `into_command` never carries the cancellation token (the fut holds it) — the port
+    // releases the linear handle. M6 Lane 8 stage 6.
+    WorkflowCancellationToken.release_opt(move opts.cancellation_token)
+    let activity_id: str = match opts.activity_id {
+        .Some(id) => id.clone(),
+        .None => std.text.show(seq),
+    }
+    // Their `get_or_insert(Duration::from_secs(100))` normalization.
+    let schedule_to_close: std.Option<std.time.Duration> = match opts.schedule_to_close_timeout {
+        .Some(d) => .Some(d),
+        .None => .Some(std.time.seconds(100)),
+    }
+    let retry: std.Option<temporal.api.common.v1.RetryPolicy> = match opts.retry_policy {
+        .Some(p) => .Some(temporalio.common.RetryPolicy.into_raw(move p)),
+        .None => .None,
+    }
+    // Their experimental `event_groups` ride as the command's DIRECT markers (their
+    // `into_command`'s `to_markers(self.event_groups)`). M6 Lane 8 stage 6.
+    let markers: std.Vec<temporal.api.sdk.v1.EventGroupMarker> =
+        EventGroup.to_markers(opts.event_groups)
+    coresdk.workflow_commands.WorkflowCommand {
+        event_group_markers: markers,
+        variant: .Some(.ScheduleLocalActivity(coresdk.workflow_commands.ScheduleLocalActivity {
+            seq: seq,
+            activity_id: activity_id,
+            activity_type: activity_type,
+            arguments: args,
+            schedule_to_close_timeout: proto_timeout(schedule_to_close),
+            schedule_to_start_timeout: proto_timeout(opts.schedule_to_start_timeout),
+            start_to_close_timeout: proto_timeout(opts.start_to_close_timeout),
+            retry_policy: retry,
+            local_retry_threshold: proto_timeout(opts.timer_backoff_threshold),
+            cancellation_type: cancellation_to_proto(opts.cancel_type),
+            include_arguments_in_marker: opts.include_arguments_in_marker,
+            // Their initial command: attempt 1, no original schedule time, no origin (the
+            // RETRY command carries the backoff's attempt/origin — `local_activity_no_timer_
+            // retry`). M6 Lane 8 stage 6.
+            attempt: 1u32,
+            original_schedule_time: .None,
+            local_activity_origin: .None,
+        })),
+    }
+}
+
+/// Options for a timer (their `TimerOptions`, `crates/workflow/src/workflow_context/options.rs`).
+///
+/// Deferred: `summary` (the command's user metadata — no stage-6 leg reads it). The
+/// `event_groups` field LANDED in stage 6 (their experimental `TimerOptions.event_groups`).
+pub struct TimerOptions {
+    /// The timer's duration.
+    pub duration: std.time.Duration,
+    /// Their `TimerOptions.cancellation_token` — `.None` inherits the workflow's root
+    /// cancellation (their `unwrap_or_else(|| base_ctx.cancellation_token())`): a detached
+    /// token (`WorkflowCancellationToken.new()`) shields the timer from the workflow's
+    /// cancellation (their `ShieldedCancellationWf`).
+    pub cancellation_token: std.Option<WorkflowCancellationToken> = .None,
+    /// Their experimental `TimerOptions.event_groups` — markers attached to the `StartTimer`
+    /// command IN ADDITION to the enclosing scope's groups. M6 Lane 8 stage 6.
+    pub event_groups: std.Vec<EventGroup> = [],
+}
+
+/// Options with only the duration set (their `From<Duration> for TimerOptions` — the spelling
+/// every stage-1 oracle leg used).
+pub fn TimerOptions.from_duration(d: std.time.Duration) -> TimerOptions {
+    TimerOptions { duration: d }
+}
+
+/// Options for cancelling a child workflow (their `CancelChildWorkflowOptions`). M6 Lane 8
+/// stage 6.
+pub struct CancelChildWorkflowOptions {
+    /// Cancellation reason sent with the request.
+    pub reason: str = "",
+    /// Their experimental `CancelChildWorkflowOptions.event_groups` — markers attached to the
+    /// cancel command IN ADDITION to the caller's scope. M6 Lane 8 stage 6.
+    pub event_groups: std.Vec<EventGroup> = [],
+}
+
+/// Options for `patched_with_options` (their `PatchedOptions`). M6 Lane 8 stage 6.
+pub struct PatchedOptions {
+    /// Their experimental `PatchedOptions.event_groups`. M6 Lane 8 stage 6.
+    pub event_groups: std.Vec<EventGroup> = [],
+}
+
+/// Options for `deprecate_patch_with_options` (their `DeprecatePatchOptions`). M6 Lane 8 stage 6.
+pub struct DeprecatePatchOptions {
+    /// Their experimental `DeprecatePatchOptions.event_groups`. M6 Lane 8 stage 6.
+    pub event_groups: std.Vec<EventGroup> = [],
+}
+
+/// One proto-level memo update (their `(key, Option<MemoValue>)` entry — `.None` REMOVES the key
+/// with the removal payload, their `MemoValue::new(())` → `binary/null`). M6 Lane 8 stage 6.
+pub struct MemoEntryUpdate {
+    /// The memo key.
+    pub key: str,
+    /// The memo value's payload, or `.None` to remove the key.
+    pub value: std.Option<temporal.api.common.v1.Payload> = .None,
+}
+
+/// Options for `upsert_memo_with_options` (their `UpsertMemoOptions`). M6 Lane 8 stage 6.
+pub struct UpsertMemoOptions {
+    /// Their experimental `UpsertMemoOptions.event_groups`. M6 Lane 8 stage 6.
+    pub event_groups: std.Vec<EventGroup> = [],
+}
+
+/// One proto-level search-attribute update (their `SearchAttributeUpdate` — `.None` UNSETS the
+/// key; the wire encoding of an unset is the entry's empty value). M6 Lane 8 stage 6.
+pub struct SearchAttributeEntryUpdate {
+    /// The search attribute key.
+    pub key: str,
+    /// The value's payload, or `.None` to unset the key.
+    pub value: std.Option<temporal.api.common.v1.Payload> = .None,
+}
+
+/// Options for `upsert_search_attributes_with_options` (their `UpsertSearchAttributesOptions`).
+/// M6 Lane 8 stage 6.
+pub struct UpsertSearchAttributesOptions {
+    /// Their experimental `UpsertSearchAttributesOptions.event_groups`. M6 Lane 8 stage 6.
+    pub event_groups: std.Vec<EventGroup> = [],
+}
+
+pub fn proto_timeout(d: std.Option<std.time.Duration>) -> std.Option<google.protobuf.Duration> {
+    match d {
+        .Some(dur) => .Some(temporalio.common.duration_to_proto_duration(dur)),
+        .None => .None,
+    }
+}
+
+pub fn split_close_timeouts(move t: ActivityCloseTimeouts) -> (std.Option<std.time.Duration>, std.Option<std.time.Duration>) {
+    match move t {
+        .ScheduleToClose(d) => (.Some(d), .None),
+        .StartToClose(d) => (.None, .Some(d)),
+        .ScheduleAndStartToClose { schedule_to_close, start_to_close } => (.Some(schedule_to_close), .Some(start_to_close)),
+    }
+}
+
+pub fn cancellation_to_proto(c: ActivityCancellationType) -> coresdk.workflow_commands.ActivityCancellationType {
+    match c {
+        .TryCancel => .TryCancel,
+        .WaitCancellationCompleted => .WaitCancellationCompleted,
+        .Abandon => .Abandon,
+    }
+}
+
+pub fn versioning_to_proto(v: VersioningIntent) -> coresdk.common.VersioningIntent {
+    match v {
+        .Unspecified => .Unspecified,
+        .Compatible => .Compatible,
+        .Default => .Default,
+    }
+}
