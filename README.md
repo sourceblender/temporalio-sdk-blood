@@ -16,9 +16,9 @@ and depend on the workspace packages.
 <!-- BEGIN generated-status -->
 | | count | how |
 |---|---|---|
-| Offline tests | **1005 passed**, 70 skipped, 0 failed (1075 declared) | `blood test` |
-| Live tests | **1070 passed**, 5 skipped, 0 failed | `TEMPORAL_LIVE=1 blood test` (needs `temporal server start-dev`) |
-| WorkflowService RPCs | **28** of 123 | `git grep -h -o 'rpc: "[A-Za-z0-9]\+"' -- 'packages/client/*.blood' ':!*_tests.blood' \| sort -u`; proto `rpc ` **declarations** in `service.proto` (the `grep -c` form over-counts — see [docs/API-AUDIT.md](docs/API-AUDIT.md) §7.8 item 5) |
+| Offline tests | **1008 passed**, 79 skipped, 0 failed (1087 declared) | `blood test` |
+| Live tests | **1076 passed**, 11 skipped, 0 failed | `TEMPORAL_LIVE=1 blood test` (needs `temporal server start-dev`) |
+| WorkflowService RPCs | **30** of 123 | `git grep -h -o 'rpc: "[A-Za-z0-9]\+"' -- 'packages/client/*.blood' ':!*_tests.blood' \| sort -u`; proto `rpc ` **declarations** in `service.proto` (the `grep -c` form over-counts — see [docs/API-AUDIT.md](docs/API-AUDIT.md) §7.8 item 5) |
 | State machines | **15** `pub const *_TRANSITIONS` tables · **169** coverage rows | `rg -c 'pub const [A-Z_]+_TRANSITIONS' packages/core/machines.blood` · `rg -c '^\s+covered_transition\(' packages/core/machines.blood` — the looser `covered_transition\(` matches the `pub fn` definition at `machines.blood:569` too and reports 170 |
 <!-- live numbers: measured -->
 <!-- END generated-status -->
@@ -38,7 +38,7 @@ envelope leg. The parity roll-up is [docs/COUNTS.md](docs/COUNTS.md).
 |---|---|
 | [`packages/protos`](packages/protos) | Vendored Temporal schemas and checked-in `bproto` output |
 | [`packages/common`](packages/common) | Shared types: payloads, retry policy, task tokens, failure decode |
-| [`packages/client`](packages/client) | gRPC client, workflow handles, the 28 ported RPCs |
+| [`packages/client`](packages/client) | gRPC client, workflow handles, the 30 ported RPCs |
 | [`packages/core`](packages/core) | Worker engine: pollers, the 15 task machines, replay |
 | [`packages/workflow`](packages/workflow) | The typed workflow authoring surface: context, options, cancellation, event groups (their `temporalio-workflow` crate) |
 | [`packages/sdk`](packages/sdk) | User-facing SDK layer (worker, lang executor, replayer) |
