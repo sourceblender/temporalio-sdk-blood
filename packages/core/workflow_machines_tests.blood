@@ -21,6 +21,11 @@ namespace temporalio.core
 //  * `child_cancel_wait_requested_resolves_on_acknowledgment` /
 //    `child_cancel_wait_requested_acknowledged_before_start` (their
 //    `core_tests/child_workflows.rs`) — the child legs, ported by name (M5b-1).
+//  * `jobless_replay_fetch_preserves_patch_lookahead` — the patch-lookahead leg, ported by name
+//    (M5b-2a-1; the stale-poll fetch is worker-level, so the port starts from the fetched page).
+//  * `upserting_change_version_directly` (their
+//    `machines/upsert_search_attributes_state_machine.rs` rstest) — the upsert-SA leg, ported by
+//    name with all four `flag_in_history` × `with_patched_cmd` combinations (M5b-2a-1).
 // The worker-level histories here are single `HistoryUpdate`s applied in WFT sequences (the
 // reference delivers them in response batches), which is exactly what `new_work_from_server`
 // does per poll. Their `poll_and_reply` asserts the *shipped* activation, so these tests run
@@ -1276,4 +1281,224 @@ test "child_cancel_wait_requested_acknowledged_before_start" {
     let cmds2 = wm_get_commands(mut wfm)
     assert cmds2.len() == 1u64
     assert cmds2[0].command_type is .CompleteWorkflowExecution
+}
+
+// ---------------------------------------------------------------------------------------------
+// Patch lookahead + the upsert-search-attributes machine (M5b-2a-1)
+// ---------------------------------------------------------------------------------------------
+
+test "jobless_replay_fetch_preserves_patch_lookahead" {
+    // Their `core_tests/workflow_tasks.rs::jobless_replay_fetch_preserves_patch_lookahead`: a
+    // stale (incremental) task poll makes the worker fetch the full history; the patch marker
+    // sits in the *next* WFT sequence, so the lookahead scan (`peek_next_wft_sequence`) must
+    // find it — the resumed activation is still replaying and is
+    // `[NotifyHasPatch, SignalWorkflow]`, and lang's `SetPatchMarker` completion creates the
+    // marker command.
+    //
+    // Divergence: their harness drives the fetch through the mock client (the `OneTask(2)`
+    // stale poll + page split + WFT timeout + the `not_found` stale completion are
+    // worker-level). The orchestrator port starts from the fetched page (the run's first
+    // history *is* page 1) and exercises the machines' half: the lookahead scan and the
+    // `SetPatchMarker` completion. Page 2 (the trailing WTS + WFTS) is never fetched here.
+    let patch_id = "late-patch"
+    let t = TestHistoryBuilder {}
+    let _ = TestHistoryBuilder.add_by_type(mut t, .WorkflowExecutionStarted)
+    let _ = TestHistoryBuilder.add_full_wf_task(mut t)
+    // A recorded command keeps initialization separate from the jobless task.
+    let _ = TestHistoryBuilder.add_timer_started(mut t, "1")
+    let _ = TestHistoryBuilder.add_workflow_task_scheduled_and_started(mut t)
+    // (their `stale` = `OneTask(2)` — the fetch trigger.)
+    let _ = TestHistoryBuilder.add_workflow_task_timed_out(mut t)
+    let _ = TestHistoryBuilder.add_full_wf_task(mut t)
+    let _ = TestHistoryBuilder.add_we_signaled(mut t, "after-page", [])
+    let _ = TestHistoryBuilder.add_full_wf_task(mut t)
+    // The marker follows the last task boundary retained in the first history update.
+    let _ = TestHistoryBuilder.add_has_change_marker(mut t, patch_id.clone(), false)
+    let _ = TestHistoryBuilder.add_timer_started(mut t, "2")
+    let _ = TestHistoryBuilder.add_workflow_task_scheduled_and_started(mut t)
+    let all = t.events.clone()
+    // Page 1 = their `split_off(page_end)` — everything through timer 2 (event 17).
+    let page1: std.Vec<temporal.api.history.v1.HistoryEvent> = all.slice(0u64, 17u64)
+    let info1 = history_info_from_events(page1, .None)
+    let hist = HistoryUpdate.new_from_events(
+        info1.events.clone(),
+        info1.previous_started_event_id,
+        info1.workflow_task_started_event_id,
+    )
+    let wfm = wm_new(wm_test_basics(hist.clone()))
+    let _ = wm_new_work_from_server(mut wfm, hist.clone(), false)
+
+    // Their `initial`: the first activation initializes; lang's StartTimer(1) becomes the
+    // timer's server command.
+    let act1 = wm_get_wf_activation(mut wfm)
+    wf_prepare_to_ship_activation(mut act1)
+    assert_init_job(act1)
+    let _ = wm_iterate_machines(mut wfm, [start_timer_cmd(1u32)])
+    let cmds1 = wm_get_commands(mut wfm)
+    assert cmds1.len() == 1u64
+    assert cmds1[0].command_type is .StartTimer
+
+    // The run keeps applying: task 2 times out (jobless), task 3 replays, the signal queues
+    // `SignalWorkflow`, and the lookahead scan over the next sequence finds the patch marker →
+    // `NotifyHasPatch`. Their `resumed` is still replaying and is
+    // `[NotifyHasPatch, SignalWorkflow]` after the ship sort.
+    let _ = wm_new_work_from_server(mut wfm, hist.clone(), false)
+    let _ = wm_new_work_from_server(mut wfm, hist.clone(), false)
+    let _ = wm_new_work_from_server(mut wfm, hist.clone(), false)
+    let act2 = wm_get_wf_activation(mut wfm)
+    wf_prepare_to_ship_activation(mut act2)
+    assert act2.is_replaying
+    assert act2.jobs.len() == 2u64
+    if act2.jobs[0].variant is .Some(.NotifyHasPatch(np)) {
+        assert np.patch_id == patch_id
+    } else {
+        assert false
+    }
+    if act2.jobs[1].variant is .Some(.SignalWorkflow(sw)) {
+        assert sw.signal_name == "after-page"
+    } else {
+        assert false
+    }
+
+    // Their completion: `[SetPatchMarker, start_timer_cmd(2)]` — the patch machine is created
+    // (replaying — the marker was seen in the lookahead) and its `RecordMarker` command ships
+    // alongside the timer's.
+    let set_patch = WFCommand {
+        variant: .SetPatchMarker(coresdk.workflow_commands.SetPatchMarker {
+            patch_id: patch_id,
+            deprecated: false,
+        }),
+        annotations: empty_annotations(),
+    }
+    let _ = wm_iterate_machines(mut wfm, [set_patch, start_timer_cmd(2u32)])
+    let cmds2 = wm_get_commands(mut wfm)
+    assert cmds2.len() == 2u64
+    assert cmds2[0].command_type is .RecordMarker
+    if cmds2[0].attributes is .Some(.RecordMarkerCommandAttributes(rma)) {
+        assert rma.marker_name == PATCH_MARKER_NAME
+    } else {
+        assert false
+    }
+    assert cmds2[1].command_type is .StartTimer
+}
+
+/// One `upserting_change_version_directly` rstest case (their `flag_in_history` ×
+/// `with_patched_cmd`).
+priv fn upserting_change_version_case(flag_in_history: bool, with_patched_cmd: bool) -> () {
+    let patch_id = "whatever"
+    let t = TestHistoryBuilder {}
+    let _ = TestHistoryBuilder.add_by_type(mut t, .WorkflowExecutionStarted)
+    let _ = TestHistoryBuilder.add_full_wf_task(mut t)
+    if flag_in_history {
+        let _ = TestHistoryBuilder.set_flags_first_wft(
+            mut t,
+            [CoreInternalFlags.to_u32(.UpsertSearchAttributeOnPatch)],
+            [],
+        )
+    }
+    if with_patched_cmd {
+        let _ = TestHistoryBuilder.add_has_change_marker(mut t, patch_id.clone(), false)
+    }
+    let _ = TestHistoryBuilder.add_upsert_search_attrs_for_patch(mut t, [patch_id.clone()])
+    let _ = TestHistoryBuilder.add_we_signaled(mut t, "hi", [])
+    let _ = TestHistoryBuilder.add_full_wf_task(mut t)
+    let _ = TestHistoryBuilder.add_workflow_execution_completed(mut t)
+
+    // Their two response batches: `ToTaskNum(1)` then `ToTaskNum(2)`.
+    let info1 = history_info_from_events(t.events.clone(), .Some(1u64))
+    let info2 = history_info_from_events(t.events.clone(), .Some(2u64))
+    let batch1 = HistoryUpdate.new_from_events(
+        info1.events.clone(),
+        info1.previous_started_event_id,
+        info1.workflow_task_started_event_id,
+    )
+    let batch2 = HistoryUpdate.new_from_events(
+        info2.events.clone(),
+        info2.previous_started_event_id,
+        info2.workflow_task_started_event_id,
+    )
+
+    // Their mock worker's server has the sdk-metadata capability (`can_write`).
+    let wfm = wm_new(RunBasics {
+        workflow_id: "wf-1",
+        workflow_type: DEFAULT_WORKFLOW_TYPE,
+        run_id: "run-1",
+        history: batch1.clone(),
+        capabilities: .Some(temporal.api.workflowservice.v1.GetSystemInfoResponse_Capabilities {
+            sdk_metadata: true,
+        }),
+        sdk_name: "blood",
+        sdk_version: "0.0.0",
+        task_queue: "tq",
+        r#namespace: "default",
+    })
+    let _ = wm_new_work_from_server(mut wfm, batch1, false)
+    let act1 = wm_get_wf_activation(mut wfm)
+    wf_prepare_to_ship_activation(mut act1)
+    assert_init_job(act1)
+
+    // Their completion: `[SetPatchMarker?] + UpsertWorkflowSearchAttributes{TemporalChangeVersion}`.
+    let cmds: std.Vec<WFCommand> = []
+    if with_patched_cmd {
+        cmds.push(WFCommand {
+            variant: .SetPatchMarker(coresdk.workflow_commands.SetPatchMarker {
+                patch_id: patch_id,
+                deprecated: false,
+            }),
+            annotations: empty_annotations(),
+        })
+    }
+    cmds.push(WFCommand {
+        variant: .UpsertWorkflowSearchAttributes(
+            coresdk.workflow_commands.UpsertWorkflowSearchAttributes {
+                search_attributes: .Some(temporal.api.common.v1.SearchAttributes {
+                    indexed_fields: [temporal.api.common.v1.SearchAttributes_IndexedFieldsEntry {
+                        key: temporalio.common.VERSION_SEARCH_ATTR_KEY,
+                        value: .Some(temporalio.common.to_json_payload("hi")),
+                    }],
+                }),
+            },
+        ),
+        annotations: empty_annotations(),
+    })
+    let _ = wm_iterate_machines(mut wfm, cmds)
+    let sent = wm_get_commands(mut wfm)
+    // Their completion mock: without the patched command the first command is the upsert with
+    // an empty map; with it, the first is the patch's `RecordMarker`.
+    if !with_patched_cmd {
+        assert sent.len() >= 1u64
+        if sent[0].attributes is .Some(.UpsertWorkflowSearchAttributesCommandAttributes(ua)) {
+            match ua.search_attributes {
+                .Some(sa) => assert sa.indexed_fields.len() == 0u64,
+                .None => assert true,
+            }
+        } else {
+            assert false
+        }
+    } else {
+        assert sent.len() >= 2u64
+        assert sent[0].command_type is .RecordMarker
+    }
+
+    // "Now ensure that encountering the upsert in history works fine" — the second activation
+    // carries only the signal job.
+    let _ = wm_new_work_from_server(mut wfm, batch2, false)
+    let act2 = wm_get_wf_activation(mut wfm)
+    wf_prepare_to_ship_activation(mut act2)
+    assert act2.jobs.len() == 1u64
+    if act2.jobs[0].variant is .Some(.SignalWorkflow(_)) {
+        assert true
+    } else {
+        assert false
+    }
+}
+
+test "upserting_change_version_directly" {
+    // Their rstest `upserting_change_version_directly` (`flag_in_history` × `with_patched_cmd`,
+    // all four combinations) — the direct `TemporalChangeVersion` upsert is permitted only
+    // through the flag, and the patch marker + upsert events replay against their machines.
+    upserting_change_version_case(true, true)
+    upserting_change_version_case(true, false)
+    upserting_change_version_case(false, true)
+    upserting_change_version_case(false, false)
 }

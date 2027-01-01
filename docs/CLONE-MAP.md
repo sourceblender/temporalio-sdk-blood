@@ -862,3 +862,81 @@ the slice's first draft (a self-signal — see below).
   `WorkflowActivationCompletion`) + `live_complete_cmd(result)` (a `CompleteWorkflowExecution`
   command) are factored out of the two multiplexed loops — the file's first module-level helpers
   (`priv`, same module as the tests).
+
+## Phase-2 step 5, M5b-2a-1 — the patch + upsert-search-attributes machines (2026-12-31, `packages/core`)
+
+The first slice of the patch / local-activities port: the `PatchMachine` (6 states / 3 events /
+5 transitions) with its `has_change` constructor, the synthesized search-attribute upsert, and
+the orchestrator's patch-marker lookahead (`peek_next_wft_sequence` scan + `NotifyHasPatch` jobs
++ the `activation_needed` filter). Shipped (`blood check` clean, `blood lint` 0 new findings —
+129 total — **273 workspace tests pass**, up from 263 — with the 12 gated skips):
+
+| file | their source |
+|---|---|
+| `patch_machine.blood` (new, 412 LOC) | `machines/patch_state_machine.rs` — the `fsm!` block, `SharedState`, `has_change`, `PatchMachine::matches_patch`, both `TryFrom` conversions, `adapt_response` (their `panic!` — unreachable); plus `protos/mod.rs`'s `build_has_change_marker_details` / `decode_change_marker_details` and `HistoryEventExt::get_patch_marker_details` |
+| `upsert_search_attrs_machine.blood` (new, 223 LOC) | `machines/upsert_search_attributes_state_machine.rs` — the `fsm!` block (3/2/2), `SharedState`, `upsert_search_attrs` / `upsert_search_attrs_internal` / `create_new`, both `TryFrom` conversions, `adapt_response`, `MAX_SEARCH_ATTR_PAYLOAD_SIZE` |
+| `machines.blood` | the `Machines::Patch` / `Machines::UpsertSearchAttributes` variants + their five dispatch arms each; `MachineResponse::NewCoreOriginatedCommand`; `PATCH_TRANSITIONS` (5 rows) + `UPSERT_SEARCH_ATTRS_TRANSITIONS` (2 rows) |
+| `workflow_machines.blood` | `ChangeInfo` + `WorkflowMachines.encountered_patch_markers`; the lookahead scan at the end of `wm_apply_next_wft_from_history` (patch markers → `NotifyHasPatch` jobs); `patch_marker_handling` + `patch_skip_one_or_two_events` and the restructured `wm_handle_command_event` (the patch handling runs against the FRONT command's machine before the pop); the `SetPatchMarker` + `UpsertWorkflowSearchAttributes` arms of `wm_handle_driven_results`; the `NewCoreOriginatedCommand` arm of `wm_process_machine_responses`; the `NotifyHasPatch` filter in `wm_activation_needed` |
+| `history_builder.blood` | `add_has_change_marker` + `add_upsert_search_attrs_for_patch` |
+| tests | `machines_tests.blood` (8 tests, +396 LOC) + `workflow_machines_tests.blood` (2 tests, +220 LOC) — see the parity table |
+
+Parity oracle — their tests by name:
+
+| their test | the port | status |
+|---|---|---|
+| `upsert_search_attributes_state_machine.rs::upsert_search_attrs_sm` | `machines_tests.blood::upsert_search_attrs_sm` | matched |
+| `upsert_search_attributes_state_machine.rs::upserting_change_version_directly` (rstest `flag_in_history` × `with_patched_cmd`) | `workflow_machines_tests.blood::upserting_change_version_directly` (all four combinations via `upserting_change_version_case`) | matched |
+| `core_tests/workflow_tasks.rs::jobless_replay_fetch_preserves_patch_lookahead` | `workflow_machines_tests.blood::jobless_replay_fetch_preserves_patch_lookahead` | matched (fetch is worker-level — see below) |
+| `transition_coverage.rs`'s PatchMachine / UpsertSearchAttributesMachine rows | the two coverage drivers (`patch_machine_transition_coverage`, `upsert_search_attrs_machine_transition_coverage`) + `PATCH_TRANSITIONS` / `UPSERT_SEARCH_ATTRS_TRANSITIONS` | matched |
+| `patch_state_machine.rs` (no unit `mod test`) | `patch_machine_recorded_marker_id_mismatch_is_nondeterminism` + `patch_machine_handle_event_and_command` + `patch_marker_details_decode_json_and_legacy` + `has_change_builds_the_machine_command_and_the_upsert` | matched (the convention for machines without unit tests: coverage + constructor + adapt ports) |
+
+Deferred to M5b-2a-2 / later (dated):
+
+- 2026-12-31 — **The lookahead's `DelayedAction` enum is patch-only here.** Their scan also queues
+  local-activity markers (`LocalActivityMarker(CompleteLocalActivityData)`) and protocol messages;
+  the LA leg arrives with the local-activity machines (M5b-2a-2). The protocol-message leg is
+  already handled by the existing `wm_handle_non_stateful_event` path.
+- 2026-12-31 — **`NewCoreOriginatedCommand` carries only the upsert arm.** Their match also
+  handles `RequestCancelExternalWorkflowExecutionCommandAttributes` (`new_external_cancel(0, ...)`)
+  — no ported machine produces it yet.
+
+Divergences:
+
+- 2026-12-31 — **The `fsm!` blocks are hand-rolled** (core-evaluation §5, as for the other
+  machines): `PatchState`/`PatchEvent` + `UpsertSearchAttributesState`/`UpsertSearchAttributesEvent`
+  enums, one `match (state, event)` each, declarative `PATCH_TRANSITIONS` /
+  `UPSERT_SEARCH_ATTRS_TRANSITIONS` const tables, and coverage drivers exercising every row.
+- 2026-12-31 — **Their command enums are empty**, so the transitions carry no `commands` field
+  (`PatchTransition { next }`, `UpsertSearchAttributesTransition { next }`) and
+  `*_handle_event` / `*_handle_command` return empty response lists — their `adapt_response`
+  panics (patch) / returns `Err(Nondeterminism)` (upsert), both unreachable.
+- 2026-12-31 — **`PatchedMarkerData` is hand-rolled JSON** (the `external_data` protos were
+  skipped in our codegen): `{"id": "...", "deprecated": false}` under the `patch-data` details
+  key, with their legacy raw-bytes fallback (`patch_id` / `deprecated` keys) on decode. Their
+  `BTreeSet<String>` search-attribute value is a sorted `Vec<str>` — the JSON array is
+  byte-identical; `std.Vec.sort` stands in for the ordered set.
+- 2026-12-31 — **`has_change` is `priv`** — their `pub(super)`, and lint's `bool_param_flag`
+  advice (3 bools, mirroring their signature) only fires on public functions. `priv` is
+  package-visible, exactly their module visibility.
+- 2026-12-31 — **`InternalFlagsRef` (their `Rc<RefCell<InternalFlags>>`) is a value `InternalFlags`
+  with `mut` write-through at the call sites.** The `SetPatchMarker` / `UpsertWorkflowSearchAttributes`
+  arms pass `mut wfm.observed_internal_flags.clone()`, so `try_use` adoption writes propagate to
+  the orchestrator's flags exactly like their shared `Rc` (lang's upsert in the same completion
+  sees the flag `has_change` just recorded). The M5b-1 machine-copy + refresh pattern is not
+  needed: the patch / upsert machines read flags only at creation.
+- 2026-12-31 — **`encountered_patch_markers` value updates are remove + re-insert** — a `std.Map`
+  has no in-place value write; their map is a `HashMap` (unordered), so the order is immaterial.
+- 2026-12-31 — **Their `warn!`s are dropped** (no tracing in this slice): the over-max SA payload
+  skip and the direct-`TemporalChangeVersion` notice.
+- 2026-12-31 — **The `jobless_replay_fetch_preserves_patch_lookahead` port starts from the fetched
+  page.** Their harness drives the fetch through the mock client (the `OneTask(2)` stale poll, the
+  page split, the WFT timeout and the `not_found` stale completion are all worker-level); the
+  orchestrator port creates the run on page 1 (events 1..17, through timer 2) and exercises the
+  machines' half — the lookahead scan finds the marker in the NEXT sequence, the resumed
+  activation is `[NotifyHasPatch, SignalWorkflow]` while replaying, and the `SetPatchMarker`
+  completion creates the `RecordMarker` command. Page 2 (the trailing WTS + WFTS) is never
+  fetched, as in their test (the assertions land before `handle_eviction`).
+- 2026-12-31 — **`upserting_change_version_directly`'s mock server has the sdk-metadata
+  capability**, so the port builds its `RunBasics` with `capabilities { sdk_metadata: true }`
+  (`can_write_sdk_metadata = true`) — their `MockPollCfg` worker reports it, and the four rstest
+  cases depend on it (the `flag_in_history = false` cases adopt the flag on the live task).

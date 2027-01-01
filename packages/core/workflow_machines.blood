@@ -215,6 +215,14 @@ pub fn proto_command(
 pub const MAX_FAILED_WFTS: u64 = 10u64
 
 /// Their `WorkflowMachines`.
+/// Their `ChangeInfo` — per-patch bookkeeping: whether a `SetPatchMarker` command has already
+/// created this patch's machine (so a second call for the same id does not duplicate the marker
+/// command) and whether the lookahead scan saw the patch's marker in the peeked-ahead history.
+@derive(Copy)
+pub struct ChangeInfo {
+    pub created_command: bool,
+}
+
 pub struct WorkflowMachines {
     // Run identity.
     pub workflow_id: str,
@@ -256,6 +264,9 @@ pub struct WorkflowMachines {
     pub machine_is_core_created: std.Set<i64>,
     pub machines_by_event_id: std.Map<i64, i64>,
     pub id_to_machine: std.Map<CommandID, i64>,
+    // Patch lookahead (`note_wft_events`' peek scan): every patch marker seen in the
+    // not-yet-applied history, keyed by patch id. M5b-2a-1.
+    pub encountered_patch_markers: std.Map<str, ChangeInfo>,
     // Command queues.
     pub commands: std.Vec<CommandAndMachine>,
     pub current_wf_task_commands: std.Vec<CommandAndMachine>,
@@ -306,6 +317,7 @@ pub fn wm_new(move basics: RunBasics) -> WorkflowMachines {
         machine_is_core_created: std.Set.new<i64>(),
         machines_by_event_id: std.Map.new<i64, i64>(),
         id_to_machine: std.Map.new<CommandID, i64>(),
+        encountered_patch_markers: std.Map.new<str, ChangeInfo>(),
         commands: [],
         current_wf_task_commands: [],
         drive_me: driven_workflow_default(),
@@ -432,9 +444,25 @@ pub fn wm_ready_to_apply_next_wft(wfm: view WorkflowMachines) -> bool {
     HistoryUpdate.can_take_next_wft_sequence(wfm.last_history_from_server, wfm.current_started_event_id)
 }
 
-/// Their `activation_needed` — there is a pending lang job.
+/// Their `activation_needed` — there is a pending lang job, *except* a queue of only
+/// `NotifyHasPatch` jobs when chunking is disabled: they exist only on replay and would poll
+/// workflow routines when live execution did not, so they stay queued until another job (an LA
+/// resolution, say) needs to activate lang.
 pub fn wm_activation_needed(wfm: view WorkflowMachines) -> bool {
-    driven_workflow_peek_pending_jobs(wfm.drive_me) > 0u64
+    let chunking_disabled = wfm.last_history_from_server.chunking_disabled
+    let jobs = wfm.drive_me.outgoing_wf_activation_jobs
+    let i: u64 = 0
+    while i < jobs.len() {
+        let is_patch_notification: bool = match jobs[i].variant {
+            .NotifyHasPatch(_) => true,
+            _ => false,
+        }
+        if !chunking_disabled || !is_patch_notification {
+            return true
+        }
+        i += 1
+    }
+    false
 }
 
 /// Their `get_last_wft_started_id`.
@@ -603,6 +631,39 @@ pub fn wm_apply_next_wft_from_history(
         wfm.last_processed_event = eid
         i += 1
     }
+
+    // Scan through to the next WFT, searching for any patch markers, so that we can pre-resolve
+    // them (their lookahead). This is necessary because the machines need the markers already
+    // resolved in the same activations they would have been resolved in during initial execution.
+    // Their `DelayedAction` also queues local-activity markers and protocol messages here — the
+    // local-activity leg arrives with M5b-2a-2.
+    let lookahead: std.Vec<temporal.api.history.v1.HistoryEvent> =
+        HistoryUpdate.peek_next_wft_sequence(wfm.last_history_from_server, last_handled_wft_started_id)
+    let li: u64 = 0
+    while li < lookahead.len() {
+        let e = lookahead[li]
+        match get_patch_marker_details(e) {
+            .Some((patch_id, _)) => {
+                let _ = wfm.encountered_patch_markers.insert(
+                    patch_id.clone(),
+                    ChangeInfo { created_command: false },
+                )
+                // Found a patch marker — notify lang (the activation filter keeps a
+                // NotifyHasPatch-only queue from triggering an activation when chunking is
+                // disabled).
+                driven_workflow_send_job(
+                    mut wfm.drive_me,
+                    outgoing_job(
+                        .NotifyHasPatch(coresdk.workflow_activation.NotifyHasPatch {
+                            patch_id: patch_id,
+                        }),
+                    ),
+                )
+            },
+            .None => (),
+        }
+        li += 1
+    }
     .Ok(num_events_to_process)
 }
 
@@ -702,21 +763,117 @@ pub fn wm_handle_event(
     .Ok(.Normal)
 }
 
+/// Their `patch_skip_one_or_two_events` — a skipped patch event may also swallow the *next*
+/// event when it is the search-attribute upsert the patch machine synthesized alongside the
+/// marker (the two events are written together).
+priv fn patch_skip_one_or_two_events(
+    next_event: std.Option<temporal.api.history.v1.HistoryEvent>,
+) -> std.Result<EventHandlingOutcome, WFMachinesError> {
+    // Also ignore the subsequent upsert event if present.
+    let skip_next_event = false
+    match next_event {
+        .Some(ne) => {
+            match ne.attributes {
+                .Some(.UpsertWorkflowSearchAttributesEventAttributes(atts)) => {
+                    match atts.search_attributes {
+                        .Some(sa) => {
+                            let j: u64 = 0
+                            while j < sa.indexed_fields.len() {
+                                if sa.indexed_fields[j].key == temporalio.common.VERSION_SEARCH_ATTR_KEY {
+                                    skip_next_event = true
+                                }
+                                j += 1
+                            }
+                        },
+                        .None => (),
+                    }
+                },
+                _ => (),
+            }
+        },
+        .None => (),
+    }
+    .Ok(.SkipEvent { skip_next_event: skip_next_event })
+}
+
+/// Their `patch_marker_handling` — the special handling a command event needs against the
+/// *front* command's machine before the pop: a patch marker event against a non-patch (or
+/// mismatched) machine is skipped (with its synthesized upsert event), a non-marker event against
+/// a patch machine skips the machine's stale command, and a non-deprecated marker without a
+/// matching command is a nondeterminism.
+pub fn patch_marker_handling(
+    event: view temporal.api.history.v1.HistoryEvent,
+    mach: std.Option<Machines>,
+    next_event: std.Option<temporal.api.history.v1.HistoryEvent>,
+) -> std.Result<EventHandlingOutcome, WFMachinesError> {
+    let patch_details = get_patch_marker_details(event)
+    match patch_details {
+        .Some((patch_name, deprecated)) => {
+            match mach {
+                // If the next machine *is* a patch machine, but this marker is deprecated, it
+                // may either apply to this machine (the `deprecate_patch` call is still in
+                // workflow code) — or it could be another `patched` or `deprecate_patch`
+                // call for a *different* patch, which we should also permit. In the latter
+                // case, we should skip this event.
+                .Some(.Patch { machine: pm }) => {
+                    if !patch_machine_matches(pm, patch_name) && deprecated {
+                        patch_skip_one_or_two_events(next_event)
+                    } else {
+                        .Ok(.Normal)
+                    }
+                },
+                // Version markers can be skipped in the event they are deprecated. We can
+                // simply ignore this event, as deprecated change markers are allowed without
+                // matching changed calls.
+                _ => {
+                    if deprecated {
+                        patch_skip_one_or_two_events(next_event)
+                    } else {
+                        .Err(nondeterminism("Non-deprecated patch marker encountered for change ${patch_name}, but there is no corresponding change command!"))
+                    }
+                },
+            }
+        },
+        .None => {
+            match mach {
+                // Not a patch event against a patch machine: skip the machine's command.
+                .Some(.Patch { .. }) => .Ok(.SkipCommand),
+                // Not a patch machine or a patch event.
+                _ => .Ok(.Normal),
+            }
+        },
+    }
+}
+
 /// Their `handle_command_event` — a command event mirrors a command we emitted; find the machine
-/// from the commands queue and apply the event to it.
+/// from the commands queue and apply the event to it. The patch-marker handling runs against the
+/// *front* command's machine before the pop (`SkipCommand` drops the stale command and retries,
+/// `SkipEvent` returns so the caller skips the following upsert event too).
 ///
-/// **M4c scope.** The loop drops commands whose machine was cancelled before sent and feeds the
-/// first one that wasn't (their `loop` + `break command`); the patch-marker handling before the
-/// pop and the local-activity marker arrive with the patch / local-activity machines.
+/// **M5b-2a-1 scope.** The local-activity marker special handling (their
+/// `is_local_activity_marker` prologue) arrives with the local-activity machines.
 pub fn wm_handle_command_event(
     mut wfm: WorkflowMachines,
     event_dat: HistEventData,
     next_event: std.Option<temporal.api.history.v1.HistoryEvent>,
 ) -> std.Result<EventHandlingOutcome, WFMachinesError> {
     let event_id = event_dat.event.event_id
-    let _ = next_event
     let fed = false
     while !fed {
+        let maybe_machine: std.Option<Machines> =
+            if wfm.commands.len() == 0u64 { .None } else { .Some(wm_machine(wfm, wfm.commands[0].machine)?) }
+        match patch_marker_handling(event_dat.event, maybe_machine, next_event)? {
+            .SkipCommand => {
+                // The front command belongs to a patch machine but this event is not its marker:
+                // drop the stale command and retry with the next one.
+                let _ = wfm.commands.try_remove(0u64)
+                continue
+            },
+            .SkipEvent { skip_next_event } => {
+                return .Ok(.SkipEvent { skip_next_event: skip_next_event })
+            },
+            .Normal => (),
+        }
         if wfm.commands.len() == 0u64 {
             return .Err(nondeterminism("No command scheduled for event"))
         }
@@ -864,6 +1021,29 @@ pub fn wm_process_machine_responses(
                     command: command.clone(),
                     machine: smk,
                 })
+            },
+            .NewCoreOriginatedCommand { attrs, annotations } => {
+                // A machine-originated command becomes its own machine. Their match also carries a
+                // `RequestCancelExternalWorkflowExecutionCommandAttributes` arm (a
+                // `new_external_cancel(0, ...)` machine) — no ported machine produces it yet, so
+                // only the patch machine's upsert arm lands here (M5b-2a-1).
+                match attrs {
+                    .UpsertWorkflowSearchAttributesCommandAttributes(upsert_attrs) => {
+                        // Their comment: we explicitly do not update the workflow's current SAs
+                        // here, since core-generated upserts aren't meant to be modified or used
+                        // within workflows by users (but rather, just for them to search with).
+                        let nmc = upsert_search_attrs_internal(upsert_attrs.clone())
+                        let _ = wm_add_cmd_to_wf_task(
+                            mut wfm,
+                            nmc,
+                            annotations.clone(),
+                            .NeverResolves,
+                        )
+                    },
+                    _ => {
+                        return .Err(fatal("A machine requested to create a new command of an unsupported type"))
+                    },
+                }
             },
             .UpdateWFTime { time } => {
                 match time {
@@ -1214,8 +1394,109 @@ pub fn wm_handle_driven_results(
                     wfm.replaying,
                 )?
             },
+            .SetPatchMarker(attrs) => {
+                // Their `WFCommandVariant::SetPatchMarker(attrs)`: do not create a command for a
+                // change id we have already created a command for (the `encountered_patch_markers`
+                // bookkeeping). M5b-2a-1.
+                let patch_id = attrs.patch_id.clone()
+                let deprecated = attrs.deprecated
+                let encountered_entry: std.Option<ChangeInfo> =
+                    wfm.encountered_patch_markers.lookup(patch_id.clone())
+                let already_created: bool = match encountered_entry {
+                    .Some(ci) => ci.created_command,
+                    .None => false,
+                }
+                if !already_created {
+                    // The change ids that already have a created command (their
+                    // `BTreeSet<String>` — a sorted `Vec<str>` here).
+                    let all_keys: std.Vec<str> = wfm.encountered_patch_markers.keys()
+                    let created_ids: std.Vec<str> = []
+                    let ki: u64 = 0
+                    while ki < all_keys.len() {
+                        match wfm.encountered_patch_markers.lookup(all_keys[ki]) {
+                            .Some(ci) => {
+                                if ci.created_command {
+                                    created_ids.push(all_keys[ki].clone())
+                                }
+                            },
+                            .None => (),
+                        }
+                        ki += 1
+                    }
+                    created_ids.sort()
+                    let (patch_machine, other_cmds) = has_change(
+                        patch_id.clone(),
+                        wfm.replaying,
+                        deprecated,
+                        encountered_entry.is_some(),
+                        created_ids,
+                        mut wfm.observed_internal_flags.clone(),
+                        cmd.annotations.clone(),
+                    )?
+                    let mkey = wm_add_cmd_to_wf_task(
+                        mut wfm,
+                        patch_machine,
+                        cmd.annotations.clone(),
+                        .NeverResolves,
+                    )
+                    wm_process_machine_responses(mut wfm, mkey, other_cmds)?
+                    // Record that this patch id now has a created command. Their
+                    // `get_mut(...).created_command = true` — a map has no in-place value write,
+                    // so remove + re-insert (their map is unordered; the order is immaterial).
+                    match wfm.encountered_patch_markers.lookup(patch_id.clone()) {
+                        .Some(_) => {
+                            let _ = wfm.encountered_patch_markers.remove(patch_id.clone())
+                            let _ = wfm.encountered_patch_markers.insert(
+                                patch_id.clone(),
+                                ChangeInfo { created_command: true },
+                            )
+                        },
+                        .None => {
+                            let _ = wfm.encountered_patch_markers.insert(
+                                patch_id,
+                                ChangeInfo { created_command: true },
+                            )
+                        },
+                    }
+                }
+            },
+            .UpsertWorkflowSearchAttributes(attrs) => {
+                // Their `WFCommandVariant::UpsertSearchAttributes(attrs)`: extend the driven
+                // workflow's current search attributes (their `search_attributes_update`) and
+                // create the upsert machine + command. M5b-2a-1.
+                match attrs.search_attributes {
+                    .Some(sa) => {
+                        let j: u64 = 0
+                        while j < sa.indexed_fields.len() {
+                            let entry = sa.indexed_fields[j]
+                            let key_owned: str = entry.key.clone()
+                            let val_owned: temporal.api.common.v1.Payload = match entry.value {
+                                .Some(v) => v.clone(),
+                                .None => temporal.api.common.v1.Payload {},
+                            }
+                            let _ = wfm.drive_me.search_attribute_modifications.insert(
+                                key_owned,
+                                val_owned,
+                            )
+                            j += 1
+                        }
+                    },
+                    .None => (),
+                }
+                let nmc = upsert_search_attrs(
+                    attrs.clone(),
+                    mut wfm.observed_internal_flags.clone(),
+                    wfm.replaying,
+                )
+                let _ = wm_add_cmd_to_wf_task(
+                    mut wfm,
+                    nmc,
+                    cmd.annotations.clone(),
+                    .NeverResolves,
+                )
+            },
             _ => {
-                return .Err(nondeterminism("Workflow command not yet supported by the M4c machines"))
+                return .Err(nondeterminism("Workflow command not yet supported by the M5b-2a-1 machines"))
             },
         }
         i += 1

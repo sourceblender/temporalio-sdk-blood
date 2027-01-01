@@ -58,6 +58,15 @@ pub enum MachineResponse {
     PushWFJob { job: OutgoingJob },
     /// Push a new command into the list sent with the workflow-task completion.
     IssueNewCommand { command: temporal.api.command.v1.Command },
+    /// A *new* command the machine originates itself (not lang's), turned into its own machine by
+    /// the orchestrator. Their `NewCoreOriginatedCommand { attrs, annotations }` — the requesting
+    /// machine supplies the annotations, since it is the only thing that knows which lang command
+    /// this one is being issued on behalf of. The patch machine's search-attribute upsert is the
+    /// first producer (M5b-2a-1).
+    NewCoreOriginatedCommand {
+        attrs: temporal.api.command.v1.Command_Attributes,
+        annotations: CommandAnnotations,
+    },
     /// The workflow-task machine triggered a `WorkflowTaskStarted`: track the started id + time.
     TriggerWFTaskStarted { task_started_event_id: i64, time: google.protobuf.Timestamp },
     /// A workflow reset changed the run id: re-seed lang.
@@ -260,7 +269,7 @@ pub struct NewMachineWithCommand {
 
 /// Their `Machines` enum. Grows one variant per machine (workflow_task in M4a, complete/fail in
 /// M4a, timer in M4b, activity in M4c, signal_external in M5b-1, cancel_external in M5b-1,
-/// child_workflow in M5b-1).
+/// child_workflow in M5b-1, patch + upsert_search_attributes in M5b-2a-1).
 pub enum Machines {
     WorkflowTask { machine: WorkflowTaskMachine },
     CompleteWorkflow { machine: CompleteWorkflowMachine },
@@ -270,6 +279,8 @@ pub enum Machines {
     SignalExternal { machine: SignalExternalMachine },
     CancelExternal { machine: CancelExternalMachine },
     ChildWorkflow { machine: ChildWorkflowMachine },
+    Patch { machine: PatchMachine },
+    UpsertSearchAttributes { machine: UpsertSearchAttributesMachine },
 }
 
 /// Their `TemporalStateMachine::handle_event` — one explicit `match` over the enum (their
@@ -317,6 +328,16 @@ pub fn machines_handle_event(
         .ChildWorkflow { machine: cw } => {
             let res = child_machine_handle_event(mut cw, event_dat)
             m = .ChildWorkflow { machine: cw }
+            res
+        },
+        .Patch { machine: pm } => {
+            let res = patch_machine_handle_event(mut pm, event_dat)
+            m = .Patch { machine: pm }
+            res
+        },
+        .UpsertSearchAttributes { machine: um } => {
+            let res = upsert_search_attrs_machine_handle_event(mut um, event_dat)
+            m = .UpsertSearchAttributes { machine: um }
             res
         },
     }
@@ -369,6 +390,16 @@ pub fn machines_handle_command(
             m = .ChildWorkflow { machine: cw }
             res
         },
+        .Patch { machine: pm } => {
+            let res = patch_machine_handle_command(mut pm, command_type)
+            m = .Patch { machine: pm }
+            res
+        },
+        .UpsertSearchAttributes { machine: um } => {
+            let res = upsert_search_attrs_machine_handle_command(mut um, command_type)
+            m = .UpsertSearchAttributes { machine: um }
+            res
+        },
     }
 }
 
@@ -383,6 +414,10 @@ pub fn machines_is_final_state(m: view Machines) -> bool {
         .SignalExternal { machine: sm } => signal_external_machine_is_final_state(sm),
         .CancelExternal { machine: cm } => cancel_external_machine_is_final_state(cm),
         .ChildWorkflow { machine: cw } => child_workflow_machine_is_final_state(cw),
+        .Patch { machine: pm } => patch_machine_is_final_state(pm),
+        .UpsertSearchAttributes { machine: um } => {
+            upsert_search_attrs_machine_is_final_state(um)
+        },
     }
 }
 
@@ -397,13 +432,16 @@ pub fn machines_name(m: view Machines) -> str {
         .SignalExternal { .. } => "SignalExternalMachine",
         .CancelExternal { .. } => "CancelExternalMachine",
         .ChildWorkflow { .. } => "ChildWorkflowMachine",
+        .Patch { .. } => "PatchMachine",
+        .UpsertSearchAttributes { .. } => "UpsertSearchAttributesMachine",
     }
 }
 
 /// Their `Machines::was_cancelled_before_sent_to_server` — true for cancellable machines whose
 /// cancel beat the send. The timer, activity, signal-external and child-workflow machines report
-/// it; complete/fail, the workflow-task machine and cancel-external always report false (their
-/// match has no cancel-external arm — `_ => false`).
+/// it; complete/fail, the workflow-task machine, cancel-external, the patch and the
+/// upsert-search-attributes machines always report false (their match has no cancel-external arm
+/// — `_ => false`; the patch / upsert machines have no `Cancel` transition at all).
 pub fn machines_was_cancelled_before_sent(m: view Machines) -> bool {
     match m {
         .WorkflowTask { .. } => false,
@@ -414,6 +452,8 @@ pub fn machines_was_cancelled_before_sent(m: view Machines) -> bool {
         .SignalExternal { machine: sm } => signal_external_was_cancelled_before_sent(sm),
         .CancelExternal { .. } => false,
         .ChildWorkflow { machine: cw } => child_was_cancelled_before_sent(cw),
+        .Patch { .. } => false,
+        .UpsertSearchAttributes { .. } => false,
     }
 }
 
@@ -596,4 +636,24 @@ pub const CHILD_WORKFLOW_TRANSITIONS: std.Vec<CoveredTransition> = [
     covered_transition("TimedOut", "TimedOut", "Cancel"),
     covered_transition("Completed", "Completed", "Cancel"),
     covered_transition("Terminated", "Terminated", "Cancel"),
+]
+
+// PatchMachine: 6 states / 3 events / 5 transitions. The two `Schedule` rows are the machine's
+// two creation states (executing vs replaying when lang made the `has_change` call); the two
+// `CommandRecordMarker` rows resolve either creation state to `Notified`; the `MarkerRecorded`
+// row double-checks the recorded marker against the shared patch id (a mismatch is a
+// nondeterminism, not a transition — the coverage driver only sees the matching leg).
+pub const PATCH_TRANSITIONS: std.Vec<CoveredTransition> = [
+    covered_transition("Executing", "MarkerCommandCreated", "Schedule"),
+    covered_transition("Replaying", "MarkerCommandCreatedReplaying", "Schedule"),
+    covered_transition("MarkerCommandCreated", "Notified", "CommandRecordMarker"),
+    covered_transition("MarkerCommandCreatedReplaying", "Notified", "CommandRecordMarker"),
+    covered_transition("Notified", "MarkerCommandRecorded", "MarkerRecorded"),
+]
+
+// UpsertSearchAttributesMachine: 3 states / 2 events / 2 transitions. `Done` is the only final
+// state (no outgoing transitions).
+pub const UPSERT_SEARCH_ATTRS_TRANSITIONS: std.Vec<CoveredTransition> = [
+    covered_transition("Created", "CommandIssued", "CommandScheduled"),
+    covered_transition("CommandIssued", "Done", "CommandRecorded"),
 ]
