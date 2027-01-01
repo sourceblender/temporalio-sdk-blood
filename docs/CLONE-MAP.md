@@ -5018,7 +5018,7 @@ was missing when the ledger was written.
 | `core_tests/queries.rs::legacy_query_after_complete` | ✓ **LANDED** (`feat/mock-streaming`, `full_history = true`) — `core_tests_query_stream.blood`. The `full_history = false` value was not re-run this pass |
 | `core_tests/queries.rs::build_id_set_properly_on_query_on_first_task` | `deployment_version_for_current_task` is hard-coded `.None` in `workflow_machines.blood` — the port never fills it |
 | `core_tests/queries.rs::queries_arent_lost_in_buffer_void` | ✓ **LANDED** (`feat/mock-streaming`, `buffered_because_cache = false`) — the pump takes the two legacy queries while WFT 1 is outstanding. The cache-full value is still blocked: the cache-slot buffer holds one task per run, and the pump will not skip a non-query head |
-| `core_tests/query_eviction.rs::preserves_queries_buffered_during_same_run_eviction` | ✓ **LANDED partial** — 18 of 36 (counts 1–3 × cache 0, 1 and 10 × both fetch flags). Cache 0 is `evict_finished_at_zero`: their `process_post_activation` ending eviction does not check the cache size (`workflow_stream.rs`). The default cache 0 still drops a finished run (hello-world's `retained == 0`). Shutdown-during-eviction stays unwired: `initiate_shutdown` closes the workflow slot dealer, and a buffered query acquires its permit at delivery |
+| `core_tests/query_eviction.rs::preserves_queries_buffered_during_same_run_eviction` | ✓ **LANDED** — 36 of 36 (counts 1–3 × cache 0, 1, 10 × both fetch flags × shutdown). Cache 0 is `evict_finished_at_zero`. Shutdown: their `initiate_shutdown` (`worker/mod.rs:1656`) does not close the WFT semaphore; this port closes the dealer, so the query's permit is taken at enqueue (`InboxQuery`) — their pull buffer's order — and delivery does not re-acquire |
 | `core_tests/activity_tasks.rs::worker_shutdown_awaits_activity_completion_flushing_result`, `activities_must_be_flushed_to_server_on_shutdown` | ✓ **LANDED** (`feat/gap-fixes-4`) — `gap_hung_rpc_tests.blood`. `GrpcCaller.Parked` holds one RPC until release (one sleeper, no racing recv). Shutdown waits on `completions_in_flight` and a checked-out heartbeat manager. Grace cancellation is still deferred, so both grace values pin the flush-wait |
 | `core_tests/activity_tasks.rs::graceful_shutdown` | `graceful_shutdown_period` is on `WorkerConfig` but the outstanding activities are NOT cancelled on shutdown (`activities.blood` lists it) |
 | `core_tests/activity_tasks.rs::retryable_net_error_exhaustion_is_nonfatal` | the port's retryable `Internal` on an activity completion is retried by the CLIENT's retry layer; the leg needs the exhaustion (no retries left) to be non-fatal |
@@ -5349,10 +5349,10 @@ Landed in `packages/core/core_tests_query_stream.blood`:
 | leg | status |
 |---|---|
 | `queries_arent_lost_in_buffer_void` | matched for `buffered_because_cache = false` |
-| `preserves_queries_buffered_during_same_run_eviction` | matched for 18 of 36 (counts 1–3 × cache 0, 1, 10 × both fetch flags). Shutdown half still unwired |
+| `preserves_queries_buffered_during_same_run_eviction` | matched for 36 of 36 |
 | `legacy_query_after_complete` | matched for `full_history = true` |
 
-Not re-ported this pass (checked, blocker restated above): `query_replay_with_continue_as_new_doesnt_reply_empty_command`, `legacy_query_combined_with_timer_fire_repro`, `a_cached_run_takes_the_next_task_after_a_legacy_query_fails_to_catch_up`, the cache-full value of `queries_arent_lost`, `legacy_query_after_complete(false)`, shutdown-during-eviction of `preserves_queries`. Cache 0 of `preserves_queries` landed in gap-fixes-7 (`evict_finished_at_zero`).
+Not re-ported this pass (checked, blocker restated above): `query_replay_with_continue_as_new_doesnt_reply_empty_command`, `legacy_query_combined_with_timer_fire_repro`, `a_cached_run_takes_the_next_task_after_a_legacy_query_fails_to_catch_up`, the cache-full value of `queries_arent_lost`, `legacy_query_after_complete(false)`, Cache 0 and shutdown-during-eviction of `preserves_queries` landed in gap-fixes-7.
 
 ## Mock streaming — 50-task shutdown drain (2027-01-01, still blocked)
 
@@ -5838,3 +5838,23 @@ the M4c drop (`retained == 0` the moment the completion returns).
 
 Combo after this commit: **18 of 36** (counts 1–3 × cache 0, 1, 10 × both fetch flags). The
 shutdown half is the next item.
+
+## Gap-fixes-7 — shutdown does not strand buffered queries (2027-01-01)
+
+Their `Worker::initiate_shutdown` (`crates/sdk-core/src/worker/mod.rs:1656`) cancels the
+shutdown token, unregisters the eager slot provider, bumps the workflow stream, and tells
+the activity manager to stop polling. It does **not** close the workflow-task semaphore.
+Buffered queries already hold the permits the pull buffer took before the task entered the
+stream, so closing nothing cannot strand them.
+
+This port's `initiate_shutdown` does close the workflow dealer (the pull harness has no
+background poller to stop otherwise), and `SlotDealer.acquire` returns `None` once
+`Shutdown` is triggered. A query that waited until delivery to take a slot was stranded.
+The fix is their order, not removing the close: `workflows_enqueue_query_alongside` takes
+the permit with `try_acquire` and stores it on `InboxQuery`. Delivery uses that permit.
+`Workflows.shutdown` releases any inbox permit that was never applied.
+
+`preserves_queries_buffered_during_same_run_eviction` is now **36 of 36**. The activity
+manager is provided in the leg (`initiate_shutdown` `needs` it even when the body only
+calls it for remote activities). Their `ShutdownWorker` RPC's `Unimplemented` is swallowed,
+matching their spawned task.
