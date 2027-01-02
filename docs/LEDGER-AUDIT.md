@@ -1114,3 +1114,89 @@ in this pass — and it moved because 12 legs that were ALREADY named as blocked
 rows, not because 12 new gaps were found. A reader must be able to tell those two apart, which
 is why the arithmetic above names the split (10 bookings + 12 deferrals, 22 rows) rather than
 just the total.
+
+## 13. Audit 2027-01-02 — the denominator, measured (`feat/leg-inventory`)
+
+**A denominator you never measured is how a 40 %-done port reads as 95 % done.** §12 fixed the
+roll-up's completeness claim *within its own unit* (642 leg rows). It never asked whether 642 was
+the right unit. The upstream SDK declares **1,675 test fns** — more than twice the ledger's
+booked rows — and the 1,174-fn difference had never been classified. Every prior audit found the
+difference is not what it looks like (46 of 105 "missing" client NAMES were false absences; 10 of
+21 "blocked" LEGS already landed), so the prior going in was: most of the difference is not
+unported behavior. This inventory proved it, mechanically.
+
+### The ruler
+
+`tools/leg-inventory.py` — the measurement, not a hand count (§11.11). It extracts every
+attribute line from the read-only `~/Projects/sdk-rust` checkout (the standing rg pattern's dead
+`#rstest` alternative had been silently EXCLUDING all 241 rstest families), joins against the
+booked names `tools/count-parity.py`'s own table population (so the two tools can never disagree
+about what a row is), and classifies every declared fn into exactly one of five buckets with a
+cited reason. `declared = i + ii + iii + iv + v` closes per crate — the tool says by how much and
+why when it does not. Its canonical block lives in [docs/LEG-INVENTORY.md](LEG-INVENTORY.md) and
+is gated by `--check`; its self-test is the join's teeth (a scratch ledger where a booked name is
+renamed must go red — a join that cannot fail measures nothing).
+
+### The five buckets
+
+| bucket | n | what it is |
+|---|---:|---|
+| (i) booked-and-landed | 472 | a matched/different row names it — the ledger's own successes, re-confirmed |
+| (ii) false absences | 160 | landed-but-unbooked: the §115 search found them; THIS inventory booked them |
+| (iii) inapplicable | 102 | module rules — release tooling, C bridge, fingerprint crate, proc-macro machinery |
+| (iv) duplicate/gated | 18 | secondary-harness variants (cloud/manual/heavy/global-metric) |
+| (v) genuinely unlanded | 923 | incl. 29 booked-as-deferred, 1 false-name-hit ruling, 893 the measured tail |
+
+The scope sentence at all four sites is now the measured one: **1,675 declared · 632 booked
+(472 + 160) · 102 inapplicable · 18 duplicate/gated · 923 genuinely unlanded.**
+
+### The false-absence rate — and why it is LOWER than the prior audits'
+
+160 of the pre-inventory 1,174 residue = **13.6 %**. The NAMES ledger's rate was 44 % (46/105);
+the LEGS "blocked" rate was 48 % (10/21). The leg denominator's is lower because the legs'
+booking rule (name the port test) was already decent — **the NAMES ledger was where absences
+lied**. A rate that drops when you measure the right denominator is the measurement working, not
+the problem shrinking.
+
+### The bookings, and the two repairs
+
+40 new leg rows (25 `matched` + 4 `different` + 11 cluster `deferred`) in CLONE-MAP §"Parity —
+the leg-inventory bookings" and §"The leg-inventory deferred bookings" — inclusive leg rows
+**642 → 682**, deferred legs **29 → 40**. Two rulings are worth banking:
+
+- **A false name hit is ruled, not searched.** `workflow_execution.rs::setters_update_raw_proto`
+  shares its name with `retry_policy.rs::setters_update_raw_proto`; the port carries exactly one
+  such test and it exercises RetryPolicy's setters. The name search alone would book the
+  workflow-execution fn as landed. `FALSE_NAME_HITS` in the tool is the ruling's home; the
+  self-test pins it. A name is a candidate, never a verdict.
+- **A grouped row books only what the port carries.** "The N tests ported by name" is a family
+  claim; the guarded booking books exactly the fns whose names the port carries (and not as a
+  skip stub), so a family row can neither over-book a rename nor under-book a partial landing.
+
+### The arithmetic
+
+- Inclusive: **66 → 68 tables**, **768 → 808 rows**; leg rows **642 → 682**; `matched`
+  **502 → 528**; `different` **109 → 113**; deferred legs **29 → 40**; the `per_worker_ratelimit`
+  row REPAIRED `unclassified → matched` (the leg HAD landed in the rate-limiter slice; the row
+  now cites it) — unclassified **2 → 1**.
+- Contemporaneous: **65 → 67 tables**, **728 → 768 rows**; leg rows **602 → 642**; deferred legs
+  **29 → 40**; unclassified **2 → 1**.
+- **No test was added.** `packages/` is frozen on this branch — a bucket-(v) item needing code is
+  `deferred — <symbol>`, not a port. The offline suite is unchanged at **1193**; `blood lint`
+  stays **3**; build **6/6**.
+
+### The bound that is NOT yet closed
+
+The name search is the MECHANICAL half of §115. The tool's `--json` reports, for every (v) fn,
+its best word-overlap against the port's test names: **301 of 923 carry a ≥50 % candidate** — the
+scenario search continues, and until that adjudication lands, **G = 923 is an UPPER bound on open
+behavior**, not a floor. The two scenario clusters adjudicated here (failure_converter →
+`failure_tests.blood`, payload_visitor → `payload_visitor_tests.blood`, both `different`) are
+what that adjudication looks like; 28 port `*_tests.blood` files still carry zero CLONE-MAP
+mentions and are the search space for the next slice.
+
+**Never confuse a booked row with a measured denominator.** §12's sentence ("0 more upstream legs
+are known-unlanded and were never booked") was true about the 642 and blind to the 1,675. The fix
+is not a better sentence; it is a ruler in CI — the inventory's `--check` fails when the canonical
+block disagrees with a fresh measurement, so the denominator can no longer drift silently under a
+claim of completeness.
