@@ -102,7 +102,7 @@ The live half needs a server (`temporal server start-dev`) and is optional for e
 next `ShutdownWorker` and the next first poll both lose. **Run one live suite at a time.** A
 `BLOOD_JOBS=1` cap does *not* fix it — that run is 3–7× slower and still loses the same leg.
 
-**The six enforced gates, and the bug each was born from.** Each is a CI job with its own required
+**The seven enforced gates, and the bug each was born from.** Each is a CI job with its own required
 check name, so a failure reports as *that gate* failing, not as a confusing `test` failure.
 
 | gate | protects against | born from |
@@ -112,6 +112,7 @@ check name, so a failure reports as *that gate* failing, not as a confusing `tes
 | `status.sh` failure handling | a `set -e` exit hiding a failing suite | `set -e` killed the script at `blood test` itself when a live leg failed, so the diagnostic never ran and the gate exited 1 with no message. The exit is now captured and the gate separates "suite failure" from "broken measurement" from "README drift" |
 | `count-parity.py --check` | a stale parity roll-up | a lane added tables and the roll-up stayed at 44/445 while the tree measured 46/467 — nothing failed for a full landing. It fails when `docs/COUNTS.md`'s aggregate lines *or* its per-unit lines disagree, including when the unit sub-counts are wrong but their sum is right, and when a unit table with no `status` column is not acknowledged |
 | `status.sh` verdict-cache bypass | a measurement that moves between two invocations | the cache served a tally computed *before* a merge: `--write` printed no "rewrote" line while the next `--check` exited 1. The measurement now sets `BLOOD_NO_VERDICT_CACHE=1`; `--self-test` breaks one number at a time and asserts the check *rejects* each |
+| `doc-dates.py --check` | divergence stamps outside the repo's own history | PR #130's sweep moved **220 date tokens on 197 lines**: every commit here is dated `2026-12-31`…`2027-01-02` while the docs ran up to four days ahead — one line read "dated 2027-01-06, amended 2027-01-05", an amendment backdated before what it amends. Dated entries are how a reader tells a port bug from a chosen difference; stamps outside the history make the ordering fiction. Its first catch was the gatekeeper's own merge.
 | `count-parity.py` unit classification | mixed units | PR #117 added a table whose rows are public API *type names*; counting them as legs made `deferred` read 42 where 21 are legs and 21 are names — a category error, not a new deferral. The unit is now read from the header and legs and names are reported separately |
 
 ## Divergences, grouped
