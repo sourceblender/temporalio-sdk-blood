@@ -75,18 +75,38 @@ pub fn WorkerTaskTypes.is_empty(t: WorkerTaskTypes) -> bool {
 
 /// A versioning strategy for this worker (their `WorkerVersioningStrategy`).
 ///
-/// Step 1 fixes this at their `None { build_id: "" }` default; the other two variants arrive with
-/// worker versioning.
+/// `None` is their default. `WorkerDeploymentBased` is their modern deployment variant
+/// (`worker/mod.rs`). `LegacyBuildIdBased` is still absent — no ported leg sets it.
 pub enum WorkerVersioningStrategy {
     /// Don't enable any versioning. The build ID may still be passed as a way to identify the
     /// worker, or may be left empty.
     None { build_id: str },
+    /// Maybe use the modern deployment-based versioning, or just pass a deployment version.
+    WorkerDeploymentBased { options: temporalio.common.WorkerDeploymentOptions },
 }
 
 /// The strategy's build ID (their `build_id`).
 pub fn WorkerVersioningStrategy.build_id(move s: WorkerVersioningStrategy) -> str {
     match move s {
         .None { build_id } => build_id,
+        .WorkerDeploymentBased { options } => options.version.build_id,
+    }
+}
+
+/// Proto `deployment_options` for a poll or completion (their `WorkerClientBag::deployment_options`).
+///
+/// `Some` only for `WorkerDeploymentBased`. `use_worker_versioning` selects `Versioned` vs
+/// `Unversioned`; the other variants send nothing.
+pub fn strategy_deployment_options(
+    move s: WorkerVersioningStrategy,
+) -> std.Option<temporal.api.deployment.v1.WorkerDeploymentOptions> {
+    match move s {
+        .WorkerDeploymentBased { options } => .Some(temporal.api.deployment.v1.WorkerDeploymentOptions {
+            deployment_name: options.version.deployment_name,
+            build_id: options.version.build_id,
+            worker_versioning_mode: if options.use_worker_versioning { .Versioned } else { .Unversioned },
+        }),
+        .None { .. } => .None,
     }
 }
 
@@ -303,6 +323,25 @@ pub fn WorkerConfig.validate(c: WorkerConfig) -> () fails { WorkerConfigError } 
             }
         }
     }
+    // Their `WorkerConfigBuilder::build` versioning match (`worker/mod.rs`).
+    let strategy = c.versioning_strategy.clone()
+    match move strategy {
+        .None { .. } => (),
+        .WorkerDeploymentBased { options } => {
+            if options.use_worker_versioning
+                && (options.version.build_id == "" || options.version.deployment_name == "")
+            {
+                fail .Invalid {
+                    message: "WorkerDeploymentVersion must have a non-empty build_id and deployment_name when deployment-based versioning is enabled",
+                }
+            }
+            if !options.use_worker_versioning && options.default_versioning_behavior is .Some(_) {
+                fail .Invalid {
+                    message: "default_versioning_behavior must be None when use_worker_versioning is false",
+                }
+            }
+        },
+    }
 }
 
 /// How long `Worker.shutdown` waits for every permit to come back before giving up (their
@@ -354,8 +393,12 @@ pub fn Worker.new(
     let ns: str = config.r#namespace.clone()
     let identity: str = mut_connection.identity.clone()
     let cached: u64 = config.max_cached_workflows
+    let client = WorkerClient.with_versioning_strategy(
+        WorkerClient.new(mut_connection, ns, temporalio.client.new_uuid_v4()),
+        config.versioning_strategy.clone(),
+    )
     Worker {
-        client: WorkerClient.new(mut_connection, ns, temporalio.client.new_uuid_v4()),
+        client: client,
         config: config,
         worker_instance_key: "",
         capabilities: NamespaceCapabilities {},
@@ -402,10 +445,11 @@ priv fn registration_wft_slots(c: WorkerConfig) -> u64 {
 /// `eager_workflow_task` is dispatched back to this worker. The registry key is the worker
 /// instance key; the SlotKey is (namespace, task queue).
 ///
-/// Divergences (docs/CLONE-MAP.md, 2027-01-01):
-/// - Their `deployment_options()` is `Some` only for `WorkerVersioningStrategy::
-///   WorkerDeploymentBased`, which core does not have yet; this port reads the build id off
-///   the `None { build_id }` arm, so a build id still disambiguates same-queue workers.
+/// Divergences (docs/CLONE-MAP.md, 2027-01-01, narrowed 2027-01-05):
+/// - Their `deployment_options()` is `Some` only for `WorkerDeploymentBased`. This port still
+///   also registers a build id off the `None { build_id }` arm, so a build id still
+///   disambiguates same-queue workers. `WorkerDeploymentBased` registers the real name and
+///   `use_worker_versioning`.
 /// - `heartbeat_enabled` is false: their heartbeat manager exists only when the runtime
 ///   supplies a heartbeat interval, and this port's `Runtime` defers that (their
 ///   `WorkerHeartbeatOptions`); the shared-namespace loop is driven by callers instead.
@@ -418,16 +462,13 @@ pub fn Worker.register_on(
     skip_client_worker_set_check: bool,
 ) -> Worker fails { temporalio.client.ClientWorkerSetError } {
     let key: str = Worker.worker_instance_key(w)
-    let build_id: str = WorkerVersioningStrategy.build_id(w.config.versioning_strategy.clone())
-    let worker = temporalio.client.RegisteredClientWorker {
-        worker_instance_key: key,
-        r#namespace: w.config.r#namespace.clone(),
-        task_queue: w.config.task_queue.clone(),
-        enable_workflows: w.config.task_types.enable_workflows,
-        enable_local_activities: w.config.task_types.enable_local_activities,
-        enable_remote_activities: w.config.task_types.enable_remote_activities,
-        enable_nexus: w.config.task_types.enable_nexus,
-        deployment: if build_id != "" {
+    let deployment: std.Option<temporalio.client.RegisteredDeployment> = match w.config.versioning_strategy.clone() {
+        .WorkerDeploymentBased { options } => .Some(temporalio.client.RegisteredDeployment {
+            deployment_name: options.version.deployment_name,
+            build_id: options.version.build_id,
+            use_worker_versioning: options.use_worker_versioning,
+        }),
+        .None { build_id } => if build_id != "" {
             .Some(temporalio.client.RegisteredDeployment {
                 deployment_name: "",
                 build_id: build_id,
@@ -436,6 +477,16 @@ pub fn Worker.register_on(
         } else {
             .None
         },
+    }
+    let worker = temporalio.client.RegisteredClientWorker {
+        worker_instance_key: key,
+        r#namespace: w.config.r#namespace.clone(),
+        task_queue: w.config.task_queue.clone(),
+        enable_workflows: w.config.task_types.enable_workflows,
+        enable_local_activities: w.config.task_types.enable_local_activities,
+        enable_remote_activities: w.config.task_types.enable_remote_activities,
+        enable_nexus: w.config.task_types.enable_nexus,
+        deployment: deployment,
         heartbeat_enabled: false,
         wft_slots: registration_wft_slots(w.config),
     }

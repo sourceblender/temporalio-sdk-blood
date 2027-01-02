@@ -31,11 +31,10 @@ pub const DEFAULT_ACTIVITY_SLOTS: u64 = 2u64
 /// `max_worker_activities_per_second` (the activity poll rate limiter), `tuner` (the slot dealer,
 /// mutually exclusive with `max_outstanding_*`), `max_outstanding_local_activities` (the local
 /// activity manager's slot count), `evict_cached_workflows_on_shutdown` (copied onto the workflow
-/// stream at run), and `versioning_build_id` (core's `WorkerVersioningStrategy::None { build_id }`
-/// — the only variant core represents).
+/// stream at run), `versioning_build_id` (core's `WorkerVersioningStrategy::None { build_id }`),
+/// and `deployment_options` (core's `WorkerDeploymentBased`).
 ///
-/// Deferred (2027-01-01): plugins (proc-macro surface, no oracle), the full
-/// `WorkerDeploymentOptions` (core has no `WorkerDeploymentBased` variant), heartbeat throttle,
+/// Deferred (2027-01-01, narrowed 2027-01-05): plugins (proc-macro surface, no oracle), heartbeat throttle,
 /// eager-activity reservations, workflow-failure-error sets, Nexus poller behavior, WASM, and
 /// `enable_local_activities` auto-on (the activity poller has no local-activity branch).
 /// Interceptors are data on the fake-sdk drive (`interceptors.blood`), not a builder trait object.
@@ -94,10 +93,14 @@ pub struct WorkerOptions {
     pub workflow_failure_errors: std.Set<temporalio.core.WorkflowErrorType> = std.Set.new<temporalio.core.WorkflowErrorType>(),
     /// The same, for specific workflow types (their `workflow_types_to_failure_errors`).
     pub workflow_types_to_failure_errors: std.Map<str, std.Set<temporalio.core.WorkflowErrorType>> = std.Map.new<str, std.Set<temporalio.core.WorkflowErrorType>>(),
-    /// Build id stored as `WorkerVersioningStrategy::None { build_id }` (their deployment
-    /// options' build id, without opting into worker versioning). `""` is core's default.
-    /// The `WorkerDeploymentBased` variant is not representable in core.
+    /// Build id stored as `WorkerVersioningStrategy::None { build_id }` when
+    /// `deployment_options` is unset. `""` is core's default.
     pub versioning_build_id: str = "",
+    /// Their `WorkerOptions.deployment_options`. When set, the core strategy is
+    /// `WorkerDeploymentBased` and this wins over `versioning_build_id`. `.None` keeps the
+    /// `None { build_id }` arm (their SDK always sets deployment options; this port does not
+    /// invent a build id from the executable — `build_id_from_current_exe` is not ported).
+    pub deployment_options: std.Option<temporalio.common.WorkerDeploymentOptions> = .None,
     /// The client worker set this worker registers on at construction (their `Worker::new`'s
     /// `client.workers().register_worker(...)` — their set lives on the `Connection`). This
     /// port's `Client` does not hold one, so the caller supplies it here AND to
@@ -228,7 +231,9 @@ pub fn Worker.new(
     config.evict_cached_workflows_on_shutdown = options.evict_cached_workflows_on_shutdown
     config.workflow_failure_errors = options.workflow_failure_errors.clone()
     config.workflow_types_to_failure_errors = options.workflow_types_to_failure_errors.clone()
-    if options.versioning_build_id != "" {
+    if options.deployment_options is .Some(opts) {
+        config.versioning_strategy = .WorkerDeploymentBased { options: opts }
+    } else if options.versioning_build_id != "" {
         config.versioning_strategy = .None { build_id: options.versioning_build_id.clone() }
     }
     config.graceful_shutdown_period = options.graceful_shutdown_period
@@ -391,10 +396,23 @@ fn Worker.run_for(move w: Worker, stop: std.sync.Channel<u8>, completions: u64) 
     let conn = core.client.connection.clone()
     let r#namespace: str = core.config.r#namespace.clone()
 
-    let wft_client = temporalio.core.WorkerClient.new(conn.clone(), r#namespace.clone(), instance_key.clone())
-    let act_client = temporalio.core.WorkerClient.new(conn.clone(), r#namespace.clone(), instance_key.clone())
-    let wf_client = temporalio.core.WorkerClient.new(conn.clone(), r#namespace.clone(), instance_key.clone())
-    let mgr_client = temporalio.core.WorkerClient.new(conn.clone(), r#namespace.clone(), instance_key.clone())
+    let versioning = core.config.versioning_strategy.clone()
+    let wft_client = temporalio.core.WorkerClient.with_versioning_strategy(
+        temporalio.core.WorkerClient.new(conn.clone(), r#namespace.clone(), instance_key.clone()),
+        versioning.clone(),
+    )
+    let act_client = temporalio.core.WorkerClient.with_versioning_strategy(
+        temporalio.core.WorkerClient.new(conn.clone(), r#namespace.clone(), instance_key.clone()),
+        versioning.clone(),
+    )
+    let wf_client = temporalio.core.WorkerClient.with_versioning_strategy(
+        temporalio.core.WorkerClient.new(conn.clone(), r#namespace.clone(), instance_key.clone()),
+        versioning.clone(),
+    )
+    let mgr_client = temporalio.core.WorkerClient.with_versioning_strategy(
+        temporalio.core.WorkerClient.new(conn.clone(), r#namespace.clone(), instance_key.clone()),
+        versioning,
+    )
 
     let counters = std.sync.Shared.new_mutex(dealer_for_run(core.config, w.max_wft, w.max_act))
     defer std.sync.Shared.release_mutex(move counters)
@@ -880,10 +898,25 @@ fn duplicate_core(w: temporalio.core.Worker) -> temporalio.core.Worker {
     }
 }
 
-fn clone_core_config(c: temporalio.core.WorkerConfig) -> temporalio.core.WorkerConfig {
-    let build_id: str = match c.versioning_strategy {
-        .None { build_id } => build_id.clone(),
+fn clone_versioning_strategy(
+    s: temporalio.core.WorkerVersioningStrategy,
+) -> temporalio.core.WorkerVersioningStrategy {
+    match s {
+        .None { build_id } => .None { build_id: build_id.clone() },
+        .WorkerDeploymentBased { options } => .WorkerDeploymentBased {
+            options: temporalio.common.WorkerDeploymentOptions {
+                version: temporalio.common.WorkerDeploymentVersion.new(
+                    options.version.deployment_name.clone(),
+                    options.version.build_id.clone(),
+                ),
+                use_worker_versioning: options.use_worker_versioning,
+                default_versioning_behavior: options.default_versioning_behavior,
+            },
+        },
     }
+}
+
+fn clone_core_config(c: temporalio.core.WorkerConfig) -> temporalio.core.WorkerConfig {
     temporalio.core.WorkerConfig {
         r#namespace: c.r#namespace.clone(),
         task_queue: c.task_queue.clone(),
@@ -906,7 +939,7 @@ fn clone_core_config(c: temporalio.core.WorkerConfig) -> temporalio.core.WorkerC
         workflow_failure_errors: c.workflow_failure_errors.clone(),
         workflow_types_to_failure_errors: c.workflow_types_to_failure_errors.clone(),
         replay_only: c.replay_only,
-        versioning_strategy: .None { build_id: build_id },
+        versioning_strategy: clone_versioning_strategy(c.versioning_strategy),
     }
 }
 
