@@ -891,7 +891,7 @@ clamped…" and "Zero means unlimited attempts" sentences are preserved.
 | `DataConverter`, `PayloadConverter`, `CompositePayloadConverter`, `DefaultPayloadCodec`, `PayloadCodec`, `GenericPayloadConverter`, `ErasedSerdePayloadConverter`, `SerializationContext`, `SerializationContextData`, `WorkflowSerializationContext`, `ActivitySerializationContext`, `NexusSerializationContext`, `DecodablePayloads`, `ProstSerializable` | `DataConverter`, `PayloadConverter`, `PayloadCodec`, `FailureConverter`, `SerializationContextData`, `DecodablePayloads` (2027-01-01) | **reduced (was: absent — the single largest architectural gap).** The seam landed as **value types**: blood has no trait objects, so `GenericPayloadConverter` / `PayloadCodec` / `FailureConverter` / `TemporalSerializable` reduce to by-value components; `CompositePayloadConverter` and the `UseWrappers` variant reduce to the single JSON converter; `ErasedSerdePayloadConverter` and `ProstSerializable` are absent (no trait objects / no prost wrapper); `SerializationContext` is absent (its `converter` field is the converter itself); `Workflow/Activity/NexusSerializationContext` reduce to the `SerializationContextData` variants (upstream's are empty structs). `ClientOptions.data_converter` (defaulted), `Client.data_converter()`, `WorkflowExecutionDescription.memo_view()` and `WorkflowResultDetails::deserialize` through the converter are now reachable. Still unreachable: a *pluggable* codec, `WorkflowStartOptions.memo: MemoValues`, `SearchAttributes`, `WorkflowHistory` codec decoding. |
 | `failure_converter` (13: `FailureConverter`, `FailureDecodeHint`, `DefaultFailureConverter`, `CommonAttributes`, 8 `*DecodeHint`, `NexusOperationDecodeHint`) | — | **absent** — logged (CLONE-MAP 157-159) |
 | `error` outgoing types (`ActivityExecutionError`, `ApplicationErrorCategory`, `OutgoingError`, `OutgoingActivityError`, `OutgoingWorkflowError`, `OutgoingNexusError`, `RetryState`, `TimeoutType`, `WorkflowSignalError`, `CancelExternalWorkflowError`, `ChildWorkflowExecutionError`, `ChildWorkflowStartError`, `NexusOperationError`, `StartChildWorkflowExecutionFailedCause`, `FailurePayloads`, `WorkflowCancelFailureError`, `WorkflowSignalFailureError`, `ActivityFailureError` ctors) | — | **absent** — deferred to Phase 3+ (worker side). Not individually logged. |
-| `Memo`, `MemoValue`, `MemoValues` | — | **absent** — deferred (`options.blood` header) |
+| `Memo`, `MemoValue`, `MemoValues` | `Memo` (in `temporalio.common`) | **half-ported** — `Memo` **is** ported (`packages/common/data_converter.blood:333`, with `from_raw` / `get<T>` / `contains_key` / `len` / `is_empty` / `keys` / `raw_value` / `into_raw`), and the client accessor `WorkflowExecutionDescription.memo_view` (`packages/client/workflow_handle.blood:816`) hands it back. **`MemoValue` / `MemoValues` are still absent** — the typed *write* side (upstream's `common-wasm/src/memo.rs:112` / `:138`) has no counterpart |
 | `Priority`, `VersioningOverride`, `WorkerDeploymentVersion`, `WorkflowExecution`, `ActivityCloseTimeouts` | — | **absent** — deferred. `VersioningOverride` is re-exported at the **client crate root** in theirs, so it is a Phase-1-visible gap. |
 | `search_attributes` (7: `SearchAttributes`, `SearchAttributeKey`, `SearchAttributeUpdate`, `SearchAttributeValue`, `SearchAttributeError`, `Timestamp`, `Sealed`) | — | **absent** — deferred (`options.blood` header). Blocks `WorkflowStartOptions.search_attributes` and `WorkflowExecutionDescription.search_attributes()`. |
 | `workflow_definition` (`WorkflowDefinition`, `HasWorkflowDefinition`, `SignalDefinition`, `QueryDefinition`, `UpdateDefinition`, `UntypedWorkflow`, `UntypedActivity`) | `UntypedWorkflow` only, and in the wrong package | **subset + misplaced** — see §3.1. The 5 traits are absent (typed handles deferred, logged). |
@@ -903,7 +903,7 @@ clamped…" and "Zero means unlimited attempts" sentences are preserved.
 
 | theirs | ours | status |
 |---|---|---|
-| 85 public types, 134 public fns (`Runtime`, `Worker`, `WorkerOptions`, `WorkflowDefinitions`, 18 error types, ~45 `temporalio-workflow` re-exports, `activities`, `error`, `interceptors`, `runtime`, `workflow_interceptors`, `workflow_replayer`, `workflows`, + gated `nexus`¹ / `plugins`¹ / `opentelemetry`¹ / `testing` / `workflow_wasm`) | `packages/sdk/` lang slice (PR #15, 1,904 LOC): `workflows.blood`/`worker.blood`/`activities.blood`/`error.blood`/`runtime.blood` | **23 of 85 types (4 matched / 16 subset / 3 renamed), 62 deferred** — deferred = the 11 outgoing error re-exports, ~45 `temporalio-workflow` re-exports (until `packages/workflow` lands), interceptors, replayer, tuner, testing, WASM. Renamed: `PollerBehavior`→`temporalio.core`, `CoreWorker`/`WorkerConfig`→`temporalio.core.Worker`, `WorkflowResult<T>`→`Result<T, WorkflowYield>`. No proc macros → registration data + `json_*_call` adapters; polls sequential (measured: racing poll drops the loser's `Channel.recv`). Attribution header present (added PR #7). Full table: CLONE-MAP §"Lang". |
+| 85 public types, 134 public fns (`Runtime`, `Worker`, `WorkerOptions`, `WorkflowDefinitions`, 18 error types, ~45 `temporalio-workflow` re-exports, `activities`, `error`, `interceptors`, `runtime`, `workflow_interceptors`, `workflow_replayer`, `workflows`, + gated `nexus`¹ / `plugins`¹ / `opentelemetry`¹ / `testing` / `workflow_wasm`) | `packages/sdk/` lang slice (PR #15, 1,904 LOC): `workflows.blood`/`worker.blood`/`activities.blood`/`error.blood`/`runtime.blood` | **26 of 85 types (4 matched / 16 subset / 3 renamed + 3 newly matched after `packages/workflow` landed), 59 deferred** — deferred = the 11 outgoing error re-exports, the `temporalio-workflow` re-exports that have no counterpart yet, interceptors, replayer, tuner, testing, WASM. **The `~45 \`temporalio-workflow\` re-exports` are no longer "until `packages/workflow` lands" — it LANDED** (M6 Lane 8 stage 7, 2027-01-01: `packages/workflow` is 3,784 LOC across 8 files); what is still deferred is the **macro-derived registration half** (no proc macros), so the *re-export* surface is not restored one-for-one. Renamed: `PollerBehavior`→`temporalio.core`, `CoreWorker`/`WorkerConfig`→`temporalio.core.Worker`, `WorkflowResult<T>`→`Result<T, WorkflowYield>`. No proc macros → registration data + `json_*_call` adapters; polls sequential (measured: racing poll drops the loser's `Channel.recv`). Attribution header present (added PR #7). Full table: CLONE-MAP §"Lang". |
 
 ---
 
@@ -980,7 +980,7 @@ message per variant (e.g. `"Workflow already started with run ID: {run_id:?}"`,
 
 | ours | theirs | verdict |
 |---|---|---|
-| `NexusOperationFailureError.operation_id` | `operation_token()` | **wrong name** — upstream has no `operation_id`; this will look like a port bug, not a translation. |
+| `NexusOperationFailureError.operation_id` | `operation_token()` | **wrong name** — upstream has no `operation_id`; this will look like a port bug, not a translation. **CORRECTED 2027-01-02 (audit #5): the port half of this row was already fixed** — the port has `operation_token()`, not an `operation_id` field (`packages/common/failure.blood:680`), so the row described a pre-rename state. The upstream half still holds (`crates/common-wasm/src/error.rs:1032` has only `failure` + `cause`; `operation_token()` @1103 reads it out of the retained proto). This is a **stale row**, not an absence error — `docs/LEDGER-AUDIT.md` §10 flagged it on 2027-01-03 and it was never edited |
 | `WorkflowStartOptions.memo: Option<Vec<MemoField>>` + `MemoField` | `memo: Option<MemoValues>` | new type with no upstream counterpart; pushes encoding onto the caller. |
 | `RpcMetadata.ascii` / `.binary` public `Vec<MetadataEntry>` / `Vec<BinaryMetadataEntry>` | private `inner: MetadataMap` | leaks the representation; two new public types. |
 | `ConnectionOptions.allow_private_ips: bool = true` | — | **security-relevant default with no upstream counterpart.** Needed for the h2c dev server, but defaulting it to `true` in a submitted SDK will be questioned. |
@@ -1516,7 +1516,10 @@ recomputed by the drift pass; COUNTS.md's is the one to read for today's figures
 > out not to be — upstream's live integ legs exercise `workflow_time()`. **2027-01-03 (the
 > counterpart-harvest lane): the L0-j candidate turned out NOT to be port-only either** —
 > upstream's `managed_run.rs::each_local_activity_marker_records_its_position` @3275 exists and
-> is already tracked as deferred at `CLONE-MAP.md:2622`, so **the category is empty**.
+> **has since LANDED** — `packages/core/gap_la_marker_tests.blood:145` `test "each_local_activity_marker_records_its_position"`
+> (the leg by name), so **the category is empty**. *(Corrected by audit #5, re-verified
+> 2027-01-02 at `13aecb6`: the "tracked as deferred at `CLONE-MAP.md:2622`" pointer was stale
+> twice — `:2622` no longer holds the row, and the leg landed.)*
 > **A rule must be written down before another row needs it** — and per
 > [docs/LEDGER-AUDIT.md](LEDGER-AUDIT.md) §"Absence claims must be searched by scenario, not by
 > our strings" (2027-01-03), an absence claim must be searched **by scenario** before it is
@@ -1701,8 +1704,11 @@ files). **No parity row claims a test that never landed.**
    > absence.** Upstream's leg for this scenario exists:
    > `crates/sdk-core/src/worker/workflow/managed_run.rs::each_local_activity_marker_records_its_position`
    > @3275 (the assert @3345-3353 pins each marker's `(seq, activation_index, activation_sub_index)`).
-   > It is already tracked as **deferred** at `CLONE-MAP.md:2622`, so the upstream counterpart
-   > is neither missing nor untracked. The row's `different` verdict still stands (the port's
+   > It **LANDED** — `packages/core/gap_la_marker_tests.blood:145`
+   > `test "each_local_activity_marker_records_its_position"` (the leg by name) — so the upstream
+   > counterpart is neither missing nor untracked. *(Corrected by audit #5, re-verified
+   > 2027-01-02 at `13aecb6`: the "tracked as **deferred** at `CLONE-MAP.md:2622`" pointer was
+   > stale — `:2622` no longer holds that row, and the leg landed.)* The row's `different` verdict still stands (the port's
    > leg pins the builder sink; upstream's pins the machine's behaviour — different assertion
    > levels), but the "port-only" framing is withdrawn and **the port-only category is empty**.
 
@@ -1728,8 +1734,11 @@ files). **No parity row claims a test that never landed.**
    > @3275, which asserts each marker's `(seq, activation_index, activation_sub_index)` —
    > the assert @3345-3353 pins
    > `[(1, Some(2), Some(0)), (2, Some(1), Some(0)), (3, Some(1), Some(1)), (4, Some(2), Some(1))]`.
-   > That upstream leg is already **tracked as deferred** at `CLONE-MAP.md:2622` (the L0-i
-   > table) — so the upstream counterpart is neither missing nor untracked.
+   > That upstream leg **LANDED** — `packages/core/gap_la_marker_tests.blood:145`
+   > `test "each_local_activity_marker_records_its_position"` (the leg by name) — so the upstream
+   > counterpart is neither missing nor untracked. *(Corrected by audit #5, re-verified
+   > 2027-01-02 at `13aecb6`: the "already **tracked as deferred** at `CLONE-MAP.md:2622` (the
+   > L0-i table)" pointer was stale — `:2622` no longer holds that row, and the leg landed.)*
    >
    > **Consequence for the open rule: the port-only category is EMPTY again.** The
    > port's leg pins the **builder sink** (`add_local_activity_marker_at`), where upstream's

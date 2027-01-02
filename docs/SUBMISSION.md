@@ -332,8 +332,8 @@ re-verified" → "Parity — the leftovers that stay blocked" (2027-01-02).
 
 | their leg | blocked on |
 |---|---|
-| `continue_as_new.rs::clear_search_attributes_on_continue_as_new` | `WorkflowStartOptions.search_attributes` (`packages/client`) |
-| `continue_as_new.rs::continue_as_new_suggested_flag_exposed` | `WorkflowContext.continue_as_new_suggested` (`packages/workflow`) — the core half is landed |
+| `continue_as_new.rs::clear_search_attributes_on_continue_as_new` | **LANDED** (`feat/start-options`, 2027-01-02): `WorkflowStartOptions.search_attributes` (`packages/client`) + the SDK live leg `packages/sdk/clear_search_attrs_live_tests.blood`. Different: the dev-server key divergence (their `CustomTextField` needs the unported operator service) is dated in the leg's doc |
+| `continue_as_new.rs::continue_as_new_suggested_flag_exposed` | **LANDED** (`feat/start-options`, 2027-01-02): `WorkflowContext.continue_as_new_suggested` (`packages/workflow`) — the core half was already there; the lang half landed too. Different: their persistent-future vs the port's replay-from-the-top encoding is dated in the leg's doc |
 | `continue_as_new.rs::wf_completing_with_continue_as_new` | a leg for `ContinueAsNewOptions.initial_versioning_behavior` |
 | `workflow_tests.rs::nondeterminism_errors_fail_workflow_when_configured_to` | **LANDED** (`feat/worker-restart`): SDK live leg, both rstest shapes. Different: no prometheus scrape; cache 0 so no sticky reset |
 | `workflow_tests.rs::wft_timeout_doesnt_create_unsolvable_autocomplete` | the remote-activity WFT-timeout heartbeat |
@@ -341,7 +341,7 @@ re-verified" → "Parity — the leftovers that stay blocked" (2027-01-02).
 | `workflow_tests.rs::deployment_version_correct_in_wf_info` | `WorkerDeploymentOptions` (`packages/core`) |
 | `workflow_tests.rs::history_out_of_order_on_restart` | **LANDED** (`feat/worker-restart`): SDK live leg, `get_result` is `Failed`. Different: stop on `TimerStarted`; LA flag set in the test |
 | `queries_tests.rs::fail_legacy_query` (`with_nde: true` case) | the live closed-workflow query replay (`TMPRL1100`) — their convert does not consult the set for a legacy query (`kind == Task`) |
-| `workflow_tests.rs::pass_timer_summary_to_metadata` | `TimerOptions.summary` (`packages/workflow`) |
+| `workflow_tests.rs::pass_timer_summary_to_metadata` | **LANDED** (`feat/start-options`, 2027-01-02): `TimerOptions.summary` (`packages/workflow`) + the offline leg `packages/sdk/timer_tests.blood`. Different: the port's leg is the direct-drive shape — dated in the leg's doc |
 | `workflow_tests.rs::shutdown_aborts_actively_blocked_poll` | the core-level `PollError::ShutDown` leg (the parked-poll behaviour **is** proven, one layer up) |
 | `queries_tests.rs::queries_handled_before_next_wft` | `buffer_wft_if_outstanding_work` |
 | `cancel_wf.rs::workflow_cancellation_propagates_to_operations` | `WorkflowContext.wait_condition` |
@@ -350,6 +350,14 @@ re-verified" → "Parity — the leftovers that stay blocked" (2027-01-02).
 
 *(The table groups 15 rows into 14 lines: the four re-homed `cancel_wf.rs` rows share a
 blocker. The failure-error set is ported; those two live legs no longer share it.)*
+
+*Re-verified 2027-01-02 at `13aecb6` (audit #5). Three rows had drifted: the table still
+read "blocked on `WorkflowStartOptions.search_attributes`", "blocked on
+`WorkflowContext.continue_as_new_suggested`" and "blocked on `TimerOptions.summary`", while
+the CLONE-MAP's own ledger records all three as **LANDED** by the tail lane
+(`feat/start-options`, 2027-01-02) and the tree carries the legs. The rows above now say
+LANDED. The CLONE-MAP is the source of truth for these verdicts — this table is a summary
+of it.*
 
 ### 4.2 The deferred parity rows, in total
 

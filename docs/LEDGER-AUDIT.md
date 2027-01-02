@@ -546,9 +546,17 @@ inclusive), and `docs/COUNTS.md`'s canonical lines are untouched.
   @3026 (4 rstest cases) — asserts the activation's timestamp is the **history's** last-event time
   and that it survives a legacy-query activation. **Ported nowhere, in no deferred list.** Named in
   `CLONE-MAP.md`'s stage-1 divergences (2027-01-03).
+  **RESOLVED 2027-01-03** — the leg has **landed**:
+  `packages/core/legacy_query_la_tests.blood:189` `test "legacy_query_must_not_execute_local_activity"`
+  (the leg by name); the parity row is `matched` (`CLONE-MAP.md` §"The integ-sweep tail").
+  *Re-verified by audit #5 on 2027-01-02 at `13aecb6` — the "Ported nowhere" line above was
+  a stale absence claim.*
 - `crates/sdk-core/tests/integ_tests/workflow_tests/event_groups.rs::event_groups_cancel_external_upsert_and_patch_commands`
   @1222 — the one upstream leg that exercises the whole stage-6 context/options surface. Named as
   the follow-up in `CLONE-MAP.md`'s stage-6 section (2027-01-03).
+  **STILL A GAP** — re-verified by audit #5 on 2027-01-02 at `13aecb6`: no port-side test
+  carries that name (`rg -n 'event_groups_cancel_external_upsert_and_patch_commands' packages/`
+  → no hits).
 
 **UNDECIDABLE from the docs alone — one item.** `API-AUDIT.md:619` ("ours has
 `NexusOperationFailureError.operation_id`, upstream has `operation_token()` … upstream has no
