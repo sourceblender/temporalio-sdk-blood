@@ -24,9 +24,9 @@ THE GATE
   file:line and which bound was violated. The two report scopes stay: the
   file:line line, and the `::error` annotation. Each says which bound.
 
-  Docs are the two existing scopes: `docs/**/*.md` plus the root markdown
-  (README, AGENTS, CONTRIBUTING, SECURITY). Packages and tools are not the
-  ledger; this gate does not scan them. Neither does `parity/`. That
+  Docs are the two existing scopes: `docs/**/*.md` plus every root `*.md`
+  (today: README, AGENTS, CONTRIBUTING, SECURITY). Packages and tools are not
+  the ledger; this gate does not scan them. Neither does `parity/`. That
   exclusion is the precision, not an oversight: the interop transcript cites
   dates from before this repo existed, and those citations are true.
 
@@ -43,6 +43,31 @@ THE GATE
   a failure, not a lower bound: depth 1 makes the oldest fetched commit equal
   HEAD, and every historical stamp would fail.
 
+  The scope is part of the claim. `--check` prints it on success and on
+  failure, after the existing green line (that line stays byte-compatible;
+  CI and the docs quote it):
+
+      doc-dates: scanned N files in [docs/**/*.md, root *.md]; M markdown files outside the scope (see --verbose)
+
+  N is the two globs. M is every other markdown file — `parity/`,
+  `packages/`, `examples/`, `.github/`, not only the two exclusions the
+  ledger discusses. A green line without that sentence is a smaller success
+  than a reader assumes. `--verbose` and `--json` list each skipped path as
+  `UNCHECKED`. That is not a clean result: the tool did not look, so it must
+  not report the file as having no date outside the interval.
+
+  LABELED CITATIONS — kept the #133 scope ruling (2027-01-02). Do not scan
+  `parity/**` under a labeled-citation allowance (dates tagged `upstream` or
+  `rustc` exempt). A tag is a spelling a later edit can hide behind: a
+  divergence note in `parity/interop/` that carries the tag, or a tag whose
+  spelling drifts, is a green check whose exemption is not a path anyone can
+  list, and the citations that justified the exclusion are prose today, not
+  tags. The scope rule is checkable without that syntax — the two globs are
+  the scan, every other markdown file is printed as UNCHECKED, and a date in
+  an unscanned file is not reported as clean. Printing the skip is what makes
+  the exclusion auditable; a tag allowance would move the silent boundary
+  from the path list into the prose.
+
   `--self-test` proves the teeth, the same standard tools/status.sh,
   tools/count-parity.py and tools/machine-compare.py hold themselves to.
   Scratch content, not the real tree:
@@ -54,9 +79,18 @@ THE GATE
     a date one day before the first commit    -> rejected
     HEAD's date, the first commit's date, and
         a date strictly inside the interval   -> accepted
-  Then the untouched tree must pass. A gate that has never been seen red is
-  not a gate. A gate that has only been seen red on day-drift will miss the
-  next year typo.
+    an out-of-scope markdown carrying an impossible date
+                                       -> UNCHECKED, not clean, and not an
+                                          in-scope offender. A green line
+                                          without that UNCHECKED line is the
+                                          silent-green this case exists to catch.
+  The scope line is required on both the red cases and the green ones.
+  Then the untouched tree must pass, and `--verbose` on that tree must list
+  the interop transcript as UNCHECKED rather than as a date the gate accepted.
+  A gate that has never been seen red is not a gate. A gate that has only
+  been seen red on day-drift will miss the next year typo. A gate that calls
+  an unscanned file clean will miss the next divergence note written outside
+  the two globs.
 
   THE OBSERVED-RED PROOF (2027-01-02, branch `feat/doc-dates`, the ceiling):
     before CONTRIBUTING.md's stamp was corrected, `--check` EXITED 1 and
@@ -73,13 +107,25 @@ THE GATE
     the widened sweep found no new hit (the year typo was already corrected
     in 7822bb2).
 
+  THE OBSERVED-UNCHECKED PROOF (2027-01-02, branch `feat/date-scope-report`):
+    `--self-test` writes `parity/not-a-ledger.md` stamped 2099-01-01 (a date
+    that cannot be a commit of this repo and is not an upstream citation) and
+    prints `doc-dates: UNCHECKED parity/not-a-ledger.md`. The in-scope green
+    line is still printed. It is not a claim about the unchecked file. A run
+    that omitted the UNCHECKED line would be the silent-green this case
+    exists to catch. `--json` reports the same path with status `UNCHECKED`.
+
 USAGE
-  tools/doc-dates.py --check       # THE GATE
-  tools/doc-dates.py --self-test   # prove the gate has teeth
+  tools/doc-dates.py --check            # THE GATE (prints the scope line)
+  tools/doc-dates.py --check --verbose  # list UNCHECKED markdown by path
+  tools/doc-dates.py --check --json     # same list, as JSON
+  tools/doc-dates.py --self-test        # prove the gate has teeth
 """
 
 import argparse
 import datetime
+import io
+import json
 import os
 import re
 import subprocess
@@ -90,11 +136,14 @@ import shutil
 # A date token, not a digit run that happens to contain hyphens.
 DATE_RE = re.compile(r"(?<![0-9])(20\d{2}-\d{2}-\d{2})(?![0-9])")
 
-# Root markdown that is part of the same ledger as docs/. Packages stay out:
-# their comments are not the divergence ledger this gate exists to order.
-# parity/ stays out too: its interop transcript cites upstream and toolchain
-# dates from before this repo's first commit, and those citations are true.
-ROOT_DOCS = ("README.md", "AGENTS.md", "CONTRIBUTING.md", "SECURITY.md")
+# The two globs `--check` prints. Root `*.md` is every markdown file whose
+# parent is the repository root (today README, AGENTS, CONTRIBUTING, SECURITY),
+# not an allowlist a new root file could sit outside of in silence. Packages
+# stay out: their comments are not the divergence ledger this gate exists to
+# order. parity/ stays out too: its interop transcript cites upstream and
+# toolchain dates from before this repo's first commit, and those citations
+# are true. Every other markdown file is UNCHECKED, and the output says so.
+SCOPE_GLOBS = ("docs/**/*.md", "root *.md")
 
 # The stamp the ceiling waved through. A year typo, not a day of drift.
 ESCAPED_YEAR_TYPO = "2026-01-06"
@@ -208,7 +257,19 @@ def year_typo_before(first, head):
     return None
 
 
+def _walk_markdown(root):
+    """Every markdown file under root, not following .git."""
+    found = []
+    for dirpath, dirnames, names in os.walk(root):
+        dirnames[:] = [d for d in dirnames if d != ".git"]
+        for name in names:
+            if name.endswith(".md"):
+                found.append(os.path.join(dirpath, name))
+    return found
+
+
 def doc_files(root):
+    """The scan scope: docs/**/*.md plus every root *.md."""
     found = []
     docs = os.path.join(root, "docs")
     if os.path.isdir(docs):
@@ -217,11 +278,98 @@ def doc_files(root):
             for name in names:
                 if name.endswith(".md"):
                     found.append(os.path.join(dirpath, name))
-    for name in ROOT_DOCS:
+    try:
+        names = os.listdir(root)
+    except OSError:
+        names = []
+    for name in names:
+        if not name.endswith(".md"):
+            continue
         path = os.path.join(root, name)
         if os.path.isfile(path):
             found.append(path)
-    return sorted(found)
+    return sorted(set(found))
+
+
+def _nfiles(n, kind):
+    if kind == "markdown":
+        word = "markdown file" if n == 1 else "markdown files"
+    else:
+        word = "file" if n == 1 else "files"
+    return "%d %s" % (n, word)
+
+
+def scope_line(n_scanned, n_outside):
+    """The scope claim. Printed on success and on failure, not only when asked."""
+    return ("doc-dates: scanned %s in [%s]; %s outside the scope (see --verbose)"
+            % (_nfiles(n_scanned, "file"), ", ".join(SCOPE_GLOBS),
+               _nfiles(n_outside, "markdown")))
+
+
+def unchecked_line(rel):
+    return "doc-dates: UNCHECKED %s" % rel
+
+
+def classify(root, first, head):
+    """Partition markdown into scanned and UNCHECKED, then scan only the first.
+
+    An out-of-scope file is not an offender and not a clean result. Its status
+    is UNCHECKED either way — a date the tool did not look at is not "no date".
+    """
+    scanned = doc_files(root)
+    scanned_norm = {os.path.normpath(p) for p in scanned}
+    outside = sorted(
+        p for p in _walk_markdown(root)
+        if os.path.normpath(p) not in scanned_norm)
+    raw = scan(root, first, head)
+    return {
+        "ok": not raw,
+        "first": first,
+        "head": head,
+        "scope": list(SCOPE_GLOBS),
+        "scanned": [os.path.relpath(p, root) for p in scanned],
+        "unchecked": [
+            {"path": os.path.relpath(p, root), "status": "UNCHECKED"}
+            for p in outside
+        ],
+        "offenders": [
+            {"path": rel, "line": lineno, "date": date, "bound": bound}
+            for rel, lineno, date, bound in raw
+        ],
+    }
+
+
+def lines_from(payload, verbose):
+    """Text report. The green line, when present, is byte-compatible and first."""
+    first, head = payload["first"], payload["head"]
+    offenders = payload["offenders"]
+    scope = scope_line(len(payload["scanned"]), len(payload["unchecked"]))
+    if not offenders:
+        lines = ["doc-dates: no doc date is outside [%s, %s]" % (first, head), scope]
+    else:
+        lines = [format_offender(o["path"], o["line"], o["date"], o["bound"], first, head)
+                 for o in offenders]
+        after = [o for o in offenders if o["bound"] == "after"]
+        before = [o for o in offenders if o["bound"] == "before"]
+        # The two report scopes, one per bound, so a mixed failure still says
+        # which bound each count belongs to. The after-HEAD text is the ceiling's.
+        if after:
+            lines.append("doc-dates: %d date(s) after HEAD (%s)" % (len(after), head))
+            lines.append("::error title=doc date is after HEAD::"
+                         "A doc date later than the HEAD commit has no ordering. "
+                         "Stamp from `git log -1 --format=%ad --date=short`, not from memory.")
+        if before:
+            lines.append("doc-dates: %d date(s) before the first commit (%s)"
+                         % (len(before), first))
+            lines.append("::error title=doc date is before the first commit::"
+                         "A doc date earlier than the repository's first commit is not "
+                         "a commit date. Stamp from `git log -S` of the introducing line, "
+                         "not from memory. The lower bound is "
+                         "`git log --reverse --format=%ad --date=short | head -1`.")
+        lines.append(scope)
+    if verbose:
+        lines.extend(unchecked_line(item["path"]) for item in payload["unchecked"])
+    return lines
 
 
 def scan(root, first, head):
@@ -249,31 +397,14 @@ def format_offender(rel, lineno, date, bound, first, head):
     return "%s:%d: %s is before the first commit (%s)" % (rel, lineno, date, first)
 
 
-def check_tree(root, first, head):
-    """The gate. Returns (rc, lines). rc is 0 when every doc date is in range."""
-    offenders = scan(root, first, head)
-    if not offenders:
-        return 0, ["doc-dates: no doc date is outside [%s, %s]" % (first, head)]
-    after = [o for o in offenders if o[3] == "after"]
-    before = [o for o in offenders if o[3] == "before"]
-    lines = [format_offender(rel, lineno, date, bound, first, head)
-             for rel, lineno, date, bound in offenders]
-    # The two report scopes, one per bound, so a mixed failure still says
-    # which bound each count belongs to. The after-HEAD text is the ceiling's.
-    if after:
-        lines.append("doc-dates: %d date(s) after HEAD (%s)" % (len(after), head))
-        lines.append("::error title=doc date is after HEAD::"
-                     "A doc date later than the HEAD commit has no ordering. "
-                     "Stamp from `git log -1 --format=%ad --date=short`, not from memory.")
-    if before:
-        lines.append("doc-dates: %d date(s) before the first commit (%s)"
-                     % (len(before), first))
-        lines.append("::error title=doc date is before the first commit::"
-                     "A doc date earlier than the repository's first commit is not "
-                     "a commit date. Stamp from `git log -S` of the introducing line, "
-                     "not from memory. The lower bound is "
-                     "`git log --reverse --format=%ad --date=short | head -1`.")
-    return 1, lines
+def check_tree(root, first, head, verbose=False):
+    """The gate. Returns (rc, lines). rc is 0 when every scanned doc date is in range.
+
+    rc 0 is not a claim about markdown outside the two globs. Those paths are
+    listed when verbose is set, each as UNCHECKED.
+    """
+    payload = classify(root, first, head)
+    return (0 if payload["ok"] else 1), lines_from(payload, verbose)
 
 
 def emit(rc, lines):
@@ -299,6 +430,27 @@ def _expect_accept(label, rc, lines):
         return 1
     print("self-test: %s is accepted" % label)
     return 0
+
+
+def _expect_scope(label, lines):
+    """The scope line is part of the claim, on red and on green."""
+    if not any("outside the scope (see --verbose)" in line for line in lines):
+        print("self-test: FAILED — %s did not print the scope line (%s)"
+              % (label, lines), file=sys.stderr)
+        return 1
+    return 0
+
+
+def _capture(argv):
+    """Run main and return (rc, stdout, stderr). The tooth has to see the print."""
+    out, err = io.StringIO(), io.StringIO()
+    old = sys.stdout, sys.stderr
+    try:
+        sys.stdout, sys.stderr = out, err
+        rc = main(argv)
+    finally:
+        sys.stdout, sys.stderr = old
+    return rc, out.getvalue(), err.getvalue()
 
 
 def self_test(root):
@@ -339,6 +491,7 @@ def self_test(root):
         rc, lines = run(future)
         named = "docs/SCRATCH.md:3: %s is after HEAD (%s)" % (future, head)
         fail |= _expect_reject("scratch content dated after HEAD", rc, lines, named)
+        fail |= _expect_scope("a failing check", lines)
 
         rc, lines = run(typo)
         named = "docs/SCRATCH.md:3: %s is before the first commit (%s)" % (typo, first)
@@ -371,6 +524,12 @@ def self_test(root):
 
         rc, lines = run(head)
         fail |= _expect_accept("the same content dated HEAD", rc, lines)
+        fail |= _expect_scope("a passing check", lines)
+        green = "doc-dates: no doc date is outside [%s, %s]" % (first, head)
+        if not lines or lines[0] != green:
+            print("self-test: FAILED — the green line is no longer byte-compatible "
+                  "(%s)" % (lines[:1],), file=sys.stderr)
+            fail = 1
 
         rc, lines = run(first)
         fail |= _expect_accept("the same content dated the first commit", rc, lines)
@@ -385,14 +544,37 @@ def self_test(root):
                   "the two endpoints cover it")
 
         rc, lines = check_tree(root, first, head)
-        if rc != 0:
+        green = "doc-dates: no doc date is outside [%s, %s]" % (first, head)
+        if rc != 0 or not lines or lines[0] != green:
             print("self-test: FAILED — the untouched tree does not pass the check",
                   file=sys.stderr)
             for line in lines:
                 print(line, file=sys.stderr)
             fail = 1
         else:
+            fail |= _expect_scope("the untouched tree", lines)
             print("self-test: the untouched tree passes the check")
+
+        # The real exemption must be a path in the output, not a comment in
+        # the source. This file cites dates from before the first commit; a
+        # scan that started reading it would fail the gate, and a check that
+        # omitted it would call those dates clean.
+        exempt = "parity/interop/2026-12-31-rust-worker.md"
+        rc, out, err = _capture(["--check", "--verbose", "--root", root])
+        if rc != 0 or unchecked_line(exempt) not in out.splitlines():
+            print("self-test: FAILED — %s was not listed UNCHECKED on the "
+                  "untouched tree (rc=%s)" % (exempt, rc), file=sys.stderr)
+            print(out, file=sys.stderr)
+            print(err, file=sys.stderr)
+            fail = 1
+        elif "is before the first commit" in out or "is after HEAD" in out:
+            print("self-test: FAILED — the untouched tree reported a scanned "
+                  "offender", file=sys.stderr)
+            fail = 1
+        else:
+            print("self-test: %s is UNCHECKED on the untouched tree" % exempt)
+
+        fail |= _unchecked_impossible_date()
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 
@@ -400,16 +582,130 @@ def self_test(root):
         print("self-test: FAILED — the check does not have teeth", file=sys.stderr)
         return 1
     print("self-test: the check rejects a date after HEAD, a year typo before "
-          "the first commit, and a day before the first commit, and accepts a "
-          "date inside [%s, %s]" % (first, head))
+          "the first commit, and a day before the first commit, accepts a "
+          "date inside [%s, %s], and reports an out-of-scope impossible date "
+          "as UNCHECKED, not clean" % (first, head))
     return 0
+
+
+# A date that cannot be a commit of this repo and is not an upstream citation.
+# Built here, not written into a scanned markdown file: quoting it in docs/
+# would make the lesson fail the rule it banks.
+_IMPOSSIBLE_DATE = "2099-01-01"
+_IMPOSSIBLE_REL = "parity/not-a-ledger.md"
+
+
+def _unchecked_impossible_date():
+    """An out-of-scope markdown with an impossible date is UNCHECKED, not clean.
+
+    Goes through main(), not a private helper the CLI could forget to call.
+    rc 0 with only the green line is the silent-green this case exists to catch.
+    rc 1 would mean the exclusion started scanning the file. Neither is UNCHECKED.
+    """
+    cli = tempfile.mkdtemp(prefix="doc-dates-selftest-cli.")
+    fail = 0
+    try:
+        os.makedirs(os.path.join(cli, "docs"))
+        os.makedirs(os.path.join(cli, "parity"))
+        env = os.environ.copy()
+        env["GIT_AUTHOR_DATE"] = "2027-01-02T12:00:00+00:00"
+        env["GIT_COMMITTER_DATE"] = "2027-01-02T12:00:00+00:00"
+        subprocess.check_call(["git", "init", "-q"], cwd=cli)
+        subprocess.check_call(
+            ["git", "config", "user.email", "doc-dates@example.com"], cwd=cli)
+        subprocess.check_call(["git", "config", "user.name", "doc-dates"], cwd=cli)
+        subprocess.check_call(
+            ["git", "commit", "-q", "--allow-empty", "-m", "scratch"],
+            cwd=cli, env=env)
+        scratch_head = head_date(cli)
+        scratch_first = first_commit_date(cli)
+        if scratch_head is None or scratch_first is None:
+            print("self-test: FAILED — the scratch repository has no commit date",
+                  file=sys.stderr)
+            return 1
+        if not (scratch_first <= scratch_head < _IMPOSSIBLE_DATE):
+            print("self-test: FAILED — the impossible date %s is not outside "
+                  "[%s, %s]" % (_IMPOSSIBLE_DATE, scratch_first, scratch_head),
+                  file=sys.stderr)
+            return 1
+        with open(os.path.join(cli, "docs", "SCRATCH.md"), "w", encoding="utf-8") as fh:
+            fh.write("scratch divergence entry\n\nstamped %s\n" % scratch_head)
+        with open(os.path.join(cli, _IMPOSSIBLE_REL), "w", encoding="utf-8") as fh:
+            fh.write("not a ledger\n\nstamped %s\n" % _IMPOSSIBLE_DATE)
+
+        named = unchecked_line(_IMPOSSIBLE_REL)
+        rc, out, err = _capture(["--check", "--verbose", "--root", cli])
+        text = out + err
+        green = "doc-dates: no doc date is outside [%s, %s]" % (
+            scratch_first, scratch_head)
+        offender = "%s is after HEAD" % _IMPOSSIBLE_DATE
+        if rc != 0 or named not in out.splitlines() or green not in out.splitlines():
+            print("self-test: FAILED — an out-of-scope markdown dated %s was "
+                  "not reported UNCHECKED (rc=%s)" % (_IMPOSSIBLE_DATE, rc),
+                  file=sys.stderr)
+            print(text, file=sys.stderr)
+            fail = 1
+        elif offender in text or _IMPOSSIBLE_REL + ":" in text:
+            print("self-test: FAILED — %s was scanned as an offender, not left "
+                  "UNCHECKED" % _IMPOSSIBLE_REL, file=sys.stderr)
+            fail = 1
+        elif out.strip() == green:
+            print("self-test: FAILED — %s went silent-green" % _IMPOSSIBLE_REL,
+                  file=sys.stderr)
+            fail = 1
+        elif not any("outside the scope (see --verbose)" in line
+                     for line in out.splitlines()):
+            print("self-test: FAILED — the unchecked case did not print the "
+                  "scope line", file=sys.stderr)
+            fail = 1
+        else:
+            print("self-test: an out-of-scope markdown dated %s is UNCHECKED, "
+                  "not clean (%s)" % (_IMPOSSIBLE_DATE, named))
+
+        rc, out, err = _capture(["--check", "--json", "--root", cli])
+        if rc != 0:
+            print("self-test: FAILED — --json rejected an unchecked date "
+                  "(rc=%s, %s)" % (rc, err), file=sys.stderr)
+            return 1
+        try:
+            payload = json.loads(out)
+        except ValueError as exc:
+            print("self-test: FAILED — --json did not print JSON (%s)" % exc,
+                  file=sys.stderr)
+            return 1
+        item = next((x for x in payload.get("unchecked", [])
+                     if x.get("path") == _IMPOSSIBLE_REL), None)
+        offenders = [o for o in payload.get("offenders", [])
+                     if o.get("path") == _IMPOSSIBLE_REL]
+        if item is None or item.get("status") != "UNCHECKED" or offenders:
+            print("self-test: FAILED — --json did not report %s as UNCHECKED "
+                  "(%s)" % (_IMPOSSIBLE_REL, payload), file=sys.stderr)
+            fail = 1
+        elif item.get("status") == "clean":
+            print("self-test: FAILED — --json called %s clean" % _IMPOSSIBLE_REL,
+                  file=sys.stderr)
+            fail = 1
+        else:
+            print("self-test: --json reports %s as UNCHECKED, not clean"
+                  % _IMPOSSIBLE_REL)
+    except (subprocess.CalledProcessError, OSError) as exc:
+        print("self-test: FAILED — could not build the unchecked fixture (%s)"
+              % exc, file=sys.stderr)
+        return 1
+    finally:
+        shutil.rmtree(cli, ignore_errors=True)
+    return fail
 
 
 def main(argv=None):
     ap = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--check", action="store_true",
-                    help="fail if a doc date is outside [first commit, HEAD]")
+                    help="fail if a scanned doc date is outside [first commit, HEAD]")
+    ap.add_argument("--verbose", action="store_true",
+                    help="list markdown files outside the scan scope, each UNCHECKED")
+    ap.add_argument("--json", action="store_true",
+                    help="print the check as JSON, including UNCHECKED paths")
     ap.add_argument("--self-test", action="store_true",
                     help="prove the --check gate has teeth")
     ap.add_argument("--root", default=".",
@@ -428,7 +724,18 @@ def main(argv=None):
         print("doc-dates: first commit date %s is after HEAD %s" % (first, head),
               file=sys.stderr)
         return 2
-    return emit(*check_tree(root, first, head))
+    # self-test calls this same classify/lines_from path, including via main().
+    payload = classify(root, first, head)
+    rc = 0 if payload["ok"] else 1
+    if args.json:
+        shown = dict(payload)
+        shown["summary"] = (
+            "doc-dates: no doc date is outside [%s, %s]" % (first, head)
+            if payload["ok"] else None)
+        shown["lines"] = lines_from(payload, verbose=True)
+        print(json.dumps(shown, indent=2))
+        return rc
+    return emit(rc, lines_from(payload, args.verbose))
 
 
 if __name__ == "__main__":

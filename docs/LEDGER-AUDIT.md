@@ -1066,6 +1066,12 @@ an error there.
 This is §11.13 with the missing direction. §11.13: *a ledger whose timestamps
 run ahead of its own commits has no ordering.* Here: **a bound in one direction
 is not a validity rule.**
+
+### 11.15 A gate's scope is part of its claim (2027-01-02)
+
+**A gate's scope is part of its claim — a check that doesn't say what it skipped is reporting a smaller success than the one readers assume.**
+
+`tools/doc-dates.py --check` prints the files it scanned and the count it left outside that scope; `--verbose` and `--json` list those paths as `UNCHECKED`. A date in an unscanned file is not a clean result.
 ---
 
 ## 12. Audit 2027-01-02 — the 21 legs the roll-up never counted (`feat/unbooked-legs`)
