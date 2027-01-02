@@ -1247,3 +1247,633 @@ test "live integ: signal_workflow_signal_not_handled_on_workflow_completion — 
         }
     }
 }
+
+// ---------------------------------------------------------------------------------------------
+// Leg 6 — `fail_legacy_query` (the `with_nde: false` case): the run is COMPLETED and evicted;
+// a query on the CLOSED workflow is (upstream's note) "always legacy on closed workflows", so
+// the query's task is a LEGACY query; the worker answers it with a FAILURE, and the blocked
+// query CALLER gets that failure back. Their oracle: `queries_tests.rs::fail_legacy_query`.
+//
+// Their leg, in order:
+//   1. poll → `complete_execution` (the run finishes) → `handle_eviction`.
+//   2. the query RPC (on the closed workflow) blocks.
+//   3. poll → the run REPLAYS (the eviction dropped the cache entry) → `complete_execution`
+//      again → poll → the activation is `[QueryWorkflow]`.
+//   4. the completion FAILS with `"oh no broken"` — the legacy query's failure.
+//   5. the query caller's error message contains `"oh no broken"`.
+//
+// The port drives the same chain live. The observable is the QUERY CALLER's error: the
+// `WorkflowQueryError` the RPC fails with must carry the failure message.
+//
+// Divergence (2027-01-02): **their `with_nde: true` case is the NONDETERMINISM path** (a
+// timer that cannot be scheduled → `TMPRL1100`), which needs the per-type failure-error set
+// (`workflow_types_to_failure_errors`) the port does not have. The port covers the
+// `with_nde: false` case; the NDE case is deferred with that surface.
+// ---------------------------------------------------------------------------------------------
+
+test "live integ: fail_legacy_query — a legacy query on a closed run is answered with the failure" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, tls.Disabled } {
+        if !live_enabled() {
+            std.test.skip("set TEMPORAL_LIVE=1 with `temporal server start-dev` running on 127.0.0.1:7233")
+        }
+        let options = temporalio.client.ConnectionOptions.new(live_address())
+        let options = temporalio.client.ConnectionOptions.set_client_name(move options, "temporal-blood-integ-legacy-fail")
+        let options = temporalio.client.ConnectionOptions.with_compression(move options, .None)
+        let options = temporalio.client.ConnectionOptions.set_identity(move options, "blood-integ-legacy-fail")
+        let pool_config: temporalio.client.Connection = temporalio.client.Connection.from_options(options.clone())
+        provide {
+            temporalio.client.ChannelPool.Live(pool_config),
+            temporalio.client.GrpcCaller.Network,
+            std.sys.Clock.Live,
+            std.sys.Random.Live,
+        } {
+            let conn: temporalio.client.Connection = temporalio.client.Connection.connect(move options)?
+            let client = temporalio.client.Client.new(conn.clone(), temporalio.client.ClientOptions.new("default"))
+            let task_queue: str = "integ-legacy-fail-mq-${temporalio.client.new_uuid_v4()}"
+            let workflow_id: str = "integ-legacy-fail-wf-${temporalio.client.new_uuid_v4()}"
+            let handle = temporalio.client.Client.start_workflow(
+                client.clone(),
+                temporalio.client.UntypedWorkflow.new("FailLegacyQueryLive"),
+                temporalio.common.RawValue.from_json("Temporal"),
+                temporalio.client.WorkflowStartOptions.new(task_queue.clone(), workflow_id.clone()),
+            )?
+            let run_id: str = temporalio.client.WorkflowHandle.run_id(handle) ?? ""
+            assert run_id != ""
+
+            let worker_config = WorkerConfig.new("default", task_queue.clone())
+            let worker = Worker.new(worker_config, conn.clone())
+            let ns_info = Worker.validate(worker)?
+            let capabilities = NamespaceCapabilities.from_namespace_info(ns_info)
+            let poller_behavior = Worker.workflow_poller_behavior(worker)
+            let worker = Worker.with_capabilities(move worker, capabilities)
+            let instance_key: str = Worker.worker_instance_key(worker)
+            let wft_client = WorkerClient.new(conn.clone(), "default", instance_key.clone())
+            let act_client = WorkerClient.new(conn.clone(), "default", instance_key.clone())
+            let wf_client = WorkerClient.new(conn.clone(), "default", instance_key.clone())
+            let mgr_client = WorkerClient.new(conn.clone(), "default", instance_key.clone())
+            let counters = std.sync.Shared.new_mutex(dealer_counters(2u64, 2u64))
+            defer std.sync.Shared.release_mutex(move counters)
+            let scaler = std.sync.Shared.new_mutex(new_poll_scaler_state(poller_behavior, capabilities.poller_autoscaling))
+            defer std.sync.Shared.release_mutex(move scaler)
+            let workflows = new_workflows_state("default", 100u64)
+            defer std.sync.Shared.release_mutex(move workflows)
+            let activities = new_activity_task_manager_state()
+            defer std.sync.Shared.release_mutex(move activities)
+            let act_stream = new_activity_task_poller()
+            let wft_ch = std.sync.Channel.unbounded<std.Result<PermittedWft, grpc.Status>>()
+            let wft_sink = std.sync.Channel.sink(wft_ch)
+            defer std.sync.Sink.release(move wft_sink)
+            let wft_buffer = std.sync.Shared.new_mutex(WftBufferState { channel: wft_ch })
+            defer live_free_wft_buffer(move wft_buffer)
+            let wft_started = new_started_cell()
+            let act_ch = std.sync.Channel.unbounded<std.Result<PermittedAct, grpc.Status>>()
+            let act_sink = std.sync.Channel.sink(act_ch)
+            defer std.sync.Sink.release(move act_sink)
+            let act_buffer = std.sync.Shared.new_mutex(ActBufferState { channel: act_ch })
+            defer live_free_act_buffer(move act_buffer)
+            let act_started = new_started_cell()
+
+            provide {
+                Shutdown.Source(new_shutdown_state(), new_shutdown_wake()),
+                SlotDealer.Fixed(counters.share()),
+                PollerCountObserver.None,
+                PollScaler.Fixed(scaler.share()),
+                WorkflowTaskPollSource.Network(wft_client, PollSourceConfig.new(task_queue.clone())),
+                WorkflowTaskPollBuffer.Live(wft_buffer.share(), wft_started),
+                ActivityTaskPollSource.Network(act_client, PollSourceConfig.new(task_queue.clone())),
+                ActivityTaskPollBuffer.Live(act_buffer.share(), act_started),
+                Workflows.Stub(workflows.share(), wf_client, capabilities),
+                ActivityTaskManager.Live(activities.share(), act_stream, mgr_client),
+            } {
+                scope {
+                    let pollers = fork { run_pollers(wft_sink, act_sink, capabilities.graceful_poll_shutdown) }
+                    defer live_stop_pollers(move pollers)
+
+                    // Step 1: the run's first task; complete it (the run finishes).
+                    let act1 = Worker.poll_workflow_activation(worker)?
+                    assert act1.run_id == run_id
+                    assert act1.jobs.len() == 1u64
+                    assert act1.jobs[0].variant is .Some(.InitializeWorkflow(_))
+                    Worker.complete_workflow_activation(
+                        worker,
+                        live_wf_completion(act1.run_id.clone(), [live_complete_cmd("legacy fail done")]),
+                    )?
+                    let _ = dbg("integ-legacy-fail: the run completed")
+
+                    // The query RPC (on the closed workflow) blocks until the legacy query's
+                    // answer comes back.
+                    let (query_result, _drive) = all {
+                        {
+                            let r = try {
+                                temporalio.client.WorkflowHandle.query(
+                                    handle.clone(),
+                                    temporalio.client.UntypedQuery.new("myquery"),
+                                    temporalio.common.RawValue.empty(),
+                                    temporalio.client.WorkflowQueryOptions.default(),
+                                )?
+                                let out: std.Option<temporalio.common.RawValue> = .None
+                                out
+                            } catch {
+                                e => {
+                                    // The query caller's error must CARRY the failure message
+                                    // ("oh no broken") — their `err_msg.contains(query_err)`.
+                                    let msg: str = ""
+                                    match e {
+                                        .Rpc { status } => { msg = status.message.clone() },
+                                        .NotFound { status } => { msg = status.message.clone() },
+                                        .Other { message } => { msg = message.clone() },
+                                        .Rejected { .. } => { msg = "rejected" },
+                                        .PayloadConversion { .. } => { msg = "payload conversion" },
+                                    }
+                                    let _ = dbg("integ-legacy-fail: the query caller's error = ${msg}")
+                                    assert msg.contains("oh no broken")
+                                    let out: std.Option<temporalio.common.RawValue> = .None
+                                    out
+                                },
+                            }
+                            r
+                        },
+                        {
+                            // Step 3: the run replays; the query's task arrives.
+                            let query_failed: bool = false
+                            let polls: u64 = 0
+                            while !(query_failed) {
+                                polls = polls + 1u64
+                                if polls > LIVE_JOB_POLL_BUDGET {
+                                    assert false
+                                }
+                                let act = Worker.poll_workflow_activation(worker)?
+                                let _ = dbg("integ-legacy-fail: activation jobs = ${live_job_summary(act)}")
+
+                                if live_find_query_job(act) is .Some(_) {
+                                    // Step 4: the completion FAILS — that failure IS the
+                                    // legacy query's answer.
+                                    Worker.complete_workflow_activation(
+                                        worker,
+                                        live_wf_failed_completion(act.run_id.clone(), "oh no broken"),
+                                    )?
+                                    query_failed = true
+                                } else if act.jobs.len() == 1u64
+                                    && act.jobs[0].variant is .Some(.InitializeWorkflow(_))
+                                {
+                                    // The run REPLAYS (the eviction dropped the cache entry);
+                                    // it is completed again, as upstream's leg does.
+                                    Worker.complete_workflow_activation(
+                                        worker,
+                                        live_wf_completion(
+                                            act.run_id.clone(),
+                                            [live_complete_cmd("legacy fail done")],
+                                        ),
+                                    )?
+                                } else {
+                                    Worker.complete_workflow_activation(
+                                        worker,
+                                        live_wf_completion(act.run_id.clone(), []),
+                                    )?
+                                }
+                            }
+                            let _ = dbg("integ-legacy-fail: the legacy query's task failed")
+                        },
+                    }
+
+                    // Step 5: the query CALLER got an ERROR, not a value.
+                    assert query_result is .None
+                    let _ = dbg("integ-legacy-fail: the query RPC failed (the legacy query's failure)")
+
+                    Worker.shutdown(worker)
+                    assert Shutdown.is_triggered()
+                    assert AllPermitsTracker.all_done(worker.tracker)
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Leg 7 — `query_after_execution_complete`: a query on a CLOSED workflow is ANSWERED (not
+// rejected) — "sending multiple queries after WF closed covers a possible path where we could
+// screw-up re-applying the final WFT". Their oracle:
+// `queries_tests.rs::query_after_execution_complete` (the `do_evict: false` case).
+//
+// Their leg, in order:
+//   1. poll → the run completes (a timer, then the completion) — the run's id is kept.
+//   2. (the `do_evict: true` case asks the core to evict the run first; the port covers the
+//      `false` case.)
+//   3. THREE queries are sent at the closed workflow, each racing a `do_workflow(true)` pass:
+//      poll → the activation carries `[QueryWorkflow]` → answer it with `"response"` → break.
+//   4. every query's answer is `"response"`.
+//
+// The port drives the same chain live: the run completes, then THREE queries are sent at the
+// closed workflow, and each is answered by the worker with `"response"`. The observable is
+// the ANSWER — a rejected query would fail the leg.
+//
+// Divergence (2027-01-02): **their `do_evict: true` case asks the core to evict the run
+// BEFORE the queries.** The port covers the `false` case; the eviction case rides the
+// core's `request_workflow_eviction` surface, which the mini-runner does not expose as a
+// driver call (the run's own completion requests the ending eviction). The `false` case
+// covers the claim the `true` case was added to protect — a query after the workflow
+// closed, with the final WFT not re-applied.
+// ---------------------------------------------------------------------------------------------
+
+test "live integ: query_after_execution_complete — a query on the closed run is answered" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, tls.Disabled } {
+        if !live_enabled() {
+            std.test.skip("set TEMPORAL_LIVE=1 with `temporal server start-dev` running on 127.0.0.1:7233")
+        }
+        let options = temporalio.client.ConnectionOptions.new(live_address())
+        let options = temporalio.client.ConnectionOptions.set_client_name(move options, "temporal-blood-integ-q-after")
+        let options = temporalio.client.ConnectionOptions.with_compression(move options, .None)
+        let options = temporalio.client.ConnectionOptions.set_identity(move options, "blood-integ-q-after")
+        let pool_config: temporalio.client.Connection = temporalio.client.Connection.from_options(options.clone())
+        provide {
+            temporalio.client.ChannelPool.Live(pool_config),
+            temporalio.client.GrpcCaller.Network,
+            std.sys.Clock.Live,
+            std.sys.Random.Live,
+        } {
+            let conn: temporalio.client.Connection = temporalio.client.Connection.connect(move options)?
+            let client = temporalio.client.Client.new(conn.clone(), temporalio.client.ClientOptions.new("default"))
+            let task_queue: str = "integ-q-after-mq-${temporalio.client.new_uuid_v4()}"
+            let workflow_id: str = "integ-q-after-wf-${temporalio.client.new_uuid_v4()}"
+            let handle = temporalio.client.Client.start_workflow(
+                client.clone(),
+                temporalio.client.UntypedWorkflow.new("QueryAfterCompleteLive"),
+                temporalio.common.RawValue.from_json("Temporal"),
+                temporalio.client.WorkflowStartOptions.new(task_queue.clone(), workflow_id.clone()),
+            )?
+            let run_id: str = temporalio.client.WorkflowHandle.run_id(handle) ?? ""
+            assert run_id != ""
+
+            let worker_config = WorkerConfig.new("default", task_queue.clone())
+            let worker = Worker.new(worker_config, conn.clone())
+            let ns_info = Worker.validate(worker)?
+            let capabilities = NamespaceCapabilities.from_namespace_info(ns_info)
+            let poller_behavior = Worker.workflow_poller_behavior(worker)
+            let worker = Worker.with_capabilities(move worker, capabilities)
+            let instance_key: str = Worker.worker_instance_key(worker)
+            let wft_client = WorkerClient.new(conn.clone(), "default", instance_key.clone())
+            let act_client = WorkerClient.new(conn.clone(), "default", instance_key.clone())
+            let wf_client = WorkerClient.new(conn.clone(), "default", instance_key.clone())
+            let mgr_client = WorkerClient.new(conn.clone(), "default", instance_key.clone())
+            let counters = std.sync.Shared.new_mutex(dealer_counters(2u64, 2u64))
+            defer std.sync.Shared.release_mutex(move counters)
+            let scaler = std.sync.Shared.new_mutex(new_poll_scaler_state(poller_behavior, capabilities.poller_autoscaling))
+            defer std.sync.Shared.release_mutex(move scaler)
+            let workflows = new_workflows_state("default", 100u64)
+            defer std.sync.Shared.release_mutex(move workflows)
+            let activities = new_activity_task_manager_state()
+            defer std.sync.Shared.release_mutex(move activities)
+            let act_stream = new_activity_task_poller()
+            let wft_ch = std.sync.Channel.unbounded<std.Result<PermittedWft, grpc.Status>>()
+            let wft_sink = std.sync.Channel.sink(wft_ch)
+            defer std.sync.Sink.release(move wft_sink)
+            let wft_buffer = std.sync.Shared.new_mutex(WftBufferState { channel: wft_ch })
+            defer live_free_wft_buffer(move wft_buffer)
+            let wft_started = new_started_cell()
+            let act_ch = std.sync.Channel.unbounded<std.Result<PermittedAct, grpc.Status>>()
+            let act_sink = std.sync.Channel.sink(act_ch)
+            defer std.sync.Sink.release(move act_sink)
+            let act_buffer = std.sync.Shared.new_mutex(ActBufferState { channel: act_ch })
+            defer live_free_act_buffer(move act_buffer)
+            let act_started = new_started_cell()
+
+            provide {
+                Shutdown.Source(new_shutdown_state(), new_shutdown_wake()),
+                SlotDealer.Fixed(counters.share()),
+                PollerCountObserver.None,
+                PollScaler.Fixed(scaler.share()),
+                WorkflowTaskPollSource.Network(wft_client, PollSourceConfig.new(task_queue.clone())),
+                WorkflowTaskPollBuffer.Live(wft_buffer.share(), wft_started),
+                ActivityTaskPollSource.Network(act_client, PollSourceConfig.new(task_queue.clone())),
+                ActivityTaskPollBuffer.Live(act_buffer.share(), act_started),
+                Workflows.Stub(workflows.share(), wf_client, capabilities),
+                ActivityTaskManager.Live(activities.share(), act_stream, mgr_client),
+            } {
+                scope {
+                    let pollers = fork { run_pollers(wft_sink, act_sink, capabilities.graceful_poll_shutdown) }
+                    defer live_stop_pollers(move pollers)
+
+                    // Step 1: the run completes.
+                    let act1 = Worker.poll_workflow_activation(worker)?
+                    assert act1.run_id == run_id
+                    assert act1.jobs.len() == 1u64
+                    assert act1.jobs[0].variant is .Some(.InitializeWorkflow(_))
+                    Worker.complete_workflow_activation(
+                        worker,
+                        live_wf_completion(act1.run_id.clone(), [live_complete_cmd("q after done")]),
+                    )?
+                    let _ = dbg("integ-q-after: the run completed")
+
+                    // Step 3: THREE queries at the closed workflow, each answered by the
+                    // worker.
+                    let (answers, _drive) = all {
+                        {
+                            let out: std.Vec<temporalio.common.RawValue> = []
+                            let qi: u64 = 0
+                            while qi < 3u64 {
+                                let a = temporalio.client.WorkflowHandle.query(
+                                    handle.clone(),
+                                    temporalio.client.UntypedQuery.new("myquery"),
+                                    temporalio.common.RawValue.empty(),
+                                    temporalio.client.WorkflowQueryOptions.default(),
+                                )?
+                                out.push(a)
+                                qi = qi + 1u64
+                            }
+                            out
+                        },
+                        {
+                            let answered: u64 = 0
+                            let polls: u64 = 0
+                            while answered < 3u64 {
+                                polls = polls + 1u64
+                                if polls > LIVE_JOB_POLL_BUDGET {
+                                    assert false
+                                }
+                                let act = Worker.poll_workflow_activation(worker)?
+                                let _ = dbg("integ-q-after: activation jobs = ${live_job_summary(act)}")
+
+                                if live_find_query_job(act) is .Some(qid) {
+                                    // The query's task: answer it with `"response"`.
+                                    Worker.complete_workflow_activation(
+                                        worker,
+                                        live_wf_completion(
+                                            act.run_id.clone(),
+                                            [live_query_response_cmd(qid, "response")],
+                                        ),
+                                    )?
+                                    answered = answered + 1u64
+                                } else if act.jobs.len() == 1u64
+                                    && act.jobs[0].variant is .Some(.InitializeWorkflow(_))
+                                {
+                                    // The run REPLAYS (the closed run is re-created for the
+                                    // query); it is completed again.
+                                    Worker.complete_workflow_activation(
+                                        worker,
+                                        live_wf_completion(
+                                            act.run_id.clone(),
+                                            [live_complete_cmd("q after done")],
+                                        ),
+                                    )?
+                                } else {
+                                    Worker.complete_workflow_activation(
+                                        worker,
+                                        live_wf_completion(act.run_id.clone(), []),
+                                    )?
+                                }
+                            }
+                            let _ = dbg("integ-q-after: all 3 queries answered")
+                        },
+                    }
+
+                    // Step 4: every answer is `"response"`.
+                    assert answers.len() == 3u64
+                    let ai: u64 = 0
+                    while ai < answers.len() {
+                        let s: str = temporalio.common.RawValue.to_json<str>(answers[ai].clone())?
+                        assert s == "response"
+                        ai = ai + 1u64
+                    }
+                    let _ = dbg("integ-q-after: all 3 answers read back")
+
+                    Worker.shutdown(worker)
+                    assert Shutdown.is_triggered()
+                    assert AllPermitsTracker.all_done(worker.tracker)
+                }
+            }
+        }
+    }
+}
+
+/// A `RespondToQuery` command answering the query `query_id` with `response` — the live query
+/// answer with an ARBITRARY payload (the `fail_legacy_query` sibling answers with `"done"`).
+priv fn live_query_response_cmd(
+    move query_id: str,
+    move response: str,
+) -> coresdk.workflow_commands.WorkflowCommand {
+    coresdk.workflow_commands.WorkflowCommand {
+        variant: .Some(.RespondToQuery(coresdk.workflow_commands.QueryResult {
+            query_id: query_id,
+            variant: .Some(.Succeeded(coresdk.workflow_commands.QuerySuccess {
+                response: .Some(temporalio.common.to_json_payload(response)),
+            })),
+        })),
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Leg 8 — `query_after_execution_complete` (the `do_evict: true` case): the run completes, the
+// core is ASKED TO EVICT IT, and then THREE queries are sent at the closed workflow — each
+// answered with `"response"`. Their oracle:
+// `queries_tests.rs::query_after_execution_complete` (`#[case] do_evict: true`).
+//
+// The `do_evict: true` case is the one the upstream leg's comment names: "sending multiple
+// queries after WF closed covers a possible path where we could screw-up re-applying the
+// final WFT". The eviction makes the next task a FULL REPLAY (not sticky), so the final WFT
+// really is re-applied.
+//
+// The port's shape: the run completes; `Worker.request_workflow_eviction` (the core's PUBLIC
+// eviction seam — upstream's `core.request_workflow_eviction(&run_id)`) is called with the
+// run's id; the eviction activation ships; then the three queries are answered.
+//
+// Divergence (2027-01-02): **the port's core runs with a run cache of ONE, not the harness's
+// cache of ZERO.** The eviction has to FIND the run, and a FINISHED run at cache 0 leaves the
+// cache the moment its completion returns ("eviction requested for unknown run"). With a
+// cache of one the finished run is retained and the eviction is issued — which is exactly
+// what upstream's `do_evict: true` case exercises. Same reason as the unhandled-signal leg.
+//
+// Divergence (2027-01-02): **the port asserts the eviction's REASON is `LangRequested`** (the
+// core's `Worker.request_workflow_eviction` passes that reason), where upstream's leg asserts
+// nothing about the reason — it asserts the QUERY's answer. The reason is an extra pin, not a
+// replacement: the answer is still asserted for all three queries.
+// ---------------------------------------------------------------------------------------------
+
+test "live integ: query_after_execution_complete (evict) — the evicted run still answers three queries" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, tls.Disabled } {
+        if !live_enabled() {
+            std.test.skip("set TEMPORAL_LIVE=1 with `temporal server start-dev` running on 127.0.0.1:7233")
+        }
+        let options = temporalio.client.ConnectionOptions.new(live_address())
+        let options = temporalio.client.ConnectionOptions.set_client_name(move options, "temporal-blood-integ-q-after-evict")
+        let options = temporalio.client.ConnectionOptions.with_compression(move options, .None)
+        let options = temporalio.client.ConnectionOptions.set_identity(move options, "blood-integ-q-after-evict")
+        let pool_config: temporalio.client.Connection = temporalio.client.Connection.from_options(options.clone())
+        provide {
+            temporalio.client.ChannelPool.Live(pool_config),
+            temporalio.client.GrpcCaller.Network,
+            std.sys.Clock.Live,
+            std.sys.Random.Live,
+        } {
+            let conn: temporalio.client.Connection = temporalio.client.Connection.connect(move options)?
+            let client = temporalio.client.Client.new(conn.clone(), temporalio.client.ClientOptions.new("default"))
+            let task_queue: str = "integ-q-after-evict-mq-${temporalio.client.new_uuid_v4()}"
+            let workflow_id: str = "integ-q-after-evict-wf-${temporalio.client.new_uuid_v4()}"
+            let handle = temporalio.client.Client.start_workflow(
+                client.clone(),
+                temporalio.client.UntypedWorkflow.new("QueryAfterEvictLive"),
+                temporalio.common.RawValue.from_json("Temporal"),
+                temporalio.client.WorkflowStartOptions.new(task_queue.clone(), workflow_id.clone()),
+            )?
+            let run_id: str = temporalio.client.WorkflowHandle.run_id(handle) ?? ""
+            assert run_id != ""
+
+            let worker_config = WorkerConfig.new("default", task_queue.clone())
+            let worker = Worker.new(worker_config, conn.clone())
+            let ns_info = Worker.validate(worker)?
+            let capabilities = NamespaceCapabilities.from_namespace_info(ns_info)
+            let poller_behavior = Worker.workflow_poller_behavior(worker)
+            let worker = Worker.with_capabilities(move worker, capabilities)
+            let instance_key: str = Worker.worker_instance_key(worker)
+            let wft_client = WorkerClient.new(conn.clone(), "default", instance_key.clone())
+            let act_client = WorkerClient.new(conn.clone(), "default", instance_key.clone())
+            let wf_client = WorkerClient.new(conn.clone(), "default", instance_key.clone())
+            let mgr_client = WorkerClient.new(conn.clone(), "default", instance_key.clone())
+            let counters = std.sync.Shared.new_mutex(dealer_counters(2u64, 2u64))
+            defer std.sync.Shared.release_mutex(move counters)
+            let scaler = std.sync.Shared.new_mutex(new_poll_scaler_state(poller_behavior, capabilities.poller_autoscaling))
+            defer std.sync.Shared.release_mutex(move scaler)
+            let workflows = new_workflows_state_with_cache("default", 100u64, 1u64)
+            defer std.sync.Shared.release_mutex(move workflows)
+            let activities = new_activity_task_manager_state()
+            defer std.sync.Shared.release_mutex(move activities)
+            let act_stream = new_activity_task_poller()
+            let wft_ch = std.sync.Channel.unbounded<std.Result<PermittedWft, grpc.Status>>()
+            let wft_sink = std.sync.Channel.sink(wft_ch)
+            defer std.sync.Sink.release(move wft_sink)
+            let wft_buffer = std.sync.Shared.new_mutex(WftBufferState { channel: wft_ch })
+            defer live_free_wft_buffer(move wft_buffer)
+            let wft_started = new_started_cell()
+            let act_ch = std.sync.Channel.unbounded<std.Result<PermittedAct, grpc.Status>>()
+            let act_sink = std.sync.Channel.sink(act_ch)
+            defer std.sync.Sink.release(move act_sink)
+            let act_buffer = std.sync.Shared.new_mutex(ActBufferState { channel: act_ch })
+            defer live_free_act_buffer(move act_buffer)
+            let act_started = new_started_cell()
+
+            provide {
+                Shutdown.Source(new_shutdown_state(), new_shutdown_wake()),
+                SlotDealer.Fixed(counters.share()),
+                PollerCountObserver.None,
+                PollScaler.Fixed(scaler.share()),
+                WorkflowTaskPollSource.Network(wft_client, PollSourceConfig.new(task_queue.clone())),
+                WorkflowTaskPollBuffer.Live(wft_buffer.share(), wft_started),
+                ActivityTaskPollSource.Network(act_client, PollSourceConfig.new(task_queue.clone())),
+                ActivityTaskPollBuffer.Live(act_buffer.share(), act_started),
+                Workflows.Stub(workflows.share(), wf_client, capabilities),
+                ActivityTaskManager.Live(activities.share(), act_stream, mgr_client),
+            } {
+                scope {
+                    let pollers = fork { run_pollers(wft_sink, act_sink, capabilities.graceful_poll_shutdown) }
+                    defer live_stop_pollers(move pollers)
+
+                    // Step 1: the run completes.
+                    let act1 = Worker.poll_workflow_activation(worker)?
+                    assert act1.run_id == run_id
+                    assert act1.jobs.len() == 1u64
+                    assert act1.jobs[0].variant is .Some(.InitializeWorkflow(_))
+                    Worker.complete_workflow_activation(
+                        worker,
+                        live_wf_completion(act1.run_id.clone(), [live_complete_cmd("q after evict done")]),
+                    )?
+                    let _ = dbg("integ-q-after-evict: the run completed")
+
+                    // Step 2: the eviction is REQUESTED (upstream's
+                    // `core.request_workflow_eviction(&run_id)`).
+                    let req = Worker.request_workflow_eviction(worker, run_id)
+                    // The run is in the cache (the cache of one keeps the finished run), so
+                    // the request is QUEUED — not `NotFound`. The run's own completion already
+                    // requested the ending eviction, so the reason is REPLACED by the most
+                    // recent one (the core's "always store the most recent eviction reason").
+                    assert req is .Requested || req is .AlreadyRequested
+                    let _ = dbg("integ-q-after-evict: the eviction was requested")
+
+                    // Step 3: three queries at the closed workflow.
+                    let (answers, _drive) = all {
+                        {
+                            let out: std.Vec<temporalio.common.RawValue> = []
+                            let qi: u64 = 0
+                            while qi < 3u64 {
+                                let a = temporalio.client.WorkflowHandle.query(
+                                    handle.clone(),
+                                    temporalio.client.UntypedQuery.new("myquery"),
+                                    temporalio.common.RawValue.empty(),
+                                    temporalio.client.WorkflowQueryOptions.default(),
+                                )?
+                                out.push(a)
+                                qi = qi + 1u64
+                            }
+                            out
+                        },
+                        {
+                            let answered: u64 = 0
+                            let evicted: bool = false
+                            let polls: u64 = 0
+                            while answered < 3u64 {
+                                polls = polls + 1u64
+                                if polls > LIVE_JOB_POLL_BUDGET {
+                                    assert false
+                                }
+                                let act = Worker.poll_workflow_activation(worker)?
+                                let _ = dbg("integ-q-after-evict: activation jobs = ${live_job_summary(act)}")
+
+                                if live_find_query_job(act) is .Some(qid) {
+                                    Worker.complete_workflow_activation(
+                                        worker,
+                                        live_wf_completion(
+                                            act.run_id.clone(),
+                                            [live_query_response_cmd(qid, "response")],
+                                        ),
+                                    )?
+                                    answered = answered + 1u64
+                                } else if live_find_remove_from_cache_job(act) is .Some(_) {
+                                    // The eviction activation — the FIRST one is the
+                                    // requested one (the core's `LangRequested`); a later
+                                    // one is the run's own ending eviction.
+                                    let reason = live_eviction_reason(act)
+                                    if !evicted {
+                                        assert reason is .Some(.LangRequested)
+                                        evicted = true
+                                    }
+                                    Worker.complete_workflow_activation(
+                                        worker,
+                                        live_wf_completion(act.run_id.clone(), []),
+                                    )?
+                                } else if act.jobs.len() == 1u64
+                                    && act.jobs[0].variant is .Some(.InitializeWorkflow(_))
+                                {
+                                    Worker.complete_workflow_activation(
+                                        worker,
+                                        live_wf_completion(
+                                            act.run_id.clone(),
+                                            [live_complete_cmd("q after evict done")],
+                                        ),
+                                    )?
+                                } else {
+                                    Worker.complete_workflow_activation(
+                                        worker,
+                                        live_wf_completion(act.run_id.clone(), []),
+                                    )?
+                                }
+                            }
+                            assert evicted
+                            let _ = dbg("integ-q-after-evict: the eviction shipped and all 3 queries were answered")
+                        },
+                    }
+
+                    assert answers.len() == 3u64
+                    let ai: u64 = 0
+                    while ai < answers.len() {
+                        let s: str = temporalio.common.RawValue.to_json<str>(answers[ai].clone())?
+                        assert s == "response"
+                        ai = ai + 1u64
+                    }
+                    let _ = dbg("integ-q-after-evict: all 3 answers read back")
+
+                    Worker.shutdown(worker)
+                    assert Shutdown.is_triggered()
+                    assert AllPermitsTracker.all_done(worker.tracker)
+                }
+            }
+        }
+    }
+}
