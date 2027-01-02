@@ -1108,6 +1108,31 @@ This is §11.6 with the missing direction. §11.6: *a gate that reads one canoni
 **The rule.** A measurement tool's self-test is the teeth of its check, not a substitute for one. The check compares a canonical block, whole-string, against a fresh measurement, and names file:line with expected against found. One home for that block (`docs/API-AUDIT.md`). A second verbatim copy is not a second gate: `count-parity --self-test` mutates one occurrence, so the surviving copy keeps a presence check green.
 
 This is §11.17 with the missing tool. §11.17: *a gate's existence is not its enforcement.* Here: *a tool with a self-test and no check proves its method is sound and its docs are not.*
+
+### 11.22 A stamp in a report dict is a doc date in costume (2027-01-02)
+
+**A literal date inside a tool's report payload should be derived from history, not typed.**
+
+**Banked from `tools/api-audit-count.py:635`.** #143 added a `"basis"` field to the tool's
+`--json` output carrying `"date": "2027-01-02"` next to the branch that audited the rename map.
+The value was true — it is `feat/logged-renames`' merge date, derived at #128 — but it was
+*typed*, and `doc-dates`' emitted-string classifier **classified it `NOT-EMITTED`**: the literal
+sat in a dict subscript-assigned inside `measure()` and `json.dumps`-loaded inside `main()`, and
+the classifier resolved assigned names only within the emitting function's scope. The gate's own
+self-test caught it — the case that asserts the real tree's json date field is EMITTED went red
+on `main`, which is the strongest possible evidence that the blind spot is real: **the tool that
+prints a report date had the date the last gate missed, and only the self-test's live-tree
+assertion noticed.**
+
+**The rule.** Two halves. (1) *Derive, don't type:* the fix is `_branch_merge_date()`, the same
+`git log --merges --grep=<branch> --format=%ad --date=short` method #133 normalized the docs
+with — a derived stamp cannot rot, and `None` (history can't say) is honest where a stale
+literal is a lie. (2) *When a classifier must approximate, approximate toward the flag:* the
+name-resolution now merges every scope's assignment to a loaded name, so a report dict built in
+one function and dumped in another counts as EMITTED. The cost of over-approximating is a
+comment date treated as printed; the cost of under-approximating is a printed date treated as a
+comment — and the second one is the incident class this family keeps re-meeting.
+
 ---
 
 ## 12. Audit 2027-01-02 — the 21 legs the roll-up never counted (`feat/unbooked-legs`)
