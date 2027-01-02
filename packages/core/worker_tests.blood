@@ -1535,6 +1535,115 @@ test "workflow_failure_errors_fail_the_workflow_on_nondeterminism" {
     }
 }
 
+/// A replayed command that does not match history (ScheduleActivity against a TimerStarted
+/// event) is a machine `Nondeterminism`, not lang's `Failed` completion. Their
+/// `failed_completion` convert still applies: with the set installed the completion is
+/// `FailWorkflowExecution`; without it the task fails and the workflow does not.
+priv fn wt_machine_nde_converts_case(convert: bool) -> ()
+    needs { std.tasks.Tasks, std.sys.Clock, std.sys.Random }
+    fails { PollError, CompleteWfError } {
+    let resp = wt_nondeterminism_response(wt_nondeterminism_history(false))
+    let counters = std.sync.Shared.new_mutex(dealer_counters(2u64, 2u64))
+    defer std.sync.Shared.release_mutex(move counters)
+    let manual = std.sync.Shared.new_mutex(ManualPoller {
+        steps: [.Ok { resp: .Workflow(resp) }],
+    })
+    defer std.sync.Shared.release_mutex(move manual)
+    let complete_reply = temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedResponse.encode(
+        temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedResponse {},
+    )
+    let fail_reply = temporal.api.workflowservice.v1.RespondWorkflowTaskFailedResponse.encode(
+        temporal.api.workflowservice.v1.RespondWorkflowTaskFailedResponse {},
+    )
+    let script = std.sync.Shared.new_mutex(
+        temporalio.client.Script.empty()
+            .with("RespondWorkflowTaskCompleted", [.Reply { proto: complete_reply }])
+            .with("RespondWorkflowTaskFailed", [.Reply { proto: fail_reply }]),
+    )
+    defer std.sync.Shared.release_mutex(move script)
+    let workflows = new_workflows_state("default", 100u64)
+    defer std.sync.Shared.release_mutex(move workflows)
+    if convert {
+        let errors = std.Set.new<WorkflowErrorType>()
+        let _ = errors.insert(.Nondeterminism)
+        workflows_install_failure_errors(workflows, errors, std.Map.new<str, std.Set<WorkflowErrorType>>())
+    }
+    let worker = Worker.new(WorkerConfig.new("default", "tq"), wt_connection())
+    defer Worker.release(move worker)
+    let client = WorkerClient.new(wt_connection(), "default", "worker-key")
+    provide {
+        Shutdown.Source(new_shutdown_state(), new_shutdown_wake()),
+        SlotDealer.Fixed(counters.share()),
+        PollerCountObserver.None,
+        WorkflowTaskPollSource.Manual(manual.share()),
+        WorkflowTaskPollBuffer.Permitted,
+        Workflows.Stub(workflows.share(), client, NamespaceCapabilities {}),
+        temporalio.client.GrpcCaller.Scripted(script.share()),
+    } {
+        let activation = Worker.poll_workflow_activation(worker)?
+        assert activation.is_replaying
+        let mismatched = coresdk.workflow_completion.WorkflowActivationCompletion {
+            run_id: activation.run_id.clone(),
+            status: .Some(.Successful(coresdk.workflow_completion.Success {
+                commands: [
+                    coresdk.workflow_commands.WorkflowCommand {
+                        variant: .Some(.ScheduleActivity(coresdk.workflow_commands.ScheduleActivity {
+                            seq: 1u32,
+                            activity_id: "1",
+                            activity_type: DEFAULT_ACTIVITY_TYPE.clone(),
+                            task_queue: "tq",
+                            start_to_close_timeout: .Some(google.protobuf.Duration { seconds: 5, nanos: 0 }),
+                        })),
+                    },
+                ],
+                used_internal_flags: [],
+                versioning_behavior: .Unspecified,
+            })),
+        }
+        Worker.complete_workflow_activation(worker, move mismatched)?
+        let completes = std.sync.Shared.with_mutex(script, { s => { temporalio.client.Script.calls(s, "RespondWorkflowTaskCompleted") } })
+        let fails = std.sync.Shared.with_mutex(script, { s => { temporalio.client.Script.calls(s, "RespondWorkflowTaskFailed") } })
+        if convert {
+            assert completes == 1u64
+            assert fails == 0u64
+            let requests = std.sync.Shared.with_mutex(script, { s => { temporalio.client.Script.requests(s) } })
+            assert requests.len() == 1u64
+            let decoded: std.Result<temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedRequest, proto.Error> = try {
+                temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedRequest.decode(
+                    requests[0].proto.view_of(),
+                    proto.Options.standard(),
+                )?
+            }
+            if decoded is .Ok(req) {
+                assert req.commands.len() == 1u64
+                assert req.commands[0].command_type is .FailWorkflowExecution
+            } else {
+                assert false
+            }
+        } else {
+            assert fails == 1u64
+            assert completes == 0u64
+        }
+        assert convert == (completes == 1u64)
+    }
+}
+
+test "a_mismatched_replay_command_fails_the_workflow_when_configured" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        // Their machine-error arm of `failed_completion`: lang sends a successful completion
+        // whose command does not match history. Enumeration pinned outside the loop
+        // (convert / do not convert).
+        let modes = [true, false]
+        assert modes.len() == 2u64
+        let i: u64 = 0
+        while i < modes.len() {
+            wt_machine_nde_converts_case(modes[i])?
+            i += 1
+        }
+        assert i == 2u64
+    }
+}
+
 test "should_fail_workflow_ors_the_worker_set_and_the_per_type_set" {
     let empty = WorkerConfig.new("default", "tq")
     assert WorkerConfig.should_fail_workflow(empty, DEFAULT_WORKFLOW_TYPE, .Nondeterminism) == false
