@@ -1108,6 +1108,132 @@ This is §11.6 with the missing direction. §11.6: *a gate that reads one canoni
 **The rule.** A measurement tool's self-test is the teeth of its check, not a substitute for one. The check compares a canonical block, whole-string, against a fresh measurement, and names file:line with expected against found. One home for that block (`docs/API-AUDIT.md`). A second verbatim copy is not a second gate: `count-parity --self-test` mutates one occurrence, so the surviving copy keeps a presence check green.
 
 This is §11.17 with the missing tool. §11.17: *a gate's existence is not its enforcement.* Here: *a tool with a self-test and no check proves its method is sound and its docs are not.*
+
+### 11.19 A gate that inherits its environment inherits its claims (2027-01-02)
+
+**A gate that inherits its environment inherits its claims — the measurement is only the measurement you asked for.**
+
+**Banked from PR #142 (`70f9352`).** `tools/status.sh` measures the offline suite by running
+`blood test`, and the live suite by running it again with `TEMPORAL_LIVE=1`. The offline
+measurement did **not** clear the variable — it merely relied on the caller's environment not
+exporting it. **CI's `live-client` job does export it** (`env: TEMPORAL_LIVE: "1"`), so on that
+runner the "offline" measurement ran the *live* legs too: **1303 passed / 9 skipped** where the
+README's offline row says **1212 / 100**. The derived-live identity downstream broke, and the
+gate — correctly, given what it measured — demanded that the README's **offline** row carry the
+**live** figures. **The README was right and the gate was wrong**, and `main` was red for two
+merges over it.
+
+The defect is not "the README was wrong". It is that **a gate's measurement is only the
+measurement it asked for**, and nothing in the script said the offline run assumed a clean
+environment. A gate that inherits its environment inherits its claims: the offline row's claim
+was "this is the suite that runs without a server", and in an environment that *had* a server
+flag, that claim was false — but the gate reported it as though it had been measured.
+
+**The rule.** **A gate that inherits its environment inherits its claims.** A measurement whose
+scope depends on an ambient variable must CLEAR that variable, not assume it. `tools/status.sh`
+now runs the offline measurement under `env -u TEMPORAL_LIVE`, and its `--self-test` grew a
+case for exactly this: a scratch package with one plain test and one live-gated test, measured
+with `TEMPORAL_LIVE=1` exported, must still **skip** the gated test on the offline path and
+**execute** it on the live path. The test asserts the skip count is 1 — so a leak that produced
+2 passes is caught — and separately asserts the live-shaped run passes 2, so the scratch gate is
+known to be keyed to the variable at all (a skip that never would have passed proves nothing).
+
+Note what this cost: the gate was *more* correct in the CI environment than on a laptop. The
+laptop run had a clean environment, so the bug was invisible there and visible only in the one
+place the gate was supposed to be strongest.
+
+This is §11.15 with the boundary moved into the environment. §11.15: *a gate's scope is part of
+its claim.* Here: **the ambient environment is part of the gate's scope, and a scope the gate
+does not set is a scope the gate does not know.**
+
+### 11.20 A gate that cannot start is a gate that always passes (2027-01-02)
+
+**A gate that cannot start is a gate that always passes — a job that dies before its first assertion has enforced nothing.**
+
+**Banked from PR #143 (`a397abc`).** `tools/api-audit-count.py --self-test` calls
+`blood map --sig` — the port's own public namespace surface, and the *measurement* half of the
+API audit. The `api-audit` CI job claimed it needed **no toolchain**: the job's own comment said
+the measurement was "stdlib-only Python 3 over .rs files". That was true of the *upstream* half
+and false of the *ours* half. The runner had no `blood`, so the job **died in
+`FileNotFoundError` before either flag ran** — `--self-test` and the new `--check` alike.
+
+The shape of the failure is what makes it a rule and not a bug report. A job that dies at
+step zero reports **red**, so the failure was visible — but it was visible as a *crash*, not as a
+*verdict*, and nothing in the job's own description told a reader that the gate had never
+executed. Worse, the mental model it invites is exactly backwards: **a gate that cannot start
+looks, from a distance, like a gate that always passes.** Both produce no assertion failure. One
+produces it accidentally; the other produces it by construction — and the second is a gate whose
+teeth are the *absence* of a failure.
+
+**The rule.** **A gate that cannot start is a gate that always passes.** A job's first step must
+be the thing the gate is about; a gate that depends on a toolchain, a server, or a checkout must
+**install/provide it explicitly** rather than inherit the runner's default. The `api-audit` job
+now installs the pinned Blood toolchain (`tools/ci-setup.sh blood`) and runs `blood pkg fetch`
+before either flag — and the job's comment says why, in the same words: *"Without the toolchain
+the job dies in FileNotFoundError before either gate runs — that is how main's api-audit job was
+red."* A gate that documents its own crash mode is a gate whose absence of red is readable.
+
+The generalisation: **the difference between "the gate passed" and "the gate never ran" must be
+visible in the job's own output.** Here it is made visible by *installing the dependency*, so the
+question "did it run?" has the answer "yes, or the install step failed first". The alternative —
+a job that tolerates a missing tool — is §11.17's failure one level down: an enforcement that
+cannot start is not an enforcement.
+
+This is §11.18 with the missing precondition. §11.18: *a tool with a self-test and no check
+proves the method, not the docs.* Here: **a check with no precondition proves nothing at all.**
+
+### 11.21 A heuristic that finds the neighbour is not a heuristic that finds the leg (2027-01-02)
+
+**A heuristic that finds the neighbour is not a heuristic that finds the leg — a band that converts at 0 % is not a weaker signal, it is a different question.**
+
+**Banked from the scenario adjudication (`feat/leg-adjudication`, `d54d7d6`).** §13's
+`leg-inventory.py` closed the *name* half of §115 mechanically and left the *scenario* half
+estimate-bound: the tool bands every unlanded fn by its best **word overlap** against the port's
+test names (≥70 % TOP / 50–70 % strong / 34–50 % weak / <34 %), and the bands were a guess at
+where the unlanded legs lived. The adjudication tested the guess against reality, ruling each
+fn on **both** sides — the upstream test body in the read-only sdk-rust and the port's test.
+
+The measured conversion rates are the finding, and they are quoted from
+`python3 tools/leg-inventory.py --json`, not from arithmetic:
+
+| band | adjudicated | matched | different | partial | not-landed | full-landing | booked |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| ≥70 % TOP | 83 | 12 | 17 | 25 | 29 | **34.9 %** | 65.1 % |
+| 50–70 % (28-fn sample) | 28 | 0 | 0 | 13 | 15 | **0 %** | 46.4 % |
+
+"full-landing" = (matched + different) / adjudicated. **The ≥70 % band converted 34.9 %; the
+50–70 % band converted 0 %** — and **not one** of its 28 adjudicated fns was even *partially*
+wrong in the port's favour: 13 partials, 15 not-landed, zero landed. The reason is named in the
+ledger: in 11 of the 13 mid-band partials, the carrying test cites a **different** upstream
+oracle. **The overlap found the NEIGHBOUR, not the leg.** Two upstream fns that share vocabulary
+with a port test whose *subject* is different will overlap; below ~70 % the vocabulary is no
+longer evidence about the subject at all.
+
+**The rule.** **A heuristic that finds the neighbour is not a heuristic that finds the leg.** A
+band that converts at **0 %** is not a weaker version of the band above it — it is measuring
+something else, and continuing to run it is the mistake. The 50–70 % band (209 fns at the tool's
+post-booking measurement) needs a **different method** — a read of the upstream test's *oracle*
+and the port's, side by side — not more of the same overlap heuristic. And the consequence for
+the headline is the important half: **G = 855 is an UPPER bound on the unlanded set, not a
+floor**, because the mid band has not been adjudicated. The 34.9 % TOP-band conversion is what
+makes the number *smaller*; the 0 % mid-band conversion is what says it cannot yet be called
+*honest*.
+
+**Why this is the same family.** §11.10 says *measure at the merge, not at the draft*; §11.11
+says *a count is only trustworthy if its derivation is printed next to it*. This adds the third
+step: **a count that is the output of an untested assumption is a guess with a decimal point.**
+The band counts (≥70 % TOP 29 / 50–70 % 209 / 34–50 % 173 / <34 % 444, of which 238 of the 855
+carry a ≥50 % candidate) are printed by the tool next to the conversion rates, so a reader can
+see exactly how much of the residue the heuristic has actually ruled on — **111 of the 238**
+≥50 %-candidate fns — and how much is still guesswork. The number that survives this pass is
+not "855 unlanded legs". It is "**855 is an upper bound; 111 fns have been adjudicated and
+their bands convert at 34.9 % and 0 %**".
+
+This is §11.12 with the rule applied to a measurement rather than a table. §11.12: *an inclusion
+rule that isn't in the output is a denominator nobody audits.* Here: **a banding rule whose
+conversion rate is never measured is a denominator nobody audits — it is a denominator with an
+unstated error bar.**
+
 ---
 
 ## 12. Audit 2027-01-02 — the 21 legs the roll-up never counted (`feat/unbooked-legs`)
@@ -1296,3 +1422,20 @@ are known-unlanded and were never booked") was true about the 642 and blind to t
 is not a better sentence; it is a ruler in CI — the inventory's `--check` fails when the canonical
 block disagrees with a fresh measurement, so the denominator can no longer drift silently under a
 claim of completeness.
+
+### Later (2027-01-02, `feat/leg-adjudication`) — the bound this section left open
+
+**This section's numbers are the `feat/leg-inventory` readings and are kept as the dated
+snapshot they are.** The scenario adjudication that followed moved every one of them: **G = 923 →
+855**, the false-absence bucket **160 → 229** (the rate **13.6 % → 20.2 %** of the residue), and
+the band structure this section called "estimate-bound" was **tested and found to convert at
+34.9 % in the ≥70 % band and 0 % in the 50–70 % band** — see **§11.21**, which is where the
+adjudication's finding is banked, and [docs/LEG-INVENTORY.md](LEG-INVENTORY.md) for the
+canonical block.
+
+**Two things this section's closing paragraph got right, and one it could not know.** Right:
+**G = 923 was an UPPER bound on open behavior, not a floor** — and 855 is one too, for the same
+reason plus a stronger one (§11.21: the mid band's heuristic converted at 0 %). Right: the
+denominator is a ruler in CI, and the ruler caught its own document going stale. The third thing
+it could not know is which **direction** the heuristic errs in — that took 111 adjudicated fns
+to learn, and it is the reason §11.21's rule exists.
