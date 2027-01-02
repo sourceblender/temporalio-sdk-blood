@@ -2619,9 +2619,9 @@ two `replay_flag.rs` legs ported below pin the same behavior end to end.
 | `rejected_update_with_deferred_la_result` | the `add_update_request` protocol-message helper on the poll response + the `Rejected` `UpdateResponse` path (the `DoUpdate`/`run_validator` + held-resolution machinery is ported) |
 | `chunking_mode_is_chosen_only_on_first_completion` | ✓ **LANDED (Lane 7, `b533a55` + `0167ed4`)** — the `WM_DISABLE_WORKFLOW_TASK_CHUNKING` feature pin + the chunked history delivery (`HistoryFeeder`/`HistoryFeederStream`) |
 | `unchunked_local_activity_heartbeats_do_not_activate_lang` | ✓ **LANDED** (`feat/gap-fixes-6`) — the Fanout driver (`RdFanoutWorkflow`) and `ReplayManager` were already in-tree (Lane 7). Both `legacy_query_before_heartbeat` values. The "still needs Fanout" note was stale |
-| `unchunked_held_la_resolutions_preserve_separate_activations` | deferred — blocked on the held-resolution replay driver. `activation_index` is populated (`add_local_activity_marker_at`); the "`.None`" note was stale |
-| `cancel_does_not_pull_resolution_from_later_activation` | deferred — blocked on the cancel-vs-later-activation replay driver. `activation_index` is populated and the Fanout driver (`RdFanoutWorkflow`) has landed |
-| `each_local_activity_marker_records_its_position` | deferred — blocked on a job-name replay responder (`RdReplayMode` is `Respond { on_first }`, not a per-activation job-name match). `activation_index` is populated (`add_local_activity_marker_at` / the LA machine). The precise seam is a job-name command table plus `resolve(seq)` for LAs 2 and 3, then cancel 1 and 4 — not a stored closure |
+| `unchunked_held_la_resolutions_preserve_separate_activations` | ✓ **LANDED** (`feat/gap-fixes-9`) — the held-resolution replay driver was already in-tree; the "branching responder" note did not match this test. See the appended table |
+| `cancel_does_not_pull_resolution_from_later_activation` | ✓ **LANDED** (`feat/gap-fixes-9`) — the job-name table selects `["la-1"]` / `["la-3"]`. See the appended table |
+| `each_local_activity_marker_records_its_position` | ✓ **LANDED** (`feat/gap-fixes-9`) — `JobReply` / `job_reply_for` plus `rp_resolve`. See the appended table |
 | `unchunked_held_la_resolutions_preserve_separate_activations` | the marker's `activation_index` (the builder's mutator closure was replaced by `complete_time`; `activation_index` is `.None`) |
 | `cancel_does_not_pull_resolution_from_later_activation` | the marker's `activation_index` + the Fanout driver |
 | `each_local_activity_marker_records_its_position` | the marker's `activation_index` + the closure responders |
@@ -6689,3 +6689,54 @@ The three claims, one for one:
 - 2027-01-03 — **the eviction is requested explicitly** with `Worker.request_workflow_eviction`
   (the port's seam for upstream's `core.request_workflow_eviction(&run_id)`, the same call the
   `run_cache_tests.blood` legs use) rather than arriving on its own.
+
+## Job-name command table — the three LA marker legs (2027-01-03, branch `feat/gap-fixes-9`)
+
+Their `respond` closure matches an activation's job names. Blood cannot store that closure,
+and `RdReplayMode::Respond { on_first }` is a fixed three-variant enum for one workflow. The
+seam is data, in `packages/core/test_help.blood`: `JobReply` (an exact job-name list, or an
+empty list for their `_ =>` arm) and `job_reply_for`. The companion is the existing
+`rp_resolve` (`replay_tests.blood`) — their `resolve(seq)`, which drains queued local
+activities and completes that seq. A test builds the table, drives `ReplayManager`, and calls
+`rp_resolve` between activations. Selection is by job identity, not by poll-response position.
+
+The three L0-i legs the ledger had deferred on "the branching responder" were re-checked
+against upstream before landing. Only `each_local_activity_marker_records_its_position`
+matches on job names (`["init"]` schedules 1–3; `["la-2", "la-3"]` cancels 1, schedules 4
+as `WaitCancellationCompleted`, cancels 4; anything else completes). The other two are
+straight replays of a prebuilt history. All three pass offline, by name, in
+`packages/core/gap_la_marker_tests.blood`. Positions on the first leg are
+`[(1, 2, 0), (2, 1, 0), (3, 1, 1), (4, 2, 1)]`, and replay reproduces the live activations.
+
+The ledger cells at the L0-i deferred table (`:2622-2624`) are marked LANDED. The older
+duplicate rows under them (the `activation_index` note and the 2027-01-03 correction) are
+historical and superseded by this section. `local_activity_marker_records_activation_index`
+stays `different`: it pins the builder sink, not the machine behaviour this table ports.
+
+### What the seam does not unlock
+
+Checked, not landed:
+
+| their leg | still blocked on |
+|---|---|
+| `core_tests/queries.rs::query_replay_with_continue_as_new_doesnt_reply_empty_command` | not a named-job script. The query history fails to apply (`No command scheduled for event`, `wf_autofail_history_apply`) and `failed_completion`'s `LegacyQuery` arm answers it. Same blocker as the gap-fixes-7 note |
+| `core_tests/queries.rs::legacy_query_combined_with_timer_fire_repro` | the same history-apply failure, not the job-name table |
+| `core_tests/queries.rs::a_cached_run_takes_the_next_task_after_a_legacy_query_fails_to_catch_up` | the same. Two of three asserts already match; the third (zero query RPCs) does not, because that arm answers the query |
+| `docker_worker_heartbeat_basic` | `PluginInfo` / `StorageDriverInfo` are proto types; the heartbeat still does not collect them, and there is no docker OTEL exporter. Not a job-name script |
+| `worker_heartbeat_without_exporter` | heartbeat does not collect `PluginInfo` or `StorageDriverInfo` |
+| `docker_worker_heartbeat_tuner` | `TunerError.ResourceBasedNotImplemented` exists; `ResourceBasedSlotSupplier` does not (no sysinfo sampler). Docker OTEL is the other gate |
+| `worker_heartbeat_reports_storage_driver_types` | `WorkerConfig.storage_drivers` is still absent (`worker.blood` deferred-config list) |
+
+### Parity — the three landed legs
+
+| their test | ours | status |
+|---|---|---|
+| `managed_run.rs::each_local_activity_marker_records_its_position` | `gap_la_marker_tests.blood` same name | matched |
+| `managed_run.rs::unchunked_held_la_resolutions_preserve_separate_activations` | `gap_la_marker_tests.blood` same name | matched |
+| `managed_run.rs::cancel_does_not_pull_resolution_from_later_activation` | `gap_la_marker_tests.blood` same name | matched |
+
+### Divergences
+
+- 2027-01-03 — **the responder is a job-name table, not a closure and not a new `RdReplayMode` variant.** `RdReplayMode` stays the fixed enum the gold/fanout legs use. These three legs do not go through it.
+- 2027-01-03 — **`unchunked_held_la_resolutions_preserve_separate_activations` did not need the table.** Upstream pushes explicit commands at explicit steps. The "branching responder" correction (2027-01-03) over-applied a blocker that belongs only to `each_local_activity_marker_records_its_position`. The history builder and the held-resolution path were already sufficient. Verified by running the leg, not by re-reading the ledger.
+- 2027-01-03 — **`cancel_does_not_pull_resolution_from_later_activation` uses the table for the seq branch** (`["la-1"]` cancels 3, `["la-3"]` completes). Upstream matches on `seq` inside the test loop, which is the same selection.
