@@ -1233,6 +1233,29 @@ This is §11.12 with the rule applied to a measurement rather than a table. §11
 rule that isn't in the output is a denominator nobody audits.* Here: **a banding rule whose
 conversion rate is never measured is a denominator nobody audits — it is a denominator with an
 unstated error bar.**
+### 11.22 A stamp in a report dict is a doc date in costume (2027-01-02)
+
+**A literal date inside a tool's report payload should be derived from history, not typed.**
+
+**Banked from `tools/api-audit-count.py:635`.** #143 added a `"basis"` field to the tool's
+`--json` output carrying `"date": "2027-01-02"` next to the branch that audited the rename map.
+The value was true — it is `feat/logged-renames`' merge date, derived at #128 — but it was
+*typed*, and `doc-dates`' emitted-string classifier **classified it `NOT-EMITTED`**: the literal
+sat in a dict subscript-assigned inside `measure()` and `json.dumps`-loaded inside `main()`, and
+the classifier resolved assigned names only within the emitting function's scope. The gate's own
+self-test caught it — the case that asserts the real tree's json date field is EMITTED went red
+on `main`, which is the strongest possible evidence that the blind spot is real: **the tool that
+prints a report date had the date the last gate missed, and only the self-test's live-tree
+assertion noticed.**
+
+**The rule.** Two halves. (1) *Derive, don't type:* the fix is `_branch_merge_date()`, the same
+`git log --merges --grep=<branch> --format=%ad --date=short` method #133 normalized the docs
+with — a derived stamp cannot rot, and `None` (history can't say) is honest where a stale
+literal is a lie. (2) *When a classifier must approximate, approximate toward the flag:* the
+name-resolution now merges every scope's assignment to a loaded name, so a report dict built in
+one function and dumped in another counts as EMITTED. The cost of over-approximating is a
+comment date treated as printed; the cost of under-approximating is a printed date treated as a
+comment — and the second one is the incident class this family keeps re-meeting.
 
 ---
 
