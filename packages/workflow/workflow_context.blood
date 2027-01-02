@@ -87,6 +87,25 @@ pub struct WorkflowContext {
     /// The activation's `timestamp` — the workflow-time clock their `workflow_time()` reads, set
     /// by the workflow task started events. `.None` before the first WFT start.
     pub timestamp: std.Option<google.protobuf.Timestamp> = .None,
+    /// The activation's `continue_as_new_suggested` flag (their `WorkflowContext::
+    /// continue_as_new_suggested` — their `BaseWorkflowContext` reads it off `shared.activation`;
+    /// the port's runner copies it from the activation BEFORE `apply_jobs` consumes it, the
+    /// `timestamp` pattern). Their canned-history leg `continue_as_new_suggested_flag_exposed`
+    /// asserts it false on the first WFT and true on the second. Core captures it from
+    /// `WorkflowTaskStartedEventAttributes.suggest_continue_as_new`. Tail lane Item C.
+    pub continue_as_new_suggested: bool = false,
+    /// The activation's `target_worker_deployment_version_changed` flag (their
+    /// `WorkflowContext::target_worker_deployment_version_changed`), set by the same WFT-started
+    /// attributes their `continue_as_new_suggested` rides. Their leg asserts both together.
+    pub target_worker_deployment_version_changed: bool = false,
+    /// The run's current search attributes (their `BaseWorkflowContext::search_attributes` —
+    /// their `SharedData.search_attributes` view, seeded by the `InitializeWorkflow` job; the
+    /// port's runner copies it from the run state). `.None` = the init job carried none; an
+    /// EMPTY map = the run explicitly has none — BOTH read empty (the
+    /// `ScheduleSearchAttributes.is_empty` "missing or empty map" convention). The
+    /// `clear_search_attributes_on_continue_as_new` leg reads the continued run's.
+    /// Tail lane Item A.
+    pub search_attributes: std.Option<temporal.api.common.v1.SearchAttributes> = .None,
     /// The deterministic random stream (their `WorkflowRandomState::random`), seeded from
     /// `randomness_seed`. A replay-from-the-start workflow function restarts it on every
     /// re-execution, which is replay-deterministic: the whole call sequence replays from the top.
@@ -469,6 +488,9 @@ pub fn WorkflowContext.timer(
     // The cancellation token is linear (its cell is an atomic-RC handle): the match consumes
     // the slot — the `.Some` arm reads the cancellation then releases the token.
     let duration = opts.duration
+    // Their `TimerOptions::into_command`'s summary leg — it rides the StartTimer command's
+    // user metadata ONLY (their CancelTimer is `push_command_no_metadata`). Tail lane Item C.
+    let summary = opts.summary
     let direct_markers: std.Vec<temporal.api.sdk.v1.EventGroupMarker> =
         EventGroup.to_markers(opts.event_groups)
     let token: std.Option<WorkflowCancellationToken> = opts.cancellation_token
@@ -515,6 +537,7 @@ pub fn WorkflowContext.timer(
     record_command(
         mut ctx,
         coresdk.workflow_commands.WorkflowCommand {
+            user_metadata: command_user_metadata(summary, .None),
             event_group_markers: direct_markers.clone(),
             variant: .Some(.StartTimer(coresdk.workflow_commands.StartTimer {
                 seq: seq,
@@ -1028,6 +1051,34 @@ pub fn WorkflowContext.workflow_time(ctx: WorkflowContext) -> std.Option<std.tim
 /// draw the same values.
 pub fn WorkflowContext.random(mut ctx: WorkflowContext) -> u64 {
     ctx.random.next()
+}
+
+/// Their `WorkflowContext::continue_as_new_suggested()` — the server's suggestion that the
+/// workflow continue-as-new (the WFT-started attributes' flag; their `BaseWorkflowContext`
+/// reads `shared.activation.continue_as_new_suggested`). The port's runner copies the
+/// activation's flag into the context before the workflow executes. Tail lane Item C.
+pub fn WorkflowContext.continue_as_new_suggested(ctx: WorkflowContext) -> bool {
+    ctx.continue_as_new_suggested
+}
+
+/// Their `WorkflowContext::target_worker_deployment_version_changed()` (their experimental
+/// flag) — the sibling of `continue_as_new_suggested`, set by the same WFT-started attributes.
+/// Tail lane Item C.
+pub fn WorkflowContext.target_worker_deployment_version_changed(ctx: WorkflowContext) -> bool {
+    ctx.target_worker_deployment_version_changed
+}
+
+/// Their `BaseWorkflowContext::search_attributes()`'s EMPTY answer — their typed
+/// `SearchAttributes::is_empty` reads "missing or an empty map"; the typed wrapper is unported
+/// in this package (the client package's typed keys stay deferred), so the port exposes the
+/// proto view's emptiness under the same answer: `.None` and a zero-entry map BOTH read empty.
+/// Their `clear_search_attributes_on_continue_as_new` leg's run-2 assertion is this.
+/// Tail lane Item A.
+pub fn WorkflowContext.search_attributes_is_empty(ctx: WorkflowContext) -> bool {
+    match ctx.search_attributes {
+        .None => true,
+        .Some(sa) => sa.indexed_fields.len() == 0,
+    }
 }
 
 /// Their `WorkflowContext::cancelled()` — the future that resolves to the run's cancellation

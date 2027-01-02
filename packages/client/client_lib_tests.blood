@@ -754,6 +754,125 @@ test "start_workflow_encodes_user_metadata_with_codec" {
     }
 }
 
+test "start_workflow_without_search_attributes_sends_none" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        // The unset case of their `WorkflowStartOptions.search_attributes`: with no setter,
+        // the start request's field 15 stays ABSENT — the wire answer to "inherit the
+        // namespace default" vs the empty-map answer below.
+        let reply = temporal.api.workflowservice.v1.StartWorkflowExecutionResponse.encode(
+            temporal.api.workflowservice.v1.StartWorkflowExecutionResponse { run_id: "run-1" },
+        )
+        let state = clt_script("StartWorkflowExecution", [ScriptStep.Reply { proto: reply }])
+        defer std.sync.Shared.release_mutex(move state)
+
+        provide { GrpcCaller.Scripted(state.share()) } {
+            let _ = Client.start_workflow(
+                clt_client(),
+                UntypedWorkflow.new("MyWorkflow"),
+                temporalio.common.RawValue.from_json("initial"),
+                WorkflowStartOptions.new("task-queue", "workflow-id"),
+            )?
+        }
+        let seen = clt_requests(state)
+        let request = temporal.api.workflowservice.v1.StartWorkflowExecutionRequest.decode(
+            seen[0].proto.view_of(),
+            proto.Options.standard(),
+        )?
+        if request.search_attributes is .None {
+            assert true
+        } else {
+            assert false
+        }
+    }
+}
+
+test "start_workflow_sends_search_attributes" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        // Their `start_workflow_with_memo`'s search-attribute sibling: the keyed entries reach
+        // the server's field 15 with their payloads intact. This port's `SearchAttributeField`
+        // carries the already-encoded payload (the `MemoField` split), so the test writes the
+        // payload with the client's converter, as the memo test does.
+        let converter = temporalio.common.DataConverter.default()
+        let encoded = converter.to_payload("hello")?
+        let reply = temporal.api.workflowservice.v1.StartWorkflowExecutionResponse.encode(
+            temporal.api.workflowservice.v1.StartWorkflowExecutionResponse { run_id: "run-1" },
+        )
+        let state = clt_script("StartWorkflowExecution", [ScriptStep.Reply { proto: reply }])
+        defer std.sync.Shared.release_mutex(move state)
+
+        let options = WorkflowStartOptions.with_search_attributes(
+            WorkflowStartOptions.new("task-queue", "workflow-id"),
+            .Some([SearchAttributeField { key: "CustomTextField", value: encoded }]),
+        )
+        provide { GrpcCaller.Scripted(state.share()) } {
+            let _ = Client.start_workflow(
+                clt_client(),
+                UntypedWorkflow.new("MyWorkflow"),
+                temporalio.common.RawValue.from_json("initial"),
+                move options,
+            )?
+        }
+
+        let seen = clt_requests(state)
+        let request = temporal.api.workflowservice.v1.StartWorkflowExecutionRequest.decode(
+            seen[0].proto.view_of(),
+            proto.Options.standard(),
+        )?
+        if request.search_attributes is .Some(sa) {
+            assert sa.indexed_fields.len() == 1
+            assert sa.indexed_fields[0].key == "CustomTextField"
+            if sa.indexed_fields[0].value is .Some(value) {
+                assert temporalio.common.is_json_payload(value)
+                let decoded: str = converter.from_payload(value.clone())?
+                assert decoded == "hello"
+            } else {
+                assert false
+            }
+        } else {
+            assert false
+        }
+    }
+}
+
+test "start_workflow_with_empty_search_attributes_sends_present_empty" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        // The empty-vs-unset answer, pinned on the wire: `.Some([])` serializes as a PRESENT
+        // length-0 `SearchAttributes` message (their `Some(empty)` leg — the distinction their
+        // `continue_as_new_preserves_explicit_empty_search_attributes` relies on), while
+        // `.None` is the absent field. The generated proto writes `Some(empty)` as a length-0
+        // submessage and the merger's field-seen state survives the round-trip.
+        let reply = temporal.api.workflowservice.v1.StartWorkflowExecutionResponse.encode(
+            temporal.api.workflowservice.v1.StartWorkflowExecutionResponse { run_id: "run-1" },
+        )
+        let state = clt_script("StartWorkflowExecution", [ScriptStep.Reply { proto: reply }])
+        defer std.sync.Shared.release_mutex(move state)
+
+        let options = WorkflowStartOptions.with_search_attributes(
+            WorkflowStartOptions.new("task-queue", "workflow-id"),
+            .Some([]),
+        )
+        provide { GrpcCaller.Scripted(state.share()) } {
+            let _ = Client.start_workflow(
+                clt_client(),
+                UntypedWorkflow.new("MyWorkflow"),
+                temporalio.common.RawValue.from_json("initial"),
+                move options,
+            )?
+        }
+
+        let seen = clt_requests(state)
+        let request = temporal.api.workflowservice.v1.StartWorkflowExecutionRequest.decode(
+            seen[0].proto.view_of(),
+            proto.Options.standard(),
+        )?
+        if request.search_attributes is .Some(sa) {
+            assert sa.indexed_fields.len() == 0
+        } else {
+            assert false
+        }
+    }
+}
+
 test "start_workflow_reports_memo_serialization_errors" {
     provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
         // Their test: a memo that cannot be serialized surfaces as `.PayloadConversion` and

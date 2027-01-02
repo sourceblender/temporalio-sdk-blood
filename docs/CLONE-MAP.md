@@ -4966,11 +4966,16 @@ memo + retry policy + search attributes inherit).
 - **`child_versioning_overrides_map_to_command`** (options.rs leg 11): experimental — the
   `WorkerDeploymentVersion` type has no analogue (the standing deferral).
 - **`ChildWorkflowOptions.search_attributes` / `priority` / `versioning_override` /
-  `event_groups`**: no oracle leg reads them; the versioning override rides the standing
-  deferral.
+  `event_groups`**: no oracle leg reads them (RE-VERIFIED 2027-01-02 by the tail lane: no
+  `.search_attributes` on a `ChildWorkflowOptions` anywhere in `crates/` — the deferral HOLDS);
+  the versioning override rides the standing deferral.
 - **`ContinueAsNewOptions.memo` / `search_attributes` / `initial_versioning_behavior` /
-  `event_groups`**: the core's augment covers the memo + retry policy + search-attribute
-  inheritance from the started info; the options legs don't.
+  `event_groups`**: LANDED at the PROTO level in stage 6 — the `options.blood` fields +
+  `into_request`'s mapping, the core's `wm_augment_continue_as_new` inheritance
+  (`Some(empty)` PRESERVES the empty override) + the `continue_as_new_legs_tests.blood` legs.
+  The earlier text ("the options legs don't") was STALE — re-verified 2027-01-02 by the tail
+  lane against `continue_as_new.rs`'s legs. Their typed `MemoValues` / `SearchAttributes`
+  wrappers stay deferred (the common package's typed keys are unported).
 - **`SignalWorkflowOptions.summary`** + the `event_groups` fields everywhere: no oracle leg reads
   them.
 - **`LocalActivityOptions` beyond the marker option** (`attempt`, `original_schedule_time`,
@@ -6964,15 +6969,15 @@ whose names are the `live:` family, not `live integ:`). Offline the 8 legs skip.
 
 | their leg | blocked on | status |
 |---|---|---|
-| `workflow_tests/continue_as_new.rs::clear_search_attributes_on_continue_as_new` | `WorkflowStartOptions.search_attributes` — the client's start path does not carry search attributes at all (`build_start_workflow_request` leaves the proto's field 15 unset and `WorkflowStartOptions` has no field for it). `packages/client`, unowned | deferred — blocked on `WorkflowStartOptions.search_attributes` |
-| `workflow_tests/continue_as_new.rs::continue_as_new_suggested_flag_exposed` | `WorkflowContext.continue_as_new_suggested()` — the CORE half is LANDED (the activation carries `continue_as_new_suggested`; `wev_history_byte_size_and_can_suggestion_in_activation` reads it), but the WORKFLOW-side accessor is not in the tree. `packages/workflow` (Qwen lane) | deferred — blocked on `WorkflowContext.continue_as_new_suggested` |
+| `workflow_tests/continue_as_new.rs::clear_search_attributes_on_continue_as_new` | `WorkflowStartOptions.search_attributes` — **LANDED** by the tail lane (branch `feat/start-options`, 2027-01-02): `packages/client`'s `SearchAttributeField` + `WorkflowStartOptions.search_attributes` + `encode_search_attributes` (the `MemoField` split) ride `build_start_workflow_request`'s field 15; the lang half (`WorkflowContext.search_attributes`, seeded from `InitializeWorkflow.search_attributes` by `apply_jobs`) + the SDK live leg `packages/sdk/clear_search_attrs_live_tests.blood` carry the leg. The dev-server key divergence (their `CustomTextField` needs the unported operator service; the port uses `TemporalChangeVersion`) is dated in the leg's doc | different — LANDED (branch `feat/start-options`): the SDK live leg; the dev-server key divergence dated |
+| `workflow_tests/continue_as_new.rs::continue_as_new_suggested_flag_exposed` | `WorkflowContext.continue_as_new_suggested()` — **LANDED** by the tail lane (branch `feat/start-options`, 2027-01-02): the CORE half was already there (the activation carries `continue_as_new_suggested` + `target_worker_deployment_version_changed`; `wev_history_byte_size_and_can_suggestion_in_activation` reads them); the lang half landed (`WorkflowContext`'s two fields + the accessors, threaded through `drive_activation_for` → `workflow_context_from` on the `timestamp` pattern) + the offline leg `packages/sdk/command_surface_tests.blood::continue_as_new_suggested_flag_exposed`. Their persistent-future vs the port's replay-from-the-top encoding divergence is dated in the leg's doc | different — LANDED (branch `feat/start-options`): the offline leg; the replay-gated encoding dated |
 | `workflow_tests/continue_as_new.rs::wf_completing_with_continue_as_new` | a canned-history leg: `canned_timer_then_continue_as_new` is in `history_builder.blood`, and the `initial_versioning_behavior` is plumbed (`ContinueAsNewOptions.initial_versioning_behavior` → `into_request` → the CAN command → the CAN machine → the wire), but NO leg asserts the `AutoUpgrade` value on the wire | deferred — blocked on a leg for `ContinueAsNewOptions.initial_versioning_behavior` |
 | `workflow_tests.rs::nondeterminism_errors_fail_workflow_when_configured_to` | `WorkflowConfig.workflow_failure_errors` — the port has only the BOOL stand-in `fail_workflow_on_nondeterminism` (`packages/core/workflows.blood`); the per-TYPE error SETS (`workflow_types_to_failure_errors`) have no analogue. `packages/core` production | deferred — blocked on `workflow_types_to_failure_errors` |
 | `workflow_tests.rs::wft_timeout_doesnt_create_unsolvable_autocomplete` | a REMOTE ACTIVITY (not a local one), `max_cached_workflows = 0` + `PollerBehavior::SimpleMaximum(1)`, and the WFT-timeout heartbeat on a held ACTIVITY — the 80 % deadline heartbeat (#62) is the LOCAL-ACTIVITY hold (`la_heartbeat_deadline_ns` in `packages/core/activities.blood`), not the remote-activity path | deferred — blocked on the remote-activity WFT-timeout heartbeat |
 | `workflow_tests.rs::slow_completes_with_small_cache` | a WORKER INTERCEPTOR (`on_workflow_activation_completion` sleeps 100 ms) — Blood has no trait objects, and the leg's observable IS the interceptor's slowness | deferred — blocked on the worker-interceptor seam |
 | `workflow_tests.rs::deployment_version_correct_in_wf_info` | `WorkerConfig.deployment_options` — the core's activation builder hard-codes `deployment_version_for_current_task: .None` (`packages/core/workflow_machines.blood`). `packages/core` production | deferred — blocked on `WorkerDeploymentOptions` |
 | `workflow_tests.rs::history_out_of_order_on_restart` | a WORKER RESTART with a DIFFERENT workflow implementation + `workflow_failure_errors = {Nondeterminism}` — the restart half is the `packages/sdk` replayer / worker surface | deferred — blocked on `workflow_failure_errors` + the worker-restart seam |
-| `workflow_tests.rs::pass_timer_summary_to_metadata` | `TimerOptions.summary` — the port's `TimerOptions` DEFERS it by name ("Deferred: `summary`"), and the leg asserts the command's `user_metadata`. `packages/workflow` (Qwen lane) | deferred — blocked on `TimerOptions.summary` |
+| `workflow_tests.rs::pass_timer_summary_to_metadata` | `TimerOptions.summary` — **LANDED** by the tail lane (branch `feat/start-options`, 2027-01-02): the field + the `StartTimer` command's `user_metadata` (their `command_with_metadata`'s summary leg; their `CancelTimer` is `push_command_no_metadata`, so START only) + the offline leg `packages/sdk/timer_tests.blood::pass_timer_summary_to_metadata` asserting the recorded command's `user_metadata`. The `CompletionExpect` rows check command types only, so the port's leg is the direct-drive shape — dated in the leg's doc | different — LANDED (branch `feat/start-options`): the offline leg; the direct-drive harness dated |
 | `workflow_tests.rs::shutdown_aborts_actively_blocked_poll` | covered AT A DIFFERENT LAYER: `packages/sdk/poll_shutdown_live_tests.blood::stop during a parked poll exits promptly and the queue still completes` proves a parked long poll unblocks on the stop request. The upstream leg's own `PollError::ShutDown` assertion is the core's `fail .ShutDown` (`packages/core/worker.blood`) | deferred — blocked on the core-level `PollError::ShutDown` leg |
 | `queries_tests.rs::queries_handled_before_next_wft` | `buffer_wft_if_outstanding_work` — upstream buffers a NEW task when the run holds an ACTIVATION (`has_activation` → `task_buffer.buffer(work)`); the port's poll loop takes the SUPERSEDE path instead (`packages/core/workflows.blood`, the `hold` decision). MEASURED live: the dev server delivers the signal's WFT ahead of the pending query's task, so the upstream ORDER (query, query, signal) is unreachable until the core buffers | deferred — blocked on `buffer_wft_if_outstanding_work` |
 | `queries_tests.rs::fail_legacy_query` (the `with_nde: true` case) | the NONDETERMINISM path (`TMPRL1100`) — a timer that cannot be scheduled. It needs the per-TYPE failure-error set (`workflow_types_to_failure_errors`); the port has only the BOOL stand-in `fail_workflow_on_nondeterminism` (`packages/core/workflows.blood`) | deferred — blocked on `workflow_types_to_failure_errors` |
@@ -7338,6 +7343,113 @@ driven catch-up failure was the NDE, not "Query expired", and the expired path a
 via `LegacyQuery` (divergence 2027-01-01). Reordering does not by itself make the third assert
 hold. Not fixed here.
 
+## The tail lane's Item A/B/C — start search attributes, CAN-suggested, timer summary (2027-01-02, branch `feat/start-options`)
+
+The three re-verified ledger rows this lane closes, the deferrals it re-verifies, and the
+divergences it dates. Parity oracle: temporalio/sdk-rust @ 5aee6c9.
+
+**Item A — `WorkflowStartOptions.search_attributes` + the CAN empty-override leg.** The client
+start path now carries search attributes: `packages/client`'s `SearchAttributeField { key,
+value: Payload }` (the already-encoded split their typed `SearchAttributeKey` + `value_set`
+pair makes, the `MemoField` precedent), `WorkflowStartOptions.search_attributes:
+std.Option<std.Vec<SearchAttributeField>> = .None` + the `with_search_attributes` setter,
+`encode_search_attributes` (the `encode_memo` codec pass) and a `search_attributes` PARAM on
+`build_start_workflow_request` — the same param shape memo/user_metadata ride, so
+`Client.start_workflow`, `signal_with_start_from_start` (which already COPIED the field —
+`signal_with_start.blood:49` — and could never see a value) and
+`start_update_with_start_workflow` all flow without further change. The lang half:
+`WorkflowRunState.search_attributes` seeded by `apply_jobs`' `InitializeWorkflow` arm +
+`WorkflowContext.search_attributes` + the `search_attributes_is_empty` accessor (the
+`ScheduleSearchAttributes` "missing or empty map" convention — their typed
+`SearchAttributes::is_empty`). The leg: `packages/sdk/clear_search_attrs_live_tests.blood`.
+
+*The empty-vs-unset answer, with the proto evidence.* Their
+`ContinueAsNewOptions.search_attributes: Option<SearchAttributes>` maps by
+`.map(|t| t.into_proto())`; `Some(empty)` serializes as a PRESENT length-0 message, `None` as
+the absent field — distinguishable on the wire. Our port already had that shape at the CAN
+level (`packages/workflow/options.blood`'s proto-level field + `into_request`, and
+`wm_augment_continue_as_new` PRESERVES `Some(empty)` — it fills only when `.None`); the gap
+was only the CLIENT start path, which this lane closes. The generated proto round-trips the
+distinction (`StartWorkflowExecutionRequest.search_attributes` is field 15
+`std.Option<SearchAttributes>`; the merger's field-seen state survives a length-0
+submessage) — pinned offline by
+`client_lib_tests.blood::start_workflow_with_empty_search_attributes_sends_present_empty`.
+
+Divergences (dated 2027-01-02):
+
+- **The leg's search attribute key is `TemporalChangeVersion`, not their `CustomTextField`.**
+  Their dev server registers the custom attributes via CLI flags
+  (`integ_dev_server_config`: `--search-attribute CustomTextField=Text`); this port's dev
+  server is a plain `temporal server start-dev` that registers ONLY the system attributes +
+  `TemporalChangeVersion` — empirically, a START with `CustomTextField` is rejected ("Namespace
+  default has no mapping defined for search attribute CustomTextField") while
+  `TemporalChangeVersion=["v1"]` is accepted and lands on the WES event. The cluster-level
+  registration needs the unported operator service (the standing finding in
+  `live_feature_matrix_tests.blood`'s upsert-search-attributes leg). The value follows the
+  key's type: a list attribute, so the JSON array `["v1"]` — the patch machinery's own shape.
+- **`encode_search_attributes` runs the codec pass; theirs does not.** Their
+  `build_start_workflow_request` maps `search_attributes` through `SearchAttributes::into_proto`
+  PURELY — their payload visitor's `should_transform` skips the
+  `SearchAttributes.indexed_fields` path ("search attributes must remain server-readable for
+  indexing"), so a FAILING codec would not fail their search attributes. The port runs the
+  codec pass for the house pattern's parity (`encode_memo`'s shape); under the default identity
+  codec the two are identical.
+- **The leg waits for TWO completions** (`run_until_completions(worker, 2)`) where their
+  `run_until_done` drains the queue: the CAN'd run's terminal completion first, the continued
+  run's second. The leg's observable is the continued run's own in-run assertion (their
+  `assert!(ctx.search_attributes().is_empty())`) + its `"cleared"` result.
+
+**Item B — the deferrals re-verified.** `ChildWorkflowOptions.search_attributes` /
+`priority` / `versioning_override` / `event_groups`: still no oracle leg reads them (no
+`.search_attributes` on a `ChildWorkflowOptions` anywhere in `crates/`) — the deferral HOLDS.
+`ContinueAsNewOptions.memo` / `search_attributes` / `initial_versioning_behavior` /
+`event_groups`: the ledger's "the options legs don't" was STALE — the fields LANDED at the
+proto level in stage 6 (`options.blood` + `into_request` + the core's
+`continue_as_new_legs_tests.blood` legs), and `continue_as_new.rs`'s CAN legs
+(`sync_workflow_context_continue_as_new_applies_options`,
+`continue_as_new_preserves_explicit_empty_search_attributes`) read exactly that mapping. Both
+rows re-verified 2027-01-02.
+
+**Item C — `continue_as_new_suggested` + `TimerOptions.summary`.** The lang half:
+`WorkflowContext.continue_as_new_suggested` / `target_worker_deployment_version_changed`
+fields + accessors, read off the activation BEFORE `apply_jobs` consumes it (the `timestamp`
+pattern — their `BaseWorkflowContext` reads `shared.activation.continue_as_new_suggested`) and
+threaded through `dispatch_signals` / `dispatch_updates` / `dispatch_queries` /
+`workflow_context_from` / `handler_context_from` (the five helpers went `priv fn` — the lint's
+bool-param threshold). `TimerOptions.summary` rides the `StartTimer` command's
+`user_metadata` (their `command_with_metadata`'s summary leg; their `CancelTimer` is
+`push_command_no_metadata`, so START only — the port matches). The legs:
+`command_surface_tests.blood::continue_as_new_suggested_flag_exposed` +
+`timer_tests.blood::pass_timer_summary_to_metadata`, both offline.
+
+Divergences (dated 2027-01-02):
+
+- **The CAN-suggested leg's asserts are FLAG-GATED, not sequential.** Their leg runs a canned
+  `timer_then_continue_as_new` history through the fake-sdk worker, where the workflow's
+  future PERSISTS across workflow tasks — each assert pair runs exactly once, on its WFT. The
+  port's runner RE-EXECUTES the workflow function from the top on every activation, so the
+  port encodes their sequential asserts as a flag-gated pair: the first execution (the flag
+  false) asserts both flags false and issues the timer; the continued execution (the flag
+  true) asserts both true and continue-as-new. The same two assertions run on the same two
+  WFTs; the core half (the WFT-started capture → the activation field) is the core leg
+  `wev_history_byte_size_and_can_suggestion_in_activation`'s observable.
+- **The timer-summary leg is the DIRECT-DRIVE shape, not the canned-history completion
+  asserts.** The port's `CompletionExpect` rows check command TYPES + resource ids only
+  (`test_help` is another lane's), so the metadata assertion rides `drive_activation_for` —
+  the same observable (the recorded `StartTimer`'s `user_metadata`), the same
+  two-completion shape. Their workflow's `()` input has no analogue under the
+  one-JSON-argument convention; the port's run takes an unused `str` argument.
+
+**The arithmetic.** Offline 1039 → 1044 passed / 93 → 94 skipped / 1132 → 1138 declared
+(+6 legs: three client offline, two sdk offline, one sdk live). Live 1123 → 1129 passed /
+9 skipped. The live suite flaked twice under `tools/status.sh` (2 failures, then 1 — the
+dev server's ~2400 RPC/s throttle, PR #101) and ran clean in between (1129/9/0) and on the
+writing run; the new live leg was green twice in targeted runs (second
+`BLOOD_NO_VERDICT_CACHE=1`). Lint back to the 3-warning baseline (the five helpers' bool
+counts went `priv`), build 6/6, `status.sh --check` + `count-parity --check --self-test`
+green, README's Status block re-measured. The three ledger rows' status cells moved
+`deferred` → `different`, so docs/COUNTS.md's canonical lines re-tallied with them
+(611 rows: 486 matched · 92 different · 31 deferred · 2 unclassified).
 ## `worker_heartbeat_sticky_cache_miss` — the flake was the leg's empty replay reply (2027-01-03, branch `feat/sticky-flake`)
 
 Not a port bug in the sticky-cache-miss refetch, and not upstream nondeterminism. Eight isolated

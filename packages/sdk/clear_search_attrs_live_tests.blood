@@ -1,0 +1,141 @@
+namespace temporalio.sdk
+
+// The ITEM A live leg — the tail lane's `clear_search_attributes_on_continue_as_new`.
+//
+// Parity oracle: temporalio/sdk-rust @ 5aee6c9,
+// `crates/sdk-core/tests/integ_tests/workflow_tests/continue_as_new.rs` —
+// `ClearSearchAttrsOnContinueAsNewWf::run` + the `clear_search_attributes_on_continue_as_new`
+// leg: run 1 starts with a search attribute, CONTINUE-AS-NEWs with
+// `search_attributes = Some(SearchAttributes::default())` (an EMPTY map), and run 2 asserts
+// `ctx.search_attributes().is_empty()`.
+//
+// The leg needs the ITEM A client field (`WorkflowStartOptions.search_attributes` — the start
+// request's field 15) AND the lang-side `WorkflowContext.search_attributes` view (seeded from
+// `InitializeWorkflow.search_attributes`, the continued run's job carrying the CAN override).
+//
+// Divergences (docs/CLONE-MAP.md, 2027-01-02):
+// * **The search attribute key is `TemporalChangeVersion`, not their `CustomTextField`.** Their
+//   dev server registers the custom attributes via CLI flags
+//   (`integ_dev_server_config`: `--search-attribute CustomTextField=Text`); this port's dev
+//   server is a plain `temporal server start-dev` that registers ONLY the system attributes +
+//   `TemporalChangeVersion` — a START with an unregistered key is rejected ("Namespace default
+//   has no mapping defined for search attribute …"). The cluster-level registration needs the
+//   unported operator service (the standing finding in
+//   `packages/core/live_feature_matrix_tests.blood`'s upsert-search-attributes leg). The
+//   value follows the key's type: `TemporalChangeVersion` is a list attribute, so the payload
+//   is the JSON array `["v1"]` — the same shape the patch machinery's own upsert carries
+//   (`to_json_payload` over a sorted `std.Vec<str>`).
+// * **The port waits for TWO completions** (`run_until_completions(worker, 2)`) where their
+//   `run_until_done` drains the queue: the CAN'd run's completion is the first (the
+//   `ContinueAsNewWorkflowExecution` command is terminal), the continued run's completion is
+//   the second — the leg's observable is the continued run's own in-run assertion + its
+//   `"cleared"` result.
+//
+// Enabled with `TEMPORAL_LIVE=1`, like the other sdk live legs. Unique task-queue and workflow
+// ids; NO sleeps — `run_until_completions` waits for the observables (both runs' completions),
+// and the post-run claim is the server's own answer.
+
+// ---------------------------------------------------------------------------------------------
+// The workflow (their name)
+// ---------------------------------------------------------------------------------------------
+
+/// Their `ClearSearchAttrsOnContinueAsNewWf::run`: on the FIRST run, continue-as-new with an
+/// EMPTY `search_attributes` override (their `Some(SearchAttributes::default())` — the
+/// empty-vs-unset distinction their `wm_augment_continue_as_new` preserves); on the SECOND
+/// run, assert the view is EMPTY and complete `"cleared"` (their
+/// `assert!(ctx.search_attributes().is_empty()); Ok(())` — the port's result string is the
+/// leg's post-run claim; their run's `Ok(())` carries no observable).
+pub fn clear_search_attrs_wf_run(
+    mut ctx: temporalio.workflow.WorkflowContext,
+    first_run: bool,
+) -> std.Result<str, temporalio.workflow.WorkflowYield> {
+    if first_run {
+        let opts = temporalio.workflow.ContinueAsNewOptions.default()
+        opts.search_attributes = .Some(temporal.api.common.v1.SearchAttributes { indexed_fields: [] })
+        let yielded: temporalio.workflow.WorkflowYield =
+            temporalio.workflow.WorkflowContext.continue_as_new(mut ctx, [temporalio.common.to_json_payload(false)], move opts)
+        return .Err(yielded)
+    }
+    assert temporalio.workflow.WorkflowContext.search_attributes_is_empty(ctx)
+    .Ok("cleared")
+}
+
+pub fn clear_search_attrs_wf_erased(
+    move ctx: temporalio.workflow.WorkflowContext,
+    move args: std.Vec<temporal.api.common.v1.Payload>,
+) -> WorkflowFinish {
+    let value = json_workflow_call(clear_search_attrs_wf_run, mut ctx, args)
+    WorkflowFinish { commands: std.mem.take(mut ctx.commands), value: value }
+}
+
+pub fn clear_search_attrs_wf() -> RegisteredWorkflow {
+    RegisteredWorkflow { workflow_type: "ClearSearchAttrsOnContinueAsNewLive", run: clear_search_attrs_wf_erased }
+}
+
+// ---------------------------------------------------------------------------------------------
+// The leg — their name, the SDK-level runner
+// ---------------------------------------------------------------------------------------------
+
+test "live: clear_search_attributes_on_continue_as_new — a CAN with empty search attributes clears the run's view" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, tls.Disabled } {
+        if !sdk_live_enabled() {
+            std.test.skip("set TEMPORAL_LIVE=1 with `temporal server start-dev` running on 127.0.0.1:7233")
+        }
+        let options = temporalio.client.ConnectionOptions.new(sdk_live_address())
+        let options = temporalio.client.ConnectionOptions.set_client_name(move options, "temporal-blood-clear-sa")
+        let options = temporalio.client.ConnectionOptions.with_compression(move options, .None)
+        let options = temporalio.client.ConnectionOptions.set_identity(move options, "blood-clear-sa")
+        let pool_config: temporalio.client.Connection = temporalio.client.Connection.from_options(options.clone())
+        provide {
+            temporalio.client.ChannelPool.Live(pool_config),
+            temporalio.client.GrpcCaller.Network,
+            std.sys.Clock.Live,
+            std.sys.Random.Live,
+        } {
+            let conn: temporalio.client.Connection = temporalio.client.Connection.connect(move options)?
+            let starter = temporalio.client.Client.new(conn.clone(), temporalio.client.ClientOptions.new("default"))
+            let worker_client = temporalio.client.Client.new(conn, temporalio.client.ClientOptions.new("default"))
+            let task_queue: str = "sdk-clear-sa-mq-${temporalio.client.new_uuid_v4()}"
+            let workflow_id: str = "sdk-clear-sa-wf-${temporalio.client.new_uuid_v4()}"
+            // Their `.search_attributes(SearchAttributes::new([SA_TXT.value_set("hello")]))` —
+            // the port's keyed-entry split (`SearchAttributeField`, the `MemoField` shape) with
+            // the dev server's registered key + the list-typed value (the dated divergence).
+            // The value is the JSON array `["v1"]` — the patch machinery's own shape
+            // (`to_json_payload` over a `std.Vec<str>` of change ids).
+            let sa_values: std.Vec<str> = []
+            sa_values.push("v1")
+            let sa_field = temporalio.client.SearchAttributeField {
+                key: temporalio.common.VERSION_SEARCH_ATTR_KEY,
+                value: temporalio.common.to_json_payload(sa_values),
+            }
+            let start_options = temporalio.client.WorkflowStartOptions.with_search_attributes(
+                temporalio.client.WorkflowStartOptions.new(task_queue.clone(), workflow_id.clone()),
+                .Some([sa_field]),
+            )
+            let handle = temporalio.client.Client.start_workflow(
+                starter,
+                temporalio.client.UntypedWorkflow.new("ClearSearchAttrsOnContinueAsNewLive"),
+                temporalio.common.RawValue.from_json(true),
+                move start_options,
+            )?
+            let worker_options = WorkerOptions.register_workflow(
+                move WorkerOptions.new(task_queue),
+                clear_search_attrs_wf(),
+            )?
+            let worker = Worker.new(Runtime.from_current(), worker_client, move worker_options)?
+            // Their `worker.run_until_done()`: BOTH runs complete — the CAN'd run's terminal
+            // completion first, the continued run's second (the dated divergence above).
+            Worker.run_until_completions(move worker, 2u64)?
+            // The continued run's result — their run-2 `Ok(())` has no observable, so the port's
+            // `"cleared"` is the leg's post-run claim that run 2 completed (the in-run assertion
+            // above is the same claim from inside the run).
+            let result = temporalio.client.WorkflowHandle.get_result(
+                handle,
+                temporalio.client.WorkflowGetResultOptions.default(),
+            )?
+            let out: str = temporalio.common.RawValue.to_json<str>(move result)?
+            assert out == "cleared"
+            let _ = dbg("sdk-clear-sa: the continued run's search attributes are empty; result = ${out}")
+        }
+    }
+}

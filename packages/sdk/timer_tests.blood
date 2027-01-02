@@ -9,6 +9,8 @@ namespace temporalio.sdk
 //   suite that the timer lang support unblocks.
 // * their `crates/workflow/src/workflow_context.rs` — `timer()`, `workflow_time()`, `random()`
 //   (the `WorkflowRandomState` slice).
+// * their `crates/sdk-core/tests/integ_tests/workflow_tests.rs` — `pass_timer_summary_to_metadata`
+//   (the timer summary's user-metadata leg; tail lane Item C, 2027-01-02).
 // * the live oracle extends `packages/sdk/hello_world_live_tests.blood`: a lang-defined timer
 //   workflow runs end-to-end on the dev server and `get_result` proves the timers fired.
 //
@@ -429,6 +431,103 @@ test "live: a timer workflow runs end-to-end and the result proves the timers fi
             let outcome: str = temporalio.common.RawValue.to_json<str>(move result)?
             let _ = dbg("sdk timers: result = ${outcome}")
             assert outcome == "2 timers fired"
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Item C (tail lane) — the timer summary's user-metadata leg
+// ---------------------------------------------------------------------------------------------
+
+/// Their `PassTimerSummaryWf::run`: a 1s timer with
+/// `TimerOptions::builder(1s).summary("timer summary").build()`, then completion. Their leg
+/// (`workflow_tests.rs` @1053) is canned `single_timer` + the completion asserts: WFT 1's
+/// completion is ONE `StartTimer` whose `user_metadata` is
+/// `Some(UserMetadata { summary: Some("timer summary".as_json_payload()), details: None })`;
+/// WFT 2's is the single `CompleteWorkflowExecution`.
+///
+/// Divergence (dated, docs/CLONE-MAP.md, 2027-01-02): the port's `CompletionExpect` rows check
+/// command TYPES + resource ids only (`test_help` is another lane's), so the metadata assertion
+/// rides the direct drive — the same observable (the recorded `StartTimer`'s `user_metadata`),
+/// the same two-completion shape. Their workflow's `()` input has no analogue under the
+/// one-JSON-argument convention; the port's run takes an unused `str` argument.
+fn pass_timer_summary_wf_run(
+    mut ctx: temporalio.workflow.WorkflowContext,
+    _input: str,
+) -> std.Result<str, temporalio.workflow.WorkflowYield> {
+    let opts = temporalio.workflow.TimerOptions {
+        duration: std.time.seconds(1),
+        summary: .Some("timer summary"),
+    }
+    let _ = temporalio.workflow.WorkflowContext.timer(mut ctx, move opts)?
+    .Ok("done")
+}
+
+fn pass_timer_summary_erased(
+    move ctx: temporalio.workflow.WorkflowContext,
+    move args: std.Vec<temporal.api.common.v1.Payload>,
+) -> WorkflowFinish {
+    let value = json_workflow_call(pass_timer_summary_wf_run, mut ctx, args)
+    WorkflowFinish { commands: std.mem.take(mut ctx.commands), value: value }
+}
+
+test "pass_timer_summary_to_metadata" {
+    {
+        let defs = WorkflowDefinitions.register(
+            WorkflowDefinitions.new(),
+            RegisteredWorkflow { workflow_type: "PassTimerSummaryWf", run: pass_timer_summary_erased },
+        )?
+        // WFT 1: the init activation — the timer is recorded WITH its summary.
+        let first = coresdk.workflow_activation.WorkflowActivation {
+            run_id: "run-timer-summary",
+            jobs: [coresdk.workflow_activation.WorkflowActivationJob {
+                variant: .Some(.InitializeWorkflow(coresdk.workflow_activation.InitializeWorkflow {
+                    workflow_type: "PassTimerSummaryWf",
+                    workflow_id: "wf-timer-summary",
+                    arguments: [temporalio.common.to_json_payload("x")],
+                })),
+            }],
+        }
+        let outcome = drive_activation_for(defs, WorkflowRunState {}, move first, "timer-summary-tq")
+        assert !outcome.finished
+        assert !outcome.failed_task
+        assert outcome.commands.len() == 1u64
+        if outcome.commands[0].variant is .Some(.StartTimer(start)) {
+            assert start.seq == 1u32
+            // Their `wft.commands[0].user_metadata == expected_user_metadata`.
+            if outcome.commands[0].user_metadata is .Some(metadata) {
+                if metadata.summary is .Some(summary) {
+                    let decoded: str = temporalio.common.from_json_payload<str>(summary)?
+                    assert decoded == "timer summary"
+                } else {
+                    assert false
+                }
+                if metadata.details is .None {
+                    assert true
+                } else {
+                    assert false
+                }
+            } else {
+                assert false
+            }
+        } else {
+            assert false
+        }
+        // WFT 2: the timer fires — the single completion command is the terminal one.
+        let second = coresdk.workflow_activation.WorkflowActivation {
+            run_id: "run-timer-summary",
+            is_replaying: true,
+            jobs: [coresdk.workflow_activation.WorkflowActivationJob {
+                variant: .Some(.FireTimer(coresdk.workflow_activation.FireTimer { seq: 1u32 })),
+            }],
+        }
+        let done = drive_activation_for(defs, outcome.state, move second, "timer-summary-tq")
+        assert done.finished
+        assert done.commands.len() == 1u64
+        if done.commands[0].variant is .Some(.CompleteWorkflowExecution(_)) {
+            assert true
+        } else {
+            assert false
         }
     }
 }

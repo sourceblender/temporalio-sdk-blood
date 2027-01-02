@@ -392,6 +392,7 @@ pub fn build_start_workflow_request(
     input: std.Option<temporal.api.common.v1.Payloads>,
     memo: std.Option<temporal.api.common.v1.Memo>,
     user_metadata: std.Option<temporal.api.sdk.v1.UserMetadata>,
+    search_attributes: std.Option<temporal.api.common.v1.SearchAttributes>,
     move options: WorkflowStartOptions,
 ) -> temporal.api.workflowservice.v1.StartWorkflowExecutionRequest needs { std.sys.Random } {
     temporal.api.workflowservice.v1.StartWorkflowExecutionRequest {
@@ -420,6 +421,7 @@ pub fn build_start_workflow_request(
             .None => .None,
             .Some(d) => .Some(temporalio.common.duration_to_proto_duration(d)),
         },
+        search_attributes: search_attributes.clone(),
         cron_schedule: options.cron_schedule ?? "",
         request_eager_execution: options.enable_eager_workflow_start,
         retry_policy: match options.retry_policy {
@@ -452,6 +454,39 @@ pub fn encode_memo(
                 entries.push(temporal.api.common.v1.Memo_FieldsEntry { key: f.key.clone(), value: .Some(encoded[0].clone()) })
             }
             .Some(temporal.api.common.v1.Memo { fields: entries })
+        },
+    }
+}
+
+/// Their `WorkflowStartOptions::encoded_memo`'s search-attribute sibling — the keyed entries
+/// through the client's codec, the same `try_encode` pass `encode_memo` performs per memo
+/// field. A codec rejection is `PayloadConversionError` and the caller must not send the
+/// request.
+///
+/// Divergence (docs/CLONE-MAP.md): their `build_start_workflow_request` maps
+/// `search_attributes` through `SearchAttributes::into_proto` PURELY — their payload
+/// visitor's `should_transform` skips the `SearchAttributes.indexed_fields` path
+/// ("search attributes must remain server-readable for indexing"), so a FAILING codec
+/// would not fail their search attributes. The port runs the codec pass for the house
+/// pattern's parity; under the default identity codec the two are identical.
+pub fn encode_search_attributes(
+    search_attributes: std.Option<std.Vec<SearchAttributeField>>,
+    data_converter: temporalio.common.DataConverter,
+) -> std.Option<temporal.api.common.v1.SearchAttributes>
+    fails { temporalio.common.PayloadConversionError } {
+    match search_attributes {
+        .None => .None,
+        .Some(fields) => {
+            let indexed: std.Vec<temporal.api.common.v1.SearchAttributes_IndexedFieldsEntry> = []
+            for f in fields {
+                let encoded = data_converter.codec.try_encode([f.value.clone()])?
+                if encoded.len() == 0 { fail .WrongEncoding }
+                indexed.push(temporal.api.common.v1.SearchAttributes_IndexedFieldsEntry {
+                    key: f.key.clone(),
+                    value: .Some(encoded[0].clone()),
+                })
+            }
+            .Some(temporal.api.common.v1.SearchAttributes { indexed_fields: indexed })
         },
     }
 }
@@ -520,6 +555,11 @@ pub fn Client.start_workflow(
     } catch {
         e => fail .PayloadConversion { error: e },
     }
+    let search_attributes = try {
+        encode_search_attributes(options.search_attributes, data_converter)?
+    } catch {
+        e => fail .PayloadConversion { error: e },
+    }
     let request = build_start_workflow_request(
         ns,
         identity,
@@ -527,6 +567,7 @@ pub fn Client.start_workflow(
         temporalio.common.into_payloads(temporalio.common.RawValue.to_payloads(move input)),
         memo,
         user_metadata,
+        search_attributes,
         move options,
     )
     let response = try {

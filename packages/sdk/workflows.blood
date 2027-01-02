@@ -480,6 +480,12 @@ pub struct WorkflowRunState {
     pub workflow_id: str = "",
     /// Arguments from `InitializeWorkflow`, stored so a later activation can re-execute.
     pub arguments: std.Vec<temporalio.workflow.StoredPayload> = [],
+    /// The run's search attributes, from `InitializeWorkflow.search_attributes` (their
+    /// `SharedData.search_attributes` — the init job seeds it and it persists for the run; the
+    /// continued run's job carries the CAN's override, which is what
+    /// `clear_search_attributes_on_continue_as_new` asserts on). `.None` until the init job has
+    /// been seen. Tail lane Item A.
+    pub search_attributes: std.Option<temporal.api.common.v1.SearchAttributes> = .None,
     /// Activity resolutions seen so far, in arrival order.
     pub resolved: std.Vec<temporalio.workflow.ResolvedActivity> = [],
     /// Signals delivered to this run, in arrival order (their `#[signal]` handlers' effects — the
@@ -612,6 +618,12 @@ pub fn drive_activation_for(
     // Their `workflow_time()` reads the activation timestamp; the activation is consumed by
     // `apply_jobs`, so the clock rides into the context before the jobs are applied. M6 Lane 8.
     let timestamp: std.Option<google.protobuf.Timestamp> = activation.timestamp.clone()
+    // Their `shared.activation`'s WFT-started flags — read off the activation BEFORE `apply_jobs`
+    // consumes it (the `timestamp` pattern): `continue_as_new_suggested` +
+    // `target_worker_deployment_version_changed` ride into the context. Their
+    // `continue_as_new_suggested_flag_exposed` leg asserts both. Tail lane Item C.
+    let can_suggested: bool = activation.continue_as_new_suggested
+    let deployment_changed: bool = activation.target_worker_deployment_version_changed
     // Their `translate_activation`'s classification — read off the activation BEFORE `apply_jobs`
     // consumes it: `should_poll_routines` (a query/update-only activation does not poll the
     // workflow's routines) and the `ActivationJobContext::Query` jobs. M6 Lane 8.
@@ -632,7 +644,7 @@ pub fn drive_activation_for(
     // ---- The update dispatch (their `start_update_routine`): the buffered updates run their
     // registered handlers BEFORE the run advances (the same order as the signal dispatch — their
     // activate processes the DoUpdate jobs, then the routines are polled). M6 Lane 8 stage 2c.
-    let dispatched_updates = dispatch_updates(registered, applied, run_id, replaying, timestamp, task_queue)
+    let dispatched_updates = dispatch_updates(registered, applied, run_id, replaying, timestamp, can_suggested, deployment_changed, task_queue)
     let applied = dispatched_updates.0
     // The `UpdateResponse` commands always ride the completion (their process_activation_results
     // pushes them for every job result, accepted or rejected).
@@ -659,7 +671,7 @@ pub fn drive_activation_for(
     if !should_poll_routines && (query_jobs.len() > 0u64 || update_jobs.len() > 0u64) {
         if query_jobs.len() > 0u64 {
             append_commands(mut ride, move dispatch_queries(
-                registered, applied, run_id, replaying, timestamp, task_queue, query_jobs.clone(),
+                registered, applied, run_id, replaying, timestamp, can_suggested, deployment_changed, task_queue, query_jobs.clone(),
             ))
         }
         if !update_accepted {
@@ -673,7 +685,7 @@ pub fn drive_activation_for(
     // ---- The signal dispatch (their `start_signal_routine`): the buffered signals run their
     // registered handlers; each successful handler records a delivery. A handler error fails the
     // workflow task (their `RoutineCompletion::Signal(Err)` → `fail_wft`). M6 Lane 8 stage 2a.
-    let dispatched = dispatch_signals(registered, applied, run_id, replaying, timestamp, task_queue)
+    let dispatched = dispatch_signals(registered, applied, run_id, replaying, timestamp, can_suggested, deployment_changed, task_queue)
     let applied = dispatched.0
     // The signal handlers' recorded commands join the handler bucket (updates dispatched BEFORE
     // signals — their activate processes the DoUpdate jobs, then the routines are polled — so
@@ -690,7 +702,7 @@ pub fn drive_activation_for(
     }
 
     // ---- Build the context + re-execute the workflow function from the top.
-    let ctx = workflow_context_from(applied, run_id, replaying, timestamp, task_queue)
+    let ctx = workflow_context_from(applied, run_id, replaying, timestamp, can_suggested, deployment_changed, task_queue)
     let args: std.Vec<temporal.api.common.v1.Payload> = restore_payloads(applied.arguments)
     let run = registered.run
     let finish: WorkflowFinish = run(move ctx, move args)
@@ -714,7 +726,7 @@ pub fn drive_activation_for(
     // `should_poll_routines` guard keeps this fallback from re-dispatching them.)
     if should_poll_routines && query_jobs.len() > 0u64 {
         append_commands(mut ride, move dispatch_queries(
-            registered, applied, run_id, replaying, timestamp, task_queue, query_jobs,
+            registered, applied, run_id, replaying, timestamp, can_suggested, deployment_changed, task_queue, query_jobs,
         ))
     }
 
@@ -849,11 +861,17 @@ fn collect_update_jobs(activation: coresdk.workflow_activation.WorkflowActivatio
 /// Build the `temporalio.workflow.WorkflowContext` the runner hands the workflow function (and the signal/query
 /// handlers) for one execution. The deterministic fields are copied from the run state; the
 /// sequence counters restart at 1 (replay determinism). M6 Lane 8.
-fn workflow_context_from(
+///
+/// Tail lane Item C — the per-activation WFT-started flags (`continue_as_new_suggested` +
+/// `target_worker_deployment_version_changed`) ride as parameters, the `timestamp` pattern:
+/// the runner reads them off the activation BEFORE `apply_jobs` consumes it.
+priv fn workflow_context_from(
     applied: WorkflowRunState,
     run_id: str,
     replaying: bool,
     timestamp: std.Option<google.protobuf.Timestamp>,
+    can_suggested: bool,
+    deployment_changed: bool,
     task_queue: str,
 ) -> temporalio.workflow.WorkflowContext {
     temporalio.workflow.WorkflowContext {
@@ -862,6 +880,9 @@ fn workflow_context_from(
         run_id: run_id.clone(),
         task_queue: task_queue.clone(),
         is_replaying: replaying,
+        continue_as_new_suggested: can_suggested,
+        target_worker_deployment_version_changed: deployment_changed,
+        search_attributes: applied.search_attributes.clone(),
         next_activity_seq: 1u32,
         next_timer_seq: 1u32,
         next_child_seq: 1u32,
@@ -904,14 +925,16 @@ fn workflow_context_from(
 /// cursor. DIVERGENCE (dated, docs/CLONE-MAP.md): theirs continues ONE shared counter with the
 /// main routine's; the base is internal-only (the seqs appear in no leg assertion). The cursor
 /// merges back via `merge_execution_state` (handler-space ops advance it). M6 Lane 8 stage 6.
-fn handler_context_from(
+priv fn handler_context_from(
     applied: WorkflowRunState,
     run_id: str,
     replaying: bool,
     timestamp: std.Option<google.protobuf.Timestamp>,
+    can_suggested: bool,
+    deployment_changed: bool,
     task_queue: str,
 ) -> temporalio.workflow.WorkflowContext {
-    let ctx = workflow_context_from(applied, run_id, replaying, timestamp, task_queue)
+    let ctx = workflow_context_from(applied, run_id, replaying, timestamp, can_suggested, deployment_changed, task_queue)
     let base: u32 = HANDLER_SEQ_BASE + applied.handler_seq_cursor
     ctx.next_activity_seq = base
     ctx.next_timer_seq = base
@@ -934,12 +957,14 @@ fn handler_context_from(
 /// handlers — the commands ride back to the drive), plus the failure message when a handler
 /// failed. M6 Lane 8 stage 2a; stage 6 — the `WorkflowFinish` handler contract + the implicit
 /// inbound group scope + the issued/cancel merge-back.
-fn dispatch_signals(
+priv fn dispatch_signals(
     registered: RegisteredWorkflow,
     move applied: WorkflowRunState,
     run_id: str,
     replaying: bool,
     timestamp: std.Option<google.protobuf.Timestamp>,
+    can_suggested: bool,
+    deployment_changed: bool,
     task_queue: str,
 ) -> (WorkflowRunState, std.Vec<coresdk.workflow_commands.WorkflowCommand>, std.Option<str>) {
     let state = applied
@@ -963,7 +988,7 @@ fn dispatch_signals(
         // seqs) scoped with the IMPLICIT INBOUND EVENT group (their
         // `temporalio.workflow.with_implicit_inbound_event(originating_event_id)` — id ≤ 0 → isolation).
         let handler_ctx = temporalio.workflow.WorkflowContext.with_implicit_inbound_event(
-            handler_context_from(state, run_id, replaying, timestamp, task_queue),
+            handler_context_from(state, run_id, replaying, timestamp, can_suggested, deployment_changed, task_queue),
             signal.originating_event_id,
         )
         let payloads: std.Vec<temporal.api.common.v1.Payload> = restore_payloads(signal.input)
@@ -998,12 +1023,14 @@ fn dispatch_signals(
 /// does NOT re-execute the workflow); an unknown query name is answered with a failure (their
 /// `No query handler for '<name>'`). The handler's recorded commands are dropped — a query is
 /// read-only (their `enter_read_only`). M6 Lane 8 stage 2b.
-fn dispatch_queries(
+priv fn dispatch_queries(
     registered: RegisteredWorkflow,
     applied: WorkflowRunState,
     run_id: str,
     replaying: bool,
     timestamp: std.Option<google.protobuf.Timestamp>,
+    can_suggested: bool,
+    deployment_changed: bool,
     task_queue: str,
     move query_jobs: std.Vec<coresdk.workflow_activation.QueryWorkflow>,
 ) -> std.Vec<coresdk.workflow_commands.WorkflowCommand> {
@@ -1022,7 +1049,7 @@ fn dispatch_queries(
             .Some(x) => x,
             .None => continue,
         }
-        let query_ctx = workflow_context_from(applied, run_id, replaying, timestamp, task_queue)
+        let query_ctx = workflow_context_from(applied, run_id, replaying, timestamp, can_suggested, deployment_changed, task_queue)
         // The query job's `arguments` are already `Payload`s (their `WorkflowQuery.query_args`).
         let payloads: std.Vec<temporal.api.common.v1.Payload> = query.arguments.clone()
         let query_run = h.run
@@ -1091,12 +1118,14 @@ fn query_failure_command(
 /// Returns (state, response commands, HANDLER commands, any_accepted, failure message). M6 Lane
 /// 8 stage 2c; stage 6 — the `WorkflowFinish` handler contract + the implicit inbound update
 /// group scope + the issued/cancel merge-back.
-fn dispatch_updates(
+priv fn dispatch_updates(
     registered: RegisteredWorkflow,
     move applied: WorkflowRunState,
     run_id: str,
     replaying: bool,
     timestamp: std.Option<google.protobuf.Timestamp>,
+    can_suggested: bool,
+    deployment_changed: bool,
     task_queue: str,
 ) -> (WorkflowRunState, std.Vec<coresdk.workflow_commands.WorkflowCommand>, std.Vec<coresdk.workflow_commands.WorkflowCommand>, bool, std.Option<str>) {
     let state = applied
@@ -1127,7 +1156,7 @@ fn dispatch_updates(
                 .Some(x) => x,
                 .None => continue,
             }
-            let vctx = workflow_context_from(state, run_id, replaying, timestamp, task_queue)
+            let vctx = workflow_context_from(state, run_id, replaying, timestamp, can_suggested, deployment_changed, task_queue)
             let v_payloads: std.Vec<temporal.api.common.v1.Payload> = restore_payloads(job.input)
             let vresult: std.Result<(), temporalio.workflow.WorkflowYield> = v(move vctx, move v_payloads)
             match move vresult {
@@ -1153,7 +1182,7 @@ fn dispatch_updates(
         // `temporalio.workflow.with_implicit_inbound_update(job.update_id)`). The VALIDATOR's context above stays
         // UNSCOPED (read-only — their `enter_read_only`).
         let hctx = temporalio.workflow.WorkflowContext.with_implicit_inbound_update(
-            handler_context_from(state, run_id, replaying, timestamp, task_queue),
+            handler_context_from(state, run_id, replaying, timestamp, can_suggested, deployment_changed, task_queue),
             job.update_id.clone(),
         )
         let payloads: std.Vec<temporal.api.common.v1.Payload> = restore_payloads(job.input)
@@ -1293,6 +1322,10 @@ fn apply_jobs(
             for p in init.arguments {
                 state.arguments.push(store_payload(p))
             }
+            // The run's search attributes ride the init job (their `SharedData.search_attributes`
+            // — the continued run's job carries the CAN's override, `Some(empty)` included).
+            // Tail lane Item A.
+            state.search_attributes = init.search_attributes.clone()
             // The randomness seed rides the init job (their `start_workflow_from_attribs` →
             // `WorkflowRandomState::new`). M6 Lane 8.
             state.randomness_seed = init.randomness_seed
