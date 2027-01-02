@@ -51,10 +51,18 @@ capped by grpc 0.0.28's 4 MiB h2 send limit); the 9 live skips are the sdk-rust
 deferred worker-heartbeat legs, and that same envelope leg. The parity roll-up is
 [docs/COUNTS.md](docs/COUNTS.md).
 
-The live row is a **clean-run** figure: `temporalio.core.live` has order-sensitive legs
-that fail intermittently against a busy dev server, and one leg
-(`worker_heartbeat_sticky_cache_miss`) is known to fail ~1 run in 5 and is under
-investigation. The **offline** row is 0-failed on every run ([docs/SUBMISSION.md](docs/SUBMISSION.md) §5).
+The live row is a **clean-run** figure, not a guarantee. A 2027-01-02 load experiment
+([CLONE-MAP](docs/CLONE-MAP.md), "The live-load class is not a jobs cap") restarted a
+dev server that had 5032 running workflows, then ran the cacheless full suite.
+Default `BLOOD_JOBS` was **3/3 clean in 21–22s**. `BLOOD_JOBS=1` was 4/6 clean in
+68–157s, and both failures were the same leg (`worker_heartbeat_failure_metrics`, a
+30s runner timeout) — a leg that also times out in isolation. Zero `UnhandledCommand`
+and zero `namespace rate limit` lines in all nine runs. A jobs cap is slower and does
+not remove that flake; do not ship one. The hang is inside
+`Workflows.Stub.next_workflow_activation` and needs the production
+`buffer_wft_if_outstanding_work` path, not a longer test timeout.
+`worker_heartbeat_sticky_cache_miss` was a different bug and is fixed (PR #107, 20/20).
+The **offline** row is 0-failed on every run ([docs/SUBMISSION.md](docs/SUBMISSION.md) §5).
 
 ## Packages
 

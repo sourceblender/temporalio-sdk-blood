@@ -148,12 +148,20 @@ rather than a list/status enum. All 5 are **matched** against their upstream ora
 and 2 runs with a failure**, and the failing leg was **different each time**
 (`continue_as_new_multiple_concurrent`, `fail_wf_task`, `pause_and_unpause_schedule`, and
 one 30 s timeout in a worker-heartbeat leg). A green run and a red run of *different* legs
-is the signature of a resource ceiling, not a deterministic bug — and the ceiling is
-**measured**: the dev server's `default` namespace admits **2400 RPC/s**
-(`frontend.namespaceRPS` default; CLONE-MAP's rate-limit section banks the probe data and
-the practical rule). **The offline suite is unaffected**, and the `packages/client -k live`
-subset was green in every measurement (19 passed / 4 skipped / 0 failed) — the flakiness is
-confined to the `packages/core` live legs.
+was read as a resource ceiling: the dev server's `default` namespace admits **2400 RPC/s**
+(`frontend.namespaceRPS` default; CLONE-MAP's rate-limit section banks the probe). That
+ceiling is real. It is **not** what the 2027-01-02 full-suite experiment reproduced.
+
+**Re-measured 2027-01-02 (cacheless `TEMPORAL_LIVE=1 blood test`, server restarted first —
+it had 5032 running workflows).** Default `BLOOD_JOBS`: 3/3 clean, 21–22s, 1151 passed /
+9 skipped. `BLOOD_JOBS=1`: 4/6 clean, 68–157s; the two failures were both
+`worker_heartbeat_failure_metrics` timing out at 30s, which also fails in isolation
+(~1/5). Zero `UnhandledCommand`, zero `namespace rate limit exceeded`. A jobs cap does
+not remove the class and costs 3–7×. The remaining hang is the poll that receives the
+post-activity workflow tasks and never returns an activation
+(`packages/core/workflows.blood`, `Workflows.Stub.next_workflow_activation`) — the
+missing `buffer_wft_if_outstanding_work` path, a production change, not a timeout bump.
+**The offline suite is unaffected.**
 
 **`worker_heartbeat_sticky_cache_miss` is fixed (PR #107)**, which is a different thing from
 the order-sensitive flakiness above. It was a leg bug (the fake lang did not re-issue the
@@ -220,8 +228,10 @@ whole offline suite; step 3 is the live half. **Two things to know first:**
   banks the probe). Two full suites, or a suite plus a re-run, sit on the same bucket and
   the next `ShutdownWorker` (no retries) and the next first poll both lose. **Run one live
   suite at a time.**
-* **The live suite is flaky** (§1.5) — a single run may report 1–3 failures in
-  `temporalio.core.live`, and *which* legs fail varies. Re-run to confirm.
+* **The live suite is not a jobs problem** (§1.5). On a restarted dev server the
+  cacheless full suite was 3/3 clean at the default `BLOOD_JOBS` (21–22s). Do not
+  set `BLOOD_JOBS=1` to "fix" it — that run is 68–157s and still loses
+  `worker_heartbeat_failure_metrics` to a 30s hang that also fails in isolation.
 
 **The interop proof needs Rust** and is the one thing that takes longer than 10 minutes (a
 cold `cargo build --release --features examples --example hello-world-worker`):

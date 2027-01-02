@@ -7634,3 +7634,45 @@ seam (`packages/sdk` worker run + `packages/workflow` registrations). Not this l
 `fail_legacy_query` (`with_nde: true`) does not need the set: their convert requires
 `kind == Task`, and that leg's query failure is `LegacyQuery`. It still needs the live
 closed-workflow query replay to surface `TMPRL1100`.
+
+## The live-load class is not a jobs cap (2027-01-02, branch `feat/live-load`)
+
+The gate's third live-failure class was wall-clock load: two consecutive cacheless full
+live runs failed 1 and 2 legs, a **different leg each time**, zero `namespace rate limit`
+lines, and the first failure text was `workflows.blood:744: error reporting WFT to server:
+UnhandledCommand`. Each of those legs passes in isolation. The hypothesis was that
+`blood test`'s default parallelism (`BLOOD_JOBS`, from the RAM/cgroup limit) starves a
+poller until the server expires the workflow task.
+
+**Not shipped.** A jobs cap does not remove the class, and it is not affordable relative
+to the run that is already clean.
+
+The dev server on `127.0.0.1:7233` had **5032 running workflows** (up 7h43m). It was
+restarted (`brew services restart temporal`) before the measurement, because that backlog
+is a confound for a wall-clock experiment. Then cacheless `TEMPORAL_LIVE=1 blood test`
+(`BLOOD_NO_VERDICT_CACHE=1`):
+
+| setting | runs | failures | wall clock | what failed |
+|---|---|---|---|---|
+| `BLOOD_JOBS=1` | 6 | 2 | 157s cold, then 68 / 99 / 88 / 80 / 99s | both failures: `worker_heartbeat_failure_metrics` `timeout cases=1: case timed out after 30000 ms`. Zero `UnhandledCommand`. Zero rate-limit lines. |
+| default `BLOOD_JOBS` (unset) | 3 | 0 | 22 / 22 / 21s | 1151 passed, 9 skipped, every run |
+
+The heartbeat timeout is **not** the parallel-jobs class. Five isolation runs at
+`BLOOD_JOBS=1` were 1 timeout (44s) and 4 passes (3–6s). A traced hang
+(`--show-output`, 40s timeout) completes every activity attempt, then blocks in
+`Worker.poll_workflow_activation`. The poll logs `NewWFT … prev_started=3 wft_started=9`
+and a second `NewWFT … prev_started=0 wft_started=3` for the same run, and never returns
+an activation. That is inside `Workflows.Stub.next_workflow_activation`
+(`packages/core/workflows.blood`), the path whose comment says upstream's
+`buffer_wft_if_outstanding_work` is not ported. Raising the runner timeout does not
+deliver a swallowed activation. Raising `workflow_task_timeout` does not either — the
+task was already received. **Do not edit that production file from this lane**; the
+buffer work is in flight there. A test-side wait cannot observe an activation the
+machinery does not return.
+
+`BLOOD_JOBS=1` is therefore not wired into `tools/status.sh` or the CI live job. It
+makes the measurement 3–7× slower (68–157s vs 21–22s) and still fails the one leg that
+fails alone. The rotating-leg `UnhandledCommand` class was not reproduced on the
+restarted server at either setting (9 full runs, 0 occurrences). The practical rule
+from the rate-limit section still stands for **overlapping** suites. It does not justify
+serializing one suite.
