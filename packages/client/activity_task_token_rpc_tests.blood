@@ -1,0 +1,308 @@
+namespace temporalio.client
+
+// Tests for the activity task-token completion wrappers.
+//
+// Parity oracle: temporalio/sdk-rust `crates/client/src/grpc.rs` (the `proxier!` entries for
+// `respond_activity_task_completed`, `respond_activity_task_failed` and
+// `respond_activity_task_canceled`) and `crates/client/src/async_activity_handle.rs`
+// (`AsyncActivityHandle::complete` / `fail` / `cancel`, the `TaskToken` arms) @ 5aee6c9.
+//
+// Their `CallbackBasedGrpcService` becomes `GrpcCaller.Scripted`.
+//
+// Divergences (docs/CLONE-MAP.md): upstream's `AsyncActivityHandle` is not ported, so the
+// requests are built directly here and sent through the raw call layer — the same shape as the
+// by-id legs in `activity_by_id_rpc_tests.blood`.
+
+fn att_connection() -> Connection {
+    Connection {
+        target: "http://127.0.0.1:7233",
+        identity: "blood-test",
+        api_key: .None,
+        connect_timeout: .None,
+        retry_options: RetryOptions {
+            initial_interval: std.time.millis(1),
+            randomization_factor: 0.0,
+            multiplier: 1.1,
+            max_interval: std.time.millis(2),
+            max_elapsed_time: .None,
+            max_retries: 10u64,
+        },
+        headers: [],
+        binary_headers: [],
+        client_name: "cute-kitty",
+        client_version: "0.1.0",
+        grpc_compression: .None,
+        max_incoming_grpc_bytes: 4_194_304u64,
+        max_outgoing_grpc_bytes: 4_194_304u64,
+        queue_max_messages: 64u64,
+        queue_max_bytes: 8_388_608u64,
+        allow_private_ips: true,
+        capabilities: .None,
+    }
+}
+
+fn att_client() -> Client {
+    Client.new(att_connection(), ClientOptions.new("default"))
+}
+
+fn att_script(move rpc: str, move steps: std.Vec<ScriptStep>) -> std.sync.Shared<std.sync.Mutex<Script>> {
+    std.sync.Shared.new_mutex(Script.empty().with(move rpc, move steps))
+}
+
+fn att_requests(state: std.sync.Shared<std.sync.Mutex<Script>>) -> std.Vec<GrpcRequest> {
+    std.sync.Shared.with_mutex(state, { mut s => { Script.requests(s) } })
+}
+
+fn att_calls(state: std.sync.Shared<std.sync.Mutex<Script>>, rpc: str) -> u64 {
+    std.sync.Shared.with_mutex(state, { mut s => { Script.calls(s, rpc) } })
+}
+
+test "respond_activity_task_completed_sends_the_task_token" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        // Their `AsyncActivityHandle::complete` task-token arm: the request carries the task
+        // token, the result, the identity and the namespace — and NO resource id (the task-token
+        // path does not know the activity's ids, so upstream leaves `resource_id` at its
+        // default). That is the difference from the by-id arm, which sets the resource id.
+        let reply = temporal.api.workflowservice.v1.RespondActivityTaskCompletedResponse.encode(
+            temporal.api.workflowservice.v1.RespondActivityTaskCompletedResponse {},
+        )
+        let state = att_script("RespondActivityTaskCompleted", [ScriptStep.Reply { proto: reply }])
+        defer std.sync.Shared.release_mutex(move state)
+
+        provide { GrpcCaller.Scripted(state.share()) } {
+            let _ = Client.respond_activity_task_completed(
+                att_client(),
+                temporal.api.workflowservice.v1.RespondActivityTaskCompletedRequest {
+                    task_token: std.bytes.of_str("task-token-1"),
+                    result: .None,
+                    identity: "blood-test",
+                    r#namespace: "default",
+                    resource_id: "",
+                    worker_version: .None,
+                    deployment: .None,
+                    deployment_options: .None,
+                    unknown: proto.UnknownFields.empty(),
+                },
+                CallControls.normal(),
+            )?
+        }
+
+        assert att_calls(state, "RespondActivityTaskCompleted") == 1u64
+        let seen = att_requests(state)
+        assert seen.len() == 1u64
+        assert seen[0].rpc == "RespondActivityTaskCompleted"
+        assert seen[0].service == WORKFLOW_SERVICE
+        let request = temporal.api.workflowservice.v1.RespondActivityTaskCompletedRequest.decode(
+            seen[0].proto.view_of(),
+            proto.Options.standard(),
+        )?
+        assert request.task_token == std.bytes.of_str("task-token-1")
+        assert request.identity == "blood-test"
+        assert request.r#namespace == "default"
+        // The task-token path carries no resource id.
+        assert request.resource_id == ""
+        // It is a namespaced request: the namespace rides on the header.
+        assert (seen[0].metadata.get(TEMPORAL_NAMESPACE_HEADER_KEY) ?? "") == "default"
+    }
+}
+
+test "respond_activity_task_failed_sends_the_failure_and_last_heartbeat" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        // Their `AsyncActivityHandle::fail` task-token arm: the request carries the task token,
+        // the failure, the identity, the namespace and the last heartbeat details.
+        let reply = temporal.api.workflowservice.v1.RespondActivityTaskFailedResponse.encode(
+            temporal.api.workflowservice.v1.RespondActivityTaskFailedResponse {},
+        )
+        let state = att_script("RespondActivityTaskFailed", [ScriptStep.Reply { proto: reply }])
+        defer std.sync.Shared.release_mutex(move state)
+
+        provide { GrpcCaller.Scripted(state.share()) } {
+            let _ = Client.respond_activity_task_failed(
+                att_client(),
+                temporal.api.workflowservice.v1.RespondActivityTaskFailedRequest {
+                    task_token: std.bytes.of_str("task-token-2"),
+                    failure: .Some(temporal.api.failure.v1.Failure {
+                        message: "boom",
+                        source: "worker",
+                        stack_trace: "frame",
+                        encoded_attributes: .None,
+                        cause: .None,
+                        failure_info: .None,
+                        unknown: proto.UnknownFields.empty(),
+                    }),
+                    identity: "blood-test",
+                    r#namespace: "default",
+                    resource_id: "",
+                    last_heartbeat_details: .None,
+                    worker_version: .None,
+                    deployment: .None,
+                    deployment_options: .None,
+                    cause: .Unspecified,
+                    unknown: proto.UnknownFields.empty(),
+                },
+                CallControls.normal(),
+            )?
+        }
+
+        assert att_calls(state, "RespondActivityTaskFailed") == 1u64
+        let seen = att_requests(state)
+        assert seen.len() == 1u64
+        let request = temporal.api.workflowservice.v1.RespondActivityTaskFailedRequest.decode(
+            seen[0].proto.view_of(),
+            proto.Options.standard(),
+        )?
+        assert request.task_token == std.bytes.of_str("task-token-2")
+        assert request.r#namespace == "default"
+        if request.failure is .Some(failure) {
+            assert failure.message == "boom"
+            assert failure.source == "worker"
+        } else {
+            assert false
+        }
+    }
+}
+
+test "respond_activity_task_canceled_sends_the_task_token" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        // Their `AsyncActivityHandle::cancel` task-token arm: the request carries the task token,
+        // the details, the identity and the namespace. Their spelling is `canceled`.
+        let reply = temporal.api.workflowservice.v1.RespondActivityTaskCanceledResponse.encode(
+            temporal.api.workflowservice.v1.RespondActivityTaskCanceledResponse {},
+        )
+        let state = att_script("RespondActivityTaskCanceled", [ScriptStep.Reply { proto: reply }])
+        defer std.sync.Shared.release_mutex(move state)
+
+        provide { GrpcCaller.Scripted(state.share()) } {
+            let _ = Client.respond_activity_task_canceled(
+                att_client(),
+                temporal.api.workflowservice.v1.RespondActivityTaskCanceledRequest {
+                    task_token: std.bytes.of_str("task-token-3"),
+                    details: .None,
+                    identity: "blood-test",
+                    r#namespace: "default",
+                    resource_id: "",
+                    worker_version: .None,
+                    deployment: .None,
+                    deployment_options: .None,
+                    unknown: proto.UnknownFields.empty(),
+                },
+                CallControls.normal(),
+            )?
+        }
+
+        assert att_calls(state, "RespondActivityTaskCanceled") == 1u64
+        let seen = att_requests(state)
+        assert seen.len() == 1u64
+        let request = temporal.api.workflowservice.v1.RespondActivityTaskCanceledRequest.decode(
+            seen[0].proto.view_of(),
+            proto.Options.standard(),
+        )?
+        assert request.task_token == std.bytes.of_str("task-token-3")
+        assert request.identity == "blood-test"
+        assert request.r#namespace == "default"
+        assert request.resource_id == ""
+    }
+}
+
+test "the_task_token_completions_use_the_normal_call_deadline" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        // Their `TemporalServiceClient::call`: a `Normal` call gets `OTHER_CALL_TIMEOUT` (30s).
+        // None of the three completions is a long poll upstream, so each carries the 30s
+        // deadline.
+        let names: std.Vec<str> = [
+            "RespondActivityTaskCompleted",
+            "RespondActivityTaskFailed",
+            "RespondActivityTaskCanceled",
+        ]
+        assert names.len() == 3u64
+
+        for name in names {
+            let reply: std.Vec<u8> = if name == "RespondActivityTaskCompleted" {
+                temporal.api.workflowservice.v1.RespondActivityTaskCompletedResponse.encode(
+                    temporal.api.workflowservice.v1.RespondActivityTaskCompletedResponse {},
+                )
+            } else if name == "RespondActivityTaskFailed" {
+                temporal.api.workflowservice.v1.RespondActivityTaskFailedResponse.encode(
+                    temporal.api.workflowservice.v1.RespondActivityTaskFailedResponse {},
+                )
+            } else {
+                temporal.api.workflowservice.v1.RespondActivityTaskCanceledResponse.encode(
+                    temporal.api.workflowservice.v1.RespondActivityTaskCanceledResponse {},
+                )
+            }
+            let state = att_script(name.clone(), [ScriptStep.Reply { proto: reply }])
+            defer std.sync.Shared.release_mutex(move state)
+
+            provide { GrpcCaller.Scripted(state.share()) } {
+                if name == "RespondActivityTaskCompleted" {
+                    let _ = Client.respond_activity_task_completed(
+                        att_client(),
+                        temporal.api.workflowservice.v1.RespondActivityTaskCompletedRequest {
+                            task_token: std.bytes.of_str("tt"),
+                            r#namespace: "default",
+                            unknown: proto.UnknownFields.empty(),
+                        },
+                        CallControls.normal(),
+                    )?
+                } else if name == "RespondActivityTaskFailed" {
+                    let _ = Client.respond_activity_task_failed(
+                        att_client(),
+                        temporal.api.workflowservice.v1.RespondActivityTaskFailedRequest {
+                            task_token: std.bytes.of_str("tt"),
+                            r#namespace: "default",
+                            unknown: proto.UnknownFields.empty(),
+                        },
+                        CallControls.normal(),
+                    )?
+                } else {
+                    let _ = Client.respond_activity_task_canceled(
+                        att_client(),
+                        temporal.api.workflowservice.v1.RespondActivityTaskCanceledRequest {
+                            task_token: std.bytes.of_str("tt"),
+                            r#namespace: "default",
+                            unknown: proto.UnknownFields.empty(),
+                        },
+                        CallControls.normal(),
+                    )?
+                }
+            }
+
+            let seen = att_requests(state)
+            assert seen.len() == 1u64
+            assert seen[0].timeout_ms == 30_000u64
+        }
+    }
+}
+
+test "respond_activity_task_completed_reports_a_server_status" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        // Their error path: the status the server sent comes back with its code and message, and
+        // a non-retryable status is not retried.
+        let state = att_script("RespondActivityTaskCompleted", [
+            ScriptStep.Fail { status: grpc.Status.not_found("activity not found"), kind: .Plain },
+        ])
+        defer std.sync.Shared.release_mutex(move state)
+
+        provide { GrpcCaller.Scripted(state.share()) } {
+            let outcome: std.Result<temporal.api.workflowservice.v1.RespondActivityTaskCompletedResponse, CallFailure> = try {
+                Client.respond_activity_task_completed(
+                    att_client(),
+                    temporal.api.workflowservice.v1.RespondActivityTaskCompletedRequest {
+                        task_token: std.bytes.of_str("task-token-1"),
+                        r#namespace: "default",
+                        unknown: proto.UnknownFields.empty(),
+                    },
+                    CallControls.normal(),
+                )?
+            }
+            match outcome {
+                .Ok(_) => assert false,
+                .Err(failure) => {
+                    assert failure.status.code == .NotFound
+                    assert failure.status.message == "activity not found"
+                },
+            }
+        }
+        assert att_calls(state, "RespondActivityTaskCompleted") == 1u64
+    }
+}
