@@ -1243,8 +1243,8 @@ they disagree with the script, the script is right and this document is stale.
 <!-- The two lines below are the MACHINE-CHECKED totals. `tools/count-parity.py
      --check` requires them to match the CLONE-MAP exactly, verbatim. Edit them
      by hand only together with the CLONE-MAP, and re-run the script. -->
-contemporaneous: 55 tables, 521 rows, 417 matched, 85 different, 18 deferred, 1 unclassified
-inclusive: 56 tables, 561 rows, 455 matched, 87 different, 18 deferred, 1 unclassified
+contemporaneous: 56 tables, 527 rows, 420 matched, 86 different, 19 deferred, 2 unclassified
+inclusive: 57 tables, 567 rows, 458 matched, 88 different, 19 deferred, 2 unclassified
 
 ```sh
 # the whole roll-up, as a markdown table (this is what COUNTS.md quotes)
