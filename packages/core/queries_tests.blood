@@ -927,6 +927,145 @@ test "task_buffer_holds_supersedes_and_returns_slots" {
     }
 }
 
+test "a_buffered_query_after_a_converted_machine_error_is_a_new_activation_not_a_second_pass" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        // The PR #112 convert × the WFT buffer interaction check: a query-only task buffers while
+        // the outstanding WFT fails with a first-attempt nondeterminism that CONVERTS to
+        // FailWorkflowExecution. The buffered query must come out as its OWN activation — a new
+        // task carrying its own query job — never a second activation of the failed WFT, so the
+        // machine-error arm's `attempt <= 1` convert runs exactly once.
+        //
+        // What makes the port safe (their `failed_completion` carries the same `attempt <= 1`
+        // guard, managed_run.rs:709): `wf_activation_completed` removes the task from
+        // `outstanding` at the top (workflows.blood:1846-1847), so a completed task cannot re-enter
+        // the arm; the only same-task re-insert (the multi-sequence replay, :2236-2239) is
+        // unreachable after a successful convert — FailWorkflowExecution leaves the workflow
+        // terminal (no outgoing jobs, `wm_activation_needed` false) and `forced_failure` skips the
+        // page-fetch branch (:2243); and a buffered task pops only when the run is in none of
+        // `outstanding`/`evictions`/`pending` (:3492-3495) and then ships as a `.NewWFT` (:874) —
+        // a fresh task with its own token and attempt. Their safety is the same shape:
+        // `incoming_wft` panics if the run still has a WFT (managed_run.rs:196-198) and the
+        // buffered drain pops only a run with `!has_any_pending_work(true)` (managed_run.rs:985-996).
+        let t = wt_nondeterminism_history(false)
+        let wft_a = wt_nondeterminism_response(t)
+        // A query-only task for the same run (their legacy query: a query job, no history).
+        let q = qt_to_task_num_response(t, 1u64)
+        q.query = .Some(qt_legacy_query("query-type"))
+        q.history = .Some(temporal.api.history.v1.History { events: [] })
+        let counters = std.sync.Shared.new_mutex(dealer_counters(4u64, 4u64))
+        defer std.sync.Shared.release_mutex(move counters)
+        let manual = std.sync.Shared.new_mutex(ManualPoller {
+            steps: [
+                .Ok { resp: .Workflow(wft_a) },
+                .Ok { resp: .Workflow(q) },
+                .Dead,
+            ],
+        })
+        defer std.sync.Shared.release_mutex(move manual)
+        let complete_reply = temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedResponse.encode(
+            temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedResponse {},
+        )
+        let qr_reply = temporal.api.workflowservice.v1.RespondQueryTaskCompletedResponse.encode(
+            temporal.api.workflowservice.v1.RespondQueryTaskCompletedResponse {},
+        )
+        let script = std.sync.Shared.new_mutex(
+            temporalio.client.Script.empty()
+                .with("RespondWorkflowTaskCompleted", [.Reply { proto: complete_reply }])
+                .with("RespondQueryTaskCompleted", [.Reply { proto: qr_reply }]),
+        )
+        defer std.sync.Shared.release_mutex(move script)
+        // max_cached > 0 so the converted (finished) run is RETAINED: the buffered query then
+        // attaches to the cached run as its own activation, isolating the buffer×convert question
+        // from a cache-miss history refetch.
+        let workflows = new_workflows_state_with_cache("default", 100u64, 100u64)
+        defer std.sync.Shared.release_mutex(move workflows)
+        let errors = std.Set.new<WorkflowErrorType>()
+        let _ = errors.insert(.Nondeterminism)
+        workflows_install_failure_errors(workflows, errors, std.Map.new<str, std.Set<WorkflowErrorType>>())
+        let worker = Worker.new(WorkerConfig.new("default", "tq"), wt_connection())
+        defer Worker.release(move worker)
+        let client = WorkerClient.new(wt_connection(), "default", "worker-key")
+        provide {
+            Shutdown.Source(new_shutdown_state(), new_shutdown_wake()),
+            SlotDealer.Fixed(counters.share()),
+            PollerCountObserver.None,
+            WorkflowTaskPollSource.Manual(manual.share()),
+            WorkflowTaskPollBuffer.Permitted,
+            Workflows.Stub(workflows.share(), client, NamespaceCapabilities {}),
+            temporalio.client.GrpcCaller.Scripted(script.share()),
+        } {
+            // 1. WFT_A's activation: the run is busy while lang works on it.
+            let activation = Worker.poll_workflow_activation(worker)?
+            assert activation.run_id == "run-id"
+
+            // 2. The query-only task Q arrives while WFT_A is outstanding: it buffers (the run is
+            //    busy). The poller then dies, so this poll returns ShutDown.
+            let polled: std.Result<coresdk.workflow_activation.WorkflowActivation, PollError> = try {
+                Worker.poll_workflow_activation(worker)?
+            }
+            match move polled {
+                .Ok(_) => assert false,
+                .Err(e) => match e {
+                    .ShutDown => (),
+                    .TonicError { status } => {
+                        let _ = status
+                        assert false
+                    },
+                },
+            }
+
+            // 3. WFT_A's activation completes with a command that does not match history: the
+            //    machine-error arm converts the first-attempt nondeterminism to
+            //    FailWorkflowExecution. Exactly one completion, no WFT failure.
+            let mismatched = coresdk.workflow_completion.WorkflowActivationCompletion {
+                run_id: "run-id",
+                status: .Some(.Successful(coresdk.workflow_completion.Success {
+                    commands: [
+                        coresdk.workflow_commands.WorkflowCommand {
+                            variant: .Some(.ScheduleActivity(coresdk.workflow_commands.ScheduleActivity {
+                                seq: 1u32,
+                                activity_id: "1",
+                                activity_type: DEFAULT_ACTIVITY_TYPE.clone(),
+                                task_queue: "tq",
+                                start_to_close_timeout: .Some(google.protobuf.Duration { seconds: 5, nanos: 0 }),
+                            })),
+                        },
+                    ],
+                    used_internal_flags: [],
+                    versioning_behavior: .Unspecified,
+                })),
+            }
+            Worker.complete_workflow_activation(worker, move mismatched)?
+            let completes = std.sync.Shared.with_mutex(script, { s => { temporalio.client.Script.calls(s, "RespondWorkflowTaskCompleted") } })
+            let fails = std.sync.Shared.with_mutex(script, { s => { temporalio.client.Script.calls(s, "RespondWorkflowTaskFailed") } })
+            assert completes == 1u64
+            assert fails == 0u64
+
+            // 4. The buffered query comes out as its OWN activation — a new task for the run
+            //    carrying the query job — never a second activation of the failed WFT_A.
+            let activation2 = Worker.poll_workflow_activation(worker)?
+            assert activation2.run_id == "run-id"
+            let has_query: bool = false
+            let ji: u64 = 0
+            while ji < activation2.jobs.len() {
+                if activation2.jobs[ji].variant is .Some(.QueryWorkflow(_)) { has_query = true }
+                ji += 1u64
+            }
+            assert has_query
+
+            // 5. Answering the query goes out through the query RPC. The WFT-completion count is
+            //    UNCHANGED: the convert fired exactly once and the buffered delivery did not re-run
+            //    the machine-error arm at `attempt <= 1`.
+            Worker.complete_workflow_activation(worker, qt_query_ok(LEGACY_QUERY_ID.clone()))?
+            let qcalls = std.sync.Shared.with_mutex(script, { s => { temporalio.client.Script.calls(s, "RespondQueryTaskCompleted") } })
+            assert qcalls == 1u64
+            let completes2 = std.sync.Shared.with_mutex(script, { s => { temporalio.client.Script.calls(s, "RespondWorkflowTaskCompleted") } })
+            assert completes2 == 1u64
+            assert AllPermitsTracker.all_done(worker.tracker)
+        }
+    }
+}
+
 /// A poll response for the run's full history (their `hist_to_poll_resp(&t, wfid, AllHistory)`).
 fn qt_all_history_response(
     t: TestHistoryBuilder,
