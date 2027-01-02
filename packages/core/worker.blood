@@ -295,6 +295,14 @@ pub struct Worker {
     /// Sticky queue name when `max_cached_workflows > 0` (their `sticky_q_name_for_worker`).
     /// `.None` is the no-sticky equivalent. M6 L0-c.
     pub sticky_queue_name: std.Option<str> = .None,
+    /// The client worker set this worker registered with (their
+    /// `ClientWorkerRegistrator`'s `client.workers()`). `.None` until
+    /// `Worker.register_on`. Deregistered on `Worker.initiate_shutdown` (slot provider) and
+    /// `Worker.finalize_shutdown` (the entry itself), their `shutdown` / `finalize_shutdown`.
+    ///
+    /// `pub` with a default: the struct literals in other packages (sdk's `duplicate_core`,
+    /// `Worker.new`) omit it, and a `priv` field seals the literal to this package.
+    pub workers: std.Option<temporalio.client.ClientWorkerSet> = .None,
 }
 
 /// Create a worker (their `Worker::new`).
@@ -335,6 +343,94 @@ pub fn Worker.get_config(w: Worker) -> WorkerConfig {
 /// Unique identifier for this worker instance (their `worker_instance_key`).
 pub fn Worker.worker_instance_key(w: Worker) -> str {
     w.client.worker_instance_key.clone()
+}
+
+/// The worker's workflow-task slot count — the eager reservations its slot provider can
+/// grant. Their `SlotProvider` wraps the worker's WFT permit dealer; this port reads the
+/// same sources the run path does: the tuner, then `max_outstanding_workflow_tasks`, then
+/// the repo's unset default. `temporalio.sdk` pins that default at 2
+/// (`DEFAULT_WORKFLOW_SLOTS`); core cannot reference sdk (sdk depends on core), so the
+/// number is repeated here (dated divergence, docs/CLONE-MAP.md).
+priv fn registration_wft_slots(c: WorkerConfig) -> u64 {
+    if c.tuner is .Some(t) {
+        return t.workflow_slots
+    }
+    c.max_outstanding_workflow_tasks ?? 2u64
+}
+
+/// Register this worker on the client's worker set (their `Worker::new`'s
+/// `client.workers().register_worker(...)` — construction-time registration).
+///
+/// The registered worker offers eager workflow-task slots (their `SlotProvider`): an eager
+/// `StartWorkflowExecution` reserves one before the request goes out, and the response's
+/// `eager_workflow_task` is dispatched back to this worker. The registry key is the worker
+/// instance key; the SlotKey is (namespace, task queue).
+///
+/// Divergences (docs/CLONE-MAP.md, 2027-01-01):
+/// - Their `deployment_options()` is `Some` only for `WorkerVersioningStrategy::
+///   WorkerDeploymentBased`, which core does not have yet; this port reads the build id off
+///   the `None { build_id }` arm, so a build id still disambiguates same-queue workers.
+/// - `heartbeat_enabled` is false: their heartbeat manager exists only when the runtime
+///   supplies a heartbeat interval, and this port's `Runtime` defers that (their
+///   `WorkerHeartbeatOptions`); the shared-namespace loop is driven by callers instead.
+///
+/// Deregistration is this worker's shutdown path: `Worker.initiate_shutdown` takes the slot
+/// provider off the set, `Worker.finalize_shutdown` removes the entry.
+pub fn Worker.register_on(
+    move w: Worker,
+    move set: temporalio.client.ClientWorkerSet,
+    skip_client_worker_set_check: bool,
+) -> Worker fails { temporalio.client.ClientWorkerSetError } {
+    let key: str = Worker.worker_instance_key(w)
+    let build_id: str = WorkerVersioningStrategy.build_id(w.config.versioning_strategy.clone())
+    let worker = temporalio.client.RegisteredClientWorker {
+        worker_instance_key: key,
+        r#namespace: w.config.r#namespace.clone(),
+        task_queue: w.config.task_queue.clone(),
+        enable_workflows: w.config.task_types.enable_workflows,
+        enable_local_activities: w.config.task_types.enable_local_activities,
+        enable_remote_activities: w.config.task_types.enable_remote_activities,
+        enable_nexus: w.config.task_types.enable_nexus,
+        deployment: if build_id != "" {
+            .Some(temporalio.client.RegisteredDeployment {
+                deployment_name: "",
+                build_id: build_id,
+                use_worker_versioning: false,
+            })
+        } else {
+            .None
+        },
+        heartbeat_enabled: false,
+        wft_slots: registration_wft_slots(w.config),
+    }
+    // `try` + `match` instead of `?`: `w` is linear (its `workers` field), and a linear value
+    // must be consumed on every exit path — the `?` failure path would drop it.
+    let registered: std.Result<(), temporalio.client.ClientWorkerSetError> = try {
+        temporalio.client.ClientWorkerSet.register(set, move worker, skip_client_worker_set_check)?
+    }
+    match move registered {
+        .Ok(()) => {
+            // A worker registers on exactly one set; the default is `.None`, so the old value
+            // has nothing to consume.
+            let old = move w.workers
+            w.workers = .Some(set)
+            match move old {
+                .Some(s) => temporalio.client.ClientWorkerSet.release(move s),
+                .None => (),
+            }
+            w
+        },
+        .Err(e) => {
+            // Consume the linear values before the failure exits the scope.
+            let old = move w.workers
+            match move old {
+                .Some(s) => temporalio.client.ClientWorkerSet.release(move s),
+                .None => (),
+            }
+            temporalio.client.ClientWorkerSet.release(move set)
+            fail e
+        },
+    }
 }
 
 /// Returns the namespace capabilities discovered during worker initialization (their
@@ -569,6 +665,18 @@ pub fn Worker.initiate_shutdown(w: Worker)
     std.sys.Clock,
     std.sys.Random,
 } {
+    // Their `initiate_shutdown`: "First, disable Eager Workflow Start" — the slot provider
+    // comes off the client's set before the bump stream and the shutdown RPC. Their `let _res`
+    // swallows the error; so does this (the worker is shutting down either way).
+    if w.workers is .Some(set) {
+        let key: str = w.client.worker_instance_key.clone()
+        let unregistered: std.Result<(), temporalio.client.ClientWorkerSetError> = try {
+            temporalio.client.ClientWorkerSet.unregister_slot_provider(set, key)?
+        }
+        if unregistered is .Err(_) {
+            let _ = dbg("blood-core: eager slot provider unregister failed during shutdown")
+        }
+    }
     // Their `already_initiated_shutdown` guard: the RPC is sent once.
     let already: bool = Shutdown.is_triggered()
     Shutdown.trigger()
@@ -651,9 +759,11 @@ pub fn Worker.shutdown(w: Worker)
 
 /// Completes shutdown and frees all resources (their `finalize_shutdown`).
 ///
-/// Their version also unregisters the worker from the shared-namespace worker set
-/// (`SharedNamespaceWorker.unregister`). This `Worker` does not own that set — the caller
-/// unregisters — so this remains `shutdown`.
+/// Their version also unregisters the worker from the shared-namespace worker set: "Only after
+/// worker is fully shutdown do we remove the heartbeat callback from SharedNamespaceWorker,
+/// allowing for accurate worker shutdown from Server POV". This port's `workers` field is
+/// that set (their `ClientWorkerRegistrator`'s client); the finalize runs after `shutdown`,
+/// their `let _res` swallowing the error likewise.
 pub fn Worker.finalize_shutdown(w: Worker)
     needs {
     Shutdown,
@@ -665,7 +775,63 @@ pub fn Worker.finalize_shutdown(w: Worker)
     std.sys.Random,
     std.tasks.Tasks,
 } {
+    // The set handle is copied out before `shutdown` consumes the worker: `share` is their
+    // `Arc::clone`, so `w` stays intact for the shutdown call. The copy is consumed on every
+    // exit path (the set is linear — a `Shared` handle).
+    let set: std.Option<temporalio.client.ClientWorkerSet> = worker_set_handle(w)
+    let key: str = w.client.worker_instance_key.clone()
     Worker.shutdown(w)
+    match move set {
+        .Some(s) => {
+            let finalized: std.Result<(), temporalio.client.ClientWorkerSetError> = try {
+                temporalio.client.ClientWorkerSet.finalize_unregister(s, key)?
+            }
+            if finalized is .Err(_) {
+                let _ = dbg("blood-core: worker set finalize failed during shutdown")
+            }
+            temporalio.client.ClientWorkerSet.release(move s)
+        },
+        .None => (),
+    }
+}
+
+/// A shared handle copy of the worker's client worker set (their `Arc::clone`), leaving `w`
+/// intact.
+priv fn worker_set_handle(w: Worker) -> std.Option<temporalio.client.ClientWorkerSet> {
+    if w.workers is .Some(s) {
+        .Some(temporalio.client.ClientWorkerSet.share(s))
+    } else {
+        .None
+    }
+}
+
+/// Consume a worker without running it (the rest of a `Worker` is plain data — this frees the
+/// linear set handle only). Their duplicates in the starvation-fix race are consumed here.
+pub fn Worker.release(move w: Worker) -> () {
+    match move w.workers {
+        .Some(s) => temporalio.client.ClientWorkerSet.release(move s),
+        .None => (),
+    }
+}
+
+/// Their `Worker::validate` + `NamespaceCapabilities::from_namespace_info` in one step: the
+/// worker comes back unchanged (capabilities are applied by `Worker.with_capabilities`), so a
+/// test that reads `Worker.workflow_poller_behavior` between the two sees the same
+/// pre-enrollment capabilities the inline pattern saw. The worker is consumed on the failure
+/// path — the inline `Worker.validate(worker)?` leaks it there (the `Worker` is linear now).
+pub fn Worker.described(move w: Worker) -> (Worker, NamespaceCapabilities)
+    needs { temporalio.client.GrpcCaller, std.sys.Clock, std.sys.Random }
+    fails { WorkerValidationError } {
+    let validated: std.Result<temporal.api.r#namespace.v1.NamespaceInfo, WorkerValidationError> = try {
+        Worker.validate(w)?
+    }
+    match move validated {
+        .Ok(info) => (w, NamespaceCapabilities.from_namespace_info(info)),
+        .Err(e) => {
+            Worker.release(w)
+            fail e
+        },
+    }
 }
 
 /// Run one workflow-task poller and one activity-task poller until shutdown (their
