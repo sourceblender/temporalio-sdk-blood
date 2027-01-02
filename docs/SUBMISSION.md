@@ -148,12 +148,20 @@ rather than a list/status enum. All 5 are **matched** against their upstream ora
 and 2 runs with a failure**, and the failing leg was **different each time**
 (`continue_as_new_multiple_concurrent`, `fail_wf_task`, `pause_and_unpause_schedule`, and
 one 30 s timeout in a worker-heartbeat leg). A green run and a red run of *different* legs
-is the signature of a resource ceiling, not a deterministic bug — and the ceiling is
-**measured**: the dev server's `default` namespace admits **2400 RPC/s**
-(`frontend.namespaceRPS` default; CLONE-MAP's rate-limit section banks the probe data and
-the practical rule). **The offline suite is unaffected**, and the `packages/client -k live`
-subset was green in every measurement (19 passed / 4 skipped / 0 failed) — the flakiness is
-confined to the `packages/core` live legs.
+was read as a resource ceiling: the dev server's `default` namespace admits **2400 RPC/s**
+(`frontend.namespaceRPS` default; CLONE-MAP's rate-limit section banks the probe). That
+ceiling is real. It is **not** what the 2027-01-02 full-suite experiment reproduced.
+
+**Re-measured 2027-01-02 (cacheless `TEMPORAL_LIVE=1 blood test`, server restarted first —
+it had 5032 running workflows).** Default `BLOOD_JOBS`: 3/3 clean, 21–22s, 1151 passed /
+9 skipped. `BLOOD_JOBS=1`: 4/6 clean, 68–157s; the two failures were both
+`worker_heartbeat_failure_metrics` timing out at 30s, which also fails in isolation
+(~1/5). Zero `UnhandledCommand`, zero `namespace rate limit exceeded`. A jobs cap does
+not remove the class and costs 3–7×. The remaining hang is the poll that receives the
+post-activity workflow tasks and never returns an activation
+(`packages/core/workflows.blood`, `Workflows.Stub.next_workflow_activation`) — the
+missing `buffer_wft_if_outstanding_work` path, a production change, not a timeout bump.
+**The offline suite is unaffected.**
 
 **`worker_heartbeat_sticky_cache_miss` is fixed (PR #107)**, which is a different thing from
 the order-sensitive flakiness above. It was a leg bug (the fake lang did not re-issue the
@@ -177,7 +185,10 @@ self-test still reproduces PR #85's published upstream figures exactly.
 
 **Type-level coverage: 30.1 %** — 136 of their 452 public types have a counterpart
 (`temporalio-client` 74/179 = 41.3 %, `temporalio-common` 14/89, `temporalio-common-wasm`
-23/99, `temporalio-sdk` 25/85). **Ported RPCs: 30 of 241** (30 of 123 `WorkflowService`).
+23/99, `temporalio-sdk` 25/85). **Ported RPCs: 37 of 241** (37 of 123 `WorkflowService` declarations). The other two
+denominators are 28 proxier-style `WorkflowService::` sites (all ported; not "reachable" —
+`PollWorkflowTaskQueue` is missing from that 28) and 54 any-call-site names in upstream
+client+core source. Commands: [docs/API-AUDIT.md](docs/API-AUDIT.md).
 The metric's **limits are stated in the audit** (`docs/API-AUDIT.md` §0.0) and summarised
 in §5.
 
@@ -220,8 +231,10 @@ whole offline suite; step 3 is the live half. **Two things to know first:**
   banks the probe). Two full suites, or a suite plus a re-run, sit on the same bucket and
   the next `ShutdownWorker` (no retries) and the next first poll both lose. **Run one live
   suite at a time.**
-* **The live suite is flaky** (§1.5) — a single run may report 1–3 failures in
-  `temporalio.core.live`, and *which* legs fail varies. Re-run to confirm.
+* **The live suite is not a jobs problem** (§1.5). On a restarted dev server the
+  cacheless full suite was 3/3 clean at the default `BLOOD_JOBS` (21–22s). Do not
+  set `BLOOD_JOBS=1` to "fix" it — that run is 68–157s and still loses
+  `worker_heartbeat_failure_metrics` to a 30s hang that also fails in isolation.
 
 **The interop proof needs Rust** and is the one thing that takes longer than 10 minutes (a
 cold `cargo build --release --features examples --example hello-world-worker`):
@@ -272,7 +285,7 @@ should stop here, not start porting it.
 |---|---|
 | **decision** | CLONE-MAP §"Scope decision — Nexus is PHASED for the submission", 2027-01-01 |
 | **sizing report** | [`docs/NEXUS-SCOPE.md`](NEXUS-SCOPE.md) — 1 live machine, 11 RPCs, 2 activation jobs, 2 commands, **54 Nexus-named upstream tests** |
-| **what ships** | everything except Nexus: 15 of upstream's 16 live machines, 30 of 123 `WorkflowService` RPCs, and the `apply_jobs` skip list keeps exactly the two Nexus resolve jobs |
+| **what ships** | everything except Nexus: 15 of upstream's 16 live machines, 37 of 123 `WorkflowService` declarations (28 of 28 proxier sites; not 54 of 54 call sites), and the `apply_jobs` skip list keeps exactly the two Nexus resolve jobs |
 | **what is deferred, by name** | the 54 Nexus-named tests, plus the ledger rows `cancel_nexus_operation_command_is_annotated`, `nexus_start_claims_the_request_id_for_starts_and_signals`, `test_task_type_combinations_unified`, and the 4 `core_tests/nexus_operations.rs` + 13 `workers.rs` legs |
 | **cost to reverse** | measured: the core slice is 4–5 bounded lanes (~2,650–4,200 LOC); the typed-SDK half is ~4,000–7,000 LOC and is a **proc-macro/codegen** problem, not a porting one. Substrate already in the tree: 4,027 LOC of generated Nexus protos, all 9 history event types, all 11 typed gRPC stubs |
 | **known coupling — named, not dropped** | upstream delivers server-initiated activity cancellation over the **Nexus task queue**, so `worker_command_cancel_activity` is blocked by this decision even though it is not a Nexus feature |

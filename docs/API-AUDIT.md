@@ -290,32 +290,66 @@ acceptance-program package (`examples/`), not a port of an upstream crate.
 | `HealthService` (`Health`) | 2 | 0 |
 | **total** | **241** | **37** (15.4 %; 30.1 % of `WorkflowService`) |
 
-**But "37 of 123" is not a coverage claim — read it with the second denominator.** The 123 is
-the proto's **declaration** count for the whole `WorkflowService`: it includes the admin, batch,
-replication, nexus, deployment and rule RPCs that no SDK client ever calls. The number that
-answers *"how much of the surface can a client actually reach"* is the count of the RPCs
-upstream's **client layer calls**. Measured on the reference checkout (`~/Projects/sdk-rust` @
-`5aee6c9`):
+**But "37 of 123" is not a coverage claim — there are three denominators, not two.**
+Measured on the reference checkout (`~/Projects/sdk-rust` @ `5aee6c9`) and the vendored proto:
 
 ```sh
+# tier 1 — proto declarations
+grep -cE '^\s*rpc ' packages/protos/protos/api_upstream/temporal/api/workflowservice/v1/service.proto
+#   -> 123
+
+# tier 2 — proxier-style public wrapper call sites (NOT the reachable set)
+# run in ~/Projects/sdk-rust
 grep -rhoE '\bWorkflowService::[a-z_]+' crates/client/src crates/sdk-core/src \
   | sed 's/.*:://' | sort -u | wc -l
 #   -> 28
 ```
 
-**28 WorkflowService RPCs are what a client can reach. The port now implements 28 of 28 of
-them — 100 % of the reachable surface** — plus 9 further RPCs that upstream reaches from other
-layers (the worker's `StartWorkflowExecution` / `PollActivityTaskQueue` /
-`RecordWorkerHeartbeat` / `QueryWorkflow`, the connect path's `GetSystemInfo`, and
-`DescribeWorker` / `ListWorkers` / `ListScheduleMatchingTimes`, which upstream's own
-integration tests call).
+The 28 is what `WorkflowService::name` matches. That pattern only sees `proxier!` call
+sites. Tonic-style sites are invisible to it — `.poll_workflow_task_queue(request)` at
+`crates/sdk-core/src/worker/client.rs:527`, `.get_system_info(...)` in
+`crates/client/src/retry.rs`. **`PollWorkflowTaskQueue` is not in the 28, and every worker
+calls it.** Calling the 28 "reachable" is wrong.
 
-The two denominators are pinned in code, so they cannot drift apart silently:
+```sh
+# tier 3 — any call site in client+core *source* (not tests): the 28, plus a
+# `.snake(` whose name is a proto RPC. Same checkout.
+python3 - <<'PY'
+import os, re
+proto = open("crates/protos/protos/api_upstream/temporal/api/workflowservice/v1/service.proto").read()
+rpcs = re.findall(r"^\s*rpc\s+([A-Za-z0-9]+)\s*\(", proto, re.M)
+def snake(name):
+    s = re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", name)
+    s = re.sub(r"([A-Z]+)([A-Z][a-z])", r"\1_\2", s)
+    return s.lower()
+known = {snake(n) for n in rpcs}
+ws = set(); dot = set()
+ws_pat = re.compile(r"\bWorkflowService::([a-z][a-z0-9_]*)")
+dot_pat = re.compile(r"\.([a-z][a-z0-9_]*)\s*\(")
+for base in ("crates/client/src", "crates/sdk-core/src"):
+    for dirpath, _, files in os.walk(base):
+        for f in files:
+            if not f.endswith(".rs"):
+                continue
+            text = open(os.path.join(dirpath, f), errors="replace").read()
+            ws.update(ws_pat.findall(text))
+            dot.update(n for n in dot_pat.findall(text) if n in known)
+print(len(ws | dot))
+PY
+#   -> 54
+```
+
+**The port implements 28 of 28 of the proxier tier, and 37 of 123 declarations. It does
+not implement 54 of 54 call sites.** `PollWorkflowTaskQueue`, `RespondWorkflowTaskCompleted`,
+`RespondWorkflowTaskFailed` and `RespondQueryTaskCompleted` are in the 54 and are still
+deferred on the core-side worker caller (§0.5).
+
+The 28-tier is pinned in code, so it cannot drift silently:
 `packages/client/client_rpc_surface_tests.blood`'s
-`the_client_layer_denominator_is_the_call_sites_not_the_declarations` (28 call sites, all of
-them WorkflowService RPCs the proto declares, all distinct) and
-`the_ported_set_covers_the_upstream_client_layer_calls` (the port's coverage, asserted by the
-MISSING list, which is now empty).
+`the_proxier_call_site_set_is_28_declared_workflow_service_rpcs` (28 names, all declared,
+all distinct) and `the_ported_set_covers_the_proxier_workflow_service_call_sites` (the
+port covers that 28, asserted by the MISSING list, which is empty). The test name is the
+claim: the proxier set, not the reachable surface.
 
 **Verified at `f2c81bf` on 2027-01-03** — the RPC surface **moved**: 28 → **30**. The
 worker-descriptor lane landed two more `WorkflowService` RPCs (`DescribeWorker` and
@@ -337,8 +371,9 @@ grep -rE '^\s*rpc ' packages/protos/protos --include=service.proto | wc -l
 grep -cE '^\s*rpc ' packages/protos/protos/api_upstream/temporal/api/workflowservice/v1/service.proto
 #   -> 123
 
-# the REACHABLE denominator — the RPCs upstream's client layer calls
-# (run in the reference checkout, ~/Projects/sdk-rust)
+# tier 2 — proxier-style WorkflowService:: sites, NOT the reachable set
+# (run in the reference checkout, ~/Projects/sdk-rust). PollWorkflowTaskQueue
+# is not in this 28. The any-call-site tier is 54; command is above.
 grep -rhoE '\bWorkflowService::[a-z_]+' crates/client/src crates/sdk-core/src \
   | sed 's/.*:://' | sort -u | wc -l
 #   -> 28
@@ -395,10 +430,14 @@ declarations + 2 `HealthService` RPCs = **241**.
 the symbol, the service, or the collection type that stands between the port and the RPC. The
 next reader can pick items off this list; nothing here is a paragraph.
 
-The counts: 123 WorkflowService declarations − 37 ported = **86**. Of those 86, **0** are
-called by upstream's client layer — upstream's client layer calls 28 WorkflowService RPCs and the
-port now implements all 28. The 86 are the declared-but-uncalled remainder: the admin, batch,
-replication, nexus, deployment, versioning, rule and legacy-visibility surfaces.
+The counts: 123 WorkflowService declarations − 37 ported = **86**. Those 86 are **not**
+"uncalled". The proxier pattern (§ above) sees 28 call sites and the port implements all
+28 of those, but the any-call-site tier is **54**, and several of the 86 are in that 54.
+`PollWorkflowTaskQueue` is the one-line counterexample: not in the 28, called by every
+worker (`crates/sdk-core/src/worker/client.rs`), still unported. Rows that used to say
+"upstream calls it from no layer" for an RPC the 54-tier names have been corrected. A row
+that says "blocked on the Nexus phase" can still be a real porting blocker and also be
+called upstream — the blocker is why it is not ported, not a claim that nobody calls it.
 
 Two of the rows name a caller rather than a surface, and they are the two families this lane
 touched: the worker's task RPCs are blocked on the core-side worker caller (`packages/core`,
@@ -411,15 +450,15 @@ path (upstream reaches it from its integration tests, not from the client layer)
 | RPC | verdict |
 |---|---|
 | `DeleteActivityExecution` | deferred — blocked on the activity-execution surface (upstream calls it from no layer) |
-| `DescribeActivityExecution` | deferred — blocked on the activity-execution surface (upstream calls it from no layer) |
+| `DescribeActivityExecution` | deferred — blocked on the activity-execution surface (upstream calls it, tonic-style, from `crates/client/src/activity/activity_handle.rs`; not in the 28) |
 | `PauseActivity` | deferred — blocked on the activity-options surface (upstream calls it from no layer) |
 | `PauseActivityExecution` | deferred — blocked on the activity-execution surface (upstream calls it from no layer) |
-| `PollActivityExecution` | deferred — blocked on the activity-execution surface (upstream calls it from no layer) |
-| `RequestCancelActivityExecution` | deferred — blocked on the activity-execution surface (upstream calls it from no layer) |
+| `PollActivityExecution` | deferred — blocked on the activity-execution surface (upstream calls it, tonic-style, from `crates/client/src/activity/activity_handle.rs`; not in the 28) |
+| `RequestCancelActivityExecution` | deferred — blocked on the activity-execution surface (upstream calls it, tonic-style, from `crates/client/src/activity/activity_handle.rs`; not in the 28) |
 | `ResetActivity` | deferred — blocked on the activity-options surface (upstream calls it from no layer) |
 | `ResetActivityExecution` | deferred — blocked on the activity-execution surface (upstream calls it from no layer) |
-| `StartActivityExecution` | deferred — blocked on the activity-execution surface (upstream calls it from no layer) |
-| `TerminateActivityExecution` | deferred — blocked on the activity-execution surface (upstream calls it from no layer) |
+| `StartActivityExecution` | deferred — blocked on the activity-execution surface (upstream calls it, tonic-style, from `crates/client/src/lib.rs`; not in the 28) |
+| `TerminateActivityExecution` | deferred — blocked on the activity-execution surface (upstream calls it, tonic-style, from `crates/client/src/activity/activity_handle.rs`; not in the 28) |
 | `UnpauseActivity` | deferred — blocked on the activity-options surface (upstream calls it from no layer) |
 | `UnpauseActivityExecution` | deferred — blocked on the activity-execution surface (upstream calls it from no layer) |
 | `UpdateActivityExecutionOptions` | deferred — blocked on the activity-execution surface (upstream calls it from no layer) |
@@ -439,7 +478,7 @@ path (upstream reaches it from its integration tests, not from the client layer)
 | RPC | verdict |
 |---|---|
 | `DeprecateNamespace` | deferred — blocked on the operator-service path (upstream calls it from `integ_tests`, not the client layer) |
-| `DescribeNamespace` | deferred — blocked on the operator-service path (upstream calls it from `integ_tests`, not the client layer) |
+| `DescribeNamespace` | deferred — blocked on the operator-service path (upstream also calls it from `crates/sdk-core/src/worker/client.rs`, `heartbeat.rs` and `worker/mod.rs`; the proxier pattern misses it) |
 | `RegisterNamespace` | deferred — blocked on the operator-service path (upstream calls it from `integ_tests`, not the client layer) |
 | `UpdateNamespace` | deferred — blocked on the operator-service path (upstream calls it from `integ_tests`, not the client layer) |
 
@@ -764,7 +803,7 @@ clamped…" and "Zero means unlimited attempts" sentences are preserved.
 | `UntypedUpdate`, `WorkflowUpdateHandle` | `UntypedUpdate` + `WorkflowUpdateHandle` (non-generic) | **matched** (2027-01-01 — M5b-2b Follow-up #1): generics dropped per the untyped-handle divergence — the handle carries the client by value, results are `RawValue`; their `get_update_handle(update, id)` drops the update-definition param (their body is `let _ = update;`); their `pub(crate) new` is `pub` here (Blood's package boundary is the crate boundary). |
 | `WorkflowExecutionStatus` (11 variants) | `WorkflowExecutionStatus` (11 variants) | **matched** — all 11 variants + `from_raw` + `from_proto` |
 | `WorkflowExecution` (list-workflows, 13 accessors), `ListWorkflowsStream`, `WorkflowExecutionCount`, `WorkflowCountAggregationGroup` | — | **absent** — deferred with list/count (logged at crate level) |
-| `WorkflowService` (123 RPCs) / `OperatorService` (15) / `CloudService` (95) / `TestService` (6) | **37 hand-written `Client.*` RPC wrappers** (the 2026-12-31 reading said 12; recomputed 2027-01-01 at 28, 2027-01-03 at 30, 2027-01-04 at 37) | **subset — 37 / 241 RPCs (15.4 %); 37 / 123 WorkflowService declarations (30.1 %), and 28 / 28 (100 %) of the REACHABLE surface.** Deferred (logged, `call.blood` header + `client-evaluation.md` §4; the per-RPC ledger is §0.5). The count is the number of distinct `rpc:` names the client package's wrappers name: `git grep -h -o 'rpc: "[A-Za-z0-9]\+"' -- 'packages/client/*.blood' ':!*_tests.blood' \| sort -u \| wc -l` → 37 (verified 2027-01-04 at `feat/client-rpc-surface`). The upstream total is the five vendored `service.proto` files' `rpc ` **declarations** (123 + 15 + 95 + 6 = 239) plus the 2 `HealthService` RPCs = **241**. The **reachable** denominator — the WorkflowService RPCs upstream's client layer actually calls — is **28** (`grep -rhoE '\bWorkflowService::[a-z_]+' crates/client/src crates/sdk-core/src \| sed 's/.*:://' \| sort -u` in the reference checkout); the port implements all 28. Note the `Client.*` **function** count is 56 — the extra 19 are accessors (`namespace`, `identity`, `options`, `connection`, `data_converter`), constructors (`new`, `connect`, `connect_live`) or convenience wrappers over the same RPC (`start_workflow` / `start_workflow_execution`, `list_workflow_executions` / `..._raw`, `signal_with_start_workflow` / `signal_with_start_workflow_execution`). See §7.8 item 5. |
+| `WorkflowService` (123 RPCs) / `OperatorService` (15) / `CloudService` (95) / `TestService` (6) | **37 hand-written `Client.*` RPC wrappers** (the 2026-12-31 reading said 12; recomputed 2027-01-01 at 28, 2027-01-03 at 30, 2027-01-04 at 37) | **subset — 37 / 241 RPCs (15.4 %); 37 / 123 WorkflowService declarations (30.1 %), and 28 / 28 of the proxier-style `WorkflowService::` call sites — not 100 % of a reachable surface.** Deferred (logged, `call.blood` header + `client-evaluation.md` §4; the per-RPC ledger is §0.5). The count is the number of distinct `rpc:` names the client package's wrappers name: `git grep -h -o 'rpc: "[A-Za-z0-9]\+"' -- 'packages/client/*.blood' ':!*_tests.blood' \| sort -u \| wc -l` → 37 (verified 2027-01-04 at `feat/client-rpc-surface`). The upstream total is the five vendored `service.proto` files' `rpc ` **declarations** (123 + 15 + 95 + 6 = 239) plus the 2 `HealthService` RPCs = **241**. The 28 is `grep -rhoE '\bWorkflowService::[a-z_]+' crates/client/src crates/sdk-core/src \| sed 's/.*:://' \| sort -u` in the reference checkout; the port implements all 28. That pattern misses tonic-style sites, so the any-call-site tier in the same two source trees is **54** (command in the headline RPC note). `PollWorkflowTaskQueue` is in the 54 and not the 28. Note the `Client.*` **function** count is 56 — the extra 19 are accessors (`namespace`, `identity`, `options`, `connection`, `data_converter`), constructors (`new`, `connect`, `connect_live`) or convenience wrappers over the same RPC (`start_workflow` / `start_workflow_execution`, `list_workflow_executions` / `..._raw`, `signal_with_start_workflow` / `signal_with_start_workflow_execution`). See §7.8 item 5. |
 | `ServiceCallInterceptor`, `TemporalServiceClient`, `PayloadLimitsClient` | `Connection.call_metadata`, `call_bytes`, `ChannelPool` | **renamed** — internal in theirs (`ServiceCallInterceptor` is `pub` but not re-exported); logged for the interceptor part. |
 | `CallbackBasedGrpcService` + `service_override` | `GrpcCaller` service + `GrpcCaller.Scripted` layer | **renamed** — logged (CLONE-MAP 65-66) |
 | `GrpcRequest`, `GrpcSuccessResponse` (in `pub mod callback_based`) | `GrpcRequest`, `GrpcSuccessResponse` (in `temporalio.client` root) | **matched name, module flattened — UNLOGGED** |
@@ -1070,7 +1109,7 @@ the per-module counts are unchanged from `ad0c057`):
 |---|---:|---:|---|
 | public types | 179 | **74 mapped** | our client has 80 `pub struct` + 29 `pub enum` (109 total), of which several are additions with no upstream counterpart |
 | public fns (non-RPC) | 232 | 134 name-equal | our client has **369** `pub fn` (verified at `f2c81bf` on 2027-01-03; it was 367 at `ad0c057`); the surplus is the call layer, the channel pool, the script seam and the validators — additions, not ports |
-| gRPC RPCs | 241 | **37** | **15.4 %** overall; **30.1 %** of `WorkflowService`'s 123 *declarations* (37/123) — but **28 / 28 (100 %)** of the 28 WorkflowService RPCs upstream's client layer actually calls (see §0.5) |
+| gRPC RPCs | 241 | **37** | **15.4 %** overall; **30.1 %** of `WorkflowService`'s 123 *declarations* (37/123); **28 / 28** of the proxier `WorkflowService::` sites, which is not the reachable set — any call site in client+core src is **54** (see the headline RPC note and §0.5) |
 | error types | 15 | 8 | the 7 deferred are `ActivityInteractionError`, `ActivityResultError`, `AsyncActivityError`, `ClientNewError`, `NexusRequestIdAlreadyUsed`¹, `StartActivityError`, `WorkflowUpdateWithStartError` |
 | options structs | 35 | 20 | the TLS / keep-alive / DNS / proxy / payload-limit set is absent |
 
@@ -1091,8 +1130,9 @@ slice's members are name-identifiable.
 
 **Headline (refreshed 2027-01-03 at `f2c81bf`):** **30.1 %** of their total public type surface;
 **41.3 %** of `temporalio-client`; **19.7 %** of `temporalio-common` + `-wasm`;
-**29.4 %** of `temporalio-sdk`; **15.4 %** of their RPC surface (37/241) — and **100 %** of the
-28 WorkflowService RPCs their client layer actually calls (§0.5). Zero of the
+**29.4 %** of `temporalio-sdk`; **15.4 %** of their RPC surface (37/241) — and **28 / 28**
+of the proxier `WorkflowService::` sites, which is not "every call" (§0.5; the any-call-site
+tier is 54). Zero of the
 `experimental` surface is ported (correct — it is gated upstream and deferred here).
 
 *(The 2027-01-01 headline read **25.2 %** overall, **39.1 %** of `temporalio-client`,
@@ -1664,7 +1704,7 @@ files). **No parity row claims a test that never landed.**
    under the table. The §1–§4 narrative itself is still the 2026-12-31 reading.)*
    *(The "28" in this item is the **2027-01-02** refresh's figure, recorded as history.
    The **current** figure is **37 / 241 (15.4 %)** — **30.1 %** of `WorkflowService`'s 123
-   *declarations*, and **28 / 28 (100 %)** of the *reachable* WorkflowService surface —
+   *declarations*, and **28 / 28** of the proxier `WorkflowService::` sites, not a reachable surface (any call site is 54) —
    verified on 2027-01-04 at `feat/client-rpc-surface`; see §0.2's RPC surface table and
    §0.5's ledger.)*
 6. **§4 R2** says `WorkflowExecutionDescription` is *"4/17 of theirs, with no log entry"*.
@@ -1840,9 +1880,10 @@ carry these.
 
 *(The **28** here is the **2027-01-01** figure, recorded as history. The current figure is
 **37 / 241 (15.4 %)**, **37 of 123** WorkflowService *declarations* (**30.1 %**), and
-**28 / 28 (100 %)** of the *reachable* WorkflowService surface — verified on 2027-01-04 at
-`feat/client-rpc-surface`, after that lane added seven pass-throughs and re-derived the
-denominator. The same command, re-run, prints `37`.)*
+**28 / 28** of the proxier-style `WorkflowService::` sites — verified on 2027-01-04 at
+`feat/client-rpc-surface`. That 28 is not the reachable surface: tonic-style call sites
+in the same trees bring the any-call-site tier to **54** (2027-01-02, `feat/live-load`).
+The `git grep` command, re-run, prints `37`.)*
 
 **Three traps worth recording.** (a) The `git grep` above must use `\+` or `*`, not
 `+`: git's default is a *basic* regex, where `+` is a literal. The pattern
