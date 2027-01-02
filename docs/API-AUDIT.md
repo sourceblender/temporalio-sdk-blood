@@ -953,12 +953,12 @@ clamped…" and "Zero means unlimited attempts" sentences are preserved.
 | `ApplicationFailure`, `TimeoutError`, `CancelledError`, `TerminatedError`, `ServerError`, `ResetWorkflowError`, `ActivityFailureError`, `ChildWorkflowFailureError`, `NexusOperationFailureError`, `IncomingNexusHandlerError` (private fields + ~50 accessors) | same 10 structs, **all fields public, zero accessors** | **renamed shape — UNLOGGED.** Specific losses: `ChildWorkflowFailureError.workflow_execution() -> Option<&WorkflowExecution>` flattened to `workflow_id`/`run_id` strings; `NexusOperationFailureError.operation_token()` → our field is named **`operation_id`** (theirs has no `operation_id`); `scheduled_event_id() -> Option<i64>` → our non-optional `i64`; `ApplicationFailure::{new, non_retryable, source_error, category, details<T>, raw_details, failure, into_failure, cause, as_timeout, as_cancelled}` all absent; every wrapper's `as_timeout()` / `as_cancelled()` / `into_failure()` / `into_parts()` absent. |
 | `protos::TaskToken` (in `temporalio-protos`) | `temporalio.common.TaskToken` | **renamed (package placement)** — logged (CLONE-MAP 105-108) |
 | `protos::{proto_ts_to_system_time, duration_to_proto}` | `temporalio.common.{proto_ts_to_system_time, duration_to_proto_duration, …}` | **renamed** — `duration_to_proto` → `duration_to_proto_duration`; logged (CLONE-MAP 123-126) |
-| `DataConverter`, `PayloadConverter`, `CompositePayloadConverter`, `DefaultPayloadCodec`, `PayloadCodec`, `GenericPayloadConverter`, `ErasedSerdePayloadConverter`, `SerializationContext`, `SerializationContextData`, `WorkflowSerializationContext`, `ActivitySerializationContext`, `NexusSerializationContext`, `DecodablePayloads`, `ProstSerializable` | `DataConverter`, `PayloadConverter`, `PayloadCodec`, `FailureConverter`, `SerializationContextData`, `DecodablePayloads` (2027-01-01) | **reduced (was: absent — the single largest architectural gap).** The seam landed as **value types**: blood has no trait objects, so `GenericPayloadConverter` / `PayloadCodec` / `FailureConverter` / `TemporalSerializable` reduce to by-value components; `CompositePayloadConverter` and the `UseWrappers` variant reduce to the single JSON converter; `ErasedSerdePayloadConverter` and `ProstSerializable` are absent (no trait objects / no prost wrapper); `SerializationContext` is absent (its `converter` field is the converter itself); `Workflow/Activity/NexusSerializationContext` reduce to the `SerializationContextData` variants (upstream's are empty structs). `ClientOptions.data_converter` (defaulted), `Client.data_converter()`, `WorkflowExecutionDescription.memo_view()` and `WorkflowResultDetails::deserialize` through the converter are now reachable. Still unreachable: a *pluggable* codec, `WorkflowStartOptions.memo: MemoValues`, `SearchAttributes`, `WorkflowHistory` codec decoding. |
+| `DataConverter`, `PayloadConverter`, `CompositePayloadConverter`, `DefaultPayloadCodec`, `PayloadCodec`, `GenericPayloadConverter`, `ErasedSerdePayloadConverter`, `SerializationContext`, `SerializationContextData`, `WorkflowSerializationContext`, `ActivitySerializationContext`, `NexusSerializationContext`, `DecodablePayloads`, `ProstSerializable` | `DataConverter`, `PayloadConverter`, `PayloadCodec`, `FailureConverter`, `SerializationContextData`, `DecodablePayloads` (2027-01-01) | **reduced (was: absent — the single largest architectural gap).** The seam landed as **value types**: blood has no trait objects, so `GenericPayloadConverter` / `PayloadCodec` / `FailureConverter` / `TemporalSerializable` reduce to by-value components; `CompositePayloadConverter` and the `UseWrappers` variant reduce to the single JSON converter; `ErasedSerdePayloadConverter` and `ProstSerializable` are absent (no trait objects / no prost wrapper); `SerializationContext` is absent (its `converter` field is the converter itself); `Workflow/Activity/NexusSerializationContext` reduce to the `SerializationContextData` variants (upstream's are empty structs). `ClientOptions.data_converter` (defaulted), `Client.data_converter()`, `WorkflowExecutionDescription.memo_view()` and `WorkflowResultDetails::deserialize` through the converter are now reachable. Still unreachable: a *pluggable* codec, `WorkflowStartOptions.memo: MemoValues`, `WorkflowHistory` codec decoding (`SearchAttributes` LEFT this list on 2027-01-02 — `feat/search-attributes`). |
 | `failure_converter` (13: `FailureConverter`, `FailureDecodeHint`, `DefaultFailureConverter`, `CommonAttributes`, 8 `*DecodeHint`, `NexusOperationDecodeHint`) | — | **absent** — logged (CLONE-MAP 157-159) |
 | `error` outgoing types (`ActivityExecutionError`, `ApplicationErrorCategory`, `OutgoingError`, `OutgoingActivityError`, `OutgoingWorkflowError`, `OutgoingNexusError`, `RetryState`, `TimeoutType`, `WorkflowSignalError`, `CancelExternalWorkflowError`, `ChildWorkflowExecutionError`, `ChildWorkflowStartError`, `NexusOperationError`, `StartChildWorkflowExecutionFailedCause`, `FailurePayloads`, `WorkflowCancelFailureError`, `WorkflowSignalFailureError`, `ActivityFailureError` ctors) | — | **absent** — deferred to Phase 3+ (worker side). Not individually logged. |
 | `Memo`, `MemoValue`, `MemoValues` | `Memo` (in `temporalio.common`) | **half-ported** — `Memo` **is** ported (`packages/common/data_converter.blood:333`, with `from_raw` / `get<T>` / `contains_key` / `len` / `is_empty` / `keys` / `raw_value` / `into_raw`), and the client accessor `WorkflowExecutionDescription.memo_view` (`packages/client/workflow_handle.blood:816`) hands it back. **`MemoValue` / `MemoValues` are still absent** — the typed *write* side (upstream's `common-wasm/src/memo.rs:112` / `:138`) has no counterpart |
 | `Priority`, `VersioningOverride`, `WorkerDeploymentVersion`, `WorkflowExecution`, `ActivityCloseTimeouts` | — | **absent** — deferred. `VersioningOverride` is re-exported at the **client crate root** in theirs, so it is a Phase-1-visible gap. |
-| `search_attributes` (7: `SearchAttributes`, `SearchAttributeKey`, `SearchAttributeUpdate`, `SearchAttributeValue`, `SearchAttributeError`, `Timestamp`, `Sealed`) | — | **absent** — deferred (`options.blood` header). Blocks `WorkflowStartOptions.search_attributes` and `WorkflowExecutionDescription.search_attributes()`. |
+| `search_attributes` (7: `SearchAttributes`, `SearchAttributeKey`, `SearchAttributeUpdate`, `SearchAttributeValue`, `SearchAttributeError`, `Timestamp`, `Sealed`) | `SearchAttributes`, `SearchAttributeKey`, `SearchAttributeUpdate`, `SearchAttributeValue` (an OPEN trait), `SearchAttributeError`, `Timestamp` — all in `temporalio.common` (`packages/common/search_attributes.blood`) | **6 of 7 ported** (2027-01-02, `feat/search-attributes` — the 44-leg module + the client's `encode_typed_search_attributes` wiring; the 44 legs are booked by name in CLONE-MAP). Divergences: their SEALED trait's `Sealed` supertrait has no Blood analogue (traits have no supertraits) — the ported trait is OPEN and the six impls are the contract; their `From` impls are free functions (`Timestamp.from_prost` / `to_prost` / `timestamp_from_system_time` / `timestamp_to_system_time`); their panicking `value_set` FAILS (the 2027-01-01 panic-to-fail mapping). **`Sealed` stays deferred.** The client's OPTIONS surface still carries the split `Vec<SearchAttributeField>` shape (`options.blood` header) — the typed collection rides the module + the wiring fn. |
 | `workflow_definition` (`WorkflowDefinition`, `HasWorkflowDefinition`, `SignalDefinition`, `QueryDefinition`, `UpdateDefinition`, `UntypedWorkflow`, `UntypedActivity`) | `UntypedWorkflow` only, and in the wrong package | **subset + misplaced** — see §3.1. The 5 traits are absent (typed handles deferred, logged). |
 | `activity_definition` (`ActivityDefinition`, `ActivityError`, `UntypedActivity`) | — | **absent** — deferred |
 | `telemetry` (16), `payload_visitor` (8), `payload_limits` (4), `external_storage` (16, doc-hidden+experimental), `envconfig`, `fsm_trait` (doc-hidden), `worker` (`VersioningBehavior`, `WorkerTaskTypes`, `WorkerDeploymentOptions`) | `packages/common/telemetry_options.blood` (13), `payload_visitor.blood` (4 + 3 services), `fsm.blood` (2), `worker.blood` (4), `log_export.blood` (3 + 1 service), `metrics.blood` (8), `metric_instruments.blood` (11) | **matched for 68 of 89** — the `feat/common-surface` lane (2027-01-02) ported the whole `worker`, `telemetry`, `payload_visitor`, `fsm_trait`, `metrics` and `log_export` surface, reduced where Blood has no trait objects (the `*Base` traits and `AsyncPayloadVisitor` became `service`s) and deferred where Blood cannot express the shape (`StateMachine`'s associated types, the `*Impl` aliases over trait objects). The per-name ledger of the 21 remaining names is docs/CLONE-MAP.md's "The `temporalio-common` surface" section. |
@@ -1025,7 +1025,9 @@ as a value type (`packages/common/data_converter.blood`), with `PayloadConverter
 remain and the converter composes them, so the wire bytes are unchanged. **Still deferred:**
 upstream's trait objects (so `Composite` / `UseWrappers` payload-converter variants and
 user-supplied codecs), `MemoValues` (the memo *write* side), `SearchAttributes`, and the
-external-storage leg. See docs/CLONE-MAP.md §"DataConverter seam".
+external-storage leg. See docs/CLONE-MAP.md §"DataConverter seam". *(The `SearchAttributes`
+entry LEFT this list on 2027-01-02 — `feat/search-attributes` landed the module; `MemoValues`
+and the trait-object variants still wait.)
 
 ### R5 — Error coverage gaps beyond the logged Nexus/activity deferrals
 
@@ -1133,9 +1135,9 @@ one-occurrence mutation.
 |---|---:|---:|---:|---:|
 | `temporalio-client` | 179 | 135 | 44 | **75.4 %** |
 | `temporalio-common` | 89 | 68 | 21 | **76.4 %** |
-| `temporalio-common-wasm` | 99 | 25 | 74 | **25.3 %** |
+| `temporalio-common-wasm` | 99 | 31 | 68 | **31.3 %** |
 | `temporalio-sdk` | 85 | 26 | 59 | **30.6 %** |
-| **total** | **452** | **254** | **198** | **56.2 %** |
+| **total** | **452** | **260** | **192** | **57.5 %** |
 
 The columns to the right of `coverage` below are dated snapshots, not the current measurement.
 
@@ -1349,11 +1351,14 @@ envconfig lane #72), **`payload_limits.rs` is 4/4 ported**, and the `worker.rs` 
 `telemetry.rs` 13, `payload_visitor.rs` 4, `fsm_trait.rs` 2, `telemetry/log_export.rs` 3 and
 `telemetry/metrics.rs` 11 families are all ported by the `feat/common-surface` lane.
 
-In `temporalio-common-wasm`, **76 of 99 remain deferred**: `external_storage.rs` 16
+In `temporalio-common-wasm`, **70 of 99 remain deferred**: `external_storage.rs` 16
 (doc-hidden + experimental upstream), `error.rs` 17 (the outgoing error types),
 `data_converters.rs` 12 (the pluggable codec / `Composite` variants /
 `ErasedSerdePayloadConverter` / `ProstSerializable`),
-`data_converters/failure_converter.rs` 10 (the decode-hint family), `search_attributes.rs` 7,
+`data_converters/failure_converter.rs` 10 (the decode-hint family),
+`search_attributes.rs` 1 (`Sealed` only — the other 6 landed 2027-01-02,
+`feat/search-attributes`; Blood traits have no supertraits, so the ported
+`SearchAttributeValue` is open),
 `workflow_definition.rs` 5 (the 4 typed-definition traits), `memo.rs` 2 (`MemoValue` /
 `MemoValues`), `priority.rs` 1. The `common-wasm` crate is a SEPARATE denominator and was
 not in this lane's scope.
@@ -1390,7 +1395,7 @@ slice's members are name-identifiable.
 | slice | their types | ported | coverage |
 |---|---:|---:|---:|
 | **Phase-1-relevant baseline** (connect / start / signal / query / describe / get_result / history / retry / rpc options / errors / `RetryPolicy` / `RawValue` / failure decode) | ~62 | 41 | **66 %** |
-| **Baseline but deferred** (`DataConverter` + codec + failure-converter traits, `Memo`/`MemoValues`, `SearchAttributes`, `Priority`, `VersioningOverride`, `WorkflowExecution`, the 5 `*Definition` traits, `Namespace`, `envconfig` (default feature), TLS/keep-alive/DNS/proxy/payload-limit options, `interceptors` (53), list/count, cancel/terminate, updates, `payload_visitor`, `payload_limits`, `telemetry`) | ~245 | 27 | **~11 %** (the converter seam landed as value types — `DataConverter` / `PayloadConverter` / `PayloadCodec` / `FailureConverter` / `SerializationContextData` / `DecodablePayloads` / `Memo` — so the *pluggable* codec and `MemoValues` still wait) |
+| **Baseline but deferred** (`DataConverter` + codec + failure-converter traits, `Memo`/`MemoValues`, `SearchAttributes`, `Priority`, `VersioningOverride`, `WorkflowExecution`, the 5 `*Definition` traits, `Namespace`, `envconfig` (default feature), TLS/keep-alive/DNS/proxy/payload-limit options, `interceptors` (53), list/count, cancel/terminate, updates, `payload_visitor`, `payload_limits`, `telemetry`) | ~245 | 27 | **~11 %** (the converter seam landed as value types — `DataConverter` / `PayloadConverter` / `PayloadCodec` / `FailureConverter` / `SerializationContextData` / `DecodablePayloads` / `Memo` — so the *pluggable* codec and `MemoValues` still wait; the search-attributes module landed 2027-01-02, `feat/search-attributes`) |
 | **Experimental / feature-gated** (`nexus` 10, `plugins` 6, `NexusRequestIdAlreadyUsed`, `PayloadLimitsOptions`, `external_storage` 16, `sdk::nexus` / `sdk::plugins` / `sdk::opentelemetry`, `workflow` experimental re-exports ~15, `dynamic-tls`, `wasm-workflows`, `testing`, `otel`/`prometheus`) | ~70 | 0 | **0 %** |
 | **Worker-side baseline** (`temporalio-sdk` 85 types + `temporalio-workflow` re-exports, `common::worker`, `activity_definition`, outgoing `error` types) | ~120 | 17 | **~14 %** (the lang slice; the `temporalio-core` engine — which upstream is a *separate* crate — is **not** ported in full, but it is not in this crate's denominator either) |
 | **Schedules / standalone activities / async activities** (`schedules` 24, `activity*` 9, `async_activity_handle` 3) | 36 | 0 | **0 %** for the standalone-activity and async-activity sets; the schedules *surface* landed (7 of `schedules.rs`'s 24 types), the schedules *client* was ported in M6 |
@@ -1492,7 +1497,9 @@ is what a Temporal reviewer will look for first.
 `DecodablePayloads` / `Memo` exist as value types, `ClientOptions.data_converter` is defaulted,
 `Client.data_converter()` resolves it, and `WorkflowExecutionDescription.memo_view()` returns
 their `Memo`-shaped view. `MemoValues` (the write side) and `SearchAttributes` remain deferred —
-they need typed value wrappers, a separate slice.
+they need typed value wrappers, a separate slice. *(The `SearchAttributes` slice landed
+2027-01-02 — `feat/search-attributes`, `packages/common/search_attributes.blood`; `MemoValues`
+still waits.)
 
 ---
 

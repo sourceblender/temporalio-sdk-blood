@@ -1397,12 +1397,12 @@ they disagree with the script, the script is right and this document is stale.
      other two exception-count lines `--totals` prints (`unclassified-unit
      tables`, `ambiguous-unit tables`) are not part of this block; both are
      0 on this tree. -->
-contemporaneous: 71 tables, 896 rows, 580 matched, 173 different, 142 deferred, 1 unclassified
-inclusive: 72 tables, 936 rows, 618 matched, 175 different, 142 deferred, 1 unclassified
-contemporaneous (legs): 68 tables, 770 rows, 522 matched, 166 different, 81 deferred, 1 unclassified
+contemporaneous: 72 tables, 935 rows, 622 matched, 175 different, 137 deferred, 1 unclassified
+inclusive: 73 tables, 975 rows, 660 matched, 177 different, 137 deferred, 1 unclassified
+contemporaneous (legs): 69 tables, 809 rows, 564 matched, 168 different, 76 deferred, 1 unclassified
 contemporaneous (names): 3 tables, 126 rows, 58 matched, 7 different, 61 deferred, 0 unclassified
 contemporaneous (unclassified-unit): 0 tables, 0 rows, 0 matched, 0 different, 0 deferred, 0 unclassified
-inclusive (legs): 69 tables, 810 rows, 560 matched, 168 different, 81 deferred, 1 unclassified
+inclusive (legs): 70 tables, 849 rows, 602 matched, 170 different, 76 deferred, 1 unclassified
 inclusive (names): 3 tables, 126 rows, 58 matched, 7 different, 61 deferred, 0 unclassified
 inclusive (unclassified-unit): 0 tables, 0 rows, 0 matched, 0 different, 0 deferred, 0 unclassified
 status-less unit tables (not counted): 19 (167 rows would be added)
@@ -1421,6 +1421,18 @@ status-less unit tables (not counted): 19 (167 rows would be added)
 > 7 different / 61 deferred**, inclusive **936 = 810 legs + 126 names**. The one ledger edit
 > in that pass corrected a blocker citation (`RegisterNamespaceOptions`) and left the verdict
 > word `deferred`. Reproduce with `tools/count-parity.py --totals`.
+
+> **Refresh (2027-01-02, branch `feat/search-attributes`).** The leg unit grew 810 → 849 rows:
+> this lane's ONE new table (the 44-leg `search_attributes` module booking, CLONE-MAP §"The
+> `search_attributes` module") plus the FIVE retired rows it supersedes (the leg-inventory
+> `search_attributes` cluster row + the four leg-adjudication named-deferred rows whose blockers
+> landed — a retired row leaves the population, so the aggregates move twice). Verdict movement:
+> +42 matched, +2 different (the two `value_set_panics_*` legs — their `.expect` is the port's
+> `fails`, the 2027-01-01 panic-to-fail mapping), −5 deferred. The inclusive aggregate follows:
+> 936 → 975 rows / 72 → 73 tables. Tree state at this roll-up: offline **1257 passed / 100
+> skipped** (1357 declared — the 45 new tests: 44 module legs + 1 client wiring test), lint at
+> the 3-advice baseline, build 6/6. Reproduce with `tools/count-parity.py --totals`; `--check`
+> is green.
 
 ```sh
 # the whole roll-up, as a markdown table (this is what COUNTS.md quotes)

@@ -9,9 +9,9 @@
 > rates are in the (v) section. `leg-inventory.py --check` is green again.
 
 **The question.** "How done is the port?" had no measured answer. `tools/count-parity.py`
-books **810 leg rows** (the ledger's own unit) and the upstream SDK declares **1,675 test
-functions** — more than twice the ledger's denominator — and the ~865-fn difference had never
-been classified. Every prior audit found the difference is not what it looks like (46 of 105
+books **849 leg rows** (the ledger's own unit — 810 when this inventory started) and the
+upstream SDK declares **1,675 test functions** — nearly twice the ledger's denominator — and
+the ~826-fn difference had never been classified. Every prior audit found the difference is not what it looks like (46 of 105
 "missing" client names were false absences; 10 of 21 "blocked" legs already landed), so the
 prior is: most of the difference is not unported behavior. This inventory proves or refutes
 that, mechanically — `tools/leg-inventory.py` is the ruler, and this document carries its
@@ -44,14 +44,14 @@ disagrees with a fresh measurement).
 leg-inventory derivation (python3 tools/leg-inventory.py):
   upstream attribute lines: 613 #[test] + 1024 #[tokio::test] + 241 rstest = 1878; minus 203 dual-attributed fns (rstest AND tokio, one test) = 1675 declared test fns
   rstest cases under those families: 465 (reported, not denominated — a family is one behavior)
-  booked leg rows: 810 (count-parity leg unit, inclusive)
+  booked leg rows: 849 (count-parity leg unit, inclusive)
 
 | crate | declared | booked | unmatched | rstest families |
 |---|---:|---:|---:|---:|
 | changelog-release-notes | 48 | 0 | 48 | 0 |
 | client | 198 | 144 | 54 | 22 |
 | common | 120 | 40 | 80 | 1 |
-| common-wasm | 119 | 26 | 93 | 12 |
+| common-wasm | 119 | 66 | 53 | 12 |
 | core-history | 8 | 0 | 8 | 0 |
 | macros | 14 | 1 | 13 | 1 |
 | protos | 6 | 1 | 5 | 0 |
@@ -61,12 +61,12 @@ leg-inventory derivation (python3 tools/leg-inventory.py):
 | streams | 14 | 0 | 14 | 0 |
 | workflow | 96 | 41 | 55 | 3 |
 
-match kinds of the booked: 248 qualified · 3 fn-only · 397 bare · 122 grouping
+match kinds of the booked: 288 qualified · 3 fn-only · 397 bare · 122 grouping
 
 five buckets — declared = i + ii + iii + iv + v:
   i   booked-and-landed (a matched/different row names it)
   ii  landed-but-unbooked — THIS inventory's bookings: the
-      false absences the §115 search found (20.2% of the pre-inventory residue)
+      false absences the §115 search found (20.9% of the pre-inventory residue)
   iii inapplicable to a Blood port (module rule, reasoned)
   iv  duplicate/gated (secondary-harness variants)
   v   genuinely unlanded (incl. the booked-as-deferred)
@@ -76,7 +76,7 @@ five buckets — declared = i + ii + iii + iv + v:
 | changelog-release-notes | 48 | 0 | 0 | 48 | 0 | 0 | yes |
 | client | 198 | 122 | 16 | 0 | 0 | 60 | yes |
 | common | 120 | 0 | 40 | 0 | 0 | 80 | yes |
-| common-wasm | 119 | 0 | 19 | 0 | 0 | 100 | yes |
+| common-wasm | 119 | 44 | 19 | 0 | 0 | 56 | yes |
 | core-history | 8 | 0 | 0 | 8 | 0 | 0 | yes |
 | macros | 14 | 0 | 0 | 13 | 0 | 1 | yes |
 | protos | 6 | 0 | 1 | 0 | 0 | 5 | yes |
@@ -85,11 +85,11 @@ five buckets — declared = i + ii + iii + iv + v:
 | sdk-core-c-bridge | 19 | 0 | 0 | 19 | 0 | 0 | yes |
 | streams | 14 | 0 | 0 | 0 | 0 | 14 | yes |
 | workflow | 96 | 37 | 1 | 0 | 0 | 58 | yes |
-| **total** | **1675** | **473** | **229** | **102** | **16** | **855** | yes |
+| **total** | **1675** | **517** | **229** | **102** | **16** | **811** | yes |
 
 the (v) residue is an ESTIMATE-bound, banded by best word-overlap against the port's test names:
-  >=70% TOP band: 29 · 50-70% strong: 209 · 34-50% weak: 173 · <34%: 444
-  (238 of 855 carry a >=50% candidate — the scenario half of §115, adjudicated top-band-first)
+  >=70% TOP band: 28 · 50-70% strong: 187 · 34-50% weak: 167 · <34%: 429
+  (215 of 811 carry a >=50% candidate — the scenario half of §115, adjudicated top-band-first)
 ```
 
 ### Refresh 2027-01-02 (gatekeeper, at the merge of `feat/verify-walkthrough`)
@@ -108,21 +108,42 @@ is the repo's own oldest lesson ("a check never observed red is a guess") in its
 `leg-inventory` CI job is added in the same commit as this note, with the same whole-string
 standard `parity` holds `docs/COUNTS.md` to, and it is the eighth gate.
 
+### Refresh 2027-01-02 (branch `feat/search-attributes`)
+
+Re-measured, not transcribed: **booked leg rows 810 → 849** — this lane adds the 44 counted
+legs of the `search_attributes` module (CLONE-MAP §"The `search_attributes` module") and
+retires the FIVE stale rows they supersede (the leg-inventory `search_attributes` cluster row
++ the four leg-adjudication named-deferred rows whose blockers landed). Per-crate `booked`
+for `common-wasm` moves **26 → 66** and `unmatched` **93 → 53**.
+
+The bucket totals with them — **i 473 → 517**, **v 855 → 811**, (ii) steady at **229**: the
+44 landed legs are booked by this lane's rows, which carry NO inventory marker, so they land
+in (i) — booked-and-landed by a counted row — not in (ii); and inside (v) the
+booked-as-`deferred` piece falls **68 → 64** (the four named-deferred rows retire with their
+blockers) with the measured tail **786 → 746**. The (v) file table loses
+`search_attributes.rs` (0 of its 45 fns remain in (v) — 44 booked-and-landed here, and
+`decode_garbage_json_data` sits in (ii) by the standing leg-adjudication row); the
+"remaining … across … more files" figure is unchanged at 549 / 107 because the 44 left the
+LISTED rows, not the tail's shape. G's post-booking bands: ≥70% TOP **28**, 50–70% **187**,
+34–50% **167**, <34% **429** (215 of 811 carry a ≥50% candidate).
+
 ## The five buckets — what each one is, and the rulings inside it
 
-**The scope sentence this measures.** Of 1,675 declared upstream test fns: **702 are booked**
-(473 booked-and-landed by a pre-inventory row + 229 booked as false absences by this inventory
-and the scenario adjudication), **102 are inapplicable**, **16 are duplicate/gated harness
-legs**, and **855 are genuinely unlanded** — of which 68 are booked as `deferred` with a named
-blocker, 1 is a false-name-hit ruling, and 786 are the measured tail. A denominator you never
+**The scope sentence this measures.** Of 1,675 declared upstream test fns: **746 are booked**
+(517 booked-and-landed by a counted row with a landed verdict + 229 booked as false absences by
+this inventory and the scenario adjudication), **102 are inapplicable**, **16 are duplicate/gated
+harness legs**, and **811 are genuinely unlanded** — of which 64 are booked as `deferred` with a
+named blocker, 1 is a false-name-hit ruling, and 746 are the measured tail. A denominator you never
 measured is how a 40 %-done port reads as 95 % done: the ledger's rows are honest about WHAT
 they count, but the count was a scope, never a completeness proof.
 
 
-**(i) booked-and-landed — 473.** A counted row with a landed verdict (`matched` / `different`)
+**(i) booked-and-landed — 517.** A counted row with a landed verdict (`matched` / `different`)
 names the fn. These are the ledger's own successes, re-confirmed by the join: every one is
-cited by at least one row (match kinds above: 248 qualified · 3 fn-only · 397 bare · 122
-grouping — a fn is booked once however many rows name it). One row was REPAIRED, not created:
+cited by at least one row (match kinds above: 288 qualified · 3 fn-only · 397 bare · 122
+grouping — a fn is booked once however many rows name it). The 44 `search_attributes` legs are
+the newest members — booked by their own lane's counted rows (no inventory marker), the (i)
+shape a lane's own bookings take. One row was REPAIRED, not created:
 `per_worker_ratelimit`'s row in the M6 L0-g heartbeat table said "not this slice" with no port
 citation and no verdict word — the leg landed in `poll_rate_limiter_tests.blood`, so the row
 now carries that citation and the verdict `matched` (the unclassified count fell 2 → 1).
@@ -137,15 +158,18 @@ leg-adjudication bookings" — plus 2 namesakes (the cloud_tests variants of `gr
 booked by the leg-inventory / leg-adjudication sections (every row a **booking, not a landing**
 — PR #117 rule). The rows carry the inventory marker (the section heading), so the bucket
 survives the booking: these fns stay visible as (ii) instead of silently joining (i). The
-false-absence rate: **229 of the 1,134-fn residue (20.2 %)** — the ledger's absence claims were
-wrong about 1 time in 5, up from 13.6 % because the scenario adjudication found 69 more.
+false-absence rate: **229 of the 1,094-fn residue (20.9 %)** — the ledger's absence claims were
+wrong about 1 time in 5, up from 13.6 % because the scenario adjudication found 69 more. (The
+rate ROSE 20.2 % → 20.9 % in the search-attributes lane without a single new false absence:
+the 44 booked legs shrank the denominator — (ii) stayed 229.)
 
   The prior audits' rate, for comparison: 46/105 client NAMES were false absences (44 %); 10 of
   21 "blocked" LEGS were landed (48 %). The leg denominator's false-absence rate — 20.2 % after the scenario adjudication,
   13.6 % before it — is still below the NAMES ledger's 44 %: the legs' booking rule (name
   the port test) was already half-decent, and the NAMES ledger was where absences lied. The
   adjudication closed much of that gap — the scenario search is where the remaining false
-  absences (the renamed / re-homed legs) were found.
+  absences (the renamed / re-homed legs) were found. The rate now stands at 20.9 % (the
+  denominator shrank under the search-attributes bookings; the numerator did not move).
 
   **The two scenario clusters** (adjudicated from the port files' own oracle headers, not by
   name): `failure_converter.rs`'s 5 decode-core legs → `packages/common/failure_tests.blood`
@@ -190,9 +214,9 @@ manually"), `global_metric_tests.rs` (1 — the global-metric capture harness), 
 (1 — the fuzzy harness). A faithful one-row-per-behavior ledger collapses each to the row it
 duplicates.
 
-**(v) genuinely unlanded — 855.** The residue, in three pieces:
+**(v) genuinely unlanded — 811.** The residue, in three pieces:
 
-  * **68 booked-as-`deferred`** — a counted row names the leg AND its blocking symbol. The
+  * **64 booked-as-`deferred`** — a counted row names the leg AND its blocking symbol. The
     inventory's standing deferred ledger (the 21-legs table + the earlier deferred rows + the
     leg-inventory deferred bookings) plus this lane's 33 net-new leg-adjudication deferrals —
     among them the docker-heartbeat stubs whose port tests skip with the blocker recorded, and
@@ -200,17 +224,18 @@ duplicates.
     DNS-LB / SharedReplaceable / transfer-types / plugin / ephemeral-server surfaces). These are
     not absences; they are deferrals with names.
   * **1 false-name-hit ruling** — the workflow-execution `setters_update_raw_proto` above.
-  * **786 the measured tail** — no port test of the name, no machinery or gated module rule.
+  * **746 the measured tail** — no port test of the name, no machinery or gated module rule.
     The clusters whose blocking symbol is NAMED are booked as counted `deferred` rows in
     CLONE-MAP §"The leg-inventory deferred bookings" + §"The leg-adjudication deferred bookings"
-    (external_storage, metrics, Nexus, streams, search_attributes, failure_converter residue,
-    workflow_context residue, sdk driver surface, the integ_tests residue, and this lane's
-    named-symbol deferrals). The rest is the file-level tail — the top of it:
+    (external_storage, metrics, Nexus, streams, failure_converter residue, workflow_context
+    residue, sdk driver surface, the integ_tests residue, and the named-symbol deferrals —
+    `search_attributes` LEFT this list in the search-attributes lane: its cluster row is
+    retired and its 44 legs are booked-and-landed). The rest is the file-level tail — the top
+    of it:
 
 | (v) fns | file |
 |---:|---|
 | 51 | `crates/sdk-core/tests/integ_tests/workflow_tests/local_activities.rs` |
-| 44 | `crates/common-wasm/src/search_attributes.rs` |
 | 32 | `crates/common-wasm/src/data_converters/failure_converter.rs` (the residue — the decode core is booked) |
 | 31 | `crates/workflow/src/workflow_context.rs` (the named-random / memo-upsert / async-context / interceptor slices) |
 | 26 | `crates/client/src/lib.rs` (the `add_tls_*` resolver/verifier family + the interceptor legs — the standing interceptor deferral) |
@@ -221,8 +246,9 @@ duplicates.
 | 23 | `crates/sdk-core/tests/integ_tests/external_storage_tests.rs` |
 | … | the remaining 549 across 107 more files (`--unmatched` lists them) |
 
-  **One trap worth naming, because it caught the gatekeeper.** Bucket (v) still contains **100
-  `common-wasm` legs**, and a reader who knows the repo will object: CLONE-MAP's crate map says
+  **One trap worth naming, because it caught the gatekeeper.** Bucket (v) still contains **56
+  `common-wasm` legs** (100 before the search-attributes lane), and a reader who knows the repo
+  will object: CLONE-MAP's crate map says
   *"wasm deferred."* Those are different claims. That divergence is about the **wasm target** —
   the component model, `wasm-bindgen` glue, the browser runtime — while `crates/common-wasm`'s
   **content** was *promoted into scope* on 2026-12-31 precisely because Phase 1 needed its wire
@@ -258,11 +284,12 @@ duplicates.
   "candidates" were the port test of ANOTHER upstream file's fn.
 
   G (the genuinely-unlanded residue) fell **922 → 855**: 67 fns landed-booked out of (v), and a
-  further 33 moved tail → booked-as-deferred. The remaining (v) is estimate-bound again — the
-  tool's POST-booking bands: ≥70% TOP **29**, 50–70% **209**, 34–50% **173**, <34% **444**
-  (238 of 855 carry a ≥50% candidate). The top band's 29 ARE the not-landed rulings above; the
-  next slice's work is the 50–70% band's full adjudication (209 fns, of which this lane
-  sampled 28).
+  further 33 moved tail → booked-as-deferred. The search-attributes lane fell it further,
+  **855 → 811** (the 44 module legs). The remaining (v) is estimate-bound again — the
+  tool's POST-booking bands: ≥70% TOP **28**, 50–70% **187**, 34–50% **167**, <34% **429**
+  (215 of 811 carry a ≥50% candidate). The top band's 28 ARE the not-landed rulings above; the
+  next slice's work is the 50–70% band's full adjudication (187 fns, of which the adjudication
+  lane sampled 28).
 
 ## How to reproduce
 

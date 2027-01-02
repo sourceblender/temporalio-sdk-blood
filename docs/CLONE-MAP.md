@@ -5617,7 +5617,6 @@ stand for their files.
 | the `metrics_tests.rs` legs — 27 fns (`crates/sdk-core/tests/integ_tests/metrics_tests.rs`) | — | deferred — the metrics legs: the port's telemetry lane is `std.Log` + metrics shims (the crate table's ~80-shim plan); no prometheus/otel exporter for these legs to assert |
 | the Nexus legs — 60 fns (`crates/sdk/src/nexus.rs`, `crates/workflow/src/nexus/*`, the nexus-named legs elsewhere) | — | deferred — Nexus: not ported, by decision (docs/NEXUS-SCOPE.md); the 21-legs table's `test_task_type_combinations_unified` row names `enable_nexus` as the blocker |
 | the `streams` legs — 14 fns (`crates/streams/src/*`) | — | deferred — Phase 4+: the crate table reclassifies `temporalio-streams` as the experimental Streams protocol (append-only log, StreamStore, fencing/offsets), deferred to Phase 4+ |
-| the `search_attributes` legs — 45 fns (`crates/common-wasm/src/search_attributes.rs`) | — | deferred — the `SearchAttributes` wire type: the port carries search attributes only as proto fields (the failure/history_json paths), no module for these legs to test |
 | the `failure_converter.rs` residue — 32 fns | — | deferred — the failure_converter's nexus + decode-hint slices: the nexus failure shapes need the Nexus machinery; the activity/cancel/child/signal decode hints are the port's error-conversion surface still to come. The decode CORE (5 legs) is booked above |
 | the `workflow_context.rs` residue — 32 fns | — | deferred — the WorkflowContext's unported slices: named-random streams, memo/search-attribute upserts, async context values, outbound interceptors. The event-groups + timer/patch/child slices ARE ported (`packages/sdk/workflows.blood`, M6 Lane 8) |
 | the sdk driver surface — 25 fns (`crates/sdk/src/lib.rs`) | — | deferred — the sdk package's driver surface: `run_until` lifecycle, registration/duplicate errors, plugin merge, client-identity resolution. `packages/sdk` exists (hello_world/fake_sdk) but these 25 legs are unlanded |
@@ -5746,8 +5745,6 @@ same rule, no double-book.
 | `crates/sdk-core/tests/integ_tests/workflow_tests/resets.rs::reset_workflow` | — | deferred — the blocker: Client.reset_workflow_execution — "the client slice has no reset_workflow_execution" (packages/sdk/replay_tests.blood); M6-PLAN.md "reset (client) — NOT STARTED" |
 | `crates/workflow/src/workflow_context/options/nexus.rs::cancellation_defaults_to_wait_for_completion` | — | deferred — the blocker: the workflow-context nexus options surface (NexusOperationOptions — Lane 6's standing row); the enum + `Default` exist (nexus.pb.blood) but nothing pins them; the guessed carrier (child_workflow_cancellation_defaults…) ports the CHILD-workflow options fn — a false friend |
 | `crates/sdk-core/src/worker/nexus.rs::payloads_too_large_nexus_failure_is_retryable` | — | deferred — the blocker: the nexus worker-task surface (NexusTaskFailure / payloads_too_large_nexus_failure) — M6-PLAN "NOT STARTED"; Nexus is PHASED by decision (NEXUS-SCOPE) |
-| `crates/common-wasm/src/search_attributes.rs::timestamp_to_prost_round_trips` | — | deferred — the blocker: the search-attribute `Timestamp` newtype (to_prost / `From<prost>`) — the module is deferred (the standing row); the guessed carrier (wkt_tests) cites protos/mod.rs — a false friend |
-| `crates/common-wasm/src/search_attributes.rs::search_attribute_keys_have_replay_stable_order` | — | deferred — the blocker: `SearchAttributes` (the sorted `keys()`) — the module is deferred (the standing row); the guessed carrier (memo.rs) is a false friend |
 | `crates/workflow/src/workflow_context.rs::named_random_streams_are_isolated` | — | deferred — the blocker: `WorkflowContext.random_stream(name)` — the port carries only the single unnamed `random` (workflow_context.blood; the residue row); the guessed carrier asserts the CAN-reseeding CAUSE, not the named-stream draws (the dated divergence) |
 | `crates/sdk-core/tests/integ_tests/client_tests.rs::can_use_retry_raw_client` | — | deferred — the blocker: the public DescribeNamespace surface (DescribeNamespace has no `Client.*` wrapper — the registry uses it internally only; the SUPERSEDED note of 2027-01-01); already deferred by name in the standing "Deferred (blocked)" section — this row makes it COUNTED; the guessed can_use_retry_client carrier is the OTHER fn (CountWorkflowExecutions shape) |
 | `crates/sdk-core/tests/integ_tests/visibility_tests.rs::client_describe_namespace` | — | deferred — the blocker: the public DescribeNamespace surface (as can_use_retry_raw_client); already deferred by name in the standing "Deferred (blocked)" section — this row makes it COUNTED; the guessed replay_tests `:714` carrier ports src/replay/mod.rs — a false friend |
@@ -5764,12 +5761,10 @@ same rule, no double-book.
 | `crates/sdk-core/tests/integ_tests/workflow_tests/child_workflows.rs::cancel_child_wf_before_started_event_real_server` | — | deferred — the blocker: the live race leg — the port's child-cancel live leg (the feature matrix) sequences the cancel AFTER the child's WFT#1 completes; no leg asserts the WFT-failure-shape + replay observables |
 | `crates/client/src/dns.rs::disabled_returns_none` | — | deferred — the blocker: the DnsLoadBalancingOptions / validate_and_get_dns_lb surface — the unlock table names the ten dns.rs tests not ported (client/options.blood); the guessed schedule_tests carrier is another file's port (the "returns_none" name overlap) — a false friend |
 | `crates/common-wasm/src/external_storage.rs::a_limit_of_zero_is_rejected` | — | deferred — the blocker: ExternalStorageConcurrency — no such type in packages/common; the external-storage cluster deferred (the standing row); the guessed worker_tests carrier is the WorkerConfig sticky/slot rule — a false friend |
-| `crates/common-wasm/src/search_attributes.rs::search_attributes_equality` | — | deferred — the blocker: the typed SearchAttributes wire type — the module is deferred (the standing row: "the port carries search attributes only as proto fields"); the guessed clear_search_attrs carrier ports continue_as_new.rs — a false friend |
 | `crates/sdk-core/tests/integ_tests/ephemeral_server_tests.rs::test_server_default` | — | deferred — the blocker: the Ephemeral-server module unported (the live lane uses an EXTERNAL temporal server start-dev); the unlock table names it "Lane 10 candidate"; the guessed envconfig carrier is the profile config — a false friend |
 | `crates/common-wasm/src/data_converters/transfer_types.rs::transfer_conversion_errors_are_reported_as_encoding_errors` | — | deferred — the blocker: the transfer_types module absent (API-AUDIT; M6-PLAN "8 missing"); the port's EncodingError has no source chain; the guessed client_workflow_handle carrier ports workflow_handle.rs — a false friend |
 | `crates/client/src/replaceable.rs::client_replaced_from_multiple_threads` | — | deferred — the blocker: SharedReplaceableClient — no SharedReplaceable in packages/client; the unlock table names the three replaceable.rs tests not ported; the guessed envconfig carrier is the TOML parsing — a false friend |
 | `crates/common-wasm/src/data_converters.rs::multi_args_round_trip` | — | deferred — the blocker: the converter-trait tuple / MultiArgs decoding ("MultiArgs2 ... stays with the converter trait" — the standing row); the guessed protos_tests carrier is the codegen smoke — a false friend |
-| `crates/common-wasm/src/search_attributes.rs::search_attribute_update_accessors` | — | deferred — the blocker: the SearchAttributeUpdate wire type unported (the port carries only the proto-level SearchAttributeEntryUpdate — workflow/options.blood); the guessed event_groups carrier is the patch-upsert annotation leg — a false friend |
 | `crates/sdk/src/lib.rs::child_start_targets_the_child_in_its_namespace` | — | deferred — the blocker: RunStoreTargets::for_command / CommandStoreTargets — the StoreTarget type exists (log_export.blood) but the command-resolution walk does not; the guessed command_surface carrier is the child-start resolution leg — a false friend |
 | `crates/sdk-core/src/core_tests/workers.rs::nexus_start_operation_failure_with_application_failure_info` | — | deferred — the blocker: the Nexus task RPCs deferred with the subsystem (worker_client.blood: "Ten RPCs, not sixteen"); Nexus is PHASED by decision (NEXUS-SCOPE); the guessed failure_tests carrier is the decode core — a false friend |
 | `crates/sdk-core/tests/integ_tests/plugin_tests.rs::plugins_configure_client_and_worker` | — | deferred — the blocker: the ClientPlugin trait + apply_*_plugins not ported (the standing row: "plugins ... deferred"; the sdk driver surface (plugin merge) deferred); the guessed worker_registry carrier is the replay skip check — a false friend |
@@ -9521,3 +9516,117 @@ so `count-parity` counts the rows. Each flip is a booking, not a landing.
 | `standalone_activity_tests.rs::cancel` | deferred — same worker gap, plus `ActivityContext.cancelled` and `ActivityContext.record_heartbeat` are not ported (`packages/sdk/activities.blood`); `wait_for_cancel` needs both |
 | `standalone_activity_tests.rs::terminate` | deferred — same `ActivityContext.cancelled` / `record_heartbeat` |
 | `standalone_activity_tests.rs::list_and_count` | matched — 20 consecutive targeted runs, 2027-01-02. Their `run_test` starts a worker; the assertions do not read it, so this leg does not fork one (divergence 9) |
+
+## The `search_attributes` module — the typed collection, keys, updates, `Timestamp` (2027-01-02, branch `feat/search-attributes`)
+
+The 45-leg `search_attributes` cluster (`crates/common-wasm/src/search_attributes.rs` @ 5aee6c9)
+lands as a module: **`packages/common/search_attributes.blood`** — the typed `SearchAttributes`
+collection, the typed `SearchAttributeKey<T>` (+ its seven constructors), `SearchAttributeUpdate`,
+the `SearchAttributeValue` trait (six impls: bool, i64, f64, str, Vec<str>, Timestamp), the
+`SearchAttributeError` enum and the SDK-owned `Timestamp` newtype — plus the client's conversion
+wiring, **`encode_typed_search_attributes`** (`packages/client/client.blood`: the module owns the
+collection → entries pass, the existing `encode_search_attributes` codec pass is unchanged; one
+wiring test in `client_lib_tests.blood`).
+
+**The booking arithmetic: 44, not 45.** `decode_garbage_json_data` was ALREADY booked (the
+leg-adjudication table's `different` row — the module's decode purely delegates to the JSON
+converter, which `payload_tests.blood` asserts), so its row stays and this section books the
+other 44. Three rows are RETIRED here (their prose is their history): the leg-inventory cluster
+row ("the `search_attributes` legs — 45 fns … deferred — the `SearchAttributes` wire type: the
+port carries search attributes only as proto fields (the failure/history_json paths), no module
+for these legs to test") and the leg-adjudication named-deferred rows for
+`timestamp_to_prost_round_trips` (the `Timestamp` newtype blocker), `search_attribute_keys_have_replay_stable_order`
+(the sorted `keys()` blocker), `search_attributes_equality` (the typed wire-type blocker) and
+`search_attribute_update_accessors` (the `SearchAttributeUpdate` blocker) — every blocker named
+by those rows has now landed. The join takes the FIRST row citing a fn, so the retired rows had
+to go or the four fns would stay booked-as-deferred.
+
+### Divergences (dated 2027-01-02)
+
+1. **Their `SearchAttributeValue` is a SEALED trait** (`mod private::Sealed` + impls). Blood
+   traits have no supertraits, so `Sealed` has no counterpart name (it stays deferred in
+   docs/API-AUDIT.md) and the ported trait is OPEN; the six impls are the contract.
+2. **Their `From` impls become free functions.** `From<prost_types::Timestamp>` /
+   `From<Timestamp> for prost_types::Timestamp` / `From<SystemTime>` / `TryFrom<Timestamp> for
+   SystemTime` are `Timestamp.from_prost` / `Timestamp.to_prost` / `timestamp_from_system_time` /
+   `timestamp_to_system_time` — Blood has no `From` trait, and one free function per source type
+   is the idiom. The SystemTime role is `std.time.Timestamp` — the same equation `wkt.blood`'s
+   `proto_ts_to_system_time` / `system_time_to_proto_ts` make; the house equation for their
+   `TryFrom`'s `Err` is `.None`, not `.Err`. The two `SearchAttributes::from_proto` shapes (their
+   `&Proto` method and their `From<Proto>`) are `from_proto` / `from_proto_owned`.
+3. **Their methods on the key/update are free functions.** Blood has no inherent impl blocks:
+   `value_set` / `try_value_set` / `value_unset` / `name` / `indexed_value_type` are
+   `SearchAttributeKey.<fn>`, and `name` / `is_unset` are `SearchAttributeUpdate.<fn>` (the
+   `RawValue.empty` / `Memo.get` house idiom).
+4. **Their `value_set` PANICS where the port FAILS** (`.expect` → `fails { SearchAttributeError }`)
+   — the 2027-01-01 panic-to-fail mapping (`EventGroup.with_label`'s precedent). `try_value_set`
+   keeps their Result form. The two `value_set_panics_*` legs are the section's only `different`
+   verdicts.
+5. **Their `Timestamp` Display falls back outside chrono's range; the port's `std.Show` falls back
+   against `std.time`'s coverage (1677–2262), which is NARROWER** — a structural difference, not a
+   choice: the fallback shape (`Timestamp(seconds, nanos)`) is theirs.
+6. **The RFC3339 wire form is nine fractional digits, hand-formatted.** Their chrono
+   `SecondsFormat::Nanos` always emits `.000000000`–`.999999999`; `std.time.format_rfc3339` is the
+   SHORTEST form that names the instant (`.5`, not `.500000000`), so the port builds the nine-digit
+   form from the civil date + time. Out-of-range instants fail with `InvalidTimestamp` — their
+   `DateTime::from_timestamp` failure — at `std.time`'s range bound.
+7. **Their backing store is a `BTreeMap<String, Payload>`; the port's `fields` is a sorted `Vec`
+   of the generated keyed-entry with last-wins deduplication** — the same observables (lexicographic
+   `keys()`, order-independent `==`, one entry per key) that the generated proto's own writer
+   relies on. `Timestamp` is affine, not `Copy` (their derive is `Clone`, not `Copy`) — recorded
+   in `blood-lint.json`.
+8. **Their `get` logs a `warn!` on a failed deserialize; the port returns `.None` silently** —
+   `try_get` is the explicit-error entry point, and Blood's `std.Log` is a service the collection
+   does not need.
+9. **Their key names are `&'static str` (const-constructible); the port's is a `view str`** — the
+   same lifetime shape (the view borrows the caller's text), and the key is `@derive(Copy)` like
+   theirs. Dynamic key names ride `SearchAttributes.raw_payload` as the untyped escape hatch.
+
+### The 44 legs — `crates/common-wasm/src/search_attributes.rs` (42 matched, 2 different)
+
+| their leg | ours | status |
+|---|---|---|
+| `crates/common-wasm/src/search_attributes.rs::round_trip_bool` | `packages/common/search_attributes_tests.blood::round_trip_bool` | matched — the payload carries `encoding: json/plain` + `type: Bool`; decodes to `true` |
+| `crates/common-wasm/src/search_attributes.rs::round_trip_int` | `packages/common/search_attributes_tests.blood::round_trip_int` | matched — `type: Int`; −42 round-trips |
+| `crates/common-wasm/src/search_attributes.rs::round_trip_double` | `packages/common/search_attributes_tests.blood::round_trip_double` | matched — `type: Double`; 1.23 within EPSILON |
+| `crates/common-wasm/src/search_attributes.rs::round_trip_keyword` | `packages/common/search_attributes_tests.blood::round_trip_keyword` | matched — `type: Keyword`; "hello" round-trips |
+| `crates/common-wasm/src/search_attributes.rs::round_trip_text` | `packages/common/search_attributes_tests.blood::round_trip_text` | matched — `type: Text`; the long-text value round-trips |
+| `crates/common-wasm/src/search_attributes.rs::round_trip_datetime` | `packages/common/search_attributes_tests.blood::round_trip_datetime` | matched — the wire form is the nine-digit RFC3339 STRING (the JSON text ends `Z`, contains `T`); seconds/nanos survive the payload AND the typed collection's `get` |
+| `crates/common-wasm/src/search_attributes.rs::round_trip_datetime_no_nanos` | `packages/common/search_attributes_tests.blood::round_trip_datetime_no_nanos` | matched — the epoch zero round-trips |
+| `crates/common-wasm/src/search_attributes.rs::round_trip_keyword_list` | `packages/common/search_attributes_tests.blood::round_trip_keyword_list` | matched — `type: KeywordList`; `["a","b","c"]` round-trips |
+| `crates/common-wasm/src/search_attributes.rs::typed_search_attributes_new_and_get` | `packages/common/search_attributes_tests.blood::typed_search_attributes_new_and_get` | matched — six typed attributes; `len` 6, `!is_empty`, each key's typed `get` |
+| `crates/common-wasm/src/search_attributes.rs::to_proto_from_proto_round_trip` | `packages/common/search_attributes_tests.blood::to_proto_from_proto_round_trip` | matched — the proto round-trip keeps both typed `get`s |
+| `crates/common-wasm/src/search_attributes.rs::value_unset_removes_entry` | `packages/common/search_attributes_tests.blood::value_unset_removes_entry` | matched — a set-then-unset construction is empty; `get` is `.None` |
+| `crates/common-wasm/src/search_attributes.rs::keyword_vs_text_disambiguation` | `packages/common/search_attributes_tests.blood::keyword_vs_text_disambiguation` | matched — the `type` metadata separates Keyword from Text on equal values; both keys' `indexed_value_type` pinned |
+| `crates/common-wasm/src/search_attributes.rs::get_returns_none_for_missing_key` | `packages/common/search_attributes_tests.blood::get_returns_none_for_missing_key` | matched — a default collection; their `warn!` is divergence 8, the `.None` observable is theirs |
+| `crates/common-wasm/src/search_attributes.rs::get_returns_none_for_type_mismatch` | `packages/common/search_attributes_tests.blood::get_returns_none_for_type_mismatch` | matched — a bool payload read through an i64 key degrades to `.None`, no failure |
+| `crates/common-wasm/src/search_attributes.rs::updates_to_proto_includes_empty_payload_for_unset` | `packages/common/search_attributes_tests.blood::updates_to_proto_includes_empty_payload_for_unset` | matched — the unset entry carries an EMPTY payload (no data, no metadata) — their `unwrap_or_default()` |
+| `crates/common-wasm/src/search_attributes.rs::contains_key_returns_true_when_present` | `packages/common/search_attributes_tests.blood::contains_key_returns_true_when_present` | matched — the present key is contained |
+| `crates/common-wasm/src/search_attributes.rs::timestamp_rfc3339_format` | `packages/common/search_attributes_tests.blood::timestamp_rfc3339_format` | matched — the zero-nano case emits NINE fractional digits (`.000000000Z`), not the shortest form: the test pins the full RFC3339 string (the epoch-1.7e9-second instant) and the port's hand-formatted output equals it — divergence 6's hand-formatted form IS chrono's `SecondsFormat::Nanos` output |
+| `crates/common-wasm/src/search_attributes.rs::timestamp_rfc3339_with_nanos` | `packages/common/search_attributes_tests.blood::timestamp_rfc3339_with_nanos` | matched — the `.500000000Z` form; the parse round-trips seconds/nanos |
+| `crates/common-wasm/src/search_attributes.rs::search_attribute_update_accessors` | `packages/common/search_attributes_tests.blood::search_attribute_update_accessors` | matched — `name` + `is_unset` on both the set and the unset update |
+| `crates/common-wasm/src/search_attributes.rs::timestamp_from_prost_types` | `packages/common/search_attributes_tests.blood::timestamp_from_prost_types` | matched — the `From<prost>` pair (divergence 2's free functions); seconds/nanos survive both directions |
+| `crates/common-wasm/src/search_attributes.rs::timestamp_from_system_time` | `packages/common/search_attributes_tests.blood::timestamp_from_system_time — std.time.Timestamp is the SystemTime role` | matched — the `From<SystemTime>` + `TryFrom` pair (divergence 2): 1_700_000_000s + 123_456_700ns round-trips through the `std.time` equation |
+| `crates/common-wasm/src/search_attributes.rs::timestamp_pre_epoch_normalized` | `packages/common/search_attributes_tests.blood::timestamp_pre_epoch_normalized` | matched — 1.25s before epoch normalizes to `{ seconds: -2, nanos: 750_000_000 }` (the port reuses `wkt.blood`'s `split_nanos`); `TryFrom` returns the instant |
+| `crates/common-wasm/src/search_attributes.rs::timestamp_pre_epoch_exact_second` | `packages/common/search_attributes_tests.blood::timestamp_pre_epoch_exact_second` | matched — exactly 5s before epoch is `{ seconds: -5, nanos: 0 }`; the instant returns |
+| `crates/common-wasm/src/search_attributes.rs::timestamp_pre_epoch_rfc3339_round_trip` | `packages/common/search_attributes_tests.blood::timestamp_pre_epoch_rfc3339_round_trip` | matched — the pre-epoch instant `{ -2, 750_000_000 }` survives the RFC3339 wire |
+| `crates/common-wasm/src/search_attributes.rs::value_set_panics_on_nan` | `packages/common/search_attributes_tests.blood::value_set_panics_on_nan` | different — their `#[should_panic]`; Blood FAILS instead of trapping (divergence 4, the 2027-01-01 panic-to-fail mapping); the test pins the `InvalidPayload` failure and its message head |
+| `crates/common-wasm/src/search_attributes.rs::value_set_panics_on_infinity` | `packages/common/search_attributes_tests.blood::value_set_panics_on_infinity` | different — same panic-to-fail mapping; the `Infinity` value fails the same way |
+| `crates/common-wasm/src/search_attributes.rs::try_value_set_returns_error_on_nan` | `packages/common/search_attributes_tests.blood::try_value_set_returns_error_on_nan` | matched — the Result form is `.Err` (their leg keeps its shape) |
+| `crates/common-wasm/src/search_attributes.rs::try_value_set_returns_error_on_infinity` | `packages/common/search_attributes_tests.blood::try_value_set_returns_error_on_infinity` | matched — `.Err` on `Infinity` |
+| `crates/common-wasm/src/search_attributes.rs::round_trip_empty_string` | `packages/common/search_attributes_tests.blood::round_trip_empty_string` | matched — the empty string round-trips through Keyword |
+| `crates/common-wasm/src/search_attributes.rs::round_trip_empty_keyword_list` | `packages/common/search_attributes_tests.blood::round_trip_empty_keyword_list` | matched — the empty list round-trips through KeywordList |
+| `crates/common-wasm/src/search_attributes.rs::round_trip_large_int_boundaries` | `packages/common/search_attributes_tests.blood::round_trip_large_int_boundaries` | matched — `i64::MAX`, `i64::MIN`, 0 all round-trip |
+| `crates/common-wasm/src/search_attributes.rs::decode_missing_encoding_metadata` | `packages/common/search_attributes_tests.blood::decode_missing_encoding_metadata` | matched — a payload with no `encoding` metadata fails the bool decode (the delegated JSON converter's failure) |
+| `crates/common-wasm/src/search_attributes.rs::decode_wrong_encoding_metadata` | `packages/common/search_attributes_tests.blood::decode_wrong_encoding_metadata` | matched — `binary/plain` data fails the json/plain decode |
+| `crates/common-wasm/src/search_attributes.rs::search_attribute_keys_have_replay_stable_order` | `packages/common/search_attributes_tests.blood::search_attribute_keys_have_replay_stable_order` | matched — a from-proto over a zebra/alpha/middle wire yields lexicographic `keys()` (divergence 7's sorted store is their BTreeMap's order) |
+| `crates/common-wasm/src/search_attributes.rs::raw_payload_returns_payload` | `packages/common/search_attributes_tests.blood::raw_payload_returns_payload` | matched — the raw payload is returned for a present key (non-empty data), `.None` for an absent one |
+| `crates/common-wasm/src/search_attributes.rs::into_proto_moves_without_clone` | `packages/common/search_attributes_tests.blood::into_proto_moves_without_clone` | matched — the move shape carries the one entry |
+| `crates/common-wasm/src/search_attributes.rs::search_attribute_key_is_copy` | `packages/common/search_attributes_tests.blood::search_attribute_key_is_copy` | matched — the ported key is `@derive(Copy)` over a `view str` (divergence 9): a second binding reads the same name |
+| `crates/common-wasm/src/search_attributes.rs::timestamp_new_clamps_negative_nanos` | `packages/common/search_attributes_tests.blood::timestamp_new_clamps_negative_nanos` | matched — negative nanos clamp to 0 |
+| `crates/common-wasm/src/search_attributes.rs::timestamp_new_clamps_excessive_nanos` | `packages/common/search_attributes_tests.blood::timestamp_new_clamps_excessive_nanos` | matched — 2e9 nanos clamp to `MAX_NANOS` |
+| `crates/common-wasm/src/search_attributes.rs::timestamp_to_prost_round_trips` | `packages/common/search_attributes_tests.blood::timestamp_to_prost_round_trips` | matched — `to_prost` pins the wire fields; `from_prost` returns an equal `Timestamp` |
+| `crates/common-wasm/src/search_attributes.rs::apply_inserts_and_removes` | `packages/common/search_attributes_tests.blood::apply_inserts_and_removes` | matched — `apply` replaces the value, then the unset removes it (the collection is empty) |
+| `crates/common-wasm/src/search_attributes.rs::from_owned_proto_moves_without_clone` | `packages/common/search_attributes_tests.blood::from_owned_proto_moves_without_clone` | matched — the owned-proto shape (divergence 2's `from_proto_owned`) reads the int key back |
+| `crates/common-wasm/src/search_attributes.rs::search_attributes_equality` | `packages/common/search_attributes_tests.blood::search_attributes_equality` | matched — equal constructions are `==` under the port's order-independent store; a differing value is `!=` |
+| `crates/common-wasm/src/search_attributes.rs::from_proto_trait_matches_from_proto_method` | `packages/common/search_attributes_tests.blood::from_proto_trait_matches_from_proto_method` | matched — the two `from_proto` shapes reconstruct EQUAL collections (divergence 2's two functions carry their two `From` impls' one observable) |
