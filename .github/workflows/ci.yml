@@ -328,6 +328,109 @@ jobs:
           API_AUDIT_UPSTREAM_ROOT="$PWD/.sdk-rust/crates" \
             python3 tools/api-audit-count.py --self-test
 
+  # The machine-table comparison gate. docs/MACHINE-INV.md claims the ported
+  # transition tables match upstream's `fsm!` legs "leg for leg". That claim was
+  # hand-parsed, and the parser UNDER-counted upstream: a non-greedy `.*?`
+  # stops at the first `)`, so every leg whose event carries a payload type
+  # (`ActivityTaskScheduled(ActTaskScheduledData)`) was dropped. The comparison
+  # is now a tool with a paren-balanced scanner, and it found a real gap the
+  # document never mentioned: the ACTIVITY table carries FOUR port-only rows
+  # (the immediate-cancel divergence).
+  #
+  # TWO STEPS, and the distinction matters:
+  #   * the REPORT step prints the comparison, so the job log IS the
+  #     measurement. It exits 0 always.
+  #   * the GATE step (`--check`) is what stops the next undocumented gap. It
+  #     fails when a table's verdict is not `exact` and the divergence is NOT
+  #     documented in MACHINE-INV.md's section 3 — so the 4 port-only ACTIVITY
+  #     rows pass BECAUSE they are logged, and an undocumented new row fails.
+  #     It also fails when a documented divergence no longer applies.
+  #
+  # A report-only check stops nothing: this repo learned that when `blood
+  # build` was broken on `main` for 76 landings because no CI job built a
+  # binary. Every gate here is required to have an observed-red proof — this
+  # one is proved red by `--self-test`, which adds an undocumented row to the
+  # PATCH table in a scratch copy and asserts the check rejects it.
+  #
+  # No toolchain: stdlib-only Python 3, no `blood`, no network, no dev server.
+  # A separate job, like `api-audit`, because it needs a DIFFERENT checkout
+  # (temporalio/sdk-rust at the pinned ref).
+  machine-compare:
+    name: machine-compare (docs/MACHINE-INV.md tables)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+
+      # The SAME pinned ref the api-audit job and the interop job use. If this
+      # ref moves, the comparison's expected figures must move with it — that
+      # is the point of the gate.
+      - name: Checkout temporalio/sdk-rust (pinned reference commit)
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          repository: temporalio/sdk-rust
+          ref: "5aee6c924f036acff448acb07422745c7e348a95"
+          path: .sdk-rust
+          persist-credentials: false
+
+      # The comparison, printed so the job log IS the measurement. This step is
+      # the REPORT: it exits 0 always, because a table whose verdict is not
+      # `exact` is legal when it is a documented divergence. The GATE is the
+      # next step.
+      - name: Compare our transition tables against upstream's fsm legs (the report)
+        shell: bash
+        run: |
+          set -euo pipefail
+          machines="$PWD/.sdk-rust/crates/sdk-core/src/worker/workflow/machines"
+          python3 tools/machine-compare.py --upstream-dir "$machines"
+          echo "--- the tables that are not 'exact' ---"
+          python3 tools/machine-compare.py --json --upstream-dir "$machines" > "$RUNNER_TEMP/machines.json"
+          python3 - "$RUNNER_TEMP/machines.json" <<'PY'
+          import json, sys
+          m = json.load(open(sys.argv[1]))
+          for r in m['tables']:
+              if r['verdict'] != 'exact':
+                  print('{}: {} ({} ours vs {} upstream)'.format(
+                      r['table'], r['verdict'], r['ours'], r['theirs']))
+                  for t in r['extra']:
+                      print('  ours only:  {} --({})--> {}'.format(*t))
+                  for t in r['missing']:
+                      print('  missing:    {} --({})--> {}'.format(*t))
+          PY
+
+      # THE GATE, with teeth. It fails when a table's verdict is not `exact` and
+      # the divergence is NOT documented in docs/MACHINE-INV.md's section 3 — so
+      # the 4 port-only ACTIVITY rows pass BECAUSE they are logged, and an
+      # undocumented new row fails. It also fails when a documented divergence no
+      # longer applies (the document is stale).
+      #
+      # A report-only check stops nothing: this repo learned that when `blood
+      # build` was broken on `main` for 76 landings because no CI job built a
+      # binary. Every gate here is required to have an observed-red proof — this
+      # one was proved red by adding an undocumented row to the PATCH table (it
+      # failed, naming the row) and green by removing it.
+      - name: Every machine-table divergence must be documented
+        shell: bash
+        run: |
+          set -euo pipefail
+          machines="$PWD/.sdk-rust/crates/sdk-core/src/worker/workflow/machines"
+          python3 tools/machine-compare.py --check --upstream-dir "$machines"
+
+      # The self-test proves the gate has teeth — it breaks ONE thing at a
+      # time in a SCRATCH COPY of the tree and asserts the check REJECTS each
+      # (an undocumented extra row; a documented divergence that no longer
+      # applies) and ACCEPTS the untouched tree and a documented one. The
+      # standard the `status` and `parity` gates hold themselves to.
+      - name: The machine-compare gate must reject an undocumented divergence
+        shell: bash
+        run: |
+          set -euo pipefail
+          machines="$PWD/.sdk-rust/crates/sdk-core/src/worker/workflow/machines"
+          python3 tools/machine-compare.py --self-test --upstream-dir "$machines"
+
   codegen-reproducible:
     name: codegen-reproducible
     runs-on: ubuntu-latest
