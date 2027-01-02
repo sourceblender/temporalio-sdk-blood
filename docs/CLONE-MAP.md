@@ -6971,7 +6971,7 @@ whose names are the `live:` family, not `live integ:`). Offline the 8 legs skip.
 |---|---|---|
 | `workflow_tests/continue_as_new.rs::clear_search_attributes_on_continue_as_new` | `WorkflowStartOptions.search_attributes` — **LANDED** by the tail lane (branch `feat/start-options`, 2027-01-02): `packages/client`'s `SearchAttributeField` + `WorkflowStartOptions.search_attributes` + `encode_search_attributes` (the `MemoField` split) ride `build_start_workflow_request`'s field 15; the lang half (`WorkflowContext.search_attributes`, seeded from `InitializeWorkflow.search_attributes` by `apply_jobs`) + the SDK live leg `packages/sdk/clear_search_attrs_live_tests.blood` carry the leg. The dev-server key divergence (their `CustomTextField` needs the unported operator service; the port uses `TemporalChangeVersion`) is dated in the leg's doc | different — LANDED (branch `feat/start-options`): the SDK live leg; the dev-server key divergence dated |
 | `workflow_tests/continue_as_new.rs::continue_as_new_suggested_flag_exposed` | `WorkflowContext.continue_as_new_suggested()` — **LANDED** by the tail lane (branch `feat/start-options`, 2027-01-02): the CORE half was already there (the activation carries `continue_as_new_suggested` + `target_worker_deployment_version_changed`; `wev_history_byte_size_and_can_suggestion_in_activation` reads them); the lang half landed (`WorkflowContext`'s two fields + the accessors, threaded through `drive_activation_for` → `workflow_context_from` on the `timestamp` pattern) + the offline leg `packages/sdk/command_surface_tests.blood::continue_as_new_suggested_flag_exposed`. Their persistent-future vs the port's replay-from-the-top encoding divergence is dated in the leg's doc | different — LANDED (branch `feat/start-options`): the offline leg; the replay-gated encoding dated |
-| `workflow_tests/continue_as_new.rs::wf_completing_with_continue_as_new` | a canned-history leg: `canned_timer_then_continue_as_new` is in `history_builder.blood`, and the `initial_versioning_behavior` is plumbed (`ContinueAsNewOptions.initial_versioning_behavior` → `into_request` → the CAN command → the CAN machine → the wire), but NO leg asserts the `AutoUpgrade` value on the wire | deferred — blocked on a leg for `ContinueAsNewOptions.initial_versioning_behavior` |
+| `workflow_tests/continue_as_new.rs::wf_completing_with_continue_as_new` | **LANDED** (`packages/sdk/command_surface_tests.blood::wf_completing_with_continue_as_new`): canned `canned_timer_then_continue_as_new("1")` through `fake_sdk_run`; the mock's completion assert checks `StartTimer` then `ContinueAsNewWorkflowExecution` with `initial_versioning_behavior == AutoUpgrade` on the `RespondWorkflowTaskCompleted` wire (`CompletionExpect.check_initial_versioning`). Replay-from-the-top, not a persisted future | different — LANDED (branch `feat/deferred-triage`): history-apply via fake-sdk; AutoUpgrade on the wire; replay-from-the-top dated |
 | `workflow_tests.rs::nondeterminism_errors_fail_workflow_when_configured_to` | the SET is ported. The live leg restarts the worker with a different workflow implementation (timer, then activity). **LANDED** (`packages/sdk/worker_restart_live_tests.blood`): `Worker.run` + stop sink, then a second `Worker.new` on the same queue with a different `RegisteredWorkflow` of the same type. The machine-error arm of `failed_completion` now converts (their `managed_run.rs:1193` → `:709`). Both rstest shapes (worker-wide set, per-type set) | different — LANDED (branch `feat/worker-restart`): SDK live leg; no prometheus scrape; cache 0 so no `ResetStickyTaskQueue` |
 | `workflow_tests.rs::wft_timeout_doesnt_create_unsolvable_autocomplete` | a REMOTE ACTIVITY (not a local one), `max_cached_workflows = 0` + `PollerBehavior::SimpleMaximum(1)`, and the WFT-timeout heartbeat on a held ACTIVITY — the 80 % deadline heartbeat (#62) is the LOCAL-ACTIVITY hold (`la_heartbeat_deadline_ns` in `packages/core/activities.blood`), not the remote-activity path | deferred — blocked on the remote-activity WFT-timeout heartbeat |
 | `workflow_tests.rs::slow_completes_with_small_cache` | a WORKER INTERCEPTOR (`on_workflow_activation_completion` sleeps 100 ms) — Blood has no trait objects, and the leg's observable IS the interceptor's slowness | deferred — blocked on the worker-interceptor seam |
@@ -7755,3 +7755,22 @@ Proof, accumulated dev server (291 running workflows at the start; not restarted
 `nondeterminism_errors_fail_workflow_when_configured_to` 20/20 (both rstest shapes each
 run); `history_out_of_order_on_restart` 20/20 after the `TimerStarted` wait (9/20 before
 it). Offline: `a_mismatched_replay_command_fails_the_workflow_when_configured`.
+
+## Deferred triage — `wf_completing_with_continue_as_new` (2027-01-03, branch `feat/deferred-triage`)
+
+The leftovers row named a missing leg, not a missing surface. `canned_timer_then_continue_as_new`
+and `ContinueAsNewOptions.initial_versioning_behavior` → `into_request` → the CAN machine's
+wire copy were already in the tree. The leg is a history-apply, not a live one.
+
+`packages/sdk/command_surface_tests.blood::wf_completing_with_continue_as_new` feeds
+`canned_timer_then_continue_as_new("1")` through `fake_sdk_run` (their
+`build_fake_sdk_with_options` + `worker.run()`). `CompletionExpect.check_initial_versioning`
+reads the `RespondWorkflowTaskCompleted` command's `initial_versioning_behavior` — command-type
+rows cannot see the attribute. Offline, no server. One targeted run green.
+
+### Divergence
+
+- 2027-01-03 — **replay-from-the-top, not a persisted future.** Their `WfWithTimer` awaits the
+  timer then `continue_as_new` on the same future. The port re-executes; `timer()` returns
+  `.Fired` once `apply_jobs` has recorded `FireTimer`, then issues the terminal command. The
+  wire pair (StartTimer, then ContinueAsNew with AutoUpgrade) is their assert.
