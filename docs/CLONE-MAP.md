@@ -2421,7 +2421,9 @@ server returns a partial WFT. There is no `no_sticky` field in their `WorkerConf
 | `both_normal_and_sticky_pollers_poll_concurrently` | — | deferred (concurrent pool + mock that records `sticky_queue_name`) |
 | `wft_poller.rs` `target_change_wakes_balancer`, `small_cache_does_not_starve_nonsticky_poller` | — | deferred (async watch / permit-starvation race) |
 | `wft_poller.rs` timeout / shutdown / poll-error legs | `parked empty buffer poll returns promptly when the sink closes`, `empty_response_after_shutdown_terminates_stream`, `parked buffer poll keeps a task when shutdown closes the sink` | different (the behaviors are covered by three named port tests; upstream's `new_wft_poller` STREAM wrapper is not ported — the port's poller feeds a `std.sync.Sink` channel, so there is no `Stream::next()` to assert on. docs/API-AUDIT.md §7.8 item 2) |
-| `stickyness.rs` (3 integ) | — | deferred (needs a real server + lang SDK sticky worker; live hello-world sticky is the acceptance stand-in) |
+| `timer_workflow_not_sticky` | `gap_s8_live_tests.blood` | matched (cache 0; one `TimerStarted`; workflow completed) |
+| `timer_workflow_timeout_on_sticky` | `gap_s8_live_tests.blood` | matched (failure evicts; one `WorkflowTaskFailed`, one `TimerStarted`) |
+| `cache_miss_ok` | `gap_s8_live_tests.blood` | matched (`request_workflow_eviction`, then a non-sticky replay with `InitializeWorkflow`) |
 
 Lane-1 gap-9 sticky-mode variants: not added. The 7 legs still run against run-retention; assertions unchanged. Follow-up if a caller wants them re-run with `workflows_enable_sticky`.
 
@@ -2617,9 +2619,15 @@ two `replay_flag.rs` legs ported below pin the same behavior end to end.
 | `rejected_update_with_deferred_la_result` | the `add_update_request` protocol-message helper on the poll response + the `Rejected` `UpdateResponse` path (the `DoUpdate`/`run_validator` + held-resolution machinery is ported) |
 | `chunking_mode_is_chosen_only_on_first_completion` | ✓ **LANDED (Lane 7, `b533a55` + `0167ed4`)** — the `WM_DISABLE_WORKFLOW_TASK_CHUNKING` feature pin + the chunked history delivery (`HistoryFeeder`/`HistoryFeederStream`) |
 | `unchunked_local_activity_heartbeats_do_not_activate_lang` | ✓ **LANDED** (`feat/gap-fixes-6`) — the Fanout driver (`RdFanoutWorkflow`) and `ReplayManager` were already in-tree (Lane 7). Both `legacy_query_before_heartbeat` values. The "still needs Fanout" note was stale |
+| `unchunked_held_la_resolutions_preserve_separate_activations` | ✓ **LANDED** (`feat/gap-fixes-9`) — the held-resolution replay driver was already in-tree; the "branching responder" note did not match this test. See the appended table |
+| `cancel_does_not_pull_resolution_from_later_activation` | ✓ **LANDED** (`feat/gap-fixes-9`) — the job-name table selects `["la-1"]` / `["la-3"]`. See the appended table |
+| `each_local_activity_marker_records_its_position` | ✓ **LANDED** (`feat/gap-fixes-9`) — `JobReply` / `job_reply_for` plus `rp_resolve`. See the appended table |
 | `unchunked_held_la_resolutions_preserve_separate_activations` | the marker's `activation_index` (the builder's mutator closure was replaced by `complete_time`; `activation_index` is `.None`) |
 | `cancel_does_not_pull_resolution_from_later_activation` | the marker's `activation_index` + the Fanout driver |
 | `each_local_activity_marker_records_its_position` | the marker's `activation_index` + the closure responders |
+| `unchunked_held_la_resolutions_preserve_separate_activations` | **CORRECTED 2027-01-03:** the marker's `activation_index` is **NO LONGER the blocker** — L0-j shipped the sink (`add_local_activity_marker_at`, `history_builder.blood:682`), the machine stamps the index (`local_activity_machine.blood:756,812`), and `lad_has_held_preresolution` (`local_activity_data.blood:216`) reads it. What remains is the **branching responder** (`RdReplayMode` needs a job-name-matching variant) |
+| `cancel_does_not_pull_resolution_from_later_activation` | **CORRECTED 2027-01-03:** as above — the index blocker is GONE; the Fanout driver landed (Lane 7) and the remaining blocker is the branching responder |
+| `each_local_activity_marker_records_its_position` | **CORRECTED 2027-01-03:** as above — the index blocker is GONE; the remaining blocker is the **branching responder** (upstream's `respond` closure matches on the activation's job names; the port's `RdReplayMode::Respond { on_first }` is a fixed three-variant enum) |
 | `HistoryFeeder`/`HistoryFeederStream` | ✓ **LANDED (Lane 7, `3783a3d` + `0167ed4`)** — the lang-side feed with the `WorkflowReplayer` (`history_feeder_streams_until_dropped`) |
 
 ### The L0-c conflict shape (merge note)
@@ -3181,7 +3189,10 @@ fixtures) landed in the three commits before this lane's SDK + test commits.
   and no ported leg reads them back.
 - 2027-01-01 — **the `WorkflowHistory` JSON round-trip is deferred.** Their legs serialize +
   re-parse the history (`to_json` / `from_json`); the port's `WorkflowHistory` carries no `Json`
-  derive, so the legs feed the constructed history directly.
+  derive, so the legs feed the constructed history directly. **Closed 2027-01-01** — the
+  "no `Json` derive" reason was stale (`@derive(std.Json)` exists); the generated history types
+  still cannot take it. A hand-written prost-compatible codec landed for the event types those
+  legs use. See "WorkflowHistory JSON round-trip".
 - 2027-01-01 — **the 12 `integ_tests/workflow_tests/replay.rs` legs are deferred** — they need
   the fake-sdk harness + timer lang support the replay worker's `replay.rs` suite uses, which the
   lang slice does not have yet.
@@ -3205,9 +3216,10 @@ tree that reads a fixture off disk; the pattern is reusable for any future file-
   harness).
 - **The gold/fanout/chunking/history_info family** is DONE at the core level (`0167ed4`); a lane
   needing them reads the fixtures via the `rd_gold_histories` pattern above.
-- **Still blocked:** the 12 `replay.rs` legs (fake-sdk harness + timer lang support), the
-  `WorkflowHistory` JSON round-trip (no `Json` derive), and the marker `activation_index`
-  extension (the L0-i deferred rows that ride it).
+- **Still blocked:** the 12 `replay.rs` legs (fake-sdk harness + timer lang support), and the
+  marker `activation_index` extension (the L0-i deferred rows that ride it). The
+  `WorkflowHistory` JSON round-trip is no longer on this list — see "WorkflowHistory JSON
+  round-trip".
 ## M6 Lane 3b — the update-protocol core_tests (2027-01-01, `packages/core`, branch `feat/m6-lane3b`)
 
 Shipped: **17** worker-level legs of `crates/sdk-core/src/core_tests/updates.rs` (plus their
@@ -3352,9 +3364,54 @@ builder's mutator closure had been replaced by `complete_time`, so the index sta
 | `cancel_child_workflow_command_is_annotated` | same name (worker-driven) | matched (2/2). Machine-level `cw_cancel_child_workflow_command_is_annotated` not duplicated |
 | `patch_search_attribute_upsert_is_annotated` | same name | matched (marker + `TemporalChangeVersion` upsert) |
 | `cancel_nexus_operation_command_is_annotated` | — | deferred (no Nexus machine; Lane 6 / L0-f) |
-| `local_activity_marker_records_activation_index` | new, pins the builder sink | different (not one of their names) |
+| `local_activity_marker_records_activation_index` | new, pins the builder sink | different (not one of their names) — **CORRECTED 2027-01-03: the "not one of their names" was a FALSE absence**; the upstream leg EXISTS (`managed_run.rs::each_local_activity_marker_records_its_position` @3275) and is tracked as **deferred** at CLONE-MAP:2622. See the dated note below |
 
 ### Divergences
+
+- 2027-01-03 (the counterpart-harvest lane) — **the row's "not one of their names" was a FALSE
+  absence, and the deferred row's blocker is STALE.** The row said the port's
+  `local_activity_marker_records_activation_index` matches no upstream leg. Searching upstream by
+  the **scenario** — "a local activity marker records the position it was delivered in" — finds the
+  leg:
+
+  | | upstream | port |
+  |---|---|---|
+  | leg | `crates/sdk-core/src/worker/workflow/managed_run.rs::each_local_activity_marker_records_its_position` @3275 | `packages/core/event_groups_tests.blood:92` `test "local_activity_marker_records_activation_index"` |
+  | the observable | each LA marker's `(seq, activation_index, activation_sub_index)` — the assert @3345-3353 pins `[(1, Some(2), Some(0)), (2, Some(1), Some(0)), (3, Some(1), Some(1)), (4, Some(2), Some(1))]` | the port's leg pins `seq == 2`, `activity_id == "la-2"`, `activation_index == Some(3)`, `activation_sub_index == Some(1)` — **on the BUILDER SINK**, not on a worker-driven marker |
+  | the level | the machine's behaviour: core records the position at **each site that resolves one** (a result, the cancel of a running LA, the cancel of a queued one), then a replay reproduces the same activations | the history builder's ability to *carry* the index — the substrate the machine leg needs |
+
+  So the upstream leg **exists**, it is already **tracked as deferred** at `CLONE-MAP.md:2622`
+  (L0-i), and the port's leg is the **substrate** it needs, not a port-only test. **The verdict
+  does not move** (`different`); what moves is the *label* — "not one of their names" implied
+  "no upstream counterpart", and there is one.
+
+  **The deferred row's stated blocker is stale.** `CLONE-MAP.md:2620-2622` says these three legs are
+  blocked on *"the marker's `activation_index` (the builder's mutator closure was replaced by
+  `complete_time`; `activation_index` is `.None`)"*. That is **no longer true** — this very lane
+  (L0-j) shipped the sink:
+
+  - `packages/core/history_builder.blood:682` `add_local_activity_marker_at(…, activation_index,
+    activation_sub_index)` writes both fields into the marker details;
+  - `packages/core/local_activity_machine.blood:756,812` the machine stamps
+    `activation_index: .Some(slot.activation_index)` / `activation_sub_index: .Some(slot.sub_index)`
+    onto the marker it emits — upstream's `local_activity_state_machine.rs:280-281,339-340`;
+  - `packages/core/local_activity_data.blood:216` `lad_has_held_preresolution` is a faithful port
+    of upstream's `has_held_preresolution` (`local_acts.rs:105-110`) — it **reads** the marker's
+    `activation_index` and compares it to the activation.
+
+  **What still blocks the three L0-i legs is the BRANCHING RESPONDER, not the index.** Upstream's
+  leg drives a `respond` closure that matches on the activation's **job names** (`["init"]` →
+  schedule three LAs; `["la-2","la-3"]` → cancel 1, schedule 4, cancel 4). The port's replay
+  driver offers `RdReplayMode::Fanout` and `RdReplayMode::Respond { on_first: RdOnFirstResult }`
+  (`packages/core/replay_tests.blood:472-475`), and `RdOnFirstResult` is a **three-variant enum**
+  (`.Nothing` / `.CancelActivity` / `.CancelLaThenActivity`) — a fixed responder, not a
+  job-name-matching closure. **The three L0-i legs therefore need a new responder mode**, and that
+  is the real, named follow-up: `RdReplayMode` gains a job-name-branching variant, then
+  `each_local_activity_marker_records_its_position`,
+  `unchunked_held_la_resolutions_preserve_separate_activations` and
+  `cancel_does_not_pull_resolution_from_later_activation` become writable. The searches that
+  produced this are recorded in [docs/LEDGER-AUDIT.md](LEDGER-AUDIT.md) §"Absence claims must be
+  searched by scenario, not by our strings" (2027-01-03).
 
 - 2027-01-01 — **Empty id / label fails instead of panicking.** Their `EventGroup::new` /
   `with_label` assert. Blood has no panic-and-catch; the constructors fail `EventGroupError`.
@@ -3372,6 +3429,13 @@ builder's mutator closure had been replaced by `complete_time`, so the index sta
   `cancel_does_not_pull_resolution_from_later_activation` need the Fanout replay driver in
   `replay_tests.blood` (Qwen's file). The builder can now record the index; the drivers are not
   cheap and are not this lane's.
+  > **2027-01-03 (the counterpart-harvest lane) — the Fanout half of this blocker is also GONE.**
+  > The Fanout driver landed with Lane 7 (`RdFanoutWorkflow`, `replay_tests.blood:535`; the
+  > L0-i deferred table's `local_activity_fanout_replay` row is marked `✓ LANDED (Lane 7)`). The
+  > **remaining** blocker for the three legs is the **branching responder** — upstream's `respond`
+  > closure matches on the activation's JOB NAMES, and the port's `RdReplayMode::Respond { on_first }`
+  > is a fixed three-variant enum. See the 2027-01-03 entry at the top of this section's
+  > Divergences for the full citation set, and the L0-i deferred table's three corrected rows.
 - 2027-01-01 — **`stickyness.rs` is unrelated.** Those three integ legs still need a real server
   and the lang SDK sticky worker (L0-c). Event groups do not unblock them.
 
@@ -4114,12 +4178,48 @@ of this entry (the gatekeeper fans it out; this lane is stage 1 only).
 | --- | --- | --- | --- | --- |
 | 1 | `workflow_tests/replay.rs::replay_using_wf_function` | same name | matched shape: the replayer × `TimersWf` × `canned_long_sequential_timers(10)` — ten sequential timers, each firing in its own workflow task, replayed through the REAL user fn. Their leg runs a full SDK worker over the core replay worker; ours the lang `WorkflowReplayer` (the same drive loop) | matched |
 | 2 | `core_tests/workflow_tasks.rs::single_timer` (the `wt_single_timer` shape) | `timers_wf schedules a timer, FireTimer unblocks it, the loop schedules the next` | their core leg HAND-PLAYS the commands; ours drives the real fn through `drive_activation_for` (init → `StartTimer(seq=1)` → `FireTimer(1)` → `StartTimer(seq=2)` → `FireTimer(2)` → complete with `"2 timers fired"`) | different |
-| 3 | `workflow_context.rs`'s `workflow_time()` API (no dedicated test) | `workflow_time is the activation's workflow-time clock` | the clock is the activation timestamp (proto round-trip asserted: `1767225600`), `.None` before the first WFT start | matched |
+| 3 | `workflow_context.rs`'s `workflow_time()` API — **CORRECTED 2027-01-03: the "(no dedicated test)" annotation was a FALSE absence** (see the dated note below) | `workflow_time is the activation's workflow-time clock` | the clock is the activation timestamp (proto round-trip asserted: `1767225600`), `.None` before the first WFT start | matched |
 | 4 | `workflow_context.rs`'s `random()` / `WorkflowRandomState` | `the random stream is deterministic from the randomness seed` | same seed → same draws; a different seed → different draws; `UpdateRandomSeed` overrides the init seed | different |
 | 5 | the live oracle (their `timer_workflow_history.bin`'s source workflow) | `live: a timer workflow runs end-to-end and the result proves the timers fired` | 2 sequential timers on the dev server (3 WFTs, `NewWFT` ×3 in the transcript); `get_result` = `"2 timers fired"` — the workflow completes only after BOTH `FireTimer` jobs | matched |
 | 6 | `workflow_replayer_tests.rs::workflow_replayer_reports_nondeterminism` (UPGRADED) | same name (`replay_tests.blood`) | the nondeterminism branch now calls the real `timer()` API instead of pushing `StartTimer` by hand — the NDE still lands (the recorded history has no timer), and the timer seq is now their timer counter's 1, not the activity counter's 2 | matched |
 
 ### Divergences
+
+- 2027-01-03 (the counterpart-harvest lane) — **row 3's "(no dedicated test)" was a FALSE absence.**
+  The row claimed no upstream leg exercises `workflow_time()`. Searching upstream for the
+  **scenario** (the *observable* — "the activation's timestamp IS the workflow clock") rather than
+  for the *API name* finds **three** upstream legs that assert exactly that observable, and the
+  port already has the strongest of them:
+
+  | upstream leg (cited) | what it asserts about the activation's timestamp | the port's counterpart |
+  |---|---|---|
+  | `crates/sdk-core/src/core_tests/workers.rs::unchunked_history_skips_jobless_tasks` @74 (the assert @117-123) | `activation.timestamp == Some(Timestamp { seconds: 100 + final_started_id, nanos: 0 })` — the activation's timestamp IS the WFT-started event's time | `packages/core/core_tests_workers.blood:954` `test "unchunked_history_skips_jobless_tasks"` — asserts the same (the port's timestamp base is `1_700_000_000 + event_id`); **this is the CLONE-MAP's row 13 of the 16-leg worker-lifecycle table (`matched`)** |
+  | `crates/sdk-core/src/core_tests/workers.rs::signals_in_separate_heartbeat_tasks_preserve_live_clocks` @139 (the observed tuple @188-192) | each activation's `timestamp` is the WFT-started event's time | `packages/core/core_tests_workers.blood` (the same file; the leg is `matched` as row 14) |
+  | `crates/sdk-core/tests/integ_tests/workflow_tests/local_activities.rs::legacy_query_must_not_execute_local_activity` @3026 (the asserts @3106, @3132, @3160) | `activation.timestamp == history.last_event().event_time` — the clock is the **history's** time, not the wall clock — and it **persists unchanged** across the query activation | **NOT PORTED — named as a follow-up below** |
+
+  The searches that produced the null (and the ones that did not) are recorded in
+  [docs/LEDGER-AUDIT.md](LEDGER-AUDIT.md) §"Absence claims must be searched by scenario, not by
+  our strings" (2027-01-03). **The verdict does not move** — the row was already `matched`, and the
+  port's test asserts the *source* of the clock, which is a **stronger** claim than upstream's
+  (upstream's legs assert the clock's *value*; only the `workers.rs` pair asserts its *source*).
+  What moves is the **annotation**: the row is no longer "no dedicated test", it names the three
+  upstream legs it is matched against.
+
+  **The two `workflow_time()`-CALLER legs** (already in [docs/COUNTS.md](COUNTS.md)'s table of
+  live integ legs — `local_activities.rs:101,108` (`OneLocalActivityWf::run`), `chunking.rs:72,75`,
+  `rejected_update_persistence.rs:57,61,70`, `sdk/src/workflow_future.rs:775`) assert the clock
+  **advances** and **gates a wait**. The port's leg asserts the clock's **source**. Both are the
+  same API; the port's leg is the one that pins the semantics upstream's `workflow_context.rs:551-558`
+  actually implements.
+
+  **Follow-up (named, not hidden):** upstream's
+  `local_activities.rs::legacy_query_must_not_execute_local_activity` (4 rstest cases:
+  `task_started` × `cached` × `unchunked`) is **not ported and appears in no deferred list** — a
+  fresh gap this lane found. It asserts the activation's timestamp equals the history's last event
+  time and that it survives a legacy-query activation. The port's `wm_set_current_time`
+  (`packages/core/workflow_machines.blood:367-374`) is a faithful port of their `set_current_time`
+  (`workflow_machines.rs:1291-1294`), and the clock's *value* is already asserted by the two
+  `workers.rs` legs, so the leg is **small** — but it is a leg, and it is not written.
 
 - 2027-01-01 — **`TimerResult.Cancelled` is unreachable in this slice.** Their timer future resolves
   `Fired` or `Cancelled`; cancellation (`TimerOptions.cancellation_token`, the `CancelTimer`
@@ -4442,7 +4542,7 @@ Their surfaces: `cancel_wf.rs`'s `CancelledWf` + `cancel_during_timer` + the shi
 | # | their test | ours | notes | status |
 | --- | --- | --- | --- | --- |
 | 6 | `cancel_wf.rs`'s `CancelledWf` (the cancel job + the waiting run) | `a cancel job cancels the run and a waiting function observes it` | the `CancelWorkflow` job cancels the run (first reason wins, idempotent, empty reason → `.None`); the failure carries the reason | different |
-| 7 | `cancel_wf.rs::cancel_during_timer` (the timer-cancel family) | `a cancelled timer resolves TimerResult.Cancelled with a CancelTimer command` | stage 1's divergence RESOLVES — `TimerResult.Cancelled` is reachable; the `CancelTimer` command ships | matched |
+| 7 | `cancel_wf.rs::cancel_during_timer` (the timer-cancel family) | `a cancelled timer resolves TimerResult.Cancelled with a CancelTimer command` | stage 1's divergence RESOLVES — `TimerResult.Cancelled` is reachable; the `CancelTimer` command ships. **But the upstream leg's observable is at a different layer**: upstream (`cancel_wf.rs` @103) asserts the **server-side** execution status is `Canceled` (read via `describe()`); the port asserts the **lang-side** resolution + the `CancelTimer` command. The server-side status has no lang-side oracle leg (see the "the cancellation termination is a workflow FAILURE" divergence below) — the same reason rows 6 and 10 are `different` | different |
 | 8 | `workflow_context.rs::cancelled_timer_accepts_only_one_late_fire` | `a cancelled timer accepts only one late fire` | the late `FireTimer` is SWALLOWED (the `apply_jobs` FireTimer arm checks `cancelled_timers`); the timer stays cancelled | matched |
 | 9 | `workflow_context.rs::fired_timer_does_not_accept_another_fire_after_cancel` | `a fired timer does not accept a cancel` | the fired check precedes the cancel path — a fired timer never re-resolves, no `CancelTimer` ships | matched |
 | 10 | `cancel_wf.rs::detached_token_shields_work_after_workflow_cancellation` (`ShieldedCancellationWf`) | `a detached cancellation token shields the timer from the workflow cancellation` | the explicit `TimerOptions.cancellation_token` REPLACES the root inheritance — the workflow's cancellation does not resolve the timer; it still fires | different |
@@ -4595,54 +4695,195 @@ memo + retry policy + search attributes inherit).
 
 ### The options.rs legs (10 of 11 by name)
 
-| # | their test (`workflow_context/options.rs`) | ours | notes |
-|---|---|---|---|
-| 1 | `activity_cancellation_default_preserves_sdk_behavior` | same name | — |
-| 2 | `child_workflow_cancellation_defaults_to_wait_for_completion` | same name | + the seq/id/type command assertions |
-| 3 | `other_policy_defaults_preserve_sdk_behavior` | same name | — |
-| 4 | `continue_as_new_options_maps_backoff_start_interval_to_request` | same name | + the versioning-intent mapping |
-| 5 | `activity_options_with_start_to_close_timeout_wrapper_supports_builder_chaining` | same name | the builder's chaining is the struct spread (`..base`) |
-| 6 | `activity_options_with_schedule_to_close_timeout_wrapper_supports_builder_chaining` | same name | — |
-| 7 | `activity_options_both_close_timeouts_map_to_command` | same name | — |
-| 8 | `local_activity_arguments_marker_option_maps_to_command` | same name | + the 100s `schedule_to_close` normalization their `into_command` runs |
-| 9 | `child_workflow_run_timeout_uses_run_timeout_field` | same name | — |
-| 10 | `child_workflow_run_timeout_none_when_unset` | same name | + the `Unspecified` → `AllowDuplicate` mapping (their match INSIDE `into_command`) |
-| 11 | `child_versioning_overrides_map_to_command` | **DEFERRED** | experimental — no `WorkerDeploymentVersion` analogue (the standing deferral) |
+| # | their test (`workflow_context/options.rs`) | ours | notes | status |
+|---|---|---|---|---|
+| 1 | `activity_cancellation_default_preserves_sdk_behavior` | same name | — | matched |
+| 2 | `child_workflow_cancellation_defaults_to_wait_for_completion` | same name | + the seq/id/type command assertions | matched |
+| 3 | `other_policy_defaults_preserve_sdk_behavior` | same name | — | matched |
+| 4 | `continue_as_new_options_maps_backoff_start_interval_to_request` | same name | + the versioning-intent mapping | matched |
+| 5 | `activity_options_with_start_to_close_timeout_wrapper_supports_builder_chaining` | same name | the builder's chaining is the struct spread (`..base`) | matched |
+| 6 | `activity_options_with_schedule_to_close_timeout_wrapper_supports_builder_chaining` | same name | — | matched |
+| 7 | `activity_options_both_close_timeouts_map_to_command` | same name | — | matched |
+| 8 | `local_activity_arguments_marker_option_maps_to_command` | same name | + the 100s `schedule_to_close` normalization their `into_command` runs | matched |
+| 9 | `child_workflow_run_timeout_uses_run_timeout_field` | same name | — | matched |
+| 10 | `child_workflow_run_timeout_none_when_unset` | same name | + the `Unspecified` → `AllowDuplicate` mapping (their match INSIDE `into_command`) | matched |
+| 11 | `child_versioning_overrides_map_to_command` | **DEFERRED** | experimental — no `WorkerDeploymentVersion` analogue (the standing deferral) | deferred |
+
+> **2027-01-02 (the M3 marking lane) — the status column, and why these verdicts.**
+> The 11 rows of this table were UNMARKED: the last cell was prose (the `notes` column), not a
+> verdict. The verdicts above rest on the TREE, not on inference:
+>
+> - **rows 1–10 — `matched`.** Each is a port **BY NAME**: `packages/sdk/command_surface_tests.blood`
+>   declares `test "<their name>"` for all ten (lines 43, 48, 63, 70, 89, 112, 134, 164, 188, 219),
+>   and each declaration's doc comment names the upstream leg it ports. The upstream names are
+>   `crates/workflow/src/workflow_context/options.rs` @ 5aee6c9 — the same names, so the
+>   "same name" cell is literally true for these ten.
+> - **row 11 — `deferred`.** The tree has NO declaration for `child_versioning_overrides_map_to_command`
+>   (the file's own header says so: "10 legs ported BY NAME; `child_versioning_overrides_map_to_command`
+>   is deferred"), and this section's "Deferred-with-reason" list names it explicitly
+>   ("experimental — the `WorkerDeploymentVersion` type has no analogue (the standing deferral)").
+>   The row's own cell already said **DEFERRED**; the column now says it in the parser's vocabulary.
+>
+> The table's heading ("10 of 11 by name") agrees with the tree: ten `same name` rows, one
+> deferred row. Nothing here is inferred.
 
 ### The child-workflow legs
 
-| # | their test | ours | notes |
-|---|---|---|---|
-| 12 | `workflow_context.rs::child_start_failure_preserves_server_cause` | same name | the 4-cause loop (999 → `Unknown` passthrough); the api-i32 → lang mapping is core's `child_start_fail_cause_to_lang` (M5b-1), so the ctx-level leg loops the LANG causes |
-| 13 | the unblocked start future (`start_child_workflow` + `unblock(WorkflowStart(Succeeded))`) | `a recorded child start resolution hands the started handle back` | no command on the resolution path; `Cancelled` start → `a cancelled child start resolution fails the call` |
-| 14 | `StartedChildWorkflow::result()` | `await_child_result decodes the child's result` | completed / failed / cancelled / unresolved — 4 legs in one test |
-| 15 | `StartedChildWorkflow::cancel` (first-reason-wins — their `custom_token_cancels_command_backed_operations` asserts exactly one cancel with the first reason) | `cancel_child keeps the first reason` | the dedupe list seeds from the run state, rides back through `WorkflowFinish.cancelled_children` |
-| 16 | `child_workflows.rs::cancel_child_after_cancel_external_uses_correct_seq` | same name | the seq counters are INDEPENDENT per family (cancel-external seq 1 → child seq stays 1) |
-| 17 | `random_is_deterministic_for_supported_numeric_types`'s `uuid4` assertion | `a default child workflow id is deterministic per seed` | two runs, same seed → same v4-shaped id (8-4-4-4-12); the draw precedes the resolution check (replay re-derives) |
-| 18 | `custom_token_cancels_command_backed_operations` (the child + signal legs — the timer/activity/local-activity legs are stages 1-2) | `an already-cancelled token cancels the child and signal commands at once` | the dated PULL divergence below; the cancel rides the same completion WITH the token's reason |
+| # | their test | ours | notes | status |
+|---|---|---|---|---|
+| 12 | `workflow_context.rs::child_start_failure_preserves_server_cause` | same name | the 4-cause loop (999 → `Unknown` passthrough); the api-i32 → lang mapping is core's `child_start_fail_cause_to_lang` (M5b-1), so the ctx-level leg loops the LANG causes | matched |
+| 13 | the unblocked start future (`start_child_workflow` + `unblock(WorkflowStart(Succeeded))`) | `a recorded child start resolution hands the started handle back` | no command on the resolution path; `Cancelled` start → `a cancelled child start resolution fails the call` | matched |
+| 14 | `StartedChildWorkflow::result()` | `await_child_result decodes the child's result` | completed / failed / cancelled / unresolved — 4 legs in one test | matched |
+| 15 | `StartedChildWorkflow::cancel` (first-reason-wins — their `custom_token_cancels_command_backed_operations` asserts exactly one cancel with the first reason) | `cancel_child keeps the first reason` | the dedupe list seeds from the run state, rides back through `WorkflowFinish.cancelled_children` | matched |
+| 16 | `child_workflows.rs::cancel_child_after_cancel_external_uses_correct_seq` | same name | the seq counters are INDEPENDENT per family (cancel-external seq 1 → child seq stays 1) | matched |
+| 17 | `random_is_deterministic_for_supported_numeric_types`'s `uuid4` assertion | `a default child workflow id is deterministic per seed` | two runs, same seed → same v4-shaped id (8-4-4-4-12); the draw precedes the resolution check (replay re-derives) | different |
+| 18 | `custom_token_cancels_command_backed_operations` (the child + signal legs — the timer/activity/local-activity legs are stages 1-2) | `an already-cancelled token cancels the child and signal commands at once` | the dated PULL divergence below; the cancel rides the same completion WITH the token's reason | different |
+
+> **2027-01-02 (the M3 marking lane) — the status column, and why these verdicts.**
+> The 7 rows of this table were UNMARKED (the last cell was prose). Every verdict rests on
+> the TREE — `packages/sdk/command_surface_tests.blood` declares a leg for all seven, and
+> each declaration's doc comment names the upstream surface it ports:
+>
+> - **row 12 `matched`, row 16 `matched`** — ported BY NAME. The upstream names are
+>   `crates/workflow/src/workflow_context.rs::child_start_failure_preserves_server_cause`
+>   (@4228) and `crates/sdk-core/tests/integ_tests/workflow_tests/child_workflows.rs::cancel_child_after_cancel_external_uses_correct_seq`
+>   (@1803); our declarations carry the SAME two names.
+> - **rows 13, 14, 15 `matched`** — these rows name an upstream API SURFACE, not an upstream
+>   test. The tree's own doc comments carry the mapping ("Their unblocked start future…",
+>   "Their `temporalio.workflow.StartedChildWorkflow::result()`…", "Their
+>   `temporalio.workflow.StartedChildWorkflow::cancel` — idempotent, FIRST reason wins"), and
+>   the upstream surfaces exist (`start_child_workflow` @2748, `StartedChildWorkflow::result`
+>   @3881, `StartedChildWorkflow::cancel` @3899). The observables are the same ones upstream
+>   asserts: one cancel command carrying the FIRST reason; the four result outcomes.
+> - **row 17 `different`** — the DATE DIVERGENCE, not a guess: "the uuid4 draw is two
+>   `u64`s" (2027-01-01) — upstream draws ONE `u128` and builds a UUID from it
+>   (`workflow_context.rs` @493); the port draws two `u64`s. The determinism property upstream
+>   asserts (`first.uuid4() == second.uuid4()`) still holds, but the draw is not the same
+>   draw — the same divergence the M7 bookkeeping marked `different` for stage 1's
+>   `random()` row.
+> - **row 18 `different`** — the dated divergence NAMES this leg: "an ALREADY-CANCELLED token
+>   reads as an immediate cancel (the stage-2c PULL divergence's child/signal legs)"
+>   (2027-01-01) — and it cites `custom_token_cancels_command_backed_operations'`
+>   `child_cancellations[0].reason == "group cancelled"` by name. The SCENARIO differs, not
+>   only the mechanism: upstream starts the child with a LIVE token and cancels it AFTER
+>   (`token.cancel_with_reason("group cancelled")` at `workflow_context.rs` @4421 — the leg
+>   proves a cancel after the start still propagates), while ours cancels the token BEFORE
+>   the start and reads it at start/signal time. The observable upstream asserts (exactly
+>   ONE `CancelChildWorkflowExecution` carrying the token's reason) is what ours asserts too,
+>   but a different scenario is exercised, so the row is `different` — the same call the M7
+>   bookkeeping made for the stage-2d rows the PULL divergence names. Upstream's
+>   timer/activity/local-activity/nexus halves of the same leg are stages 1-2 and the nexus
+>   half is deferred (stage 6's submission boundary); this row names the child + signal
+>   halves only.
 
 ### The signal / cancel-external legs
 
-| # | their test | ours | notes |
-|---|---|---|---|
-| 19 | `signal_workflow`'s target mapping (`SignalWorkflowTarget`) | `signal_workflow maps child and external targets to commands` | `Child` → `ChildWorkflowId`; `External` → `WorkflowExecution(NamespacedWorkflowExecution)`; `run_id.unwrap_or_default()` |
-| 20 | `ExternalWorkflowHandle` (`external_workflow` + `signal` / `cancel`) | `an external workflow handle signals and cancels its target` | the handle carries the worker's namespace; the cancel counter is independent of the signal counter |
-| 21 | the `register_unblocker(SignalExternal / RequestCancelExternal)` replay re-execution | `recorded signal and cancel-external resolutions answer the calls` | ok + failed legs for both families |
-| 22 | `cancelled_operations`' `CancellableID::SignalExternalWorkflow` idempotency | `cancel_signal_workflow is idempotent` | the second call is a no-op |
+| # | their test | ours | notes | status |
+|---|---|---|---|---|
+| 19 | `signal_workflow`'s target mapping (`SignalWorkflowTarget`) | `signal_workflow maps child and external targets to commands` | `Child` → `ChildWorkflowId`; `External` → `WorkflowExecution(NamespacedWorkflowExecution)`; `run_id.unwrap_or_default()` | matched |
+| 20 | `ExternalWorkflowHandle` (`external_workflow` + `signal` / `cancel`) | `an external workflow handle signals and cancels its target` | the handle carries the worker's namespace; the cancel counter is independent of the signal counter | matched |
+| 21 | the `register_unblocker(SignalExternal / RequestCancelExternal)` replay re-execution | `recorded signal and cancel-external resolutions answer the calls` | ok + failed legs for both families | matched |
+| 22 | `cancelled_operations`' `CancellableID::SignalExternalWorkflow` idempotency | `cancel_signal_workflow is idempotent` | the second call is a no-op | matched |
+
+> **2027-01-02 (the M3 marking lane) — the status column, and why these verdicts.**
+> The 4 rows of this table were UNMARKED (the last cell was prose). All four are `matched`,
+> and each rests on the TREE plus the upstream source it ports:
+>
+> - **row 19** — `packages/sdk/command_surface_tests.blood:586` declares
+>   `test "signal_workflow maps child and external targets to commands"`, and the upstream
+>   mapping it ports is IDENTICAL, not merely similar: upstream's `signal_workflow` builds
+>   `SignalWorkflowTarget::Child { workflow_id }` → `Target::ChildWorkflowId` and
+>   `External { namespace, workflow_id, run_id }` → `Target::WorkflowExecution(
+>   NamespacedWorkflowExecution { .., run_id: run_id.unwrap_or_default() })`
+>   (`crates/workflow/src/workflow_context.rs` @1654-1670) — the same `unwrap_or_default()`
+>   the row's note names, and the same `SignalWorkflowTarget` enum shape
+>   (`workflow_interceptors.rs` @1269).
+> - **row 20** — `command_surface_tests.blood:667` declares the leg. The upstream surface
+>   carries a namespace too: `pub struct ExternalWorkflowHandle { workflow_id, run_id,
+>   namespace, .. }` (@3942) — so the observable (the handle's namespace reaching the
+>   target) is the same on both sides.
+> - **row 21** — `command_surface_tests.blood:725` declares the leg. The upstream surface is
+>   `fn register_unblocker(&self, id: PendingCommandId, unblocker: oneshot::Sender<UnblockEvent>)`
+>   (@706); the observable — a recorded resolve job answers the call and NO command rides
+>   that execution — is what ours asserts (ok + failed, both families).
+> - **row 22** — `command_surface_tests.blood:801` declares the leg. The dated divergence
+>   states the SAME observable: "the cancel dedupe lists are full write-backs … `cancel_child`
+>   is first-reason-wins; `cancel_signal_workflow(seq)` is idempotent" (2027-01-01). The
+>   mechanism differs (upstream's `cancelled_operations.insert` returning false; ours a
+>   write-back list), the observable does not.
 
 ### The continue-as-new legs (sdk side)
 
-| # | their test | ours | notes |
-|---|---|---|---|
-| 23 | `WorkflowContext::continue_as_new` (the `WorkflowTermination::continue_as_new` leg) | `continue_as_new builds the continuation attributes` | the default inherits the run's type; the overrides win |
-| 24 | the runner's terminal-command arm | `the runner emits a terminal continue-as-new command` | `drive_activation_for`'s `.Err(.ContinueAsNew)` leg — finished + the command rides the completion |
+| # | their test | ours | notes | status |
+|---|---|---|---|---|
+| 23 | `WorkflowContext::continue_as_new` (the `WorkflowTermination::continue_as_new` leg) | `continue_as_new builds the continuation attributes` | the default inherits the run's type; the overrides win | different |
+| 24 | the runner's terminal-command arm | `the runner emits a terminal continue-as-new command` | `drive_activation_for`'s `.Err(.ContinueAsNew)` leg — finished + the command rides the completion | different |
+
+> **2027-01-02 (the M3 marking lane) — the status column, and why these verdicts.**
+> The 2 rows of this table were UNMARKED (the last cell was prose). Both are `different`,
+> and both rest on the DATED DIVERGENCE this section already records:
+>
+> - **row 23** — "**continue-as-new is a YIELD.**" (2027-01-01): "Their `continue_as_new` always
+>   returns `Err(WorkflowTermination::continue_as_new)`; the port folds the termination into
+>   `WorkflowYield.ContinueAsNew { attributes }`". The upstream surface is
+>   `pub fn continue_as_new(...)` (`crates/workflow/src/workflow_context.rs` @2009) and the
+>   divergence names it. The tree declares the leg
+>   (`packages/sdk/command_surface_tests.blood:820`, `test "continue_as_new builds the
+>   continuation attributes"`), and the row's own doc comment says "the
+>   `WorkflowTermination::continue_as_new` leg (always Err)" — the mechanism differs from
+>   upstream's, so the row is `different`.
+> - **row 24** — the same dated divergence names the PORT side explicitly: "`drive_activation_for`'s
+>   arm emits the terminal `ContinueAsNewWorkflowExecution` command + `finished: true`".
+>   The tree declares the leg (`command_surface_tests.blood:875`, `test "the runner emits a
+>   terminal continue-as-new command"`). Upstream's runner arm is the `wf_completing_with_
+>   continue_as_new` integ leg (`crates/sdk-core/tests/integ_tests/workflow_tests/
+>   continue_as_new.rs` @165), which asserts the `ContinueAsNewWorkflowExecution` command — the
+>   same command, reached through a different mechanism (ours folds the termination into a
+>   YIELD; upstream's is a `WorkflowTermination`).
 
 ### Fake-sdk + live
 
-| # | their test | ours | notes |
-|---|---|---|---|
-| 25 | `child_workflows.rs::single_child_workflow` (the canned core leg) | `fake-sdk: a parent starts a child and gets its result` | the child lifecycle INLINE in the parent's history (their canned shape — including the preamble's second full task; without it both resolves bundle into one activation); the start command must carry the started event's wf id + type (the child machine's determinism check); the completion's RESULT payload is built inline (their `add_child_wf_completed` carries none). 3 activations, all replaying; the run finishing at (3) ends the drive |
-| 26 | the stage-3 live requirement | `live: a parent workflow starts a child and proves the chain` | `ParentWf` starts `ChildWf` + awaits the result; `run_until_completions(2)`; `get_result(parent)` == `"parent saw child says hi"` — the chain proven end-to-end on the dev server |
+| # | their test | ours | notes | status |
+|---|---|---|---|---|
+| 25 | `child_workflows.rs::single_child_workflow` (the canned core leg) | `fake-sdk: a parent starts a child and gets its result` | the child lifecycle INLINE in the parent's history (their canned shape — including the preamble's second full task; without it both resolves bundle into one activation); the start command must carry the started event's wf id + type (the child machine's determinism check); the completion's RESULT payload is built inline (their `add_child_wf_completed` carries none). 3 activations, all replaying; the run finishing at (3) ends the drive | different |
+| 26 | the stage-3 live requirement | `live: a parent workflow starts a child and proves the chain` | `ParentWf` starts `ChildWf` + awaits the result; `run_until_completions(2)`; `get_result(parent)` == `"parent saw child says hi"` — the chain proven end-to-end on the dev server. **The upstream leg IS `child_workflows.rs::child_workflow_happy_path` @88** (a LIVE `CoreWfStarter` leg): the same scenario — a parent starts a child and awaits its result — but a different ASSERTION: upstream's `ChildWf::run` @60 asserts `info.parent().workflow_id() == info.root().workflow_id()` and the leg replays the fetched history with no nondeterminism failure (`fetch_history_and_replay` @1094); the parent returns `()` and **no result value is asserted**. The port asserts the parent's **result payload** carries the child's decoded value and does not assert the identity or the replay | different |
+
+> **2027-01-02 (the M3 marking lane) — the status column, and why these verdicts.**
+> The 2 rows of this table were UNMARKED (the last cell was prose). One is marked; one is
+> deliberately left for the lane owner:
+>
+> - **row 25 `different`** — the tree declares the leg (`packages/sdk/command_surface_tests.blood:982`,
+>   `test "fake-sdk: a parent starts a child and gets its result"`), but the port is NARROWER
+>   than the upstream leg it ports, and the divergence is visible in the upstream source:
+>   upstream's `single_child_workflow_until_completion`
+>   (`crates/sdk-core/tests/integ_tests/workflow_tests/child_workflows.rs` @1125) is an
+>   `#[rstest]` with TWO cases — `case::success(child_workflow_happy_hist())` and
+>   `case::failure(child_workflow_fail_hist())` — and it asserts PER-WFT command counts
+>   (1 / 0 / 1 commands across the three WFTs). Ours drives ONE path (the success path; the
+>   tree has no `Expectation` branch — upstream's `ParentWf::run` branches on the expectation
+>   input, @1085) and asserts three replaying activations plus the decoded parent result. The
+>   row's own note records the second difference: "the completion's RESULT payload is built
+>   inline (their `add_child_wf_completed` carries none)". Same observable, different
+>   assertion strategy and a narrower case set — the call the M7 bookkeeping made for stage 1
+>   row 2 ("a different assertion strategy, the same observable" → `different`).
+> - **row 26 — marked `different` on 2027-01-02 (the lane-owner proxy).** The M3 marking
+>   lane left it unmarked on the premise that "there is NO upstream leg behind it". **That
+>   premise was wrong**, and it came from searching upstream for the PORT's own result
+>   string (`rg "parent saw child says hi"`) instead of for the **scenario**. The upstream
+>   leg exists: `crates/sdk-core/tests/integ_tests/workflow_tests/child_workflows.rs::
+>   child_workflow_happy_path` @88 — a LIVE `CoreWfStarter` leg whose `HappyParent::run`
+>   @77 starts `ChildWf::run` and awaits `started.result()`. The port's leg
+>   (`command_surface_tests.blood:1063`) is the same scenario against the dev server.
+>   **The assertions differ in kind**, which is why the row is `different` and not
+>   `matched`: upstream's `ChildWf::run` @60 asserts the child's `info.parent() ==
+>   info.root()` workflow-id identity, and the leg replays the fetched history with
+>   `FailOnNondeterminismInterceptor` (no nondeterminism failure); upstream's parent
+>   returns `()` and asserts **no result value**. The port asserts the parent's **result
+>   payload** carries the child's decoded value (`"parent saw child says hi"`) and asserts
+>   neither the identity nor the replay. **The "port-only LIVE requirement" framing is
+>   withdrawn**; the row now carries a verdict that rests on a test-body comparison, not
+>   on an inference. See [docs/COUNTS.md](COUNTS.md) §"Appendix — the M3 marking lane's
+>   rows needing lane-owner confirmation — RESOLVED 2027-01-02".
 
 ### Divergences
 
@@ -5015,7 +5256,7 @@ was missing when the ledger was written.
 | `core_tests/workflow_tasks.rs::ignores_reload_for_timed_out_task_after_retry_advances_cache` | **dissolved** (`feat/gap-fixes-4`). `reload_is_superseded` drops a *failed* fetch the run has moved past; a *successful* stale page is still applied. The leg parks that page until the retry advances the cache. The park seam exists (`GrpcCaller.Parked`); the discard of a late successful reload does not |
 | `core_tests/workflow_tasks.rs::replay_persisted_update_completion` | the persisted-update completion's replay shape (their `managed_run.rs` unit harness) |
 | `core_tests/workflow_tasks.rs::slot_provider_cant_hand_out_more_permits_than_cache_size` | ✓ **LANDED** (`feat/gap-fixes-4`) — `gap_cache_cap_tests.blood`. No trait object, so EndlessSupplier is a fixed supplier of 50; `dealer_counters_for_config` still caps at `max(2, cache)` and the 11th poll does not take a task |
-| `core_tests/queries.rs::legacy_query_after_complete` | ✓ **LANDED** (`feat/mock-streaming`, `full_history = true`) — `core_tests_query_stream.blood`. The `full_history = false` value was not re-run this pass |
+| `core_tests/queries.rs::legacy_query_after_complete` | ✓ **LANDED** (`feat/mock-streaming`, `full_history = true`) — `core_query_stream_tests.blood` (renamed from `core_tests_query_stream.blood`, 2027-01-01). The `full_history = false` value was not re-run this pass |
 | `core_tests/queries.rs::build_id_set_properly_on_query_on_first_task` | `deployment_version_for_current_task` is hard-coded `.None` in `workflow_machines.blood` — the port never fills it |
 | `core_tests/queries.rs::queries_arent_lost_in_buffer_void` | ✓ **LANDED** (`feat/mock-streaming`, `buffered_because_cache = false`) — the pump takes the two legacy queries while WFT 1 is outstanding. The cache-full value is still blocked: the cache-slot buffer holds one task per run, and the pump will not skip a non-query head |
 | `core_tests/query_eviction.rs::preserves_queries_buffered_during_same_run_eviction` | ✓ **LANDED** — 36 of 36 (counts 1–3 × cache 0, 1, 10 × both fetch flags × shutdown). Cache 0 is `evict_finished_at_zero`. Shutdown: their `initiate_shutdown` (`worker/mod.rs:1656`) does not close the WFT semaphore; this port closes the dealer, so the query's permit is taken at enqueue (`InboxQuery`) — their pull buffer's order — and delivery does not re-acquire |
@@ -5127,28 +5368,178 @@ onto every level).
 
 `packages/sdk/event_groups_tests.blood` (12 offline + 1 live):
 
-| # | their test | ours | notes |
-|---|---|---|---|
-| 1 | `event_groups.rs::pass_event_group_markers_on_schedule_activity` | same name | the `ScheduleActivity` markers (+ the label payload); the completion carries NONE |
-| 2 | `event_groups.rs::pass_event_group_markers_on_start_child_workflow` | same name | the `StartChildWorkflowExecution` markers; the start resolution completes |
-| 3 | `event_groups.rs::pass_event_group_markers_on_start_timer` | same name | the `StartTimer` markers; the fire completes |
-| 4 | `event_groups.rs::pass_event_group_markers_on_schedule_local_activity` | same name | the `ScheduleLocalActivity` markers; their `[RecordMarker, Complete]` completion's RecordMarker is the CORE machine's — matched by `la_resolution_records_a_local_activity_marker_command` (core_tests_local_activity) |
-| 5 | `event_groups.rs::event_groups_labels_scopes_and_aggregation`'s scoped/explicit family (command level) | `event_group_scope_merges_with_direct_command_groups` | the scope + direct merge (scope first, then direct); the scope-only command. Their HISTORY-level label/aggregation/codec legs stay matched at the CORE (`event_groups_tests.blood`, Lane 3) |
-| 6 | `workflow_context.rs::invalid_inbound_event_id_isolates_from_enclosing_explicit` | same name | inbound id 0/-1 → NO markers (the enclosing scope does not leak); the plain scoped timer keeps its marker |
-| 7 | `workflow_context.rs::continue_as_new`'s merge (@2008) | `continue_as_new_merges_scope_and_direct_event_groups` | the CAN command carries `merge(scope, direct)`; TERMINAL |
-| 8 | `instance.rs::cancelled_timer_can_fire_in_same_activation` | same name | `[CancelWorkflow, FireTimer]` in ONE activation → the fire is pre-mark-swallowed; the run COMPLETES with the `.Cancelled` resolution + the one `CancelTimer` |
-| 9 | `instance.rs::forced_failure_set_during_ready_poll_wins_over_completion` | same name | the forced WFT failure WINS over the `.Ok` completion (`failed_task`, no completion command) |
-| 10 | `workflow_context.rs`'s `LATimerBackoffFut` chain (@3184-3340) + `local_activity_no_timer_retry` | `local_activity_backoff_uses_timer_and_retry_chain` | four drives: issue → `.Backoff` → timer at the reserved seq → fire → retry at the reserved seq (attempt 2 + original schedule time + origin) → the retry's resolution values the call site |
-| 11 | `workflow_context.rs::local_activity_token_cancels_retry_backoff_timer` (@4581) | `local_activity_token_cancels_the_backoff_timer` | the root-cancel variant (a detached per-call token does not survive activations — divergence below); the chain's timer resolves CANCELLED → "Activity cancelled" |
-| 12 | `event_groups.rs::event_groups_implicit_signal_and_update_handlers`'s signal half | `implicit_signal_handler_commands_carry_the_inbound_event_marker` | the handler's activity command rides the IMPLICIT inbound-event scope (`e:5`) + its direct group; the handler-space seq (≥ the base) |
-| 13 | `event_groups.rs::event_group_markers_persist_to_history_events`'s activity half | `live: event-group markers ride a live activity schedule into history` | the markers survive the round trip through the dev server into the history's `ActivityTaskScheduled` event. Their LA half needs the live LA machinery (the core-level persistence is already matched) |
+| # | their test | ours | notes | status |
+|---|---|---|---|---|
+| 1 | `event_groups.rs::pass_event_group_markers_on_schedule_activity` | `event_groups_markers_on_schedule_activity` | the `ScheduleActivity` markers (+ the label payload); the completion carries NONE | different (name) |
+| 2 | `event_groups.rs::pass_event_group_markers_on_start_child_workflow` | `event_groups_markers_on_start_child_workflow` | the `StartChildWorkflowExecution` markers; the start resolution completes | different (name) |
+| 3 | `event_groups.rs::pass_event_group_markers_on_start_timer` | `event_groups_markers_on_start_timer` | the `StartTimer` markers; the fire completes | different (name) |
+| 4 | `event_groups.rs::pass_event_group_markers_on_schedule_local_activity` | `event_groups_markers_on_schedule_local_activity` | the `ScheduleLocalActivity` markers; their `[RecordMarker, Complete]` completion's RecordMarker is the CORE machine's — matched by `la_resolution_records_a_local_activity_marker_command` (core_tests_local_activity) | different (name) |
+| 5 | `event_groups.rs::event_groups_labels_scopes_and_aggregation`'s scoped/explicit family (command level) | `event_group_scope_merges_with_direct_command_groups` | the scope + direct merge (scope first, then direct); the scope-only command. Their HISTORY-level label/aggregation/codec legs stay matched at the CORE (`event_groups_tests.blood`, Lane 3) | different |
+| 6 | `workflow_context.rs::invalid_inbound_event_id_isolates_from_enclosing_explicit` | same name | inbound id 0/-1 → NO markers (the enclosing scope does not leak); the plain scoped timer keeps its marker | matched |
+| 7 | `workflow_context.rs::continue_as_new`'s merge (@2008) | `continue_as_new_merges_scope_and_direct_event_groups` | the CAN command carries `merge(scope, direct)`; TERMINAL | matched |
+| 8 | `instance.rs::cancelled_timer_can_fire_in_same_activation` | same name | `[CancelWorkflow, FireTimer]` in ONE activation → the fire is pre-mark-swallowed; the run COMPLETES with the `.Cancelled` resolution + the one `CancelTimer` | matched |
+| 9 | `instance.rs::forced_failure_set_during_ready_poll_wins_over_completion` | same name | the forced WFT failure WINS over the `.Ok` completion (`failed_task`, no completion command) | matched |
+| 10 | `workflow_context.rs`'s `LATimerBackoffFut` chain (@3184-3340) + `local_activity_no_timer_retry` | `local_activity_backoff_uses_timer_and_retry_chain` | four drives: issue → `.Backoff` → timer at the reserved seq → fire → retry at the reserved seq (attempt 2 + original schedule time + origin) → the retry's resolution values the call site | matched |
+| 11 | `workflow_context.rs::local_activity_token_cancels_retry_backoff_timer` (@4581) | `local_activity_token_cancels_the_backoff_timer` | the root-cancel variant (a detached per-call token does not survive activations — divergence below); the chain's timer resolves CANCELLED → "Activity cancelled" | different |
+| 12 | `event_groups.rs::event_groups_implicit_signal_and_update_handlers`'s signal half | `implicit_signal_handler_commands_carry_the_inbound_event_marker` | the handler's activity command rides the IMPLICIT inbound-event scope (`e:5`) + its direct group; the handler-space seq (≥ the base) | different |
+| 13 | `event_groups.rs::event_group_markers_persist_to_history_events`'s activity half | `live: event-group markers ride a live activity schedule into history` | the markers survive the round trip through the dev server into the history's `ActivityTaskScheduled` event. Their LA half needs the live LA machinery (the core-level persistence is already matched) | different |
+
+> **2027-01-02 (the M3 marking lane) — the status column, and why these verdicts.**
+> The 13 rows of this table were UNMARKED (the last cell was prose). 5 matched / 8 different,
+> and every verdict rests on the TREE or on a dated divergence this section already records.
+>
+> **Rows 1–4 — `different (name)`.** The table's "same name" cell was WRONG, and the tree says
+> so. Upstream's legs are `pass_event_group_markers_on_schedule_activity`,
+> `…_on_start_child_workflow`, `…_on_start_timer`, `…_on_schedule_local_activity`
+> (`crates/sdk-core/tests/integ_tests/workflow_tests/event_groups.rs` @76 and the three siblings);
+> ours are `event_groups_markers_on_schedule_activity` etc.
+> (`packages/sdk/event_groups_tests.blood` @205, @287, @357, @430) — the `pass_` prefix is
+> dropped. The file's own section header says so ("The four oracle mock legs — their
+> `pass_event_group_markers_on_*` family"), so the rename is deliberate, not a slip. The
+> observable is the same leg; the NAME differs, which the Lane 1 table already records as
+> `different (name)` (its row 9: "ours spells *origining*; upstream spells *originating*").
+>
+> **Row 5 — `different`.** The assertion LEVEL differs, and the table's own note about the
+> CORE is not tree-proven. Upstream's `event_groups_labels_scopes_and_aggregation`
+> (@507) asserts on HISTORY: the scheduled activity's LABEL IDS and the label payload BYTES
+> (`c_label.metadata.get("encoding") == Some(b"json/plain")`, `c_label.data == b"\"ccc\""`).
+> Our leg (`event_group_scope_merges_with_direct_command_groups`) asserts MARKER IDS on the
+> COMMAND — the tree's own section comment says so ("their
+> `event_groups_labels_scopes_and_aggregation`'s scoped/explicit family, COMMAND-LEVEL"), and
+> the tree's helper comment says "the label payload gets its own assertion where it matters".
+> The note's claim that the HISTORY-level label/aggregation/codec legs "stay matched at the
+> CORE (`event_groups_tests.blood`, Lane 3)" does NOT hold in the tree: the core's file
+> (`packages/core/event_groups_tests.blood`) covers `crates/workflow/src/event_groups.rs`'s
+> UNIT tests plus the `crates/sdk-core/src/core_tests/event_groups.rs` worker-driven legs
+> (the cancel/annotate family) — five declarations, none of them the SDK integ
+> labels/scopes/aggregation/codec legs. Those history-level legs are not ported by name
+> anywhere in `packages/`.
+>
+> **Rows 6, 7, 8, 9 — `matched`.** All four are ported BY NAME, and the observables are the
+> ones upstream asserts:
+> - row 6 — `event_groups_tests.blood:562` declares
+>   `test "invalid_inbound_event_id_isolates_from_enclosing_explicit"` (upstream
+>   `workflow_context.rs` @4646). Upstream asserts three timers — the first two with EMPTY
+>   markers, the third carrying "outside"; ours asserts exactly that.
+> - row 7 — `event_groups_tests.blood:620` declares
+>   `test "continue_as_new_merges_scope_and_direct_event_groups"`, which is ALSO upstream's
+>   test name (`workflow_context.rs` @5350). Upstream collects the CAN command's marker ids
+>   into a set and asserts `{direct-id, scope-id}`; ours asserts the same two ids (scope
+>   first, then direct).
+> - row 8 — `event_groups_tests.blood:679` declares
+>   `test "cancelled_timer_can_fire_in_same_activation"` (upstream `runtime/instance.rs`
+>   @1268): the routine blocks, then `[CancelWorkflow, FireTimer]` in ONE activation, and the
+>   timer resolves `.Cancelled`.
+> - row 9 — `event_groups_tests.blood:760` declares
+>   `test "forced_failure_set_during_ready_poll_wins_over_completion"` (upstream
+>   `runtime/instance.rs` @1666): upstream asserts `TaskFailed(failure)` with the message
+>   "forced failure"; ours asserts `failed_task` + `task_failure_message == "forced failure"`
+>   + no completion command.
+>
+> **Row 10 — `matched`.** `event_groups_tests.blood:819` declares the leg, and the chain's
+> mechanics are upstream's: the `.Backoff` resolution schedules the backoff timer at the
+> link's fixed seq, the fired timer records the retry LA at the reserved seq carrying the
+> attempt / original schedule time / origin, and the retry's resolution values the call site
+> (upstream `LATimerBackoffFut` @3184-3340, `local_activity_no_timer_retry` @1583 — the same
+> four steps our leg drives). No dated divergence changes this observable.
+>
+> **Row 11 — `different`.** TWO dated divergences name this leg:
+> - "**the LA backoff timer's command shape.** Their timer COMMAND FUT pushes `StartTimer`
+>   at creation and the cancellation adds a `CancelTimer` after it (**their leg asserts
+>   BOTH**). The port's `timer` method observes the cancellation BEFORE issuing — it records
+>   the ONE `CancelTimer`" (2027-01-01). Upstream asserts two commands; ours records one.
+> - "**the per-call LA token does not survive activations.** Their `LATimerBackoffFut` holds
+>   the LA's resolved token across the chain; the port's per-call token cell dies with the
+>   execution … so the token-cancellation leg cancels via the `CancelWorkflow` job" (2027-01-01)
+>   — the tree's doc comment repeats it.
+>
+> **Row 12 — `different`.** The assertion LEVEL differs. Upstream's
+> `event_groups_implicit_signal_and_update_handlers` (@1023) asserts on HISTORY — the
+> scheduled activity's `inbound_event_id` and the scoped activity's label set
+> (`label_ids(scheduled["from-static-signal-scoped"]) == set(["aaa"])`). Our leg
+> (`implicit_signal_handler_commands_carry_the_inbound_event_marker`) asserts the marker ids
+> on the COMMAND ("e:5" + the handler's direct group) and the handler-space seq. The scope is
+> the command level, not the history level. The dated "the synchronous handlers" divergence
+> (upstream's handlers are async routines; the port's return `WorkflowFinish`) is the
+> mechanism behind it.
+>
+> **Row 13 — `different`.** Two dated divergences bear on it:
+> - "**the label codec.** Their label legs run a DATA CONVERTER codec (`json/plain` metadata +
+>   codec-encoded ids); the port's convention is one-JSON payloads — the marker's label payload
+>   is the JSON of the label string" (2027-01-01). Upstream's leg asserts the FULL marker
+>   equality (`scheduled_events[0].event_group_markers == vec![label_marker(id, label)])`,
+>   the label bytes `b"\"ccc\""`); ours decodes the label as one-JSON.
+> - the leg's own scope: the table names the ACTIVITY half only, and the LA half "needs the
+>   live LA machinery" — this section's "submission boundary" item 2 says so: "the live LA half
+>   of `event_group_markers_persist_to_history_events` — the live worker's LA machinery … is
+>   not wired for a lang-driven LA on the dev server yet".
 
 The remaining `event_groups.rs` legs (labels/scopes/aggregation/codec/persist-LA/implicit-update/
 cancel-external-upsert-patch/timer-commands/LA-cancel-backoff) assert on HISTORY — the CORE
 machine family is matched in `packages/core/event_groups_tests.blood` (Lane 3 + the stage-6
 cancellations); the SDK-level context surface lands through legs 5/6/7/12/13 above.
 
+> **2027-01-03 (the counterpart-harvest lane) — the sentence above is a PARTLY FALSE absence,
+> and so is the heading under it.** Two claims are corrected:
+>
+> 1. **"the CORE machine family is matched in `packages/core/event_groups_tests.blood`" does NOT
+>    hold** — the M3 marking lane already proved this in the table's own note above (the core's
+>    file covers `crates/workflow/src/event_groups.rs`'s UNIT tests plus the
+>    `crates/sdk-core/src/core_tests/event_groups.rs` worker-driven legs — **five declarations**,
+>    none of them the SDK integ labels/scopes/aggregation/codec legs; "Those history-level legs
+>    are not ported by name anywhere in `packages/`"). The sentence above contradicts the note
+>    **in the same section**, and it is the sentence a reader skims.
+> 2. **"no dedicated legs" is FALSE for the stage-6 context/options API.** Upstream has **dedicated**
+>    legs for it, and the searches that find them use the API's *own* vocabulary. The clearest is
+>    `crates/sdk-core/tests/integ_tests/workflow_tests/event_groups.rs::event_groups_cancel_external_upsert_and_patch_commands`
+>    @1222 — its workflow (`CancelAndMetadataWf::run` @1139) calls **exactly** the surface this
+>    heading says has no legs:
+>
+>    | upstream call site | the stage-6 API item |
+>    |---|---|
+>    | @1142 `ctx.with_event_group(scope)` | `with_event_group` / `with_event_groups` |
+>    | @1146 `TimerOptions::…event_groups(vec![direct])` | the Timer options' `event_groups` |
+>    | @1158 `ActivityOptions::…event_groups(vec![direct])` | the Activity options' `event_groups` |
+>    | @1173 `SignalWorkflowOptions::…event_groups(vec![direct])` | the Signal options' `event_groups` |
+>    | @1179 `.cancel_with_options(CancelExternalWorkflowOptions::…event_groups(…))` | `CancelChildWorkflowOptions` / the cancel options' `event_groups` |
+>    | @1186 `scoped.upsert_memo_with_options(…, UpsertMemoOptions::…event_groups(…))` | `UpsertMemoOptions` + `upsert_memo_with_options` |
+>    | @1192 `scoped.upsert_search_attributes_with_options(…, UpsertSearchAttributesOptions::…event_groups(…))` | `UpsertSearchAttributesOptions` + `upsert_search_attributes_with_options` |
+>    | @1198 `scoped.patched_with_options("eg-patch-1", PatchedOptions::…event_groups(…))` | `PatchedOptions` + `patched_with_options` |
+>    | @1204 `scoped.deprecate_patch_with_options("eg-patch-2", DeprecatePatchOptions::…event_groups(…))` | `DeprecatePatchOptions` + `deprecate_patch_with_options` |
+>
+>    and it asserts the **merge** (the scope + the direct group) on the resulting HISTORY events —
+>    the timer, the `TimerCanceled`, the `ActivityTaskScheduled`, the `ActivityTaskCancelRequested`,
+>    the `SignalExternalWorkflowExecutionInitiated`, the `RequestCancelExternalWorkflowExecutionInitiated`,
+>    the memo upsert, the search-attribute upserts, and the patch markers (the asserts @1251-1319).
+>    Upstream's `event_groups_timer_commands` @1358 is a second dedicated leg (the timer command
+>    family); `event_groups_local_activity_cancel_and_backoff` @1495, `event_groups_child_workflow_cancel`
+>    @1612, `event_groups_child_workflow_signal` @1706, `event_groups_child_workflow_cancel_handle` @1772,
+>    `event_groups_nexus_operation_cancel` @1853 and `event_groups_continue_as_new` @1985 are the
+>    rest of the family.
+>
+>    **The heading is therefore corrected** to name the upstream legs, and the **gap is named**:
+>    the port has **no** leg for the stage-6 context/options API's *merge* — its closest legs are
+>    the **command-level** ones (rows 5, 6, 7, 12 above), and the M3 note already records that the
+>    history-level legs "are not ported by name anywhere in `packages/`". **`event_groups_cancel_external_upsert_and_patch_commands`
+>    is the named follow-up** — it is the one upstream leg that exercises the whole
+>    `with_event_group` + `*_with_options` + options-`event_groups` surface in one workflow.
+>
+>    **What genuinely has no upstream counterpart** (and so is *not* a missing leg but a port-side
+>    addition): `clone_token` + `clone_token_handles`, `LABackoffLink` / `LABackoffData`, `IssuedOp`,
+>    `TokenHandles`, `ResolvedOutcome.Backoff` — upstream has **no** `clone_token`, no `TokenHandles`,
+>    no `IssuedOp`, no `LABackoffLink`/`LABackoffData` and no `ResolvedOutcome` type at all
+>    (`rg -n 'clone_token|TokenHandles|IssuedOp|LABackoffLink|LABackoffData|ResolvedOutcome' ~/Projects/sdk-rust/crates`
+>    → **no hits**). Upstream's equivalents are `LATimerBackoffFut` (`workflow_context.rs:3184`) and
+>    `activity_resolution::Status::Backoff` (`:3277, :4612`), and upstream's *leg* for that behaviour
+>    is `local_activity_no_timer_retry` @1583 — which the table's row 10 already mirrors. The port's
+>    names are its own; the *behaviour* is upstream's.
+
 ### The stage-6 context/options API (no dedicated legs — exercised by the above)
+<!-- CORRECTED 2027-01-03 (the counterpart-harvest lane): "no dedicated legs" is a FALSE
+     absence -- upstream HAS dedicated legs for this surface. The heading's parenthetical is
+     wrong; the item list below is right. See the dated note immediately above this heading
+     (and the 2027-01-03 entry at the top of this section's Divergences) for the upstream legs
+     and the named follow-up. -->
 
 `WorkflowContext.event_groups` (the `ActiveEventGroups` scope) + `record_command`'s merge onto
 EVERY command; `with_event_group` / `with_event_groups` / `with_implicit_inbound_event` /
@@ -5163,6 +5554,24 @@ fields (Activity / Child / Signal / CancelExternal / LocalActivity / CAN / Timer
 
 ### Divergences (dated)
 
+- 2027-01-03 (the counterpart-harvest lane) — **the stage-6 context/options API HAS dedicated
+  upstream legs; the "no dedicated legs" heading above is withdrawn.** Upstream's
+  `event_groups.rs::event_groups_cancel_external_upsert_and_patch_commands` @1222 exercises the
+  whole surface in one workflow (`CancelAndMetadataWf::run` @1139): `with_event_group` @1142,
+  the Timer/Activity/Signal/CancelExternal options' `event_groups` @1146/@1158/@1173/@1181,
+  `upsert_memo_with_options` @1186, `upsert_search_attributes_with_options` @1192,
+  `patched_with_options` @1198, `deprecate_patch_with_options` @1204 — and asserts the scope+direct
+  merge on the HISTORY events (@1251-1319). Upstream's `event_groups_timer_commands` @1358 is a
+  second dedicated leg. **The port has no leg for this merge** (its closest legs are the
+  command-level ones, and the M3 note already records that the history-level legs "are not ported
+  by name anywhere in `packages/`"). **`event_groups_cancel_external_upsert_and_patch_commands` is
+  the named follow-up.** The searches are in
+  [docs/LEDGER-AUDIT.md](LEDGER-AUDIT.md) §"Absence claims must be searched by scenario, not by
+  our strings" (2027-01-03). **The port's own names** — `clone_token` / `clone_token_handles` /
+  `LABackoffLink` / `LABackoffData` / `IssuedOp` / `TokenHandles` / `ResolvedOutcome.Backoff` —
+  have **no upstream counterpart** (`rg` over `~/Projects/sdk-rust/crates` → no hits); upstream's
+  equivalents are `LATimerBackoffFut` and `activity_resolution::Status::Backoff`, whose leg is
+  `local_activity_no_timer_retry` @1583 — the one row 10 above already mirrors.
 - 2027-01-01 — **the handler seq base.** Their handlers continue ONE shared counter with the
   main routine's; the port seeds handler contexts at `HANDLER_SEQ_BASE` (1000) + the run's
   `handler_seq_cursor` (the cursor merges back for handler-space ops). The base is
@@ -5344,7 +5753,7 @@ Pull adaptation: the test pumps after the run is outstanding and before the evic
 acknowledged. Their background poller has already buffered by then; the observables (query
 types, order, legacy-query tally) are the same.
 
-Landed in `packages/core/core_tests_query_stream.blood`:
+Landed in `packages/core/core_query_stream_tests.blood` (was `core_tests_query_stream.blood`):
 
 | leg | status |
 |---|---|
@@ -5496,7 +5905,7 @@ Parity — their tests by name:
 | `modify_workflow_properties_state_machine.rs` (no unit `mod test`) | `modify_workflow_properties_sm` + `modify_workflow_properties_machine_transition_coverage` | matched (the convention for machines without unit tests: coverage + constructor + the `TryFrom` arms) |
 | `transition_coverage.rs`'s `ModifyWorkflowPropertiesMachine` row | `MODIFY_WORKFLOW_PROPERTIES_TRANSITIONS` + the coverage driver | matched |
 | `integ_tests/workflow_tests/modify_wf_properties.rs::workflow_modify_props` | `workflow_machines_tests.blood::workflow_modify_props` | matched (core half: the completion command's `upserted_memo` fields, then the recorded event drives the machine to `Done`) |
-| `integ_tests/workflow_tests/modify_wf_properties.rs::sends_modify_wf_props` | ✓ **LANDED** (`feat/gap-fixes-7`) — `modify_wf_props_live_tests.blood`. Describe shows `cat_name=enchi`, `cute_level=9001`, and no `temporary`. History has `WorkflowPropertiesModified`. The test plays lang; no `packages/workflow` edit |
+| `integ_tests/workflow_tests/modify_wf_properties.rs::sends_modify_wf_props` | `modify_wf_props_live_tests.blood` | matched (`feat/gap-fixes-7`, tree-proven: `test "live: sends_modify_wf_props — describe and history show the upserted memo"`). Describe shows `cat_name=enchi`, `cute_level=9001`, and no `temporary`. History has `WorkflowPropertiesModified`. The test plays lang; no `packages/workflow` edit |
 
 SDK follow-up: **none needed.** `WorkflowContext.upsert_memo_with_options`
 (`packages/sdk/workflows.blood`) already records `ModifyWorkflowProperties`. Core now consumes
@@ -6070,6 +6479,306 @@ Two **stale cells** were found by diffing this file cell-by-cell between PR #85'
   `matched`; the parenthetical is stale.
 
 The roll-up's own numbers are in `docs/COUNTS.md` §"Roll-up refresh (2027-01-01)".
+
+## WorkflowHistory JSON round-trip (2027-01-01, branch `feat/history-json`)
+
+The ledger line "no `Json` derive" was stale. `std.json` has `@derive(std.Json)` (rename, alias,
+`raw`, `deny_unknown_fields`). What is still true, at the symbol: generated
+`temporal.api.history.v1.History` / `HistoryEvent` cannot take that derive.
+`proto.UnknownFields`, `google.protobuf.Timestamp` and `google.protobuf.Duration` have no
+`std.Json` impl, bytes on the wire are base64 rather than a JSON array of `u8`, and Blood's
+externally tagged newtype enum encodes as `{"Variant":{"0":...}}` while prost encodes
+`{"Variant":{fields}}` (`workflow_handle.rs:407-416` is `serde_json` of prost's derived serde,
+not protojson). A derive on the generated struct was never the viable path.
+
+Landed a hand-written codec (`packages/common/history_json.blood`) and
+`WorkflowHistory.from_json` / `to_json` (`packages/client/workflow_handle.blood`). Mirrored:
+
+| their leg | where | ours |
+|---|---|---|
+| `workflow_history_workflow_id_roundtrips` | `crates/client/src/workflow_handle.rs:1605-1626` | `client_workflow_handle_tests.blood` — id equality plus encoded-event equality |
+| `from_json(include_bytes!(opentelemetry_replay_history.json))` | `crates/sdk-core/tests/integ_tests/plugin_tests.rs:606-610` | `core/history_json_tests.blood` decodes the vendored fixture (5 events) and round-trips the encoded events |
+| `to_json` then `from_json`, workflow id | `crates/sdk-core/tests/integ_tests/workflow_replayer_tests.rs:150-152` | the same core test |
+
+Supported attribute variants (the ones those fixtures and the unit test use):
+`WorkflowExecutionStarted`, `WorkflowTaskScheduled`, `WorkflowTaskStarted`,
+`WorkflowTaskCompleted`, `WorkflowExecutionCompleted`, including the nested
+`WorkflowType` / `TaskQueue` / `Payloads` / `Header` / `WorkerVersionStamp` (`buildId`) /
+`WorkflowTaskCompletedMetadata` / `MeteringMetadata` / `Priority` / RFC 3339 timestamps /
+prost-wkt durations (`"10.000000000s"`). Any other attribute variant fails
+`HistoryJsonError.Json` naming the variant — it is not dropped. Also refused when populated:
+`links`, `event_group_markers`, `user_metadata`, `principal`, `Payload.external_payloads`, and
+the started-event messages that are null in the fixture (`Failure`, `RetryPolicy`, `Memo`,
+`SearchAttributes`, `ResetPoints`, `Callback`, deployment / session / time-skipping / Nexus
+context). Timestamp encode is `Z` only (no numeric offset). Negative timestamps are refused.
+
+Not this slice: the sdk replayer call that consumes the decoded history
+(`packages/sdk/replay_tests.blood:30` still says the round-trip is deferred — left untouched;
+that comment is now stale). `WorkflowHistoryIterator` is not a symbol in sdk-rust; paginated
+history remains the existing eager-fetch divergence. `history_builder.blood` does not write
+JSON fixtures today — making canned histories human-editable JSON is a follow-up, not done here.
+
+Divergence: `from_json` takes `str` (their `&[u8]` of UTF-8 JSON); `to_json` is synchronous and
+returns `str` (theirs is async `Vec<u8>` because it drains the lazy stream). `WorkflowHistoryError`
+has `Fetch` and `Json`, matching `workflow_handle.rs:396-402`; only `Json` is produced by the
+codec.
+
+## Naming — `core_tests_query_stream` (2027-01-01, branch `feat/history-json`)
+
+`d629a25` (#77) renamed four `core_tests_*.blood` files to `core_*_tests.blood` because they
+are not `*_tests.blood`, so `blood build` compiles them, and their `test` blocks called
+helpers that live only in an excluded `*_tests.blood` file (`unbound_name`). The commit
+explicitly left the other seven: they reference only helpers in files the build includes
+(`test_help.blood` and the like), and renaming them would churn this file for no build benefit.
+
+`core_tests_query_stream.blood` is one of those seven. It does not call a `*_tests.blood`-only
+helper (`hist_to_poll_resp` / `build_mock_pollers` / `complete_workflow_completion` live in
+`test_help.blood`; `LEGACY_QUERY_ID` is in `protosext.blood`). Its tests were never silently
+excluded from `blood build` — the `core_tests_*` name is what *includes* them. The four
+siblings were renamed the other way, so the build would *stop* compiling tests that called
+excluded helpers; those tests still run under `blood test`. This rename is the same
+destination convention, applied to the file sprint 7 flagged, with no body change.
+
+Sweep (`git ls-files | rg 'core_tests_|_tests_[^b]'`, plus every non-`*_tests.blood` file
+whose `test` blocks call a symbol defined only in a `*_tests.blood` file): no other file
+breaks the #77 rule. The remaining seven `core_tests_*.blood` files stay, for the reason
+`d629a25` gave. `start_timer_cmd` hits in those files are comments, not calls.
+
+## The two unclassified parity rows — adjudicated (2027-01-02, branch `feat/parity-ci-gate`)
+
+Two rows the roll-up reported as **unclassified** are adjudicated here. One is a malformed
+table row and its verdict is now knowable from the tree; the other is legitimately **not a
+parity row** and stays unclassified on purpose.
+
+**1. `ModifyWorkflowPropertiesMachine`'s `sends_modify_wf_props` row — the malformed
+2-cell row, now a 3-cell row carrying a verdict.** The row's status cell was `✓ **LANDED**
+(feat/gap-fixes-7)`, which is not one of the three verdict words (`matched` / `different` /
+`deferred`), AND the row had only 2 cells against the table's 3-cell header
+(`their test | the port | status`) — the port cell and the status cell had been merged into
+one. `tools/count-parity.py` therefore read the verdict from the LAST cell, found no verdict
+word, and counted the row **unclassified** while reporting the malformation.
+
+**The row's verdict IS knowable from the tree — it is `matched`, and the evidence type is
+tree-proven.** `packages/core/modify_wf_props_live_tests.blood` carries
+`test "live: sends_modify_wf_props — describe and history show the upserted memo"`, and that
+test asserts the same observables upstream's leg asserts: `cat_name=enchi` and
+`cute_level=9001` in `Describe`, `temporary` **removed** from the memo, and
+`WorkflowPropertiesModified` present in the history. The row is therefore
+`matched (feat/gap-fixes-7, tree-proven: …)` and the `the port` cell names the file — a
+**formatting fix plus a verdict**, made in place on this row only. No prose above was
+rewritten; the judgment is the entry above it.
+
+**2. L0-g's `per_worker_ratelimit` row — legitimately NOT a parity row; it stays
+unclassified.** The row reads `| per_worker_ratelimit | — | not this slice (rate limiter, not
+heartbeats) |`. Its port cell is `—` and its status cell is a **scope pointer**, not a
+verdict: it says the leg is *out of scope for the heartbeat lane*. The leg itself **is**
+ported and **is** a parity row — but in the **"Poll rate limiter"** table above, where
+`per_worker_ratelimit` reads `matched` (`>= 0.5s` and `< 1s` at 2/s with `SimpleMaximum(5)`).
+Marking the L0-g row `matched` or `deferred` would **double-count a leg already counted in
+the table that owns it**, and inventing either verdict would be wrong: it is neither ported
+by this lane nor deferred by it. It stays **unclassified** — a cross-reference, not a
+parity row — and `tools/count-parity.py` reports it as such, which is the correct outcome.
+**Recorded 2027-01-02 so nobody re-litigates it.**
+
+## Worker-descriptor RPCs (2027-01-01, `packages/client` + `packages/core`, branch `feat/list-workers`)
+
+`ListWorkers` and `DescribeWorker` are the `proxier!` entries their `worker_heartbeat_tests.rs`
+integ legs call. Both tags are `namespaced_request!` only (30s deadline, not `IsUserLongPoll`).
+The proto types were already generated. `RecordWorkerHeartbeat` was already landed; the pump
+now copies a caller-attached `HeartbeatSlotSnapshot` (dealer available/used, supplier kind
+`"Fixed"`, the one `PollScaler`'s poller reading) onto the payload so the server echoes real
+worker data.
+
+| file | their source |
+|---|---|
+| `packages/client/worker_descriptor_rpc.blood` | `grpc.rs` `list_workers`, `describe_worker` |
+| `packages/client/worker_descriptor_rpc_tests.blood` | the tag: not `IsUserLongPoll` |
+| `packages/core/worker_heartbeat.blood` | snapshot copy + `detect_worker_environment` (the fields `assert_worker_environment` reads) |
+| `packages/core/worker_heartbeat_live_tests.blood` | `integ_tests/worker_heartbeat_tests.rs`, by name |
+
+### Parity — the 9 integ legs
+
+| their test | status |
+|---|---|
+| `docker_worker_heartbeat_basic` | deferred — blocked on heartbeat collection of PluginInfo and StorageDriverInfo (proto types exist) and the docker OTEL exporter |
+| `worker_heartbeat_without_exporter` | deferred — blocked on heartbeat collection of PluginInfo and StorageDriverInfo (proto types exist; not copied onto the heartbeat) |
+| `docker_worker_heartbeat_tuner` | deferred — blocked on `ResourceBasedSlotSupplier` (absent; `TunerError.ResourceBasedNotImplemented` is the stand-in) |
+| `worker_heartbeat_sticky_cache_miss` | matched (`total_sticky_cache_miss >= 1` after an incremental task for an evicted run) |
+| `worker_heartbeat_multiple_workers` | matched (environment, shared grouping key, key filter, describe vs list, `ShuttingDown`) |
+| `worker_heartbeat_failure_metrics` | matched (activity `total_failed_tasks == 3`, workflow `total_failed_tasks == 1`, `last_interval_failure_tasks >= 1`) |
+| `worker_heartbeat_no_runtime_heartbeat` | matched |
+| `worker_heartbeat_skip_client_worker_set_check` | matched (environment absent; slot kind `Fixed` and the workflow poller reading echoed) |
+| `worker_heartbeat_reports_storage_driver_types` | deferred — blocked on `WorkerConfig.storage_drivers` (absent; `StorageDriverInfo` is a proto type, not collected) |
+
+Live, `TEMPORAL_LIVE=1`, 127.0.0.1:7233, the three matched legs green twice (second with
+`BLOOD_NO_VERDICT_CACHE=1`). The six blocked legs skip with the symbol above even when the
+server is up. Offline they skip on `TEMPORAL_LIVE`.
+
+### Divergences
+
+- 2027-01-01 — **Slot and poller info are a snapshot the caller attaches, not an in-memory meter.** `capture_heartbeat_snapshot` reads `SlotDealer` and the one `PollScaler` this provide holds. Their callback closes over four `PollerHeartbeatState`s and `WorkerHeartbeatMetrics`. Sticky and nexus poller info stay unset.
+- 2027-01-02 — **Sticky-cache and slot counters are the subsystems' own tallies, read at snapshot time.** Hit is an incremental real update that reused a cached run (`managed_run`). Miss is an incremental task for a run not in the cache, counted before the refetch (`workflow_stream`). Size is `Workflows.cached_workflows` (their `RunCache.len` gauge). Workflow `total_processed_tasks` is the `wf_task_latency` call count; `total_failed_tasks` is `FailedActivationWFTReport` construction. Activity processed/failed are `act_execution_latency` / `act_execution_failed`. `last_interval_*` is the client's `update_slots` delta, stored on the heartbeat slot. PluginInfo, StorageDriverInfo, and the docker OTEL exporter are still absent.
+- 2027-01-01 — **`detect_worker_environment` is opt-in.** Native runtime, empty version, platform architecture from `std.os.host_cpu`, macos vs linux from `std.os.macos`. OS version, libc, and hosting environments (docker / k8s / lambda) stay unset — no `sysinfo`, no `/.dockerenv`. The unit-test presence flag is still an empty `EnvironmentInfo` unless the slot sets `detect_environment`.
+- 2027-01-01 — **Host name is still caller-supplied** (`"blood-worker"` in the live legs). Process id is `std.os.current_pid`, not `gethostname` / `process::id`.
+- 2027-01-01 — **`skip_client_worker_set_check` still does not admit a second worker.** The flag is accepted; the single-worker registry rejects overlap anyway. The integ leg starts one worker, so the server-visible claim (a heartbeat with no environment) holds.
+- 2027-01-01 — **Describe vs list is field-wise**, not prost `Eq`. We do not hold both decoded heartbeats as owned values at once. Compared: instance key, task queue, identity, environment, status.
+- 2027-01-01 — **`ListWorkers` and `DescribeWorker` are RPCs 29 and 30 of 123.** `git grep` only sees tracked files, so `status.sh` reports 30 once these wrappers are committed.
+
+## The integ-sweep tail — the `legacy_query_must_not_execute_local_activity` gap (2027-01-03, branch `feat/integ-tail`)
+
+The live-integration sweep (PR #91) left six groups of `integ_tests/` legs named as needing
+surfaces. This lane re-verified each prerequisite IN THE TREE and ported the legs whose
+machinery genuinely exists.
+
+**The first leg is the fresh gap the counterpart-harvest lane (PR #97) found**: upstream's
+`crates/sdk-core/tests/integ_tests/workflow_tests/local_activities.rs::legacy_query_must_not_execute_local_activity`
+@3026 (4 rstest cases: `task_started` × `cached` × `unchunked` — upstream's `#[values(false,
+true)] unchunked` doubles the four `#[case]` rows to EIGHT). It was ported NOWHERE and appeared
+in NO deferred list. It is now ported BY NAME.
+
+`packages/core/legacy_query_la_tests.blood` (NEW, one test) drives the mock poll harness with
+upstream's own history (WES, a full workflow task, a remote activity scheduled/started/completed,
+a scheduled-and-started workflow task) and upstream's own scripted sequence (the legacy-query task
+FIRST, then the workflow task). The port's `MockPollCfg.from_resp_batches` scripts both.
+
+### Parity — the ported leg
+
+| their leg | ours | status |
+|---|---|---|
+| `integ_tests/workflow_tests/local_activities.rs::legacy_query_must_not_execute_local_activity` | `packages/core/legacy_query_la_tests.blood::legacy_query_must_not_execute_local_activity` | matched |
+
+The three claims, one for one:
+
+| # | upstream's claim | the port's assertion |
+|---|---|---|
+| 1 | the activation's timestamp is the **HISTORY's** time, not the wall clock (the asserts @3106 / @3132 / @3160) | the first activation's timestamp is the first workflow task's started event's time (`1_700_000_000 + 3`, upstream's `100 + 3`); the activity-resolution activation's timestamp is the history's LAST event's time — upstream's `next_task_time` — and its `history_length` is the history's length |
+| 2 | the timestamp **PERSISTS UNCHANGED** across the legacy-query activation (the assert @3132) | the query activation's timestamp equals the previous activation's timestamp — unchanged |
+| 3 | the legacy query **MUST NOT EXECUTE THE LOCAL ACTIVITY** ("Dispatch must lose to query handling without relying on a timing window") | the local activity was QUEUED (the completion carried `ScheduleLocalActivity`) but never DISPATCHED — `Workflows.la_num_outstanding() == 0` |
+
+### Divergences
+
+- 2027-01-03 — **the port scans for the two activations instead of assuming their indices.**
+  Upstream's two cases put the query activation and the activity-resolution activation in
+  OPPOSITE orders (`!task_started` → the query first; `task_started` → the resolution first),
+  and upstream's assertions are index-specific. The port scans for both, in the order the
+  harness produces them, and asserts each one's timestamp where it appears — the same
+  observable, the repo's "WAIT FOR THE OBSERVABLE" convention.
+- 2027-01-03 — **the query's timestamp is unchanged relative to the PREVIOUS activation, not
+  relative to `first_task_time` in every case.** Upstream asserts the unchangedness only in the
+  `!task_started` case (in the `task_started` case upstream's resolution activation runs first
+  and advances the clock). The port asserts the SAME invariant in both cases — the query
+  activation's timestamp equals the activation before it — and upstream's `!task_started`
+  assertion is reproduced verbatim (the query activation's timestamp IS `first_task_time`).
+- 2027-01-03 — **the local-activity claim is asserted WITHOUT the race.** Upstream races the
+  activity poll against the query handling and panics if the activity arrives; the port asserts
+  the same end state — the LA manager holds no outstanding activity — which is what the race
+  establishes. The port's activity poller is `Manual` with a single `.Dead {}` step, so an
+  activity task would also be observable as the step being consumed.
+- 2027-01-03 — **the clock's base is the port's builder's, not upstream's.** Upstream stamps
+  every event's time to `100 + event_id`; the port's builder stamps `1_700_000_000 + event_id`.
+  The RELATION the leg asserts (the activation's timestamp IS the history's event time) is
+  unchanged — the same adaptation the `unchunked_history_skips_jobless_tasks` leg documents.
+- 2027-01-03 — **the port reads the history's last event's time off the builder's public
+  `events` field** rather than adding a `last_event` helper to the production builder (the
+  production `packages/core` files are another lane's).
+- 2027-01-03 — **the poll-count check is off** (`cfg.enforce_correct_number_of_polls = false`,
+  the setting the `gap_*_tests.blood` legs use). The leg's OWN assertions are the claims; the
+  harness's "every canned response was taken" tally cannot be satisfied when the run's workflow
+  task is deliberately left undelivered in the `!cached` half (upstream's leg ends on the
+  eviction too). The legacy-query tally (`num_expected_legacy_query_resps = 1`) stays ON.
+- 2027-01-03 — **the eviction is requested explicitly** with `Worker.request_workflow_eviction`
+  (the port's seam for upstream's `core.request_workflow_eviction(&run_id)`, the same call the
+  `run_cache_tests.blood` legs use) rather than arriving on its own.
+
+## Job-name command table — the three LA marker legs (2027-01-03, branch `feat/gap-fixes-9`)
+
+Their `respond` closure matches an activation's job names. Blood cannot store that closure,
+and `RdReplayMode::Respond { on_first }` is a fixed three-variant enum for one workflow. The
+seam is data, in `packages/core/test_help.blood`: `JobReply` (an exact job-name list, or an
+empty list for their `_ =>` arm) and `job_reply_for`. The companion is the existing
+`rp_resolve` (`replay_tests.blood`) — their `resolve(seq)`, which drains queued local
+activities and completes that seq. A test builds the table, drives `ReplayManager`, and calls
+`rp_resolve` between activations. Selection is by job identity, not by poll-response position.
+
+The three L0-i legs the ledger had deferred on "the branching responder" were re-checked
+against upstream before landing. Only `each_local_activity_marker_records_its_position`
+matches on job names (`["init"]` schedules 1–3; `["la-2", "la-3"]` cancels 1, schedules 4
+as `WaitCancellationCompleted`, cancels 4; anything else completes). The other two are
+straight replays of a prebuilt history. All three pass offline, by name, in
+`packages/core/gap_la_marker_tests.blood`. Positions on the first leg are
+`[(1, 2, 0), (2, 1, 0), (3, 1, 1), (4, 2, 1)]`, and replay reproduces the live activations.
+
+The ledger cells at the L0-i deferred table (`:2622-2624`) are marked LANDED. The older
+duplicate rows under them (the `activation_index` note and the 2027-01-03 correction) are
+historical and superseded by this section. `local_activity_marker_records_activation_index`
+stays `different`: it pins the builder sink, not the machine behaviour this table ports.
+
+### What the seam does not unlock
+
+Checked, not landed:
+
+| their leg | still blocked on |
+|---|---|
+| `core_tests/queries.rs::query_replay_with_continue_as_new_doesnt_reply_empty_command` | not a named-job script. The query history fails to apply (`No command scheduled for event`, `wf_autofail_history_apply`) and `failed_completion`'s `LegacyQuery` arm answers it. Same blocker as the gap-fixes-7 note |
+| `core_tests/queries.rs::legacy_query_combined_with_timer_fire_repro` | the same history-apply failure, not the job-name table |
+| `core_tests/queries.rs::a_cached_run_takes_the_next_task_after_a_legacy_query_fails_to_catch_up` | the same. Two of three asserts already match; the third (zero query RPCs) does not, because that arm answers the query |
+| `docker_worker_heartbeat_basic` | `PluginInfo` / `StorageDriverInfo` are proto types; the heartbeat still does not collect them, and there is no docker OTEL exporter. Not a job-name script |
+| `worker_heartbeat_without_exporter` | heartbeat does not collect `PluginInfo` or `StorageDriverInfo` |
+| `docker_worker_heartbeat_tuner` | `TunerError.ResourceBasedNotImplemented` exists; `ResourceBasedSlotSupplier` does not (no sysinfo sampler). Docker OTEL is the other gate |
+| `worker_heartbeat_reports_storage_driver_types` | `WorkerConfig.storage_drivers` is still absent (`worker.blood` deferred-config list) |
+
+### Parity — the three landed legs
+
+| their test | ours | status |
+|---|---|---|
+| `managed_run.rs::each_local_activity_marker_records_its_position` | `gap_la_marker_tests.blood` same name | matched |
+| `managed_run.rs::unchunked_held_la_resolutions_preserve_separate_activations` | `gap_la_marker_tests.blood` same name | matched |
+| `managed_run.rs::cancel_does_not_pull_resolution_from_later_activation` | `gap_la_marker_tests.blood` same name | matched |
+
+### Divergences
+
+- 2027-01-03 — **the responder is a job-name table, not a closure and not a new `RdReplayMode` variant.** `RdReplayMode` stays the fixed enum the gold/fanout legs use. These three legs do not go through it.
+- 2027-01-03 — **`unchunked_held_la_resolutions_preserve_separate_activations` did not need the table.** Upstream pushes explicit commands at explicit steps. The "branching responder" correction (2027-01-03) over-applied a blocker that belongs only to `each_local_activity_marker_records_its_position`. The history builder and the held-resolution path were already sufficient. Verified by running the leg, not by re-reading the ledger.
+- 2027-01-03 — **`cancel_does_not_pull_resolution_from_later_activation` uses the table for the seq branch** (`["la-1"]` cancels 3, `["la-3"]` completes). Upstream matches on `seq` inside the test loop, which is the same selection.
+
+## History JSON codec — the variants real histories contain (2027-01-03, branch `feat/gap-fixes-9`)
+
+PR #93 landed 5 attribute variants and named "the other ~55" as the gap, failing closed
+by name. Measured before extending, rather than grinding the enum.
+
+**Method.** `rg` of `sdk-rust/crates/sdk-core/tests/histories/*.json`, a protobuf wire
+walk of `la_replay_without_activation_index.bin` (69 length-delimited `History`s), and
+the `add_*` calls inside our 42 `canned_*` builders (`history_builder.blood`).
+
+| source | attribute variants |
+|---|---|
+| `opentelemetry_replay_history.json` (the only history JSON) | the 5 already supported. Timestamps are all `Z`. `links` / `user_metadata` / `principal` / `event_group_markers` are null or empty. `external_payloads` does not appear |
+| gold `.bin` (69 histories, the replay fixtures) | those 5, plus `ActivityTaskScheduled` (3; fields 1–2 only), `MarkerRecorded` (354; name, details, wft-completed id), `WorkflowExecutionSignaled` (2; name + input). No event carries links, user_metadata, principal, or event_group_markers |
+| `canned_*` builders | additional proto variants (timers, the rest of the activity lifecycle, child workflows, cancels, continue-as-new). None of those are in a history file. They are not JSON |
+
+The codec now covers the fixture set: 5 → **8**. `gold_bin_histories_roundtrip_the_variants_they_contain`
+round-trips all 69 histories (encoded event bytes). `fixture_history_variants_roundtrip`
+round-trips a builder history of the three added variants. Fail-closed arms in
+`attrs_to_raw`: **56 → 53**. The 53 do not appear in any history file. No fixture needs
+a non-`Z` timestamp, a populated `links` / `user_metadata`, or `Payload.external_payloads`.
+
+Not this slice: the canned-builder variants. They are synthetic proto, not a history a
+JSON leg decodes. Covering them would be the next codec pass, not a fixture gap.
+
+## Skip-reason sweep (2027-01-03, branch `feat/gap-fixes-9`)
+
+Every `std.test.skip(` in `packages/` was re-checked against the tree. No named blocker
+had disappeared, so no leg was un-skipped.
+
+- Envelope (`client/envelope_tests.blood`): still true. `http.H2Config.streaming()` in
+  toolchain 0.0.28 sets `max_send_body` to `H2_STREAM_WINDOW` (`4_259_840`). Wording left.
+- The four heartbeat skips named proto types that exist (`PluginInfo`, `StorageDriverInfo`,
+  `TunerError.ResourceBasedNotImplemented`) as if the types were missing. The types are
+  generated. What is missing is collection onto the heartbeat, `WorkerConfig.storage_drivers`,
+  `ResourceBasedSlotSupplier`, and the docker OTEL exporter. The two skips that said
+  `blocked on` without `deferred —` now use that prefix. The parity cells in the
+  worker-descriptor table match.
+- `TEMPORAL_LIVE` / `TEMPORAL_RUST_WORKER` skips are env gates, not stale symbols.
 
 ## The cancel lang surface — integ-sweep finding (4) closed (2027-01-02, branch `feat/cancel-lang-surface`)
 

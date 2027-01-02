@@ -1,0 +1,197 @@
+namespace temporalio.core
+
+// The history-JSON file their replayer consumes.
+//
+// Parity oracle: temporalio/sdk-rust
+// `crates/sdk-core/tests/integ_tests/plugin_tests.rs:606-610`
+// (`WorkflowHistory::from_json(include_bytes!("../histories/opentelemetry_replay_history.json"))`)
+// and `crates/sdk-core/tests/integ_tests/workflow_replayer_tests.rs:150-152`
+// (`to_json` then `from_json`, then `workflow_id` equality).
+// The replay call itself stays in `packages/sdk` (not this slice). This leg is the decode
+// those calls depend on, plus history → JSON → history equality of the encoded events.
+
+const HJ_FIXTURE: str = "packages/core/histories/opentelemetry_replay_history.json"
+
+fn hj_workspace_file(move rel: str) -> std.Option<str> needs { std.sys.Fs } {
+    let dir: str = "."
+    let i: u64 = 0
+    while i < 6u64 {
+        let candidate: str = std.path.join(dir, rel)
+        if std.sys.Fs.exists(candidate) ?? false {
+            return .Some(std.sys.Fs.read_text(candidate) ?? "")
+        }
+        dir = std.path.join(dir, "..")
+        i += 1u64
+    }
+    .None
+}
+
+fn hj_encode_events(events: std.Vec<temporal.api.history.v1.HistoryEvent>) -> std.Vec<std.Vec<u8>> {
+    let out: std.Vec<std.Vec<u8>> = []
+    for event in events {
+        out.push(temporal.api.history.v1.HistoryEvent.encode(event))
+    }
+    out
+}
+
+test "opentelemetry_replay_history_json_roundtrips" {
+    // Their `from_json(include_bytes!(...opentelemetry_replay_history.json))`, then the
+    // `to_json` / `from_json` equality `workflow_replayer_tests.rs:150-152` checks for workflow
+    // id — extended to the encoded events, which is what a replayer would replay.
+    provide { std.sys.SystemFs } {
+        let text: str = hj_workspace_file(move HJ_FIXTURE) ?? ""
+        assert text != ""
+        let history = temporalio.client.WorkflowHistory.from_json(text)?
+        let workflow_id = temporalio.client.WorkflowHistory.workflow_id(history)
+        if workflow_id is .Some(id) {
+            assert id == "opentelemetry-replay-d86bb1cf-7ca3-4bbf-ad04-6b1877126220"
+        } else {
+            assert false
+        }
+        assert history.events.len() == 5
+        assert history.events[0].event_type is .WorkflowExecutionStarted
+        assert history.events[1].event_type is .WorkflowTaskScheduled
+        assert history.events[2].event_type is .WorkflowTaskStarted
+        assert history.events[3].event_type is .WorkflowTaskCompleted
+        assert history.events[4].event_type is .WorkflowExecutionCompleted
+        match history.events[0].event_time {
+            .Some(t) => {
+                assert t.seconds == 1791293096
+                assert t.nanos == 515407000
+            },
+            .None => assert false,
+        }
+        match history.events[0].attributes {
+            .Some(.WorkflowExecutionStartedEventAttributes(a)) => {
+                assert a.workflow_id == "opentelemetry-replay-d86bb1cf-7ca3-4bbf-ad04-6b1877126220"
+                match a.workflow_type {
+                    .Some(wt) => assert wt.name == "OpenTelemetryReplayWorkflow",
+                    .None => assert false,
+                }
+                match a.workflow_task_timeout {
+                    .Some(d) => {
+                        assert d.seconds == 10
+                        assert d.nanos == 0
+                    },
+                    .None => assert false,
+                }
+                match a.header {
+                    .Some(h) => assert h.fields.len() == 1,
+                    .None => assert false,
+                }
+                // `{}` is Some(default), not None — prost/pbjson presence.
+                assert a.priority is .Some(_)
+            },
+            _ => assert false,
+        }
+        match history.events[2].attributes {
+            .Some(.WorkflowTaskStartedEventAttributes(a)) => {
+                match a.worker_version {
+                    .Some(v) => assert v.build_id == "d60b6277",
+                    .None => assert false,
+                }
+            },
+            _ => assert false,
+        }
+        match history.events[3].attributes {
+            .Some(.WorkflowTaskCompletedEventAttributes(a)) => {
+                match a.sdk_metadata {
+                    .Some(m) => {
+                        assert m.core_used_flags.len() == 3
+                        assert m.sdk_name == "temporal-core"
+                    },
+                    .None => assert false,
+                }
+                assert a.metering_metadata is .Some(_)
+            },
+            _ => assert false,
+        }
+        let before = hj_encode_events(history.events)
+        let encoded = temporalio.client.WorkflowHistory.to_json(history)?
+        let again = temporalio.client.WorkflowHistory.from_json(encoded)?
+        let again_id = temporalio.client.WorkflowHistory.workflow_id(again) ?? ""
+        assert again_id == "opentelemetry-replay-d86bb1cf-7ca3-4bbf-ad04-6b1877126220"
+        let after = hj_encode_events(again.events)
+        assert before.len() == after.len()
+        let i: u64 = 0
+        while i < before.len() {
+            assert before[i] == after[i]
+            i += 1
+        }
+    }
+}
+
+/// Encode, decode, and compare proto bytes. Fails with the codec's message on a miss.
+fn hj_round_trip(move events: std.Vec<temporal.api.history.v1.HistoryEvent>) -> bool fails {
+    temporalio.common.HistoryJsonError,
+} {
+    let before = hj_encode_events(events)
+    let text = temporalio.common.history_events_to_json(move events)?
+    let decoded = temporalio.common.history_events_from_json(text)?
+    let after = hj_encode_events(decoded)
+    if before.len() != after.len() {
+        return false
+    }
+    let i: u64 = 0
+    while i < before.len() {
+        if before[i] != after[i] {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+test "fixture_history_variants_roundtrip" {
+    // The variants the gold `.bin` adds on top of the opentelemetry JSON fixture:
+    // ActivityTaskScheduled, MarkerRecorded, WorkflowExecutionSignaled. Built the way
+    // `TestHistoryBuilder` builds them — those are the fields the fixture bytes actually set.
+    let t = TestHistoryBuilder {}
+    let _ = TestHistoryBuilder.add_by_type(mut t, .WorkflowExecutionStarted)
+    TestHistoryBuilder.add_full_wf_task(mut t)
+    let _ = TestHistoryBuilder.add_activity_task_scheduled(mut t, "act-1")
+    let _ = TestHistoryBuilder.add_we_signaled(mut t, "signal", [temporalio.common.to_json_payload("go")])
+    let _ = TestHistoryBuilder.add_local_activity_marker(
+        mut t,
+        1u32,
+        "la-1",
+        .Some(temporalio.common.to_json_payload("done")),
+        .None,
+        .None,
+    )
+    let _ = TestHistoryBuilder.add_workflow_execution_completed(mut t)
+    let events = TestHistoryBuilder.into_events(move t)
+    assert events.len() == 8u64
+    assert hj_round_trip(move events)?
+}
+
+test "gold_bin_histories_roundtrip_the_variants_they_contain" {
+    // 69 length-delimited histories. Measured variants: the five already supported, plus
+    // ActivityTaskScheduled (3), MarkerRecorded (354), WorkflowExecutionSignaled (2).
+    // No links, user_metadata, principal, or event_group_markers on those events.
+    provide { std.sys.SystemFs } {
+        let loaded = rd_workspace_bytes("packages/core/histories/la_replay_without_activation_index.bin")?
+        let bytes: std.Vec<u8> = match move loaded {
+            .Some(b) => b,
+            .None => {
+                assert false
+                []
+            },
+        }
+        assert bytes.len() > 0u64
+        let reader = LengthDelimitedReader.new(bytes)
+        let n: u64 = 0
+        loop {
+            let next = LengthDelimitedReader.next_history(mut reader)?
+            match move next {
+                .None => break,
+                .Some(hist) => {
+                    n += 1
+                    assert hj_round_trip(move hist.events)?
+                },
+            }
+        }
+        assert n == 69u64
+        assert LengthDelimitedReader.is_empty(reader)
+    }
+}

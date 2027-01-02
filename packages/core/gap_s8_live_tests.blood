@@ -1,0 +1,790 @@
+namespace temporalio.core
+
+// Gap sprint 8 live legs.
+//
+// `worker_heartbeat_sticky_cache_miss` and `worker_heartbeat_failure_metrics` were blocked
+// only on unset counters. Those counters are now recorded where Rust records them
+// (`workflows.blood` cache miss / hit / WFT latency / WFT failure, `activities.blood`
+// execution latency / failure) and copied by `capture_heartbeat_snapshot`.
+//
+// `timer_workflow_not_sticky`, `timer_workflow_timeout_on_sticky`, and `cache_miss_ok` are
+// the `stickyness.rs` integ legs. The harness hook is `request_workflow_eviction` in
+// `test_help.blood`. Eviction-on-failure is the production `complete_failed_activation` path.
+
+@derive(Copy)
+priv struct S8Read {
+    miss: i32,
+    hit: i32,
+    size: i32,
+    act_failed: i32,
+    act_interval_failed: i32,
+    wf_failed: i32,
+    wf_interval_failed: i32,
+    wf_processed: i32,
+}
+
+priv fn s8_ok(
+    move run_id: str,
+    move commands: std.Vec<coresdk.workflow_commands.WorkflowCommand>,
+) -> coresdk.workflow_completion.WorkflowActivationCompletion {
+    coresdk.workflow_completion.WorkflowActivationCompletion {
+        run_id: run_id,
+        status: .Some(.Successful(coresdk.workflow_completion.Success {
+            commands: commands,
+            used_internal_flags: [],
+            versioning_behavior: .Unspecified,
+        })),
+    }
+}
+
+priv fn s8_timer(seq: u32, seconds: i64) -> coresdk.workflow_commands.WorkflowCommand {
+    coresdk.workflow_commands.WorkflowCommand {
+        variant: .Some(.StartTimer(coresdk.workflow_commands.StartTimer {
+            seq: seq,
+            start_to_fire_timeout: .Some(google.protobuf.Duration { seconds: seconds, nanos: 0 }),
+        })),
+    }
+}
+
+priv fn s8_complete(move result: str) -> coresdk.workflow_commands.WorkflowCommand {
+    coresdk.workflow_commands.WorkflowCommand {
+        variant: .Some(.CompleteWorkflowExecution(coresdk.workflow_commands.CompleteWorkflowExecution {
+            result: .Some(temporalio.common.to_json_payload(result)),
+        })),
+    }
+}
+
+priv fn s8_has_init(act: coresdk.workflow_activation.WorkflowActivation) -> bool {
+    let i: u64 = 0
+    while i < act.jobs.len() {
+        if act.jobs[i].variant is .Some(.InitializeWorkflow(_)) { return true }
+        i += 1
+    }
+    false
+}
+
+priv fn s8_has_fire(act: coresdk.workflow_activation.WorkflowActivation) -> bool {
+    let i: u64 = 0
+    while i < act.jobs.len() {
+        if act.jobs[i].variant is .Some(.FireTimer(_)) { return true }
+        i += 1
+    }
+    false
+}
+
+priv fn s8_has_resolve(act: coresdk.workflow_activation.WorkflowActivation) -> bool {
+    let i: u64 = 0
+    while i < act.jobs.len() {
+        if act.jobs[i].variant is .Some(.ResolveActivity(_)) { return true }
+        i += 1
+    }
+    false
+}
+
+/// Pump one heartbeat from `snap` and read it back from ListWorkers.
+priv fn s8_pump_read(
+    conn: temporalio.client.Connection,
+    move key: str,
+    move task_queue: str,
+    move snap: HeartbeatSlotSnapshot,
+) -> S8Read
+    needs { temporalio.client.GrpcCaller, std.sys.Clock, std.sys.Random }
+    fails { temporalio.client.CallFailure } {
+    let hb_client = WorkerClient.new(conn.clone(), "default", key.clone())
+    let loop_ = SharedNamespaceWorker.new(hb_client, "default", 1_000_000_000u64, "s8-${key}")
+    let slot = WorkerHeartbeatSlot {
+        worker_instance_key: key.clone(),
+        task_queue: task_queue,
+        host_name: "blood-worker",
+        process_id: "${std.os.current_pid()}",
+        status: .Running,
+    }
+    SharedNamespaceWorker.register(mut loop_, move slot)
+    SharedNamespaceWorker.mark_started(mut loop_, key)
+    SharedNamespaceWorker.attach_snapshot(mut loop_, key, move snap)
+    assert !SharedNamespaceWorker.pump(mut loop_)
+    let reader = temporalio.client.Client.new(conn.clone(), temporalio.client.ClientOptions.new("default"))
+    let query: str = "WorkerInstanceKey=\"${key}\""
+    let started: i64 = std.time.wall_ns()
+    let out = S8Read {
+        miss: -1,
+        hit: -1,
+        size: -1,
+        act_failed: -1,
+        act_interval_failed: -1,
+        wf_failed: -1,
+        wf_interval_failed: -1,
+        wf_processed: -1,
+    }
+    while (std.time.wall_ns() - started) < 10_000_000_000i64 {
+        let resp = temporalio.client.Client.list_workers(
+            reader,
+            temporal.api.workflowservice.v1.ListWorkersRequest {
+                r#namespace: "default",
+                page_size: 200,
+                query: query.clone(),
+                include_system_workers: false,
+            },
+            temporalio.client.CallControls.normal(),
+        )?
+        let i: u64 = 0
+        while i < resp.workers_info.len() {
+            if resp.workers_info[i].worker_heartbeat is .Some(hb) {
+                if hb.worker_instance_key == key {
+                    out.miss = hb.total_sticky_cache_miss
+                    out.hit = hb.total_sticky_cache_hit
+                    out.size = hb.current_sticky_cache_size
+                    if hb.activity_task_slots_info is .Some(slots) {
+                        out.act_failed = slots.total_failed_tasks
+                        out.act_interval_failed = slots.last_interval_failure_tasks
+                    }
+                    if hb.workflow_task_slots_info is .Some(slots) {
+                        out.wf_failed = slots.total_failed_tasks
+                        out.wf_interval_failed = slots.last_interval_failure_tasks
+                        out.wf_processed = slots.total_processed_tasks
+                    }
+                    return out
+                }
+            }
+            i += 1
+        }
+    }
+    out
+}
+
+test "worker_heartbeat_failure_metrics" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, tls.Disabled } {
+        if !live_enabled() {
+            std.test.skip("set TEMPORAL_LIVE=1 with `temporal server start-dev` running on 127.0.0.1:7233")
+        }
+        let options = temporalio.client.ConnectionOptions.new(live_address())
+        let options = temporalio.client.ConnectionOptions.set_client_name(move options, "temporal-blood")
+        let options = temporalio.client.ConnectionOptions.set_identity(move options, "integ_tester")
+        let pool_config: temporalio.client.Connection = temporalio.client.Connection.from_options(options.clone())
+        provide {
+            temporalio.client.ChannelPool.Live(pool_config),
+            temporalio.client.GrpcCaller.Network,
+            std.sys.Clock.Live,
+            std.sys.Random.Live,
+        } {
+            let conn = temporalio.client.Connection.connect(move options)?
+            let id: str = temporalio.client.new_uuid_v4()
+            let task_queue: str = "s8-fail-${id}"
+            let workflow_id: str = "s8-fail-wf-${id}"
+            let starter = temporalio.client.Client.new(conn.clone(), temporalio.client.ClientOptions.new("default"))
+            let handle = temporalio.client.Client.start_workflow(
+                starter,
+                temporalio.client.UntypedWorkflow.new("FailureMetricsWf"),
+                temporalio.common.RawValue.from_json("ok"),
+                temporalio.client.WorkflowStartOptions.new(task_queue.clone(), workflow_id),
+            )?
+            let run_id: str = temporalio.client.WorkflowHandle.run_id(handle) ?? ""
+            assert run_id != ""
+            let worker_config = WorkerConfig.new("default", task_queue.clone())
+            let worker = Worker.new(worker_config, conn.clone())
+            let ns_info = Worker.validate(worker)?
+            let capabilities = NamespaceCapabilities.from_namespace_info(ns_info)
+            let poller_behavior = Worker.workflow_poller_behavior(worker)
+            let worker = Worker.with_capabilities(move worker, capabilities)
+            let instance_key: str = Worker.worker_instance_key(worker)
+            let wft_client = WorkerClient.new(conn.clone(), "default", instance_key.clone())
+            let act_client = WorkerClient.new(conn.clone(), "default", instance_key.clone())
+            let wf_client = WorkerClient.new(conn.clone(), "default", instance_key.clone())
+            let mgr_client = WorkerClient.new(conn.clone(), "default", instance_key.clone())
+            let counters = std.sync.Shared.new_mutex(dealer_counters(2u64, 5u64))
+            defer std.sync.Shared.release_mutex(move counters)
+            let scaler = std.sync.Shared.new_mutex(new_poll_scaler_state(poller_behavior, capabilities.poller_autoscaling))
+            defer std.sync.Shared.release_mutex(move scaler)
+            let workflows = new_workflows_state("default", 100u64)
+            defer std.sync.Shared.release_mutex(move workflows)
+            let activities = new_activity_task_manager_state()
+            defer std.sync.Shared.release_mutex(move activities)
+            let act_stream = new_activity_task_poller()
+            let wft_ch = std.sync.Channel.unbounded<std.Result<PermittedWft, grpc.Status>>()
+            let wft_sink = std.sync.Channel.sink(wft_ch)
+            defer std.sync.Sink.release(move wft_sink)
+            let wft_buffer = std.sync.Shared.new_mutex(WftBufferState { channel: wft_ch })
+            defer live_free_wft_buffer(move wft_buffer)
+            let wft_started = new_started_cell()
+            let act_ch = std.sync.Channel.unbounded<std.Result<PermittedAct, grpc.Status>>()
+            let act_sink = std.sync.Channel.sink(act_ch)
+            defer std.sync.Sink.release(move act_sink)
+            let act_buffer = std.sync.Shared.new_mutex(ActBufferState { channel: act_ch })
+            defer live_free_act_buffer(move act_buffer)
+            let act_started = new_started_cell()
+            let snap = HeartbeatSlotSnapshot {}
+            provide {
+                Shutdown.Source(new_shutdown_state(), new_shutdown_wake()),
+                SlotDealer.Fixed(counters.share()),
+                PollerCountObserver.None,
+                PollScaler.Fixed(scaler.share()),
+                WorkflowTaskPollSource.Network(wft_client, PollSourceConfig.new(task_queue.clone())),
+                WorkflowTaskPollBuffer.Live(wft_buffer.share(), wft_started),
+                ActivityTaskPollSource.Network(act_client, PollSourceConfig.new(task_queue.clone())),
+                ActivityTaskPollBuffer.Live(act_buffer.share(), act_started),
+                Workflows.Stub(workflows.share(), wf_client, capabilities),
+                ActivityTaskManager.Live(activities.share(), act_stream, mgr_client),
+            } {
+                scope {
+                    let pollers = fork { run_pollers(wft_sink, act_sink, capabilities.graceful_poll_shutdown) }
+                    defer live_stop_pollers(move pollers)
+                    let activation = Worker.poll_workflow_activation(worker)?
+                    assert activation.run_id == run_id
+                    let schedule = coresdk.workflow_commands.WorkflowCommand {
+                        variant: .Some(.ScheduleActivity(coresdk.workflow_commands.ScheduleActivity {
+                            seq: 1u32,
+                            activity_id: "failing-act",
+                            activity_type: "FailingActivities::failing_act",
+                            task_queue: task_queue.clone(),
+                            start_to_close_timeout: .Some(google.protobuf.Duration { seconds: 5, nanos: 0 }),
+                            do_not_eagerly_execute: true,
+                            retry_policy: .Some(temporal.api.common.v1.RetryPolicy {
+                                initial_interval: .Some(google.protobuf.Duration { seconds: 0, nanos: 10_000_000 }),
+                                backoff_coefficient: 1.0,
+                                maximum_attempts: 4,
+                            }),
+                        })),
+                    }
+                    Worker.complete_workflow_activation(worker, s8_ok(run_id.clone(), [schedule]))?
+                    let fails: u64 = 0
+                    while fails < 3u64 {
+                        let act = Worker.poll_activity_task(worker)?
+                        let token = temporalio.common.TaskToken.new(act.task_token.clone())
+                        let failed: std.Result<(), CompleteActivityError> = try {
+                            Worker.complete_activity_task(
+                                worker,
+                                move token,
+                                .Failed(coresdk.activity_result.Failure {
+                                    failure: .Some(application_failure("Expected error", false)),
+                                }),
+                            )?
+                        }
+                        if failed is .Err(e) {
+                            match e {
+                                .MalformedActivityCompletion { reason } => {
+                                    let _ = dbg("activity fail rejected: ${reason}")
+                                },
+                                .ActivityNotEnabled => {
+                                    let _ = dbg("activity fail rejected: not enabled")
+                                },
+                            }
+                            assert false
+                        }
+                            fails += 1
+                    }
+                    let act = Worker.poll_activity_task(worker)?
+                    let token = temporalio.common.TaskToken.new(act.task_token.clone())
+                    Worker.complete_activity_task(
+                        worker,
+                        move token,
+                        .Completed(coresdk.activity_result.Success {
+                            result: .Some(temporalio.common.to_json_payload("ok")),
+                        }),
+                    )?
+                    let saw_resolve = false
+                    let polls: u64 = 0
+                    while !saw_resolve {
+                        polls += 1
+                        if polls > LIVE_JOB_POLL_BUDGET { assert false }
+                        let next = Worker.poll_workflow_activation(worker)?
+                        if activation_is_only_eviction(next) {
+                            Worker.complete_workflow_activation(worker, s8_ok(next.run_id.clone(), []))?
+                        } else if s8_has_resolve(next) {
+                            Worker.complete_workflow_activation(worker, failed_activation_completion(next.run_id.clone(), "expected WF panic"))?
+                            saw_resolve = true
+                        } else {
+                            Worker.complete_workflow_activation(worker, s8_ok(next.run_id.clone(), []))?
+                        }
+                    }
+                    assert ActivityTaskManager.heartbeat_failed() == 3u64
+                    assert Workflows.heartbeat_wft_failed() == 1u64
+                    snap = capture_heartbeat_snapshot(100u64, 0u64)
+                    Worker.shutdown(worker)
+                }
+            }
+            let read = s8_pump_read(conn, instance_key, task_queue, move snap)?
+            assert read.act_failed == 3
+            assert read.act_interval_failed >= 1
+            assert read.wf_failed == 1
+            assert read.wf_interval_failed >= 1
+            let _ = dbg("worker_heartbeat_failure_metrics: act_failed=${read.act_failed} wf_failed=${read.wf_failed}")
+        }
+    }
+}
+
+test "worker_heartbeat_sticky_cache_miss" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, tls.Disabled } {
+        if !live_enabled() {
+            std.test.skip("set TEMPORAL_LIVE=1 with `temporal server start-dev` running on 127.0.0.1:7233")
+        }
+        let options = temporalio.client.ConnectionOptions.new(live_address())
+        let options = temporalio.client.ConnectionOptions.set_client_name(move options, "temporal-blood")
+        let options = temporalio.client.ConnectionOptions.set_identity(move options, "integ_tester")
+        let pool_config: temporalio.client.Connection = temporalio.client.Connection.from_options(options.clone())
+        provide {
+            temporalio.client.ChannelPool.Live(pool_config),
+            temporalio.client.GrpcCaller.Network,
+            std.sys.Clock.Live,
+            std.sys.Random.Live,
+        } {
+            let conn = temporalio.client.Connection.connect(move options)?
+            let id: str = temporalio.client.new_uuid_v4()
+            let task_queue: str = "s8-miss-${id}"
+            let workflow_id: str = "s8-miss-wf-${id}"
+            let starter = temporalio.client.Client.new(conn.clone(), temporalio.client.ClientOptions.new("default"))
+            let handle = temporalio.client.Client.start_workflow(
+                starter,
+                temporalio.client.UntypedWorkflow.new("StickyCacheMissWf"),
+                temporalio.common.RawValue.from_json("ok"),
+                temporalio.client.WorkflowStartOptions.new(task_queue.clone(), workflow_id),
+            )?
+            let run_id: str = temporalio.client.WorkflowHandle.run_id(handle) ?? ""
+            assert run_id != ""
+            let worker_config = WorkerConfig.new("default", task_queue.clone())
+            worker_config.max_cached_workflows = 1u64
+            let worker = Worker.new(move worker_config, conn.clone())
+            let sticky_name: str = match worker.sticky_queue_name {
+                .Some(n) => n.clone(),
+                .None => "",
+            }
+            assert sticky_name != ""
+            let ns_info = Worker.validate(worker)?
+            let capabilities = NamespaceCapabilities.from_namespace_info(ns_info)
+            let poller_behavior = Worker.workflow_poller_behavior(worker)
+            let worker = Worker.with_capabilities(move worker, capabilities)
+            let instance_key: str = Worker.worker_instance_key(worker)
+            let wft_client = WorkerClient.new(conn.clone(), "default", instance_key.clone())
+            let act_client = WorkerClient.new(conn.clone(), "default", instance_key.clone())
+            let wf_client = WorkerClient.new(conn.clone(), "default", instance_key.clone())
+            let mgr_client = WorkerClient.new(conn.clone(), "default", instance_key.clone())
+            let sticky_client = WorkerClient.new(conn.clone(), "default", instance_key.clone())
+            let counters = std.sync.Shared.new_mutex(dealer_counters(2u64, 2u64))
+            defer std.sync.Shared.release_mutex(move counters)
+            let scaler = std.sync.Shared.new_mutex(new_poll_scaler_state(poller_behavior, capabilities.poller_autoscaling))
+            defer std.sync.Shared.release_mutex(move scaler)
+            let workflows = new_workflows_state_with_cache("default", 100u64, 1u64)
+            workflows_enable_sticky(workflows.share(), 1u64, sticky_name.clone(), task_queue.clone(), .None)
+            defer std.sync.Shared.release_mutex(move workflows)
+            let activities = new_activity_task_manager_state()
+            defer std.sync.Shared.release_mutex(move activities)
+            let act_stream = new_activity_task_poller()
+            let wft_ch = std.sync.Channel.unbounded<std.Result<PermittedWft, grpc.Status>>()
+            let wft_sink = std.sync.Channel.sink(wft_ch)
+            defer std.sync.Sink.release(move wft_sink)
+            let wft_buffer = std.sync.Shared.new_mutex(WftBufferState { channel: wft_ch })
+            defer live_free_wft_buffer(move wft_buffer)
+            let wft_started = new_started_cell()
+            let act_ch = std.sync.Channel.unbounded<std.Result<PermittedAct, grpc.Status>>()
+            let act_sink = std.sync.Channel.sink(act_ch)
+            defer std.sync.Sink.release(move act_sink)
+            let act_buffer = std.sync.Shared.new_mutex(ActBufferState { channel: act_ch })
+            defer live_free_act_buffer(move act_buffer)
+            let act_started = new_started_cell()
+            let name_box = std.sync.Shared.new_mutex(sticky_name.clone())
+            defer std.sync.Shared.release_mutex(move name_box)
+            let snap = HeartbeatSlotSnapshot {}
+            provide {
+                Shutdown.Source(new_shutdown_state(), new_shutdown_wake()),
+                SlotDealer.Fixed(counters.share()),
+                PollerCountObserver.None,
+                PollScaler.Fixed(scaler.share()),
+                WorkflowTaskPollSource.Network(wft_client, PollSourceConfig.new(task_queue.clone())),
+                WorkflowTaskPollBuffer.Live(wft_buffer.share(), wft_started),
+                ActivityTaskPollSource.Network(act_client, PollSourceConfig.new(task_queue.clone())),
+                ActivityTaskPollBuffer.Live(act_buffer.share(), act_started),
+                Workflows.Stub(workflows.share(), wf_client, capabilities),
+                ActivityTaskManager.Live(activities.share(), act_stream, mgr_client),
+            } {
+                scope {
+                    let pollers = fork { run_pollers(wft_sink, act_sink, capabilities.graceful_poll_shutdown) }
+                    let sticky_poller = fork {
+                        let shared = name_box.share()
+                        let name = std.sync.Shared.with_mutex(shared, { s => s.clone() })
+                        std.sync.Shared.release_mutex(move shared)
+                        run_sticky_workflow_task_poller(wft_sink, name, task_queue.clone(), sticky_client)
+                    }
+                    defer {
+                        Shutdown.trigger()
+                        std.tasks.Task.join_ok(move pollers)
+                        std.tasks.Task.join_ok(move sticky_poller)
+                    }
+                    let activation = Worker.poll_workflow_activation(worker)?
+                    assert s8_has_init(activation)
+                    Worker.complete_workflow_activation(worker, s8_ok(run_id.clone(), [s8_timer(1u32, 2i64)]))?
+                    let req = request_workflow_eviction(worker, run_id)
+                    assert req is .Requested
+                    let saw_miss = false
+                    let polls: u64 = 0
+                    while !saw_miss {
+                        polls += 1
+                        if polls > LIVE_JOB_POLL_BUDGET { assert false }
+                        let next = Worker.poll_workflow_activation(worker)?
+                        if activation_is_only_eviction(next) {
+                            Worker.complete_workflow_activation(worker, s8_ok(next.run_id.clone(), []))?
+                        } else {
+                            if Workflows.heartbeat_sticky_miss() >= 1u64 { saw_miss = true }
+                            if s8_has_fire(next) {
+                                Worker.complete_workflow_activation(worker, s8_ok(next.run_id.clone(), [s8_complete("ok")]))?
+                            } else {
+                                Worker.complete_workflow_activation(worker, s8_ok(next.run_id.clone(), []))?
+                            }
+                        }
+                    }
+                    assert Workflows.heartbeat_sticky_miss() >= 1u64
+                    snap = capture_heartbeat_snapshot(100u64, 0u64)
+                    Worker.shutdown(worker)
+                }
+            }
+            let read = s8_pump_read(conn, instance_key, task_queue, move snap)?
+            assert read.miss >= 1
+            assert read.hit >= 0
+            let _ = dbg("worker_heartbeat_sticky_cache_miss: miss=${read.miss} size=${read.size}")
+        }
+    }
+}
+
+priv fn s8_history(
+    handle: temporalio.client.WorkflowHandle,
+    move run_id: str,
+) -> std.Vec<temporal.api.history.v1.HistoryEvent>
+    needs { temporalio.client.GrpcCaller, std.sys.Clock, std.sys.Random }
+    fails { temporalio.client.WorkflowInteractionError } {
+    temporalio.client.WorkflowHandle.fetch_history_for_run(
+        handle,
+        run_id,
+        temporalio.client.WorkflowFetchHistoryOptions.default(),
+    )?
+}
+
+test "timer_workflow_not_sticky" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, tls.Disabled } {
+        if !live_enabled() {
+            std.test.skip("set TEMPORAL_LIVE=1 with `temporal server start-dev` running on 127.0.0.1:7233")
+        }
+        let options = temporalio.client.ConnectionOptions.new(live_address())
+        let options = temporalio.client.ConnectionOptions.set_client_name(move options, "temporal-blood")
+        let options = temporalio.client.ConnectionOptions.set_identity(move options, "integ_tester")
+        let pool_config: temporalio.client.Connection = temporalio.client.Connection.from_options(options.clone())
+        provide {
+            temporalio.client.ChannelPool.Live(pool_config),
+            temporalio.client.GrpcCaller.Network,
+            std.sys.Clock.Live,
+            std.sys.Random.Live,
+        } {
+            let conn = temporalio.client.Connection.connect(move options)?
+            let id: str = temporalio.client.new_uuid_v4()
+            let task_queue: str = "s8-nosticky-${id}"
+            let workflow_id: str = "s8-nosticky-wf-${id}"
+            let starter = temporalio.client.Client.new(conn.clone(), temporalio.client.ClientOptions.new("default"))
+            let handle = temporalio.client.Client.start_workflow(
+                starter,
+                temporalio.client.UntypedWorkflow.new("TimerWf"),
+                temporalio.common.RawValue.from_json("ok"),
+                temporalio.client.WorkflowStartOptions.new(task_queue.clone(), workflow_id),
+            )?
+            let run_id: str = temporalio.client.WorkflowHandle.run_id(handle) ?? ""
+            let worker_config = WorkerConfig.new("default", task_queue.clone())
+            worker_config.max_cached_workflows = 0u64
+            let worker = Worker.new(move worker_config, conn.clone())
+            let ns_info = Worker.validate(worker)?
+            let capabilities = NamespaceCapabilities.from_namespace_info(ns_info)
+            let poller_behavior = Worker.workflow_poller_behavior(worker)
+            let worker = Worker.with_capabilities(move worker, capabilities)
+            let instance_key: str = Worker.worker_instance_key(worker)
+            let wft_client = WorkerClient.new(conn.clone(), "default", instance_key.clone())
+            let act_client = WorkerClient.new(conn.clone(), "default", instance_key.clone())
+            let wf_client = WorkerClient.new(conn.clone(), "default", instance_key.clone())
+            let mgr_client = WorkerClient.new(conn.clone(), "default", instance_key.clone())
+            let counters = std.sync.Shared.new_mutex(dealer_counters(2u64, 2u64))
+            defer std.sync.Shared.release_mutex(move counters)
+            let scaler = std.sync.Shared.new_mutex(new_poll_scaler_state(poller_behavior, capabilities.poller_autoscaling))
+            defer std.sync.Shared.release_mutex(move scaler)
+            let workflows = new_workflows_state("default", 100u64)
+            defer std.sync.Shared.release_mutex(move workflows)
+            let activities = new_activity_task_manager_state()
+            defer std.sync.Shared.release_mutex(move activities)
+            let act_stream = new_activity_task_poller()
+            let wft_ch = std.sync.Channel.unbounded<std.Result<PermittedWft, grpc.Status>>()
+            let wft_sink = std.sync.Channel.sink(wft_ch)
+            defer std.sync.Sink.release(move wft_sink)
+            let wft_buffer = std.sync.Shared.new_mutex(WftBufferState { channel: wft_ch })
+            defer live_free_wft_buffer(move wft_buffer)
+            let wft_started = new_started_cell()
+            let act_ch = std.sync.Channel.unbounded<std.Result<PermittedAct, grpc.Status>>()
+            let act_sink = std.sync.Channel.sink(act_ch)
+            defer std.sync.Sink.release(move act_sink)
+            let act_buffer = std.sync.Shared.new_mutex(ActBufferState { channel: act_ch })
+            defer live_free_act_buffer(move act_buffer)
+            let act_started = new_started_cell()
+            provide {
+                Shutdown.Source(new_shutdown_state(), new_shutdown_wake()),
+                SlotDealer.Fixed(counters.share()),
+                PollerCountObserver.None,
+                PollScaler.Fixed(scaler.share()),
+                WorkflowTaskPollSource.Network(wft_client, PollSourceConfig.new(task_queue.clone())),
+                WorkflowTaskPollBuffer.Live(wft_buffer.share(), wft_started),
+                ActivityTaskPollSource.Network(act_client, PollSourceConfig.new(task_queue.clone())),
+                ActivityTaskPollBuffer.Live(act_buffer.share(), act_started),
+                Workflows.Stub(workflows.share(), wf_client, capabilities),
+                ActivityTaskManager.Live(activities.share(), act_stream, mgr_client),
+            } {
+                scope {
+                    let pollers = fork { run_pollers(wft_sink, act_sink, capabilities.graceful_poll_shutdown) }
+                    defer live_stop_pollers(move pollers)
+                    let activation = Worker.poll_workflow_activation(worker)?
+                    assert s8_has_init(activation)
+                    Worker.complete_workflow_activation(worker, s8_ok(run_id.clone(), [s8_timer(1u32, 1i64)]))?
+                    let fired = false
+                    let polls: u64 = 0
+                    while !fired {
+                        polls += 1
+                        if polls > LIVE_JOB_POLL_BUDGET { assert false }
+                        let next = Worker.poll_workflow_activation(worker)?
+                        if s8_has_fire(next) {
+                            Worker.complete_workflow_activation(worker, s8_ok(next.run_id.clone(), [s8_complete("ok")]))?
+                            fired = true
+                        } else {
+                            Worker.complete_workflow_activation(worker, s8_ok(next.run_id.clone(), []))?
+                        }
+                    }
+                    Worker.shutdown(worker)
+                }
+            }
+            let events = s8_history(handle, run_id)?
+            assert live_count(events, .TimerStarted) == 1u64
+            assert live_has_event(events, .WorkflowExecutionCompleted)
+            let _ = dbg("timer_workflow_not_sticky: completed with one timer")
+        }
+    }
+}
+
+test "timer_workflow_timeout_on_sticky" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, tls.Disabled } {
+        if !live_enabled() {
+            std.test.skip("set TEMPORAL_LIVE=1 with `temporal server start-dev` running on 127.0.0.1:7233")
+        }
+        let options = temporalio.client.ConnectionOptions.new(live_address())
+        let options = temporalio.client.ConnectionOptions.set_client_name(move options, "temporal-blood")
+        let options = temporalio.client.ConnectionOptions.set_identity(move options, "integ_tester")
+        let pool_config: temporalio.client.Connection = temporalio.client.Connection.from_options(options.clone())
+        provide {
+            temporalio.client.ChannelPool.Live(pool_config),
+            temporalio.client.GrpcCaller.Network,
+            std.sys.Clock.Live,
+            std.sys.Random.Live,
+        } {
+            let conn = temporalio.client.Connection.connect(move options)?
+            let id: str = temporalio.client.new_uuid_v4()
+            let task_queue: str = "s8-timeout-${id}"
+            let workflow_id: str = "s8-timeout-wf-${id}"
+            let starter = temporalio.client.Client.new(conn.clone(), temporalio.client.ClientOptions.new("default"))
+            let handle = temporalio.client.Client.start_workflow(
+                starter,
+                temporalio.client.UntypedWorkflow.new("TimerTimeoutWf"),
+                temporalio.common.RawValue.from_json("ok"),
+                temporalio.client.WorkflowStartOptions.new(task_queue.clone(), workflow_id),
+            )?
+            let run_id: str = temporalio.client.WorkflowHandle.run_id(handle) ?? ""
+            let worker_config = WorkerConfig.new("default", task_queue.clone())
+            worker_config.max_cached_workflows = 1u64
+            let worker = Worker.new(move worker_config, conn.clone())
+            let ns_info = Worker.validate(worker)?
+            let capabilities = NamespaceCapabilities.from_namespace_info(ns_info)
+            let poller_behavior = Worker.workflow_poller_behavior(worker)
+            let worker = Worker.with_capabilities(move worker, capabilities)
+            let instance_key: str = Worker.worker_instance_key(worker)
+            let wft_client = WorkerClient.new(conn.clone(), "default", instance_key.clone())
+            let act_client = WorkerClient.new(conn.clone(), "default", instance_key.clone())
+            let wf_client = WorkerClient.new(conn.clone(), "default", instance_key.clone())
+            let mgr_client = WorkerClient.new(conn.clone(), "default", instance_key.clone())
+            let counters = std.sync.Shared.new_mutex(dealer_counters(2u64, 2u64))
+            defer std.sync.Shared.release_mutex(move counters)
+            let scaler = std.sync.Shared.new_mutex(new_poll_scaler_state(poller_behavior, capabilities.poller_autoscaling))
+            defer std.sync.Shared.release_mutex(move scaler)
+            let workflows = new_workflows_state_with_cache("default", 100u64, 1u64)
+            defer std.sync.Shared.release_mutex(move workflows)
+            let activities = new_activity_task_manager_state()
+            defer std.sync.Shared.release_mutex(move activities)
+            let act_stream = new_activity_task_poller()
+            let wft_ch = std.sync.Channel.unbounded<std.Result<PermittedWft, grpc.Status>>()
+            let wft_sink = std.sync.Channel.sink(wft_ch)
+            defer std.sync.Sink.release(move wft_sink)
+            let wft_buffer = std.sync.Shared.new_mutex(WftBufferState { channel: wft_ch })
+            defer live_free_wft_buffer(move wft_buffer)
+            let wft_started = new_started_cell()
+            let act_ch = std.sync.Channel.unbounded<std.Result<PermittedAct, grpc.Status>>()
+            let act_sink = std.sync.Channel.sink(act_ch)
+            defer std.sync.Sink.release(move act_sink)
+            let act_buffer = std.sync.Shared.new_mutex(ActBufferState { channel: act_ch })
+            defer live_free_act_buffer(move act_buffer)
+            let act_started = new_started_cell()
+            provide {
+                Shutdown.Source(new_shutdown_state(), new_shutdown_wake()),
+                SlotDealer.Fixed(counters.share()),
+                PollerCountObserver.None,
+                PollScaler.Fixed(scaler.share()),
+                WorkflowTaskPollSource.Network(wft_client, PollSourceConfig.new(task_queue.clone())),
+                WorkflowTaskPollBuffer.Live(wft_buffer.share(), wft_started),
+                ActivityTaskPollSource.Network(act_client, PollSourceConfig.new(task_queue.clone())),
+                ActivityTaskPollBuffer.Live(act_buffer.share(), act_started),
+                Workflows.Stub(workflows.share(), wf_client, capabilities),
+                ActivityTaskManager.Live(activities.share(), act_stream, mgr_client),
+            } {
+                scope {
+                    let pollers = fork { run_pollers(wft_sink, act_sink, capabilities.graceful_poll_shutdown) }
+                    defer live_stop_pollers(move pollers)
+                    let activation = Worker.poll_workflow_activation(worker)?
+                    assert s8_has_init(activation)
+                    // Their `force_task_fail` after the timer is created in lang. The timer command
+                    // is not sent; the failure path evicts so the retry does not resend it.
+                    Worker.complete_workflow_activation(worker, failed_activation_completion(run_id.clone(), "I AM SLAIN!"))?
+                    let saw_evict = false
+                    let sent_timer = false
+                    let fired = false
+                    let polls: u64 = 0
+                    while !(saw_evict && sent_timer && fired) {
+                        polls += 1
+                        if polls > LIVE_JOB_POLL_BUDGET { assert false }
+                        let next = Worker.poll_workflow_activation(worker)?
+                        if activation_is_only_eviction(next) {
+                            Worker.complete_workflow_activation(worker, s8_ok(next.run_id.clone(), []))?
+                            saw_evict = true
+                        } else if s8_has_fire(next) {
+                            Worker.complete_workflow_activation(worker, s8_ok(next.run_id.clone(), [s8_complete("ok")]))?
+                            fired = true
+                        } else if s8_has_init(next) && !sent_timer {
+                            Worker.complete_workflow_activation(worker, s8_ok(next.run_id.clone(), [s8_timer(1u32, 1i64)]))?
+                            sent_timer = true
+                        } else {
+                            Worker.complete_workflow_activation(worker, s8_ok(next.run_id.clone(), []))?
+                        }
+                    }
+                    assert saw_evict
+                    Worker.shutdown(worker)
+                }
+            }
+            let events = s8_history(handle, run_id)?
+            assert live_count(events, .WorkflowTaskFailed) == 1u64
+            assert live_count(events, .TimerStarted) == 1u64
+            let _ = dbg("timer_workflow_timeout_on_sticky: one failure, one timer")
+        }
+    }
+}
+
+test "cache_miss_ok" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, tls.Disabled } {
+        if !live_enabled() {
+            std.test.skip("set TEMPORAL_LIVE=1 with `temporal server start-dev` running on 127.0.0.1:7233")
+        }
+        let options = temporalio.client.ConnectionOptions.new(live_address())
+        let options = temporalio.client.ConnectionOptions.set_client_name(move options, "temporal-blood")
+        let options = temporalio.client.ConnectionOptions.set_identity(move options, "integ_tester")
+        let pool_config: temporalio.client.Connection = temporalio.client.Connection.from_options(options.clone())
+        provide {
+            temporalio.client.ChannelPool.Live(pool_config),
+            temporalio.client.GrpcCaller.Network,
+            std.sys.Clock.Live,
+            std.sys.Random.Live,
+        } {
+            let conn = temporalio.client.Connection.connect(move options)?
+            let id: str = temporalio.client.new_uuid_v4()
+            let task_queue: str = "s8-cachemiss-${id}"
+            let workflow_id: str = "s8-cachemiss-wf-${id}"
+            let starter = temporalio.client.Client.new(conn.clone(), temporalio.client.ClientOptions.new("default"))
+            let handle = temporalio.client.Client.start_workflow(
+                starter,
+                temporalio.client.UntypedWorkflow.new("CacheMissWf"),
+                temporalio.common.RawValue.from_json("ok"),
+                temporalio.client.WorkflowStartOptions.new(task_queue.clone(), workflow_id),
+            )?
+            let run_id: str = temporalio.client.WorkflowHandle.run_id(handle) ?? ""
+            let worker_config = WorkerConfig.new("default", task_queue.clone())
+            worker_config.max_cached_workflows = 0u64
+            let worker = Worker.new(move worker_config, conn.clone())
+            let ns_info = Worker.validate(worker)?
+            let capabilities = NamespaceCapabilities.from_namespace_info(ns_info)
+            let poller_behavior = Worker.workflow_poller_behavior(worker)
+            let worker = Worker.with_capabilities(move worker, capabilities)
+            let instance_key: str = Worker.worker_instance_key(worker)
+            let wft_client = WorkerClient.new(conn.clone(), "default", instance_key.clone())
+            let act_client = WorkerClient.new(conn.clone(), "default", instance_key.clone())
+            let wf_client = WorkerClient.new(conn.clone(), "default", instance_key.clone())
+            let mgr_client = WorkerClient.new(conn.clone(), "default", instance_key.clone())
+            let counters = std.sync.Shared.new_mutex(dealer_counters(2u64, 2u64))
+            defer std.sync.Shared.release_mutex(move counters)
+            let scaler = std.sync.Shared.new_mutex(new_poll_scaler_state(poller_behavior, capabilities.poller_autoscaling))
+            defer std.sync.Shared.release_mutex(move scaler)
+            let workflows = new_workflows_state("default", 100u64)
+            defer std.sync.Shared.release_mutex(move workflows)
+            let activities = new_activity_task_manager_state()
+            defer std.sync.Shared.release_mutex(move activities)
+            let act_stream = new_activity_task_poller()
+            let wft_ch = std.sync.Channel.unbounded<std.Result<PermittedWft, grpc.Status>>()
+            let wft_sink = std.sync.Channel.sink(wft_ch)
+            defer std.sync.Sink.release(move wft_sink)
+            let wft_buffer = std.sync.Shared.new_mutex(WftBufferState { channel: wft_ch })
+            defer live_free_wft_buffer(move wft_buffer)
+            let wft_started = new_started_cell()
+            let act_ch = std.sync.Channel.unbounded<std.Result<PermittedAct, grpc.Status>>()
+            let act_sink = std.sync.Channel.sink(act_ch)
+            defer std.sync.Sink.release(move act_sink)
+            let act_buffer = std.sync.Shared.new_mutex(ActBufferState { channel: act_ch })
+            defer live_free_act_buffer(move act_buffer)
+            let act_started = new_started_cell()
+            provide {
+                Shutdown.Source(new_shutdown_state(), new_shutdown_wake()),
+                SlotDealer.Fixed(counters.share()),
+                PollerCountObserver.None,
+                PollScaler.Fixed(scaler.share()),
+                WorkflowTaskPollSource.Network(wft_client, PollSourceConfig.new(task_queue.clone())),
+                WorkflowTaskPollBuffer.Live(wft_buffer.share(), wft_started),
+                ActivityTaskPollSource.Network(act_client, PollSourceConfig.new(task_queue.clone())),
+                ActivityTaskPollBuffer.Live(act_buffer.share(), act_started),
+                Workflows.Stub(workflows.share(), wf_client, capabilities),
+                ActivityTaskManager.Live(activities.share(), act_stream, mgr_client),
+            } {
+                scope {
+                    let pollers = fork { run_pollers(wft_sink, act_sink, capabilities.graceful_poll_shutdown) }
+                    defer live_stop_pollers(move pollers)
+                    let activation = Worker.poll_workflow_activation(worker)?
+                    assert s8_has_init(activation)
+                    // Their barrier wait: lang still holds the activation. The hook queues the
+                    // eviction; it ships once that activation completes.
+                    let req = request_workflow_eviction(worker, run_id)
+                    assert req is .Requested
+                    Worker.complete_workflow_activation(worker, s8_ok(run_id.clone(), [s8_timer(1u32, 1i64)]))?
+                    let saw_evict = false
+                    let saw_replay = false
+                    let fired = false
+                    let polls: u64 = 0
+                    while !(saw_evict && saw_replay && fired) {
+                        polls += 1
+                        if polls > LIVE_JOB_POLL_BUDGET { assert false }
+                        let next = Worker.poll_workflow_activation(worker)?
+                        if activation_is_only_eviction(next) {
+                            Worker.complete_workflow_activation(worker, s8_ok(next.run_id.clone(), []))?
+                            saw_evict = true
+                        } else if s8_has_fire(next) {
+                            if s8_has_init(next) { saw_replay = true }
+                            Worker.complete_workflow_activation(worker, s8_ok(next.run_id.clone(), [s8_complete("ok")]))?
+                            fired = true
+                        } else if s8_has_init(next) {
+                            // Replay after eviction: lang re-issues the timer so it matches history.
+                            saw_replay = true
+                            Worker.complete_workflow_activation(worker, s8_ok(next.run_id.clone(), [s8_timer(1u32, 1i64)]))?
+                        } else {
+                            Worker.complete_workflow_activation(worker, s8_ok(next.run_id.clone(), []))?
+                        }
+                    }
+                    assert saw_evict
+                    assert saw_replay
+                    Worker.shutdown(worker)
+                }
+            }
+            let events = s8_history(handle, run_id)?
+            assert live_count(events, .TimerStarted) == 1u64
+            assert live_has_event(events, .WorkflowExecutionCompleted)
+            let _ = dbg("cache_miss_ok: eviction then non-sticky replay")
+        }
+    }
+}

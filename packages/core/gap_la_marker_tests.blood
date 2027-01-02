@@ -1,0 +1,314 @@
+namespace temporalio.core
+
+// Local-activity marker position legs from `managed_run.rs`'s `local_activity_replay_tests`.
+//
+// Oracle: temporalio/sdk-rust @ 5aee6c9, `each_local_activity_marker_records_its_position` @3275,
+// `unchunked_held_la_resolutions_preserve_separate_activations` @2762,
+// `cancel_does_not_pull_resolution_from_later_activation` @2814.
+//
+// Their `respond` closure matches job names. Blood cannot store it. `JobReply` /
+// `job_reply_for` (`test_help.blood`) is that match as data; `rp_resolve` is their `resolve(seq)`.
+
+/// One marker's recorded position (their `(seq, activation_index, activation_sub_index)`).
+@derive(Copy)
+struct LaMarkerPos {
+    seq: u32,
+    index: u64,
+    sub: u32,
+    has_index: bool,
+    has_sub: bool,
+}
+
+fn lamk_pos_of(data: LocalActivityMarkerData) -> LaMarkerPos {
+    match data.activation_index {
+        .Some(index) => match data.activation_sub_index {
+            .Some(sub) => LaMarkerPos {
+                seq: data.seq,
+                index: index,
+                sub: sub,
+                has_index: true,
+                has_sub: true,
+            },
+            .None => LaMarkerPos {
+                seq: data.seq,
+                index: index,
+                sub: 0u32,
+                has_index: true,
+                has_sub: false,
+            },
+        },
+        .None => LaMarkerPos {
+            seq: data.seq,
+            index: 0u64,
+            sub: 0u32,
+            has_index: false,
+            has_sub: false,
+        },
+    }
+}
+
+/// Marker positions still queued on the run, sorted by seq (their `get_commands` filter).
+fn lamk_marker_positions(mut d: ReplayManager) -> std.Vec<LaMarkerPos> {
+    let commands = wm_get_commands(mut d.wfm)
+    let out: std.Vec<LaMarkerPos> = []
+    let ci: u64 = 0
+    while ci < commands.len() {
+        match commands[ci].attributes {
+            .Some(.RecordMarkerCommandAttributes(m)) => {
+                let details: std.Vec<temporal.api.history.v1.MarkerRecordedEventAttributes_DetailsEntry> = []
+                let di: u64 = 0
+                while di < m.details.len() {
+                    let e = m.details[di]
+                    details.push(temporal.api.history.v1.MarkerRecordedEventAttributes_DetailsEntry {
+                        key: e.key.clone(),
+                        value: e.value.clone(),
+                    })
+                    di += 1
+                }
+                match extract_local_activity_marker_data(details) {
+                    .Some(data) => out.push(lamk_pos_of(data)),
+                    .None => (),
+                }
+            },
+            _ => (),
+        }
+        ci += 1
+    }
+    let i: u64 = 0
+    while i < out.len() {
+        let j: u64 = i + 1u64
+        while j < out.len() {
+            if out[j].seq < out[i].seq {
+                let tmp = out[i]
+                out[i] = out[j]
+                out[j] = tmp
+            }
+            j += 1
+        }
+        i += 1
+    }
+    out
+}
+
+fn lamk_jobs_eq(got: std.Vec<std.Vec<str>>, want: std.Vec<std.Vec<str>>) -> bool {
+    rp_activations_eq(got, want)
+}
+
+fn lamk_show_jobs(rows: std.Vec<std.Vec<str>>) -> str {
+    let out = ""
+    let i: u64 = 0
+    while i < rows.len() {
+        if i > 0u64 { out.push(" | ") }
+        out.push("[")
+        let j: u64 = 0
+        while j < rows[i].len() {
+            if j > 0u64 { out.push(",") }
+            out.push(rows[i][j])
+            j += 1
+        }
+        out.push("]")
+        i += 1
+    }
+    out
+}
+
+/// Drive activations until one is empty, answering each from the job-name table.
+fn lamk_drive(
+    mut d: ReplayManager,
+    table: std.Vec<JobReply>,
+    move seen: std.Vec<std.Vec<str>>,
+) -> std.Result<std.Vec<std.Vec<str>>, WFMachinesError> needs { std.sys.Clock } {
+    loop {
+        let activation = ReplayManager.get_next_activation(mut d)?
+        if activation.jobs.len() == 0u64 {
+            return .Ok(seen)
+        }
+        let names = rd_job_names(activation)
+        let cmds = job_reply_for(table, names)
+        let _ = ReplayManager.push_commands_and_iterate(mut d, cmds)?
+        seen.push(names)
+    }
+}
+
+fn lamk_cancel(seq: u32) -> WFCommand {
+    rd_wf_command(.RequestCancelLocalActivity(
+        coresdk.workflow_commands.RequestCancelLocalActivity { seq: seq },
+    ))
+}
+
+fn lamk_complete() -> WFCommand {
+    rd_wf_command(.CompleteWorkflowExecution(
+        coresdk.workflow_commands.CompleteWorkflowExecution {},
+    ))
+}
+
+test "each_local_activity_marker_records_its_position" {
+    // Their leg: LAs 2 and 3 complete, then lang cancels the running LA 1 and the still-queued
+    // LA 4. Each marker records the activation it was delivered in. Replay of that history
+    // reproduces the same activations.
+    provide { std.tasks.PoolTasks, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let table: std.Vec<JobReply> = [
+            JobReply {
+                jobs: ["init"],
+                commands: [
+                    rd_schedule_la(1u32, "local-1", coresdk.workflow_commands.ActivityCancellationType.TryCancel, 10u64),
+                    rd_schedule_la(2u32, "local-2", coresdk.workflow_commands.ActivityCancellationType.TryCancel, 10u64),
+                    rd_schedule_la(3u32, "local-3", coresdk.workflow_commands.ActivityCancellationType.TryCancel, 10u64),
+                ],
+            },
+            JobReply {
+                jobs: ["la-2", "la-3"],
+                commands: [
+                    lamk_cancel(1u32),
+                    rd_schedule_la(
+                        4u32,
+                        "local-4",
+                        coresdk.workflow_commands.ActivityCancellationType.WaitCancellationCompleted,
+                        10u64,
+                    ),
+                    lamk_cancel(4u32),
+                ],
+            },
+            JobReply { jobs: [], commands: [lamk_complete()] },
+        ]
+        let live = rd_manager(rp_start_history())
+        let hist = rp_start_history()
+        let init = ReplayManager.get_next_activation(mut live)?
+        let init_names = rd_job_names(init)
+        let _ = ReplayManager.push_commands_and_iterate(mut live, job_reply_for(table, init_names))?
+        let seen: std.Vec<std.Vec<str>> = [init_names]
+        let _ = rp_resolve(mut live, 2u32)?
+        let _ = rp_resolve(mut live, 3u32)?
+        let live_activations = lamk_drive(mut live, table, seen)?
+        let _ = dbg("la-marker live: ${lamk_show_jobs(live_activations)}")
+        assert lamk_jobs_eq(live_activations, [["init"], ["la-2", "la-3"], ["la-1", "la-4"]])
+        let positions = lamk_marker_positions(mut live)
+        assert positions.len() == 4u64
+        let pi: u64 = 0
+        while pi < positions.len() {
+            let p = positions[pi]
+            let _ = dbg("la-marker pos seq=${p.seq} index=${p.index} sub=${p.sub} has=${p.has_index}")
+            pi += 1
+        }
+        assert positions[0].seq == 1u32 && positions[0].has_index && positions[0].index == 2u64 && positions[0].has_sub && positions[0].sub == 0u32
+        assert positions[1].seq == 2u32 && positions[1].has_index && positions[1].index == 1u64 && positions[1].has_sub && positions[1].sub == 0u32
+        assert positions[2].seq == 3u32 && positions[2].has_index && positions[2].index == 1u64 && positions[2].has_sub && positions[2].sub == 1u32
+        assert positions[3].seq == 4u32 && positions[3].has_index && positions[3].index == 2u64 && positions[3].has_sub && positions[3].sub == 1u32
+        hist = rd_record_wft_completion(move hist, mut live)
+        let replay = rd_manager(move hist)
+        let replay_activations = lamk_drive(mut replay, table, [])?
+        let _ = dbg("la-marker replay: ${lamk_show_jobs(replay_activations)}")
+        assert lamk_jobs_eq(replay_activations, live_activations)
+    }
+}
+
+test "unchunked_held_la_resolutions_preserve_separate_activations" {
+    // Their leg: with chunking disabled, two LA markers recorded for different activation
+    // indexes stay in separate activations on replay. No job-name branch — the history is
+    // prebuilt. The old "branching responder" note did not match this test.
+    provide { std.tasks.PoolTasks, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let t = TestHistoryBuilder {}
+        let _ = TestHistoryBuilder.add_by_type(mut t, .WorkflowExecutionStarted)
+        TestHistoryBuilder.add_full_wf_task(mut t)
+        TestHistoryBuilder.set_flags_first_wft(mut t, [DISABLE_WORKFLOW_TASK_CHUNKING_FLAG], [])
+        let _ = TestHistoryBuilder.add_we_signaled(mut t, "start", [])
+        TestHistoryBuilder.add_full_wf_task(mut t)
+        TestHistoryBuilder.add_full_wf_task(mut t)
+        let seq: u32 = 1u32
+        while seq <= 2u32 {
+            let _ = TestHistoryBuilder.add_local_activity_marker_at(
+                mut t,
+                seq,
+                "${seq}",
+                .Some(temporalio.common.to_json_payload("done")),
+                .None,
+                .None,
+                .Some(seq.to_u64()),
+                .None,
+            )
+            seq += 1u32
+        }
+        TestHistoryBuilder.add_workflow_task_scheduled_and_started(mut t)
+        let replay = rd_manager(move t)
+        let _ = ReplayManager.get_next_activation(mut replay)?
+        let _ = ReplayManager.push_commands_and_iterate(mut replay, [])?
+        let signal = ReplayManager.get_next_activation(mut replay)?
+        assert rd_job_names(signal) == ["signal"]
+        let commands: std.Vec<WFCommand> = []
+        let s: u32 = 1u32
+        while s <= 2u32 {
+            commands.push(rd_schedule_la(
+                s,
+                DEFAULT_ACTIVITY_TYPE.clone(),
+                coresdk.workflow_commands.ActivityCancellationType.TryCancel,
+                10u64,
+            ))
+            s += 1u32
+        }
+        let _ = ReplayManager.push_commands_and_iterate(mut replay, commands)?
+        let n: u32 = 1u32
+        while n <= 2u32 {
+            let activation = ReplayManager.get_next_activation(mut replay)?
+            let names = rd_job_names(activation)
+            let _ = dbg("held-la activation ${n}: ${lamk_show_jobs([names.clone()])}")
+            assert names.len() == 1u64
+            assert names[0] == "la-${n}"
+            let _ = ReplayManager.push_commands_and_iterate(mut replay, [])?
+            n += 1u32
+        }
+    }
+}
+
+test "cancel_does_not_pull_resolution_from_later_activation" {
+    // Their leg: cancelling LA 3 while handling LA 1 must not pull LA 3's marker into that
+    // activation. The history is prebuilt; the reply is selected by the resolution's seq,
+    // which the job-name table expresses as `["la-1"]` / `["la-3"]`.
+    provide { std.tasks.PoolTasks, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let t = TestHistoryBuilder {}
+        let _ = TestHistoryBuilder.add_by_type(mut t, .WorkflowExecutionStarted)
+        TestHistoryBuilder.add_full_wf_task(mut t)
+        let seq: u32 = 1u32
+        while seq <= 3u32 {
+            let _ = TestHistoryBuilder.add_local_activity_marker_at(
+                mut t,
+                seq,
+                "work-${seq}",
+                .Some(rd_activity_payload(.Work { index: seq })),
+                .None,
+                .None,
+                .Some(seq.to_u64()),
+                .None,
+            )
+            seq += 1u32
+        }
+        let _ = TestHistoryBuilder.add_workflow_execution_completed(mut t)
+        let table: std.Vec<JobReply> = [
+            JobReply { jobs: ["la-1"], commands: [lamk_cancel(3u32)] },
+            JobReply { jobs: ["la-3"], commands: [lamk_complete()] },
+        ]
+        let replay = rd_manager(move t)
+        let _ = ReplayManager.get_next_activation(mut replay)?
+        let commands: std.Vec<WFCommand> = []
+        let s: u32 = 1u32
+        while s <= 3u32 {
+            commands.push(rd_schedule_la(
+                s,
+                "work-${s}",
+                coresdk.workflow_commands.ActivityCancellationType.WaitCancellationCompleted,
+                10u64,
+            ))
+            s += 1u32
+        }
+        let _ = ReplayManager.push_commands_and_iterate(mut replay, commands)?
+        let n: u32 = 1u32
+        while n <= 3u32 {
+            let activation = ReplayManager.get_next_activation(mut replay)?
+            let names = rd_job_names(activation)
+            let _ = dbg("cancel-later activation: ${lamk_show_jobs([names.clone()])}")
+            assert names.len() == 1u64
+            assert names[0] == "la-${n}"
+            let _ = ReplayManager.push_commands_and_iterate(mut replay, job_reply_for(table, names))?
+            n += 1u32
+        }
+    }
+}

@@ -50,11 +50,55 @@ number), so a README whose numbers have drifted **fails the build**. Refresh the
 block in the same commit as the change that moved the numbers — not in a
 follow-up.
 
+If two branches both regenerate the block and it conflicts, take either side and
+re-run `--write` at the merged state — never hand-merge generated lines.
+
 `--write` measures the live suite when a Temporal dev server answers on
 `127.0.0.1:7233` and derives it otherwise; the block records which
 (`<!-- live numbers: measured -->` or `<!-- live numbers: derived -->`).
 If you have a dev server running, refresh with it up so the committed block
 says `measured`.
+
+### Refresh the parity roll-up with the table
+
+If your PR adds or edits a parity table in `docs/CLONE-MAP.md`, refresh
+`docs/COUNTS.md`'s totals **in the same commit**:
+
+```sh
+python3 tools/count-parity.py --check     # fail if the totals disagree
+python3 tools/count-parity.py --totals    # print the two scope totals
+```
+
+`docs/COUNTS.md`'s two canonical total lines are the roll-up of every parity
+table, and they drift the moment a table is added without a re-tally — CI
+runs `--check` (and a self-test that proves the check rejects a wrong number),
+so a stale roll-up **fails the build**. Copy the two `--totals` lines into
+`docs/COUNTS.md` verbatim; the check matches the whole string, not a loose
+number. The script needs only Python 3 — no toolchain, no dev server.
+
+### Refresh the API-audit coverage figures
+
+`docs/API-AUDIT.md`'s headline coverage is measured too, by
+`tools/api-audit-count.py`:
+
+```sh
+python3 tools/api-audit-count.py             # the tables, as markdown
+python3 tools/api-audit-count.py --json      # machine-readable
+python3 tools/api-audit-count.py --self-test # prove the method has not drifted
+```
+
+**When your PR grows the public surface** (adds a `pub` type, a `pub fn`, a
+`pub const`), refresh the affected figures in `docs/API-AUDIT.md` and say
+**"verified at `<SHA>` on `<date>`"** — the convention the 2027-01-01 refresh
+established, which ages better than a bare count. Keep the old numbers
+visible as a dated snapshot rather than deleting them.
+
+The script needs the Blood toolchain (`blood map --sig`) **and** a local
+checkout of `temporalio/sdk-rust` (READ-ONLY; point `API_AUDIT_UPSTREAM_ROOT`
+at it if it is not at `~/Projects/sdk-rust`). CI's `api-audit` job runs
+`--self-test`, which asserts the method still reproduces PR #85's published
+upstream figures exactly — so a change to the counting regexes fails the
+build instead of silently restating the coverage percentage.
 
 Live tests need a local Temporal server:
 

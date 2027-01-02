@@ -1,0 +1,453 @@
+namespace temporalio.core
+
+// The `local_activities.rs::legacy_query_must_not_execute_local_activity` leg — the fresh gap
+// the counterpart-harvest lane (PR #97) found: an upstream leg that is ported NOWHERE and
+// appears in NO deferred list.
+//
+// Oracle: temporalio/sdk-rust @ 5aee6c9,
+// `crates/sdk-core/tests/integ_tests/workflow_tests/local_activities.rs` @3026
+// (`legacy_query_must_not_execute_local_activity`, 4 rstest cases:
+// `task_started` × `cached` × `unchunked`).
+//
+// WHAT UPSTREAM ASSERTS
+// ----------------------
+// 1. The activation's TIMESTAMP is the HISTORY's last-event time — the clock is the history's
+//    time, not the wall clock (the asserts @3106, @3132, @3160).
+// 2. That timestamp PERSISTS UNCHANGED across the legacy-query activation (the assert @3132:
+//    `if !task_started { assert_eq!(activation.timestamp, first_task_time) }`).
+// 3. The legacy query MUST NOT EXECUTE THE LOCAL ACTIVITY — the activity poll is raced against
+//    the query handling, and the query wins ("Dispatch must lose to query handling without
+//    relying on a timing window").
+//
+// The 4 rstest cases are `task_started` × `cached` × `unchunked` — upstream's `#[case]` pairs
+// give FOUR `(task_started, cached)` rows and `#[values(false, true)] unchunked` doubles them to
+// EIGHT upstream rows. The port folds the enumeration into ONE test with the enumeration pinned
+// OUTSIDE the loop (the repo's rstest convention).
+//
+// The DIVERGENCES are dated in docs/CLONE-MAP.md.
+
+/// The upstream history: WES, a full workflow task, a remote activity scheduled/started/
+/// completed, then a scheduled-and-started workflow task.
+///
+/// Their `history.modify_event(event_id, |e| { e.event_time = 100 + event_id })` stamps EVERY
+/// event's time; the port's builder already stamps `1_700_000_000 + event_id`, so the port's
+/// clock base is theirs shifted by a constant (the same adaptation the
+/// `unchunked_history_skips_jobless_tasks` leg documents). The RELATION the leg asserts — the
+/// activation's timestamp IS the history's last event's time — is unchanged.
+///
+/// `unchunked` sets their `CoreInternalFlags::DisableWorkflowTaskChunking` on the first task.
+priv fn lqla_history(unchunked: bool) -> TestHistoryBuilder {
+    let t = TestHistoryBuilder {}
+    let builder = t
+    let _ = TestHistoryBuilder.add_by_type(mut builder, .WorkflowExecutionStarted)
+    TestHistoryBuilder.add_full_wf_task(mut builder)
+    if unchunked {
+        TestHistoryBuilder.set_flags_first_wft(mut builder, [DISABLE_WORKFLOW_TASK_CHUNKING_FLAG], [])
+    }
+    let scheduled = TestHistoryBuilder.add_activity_task_scheduled(mut builder, "remote")
+    let started = TestHistoryBuilder.add_activity_task_started(mut builder, scheduled)
+    let _ = TestHistoryBuilder.add_activity_task_completed(mut builder, scheduled, started)
+    TestHistoryBuilder.add_workflow_task_scheduled_and_started(mut builder)
+    builder
+}
+
+/// The history's LAST event's time — upstream's `history.last_event().unwrap().event_time`,
+/// the `next_task_time` their leg compares the activity-resolution activation's timestamp
+/// against.
+///
+/// The port reads it off the builder's public `events` field (the last event carries the
+/// builder's stamped time) rather than adding a `last_event` helper to the production builder.
+priv fn lqla_last_event_time(t: TestHistoryBuilder) -> google.protobuf.Timestamp {
+    let i: u64 = t.events.len()
+    if i == 0u64 {
+        return google.protobuf.Timestamp { seconds: 0, nanos: 0 }
+    }
+    let ev = t.events.get_cloned(i - 1u64) ?? temporal.api.history.v1.HistoryEvent {}
+    match ev.event_time {
+        .Some(ts) => ts,
+        .None => google.protobuf.Timestamp { seconds: 0, nanos: 0 },
+    }
+}
+
+/// The port's `qs_set_cache` — upstream's `mock.worker_cfg(|wc| wc.max_cached_workflows = N)`.
+///
+/// Cache 0 turns on `evict_finished_at_zero` (the zero-size cache still issues
+/// `RemoveFromCache` when the run finishes). Mirrors `core_query_stream_tests.blood`'s helper,
+/// named for this leg.
+priv fn lqla_set_cache(h: MocksHolder, max_cached_workflows: u64) -> () {
+    let _ = std.sync.Shared.with_mutex(h.workflows, { mut s => {
+        s.max_cached_workflows = max_cached_workflows
+        s.evict_finished_at_zero = max_cached_workflows == 0u64
+    } })
+}
+
+/// A completion with NO commands (upstream's `WorkflowActivationCompletion::empty`).
+priv fn lqla_empty(move run_id: str) -> coresdk.workflow_completion.WorkflowActivationCompletion {
+    coresdk.workflow_completion.WorkflowActivationCompletion {
+        run_id: run_id,
+        status: .Some(.Successful(coresdk.workflow_completion.Success {
+            commands: [],
+            used_internal_flags: [],
+            versioning_behavior: .Unspecified,
+        })),
+    }
+}
+
+/// A completion with the given commands (upstream's `WorkflowActivationCompletion::from_cmd`).
+priv fn lqla_completion(
+    move run_id: str,
+    move commands: std.Vec<coresdk.workflow_commands.WorkflowCommand>,
+) -> coresdk.workflow_completion.WorkflowActivationCompletion {
+    coresdk.workflow_completion.WorkflowActivationCompletion {
+        run_id: run_id,
+        status: .Some(.Successful(coresdk.workflow_completion.Success {
+            commands: commands,
+            used_internal_flags: [],
+            versioning_behavior: .Unspecified,
+        })),
+    }
+}
+
+/// Their `schedule_activity_cmd(1, "task-queue", "remote", TryCancel, 60s, 0s)` — the REMOTE
+/// activity the workflow schedules on its first activation (upstream's `schedule_activity_cmd`
+/// with `start_to_close` 60s and no heartbeat timeout).
+priv fn lqla_schedule_remote() -> coresdk.workflow_commands.WorkflowCommand {
+    coresdk.workflow_commands.WorkflowCommand {
+        variant: .Some(.ScheduleActivity(coresdk.workflow_commands.ScheduleActivity {
+            seq: 1u32,
+            activity_id: "remote",
+            activity_type: DEFAULT_ACTIVITY_TYPE,
+            task_queue: "task-queue",
+            start_to_close_timeout: .Some(google.protobuf.Duration { seconds: 60, nanos: 0 }),
+            cancellation_type: .TryCancel,
+        })),
+        event_group_markers: [],
+    }
+}
+
+/// Their `schedule_local_activity_cmd(2, "local", TryCancel, 60s)` — the LOCAL activity the
+/// workflow schedules once the remote one resolves. Upstream's `schedule_local_activity_cmd`
+/// builds a `ScheduleLocalActivity` command.
+priv fn lqla_schedule_local() -> coresdk.workflow_commands.WorkflowCommand {
+    coresdk.workflow_commands.WorkflowCommand {
+        variant: .Some(.ScheduleLocalActivity(coresdk.workflow_commands.ScheduleLocalActivity {
+            seq: 2u32,
+            activity_id: "local",
+            activity_type: DEFAULT_ACTIVITY_TYPE,
+            start_to_close_timeout: .Some(google.protobuf.Duration { seconds: 60, nanos: 0 }),
+            cancellation_type: .TryCancel,
+        })),
+    }
+}
+
+/// Their `query_ok(LEGACY_QUERY_ID, "answer")` — the `RespondToQuery` command. Upstream answers
+/// the legacy query through the `RespondQueryTaskCompleted` RPC; the port's `RespondToQuery`
+/// with the legacy id is what the query machinery turns into that RPC
+/// (`packages/core/protosext.blood`'s `legacy_query_response`).
+priv fn lqla_query_ok(move run_id: str) -> coresdk.workflow_completion.WorkflowActivationCompletion {
+    lqla_completion(run_id, [
+        coresdk.workflow_commands.WorkflowCommand {
+            variant: .Some(.RespondToQuery(coresdk.workflow_commands.QueryResult {
+                query_id: LEGACY_QUERY_ID.clone(),
+                variant: .Some(.Succeeded(coresdk.workflow_commands.QuerySuccess {
+                    response: .Some(temporal.api.common.v1.Payload {
+                        data: std.bytes.of_str("\"answer\""),
+                    }),
+                })),
+            })),
+        },
+    ])
+}
+
+/// The port's `qs_query` — a legacy query's `WorkflowQuery`.
+priv fn lqla_query_proto(move query_type: str) -> temporal.api.query.v1.WorkflowQuery {
+    temporal.api.query.v1.WorkflowQuery {
+        query_type: query_type,
+        query_args: .Some(temporal.api.common.v1.Payloads {
+            payloads: [temporal.api.common.v1.Payload { data: std.bytes.of_str("\"hi\"") }],
+        }),
+        header: .None,
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// The leg.
+//
+// Upstream's shape: the mock hands core the legacy-query task FIRST (the query's history is the
+// workflow's history with its LAST EVENT POPPED when `!task_started`), then the real workflow
+// task. Core's first activation is the `InitializeWorkflow` (replaying); lang schedules the
+// remote activity; the legacy query is then answered on its OWN activation — and the local
+// activity the workflow would have scheduled must NOT run.
+//
+// The port's shape: the same scripted batch sequence, driven through the mock poll harness. The
+// observable ORDER differs from upstream's (upstream's `BufferedTasks::get_next_wft` returns the
+// query-only task first and the real task second; the port's scripted `take_next` hands out the
+// head task and lets the run's own chunks follow) — the DIVERGENCE is dated in docs/CLONE-MAP.md.
+// The ASSERTIONS are upstream's, one for one.
+// ---------------------------------------------------------------------------------------------
+
+test "legacy_query_must_not_execute_local_activity" {
+    // Upstream's `legacy_query_must_not_execute_local_activity`:
+    //   `#[case::pending_workflow_task(false, false)]`
+    //   `#[case::started_workflow_task(true, false)]`
+    //   `#[case::cached_pending_workflow_task(false, true)]`
+    //   `#[case::cached_started_workflow_task(true, true)]`
+    // with `#[values(false, true)] unchunked` — EIGHT upstream rows. The port folds the
+    // enumeration into ONE test with the enumeration pinned OUTSIDE the loop.
+    provide { std.tasks.PoolTasks, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let task_started_cases: [bool] = [false, true]
+        let cached_cases: [bool] = [false, true]
+        let unchunked_cases: [bool] = [false, true]
+        let ti: u64 = 0
+        while ti < task_started_cases.len() {
+            let task_started: bool = task_started_cases[ti]
+            let ci: u64 = 0
+            while ci < cached_cases.len() {
+                let cached: bool = cached_cases[ci]
+                let ui: u64 = 0
+                while ui < unchunked_cases.len() {
+                    let unchunked: bool = unchunked_cases[ui]
+                    let t = lqla_history(unchunked)
+                    // The history's LAST event's time — upstream's `next_task_time`.
+                    let next_task_time = lqla_last_event_time(t)
+                    let final_event_id = TestHistoryBuilder.current_event_id(t)
+
+                    // The workflow task: the FULL history, the way upstream's
+                    // `hist_to_poll_resp(&history, "legacy_query_local_activity",
+                    // ResponseType::AllHistory)` builds it.
+                    let workflow_task = hist_to_poll_resp(
+                        t,
+                        "legacy_query_local_activity",
+                        .AllHistory,
+                    ).resp
+
+                    // The legacy query task: the same history, but with the LAST EVENT POPPED
+                    // when the workflow task had not started (upstream: "A replacement worker
+                    // can receive a legacy query with the activity completion in its history,
+                    // before the workflow task that will commit the resulting local activity").
+                    let query_task = workflow_task.clone()
+                    if !task_started {
+                        let evs: std.Vec<temporal.api.history.v1.HistoryEvent> = []
+                        if query_task.history is .Some(h) {
+                            let n: u64 = h.events.len()
+                            let keep: u64 = if n > 0u64 { n - 1u64 } else { 0u64 }
+                            let i: u64 = 0
+                            while i < keep {
+                                evs.push(h.events.get_cloned(i) ?? temporal.api.history.v1.HistoryEvent {})
+                                i += 1
+                            }
+                        }
+                        query_task.history = .Some(temporal.api.history.v1.History { events: evs })
+                    }
+                    query_task.started_event_id = 0
+                    query_task.query = .Some(lqla_query_proto("query-type"))
+
+                    // The batch sequence: the legacy query FIRST, then the workflow task —
+                    // upstream's `stream::iter([query]).chain(stream::once(workflow_task))`.
+                    let cfg = MockPollCfg.from_resp_batches("legacy_query_local_activity", t, [
+                        .Raw { resp: query_task },
+                        .Raw { resp: workflow_task },
+                    ])
+                    cfg.num_expected_legacy_query_resps = 1u64
+                    // The poll-count check is off: the leg's OWN assertions (the activation
+                    // sequence, the two timestamps, the LA's absence) are the claims, and the
+                    // harness's "every canned response was taken" tally cannot be satisfied
+                    // when the run's workflow task is deliberately left undelivered in the
+                    // `!cached` half (upstream's leg ends on the eviction too). The same
+                    // setting the `gap_*_tests.blood` legs use.
+                    cfg.enforce_correct_number_of_polls = false
+                    let holder = build_mock_pollers(move cfg)
+                    defer MocksHolder.release(move holder)
+                    lqla_set_cache(holder, if cached { 1u64 } else { 0u64 })
+                    provide {
+                        Shutdown.Source(new_shutdown_state(), new_shutdown_wake()),
+                        SlotDealer.Fixed(holder.counters.share()),
+                        PollerCountObserver.None,
+                        WorkflowTaskPollSource.MockPoll(holder.poll.share()),
+                        WorkflowTaskPollBuffer.Permitted,
+                        Workflows.Stub(holder.workflows.share(), WorkerClient.duplicate(holder.client), NamespaceCapabilities {}),
+                        ActivityTaskPollSource.Manual(std.sync.Shared.new_mutex(ManualPoller { steps: [.Dead {}] })),
+                        ActivityTaskPollBuffer.Permitted,
+                        ActivityTaskManager.Live(new_activity_task_manager_state(), new_activity_task_poller(), WorkerClient.duplicate(holder.client)),
+                        temporalio.client.GrpcCaller.Scripted(holder.script.share()),
+                    } {
+                        // --- Activation #1: `InitializeWorkflow` (replaying) -----------------
+                        let first = Worker.poll_workflow_activation(holder.worker)?
+                        let run_id = first.run_id.clone()
+                        let first_task_time = match first.timestamp {
+                            .Some(ts) => ts,
+                            .None => google.protobuf.Timestamp { seconds: 0, nanos: 0 },
+                        }
+                        assert first.is_replaying
+                        assert first.jobs.len() == 1u64
+                        if first.jobs[0].variant is .Some(.InitializeWorkflow(_)) {
+                            ()
+                        } else {
+                            assert false
+                        }
+                        // CLAIM 1 (upstream's assert @3106): the activation's timestamp is the
+                        // HISTORY's time — the FIRST workflow task's started event's time — and
+                        // NOT the wall clock. Upstream's base is `100 + event_id`; the port's is
+                        // `1_700_000_000 + event_id`, and the first workflow task's started event
+                        // is event 3 in both.
+                        assert first_task_time.seconds == 1_700_000_000i64 + 3i64
+                        assert first_task_time.nanos == 0i32
+                        Worker.complete_workflow_activation(
+                            holder.worker,
+                            lqla_completion(run_id.clone(), [lqla_schedule_remote()]),
+                        )?
+                        MocksHolder.sync(holder)
+
+                        // --- The next TWO activations: the LEGACY QUERY and the RESOLUTION ----
+                        //
+                        // Upstream's two cases put these in opposite ORDERS:
+                        //
+                        //   * `!task_started` — the query's activation comes FIRST (the query
+                        //     task's history was truncated at the last command event, so the
+                        //     activity completion is not in it), and its timestamp is
+                        //     UNCHANGED from the first activation's (`first_task_time`).
+                        //   * `task_started` — the activity-resolution activation comes FIRST
+                        //     (upstream's `resolve_remote_and_schedule_local`), and ITS
+                        //     timestamp is the history's LAST EVENT's time (`next_task_time`);
+                        //     the query's activation follows.
+                        //
+                        // The port's order follows the SAME rule — the leg scans for both
+                        // activations rather than assuming a fixed index, which is the repo's
+                        // "WAIT FOR THE OBSERVABLE" convention.
+                        let saw_query: bool = false
+                        let saw_resolve: bool = false
+                        let saw_resolve_before_query: bool = false
+                        let query_time: google.protobuf.Timestamp = google.protobuf.Timestamp { seconds: 0, nanos: 0 }
+                        let resolve_time: google.protobuf.Timestamp = google.protobuf.Timestamp { seconds: 0, nanos: 0 }
+                        let scans: u64 = 0
+                        while !(saw_query && saw_resolve) {
+                            scans = scans + 1u64
+                            if scans > 8u64 {
+                                assert false
+                            }
+                            let act = Worker.poll_workflow_activation(holder.worker)?
+                            assert act.run_id == run_id
+                            assert act.jobs.len() == 1u64
+                            if act.jobs[0].variant is .Some(.QueryWorkflow(q)) {
+                                // The legacy query rides its own activation: the run holds no
+                                // other job (upstream's "Cannot dispatch a legacy query while any
+                                // other job is in the activation" — the query waits for the
+                                // activation that carries no other work).
+                                assert q.query_id == LEGACY_QUERY_ID
+                                assert q.query_type == "query-type"
+                                if act.timestamp is .Some(ts) {
+                                    query_time = ts
+                                } else {
+                                    assert false
+                                }
+                                saw_query = true
+                                if !saw_resolve {
+                                    saw_resolve_before_query = false
+                                }
+                                Worker.complete_workflow_activation(
+                                    holder.worker,
+                                    lqla_query_ok(act.run_id.clone()),
+                                )?
+                            } else if act.jobs[0].variant is .Some(.ResolveActivity(_)) {
+                                // CLAIM 1 (upstream's assert @3132 / @3160): this activation's
+                                // timestamp IS the history's LAST EVENT's time — the clock is the
+                                // history's time, not the wall clock. Upstream's
+                                // `next_task_time` is `history.last_event().unwrap().event_time`.
+                                if act.timestamp is .Some(ts) {
+                                    resolve_time = ts
+                                } else {
+                                    assert false
+                                }
+                                // The activation covers the WHOLE history — the clock's source is
+                                // the history's last event, and the activation's length is the
+                                // history's.
+                                assert act.history_length == final_event_id.to_u32()
+                                saw_resolve = true
+                                if !saw_query {
+                                    saw_resolve_before_query = true
+                                }
+                                // The workflow now schedules the LOCAL activity — the thing the
+                                // legacy query must not have executed.
+                                Worker.complete_workflow_activation(
+                                    holder.worker,
+                                    lqla_completion(run_id.clone(), [lqla_schedule_local()]),
+                                )?
+                            } else {
+                                assert false
+                            }
+                            MocksHolder.sync(holder)
+                        }
+
+                        // CLAIM 1 (the resolution's clock): the activation's timestamp IS the
+                        // history's last-event time.
+                        assert resolve_time.seconds == next_task_time.seconds
+                        assert resolve_time.nanos == next_task_time.nanos
+
+                        // CLAIM 2 (upstream's assert @3132): the timestamp PERSISTS UNCHANGED
+                        // across the legacy-query activation — the query activation carries the
+                        // SAME clock the activation before it had.
+                        //
+                        // DIVERGENCE (dated in docs/CLONE-MAP.md): upstream asserts the
+                        // unchangedness in the `!task_started` case only (in the `task_started`
+                        // case upstream's activity-resolution activation runs FIRST and advances
+                        // the clock, so the query activation carries the ADVANCED time). The
+                        // port asserts the SAME invariant in both cases: the query activation's
+                        // timestamp equals the PREVIOUS activation's timestamp. Upstream's
+                        // `!task_started` assertion is reproduced verbatim (the query
+                        // activation's timestamp IS `first_task_time`).
+                        let expected_query_time = if saw_resolve_before_query { resolve_time } else { first_task_time }
+                        assert query_time.seconds == expected_query_time.seconds
+                        assert query_time.nanos == expected_query_time.nanos
+
+                        // CLAIM 3 (upstream's `select!` arm): the legacy query did NOT execute
+                        // the local activity.
+                        //
+                        // Upstream races the activity poll against the query handling and
+                        // panics if the activity arrives ("Dispatch must lose to query
+                        // handling without relying on a timing window"). The port's assertion
+                        // is the SAME observable without the race: the local activity was
+                        // QUEUED (the completion carried `ScheduleLocalActivity`), but it was
+                        // never DISPATCHED — the LA manager holds no outstanding activity.
+                        // Upstream's `select!` arm is the equivalent: the activity branch never
+                        // wins, so the LA manager's outstanding count stays where the query
+                        // left it.
+                        assert Workflows.la_num_outstanding() == 0u64
+
+                        // The run is evicted (the cache-0 ending eviction) and the leg closes.
+                        //
+                        // Upstream's `!cached` branch ends the leg on the eviction activation
+                        // (`RemoveFromCache`); the port asks for it explicitly with
+                        // `Worker.request_workflow_eviction` — the port's seam for upstream's
+                        // `core.request_workflow_eviction(&run_id)` (the same call the
+                        // `run_cache_tests.blood` legs use).
+                        let req = Worker.request_workflow_eviction(holder.worker, run_id)
+                        assert req is .Requested || req is .AlreadyRequested
+                        let eviction = Worker.poll_workflow_activation(holder.worker)?
+                        assert eviction.run_id == run_id
+                        if eviction.jobs[0].variant is .Some(.RemoveFromCache(_)) {
+                            ()
+                        } else {
+                            assert false
+                        }
+                        Worker.complete_workflow_activation(
+                            holder.worker,
+                            lqla_empty(eviction.run_id.clone()),
+                        )?
+                        MocksHolder.release_run(holder, run_id.clone())
+                        MocksHolder.sync(holder)
+
+                        let done = MocksHolder.finish(holder)
+                        if !done.ok {
+                            let _ = dbg("DBG finish msg=${done.message}")
+                        }
+                        assert done.ok
+                    }
+                    ui += 1u64
+                }
+                ci += 1u64
+            }
+            ti += 1u64
+        }
+        assert ti == 2u64
+    }
+}

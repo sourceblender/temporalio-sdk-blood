@@ -834,6 +834,17 @@ pub fn schedule_activity_completion(
     }
 }
 
+/// Their integ `core.request_workflow_eviction` — ask the worker to evict `run_id` so the
+/// next task is a non-sticky replay. The production path is `Worker.request_workflow_eviction`
+/// (the same `RequestEvictMsg` auto-eviction uses). Eviction-on-failure is not a harness
+/// hook: lang's `Failed` completion already calls `complete_failed_activation`, which requests
+/// the eviction. The stickyness legs call this name.
+pub fn request_workflow_eviction(w: Worker, run_id: str) -> EvictionRequestResult
+    needs { Workflows }
+{
+    Worker.request_workflow_eviction(w, run_id)
+}
+
 /// Lang's failed reply (their `gen_assert_and_fail`).
 pub fn failed_activation_completion(
     move run_id: str,
@@ -1127,6 +1138,58 @@ pub fn hung_rpc_wait_entered(
         spins += 1
     }
     false
+}
+
+// ---------------------------------------------------------------------------------------------
+// Job-name command table (their `respond` closure, as data)
+// ---------------------------------------------------------------------------------------------
+
+/// One row of a job-name command table.
+///
+/// Their replay tests answer an activation by matching its job names inside a closure
+/// (`["init"]` schedules, `["la-2", "la-3"]` cancels). Blood cannot store that closure, and
+/// `RdReplayMode::Respond { on_first }` is a fixed three-variant enum for one workflow. This
+/// row is the match as data: `jobs` is the exact name list. An empty `jobs` is the default
+/// row (their `_ =>` arm), used when nothing else matches.
+///
+/// The companion is `rp_resolve` (`replay_tests.blood`) — their `resolve(seq)`, which drains
+/// queued local activities and completes `seq`. A test builds the table, drives
+/// `ReplayManager`, and calls `rp_resolve` between activations. Selection is by job identity,
+/// not by the position of a queued poll response.
+pub struct JobReply {
+    pub jobs: std.Vec<str> = [],
+    pub commands: std.Vec<WFCommand> = [],
+}
+
+/// True when the two job-name lists are equal, in order.
+pub fn job_names_eq(a: std.Vec<str>, b: std.Vec<str>) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let i: u64 = 0
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+/// Commands for `names`. An exact `jobs` list wins. An empty-`jobs` row is the default when
+/// nothing else matches. No match and no default yields `[]`.
+pub fn job_reply_for(table: std.Vec<JobReply>, names: std.Vec<str>) -> std.Vec<WFCommand> {
+    let fallback: std.Vec<WFCommand> = []
+    let i: u64 = 0
+    while i < table.len() {
+        if table[i].jobs.len() == 0u64 {
+            fallback = table[i].commands.clone()
+        } else if job_names_eq(table[i].jobs, names) {
+            return table[i].commands.clone()
+        }
+        i += 1
+    }
+    fallback
 }
 
 /// Scripted caller that parks one named RPC until the gate releases it, then answers from `script`.

@@ -351,3 +351,175 @@ test "heartbeat_interval_must_be_between_1s_and_60s" {
     let max_ok: std.Result<(), WorkerHeartbeatError> = try { validate_worker_heartbeat_interval(WORKER_HEARTBEAT_MAX_INTERVAL_NS)? }
     assert max_ok is .Ok(_)
 }
+
+/// Slot and poller readings the caller attached are copied onto the payload. Sticky-cache
+/// counters stay unset — nothing in this port increments them.
+test "heartbeat_snapshot_is_copied_onto_the_payload" {
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed } {
+        wh_advance(1)
+        let state = std.sync.Shared.new_mutex(
+            temporalio.client.Script.empty()
+                .with("DescribeNamespace", [.Reply { proto: wh_describe(true, false) }])
+                .with("RecordWorkerHeartbeat", [.Reply { proto: wh_hb_reply() }]),
+        )
+        defer std.sync.Shared.release_mutex(move state)
+        provide { temporalio.client.GrpcCaller.Scripted(state.share()) } {
+            let client = WorkerClient.new(wh_connection(), "test-namespace", "wk")
+            let loop_ = SharedNamespaceWorker.new(client, "test-namespace", 100_000_000u64, "group-1")
+            let slot = WorkerHeartbeatSlot.new("wk", "tq-live")
+            SharedNamespaceWorker.register(mut loop_, move slot)
+            SharedNamespaceWorker.mark_started(mut loop_, "wk")
+            SharedNamespaceWorker.set_detect_environment(mut loop_, "wk", true)
+            SharedNamespaceWorker.attach_snapshot(mut loop_, "wk", HeartbeatSlotSnapshot {
+                report_slots: true,
+                workflow_available: 5,
+                workflow_used: 0,
+                workflow_kind: "Fixed",
+                activity_available: 4,
+                activity_used: 1,
+                activity_kind: "Fixed",
+                local_available: 100,
+                local_used: 0,
+                local_kind: "Fixed",
+                nexus_available: 0,
+                nexus_used: 0,
+                nexus_kind: "Fixed",
+                report_workflow_poller: true,
+                workflow_pollers: 1,
+                workflow_poller_autoscaling: false,
+                workflow_poller_last_ns: 1_000_000_000i64,
+                workflow_poller_target: 2,
+            })
+            assert !SharedNamespaceWorker.pump(mut loop_)
+        }
+        let sent = wh_hb_calls(wh_requests(state))
+        assert sent.len() == 1u64
+        let heartbeat = wh_decode(sent[0]).worker_heartbeat[0]
+        assert heartbeat.task_queue == "tq-live"
+        if heartbeat.workflow_task_slots_info is .Some(slots) {
+            assert slots.current_available_slots == 5
+            assert slots.current_used_slots == 0
+            assert slots.slot_supplier_kind == "Fixed"
+            assert slots.total_processed_tasks == 0
+        } else {
+            assert false
+        }
+        if heartbeat.activity_task_slots_info is .Some(slots) {
+            assert slots.current_available_slots == 4
+            assert slots.current_used_slots == 1
+            assert slots.slot_supplier_kind == "Fixed"
+        } else {
+            assert false
+        }
+        if heartbeat.workflow_poller_info is .Some(poller) {
+            assert poller.current_pollers == 1
+            assert !poller.is_autoscaling
+            assert poller.target_pollers == 2
+            assert poller.last_successful_poll_time is .Some(_)
+        } else {
+            assert false
+        }
+        assert heartbeat.workflow_sticky_poller_info is .None
+        assert heartbeat.nexus_poller_info is .None
+        assert heartbeat.total_sticky_cache_hit == 0
+        assert heartbeat.total_sticky_cache_miss == 0
+        assert heartbeat.current_sticky_cache_size == 0
+        if heartbeat.environment is .Some(env) {
+            assert env.runtimes.len() == 1u64
+            assert env.runtimes[0].r#type == .Native
+            assert env.runtimes[0].version == ""
+            assert env.platform is .Some(_)
+        } else {
+            assert false
+        }
+    }
+}
+
+/// Their `update_slots`: the first send's interval equals the cumulative totals (baseline 0);
+/// the next send's interval is the delta. Sticky-cache atomics ride the same payload.
+test "heartbeat_interval_is_delta_of_sticky_and_slot_totals" {
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed } {
+        let state = std.sync.Shared.new_mutex(
+            temporalio.client.Script.empty()
+                .with("DescribeNamespace", [.Reply { proto: wh_describe(true, false) }])
+                .with("RecordWorkerHeartbeat", [
+                    .Reply { proto: wh_hb_reply() },
+                    .Reply { proto: wh_hb_reply() },
+                ]),
+        )
+        defer std.sync.Shared.release_mutex(move state)
+        provide { temporalio.client.GrpcCaller.Scripted(state.share()) } {
+            let client = WorkerClient.new(wh_connection(), "test-namespace", "wk")
+            let loop_ = SharedNamespaceWorker.new(client, "test-namespace", 100_000_000u64, "group-1")
+            SharedNamespaceWorker.register(mut loop_, WorkerHeartbeatSlot.new("wk", "tq-delta"))
+            SharedNamespaceWorker.mark_started(mut loop_, "wk")
+            SharedNamespaceWorker.attach_snapshot(mut loop_, "wk", HeartbeatSlotSnapshot {
+                report_slots: true,
+                report_cache: true,
+                workflow_kind: "Fixed",
+                activity_kind: "Fixed",
+                sticky_cache_hit: 2,
+                sticky_cache_miss: 1,
+                sticky_cache_size: 1,
+                workflow_processed: 3,
+                workflow_failed: 1,
+                activity_processed: 4,
+                activity_failed: 2,
+            })
+            assert !SharedNamespaceWorker.pump(mut loop_)
+            wh_advance(100)
+            SharedNamespaceWorker.attach_snapshot(mut loop_, "wk", HeartbeatSlotSnapshot {
+                report_slots: true,
+                report_cache: true,
+                workflow_kind: "Fixed",
+                activity_kind: "Fixed",
+                sticky_cache_hit: 3,
+                sticky_cache_miss: 1,
+                sticky_cache_size: 1,
+                workflow_processed: 5,
+                workflow_failed: 2,
+                activity_processed: 7,
+                activity_failed: 5,
+            })
+            assert !SharedNamespaceWorker.pump(mut loop_)
+        }
+        let sent = wh_hb_calls(wh_requests(state))
+        assert sent.len() == 2u64
+        let first = wh_decode(sent[0]).worker_heartbeat[0]
+        assert first.total_sticky_cache_hit == 2
+        assert first.total_sticky_cache_miss == 1
+        assert first.current_sticky_cache_size == 1
+        if first.workflow_task_slots_info is .Some(slots) {
+            assert slots.total_processed_tasks == 3
+            assert slots.total_failed_tasks == 1
+            assert slots.last_interval_processed_tasks == 3
+            assert slots.last_interval_failure_tasks == 1
+        } else {
+            assert false
+        }
+        if first.activity_task_slots_info is .Some(slots) {
+            assert slots.total_failed_tasks == 2
+            assert slots.last_interval_failure_tasks == 2
+        } else {
+            assert false
+        }
+        let second = wh_decode(sent[1]).worker_heartbeat[0]
+        assert second.total_sticky_cache_hit == 3
+        if second.workflow_task_slots_info is .Some(slots) {
+            assert slots.total_processed_tasks == 5
+            assert slots.total_failed_tasks == 2
+            assert slots.last_interval_processed_tasks == 2
+            assert slots.last_interval_failure_tasks == 1
+        } else {
+            assert false
+        }
+        if second.activity_task_slots_info is .Some(slots) {
+            assert slots.total_processed_tasks == 7
+            assert slots.total_failed_tasks == 5
+            assert slots.last_interval_processed_tasks == 3
+            assert slots.last_interval_failure_tasks == 3
+        } else {
+            assert false
+        }
+    }
+}
