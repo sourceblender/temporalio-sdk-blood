@@ -6600,15 +6600,15 @@ worker data.
 
 | their test | status |
 |---|---|
-| `docker_worker_heartbeat_basic` | deferred — blocked on PluginInfo, StorageDriverInfo, and the docker OTEL exporter |
-| `worker_heartbeat_without_exporter` | deferred — blocked on PluginInfo and StorageDriverInfo |
-| `docker_worker_heartbeat_tuner` | deferred — blocked on `ResourceBasedSlotSupplier` / `TunerError.ResourceBasedNotImplemented` |
+| `docker_worker_heartbeat_basic` | deferred — blocked on heartbeat collection of PluginInfo and StorageDriverInfo (proto types exist) and the docker OTEL exporter |
+| `worker_heartbeat_without_exporter` | deferred — blocked on heartbeat collection of PluginInfo and StorageDriverInfo (proto types exist; not copied onto the heartbeat) |
+| `docker_worker_heartbeat_tuner` | deferred — blocked on `ResourceBasedSlotSupplier` (absent; `TunerError.ResourceBasedNotImplemented` is the stand-in) |
 | `worker_heartbeat_sticky_cache_miss` | matched (`total_sticky_cache_miss >= 1` after an incremental task for an evicted run) |
 | `worker_heartbeat_multiple_workers` | matched (environment, shared grouping key, key filter, describe vs list, `ShuttingDown`) |
 | `worker_heartbeat_failure_metrics` | matched (activity `total_failed_tasks == 3`, workflow `total_failed_tasks == 1`, `last_interval_failure_tasks >= 1`) |
 | `worker_heartbeat_no_runtime_heartbeat` | matched |
 | `worker_heartbeat_skip_client_worker_set_check` | matched (environment absent; slot kind `Fixed` and the workflow poller reading echoed) |
-| `worker_heartbeat_reports_storage_driver_types` | deferred — blocked on `WorkerConfig.storage_drivers` / `StorageDriverInfo` |
+| `worker_heartbeat_reports_storage_driver_types` | deferred — blocked on `WorkerConfig.storage_drivers` (absent; `StorageDriverInfo` is a proto type, not collected) |
 
 Live, `TEMPORAL_LIVE=1`, 127.0.0.1:7233, the three matched legs green twice (second with
 `BLOOD_NO_VERDICT_CACHE=1`). The six blocked legs skip with the symbol above even when the
@@ -6764,3 +6764,18 @@ a non-`Z` timestamp, a populated `links` / `user_metadata`, or `Payload.external
 
 Not this slice: the canned-builder variants. They are synthetic proto, not a history a
 JSON leg decodes. Covering them would be the next codec pass, not a fixture gap.
+
+## Skip-reason sweep (2027-01-03, branch `feat/gap-fixes-9`)
+
+Every `std.test.skip(` in `packages/` was re-checked against the tree. No named blocker
+had disappeared, so no leg was un-skipped.
+
+- Envelope (`client/envelope_tests.blood`): still true. `http.H2Config.streaming()` in
+  toolchain 0.0.28 sets `max_send_body` to `H2_STREAM_WINDOW` (`4_259_840`). Wording left.
+- The four heartbeat skips named proto types that exist (`PluginInfo`, `StorageDriverInfo`,
+  `TunerError.ResourceBasedNotImplemented`) as if the types were missing. The types are
+  generated. What is missing is collection onto the heartbeat, `WorkerConfig.storage_drivers`,
+  `ResourceBasedSlotSupplier`, and the docker OTEL exporter. The two skips that said
+  `blocked on` without `deferred —` now use that prefix. The parity cells in the
+  worker-descriptor table match.
+- `TEMPORAL_LIVE` / `TEMPORAL_RUST_WORKER` skips are env gates, not stale symbols.
