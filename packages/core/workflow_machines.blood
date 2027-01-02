@@ -260,6 +260,12 @@ pub struct WorkflowMachines {
     pub continue_as_new_suggested: bool,
     pub suggest_continue_as_new_reasons: std.Vec<temporal.api.enums.v1.SuggestContinueAsNewReason>,
     pub target_worker_deployment_version_changed: bool,
+    /// Their `current_wft_deployment_info`. Filled from a `WorkflowTaskCompleted`'s deployment
+    /// fields while applying history, and from this worker's version on a live activation or
+    /// completion. Replay (including a query-only activation) reports this, not the live version.
+    pub current_wft_deployment_info: std.Option<temporalio.common.WorkerDeploymentVersion> = .None,
+    /// Their `worker_config.computed_deployment_version()` for this run.
+    pub worker_deployment_version: std.Option<temporalio.common.WorkerDeploymentVersion> = .None,
     // Internal flags.
     pub observed_internal_flags: InternalFlags,
     // WFT attempts (`note_wft_events`).
@@ -330,6 +336,8 @@ pub fn wm_new(move basics: RunBasics) -> WorkflowMachines {
         continue_as_new_suggested: false,
         suggest_continue_as_new_reasons: [],
         target_worker_deployment_version_changed: false,
+        current_wft_deployment_info: .None,
+        worker_deployment_version: basics.worker_deployment_version,
         observed_internal_flags: flags,
         last_wft: wft_attempt_default(),
         completed_wft: .None,
@@ -654,13 +662,71 @@ pub fn wm_try_use_flag(mut wfm: WorkflowMachines, flag: CoreInternalFlags, shoul
 /// first live completion). Divergence, docs/CLONE-MAP.md 2027-01-01.
 pub const WM_DISABLE_WORKFLOW_TASK_CHUNKING: bool = true
 
+/// Their `get_metadata_for_wft_complete`'s deployment assignment (workflow_machines.rs:671):
+/// completing a task records this worker's version as the current WFT's version, so a later
+/// query on the same machines reports it.
+pub fn wm_note_completion_deployment(mut wfm: WorkflowMachines) -> () {
+    wfm.current_wft_deployment_info = wfm.worker_deployment_version.clone()
+}
+
+/// Their `apply_wft_complete_data!` (workflow_machines.rs:797). Flags first, then the deployment
+/// version: worker_version build id, then deployment name, then the deprecated version string,
+/// then `deployment_version` wins. An empty combined version is not stored.
+priv fn wm_apply_wft_complete_data(
+    mut wfm: WorkflowMachines,
+    wtc: temporal.api.history.v1.WorkflowTaskCompletedEventAttributes,
+) -> () {
+    InternalFlags.add_from_complete(mut wfm.observed_internal_flags, wtc)
+    let combined = temporalio.common.WorkerDeploymentVersion.empty()
+    if wtc.worker_version is .Some(wv) {
+        combined.build_id = wv.build_id.clone()
+    }
+    if wtc.worker_deployment_name != "" {
+        combined.deployment_name = wtc.worker_deployment_name.clone()
+    }
+    if wtc.worker_deployment_version != "" {
+        match temporalio.common.WorkerDeploymentVersion.parse(wtc.worker_deployment_version) {
+            .Some(ver) => {
+                combined.deployment_name = ver.deployment_name
+                combined.build_id = ver.build_id
+            },
+            .None => (),
+        }
+    }
+    if wtc.deployment_version is .Some(dv) {
+        let owned = temporal.api.deployment.v1.WorkerDeploymentVersion {
+            deployment_name: dv.deployment_name.clone(),
+            build_id: dv.build_id.clone(),
+        }
+        let ver = temporalio.common.WorkerDeploymentVersion.from_proto(move owned)
+        combined.deployment_name = ver.deployment_name
+        combined.build_id = ver.build_id
+    }
+    if !temporalio.common.WorkerDeploymentVersion.is_empty(combined) {
+        wfm.current_wft_deployment_info = .Some(combined)
+    }
+}
+
+/// `coresdk.common.WorkerDeploymentVersion` for an activation field.
+fn coresdk_deployment_version(
+    move v: std.Option<temporalio.common.WorkerDeploymentVersion>,
+) -> std.Option<coresdk.common.WorkerDeploymentVersion> {
+    match move v {
+        .None => .None,
+        .Some(ver) => .Some(coresdk.common.WorkerDeploymentVersion {
+            deployment_name: ver.deployment_name,
+            build_id: ver.build_id,
+        }),
+    }
+}
+
 /// Their `get_metadata_for_wft_complete` (workflow_machines.rs:667): the completion's
-/// `sdk_metadata`, after the chunking-feature `try_use` (the M6 Lane 7 flagged core edit —
-/// the `current_wft_deployment_info` assignment is part of the deferred deployment-version
-/// leg). M6 GAP-4 + M6 Lane 7.
+/// `sdk_metadata`, after the chunking-feature `try_use` and the deployment-version assignment.
+/// M6 GAP-4 + M6 Lane 7 + the deployment seam.
 pub fn wm_metadata_for_wft_complete(
     move wfm: WorkflowMachines,
 ) -> temporal.api.sdk.v1.WorkflowTaskCompletedMetadata {
+    wm_note_completion_deployment(mut wfm)
     if WM_DISABLE_WORKFLOW_TASK_CHUNKING
         && !wfm.replaying
         && wfm.last_history_from_server.previous_wft_started_id == 0i64
@@ -736,20 +802,19 @@ pub fn wm_apply_next_wft_from_history(
     }
 
     // Process any WFT completed events in the next sequence, and peek ahead to the subsequent one
-    // to apply flags (their `apply_wft_complete_data!`; the deployment-version bookkeeping is
-    // deferred with the deployment machinery).
+    // to apply flags and deployment version (their `apply_wft_complete_data!`).
     let ei: u64 = 0
     while ei < events.len() {
         let event = events[ei]
         match event.attributes {
             .Some(.WorkflowTaskCompletedEventAttributes(wtc)) => {
-                InternalFlags.add_from_complete(mut wfm.observed_internal_flags, wtc)
+                wm_apply_wft_complete_data(mut wfm, wtc)
             },
             _ => (),
         }
         if ei + 1u64 == events.len() {
             match HistoryUpdate.peek_next_wft_completed(wfm.last_history_from_server, event.event_id) {
-                .Some(wtc2) => InternalFlags.add_from_complete(mut wfm.observed_internal_flags, wtc2),
+                .Some(wtc2) => wm_apply_wft_complete_data(mut wfm, wtc2),
                 .None => (),
             }
         }
@@ -2685,6 +2750,15 @@ pub fn wm_get_wf_activation(
         .Some(s) => s,
         .None => "",
     }
+    // Their `get_wf_activation`: replay (and a query-only activation, which is always replaying)
+    // reports the version history recorded. A live activation reports this worker's version and
+    // stores it as the current WFT's version.
+    let task_version: std.Option<temporalio.common.WorkerDeploymentVersion> = if is_replaying {
+        wfm.current_wft_deployment_info.clone()
+    } else {
+        wfm.current_wft_deployment_info = wfm.worker_deployment_version.clone()
+        wfm.worker_deployment_version.clone()
+    }
     let wf_jobs: std.Vec<coresdk.workflow_activation.WorkflowActivationJob> = []
     let i: u64 = 0
     while i < jobs.len() {
@@ -2702,7 +2776,7 @@ pub fn wm_get_wf_activation(
         available_internal_flags: available_internal_flags,
         history_size_bytes: wfm.history_size_bytes,
         continue_as_new_suggested: wfm.continue_as_new_suggested,
-        deployment_version_for_current_task: .None,
+        deployment_version_for_current_task: coresdk_deployment_version(task_version),
         last_sdk_version: last_sdk_version,
         suggest_continue_as_new_reasons: wfm.suggest_continue_as_new_reasons.clone(),
         target_worker_deployment_version_changed: wfm.target_worker_deployment_version_changed,

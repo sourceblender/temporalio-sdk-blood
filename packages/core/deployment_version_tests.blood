@@ -1,0 +1,147 @@
+namespace temporalio.core
+
+// The deployment-version seam on the activation.
+//
+// Their `get_wf_activation` (`workflow_machines.rs`) reports
+// `current_wft_deployment_info` while replaying and
+// `worker_config.computed_deployment_version()` when live. History fills the
+// replay value in `apply_wft_complete_data`. These tests drive that mapping
+// without a server. The live leg is `deployment_version_correct_in_wf_info`.
+
+fn dv_basics(
+    move history: HistoryUpdate,
+    move version: std.Option<temporalio.common.WorkerDeploymentVersion>,
+) -> RunBasics {
+    RunBasics {
+        workflow_id: "wf-1",
+        workflow_type: DEFAULT_WORKFLOW_TYPE,
+        run_id: "run-1",
+        history: history,
+        capabilities: .None,
+        sdk_name: "blood",
+        sdk_version: "0.0.0",
+        task_queue: "tq",
+        r#namespace: "default",
+        worker_deployment_version: version,
+    }
+}
+
+fn dv_stamp_completed(
+    move events: std.Vec<temporal.api.history.v1.HistoryEvent>,
+    move deployment_name: str,
+    move build_id: str,
+) -> std.Vec<temporal.api.history.v1.HistoryEvent> {
+    let out: std.Vec<temporal.api.history.v1.HistoryEvent> = []
+    let i: u64 = 0
+    while i < events.len() {
+        let ev = events[i].clone()
+        if ev.event_type is .WorkflowTaskCompleted {
+            let scheduled: i64 = match ev.attributes {
+                .Some(.WorkflowTaskCompletedEventAttributes(a)) => a.scheduled_event_id,
+                _ => 0i64,
+            }
+            out.push(temporal.api.history.v1.HistoryEvent {
+                event_id: ev.event_id,
+                event_time: ev.event_time,
+                event_type: ev.event_type,
+                attributes: .Some(.WorkflowTaskCompletedEventAttributes(
+                    temporal.api.history.v1.WorkflowTaskCompletedEventAttributes {
+                        scheduled_event_id: scheduled,
+                        deployment_version: .Some(temporal.api.deployment.v1.WorkerDeploymentVersion {
+                            deployment_name: deployment_name.clone(),
+                            build_id: build_id.clone(),
+                        }),
+                    },
+                )),
+            })
+        } else {
+            out.push(ev)
+        }
+        i += 1
+    }
+    out
+}
+
+fn dv_assert_version(
+    act: coresdk.workflow_activation.WorkflowActivation,
+    deployment_name: str,
+    build_id: str,
+) -> () {
+    assert act.deployment_version_for_current_task is .Some(_)
+    if act.deployment_version_for_current_task is .Some(v) {
+        assert v.build_id == build_id
+        assert v.deployment_name == deployment_name
+    }
+}
+
+test "deployment_version_for_current_task_uses_the_worker_version_when_live" {
+    provide { std.sys.Clock.Fixed } {
+        let t = TestHistoryBuilder {}
+        let _ = TestHistoryBuilder.add_by_type(mut t, .WorkflowExecutionStarted)
+        TestHistoryBuilder.add_workflow_task_scheduled_and_started(mut t)
+        let info = TestHistoryBuilder.full_history_info(t)
+        let hist = HistoryUpdate.new_from_events(info.events.clone(), 0i64, info.workflow_task_started_event_id)
+        let wfm = wm_new(dv_basics(
+            hist.clone(),
+            .Some(temporalio.common.WorkerDeploymentVersion.new("deployment-1", "2.0")),
+        ))
+        let applied = wm_new_work_from_server(mut wfm, hist, [], false)
+        assert applied is .Ok(_)
+        let act = wm_get_wf_activation(mut wfm)
+        assert act.is_replaying == false
+        dv_assert_version(act, "deployment-1", "2.0")
+    }
+}
+
+test "deployment_version_for_current_task_uses_history_while_replaying" {
+    provide { std.sys.Clock.Fixed } {
+        // A completed WFT recorded deployment 1.0. The run starts replaying
+        // (`previous_wft_started_id` is that task's started id, so the started
+        // event does not end replay). The activation must report 1.0, not the
+        // worker's 2.0.
+        let t = TestHistoryBuilder {}
+        let _ = TestHistoryBuilder.add_by_type(mut t, .WorkflowExecutionStarted)
+        TestHistoryBuilder.add_full_wf_task(mut t)
+        let info = TestHistoryBuilder.full_history_info(t)
+        let events = dv_stamp_completed(info.events.clone(), "deployment-1", "1.0")
+        let started = info.workflow_task_started_event_id
+        let hist = HistoryUpdate.new_from_events(events, started, started)
+        let wfm = wm_new(dv_basics(
+            hist.clone(),
+            .Some(temporalio.common.WorkerDeploymentVersion.new("deployment-1", "2.0")),
+        ))
+        let applied = wm_new_work_from_server(mut wfm, hist, [], false)
+        assert applied is .Ok(_)
+        let act = wm_get_wf_activation(mut wfm)
+        assert act.is_replaying == true
+        dv_assert_version(act, "deployment-1", "1.0")
+    }
+}
+
+test "build_id_set_properly_on_query_on_first_task" {
+    provide { std.sys.Clock.Fixed } {
+        // Their `core_tests/queries.rs::build_id_set_properly_on_query_on_first_task`:
+        // `WorkerVersioningStrategy::None { build_id: "1.0" }` is a version with an
+        // empty deployment name. The first task is live, so the activation carries it.
+        // A following query-only activation is replaying and still reports it, because
+        // the live activation stored it as `current_wft_deployment_info`.
+        let t = TestHistoryBuilder {}
+        let _ = TestHistoryBuilder.add_by_type(mut t, .WorkflowExecutionStarted)
+        TestHistoryBuilder.add_workflow_task_scheduled_and_started(mut t)
+        let info = TestHistoryBuilder.full_history_info(t)
+        let hist = HistoryUpdate.new_from_events(info.events.clone(), 0i64, info.workflow_task_started_event_id)
+        let wfm = wm_new(dv_basics(
+            hist.clone(),
+            .Some(temporalio.common.WorkerDeploymentVersion.new("", "1.0")),
+        ))
+        let applied = wm_new_work_from_server(mut wfm, hist, [], false)
+        assert applied is .Ok(_)
+        let act = wm_get_wf_activation(mut wfm)
+        assert act.is_replaying == false
+        dv_assert_version(act, "", "1.0")
+        // No jobs: their all-query check treats an empty job list as replaying.
+        let query_act = wm_get_wf_activation(mut wfm)
+        assert query_act.is_replaying == true
+        dv_assert_version(query_act, "", "1.0")
+    }
+}

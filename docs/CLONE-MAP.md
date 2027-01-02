@@ -4519,7 +4519,7 @@ Extends stage 4's interceptors-as-data. No trait objects, no `packages/sdk/workf
 | `tuner` (`TunerHolder`, fixed-size) | **landed** — dealer uses the tuner's slots; mutually exclusive with `max_outstanding_*`. Unset still uses the 2-slot hello-world default, not their 100 |
 | `evict_cached_workflows_on_shutdown` | **landed** — forwarded and copied onto the workflow stream at run |
 | `versioning_build_id` | **landed subset** — `WorkerVersioningStrategy::None { build_id }` only |
-| `WorkerDeploymentOptions` / `WorkerDeploymentBased` | **deferred 2027-01-01** — core's enum has no deployment variant |
+| `WorkerDeploymentOptions` / `WorkerDeploymentBased` | **landed 2027-01-05** — `WorkerOptions.deployment_options` → `WorkerVersioningStrategy.WorkerDeploymentBased`; poll and completion send `deployment_options`. `LegacyBuildIdBased` is still absent |
 | plugins (`worker_plugin`) | **deferred 2027-01-01** — proc-macro surface, no oracle without the macro. The replayer's eager plugin (Lane 7) stays the seed |
 | heartbeat throttle, eager-activity reservations, ~~`workflow_failure_errors` sets~~, Nexus poller, WASM | **deferred 2027-01-01** — not on core `WorkerConfig`, or core rejects `enable_nexus`. **The `workflow_failure_errors` sets LANDED 2027-01-04** (`packages/core/worker.blood:197` / `:200`) — the rest of the row still holds |
 | `enable_local_activities` auto-on when both are registered | **deferred 2027-01-01** — their `to_core_options` sets it; the activity poller has no local-activity branch, so turning the flag on would lie |
@@ -5426,7 +5426,7 @@ was missing when the ledger was written.
 | `core_tests/workflow_tasks.rs::replay_persisted_update_completion` | the persisted-update completion's replay shape (their `managed_run.rs` unit harness) |
 | `core_tests/workflow_tasks.rs::slot_provider_cant_hand_out_more_permits_than_cache_size` | ✓ **LANDED** (`feat/gap-fixes-4`) — `gap_cache_cap_tests.blood`. No trait object, so EndlessSupplier is a fixed supplier of 50; `dealer_counters_for_config` still caps at `max(2, cache)` and the 11th poll does not take a task |
 | `core_tests/queries.rs::legacy_query_after_complete` | ✓ **LANDED** (`feat/mock-streaming`, `full_history = true`) — `core_query_stream_tests.blood` (renamed from `core_tests_query_stream.blood`, 2027-01-01). The `full_history = false` value was not re-run this pass |
-| `core_tests/queries.rs::build_id_set_properly_on_query_on_first_task` | `deployment_version_for_current_task` is hard-coded `.None` in `workflow_machines.blood` — the port never fills it |
+| `core_tests/queries.rs::build_id_set_properly_on_query_on_first_task` | ✓ **LANDED** (`feat/deployment-based`) — `deployment_version_tests.blood` same name. `None { build_id: "1.0" }` is a version with an empty deployment name; the live activation and the following empty (query-only, always replaying) activation both report it. Not their mock-poll harness |
 | `core_tests/queries.rs::queries_arent_lost_in_buffer_void` | ✓ **LANDED** (`feat/mock-streaming`, `buffered_because_cache = false`) — the pump takes the two legacy queries while WFT 1 is outstanding. The cache-full value is still blocked: the cache-slot buffer holds one task per run, and the pump will not skip a non-query head |
 | `core_tests/query_eviction.rs::preserves_queries_buffered_during_same_run_eviction` | ✓ **LANDED** — 36 of 36 (counts 1–3 × cache 0, 1, 10 × both fetch flags × shutdown). Cache 0 is `evict_finished_at_zero`. Shutdown: their `initiate_shutdown` (`worker/mod.rs:1656`) does not close the WFT semaphore; this port closes the dealer, so the query's permit is taken at enqueue (`InboxQuery`) — their pull buffer's order — and delivery does not re-acquire |
 | `core_tests/activity_tasks.rs::worker_shutdown_awaits_activity_completion_flushing_result`, `activities_must_be_flushed_to_server_on_shutdown` | ✓ **LANDED** (`feat/gap-fixes-4`) — `gap_hung_rpc_tests.blood`. `GrpcCaller.Parked` holds one RPC until release (one sleeper, no racing recv). Shutdown waits on `completions_in_flight` and a checked-out heartbeat manager. Grace cancellation is still deferred, so both grace values pin the flush-wait |
@@ -7018,7 +7018,7 @@ whose names are the `live:` family, not `live integ:`). Offline the 8 legs skip.
 | `workflow_tests.rs::nondeterminism_errors_fail_workflow_when_configured_to` | the SET is ported. The live leg restarts the worker with a different workflow implementation (timer, then activity). **LANDED** (`packages/sdk/worker_restart_live_tests.blood`): `Worker.run` + stop sink, then a second `Worker.new` on the same queue with a different `RegisteredWorkflow` of the same type. The machine-error arm of `failed_completion` now converts (their `managed_run.rs:1193` → `:709`). Both rstest shapes (worker-wide set, per-type set) | different — LANDED (branch `feat/worker-restart`): SDK live leg; no prometheus scrape; cache 0 so no `ResetStickyTaskQueue` |
 | `workflow_tests.rs::wft_timeout_doesnt_create_unsolvable_autocomplete` | a REMOTE ACTIVITY (not a local one), `max_cached_workflows = 0` + `PollerBehavior::SimpleMaximum(1)`, and the WFT-timeout heartbeat on a held ACTIVITY — the 80 % deadline heartbeat (#62) is the LOCAL-ACTIVITY hold (`la_heartbeat_deadline_ns` in `packages/core/activities.blood`), not the remote-activity path | deferred — blocked on the remote-activity WFT-timeout heartbeat |
 | `workflow_tests.rs::slow_completes_with_small_cache` | a WORKER INTERCEPTOR (`on_workflow_activation_completion` sleeps 100 ms) — Blood has no trait objects, and the leg's observable IS the interceptor's slowness | deferred — blocked on the worker-interceptor seam |
-| `workflow_tests.rs::deployment_version_correct_in_wf_info` | `WorkerVersioningStrategy.WorkerDeploymentBased` (`packages/core/worker.blood`) — the activation builder still hard-codes `deployment_version_for_current_task: .None` (`workflow_machines.blood:2705`). `WorkerDeploymentVersion` / `WorkerDeploymentOptions` exist in `packages/common`; core's strategy is only `None { build_id }`, and `current_wft_deployment_info` is never filled from the WFT or from `computed_deployment_version` | deferred — blocked on `WorkerVersioningStrategy.WorkerDeploymentBased` |
+| `workflow_tests.rs::deployment_version_correct_in_wf_info` | **reclassification, not a landing.** The strategy, poll/complete `deployment_options`, and the activation mapping are ported (`feat/deployment-based`). The live 1.0-then-2.0 query assert is not: dev server 1.33 writes `worker_deployment_name` on `WorkflowTaskCompleted` and does not write `deployment_version`, `worker_version.build_id`, or `binary_checksum`, which is what their `apply_wft_complete_data` reads. A completion that sent `deployment-1/1.0` came back as name-only, so the replaying query activation's build id is empty. Not a missing port symbol | deferred — blocked on the server recording the build id their apply reads |
 | `workflow_tests.rs::history_out_of_order_on_restart` | the SET is ported. **LANDED** (`packages/sdk/worker_restart_live_tests.blood`): LA+activity+timer, then LA+timer+activity, same type name, `get_result` is `Failed`. The SDK worker leaves `enable_local_activities` false; the test sets the package-visible flag (the core poller already serves LAs). Stop waits for `TimerStarted`, not the activity — stopping earlier left the WFT at attempt > 1 and the convert did not fire | different — LANDED (branch `feat/worker-restart`): SDK live leg; stop on `TimerStarted` rather than their notify; LA flag set in the test |
 | `workflow_tests.rs::pass_timer_summary_to_metadata` | `TimerOptions.summary` — **LANDED** by the tail lane (branch `feat/start-options`, 2027-01-02): the field + the `StartTimer` command's `user_metadata` (their `command_with_metadata`'s summary leg; their `CancelTimer` is `push_command_no_metadata`, so START only) + the offline leg `packages/sdk/timer_tests.blood::pass_timer_summary_to_metadata` asserting the recorded command's `user_metadata`. The `CompletionExpect` rows check command types only, so the port's leg is the direct-drive shape — dated in the leg's doc | different — LANDED (branch `feat/start-options`): the offline leg; the direct-drive harness dated |
 | `queries_tests.rs::queries_handled_before_next_wft` | `buffer_wft_if_outstanding_work` — **LANDED** (`packages/core/live_integ_tail_tests.blood`, branch `feat/wft-buffer`): the poll loop now buffers a NEW task when the run holds an ACTIVATION (`tb_buffer`/`tb_take_next` mirror `BufferedTasks`, workflows.blood:3198-3292; the busy predicate is `outstanding` + `activation_outstanding`, :952-958). The leg's choreography diverges from theirs — init completes BEFORE the query RPCs (their continuously-extracting stream lets the first query race the init attach), the signal rides the SECOND query (the port extracts LAZILY, so a late first-query WFT can land behind the signal's), and NO sleep (the scan loop's next poll waits for the observable). Kinds assert `[query, query, signal, eviction]` | different — LANDED (branch `feat/wft-buffer`): the live leg; the lazy-extraction topology + second-query signal dated |
@@ -8337,29 +8337,37 @@ legacy query, so the failure is the query RPC, not `FailWorkflowExecution`. The 
 consecutive targeted live runs. The set is still not consulted — their convert requires
 `kind == Task`.
 
-## `deployment_version_for_current_task` is still `WorkerDeploymentBased` (2027-01-05, `feat/core-seams`)
+## `deployment_version_for_current_task` — strategy landed, live leg narrowed (2027-01-05, `feat/deployment-based`)
 
-The hard-code is still there: `wm_get_wf_activation` sets
-`deployment_version_for_current_task: .None` at `packages/core/workflow_machines.blood:2705`
-(was `:2700` before the prefix comments). Upstream fills it from
-`current_wft_deployment_info` while replaying, and from
-`worker_config.computed_deployment_version()` when live
-(`workflow_machines.rs` `get_wf_activation`). That version is
-`WorkerVersioningStrategy::WorkerDeploymentBased(WorkerDeploymentOptions)`'s
-`opts.version` (`worker/mod.rs` `computed_deployment_version`). History's
-`WorkflowTaskCompleted` deployment fields are applied in `apply_wft_complete_data`,
-and `get_metadata_for_wft_complete` writes the worker's version back — neither
-assignment is ported (`current_wft_deployment_info` does not exist on
-`WorkflowMachines`).
+The hard-code is gone. `wm_get_wf_activation` reports `current_wft_deployment_info`
+while replaying (a query-only activation is always replaying) and this worker's
+`computed_deployment_version()` when live. `WorkerVersioningStrategy.WorkerDeploymentBased`
+is the variant; `WorkerOptions.deployment_options` maps to it; poll and completion
+send `deployment_options` (`WorkerClientBag::deployment_options`, `Some` only for
+that arm). History's `WorkflowTaskCompleted` fields are applied in
+`wm_apply_wft_complete_data` (their `apply_wft_complete_data!`). `LegacyBuildIdBased`
+is still absent.
 
-PR #117 ported `WorkerDeploymentVersion` and `WorkerDeploymentOptions` in
-`packages/common`. That does not unblock the leg. The leg sets
-`sdk_config.deployment_options` (`WorkerOptions.deployment_options` →
-`WorkerVersioningStrategy::WorkerDeploymentBased`). Core's enum is still only
-`None { build_id }` (`packages/core/worker.blood`). The SDK field that exists is
-`versioning_build_id`, mapped to that `None` arm — a different symbol, and it
-would not replay the previous worker's version after a sticky reset (the leg's
-`1.0` then `2.0` asserts). Stopped on `WorkerVersioningStrategy.WorkerDeploymentBased`.
+`deployment_version_correct_in_wf_info` did not land. Measured on dev server 1.33
+(`temporal version 1.11.0 (Server 1.33.0)`): the completion sent
+`deployment_options` `deployment-1` / `1.0`, and the next task's
+`WorkflowTaskCompleted` carried `worker_deployment_name=deployment-1` and nothing
+else — `deployment_version` none, `worker_version` none, `binary_checksum` empty,
+deprecated `deployment` none. Their apply reads those fields
+(`workflow_machines.rs` `apply_wft_complete_data`). The replaying query then
+reports an empty build id. That is the server, not a missing port symbol.
+**Reclassification, not a landing.**
+
+There is no `use_worker_deployment_version_for_sticky_query` and no
+`worker_versioning_info` on `PollWorkflowTaskQueueRequest`. The poll field is
+`deployment_options` (`request_response.proto` field 6; `binary_checksum` and
+`worker_version_capabilities` are deprecated aliases). Sticky-query version is
+the replay path: `all_query` forces `is_replaying`, so the activation uses
+`current_wft_deployment_info` (`workflow_machines.rs` `get_wf_activation`).
+`WorkflowInfo` has no `versioning_intent`; lang reads the activation field via
+`current_deployment_version` (`workflow_context.rs`). Pinned vs auto-upgrade is
+`VersioningBehavior` on `WorkerDeploymentOptions.default_versioning_behavior`,
+not a `WorkflowInfo` field. `packages/workflow` was not touched.
 
 ## Deferred-leg sweep after the prefix (2027-01-05, `feat/core-seams`)
 
@@ -8387,7 +8395,7 @@ existed. The other 17 are still blocked; the symbol is what is missing now.
 | `worker_heartbeat_reports_storage_driver_types` | still blocked — `WorkerConfig.storage_drivers` absent (`worker.blood` deferred-config list) |
 | `wft_timeout_doesnt_create_unsolvable_autocomplete` | still blocked — remote-activity WFT-timeout heartbeat. `la_heartbeat_deadline_ns` is the local-activity hold |
 | `slow_completes_with_small_cache` | still blocked — `WorkerInterceptor.on_workflow_activation_completion` (no trait object; the leg's observable is the sleep) |
-| `deployment_version_correct_in_wf_info` | still blocked — `WorkerVersioningStrategy.WorkerDeploymentBased` (section above) |
+| `deployment_version_correct_in_wf_info` | still blocked — **reclassification, not a landing**: server 1.33 does not write the build id their `apply_wft_complete_data` reads (section above). The strategy itself landed |
 ## `cancel_during_timer` re-done — the `wait_condition` park (2027-01-02, branch `feat/cancel-during-timer`)
 
 PR #119's own report flagged the row: `cancel_during_timer` (the dated divergence at :6524) was
