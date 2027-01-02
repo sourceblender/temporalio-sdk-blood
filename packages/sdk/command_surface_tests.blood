@@ -902,6 +902,107 @@ test "the runner emits a terminal continue-as-new command" {
     }
 }
 
+/// Their `ContinueAsNewSuggestedWf::run` + the `continue_as_new_suggested_flag_exposed` leg
+/// (`continue_as_new.rs` @220): the FIRST WFT sees both WFT-started flags false, the timer
+/// fires, and the SECOND WFT — whose WFT-started event (their event 8) carries the server's
+/// suggestion — sees both true, then continue-as-new.
+///
+/// Divergence (dated, docs/CLONE-MAP.md, 2027-01-02): their leg runs a canned
+/// `timer_then_continue_as_new` history through the fake-sdk worker, where the workflow's
+/// future PERSISTS across workflow tasks — each assert pair runs exactly once, on its WFT. The
+/// port's runner RE-EXECUTES the workflow function from the top on every activation, so the
+/// port encodes their sequential asserts as a flag-gated pair: the first execution (the flag
+/// false — the activation's default) asserts both flags false and issues the timer; the
+/// continued execution (the flag true — set on the activation, exactly where the core's
+/// WFT-started capture sets it) asserts both true and continue-as-new. The same two assertions
+/// run on the same two WFTs; the core half of the flag (the WFT-started capture → the
+/// activation field) is the core leg `wev_history_byte_size_and_can_suggestion_in_activation`'s
+/// observable.
+fn cs_can_suggested_wf_run(
+    mut ctx: temporalio.workflow.WorkflowContext,
+    _input: str,
+) -> std.Result<str, temporalio.workflow.WorkflowYield> {
+    let suggested = temporalio.workflow.WorkflowContext.continue_as_new_suggested(ctx)
+    let deployment_changed = temporalio.workflow.WorkflowContext.target_worker_deployment_version_changed(ctx)
+    if suggested {
+        // Second WFT: flag should be true (set on WFT started event 8).
+        assert deployment_changed
+        let y = temporalio.workflow.WorkflowContext.continue_as_new(
+            mut ctx,
+            [],
+            temporalio.workflow.ContinueAsNewOptions.default(),
+        )
+        return .Err(y)
+    }
+    // First WFT: flag should be false.
+    assert !deployment_changed
+    let _ = temporalio.workflow.WorkflowContext.timer(
+        mut ctx,
+        temporalio.workflow.TimerOptions.from_duration(std.time.millis(500)),
+    )?
+    .Ok("done")
+}
+
+fn cs_can_suggested_erased(
+    move ctx: temporalio.workflow.WorkflowContext,
+    move args: std.Vec<temporal.api.common.v1.Payload>,
+) -> WorkflowFinish {
+    let value = json_workflow_call(cs_can_suggested_wf_run, mut ctx, args)
+    WorkflowFinish { commands: std.mem.take(mut ctx.commands), value: value }
+}
+
+test "continue_as_new_suggested_flag_exposed" {
+    {
+        let defs = WorkflowDefinitions.register(
+            WorkflowDefinitions.new(),
+            RegisteredWorkflow { workflow_type: "CsCanSuggestedWf", run: cs_can_suggested_erased },
+        )?
+        // WFT 1: the init activation — the flags default to false (their event 3, unmodified).
+        let first = coresdk.workflow_activation.WorkflowActivation {
+            run_id: "run-can-suggested",
+            jobs: [coresdk.workflow_activation.WorkflowActivationJob {
+                variant: .Some(.InitializeWorkflow(coresdk.workflow_activation.InitializeWorkflow {
+                    workflow_type: "CsCanSuggestedWf",
+                    workflow_id: "wf-can-suggested",
+                    arguments: [temporalio.common.to_json_payload("x")],
+                })),
+            }],
+        }
+        let outcome = drive_activation_for(defs, WorkflowRunState {}, move first, "can-suggested-tq")
+        // The first execution asserted BOTH flags false and issued the timer — it did not fail.
+        assert !outcome.finished
+        assert !outcome.failed_task
+        assert outcome.commands.len() == 1u64
+        if outcome.commands[0].variant is .Some(.StartTimer(start)) {
+            assert start.seq == 1u32
+        } else {
+            assert false
+        }
+        // WFT 2: the timer fired (their TimerFired event) AND the WFT-started event carries the
+        // suggestion + the deployment-version change (their modified event 8).
+        let second = coresdk.workflow_activation.WorkflowActivation {
+            run_id: "run-can-suggested",
+            is_replaying: true,
+            continue_as_new_suggested: true,
+            target_worker_deployment_version_changed: true,
+            jobs: [coresdk.workflow_activation.WorkflowActivationJob {
+                variant: .Some(.FireTimer(coresdk.workflow_activation.FireTimer { seq: 1u32 })),
+            }],
+        }
+        let done = drive_activation_for(defs, outcome.state, move second, "can-suggested-tq")
+        // The continued execution asserted BOTH flags true and continue-as-new'd — the terminal
+        // command rides the completion.
+        assert done.finished
+        assert !done.failed_task
+        assert done.commands.len() == 1u64
+        if done.commands[0].variant is .Some(.ContinueAsNewWorkflowExecution(_)) {
+            assert true
+        } else {
+            assert false
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------------------------
 // The fake-sdk child leg — their `single_child_workflow` core leg driven through the lang worker
 // ---------------------------------------------------------------------------------------------
