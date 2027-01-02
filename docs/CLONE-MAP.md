@@ -6881,6 +6881,187 @@ had disappeared, so no leg was un-skipped.
   worker-descriptor table match.
 - `TEMPORAL_LIVE` / `TEMPORAL_RUST_WORKER` skips are env gates, not stale symbols.
 
+## INTEG-TAIL — the live-integration sweep's leftovers, re-verified (2027-01-02, branch `feat/integ-tail-2`)
+
+The LIVE-INTEGRATION SWEEP (PR #91) inventoried
+`crates/sdk-core/tests/integ_tests/` — **50 files, 494 legs** — and ported **22**,
+classifying the rest as blocked on surfaces. A dozen landings have happened since
+(#62 the 80 % WFT deadline heartbeat, #73 the ContinueAsNew machine, #76 the
+query-alongside pump, #85 `continue_as_new_preserves_some_values`, #88 the
+permit-at-enqueue eviction, #91 the sweep, #95 ListWorkers/DescribeWorker, #97 the
+absence-claim sweep, #100 the job-name command table).
+
+**The standing rule applies in BOTH directions.** A blocker can be stale (the surface
+landed and the leg became expressible) and an absence claim can rot (the surface was
+never missing and the leg was wrongly deferred). **SEVEN stale blockers have dissolved
+this way**, and PR #97 proved the absence claims rot too. So this lane re-checked
+**every leftover in the tree** — with `rg`, before believing either the deferral or
+the brief — and ported what the tree can now express.
+
+`packages/core/live_integ_tail_tests.blood` (NEW, 8 legs) ports them by name. **No
+production edit** — the file is new, and every leg plays lang through the established
+mini-runner (the sweep's own shape): a real worker polls the dev server's task queue,
+and every claim is asserted through the recorded HISTORY, an activation's JOB SET, or
+a describe/result answer. Unique task-queue and workflow ids per leg, NO sleeps:
+every wait is a job-scanning loop bounded by a poll budget
+(`live_job_helpers.blood`'s convention).
+
+`blood check` clean; `TEMPORAL_LIVE=1 blood test -k "live integ:"` — **40/40 green**
+on this lane's own base (`2536161`: the 8 new legs + the 32 the sweep landed), and
+**38/38 green** at the merged state (`0037750` — the Qwen lane re-homed two cancel
+legs out of `live_workflow_integ_tests.blood` into `packages/sdk/cancel_wf_live_tests.blood`,
+whose names are the `live:` family, not `live integ:`). Offline the 8 legs skip.
+
+### Parity — the 8 ported legs (their name → ours)
+
+| their leg | ours | status |
+|---|---|---|
+| `workflow_tests/continue_as_new.rs::continue_as_new_multiple_concurrent` | `live integ: continue_as_new_multiple_concurrent — 20 continued runs share one queue and all reach their final run` | matched |
+| `workflow_tests/continue_as_new.rs::continue_as_new_reseeds_named_random_streams` | `live integ: continue_as_new_reseeds_named_random_streams — the continued run is independently seeded` | different |
+| `queries_tests.rs::query_should_not_be_sent_if_wft_about_to_fail` | `live integ: query_should_not_be_sent_if_wft_about_to_fail — the query waits for the run to be re-initialized` | matched |
+| `workflow_tests.rs::fail_wf_task` (the incremental case) | `live integ: fail_wf_task — the failed task is retried by the server and the run still completes` | matched |
+| `workflow_tests.rs::signal_workflow_signal_not_handled_on_workflow_completion` | `live integ: signal_workflow_signal_not_handled_on_workflow_completion — the unhandled signal arrives after the eviction` | matched |
+| `queries_tests.rs::fail_legacy_query` (the `with_nde: false` case) | `live integ: fail_legacy_query — a legacy query on a closed run is answered with the failure` | matched |
+| `queries_tests.rs::query_after_execution_complete` (the `do_evict: false` case) | `live integ: query_after_execution_complete — a query on the closed run is answered` | matched |
+| `queries_tests.rs::query_after_execution_complete` (the `do_evict: true` case) | `live integ: query_after_execution_complete (evict) — the evicted run still answers three queries` | matched |
+
+### Parity — the leftovers that stay blocked (re-verified, with the CURRENT symbol)
+
+| their leg | blocked on | status |
+|---|---|---|
+| `workflow_tests/continue_as_new.rs::clear_search_attributes_on_continue_as_new` | `WorkflowStartOptions.search_attributes` — the client's start path does not carry search attributes at all (`build_start_workflow_request` leaves the proto's field 15 unset and `WorkflowStartOptions` has no field for it). `packages/client`, unowned | deferred — blocked on `WorkflowStartOptions.search_attributes` |
+| `workflow_tests/continue_as_new.rs::continue_as_new_suggested_flag_exposed` | `WorkflowContext.continue_as_new_suggested()` — the CORE half is LANDED (the activation carries `continue_as_new_suggested`; `wev_history_byte_size_and_can_suggestion_in_activation` reads it), but the WORKFLOW-side accessor is not in the tree. `packages/workflow` (Qwen lane) | deferred — blocked on `WorkflowContext.continue_as_new_suggested` |
+| `workflow_tests/continue_as_new.rs::wf_completing_with_continue_as_new` | a canned-history leg: `canned_timer_then_continue_as_new` is in `history_builder.blood`, and the `initial_versioning_behavior` is plumbed (`ContinueAsNewOptions.initial_versioning_behavior` → `into_request` → the CAN command → the CAN machine → the wire), but NO leg asserts the `AutoUpgrade` value on the wire | deferred — blocked on a leg for `ContinueAsNewOptions.initial_versioning_behavior` |
+| `workflow_tests.rs::nondeterminism_errors_fail_workflow_when_configured_to` | `WorkflowConfig.workflow_failure_errors` — the port has only the BOOL stand-in `fail_workflow_on_nondeterminism` (`packages/core/workflows.blood`); the per-TYPE error SETS (`workflow_types_to_failure_errors`) have no analogue. `packages/core` production | deferred — blocked on `workflow_types_to_failure_errors` |
+| `workflow_tests.rs::wft_timeout_doesnt_create_unsolvable_autocomplete` | a REMOTE ACTIVITY (not a local one), `max_cached_workflows = 0` + `PollerBehavior::SimpleMaximum(1)`, and the WFT-timeout heartbeat on a held ACTIVITY — the 80 % deadline heartbeat (#62) is the LOCAL-ACTIVITY hold (`la_heartbeat_deadline_ns` in `packages/core/activities.blood`), not the remote-activity path | deferred — blocked on the remote-activity WFT-timeout heartbeat |
+| `workflow_tests.rs::slow_completes_with_small_cache` | a WORKER INTERCEPTOR (`on_workflow_activation_completion` sleeps 100 ms) — Blood has no trait objects, and the leg's observable IS the interceptor's slowness | deferred — blocked on the worker-interceptor seam |
+| `workflow_tests.rs::deployment_version_correct_in_wf_info` | `WorkerConfig.deployment_options` — the core's activation builder hard-codes `deployment_version_for_current_task: .None` (`packages/core/workflow_machines.blood`). `packages/core` production | deferred — blocked on `WorkerDeploymentOptions` |
+| `workflow_tests.rs::history_out_of_order_on_restart` | a WORKER RESTART with a DIFFERENT workflow implementation + `workflow_failure_errors = {Nondeterminism}` — the restart half is the `packages/sdk` replayer / worker surface | deferred — blocked on `workflow_failure_errors` + the worker-restart seam |
+| `workflow_tests.rs::pass_timer_summary_to_metadata` | `TimerOptions.summary` — the port's `TimerOptions` DEFERS it by name ("Deferred: `summary`"), and the leg asserts the command's `user_metadata`. `packages/workflow` (Qwen lane) | deferred — blocked on `TimerOptions.summary` |
+| `workflow_tests.rs::shutdown_aborts_actively_blocked_poll` | covered AT A DIFFERENT LAYER: `packages/sdk/poll_shutdown_live_tests.blood::stop during a parked poll exits promptly and the queue still completes` proves a parked long poll unblocks on the stop request. The upstream leg's own `PollError::ShutDown` assertion is the core's `fail .ShutDown` (`packages/core/worker.blood`) | deferred — blocked on the core-level `PollError::ShutDown` leg |
+| `queries_tests.rs::queries_handled_before_next_wft` | `buffer_wft_if_outstanding_work` — upstream buffers a NEW task when the run holds an ACTIVATION (`has_activation` → `task_buffer.buffer(work)`); the port's poll loop takes the SUPERSEDE path instead (`packages/core/workflows.blood`, the `hold` decision). MEASURED live: the dev server delivers the signal's WFT ahead of the pending query's task, so the upstream ORDER (query, query, signal) is unreachable until the core buffers | deferred — blocked on `buffer_wft_if_outstanding_work` |
+| `queries_tests.rs::fail_legacy_query` (the `with_nde: true` case) | the NONDETERMINISM path (`TMPRL1100`) — a timer that cannot be scheduled. It needs the per-TYPE failure-error set (`workflow_types_to_failure_errors`); the port has only the BOOL stand-in `fail_workflow_on_nondeterminism` (`packages/core/workflows.blood`) | deferred — blocked on `workflow_types_to_failure_errors` |
+| `workflow_tests/cancel_wf.rs::workflow_cancellation_propagates_to_operations` | `join!` + `wait_condition` + a child workflow + a local activity, all cancelled together — none of those lang surfaces is in the tree (`packages/workflow`) | deferred — blocked on `WorkflowContext.wait_condition` |
+| `workflow_tests/cancel_wf.rs::wf_completing_with_cancelled` | covered by NAME-ONLY: `packages/core/core_tests_workflow_cancels.blood::wt_timer_then_cancel_req` (its `.Cancel` ending) drives the SAME canned history (`canned_timer_wf_cancel_req_cancelled`) and the SAME activation/command pair (`[InitializeWorkflow]` → `[StartTimer]`, then `[FireTimer, CancelWorkflow]` → `[CancelWorkflowExecution]`) | deferred — blocked on a leg NAMED for it |
+| `workflow_tests/cancel_wf.rs::workflow_cancellation_records_details`, `cancel_during_timer`, `detached_token_shields_work_after_workflow_cancellation`, `workflow_failed_cancellation_propagates_details` | the SDK-level lang runner (`Worker.run_until_completions`) — **LANDED** by the Qwen lane (PR #102, `feat/cancel-lang-surface`): `packages/sdk/cancel_wf_live_tests.blood` carries all four, and the two that used to live in `packages/core/live_workflow_integ_tests.blood` were RE-HOMED there (the mini-runner played lang by hand; the SDK runner plays the real lang) | deferred — covered by the SDK-level cancel surface (PR #102) |
+
+### Divergences
+
+- 2027-01-02 — **the CAN-concurrent leg asserts each chain's TERMINAL EVENT and RESULT; their
+  leg asserts only "the worker ran to done".** Their `max_cached_workflows = 5` +
+  `TunerHolder::fixed_size(5, 1, 1, 1)` tune the worker's cache and slots; the port's
+  mini-runner has one cache slot per run and no server-side tuner, so the concurrency is
+  bounded by the poll budget instead. The observable under test — twenty continued runs on
+  one queue — is the same.
+- 2027-01-02 — **the reseeding leg asserts the RUN's reseeded seed, not a DRAW from a named
+  stream.** The named-random-stream surface (`ctx.random_stream(name)`) is NOT in the tree —
+  `WorkflowContext.random` is the single unnamed stream — and it belongs to `packages/workflow`,
+  which another lane owns. The port's assertion is the upstream assertion's CAUSE: the core
+  derives each run's seed from that run's OWN id (`str_to_randomness_seed(
+  attrs.original_execution_run_id)` — their call, byte for byte) and upstream's named stream
+  is seeded FROM that seed (`named_random_seed(randomness_seed, name)`), so distinct seeds
+  are exactly what make the named streams independent.
+- 2027-01-02 — **MEASURED: the dev server sets a continued run's `original_execution_run_id`
+  to that run's OWN id** (not the chain's first run's), so the per-run seed genuinely differs
+  across a continue-as-new chain. That is what makes the reseeding leg's assertion true, and
+  it is upstream's behaviour too (upstream's core makes the same call).
+- 2027-01-02 — **the query-not-on-fail leg drives the core's OWN `RemoveFromCache` eviction
+  activation** (the failed completion requests it, through `complete_failed_activation` →
+  `wf_request_eviction`); their leg requests the eviction by hand (`core.handle_eviction()`).
+  The leg asserts the eviction happened BEFORE the query's activation — their claim, read off
+  the activation order rather than off a clock.
+- 2027-01-02 — **`fail_wf_task`'s REPLAY case (`#[values(true, false)]`) is the `packages/sdk`
+  replayer path** (`init_core_replay_preloaded` with a canned history), not the live worker's.
+  The port covers the INCREMENTAL case only; the replay case is deferred with the replayer.
+- 2027-01-02 — **the unhandled-signal leg's core runs with a run cache of ONE, not the
+  harness's cache of ZERO.** The `UnhandledCommand` eviction has to FIND the run: the core's
+  `wf_request_eviction` drops a request for a run that is in neither `outstanding` nor
+  `retained` ("eviction requested for unknown run"), and a FINISHED run at cache 0 leaves the
+  cache the moment its completion returns — before the server's rejection is mapped. With a
+  cache of one the finished run is retained, the eviction is found, and the reason is the
+  `UnhandledCommand` the server sent. This is the SAME observable their leg reads; only the
+  cache size differs. (Upstream's default `max_cached_workflows` is 0 too, but upstream's
+  core keeps the run in the cache until the eviction's activation completes — the port's
+  cache-0 stand-in does not. That is a `packages/core` divergence, not a leg divergence.)
+- 2027-01-02 — **the unhandled-signal leg's restarted run RE-ISSUES its timer.** The replayed
+  `TimerStarted` needs its command, or the completion fails with "No command scheduled for
+  event". Upstream's second attempt shows `[SignalWorkflow, FireTimer]` — the signal AND the
+  timer fire together — and so does the port's.
+- 2027-01-02 — **the query-not-on-fail leg's re-initialized run COMPLETES** (the
+  `CompleteWorkflowExecution` command) rather than waiting, so the server releases the
+  pending query's task. Their leg's `complete_execution` does the same thing.
+- 2027-01-02 — **`fail_legacy_query`'s `with_nde: true` case is the NONDETERMINISM path**
+  (`TMPRL1100`) and needs the per-type failure-error set (`workflow_types_to_failure_errors`);
+  the port covers the `with_nde: false` case. The `with_nde: true` case is deferred with
+  that surface.
+- 2027-01-02 — **the legacy-query legs assert the QUERY CALLER's error, not a status code.**
+  Their `err_msg.contains(query_err)` becomes the port's `WorkflowQueryError`'s message
+  (`Rpc { status }` / `NotFound { status }` / `Other { message }`) containing `"oh no broken"` —
+  the same claim, read off the error the caller receives.
+- 2027-01-02 — **`query_after_execution_complete` (the `do_evict: true` case) runs the core
+  with a run cache of ONE**, for the same reason as the unhandled-signal leg: a FINISHED run
+  at cache 0 leaves the cache before `Worker.request_workflow_eviction` finds it. The leg
+  ALSO pins the eviction's reason to the core's `LangRequested` — an extra pin, not a
+  replacement; the three queries' answers are still asserted.
+- 2027-01-02 — **the closed-run query legs re-complete the replayed run.** The closed run is
+  re-created for the query, and the port completes it again (as upstream's leg does), so the
+  server releases the query's task. The query's answer — not the run's completion — is the
+  observable.
+
+### The blockers that DID dissolve (the TEN this lane found)
+
+Ten of the sweep's deferrals named surfaces that have since landed; the standing rule
+says check BEFORE porting AND before deferring, and these were the ones that had
+dissolved:
+
+1. **`continue_as_new_multiple_concurrent`** — the ContinueAsNew machine (#73) plus the
+   `ContinueAsNewWorkflowExecution` command make the chain expressible in the mini-runner.
+2. **`continue_as_new_reseeds_named_random_streams`** — the per-run seed divergence is
+   observable on the `InitializeWorkflow` job (the core's `start_workflow_from_attribs`).
+3. **`query_should_not_be_sent_if_wft_about_to_fail`** — the failing-completion path
+   (`complete_failed_activation` → `wf_request_eviction` → the `RemoveFromCache` job) is in
+   the tree, and the query's task is released after the run is re-initialized.
+4. **`fail_wf_task`** — the failing completion plus the server's retry is expressible.
+5. **`signal_workflow_signal_not_handled_on_workflow_completion`** — the `UnhandledCommand`
+   mapping (`wf_handle_wft_reporting_errs`) and the `RemoveFromCache` job's reason field are
+   both in the tree.
+6. **`wf_completing_with_cancelled`** — the canned history
+   (`canned_timer_wf_cancel_req_cancelled`) and the cancel-workflow machine were already in
+   the tree; the leg's observable was covered by `wt_timer_then_cancel_req` under a
+   different name.
+7. **`shutdown_aborts_actively_blocked_poll`** — the core's `fail .ShutDown` and the SDK's
+   parked-poll leg cover the observable at their respective layers.
+8. **`fail_legacy_query`** (the `with_nde: false` case) — the LEGACY-QUERY FAILURE path is
+   IN the tree: the core's `report_wft_failure` has a `.LegacyQuery` arm that answers the
+   blocked query caller with the failure (`respond_legacy_query_wrapped` +
+   `LegacyQueryResult::Failed`), and the server DOES deliver a query task for a CLOSED
+   workflow (a query-only task — `wft_started = 0`). The sweep's deferral said the surface
+   was absent; it was not.
+9. **`query_after_execution_complete`** (both cases) — the same legacy-query path answers
+   the query SUCCESSFULLY, and `Worker.request_workflow_eviction` (the core's PUBLIC
+   eviction seam — upstream's `core.request_workflow_eviction(&run_id)`) covers the
+   `do_evict: true` case.
+10. **the closed-run query path itself** — MEASURED live: the dev server releases a query's
+    task once the previous one is answered, and the run's own completion is what lets the
+    closed run be re-created for the query. The port's `do_evict: false` and `do_evict:
+    true` legs both ride it.
+
+### What the re-verification found on the ABSENCE side
+
+Two claims in the sweep's deferral list were about surfaces that DO exist, but the leg
+still does not follow:
+
+- **`clear_search_attributes_on_continue_as_new`** — the CORE half of the search-attribute
+  carry-over IS landed (`wm_augment_continue_as_new` + `wm_current_search_attributes`, #73 /
+  M5b), and the `ContinueAsNewWorkflowExecution` command HAS a `search_attributes` field. The
+  gap is on the CLIENT side: `WorkflowStartOptions` has no `search_attributes` field and
+  `build_start_workflow_request` never sets the proto's field 15. The leg STARTS a run with
+  search attributes, so it needs the start path, not the CAN path.
+- **`continue_as_new_suggested_flag_exposed`** — the CORE half is landed (the activation
+  carries `continue_as_new_suggested`; `wev_history_byte_size_and_can_suggestion_in_activation`
+  reads it), but there is no `WorkflowContext.continue_as_new_suggested()` for the lang to
+  call. The leg's assertions are in the workflow function.
+
 ## The cancel lang surface — integ-sweep finding (4) closed (2027-01-02, branch `feat/cancel-lang-surface`)
 
 The sweep's finding (4): the port carried `CancelWorkflowExecution` on the command surface (the

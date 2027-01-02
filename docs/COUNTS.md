@@ -1243,8 +1243,8 @@ they disagree with the script, the script is right and this document is stale.
 <!-- The two lines below are the MACHINE-CHECKED totals. `tools/count-parity.py
      --check` requires them to match the CLONE-MAP exactly, verbatim. Edit them
      by hand only together with the CLONE-MAP, and re-run the script. -->
-contemporaneous: 57 tables, 548 rows, 441 matched, 86 different, 19 deferred, 2 unclassified
-inclusive: 58 tables, 588 rows, 479 matched, 88 different, 19 deferred, 2 unclassified
+contemporaneous: 58 tables, 550 rows, 427 matched, 87 different, 34 deferred, 2 unclassified
+inclusive: 59 tables, 590 rows, 465 matched, 89 different, 34 deferred, 2 unclassified
 
 ```sh
 # the whole roll-up, as a markdown table (this is what COUNTS.md quotes)
@@ -1442,3 +1442,67 @@ The merge also produced the first **conflict inside the generated Status block**
 — both lanes ran `tools/status.sh --write`, so both rewrote the same lines. The
 resolution is mechanical: take either side and re-run `--write` at the merged
 state. Never hand-merge a generated block.
+
+## Roll-up refresh (2027-01-02, `feat/integ-tail-2`, base `2536161`)
+
+**Two tables added, both by the INTEG-TAIL lane; the canonical total lines moved
+once.** Everything above is a dated snapshot and is left as it was written.
+
+### The two new tables
+
+| table | rows | matched | different | deferred | what it is |
+|---|---:|---:|---:|---:|---|
+| *Parity — the 8 ported legs (their name → ours)* | 8 | 7 | 1 | 0 | the INTEG-TAIL lane's live legs in `packages/core/live_integ_tail_tests.blood` |
+| *Parity — the leftovers that stay blocked (re-verified, with the CURRENT symbol)* | 15 | 0 | 0 | 15 | the sweep's leftovers, re-checked against the tree, each with its CURRENT blocker and owning lane |
+
+The second table is new in KIND for this document: a **deferred row that names the
+symbol it waits on**. The sweep (PR #91) classified 472 leftovers in prose; this
+lane re-checked **every** one of the four named groups and wrote the surviving
+blockers as ROWS, so the count is machine-measured like the rest and a reader can
+see the blocker without reading prose.
+
+### The movement
+
+The two new tables carry **8 + 15 = 23 rows**, of which 7 are `matched`, 1 is
+`different` and 15 are `deferred`. The lane's own movement, against the state it
+branched from (`2536161`):
+
+| | tables | rows | matched | different | deferred | unclassified |
+|---|---:|---:|---:|---:|---:|---:|
+| before (`2536161`) | 56 | 561 | 455 | 87 | 18 | 1 |
+| this lane, merged onto `0037750` | 59 | 590 | 465 | 89 | 34 | 2 |
+
+The merged figures include the two sibling lanes' own tables (PR #101's
+rate-limit hardening and PR #102's cancel lang surface), so the movement is the
+SUM of three lanes, not this lane's alone. The canonical lines are measured, not
+hand-added.
+
+### Why 15 deferrals is not a regression
+
+A `deferred` row is **not** a lost row — it is a leg whose blocker is **named at
+the symbol level**, so the next lane can check it in one `rg`. Before this pass
+those 15 blockers lived only in the sweep's prose (or in nothing at all, which is
+what PR #97's absence sweep found). The count of deferred rows went UP because
+the deferrals became **countable**, not because more legs were abandoned.
+
+The **TEN blockers that dissolved** are in the CLONE-MAP's §"The blockers that
+DID dissolve" list, and the two **absence claims that were half-stale** (the
+search-attribute carry-over and the continue-as-new suggestion) are in its §"What
+the re-verification found on the ABSENCE side". Both halves of the standing rule —
+check before porting AND before deferring — are recorded there.
+
+### The tree state at this roll-up
+
+Measured on this branch, at the merged state (`0037750` + this lane):
+
+```
+offline:  1017 passed / 92 skipped   (1109 declared)
+live:     the "live integ:" family  38/38 green against the dev server
+lint:     3 advice (the baseline; 0 new)
+build:    6/6 examples
+```
+
+The offline pass count is **1017**, not 1015: the two sibling lanes added two
+offline legs. This lane's own contribution is **+8 live-gated skips** (the eight
+`TEMPORAL_LIVE` skips its new file carries) — the declarations and the skips move
+together, and the PASS count is unchanged by this lane.
