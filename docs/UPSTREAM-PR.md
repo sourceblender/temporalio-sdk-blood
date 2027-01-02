@@ -1,0 +1,195 @@
+# An independent Blood-language port of `temporalio/sdk-rust`
+
+**What this is.** An independent, from-scratch port of
+[`temporalio/sdk-rust`](https://github.com/temporalio/sdk-rust) at commit **`5aee6c9`** (v1.4.0)
+into the [Blood](https://github.com/anomalyco/blood) language (0.0.28). **No code is shared with the
+Rust SDK** — a re-implementation against the same wire protocol and the same behavioural oracle, not
+a translation, binding or wrapper. MIT attribution is preserved per file (each names its upstream
+path and commit); the vendored `.proto` trees keep their own upstream licenses.
+
+I am asking whether an independent-language port of this SDK is in scope for this repository, and if
+so, what a good home for it looks like.
+
+## What is demonstrated
+
+**The suite.** `blood test` — **1180 passed, 98 skipped, 0 failed** (1278 declared). With a dev
+server: `TEMPORAL_LIVE=1 blood test` — **1269 passed, 9 skipped, 0 failed**. *(`tools/status.sh
+--print`, verdict cache bypassed.)*
+
+**The interop proof.** CI runs Temporal's *own* Rust `hello-world-worker` — built from sdk-rust at
+the pinned ref — against this client, failing the job if any test skips. From the recorded
+transcript ([`parity/interop/2026-12-31-rust-worker.md`](../parity/interop/2026-12-31-rust-worker.md)):
+Blood `start_workflow` → the Rust worker picks it up; Blood `get_result` → `"Hello, Temporal!"` in
+**36 ms** (the CI re-measure in the CLONE-MAP reads **32 ms**) on one long poll; the Rust data
+converter decodes our start payload; 8 concurrent `get_result` long polls on one channel pool all
+succeed; two *parked* long polls overlap for real (3002 ms vs 6003 ms sequential); the history is 11
+events — two workflow tasks and one activity.
+
+**The machine inventory.** **15 of upstream's 16 live workflow state machines** are ported, covering
+**173 rows**, and **14 of the 15 tables match upstream leg for leg in both directions** — no
+upstream leg missing, no row of ours extra. The comparison is mechanical: each upstream `fsm!` leg's
+`(from_state, event, to_state)` triple is checked against every `covered_transition(...)` row after
+normalising the event name, and `python3 tools/machine-compare.py` re-derives every verdict from
+scratch. The one divergent table (`ACTIVITY`, 4 port-only rows) is a dated, deliberate divergence
+([`docs/MACHINE-INV.md`](MACHINE-INV.md)). Upstream's live leg count is 169 — 214 written, minus the
+43 Nexus legs and the 2 in a machine upstream has *written and parked*.
+
+**The parity roll-up — two scopes, two units, both stated.** *(`python3 tools/count-parity.py
+--totals`.)*
+
+```
+inclusive:        61 tables, 632 rows, 488 matched, 102 different, 40 deferred, 2 unclassified
+inclusive (legs): 60 tables, 611 rows, 488 matched, 102 different, 19 deferred, 2 unclassified
+inclusive (names): 1 table,   21 rows,   0 matched,   0 different, 21 deferred, 0 unclassified
+contemporaneous:  60 tables, 592 rows, 450 matched, 100 different, 40 deferred, 2 unclassified
+```
+
+**Do not blur these.** `contemporaneous` excludes the reconstructed Lane 1 table; `inclusive` adds it
+back. Within each scope **611 leg rows ≠ 632 rows**: the extra 21 are public API *type names* in one
+table (`CoreMeter`, `CustomMetricAttributes`, …) — a different unit, not 21 unported tests. So
+**deferred is 19 legs + 21 names = 40**, neither 40 legs nor 19. The 2 `unclassified` figures are
+verdict cells with no verdict word; they are reported by name, never dropped. Leg rows are also not
+unique upstream tests — the roll-up keys on *(upstream name, leg)*.
+
+## How to verify in 10 minutes
+
+```sh
+git clone https://github.com/sourceblender/temporalio-sdk-blood.git && cd temporalio-sdk-blood
+curl -fsSL https://blood-lang.org/install.sh | sh    # Blood 0.0.28 is pinned in workspace.blood
+export PATH="$HOME/.blood/bin:$PATH"
+
+blood test                                        # -> picked=1278 passed=1180 skipped=98 failed=0
+blood check && blood lint                        # -> ok; 3 intentional advice findings
+sh tools/build-examples.sh                        # -> 6/6 build targets
+sh tools/status.sh --check                        # -> the README's Status block is current
+python3 tools/count-parity.py --check             # -> the parity roll-up is current
+python3 tools/count-parity.py --self-test         # -> the gate above has teeth
+python3 tools/api-audit-count.py --self-test      # -> the API-audit method did not drift
+python3 tools/machine-compare.py --check          # -> every machine-table divergence is documented
+python3 tools/machine-compare.py --self-test      # -> the gate above has teeth
+```
+
+The live half needs a server (`temporal server start-dev`) and is optional for every gate above.
+**One caveat:** the dev server's `default` namespace is capped at **~2400 RPC/s** (measured;
+`frontend.namespaceRPS` default). Two full suites, or a suite plus a re-run, share that bucket and the
+next `ShutdownWorker` and the next first poll both lose. **Run one live suite at a time.** A
+`BLOOD_JOBS=1` cap does *not* fix it — that run is 3–7× slower and still loses the same leg.
+
+**The six enforced gates, and the bug each was born from.** Each is a CI job with its own required
+check name, so a failure reports as *that gate* failing, not as a confusing `test` failure.
+
+| gate | protects against | born from |
+|---|---|---|
+| `blood build` | compiles under `check`, fails under `build` | `main` shipped **27 `unbound_name` rejections** — a `*_tests.blood` file is excluded from a *build* but included in *check*, so a helper defined in a test file was out of the build's scope while its callers were in; `check`/`test`/`lint` all passed. CI had never run `blood build` |
+| `status.sh --check` | README Status-block drift | five numbers every landing invalidated; three lanes hand-refreshed the block and the gatekeeper corrected it twice — once for an off-by-one from a loose `rg` pattern, once for a half-updated block |
+| `status.sh` failure handling | a `set -e` exit hiding a failing suite | `set -e` killed the script at `blood test` itself when a live leg failed, so the diagnostic never ran and the gate exited 1 with no message. The exit is now captured and the gate separates "suite failure" from "broken measurement" from "README drift" |
+| `count-parity.py --check` | a stale parity roll-up | a lane added tables and the roll-up stayed at 44/445 while the tree measured 46/467 — nothing failed for a full landing. It fails when `docs/COUNTS.md`'s aggregate lines *or* its per-unit lines disagree, including when the unit sub-counts are wrong but their sum is right |
+| `status.sh` verdict-cache bypass | a measurement that moves between two invocations | the cache served a tally computed *before* a merge: `--write` printed no "rewrote" line while the next `--check` exited 1. The measurement now sets `BLOOD_NO_VERDICT_CACHE=1`; `--self-test` breaks one number at a time and asserts the check *rejects* each |
+| `count-parity.py` unit classification | mixed units | PR #117 added a table whose rows are public API *type names*; counting them as legs made `deferred` read 42 where 21 are legs and 21 are names — a category error, not a new deferral. The unit is now read from the header and legs and names are reported separately |
+
+## Divergences, grouped
+
+Every intentional difference is a dated entry in [`docs/CLONE-MAP.md`](CLONE-MAP.md) — 15 live
+entries in the top-level divergence log (2 more marked STALE and superseded) plus 52 per-lane
+"Divergences" lists inside the slice sections. The full tables, with CLONE-MAP citations, are in
+[`docs/SUBMISSION.md`](SUBMISSION.md) §3.
+
+**Language-forced (5) — Blood cannot do what Rust can.** **No proc macros → declarative
+registration**: upstream's `crates/macros` (4,166 LOC, of which `workflow_definitions.rs` is 3,893)
+expands `#[workflow]`/`#[signal]`/`#[query]`/`#[update]` into descriptors, so in the port
+`RegisteredWorkflow`/`SignalHandler`/`QueryHandler`/`UpdateHandler` **are** the registration data
+and dispatch is hand-written. **No `Drop` → shared-cell cancellation chain**: upstream frees a slot
+permit in `Drop`; a Blood permit is plain data freed by an explicit idempotent `release`, and a child
+token cannot register *push* callbacks on the parent, so the child's cell holds a **share of the
+parent's live cell** and propagation is observed **on read**. **`fn` is not `Portable` → sequential
+lang polls and named predicates**: a poll cannot be raced against another poll (**measured**: racing
+the workflow poll against the activity poll cancels the loser's `Channel.recv`), and a stored `fn`
+cannot capture a waker, so `wait_condition`'s park is the replay-from-the-top re-execution and a
+parameterised predicate is a dedicated named fn. Also: **the >4 MiB send envelope is an upstream
+*Blood* gap, not a port gap** — grpc 0.0.28 hardcodes `max_send_body = 4_259_840`, so Temporal's
+128 MiB cap is unreachable; it is the evidence for an upstream Blood PR exposing an h2
+`max_send_body` setter.
+
+**Design-chosen (3+) — the port's architecture.** **Effects over globals**: Rust's ambient runtime
+becomes `needs { … }` / `provide { … }`, so the `Worker` is configuration and the transport is a
+caller-provided layer. **Services over trait objects**: `Arc<dyn WorkerClient>`,
+`Box<dyn Poller<T>>` and `Arc<dyn SlotSupplier>` become `shareable service`s — Blood has no trait
+objects, and any struct holding a `Shared`/`Channel`/`Mutex` is **linear**, so a value cannot be
+copied into a permit the way an `Arc` is cloned. **Interceptors as data**: upstream's
+`Box<dyn WorkerInterceptor>` cannot be stored, so the structs the legs assert through are data and
+the drive loop is the hook point.
+
+**Phased by decision (1) — Nexus.** Nexus is a **chosen** difference, not a port bug, and the most
+consequential one. [`docs/NEXUS-SCOPE.md`](NEXUS-SCOPE.md) sizes it: **one** live machine (upstream
+has two machine *files*, but `cancel_nexus_op_state_machine.rs` is commented out of upstream's own
+build), 11 RPCs, 2 activation jobs, 2 commands, **54 Nexus-named upstream tests**. The core slice is
+4–5 bounded lanes (~2,650–4,200 LOC); the typed-SDK half is ~4,000–7,000 LOC and is a
+**proc-macro/codegen** problem, not a porting one. Substrate is already in the tree: 4,027 LOC of
+generated Nexus protos, all 9 history event types, all 11 typed gRPC stubs. The strongest argument
+*against* the decision — upstream gates only the typed SDK behind `experimental`, not the core
+machinery — is recorded so it survives the decision it loses to. One coupling is named rather than
+dropped: upstream delivers server-initiated activity cancellation over the **Nexus** task queue, so
+`worker_command_cancel_activity` is blocked by it even though it is not a Nexus feature.
+
+## What is **not** done
+
+- **19 deferred leg rows** *(from `tools/count-parity.py`)*, by family: the leftover integ-sweep
+  ledger (4), the worker-descriptor integ legs (4), the tuner `slot_provider` unit tests (3), the
+  sticky-queue/poller-concurrency table (2), the `schedules.rs` unit tests (2), the `heartbeat.rs`
+  unit tests (2), the Nexus command annotation (1), the `options.rs` deployment-versioning leg (1).
+  Each names the symbol it waits on: `WorkerDeploymentOptions`, the interceptor seam, the live
+  closed-workflow query replay, `ResourceBasedSlotSupplier`, the Nexus command poller, external storage.
+- **21 deferred public API type names**, in one table — a different unit from the legs above, and all
+  of `temporalio-common`'s remaining 21 names.
+- **Client mTLS and a differing SNI.** An `https://` target or a set `tls_options` opens
+  `grpc.ChannelConfig.tls_url` (custom CA or system roots), and a `domain` equal to the connect host
+  is what gets verified. Client certificates and a differing SNI are **not expressible** —
+  `tls.ClientConfig` has no client identity and `http.H2Socket.connect` takes only a trust store — so
+  those options **fail the connect** rather than being silently dropped. A Temporal Cloud target with
+  a public CA and no mTLS is reachable; mTLS is not.
+- **Plugins** (`ClientPlugin` / `worker_plugin`): upstream's is a proc-macro configure surface, so no
+  oracle runs without it.
+- **Deployment versioning**: the build-id arm only (`WorkerVersioningStrategy::None`);
+  `WorkerDeploymentBased` is absent.
+- **The resource-based tuner**: no `sysinfo` in Blood, so `SlotSupplierOptions.ResourceBased` fails
+  `ResourceBasedNotImplemented` rather than substituting fixed slots.
+- **The ephemeral server / operator surface**: all 15 `OperatorService` RPCs are absent, so a custom
+  search attribute cannot be registered on a stock dev server.
+- **The typed `#[workflow]` macro surface**: deferred in favour of declarative registration (above).
+
+## The known-rough edge
+
+**`worker_heartbeat_failure_metrics` used to fail roughly 1 run in 5.** It was a **port bug, not a
+flake**: `Worker.shutdown`'s permit wait never incremented its `spins` counter, so "don't totally
+hang" was an infinite 10 ms sleep whenever a poller still held a slot — a long poll in flight at
+shutdown made the wait never finish, and the test died at the runner timeout before the pollers could
+be joined. The fix (PR #116) increments `spins` and bounds the wait at `SHUTDOWN_PERMIT_WAIT_MS`
+(5 s) — and that bound is *upstream's*, not ours: `worker/mod.rs:1241-1244` wraps `all_done()` in a
+5 s `tokio::time::timeout` under the very comment this port quotes. **Proof: 20/20 consecutive after
+the fix** against a baseline of 4–5/20 timeouts, plus the PR's four query legs 10× each, all green.
+
+A reviewer running the live suite twice may still see a *different* leg fail — that is the ~2400 RPC/s
+ceiling, not this leg. `worker_heartbeat_failure_metrics` should not be it.
+
+## What I would like from you
+
+1. **Is an independent-language port of this SDK in scope for this repository?** The port shares no
+   code with the Rust SDK; it is a from-scratch implementation of the same wire protocol and the same
+   behaviours, in a different language, with its own test suite, divergence log and parity ledger
+   against the Rust SDK's test suite.
+2. **If yes, what does a good home look like?** A directory under this repo with a pointer README (as
+   here); a `sdk-blood`-style sibling repository with this one as the origin; or a language-neutral
+   `sdk-spec` directory holding the behavioural oracle both ports assert against, with the language
+   ports in their own repositories. I am happy to restructure toward whichever shape you prefer — the
+   content is already separated from the host repo's conventions.
+
+Without your say-so I will not claim the `experimental` surface, re-implement upstream's crates in
+place, or move the machine tables or the parity ledger into a shared namespace.
+
+*Full evidence: [`docs/SUBMISSION.md`](SUBMISSION.md) — every count, the gate-by-gate history, the
+divergence tables with CLONE-MAP citations, and the numbers we are least sure about. Supporting
+detail: [`docs/CLONE-MAP.md`](CLONE-MAP.md) (divergence log, per-lane parity tables, deferred ledgers)
+· [`docs/COUNTS.md`](COUNTS.md) (the roll-up) · [`docs/API-AUDIT.md`](API-AUDIT.md) (the public-API
+diff, with its limits) · [`docs/MACHINE-INV.md`](MACHINE-INV.md) (the machine inventory) ·
+[`docs/NEXUS-SCOPE.md`](NEXUS-SCOPE.md) (the Nexus sizing) · [`docs/LEDGER-AUDIT.md`](LEDGER-AUDIT.md)
+(the overstatement sweep) · [`CONTRIBUTING.md`](../CONTRIBUTING.md) (the workflow and the gates).*
