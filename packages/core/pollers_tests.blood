@@ -670,6 +670,49 @@ test "autoscaler_applies_backoff_on_errors" {
     }
 }
 
+test "simple_maximum_does_not_forward_namespace_throttle" {
+    // A `SimpleMaximum` pool used to forward every error. A namespace `ResourceExhausted`
+    // must not reach the activation the lang side is waiting on — that is the "WFT never
+    // arrived" failure under a shared dev server. The poller swallows it and backs off on
+    // the 1s throttle schedule, so a short window sees one poll and no forwarded error.
+    provide { std.tasks.PoolTasks, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let counters = pt_counters(4u64, 4u64)
+        let manual = pt_manual([
+            .Err { status: grpc.Status.new(.ResourceExhausted, "namespace rate limit exceeded") },
+        ], 0u64)
+        let scaler = pt_scaler_state(.SimpleMaximum { maximum: 5u64 })
+        let ch = std.sync.Channel.unbounded<std.Result<PermittedWft, grpc.Status>>()
+        let sink = std.sync.Channel.sink(ch)
+        let buffer = std.sync.Shared.new_mutex(WftBufferState { channel: ch })
+        let started = new_started_cell()
+        provide {
+            Shutdown.Source(new_shutdown_state(), new_shutdown_wake()),
+            SlotDealer.Fixed(counters.share()),
+            PollerCountObserver.None,
+            PollScaler.Fixed(scaler.share()),
+            WorkflowTaskPollSource.Manual(manual.share()),
+            WorkflowTaskPollBuffer.Live(buffer.share(), started),
+        } {
+            scope {
+                let poller = fork { run_workflow_task_poller(sink, true) }
+                let won: u64 = race {
+                    { let _ = WorkflowTaskPollBuffer.poll(); 1u64 },
+                    { pt_sleep_ms(80u64); 0u64 },
+                }
+                assert won == 0u64
+                assert pt_calls(manual) <= 2u64
+                Shutdown.trigger()
+                std.tasks.Task.join_ok(move poller)
+            }
+        }
+        std.sync.Sink.release(move sink)
+        std.sync.Shared.release_mutex_with(move buffer) { move s => std.sync.Channel.release(move s.channel) }
+        std.sync.Shared.release_mutex(move manual)
+        std.sync.Shared.release_mutex(move scaler)
+        std.sync.Shared.release_mutex(move counters)
+    }
+}
+
 test "transient_error_keeps_target" {
     // Their `transient_error_keeps_target` (`#[case::cancelled]`, `#[case::deadline_exceeded]`):
     // transient poll errors do NOT scale the pool down — only `ResourceExhausted` does (their
