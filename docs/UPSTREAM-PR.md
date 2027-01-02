@@ -48,24 +48,35 @@ scratch. The one divergent table (`ACTIVITY`, 4 port-only rows) is a dated, deli
 --totals`.)*
 
 ```
-contemporaneous: 63 tables, 706 rows, 502 matched, 105 different, 97 deferred, 2 unclassified
-inclusive: 64 tables, 746 rows, 540 matched, 107 different, 97 deferred, 2 unclassified
-contemporaneous (legs): 61 tables, 580 rows, 456 matched, 105 different, 17 deferred, 2 unclassified
+contemporaneous: 65 tables, 728 rows, 507 matched, 110 different, 109 deferred, 2 unclassified
+inclusive: 66 tables, 768 rows, 545 matched, 112 different, 109 deferred, 2 unclassified
+contemporaneous (legs): 63 tables, 602 rows, 464 matched, 107 different, 29 deferred, 2 unclassified
 contemporaneous (names): 2 tables, 126 rows, 46 matched, 0 different, 80 deferred, 0 unclassified
 contemporaneous (unclassified-unit): 0 tables, 0 rows, 0 matched, 0 different, 0 deferred, 0 unclassified
-inclusive (legs): 62 tables, 620 rows, 494 matched, 107 different, 17 deferred, 2 unclassified
+inclusive (legs): 64 tables, 642 rows, 502 matched, 109 different, 29 deferred, 2 unclassified
 inclusive (names): 2 tables, 126 rows, 46 matched, 0 different, 80 deferred, 0 unclassified
 inclusive (unclassified-unit): 0 tables, 0 rows, 0 matched, 0 different, 0 deferred, 0 unclassified
 status-less unit tables (not counted): 19 (167 rows would be added)
 ```
 
 **Do not blur these.** `contemporaneous` excludes the reconstructed Lane 1 table; `inclusive` adds it
-back. Within each scope **620 leg rows ≠ 746 rows**: the extra 126 are public API *type names* in two
+back. Within each scope **642 leg rows ≠ 768 rows**: the extra 126 are public API *type names* in two
 tables (`CoreMeter`, `CustomMetricAttributes`, `Slot`, `StartWorkflowInput`, …) — a different unit,
-not 126 unported tests. So **deferred is 17 legs + 80 names = 97**, neither 97 legs nor 17. The 2 `unclassified` figures are
+not 126 unported tests. So **deferred is 29 legs + 80 names = 109**, neither 109 legs nor 29. The 2 `unclassified` figures are
 verdict cells with no verdict word; they are reported by name, never dropped. The status-less line
 is unit tables with no `status` column — blocker inventories, not verdicts, and not in the
 denominator. Leg rows are also not unique upstream tests — the roll-up keys on *(upstream name, leg)*.
+
+**The 29 deferred legs are the whole known-unlanded set.** **29 legs are booked as deferred, each
+naming its blocking symbol; 0 more upstream legs are known-unlanded and were never booked.** Before
+2027-01-02 the roll-up said **17 deferred leg rows** while **21 upstream legs named as blocked or
+unportable in the non-counted blocker tables appeared in NO counted row** — the headline was
+accurate about what it measured and smaller than the honest denominator, in the flattering
+direction. Those 21 are now booked (10 of them were already carried by the port under another
+name; 12 are genuinely unlanded). **A denominator is only honest if the search for its own
+omissions is mechanical** — PR #127's report of the status-less tables is what made them
+discoverable, which is the argument for **reporting** rather than silently recounting. The status-less
+exception line does not move: a blocker inventory is not a parity table.
 
 ## How to verify in 10 minutes
 
@@ -149,16 +160,32 @@ dropped: upstream delivers server-initiated activity cancellation over the **Nex
 
 ## What is **not** done
 
-- **17 deferred leg rows** *(from `tools/count-parity.py --verbose`; the leg unit of the
+- **29 deferred leg rows** *(from `tools/count-parity.py --verbose`; the leg unit of the
   inclusive scope)*. Every one names the symbol it waits on — no folklore, no bare "not yet".
-  **The mapping to the table below, measured:** **17 ledger rows** are shown as **14 table
-  lines**, because **3** of those lines each group **two** ledger rows that share **one**
+  **The mapping to the table below, measured:** **29 ledger rows** are shown as **22 table
+  lines**, because **7** of those lines each group **two or more** ledger rows that share **one**
   blocker — the tuner's two resource-based rows, the two `schedules.rs` external-storage rows,
-  and the two heartbeat `PluginInfo`/`StorageDriverInfo` rows (the last pair carries different
-  trailing notes, the same blocker) — the other **11** lines carry **one** row each. The rows
-  name **18** upstream legs, because **one** ledger row (the `wft_poller.rs` one) names **two**
-  upstream legs in a single row. *14 lines, 17 rows, 18 legs — and every one of the 18 leg
-  names is in the ledger, with none invented.*
+  the two heartbeat `PluginInfo`/`StorageDriverInfo` rows (the last pair carries different
+  trailing notes, the same blocker), and the four macro-crate compile-time rows (booked
+  2027-01-02) — the other **15** lines carry **one** row each. The rows name **30** upstream
+  legs, because **one** ledger row (the `wft_poller.rs` one) names **two** upstream legs in a
+  single row. *22 lines, 29 rows, 30 legs — and every one of the 30 leg names is in the ledger,
+  with none invented.*
+
+  **The 12 rows booked on 2027-01-02** (the 21 legs the roll-up never counted) are the ones a
+  reviewer is most likely to check, so they are named here rather than left in the CLONE-MAP:
+  **10 were already carried by the port under another name** — `continue_as_new_preserves_some_values`
+  (`continue_as_new_legs_tests.blood`), `payloads_too_large_doesnt_spam_task_fails` +
+  `grpc_message_too_large_doesnt_spam_task_fails` (`gap_wft_limits_tests.blood`),
+  `slot_provider_cant_hand_out_more_permits_than_cache_size` (`gap_cache_cap_tests.blood`),
+  `wft_heartbeat_carries_lang_versioning_behavior` (`gap_wft_heartbeat_tests.blood`),
+  `worker_shutdown_awaits_activity_completion_flushing_result` (`gap_hung_rpc_tests.blood`),
+  `graceful_shutdown` (`core_activity_tasks_tests.blood`),
+  `query_replay_with_continue_as_new_doesnt_reply_empty_command` +
+  `legacy_query_combined_with_timer_fire_repro` (`queries_tests.blood`), and
+  `replay_persisted_update_completion` (`core_updates_tests.blood::ux_persisted_update_completion_replays_deterministically`)
+  — **a booking, not a landing: no test was added.** **12 are genuinely unlanded** and are listed
+  with their blockers below.
 
   | their leg | waits on |
   |---|---|
@@ -176,6 +203,14 @@ dropped: upstream delivers server-initiated activity cancellation over the **Nex
   | `workflow_tests.rs::wft_timeout_doesnt_create_unsolvable_autocomplete` | the remote-activity WFT-timeout heartbeat |
   | `workflow_tests.rs::slow_completes_with_small_cache` | `WorkerInterceptor.on_workflow_activation_completion` — Blood has no trait objects, and the leg's observable *is* the interceptor's 100 ms sleep |
   | `workflow_tests.rs::deployment_version_correct_in_wf_info` | the server recording the build id their `apply_wft_complete_data` reads — #124 landed the strategy; dev server 1.33 writes the deployment name only. Reclassification, not a row move |
+  | `core_tests/workflow_tasks.rs::jobless_replay_autocompletions_resume_in_fetch_completion_order` | the replay worker's PAGE-FETCH interaction — the port fetches every page eagerly (the `WorkflowHistory` divergence), so the "GATED second page" seam the leg needs does not exist |
+  | `core_tests/workflow_tasks.rs::buffered_work_drained_on_shutdown` | the SPINNING poller — the port polls only when lang asks for the next activation, so the 50 tasks stay gated on the outstanding token and are never buffered for shutdown to drain |
+  | `core_tests/workflow_tasks.rs::no_race_acquiring_permits` | the permit-ACCOUNTING race — the port's pull buffer acquires the permit BEFORE the poll RPC returns, so two polls cannot observe "two tasks, one permit" |
+  | `core_tests/workflow_tasks.rs::ignores_reload_for_timed_out_task_after_retry_advances_cache` | the DISCARD of a late successful reload — `reload_is_superseded` drops a *failed* fetch only |
+  | `core_tests/activity_tasks.rs::retryable_net_error_exhaustion_is_nonfatal` | production GAP 5 — the port's retryable `Internal` on an activity completion is retried by the CLIENT's retry layer, so the completion never exhausts |
+  | `core_tests/workers.rs::test_task_type_combinations_unified` | the Nexus machinery (not ported, by decision) — `WorkerConfig.validate` still rejects `enable_nexus` |
+  | `typed_signal_with_start/mismatched_signal_fail`, `macros/src/lib.rs::workflow_attribute_rejects_name_override` | language-forced — Blood traits have NO associated types, and there are NO attributes. Both pin a **compile-time** observable (a `trybuild` compile-fail expectation), which is not a runtime behavior at all |
+  | `client_interactions.rs::test_typed_signal`, `test_async_signal`, `test_update_validation`, `test_untyped_signal_query_update` | the CLIENT-side typed handle — `get_workflow_handle::<W>()` + `handle.signal(W::method, …)` have no port analogue; `test_async_signal` additionally needs `async` (the stage-2a divergence). The MECHANISMS are ported (`signal_query_tests.blood`, `update_cancel_patch_tests.blood`) — the driver is what is missing |
 
   **One row dissolved, one row landed.** `both_normal_and_sticky_pollers_poll_concurrently` was
   deferred as "concurrent pool + a mock that records `sticky_queue_name`" — but it already

@@ -1771,6 +1771,16 @@ recomputed by the drift pass; COUNTS.md's is the one to read for today's figures
 > document whose unit sub-counts are wrong even when their sum matches the
 > aggregate.
 >
+> *Re-measured 2027-01-02 at `feat/unbooked-legs`: inclusive **746 → 768 rows**,
+> leg rows **620 → 642**, deferred legs **17 → 29**, deferred names **80** (unchanged).
+> The move is **bookings, not new deferrals of behavior** — 21 upstream legs that were
+> named as blocked or unportable in the NON-counted blocker tables (and therefore
+> appeared in no counted row) were adjudicated and booked: **10 were already carried by
+> the port under another name** (`matched` / `different`), **12 stayed `deferred`**, each
+> naming its blocking symbol. The status-less exception line does not move (19 tables /
+> 167 rows) — a blocker inventory is not a verdict table, so the fix was a booking, not a
+> recount. See [docs/LEDGER-AUDIT.md](LEDGER-AUDIT.md) §12.*
+>
 > *Re-measured 2027-01-02 at `bc1b8b8` (audit #5's second pass, after #113 and #114).
 > The `deferred` count fell **29 → 21** and `different` rose **94 → 100**. That is
 > **reclassification, not new work**: #113 (the deferred triage) moved **seven** rows
