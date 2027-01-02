@@ -1,10 +1,12 @@
 namespace temporalio.client
 
-// Single-worker ports of `crates/client/src/worker.rs` and the eager-start closures in
-// `crates/client/src/grpc.rs` @ 5aee6c9.
+// Ports of `crates/client/src/worker.rs` `mod tests` (the multi-worker registry legs, by
+// name) and the eager-start closures in `crates/client/src/grpc.rs` @ 5aee6c9.
 //
-// Multi-worker selection, heartbeats, and `NamespaceDescriptionSource` are not in this slice
-// (docs/CLONE-MAP.md, 2027-01-01).
+// Their `worker_ids_in_selection_order` returns registration order in a test build and a
+// shuffle in production; this port is always registration-ordered (docs/CLONE-MAP.md,
+// 2027-01-01), so the retry legs below are deterministic exactly where their `cfg!(test)`
+// arm is.
 
 fn reg_connection() -> Connection {
     Connection {
@@ -57,6 +59,24 @@ fn reg_seen(
     )?
 }
 
+/// A distinguishable `DescribeNamespaceResponse` for the `NamespaceDescriptionSource` legs.
+priv fn nds_response(move name: str) -> temporal.api.workflowservice.v1.DescribeNamespaceResponse {
+    temporal.api.workflowservice.v1.DescribeNamespaceResponse {
+        namespace_info: .Some(temporal.api.r#namespace.v1.NamespaceInfo { name: name }),
+    }
+}
+
+priv fn nds_name(move resp: temporal.api.workflowservice.v1.DescribeNamespaceResponse) -> str {
+    match resp.namespace_info {
+        .Some(info) => info.name.clone(),
+        .None => "",
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// `worker_invalid_type_config_rejected` — their two cases, each asserted by variant.
+// ---------------------------------------------------------------------------------------------
+
 test "register_rejects_a_worker_with_no_capability" {
     let set = ClientWorkerSet.with_key("g")
     defer ClientWorkerSet.release(move set)
@@ -69,7 +89,7 @@ test "register_rejects_a_worker_with_no_capability" {
         ClientWorkerSet.register(set, move worker, false)?
     }
     if got is .Err(.NoCapability) {
-        assert true
+        assert ClientWorkerSetError.message(.NoCapability) == "Worker must have at least one capability enabled (workflows, activities, or nexus)"
     } else {
         assert false
     }
@@ -88,34 +108,545 @@ test "register_rejects_local_activities_without_workflows" {
         ClientWorkerSet.register(set, move worker, false)?
     }
     if got is .Err(.LocalActivitiesWithoutWorkflows) {
+        assert ClientWorkerSetError.message(.LocalActivitiesWithoutWorkflows) == "Local activities cannot be enabled without workflows"
+    } else {
+        assert false
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// The overlap check — `skip_client_worker_set_check` admits a second worker (their
+// `register`'s `if !skip_client_worker_set_check` guard).
+// ---------------------------------------------------------------------------------------------
+
+test "register_rejects_an_overlapping_worker" {
+    // Their `registry_keeps_one_provider_per_namespace`'s error assertion, one pair.
+    let set = ClientWorkerSet.with_key("g")
+    defer ClientWorkerSet.release(move set)
+    ClientWorkerSet.register(set, RegisteredClientWorker.workflow("ns", "q", "w1", 1u64), false)?
+    let got: std.Result<(), ClientWorkerSetError> = try {
+        ClientWorkerSet.register(set, RegisteredClientWorker.workflow("ns", "q", "w2", 1u64), false)?
+    }
+    if got is .Err(.OverlappingTaskTypes { message }) {
+        assert message.contains("Registration of multiple workers with overlapping worker task types")
+    } else {
+        assert false
+    }
+    assert ClientWorkerSet.num_providers(set) == 1u64
+}
+
+test "skip_client_worker_set_check_admits_the_second_worker" {
+    // Their `replay/mod.rs` sets `skip_client_worker_set_check = true` so the replay worker
+    // coexists with the real one on the same queue.
+    let set = ClientWorkerSet.with_key("g")
+    defer ClientWorkerSet.release(move set)
+    ClientWorkerSet.register(set, RegisteredClientWorker.workflow("ns", "q", "w1", 1u64), false)?
+    ClientWorkerSet.register(set, RegisteredClientWorker.workflow("ns", "q", "w2", 1u64), true)?
+    assert ClientWorkerSet.num_providers(set) == 2u64
+}
+
+// ---------------------------------------------------------------------------------------------
+// `reserve_wft_slot_retries_*` — selection walks the SlotKey's worker list in registration
+// order and asks each workflow worker for a slot until one answers.
+// ---------------------------------------------------------------------------------------------
+
+test "reserve_wft_slot_retries_another_worker_when_first_has_no_slot" {
+    let set = ClientWorkerSet.with_key("g")
+    defer ClientWorkerSet.release(move set)
+    let failing = RegisteredClientWorker.workflow("retry_namespace", "retry_queue", "failing", 0u64)
+    failing.deployment = .Some(RegisteredDeployment {
+        deployment_name: "test-deployment",
+        build_id: "build-fail",
+        use_worker_versioning: true,
+    })
+    ClientWorkerSet.register(set, move failing, false)?
+    let succeeding = RegisteredClientWorker.workflow("retry_namespace", "retry_queue", "succeeding", 1u64)
+    succeeding.deployment = .Some(RegisteredDeployment {
+        deployment_name: "test-deployment",
+        build_id: "build-success",
+        use_worker_versioning: true,
+    })
+    ClientWorkerSet.register(set, move succeeding, false)?
+    let reservation = ClientWorkerSet.try_reserve_wft_slot(set, "retry_namespace", "retry_queue")
+    if reservation is .Some(slot) {
+        // Their assertion: the succeeding worker was used after the failing one failed, and
+        // the deployment options bubble through from the succeeding worker.
+        assert slot.worker_instance_key == "succeeding"
+        if slot.deployment is .Some(d) {
+            assert d.deployment_name == "test-deployment"
+            assert d.build_id == "build-success"
+            assert d.use_worker_versioning
+        } else {
+            assert false
+        }
+    } else {
+        assert false
+    }
+}
+
+test "reserve_wft_slot_retries_respects_slot_boundary" {
+    let set = ClientWorkerSet.with_key("g")
+    defer ClientWorkerSet.release(move set)
+    let failing = RegisteredClientWorker.workflow("retry_namespace", "retry_queue", "failing", 0u64)
+    failing.deployment = .Some(RegisteredDeployment {
+        deployment_name: "test-deployment",
+        build_id: "build-fail",
+        use_worker_versioning: true,
+    })
+    ClientWorkerSet.register(set, move failing, false)?
+    // On a separate task queue.
+    ClientWorkerSet.register(set, RegisteredClientWorker.workflow("retry_namespace", "other_task_queue", "succeeding", 1u64), false)?
+    let reservation = ClientWorkerSet.try_reserve_wft_slot(set, "retry_namespace", "retry_queue")
+    // The succeeding worker should not be picked: it is on a separate task queue.
+    if reservation is .None {
         assert true
     } else {
         assert false
     }
 }
 
-test "register_rejects_a_second_worker" {
+test "registry_keeps_one_provider_per_namespace" {
     let set = ClientWorkerSet.with_key("g")
     defer ClientWorkerSet.release(move set)
-    ClientWorkerSet.register(
-        set,
-        RegisteredClientWorker.workflow("ns", "q", "w1", 1u64),
-        false,
-    )?
-    let got: std.Result<(), ClientWorkerSetError> = try {
-        ClientWorkerSet.register(
-            set,
-            RegisteredClientWorker.workflow("other", "other-q", "w2", 1u64),
-            true,
-        )?
+    let successful: u64 = 0
+    let keys: std.Vec<str> = []
+    let i: u64 = 0
+    while i < 10u64 {
+        let ns: str = "myId${i % 3u64}"
+        let worker = RegisteredClientWorker.workflow(ns, "bar_q", "w-${i}", 1u64)
+        worker.enable_local_activities = true
+        worker.enable_remote_activities = true
+        worker.enable_nexus = true
+        let got: std.Result<(), ClientWorkerSetError> = try {
+            ClientWorkerSet.register(set, move worker, false)?
+        }
+        match move got {
+            .Ok(()) => {
+                successful += 1
+                keys.push("w-${i}")
+            },
+            .Err(.OverlappingTaskTypes { message }) => {
+                assert message.contains("Registration of multiple workers with overlapping worker task types")
+            },
+            .Err(_) => assert false,
+        }
+        i += 1
     }
-    if got is .Err(.SingleWorker { message }) {
+    assert successful == 3u64
+    assert ClientWorkerSet.num_providers(set) == 3u64
+    let k: u64 = 0
+    while k < keys.len() {
+        ClientWorkerSet.unregister_slot_provider(set, keys[k])?
+        ClientWorkerSet.finalize_unregister(set, keys[k])?
+        // Expect an error since the worker is already unregistered.
+        let again1: std.Result<(), ClientWorkerSetError> = try {
+            ClientWorkerSet.unregister_slot_provider(set, keys[k])?
+        }
+        if again1 is .Err(.NotRegistered) { assert true } else { assert false }
+        let again2: std.Result<(), ClientWorkerSetError> = try {
+            ClientWorkerSet.finalize_unregister(set, keys[k])?
+        }
+        if again2 is .Err(.NotRegistered) { assert true } else { assert false }
+        k += 1
+    }
+    assert ClientWorkerSet.num_providers(set) == 0u64
+}
+
+test "wft_slot_reservation_ignores_non_workflow_workers" {
+    let set = ClientWorkerSet.with_key("g")
+    defer ClientWorkerSet.release(move set)
+    let activity = RegisteredClientWorker {
+        worker_instance_key: "act",
+        r#namespace: "test_namespace",
+        task_queue: "test_queue",
+        enable_remote_activities: true,
+    }
+    ClientWorkerSet.register(set, move activity, false)?
+    let nexus = RegisteredClientWorker {
+        worker_instance_key: "nexus",
+        r#namespace: "test_namespace",
+        task_queue: "test_queue",
+        enable_nexus: true,
+    }
+    ClientWorkerSet.register(set, move nexus, false)?
+    // Should not find workflow workers when only activity/nexus workers are registered.
+    if ClientWorkerSet.try_reserve_wft_slot(set, "test_namespace", "test_queue") is .None {
+        assert true
+    } else {
+        assert false
+    }
+    // Now register a workflow worker.
+    let workflow = RegisteredClientWorker.workflow("test_namespace", "test_queue", "wf", 1u64)
+    ClientWorkerSet.register(set, move workflow, false)?
+    if ClientWorkerSet.try_reserve_wft_slot(set, "test_namespace", "test_queue") is .Some(_) {
+        assert true
+    } else {
+        assert false
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// `unregister_*` legs.
+// ---------------------------------------------------------------------------------------------
+
+test "unregister_with_multiple_workers" {
+    let set = ClientWorkerSet.with_key("g")
+    defer ClientWorkerSet.release(move set)
+    let wf = RegisteredClientWorker.workflow("test_namespace", "test_queue", "wf-key", 1u64)
+    wf.enable_local_activities = true
+    ClientWorkerSet.register(set, move wf, false)?
+    let act = RegisteredClientWorker {
+        worker_instance_key: "act-key",
+        r#namespace: "test_namespace",
+        task_queue: "test_queue",
+        enable_remote_activities: true,
+    }
+    ClientWorkerSet.register(set, move act, false)?
+    assert ClientWorkerSet.num_providers(set) == 2u64
+    // Should be able to reserve a slot from the workflow worker.
+    if ClientWorkerSet.try_reserve_wft_slot(set, "test_namespace", "test_queue") is .Some(slot) {
+        assert slot.worker_instance_key == "wf-key"
+    } else {
+        assert false
+    }
+    ClientWorkerSet.unregister_slot_provider(set, "wf-key")?
+    ClientWorkerSet.finalize_unregister(set, "wf-key")?
+    // The activity worker should still be registered.
+    assert ClientWorkerSet.num_providers(set) == 1u64
+    // Should not find a workflow worker after its unregistration.
+    if ClientWorkerSet.try_reserve_wft_slot(set, "test_namespace", "test_queue") is .None {
+        assert true
+    } else {
+        assert false
+    }
+    ClientWorkerSet.unregister_slot_provider(set, "act-key")?
+    ClientWorkerSet.finalize_unregister(set, "act-key")?
+    assert ClientWorkerSet.num_providers(set) == 0u64
+}
+
+test "worker_unregister_order" {
+    // Their `worker_unregister_order`: a finalize before the slot-provider unregister fails
+    // and leaks no state.
+    let set = ClientWorkerSet.with_key("g")
+    defer ClientWorkerSet.release(move set)
+    let worker = RegisteredClientWorker.workflow("namespace1", "queue1", "w", 1u64)
+    worker.heartbeat_enabled = true
+    ClientWorkerSet.register(set, move worker, false)?
+    let early: std.Result<(), ClientWorkerSetError> = try {
+        ClientWorkerSet.finalize_unregister(set, "w")?
+    }
+    if early is .Err(.StillInSlotProviders) {
+        assert ClientWorkerSetError.message(.StillInSlotProviders) == "Worker still in slot_providers during finalize"
+    } else {
+        assert false
+    }
+    // The previous incorrect finalize must not leak: the proper pair still works.
+    ClientWorkerSet.unregister_slot_provider(set, "w")?
+    ClientWorkerSet.finalize_unregister(set, "w")?
+    assert ClientWorkerSet.num_providers(set) == 0u64
+    assert ClientWorkerSet.num_heartbeat_workers(set) == 0u64
+}
+
+// ---------------------------------------------------------------------------------------------
+// The overlap check's task-type rules.
+// ---------------------------------------------------------------------------------------------
+
+test "duplicate_namespace_task_queue_registration_fails" {
+    let set = ClientWorkerSet.with_key("g")
+    defer ClientWorkerSet.release(move set)
+    let w1 = RegisteredClientWorker.workflow("test_namespace", "test_queue", "w1", 1u64)
+    w1.heartbeat_enabled = true
+    ClientWorkerSet.register(set, move w1, false)?
+    // Same namespace+task_queue but a different worker instance: the second registration
+    // fails due to overlapping worker task types.
+    let w2 = RegisteredClientWorker.workflow("test_namespace", "test_queue", "w2", 1u64)
+    w2.heartbeat_enabled = true
+    let got: std.Result<(), ClientWorkerSetError> = try {
+        ClientWorkerSet.register(set, move w2, false)?
+    }
+    if got is .Err(.OverlappingTaskTypes { message }) {
+        assert message.contains("Registration of multiple workers with overlapping worker task types")
+    } else {
+        assert false
+    }
+    assert ClientWorkerSet.num_providers(set) == 1u64
+    assert ClientWorkerSet.num_heartbeat_workers(set) == 1u64
+    assert ClientWorkerSet.num_heartbeat_namespaces(set) == 1u64
+    let nss = ClientWorkerSet.heartbeat_namespaces(set)
+    assert nss.len() == 1u64
+    assert nss[0] == "test_namespace"
+}
+
+test "duplicate_namespace_with_different_build_ids_succeeds" {
+    let set = ClientWorkerSet.with_key("g")
+    defer ClientWorkerSet.release(move set)
+    let ns = "test_namespace"
+    let tq = "test_queue"
+    ClientWorkerSet.register(set, RegisteredClientWorker.workflow(ns.clone(), tq.clone(), "w1", 1u64), false)?
+    // A worker with a new build id registers alongside the first.
+    let w2 = RegisteredClientWorker.workflow(ns.clone(), tq.clone(), "w2", 1u64)
+    w2.deployment = .Some(RegisteredDeployment { deployment_name: "test-deployment", build_id: "build-1", use_worker_versioning: false })
+    ClientWorkerSet.register(set, move w2, false)?
+    assert ClientWorkerSet.num_providers(set) == 2u64
+    // A third worker repeats w1's (empty) build id: overlap.
+    let w3: std.Result<(), ClientWorkerSetError> = try {
+        ClientWorkerSet.register(set, RegisteredClientWorker.workflow(ns.clone(), tq.clone(), "w3", 1u64), false)?
+    }
+    if w3 is .Err(.OverlappingTaskTypes { message }) {
+        assert message.contains("Registration of multiple workers with overlapping worker task types")
+    } else {
+        assert false
+    }
+    // A fourth repeats w2's build id: overlap.
+    let w4 = RegisteredClientWorker.workflow(ns.clone(), tq.clone(), "w4", 1u64)
+    w4.deployment = .Some(RegisteredDeployment { deployment_name: "test-deployment", build_id: "build-1", use_worker_versioning: false })
+    let w4r: std.Result<(), ClientWorkerSetError> = try {
+        ClientWorkerSet.register(set, move w4, false)?
+    }
+    if w4r is .Err(.OverlappingTaskTypes { message }) {
+        assert message.contains("Registration of multiple workers with overlapping worker task types")
+    } else {
+        assert false
+    }
+    assert ClientWorkerSet.num_providers(set) == 2u64
+    let listed = ClientWorkerSet.registered(set)
+    assert listed.len() == 2u64
+    assert listed[0].worker_instance_key == "w1"
+    if listed[0].deployment is .None { assert true } else { assert false }
+    assert listed[1].worker_instance_key == "w2"
+    if listed[1].deployment is .Some(d) {
+        assert d.build_id == "build-1"
+    } else {
+        assert false
+    }
+    // Unregistering w2 leaves w1 as the only slot provider.
+    ClientWorkerSet.unregister_slot_provider(set, "w2")?
+    ClientWorkerSet.finalize_unregister(set, "w2")?
+    let after = ClientWorkerSet.registered(set)
+    assert after.len() == 1u64
+    assert after[0].worker_instance_key == "w1"
+    if after[0].deployment is .None { assert true } else { assert false }
+}
+
+test "workflow_and_activity_only_workers_coexist" {
+    let set = ClientWorkerSet.with_key("g")
+    defer ClientWorkerSet.release(move set)
+    let ns = "test_namespace"
+    let tq = "test_queue"
+    let workflow_nexus = RegisteredClientWorker {
+        worker_instance_key: "wf-nexus",
+        r#namespace: ns.clone(),
+        task_queue: tq.clone(),
+        enable_workflows: true,
+        enable_nexus: true,
+        wft_slots: 1u64,
+    }
+    ClientWorkerSet.register(set, move workflow_nexus, false)?
+    let activity = RegisteredClientWorker {
+        worker_instance_key: "act",
+        r#namespace: ns.clone(),
+        task_queue: tq.clone(),
+        enable_remote_activities: true,
+    }
+    ClientWorkerSet.register(set, move activity, false)?
+    assert ClientWorkerSet.num_providers(set) == 2u64
+}
+
+test "overlapping_capabilities_rejected" {
+    let set = ClientWorkerSet.with_key("g")
+    defer ClientWorkerSet.release(move set)
+    let ns = "test_namespace"
+    let tq = "test_queue"
+    let w1 = RegisteredClientWorker {
+        worker_instance_key: "w1",
+        r#namespace: ns.clone(),
+        task_queue: tq.clone(),
+        enable_workflows: true,
+        enable_local_activities: true,
+        enable_remote_activities: true,
+    }
+    ClientWorkerSet.register(set, move w1, false)?
+    // A second workflow+activity worker: overlap.
+    let w2 = RegisteredClientWorker {
+        worker_instance_key: "w2",
+        r#namespace: ns.clone(),
+        task_queue: tq.clone(),
+        enable_workflows: true,
+        enable_local_activities: true,
+        enable_remote_activities: true,
+    }
+    let got: std.Result<(), ClientWorkerSetError> = try {
+        ClientWorkerSet.register(set, move w2, false)?
+    }
+    if got is .Err(.OverlappingTaskTypes { message }) {
+        assert message.contains("overlapping worker task types")
+    } else {
+        assert false
+    }
+    // An activity-only worker still overlaps (remote activities).
+    let w3 = RegisteredClientWorker {
+        worker_instance_key: "w3",
+        r#namespace: ns.clone(),
+        task_queue: tq.clone(),
+        enable_remote_activities: true,
+    }
+    let got3: std.Result<(), ClientWorkerSetError> = try {
+        ClientWorkerSet.register(set, move w3, false)?
+    }
+    if got3 is .Err(.OverlappingTaskTypes { message }) {
         assert message.contains("overlapping worker task types")
     } else {
         assert false
     }
     assert ClientWorkerSet.num_providers(set) == 1u64
 }
+
+// ---------------------------------------------------------------------------------------------
+// The heartbeat half — their `shared_worker` map, as the registry's per-namespace callback
+// entries.
+// ---------------------------------------------------------------------------------------------
+
+test "multiple_workers_same_namespace_share_heartbeat_manager" {
+    let set = ClientWorkerSet.with_key("g")
+    defer ClientWorkerSet.release(move set)
+    let w1 = RegisteredClientWorker.workflow("shared_namespace", "queue1", "w1", 1u64)
+    w1.heartbeat_enabled = true
+    ClientWorkerSet.register(set, move w1, false)?
+    // Same namespace but a different task queue.
+    let w2 = RegisteredClientWorker.workflow("shared_namespace", "queue2", "w2", 1u64)
+    w2.heartbeat_enabled = true
+    ClientWorkerSet.register(set, move w2, false)?
+    assert ClientWorkerSet.num_providers(set) == 2u64
+    assert ClientWorkerSet.num_heartbeat_workers(set) == 2u64
+    assert ClientWorkerSet.num_heartbeat_namespaces(set) == 1u64
+    let nss = ClientWorkerSet.heartbeat_namespaces(set)
+    assert nss.len() == 1u64
+    assert nss[0] == "shared_namespace"
+}
+
+test "different_namespaces_get_separate_heartbeat_managers" {
+    let set = ClientWorkerSet.with_key("g")
+    defer ClientWorkerSet.release(move set)
+    let w1 = RegisteredClientWorker.workflow("namespace1", "queue1", "w1", 1u64)
+    w1.heartbeat_enabled = true
+    ClientWorkerSet.register(set, move w1, false)?
+    let w2 = RegisteredClientWorker.workflow("namespace2", "queue1", "w2", 1u64)
+    w2.heartbeat_enabled = true
+    ClientWorkerSet.register(set, move w2, false)?
+    assert ClientWorkerSet.num_providers(set) == 2u64
+    assert ClientWorkerSet.num_heartbeat_workers(set) == 2u64
+    assert ClientWorkerSet.num_heartbeat_namespaces(set) == 2u64
+    let nss = ClientWorkerSet.heartbeat_namespaces(set)
+    assert nss.contains("namespace1")
+    assert nss.contains("namespace2")
+}
+
+test "unregister_heartbeat_workers_cleans_up_shared_worker_when_last_removed" {
+    let set = ClientWorkerSet.with_key("g")
+    defer ClientWorkerSet.release(move set)
+    let w1 = RegisteredClientWorker.workflow("test_namespace", "queue1", "w1", 1u64)
+    w1.heartbeat_enabled = true
+    ClientWorkerSet.register(set, move w1, false)?
+    let w2 = RegisteredClientWorker.workflow("test_namespace", "queue2", "w2", 1u64)
+    w2.heartbeat_enabled = true
+    ClientWorkerSet.register(set, move w2, false)?
+    // Initial state: 2 slot providers, 2 heartbeat workers, 1 shared namespace worker.
+    assert ClientWorkerSet.num_providers(set) == 2u64
+    assert ClientWorkerSet.num_heartbeat_workers(set) == 2u64
+    assert ClientWorkerSet.num_heartbeat_namespaces(set) == 1u64
+    // Unregister the first worker: 1 slot provider, 1 heartbeat worker; the shared worker
+    // still exists.
+    ClientWorkerSet.unregister_slot_provider(set, "w1")?
+    ClientWorkerSet.finalize_unregister(set, "w1")?
+    assert ClientWorkerSet.num_providers(set) == 1u64
+    assert ClientWorkerSet.num_heartbeat_workers(set) == 1u64
+    assert ClientWorkerSet.num_heartbeat_namespaces(set) == 1u64
+    // Unregister the last worker: the shared namespace worker is cleaned up.
+    ClientWorkerSet.unregister_slot_provider(set, "w2")?
+    ClientWorkerSet.finalize_unregister(set, "w2")?
+    assert ClientWorkerSet.num_providers(set) == 0u64
+    assert ClientWorkerSet.num_heartbeat_workers(set) == 0u64
+    assert ClientWorkerSet.num_heartbeat_namespaces(set) == 0u64
+}
+
+test "worker_control_task_queue_enabled_reflects_shared_worker" {
+    let set = ClientWorkerSet.with_key("g")
+    defer ClientWorkerSet.release(move set)
+    let ns = "test_namespace"
+    assert !ClientWorkerSet.worker_control_task_queue_enabled(set, ns)
+    // Their test writes `worker_manager.write().shared_worker.insert(...)` directly with a
+    // mock whose control queue is enabled.
+    ClientWorkerSet.register_mock_shared_worker(set, ns, true)
+    assert ClientWorkerSet.worker_control_task_queue_enabled(set, ns)
+    assert !ClientWorkerSet.worker_control_task_queue_enabled(set, "other_namespace")
+}
+
+// ---------------------------------------------------------------------------------------------
+// `NamespaceDescriptionSource` — their three source legs.
+// ---------------------------------------------------------------------------------------------
+
+test "namespace_description_source_resolves_once" {
+    let src = NamespaceDescriptionSource.new()
+    defer NamespaceDescriptionSource.release(move src)
+    let first: std.Result<temporal.api.workflowservice.v1.DescribeNamespaceResponse, grpc.Status> =
+        NamespaceDescriptionSource.resolve(src, { => .Ok(nds_response("first")) })
+    if first is .Ok(d) {
+        assert nds_name(d) == "first"
+    } else {
+        assert false
+    }
+    // The cell is resolved: a failing fetch never runs, and the cached response returns.
+    let second: std.Result<temporal.api.workflowservice.v1.DescribeNamespaceResponse, grpc.Status> =
+        NamespaceDescriptionSource.resolve(src, { => .Err(grpc.Status.unimplemented("unsupported")) })
+    if second is .Ok(d) {
+        assert nds_name(d) == "first"
+    } else {
+        assert false
+    }
+}
+
+test "namespace_description_source_resolves_unimplemented_as_default" {
+    let src = NamespaceDescriptionSource.new()
+    defer NamespaceDescriptionSource.release(move src)
+    let got: std.Result<temporal.api.workflowservice.v1.DescribeNamespaceResponse, grpc.Status> =
+        NamespaceDescriptionSource.resolve(src, { => .Err(grpc.Status.unimplemented("unsupported")) })
+    // Their assertion: the description is `DescribeNamespaceResponse::default()`.
+    if got is .Ok(d) {
+        if d.namespace_info is .None { assert true } else { assert false }
+    } else {
+        assert false
+    }
+    if NamespaceDescriptionSource.get(src) is .Some(d) {
+        if d.namespace_info is .None { assert true } else { assert false }
+    } else {
+        assert false
+    }
+}
+
+test "namespace_description_sources_are_scoped_by_namespace" {
+    let set = ClientWorkerSet.with_key("g")
+    defer ClientWorkerSet.release(move set)
+    let first = ClientWorkerSet.namespace_description_source(set, "first")
+    defer NamespaceDescriptionSource.release(move first)
+    let a1: std.Result<temporal.api.workflowservice.v1.DescribeNamespaceResponse, grpc.Status> =
+        NamespaceDescriptionSource.resolve(first, { => .Ok(nds_response("A")) })
+    if a1 is .Ok(d) { assert nds_name(d) == "A" } else { assert false }
+    // The same namespace hands back the same source: the cell stays resolved, so a second
+    // resolve never fetches (their `Arc::ptr_eq` assertion, observably).
+    let a2: std.Result<temporal.api.workflowservice.v1.DescribeNamespaceResponse, grpc.Status> =
+        NamespaceDescriptionSource.resolve(first, { => .Err(grpc.Status.unimplemented("x")) })
+    if a2 is .Ok(d) { assert nds_name(d) == "A" } else { assert false }
+    // A different namespace gets a different source.
+    let second = ClientWorkerSet.namespace_description_source(set, "second")
+    defer NamespaceDescriptionSource.release(move second)
+    let b1: std.Result<temporal.api.workflowservice.v1.DescribeNamespaceResponse, grpc.Status> =
+        NamespaceDescriptionSource.resolve(second, { => .Ok(nds_response("B")) })
+    if b1 is .Ok(d) { assert nds_name(d) == "B" } else { assert false }
+}
+
+// ---------------------------------------------------------------------------------------------
+// The single-worker legs that predate the multi-worker map (kept — they still hold).
+// ---------------------------------------------------------------------------------------------
 
 test "try_reserve_wft_slot_returns_none_without_a_workflow_slot" {
     let set = ClientWorkerSet.with_key("g")
@@ -218,6 +749,10 @@ test "unregister_slot_provider_disables_eager_reserve_until_finalize" {
         assert false
     }
 }
+
+// ---------------------------------------------------------------------------------------------
+// The eager-start legs (their `grpc.rs` `start_workflow_execution` closures).
+// ---------------------------------------------------------------------------------------------
 
 test "eager_reservations_attach_deployment_options_when_a_worker_is_registered" {
     // Their `eager_reservations_attach_deployment_options` (grpc.rs), both rstest cases.
@@ -417,6 +952,8 @@ test "connection_eager_start_releases_the_slot_when_schedule_rejects" {
         assert ClientWorkerSet.slots_left(set) == 1u64
     }
 }
+
+// ---------------------------------------------------------------------------------------------
 
 fn reg_live() -> bool needs { std.sys.Env } {
     if std.sys.Env.var("TEMPORAL_LIVE") is .Some(v) {
