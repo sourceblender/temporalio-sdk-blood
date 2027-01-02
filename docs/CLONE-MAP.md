@@ -7326,3 +7326,32 @@ registered workflow re-executes `execute_activity` on replay, so the command is 
 stand-in must do the same. `cache_miss_ok` already re-issues its timer on a replay init; this leg
 now does too (the original 2s timer, seq 1). Fire and eviction are still completed for whichever
 job arrives. The refetch path is unchanged. The row stays `matched`.
+
+## Finished-run retention — rejection keeps the run; success-at-cache-0 still drops (2027-01-03, branch `feat/sticky-flake`)
+
+Upstream keeps a completed run in the workflow cache until its eviction activation completes.
+`process_post_activation` (`workflow_stream.rs`, the "no more work and we reported workflow
+completion" check) requests `WorkflowExecutionEnding` with no cache-size check, and
+`request_eviction` (`workflow_stream.rs`) finds that run — or replaces the reason. A rejected
+completion never removes the run first: `handle_wft_reporting_errs` (`workflow/mod.rs`) requests
+the eviction while the run is still cached.
+
+Two different holes on our side, checked against the named collisions:
+
+- **Rejection path — port bug, fixed.** A successful lang completion that the server rejects
+  (UnhandledCommand / NotFound / other) used to drop a finished run at cache 0 *before*
+  `wf_handle_wft_reporting_errs`, so the eviction was `NotFound` ("eviction requested for unknown
+  run"). The completion now keeps the machines snapshot on any rejection, then requests the
+  eviction. `signal_workflow_signal_not_handled_on_workflow_completion` runs at cache 0 again;
+  the cache-of-one workaround is gone. This does not touch `complete_failed_activation` (that
+  path already retains until eviction) or the sticky counters (PR #99).
+
+- **Success path at cache 0 — deliberate, not changed.** A finished run whose completion the
+  server accepts still leaves the cache the moment the completion returns (`keep_finished` is
+  false unless `max_cached_workflows > 0` or `evict_finished_at_zero`). The observable that
+  differs: `Worker.request_workflow_eviction` after that completion is `NotFound` at cache 0;
+  upstream finds the run and queues (or replaces) `WorkflowExecutionEnding`. Collides with the
+  M4c pin, not with sticky-cache or the failure path: hello-world and the redelivery legs assert
+  `retained == 0` immediately (`hello_world_live_tests.blood`). Turning ending-eviction on by
+  default would break that pin. `query_after_execution_complete (evict)` keeps the cache-of-one
+  workaround so `keep_finished` retains the run; the reason is written at the leg.
