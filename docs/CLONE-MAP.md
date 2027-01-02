@@ -8029,8 +8029,18 @@ false, and the test died at the runner timeout before `live_stop_pollers` could 
 
 **What shipped.**
 
-- The wait increments `spins` and stays bounded at `SHUTDOWN_PERMIT_WAIT_MS` (5 s), matching the
-  comment and their bounded shutdown join.
+- The wait increments `spins` and stays bounded at `SHUTDOWN_PERMIT_WAIT_MS` (5 s). The bound is
+  theirs, not ours: `worker/mod.rs:1241-1244` wraps `all_done()` in
+  `tokio::time::timeout(Duration::from_secs(5), all_done)` under the very comment this port
+  quotes ("don't totally hang real-world shutdown"), and their `AllPermitsTracker::all_done`
+  (`worker/mod.rs:601-605`) is itself unbounded — the 5 s lives in the wrapper. Verified at the
+  gate 2027-01-04, so the two waits agree by value and by construction, not by coincidence.
+- Ordering is satisfied by construction rather than by a wait: they `spawn` the RPC in
+  `initiate_shutdown` and then **await its handle before draining permits**, because "otherwise
+  graceful poll shutdown deadlocks" (`worker/mod.rs:1212-1216`). This port sends it synchronously
+  inside `initiate_shutdown` (a divergence banked when the shutdown path was ported), so the RPC
+  has necessarily completed before the permit wait begins.
+
 - During that wait, `ShutdownWorker` is re-issued at 200 ms, 1 s, and 3 s. Blood cannot cancel an
   in-flight gRPC long poll (measured 2026-12-31), so a poll that starts after the first RPC would
   otherwise sit until the server's 60 s poll timeout and the join would hang. Their 10 ms waker
