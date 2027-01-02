@@ -772,6 +772,19 @@ pub fn drive_activation_for(
             cmds.push(temporalio.workflow.continue_as_new_command(move attributes, move event_group_markers))
             DriveOutcome { state: applied, commands: cmds, finished: true }
         },
+        // Their `WorkflowTermination::cancelled()` / `cancelled_with_details` leg (their
+        // `terminal_outcome_from_result` → `TerminalOutcome::Cancelled` →
+        // `CancelWorkflowExecution { details }`, workflow_future.rs): the command is TERMINAL —
+        // the run is finished and the server classifies it `Canceled`. The `details` ride the
+        // yield (the explicit `cancelled_with_details` construction, or the fold's Cancelled arm
+        // carrying an activity's cancellation details). M6 Lane 8 cancel surface.
+        .Err(.Cancelled { details }) => {
+            let cmds = ride
+            append_commands(mut cmds, move handler_cmds)
+            append_commands(mut cmds, move commands)
+            cmds.push(temporalio.workflow.cancel_workflow_execution_command(move details))
+            DriveOutcome { state: applied, commands: cmds, finished: true }
+        },
         // Their `catch_unwind` leg (workflow_future.rs): the panic fails the workflow TASK — the
         // run is retried or evicted by the worker. M6 Lane 7.
         .Err(.FailedTask { message }) => {
@@ -971,6 +984,9 @@ fn dispatch_signals(
             // Exhaustiveness: a signal handler cannot continue-as-new (their handler futures
             // have no termination leg). M6 Lane 8 stage 3.
             .Err(.ContinueAsNew { .. }) => failure = .Some("a signal handler yielded continue-as-new"),
+            // Exhaustiveness: a signal handler cannot cancel the run either (same no-termination
+            // legs). M6 Lane 8 cancel surface.
+            .Err(.Cancelled { .. }) => failure = .Some("a signal handler yielded cancelled"),
         }
         pi += 1u64
     }
@@ -1018,6 +1034,8 @@ fn dispatch_queries(
             .Err(.Pending) => out.push(query_failure_command(query_id, "a query handler yielded pending")),
             // Exhaustiveness: a query handler cannot continue-as-new. M6 Lane 8 stage 3.
             .Err(.ContinueAsNew { .. }) => out.push(query_failure_command(query_id, "a query handler yielded continue-as-new")),
+            // Exhaustiveness: a query handler cannot cancel the run. M6 Lane 8 cancel surface.
+            .Err(.Cancelled { .. }) => out.push(query_failure_command(query_id, "a query handler yielded cancelled")),
         }
         qi += 1u64
     }
@@ -1123,6 +1141,8 @@ fn dispatch_updates(
                 .Err(.Pending) => { failure = .Some("an update validator yielded pending"); ji += 1u64; continue },
                 // Exhaustiveness: a validator cannot continue-as-new. M6 Lane 8 stage 3.
                 .Err(.ContinueAsNew { .. }) => { failure = .Some("an update validator yielded continue-as-new"); ji += 1u64; continue },
+                // Exhaustiveness: a validator cannot cancel the run. M6 Lane 8 cancel surface.
+                .Err(.Cancelled { .. }) => { failure = .Some("an update validator yielded cancelled"); ji += 1u64; continue },
             }
         }
         // ---- Accepted — their process_activation_results pushes `Accepted` when the routine
@@ -1163,6 +1183,8 @@ fn dispatch_updates(
             .Err(.Pending) => failure = .Some("an update handler yielded pending"),
             // Exhaustiveness: an update handler cannot continue-as-new. M6 Lane 8 stage 3.
             .Err(.ContinueAsNew { .. }) => failure = .Some("an update handler yielded continue-as-new"),
+            // Exhaustiveness: an update handler cannot cancel the run. M6 Lane 8 cancel surface.
+            .Err(.Cancelled { .. }) => failure = .Some("an update handler yielded cancelled"),
         }
         ji += 1u64
     }
@@ -1449,7 +1471,9 @@ fn resolution_from_job(ra: coresdk.workflow_activation.ResolveActivity) -> tempo
                 .None => .Failed { message: "activity completed without a result payload" },
             },
             .Some(.Failed(failure)) => .Failed { message: failure_message(failure.failure) },
-            .Some(.Cancelled(cancellation)) => .Cancelled { message: failure_message(cancellation.failure) },
+            // The cancellation's details ride the failure's CAUSE (their `raw_details()`), not the
+            // house "Activity cancelled" message — `cancel_resolution_message`.
+            .Some(.Cancelled(cancellation)) => .Cancelled { message: cancel_resolution_message(cancellation.failure) },
             // Their `DoBackoff` passes through (the LA path turns it into the timer-backoff
             // chain). M6 Lane 8 stage 6.
             .Some(.Backoff(b)) => .Backoff {
@@ -1472,6 +1496,36 @@ fn failure_message(f: std.Option<temporal.api.failure.v1.Failure>) -> str {
     match f {
         .Some(failure) => failure.message.clone(),
         .None => "activity failed",
+    }
+}
+
+/// Their fold's `cancelled.raw_details()`: the cancellation's details ride the CAUSE —
+/// `new_cancel_failure` (and the port's `activity_new_cancel_failure` mirror) puts the event's
+/// details in a `CanceledFailureInfo` cause under the `ActivityFailureInfo` top whose message is
+/// the house "Activity cancelled". `as_cancelled` walks that cause. The activity-side path
+/// (`activity_error_to_status`) instead carries the details as the failure's MESSAGE with no
+/// cause, so the fallback is that message — the dated one-JSON convention round-trips it.
+fn cancel_resolution_message(f: std.Option<temporal.api.failure.v1.Failure>) -> str {
+    match f {
+        .None => "activity failed",
+        .Some(failure) => {
+            let message = failure.message.clone()
+            let err = temporalio.common.to_incoming_error(failure)
+            let cancelled: std.Option<temporalio.common.CancelledError> = match err {
+                .Cancelled(c) => .Some(c),
+                .Activity(a) => match temporalio.common.ActivityFailureError.cause(a) {
+                    .None => .None,
+                    .Some(cause) => temporalio.common.IncomingError.as_cancelled(cause),
+                },
+                _ => .None,
+            }
+            match cancelled {
+                .Some(c) if c.details.len() > 0u64 => {
+                    temporalio.common.from_json_payload<str>(c.details[0]) ?? message
+                },
+                _ => message,
+            }
+        },
     }
 }
 
