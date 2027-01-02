@@ -1332,12 +1332,12 @@ they disagree with the script, the script is right and this document is stale.
      one occurrence. The two exception-count lines `--totals` prints after
      these (`unclassified-unit tables`, `ambiguous-unit tables`) are not part
      of this block; both are 0 on this tree. -->
-contemporaneous: 60 tables, 592 rows, 450 matched, 100 different, 40 deferred, 2 unclassified
-inclusive: 61 tables, 632 rows, 488 matched, 102 different, 40 deferred, 2 unclassified
-contemporaneous (legs): 59 tables, 571 rows, 450 matched, 100 different, 19 deferred, 2 unclassified
+contemporaneous: 60 tables, 592 rows, 451 matched, 100 different, 39 deferred, 2 unclassified
+inclusive: 61 tables, 632 rows, 489 matched, 102 different, 39 deferred, 2 unclassified
+contemporaneous (legs): 59 tables, 571 rows, 451 matched, 100 different, 18 deferred, 2 unclassified
 contemporaneous (names): 1 tables, 21 rows, 0 matched, 0 different, 21 deferred, 0 unclassified
 contemporaneous (unclassified-unit): 0 tables, 0 rows, 0 matched, 0 different, 0 deferred, 0 unclassified
-inclusive (legs): 60 tables, 611 rows, 488 matched, 102 different, 19 deferred, 2 unclassified
+inclusive (legs): 60 tables, 611 rows, 489 matched, 102 different, 18 deferred, 2 unclassified
 inclusive (names): 1 tables, 21 rows, 0 matched, 0 different, 21 deferred, 0 unclassified
 inclusive (unclassified-unit): 0 tables, 0 rows, 0 matched, 0 different, 0 deferred, 0 unclassified
 

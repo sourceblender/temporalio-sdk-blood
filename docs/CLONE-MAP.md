@@ -7018,7 +7018,7 @@ whose names are the `live:` family, not `live integ:`). Offline the 8 legs skip.
 | `workflow_tests.rs::pass_timer_summary_to_metadata` | `TimerOptions.summary` — **LANDED** by the tail lane (branch `feat/start-options`, 2027-01-02): the field + the `StartTimer` command's `user_metadata` (their `command_with_metadata`'s summary leg; their `CancelTimer` is `push_command_no_metadata`, so START only) + the offline leg `packages/sdk/timer_tests.blood::pass_timer_summary_to_metadata` asserting the recorded command's `user_metadata`. The `CompletionExpect` rows check command types only, so the port's leg is the direct-drive shape — dated in the leg's doc | different — LANDED (branch `feat/start-options`): the offline leg; the direct-drive harness dated |
 | `queries_tests.rs::queries_handled_before_next_wft` | `buffer_wft_if_outstanding_work` — **LANDED** (`packages/core/live_integ_tail_tests.blood`, branch `feat/wft-buffer`): the poll loop now buffers a NEW task when the run holds an ACTIVATION (`tb_buffer`/`tb_take_next` mirror `BufferedTasks`, workflows.blood:3198-3292; the busy predicate is `outstanding` + `activation_outstanding`, :952-958). The leg's choreography diverges from theirs — init completes BEFORE the query RPCs (their continuously-extracting stream lets the first query race the init attach), the signal rides the SECOND query (the port extracts LAZILY, so a late first-query WFT can land behind the signal's), and NO sleep (the scan loop's next poll waits for the observable). Kinds assert `[query, query, signal, eviction]` | different — LANDED (branch `feat/wft-buffer`): the live leg; the lazy-extraction topology + second-query signal dated |
 | `workflow_tests.rs::shutdown_aborts_actively_blocked_poll` | covered AT A DIFFERENT LAYER, verified 2027-01-03: `packages/sdk/poll_shutdown_live_tests.blood::live: stop during a parked poll exits promptly and the queue still completes` proves a parked long poll unblocks on the stop request (`elapsed_ms < 8000`, then a new run on the same queue completes). The core's `fail .ShutDown` is `packages/core/worker.blood` (a disabled poller). Their `PollError::ShutDown` on an in-flight poll is that SDK observable, not a missing core leg | different — covered at the SDK layer (`poll_shutdown_live_tests.blood`); core `fail .ShutDown` is the disabled-poller arm |
-| `queries_tests.rs::fail_legacy_query` (the `with_nde: true` case) | not the set. Their convert requires `kind == Task` (`managed_run.rs:709`); a legacy query's kind is `LegacyQuery`, so `should_fail_workflow` is not consulted. The leg is a live query on a closed run where lang schedules an unmatched timer and the query failure must carry `TMPRL1100` | deferred — blocked on the live closed-workflow query replay (`TMPRL1100`), not the set |
+| `queries_tests.rs::fail_legacy_query` (the `with_nde: true` case) | `live integ: fail_legacy_query (with_nde) — an unmatched timer fails the legacy query with TMPRL1100` | matched |
 | `workflow_tests/cancel_wf.rs::workflow_cancellation_propagates_to_operations` | `join!` + `wait_condition` + a child workflow + a local activity, all cancelled together — **LANDED** (branch `feat/wait-condition`, 2027-01-02): `WorkflowContext.wait_condition`/`wait_condition_with_options` (`packages/workflow`) + the SDK live leg `packages/sdk/cancel_wf_live_tests.blood::live: workflow_cancellation_propagates_to_operations`. Their `tokio::join!` over five futures is the port's SEQUENTIAL body (replay-from-the-top re-executes every call site; the first unresolved `.Err(.Pending)` propagates — the sequential IS the join; `std.tasks`' `Task.join`/`all`/`race` serve the FORK side). The timer COLLAPSES (cancel-before-send — its cancellation is asserted through the parent's `TimerResult::Cancelled`); the child + activity + LA cancel through the server events; the run ends CANCELLED carrying the activity's `ACTIVITY_ID_NOT_STARTED` details | different — LANDED (branch `feat/wait-condition`): the SDK live leg; `join!` = sequential re-execution + the timer collapse + the child's `.Ok`-path cancel dated |
 | `workflow_tests/cancel_wf.rs::wf_completing_with_cancelled` | the named leg exists: `packages/sdk/update_cancel_patch_tests.blood::wf_completing_with_cancelled — the fired timer then the cancel request end the run with CancelWorkflowExecution`. It drives `[InitializeWorkflow]` → `[StartTimer]`, then `[FireTimer, CancelWorkflow]` → `[CancelWorkflowExecution]` with empty details. Their canned-history interceptor is the direct-drive shape (the core twin remains `wt_timer_then_cancel_req`) | different — LANDED by name (`update_cancel_patch_tests.blood`); direct-drive, not the canned-history interceptor |
 | `workflow_tests/cancel_wf.rs::workflow_cancellation_records_details`, `cancel_during_timer`, `detached_token_shields_work_after_workflow_cancellation`, `workflow_failed_cancellation_propagates_details` | the SDK-level lang runner — **LANDED** (PR #102): `packages/sdk/cancel_wf_live_tests.blood` still carries all four by name (`live: workflow_cancellation_records_details`, `live: cancel_during_timer`, `live: detached_token_shields_work_after_workflow_cancellation`, `live: workflow_failed_cancellation_propagates_details`). The family's own table marks the first three matched and the details-propagation leg different | different — covered by `cancel_wf_live_tests.blood` (PR #102); not a missing surface |
@@ -7069,9 +7069,9 @@ whose names are the `live:` family, not `live integ:`). Offline the 8 legs skip.
   `CompleteWorkflowExecution` command) rather than waiting, so the server releases the
   pending query's task. Their leg's `complete_execution` does the same thing.
 - 2027-01-02 — **`fail_legacy_query`'s `with_nde: true` case is the NONDETERMINISM path**
-  (`TMPRL1100`) and needs the per-type failure-error set (`workflow_types_to_failure_errors`);
-  the port covers the `with_nde: false` case. The `with_nde: true` case is deferred with
-  that surface.
+  (`TMPRL1100`). The note that it needed `workflow_types_to_failure_errors` was wrong (a
+  legacy query's kind is `LegacyQuery`); the real gap was `wm_error_message` omitting their
+  Display prefix. **LANDED 2027-01-05** (`feat/core-seams`): the sibling live leg.
 - 2027-01-02 — **the legacy-query legs assert the QUERY CALLER's error, not a status code.**
   Their `err_msg.contains(query_err)` becomes the port's `WorkflowQueryError`'s message
   (`Rpc { status }` / `NotFound { status }` / `Other { message }`) containing `"oh no broken"` —
@@ -7693,8 +7693,9 @@ per-type set, and a per-type miss that does not convert). Enumeration pinned out
 `packages/sdk/worker_restart_live_tests.blood`. The restart was already expressible
 (`Worker.run` + stop sink, then a second `Worker.new`). The missing convert was the
 machine-error arm. `fail_legacy_query` (`with_nde: true`) does not need the set: their convert requires
-`kind == Task`, and that leg's query failure is `LegacyQuery`. It still needs the live
-closed-workflow query replay to surface `TMPRL1100`.
+`kind == Task`, and that leg's query failure is `LegacyQuery`. **LANDED 2027-01-05**
+(`feat/core-seams`): `wm_error_message`'s `Nondeterminism` arm is their Display, so the
+query RPC carries `[TMPRL1100]`.
 
 ## The live-load class is not a jobs cap (2027-01-02, branch `feat/live-load`)
 
@@ -8299,3 +8300,34 @@ twice**: `status.sh --check` measured live and matched README (1162 passed / 9 s
 second explicit run was picked 1171 / passed 1162 / failed 0 / skipped 9. Offline measurement
 in the same `--check` matched README's 1074 passed / 97 skipped. That is the fleet acceptance
 bar, met on this server for these two runs — not a claim it cannot flake again under load.
+
+## `[TMPRL1100]` is the `Nondeterminism` Display, not a blanket prefix (2027-01-05, `feat/core-seams`)
+
+Their `WFMachinesError` (`crates/sdk-core/src/worker/workflow/mod.rs`) is `thiserror`:
+
+- `Nondeterminism(String)` displays as `[TMPRL1100] Nondeterminism error: {0}`
+- `Fatal(String)` displays as `Fatal error in workflow machines: {0}` — no code
+
+`as_failure` and every `{err}` format use that Display. The port's `wm_error_message`
+(`packages/core/workflow_machines.blood`) was returning the raw payload. Only the
+`Nondeterminism` arm now carries `[TMPRL1100]`. `Fatal` gets its own prefix and no code.
+Other TMPRL codes (`1103` payload limits, `1104` WFT duration, `1105`/`1106` external
+storage) are not this enum and were not touched.
+
+**Assertions this moved.** One exact equality on a formatted machine failure:
+`qx_query_failure_because_nondeterminism_legacy` (`core_queries_tests.blood`) now expects
+`[TMPRL1100] Nondeterminism error: No command scheduled for event`. Machine-level tests that
+match `.Nondeterminism { message }` (the payload, e.g. `update_machine_handle_command_and_event`)
+are unchanged. `workflow_replayer_returns_every_outcome_in_order` maps the eviction *reason*
+onto typed `WorkflowReplayFailure.Nondeterminism` (`rd_replay_failure`); it does not parse
+the string, and its asserts are `{ .. }`, so the prefix does not change the typed outcome.
+
+**The leg.** `queries_tests.rs::fail_legacy_query` (`with_nde: true`) is
+`live integ: fail_legacy_query (with_nde) — an unmatched timer fails the legacy query with TMPRL1100`.
+The closed run's replay completion issues `StartTimer` seq 1 / 1ms (their
+`start_timer_cmd(1, Duration::from_millis(1))`). The machines raise
+`Nondeterminism("Timer machine does not handle this event")`; the task still holds the
+legacy query, so the failure is the query RPC, not `FailWorkflowExecution`. The caller sees
+`[TMPRL1100] Nondeterminism error: Timer machine does not handle this event`. 20/20
+consecutive targeted live runs. The set is still not consulted — their convert requires
+`kind == Task`.
