@@ -861,6 +861,66 @@ test "live integ: non_retryable_errors — the control: a retryable code DOES ba
     }
 }
 
+// Parity oracle: `standalone_activity_tests.rs::list_and_count`.
+//
+// Their `run_test` also starts an activity worker. The assertions do not read the worker: they
+// start three activities, wait until `count_activities` reports that many, and list the same
+// ids. The worker cannot be forked beside this call (`RegisteredActivity.run` is not
+// Shareable), so this leg does not start one. The activities stay open on a UUID task queue.
+test "live integ: list_and_count — started standalone activities are counted and listed" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, tls.Disabled } {
+        if !integ_live_enabled() {
+            std.test.skip("set TEMPORAL_LIVE=1 with `temporal server start-dev` running on 127.0.0.1:7233")
+        }
+        provide { Transport.Live(integ_live_options("temporal-blood-integ-sa-list")) } {
+            let client = Client.connect_live(ClientOptions.new("default"))?
+            let task_queue: str = "integ-sa-tq-${new_uuid_v4()}"
+            let ids: std.Vec<str> = []
+            let i: u64 = 0
+            while i < 3u64 {
+                let activity_id: str = "integ-sa-${new_uuid_v4()}"
+                let handle = Client.start_activity(
+                    client,
+                    "echo",
+                    "Hello",
+                    ActivityStartOptions.with_schedule_to_close_timeout(
+                        task_queue.clone(),
+                        activity_id.clone(),
+                        std.time.seconds(60),
+                    ),
+                )?
+                assert ActivityHandle.run_id(handle) is .Some(_)
+                ids.push(activity_id)
+                i += 1u64
+            }
+            let query: str = "TaskQueue='${task_queue}'"
+            let seen: u64 = 0
+            let tries: u64 = 0
+            while seen != 3u64 && tries < 200u64 {
+                let count = Client.count_activities(client, query, ActivityCountOptions.default())?
+                seen = ActivityExecutionCount.count(count)
+                tries += 1u64
+            }
+            assert seen == 3u64
+            let listed = Client.list_activities(client, query, ActivityListOptions.default())?
+            assert listed.len() == 3u64
+            let j: u64 = 0
+            while j < listed.len() {
+                let id = ActivityExecutionInfo.activity_id(listed[j])
+                let found: bool = false
+                let k: u64 = 0
+                while k < ids.len() {
+                    if ids[k] == id { found = true }
+                    k += 1u64
+                }
+                assert found
+                j += 1u64
+            }
+            let _ = dbg("blood-integ: list_and_count saw ${listed.len()} activities on ${task_queue}")
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------------------------
 // Deferred — by name, with the reason.
 // ---------------------------------------------------------------------------------------------
@@ -916,7 +976,14 @@ test "live integ: non_retryable_errors — the control: a retryable code DOES ba
 //
 //   * `visibility_tests.rs::client_describe_namespace` — needs `DescribeNamespace`.
 //
-//   * `standalone_activity_tests.rs::get_result` / `::describe` / `::cancel` / `::terminate` /
-//     `::list_and_count` — need `StartActivityExecution`, `DescribeActivityExecution`,
-//     `CancelActivityExecution`, `TerminateActivityExecution`, `ListActivityExecutions` and
-//     `CountActivityExecutions`. (Only `RecordActivityTaskHeartbeat` is ported.)
+//   * `standalone_activity_tests.rs::get_result` / `::describe` — the RPCs are ported. The
+//     worker cannot run beside `ActivityHandle.result`: `Worker.run_until_completions` counts
+//     workflow completions only, and `RegisteredActivity.run` is not Shareable so the worker
+//     cannot be forked (`packages/sdk/worker.blood`, `lang_loop`).
+//
+//   * `standalone_activity_tests.rs::cancel` / `::terminate` — same worker gap, and their
+//     `wait_for_cancel` needs `ActivityContext.cancelled` and `ActivityContext.record_heartbeat`,
+//     which are not ported (`packages/sdk/activities.blood`).
+//
+//   * `standalone_activity_tests.rs::list_and_count` — LANDED above. Their `run_test` starts a
+//     worker; the assertions do not read it, so this leg does not fork one.

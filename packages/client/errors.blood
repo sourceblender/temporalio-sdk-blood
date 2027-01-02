@@ -5,10 +5,11 @@ namespace temporalio.client
 // Ported from temporalio/sdk-rust `crates/client/src/errors.rs` @ 5aee6c9.
 //
 // Phase-1 subset: the connect / start / interaction / query / get-result error enums, plus the
-// update error the handle-level update API needs, plus `ScheduleError` for the schedule handle.
-// Deferred (docs/CLONE-MAP.md): the
-// activity and async-activity errors. `decode_status_detail` reads `google.rpc.Status` and
-// `temporal.api.errordetails.v1`, both now in the generated closure.
+// update error the handle-level update API needs, plus `ScheduleError` for the schedule handle,
+// plus the standalone-activity errors (`StartActivityError`, `ActivityInteractionError`,
+// `ActivityResultError`). Deferred (docs/CLONE-MAP.md): the async-activity errors.
+// `decode_status_detail` reads `google.rpc.Status` and `temporal.api.errordetails.v1`, both now
+// in the generated closure.
 
 /// Errors thrown while attempting to establish a connection to the server.
 pub enum ClientConnectError {
@@ -267,6 +268,112 @@ pub fn WorkflowInteractionError.from_status(move status: grpc.Status) -> Workflo
     }
 }
 
+/// Errors returned by methods on `ActivityHandle` that don't need more specific error types.
+///
+/// Their `Other` is `Box<dyn Error>`. Blood has no erased error, so `Other` carries the message
+/// — the same reduction `WorkflowInteractionError.Other` already uses. `TimedOut` on
+/// `ActivityResultError` holds the proto `TimeoutType`; their common-wasm wrapper is not a
+/// separate type here (`IncomingError.timeout_type` already returns the proto enum).
+pub enum ActivityInteractionError {
+    /// The activity was not found.
+    NotFound { status: grpc.Status },
+    /// Error deserializing output.
+    PayloadConversion { error: temporalio.common.PayloadConversionError },
+    /// An uncategorized RPC error from the server.
+    Rpc { status: grpc.Status },
+    /// Other errors.
+    Other { message: str },
+}
+
+/// Their `From<tonic::Status> for ActivityInteractionError`.
+pub fn ActivityInteractionError.from_status(move status: grpc.Status) -> ActivityInteractionError {
+    if status.code is .NotFound {
+        .NotFound { status: status }
+    } else {
+        .Rpc { status: status }
+    }
+}
+
+/// Their `ActivityExecutionAlreadyStartedFailure` extraction. A successful decode is `Some`,
+/// even when `run_id` is empty — their `.map(|failure| failure.run_id)`. A decode failure is
+/// `None`, and `StartActivityError.from_status` then keeps the status as `Rpc` (it does not
+/// treat a bare `AlreadyExists` as already-started; that is `WorkflowStartError`'s rule).
+priv fn activity_already_started_run_id(status: grpc.Status) -> std.Option<str> {
+    let .Some(bytes) = first_status_detail_value(status) else { return .None }
+    let decoded: std.Result<temporal.api.errordetails.v1.ActivityExecutionAlreadyStartedFailure, proto.Error> = try {
+        temporal.api.errordetails.v1.ActivityExecutionAlreadyStartedFailure.decode(bytes.view_of(), proto.Options.standard())?
+    }
+    match decoded {
+        .Ok(failure) => .Some(failure.run_id),
+        .Err(_) => .None,
+    }
+}
+
+/// Errors that can occur when starting a standalone activity.
+pub enum StartActivityError {
+    /// There's a conflicting activity execution with the same ID according to the chosen ID reuse
+    /// policy and ID conflict policy.
+    AlreadyStarted {
+        /// Run ID of the existing execution with the same activity ID.
+        run_id: str,
+        /// Raw error from the server.
+        status: grpc.Status,
+    },
+    /// Error serializing input.
+    PayloadConversion { error: temporalio.common.PayloadConversionError },
+    /// An uncategorized RPC error from the server.
+    Rpc { status: grpc.Status },
+    /// Other errors. Their `Other` is `Box<dyn Error>`; this carries the message.
+    Other { message: str },
+}
+
+/// Their `From<tonic::Status> for StartActivityError`. `AlreadyExists` becomes `AlreadyStarted`
+/// only when the status details decode as `ActivityExecutionAlreadyStartedFailure`.
+pub fn StartActivityError.from_status(move status: grpc.Status) -> StartActivityError {
+    if status.code is .AlreadyExists {
+        let .Some(run_id) = activity_already_started_run_id(status) else {
+            return .Rpc { status: status }
+        }
+        .AlreadyStarted { run_id: run_id, status: status }
+    } else {
+        .Rpc { status: status }
+    }
+}
+
+/// Errors returned by `ActivityHandle.result`.
+///
+/// `TimedOut` is part of their enum. Their `result` does not construct it — a timeout failure
+/// info falls through to `ActivityFailed` via `to_error`. The variant is here so the enum
+/// contract is the one they publish; nothing in `result` builds it.
+pub enum ActivityResultError {
+    /// Activity execution did not complete successfully.
+    ActivityFailed { error: temporalio.common.IncomingError },
+    /// The activity was canceled.
+    Cancelled { details: temporalio.common.DecodablePayloads },
+    /// The activity was terminated. Their doc comment says "workflow"; the variant is the
+    /// activity's.
+    Terminated,
+    /// The activity timed out.
+    TimedOut { timeout_type: temporal.api.enums.v1.TimeoutType },
+    /// The activity was not found.
+    NotFound { status: grpc.Status },
+    /// Error deserializing output.
+    PayloadConversion { error: temporalio.common.PayloadConversionError },
+    /// An uncategorized RPC error from the server.
+    Rpc { status: grpc.Status },
+    /// Other errors.
+    Other { message: str },
+}
+
+/// Their `From<tonic::Status> for ActivityResultError`.
+pub fn ActivityResultError.from_status(move status: grpc.Status) -> ActivityResultError {
+    if status.code is .NotFound {
+        .NotFound { status: status }
+    } else {
+        .Rpc { status: status }
+    }
+}
+
 /// Errors returned by workflow `get_result` operations.
 pub enum WorkflowGetResultError {
     /// The workflow finished in failure.
@@ -452,6 +559,54 @@ impl std.Show for WorkflowInteractionError {
     fn show(e: WorkflowInteractionError, mut s: str) {
         match e {
             .NotFound { status } => s.push("Workflow not found"),
+            .PayloadConversion { error } => s.push("Payload conversion error: ${std.text.show(error)}"),
+            .Rpc { status } => s.push("Server error: ${std.text.show(status)}"),
+            .Other { message } => s.push(message),
+        }
+    }
+}
+
+impl std.Show for ActivityInteractionError {
+    fn show(e: ActivityInteractionError, mut s: str) {
+        match e {
+            .NotFound { status } => s.push("Activity not found"),
+            .PayloadConversion { error } => s.push("Payload conversion error: ${std.text.show(error)}"),
+            .Rpc { status } => s.push("Server error: ${std.text.show(status)}"),
+            .Other { message } => s.push(message),
+        }
+    }
+}
+
+impl std.Show for StartActivityError {
+    fn show(e: StartActivityError, mut s: str) {
+        match e {
+            .AlreadyStarted { run_id, status } => s.push("Activity already started with run_id=${run_id}"),
+            .PayloadConversion { error } => s.push("Payload conversion error: ${std.text.show(error)}"),
+            .Rpc { status } => s.push("Server error: ${std.text.show(status)}"),
+            .Other { message } => s.push(message),
+        }
+    }
+}
+
+priv fn timeout_type_debug(t: temporal.api.enums.v1.TimeoutType) -> str {
+    match t {
+        .Unspecified => "Unspecified",
+        .StartToClose => "StartToClose",
+        .ScheduleToStart => "ScheduleToStart",
+        .ScheduleToClose => "ScheduleToClose",
+        .Heartbeat => "Heartbeat",
+        .Unknown(n) => "Unknown(${std.text.show(n)})",
+    }
+}
+
+impl std.Show for ActivityResultError {
+    fn show(e: ActivityResultError, mut s: str) {
+        match e {
+            .ActivityFailed { error } => s.push("Activity failed: ${std.text.show(error)}"),
+            .Cancelled { details } => s.push("Activity canceled"),
+            .Terminated => s.push("Activity terminated"),
+            .TimedOut { timeout_type } => s.push("Activity timed out: ${timeout_type_debug(timeout_type)}"),
+            .NotFound { status } => s.push("Activity not found"),
             .PayloadConversion { error } => s.push("Payload conversion error: ${std.text.show(error)}"),
             .Rpc { status } => s.push("Server error: ${std.text.show(status)}"),
             .Other { message } => s.push(message),

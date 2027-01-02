@@ -49,7 +49,7 @@ USAGE
   tools/api-audit-count.py --clone-map X  # the CLONE-MAP to read the ledger from
                                           # (--self-test and --ours-column)
 
-Since 2027-01-07 (`feat/logged-renames`) the report also prints the BASIS of
+Since 2027-01-02 (`feat/logged-renames`) the report also prints the BASIS of
 every credited name — by identifier match vs by logged rename, with each
 rename's carrier — so no coverage percentage is ever a bare number.
 """
@@ -79,7 +79,7 @@ CONST_RE = re.compile(r"^\s*pub\s+(const|static)\s+([A-Za-z_][A-Za-z_0-9]*)")
 CONST_FN_RE = re.compile(r"^\s*pub\s+const\s+fn\s+([A-Za-z_][A-Za-z_0-9]*)")
 # A Blood `service` is a public TYPE (the compiler names it as the substitute for a trait
 # object), so it counts in the "ours" type column. `pub shareable service Foo` and
-# `pub service Foo` both match. Added 2027-01-05 (`feat/common-surface`): the
+# `pub service Foo` both match. Added 2027-01-02 (`feat/common-surface`): the
 # `temporalio-common` port turns upstream's trait-object seams into `service`s, and
 # without this the ported names would score as gaps.
 OURS_TYPE_RE = re.compile(
@@ -102,7 +102,7 @@ EXCLUDED_OUR_NAMESPACES = ("examples", "protos", "streams")
 # and the port's type is the counterpart. Keep this list EXPLICIT: an
 # unlogged guess here would be exactly the "inference" this repo refuses.
 #
-# 2027-01-07 (`feat/logged-renames`): AUDITED_RENAMES carries the 43 renames the
+# 2027-01-02 (`feat/logged-renames`): AUDITED_RENAMES carries the 43 renames the
 # client-crate audit logged — each an EXPLICIT upstream→ours pair whose ledger row
 # (docs/CLONE-MAP.md, "| `Name` | matched — ...") cites file:line on BOTH sides.
 # A carrier is normally a TYPE (struct/enum/trait/service); five names' roles are
@@ -259,7 +259,7 @@ AUDITED_RENAMES = {
 LOGGED_RENAMES = {
     # upstream name -> ours name
     "UntypedWorkflowHandle": "WorkflowHandle",
-    # 2027-01-05 (`feat/common-surface`): upstream's TRAIT-OBJECT seams are ported as
+    # 2027-01-02 (`feat/common-surface`): upstream's TRAIT-OBJECT seams are ported as
     # Blood `service`s, and the service / layer names differ from the trait names. Every
     # one of these is recorded in docs/CLONE-MAP.md's "The `temporalio-common` surface"
     # section, with the reason Blood cannot express the upstream shape (no trait objects,
@@ -611,7 +611,7 @@ def main(argv=None):
         "by_logged_rename": total_by_rename,
         "audited_renames": {"count": len(AUDITED_RENAMES),
                             "names": sorted(AUDITED_RENAMES),
-                            "date": "2027-01-07", "branch": "feat/logged-renames"},
+                            "date": "2027-01-02", "branch": "feat/logged-renames"},
     }
 
     if args.json:
@@ -649,7 +649,7 @@ def main(argv=None):
           (tot["theirs"], tot["ported"], tot["deferred"], tot["coverage_pct"]))
     print()
     print("**Basis** — every credited name by reason, so no percentage is bare "
-          "(2027-01-07, `feat/logged-renames`):")
+          "(2027-01-02, `feat/logged-renames`):")
     print()
     print("| crate | ported | by identifier match | by logged rename |")
     print("|---|---:|---:|---:|")
@@ -666,7 +666,7 @@ def main(argv=None):
     for crate in CRATES:
         for t, carrier in sorted(result["coverage"][crate]["logged_renames"].items()):
             kind = "method" if (carrier not in ours_types and carrier in ours_fns) else "type"
-            tag = "audited 2027-01-07" if t in AUDITED_RENAMES else "earlier lane"
+            tag = "audited 2027-01-02" if t in AUDITED_RENAMES else "earlier lane"
             print("- `%s` (%s): `%s` — %s, %s" % (t, crate, carrier, kind, tag))
     return 0
 
