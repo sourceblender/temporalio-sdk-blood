@@ -63,6 +63,47 @@ stripped; `matched — note` counts as matched). Two rows in those tables are
 **unclassified**: they explain an exclusion (`not this slice`, `not
 sticky-specific`) and are not a verdict.
 
+### What a row is
+
+A status-table row is not always an upstream test leg. The unit is the
+table's **header**, not the prose of the cell. `tools/count-parity.py`
+classifies every status table that way:
+
+- **leg** — a header cell is `their leg`, `their test`, or `leg` (a
+  parenthetical is the same signal: `their leg (…)`). A leading `#` is an
+  index, not a unit; if a later cell carries one of those words, the table
+  is a leg table. Every counted status table in the tree except one is a
+  leg table.
+- **name** — a header cell is `upstream name`. One table: CLONE-MAP
+  §"The ledger — every remaining name (21 of 89)"
+  (`| upstream name | status |`). Its 21 rows are public API type names
+  (`CoreMeter`, `CustomMetricAttributes`, …), every one `deferred`. That is
+  bookkeeping for types this port is not expressing, not 21 newly deferred
+  tests. The ledger rows themselves were not edited — they are fine. The
+  roll-up was what mixed the units.
+- **neither** — a header that matches neither pattern is listed as
+  unclassified-unit and is **not** counted as legs. A bare `#` with no unit
+  word is ambiguous, defaults to leg, and is listed rather than bucketed
+  silently. The current tree has neither exception.
+
+The two aggregate scope lines stay the sum of every counted status table, so
+the form CI already quotes does not change meaning underneath a reader. They
+are not a leg count. The split at this measurement:
+
+- inclusive **rows are 632 = 611 leg rows + 21 name rows**
+- inclusive **deferred is 42 = 21 legs + 21 names**
+- contemporaneous is the same split minus the reconstructed Lane 1 table
+  (40 leg rows, none of them deferred): **592 = 571 leg rows + 21 name
+  rows**, and the same **42 = 21 + 21** deferred
+
+A reviewer who asks why `deferred` doubled gets that number: the second 21
+are names, from that one table. The older caveat — rows are sums of rows,
+not unique upstream tests — covers a leg cited twice. It does not cover a
+mixed unit. `--totals` prints the two aggregate lines and then the per-unit
+lines; `--check` rejects a document whose unit sub-counts are wrong even
+when their sum still matches the aggregate. That is the failure a mixed-unit
+table would otherwise hide.
+
 Not folded into that total:
 
 - File-mapping tables (`file | their source`).
@@ -944,7 +985,10 @@ the original rows were counted — so it gets its own line and its own total.
 571 = 450 + 98 + 21 + 2. 611 = 488 + 100 + 21 + 2. Both are sums of rows, not
 of unique upstream tests: the same name appears in more than one table (live
 legs re-cite machine-level ports; stage 4's `replay_using_wf_function` row is
-`already matched` from stage 1 and is inside the 12, not a new port).
+`already matched` from stage 1 and is inside the 12, not a new port). That
+caveat covers a leg cited twice. It does not cover a row that is not a leg
+at all — see §"What a row is". These two figures are today's **leg**
+sub-counts; the aggregate also counts the 21 name rows.
 
 *The `different` / `deferred` split in this table was stale (it read 90 / 31 and
 92 / 31) until audit #5 re-measured it at `13aecb6` on 2027-01-02, and was re-measured
@@ -1273,23 +1317,36 @@ edited; the roll-up's own prose already explained it.
 on.** `docs/COUNTS.md`'s numbers are a rendering of the script's output; if
 they disagree with the script, the script is right and this document is stale.
 
-<!-- The two lines below are the MACHINE-CHECKED totals. `tools/count-parity.py
-     --check` requires them to match the CLONE-MAP exactly, verbatim. Edit them
-     by hand only together with the CLONE-MAP, and re-run the script. -->
+<!-- The lines below are the MACHINE-CHECKED totals. `tools/count-parity.py
+     --check` requires each of them verbatim: the two aggregate scope lines
+     (the form CI has always quoted) AND the per-unit lines. A doc whose unit
+     sub-counts are wrong but sum to the aggregate fails — that is the failure
+     a mixed-unit table would otherwise hide. Edit them by re-running
+     `tools/count-parity.py --totals` at the merged state, never by hand.
+     Do not copy these lines anywhere else in this file: `--self-test` mutates
+     one occurrence. The two exception-count lines `--totals` prints after
+     these (`unclassified-unit tables`, `ambiguous-unit tables`) are not part
+     of this block; both are 0 on this tree. -->
 contemporaneous: 60 tables, 592 rows, 450 matched, 98 different, 42 deferred, 2 unclassified
 inclusive: 61 tables, 632 rows, 488 matched, 100 different, 42 deferred, 2 unclassified
+contemporaneous (legs): 59 tables, 571 rows, 450 matched, 98 different, 21 deferred, 2 unclassified
+contemporaneous (names): 1 tables, 21 rows, 0 matched, 0 different, 21 deferred, 0 unclassified
+contemporaneous (unclassified-unit): 0 tables, 0 rows, 0 matched, 0 different, 0 deferred, 0 unclassified
+inclusive (legs): 60 tables, 611 rows, 488 matched, 100 different, 21 deferred, 2 unclassified
+inclusive (names): 1 tables, 21 rows, 0 matched, 0 different, 21 deferred, 0 unclassified
+inclusive (unclassified-unit): 0 tables, 0 rows, 0 matched, 0 different, 0 deferred, 0 unclassified
 
 ```sh
 # the whole roll-up, as a markdown table (this is what COUNTS.md quotes)
 tools/count-parity.py
 
-# just the two scope totals, one per line
+# the two scope totals, then the per-unit lines
 tools/count-parity.py --totals
 
 # machine-readable
 tools/count-parity.py --json
 
-# every row with its verdict cell — for auditing a single table by hand
+# every row with its unit and its verdict cell
 tools/count-parity.py --verbose
 
 # fail if this document's stated totals disagree with the measurement
@@ -1305,12 +1362,17 @@ git show ecfcc1b:docs/CLONE-MAP.md > /tmp/cm.md
 tools/count-parity.py --clone-map /tmp/cm.md
 ```
 
-`--check` matches the two canonical total lines **verbatim** — it does not
-accept "the number 99 appears somewhere", because a loose match would pass on
-a doc that says 399, which is the drift the gate exists to catch.
-`--self-test` breaks each of the 12 numbers in turn and asserts the check
-rejects every one, then asserts the untouched doc passes; it passes on this
-tree.
+`--check` matches the two aggregate lines **and** the per-unit lines
+**verbatim** — it does not accept "the number 99 appears somewhere", because
+a loose match would pass on a doc that says 399, which is the drift the gate
+exists to catch. It also rejects a document whose unit sub-counts are wrong
+while their sum still matches the aggregate: that is how a name ledger can
+double `deferred` without a new deferral.
+`--self-test` breaks each of the 12 aggregate numbers in turn, then breaks
+the unit sub-counts in a sum-preserving way, and asserts the check rejects
+every one. It also measures a scratch document with one leg table and one
+name table (reported separately) and a header that matches no known pattern
+(reported as unclassified-unit, not counted as legs). It passes on this tree.
 
 The script has no dependencies beyond Python 3 (no `blood`, no network, no
 dev server), so it is cheap enough to run on every lane that adds a table.
@@ -1382,12 +1444,14 @@ pass's recomputation.
 ### The totals
 
 **The canonical total lines live in ONE place only** — the machine-checked block
-in §"Deliverable 3 — how to recompute" above. They are not repeated here on
+in §"Deliverable 3 — how to recompute" above, aggregate lines and per-unit
+lines together. They are not repeated here on
 purpose: `tools/count-parity.py --check` looks for the canonical form
 *anywhere* in this document, so a second copy would leave a stale one behind
 and the self-test — which breaks ONE number at a time in a scratch copy and
 mutates a SINGLE occurrence — would no longer see its own mutation. One copy,
-one number, one edit.
+one number, one edit. The split those lines report is stated in §"What a row
+is", in words, not as a second copy of the lines.
 
 The movement against PR #92's figures (52/506/405/83/15/3) is
 **405 → 406 matched** and **3 → 2 unclassified**: the `ModifyWorkflowPropertiesMachine`
@@ -1584,3 +1648,17 @@ truth: the ledger grew because **I** duplicated it. Rule adopted: union resolves
 prose, **dedupe by key** resolves table rows, and any merge that moves a parity
 count gets re-measured twice — once as merged, once after checking for duplicated
 keys.
+
+## Roll-up units (2027-01-02, `feat/parity-units`)
+
+PR #117 added a status table of public API type names. The roll-up counted
+its 21 `deferred` rows as test legs, so inclusive `deferred` read 42 and the
+row total grew by 21 with no new behavior deferred. The ledger table was not
+edited — the rows are fine. The roll-up now classifies each table by its
+header and reports legs and names separately. The rule and the current split
+are in §"What a row is"; the machine-checked lines are in §"Deliverable 3".
+A header that matches neither pattern is listed, not silently counted as
+legs. A conflict inside a parity table is still resolved the way §9a of
+[LEDGER-AUDIT.md](LEDGER-AUDIT.md) says: union for prose, dedupe by key for
+rows, then re-run `--totals` — and copy the per-unit lines with the
+aggregate, because a sum that survived the merge can still be the wrong unit.
