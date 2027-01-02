@@ -760,10 +760,10 @@ delta than a dozen new lanes would suggest.
 
 ### The headline
 
-> **615 parity rows across 60 parity tables: 488 matched · 100 different · 25
+> **611 parity rows across 60 parity tables: 488 matched · 100 different · 21
 > deferred · 2 unclassified.** The **contemporaneous** scope — the 59 tables
-> that are not the reconstructed Lane 1 table — is **575 rows: 450 matched ·
-> 98 different · 25 deferred · 2 unclassified**; the **inclusive** scope adds
+> that are not the reconstructed Lane 1 table — is **571 rows: 450 matched ·
+> 98 different · 21 deferred · 2 unclassified**; the **inclusive** scope adds
 > the reconstructed table's 40 rows (38 matched · 2 different). 113 PRs merged
 > (114 opened, #16 closed-unmerged). The suite is **1074 offline passed / 97
 > skipped** and **1162 live passed / 9 skipped**, 0 failed in both. The port
@@ -914,10 +914,10 @@ the original rows were counted — so it gets its own line and its own total.
 
 | scope | tables | rows | matched | different | deferred | unclassified |
 |---|---:|---:|---:|---:|---:|---:|
-| **contemporaneous** — every status table except the reconstructed Lane 1 one | 59 | **575** | **450** | **98** | **25** | **2** |
-| **inclusive** — contemporaneous + the reconstructed Lane 1 table | 60 | **615** | **488** | **100** | **25** | **2** |
+| **contemporaneous** — every status table except the reconstructed Lane 1 one | 59 | **571** | **450** | **98** | **21** | **2** |
+| **inclusive** — contemporaneous + the reconstructed Lane 1 table | 60 | **611** | **488** | **100** | **21** | **2** |
 
-575 = 450 + 98 + 25 + 2. 615 = 488 + 100 + 25 + 2. Both are sums of rows, not
+571 = 450 + 98 + 21 + 2. 611 = 488 + 100 + 21 + 2. Both are sums of rows, not
 of unique upstream tests: the same name appears in more than one table (live
 legs re-cite machine-level ports; stage 4's `replay_using_wf_function` row is
 `already matched` from stage 1 and is inside the 12, not a new port).
@@ -1245,8 +1245,8 @@ they disagree with the script, the script is right and this document is stale.
 <!-- The two lines below are the MACHINE-CHECKED totals. `tools/count-parity.py
      --check` requires them to match the CLONE-MAP exactly, verbatim. Edit them
      by hand only together with the CLONE-MAP, and re-run the script. -->
-contemporaneous: 59 tables, 575 rows, 450 matched, 98 different, 25 deferred, 2 unclassified
-inclusive: 60 tables, 615 rows, 488 matched, 100 different, 25 deferred, 2 unclassified
+contemporaneous: 59 tables, 571 rows, 450 matched, 98 different, 21 deferred, 2 unclassified
+inclusive: 60 tables, 611 rows, 488 matched, 100 different, 21 deferred, 2 unclassified
 
 ```sh
 # the whole roll-up, as a markdown table (this is what COUNTS.md quotes)
@@ -1537,10 +1537,19 @@ carry its output (575 / 450 / 98 / 25 / 2 contemporaneous, 615 / 488 / 100 / 25 
 2 inclusive).
 
 Two landings moved it since the last refresh: PR #113 reclassified seven rows
-from `deferred` to coverage that already existed (29 → 22 deferred), and the
-buffer seam. Its delta is **+4 rows: one `different` and three newly-countable
-`deferred`** — so `deferred` went 22 → 25 even though the lane *unblocked*
-`queries_handled_before_next_wft` (`deferred → different`), because writing down
-three deferrals that previously lived only in prose adds more rows than the one
-it converts. `matched` stayed at 488: every leg the buffer unlocked was verified
-against upstream and came out `different`, with the reason cited.
+from `deferred` to coverage that already existed, and the buffer seam flipped
+`queries_handled_before_next_wft` `deferred → different`. Net: rows unchanged at
+611, matched unchanged at 488, different 99 → 100, deferred 22 → 21.
+
+**And a gatekeeper error worth recording, because it is the kind a tool exists to
+catch.** Resolving the CLONE-MAP conflict by *union* — the right move for an
+append-only prose section — was the wrong move for a **table**: concatenating both
+sides left three copies of the `shutdown_aborts_actively_blocked_poll` row and
+three of the `queries_handled_before_next_wft` row, which `count-parity.py`
+happily counted as four real rows. The first measurement after my merge therefore
+reported 615 rows / 25 deferred, and I had already written a plausible-sounding
+explanation for the +4 ("newly-countable deferrals") before the dedupe showed the
+truth: the ledger grew because **I** duplicated it. Rule adopted: union resolves
+prose, **dedupe by key** resolves table rows, and any merge that moves a parity
+count gets re-measured twice — once as merged, once after checking for duplicated
+keys.
