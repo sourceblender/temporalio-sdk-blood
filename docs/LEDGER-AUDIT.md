@@ -1098,6 +1098,16 @@ This is §11.15 with the boundary moved out of the source. §11.15: *a gate's sc
 **The rule.** Every tool in `tools/` that exposes `--check` must have a CI step that runs `--check`, and likewise `--self-test`. `tools/gate-inventory.py --check` is that rule, and the job runs it, so the inventory finds itself. An exemption is a named entry with a reason string in the tool, printed in the output — the same convention as `count-parity.py`'s `EXCLUDED_TABLES`. A tool whose usage block cannot be classified is a classification failure, not a clean row: an unclassifiable tool is the case that hides the hole. A CI step that names a tool that does not exist fails the same way.
 
 This is §11.6 with the missing direction. §11.6: *a gate that reads one canonical copy does not police its restatements.* Here: **a gate that exists in the tree and not in CI does not police anything.**
+
+### 11.18 A self-test with no check proves the method, not the docs (2027-01-02)
+
+**A tool with a self-test and no check proves its method is sound and its docs are not.**
+
+**Banked from `tools/api-audit-count.py`.** The tool's `--self-test` reproduced PR #85's published upstream figures and the rename ledger's teeth, and CI ran that step. Nothing compared the tool's current measurement with the coverage figures the docs quote. Those figures live in `docs/API-AUDIT.md`'s per-crate table and were restated by hand in `docs/SUBMISSION.md` and `docs/UPSTREAM-PR.md`. They agreed because a gatekeeper re-derived them at a merge. This is the same shape as `leg-inventory --check` going red on main two landings after it shipped (#136 → #139): a measurement moves, the document doesn't, and no gate notices. The difference is one level down. #136 had a check nobody ran. This tool had no check at all — the self-test proved the *method* still matches the pinned baseline, which is exactly the claim that stays true while the docs go stale.
+
+**The rule.** A measurement tool's self-test is the teeth of its check, not a substitute for one. The check compares a canonical block, whole-string, against a fresh measurement, and names file:line with expected against found. One home for that block (`docs/API-AUDIT.md`). A second verbatim copy is not a second gate: `count-parity --self-test` mutates one occurrence, so the surviving copy keeps a presence check green.
+
+This is §11.17 with the missing tool. §11.17: *a gate's existence is not its enforcement.* Here: *a tool with a self-test and no check proves its method is sound and its docs are not.*
 ---
 
 ## 12. Audit 2027-01-02 — the 21 legs the roll-up never counted (`feat/unbooked-legs`)

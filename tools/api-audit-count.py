@@ -45,9 +45,33 @@ USAGE
   tools/api-audit-count.py                # the tables, as markdown
   tools/api-audit-count.py --json         # machine-readable (incl. the "basis" field)
   tools/api-audit-count.py --ours-only    # just OUR public surface counts
-  tools/api-audit-count.py --self-test    # PR #85's baseline + the rename ledger's teeth
+  tools/api-audit-count.py --check        # fail if docs/API-AUDIT.md's coverage block disagrees
+  tools/api-audit-count.py --self-test    # the method, and the proof that --check has teeth
   tools/api-audit-count.py --clone-map X  # the CLONE-MAP to read the ledger from
                                           # (--self-test and --ours-column)
+  tools/api-audit-count.py --doc PATH     # the doc --check reads (default docs/API-AUDIT.md)
+
+THE CHECK
+  --check compares one canonical block, whole-string, against the measurement.
+  The block is the per-crate coverage table the report prints: crate, their
+  public types, ported, deferred, coverage, and the total. The doc must carry
+  that block verbatim. A search for a digit is not a check: a doc saying 56
+  must not pass a measurement of 6, and a 56.2 that survives in a historical
+  column must not pass a block that has moved. On failure the tool names
+  file:line, prints expected against found, and says what to re-run.
+
+ONE CANONICAL HOME
+  The block lives in docs/API-AUDIT.md and nowhere else. docs/SUBMISSION.md
+  and docs/UPSTREAM-PR.md quote derived prose (the percentage, the per-crate
+  fractions, in a sentence). They do not carry the block.
+
+  Why not three copies: count-parity's --self-test mutates one occurrence
+  (`str.replace(..., 1)`). A second verbatim copy survives that mutation, and
+  a presence check stays green — the doc is wrong in one place and the gate
+  does not notice. Duplicated blocks are load-bearing in that way, and it has
+  already bitten two lanes. One home. --self-test proves the block appears
+  once in API-AUDIT.md and not in the other two docs, and that a mutation of
+  that one copy is rejected.
 
 Since 2027-01-02 (`feat/logged-renames`) the report also prints the BASIS of
 every credited name — by identifier match vs by logged rename, with each
@@ -334,7 +358,12 @@ def count_upstream(crate):
 
 
 def blood_map_sig():
-    res = subprocess.run(["blood", "map", "--sig"], capture_output=True, text=True)
+    try:
+        res = subprocess.run(["blood", "map", "--sig"], capture_output=True, text=True)
+    except OSError as exc:
+        print("api-audit-count: cannot run `blood map --sig`: %s" % exc,
+              file=sys.stderr)
+        sys.exit(2)
     if res.returncode != 0:
         print("api-audit-count: `blood map --sig` failed: %s" % res.stderr.strip(),
               file=sys.stderr)
@@ -420,7 +449,7 @@ def ledger_matched_names(clone_map="docs/CLONE-MAP.md"):
     return names
 
 
-def self_test(clone_map="docs/CLONE-MAP.md"):
+def self_test(clone_map="docs/CLONE-MAP.md", doc="docs/API-AUDIT.md"):
     """Prove the method still reproduces PR #85's published upstream figures,
     AND that the logged renames, the ledger and the percentage cannot drift."""
     fail = 0
@@ -510,33 +539,33 @@ def self_test(clone_map="docs/CLONE-MAP.md"):
 
     if fail:
         return 1
+    if check_teeth(doc) != 0:
+        fail = 1
+    if fail:
+        return 1
     print("self-test: the method reproduces PR #85's published upstream figures "
           "exactly — the snapshots stay comparable")
     return 0
 
 
-def main(argv=None):
-    ap = argparse.ArgumentParser(description=__doc__,
-                                 formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--json", action="store_true")
-    ap.add_argument("--ours-only", action="store_true")
-    ap.add_argument("--self-test", action="store_true",
-                    help="PR #85's published figures + the rename ledger's teeth "
-                         "(map ↔ ledger agree both ways; carriers resolve; "
-                         "dropping an entry moves the number)")
-    ap.add_argument("--ours-column", action="store_true",
-                    help="census the CLONE-MAP's \"ours\"-column tables (API-AUDIT §7.5)")
-    ap.add_argument("--clone-map", default="docs/CLONE-MAP.md",
-                    help="the CLONE-MAP to read (--self-test's ledger check, "
-                         "--ours-column)")
-    args = ap.parse_args(argv)
+# The one doc --check reads. SUBMISSION.md and UPSTREAM-PR.md quote derived
+# prose; they must not carry this block. See the module docstring.
+CANONICAL_DOC = "docs/API-AUDIT.md"
+DERIVED_DOCS = ("docs/SUBMISSION.md", "docs/UPSTREAM-PR.md")
+COVERAGE_HEADER = "| crate | their public types | ported | deferred | coverage |"
+_ROW_RE = re.compile(
+    r"^\| `temporalio-([^`]+)` \| (\d+) \| (\d+) \| (\d+) \| \*\*([0-9.]+) %\*\* \|$")
+_TOTAL_RE = re.compile(
+    r"^\| \*\*total\*\* \| \*\*(\d+)\*\* \| \*\*(\d+)\*\* \| \*\*(\d+)\*\* \| \*\*([0-9.]+) %\*\* \|$")
 
-    if args.self_test:
-        return self_test(args.clone_map)
 
-    if args.ours_column:
-        return print_ours_column(args.clone_map)
+def _pct(ported, theirs):
+    """The coverage cell, one decimal, the same formatter the table prints."""
+    return "%.1f" % (100.0 * ported / theirs)
 
+
+def surface_index():
+    """OUR public surface, plus the type and fn name sets the match uses."""
     ours = ours_surface()
     ours_types = set()
     ours_fns = set()
@@ -544,16 +573,12 @@ def main(argv=None):
         ours_types |= set(ours[ns]["types"])
         for f in ours[ns]["fns"]:
             ours_fns.add(f.split(".")[-1])
+    return ours, ours_types, ours_fns
 
-    if args.ours_only:
-        for ns in sorted(ours):
-            s = ours[ns]
-            print("%-10s types=%-4d fns=%-5d consts=%-4d total=%d%s" %
-                  (ns, len(s["types"]), len(s["fns"]), len(s["consts"]),
-                   len(s["types"]) + len(s["fns"]) + len(s["consts"]),
-                   "  (excluded from coverage)" if ns in EXCLUDED_OUR_NAMESPACES else ""))
-        return 0
 
+def measure():
+    """The coverage measurement. The markdown table and --check share it."""
+    ours, ours_types, ours_fns = surface_index()
     result = {"ours": {}, "ours_excluded": {}, "theirs": {}, "coverage": {}}
     for ns in sorted(ours):
         s = ours[ns]
@@ -570,13 +595,9 @@ def main(argv=None):
     for crate in CRATES:
         types, fns, consts = count_upstream(crate)
         result["theirs"][crate] = {"types": len(types), "fns": len(fns),
-                                   "consts": len(consts),
-                                   "total": len(types) + len(fns) + len(consts)}
+                                    "consts": len(consts),
+                                    "total": len(types) + len(fns) + len(consts)}
         ported, missed = [], []
-        # WHY a name is credited — the basis of the percentage, per name:
-        #   identifier      — the upstream name (snake→Pascal) IS an ours type.
-        #   logged-rename   — credited ONLY via LOGGED_RENAMES; the carrier is
-        #                     recorded so the report can print it (type or method).
         reasons, carriers = {}, {}
         for t in types:
             total_types += 1
@@ -613,10 +634,473 @@ def main(argv=None):
                             "names": sorted(AUDITED_RENAMES),
                             "date": "2027-01-02", "branch": "feat/logged-renames"},
     }
+    return result, ours_types, ours_fns
+
+
+def render_coverage(rows, total):
+    """The canonical block. `rows` is (crate, theirs, ported, deferred).
+
+    Whole-string, including each line's trailing `|`. A doc that says 56 does
+    not contain a block whose total says 6, and a historical column that still
+    says 56.2 does not contain this block once the total has moved.
+    """
+    lines = [COVERAGE_HEADER, "|---|---:|---:|---:|---:|"]
+    for crate, theirs, ported, deferred in rows:
+        lines.append("| `temporalio-%s` | %d | %d | %d | **%s %%** |" % (
+            crate, theirs, ported, deferred, _pct(ported, theirs)))
+    theirs, ported, deferred = total
+    lines.append("| **total** | **%d** | **%d** | **%d** | **%s %%** |" % (
+        theirs, ported, deferred, _pct(ported, theirs)))
+    return "\n".join(lines)
+
+
+def canonical_block(result):
+    rows = []
+    for crate in CRATES:
+        c = result["coverage"][crate]
+        rows.append((crate, c["theirs"], c["ported"], c["deferred"]))
+    t = result["total"]
+    return render_coverage(rows, (t["theirs"], t["ported"], t["deferred"]))
+
+
+def _line_no(text, idx):
+    return text.count("\n", 0, idx) + 1
+
+
+def _candidate_tables(text):
+    """Coverage tables, as (line_no, table_text). Header may have extra columns."""
+    lines = text.split("\n")
+    found = []
+    i = 0
+    while i < len(lines):
+        if lines[i].startswith("| crate | their public types |"):
+            start = i
+            while i < len(lines) and lines[i].startswith("|"):
+                i += 1
+            found.append((start + 1, "\n".join(lines[start:i])))
+            continue
+        i += 1
+    return found
+
+
+def _fraction_notes(table, path, start_line):
+    """Rows whose coverage cell disagrees with ported / (ported + deferred)."""
+    notes = []
+    for offset, line in enumerate(table.split("\n")):
+        row = _ROW_RE.match(line)
+        tot = _TOTAL_RE.match(line)
+        if row:
+            ported, deferred, pct = int(row.group(3)), int(row.group(4)), row.group(5)
+            label = "`temporalio-%s`" % row.group(1)
+        elif tot:
+            ported, deferred, pct = int(tot.group(2)), int(tot.group(3)), tot.group(4)
+            label = "total"
+        else:
+            continue
+        denom = ported + deferred
+        if denom == 0:
+            continue
+        want = _pct(ported, denom)
+        if pct != want:
+            notes.append(
+                "%s:%d: %s coverage **%s %%** disagrees with its own "
+                "ported/deferred fraction (%d / (%d + %d) = %s %%)"
+                % (path, start_line + offset, label, pct,
+                   ported, ported, deferred, want))
+    return notes
+
+
+def _print_block(label, block):
+    print("  %s:" % label, file=sys.stderr)
+    for line in block.split("\n"):
+        print("    " + line, file=sys.stderr)
+
+
+def check_doc(path, block):
+    """Fail unless `path` carries `block` verbatim.
+
+    The match is the whole block, not a digit. On failure, name file:line,
+    print expected against found, and say what to re-run.
+    """
+    try:
+        with open(path) as fh:
+            doc = fh.read()
+    except OSError as exc:
+        print("api-audit-count: cannot read %s: %s" % (path, exc), file=sys.stderr)
+        return 2
+    if block in doc:
+        line = _line_no(doc, doc.find(block))
+        print("api-audit-count: %s:%d carries the canonical coverage block"
+              % (path, line))
+        return 0
+
+    print("api-audit-count: %s's coverage block disagrees with the measurement"
+          % path, file=sys.stderr)
+    found = _candidate_tables(doc)
+    exact = [(ln, table) for ln, table in found
+             if table.split("\n", 1)[0] == COVERAGE_HEADER]
+    if exact:
+        ln, table = exact[0]
+        print("  %s:%d: found a coverage table that is not the measured block"
+              % (path, ln), file=sys.stderr)
+        _print_block("expected", block)
+        _print_block("found", table)
+        for note in _fraction_notes(table, path, ln):
+            print("  " + note, file=sys.stderr)
+    elif found:
+        ln, table = found[0]
+        print("  %s:%d: no canonical block (the table here has extra columns "
+              "and is not a substitute)" % (path, ln), file=sys.stderr)
+        _print_block("expected", block)
+        _print_block("found", table)
+    else:
+        print("  %s: the canonical coverage block is absent" % path, file=sys.stderr)
+        _print_block("expected", block)
+        print("  found: (no coverage table)", file=sys.stderr)
+    print("  re-run: python3 tools/api-audit-count.py", file=sys.stderr)
+    print("  paste the coverage table into %s" % path, file=sys.stderr)
+    print("::error title=docs/API-AUDIT.md coverage block is stale::"
+          "Re-run 'python3 tools/api-audit-count.py' and paste the coverage "
+          "table into docs/API-AUDIT.md.",
+          file=sys.stderr)
+    return 1
+
+
+def _drift_one_ported(result):
+    """The measurement after a landing credits one more name.
+
+    Theirs stays. One deferred name becomes ported. The total moves. The doc,
+    in the failure this exists to catch, does not.
+    """
+    import copy
+    r = copy.deepcopy(result)
+    chosen = None
+    for crate in CRATES:
+        if r["coverage"][crate]["deferred"] >= 1:
+            chosen = r["coverage"][crate]
+            break
+    if chosen is None:
+        return None
+    chosen["ported"] += 1
+    chosen["deferred"] -= 1
+    r["total"]["ported"] += 1
+    r["total"]["deferred"] -= 1
+    return r
+
+
+def check_teeth(doc):
+    """Prove --check rejects the failures a future lane will actually ship.
+
+    The untouched doc must pass. A wrong total with right per-crate rows, a
+    per-crate row changed without the total, and a percentage that disagrees
+    with its own ported/deferred fraction must each fail. So must the bug
+    class this gate exists for: a landing adds a ported name and moves the
+    total, and the doc is left at the old figure. A doc saying 56 must not
+    pass a measurement of 6.
+    """
+    import io
+    import os
+    import shutil
+    import tempfile
+
+    result, _, _ = measure()
+    block = canonical_block(result)
+    fail = 0
+
+    def run(path, expect):
+        buf = io.StringIO()
+        old = sys.stderr
+        sys.stderr = buf
+        try:
+            rc = check_doc(path, expect)
+        finally:
+            sys.stderr = old
+        return rc, buf.getvalue()
+
+    rc, err = run(doc, block)
+    if rc != 0:
+        print("self-test: FAILED — the untouched doc does not pass the check",
+              file=sys.stderr)
+        print(err, file=sys.stderr)
+        return 1
+    print("self-test: the untouched doc passes the check")
+
+    try:
+        with open(doc) as fh:
+            original = fh.read()
+    except OSError as exc:
+        print("self-test: FAILED — cannot read %s: %s" % (doc, exc), file=sys.stderr)
+        return 1
+
+    if original.count(block) != 1:
+        print("self-test: FAILED — the canonical block appears %d times in %s; "
+              "one home, because a one-occurrence mutation cannot police a "
+              "second copy" % (original.count(block), doc), file=sys.stderr)
+        fail = 1
+    else:
+        print("self-test: the canonical block appears once in %s" % doc)
+
+    for other in DERIVED_DOCS:
+        try:
+            with open(other) as fh:
+                text = fh.read()
+        except OSError as exc:
+            print("self-test: FAILED — cannot read %s: %s" % (other, exc),
+                  file=sys.stderr)
+            fail = 1
+            continue
+        if block in text:
+            print("self-test: FAILED — %s carries the canonical block; a second "
+                  "verbatim copy survives a one-occurrence mutation" % other,
+                  file=sys.stderr)
+            fail = 1
+        else:
+            print("self-test: %s quotes derived prose, not the block" % other)
+
+    rows = []
+    total = None
+    for line in block.split("\n"):
+        m = _ROW_RE.match(line)
+        if m:
+            rows.append({"crate": m.group(1), "theirs": int(m.group(2)),
+                         "ported": int(m.group(3)), "deferred": int(m.group(4)),
+                         "pct": m.group(5), "line": line})
+        m = _TOTAL_RE.match(line)
+        if m:
+            total = {"theirs": int(m.group(1)), "ported": int(m.group(2)),
+                     "deferred": int(m.group(3)), "pct": m.group(4), "line": line}
+    if not rows or total is None:
+        print("self-test: FAILED — the measured block is not the canonical shape",
+              file=sys.stderr)
+        return 1
+
+    tmp = tempfile.mkdtemp(prefix="api-audit-count-selftest.")
+    try:
+        scratch = os.path.join(tmp, "API-AUDIT.md")
+
+        def rejects(text, expect=block):
+            with open(scratch, "w") as fh:
+                fh.write(text)
+            return run(scratch, expect)
+
+        def mutate(old, new):
+            mutated = block.replace(old, new, 1)
+            if mutated == block or old not in block:
+                return None
+            return original.replace(block, mutated, 1)
+
+        def named(err):
+            return (re.search(r"%s:\d+:" % re.escape(scratch), err) is not None
+                    and "expected:" in err and "found:" in err
+                    and "python3 tools/api-audit-count.py" in err)
+
+        # Total wrong, per-crate rows right. Internally consistent, so only
+        # the whole-string comparison can catch it.
+        bad_ported = total["ported"] - 1
+        bad_deferred = total["deferred"] + 1
+        bad_total = "| **total** | **%d** | **%d** | **%d** | **%s %%** |" % (
+            total["theirs"], bad_ported, bad_deferred,
+            _pct(bad_ported, total["theirs"]))
+        broken = mutate(total["line"], bad_total)
+        if broken is None:
+            print("self-test: FAILED — could not mutate the total line",
+                  file=sys.stderr)
+            fail = 1
+        else:
+            rows_held = all(row["line"] in broken for row in rows)
+            rejected, err = rejects(broken)
+            if not rows_held or not rejected or not named(err):
+                print("self-test: FAILED — a doc whose total is wrong but whose "
+                      "per-crate rows are right PASSED", file=sys.stderr)
+                print(err, file=sys.stderr)
+                fail = 1
+            else:
+                print("self-test: a doc whose total is wrong but whose per-crate "
+                      "rows are right is rejected")
+
+        # A per-crate row moved, the total did not.
+        row = rows[0]
+        if row["deferred"] < 1:
+            print("self-test: FAILED — cannot move a per-crate row (deferred=0)",
+                  file=sys.stderr)
+            fail = 1
+        else:
+            moved = "| `temporalio-%s` | %d | %d | %d | **%s %%** |" % (
+                row["crate"], row["theirs"], row["ported"] + 1, row["deferred"] - 1,
+                _pct(row["ported"] + 1, row["theirs"]))
+            broken = mutate(row["line"], moved)
+            if broken is None or total["line"] not in broken:
+                print("self-test: FAILED — could not change a per-crate row "
+                      "without the total", file=sys.stderr)
+                fail = 1
+            else:
+                rejected, err = rejects(broken)
+                if not rejected or not named(err):
+                    print("self-test: FAILED — a per-crate row changed without "
+                          "the total PASSED", file=sys.stderr)
+                    print(err, file=sys.stderr)
+                    fail = 1
+                else:
+                    print("self-test: a per-crate row changed without the total "
+                          "is rejected")
+
+        # The percentage disagrees with the row's own ported/deferred fraction.
+        bumped = "%.1f" % (float(row["pct"]) + 0.1)
+        bad_pct_line = row["line"].replace("**%s %%**" % row["pct"],
+                                           "**%s %%**" % bumped, 1)
+        broken = mutate(row["line"], bad_pct_line)
+        if broken is None or bad_pct_line == row["line"]:
+            print("self-test: FAILED — could not mutate the percentage",
+                  file=sys.stderr)
+            fail = 1
+        else:
+            rejected, err = rejects(broken)
+            if not rejected or "disagrees with its own" not in err or not named(err):
+                print("self-test: FAILED — a percentage that disagrees with its "
+                      "own ported/deferred fraction PASSED", file=sys.stderr)
+                print(err, file=sys.stderr)
+                fail = 1
+            else:
+                print("self-test: a percentage that disagrees with its own "
+                      "ported/deferred fraction is rejected")
+
+        # 56 must not pass a measurement of 6. Synthetic, so it does not depend
+        # on today's figures. The doc contains the digit 6 (inside 56); a digit
+        # search would be ambiguous. The block is not.
+        doc_56 = render_coverage([("client", 100, 56, 44)], (100, 56, 44))
+        meas_6 = render_coverage([("client", 100, 6, 94)], (100, 6, 94))
+        if "6" not in doc_56 or "56" not in doc_56 or meas_6 in doc_56:
+            print("self-test: FAILED — could not build the 56-vs-6 trap",
+                  file=sys.stderr)
+            fail = 1
+        else:
+            rejected, err = rejects(doc_56 + "\n", meas_6)
+            if not rejected or not named(err):
+                print("self-test: FAILED — a doc saying 56 passed a measurement "
+                      "of 6", file=sys.stderr)
+                print(err, file=sys.stderr)
+                fail = 1
+            else:
+                print("self-test: a doc saying 56 does not pass a measurement of 6")
+
+        # The same trap against the live block: shrink the total percentage so
+        # a shared digit survives in the prose, and the check still goes red.
+        whole, frac = total["pct"].split(".")
+        shrunk = (whole[1:] if len(whole) >= 2 else "6") + "." + frac
+        shrunk_line = total["line"].replace("**%s %%**" % total["pct"],
+                                            "**%s %%**" % shrunk, 1)
+        broken = mutate(total["line"], shrunk_line)
+        if broken is None:
+            print("self-test: FAILED — could not shrink the live percentage",
+                  file=sys.stderr)
+            fail = 1
+        else:
+            broken += "\n\nThe prose still says %s.\n" % total["pct"]
+            rejected, err = rejects(broken)
+            if total["pct"] not in broken or shrunk not in broken or not rejected:
+                print("self-test: FAILED — a doc whose block says %s passed a "
+                      "measurement of %s because %s still appears elsewhere"
+                      % (shrunk, total["pct"], total["pct"]), file=sys.stderr)
+                print(err, file=sys.stderr)
+                fail = 1
+            else:
+                print("self-test: a doc whose block says %s is rejected even "
+                      "though %s still appears elsewhere" % (shrunk, total["pct"]))
+
+        # The bug class: a landing adds a ported name, the total moves, the
+        # doc is left at the old figure. That must be the failure a future
+        # lane cannot ship past.
+        drifted = _drift_one_ported(result)
+        if drifted is None:
+            print("self-test: FAILED — cannot build the one-more-ported landing",
+                  file=sys.stderr)
+            fail = 1
+        else:
+            new_block = canonical_block(drifted)
+            old_n = result["total"]["ported"]
+            new_n = drifted["total"]["ported"]
+            if new_block == block or new_n != old_n + 1:
+                print("self-test: FAILED — the drifted measurement did not move "
+                      "the total", file=sys.stderr)
+                fail = 1
+            else:
+                rejected, err = rejects(original, new_block)
+                old_mark = "**%d**" % old_n
+                new_mark = "**%d**" % new_n
+                if (not rejected or old_mark not in err or new_mark not in err
+                        or not named(err)):
+                    print("self-test: FAILED — a landing that adds a ported name "
+                          "and moves the total, with the doc left at the old "
+                          "figure, PASSED", file=sys.stderr)
+                    print(err, file=sys.stderr)
+                    fail = 1
+                else:
+                    print("self-test: a landing that adds a ported name and moves "
+                          "the total, with the doc left at the old figure, is rejected")
+                acked = original.replace(block, new_block, 1)
+                rejected, err = rejects(acked, new_block)
+                if acked == original or rejected:
+                    print("self-test: FAILED — updating the doc to the new figure "
+                          "did not pass", file=sys.stderr)
+                    print(err, file=sys.stderr)
+                    fail = 1
+                else:
+                    print("self-test: a doc updated to the new figure passes")
+
+        if fail:
+            print("self-test: failed — the check does not have teeth", file=sys.stderr)
+            return 1
+        print("self-test: the check rejects every wrong coverage block and "
+              "accepts the right one")
+        return 0
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description=__doc__,
+                                 formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--json", action="store_true")
+    ap.add_argument("--ours-only", action="store_true")
+    ap.add_argument("--check", action="store_true",
+                    help="fail if the canonical coverage block disagrees with "
+                         "the measurement")
+    ap.add_argument("--doc", default=CANONICAL_DOC,
+                    help="the doc --check reads (default docs/API-AUDIT.md)")
+    ap.add_argument("--self-test", action="store_true",
+                    help="PR #85's published figures + the rename ledger's teeth, "
+                         "and the proof that --check rejects a stale block")
+    ap.add_argument("--ours-column", action="store_true",
+                    help="census the CLONE-MAP's \"ours\"-column tables (API-AUDIT §7.5)")
+    ap.add_argument("--clone-map", default="docs/CLONE-MAP.md",
+                    help="the CLONE-MAP to read (--self-test's ledger check, "
+                         "--ours-column)")
+    args = ap.parse_args(argv)
+
+    if args.self_test:
+        return self_test(args.clone_map, args.doc)
+
+    if args.ours_column:
+        return print_ours_column(args.clone_map)
+
+    if args.ours_only:
+        ours, _, _ = surface_index()
+        for ns in sorted(ours):
+            s = ours[ns]
+            print("%-10s types=%-4d fns=%-5d consts=%-4d total=%d%s" %
+                  (ns, len(s["types"]), len(s["fns"]), len(s["consts"]),
+                   len(s["types"]) + len(s["fns"]) + len(s["consts"]),
+                   "  (excluded from coverage)" if ns in EXCLUDED_OUR_NAMESPACES else ""))
+        return 0
+
+    result, ours_types, ours_fns = measure()
 
     if args.json:
         print(json.dumps(result, indent=2))
         return 0
+
+    if args.check:
+        return check_doc(args.doc, canonical_block(result))
 
     print("| | types | fns | consts | total |")
     print("|---|---:|---:|---:|---:|")
@@ -637,17 +1121,9 @@ def main(argv=None):
         print("| our `temporalio.%s` *(excluded — not a ported API surface)* | %d | %d | %d | **%d** |" %
               (ns, o["types"], o["fns"], o["consts"], o["total"]))
     print()
-    print("| crate | their public types | ported | deferred | coverage |")
-    print("|---|---:|---:|---:|---:|")
-    for crate in CRATES:
-        c = result["coverage"][crate]
-        print("| `temporalio-%s` | %d | %d | %d | **%.1f %%** |" %
-              (crate, c["theirs"], c["ported"], c["deferred"],
-               100.0 * c["ported"] / c["theirs"]))
-    tot = result["total"]
-    print("| **total** | **%d** | **%d** | **%d** | **%.1f %%** |" %
-          (tot["theirs"], tot["ported"], tot["deferred"], tot["coverage_pct"]))
+    print(canonical_block(result))
     print()
+    tot = result["total"]
     print("**Basis** — every credited name by reason, so no percentage is bare "
           "(2027-01-02, `feat/logged-renames`):")
     print()
