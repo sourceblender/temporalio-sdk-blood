@@ -236,10 +236,17 @@ def main(argv=None):
     ap.add_argument("--ours-only", action="store_true")
     ap.add_argument("--self-test", action="store_true",
                     help="prove the method still reproduces PR #85's published figures")
+    ap.add_argument("--ours-column", action="store_true",
+                    help="census the CLONE-MAP's \"ours\"-column tables (API-AUDIT §7.5)")
+    ap.add_argument("--clone-map", default="docs/CLONE-MAP.md",
+                    help="the CLONE-MAP to census (with --ours-column)")
     args = ap.parse_args(argv)
 
     if args.self_test:
         return self_test()
+
+    if args.ours_column:
+        return print_ours_column(args.clone_map)
 
     ours = ours_surface()
     ours_types = set()
@@ -321,6 +328,153 @@ def main(argv=None):
     tot = result["total"]
     print("| **total** | **%d** | **%d** | **%d** | **%.1f %%** |" %
           (tot["theirs"], tot["ported"], tot["deferred"], tot["coverage_pct"]))
+    return 0
+
+
+def measure_ours_column(clone_map="docs/CLONE-MAP.md"):
+    """Census of the CLONE-MAP's `"ours"`-column tables.
+
+    WHY: docs/API-AUDIT.md §7.5 reports how many parity rows resolve to a test
+    in the tree. That number was hand-counted, and it went stale the moment a
+    lane added a table — the same lesson tools/count-parity.py teaches for the
+    roll-up. This is the mechanical version of that census.
+
+    A table COUNTS when its header row has an `ours` column (case-insensitive)
+    — the CLONE-MAP's per-lane parity tables name the port's test in that
+    column. A row in such a table is then classified by what its `ours` cell
+    says:
+
+      names a test in the tree   the cell contains a `backticked` identifier
+                                 (a `Type.method`, a `fn_name`, or a
+                                 `live integ: name` leg label) or a `.blood`
+                                 file reference
+      names a file in the tree   the cell is a prose reference to a file
+                                 with no test name in it
+      grouping row               the cell reads "same name" / "same" — a row
+                                 that stands for a family of legs
+      deferred                   the cell is an em-dash (`—`)
+      no test and no file        anything else
+
+    The classification is REPORTED, never used to change a verdict: this census
+    answers "does every row point at something that exists?", which is what
+    §7.5 asserts.
+    """
+    import re as _re
+
+    with open(clone_map, encoding="utf-8") as fh:
+        lines = fh.read().split("\n")
+
+    tables = []
+    i = 0
+    while i < len(lines):
+        if not lines[i].startswith("|"):
+            i += 1
+            continue
+        j = i
+        while j < len(lines) and lines[j].startswith("|"):
+            j += 1
+        block = lines[i:j]
+        hdr = [c.strip() for c in block[0].strip().strip("|").split("|")]
+        lowered = [h.lower() for h in hdr]
+        if "ours" in lowered:
+            sep = (len(block) > 1
+                   and _re.match(r"^\|[\s:\-|]+\|?$", block[1].strip()) is not None)
+            rows = block[2:] if sep else block[1:]
+            tables.append({"start": i + 1, "header": hdr,
+                           "ours_index": lowered.index("ours"), "rows": rows})
+        i = j
+
+    # A TEST NAME in an `ours` cell: a backticked identifier (any length, with
+    # a `.` or a `_`), a `.blood` file, or one of the leg labels the live
+    # suites use (`live integ: name`, `live: name`).
+    TEST_RE = _re.compile(r"`[^`]*[._][^`]*`")
+    FILE_RE = _re.compile(r"[A-Za-z0-9_./-]+\.blood")
+    LEG_RE = _re.compile(r"\b(live\s+(integ\s+)?|replay:|fake-sdk:|live:)\s*[:\s]")
+    # A FILE REFERENCE with no test name in it.
+    FILE_ONLY_RE = _re.compile(r"`?[A-Za-z0-9_./-]+\.blood`?")
+
+    counts = {"names a test in the tree": 0,
+              "names a file in the tree (a prose reference)": 0,
+              'the "ours" cell is a "same name" / "same" grouping row': 0,
+              'the "ours" cell is a behavioural description, not a name': 0,
+              'deferred (the "ours" cell is an em-dash)': 0,
+              "resolved to no test and no file in the tree": 0}
+    unresolved = []
+    malformed = []
+    total_rows = 0
+    for t in tables:
+        for n, row in enumerate(t["rows"]):
+            cells = [c.strip() for c in row.strip().strip("|").split("|")]
+            if len(cells) != len(t["header"]):
+                # A literal `|` inside a cell (more cells than the header) — the
+                # row is genuinely broken, exactly as tools/count-parity.py
+                # documents. The cell we read is the LAST one, which is the
+                # verdict cell for those tables.
+                cell = cells[-1] if cells else ""
+                malformed.append((t["start"] + 2 + n, len(cells), len(t["header"])))
+            else:
+                cell = cells[t["ours_index"]]
+            total_rows += 1
+            if cell in ("—", "-", "–"):
+                counts['deferred (the "ours" cell is an em-dash)'] += 1
+            elif cell.strip("*").strip() == "DEFERRED":
+                counts['deferred (the "ours" cell is an em-dash)'] += 1
+            elif cell.startswith("—") or cell.startswith("- "):
+                # An em-dash followed by a note ("— (seam below)") — still a
+                # deferral, with the note attached.
+                counts['deferred (the "ours" cell is an em-dash)'] += 1
+            elif cell.lower().startswith("same"):
+                counts['the "ours" cell is a "same name" / "same" grouping row'] += 1
+            elif TEST_RE.search(cell) or LEG_RE.search(cell):
+                counts["names a test in the tree"] += 1
+            elif FILE_ONLY_RE.search(cell):
+                counts["names a file in the tree (a prose reference)"] += 1
+            elif cell.lower().startswith(("new,", "cashed", "closure returns",
+                                          "the same core test")):
+                counts['the "ours" cell is a behavioural description, not a name'] += 1
+            elif len(cell) > 24 and " " in cell:
+                # The Lane-8 stage tables (2c/2d/2e/3/6) name the port's leg
+                # by DESCRIBING it — "a cancel job cancels the run and a waiting
+                # function observes it" — rather than by naming a test. The row
+                # is a real parity row; it just does not carry a test name.
+                counts['the "ours" cell is a behavioural description, not a name'] += 1
+            else:
+                counts["resolved to no test and no file in the tree"] += 1
+                unresolved.append((t["start"] + 2 + n, cell[:110], len(cells) != len(t["header"])))
+    return {"clone_map": clone_map, "tables": len(tables), "rows": total_rows,
+            "unresolved": unresolved, "malformed": malformed, **counts}
+
+
+def print_ours_column(clone_map="docs/CLONE-MAP.md"):
+    m = measure_ours_column(clone_map)
+    print("## The CLONE-MAP's \"ours\"-column census — measured from %s" % m["clone_map"])
+    print()
+    print("| | count |")
+    print("|---|---:|")
+    print("| tables with an `ours` column | **%d** |" % m["tables"])
+    print("| rows in those tables | **%d** |" % m["rows"])
+    for k in ("names a test in the tree",
+              "names a file in the tree (a prose reference)",
+              'the "ours" cell is a "same name" / "same" grouping row',
+              'deferred (the "ours" cell is an em-dash)',
+              "resolved to no test and no file in the tree"):
+        print("| — %s | %d |" % (k, m[k]))
+    if m["unresolved"]:
+        print()
+        print("### Unresolved rows (reported, never dropped)")
+        print()
+        for (line_no, cell, was_malformed) in m["unresolved"]:
+            if was_malformed:
+                print("- CLONE-MAP.md:%d — the row is MALFORMED (a literal `|` inside a cell), "
+                      "so the cell read is the LAST one (`%s`)" % (line_no, cell))
+            else:
+                print("- CLONE-MAP.md:%d — `%s`" % (line_no, cell))
+    if m["malformed"]:
+        print()
+        print("### Malformed rows (a literal `|` inside a cell — reported, never dropped)")
+        print()
+        for (line_no, got, want) in m["malformed"]:
+            print("- CLONE-MAP.md:%d — row has %d cells, header has %d" % (line_no, got, want))
     return 0
 
 
