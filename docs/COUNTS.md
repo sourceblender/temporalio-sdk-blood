@@ -1415,6 +1415,12 @@ status-less unit tables (not counted): 19 (167 rows would be added)
 > adjudication booked 67 landed legs + 34 deferred legs into it) and the inclusive aggregate
 > 835 → 936 rows / 70 → 72 tables (the two new booking tables). Reproduce with
 > `tools/count-parity.py --totals`; `--check` is green.
+>
+> **Re-measured 2027-01-02 (`feat/name-audit`, `7d885da`).** The 61 deferred name rows were
+> audited and **no verdict flipped**, so this block did not move: names stay **58 matched /
+> 7 different / 61 deferred**, inclusive **936 = 810 legs + 126 names**. The one ledger edit
+> in that pass corrected a blocker citation (`RegisterNamespaceOptions`) and left the verdict
+> word `deferred`. Reproduce with `tools/count-parity.py --totals`.
 
 > **Refresh (2027-01-02, branch `feat/search-attributes`).** The leg unit grew 810 → 849 rows:
 > this lane's ONE new table (the 44-leg `search_attributes` module booking, CLONE-MAP §"The
