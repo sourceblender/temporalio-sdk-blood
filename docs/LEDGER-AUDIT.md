@@ -979,3 +979,36 @@ nobody audits.**
 At the tip where the line was first required, the measurement was **17 tables,
 161 rows, not counted.** The classification of those 17 — inventory or lost
 column — is a reading of the rows, not a property of the counter.
+
+### 11.13 A ledger whose timestamps run ahead of its own commits has no ordering (2027-01-02)
+
+**Banked from the doc-date sweep.** CLONE-MAP's stated purpose is that every
+intentional difference gets a dated entry, so a later session can tell a port
+bug from a chosen difference. At the tip where this was written, every commit
+in the history was dated 2026-12-31, 2027-01-01, or 2027-01-02 — and docs/
+still carried stamps three and four days later, including gatekeeper refresh
+notes. Lanes had drifted 3–4 days forward twice, copying each other's stamps.
+A date that has not happened yet is not an order: you cannot tell which
+divergence was in force when, which is the entire use of the dates. It is also
+the kind of thing a reviewer finds in one `git log` comparison, in the artifact
+whose whole claim is verifiability.
+
+**The rule.** **A ledger whose timestamps run ahead of its own commits has no
+ordering, and ordering is what the dates are for.**
+
+- Stamp from `date`, or from `git log -1 --format=%ad --date=short` of the
+  commit that introduced the line. Never from memory.
+- A brief's date is not evidence of the date. A brief quotes a date at a lane;
+  the lane then stamps it. That is how the drift copied itself.
+- If the introducing commit cannot be determined, write `date unverifiable`.
+  An honest unknown beats a confident fiction — the same rule this audit
+  already applies to verdicts. This pass had to use that marker zero times;
+  the merges were still datable.
+- `tools/doc-dates.py --check` refuses a doc date later than HEAD and names
+  the file:line. `--self-test` is the teeth (scratch content after HEAD goes
+  red; the same content at HEAD's date, and a past date, go green). CI job
+  `doc-dates`.
+
+This is §9's rule in its date form. §9: *a null is only credible if the query
+is visible.* §11.11: *a count is only trustworthy if its derivation is printed
+next to it.* Here: **a date is only an ordering if it is a commit's date.**

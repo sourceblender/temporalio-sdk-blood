@@ -186,6 +186,12 @@ blood map --sig 'std.*<keyword>*'
   impact.
 - Link the issue when there is one.
 - Log intentional divergences from sdk-rust in `docs/CLONE-MAP.md`.
+  **Stamp the entry from `date`, never from memory** — `date +%Y-%m-%d`, or
+  `git log -1 --format=%ad --date=short` for the commit that introduced the
+  line. This repo's lanes have drifted 3–4 days forward twice.
+  A brief's date is not evidence of the date.
+  `python3 tools/doc-dates.py --check` rejects a stamp later than HEAD
+  (CI job `doc-dates`).
 - Wait for checks and review before merging.
 
 Never put credentials, private hostnames, personal data, conversation text,
