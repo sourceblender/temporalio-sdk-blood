@@ -10,10 +10,16 @@ path and commit); the vendored `.proto` trees keep their own upstream licenses.
 I am asking whether an independent-language port of this SDK is in scope for this repository, and if
 so, what a good home for it looks like.
 
+*(Everything below was measured at `8904f75` — **121 PRs opened, 120 merged** at that commit,
+**122 / 121** after this branch's own landing — by re-running the tools named beside each figure.
+The two most recent landings are #120, a `cancel_during_timer` re-do that added **no** test and
+kept its verdict, and #121, which added **one** test and moved **two** verdicts; the longer
+audit trail is in [`docs/SUBMISSION.md`](SUBMISSION.md), which is measured at the same commit.)*
+
 ## What is demonstrated
 
-**The suite.** `blood test` — **1180 passed, 98 skipped, 0 failed** (1278 declared). With a dev
-server: `TEMPORAL_LIVE=1 blood test` — **1269 passed, 9 skipped, 0 failed**. *(`tools/status.sh
+**The suite.** `blood test` — **1181 passed, 99 skipped, 0 failed** (1280 declared). With a dev
+server: `TEMPORAL_LIVE=1 blood test` — **1271 passed, 9 skipped, 0 failed**. *(`tools/status.sh
 --print`, verdict cache bypassed.)*
 
 **The interop proof.** CI runs Temporal's *own* Rust `hello-world-worker` — built from sdk-rust at
@@ -38,16 +44,16 @@ scratch. The one divergent table (`ACTIVITY`, 4 port-only rows) is a dated, deli
 --totals`.)*
 
 ```
-inclusive:        61 tables, 632 rows, 488 matched, 102 different, 40 deferred, 2 unclassified
-inclusive (legs): 60 tables, 611 rows, 488 matched, 102 different, 19 deferred, 2 unclassified
+inclusive:        61 tables, 632 rows, 489 matched, 103 different, 38 deferred, 2 unclassified
+inclusive (legs): 60 tables, 611 rows, 489 matched, 103 different, 17 deferred, 2 unclassified
 inclusive (names): 1 table,   21 rows,   0 matched,   0 different, 21 deferred, 0 unclassified
-contemporaneous:  60 tables, 592 rows, 450 matched, 100 different, 40 deferred, 2 unclassified
+contemporaneous:  60 tables, 592 rows, 451 matched, 101 different, 38 deferred, 2 unclassified
 ```
 
 **Do not blur these.** `contemporaneous` excludes the reconstructed Lane 1 table; `inclusive` adds it
 back. Within each scope **611 leg rows ≠ 632 rows**: the extra 21 are public API *type names* in one
 table (`CoreMeter`, `CustomMetricAttributes`, …) — a different unit, not 21 unported tests. So
-**deferred is 19 legs + 21 names = 40**, neither 40 legs nor 19. The 2 `unclassified` figures are
+**deferred is 17 legs + 21 names = 38**, neither 38 legs nor 17. The 2 `unclassified` figures are
 verdict cells with no verdict word; they are reported by name, never dropped. Leg rows are also not
 unique upstream tests — the roll-up keys on *(upstream name, leg)*.
 
@@ -58,7 +64,7 @@ git clone https://github.com/sourceblender/temporalio-sdk-blood.git && cd tempor
 curl -fsSL https://blood-lang.org/install.sh | sh    # Blood 0.0.28 is pinned in workspace.blood
 export PATH="$HOME/.blood/bin:$PATH"
 
-blood test                                        # -> picked=1278 passed=1180 skipped=98 failed=0
+blood test                                        # -> picked=1280 passed=1181 skipped=99 failed=0
 blood check && blood lint                        # -> ok; 3 intentional advice findings
 sh tools/build-examples.sh                        # -> 6/6 build targets
 sh tools/status.sh --check                        # -> the README's Status block is current
@@ -133,12 +139,33 @@ dropped: upstream delivers server-initiated activity cancellation over the **Nex
 
 ## What is **not** done
 
-- **19 deferred leg rows** *(from `tools/count-parity.py`)*, by family: the leftover integ-sweep
-  ledger (4), the worker-descriptor integ legs (4), the tuner `slot_provider` unit tests (3), the
-  sticky-queue/poller-concurrency table (2), the `schedules.rs` unit tests (2), the `heartbeat.rs`
-  unit tests (2), the Nexus command annotation (1), the `options.rs` deployment-versioning leg (1).
-  Each names the symbol it waits on: `WorkerDeploymentOptions`, the interceptor seam, the live
-  closed-workflow query replay, `ResourceBasedSlotSupplier`, the Nexus command poller, external storage.
+- **17 deferred leg rows** *(from `tools/count-parity.py`; the leg unit of the inclusive scope)*.
+  Every one names the symbol it waits on — no folklore, no bare "not yet". The 17 rows
+  are 14 table lines below; one row names two upstream legs:
+
+  | their leg | waits on |
+  |---|---|
+  | `wft_poller.rs::target_change_wakes_balancer`, `small_cache_does_not_starve_nonsticky_poller` | the `StickyPollerShared` watch (Blood has no async watch, and the permit-starvation race needs one) |
+  | `cancel_nexus_operation_command_is_annotated` | the Nexus machine — no Nexus, by decision (below) |
+  | `tuner_holder_options_nexus_resource_based`, `tuner_holder_options_all_slot_types` | `ResourceBasedSlotSupplier` (absent; `TunerError.ResourceBasedNotImplemented` is the stand-in) |
+  | `tuner_holder_options_nexus_custom` | trait objects — Blood has none, so a custom supplier is not representable |
+  | `schedule_updates_do_not_store_a_retained_action_again`, `schedule_update_stores_a_replacement_action` | `experimental` external storage |
+  | `options.rs::child_versioning_overrides_map_to_command` | `VersioningOverride` / `WorkerDeploymentBased` — the standing deployment-versioning deferral |
+  | `heartbeat_reports_auto_enroll_after_worker_starts` | an in-memory poller meter (their `activity_poller_info` is filled only when one exists; the port has none) |
+  | `worker_command_cancel_activity` | the Nexus command poller — `WorkerConfig.validate` still rejects `enable_nexus` |
+  | `docker_worker_heartbeat_basic`, `worker_heartbeat_without_exporter` | heartbeat collection of `PluginInfo` / `StorageDriverInfo` (the proto types exist; they are not copied onto the heartbeat) |
+  | `docker_worker_heartbeat_tuner` | `ResourceBasedSlotSupplier` (as above) |
+  | `worker_heartbeat_reports_storage_driver_types` | `WorkerConfig.storage_drivers` (absent; `StorageDriverInfo` is a proto type, not collected) |
+  | `workflow_tests.rs::wft_timeout_doesnt_create_unsolvable_autocomplete` | the remote-activity WFT-timeout heartbeat |
+  | `workflow_tests.rs::slow_completes_with_small_cache` | `WorkerInterceptor.on_workflow_activation_completion` — Blood has no trait objects, and the leg's observable *is* the interceptor's 100 ms sleep |
+  | `workflow_tests.rs::deployment_version_correct_in_wf_info` | `WorkerVersioningStrategy.WorkerDeploymentBased` |
+
+  **One row dissolved, one row landed.** `both_normal_and_sticky_pollers_poll_concurrently` was
+  deferred as "concurrent pool + a mock that records `sticky_queue_name`" — but it already
+  existed as `different`. PR #121's sweep restated it: a stale deferral that named a gap which
+  was not a gap. **No new test.** That is the shape of a deferral that has gone stale: the
+  ledger said "missing" about something the tree already had. The same sweep landed the leg
+  `fail_legacy_query` was deferred on, so that row is now **matched**.
 - **21 deferred public API type names**, in one table — a different unit from the legs above, and all
   of `temporalio-common`'s remaining 21 names.
 - **Client mTLS and a differing SNI.** An `https://` target or a set `tls_options` opens

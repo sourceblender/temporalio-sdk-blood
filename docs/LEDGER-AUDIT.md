@@ -875,3 +875,41 @@ afterwards. §9a has the rule in full: **union for prose, dedupe by key for tabl
 re-measure `--totals` after any conflict inside a table.** The generalisation: **a
 conflict marker is not a signal — the count is.** The tool that owns the number has to be
 re-run after the merge, or the number drifts wearing the gate's clothes.
+
+### 11.10 The third artifact this week — measure at the merge, not at the draft (2027-01-02)
+
+**Banked from the upstream-PR lane.** Three artifacts drafted this week had their tool
+figures go stale between drafting and landing: this audit's §11.8 pass (measured at
+`bc1b8b8`, superseded twice), `docs/COUNTS.md`'s headline (regenerated at each merge by
+its owner, so it never went stale — the *prose restatements* of it did), and the
+upstream PR cover letter `docs/UPSTREAM-PR.md` (measured at `a37cff1`, superseded by #120
+and #121 within the hour). Each was correct when written and wrong when merged, and the
+failure is invisible to every gate in the repo — `count-parity --check` reads
+`docs/COUNTS.md`'s canonical lines, `status.sh --check` reads README's **generated**
+block, and neither reads the prose that restates the same figures. §11.6 named this
+("a gate that reads one canonical copy does not police its restatements"); this is the
+third instance, and it is the instance that makes the rule cheap.
+
+**The rule.**
+
+- **Measure at the merge, not at the draft.** Any document quoting tool-derived figures
+  must be re-run against the tip **in the same commit that lands it**. A draft measured
+  against `origin/main` is a draft measured against a tree that is about to move.
+- **Re-run the tool; do not re-edit the number.** The whole point of the tools is that
+  the figure is reproducible — a hand-edited figure is exactly the thing the tools
+  exist to replace. Every refresh in this pass was produced by re-running
+  `tools/status.sh --print`, `tools/count-parity.py --totals`,
+  `tools/api-audit-count.py` and `tools/machine-compare.py` at the new tip, not by
+  transcribing the previous document with the digits changed.
+- **Say which landing moved what.** A refresh that only carries the new numbers loses
+  the distinction §1.3 exists to protect: a landing that adds a **test** and a landing
+  that **restates a verdict** move the same counters in opposite directions. #120
+  (`cancel_during_timer`) moved **no** test and **no** verdict — a body rewrite that kept
+  its verdict; #121 (+1 test) moved **two** verdicts. Quoting the totals alone would
+  read both as "work landed".
+
+This is §9's rule in its third form. §9: *a null is only credible if the query is
+visible.* §9a: *a conflict marker is not a signal — the count is.* §11.9: *the tool that
+owns the number has to be re-run after the merge.* Here: **a figure that is re-stated in
+prose has to be re-measured against the tree it will ship with — and the measurement, not
+the edit, is the deliverable.**
