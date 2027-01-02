@@ -7502,3 +7502,40 @@ Two different holes on our side, checked against the named collisions:
   `retained == 0` immediately (`hello_world_live_tests.blood`). Turning ending-eviction on by
   default would break that pin. `query_after_execution_complete (evict)` keeps the cache-of-one
   workaround so `keep_finished` retains the run; the reason is written at the leg.
+
+## Query-expired ordering — checked before history apply (2027-01-04, branch `feat/wft-order`)
+
+Verified in the current tree after PR #107 (retention moved; this check had not). Upstream
+`_incoming_wft` (`managed_run.rs:254`) AutoFails `Fatal("Query expired")` when
+`was_legacy_query && wft_started_id == 0 && previous_wft_started_id < get_last_wft_started_id()`
+**before** `new_work_from_server`. We applied first (`wm_new_work_from_server`) and only then
+checked, so the id was the post-apply one. A legacy query the run had already moved past, whose
+history would not apply, therefore nondeterminism-errored and never reached the short-circuit.
+
+Fixed. The id compared is the cached machines' last started id. Pinned by
+`query_expired_short_circuits_before_history_apply`: the query history carries an activity the
+run never commanded. With the short-circuit forced off, apply fails (`Timer machine does not
+handle this event`) and the query is answered with a nondeterminism cause. With the fix, the
+query RPC is `Query expired` / `WorkflowWorkerUnhandledFailure` and no `RespondWorkflowTaskFailed`
+is sent.
+
+**The three legs do not land.** None of them hit the expiry predicate:
+
+| their leg | why the predicate is false |
+|---|---|
+| `core_tests/queries.rs::query_replay_with_continue_as_new_doesnt_reply_empty_command` | `queries` map, not a legacy query. `was_legacy_query` is false |
+| `core_tests/queries.rs::legacy_query_combined_with_timer_fire_repro` | the legacy task is `ToTaskNum(2)` and does not set `started_event_id = 0`, so `wft_started_id != 0` |
+| `core_tests/queries.rs::a_cached_run_takes_the_next_task_after_a_legacy_query_fails_to_catch_up` | `started_event_id = 0`, but AllHistory's `previous_started_event_id` equals the cached run's last started id (the first WFT). `previous < last` is false |
+
+**Remaining blocker, symbol level.** The catch-up query's history includes a timer the cached run
+(which scheduled a local activity) did not command. `wm_handle_command_event` raises
+`nondeterminism("No command scheduled for event")` (`workflow_machines.blood:1241`, the same empty
+pop as `workflow_machines.rs:1198`). `wf_autofail_history_apply` reports reason `.Nondeterminism`.
+`is_no_report_query_fail` is true only for `.Unspecified` / `.PaginationOrHistoryFetch`, so the
+pending legacy query takes kind `.LegacyQuery` and `respond_legacy_query` answers it. That kind
+table is `failed_completion` (`managed_run.rs:698`). **Suppressing the `LegacyQuery` arm would
+diverge from that function.** The legs' zero-query-RPC observable is not produced there: upstream
+holds the query behind the outstanding LA workflow task (`buffer_wft_if_outstanding_work`) and
+drops it on eviction, so `failed_completion` never sees it. Our poll loop supersedes a new task
+for a run that still holds work (the `hold` decision in `workflows.blood`) instead of buffering
+it. Not fixed here.
