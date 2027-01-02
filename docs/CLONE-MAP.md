@@ -1150,7 +1150,7 @@ Parity oracle — their tests by name:
 | `core_tests/workflow_tasks.rs::a_nondeterminism_failure_in_a_later_activation_of_a_replayed_task_sends_one_command` | `worker_tests.blood::a_nondeterminism_failure_in_a_later_activation_of_a_replayed_task_sends_one_command` | matched |
 | `core_tests/local_activity_workflow_task.rs::a_local_activity_names_the_live_task_that_dispatched_it` | `worker_tests.blood::a_local_activity_names_the_live_task_that_dispatched_it` | matched |
 | `core_tests/local_activity_workflow_task.rs::a_retry_that_core_runs_keeps_the_dispatching_task` | `worker_tests.blood::a_retry_that_core_runs_keeps_the_dispatching_task` | matched |
-| `core_tests/local_activity_workflow_task.rs::failed_tasks_from_every_history_page_are_named` | — | **deferred** (see below) |
+| `core_tests/local_activity_workflow_task.rs::failed_tasks_from_every_history_page_are_named` | — | matched — `worker_tests.blood::failed_tasks_from_every_history_page_are_named` asserts (21, 11) and `failed_tasks == [8, 16]`; the 2026-12-31 "paging stamp absent" note is stale |
 
 Deferred to M5b-2b / later (dated):
 
@@ -7786,3 +7786,10 @@ stage 2e. Both have since landed (`apply_jobs`'s `NotifyHasPatch` arm, `Workflow
 `ChangesWf` (`writes_change_markers`, patch id `integ_test_change_name`, the 100/200/100 ms
 timer shape). A clean replay is their `worker.run().unwrap()`. Offline, one targeted run green.
 The completion payload is an empty `Payload` (their `Ok(())`); the history accepted it.
+
+## Deferred triage — `failed_tasks_from_every_history_page_are_named` (2027-01-03)
+
+The 2026-12-31 note deferred this on `add_wfe_started_with_wft_timeout` (absent) and a paged
+mock client. Both are in the tree, and `packages/core/worker_tests.blood` already ports the
+leg by name: started id 21, previous 11, `failed_tasks == [8, 16]`, `previous_started_time`
+from event 11. The status cell was the stale part. No new test.
