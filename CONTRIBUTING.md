@@ -100,6 +100,36 @@ at it if it is not at `~/Projects/sdk-rust`). CI's `api-audit` job runs
 upstream figures exactly — so a change to the counting regexes fails the
 build instead of silently restating the coverage percentage.
 
+### Refresh the machine inventory when a table changes
+
+`docs/MACHINE-INV.md`'s "leg for leg" claim is measured too, by
+`tools/machine-compare.py`:
+
+```sh
+python3 tools/machine-compare.py                # the per-table verdicts
+python3 tools/machine-compare.py --table ACTIVITY  # one table's extra/missing rows
+python3 tools/machine-compare.py --json         # machine-readable
+```
+
+**When your PR edits a `pub const *_TRANSITIONS` table** in
+`packages/core/machines.blood`, re-run the tool and update
+`docs/MACHINE-INV.md`'s §2 table, §3 and §4b with the new counts — and say
+**"verified at `<SHA>` on `<date>`"**, the same convention the API-audit
+refresh established. A table that gains a row upstream does not have is a
+**port-only row**, and it must be logged as a divergence in
+`docs/CLONE-MAP.md` and marked `PORT DIVERGENCE` in the machine source; the
+inventory's `extra` verdict is exactly the signal that a divergence is
+undocumented.
+
+The tool needs only Python 3 — no toolchain, no dev server — and a local
+checkout of `temporalio/sdk-rust` (READ-ONLY; `SDK_RUST_ROOT` or
+`--upstream-dir` point at it if it is not at `~/Projects/sdk-rust`).
+
+**A trap this tool exists to avoid:** upstream's `fsm!` legs nest parentheses
+inside the event's payload type (`ActivityTaskScheduled(ActTaskScheduledData)`),
+so a non-greedy `.*?` pattern drops those legs — which makes a correct port
+look like it has extra rows. The tool parses with a paren-balanced scanner.
+
 Live tests need a local Temporal server:
 
 ```sh

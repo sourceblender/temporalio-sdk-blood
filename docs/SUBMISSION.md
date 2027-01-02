@@ -43,6 +43,7 @@ real defect reached `main` while that class of defect was unguarded.
 | [`tools/status.sh`](../tools/status.sh) | **README Status-block drift** | the block carried five numbers every landing invalidated; three lanes hand-refreshed it and the gatekeeper corrected it twice — once for an off-by-one from a loose `rg` pattern (the `covered_transition(` pattern also matches the `pub fn` *definition*), once for a half-updated block (the offline row updated, the live row left behind). `--check` measures and compares; `--self-test` breaks one number at a time and asserts the check *rejects* each |
 | [`tools/count-parity.py`](../tools/count-parity.py) | **a stale parity roll-up** | PR #91 added tables and the roll-up stayed at 44/445 while the tree measured 46/467 — nothing failed for a full landing. `--check` measures the CLONE-MAP and fails when `docs/COUNTS.md`'s two canonical lines disagree; `--self-test` proves the gate has teeth |
 | [`tools/api-audit-count.py`](../tools/api-audit-count.py) | **method drift in the API-audit numbers** | the coverage percentage was recomputed by hand each time, so a regex or path change could silently restate it. `--self-test` measures the upstream tree at the **pinned** sdk-rust ref and asserts the figures are byte-for-byte PR #85's published ones; a moved ref fails the gate rather than quietly moving the number |
+| [`tools/machine-compare.py`](../tools/machine-compare.py) | **a stale machine-table comparison** | `docs/MACHINE-INV.md`'s "leg for leg" claim was hand-parsed, and the parser **under-counted upstream** (a non-greedy `.*?` stops at the first `)`, dropping every leg whose event carries a payload type). The comparison is now a tool with a paren-balanced scanner, and it found that the `ACTIVITY` table carries **4 port-only rows** the document never mentioned |
 
 *(`blood check`/`test`/`lint` are three CI steps; the other four are four jobs. Each job has
 its own name so a failure reports as that gate failing, not as a confusing `test` failure.)*
@@ -62,19 +63,30 @@ reconstruction, not a contemporaneous lane); `inclusive` adds it back — a diff
 
 ### 1.4 The machine inventory
 
-**15 of upstream's 16 live workflow state machines**, **173 coverage rows**, and the tables
-match **leg for leg in both directions** — no upstream leg missing, no row of ours extra.
-The comparison is mechanical: each upstream `fsm!` leg's `(from_state, event, to_state)`
-triple is compared against every `covered_transition(...)` row after normalising the event
-name (upstream carries a payload type and a handler; the port carries the bare name).
-`docs/MACHINE-INV.md` §4a–§4d give the reproduction commands.
+**15 of upstream's 16 live workflow state machines**, **173 coverage rows**, and **14 of the
+15 tables match upstream leg for leg, in both directions** — no upstream leg missing, no
+row of ours extra. The comparison is mechanical: each upstream `fsm!` leg's
+`(from_state, event, to_state)` triple is compared against every `covered_transition(...)`
+row after normalising the event name (upstream carries a payload type and a handler; the
+port carries the bare name). `python3 tools/machine-compare.py` re-derives every verdict;
+`docs/MACHINE-INV.md` §4a–§4d give the method and the reproduction commands.
 
-The one live machine we do not have is `NexusOperationMachine` (43 upstream legs) —
-**deferred by decision**, not overlooked (§3.3). Upstream's 17th file,
+**The 15th table (`ACTIVITY`) has 4 port-only rows** — a deliberate, dated divergence, not
+an error: upstream's `(ScheduleCommandCreated, .Cancel)` *collapses*, while the port's
+immediate-cancel behaviour needs the activity to run and be cancelled with its own
+details, so the port emits the `RequestCancelActivityTask` with a predicted event id and
+absorbs the same completion's schedule command and the confirmation event. Logged in the
+CLONE-MAP §"The cancel lang surface — integ-sweep finding (4) closed" (2027-01-02) and
+marked `PORT DIVERGENCE` in the source.
+
+The one live upstream machine we do not have is `NexusOperationMachine` (43 upstream legs)
+— **deferred by decision**, not overlooked (§3.3). Upstream's 17th file,
 `cancel_nexus_op_state_machine.rs`, is **commented out of upstream's own build** — a machine
-upstream has *written and parked*, not one it ships.
+upstream has *written and parked*, not one it ships. Upstream's live leg count is **169**
+(214 written, minus the 43 Nexus legs and the 2 parked ones).
 
 ```sh
+python3 tools/machine-compare.py           # the per-table verdicts
 rg -c 'pub const [A-Z_]+_TRANSITIONS' packages/core/machines.blood   # -> 15
 rg -c '^\s+covered_transition\(' packages/core/machines.blood        # -> 173
 ```
@@ -172,6 +184,7 @@ blood lint                                    # -> 3 intentional advice findings
 sh tools/build-examples.sh                    # -> 6/6 build targets
 python3 tools/count-parity.py --check         # -> the parity roll-up is current
 python3 tools/api-audit-count.py --self-test  # -> the API-audit method did not drift
+python3 tools/machine-compare.py             # -> the machine tables vs upstream's legs
 sh tools/status.sh --check                    # -> the README's Status block is current
 
 # 3. the live suite — needs a dev server
@@ -332,8 +345,10 @@ Listed because a submission that hides its weak numbers is not reviewable.
 6. **The live figure is a clean-run figure, not a guarantee.** 1100/0 is what a clean run
    reports; the suite flakes (§1.5). **1017/0 offline is the reliable number.**
 7. **The machine inventory claims the *tables* match, not that the machines behave
-   identically.** `docs/MACHINE-INV.md` §6 says so explicitly. Behaviour parity lives in the
-   machine implementations and the CLONE-MAP's parity tables.
+   identically.** And it is **14 of 15** that match exactly: the `ACTIVITY` table carries
+   **4 port-only rows** for the immediate-cancel divergence (§1.4). `docs/MACHINE-INV.md`
+   §6 says so explicitly. Behaviour parity lives in the machine implementations and the
+   CLONE-MAP's parity tables.
 8. **The interop proof is one reference commit and one dev server.** The recorded run is
    sdk-rust `5aee6c9` on server 1.33.0 / CLI 1.11.0. It proves the wire, the payloads and the
    close-event semantics match *that* worker; it is not a matrix of Temporal versions.

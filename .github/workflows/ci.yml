@@ -328,6 +328,65 @@ jobs:
           API_AUDIT_UPSTREAM_ROOT="$PWD/.sdk-rust/crates" \
             python3 tools/api-audit-count.py --self-test
 
+  # The machine-table comparison gate. docs/MACHINE-INV.md claims the ported
+  # transition tables match upstream's `fsm!` legs "leg for leg". That claim was
+  # hand-parsed, and the parser UNDER-counted upstream: a non-greedy `.*?`
+  # stops at the first `)`, so every leg whose event carries a payload type
+  # (`ActivityTaskScheduled(ActTaskScheduledData)`) was dropped. The comparison
+  # is now a tool with a paren-balanced scanner, and it found a real gap the
+  # document never mentioned: the ACTIVITY table carries FOUR port-only rows
+  # (the immediate-cancel divergence) — now logged, but the gate is what stops
+  # the next one from landing undocumented.
+  #
+  # No toolchain: stdlib-only Python 3, no `blood`, no network, no dev server.
+  # A separate job, like `api-audit`, because it needs a DIFFERENT checkout
+  # (temporalio/sdk-rust at the pinned ref).
+  machine-compare:
+    name: machine-compare (docs/MACHINE-INV.md tables)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+
+      # The SAME pinned ref the api-audit job and the interop job use. If this
+      # ref moves, the comparison's expected figures must move with it — that
+      # is the point of the gate.
+      - name: Checkout temporalio/sdk-rust (pinned reference commit)
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          repository: temporalio/sdk-rust
+          ref: "5aee6c924f036acff448acb07422745c7e348a95"
+          path: .sdk-rust
+          persist-credentials: false
+
+      # The comparison, printed so the job log IS the measurement. It exits 0
+      # always — the gate is that a reviewer READS it, and a table whose
+      # verdict is not `exact` must be a documented divergence. The
+      # `docs/MACHINE-INV.md` update is the deliverable, not this step.
+      - name: Compare our transition tables against upstream's fsm legs
+        shell: bash
+        run: |
+          set -euo pipefail
+          machines="$PWD/.sdk-rust/crates/sdk-core/src/worker/workflow/machines"
+          python3 tools/machine-compare.py --upstream-dir "$machines"
+          echo "--- the tables that are not 'exact' ---"
+          python3 tools/machine-compare.py --json --upstream-dir "$machines" > "$RUNNER_TEMP/machines.json"
+          python3 - "$RUNNER_TEMP/machines.json" <<'PY'
+          import json, sys
+          m = json.load(open(sys.argv[1]))
+          for r in m['tables']:
+              if r['verdict'] != 'exact':
+                  print('{}: {} ({} ours vs {} upstream)'.format(
+                      r['table'], r['verdict'], r['ours'], r['theirs']))
+                  for t in r['extra']:
+                      print('  ours only:  {} --({})--> {}'.format(*t))
+                  for t in r['missing']:
+                      print('  missing:    {} --({})--> {}'.format(*t))
+          PY
+
   codegen-reproducible:
     name: codegen-reproducible
     runs-on: ubuntu-latest

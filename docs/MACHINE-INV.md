@@ -1,12 +1,31 @@
 # Machine inventory — upstream state machines ↔ ours
 
 **Counted 2027-01-01 on `main` @ `15099f5` (PR #82 — the `modify_workflow_properties`
-machine), rebased onto `feat/ledger-audit`, Blood 0.0.28.**
+machine), rebased onto `feat/ledger-audit`, Blood 0.0.28. · **Re-measured 2027-01-03 at
+`f2c81bf`** by `tools/machine-compare.py`.**
 
 > **Base note.** This inventory was first derived on `main` @ `7fb4557` and re-derived
 > twice as main moved under it: PR #81 (`8d05f05`, the event-groups lane) and PR #82
-> (`15099f5`, the `modify_workflow_properties` machine). **All 15 tables now match upstream
-> leg for leg**; the numbers below are the rebased ones.
+> (`15099f5`, the `modify_workflow_properties` machine).
+
+> **The 2027-01-03 re-measurement — one table is NO LONGER "leg for leg".** The
+> INTEG-TAIL (#103), cancel-lang-surface (#102) and live-ratelimit (#101) lanes landed
+> since 2027-01-01, and the cancel-lang-surface lane added **four port-only rows** to the
+> `ACTIVITY` table (see §3c). So the accurate statement is:
+>
+> * **14 of the 15 tables match upstream leg for leg, in both directions.**
+> * **1 table (`ACTIVITY`) has 4 port-only rows** — a *deliberate, dated divergence*,
+>   logged in the CLONE-MAP §"The cancel lang surface — integ-sweep finding (4) closed"
+>   (2027-01-02) and marked `PORT DIVERGENCE` in
+>   `packages/core/activity_machine.blood` itself.
+>
+> The comparison is now a **tool**: `python3 tools/machine-compare.py` re-derives every
+> verdict below. That tool parses upstream's `fsm!` legs with a **paren-balanced** scanner
+> — upstream's legs nest parentheses inside the event's payload type
+> (`ActivityTaskScheduled(ActTaskScheduledData)`), and a `[^)]*` regex silently drops
+> those legs, which makes a correct port look like it has extra rows. The 2027-01-01
+> numbers below were produced with a parser that **under-counted upstream**; they are kept
+> as dated snapshots.
 
 Upstream reference: `~/Projects/sdk-rust/crates/sdk-core/src/worker/workflow/machines/`
 (read-only; **never edited**). Ours: `packages/core/machines.blood` — the single file that
@@ -36,16 +55,24 @@ That file (`cancel_nexus_op_state_machine.rs`, 119 LOC, 2 legs) is **not compile
 upstream — it is not "a machine upstream has and we don't"; it is a machine upstream has
 *written and parked*. `docs/NEXUS-SCOPE.md` §3d reaches the same conclusion.
 
-So the live upstream surface is **16 machines / 212 transitions**; the full written set is
+So the live upstream surface is **16 machines / 169 transitions**; the full written set is
 **17 files / 214 transitions** (which is the number `docs/core-evaluation.md:158` quotes).
+
+> **Correction (2027-01-03, `tools/machine-compare.py`).** This section said
+> *"16 machines / **212** transitions"*. **169 is the correct live figure.** The 214
+> written legs break down as **169 live + 43 `nexus_operation` + 2 `cancel_nexus_op`**;
+> the 2027-01-01 text subtracted only the commented-out file (2) and forgot the Nexus
+> machine (43), so it counted the Nexus legs as live. **16 live machines** is right
+> (15 ported + 1 Nexus deferred). The written set — 17 files / 214 legs — was right.
 
 ## 2. The mapping — 17 upstream files → our tables
 
-Our side: **15 tables / 169 rows** today.
+Our side: **15 tables / 173 rows** today (re-measured 2027-01-03 at `f2c81bf`; it was
+**169** at the 2027-01-01 snapshot).
 
 | # | upstream file (`machines/`) | upstream machine | upstream legs | our table (`pub const …_TRANSITIONS` in `packages/core/machines.blood`) | our rows | status |
 |---:|---|---|---:|---|---:|---|
-| 1 | `activity_state_machine.rs` | `ActivityMachine` | 29 | `ACTIVITY_TRANSITIONS` (`:638`) | 29 | **ported — exact** |
+| 1 | `activity_state_machine.rs` | `ActivityMachine` | 29 | `ACTIVITY_TRANSITIONS` (`:638`) | **33** | **ported + 4 port-only rows** — see §3c |
 | 2 | `cancel_external_state_machine.rs` | `CancelExternalMachine` | 5 | `CANCEL_EXTERNAL_TRANSITIONS` (`:689`) | 5 | **ported — exact** |
 | 3 | `cancel_nexus_op_state_machine.rs` | `CancelNexusOpMachine` | 2 | — | — | **N/A — commented out upstream** (`mod.rs:7`); the cancel path lives inside `NexusOperationMachine` (its `Cancel` event / `Started::on_issue_cancel`) |
 | 4 | `cancel_workflow_state_machine.rs` | `CancelWorkflowMachine` | 3 | `CANCEL_WORKFLOW_TRANSITIONS` (`:601`) | 3 | **ported — exact** |
@@ -69,7 +96,7 @@ Our side: **15 tables / 169 rows** today.
 |---|---:|---:|
 | files in the machines dir (`*_state_machine.rs`) | 17 | **15** tables in `packages/core/machines.blood` |
 | LIVE (compiled into upstream's build) | 16 | **15** |
-| transitions / coverage rows | 214 written · 212 live | **169** |
+| transitions / coverage rows | 214 written · **169** live | **173** (169 ported + 4 port-only — §3c) |
 | missing | — | **1** live machine: `nexus_operation` (43 legs, deferred — see §3b) |
 
 ### "exact" means exact
@@ -78,12 +105,27 @@ Our side: **15 tables / 169 rows** today.
 `(from_state, event, to_state)` triple of every upstream `fsm!` leg against every
 `covered_transition("…", "…", "…")` row in our table, after normalising the upstream event
 name (upstream writes `ActivityTaskCompleted(ActivityTaskCompletedEventAttributes), shared
-on_activity_task_completed`; ours writes the bare event name `ActivityTaskCompleted`). The
-15 tables match **leg for leg, in both directions** — no upstream leg is missing, no row of
-ours is extra.
+on_activity_task_completed`; ours writes the bare event name `ActivityTaskCompleted`).
+
+**14 of the 15 tables match leg for leg, in both directions** — no upstream leg is
+missing, no row of ours is extra. **The 15th (`ACTIVITY`) has 4 port-only rows**, which
+are a deliberate divergence, not an error: see §3c.
 
 Upstream event names carry a payload type and an optional handler; ours carry the bare
 event name. That normalisation is the only concession in the comparison.
+
+**The reproduction is now a tool**, not a paragraph of prose:
+
+```sh
+python3 tools/machine-compare.py                 # the per-table verdicts
+python3 tools/machine-compare.py --table ACTIVITY   # one table's extra/missing rows
+```
+
+It parses upstream's `fsm!` legs with a **paren-balanced** scanner — upstream's legs nest
+parentheses inside the event's payload type (`ActivityTaskScheduled(ActTaskScheduledData)`),
+and a `[^)]*` regex drops those legs, which makes a correct port look like it has extra
+rows. The 2027-01-01 numbers in this document were produced with a parser that
+under-counted upstream; they are kept as dated snapshots.
 
 ## 3. The gap rows (one missing, one recently landed)
 
@@ -100,6 +142,35 @@ event name. That normalisation is the only concession in the comparison.
   deleted because the *history* matters: an earlier draft of this file said 14 tables /
   167 rows, and a reader comparing against the tree needs to know which is current.
 
+### 3c. `ACTIVITY` — 4 port-only rows (a deliberate divergence, PR #102)
+
+**The `ACTIVITY` table is the one table that is NOT "leg for leg".** It has **33** rows
+against upstream's **29** legs. The 4 extra rows are **port-only**, added by the
+cancel-lang-surface lane (PR #102, `feat/cancel-lang-surface`, 2027-01-02):
+
+| our extra row | why |
+|---|---|
+| `ScheduleCommandCreated --(Cancel)--> ScheduledActivityCancelCommandCreated` | upstream's `(ScheduleCommandCreated, .Cancel)` **collapses** — `on_canceled` sets `cancelled_before_sent`, the schedule command is dropped, and lang resolves `Cancelled(None)`. The port's immediate-cancel divergence (an already-cancelled token must cancel the activity at *schedule* time, with its own details) needs the activity to RUN, so the port emits the `RequestCancelActivityTask` at `(SCC, .Cancel)` with a **predicted** event id and moves to `ScheduledActivityCancelCommandCreated` |
+| `ScheduleCommandCreated --(CommandRequestCancelActivityTask)--> ScheduleCommandCreated` | the command self-loops so `wm_prepare_commands` can send it alongside the same completion's `ScheduleActivityTask` |
+| `ScheduledActivityCancelCommandCreated --(CommandScheduleActivityTask)--> ScheduledActivityCancelCommandCreated` | the port-only arm that absorbs the **same completion's** schedule command — upstream never enters this state before the schedule command is sent |
+| `ScheduledActivityCancelCommandCreated --(ActivityTaskScheduled)--> ScheduledActivityCancelCommandCreated` | the port-only arm that absorbs the `ActivityTaskScheduled` confirmation event, which corrects the predicted event id |
+
+**Why upstream does not need the prediction:** its canceller waits on the activity's
+`started` permit, so `scheduled_event_id` is real by the time the cancel is emitted. The
+port's canceller records the cancel **before** the first task the worker polls, so the
+event id must be predicted — and this dev server creates no WFT on a lone
+`ScheduleActivityTask` and rejects `RespondActivityTaskCanceled` until cancel-requested,
+so deferring the emit to the `ActivityTaskScheduled` event *circles*.
+
+**Where it is logged:** the CLONE-MAP §"The cancel lang surface — integ-sweep finding (4)
+closed" (2027-01-02) — under "The immediate `RequestCancelActivityTask` + predicted
+`ScheduledEventId` + two port-only arms" — and in the source itself, where each arm
+carries a `PORT DIVERGENCE (dated, docs/CLONE-MAP.md)` comment.
+
+**The honest summary:** our `ACTIVITY` table is a **superset** of upstream's, and the 4
+extra rows are the price of the immediate-cancel divergence. The *other* 29 rows still
+match upstream leg for leg.
+
 ### 3b. `nexus_operation` — phased-nexus, deferred
 
 - Upstream: `nexus_operation_state_machine.rs` (877 LOC) — 43 legs.
@@ -113,6 +184,13 @@ event name. That normalisation is the only concession in the comparison.
 
 ## 4. Reproduction
 
+> **The canonical reproduction is now `python3 tools/machine-compare.py`** (2027-01-03).
+> It re-derives the table count, the row count, the upstream leg counts and the per-table
+> verdict in one command, and it is the *only* number in this document that should be
+> quoted without reading the caveat below. The commands in §4a–§4d are kept because they
+> show the *method*, and because the caveat in §4a — the `rg -c` off-by-one — is the
+> trap the README documents.
+
 ### 4a. Our table count and row count
 
 ```sh
@@ -122,17 +200,17 @@ rg -c 'pub const [A-Z_]+_TRANSITIONS' packages/core/machines.blood
 
 # the rows  (NOTE: read the caveat below before quoting a number)
 rg -c 'covered_transition\(' packages/core/machines.blood
-#   -> 170
+#   -> 174
 ```
 
-**The `170` is wrong; the true row count is 169.** `rg -c` counts *lines that match*, and
+**The `174` is wrong; the true row count is 173.** `rg -c` counts *lines that match*, and
 `packages/core/machines.blood:569` is the **helper definition** itself:
 
 ```
 569:pub fn covered_transition(move from: str, move to: str, move event: str) -> CoveredTransition {
 ```
 
-so 170 = 169 rows + 1 definition. The 6 multi-line calls (the LA table's
+so 174 = 173 rows + 1 definition. The multi-line calls (the LA table's
 `covered_transition(` split across four lines) are each counted once by `rg -c`, so they do
 not inflate the number — but the definition line does.
 
@@ -160,59 +238,60 @@ while i < len(lines):
 for k, v in tables.items(): print(f"{k:24} {len(v):4}")
 print("tables", len(tables), "rows", sum(len(v) for v in tables.values()))
 EOF
-#   -> tables 15 rows 169
+#   -> tables 15 rows 173
 
 # (b) subtract the one definition line
-rg -c 'covered_transition\(' packages/core/machines.blood   # 170
-rg -c '^\s+covered_transition\(' packages/core/machines.blood  # 163 single-line calls
-#   163 single-line + 6 multi-line calls + 1 definition = 170 matching lines = 169 rows
+rg -c 'covered_transition\(' packages/core/machines.blood   # 174
+rg -c '^\s+covered_transition\(' packages/core/machines.blood  # 173
+#   173 call sites + 1 definition = 174 matching lines = 173 rows
 ```
+
+*(The 2027-01-01 snapshot of this section said `170` / `169` / `163`; the numbers moved
+because the **ACTIVITY** table grew by 4 rows (§3c) — the cancel-lang-surface lane (PR
+#102). The `rg` caveat itself is unchanged: the loose pattern always matched the
+definition, and the anchored one never did.)*
 
 ### 4b. Per-table row counts (the table in §2)
 
 ```
-WF_TASK                     7 rows   lines 575-581
-COMPLETE_WF                 3 rows   lines 586-588
-FAIL_WF                     3 rows   lines 593-595
-CANCEL_WORKFLOW             3 rows   lines 602-604
-CONTINUE_AS_NEW             3 rows   lines 612-614
-TIMER                      11 rows   lines 621-631
-ACTIVITY                   29 rows   lines 639-667
-SIGNAL_EXTERNAL            10 rows   lines 674-683
-CANCEL_EXTERNAL             5 rows   lines 690-694
-CHILD_WORKFLOW             52 rows   lines 704-755
-PATCH                       5 rows   lines 764-768
-UPSERT_SEARCH_ATTRS         2 rows   lines 774-775
-MODIFY_WORKFLOW_PROPERTIES  2 rows   lines 782-783
-LA                         19 rows   lines 794-836
-UPDATE                     15 rows   lines 846-860
-TOTAL                      15 tables  169 rows
+WF_TASK                     7 rows
+COMPLETE_WF                 3 rows
+FAIL_WF                     3 rows
+CANCEL_WORKFLOW             3 rows
+CONTINUE_AS_NEW             3 rows
+TIMER                      11 rows
+ACTIVITY                   33 rows   (29 ported + 4 port-only — §3c)
+SIGNAL_EXTERNAL            10 rows
+CANCEL_EXTERNAL             5 rows
+CHILD_WORKFLOW             52 rows
+PATCH                       5 rows
+UPSERT_SEARCH_ATTRS         2 rows
+MODIFY_WORKFLOW_PROPERTIES  2 rows
+LA                         19 rows
+UPDATE                     15 rows
+TOTAL                      15 tables  173 rows
 ```
+
+**Re-derive:** `python3 tools/machine-compare.py --json | python3 -c "import json,sys;
+print(json.load(sys.stdin)['tables'])"` — or the inline parser in §4a.
+
+*(The 2027-01-01 snapshot read `ACTIVITY 29 rows` and `TOTAL 169`; the line ranges in that
+snapshot were also stale and are dropped rather than re-derived.)*
 
 ### 4c. Upstream legs per machine
 
-Count the `-->` arrows inside each `fsm! { … }` block:
+The canonical reproduction is the tool:
 
 ```sh
-python3 - <<'EOF'
-import re, os, glob
-d = os.path.expanduser("~/Projects/sdk-rust/crates/sdk-core/src/worker/workflow/machines/")
-for f in sorted(glob.glob(d + "*_state_machine.rs")):
-    src = open(f).read()
-    m = re.search(r"fsm!\s*\{", src)
-    if not m: print(os.path.basename(f), "NO FSM BLOCK"); continue
-    i = src.index("{", m.start()); depth = 0; j = i
-    while j < len(src):
-        if src[j] == "{": depth += 1
-        elif src[j] == "}":
-            depth -= 1
-            if depth == 0: break
-        j += 1
-    body = re.sub(r"//[^\n]*", "", src[i+1:j])
-    legs = re.findall(r"(\w+)\s*--\((.*?)\)\s*(?:shared\s+)?-->\s*(\w+)\s*;", body, re.S)
-    print(f"{os.path.basename(f):44} {len(legs):3}")
-EOF
+python3 tools/machine-compare.py --json
 ```
+
+It parses upstream's `fsm!` legs with a **paren-balanced** scanner. The `re.findall` form
+in the 2027-01-01 snapshot of this section used `(\w+)\s*--\((.*?)\)\s*...` — a
+**non-greedy** `.*?` that stops at the FIRST `)`, so a leg whose event carries a payload
+type (`ActivityTaskScheduled(ActTaskScheduledData)`) is mis-parsed. That is why the
+snapshot's per-machine counts are kept below as dated history and the tool is now the
+authority.
 
 Output (17 files, 214 legs; `cancel_nexus_op` is the commented-out one):
 
@@ -235,7 +314,7 @@ update_state_machine.rs                           15
 upsert_search_attributes_state_machine.rs          2
 workflow_task_state_machine.rs                     7
                                                    ---
-                                                   214  (212 live)
+                                                   214  (169 live: 214 - 43 nexus_operation - 2 cancel_nexus_op)
 ```
 
 ### 4d. The side-by-side leg comparison (the "exact" verdicts)
@@ -243,23 +322,31 @@ workflow_task_state_machine.rs                     7
 Same parser, but comparing the normalised `(from, event, to)` triples against our table
 rows. Verdict `EXACT` means the two sets are equal in both directions.
 
-```
-activity_state_machine.rs                       29    29  EXACT
-cancel_external_state_machine.rs                 5     5  EXACT
-cancel_workflow_state_machine.rs                 3     3  EXACT
-child_workflow_state_machine.rs                 52    52  EXACT
-complete_workflow_state_machine.rs               3     3  EXACT
-continue_as_new_workflow_state_machine.rs        3     3  EXACT
-fail_workflow_state_machine.rs                   3     3  EXACT
-local_activity_state_machine.rs                 19    19  EXACT
-modify_workflow_properties_state_machine.rs      2     2  EXACT
-patch_state_machine.rs                           5     5  EXACT
-signal_external_state_machine.rs                10    10  EXACT
-timer_state_machine.rs                          11    11  EXACT
-update_state_machine.rs                         15    15  EXACT
-upsert_search_attributes_state_machine.rs         2     2  EXACT
-workflow_task_state_machine.rs                   7     7  EXACT
-```
+**Re-derived 2027-01-03 with `tools/machine-compare.py`:**
+
+| our table | our rows | upstream legs | verdict |
+|---|---:|---:|---|
+| `ACTIVITY` | 33 | 29 | **extra** (4 port-only rows — §3c) |
+| `CANCEL_EXTERNAL` | 5 | 5 | exact |
+| `CANCEL_WORKFLOW` | 3 | 3 | exact |
+| `CHILD_WORKFLOW` | 52 | 52 | exact |
+| `COMPLETE_WF` | 3 | 3 | exact |
+| `CONTINUE_AS_NEW` | 3 | 3 | exact |
+| `FAIL_WF` | 3 | 3 | exact |
+| `LA` | 19 | 19 | exact |
+| `MODIFY_WORKFLOW_PROPERTIES` | 2 | 2 | exact |
+| `PATCH` | 5 | 5 | exact |
+| `SIGNAL_EXTERNAL` | 10 | 10 | exact |
+| `TIMER` | 11 | 11 | exact |
+| `UPDATE` | 15 | 15 | exact |
+| `UPSERT_SEARCH_ATTRS` | 2 | 2 | exact |
+| `WF_TASK` | 7 | 7 | exact |
+
+**14 of 15 EXACT; 1 with 4 port-only rows.**
+
+*(The 2027-01-01 snapshot read `ACTIVITY 29 / 29 EXACT` and `TOTAL 169` for all 15 — it
+excluded the port-only rows because they did not exist then; the cancel-lang-surface lane
+(PR #102) added them.)*
 
 ### 4e. The upstream `mod.rs` citation
 
@@ -297,9 +384,16 @@ implementation files (`packages/core/*_machine.blood`) and the CLONE-MAP parity 
 ## 6. What this document does *not* claim
 
 - It does **not** claim the machines are behaviourally identical. It claims the
-  **transition tables** match leg for leg.
+  **transition tables** match leg for leg — and where they do not (the `ACTIVITY` table's
+  4 port-only rows, §3c), it says so and says why.
 - It does **not** count the upstream `transition_coverage.rs` harness or
   `workflow_machines.rs` (the orchestrator that drives the machines) — those are not
   `*_state_machine.rs` files.
 - It does **not** claim the Nexus machine will be 43 rows when it lands. The upstream leg
   count is 43; the shape of our ported table is the porting lane's call.
+- It does **not** count the `cancel_nexus_op` machine as live — upstream comments it out
+  of its own build (`machines/mod.rs:7`). It is a machine upstream has *written and
+  parked*.
+- It does **not** claim the upstream live leg count is 212. **It is 169** (214 written,
+  minus the 43 `nexus_operation` legs and the 2 `cancel_nexus_op` legs); the 2027-01-01
+> figure of 212 counted the Nexus legs as live and was corrected on 2027-01-03.

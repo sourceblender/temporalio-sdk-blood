@@ -59,11 +59,46 @@ follow theirs; see AGENTS.md.
 
 ## Divergence log
 
-- 2027-01-01 — **`preserves_queries` cache 0 and shutdown stay unwired.** Cache 0 still
+> **2027-01-03 — the two entries below are STALE and are marked as such.** They were
+> written on 2027-01-01 and the **gap-fixes-7** lane (also 2027-01-01) dissolved both
+> *after* they were logged. They are kept — the history matters, and a reader comparing
+> against the tree needs to know which is current — but they are no longer the state.
+> The corrections are dated below, and the ledgers they name are the authority:
+>
+> * the **cache-0 / shutdown** entry: dissolved by §"Gap-fixes-7 — cache-0 ending
+>   eviction" and §"Gap-fixes-7 — shutdown does not strand buffered queries" —
+>   `preserves_queries_buffered_during_same_run_eviction` is **36 of 36**, and the
+>   leg passes offline (`blood test packages/core -k preserves_queries` → 1 passed).
+> * the **`a_cached_run`** entry: **narrowed** by gap-fixes-7 (§"The deferred-ledger
+>   harvest" → the `queries.rs` row) — the poll-stream gap was stale, because
+>   `MocksHolder.push_poll` appends to a live scripted queue, so a leg can inject
+>   after the LA heartbeat. The leg was driven; what remains is a **different**
+>   assertion (the zero-query-RPC count), not a missing seam.
+>
+> **What is still a live divergence** is the *cache-0 retention shape* named by the
+> INTEG-TAIL lane (2027-01-02): a finished run leaves the cache at cache 0 before the
+> eviction's activation completes, so a server-side `UnhandledCommand` rejection is not
+> mapped to an eviction reason the way upstream's core maps it. That one is in the
+> INTEG-TAIL section's own "Divergences" list, not here.
+
+- 2027-01-03 — **the `ACTIVITY` transition table carries FOUR port-only rows.** The
+  port's `ACTIVITY_TRANSITIONS` has **33** rows against upstream's activity machine's
+  **29** legs. The extra rows are the **immediate-cancel** divergence (PR #102's
+  cancel-lang-surface lane): upstream's `(ScheduleCommandCreated, .Cancel)` COLLAPSES,
+  while the port emits the `RequestCancelActivityTask` at that point with a **predicted**
+  event id, so two port-only arms absorb the same completion's `CommandScheduleActivityTask`
+  and the `ActivityTaskScheduled` confirmation. **14 of the 15 ported tables still match
+  upstream leg for leg, in both directions**; the `ACTIVITY` table is a **superset**.
+  Measured by `tools/machine-compare.py` (2027-01-03); the detail is in
+  `docs/MACHINE-INV.md` §3c and the source's own `PORT DIVERGENCE` comments. The full
+  rationale is in §"The cancel lang surface — integ-sweep finding (4) closed" (2027-01-02).
+- 2027-01-01 — **~~`preserves_queries` cache 0 and shutdown stay unwired.~~ [STALE —
+  dissolved by gap-fixes-7, 2027-01-01; see the note above.]** Cache 0 still
   drops a finished run (no `RemoveFromCache`). Shutdown-during-eviction would call
   `Worker.initiate_shutdown`, which closes the slot dealer before the buffered queries
   are delivered; that interaction is not proven.
-- 2027-01-01 — **`a_cached_run` was not narrowed.** Their `failed_completion` answers a
+- 2027-01-01 — **~~`a_cached_run` was not narrowed.~~ [STALE — narrowed by gap-fixes-7,
+  2027-01-01; see the note above.]** Their `failed_completion` answers a
   legacy query on `Nondeterminism` / `Fatal`; the test's zero query RPCs are a different
   path (heartbeat, then a history the cache cannot apply, then a non-query NDE). The
   missing seam is a poll stream extended after `force_create_new_workflow_task`.
