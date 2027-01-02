@@ -760,14 +760,16 @@ delta than a dozen new lanes would suggest.
 
 ### The headline
 
-> **558 parity rows across 55 parity tables: 452 matched · 87 different · 18
-> deferred · 1 unclassified.** The **contemporaneous** scope — the 54 tables
-> that are not the reconstructed Lane 1 table — is **518 rows: 414 matched ·
-> 85 different · 18 deferred · 1 unclassified**; the **inclusive** scope adds
-> the reconstructed table's 40 rows (38 matched · 2 different). 97 PRs merged
-> (98 opened, #16 closed-unmerged). The suite is **1010 offline passed / 82
-> skipped** and **1083 live passed / 9 skipped**, 0 failed in both. The port
-> has **15 of upstream's 16 live state machines** (169 coverage rows); the 16th
+> **611 parity rows across 60 parity tables: 486 matched · 89 different · 34
+> deferred · 2 unclassified.** The **contemporaneous** scope — the 59 tables
+> that are not the reconstructed Lane 1 table — is **571 rows: 448 matched ·
+> 87 different · 34 deferred · 2 unclassified**; the **inclusive** scope adds
+> the reconstructed table's 40 rows (38 matched · 2 different). 104 PRs merged
+> (105 opened, #16 closed-unmerged). The suite is **1039 offline passed / 93
+> skipped** and **1123 live passed / 9 skipped**, 0 failed in both. The port
+> has **15 of upstream's 16 live state machines** (173 coverage rows, 14 of the
+> 15 tables exact leg-for-leg and `ACTIVITY` carrying 4 port-only rows for the
+> immediate-cancel divergence); the 16th
 > is the Nexus machine, which is **phased** for the submission
 > ([docs/NEXUS-SCOPE.md](NEXUS-SCOPE.md), and the scope decision in
 > [CLONE-MAP.md](CLONE-MAP.md) §"Scope decision — Nexus is PHASED for the
@@ -912,10 +914,10 @@ the original rows were counted — so it gets its own line and its own total.
 
 | scope | tables | rows | matched | different | deferred | unclassified |
 |---|---:|---:|---:|---:|---:|---:|
-| **contemporaneous** — every status table except the reconstructed Lane 1 one | 54 | **518** | **414** | **85** | **18** | **1** |
-| **inclusive** — contemporaneous + the reconstructed Lane 1 table | 55 | **558** | **452** | **87** | **18** | **1** |
+| **contemporaneous** — every status table except the reconstructed Lane 1 one | 59 | **571** | **448** | **87** | **34** | **2** |
+| **inclusive** — contemporaneous + the reconstructed Lane 1 table | 60 | **611** | **486** | **89** | **34** | **2** |
 
-518 = 414 + 85 + 18 + 1. 558 = 452 + 87 + 18 + 1. Both are sums of rows, not
+571 = 448 + 87 + 34 + 2. 611 = 486 + 89 + 34 + 2. Both are sums of rows, not
 of unique upstream tests: the same name appears in more than one table (live
 legs re-cite machine-level ports; stage 4's `replay_using_wf_function` row is
 `already matched` from stage 1 and is inside the 12, not a new port).
@@ -1243,8 +1245,8 @@ they disagree with the script, the script is right and this document is stale.
 <!-- The two lines below are the MACHINE-CHECKED totals. `tools/count-parity.py
      --check` requires them to match the CLONE-MAP exactly, verbatim. Edit them
      by hand only together with the CLONE-MAP, and re-run the script. -->
-contemporaneous: 58 tables, 550 rows, 427 matched, 87 different, 34 deferred, 2 unclassified
-inclusive: 59 tables, 590 rows, 465 matched, 89 different, 34 deferred, 2 unclassified
+contemporaneous: 59 tables, 571 rows, 448 matched, 87 different, 34 deferred, 2 unclassified
+inclusive: 60 tables, 611 rows, 486 matched, 89 different, 34 deferred, 2 unclassified
 
 ```sh
 # the whole roll-up, as a markdown table (this is what COUNTS.md quotes)
@@ -1506,3 +1508,19 @@ The offline pass count is **1017**, not 1015: the two sibling lanes added two
 offline legs. This lane's own contribution is **+8 live-gated skips** (the eight
 `TEMPORAL_LIVE` skips its new file carries) — the declarations and the skips move
 together, and the PASS count is unchanged by this lane.
+
+### Refresh 2027-01-02 (gatekeeper, at the merge of `feat/multi-worker-registry`)
+
+Re-measured at the merged state. Three lanes moved the same roll-up since the
+last refresh: the registry lane's 18 `worker.rs` legs + 5 lifecycle legs, PR
+#103's 15 survivor rows (which is why `deferred` is 18 → 34 — those are rows the
+tail sweep *made countable*, not rows that regressed), and PR #102's 4
+port-only `ACTIVITY` rows. Canonical lines, the headline and the summary table
+now agree with `tools/count-parity.py --totals`.
+
+The machine row is corrected too: **173 coverage rows**, not 169 — PR #102 added
+13 transition rows for the immediate-cancel machine, and the inventory's "all 15
+tables match leg for leg" claim was stale (14 exact + 4 port-only `ACTIVITY`
+rows). `tools/machine-compare.py` (PR #104) is the paren-balanced scanner that
+now enforces that comparison; the 2027-01-01 parser it replaced under-counted
+upstream legs whose event carries a payload type.
