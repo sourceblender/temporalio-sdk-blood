@@ -266,7 +266,7 @@ snapshots stay comparable, and calls it out in the source. It is a quirk of the
 not a current figure. The current figures are in the "headline counts" table below, and
 each of them carries the SHA it was verified at.
 
-| quantity | 2026-12-31 | 2027-01-01 (`a37658e`) | 2027-01-02 (`ad0c057`) | 2027-01-03 (`f2c81bf`) | 2027-01-04 (`dc9b017`) | 2027-01-02 (`13aecb6`) | 2027-01-02 (`bc1b8b8`) | **2027-01-05 (`feat/common-surface`)** | **2027-01-07 (`feat/logged-renames`)** | why |
+| quantity | 2026-12-31 | 2027-01-01 (`a37658e`) | 2027-01-02 (`ad0c057`) | 2027-01-03 (`f2c81bf`) | 2027-01-04 (`dc9b017`) | 2027-01-02 (`13aecb6`) | 2027-01-02 (`bc1b8b8`) | **2027-01-05 (`feat/common-surface`)** | **2027-01-05 (`feat/logged-renames`)** | why |
 |---|---:|---:|---:|---:|---:|---:|---:|---:| ---: |---|
 | our `temporalio.client` public items | 216 | **425** | **494** | **496** | **513** | **523** | **523** | **526** | **526** | the M3/M5/M6 client lanes (updates, schedules, the RPC widening) landed ~209 items; then the TLS (#87), envconfig (#72) and ListWorkers lanes grew it further; +2 in the INTEG-TAIL (#103) lane; **+17 in the multi-worker registry (#105)**; **+10 in the client RPC-surface lane (#110)**; **+3 in the `feat/common-surface` lane — the "ours" column now counts Blood `service`s as types** |
 | our `temporalio.common` public items | 85 | **208** | **213** | **213** | **213** | **213** | **213** | **393** | **393** | the `DataConverter` seam + payload-limits slice landed; **the `feat/common-surface` lane ported 41 upstream names under their own names and added the `service` types the method now counts (+180 items)** |
@@ -1115,7 +1115,7 @@ reproducible one.
 
 ### 5.1 By crate
 
-| crate | their public types | ported | deferred | coverage | *2027-01-07 snapshot* | *2027-01-06 snapshot* | *2027-01-05 snapshot* | *2027-01-04 snapshot* | *2027-01-03 snapshot* | *2027-01-01 snapshot* |
+| crate | their public types | ported | deferred | coverage | *2027-01-05 snapshot* | *2027-01-06 snapshot* | *2027-01-05 snapshot* | *2027-01-04 snapshot* | *2027-01-03 snapshot* | *2027-01-01 snapshot* |
 |---|---:|---:|---:|---:|---|---|---|---|---|---|
 | `temporalio-client` | 179 | **117** | **62** | **65.4 %** | 117 / 62 = 65.4 % | 74 / 105 = 41.3 % | 74 / 105 = 41.3 % | 74 / 105 = 41.3 % | 74 / 105 = 41.3 % | 70 / 109 = 39.1 % |
 | `temporalio-common` | 89 | **68** | **21** | **76.4 %** | 68 / 21 = 76.4 % | 68 / 21 = 76.4 % | 68 / 21 = 76.4 % | 14 / 75 = 15.7 % | — | — |
@@ -1124,7 +1124,7 @@ reproducible one.
 | `temporalio-sdk` | 85 | **26** | **59** | **30.6 %** | 26 / 59 = 30.6 % | 26 / 59 = 30.6 % | 26 / 59 = 30.6 % | 25 / 60 = 29.4 % | 25 / 60 = 29.4 % | 17 / 68 = 20.0 % |
 | **total** | **452** | **235** | **217** | **52.0 %** | 235 / 217 = 52.0 % | 192 / 260 = 42.5 % | 192 / 260 = 42.5 % | 136 / 316 = 30.1 % | 136 / 316 = 30.1 % | 114 / 338 = 25.2 % |
 
-**The 2027-01-07 snapshot — the audit LOGGED 43 of the 46, and the tool prints its
+**The 2027-01-05 snapshot — the audit LOGGED 43 of the 46, and the tool prints its
 basis.** The `feat/logged-renames` lane re-adversaried all 46 false-absence claims name by
 name — their definition in `~/Projects/sdk-rust` and ours, a file:line on each side, three
 tests per name (same observable contract / reachable from the public surface / no missing
@@ -1174,8 +1174,8 @@ The coverage figure stays **41.3 %** because the tool cannot see a rename that i
 Logging the 46 would move `temporalio-client` to **120 / 179 = 67.0 %** with **zero new
 code** — that is the top-ranked item in the ledger's "what would move the number" section, and
 it is a **measurement** change to be logged as one (as PR #117's divergence 11 was for the
-`service`-is-a-type method change). *(Done 2027-01-07 — and at **43, not 46**: the audit
-logged 43 and marked 3 partial; the move is **117 / 179 = 65.4 %**, the 2027-01-07 snapshot
+`service`-is-a-type method change). *(Done 2027-01-05 — and at **43, not 46**: the audit
+logged 43 and marked 3 partial; the move is **117 / 179 = 65.4 %**, the 2027-01-05 snapshot
 above. The bucket arithmetic at 31 + 14 + 14 is likewise restated 40 + 4 + 15.)*
 
 **The 2027-01-05 snapshot** was measured with `tools/api-audit-count.py` on
@@ -1274,11 +1274,11 @@ name, or inline in an existing type/method/proto:
 | **total** | **179** | **120** | **59** | |
 
 **"120 of 179 = 67.0 %" is the ROLE-level coverage; "74 of 179 = 41.3 %" was the NAME-level
-coverage the tool measured until 2027-01-07.** The two are not directly comparable
+coverage the tool measured until 2027-01-05.** The two are not directly comparable
 row-for-row (§0.1 limit 1) — this table's "ported (role)" column is a **hand-classified**
 view, one row per name, from the ledger in docs/CLONE-MAP.md §"The `temporalio-client`
 surface — the 105 unexamined names, ledgered"; the tool's column is the **reproducible**
-one. **The 2027-01-07 audit (`feat/logged-renames`) resolved the condition this paragraph
+one. **The 2027-01-05 audit (`feat/logged-renames`) resolved the condition this paragraph
 left open:** 43 of the 46 are now logged in the tool's `LOGGED_RENAMES` map, so the
 NAME-level number is **117 / 179 = 65.4 %** — and the 3 partials (`ListSchedulesStream`,
 `PayloadLimitsClient`, `WorkflowUpdateWithStartOptions`) count at the ROLE level, their
@@ -1348,8 +1348,10 @@ slice's members are name-identifiable.
 | **Worker-side baseline** (`temporalio-sdk` 85 types + `temporalio-workflow` re-exports, `common::worker`, `activity_definition`, outgoing `error` types) | ~120 | 17 | **~14 %** (the lang slice; the `temporalio-core` engine — which upstream is a *separate* crate — is **not** ported in full, but it is not in this crate's denominator either) |
 | **Schedules / standalone activities / async activities** (`schedules` 24, `activity*` 9, `async_activity_handle` 3) | 36 | 0 | **0 %** for the standalone-activity and async-activity sets; the schedules *surface* landed (7 of `schedules.rs`'s 24 types), the schedules *client* was ported in M6 |
 
-**Headline (refreshed 2027-01-05 at `feat/common-surface`):** **42.5 %** of their total public
-type surface; **41.3 %** of `temporalio-client`; **48.9 %** of `temporalio-common` +
+**Headline (refreshed 2027-01-05 at `feat/logged-renames`):** **52.0 %** of their total public
+type surface; **65.4 %** of `temporalio-client` (117/179 — 74 by identifier match, 43 by
+audited logged rename, 3 more credited only as `different`);
+**Previously, at `feat/common-surface`:** **42.5 %** of their total public type surface; **41.3 %** of `temporalio-client`; **48.9 %** of `temporalio-common` +
 `-wasm`; **76.4 %** of `temporalio-common` alone; **30.6 %** of `temporalio-sdk`; **15.4 %**
 of their RPC surface (37/241) — and **28 / 28** of the proxier `WorkflowService::` sites,
 which is not "every call" (§0.5; the any-call-site tier is 54). Zero of the
@@ -1756,13 +1758,13 @@ recomputed by the drift pass; COUNTS.md's is the one to read for today's figures
 > every one `deferred`. The `feat/client-names` lane added a second one — **105 rows**, the
 > `temporalio-client` crate's deferred names (CLONE-MAP §"The `temporalio-client` surface —
 > the 105 unexamined names, ledgered"), of which **46 are `matched`** and **59 are
-> `deferred`** — amended 2027-01-07 (`feat/logged-renames`): the audit re-tried all 46
+> `deferred`** — amended 2027-01-05 (`feat/logged-renames`): the audit re-tried all 46
 > claims name by name and the ledger now reads **43 `matched`**, **3 `different`** (the
 > audited PARTIALS `ListSchedulesStream`, `PayloadLimitsClient`,
 > `WorkflowUpdateWithStartOptions` — **reclassification, not new work**) and **59
 > `deferred`**. Counting them as legs made inclusive `deferred` read **97** and rows read
-> **745** with no new behavior deferred. The split:
-> **97 deferred = 17 legs + 80 names**, **745 rows = 619 leg rows + 126 name
+> **746** with no new behavior deferred. The split:
+> **97 deferred = 17 legs + 80 names**, **746 rows = 620 leg rows + 126 name
 > rows**. The two name tables are those ledgers; every other counted status table is a
 > leg table (`their leg` / `their test` / `leg`, or a `#` index plus one of
 > those). `tools/count-parity.py --totals` prints both, and `--check` rejects a

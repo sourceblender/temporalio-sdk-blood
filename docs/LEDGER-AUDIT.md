@@ -946,3 +946,36 @@ table** — and the fix is to re-derive from the tool, which is what
 `python3 tools/count-parity.py --verbose` is for. (Here the table was right and the sentence
 was wrong: all 18 leg names matched the ledger's 18 exactly, with none missing and none
 invented.)
+
+### 11.12 An inclusion rule that isn't in the output is a denominator nobody audits (2027-01-02)
+
+**Banked from the parity-blind lane, at the #124 gate.** `tools/count-parity.py`
+counted a markdown table as a parity table only when a header cell was literally
+`status`, and the skip was silent: not counted, not listed, not reported. PR #124
+landed `core_tests/queries.rs::build_id_set_properly_on_query_on_first_task` as a
+passing offline test under upstream's exact leg name, and the roll-up moved
+**zero rows** — the row lives in `### Still deferred — with the CURRENT blocker`,
+headed `| their leg | current blocker (…) |`. No `status` column, so invisible.
+The direction of the error is the conservative one (under-booking, not inflation),
+which is why nothing went red. It is the same class as PR #117's mixed-unit
+problem: **a roll-up whose inclusion rule is invisible to its own output.**
+
+**The rule.** **An inclusion rule that isn't in the output is a denominator
+nobody audits.**
+
+- A skip that is not printed cannot be reviewed. The conservative direction
+  (under-count) is not a reason to leave it silent — it is the reason a landed
+  leg can sit in the tree and never move the headline.
+- Do not "fix" the skip by starting to count the skipped tables. A blocker
+  inventory is not a verdict table. Folding it in would change the denominator
+  silently, which is the failure the report exists to replace with a different
+  failure.
+- Report the skip, and put the count in the output the gate already reads.
+  The line says how many tables, and how many rows would be added if they were
+  counted, so the decision is one number. `--check` requires that line the way
+  it already requires the per-unit lines: a lane that adds such a table and
+  does not acknowledge it goes red, even though the aggregate did not move.
+
+At the tip where the line was first required, the measurement was **17 tables,
+161 rows, not counted.** The classification of those 17 — inventory or lost
+column — is a reading of the rows, not a property of the counter.

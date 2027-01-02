@@ -25,6 +25,13 @@ HOW A ROW IS COUNTED
         verdict is read from the LAST cell and the malformation is REPORTED.
   * three tables have a `status` column but are NOT test tables; they are
     excluded by name (see EXCLUDED_TABLES) and reported.
+  * a table whose header carries a unit word (`their leg` / `their test` /
+    `leg` / `upstream name`) but no `status` column is NOT counted. A blocker
+    inventory is not a verdict table, and folding it in would change the
+    denominator silently — the failure a silent skip was already hiding.
+    It is reported instead: the table count, and how many rows would be added
+    if the tables were counted. That number is the decision; the listing is
+    the investigation.
 
 HOW A TABLE'S UNIT IS CLASSIFIED
   Rows of different tables do not measure the same thing. For ~110 PRs each
@@ -61,7 +68,8 @@ USAGE
   tools/count-parity.py --totals           # the two scope totals, then per-unit lines
   tools/count-parity.py --json             # machine-readable (each table has `unit`)
   tools/count-parity.py --verbose          # every row, with its unit and verdict
-  tools/count-parity.py --check            # fail if COUNTS.md disagrees
+  tools/count-parity.py --check            # fail if COUNTS.md disagrees, including
+                                           # the status-less unit exception count
   tools/count-parity.py --self-test        # prove the --check gate has teeth
   tools/count-parity.py --clone-map PATH   # count a different CLONE-MAP
 """
@@ -188,6 +196,34 @@ def _word_cell(cell, word):
     return cell == word or cell.startswith(word + " ") or cell.startswith(word + "(")
 
 
+def has_unit_header(hdr):
+    """True when a header cell is a unit word, with or without a qualifier.
+
+    This is the inclusion signal for a table the status-column rule skips.
+    A bare `#` is an index, not a unit word, and is not in this set — those
+    tables are not parity tables waiting to be counted.
+    """
+    cells = [header_cell_key(c) for c in hdr]
+    return any(_word_cell(c, w) for c in cells for w in (_NAME_WORDS + _LEG_WORDS))
+
+
+def statusless_line(tables):
+    """The one line `--totals` prints for unit tables with no `status` column.
+
+    The row count is how many rows would join the denominator if the tables
+    were counted. They are not counted.
+    """
+    rows = sum(t["rows"] for t in tables)
+    return ("status-less unit tables (not counted): %d (%d rows would be added)"
+            % (len(tables), rows))
+
+
+def statusless_detail(t):
+    """One per-table line. The row count is on the line, not in a follow-up."""
+    return "  %s — `| %s |` (%s; %d rows, not counted)" % (
+        t["heading"], header_shown(t["header"]), t["unit"], t["rows"])
+
+
 def classify_unit(hdr):
     """Return (unit, note) for a status table's header.
 
@@ -241,9 +277,24 @@ def measure(path):
     unclassified = []  # (heading, line, raw cell, why)
     unclassified_unit = []  # tables whose header matched neither pattern
     ambiguous_unit = []     # `#` with no unit word; counted as legs, listed
+    statusless_unit = []    # unit header, no status column; reported, not counted
 
     for (start, end, hdr, rows) in find_tables(text):
         if "status" not in hdr:
+            # The skip used to be silent. A unit header with no status column
+            # is the table a lane writes when it is inventorying blockers, and
+            # it is also the table a lane writes when it loses the status
+            # column. Report it. Do not count it: recounting an inventory is
+            # a different silent denominator change.
+            if has_unit_header(hdr):
+                unit, _note = classify_unit(hdr)
+                statusless_unit.append({
+                    "heading": heading_for(lines, start),
+                    "start": start,
+                    "header": hdr,
+                    "unit": unit,
+                    "rows": len(rows),
+                })
             continue
         sig = "|".join(header_cell_key(h) for h in hdr)
         if sig in EXCLUDED_TABLES:
@@ -320,7 +371,9 @@ def measure(path):
             "tables": results,
             "excluded_tables": excluded, "unclassified_rows": unclassified,
             "unclassified_unit_tables": unclassified_unit,
-            "ambiguous_unit_tables": ambiguous_unit}
+            "ambiguous_unit_tables": ambiguous_unit,
+            "statusless_unit_tables": statusless_unit,
+            "statusless_unit_line": statusless_line(statusless_unit)}
 
 
 def json_ready(m):
@@ -335,7 +388,7 @@ def json_ready(m):
     return out
 
 
-def check_counts(counts_path, contemp, inclusive, by_unit):
+def check_counts(counts_path, contemp, inclusive, by_unit, statusless_unit):
     """Fail if COUNTS.md's stated totals disagree with the measurement.
 
     The match is WHOLE-STRING: the doc must carry the canonical form verbatim.
@@ -347,6 +400,12 @@ def check_counts(counts_path, contemp, inclusive, by_unit):
     the failure PR #117 hid (21 leg deferrals + 21 name deferrals, reported
     as 42 legs). Those lines are required too, as the full labeled line, so
     a historical mention of the same digits does not satisfy the gate.
+
+    The status-less unit line is required the same way. Adding a
+    `| their leg | current blocker |` table does not move the aggregate —
+    the row is not counted — so a sum-only check stays green while the
+    skip grows. The exception count is the thing that moves, and the doc
+    has to acknowledge it.
     """
     try:
         with open(counts_path) as fh:
@@ -364,6 +423,9 @@ def check_counts(counts_path, contemp, inclusive, by_unit):
         for line in scope_unit_lines(scope, by_unit[scope]):
             if line not in doc:
                 failures.append((scope + " unit", line))
+    sl_line = statusless_line(statusless_unit)
+    if sl_line not in doc:
+        failures.append(("status-less unit", sl_line))
 
     if failures:
         print("count-parity: %s's stated totals disagree with the measurement"
@@ -394,6 +456,10 @@ def _print_unit_exceptions(m):
     print("ambiguous-unit tables (defaulted to leg): %d" % len(amb))
     for t in amb:
         print("  %s — `| %s |`" % (t["heading"], header_shown(t["header"])))
+    sl = m["statusless_unit_tables"]
+    print(statusless_line(sl))
+    for t in sl:
+        print(statusless_detail(t))
 
 
 def self_test(args, measurement):
@@ -429,13 +495,17 @@ def self_test(args, measurement):
         with open(scratch, "w") as fh:
             fh.write(original)
 
-        def rejects(text, c=contemp, i=inclusive, u=by_unit):
+        real_sl = measurement["statusless_unit_tables"]
+
+        def rejects(text, c=contemp, i=inclusive, u=by_unit, sl=None):
             """True when the check REJECTS `text` (i.e. the doc is wrong)."""
+            if sl is None:
+                sl = real_sl
             with open(scratch, "w") as fh:
                 fh.write(text)
             # The check always runs against the CORRECT measurement: a doc that
             # disagrees with the tree MUST be rejected.
-            return check_counts(scratch, c, i, u) != 0
+            return check_counts(scratch, c, i, u, sl) != 0
 
         fail = 0
         if rejects(original):
@@ -517,6 +587,64 @@ def self_test(args, measurement):
         elif not missing:
             print("self-test: a doc missing the unit lines is rejected")
 
+        # The status-less exception count is part of the gate. A lane that
+        # adds `| their leg | current blocker |` does not move the aggregate
+        # (the row is not counted), so only this line can go red.
+        sl_line = statusless_line(real_sl)
+        if sl_line not in original:
+            print("self-test: FAILED — status-less line missing from the doc: %s"
+                  % sl_line)
+            fail = 1
+        else:
+            dropped = original.replace(sl_line + "\n", "", 1)
+            if dropped == original or not rejects(dropped):
+                print("self-test: FAILED — a doc missing the status-less "
+                      "exception line PASSED")
+                fail = 1
+            else:
+                print("self-test: a doc missing the status-less exception "
+                      "line is rejected")
+            n_tables = len(real_sl)
+            n_rows = sum(t["rows"] for t in real_sl)
+            for (label, src, dst) in (
+                    ("table count", ": %d (" % n_tables, ": %d (" % (n_tables + 1)),
+                    ("row count", "(%d rows" % n_rows, "(%d rows" % (n_rows + 1))):
+                mutated = sl_line.replace(src, dst, 1)
+                broken = original.replace(sl_line, mutated, 1)
+                if mutated == sl_line or broken == original or not rejects(broken):
+                    print("self-test: FAILED — a doc with a wrong status-less "
+                          "%s PASSED" % label)
+                    fail = 1
+                else:
+                    print("self-test: a doc with a wrong status-less %s is "
+                          "rejected" % label)
+            added = list(real_sl) + [{
+                "heading": "Added by a lane",
+                "start": 1,
+                "header": ["their leg", "current blocker"],
+                "unit": "leg",
+                "rows": 1,
+            }]
+            # The aggregate lines are untouched. The counted totals are the
+            # real measurement's. Only the exception count moved.
+            if not rejects(original, sl=added):
+                print("self-test: FAILED — a lane that adds a status-less "
+                      "unit table without acknowledging it PASSED, and the "
+                      "aggregate did not move")
+                fail = 1
+            else:
+                print("self-test: a lane that adds a status-less unit table "
+                      "without acknowledging it is rejected, even though the "
+                      "totals did not move")
+            acked = original.replace(sl_line, statusless_line(added), 1)
+            if acked == original or rejects(acked, sl=added):
+                print("self-test: FAILED — acknowledging the added status-less "
+                      "table did not pass")
+                fail = 1
+            else:
+                print("self-test: a doc that acknowledges the added "
+                      "status-less table passes, and the totals stay put")
+
         if not _self_test_scratch(tmp):
             fail = 1
         if not _self_test_synthetic_swap(tmp):
@@ -589,6 +717,11 @@ def _self_test_scratch(tmp):
 | name | status |
 |---|---|
 | add_cancelled | ported |
+
+## Status-less inventory
+| their leg | current blocker |
+|---|---|
+| alpha | matched — looks like a verdict |
 """
     path = os.path.join(tmp, "CLONE-MAP.md")
     with open(path, "w") as fh:
@@ -646,6 +779,21 @@ def _self_test_scratch(tmp):
     # Aggregate still includes the unclassified-unit row; legs do not.
     expect(m["inclusive"]["rows"] == 9 and bu["leg"]["rows"] + bu["name"]["rows"] == 8,
            "the aggregate counts the unmatched table; the leg total does not")
+    # A unit header with no status column, even one whose cell says `matched`,
+    # is not a verdict. Counting it would be the silent denominator change the
+    # report exists to prevent.
+    sl = m["statusless_unit_tables"]
+    expect(len(sl) == 1 and sl[0]["heading"] == "Status-less inventory"
+           and sl[0]["unit"] == "leg" and sl[0]["rows"] == 1
+           and sl[0]["header"] == ["their leg", "current blocker"],
+           "a `| their leg | current blocker |` table is listed, not counted")
+    expect(statusless_line(sl) ==
+           "status-less unit tables (not counted): 1 (1 rows would be added)",
+           "the exception line says how many rows would be added")
+    expect(m["inclusive"]["matched"] == 5 and m["inclusive"]["rows"] == 9,
+           "a matched-looking cell in a status-less table does not move the totals")
+    expect(all(t["heading"] != "Status-less inventory" for t in m["tables"]),
+           "the status-less table is absent from the counted set")
     if fail:
         return False
     print("self-test: scratch doc reports legs and names separately, and an "
@@ -681,16 +829,37 @@ def _self_test_synthetic_swap(tmp):
             lines.append("%s: %s" % (scope, canonical(agg)))
         for scope in ("contemporaneous", "inclusive"):
             lines.extend(scope_unit_lines(scope, u))
+        lines.append(statusless_line([]))
         return "\n".join(lines) + "\n"
 
     path = os.path.join(tmp, "synthetic-COUNTS.md")
     good = render(leg, name)
     with open(path, "w") as fh:
         fh.write(good)
-    if check_counts(path, agg, agg, by_unit) != 0:
+    if check_counts(path, agg, agg, by_unit, []) != 0:
         print("self-test: FAILED — the synthetic doc with the right unit "
               "split does not pass")
         return False
+
+    # Independent of the tree: a doc whose totals are right but which does
+    # not acknowledge a status-less unit table must go red. The aggregate
+    # line is the same string either way — that is the point.
+    added = [{"heading": "Added by a lane", "start": 1,
+              "header": ["their leg", "current blocker"],
+              "unit": "leg", "rows": 1}]
+    if check_counts(path, agg, agg, by_unit, added) == 0:
+        print("self-test: FAILED — synthetic doc that does not acknowledge "
+              "an added status-less table PASSED")
+        return False
+    acked = good.replace(statusless_line([]), statusless_line(added), 1)
+    with open(path, "w") as fh:
+        fh.write(acked)
+    if canonical(agg) not in acked or check_counts(path, agg, agg, by_unit, added) != 0:
+        print("self-test: FAILED — acknowledging the synthetic status-less "
+              "table did not pass")
+        return False
+    print("self-test: synthetic check goes red when a status-less unit table "
+          "is added and the doc does not acknowledge it")
 
     swapped_leg = dict(leg)
     swapped_name = dict(name)
@@ -703,7 +872,7 @@ def _self_test_synthetic_swap(tmp):
         return False
     with open(path, "w") as fh:
         fh.write(bad)
-    if check_counts(path, agg, agg, by_unit) == 0:
+    if check_counts(path, agg, agg, by_unit, []) == 0:
         print("self-test: FAILED — synthetic unit sub-counts wrong but their "
               "sum right PASSED the check")
         return False
@@ -722,7 +891,8 @@ def format_verbose(m):
             out.append("L%d  unit=%s  verdict=%s  %s" % (
                 d["line"], r["unit"], d["verdict"], d["row"]))
         out.append("")
-    if m["unclassified_unit_tables"] or m["ambiguous_unit_tables"]:
+    if (m["unclassified_unit_tables"] or m["ambiguous_unit_tables"]
+            or m["statusless_unit_tables"]):
         out.append("### Unit exceptions")
         out.append("")
     for t in m["unclassified_unit_tables"]:
@@ -731,6 +901,13 @@ def format_verbose(m):
     for t in m["ambiguous_unit_tables"]:
         out.append("- ambiguous (defaulted to leg): %s — `| %s |`" % (
             t["heading"], header_shown(t["header"])))
+    if m["statusless_unit_tables"]:
+        out.append("- " + statusless_line(m["statusless_unit_tables"]))
+    for t in m["statusless_unit_tables"]:
+        out.append("- status-less unit (not counted): %s — `| %s |` "
+                   "(%s; %d rows would be added)" % (
+                       t["heading"], header_shown(t["header"]), t["unit"],
+                       t["rows"]))
     return "\n".join(out)
 
 
@@ -776,7 +953,8 @@ def main(argv=None):
         return 0
 
     if args.check:
-        return check_counts(args.counts, contemp, inclusive, by_unit)
+        return check_counts(args.counts, contemp, inclusive, by_unit,
+                            m["statusless_unit_tables"])
 
     if args.self_test:
         return self_test(args, m)
@@ -825,6 +1003,16 @@ def main(argv=None):
     if m["ambiguous_unit_tables"]:
         for t in m["ambiguous_unit_tables"]:
             print("- %s — `| %s |`" % (t["heading"], header_shown(t["header"])))
+    else:
+        print("(none)")
+    print()
+    print("### Status-less unit tables (unit header, no `status` column; not counted)")
+    print()
+    print(statusless_line(m["statusless_unit_tables"]))
+    print()
+    if m["statusless_unit_tables"]:
+        for t in m["statusless_unit_tables"]:
+            print("- %s" % statusless_detail(t).strip())
     else:
         print("(none)")
     print()

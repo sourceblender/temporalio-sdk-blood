@@ -8655,6 +8655,60 @@ post-merge split is **494 matched · 106 different · 17 deferred legs · 21 def
 headline + the canonical block + the README Status block were re-measured at the merge
 (`status.sh --write` measured; `count-parity --check` + `--self-test` green).
 
+## Booking — `build_id_set_properly_on_query_on_first_task` was invisible (2027-01-02, `feat/parity-blind`)
+
+**Booking, not a landing.** No new test, no new behavior. PR #124 already landed
+the offline leg under upstream's exact name
+(`deployment_version_tests.blood::build_id_set_properly_on_query_on_first_task`).
+The only copy of the row lived in "Still deferred — with the CURRENT blocker"
+(`| their leg | current blocker (2027-01-01) |`), which has no `status` column,
+so the roll-up moved zero rows when the test landed. That inventory is left as
+an inventory — renaming its header would count 26 prose rows, one of which
+happens to start with `different`. This table is the counted row. The inventory
+row is not removed and is still not counted, so the leg is not double-booked.
+
+| their leg | ours | status |
+|---|---|---|
+| `core_tests/queries.rs::build_id_set_properly_on_query_on_first_task` | `deployment_version_tests.blood` same name | different — the layer/mocks |
+
+**Why `different`, not `matched`.** Their leg
+(`crates/sdk-core/src/core_tests/queries.rs:1035`, read-only) drives the mock
+poll harness: a poll response with query `q` inserted,
+`WorkerVersioningStrategy::None { build_id: "1.0" }`, `respond_legacy_query`
+expected zero times, and `deployment_version_for_current_task.build_id == "1.0"`
+on the live activation and on the following activation, which is completed with
+`query_ok`. The port drives `wm_new` / `wm_new_work_from_server` /
+`wm_get_wf_activation` and asserts the same build id (plus an empty deployment
+name) on a live activation and on a following empty-job replay. It does not
+insert the query, does not complete `query_ok`, and does not assert the
+legacy-query RPC is absent. The version invariant is the same. The layer and
+the query machinery are not.
+
+### The 17 status-less unit tables, classified
+
+Measured before this booking, and unchanged by it (the inventory row stays):
+**17 tables, 161 rows, not counted.** Each was read. None lost a `status`
+column through an edit — each still has the header it was written with, and
+renaming that header would not recover `matched` / `different` / `deferred`
+cells the counter can read, except where noted. Left alone.
+
+**Re-measured at the merge of `feat/client-names` + this booking: 19 tables, 167
+rows.** The +2 are PR #125's two `| upstream name | the port's counterpart | … |`
+cross-check tables — inventories of *how* a name search missed a port, not verdict
+tables, so the same rule leaves them out. The leg-row effect of this booking is
+separate and real: **619 → 620**.
+
+- **Deferred (blocked)** ×4 (`their leg | blocked on`; 7 + 4 + 15 + 12 rows) — blocker inventories. The cells name the missing seam. A few say LANDED in prose; that word is not a verdict the counter reads, and the column was never `status`.
+- **Deferred (blocked)** ×2 (`their test (module) | blocked on`; 23 + 19 rows) — same, the client-crate and Lane 5b blocker lists.
+- **Deferred (blocked)** (`their leg | blocked on`; 3 rows) and **Deferred (not this lane)** (3 rows) — blocker inventories for the lane that was not taking them.
+- **Still deferred** (`their test | blocker`; 2 rows) — two versioning-override / interceptor blockers. Inventory.
+- **Still deferred — with the CURRENT blocker** (`their leg | current blocker (2027-01-01)`; 26 rows) — the harvest's blocker inventory, updated in place as legs landed. One cell starts with `different`; the other 25 are prose. Renaming the header would add 25 unclassified rows. The `build_id_set_properly` row in it is the booking above, not a reason to count the table.
+- **ContinueAsNew preservation legs** (`leg | what it pins`; 3 rows) — an explanatory pin list. The word `matched` is in the section prose under the table, not in a cell. Renaming `what it pins` would not produce a verdict.
+- **WorkflowHistory JSON round-trip** (`their leg | where | ours`; 3 rows) — a location map (their file, our test). Neither column is a misnamed `status`.
+- **What the seam does not unlock** (`their leg | still blocked on`; 7 rows) and **The three query legs** (3 rows) — blocker inventories. Later prose says RESOLVED; the tables themselves are the blocker lists, not verdict tables that lost a column.
+- **Query-expired ordering** (`their leg | why the predicate is false`; 3 rows) — an analysis of a predicate, not a verdict.
+- **Deferred-leg sweep after the prefix** (`their leg | verdict`; 19 rows) — written as `verdict` in `c096195`, not renamed from `status`. Cells are `landed` / `dissolved` / `still blocked`, which the counter does not read. Renaming it would add 19 unclassified rows.
+- **The macro-crate legs** (`leg | current symbol | state`; 9 rows) — a language-forced omission ledger, written as `state` in `3b0ae6d`. Six cells start with `DEFERRED`; three do not (`COVERED`, prose). Counting them would add a deferral population the section says is not expressible (no async, no receiver, no associated types), not recover a lost parity table.
 ## The `temporalio-client` surface — the 105 unexamined names, ledgered (2027-01-06, branch `feat/client-names`)
 
 `temporalio-client` is the **largest unexamined block in the submission**. `tools/api-audit-count.py`
@@ -8665,7 +8719,7 @@ the "blocked on a Blood collection" bucket was **zero**). This section does the 
 105, and the finding here is the mirror image of #117's: the "blocked on a Blood collection"
 bucket is **not** zero, and — more importantly — **the 105 was never 105**.
 
-**Audited 2027-01-07 (branch `feat/logged-renames`).** The 46 false-absence claims were
+**Audited 2027-01-05 (branch `feat/logged-renames`).** The 46 false-absence claims were
 re-adversaried name by name — their definition in `~/Projects/sdk-rust` and ours, a file:line
 on each side, three tests per name (same observable contract / reachable from the public
 surface / no missing capability). Result: **43 logged, 3 partial, 0 rejected** — the partials
@@ -8690,7 +8744,7 @@ or the CLONE-MAP logs a rename for it; everything else is "deferred". The denomi
 the coverage method is **unchanged** by this lane — `tools/api-audit-count.py --self-test` still
 reproduces PR #85's published upstream figures exactly.
 
-### The cross-check — 46 of the 105 are FALSE ABSENCES (audited 2027-01-07: 43 logged, 3 partial, 0 rejected)
+### The cross-check — 46 of the 105 are FALSE ABSENCES (audited 2027-01-05: 43 logged, 3 partial, 0 rejected)
 
 The tool's match is **name-level**. PR #115's lesson is that an absence claim must be searched
 **by scenario, not by name** — a lane once claimed no `RetryPolicy` existed when
@@ -8698,7 +8752,7 @@ The tool's match is **name-level**. PR #115's lesson is that an absence claim mu
 its upstream definition holds, not by its spelling. **46 of the 105 have a counterpart in the
 port under a different name or a different shape**, and the tool scores them as gaps.
 
-**The audit (2027-01-07).** Each of the 46 was then re-tried as a REFUTATION: read their
+**The audit (2027-01-05).** Each of the 46 was then re-tried as a REFUTATION: read their
 definition in `~/Projects/sdk-rust/crates/client/src` and ours, cite a file:line on each side,
 and apply three tests — (1) same observable contract (what a caller can do with the upstream
 type is achievable through our symbol), (2) reachable from our public surface (a private helper
@@ -8761,7 +8815,7 @@ readable side by side.
 
 | bucket | meaning | count |
 |---|---|---:|
-| **(a) ported** | the role is served in the port — under another name (**29**) or inline in an existing type / method / proto (**17**); the two together are the 46. **Audited 2027-01-07: 43 logged in full, 3 PARTIAL** — `ListSchedulesStream`, `PayloadLimitsClient`, `WorkflowUpdateWithStartOptions`: the role is served, a stated capability is missing | **46** |
+| **(a) ported** | the role is served in the port — under another name (**29**) or inline in an existing type / method / proto (**17**); the two together are the 46. **Audited 2027-01-05: 43 logged in full, 3 PARTIAL** — `ListSchedulesStream`, `PayloadLimitsClient`, `WorkflowUpdateWithStartOptions`: the role is served, a stated capability is missing | **46** |
 | **(b) blocked on a Blood capability — NOT a collection** | the port needs a capability or a seam that does not exist: a **std channel seam** (a keep-alive knob, a DNS resolver hook, a CONNECT connector — 3 names) or a **replacement seam** (1 name). The audit refuted the old "collection" label for 10 of the 14: not one of the 14 is a HashMap-of-anything, an `Arc<dyn Any>` or a heterogeneous map | **4** |
 | **(c) rides a standing deferral** | the name is part of a surface this repo has already deferred as a whole — the interceptor chain, the standalone-activity surface, the async-activity surface, the Nexus phase, the plugin surface, the operator-service path. **+9 from the refuted bucket (b)**: the client-facing enum wrappers + the activity-visibility option/count types are already expressible — the port's own `WorkflowExecutionStatus` / `WorkflowExecutionCount` / `WorkflowCountAggregationGroup` are the precedents — so they are **unbuilt, not blocked** | **40** |
 | **(d) not applicable to Blood** | Blood cannot express the name's SHAPE — a trait object, an `Any` downcast, a boxed trait-object error. **+1 from the refuted bucket (b)**: `ListActivitiesStream` wraps a `Pin<Box<dyn Stream>>` — a trait object in disguise | **15** |
@@ -8796,7 +8850,7 @@ serves under other names.
 The old claim was **"105 deferred, no reason given"**. The claim this section supports is:
 
 > **Of the 105, 46 are already ported under a different name or shape** (the tool's name-level
-> match cannot see them) — audited 2027-01-07: **43 logged in full, 3 partial** (the role is
+> match cannot see them) — audited 2027-01-05: **43 logged in full, 3 partial** (the role is
 > served; a stated capability is missing) — and **59 are genuinely absent**: **40 ride a standing
 > deferral** this repo has already recorded (the interceptor chain, the standalone-activity
 > surface, the async-activity surface, the Nexus phase, the plugin surface, the operator-service
@@ -8810,7 +8864,7 @@ The old claim was **"105 deferred, no reason given"**. The claim this section su
 Three changes, ranked. Each is scored by **how many of the 105 names it would move**, and each
 names the thing that has to exist first.
 
-1. **DONE (2027-01-07, `feat/logged-renames`) — log the renames in the tool's `LOGGED_RENAMES`
+1. **DONE (2027-01-05, `feat/logged-renames`) — log the renames in the tool's `LOGGED_RENAMES`
    map: 43 names, no code.** The audit logged **43 of the 46** — the 3 partials
    (`ListSchedulesStream`, `PayloadLimitsClient`, `WorkflowUpdateWithStartOptions`) are NOT
    logged: each lacks a capability the upstream type carries (a lazy `Stream`, the every-request
@@ -8931,13 +8985,13 @@ followed by the reason), which is the shape `tools/count-parity.py` reads as a *
 | `ListNexusOperationsPageOutput` | deferred — the Nexus phase decision (docs/NEXUS-SCOPE.md): the port has no Nexus client, so the operations + the next page token has no carrier |
 | `ListSchedulesPageInput` | matched — their `interceptors.rs:1007`; ours `ListSchedulesOptions` (`packages/client/schedule.blood:284`) + the raw `Client.list_schedules` RPC carries `next_page_token` (`packages/client/schedule_rpc.blood:150`) |
 | `ListSchedulesPageOutput` | matched — their `interceptors.rs:1021` (`schedules` + `next_page_token`); ours the raw `ListSchedulesResponse` carries both fields (`Client.list_schedules`, `packages/client/schedule_rpc.blood:150`); the high-level `list_schedule_summaries` collects them into `Vec<ScheduleSummary>` |
-| `ListSchedulesStream` | different — **partial** (audited 2027-01-07): their `schedules.rs:445` is a lazy `Stream` yielding `Result<ScheduleSummary, ScheduleError>` per item; ours `Client.list_schedule_summaries` (`packages/client/schedule_handle.blood:253`) follows the pages eagerly and returns `std.Vec<ScheduleSummary>` — all-or-error, no per-item delivery. **Missing:** the lazy async iteration (`Stream::poll_next`) + the error-then-end semantics |
+| `ListSchedulesStream` | different — **partial** (audited 2027-01-05): their `schedules.rs:445` is a lazy `Stream` yielding `Result<ScheduleSummary, ScheduleError>` per item; ours `Client.list_schedule_summaries` (`packages/client/schedule_handle.blood:253`) follows the pages eagerly and returns `std.Vec<ScheduleSummary>` — all-or-error, no per-item delivery. **Missing:** the lazy async iteration (`Stream::poll_next`) + the error-then-end semantics |
 | `ListWorkflowsPageInput` | matched — their `interceptors.rs:488`; ours `WorkflowListOptions { page_size, next_page_token, rpc_options }` (`packages/client/options.blood:657`), the query a separate argument of `Client.list_workflow_executions` (`packages/client/workflow_list.blood:219`) |
 | `ListWorkflowsPageOutput` | matched — their `interceptors.rs:500`; ours `WorkflowListPage { executions, next_page_token }` (`packages/client/workflow_list.blood:202`) — the same two fields |
 | `Next` | deferred — n/a: upstream's `Next<'a, I, O>` is a continuation holding `Box<dyn FnOnce(I) -> O>`; Blood has no trait objects and no closure-carrying continuation type |
 | `NexusRequestIdAlreadyUsed` | deferred — the Nexus phase decision (docs/NEXUS-SCOPE.md): there is no Nexus handler to claim a request id |
 | `PauseScheduleInput` | matched — their `interceptors.rs:1096`; ours `ScheduleHandle.pause(note, opts: PauseScheduleOptions)` (`packages/client/schedule_handle.blood:112`; `PauseScheduleOptions` at `packages/client/schedule.blood:310`) |
-| `PayloadLimitsClient` | different — **partial** (audited 2027-01-07): their `grpc.rs:417` wraps the worker client so EVERY outbound call is validated — the generated `validate_known_payload_limits` covers every payload-bearing request root, blob AND memo classes; ours `WorkerClient.payload_error_limits` + `WorkerClient.with_payload_error_limits` (`packages/core/worker_client.blood:133`, `:194`) enforce at three explicit worker blob sites (`guard_activity_blob`, `:436`) + the heartbeat warn path (`packages/common/payload_limits.blood:206`, used at `packages/core/activities.blood:493`). **Missing:** the per-request dispatch covering the memo class + every request root — our call sites opt in one at a time, the opposite of their "uniformly across all outbound requests — current and future" |
+| `PayloadLimitsClient` | different — **partial** (audited 2027-01-05): their `grpc.rs:417` wraps the worker client so EVERY outbound call is validated — the generated `validate_known_payload_limits` covers every payload-bearing request root, blob AND memo classes; ours `WorkerClient.payload_error_limits` + `WorkerClient.with_payload_error_limits` (`packages/core/worker_client.blood:133`, `:194`) enforce at three explicit worker blob sites (`guard_activity_blob`, `:436`) + the heartbeat warn path (`packages/common/payload_limits.blood:206`, used at `packages/core/activities.blood:493`). **Missing:** the per-request dispatch covering the memo class + every request root — our call sites opt in one at a time, the opposite of their "uniformly across all outbound requests — current and future" |
 | `PendingActivityState` | deferred — blocked on a client-facing enum wrapper: the generated proto enum exists, but the port has no `temporalio.client` counterpart |
 | `PluginApplyError` | deferred — n/a: upstream's `{ plugin_name, target, source: PluginError }` carries a trait-object source |
 | `PluginError` | deferred — n/a: upstream's `PluginError(Box<dyn Error + Send + Sync>)` is a boxed trait-object error; Blood has no erased error type. (The port's `WorkflowReplayWorkerError.Plugin` is the replayer-worker's variant — a different subsystem) |
@@ -8975,9 +9029,9 @@ followed by the reason), which is the shape `tools/count-parity.py` reads as a *
 | `UpdateWithStartWorkflowInput` | matched — their `interceptors.rs:817`; ours `UpdateWithStartCall` (`packages/client/multi_op_rpc.blood:92`) — every DECLARED field of their input has a carrier (the workflow/update via the definitions, the args via the inputs, the controls via `start.rpc_options`); the OPTIONS STRUCT's own gap (four fields) is stated on the `WorkflowUpdateWithStartOptions` row |
 | `UpdateWithStartWorkflowOutput` | matched — their `interceptors.rs:895`; ours `Client.start_update_with_start_workflow` returns a `WorkflowUpdateHandle` carrying `workflow_id`, `update_id`, `run_id`, `known_outcome` (`packages/client/multi_op_rpc.blood:161`; `packages/client/update_handle.blood:77`) |
 | `WorkerPluginData` | deferred — n/a: upstream's `WorkerPluginData` is an opaque `Any + Send + Sync` marker trait for worker-plugin propagation data carried THROUGH the client; Blood has no `Any` and no opaque marker |
-| `WorkflowUpdateWithStartOptions` | different — **partial** (audited 2027-01-07): their `options_structs.rs:624` carries 20 fields; ours `UpdateWithStartCall` (`packages/client/multi_op_rpc.blood:92`) + `WorkflowStartOptions` (`packages/client/options.blood:300`) carry 16 of them. **Missing:** `links`, `completion_callbacks`, `priority`, `versioning_override` (the last dated at `packages/client/multi_op_rpc.blood:158`). The split (start options + `update_id` / `update_header`) is right; the option set is not full |
+| `WorkflowUpdateWithStartOptions` | different — **partial** (audited 2027-01-05): their `options_structs.rs:624` carries 20 fields; ours `UpdateWithStartCall` (`packages/client/multi_op_rpc.blood:92`) + `WorkflowStartOptions` (`packages/client/options.blood:300`) carry 16 of them. **Missing:** `links`, `completion_callbacks`, `priority`, `versioning_override` (the last dated at `packages/client/multi_op_rpc.blood:158`). The split (start options + `update_id` / `update_header`) is right; the option set is not full |
 
-### Divergences (dated 2027-01-06, amended 2027-01-07)
+### Divergences (dated 2027-01-06, amended 2027-01-05)
 
 1. **The client crate's "105 deferred" was 46 false absences + 59 real ones.** The audit tool
    matches identifiers; the port serves 46 of those roles under other names. The `interceptors.rs`
@@ -8998,7 +9052,7 @@ followed by the reason), which is the shape `tools/count-parity.py` reads as a *
    `*Input` / `*Output` structs exist to feed `ClientInterceptor`; the port has no chain, but it
    has the *operations*, with the input carried by an options struct and the output by a typed
    return value. **The chain is deferred (dated, standing); the operations are ported.**
-5. **2027-01-07 (branch `feat/logged-renames`) — the audit re-tried all 46 claims, and the
+5. **2027-01-05 (branch `feat/logged-renames`) — the audit re-tried all 46 claims, and the
    tool now LOGS 43 of them and prints its basis.** Each of the 46 was read on both sides
    (their definition in `~/Projects/sdk-rust/crates/client/src`, ours at a file:line) against
    three tests: same observable contract / reachable from the public surface / no missing
