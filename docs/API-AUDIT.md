@@ -1795,6 +1795,18 @@ recomputed by the drift pass; COUNTS.md's is the one to read for today's figures
 > 167 rows) — a blocker inventory is not a verdict table, so the fix was a booking, not a
 > recount. See [docs/LEDGER-AUDIT.md](LEDGER-AUDIT.md) §12.*
 >
+> *Re-measured 2027-01-02 at `feat/leg-inventory` (the leg denominator, measured).
+> Inclusive **768 → 808 rows**, leg rows **642 → 682**, deferred legs **29 → 40**
+> (25 `matched` + 4 `different` bookings + 11 cluster `deferred` rows in CLONE-MAP
+> §"Parity — the leg-inventory bookings" and §"The leg-inventory deferred bookings"),
+> and the `per_worker_ratelimit` row REPAIRED from `unclassified` to `matched`. The new
+> scope sentence, measured by `tools/leg-inventory.py` against every declared upstream
+> test fn: **1,675 declared · 632 booked (472 landed-by-verdict + 160 booked by this
+> inventory) · 102 inapplicable · 18 duplicate/gated · 923 genuinely unlanded** —
+> [docs/LEG-INVENTORY.md](LEG-INVENTORY.md) carries the canonical block. The 160
+> false absences are a 13.6 % false-absence rate over the pre-inventory residue. See
+> [docs/LEDGER-AUDIT.md](LEDGER-AUDIT.md) §13.*
+>
 > *Re-measured 2027-01-02 at `bc1b8b8` (audit #5's second pass, after #113 and #114).
 > The `deferred` count fell **29 → 21** and `different` rose **94 → 100**. That is
 > **reclassification, not new work**: #113 (the deferred triage) moved **seven** rows

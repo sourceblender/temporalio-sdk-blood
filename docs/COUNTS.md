@@ -90,13 +90,13 @@ The two aggregate scope lines stay the sum of every counted status table, so
 the form CI already quotes does not change meaning underneath a reader. They
 are not a leg count. The split at this measurement:
 
-- inclusive **rows are 768 = 642 leg rows + 126 name rows**
-- inclusive **deferred is 109 = 29 legs + 80 names**
+- inclusive **rows are 808 = 682 leg rows + 126 name rows**
+- inclusive **deferred is 120 = 40 legs + 80 names**
 - contemporaneous is the same split minus the reconstructed Lane 1 table
-  (40 leg rows, none of them deferred): **728 = 602 leg rows + 126 name
-  rows**, and the same **109 = 29 + 80** deferred
+  (40 leg rows, none of them deferred): **768 = 642 leg rows + 126 name
+  rows**, and the same **120 = 40 + 80** deferred
 
-A reviewer who asks why `deferred` jumped gets that number: **80 of the 109 are
+A reviewer who asks why `deferred` jumped gets that number: **80 of the 120 are
 names**, from two tables — CLONE-MAP §"The ledger — every remaining name (21 of
 89)" and §"The `temporalio-client` surface — the 105 unexamined names, ledgered"
 (`| upstream name | status |`). The second table landed 2027-01-02 (PR #125, `e5a750b`) and it is
@@ -109,18 +109,23 @@ lines; `--check` rejects a document whose unit sub-counts are wrong even
 when their sum still matches the aggregate. That is the failure a mixed-unit
 table would otherwise hide.
 
-**The 29 deferred legs — the honest denominator (2027-01-02, `feat/unbooked-legs`).**
-**29 legs are booked as deferred, each naming its blocking symbol; 0 more
-upstream legs are known-unlanded and were never booked** — the 12 that were
-unbooked on 2027-01-01 are booked now, so the two halves agree. Before this
-pass the roll-up said **17 deferred leg rows** while **21 upstream legs named
-as blocked or unportable in the non-counted blocker tables appeared in NO
-counted row**: the headline was accurate about what it measured and smaller
-than the honest denominator, in the flattering direction. Two tables now book
-them (CLONE-MAP §"Parity — the 21 legs the blocker tables never counted"): **22
-rows, 10 `matched` / `different` (a booking for behavior the port already
-carries) + 12 `deferred` (6 core/queries + 6 macro)**. The roll-up moved from
-**620 → 642 leg rows** and **17 → 29 deferred legs**.
+**The leg denominator, measured (2027-01-02, `feat/leg-inventory`).** `tools/leg-inventory.py`
+joins every declared upstream test fn against the ledger's booked rows: **1,675 declared ·
+632 booked (472 landed-by-verdict + 160 booked by this inventory) · 102 inapplicable · 18
+duplicate/gated · 923 genuinely unlanded**. [docs/LEG-INVENTORY.md](LEG-INVENTORY.md) carries
+the canonical block and the five-bucket table; `--check` gates it. The 160 booked-by-this-inventory
+legs are the §115 search's false absences — a 13.6 % false-absence rate over the pre-inventory
+residue — booked in CLONE-MAP §"Parity — the leg-inventory bookings" (a booking, not a landing).
+The **29 deferred legs are the whole known-unlanded BOOKED set** (each naming its blocking
+symbol), but they were never the whole LEG set: 893 more fns are the measured tail.
+Before that pass the roll-up said **17 deferred leg rows** while **21 upstream legs named
+as blocked or unportable in the non-counted blocker tables appeared in NO counted row**: the
+headline was accurate about what it measured and smaller than the honest denominator, in the
+flattering direction. Two tables then booked them (CLONE-MAP §"Parity — the 21 legs the blocker
+tables never counted"): **22 rows, 10 `matched` / `different` (a booking for behavior the port
+already carries) + 12 `deferred` (6 core/queries + 6 macro)**. That pass moved the roll-up from
+**620 → 642 leg rows** and **17 → 29 deferred legs**; this one from **642 → 682** and
+**29 → 40**.
 
 **A denominator is only honest if the search for its own omissions is
 MECHANICAL.** PR #127's report — the tables that carry a leg/name header but no
@@ -1366,12 +1371,12 @@ they disagree with the script, the script is right and this document is stale.
      other two exception-count lines `--totals` prints (`unclassified-unit
      tables`, `ambiguous-unit tables`) are not part of this block; both are
      0 on this tree. -->
-contemporaneous: 67 tables, 755 rows, 542 matched, 114 different, 97 deferred, 2 unclassified
-inclusive: 68 tables, 795 rows, 580 matched, 116 different, 97 deferred, 2 unclassified
-contemporaneous (legs): 64 tables, 629 rows, 484 matched, 107 different, 36 deferred, 2 unclassified
+contemporaneous: 69 tables, 795 rows, 568 matched, 118 different, 108 deferred, 1 unclassified
+inclusive: 70 tables, 835 rows, 606 matched, 120 different, 108 deferred, 1 unclassified
+contemporaneous (legs): 66 tables, 669 rows, 510 matched, 111 different, 47 deferred, 1 unclassified
 contemporaneous (names): 3 tables, 126 rows, 58 matched, 7 different, 61 deferred, 0 unclassified
 contemporaneous (unclassified-unit): 0 tables, 0 rows, 0 matched, 0 different, 0 deferred, 0 unclassified
-inclusive (legs): 65 tables, 669 rows, 522 matched, 109 different, 36 deferred, 2 unclassified
+inclusive (legs): 67 tables, 709 rows, 548 matched, 113 different, 47 deferred, 1 unclassified
 inclusive (names): 3 tables, 126 rows, 58 matched, 7 different, 61 deferred, 0 unclassified
 inclusive (unclassified-unit): 0 tables, 0 rows, 0 matched, 0 different, 0 deferred, 0 unclassified
 status-less unit tables (not counted): 19 (167 rows would be added)

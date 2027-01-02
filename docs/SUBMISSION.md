@@ -112,36 +112,44 @@ integration steps rather than ledger gates.)*
 ### 1.3 The parity roll-up — two scopes, both measured, each split by unit
 
 ```
-contemporaneous: 65 tables, 728 rows, 507 matched, 110 different, 109 deferred, 2 unclassified
-inclusive: 66 tables, 768 rows, 545 matched, 112 different, 109 deferred, 2 unclassified
-contemporaneous (legs): 63 tables, 602 rows, 464 matched, 107 different, 29 deferred, 2 unclassified
-contemporaneous (names): 2 tables, 126 rows, 46 matched, 0 different, 80 deferred, 0 unclassified
+contemporaneous: 67 tables, 768 rows, 533 matched, 114 different, 120 deferred, 1 unclassified
+inclusive: 68 tables, 808 rows, 571 matched, 116 different, 120 deferred, 1 unclassified
+contemporaneous (legs): 65 tables, 642 rows, 490 matched, 111 different, 40 deferred, 1 unclassified
+contemporaneous (names): 2 tables, 126 rows, 43 matched, 3 different, 80 deferred, 0 unclassified
 contemporaneous (unclassified-unit): 0 tables, 0 rows, 0 matched, 0 different, 0 deferred, 0 unclassified
-inclusive (legs): 64 tables, 642 rows, 502 matched, 109 different, 29 deferred, 2 unclassified
-inclusive (names): 2 tables, 126 rows, 46 matched, 0 different, 80 deferred, 0 unclassified
+inclusive (legs): 66 tables, 682 rows, 528 matched, 113 different, 40 deferred, 1 unclassified
+inclusive (names): 2 tables, 126 rows, 43 matched, 3 different, 80 deferred, 0 unclassified
 inclusive (unclassified-unit): 0 tables, 0 rows, 0 matched, 0 different, 0 deferred, 0 unclassified
 status-less unit tables (not counted): 19 (167 rows would be added)
 ```
 
 `python3 tools/count-parity.py --totals`. The first two lines are the aggregate.
-They are not a leg count: **109 deferred = 29 legs + 80 names**, and **768 rows =
-642 leg rows + 126 name rows** (502 of the matched and 109 of the different are
-legs; 46 matched are names). The names are two tables, CLONE-MAP §"The ledger
+They are not a leg count: **120 deferred = 40 legs + 80 names**, and **808 rows =
+682 leg rows + 126 name rows** (528 of the matched and 113 of the different are
+legs; 43 matched are names). The names are two tables, CLONE-MAP §"The ledger
 — every remaining name (21 of 89)" and §"The `temporalio-client` surface — the 105
 unexamined names, ledgered" (both `| upstream name | status |`) — public API
 type names (`CoreMeter`, `CustomMetricAttributes`, `Slot`, `StartWorkflowInput`, …),
 not newly deferred tests. Every other counted status table is a leg table. The two scopes are
 **not merged**: `contemporaneous` excludes the reconstructed Lane 1 table (its
-40 rows are legs); `inclusive` adds it back. The 2 `unclassified` figures are
-verdict cells with no verdict word, reported **by name**, never dropped. A
+40 rows are legs); `inclusive` adds it back. The 1 `unclassified` figure is a
+verdict cell with no verdict word, reported **by name**, never dropped. A
 header that matches neither unit pattern is listed as unclassified-unit and not
 counted as legs; the current tree has none. The status-less line is unit tables
 with no `status` column — 19 such tables, 167 rows, not in the
 denominator; `tools/count-parity.py --totals` lists them by heading and header. `--check` requires that line. The multi-worker registry lane
 (#105) added its 18-leg parity table, so both scopes moved.
 
-**The 29 deferred legs are the whole known-unlanded set.** **29 legs are booked as deferred,
-each naming its blocking symbol; 0 more upstream legs are known-unlanded and were never booked.**
+**The leg denominator is measured: 1,675 declared, 632 booked, 102 inapplicable, 18 duplicates,
+923 genuinely unlanded.** `tools/leg-inventory.py` joins every declared upstream test fn
+(**1,675** — the standing rg pattern's dead `#rstest` alternative had been silently excluding
+all 241 rstest families) against the ledger's booked rows and classifies the residue into five
+buckets (docs/LEG-INVENTORY.md carries the canonical block; `--check` gates it). Of the 632
+booked, **160 are THIS lane's §115 search's false absences** — landed-but-unbooked, a 13.6 %
+false-absence rate over the pre-inventory residue — and every one is now booked (a booking, not
+a landing). The **29 deferred legs are the whole known-unlanded BOOKED set** — each naming its
+blocking symbol — but they were never the whole LEG set: 893 more fns are the measured tail,
+and 102 + 18 of the residue are inapplicable or gated rather than open work.
 Before 2027-01-02 the roll-up read **17 deferred leg rows** while **21 upstream legs named as
 blocked or unportable in the non-counted blocker tables appeared in NO counted row** — the
 headline was accurate about what it measured and **smaller than the honest denominator**, in the
@@ -504,12 +512,17 @@ verdicts; this table is a summary of it.*
 
 ### 4.2 The deferred parity rows, in total
 
-**29 deferred leg rows** across the roll-up's leg unit (inclusive scope), concentrated in: the
+**40 deferred leg rows** across the roll-up's leg unit (inclusive scope), concentrated in: the
 worker-descriptor integ legs (4), the tuner / `slot_provider` unit tests (3), the leftover
 integ-sweep ledger (3), the `schedules.rs` unit tests (2), the `heartbeat.rs` unit tests (2),
 the macro-crate compile-time legs (4 — booked 2027-01-02), the core/queries blocker legs (6 —
-booked 2027-01-02), and the sticky-queue table / the Nexus event-group row / the `options.rs`
-table (1 each).
+booked 2027-01-02), the sticky-queue table / the Nexus event-group row / the `options.rs`
+table (1 each), and the **11 leg-inventory cluster rows** (2027-01-02 — CLONE-MAP §"The
+leg-inventory deferred bookings": external_storage, payload_limits, metrics, Nexus, streams,
+search_attributes, the failure_converter residue, the workflow_context residue, the sdk driver
+surface, the sdk remaining surfaces, the integ_tests residue — each naming its blocking
+cluster/symbol; they book CLUSTERS, not individual legs, so the table below still maps the 29
+individually-named ones).
 
 Every one of the 29 names the symbol it waits on. **The mapping to the table below, measured
 from `tools/count-parity.py --verbose`:** **29 ledger rows** are shown as **22 table lines**,
@@ -546,7 +559,7 @@ and every one of the 30 leg names is in the ledger, with none invented.*
 | `typed_signal_with_start/mismatched_signal_fail`, `macros/src/lib.rs::workflow_attribute_rejects_name_override` | language-forced — Blood traits have NO associated types, and there are NO attributes. Both pin a **compile-time** observable (a `trybuild` compile-fail expectation), which is not a runtime behavior at all |
 | `client_interactions.rs::test_typed_signal`, `test_async_signal`, `test_update_validation`, `test_untyped_signal_query_update` | the CLIENT-side typed handle — `get_workflow_handle::<W>()` + `handle.signal(W::method, …)` have no port analogue; `test_async_signal` additionally needs `async` (the stage-2a divergence). The MECHANISMS are ported (`signal_query_tests.blood`, `update_cancel_patch_tests.blood`) — the driver is what is missing |
 
-The roll-up's inclusive `deferred` reads **109**, not 29. The other 80 are public
+The roll-up's inclusive `deferred` reads **120**, not 40. The other 80 are public
 API **type names** in CLONE-MAP §"The ledger — every remaining name (21 of 89)"
 and §"The `temporalio-client` surface — the 105 unexamined names, ledgered"
 — a different unit, not 80 more unported tests. The split is in §5.
@@ -679,19 +692,19 @@ figure remains the reproducible one and still reads **41.3 %**.
 Listed because a submission that hides its weak numbers is not reviewable.
 
 1. **Parity rows are not all the same unit, and leg rows are not unique upstream tests.**
-   The inclusive aggregate is **768 rows = 642 leg rows + 126 name rows**, and
-   **109 deferred = 29 legs + 80 names**. The 126 name rows are two tables — CLONE-MAP
+   The inclusive aggregate is **808 rows = 682 leg rows + 126 name rows**, and
+   **120 deferred = 40 legs + 80 names**. The 126 name rows are two tables — CLONE-MAP
    §"The ledger — every remaining name (21 of 89)" and §"The `temporalio-client` surface
    — the 105 unexamined names, ledgered" (both `| upstream name | status |`) —
    public API type names (`CoreMeter`, `CustomMetricAttributes`, `Slot`,
    `StartWorkflowInput`, …), not 126 unported tests. Every other counted status table is
    a **leg** table (`their leg`, `their test`, `leg`, or a `#` index plus one of those).
 
-   The 642 leg rows are still not 642 distinct upstream tests. One upstream test can
+   The 682 leg rows are still not 682 distinct upstream tests. One upstream test can
    carry several rows (different *legs* — the roll-up keys on *(upstream name, leg)*);
    **126** leg rows are **grouping rows** whose "ours" cell reads "same name" and
    stands for a family of legs; **40** more carry a behavioural description rather
-   than a name. **642 is a leg-row count, not a test count.** The older caveat
+   than a name. **682 is a leg-row count, not a test count.** The older caveat
    ("rows are sums of rows, not unique tests") covers that duplication. It does not
    cover the 126 name rows, which are a different unit.
    *The grouping-row figures were measured 2027-01-02 at `bc1b8b8` (audit #5's
@@ -724,6 +737,16 @@ Listed because a submission that hides its weak numbers is not reviewable.
    `different` bookings + 12 `deferred`). The grouping-row split is carried forward
    unchanged: the 22 new rows are 22 well-formed leg rows (each names its own upstream
    leg), and the +22 are not "same name" grouping rows.*
+   *Re-measured 2027-01-02 (the `feat/leg-inventory` booking): the **leg** unit moved
+   **642 → 682 rows**, deferred legs **29 → 40** — **40 new rows** in CLONE-MAP §"Parity —
+   the leg-inventory bookings" + §"The leg-inventory deferred bookings" (25 `matched` +
+   4 `different` bookings of the 160 false-absence legs + 11 cluster `deferred` rows), and
+   the `per_worker_ratelimit` row REPAIRED from `unclassified` to `matched` (the leg had
+   landed; the row now cites it — the unclassified figure fell 2 → 1). The grouping-row
+   split is carried forward unchanged: the 40 new rows are 40 well-formed leg rows (29 of
+   them name their fns; the 11 cluster rows name a cluster, like the 21-legs table's rows),
+   and none is a "same name" grouping row. The leg denominator itself is measured by
+   `tools/leg-inventory.py` — docs/LEG-INVENTORY.md.*
 2. **The API coverage is name-level, not shape-level.** A port type that covers an upstream
    type's role under a different name scores as a *gap* unless the rename is logged; a port
    type that merely shares a name scores as a *port* even if its shape is a strict subset.
@@ -736,8 +759,8 @@ Listed because a submission that hides its weak numbers is not reviewable.
    binds; the ledger's is the shape-accurate one.
 3. **Two scopes, and within each scope two units.** Quote both. `contemporaneous`
    excludes the reconstructed Lane 1 table (40 leg rows); `inclusive` adds it back.
-   The inclusive aggregate is **768 rows / 109 deferred**; the leg unit is **642 rows /
-   29 deferred** (602 / 29 contemporaneous). The 126 name rows sit in both scopes —
+   The inclusive aggregate is **808 rows / 120 deferred**; the leg unit is **682 rows /
+   40 deferred** (642 / 40 contemporaneous). The 126 name rows sit in both scopes —
    neither name table is the reconstructed one. **Neither the aggregate nor the leg
    sub-count is "the" number** — say which unit and which scope.
 4. **Type coverage has a per-crate denominator; the port's surface is per-package.** The port

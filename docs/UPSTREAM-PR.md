@@ -60,23 +60,28 @@ status-less unit tables (not counted): 19 (167 rows would be added)
 ```
 
 **Do not blur these.** `contemporaneous` excludes the reconstructed Lane 1 table; `inclusive` adds it
-back. Within each scope **642 leg rows ≠ 768 rows**: the extra 126 are public API *type names* in two
+back. Within each scope **682 leg rows ≠ 808 rows**: the extra 126 are public API *type names* in two
 tables (`CoreMeter`, `CustomMetricAttributes`, `Slot`, `StartWorkflowInput`, …) — a different unit,
-not 126 unported tests. So **deferred is 29 legs + 80 names = 109**, neither 109 legs nor 29. The 2 `unclassified` figures are
-verdict cells with no verdict word; they are reported by name, never dropped. The status-less line
+not 126 unported tests. So **deferred is 40 legs + 80 names = 120**, neither 120 legs nor 40. The 1 `unclassified` figure is a
+verdict cell with no verdict word; it is reported by name, never dropped. The status-less line
 is unit tables with no `status` column — blocker inventories, not verdicts, and not in the
 denominator. Leg rows are also not unique upstream tests — the roll-up keys on *(upstream name, leg)*.
 
-**The 29 deferred legs are the whole known-unlanded set.** **29 legs are booked as deferred, each
-naming its blocking symbol; 0 more upstream legs are known-unlanded and were never booked.** Before
-2027-01-02 the roll-up said **17 deferred leg rows** while **21 upstream legs named as blocked or
-unportable in the non-counted blocker tables appeared in NO counted row** — the headline was
-accurate about what it measured and smaller than the honest denominator, in the flattering
-direction. Those 21 are now booked (10 of them were already carried by the port under another
-name; 12 are genuinely unlanded). **A denominator is only honest if the search for its own
-omissions is mechanical** — PR #127's report of the status-less tables is what made them
-discoverable, which is the argument for **reporting** rather than silently recounting. The status-less
-exception line does not move: a blocker inventory is not a parity table.
+**The leg denominator is measured: 1,675 declared, 632 booked, 102 inapplicable, 18 duplicates,
+923 genuinely unlanded.** `tools/leg-inventory.py` joins every declared upstream test fn against the
+ledger's booked rows and classifies the residue into five buckets ([docs/LEG-INVENTORY.md](LEG-INVENTORY.md)
+carries the canonical block; `--check` gates it). Of the 632 booked, **160 are this lane's §115
+search's false absences** — landed-but-unbooked, a 13.6 % false-absence rate over the pre-inventory
+residue — and every one is now booked (a booking, not a landing). The **29 deferred legs are the
+whole known-unlanded BOOKED set** (each naming its blocking symbol), but they were never the whole
+LEG set: 893 more fns are the measured tail. Before 2027-01-02 the roll-up said **17 deferred leg
+rows** while **21 upstream legs named as blocked or unportable in the non-counted blocker tables
+appeared in NO counted row** — the headline was accurate about what it measured and smaller than
+the honest denominator, in the flattering direction. Those 21 are now booked (10 of them were
+already carried by the port under another name; 12 are genuinely unlanded). **A denominator is only
+honest if the search for its own omissions is mechanical** — PR #127's report of the status-less
+tables is what made them discoverable, which is the argument for **reporting** rather than silently
+recounting. The status-less exception line does not move: a blocker inventory is not a parity table.
 
 ## How to verify in 10 minutes
 
