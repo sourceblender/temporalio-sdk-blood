@@ -1330,9 +1330,12 @@ they disagree with the script, the script is right and this document is stale.
      a mixed-unit table would otherwise hide. Edit them by re-running
      `tools/count-parity.py --totals` at the merged state, never by hand.
      Do not copy these lines anywhere else in this file: `--self-test` mutates
-     one occurrence. The two exception-count lines `--totals` prints after
-     these (`unclassified-unit tables`, `ambiguous-unit tables`) are not part
-     of this block; both are 0 on this tree. -->
+     one occurrence. The status-less unit line IS part of this block: a lane
+     that adds a unit table with no `status` column does not move the
+     aggregate (the row is not counted), so only this line can go red. The
+     other two exception-count lines `--totals` prints (`unclassified-unit
+     tables`, `ambiguous-unit tables`) are not part of this block; both are
+     0 on this tree. -->
 contemporaneous: 61 tables, 600 rows, 456 matched, 104 different, 38 deferred, 2 unclassified
 inclusive: 62 tables, 640 rows, 494 matched, 106 different, 38 deferred, 2 unclassified
 contemporaneous (legs): 60 tables, 579 rows, 456 matched, 104 different, 17 deferred, 2 unclassified
@@ -1341,6 +1344,7 @@ contemporaneous (unclassified-unit): 0 tables, 0 rows, 0 matched, 0 different, 0
 inclusive (legs): 61 tables, 619 rows, 494 matched, 106 different, 17 deferred, 2 unclassified
 inclusive (names): 1 tables, 21 rows, 0 matched, 0 different, 21 deferred, 0 unclassified
 inclusive (unclassified-unit): 0 tables, 0 rows, 0 matched, 0 different, 0 deferred, 0 unclassified
+status-less unit tables (not counted): 17 (161 rows would be added)
 
 ```sh
 # the whole roll-up, as a markdown table (this is what COUNTS.md quotes)
@@ -1368,12 +1372,15 @@ git show ecfcc1b:docs/CLONE-MAP.md > /tmp/cm.md
 tools/count-parity.py --clone-map /tmp/cm.md
 ```
 
-`--check` matches the two aggregate lines **and** the per-unit lines
-**verbatim** — it does not accept "the number 99 appears somewhere", because
-a loose match would pass on a doc that says 399, which is the drift the gate
-exists to catch. It also rejects a document whose unit sub-counts are wrong
-while their sum still matches the aggregate: that is how a name ledger can
-double `deferred` without a new deferral.
+`--check` matches the two aggregate lines, the per-unit lines, **and** the
+status-less unit exception line **verbatim** — it does not accept "the
+number 99 appears somewhere", because a loose match would pass on a doc
+that says 399, which is the drift the gate exists to catch. It also rejects
+a document whose unit sub-counts are wrong while their sum still matches
+the aggregate: that is how a name ledger can double `deferred` without a
+new deferral. And it rejects a document that does not acknowledge a unit
+table with no `status` column, even when the aggregate did not move: that
+is how a blocker inventory can hide a landed leg.
 `--self-test` breaks each of the 12 aggregate numbers in turn, then breaks
 the unit sub-counts in a sum-preserving way, and asserts the check rejects
 every one. It also measures a scratch document with one leg table and one
@@ -1732,3 +1739,13 @@ double-counted). Post-merge suite: **1188 offline passed / 99 skipped** and
 **1278 live passed / 9 skipped**, 0 failed in both. The headline + the
 canonical block were re-pasted from `--totals` at the merged state (the
 comment above's rule: never by hand).
+
+### Refresh 2027-01-02 (`feat/parity-blind`) — the silent skip, reported
+
+Wiring the status-less exception line into `--check` forced this edit. The
+line was not in the block, and the check went red until it was. What it
+revealed, measured, not estimated: **17 unit tables with no `status` column,
+161 rows, not counted.** A blocker inventory is not a verdict table, so the
+rows were not folded into the denominator. The canonical aggregate lines
+above did not move. The decision — which of those 17 are inventories and
+which lost a column — is the next commit, not this one.

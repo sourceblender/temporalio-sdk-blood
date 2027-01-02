@@ -68,7 +68,8 @@ USAGE
   tools/count-parity.py --totals           # the two scope totals, then per-unit lines
   tools/count-parity.py --json             # machine-readable (each table has `unit`)
   tools/count-parity.py --verbose          # every row, with its unit and verdict
-  tools/count-parity.py --check            # fail if COUNTS.md disagrees
+  tools/count-parity.py --check            # fail if COUNTS.md disagrees, including
+                                           # the status-less unit exception count
   tools/count-parity.py --self-test        # prove the --check gate has teeth
   tools/count-parity.py --clone-map PATH   # count a different CLONE-MAP
 """
@@ -387,7 +388,7 @@ def json_ready(m):
     return out
 
 
-def check_counts(counts_path, contemp, inclusive, by_unit):
+def check_counts(counts_path, contemp, inclusive, by_unit, statusless_unit):
     """Fail if COUNTS.md's stated totals disagree with the measurement.
 
     The match is WHOLE-STRING: the doc must carry the canonical form verbatim.
@@ -399,6 +400,12 @@ def check_counts(counts_path, contemp, inclusive, by_unit):
     the failure PR #117 hid (21 leg deferrals + 21 name deferrals, reported
     as 42 legs). Those lines are required too, as the full labeled line, so
     a historical mention of the same digits does not satisfy the gate.
+
+    The status-less unit line is required the same way. Adding a
+    `| their leg | current blocker |` table does not move the aggregate —
+    the row is not counted — so a sum-only check stays green while the
+    skip grows. The exception count is the thing that moves, and the doc
+    has to acknowledge it.
     """
     try:
         with open(counts_path) as fh:
@@ -416,6 +423,9 @@ def check_counts(counts_path, contemp, inclusive, by_unit):
         for line in scope_unit_lines(scope, by_unit[scope]):
             if line not in doc:
                 failures.append((scope + " unit", line))
+    sl_line = statusless_line(statusless_unit)
+    if sl_line not in doc:
+        failures.append(("status-less unit", sl_line))
 
     if failures:
         print("count-parity: %s's stated totals disagree with the measurement"
@@ -485,13 +495,17 @@ def self_test(args, measurement):
         with open(scratch, "w") as fh:
             fh.write(original)
 
-        def rejects(text, c=contemp, i=inclusive, u=by_unit):
+        real_sl = measurement["statusless_unit_tables"]
+
+        def rejects(text, c=contemp, i=inclusive, u=by_unit, sl=None):
             """True when the check REJECTS `text` (i.e. the doc is wrong)."""
+            if sl is None:
+                sl = real_sl
             with open(scratch, "w") as fh:
                 fh.write(text)
             # The check always runs against the CORRECT measurement: a doc that
             # disagrees with the tree MUST be rejected.
-            return check_counts(scratch, c, i, u) != 0
+            return check_counts(scratch, c, i, u, sl) != 0
 
         fail = 0
         if rejects(original):
@@ -572,6 +586,64 @@ def self_test(args, measurement):
             fail = 1
         elif not missing:
             print("self-test: a doc missing the unit lines is rejected")
+
+        # The status-less exception count is part of the gate. A lane that
+        # adds `| their leg | current blocker |` does not move the aggregate
+        # (the row is not counted), so only this line can go red.
+        sl_line = statusless_line(real_sl)
+        if sl_line not in original:
+            print("self-test: FAILED — status-less line missing from the doc: %s"
+                  % sl_line)
+            fail = 1
+        else:
+            dropped = original.replace(sl_line + "\n", "", 1)
+            if dropped == original or not rejects(dropped):
+                print("self-test: FAILED — a doc missing the status-less "
+                      "exception line PASSED")
+                fail = 1
+            else:
+                print("self-test: a doc missing the status-less exception "
+                      "line is rejected")
+            n_tables = len(real_sl)
+            n_rows = sum(t["rows"] for t in real_sl)
+            for (label, src, dst) in (
+                    ("table count", ": %d (" % n_tables, ": %d (" % (n_tables + 1)),
+                    ("row count", "(%d rows" % n_rows, "(%d rows" % (n_rows + 1))):
+                mutated = sl_line.replace(src, dst, 1)
+                broken = original.replace(sl_line, mutated, 1)
+                if mutated == sl_line or broken == original or not rejects(broken):
+                    print("self-test: FAILED — a doc with a wrong status-less "
+                          "%s PASSED" % label)
+                    fail = 1
+                else:
+                    print("self-test: a doc with a wrong status-less %s is "
+                          "rejected" % label)
+            added = list(real_sl) + [{
+                "heading": "Added by a lane",
+                "start": 1,
+                "header": ["their leg", "current blocker"],
+                "unit": "leg",
+                "rows": 1,
+            }]
+            # The aggregate lines are untouched. The counted totals are the
+            # real measurement's. Only the exception count moved.
+            if not rejects(original, sl=added):
+                print("self-test: FAILED — a lane that adds a status-less "
+                      "unit table without acknowledging it PASSED, and the "
+                      "aggregate did not move")
+                fail = 1
+            else:
+                print("self-test: a lane that adds a status-less unit table "
+                      "without acknowledging it is rejected, even though the "
+                      "totals did not move")
+            acked = original.replace(sl_line, statusless_line(added), 1)
+            if acked == original or rejects(acked, sl=added):
+                print("self-test: FAILED — acknowledging the added status-less "
+                      "table did not pass")
+                fail = 1
+            else:
+                print("self-test: a doc that acknowledges the added "
+                      "status-less table passes, and the totals stay put")
 
         if not _self_test_scratch(tmp):
             fail = 1
@@ -757,16 +829,37 @@ def _self_test_synthetic_swap(tmp):
             lines.append("%s: %s" % (scope, canonical(agg)))
         for scope in ("contemporaneous", "inclusive"):
             lines.extend(scope_unit_lines(scope, u))
+        lines.append(statusless_line([]))
         return "\n".join(lines) + "\n"
 
     path = os.path.join(tmp, "synthetic-COUNTS.md")
     good = render(leg, name)
     with open(path, "w") as fh:
         fh.write(good)
-    if check_counts(path, agg, agg, by_unit) != 0:
+    if check_counts(path, agg, agg, by_unit, []) != 0:
         print("self-test: FAILED — the synthetic doc with the right unit "
               "split does not pass")
         return False
+
+    # Independent of the tree: a doc whose totals are right but which does
+    # not acknowledge a status-less unit table must go red. The aggregate
+    # line is the same string either way — that is the point.
+    added = [{"heading": "Added by a lane", "start": 1,
+              "header": ["their leg", "current blocker"],
+              "unit": "leg", "rows": 1}]
+    if check_counts(path, agg, agg, by_unit, added) == 0:
+        print("self-test: FAILED — synthetic doc that does not acknowledge "
+              "an added status-less table PASSED")
+        return False
+    acked = good.replace(statusless_line([]), statusless_line(added), 1)
+    with open(path, "w") as fh:
+        fh.write(acked)
+    if canonical(agg) not in acked or check_counts(path, agg, agg, by_unit, added) != 0:
+        print("self-test: FAILED — acknowledging the synthetic status-less "
+              "table did not pass")
+        return False
+    print("self-test: synthetic check goes red when a status-less unit table "
+          "is added and the doc does not acknowledge it")
 
     swapped_leg = dict(leg)
     swapped_name = dict(name)
@@ -779,7 +872,7 @@ def _self_test_synthetic_swap(tmp):
         return False
     with open(path, "w") as fh:
         fh.write(bad)
-    if check_counts(path, agg, agg, by_unit) == 0:
+    if check_counts(path, agg, agg, by_unit, []) == 0:
         print("self-test: FAILED — synthetic unit sub-counts wrong but their "
               "sum right PASSED the check")
         return False
@@ -860,7 +953,8 @@ def main(argv=None):
         return 0
 
     if args.check:
-        return check_counts(args.counts, contemp, inclusive, by_unit)
+        return check_counts(args.counts, contemp, inclusive, by_unit,
+                            m["statusless_unit_tables"])
 
     if args.self_test:
         return self_test(args, m)
