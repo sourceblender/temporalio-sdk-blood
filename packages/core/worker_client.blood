@@ -23,11 +23,12 @@ namespace temporalio.core
 //   (`respond_legacy_query` landed with the query machinery, M5b-2b. `cancel_activity_task` and
 //   `shutdown_worker` landed with their callers. `record_worker_heartbeat` landed with the
 //   worker heartbeat loop.)
-// * **No worker versioning.** `WorkerVersioningStrategy` is fixed at their
-//   `WorkerVersioningStrategy::None { build_id: "" }` default, so `binary_checksum`,
-//   `worker_version_capabilities`, `deployment_options` and `worker_version_stamp` are empty /
-//   absent. `worker_control_task_queue` is named in `worker_heartbeat.blood`; the nexus command
-//   poller that would use it is deferred.
+// * **Deployment versioning is the `WorkerDeploymentBased` arm.** `with_versioning_strategy`
+//   copies the strategy's build id onto `binary_checksum` and, for that arm only, the proto
+//   `deployment_options` onto poll and completion requests (their `WorkerClientBag`).
+//   `worker_version_capabilities` and `worker_version_stamp` stay absent (`LegacyBuildIdBased`
+//   is not ported; those fields are the legacy build-id stamp). `worker_control_task_queue` is
+//   named in `worker_heartbeat.blood`; the nexus command poller that would use it is deferred.
 // * **Sequential completion pages.** Their intermediate pages go out through
 //   `buffer_unordered(MAX_CONCURRENT_WFT_COMPLETION_PAGES)`; `std.tasks.all_n`'s callback takes no
 //   captures, so the pages are sent in order instead. Ordering is what the server requires
@@ -121,8 +122,10 @@ pub struct WorkerClient {
     pub r#namespace: str,
     /// Unique per worker instance (their `worker_instance_key: Uuid`).
     pub worker_instance_key: str,
-    /// Their `WorkerVersioningStrategy::None { build_id }`; empty in this slice.
+    /// Their `WorkerVersioningStrategy::build_id`. Empty when the strategy has none.
     pub build_id: str = "",
+    /// Their `WorkerClientBag::deployment_options`: `Some` only for `WorkerDeploymentBased`.
+    pub deployment_options: std.Option<temporal.api.deployment.v1.WorkerDeploymentOptions> = .None,
     /// Per-worker payload/memo error limits (their `WorkerClient::payload_error_limits`).
     ///
     /// `.None` means no error enforcement (warnings still follow the connection). Installed from
@@ -153,7 +156,37 @@ pub fn WorkerClient.duplicate(c: WorkerClient) -> WorkerClient {
         r#namespace: c.r#namespace.clone(),
         worker_instance_key: c.worker_instance_key.clone(),
         build_id: c.build_id.clone(),
+        deployment_options: c.deployment_options.clone(),
         payload_error_limits: c.payload_error_limits,
+    }
+}
+
+/// Copy a versioning strategy onto this bag (their `WorkerClientBag` stores the strategy and
+/// derives `binary_checksum` / `deployment_options` from it).
+pub fn WorkerClient.with_versioning_strategy(
+    move c: WorkerClient,
+    move s: WorkerVersioningStrategy,
+) -> WorkerClient {
+    c.build_id = WorkerVersioningStrategy.build_id(s.clone())
+    c.deployment_options = strategy_deployment_options(move s)
+    c
+}
+
+/// The deployment version this worker reports on a live activation (their
+/// `WorkerConfig::computed_deployment_version`, read off the fields this bag stored).
+///
+/// A `WorkerDeploymentBased` bag uses its deployment options. A `None { build_id }` bag with a
+/// non-empty build id is a version with an empty deployment name. Both empty is `None`.
+pub fn WorkerClient.worker_deployment_version(
+    c: WorkerClient,
+) -> std.Option<temporalio.common.WorkerDeploymentVersion> {
+    if c.deployment_options is .Some(opts) {
+        let v = temporalio.common.WorkerDeploymentVersion.new(opts.deployment_name.clone(), opts.build_id.clone())
+        if temporalio.common.WorkerDeploymentVersion.is_empty(v) { .None } else { .Some(v) }
+    } else if c.build_id != "" {
+        .Some(temporalio.common.WorkerDeploymentVersion.new("", c.build_id.clone()))
+    } else {
+        .None
     }
 }
 
@@ -526,7 +559,7 @@ pub fn build_wft_completed_request(
         // Will never be set, deprecated.
         deployment: .None,
         versioning_behavior: request.versioning_behavior,
-        deployment_options: .None,
+        deployment_options: c.deployment_options.clone(),
         worker_instance_key: c.worker_instance_key.clone(),
         worker_control_task_queue: "",
         resource_id: request.resource_id,
@@ -741,7 +774,7 @@ pub fn WorkerClient.poll_workflow_task(
         identity: WorkerClient.identity(c),
         binary_checksum: WorkerClient.binary_checksum(c),
         worker_version_capabilities: .None,
-        deployment_options: .None,
+        deployment_options: c.deployment_options.clone(),
         worker_instance_key: c.worker_instance_key.clone(),
         worker_control_task_queue: "",
         poller_group_id: "",
@@ -794,7 +827,7 @@ pub fn WorkerClient.poll_activity_task(
             }),
         },
         worker_version_capabilities: .None,
-        deployment_options: .None,
+        deployment_options: c.deployment_options.clone(),
         worker_instance_key: c.worker_instance_key.clone(),
         worker_control_task_queue: "",
         poller_group_id: "",
@@ -842,7 +875,7 @@ pub fn WorkerClient.complete_activity_task(
         worker_version: .None,
         // Will never be set, deprecated.
         deployment: .None,
-        deployment_options: .None,
+        deployment_options: c.deployment_options.clone(),
         resource_id: task.resource_id,
     }
     let body = temporal.api.workflowservice.v1.RespondActivityTaskCompletedRequest.encode(request)
@@ -882,7 +915,7 @@ pub fn WorkerClient.fail_activity_task(
         worker_version: .None,
         // Will never be set, deprecated.
         deployment: .None,
-        deployment_options: .None,
+        deployment_options: c.deployment_options.clone(),
         resource_id: task.resource_id,
         cause: cause,
     }
@@ -924,7 +957,7 @@ pub fn WorkerClient.fail_workflow_task(
         worker_version: .None,
         // Will never be set, deprecated.
         deployment: .None,
-        deployment_options: .None,
+        deployment_options: c.deployment_options.clone(),
         resource_id: task.resource_id,
     }
     let body = temporal.api.workflowservice.v1.RespondWorkflowTaskFailedRequest.encode(request)
@@ -1133,7 +1166,7 @@ pub fn WorkerClient.cancel_activity_task(
         worker_version: .None,
         // Will never be set, deprecated.
         deployment: .None,
-        deployment_options: .None,
+        deployment_options: c.deployment_options.clone(),
         resource_id: task.resource_id,
     }
     let body = temporal.api.workflowservice.v1.RespondActivityTaskCanceledRequest.encode(request)
