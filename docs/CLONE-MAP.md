@@ -6525,7 +6525,10 @@ legs + the 13 schedule legs + the 10 lane-5c client legs). Offline the 9 legs sk
   Their `CancelledWf` waits on a condition; the port's run holds an outstanding 60s timer so the
   external cancel truly lands "during" outstanding work (the leg's name). The assertions — the
   cancel reason on the `CancelWorkflow` job, `WorkflowExecutionCancelRequested` +
-  `WorkflowExecutionCanceled` in history, describe status `Canceled` — are theirs.
+  `WorkflowExecutionCanceled` in history, describe status `Canceled` — are theirs. *Re-doable now
+  `wait_condition` landed (branch `feat/wait-condition`): their `CancelledWf` waits on a CONDITION
+  — the port's 60s-timer stand-in could become a `wait_condition(|_| false)` park (the faithful
+  "during outstanding work"); the timer shape is a valid stand-in meanwhile.*
 - 2027-01-02 — **the fail leg asserts more than their test.** Their
   `fail_workflow_execution` issues `FailWorkflowExecution` and stops; the port additionally
   asserts `get_result` fails with `Failed` and the history carries `TimerStarted` +
@@ -7016,7 +7019,7 @@ whose names are the `live:` family, not `live integ:`). Offline the 8 legs skip.
 | `queries_tests.rs::queries_handled_before_next_wft` | `buffer_wft_if_outstanding_work` — **LANDED** (`packages/core/live_integ_tail_tests.blood`, branch `feat/wft-buffer`): the poll loop now buffers a NEW task when the run holds an ACTIVATION (`tb_buffer`/`tb_take_next` mirror `BufferedTasks`, workflows.blood:3198-3292; the busy predicate is `outstanding` + `activation_outstanding`, :952-958). The leg's choreography diverges from theirs — init completes BEFORE the query RPCs (their continuously-extracting stream lets the first query race the init attach), the signal rides the SECOND query (the port extracts LAZILY, so a late first-query WFT can land behind the signal's), and NO sleep (the scan loop's next poll waits for the observable). Kinds assert `[query, query, signal, eviction]` | different — LANDED (branch `feat/wft-buffer`): the live leg; the lazy-extraction topology + second-query signal dated |
 | `workflow_tests.rs::shutdown_aborts_actively_blocked_poll` | covered AT A DIFFERENT LAYER, verified 2027-01-03: `packages/sdk/poll_shutdown_live_tests.blood::live: stop during a parked poll exits promptly and the queue still completes` proves a parked long poll unblocks on the stop request (`elapsed_ms < 8000`, then a new run on the same queue completes). The core's `fail .ShutDown` is `packages/core/worker.blood` (a disabled poller). Their `PollError::ShutDown` on an in-flight poll is that SDK observable, not a missing core leg | different — covered at the SDK layer (`poll_shutdown_live_tests.blood`); core `fail .ShutDown` is the disabled-poller arm |
 | `queries_tests.rs::fail_legacy_query` (the `with_nde: true` case) | not the set. Their convert requires `kind == Task` (`managed_run.rs:709`); a legacy query's kind is `LegacyQuery`, so `should_fail_workflow` is not consulted. The leg is a live query on a closed run where lang schedules an unmatched timer and the query failure must carry `TMPRL1100` | deferred — blocked on the live closed-workflow query replay (`TMPRL1100`), not the set |
-| `workflow_tests/cancel_wf.rs::workflow_cancellation_propagates_to_operations` | `join!` + `wait_condition` + a child workflow + a local activity, all cancelled together — none of those lang surfaces is in the tree (`packages/workflow`) | deferred — blocked on `WorkflowContext.wait_condition` |
+| `workflow_tests/cancel_wf.rs::workflow_cancellation_propagates_to_operations` | `join!` + `wait_condition` + a child workflow + a local activity, all cancelled together — **LANDED** (branch `feat/wait-condition`, 2027-01-02): `WorkflowContext.wait_condition`/`wait_condition_with_options` (`packages/workflow`) + the SDK live leg `packages/sdk/cancel_wf_live_tests.blood::live: workflow_cancellation_propagates_to_operations`. Their `tokio::join!` over five futures is the port's SEQUENTIAL body (replay-from-the-top re-executes every call site; the first unresolved `.Err(.Pending)` propagates — the sequential IS the join; `std.tasks`' `Task.join`/`all`/`race` serve the FORK side). The timer COLLAPSES (cancel-before-send — its cancellation is asserted through the parent's `TimerResult::Cancelled`); the child + activity + LA cancel through the server events; the run ends CANCELLED carrying the activity's `ACTIVITY_ID_NOT_STARTED` details | different — LANDED (branch `feat/wait-condition`): the SDK live leg; `join!` = sequential re-execution + the timer collapse + the child's `.Ok`-path cancel dated |
 | `workflow_tests/cancel_wf.rs::wf_completing_with_cancelled` | the named leg exists: `packages/sdk/update_cancel_patch_tests.blood::wf_completing_with_cancelled — the fired timer then the cancel request end the run with CancelWorkflowExecution`. It drives `[InitializeWorkflow]` → `[StartTimer]`, then `[FireTimer, CancelWorkflow]` → `[CancelWorkflowExecution]` with empty details. Their canned-history interceptor is the direct-drive shape (the core twin remains `wt_timer_then_cancel_req`) | different — LANDED by name (`update_cancel_patch_tests.blood`); direct-drive, not the canned-history interceptor |
 | `workflow_tests/cancel_wf.rs::workflow_cancellation_records_details`, `cancel_during_timer`, `detached_token_shields_work_after_workflow_cancellation`, `workflow_failed_cancellation_propagates_details` | the SDK-level lang runner — **LANDED** (PR #102): `packages/sdk/cancel_wf_live_tests.blood` still carries all four by name (`live: workflow_cancellation_records_details`, `live: cancel_during_timer`, `live: detached_token_shields_work_after_workflow_cancellation`, `live: workflow_failed_cancellation_propagates_details`). The family's own table marks the first three matched and the details-propagation leg different | different — covered by `cancel_wf_live_tests.blood` (PR #102); not a missing surface |
 
@@ -7173,7 +7176,7 @@ maps an activity's cancellation to the run's terminal result; the drive's resolu
 | `cancel_during_timer` (:103) | RE-HOMED (same file): the 60s timer resolves `TimerResult.Cancelled` under the run's cancellation; the reason assert rides INSIDE the run | matched |
 | `detached_token_shields_work_after_workflow_cancellation` (:172) | CASHED — their worker-level shape (the offline drive twin lived in `update_cancel_patch_tests.blood` since stage 2d); asserts their result `"shielded after shield me"` | matched |
 | `workflow_failed_cancellation_propagates_details` (:254) | CASHED — the deferred leg: the activity's cancellation details reach the run's `Cancelled { details }` through the runner-side fold | different |
-| `workflow_cancellation_propagates_to_operations` (:399) | — (seam below) | deferred |
+| `workflow_cancellation_propagates_to_operations` (:399) | LANDED (`packages/sdk/cancel_wf_live_tests.blood`, branch `feat/wait-condition`): the family's fifth leg — the parent's 30s timer + activity + local activity + child + `wait_condition` all cancel together; the port's SEQUENTIAL body IS their `join!` (replay-from-the-top re-executes every call site); the timer collapses (cancel-before-send — asserted via the parent's `TimerResult::Cancelled`); the child cancels through the `.Ok`-path re-execution; the run ends CANCELLED carrying the activity's `ACTIVITY_ID_NOT_STARTED` details | different |
 | — (offline twin, added) | `wf_completing_with_cancelled` (`update_cancel_patch_tests.blood`): the fired timer then the cancel request end the run with `CancelWorkflowExecution` at the drive level | added |
 
 ### Divergences (dated 2027-01-02)
@@ -7241,8 +7244,10 @@ maps an activity's cancellation to the run's terminal result; the drive's resolu
   (`started.acquire_many(3)`). The port has the handle surface (`WorkflowHandle.cancel` /
   `get_result` — `packages/client/workflow_handle.blood`), but `Worker.run_until_completions` is a
   blocking loop with no concurrent canceller to join — so the ported legs cancel before the worker
-  starts (divergence above). Expressible once the runner accepts a concurrent canceller, or the
-  leg interleaves the handle-cancel with manual polling. Deferred.
+  starts (divergence above). **LANDED** (branch `feat/wait-condition`, 2027-01-02) ON that
+  divergence: the leg cancels the handle before the worker starts, and the port's SEQUENTIAL
+  body (replay-from-the-top re-executes every call site — the first unresolved `.Err(.Pending)`
+  propagates) stands in for their `join!`. See the `feat/wait-condition` section below.
 - **The ActivityContext cancellation surface** (`cancelled()` + `record_heartbeat`) — divergence
   2's seam; leg 4's self-cancelling activity is the stand-in until it lands.
 
@@ -8006,6 +8011,85 @@ already asserts the flip (false, then the signal, then true). The historator sti
 queries, so the leg cannot ride `replay_sdk_run`. That is a harness difference, not a missing
 query dispatch. Restated `different`. No new test.
 
+## `WorkflowContext.wait_condition` + the cancel family's fifth leg (2027-01-02, branch `feat/wait-condition`)
+
+PR #113's triage left the cancel family's fifth leg
+(`cancel_wf.rs::workflow_cancellation_propagates_to_operations`) blocked on
+`WorkflowContext.wait_condition`. Both LANDED: the lang surface (milestones 1-2) and the SDK
+live leg (milestone 3). Offline 1074 → 1079; live 1162 → 1168.
+
+### The surface
+
+Their `WorkflowContext::wait_condition` / `wait_condition_with_options`
+(`crates/workflow/src/workflow_context.rs:2923-2959`) — the `poll_fn` waits for a predicate
+against the workflow state, inheriting the run's cancellation token by default; the `_with_options`
+variant takes a `cancellation_token`. The port
+(`packages/workflow/workflow_context.blood`): `WorkflowContext.wait_condition(mut ctx, predicate)`
++ `wait_condition_with_options(mut ctx, predicate, options)` returning
+`std.Result<WaitConditionResult, WorkflowYield>`, where
+`WaitConditionResult { Satisfied, Cancelled { reason } }` rides the OK slot (the TimerResult
+convention — the wait's only `.Err` is `.Pending`). `WaitConditionOptions` carries the
+`cancellation_token`. Their second surface is `wait_condition_with_options` — there is NO
+`wait_condition_with_timeout` in the current sdk-rust.
+
+### The leg
+
+`packages/sdk/cancel_wf_live_tests.blood::live: workflow_cancellation_propagates_to_operations —
+every in-flight operation cancels together`. The parent run: 30s timer → activity → local
+activity → child start → `cancelled()?` → `signal_child` + external signal (each catching the
+cancelled-before-sent error) → `await_child_result` (catching `.Cancelled`) → `wait_condition`
+(catching `.Cancelled`, asserting the reason "propagate") → terminal `.Err(.Cancelled { details })`
+carrying the caught activity details. Child run: `cancelled()?` then `.Err(WorkflowYield.cancelled())`.
+Cancel BEFORE the worker starts (the family's dated divergence); `run_until_completions(worker, 2)`;
+`enable_local_activities = true`. **20/20 consecutive targeted runs green.** The run ends
+CANCELLED carrying the activity's `ACTIVITY_ID_NOT_STARTED`; the history carries
+`WorkflowExecutionCancelRequested` + `WorkflowExecutionCanceled` + the activity's
+`ActivityTaskCancelRequested`/`ActivityTaskCanceled` + the child's `ChildWorkflowExecutionCanceled`.
+
+### Divergences (dated 2027-01-02)
+
+- **wait_condition's park is the replay-from-the-top re-execution, not a waker registry.** Their
+  `condition_wakers` (`Vec<Waker>`) is drained by `wake_condition_waiters` (from `state_mut` +
+  the last signal handler's `HandlerExecutionGuard::drop`). The port has NO analogue — a stored
+  `fn` cannot capture a waker and the context is not structurally `Clone` (the Rng/Atomic fields).
+  The re-execution IS the park: every activation re-runs the workflow function, which calls
+  `wait_condition` again, re-evaluating the predicate against freshly copied-in state (the delivery
+  records ARE the state change — the stage-2a divergence's SET slot). The cancellation leg reads
+  the run's cancellation state on the root path, the token's PULL chain on the custom path.
+- **The predicate is a plain stored `fn(WorkflowContext) -> bool`, not a capturing closure.**
+  Their `impl FnMut(&W) -> bool` reads the workflow struct; the port's predicate reads the
+  context's records. The `fn`-not-Shareable cost: a parameterised predicate is a dedicated fn
+  (`wait_condition_tests.blood`'s `wc_never` / `wc_always` / `wc_saw_delivery`). Their poll order
+  (predicate FIRST, then cancellation) is preserved.
+- **Their `tokio::join!` over five futures is the port's SEQUENTIAL body.** Their `join!` polls
+  five futures (timer, activity, LA, `child_and_signals`, condition) concurrently. The port's
+  replay-from-the-top re-executes every call site; the idempotent `issued_ops` + the resolution
+  records make each call site re-evaluated identically each activation, and the first unresolved
+  `.Err(.Pending)` propagates — the sequential body IS the join. NO `join!` combinator is needed
+  at the lang surface: std's `std.tasks.all_n` / `Task.join` / `race` + the repo's `race_poll_arms`
+  (`packages/sdk/worker.blood`) are the FORK model (they need a Tasks service) — the worker poll
+  loop's side, not the pure workflow function's.
+- **The local activity's cancellation is asserted IN-RUN.** Their
+  `local_activity_result.unwrap_err().as_cancelled().is_some()`; the port's
+  `.Err(.Cancelled { .. }) => ()` catch IS the assertion. The LA is a same-run task: scheduled +
+  cancelled in one completion, the LA machine rips it from the request queue and resolves it with
+  the empty cancel ("Activity cancelled" — `la_empty_cancel`); its only server footprint is a
+  `MarkerRecorded`. (The remote ACTIVITY gets the `ActivityTaskCancelRequested`/`ActivityTaskCanceled`
+  events + the `ACTIVITY_ID_NOT_STARTED` carrier — the family's leg-4 precedent.)
+- **The timer COLLAPSES (cancel-before-send); the child DEFERS + cancels through the `.Ok` path.**
+  The run's cancellation reaches the timer on the ISSUE side → the timer machine's
+  `(StartCommandCreated, .Cancel)` sets `cancelled_before_sent` and DROPS the `StartTimer` → the
+  timer leaves NO server event; its cancellation is asserted through the parent's
+  `TimerResult::Cancelled` (their actual assertion). Their topology starts the timer first
+  (TimerStarted + TimerCanceled). The CHILD is the mirror case: the run's cancellation DEFERS the
+  child's cancel (`from_run_cancellation` — the `StartChildWorkflowExecution` must reach the server
+  and confirm, or the child machine collapses at `StartCommandCreated` and the child never runs);
+  the cancel then rides the `.Ok(handle)` re-execution (the pull analogue of their token-push
+  `CancellableID::ChildWorkflow`), so the child starts AND is cancelled
+  (`ChildWorkflowExecutionCanceled`). The asymmetry is the LA backoff timer: it is root-inheriting
+  and MUST cancel immediately (the `.Cancelled` resolution folds the LA) — deferring it broke
+  `local_activity_token_cancels_the_backoff_timer` — so the timer keeps the immediate cancel while
+  the child (no such collision) defers.
 ## The `temporalio-common` surface — classified, ported, and ledgered (2027-01-05, branch `feat/common-surface`)
 
 The `temporalio-common` crate's public-surface coverage read **14 of 89 types (15.7 %)** — the
