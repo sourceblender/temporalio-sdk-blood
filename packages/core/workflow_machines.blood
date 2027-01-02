@@ -778,6 +778,7 @@ pub fn wm_apply_next_wft_from_history(
         }
         let next_event: std.Option<temporal.api.history.v1.HistoryEvent> =
             if i + 1u64 < events.len() { .Some(events[i + 1u64].clone()) } else { .None }
+        let _ = dbg("TEMP APPLY event ${event.event_id}")
 
         // Replay ends once we see a non-command event on the final WFT (their replaying rule).
         if wfm.replaying
@@ -1249,8 +1250,10 @@ pub fn wm_handle_command_event(
         let machine = wm_machine(wfm, machine_key)?
         if machines_was_cancelled_before_sent(machine) {
             // Cancelled before sent — their loop drops it and pops the next command.
+            let _ = dbg("TEMP POP event ${event_dat.event.event_id}: DROP cancelled-before-sent command")
             continue
         }
+        let _ = dbg("TEMP POP event ${event_dat.event.event_id}: FEED machine ${machine_key}")
         wm_submachine_handle_event(mut wfm, machine_key, event_dat)?
         let after = wm_machine(wfm, machine_key)?
         if !machines_is_final_state(after) {
@@ -2036,6 +2039,16 @@ pub fn wm_cancel_activity(
                 "Machine was not an ActivityMachine when it should have been during cancellation",
             ))
         },
+    }
+    // PORT DIVERGENCE (dated, docs/CLONE-MAP.md): the immediate cancel (the
+    // `(ScheduleCommandCreated, .Cancel)` arm) emits `RequestCancelActivityTask` BEFORE the server
+    // has assigned the activity's event id, but the server rejects an unset id ("BadRequestCancel-
+    // ActivityAttributes: ScheduledEventId is not set"). This completion records
+    // WorkflowTaskCompleted (last+1) then ActivityTaskScheduled (last+2) — predict the latter.
+    // Their SDK never needs this: its cancel reaches the machine only after the activity STARTED
+    // (the canceller waits on the activity's `started` permit), so `scheduled_event_id` is real.
+    if am.shared.scheduled_event_id == 0i64 {
+        am.shared.scheduled_event_id = wfm.last_processed_event + 2i64
     }
     let responses = activity_machine_cancel(mut am, annotations)?
     let _ = wfm.all_machines.insert(mkey, .Activity { machine: am })
