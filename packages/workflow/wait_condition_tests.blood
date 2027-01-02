@@ -1,0 +1,158 @@
+namespace temporalio.workflow
+
+// The `wait_condition` parity: their `WorkflowContext::wait_condition` /
+// `wait_condition_with_options` (`crates/workflow/src/workflow_context.rs:2923-2959`) — the
+// poll_fn mechanism (predicate re-checked each poll, the cancellation token's cancel leg, the
+// `condition_wakers` park).
+//
+// Oracle: temporalio/sdk-rust @ 5aee6c9. Their `workflow_context.rs` unit module carries no
+// dedicated `wait_condition` test; the NAMED upstream legs that exercise the surface are
+// `jobless_activations_do_not_drive_clock_conditions` (`crates/sdk/src/workflow_future.rs:787` —
+// the predicate re-evaluated against a changing workflow-time clock across jobless
+// activations) and `workflow_tests/cancel_wf.rs::workflow_cancellation_propagates_to_operations`
+// (the cancellation reason reaching the waiter — the SDK live leg in
+// `packages/sdk/cancel_wf_live_tests.blood`). These legs pin the mechanism those legs ride:
+// the predicate's priority, the park + re-evaluation, the root-token cancellation leg, and the
+// custom-token shield (`WaitConditionOptions.cancellation_token` — the CHANGELOG's
+// "waiting with a custom cancellation token").
+//
+// The port's park is the replay-from-the-top re-execution (their `condition_wakers` drain has
+// no analogue — a stored `fn` cannot capture a waker); leg 2 below is the ported shape of their
+// clock-condition leg's re-evaluation.
+
+priv fn wc_test_context() -> WorkflowContext {
+    WorkflowContext {
+        workflow_type: "TestWorkflow",
+        workflow_id: "workflow-id",
+        run_id: "run-id",
+        task_queue: "task-queue",
+        is_replaying: false,
+    }
+}
+
+// The predicates — plain stored fns (their `FnMut(&W) -> bool` closures cannot capture in the
+// port; a parameterised predicate is a dedicated fn, the `fn`-not-Shareable cost).
+
+priv fn wc_never(_ctx: WorkflowContext) -> bool {
+    false
+}
+
+priv fn wc_always(_ctx: WorkflowContext) -> bool {
+    true
+}
+
+/// Their `wait_condition(|s| s.received)` — the delivery record IS the state change (the
+/// stage-2a divergence's SET slot).
+priv fn wc_saw_delivery(ctx: WorkflowContext) -> bool {
+    WorkflowContext.has_delivered_signal(ctx, "signame")
+}
+
+// ---------------------------------------------------------------------------------------------
+// The mechanism legs
+// ---------------------------------------------------------------------------------------------
+
+/// Their `Ok(())` leg: a true predicate resolves without yielding.
+test "wait_condition_satisfied_returns_without_yielding" {
+    let ctx = wc_test_context()
+    let outcome = WorkflowContext.wait_condition(mut ctx, wc_always)
+    match outcome {
+        .Ok(.Satisfied) => (),
+        .Ok(.Cancelled { .. }) => assert false,
+        .Err(_) => assert false,
+    }
+}
+
+/// Their `jobless_activations_do_not_drive_clock_conditions`'s core mechanism: the predicate is
+/// re-evaluated against the state on EVERY activation — the parked waiter wakes when the state
+/// changes (the port's wake is the replay-from-the-top re-execution, not a waker drain).
+test "wait_condition_parks_and_re_evaluates_across_activations" {
+    let ctx = wc_test_context()
+    // Activation 1: no delivery — the wait parks.
+    let parked = WorkflowContext.wait_condition(mut ctx, wc_saw_delivery)
+    if !parked.is_err() {
+        assert false
+    }
+    // Activation 2: the `SignalWorkflow` job's delivery lands — the same call resolves.
+    ctx.signals.push(ReceivedSignal { name: "signame", input: [], originating_event_id: 1i64 })
+    let resolved = WorkflowContext.wait_condition(mut ctx, wc_saw_delivery)
+    match resolved {
+        .Ok(.Satisfied) => (),
+        .Ok(.Cancelled { .. }) => assert false,
+        .Err(_) => assert false,
+    }
+}
+
+/// Their `Err(WorkflowCancellationError)` leg (workflow_context.rs:2947): the run's cancellation
+/// resolves the wait, carrying the reason (their `token.reason()` — the cancel leg's
+/// `workflow_cancellation_propagates_to_operations` asserts `reason() == Some("propagate")`).
+test "wait_condition_cancellation_resolves_with_the_run_reason" {
+    let ctx = wc_test_context()
+    ctx.cancelled = true
+    ctx.cancel_reason = .Some("propagate")
+    let outcome = WorkflowContext.wait_condition(mut ctx, wc_never)
+    let reason: std.Option<str> = .None
+    match outcome {
+        .Ok(.Cancelled { reason: r }) => reason = r,
+        .Ok(.Satisfied) => assert false,
+        .Err(_) => assert false,
+    }
+    if reason is .Some(r) {
+        assert r == "propagate"
+    } else {
+        assert false
+    }
+}
+
+/// Their poll order (workflow_context.rs:2943-2948): the predicate is checked BEFORE the
+/// cancellation token — a cancelled run whose predicate is true still resolves `Ok(())`.
+test "wait_condition_predicate_takes_priority_over_cancellation" {
+    let ctx = wc_test_context()
+    ctx.cancelled = true
+    ctx.cancel_reason = .Some("propagate")
+    let outcome = WorkflowContext.wait_condition(mut ctx, wc_always)
+    match outcome {
+        .Ok(.Satisfied) => (),
+        .Ok(.Cancelled { .. }) => assert false,
+        .Err(_) => assert false,
+    }
+}
+
+/// Their `wait_condition_with_options`'s custom token (the CHANGELOG: "waiting with a custom
+/// cancellation token"): a DETACHED token shields the wait from the run's cancellation, and the
+/// token's OWN cancel resolves it with the token's reason (not the run's).
+test "wait_condition_detached_token_shields_the_wait" {
+    let ctx = wc_test_context()
+    ctx.cancelled = true
+    ctx.cancel_reason = .Some("run cancelled")
+    let shield = WorkflowCancellationToken.new()
+    // The run is cancelled, but the detached token shields: the wait parks.
+    let handle = WorkflowCancellationToken.clone_token(shield)
+    let parked = WorkflowContext.wait_condition_with_options(
+        mut ctx,
+        wc_never,
+        WaitConditionOptions { cancellation_token: .Some(handle) },
+    )
+    if !parked.is_err() {
+        assert false
+    }
+    // The token's own cancel resolves the wait — with the TOKEN's reason.
+    WorkflowCancellationToken.cancel_with_reason(mut shield, "shield done")
+    let handle2 = WorkflowCancellationToken.clone_token(shield)
+    let resolved = WorkflowContext.wait_condition_with_options(
+        mut ctx,
+        wc_never,
+        WaitConditionOptions { cancellation_token: .Some(handle2) },
+    )
+    let reason: std.Option<str> = .None
+    match resolved {
+        .Ok(.Cancelled { reason: r }) => reason = r,
+        .Ok(.Satisfied) => assert false,
+        .Err(_) => assert false,
+    }
+    if reason is .Some(r) {
+        assert r == "shield done"
+    } else {
+        assert false
+    }
+    WorkflowCancellationToken.release(move shield)
+}

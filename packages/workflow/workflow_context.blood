@@ -1093,6 +1093,99 @@ pub fn WorkflowContext.cancelled(mut ctx: WorkflowContext) -> std.Result<std.Opt
     .Ok(ctx.cancel_reason.clone())
 }
 
+/// Their `WorkflowContext::wait_condition` (`crates/workflow/src/workflow_context.rs:2923`) —
+/// wait for some condition on workflow state to become true, yielding the workflow if not.
+/// The condition receives the workflow state; by default the wait inherits workflow
+/// cancellation.
+///
+/// Their mechanism (`wait_condition_with_options`'s `poll_fn`, workflow_context.rs:2943): on
+/// EVERY poll the predicate is re-checked against the workflow state; when it is false the
+/// wait's cancellation token is polled (the ROOT token by default —
+/// `unwrap_or_else(|| self.cancellation_token())`); when neither is ready the future pushes its
+/// waker onto `condition_wakers` and returns `Pending`. The wakers are drained by
+/// `wake_condition_waiters` — called from `state_mut` (after any state mutation, workflow_context.rs:2898)
+/// and from the last signal/update handler's `HandlerExecutionGuard::drop` (workflow_context.rs:1096).
+/// Parking across activations is simply the future not being ready: the next activation re-polls.
+///
+/// The port (dated divergence, docs/CLONE-MAP.md): the waker registry has NO analogue — a stored
+/// `fn` cannot capture a waker, and the context is not structurally `Clone` (the Rng/Atomic
+/// fields). The replay-from-the-top re-execution IS the park: every activation re-runs the
+/// workflow function, which calls `wait_condition` again, and the predicate is re-evaluated
+/// against the freshly copied-in state (the delivery records ARE the state change — the
+/// stage-2a divergence's SET slot). The cancellation leg reads the run's cancellation state
+/// (the `CancelWorkflow` job's record — the `cancelled()` method's fields) on the root path,
+/// and the token's PULL chain on the custom path.
+///
+/// The predicate is a plain stored `fn(WorkflowContext) -> bool` — their `impl FnMut(&W) -> bool`
+/// closure reads the workflow struct; the port's predicate reads the context's records (a
+/// `has_delivered_signal`-shaped read). The cost of `fn` not being `Shareable`/`Portable`
+/// (blood 0.0.28's banked limitation): the predicate cannot capture — a predicate that needs a
+/// parameter (a signal NAME, say) is a dedicated top-level fn, not a closure.
+pub fn WorkflowContext.wait_condition(
+    mut ctx: WorkflowContext,
+    predicate: fn(WorkflowContext) -> bool,
+) -> std.Result<WaitConditionResult, WorkflowYield> {
+    WorkflowContext.wait_condition_with_options(
+        mut ctx,
+        predicate,
+        WaitConditionOptions { cancellation_token: .None },
+    )
+}
+
+/// Their `WorkflowContext::wait_condition_with_options` (workflow_context.rs:2931) — the same
+/// wait with a `WaitConditionOptions` cancellation token (`.None` inherits the workflow's root
+/// cancellation; a detached token shields the wait — the timer's shielded-token shape applied
+/// to a condition wait).
+pub fn WorkflowContext.wait_condition_with_options(
+    mut ctx: WorkflowContext,
+    predicate: fn(WorkflowContext) -> bool,
+    move opts: WaitConditionOptions,
+) -> std.Result<WaitConditionResult, WorkflowYield> {
+    // Their token resolution, UP FRONT — their `wait_condition_with_options` resolves it before
+    // the `poll_fn` body (`options.cancellation_token.unwrap_or_else(|| self.cancellation_token())`).
+    // The port's root token is the run's cancellation state (the `cancelled()` method's fields —
+    // the `CancelWorkflow` job's record); a custom token reads through the PULL chain (the
+    // token's own cell, then its parents'). The token is linear: the match consumes the slot
+    // (the `start_child_workflow` token-read pattern). The reads carry no side effects, so the
+    // predicate's priority over the cancellation (their poll order) is preserved below.
+    let token: std.Option<WorkflowCancellationToken> = opts.cancellation_token
+    let token_cancelled: bool = false
+    let token_reason: std.Option<str> = .None
+    match token {
+        .Some(t) => {
+            token_cancelled = WorkflowCancellationToken.is_cancelled(t)
+            if token_cancelled {
+                token_reason = WorkflowCancellationToken.reason(t)
+            }
+            WorkflowCancellationToken.release(move t)
+        },
+        .None => {
+            token_cancelled = ctx.cancelled
+            token_reason = match ctx.cancel_reason {
+                .Some(r) => .Some(r.clone()),
+                .None => .None,
+            }
+        },
+    }
+    // Their poll_fn's FIRST leg: the predicate against the workflow state — `condition(&*
+    // self.workflow_state.borrow())`. The port's "workflow state" is the context's copied-in
+    // records; the predicate borrows them (their closure borrows `&W` only for the poll).
+    if predicate(ctx) {
+        return .Ok(.Satisfied)
+    }
+    // Their SECOND leg: the resolved token cancelled — `WorkflowCancellationError::new(
+    // token.reason())`.
+    if token_cancelled {
+        return .Ok(.Cancelled { reason: token_reason })
+    }
+    // Their THIRD leg: park. Their future pushes its waker onto `condition_wakers` and returns
+    // `Pending`; the port's `.Err(.Pending)` yield suspends the workflow function, and the next
+    // activation's replay-from-the-top re-execution re-evaluates the predicate — the
+    // re-execution IS the wake (their `state_mut` / handler-end `wake_condition_waiters` drain
+    // has no analogue; see the method's divergence note).
+    .Err(.Pending)
+}
+
 /// Whether this run has seen the named signal's delivery (their
 /// `ctx.wait_condition(|s| s.received)`'s predicate — the `received = true` the `#[signal]` handler
 /// set). The delivery is recorded by the runner after the signal's handler returns `.Ok`. M6 Lane 8
