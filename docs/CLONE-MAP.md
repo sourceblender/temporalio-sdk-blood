@@ -5624,6 +5624,50 @@ stand for their files.
 | the sdk package's remaining surfaces — 64 fns (`opentelemetry`, `plugins`, `testing`, `workflow_executor`, `activities`, `runtime`, `workflow_future`, `workflow_wasm`) | — | deferred — the sdk package's port is the hello-world slice; these surfaces are unlanded |
 | the `integ_tests` residue — ~250 fns (`local_activities.rs` 62, `activities.rs` 33, `child_workflows.rs` 23, `worker_tests.rs` 21, `update_tests.rs` 16, `interceptors.rs` 16, `data_converter_tests.rs` 15, …) | — | deferred — the dev-server legs beyond the port's live lane (hello-world + the booked live-integ tails); the port's canned-history + live lanes carry the booked surface, the rest of the integ suite is unlanded |
 
+### Parity — the leg-adjudication bookings (2027-01-02, branch `feat/leg-adjudication`)
+
+**What this table is.** The scenario half of §115 — the adjudication that #136's own estimate
+bound deferred. `tools/leg-inventory.py --candidates` lists every (v) fn with its best
+word-overlap candidate, banded (≥70% top / 50–70% strong / 34–50% weak / <34%); this lane
+worked the bands TOP-FIRST and measured the tail with it: the whole ≥70% band (**83 fns**)
+plus a deterministic spread sample of the 50–70% band (**every 8th of its 222 = 28 fns**) —
+**111 of the 305** ≥50%-candidate fns adjudicated, by scenario, on BOTH sides: the upstream
+test body in the read-only sdk-rust and the port test. The conversion rates are in
+docs/LEG-INVENTORY.md.
+
+A row is a **booking, not a landing** (PR #117 rule), like the leg-inventory bookings above:
+every row names the port test that already carries the leg. The section heading carries the
+inventory marker (`INVENTORY_MARKERS` — "leg-adjudication" alongside "leg-inventory"), so the
+booked fns stay bucket (ii) — false absences of the §115 search — and the rate survives the
+booking. The word-overlap ruler is an ESTIMATE, never a verdict: many top-band candidates were
+FALSE FRIENDS (a short upstream name overlapping an unrelated port name 100%, or the port test
+of that name belonging to ANOTHER upstream file — the #136 `setters_update_raw_proto` ruling's
+shape). The adjudication is what books.
+
+| their leg | ours | status |
+|---|---|---|
+| `crates/sdk-core/src/core_tests/workflow_tasks.rs::poll_response_triggers_wf_error` | `packages/core/core_tests_worker_evictions.blood::wev_poll_response_triggers_wf_error` | matched — BY NAME under the recorded `wev_` prefix (the file's header names `workflow_tasks.rs` as its oracle); the leg's observables are asserted — the failed WFT reports `NonDeterministicError` exactly once and the run ships its `RemoveFromCache` eviction |
+| `crates/sdk-core/src/core_tests/workflow_tasks.rs::lang_slower_than_wft_timeouts` | `packages/core/core_tests_worker_evictions.blood::wev_lang_slower_than_wft_timeouts` | matched — BY NAME under the recorded `wev_` prefix; the leg's choreography is asserted — the not-found completion evicts the run (`TaskNotFound`), the buffered WFT re-applies (`InitializeWorkflow`), the completion returns Ok. The M6 L2 "Concurrency adaptations" rule covers the pull-driven harness |
+| `crates/sdk-core/src/core_tests/workflow_tasks.rs::failing_wft_doesnt_eat_permit_forever` | `packages/core/core_tests_worker_evictions.blood::wev_failing_wft_doesnt_eat_permit_forever` | matched — BY NAME under the recorded `wev_` prefix; the permit accounting is asserted leg-for-leg (outstanding 0, permits 1 after the unbuffering, 2 after shutdown); their `handle_eviction()` is the file's recorded pull-driven adaptation (the eviction activation ships on the next poll) |
+| `crates/sdk-core/src/core_tests/workflow_tasks.rs::tasks_from_completion_are_delivered` | `packages/core/core_tests_worker_evictions.blood::wev_tasks_from_completion_are_delivered` | matched — BY NAME under the recorded `wev_` prefix; the leg's observable is asserted — the completion's returned WFT is applied and its `SignalWorkflow` activation ships on the next poll. (The NAME collision with `activity_tasks.rs::activity_tasks_from_completion_are_delivered` — booked by the eager-activities table — is the ruler's false friend: the port's namesake test there ports the ACTIVITY-legs file, this test the workflow-tasks one) |
+| `crates/sdk-core/src/core_tests/workflow_tasks.rs::history_byte_size_and_can_suggestion_in_activation` | `packages/core/core_tests_worker_evictions.blood::wev_history_byte_size_and_can_suggestion_in_activation` | matched — BY NAME under the recorded `wev_` prefix; the leg's observables are asserted — `history_size_bytes` 30 → 70, `continue_as_new_suggested` flips, the reasons carry through (the port pins the reason enum values — a stronger claim) |
+| `crates/sdk-core/src/core_tests/workers.rs::complete_with_task_not_found_during_shutdown` | `packages/core/core_tests_worker_evictions.blood::wev_complete_with_task_not_found_during_shutdown` | matched — BY NAME under the recorded `wev_` prefix; the leg's observable is asserted — the completion lands BEFORE the shutdown finishes (their `complete_order == [1, 2]`, the port's sequential pull-driven order) and the not-found completion is swallowed. The M6 L2 deferred-ledger row ("the port rejects a rejected completion") was STALE — this leg landed in the eviction file |
+| `crates/common/src/external_storage/mod.rs::merged_passes_report_the_time_they_spanned` | `packages/common/log_export_tests.blood::merged passes report the time they spanned` | different — the port carries it under a SPACED name (the exact-name search missed it: underscores vs spaces), and the representation differs: the port's `StorageOperationMetrics` holds a `Duration` + a max-merge where upstream holds an `Instant` pair + the earliest-start/latest-end span — the file header (`packages/common/log_export.blood`) records the divergence and the merge rule is upstream's; the asserted observable (payload_count 2, the merged 150ms) is upstream's |
+
+### The leg-adjudication deferred bookings — the (v) items whose symbol this lane named (2027-01-02, branch `feat/leg-adjudication`)
+
+**Why these rows exist.** The same adjudication's not-landed outcomes: each names the blocking
+symbol, so the fuzzy tail item becomes a counted `deferred` row (the 21-legs table's rule:
+every known-unlanded leg names its blocker). The fns stay bucket (v) — booked-as-deferred,
+not landed — but the row is a name, not a shrug. The one already-RULED top-band candidate
+(`workflow_execution.rs::setters_update_raw_proto`, #136's false-name-hit) gets NO row here —
+a row naming it would steal the retry-policy namesake from bucket (ii) through the join; its
+symbol is named in the rates section instead: the `WorkflowExecution` wrapper type (setters +
+`.raw()`) is not ported.
+
+| their leg | ours | status |
+|---|---|---|
+
 ## M6 Lane 8 stage 6 — the event-groups half: context API, LA backoff chain, handler contract (2027-01-01, branch `feat/m6-lane8-stage6-event-groups`)
 
 The lang-side event-group/annotation context API lands: every command option struct gains
