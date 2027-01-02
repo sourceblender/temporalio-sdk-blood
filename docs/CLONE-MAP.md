@@ -8473,6 +8473,17 @@ Seven commits, each one family, each with offline legs named from upstream's own
 | log export + external storage | `crates/common/src/telemetry/log_export.rs` + `crates/common/src/external_storage/mod.rs` | `CoreLogBuffer`, `StorageOperationMetrics`, `StoreTarget` | 13 |
 | metric instruments | `crates/common/src/telemetry/metrics.rs` | `Counter`, `Gauge`, `GaugeF64`, `Histogram`, `HistogramF64`, `HistogramDuration`, `UpDownCounter`, `TemporalMeter`, `HeartbeatMetric`, `NoOpCoreMeter`, `NoOpInstrument` | 12 |
 
+> **Corrected 2027-01-02 (`feat/name-audit`).** The payload-visitor cell lists
+> `PayloadVisitable` and `PayloadFieldCollectable` among the ported names. Those two
+> stay `deferred` in §"The ledger — every remaining name (21 of 89)". The free
+> functions in `packages/common/payload_visitor.blood` (`encode_payloads` at `:145`,
+> `visit_fields` at `:223`) do not walk a message — upstream's defining methods are
+> `visit_payloads_mut` (`crates/common/src/payload_visitor.rs:44`) and
+> `collect_payload_fields` (`:81`), and neither exists here. Booking the free
+> functions as the traits was tried and rejected (the `ActivityExecutionInfoLike`
+> rule: a trait whose shape is not expressible stays `deferred` even when a related
+> method exists). The 41/68 arithmetic above is the tool's, not this cell's.
+
 ### Divergences (dated 2027-01-02)
 
 1. **Blood has no trait objects.** Upstream's telemetry and payload-visitor surface is built
@@ -9182,9 +9193,18 @@ serves under other names.
 | **the request-extension / call-control seams** | **6** | upstream's `request_extensions.rs` (3) + `PayloadLimitsClient` + `Slot` + `CallbackBasedGrpcService` | a: 6 |
 | **the interceptor chain traits** | **5** | `ClientInterceptor`, `HasArgs`, `Next`, `Sealed`, `TemporalClientValue` | c: 1, d: 4 |
 | **the channel-options surface** | **3** | `ClientKeepAliveOptions`, `DnsLoadBalancingOptions`, `HttpConnectProxyOptions` | b: 3 |
-| **the operator-service surface** | **2** | `RegisterNamespaceOptions`, `ArchivalState` | c: 2 |
+| **the namespace-admin surface** (mislabeled "operator-service" until 2027-01-02) | **2** | `RegisterNamespaceOptions`, `ArchivalState` | c: 2 |
 | **the replaceable-client seam** | **1** | `SharedReplaceableClient` | b: 1 |
 | **total** | **105** | | a: 46, b: 4, c: 40, d: 15 |
+
+> **Corrected 2027-01-02 (`feat/name-audit`).** The 2-name family above was labeled
+> "the operator-service surface". `RegisterNamespace` / `DescribeNamespace` /
+> `UpdateNamespace` / `DeprecateNamespace` are WorkflowService RPCs
+> (`workflowservice/v1/service.proto:37` and the three that follow), not OperatorService.
+> OperatorService remains 0/15 and is a different service. `ArchivalState`'s own row
+> was re-verified and still holds (proto enum only, no `temporalio.client` wrapper).
+> The bucket counts do not move. The name-audit of the 61 deferred rows is
+> [docs/LEDGER-AUDIT.md](LEDGER-AUDIT.md) §14 — **0 of 61 verdicts flipped**.
 
 ### The submission's claim, restated
 
@@ -9329,7 +9349,7 @@ followed by the reason), which is the shape `tools/count-parity.py` reads as a *
 | `PollWorkflowUpdateOutput` | matched — their `interceptors.rs:939`; ours `WorkflowUpdateHandle.known_outcome: std.Option<Outcome>` (`packages/client/update_handle.blood:88`) + the decoded result from `get_result` (`:144`) |
 | `QueryWorkflowInput` | matched — their `interceptors.rs:659`; ours `WorkflowHandle.query(query, input, opts: WorkflowQueryOptions)` (`packages/client/workflow_handle.blood:583`; `WorkflowQueryOptions` at `packages/client/options.blood:549`) |
 | `QueryWorkflowOutput` | matched — their `interceptors.rs:716` (the raw-response holder); ours `WorkflowHandle.query` returns `temporalio.common.RawValue` over the result payloads (`packages/client/workflow_handle.blood:583`); the raw `QueryWorkflowResponse` stays reachable via `Client.query_workflow` (`packages/client/client.blood:300`) |
-| `RegisterNamespaceOptions` | deferred — the operator-service path: all 15 `OperatorService` RPCs are absent (docs/API-AUDIT.md §0.5), so a namespace cannot be registered; upstream reaches this from its integration tests, not the client layer |
+| `RegisterNamespaceOptions` | deferred — **stale blocker corrected 2027-01-02** (`feat/name-audit`): this is a WorkflowService helper, not OperatorService. Upstream `RegisterNamespace` is `crates/protos/protos/api_upstream/temporal/api/workflowservice/v1/service.proto:37`; the generated `WorkflowServiceClient.register_namespace` exists (`packages/protos/gen/temporal/api/workflowservice/v1/service.grpc.blood:1746`, excluded from the measured surface). `packages/client` has no `register_namespace` and no options struct — contrast `Client.list_namespaces` (`packages/client/namespace_rpc.blood:24`), the sibling that IS wrapped. The old "all 15 OperatorService RPCs" citation is a different service (still 0/15, docs/API-AUDIT.md §0.5) and does not block this name. Their struct is `crates/client/src/options_structs.rs:913` |
 | `ReportAsyncActivityCancellationInput` | deferred — the async-activity surface: upstream's `AsyncActivityHandle` is not ported, so the by-id / task-token RPC wrappers (`packages/client/activity_rpc.blood`, `packages/client/activity_task_token_rpc.blood`) have no caller to carry the activity's identifier + the erased cancellation details |
 | `RequestExt` | matched — their `request_extensions.rs:45` (`set_default_timeout` — set unless already present); ours `RpcOptions.timeout` (`packages/client/options.blood:183`) resolved by `call_timeout_ms` (`packages/client/retry.blood:406`) — the per-call value wins, else the call-type default |
 | `RetryConfigForCall` | matched — their `request_extensions.rs:31`; ours `RpcOptions.retry_options` (`packages/client/options.blood:186` — the doc comment names upstream's extension), applied per call at `packages/client/retry.blood:444` |

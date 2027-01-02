@@ -531,8 +531,10 @@ called upstream — the blocker is why it is not ported, not a claim that nobody
 
 Two of the rows name a caller rather than a surface, and they are the two families this lane
 touched: the worker's task RPCs are blocked on the core-side worker caller (`packages/core`,
-which this lane does not own), and the namespace-admin family is blocked on the operator-service
-path (upstream reaches it from its integration tests, not from the client layer).
+which this lane does not own), and the namespace-admin family is unwrapped WorkflowService
+RPCs (not OperatorService — corrected 2027-01-02, `feat/name-audit`; upstream reaches
+`RegisterNamespace` from its integration tests, not from the client layer). `ListNamespaces`,
+the sibling, is wrapped (`Client.list_namespaces`).
 
 
 **activity-admin** (14)
@@ -567,10 +569,10 @@ path (upstream reaches it from its integration tests, not from the client layer)
 
 | RPC | verdict |
 |---|---|
-| `DeprecateNamespace` | deferred — blocked on the operator-service path (upstream calls it from `integ_tests`, not the client layer) |
-| `DescribeNamespace` | deferred — blocked on the operator-service path (upstream also calls it from `crates/sdk-core/src/worker/client.rs`, `heartbeat.rs` and `worker/mod.rs`; the proxier pattern misses it) |
-| `RegisterNamespace` | deferred — blocked on the operator-service path (upstream calls it from `integ_tests`, not the client layer) |
-| `UpdateNamespace` | deferred — blocked on the operator-service path (upstream calls it from `integ_tests`, not the client layer) |
+| `DeprecateNamespace` | deferred — WorkflowService RPC (`service.proto`), not OperatorService (stale-blocker correction 2027-01-02). No client wrapper. Upstream calls it from `integ_tests`, not the client layer |
+| `DescribeNamespace` | deferred — WorkflowService RPC, not OperatorService (stale-blocker correction 2027-01-02). No client wrapper. Upstream also calls it from `crates/sdk-core/src/worker/client.rs`, `heartbeat.rs` and `worker/mod.rs`; the proxier pattern misses it |
+| `RegisterNamespace` | deferred — WorkflowService RPC (`service.proto:37`), not OperatorService (stale-blocker correction 2027-01-02, `feat/name-audit`). Generated `WorkflowServiceClient.register_namespace` exists and is excluded from the measured surface; `packages/client` has no wrapper and no `RegisterNamespaceOptions`. Upstream calls it from `integ_tests`, not the client layer. The sibling `ListNamespaces` IS wrapped |
+| `UpdateNamespace` | deferred — WorkflowService RPC, not OperatorService (stale-blocker correction 2027-01-02). No client wrapper. Upstream calls it from `integ_tests`, not the client layer |
 
 **nexus** (11)
 
@@ -617,7 +619,7 @@ path (upstream reaches it from its integration tests, not from the client layer)
 
 | RPC | verdict |
 |---|---|
-| `GetSearchAttributes` | deferred — blocked on the operator-service path (upstream calls it from no layer) |
+| `GetSearchAttributes` | deferred — WorkflowService RPC (`service.proto:622`), not OperatorService (stale-blocker correction 2027-01-02). Not the `SearchAttributeValue` name (that row is not in the name tables; left for the search-attributes lane). Upstream calls it from no layer |
 | `ListArchivedWorkflowExecutions` | deferred — blocked on the legacy visibility list shape (upstream calls it from no layer) |
 | `ListClosedWorkflowExecutions` | deferred — blocked on the legacy visibility list shape (upstream calls it from no layer) |
 | `ListOpenWorkflowExecutions` | deferred — blocked on the legacy visibility list shape (upstream calls it from no layer) |
@@ -2359,6 +2361,16 @@ prose and do not carry the block: `--self-test` mutates one occurrence, and a se
 verbatim copy would survive that mutation. A tool whose self-test proves the method
 and whose check is missing proves the method is sound and the docs are not. CI's
 `api-audit` job runs both.
+
+### 7.10 The 61 deferred names, re-audited (2027-01-02, `feat/name-audit`)
+
+The name-audit re-measured this block at `7d885da` and it **held**: **254 / 452 = 56.2 %**.
+Zero `LOGGED_RENAMES` entries were added — every candidate flip was rejected, so the
+tool's missed lists did not move (client 44, of which 40 are ledger-`deferred` and 4 are
+the standing `different` partials; common 21, all ledger-`deferred`). The canonical table
+above is unchanged. The conversion rate, the 61, and the rejected flips are
+[docs/LEDGER-AUDIT.md](LEDGER-AUDIT.md) §14. `SearchAttributeValue` is not a name-table
+row; it was not touched.
 
 ---
 

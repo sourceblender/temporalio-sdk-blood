@@ -1462,3 +1462,97 @@ reason plus a stronger one (§11.21: the mid band's heuristic converted at 0 %).
 denominator is a ruler in CI, and the ruler caught its own document going stale. The third thing
 it could not know is which **direction** the heuristic errs in — that took 111 adjudicated fns
 to learn, and it is the reason §11.21's rule exists.
+
+## 14. Audit 2027-01-02 — the 61 deferred names (`feat/name-audit`)
+
+**Conversion rate: 0 / 61 verdicts flipped (0 %).** One stale blocker corrected. Twelve
+flip attempts rejected. Coverage held at **254 / 452 = 56.2 %**. The name unit held at
+**58 matched / 7 different / 61 deferred**. No code. `SearchAttributeValue` was not a
+name-table row and was not touched (the search-attributes lane owns that surface).
+
+Measured at `7d885da` (`date`: 2027-01-02). The 61 are the `deferred` rows of the three
+`| upstream name | status |` tables, joined to `tools/api-audit-count.py --json`'s missed
+lists: common's 21 missed are the 21-name ledger; client's 44 missed are those 40
+ledger-`deferred` rows plus the 4 standing `different` partials (`ListActivitiesStream`,
+`ListSchedulesStream`, `PayloadLimitsClient`, `WorkflowUpdateWithStartOptions`), which
+this pass did not re-open.
+
+### The 61
+
+**Common (21), all stayed `deferred`.** `CoreMeter`, `CoreOtelMeter`,
+`CorePrometheusMeter`, `CoreTelemetry`, `CustomMetricAttributes`, `MetricAttributable`,
+`MetricCallBufferer`, `MetricEvent`, `BufferAttributes`, `BufferInstrumentRef`,
+`LazyBufferInstrument`, `LazyRef`, `CounterImpl`, `GaugeImpl`, `HistogramDurationImpl`,
+`UpDownCounterImpl`, `LazyBoundMetric`, `PayloadVisitable`, `PayloadFieldCollectable`,
+`StateMachine`, `StartedPromServer`.
+
+**Client (40).** Stayed `deferred`: `ActivityExecutionInfoLike`, `ActivityIdentifier`,
+`ArchivalState`, `AsyncActivityError`, `AsyncActivityHandle`, `CancelNexusOperationInput`,
+`ClientConfigExtension`, `ClientConfigExtensionError`, `ClientConfigExtensionRequest`,
+`ClientInterceptor`, `ClientKeepAliveOptions`, `ClientNewError`, `ClientPlugin`,
+`CompleteAsyncActivityInput`, `CountNexusOperationsInput`, `DescribeNexusOperationInput`,
+`DnsLoadBalancingOptions`, `ErasedClientPlugin`, `FailAsyncActivityInput`, `HasArgs`,
+`HeartbeatAsyncActivityInput`, `HttpConnectProxyOptions`, `ListNexusOperationsPageInput`,
+`ListNexusOperationsPageOutput`, `Next`, `NexusRequestIdAlreadyUsed`, `PluginApplyError`,
+`PluginError`, `PluginTarget`, `PollNexusOperationInput`, `PollNexusOperationOutput`,
+`ReportAsyncActivityCancellationInput`, `Sealed`, `SharedReplaceableClient`,
+`StartNexusOperationInput`, `StartNexusOperationOutput`, `TemporalClientValue`,
+`TerminateNexusOperationInput`, `WorkerPluginData`. **Stale blocker, verdict unchanged:**
+`RegisterNamespaceOptions`.
+
+### The stale blocker
+
+`RegisterNamespaceOptions` cited "all 15 OperatorService RPCs are absent, so a namespace
+cannot be registered." `RegisterNamespace` is a **WorkflowService** RPC
+(`crates/protos/.../workflowservice/v1/service.proto:37`). The generated
+`WorkflowServiceClient.register_namespace`
+(`packages/protos/gen/temporal/api/workflowservice/v1/service.grpc.blood:1746`) exists and
+is excluded from the measured surface. `packages/client` still has no wrapper and no
+options struct — their struct is `crates/client/src/options_structs.rs:913`; the sibling
+that IS wrapped is `Client.list_namespaces` (`packages/client/namespace_rpc.blood:24`).
+OperatorService remains 0/15 and is a different service. The same wrong service was cited
+for `DeprecateNamespace`, `DescribeNamespace`, `UpdateNamespace`, and `GetSearchAttributes`
+in docs/API-AUDIT.md §0.5; those rows were corrected in the same pass. None of them is a
+name-table flip. `GetSearchAttributes` is not `SearchAttributeValue`.
+
+### Rejected flips (a rejected flip is the finding)
+
+Each was tried against the #128 rule (do not book `matched` for a subset; a trait whose
+shape is not expressible stays `deferred` — the `ActivityExecutionInfoLike` precedent)
+and rejected.
+
+| candidate | their symbol | our lookalike | why rejected |
+|---|---|---|---|
+| `PayloadVisitable` / `PayloadFieldCollectable` | `payload_visitor.rs:44` `visit_payloads_mut`; `:81` `collect_payload_fields` | `encode_payloads` / `visit_fields` (`payload_visitor.blood:145`, `:223`) | free functions do not walk a message. The ported-families cell that lists these names is the overclaim |
+| `CoreTelemetry` | `telemetry.rs:51` `fetch_buffered_logs` | `CoreLogBuffer.drain` (`log_export.blood:56`) | a different upstream type, already credited under its own name |
+| `CoreMeter` | `metrics.rs:110` (`new_attributes`, `counter`, `histogram`) | `NoOpCoreMeter` (`metric_instruments.blood:471`); `TemporalMeter` (`:427`) | `NoOpCoreMeter` is its own ported name; `TemporalMeter` has no factory methods |
+| `TemporalClientValue` | `interceptors.rs:83` (`as_any`) | `temporalio.common.RawValue` | encoded payloads, not an `Any` box. The erased shape is the type |
+| `CompleteAsyncActivityInput` (and the three sibling inputs) | `interceptors.rs:1144` | `Client.respond_activity_task_completed` (`activity_task_token_rpc.blood:25`) | the wrapper takes a proto request, not an identifier plus an erased result. The file header still says the handle is not ported |
+| `ActivityIdentifier` | `async_activity_handle.rs:68` | `activity_resource_id` (`activity_rpc.blood:74`) | a routing key, not the `{ TaskToken, ByIdWorkflow, ByIdStandalone }` dispatch |
+| `ArchivalState` | `options_structs.rs:889` | `temporal.api.enums.v1.ArchivalState` (gen, excluded) | no `temporalio.client.ArchivalState`, no `to_proto`. The `WorkflowExecutionStatus` contrast holds |
+| `CounterImpl` (and the three sibling `*Impl` aliases) | `metrics.rs:449` | `Counter` | `Counter` is a different already-credited name; the `OnceLock` cache is still deferred (`metric_instruments.blood:21`) |
+| `StateMachine` | `fsm_trait.rs:10` (six associated types) | `MachineError` / `TransitionResult` (`fsm.blood:35`, `:73`); core `Machines.handle_event` | the data types are already acknowledged as ported; the trait is not. Core's dispatch is `TemporalStateMachine`, a different upstream type |
+| `ClientKeepAliveOptions` | `options_structs.rs:374` (HTTP/2 ping interval + timeout) | `http.Reader.can_keep_alive`, `http.SseWriter.keepalive` | HTTP/1 reuse and an SSE comment, not the ping pair. No `grpc` keep-alive symbol |
+| `DnsLoadBalancingOptions` | `options_structs.rs:392` `resolution_interval` | `http.DnsLookup` | a one-shot `HostLookup` layer, not a re-resolve timer |
+| `StartedPromServer` | `prometheus_server.rs:15` (`AbortHandle`) | `std.tasks.CancelSource` | cooperative cancel, not an abort handle. No such struct in the port |
+
+Also re-verified and left `deferred`, blockers spelled as the rows say: the 11 Nexus
+names (no Nexus client; docs/NEXUS-SCOPE.md still phases it), the plugin / `Any` /
+trait-object cluster (`ClientInterceptor`, `ClientPlugin`, `HasArgs`, `Next`, `Sealed`,
+`WorkerPluginData`, `ErasedClientPlugin`, `PluginError`, `PluginApplyError`,
+`PluginTarget`, `ClientConfigExtension*`, `ClientNewError`, `ActivityExecutionInfoLike`),
+`HttpConnectProxyOptions` (`http.H2Socket.connect` is `(url, policy, roots, config,
+deadline)` — no proxy parameter), `SharedReplaceableClient` (`Client` at
+`client.blood:15` is a plain value; no generation counter), and `AsyncActivityHandle`
+(`activity_task_token_rpc.blood:19` still says the handle is not ported).
+`packages/sdk/workflow_replayer.blood:129` `WorkerPlugin` is the replayer plugin, not
+`ClientPlugin` — the row's distinction holds.
+
+### The rule this pass adds
+
+**A deferral that names the wrong service is a ledger bug even when the name is still
+absent.** "OperatorService is 0/15" was true and irrelevant: `RegisterNamespace` is not
+on that service. The check is the proto path, not the absence of some other service.
+A similarly-named std symbol (`can_keep_alive`, `DnsLookup`, `CancelSource`) is not the
+upstream member either — the members are the contract, and a name collision is how a
+false flip gets booked.
