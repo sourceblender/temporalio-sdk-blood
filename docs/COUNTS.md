@@ -90,7 +90,7 @@ The two aggregate scope lines stay the sum of every counted status table, so
 the form CI already quotes does not change meaning underneath a reader. They
 are not a leg count. The split at this measurement:
 
-- inclusive **rows are 745 = 619 leg rows + 126 name rows**
+- inclusive **rows are 746 = 620 leg rows + 126 name rows**
 - inclusive **deferred is 97 = 17 legs + 80 names**
 - contemporaneous is the same split minus the reconstructed Lane 1 table
   (40 leg rows, none of them deferred): **705 = 579 leg rows + 126 name
@@ -807,12 +807,13 @@ delta than a dozen new lanes would suggest.
 
 ### The headline
 
-> **640 parity rows across 62 parity tables: 494 matched · 106 different · 38
+> **746 parity rows across 64 parity tables: 540 matched · 107 different · 97
 > deferred · 2 unclassified.** Those rows are **two different units**, and since
-> PR #118 the tool reports them separately: **619 rows are upstream *test legs*
-> (494 matched · 106 different · 17 deferred · 2 unclassified)** and **21 rows
-> are *public API type names* in one deferral ledger (all 21 deferred, 0
-> matched)**. The **contemporaneous** scope — the 61 tables that are not the
+> PR #118 the tool reports them separately: **620 rows are upstream *test legs*
+> (494 matched · 107 different · 17 deferred · 2 unclassified)** and **126 rows
+> are *public API type names* in two deferral ledgers (46 matched · 80
+> deferred)** — the 46 matched are names ported under another shape, not 46
+> newly-passing tests.** The **contemporaneous** scope — the 61 tables that are not the
 > reconstructed Lane 1 table — is **600 rows: 456 matched · 104 different · 38
 > deferred · 2 unclassified** (legs only: 579 rows, 456 matched · 104 different ·
 > 17 deferred); the **inclusive** scope adds the reconstructed table's 40 rows
@@ -1335,17 +1336,24 @@ they disagree with the script, the script is right and this document is stale.
      a mixed-unit table would otherwise hide. Edit them by re-running
      `tools/count-parity.py --totals` at the merged state, never by hand.
      Do not copy these lines anywhere else in this file: `--self-test` mutates
+     one occurrence. The status-less unit line IS part of this block: a lane
+     that adds a unit table with no `status` column does not move the
+     aggregate (the row is not counted), so only this line can go red. The
+     other two exception-count lines `--totals` prints (`unclassified-unit
+     tables`, `ambiguous-unit tables`) are not part of this block; both are
+     0 on this tree. -->
+contemporaneous: 63 tables, 706 rows, 502 matched, 105 different, 97 deferred, 2 unclassified
+inclusive: 64 tables, 746 rows, 540 matched, 107 different, 97 deferred, 2 unclassified
+contemporaneous (legs): 61 tables, 580 rows, 456 matched, 105 different, 17 deferred, 2 unclassified
+contemporaneous (names): 2 tables, 126 rows, 46 matched, 0 different, 80 deferred, 0 unclassified
+contemporaneous (unclassified-unit): 0 tables, 0 rows, 0 matched, 0 different, 0 deferred, 0 unclassified
+inclusive (legs): 62 tables, 620 rows, 494 matched, 107 different, 17 deferred, 2 unclassified
+inclusive (names): 2 tables, 126 rows, 46 matched, 0 different, 80 deferred, 0 unclassified
+inclusive (unclassified-unit): 0 tables, 0 rows, 0 matched, 0 different, 0 deferred, 0 unclassified
+status-less unit tables (not counted): 19 (167 rows would be added)
      one occurrence. The two exception-count lines `--totals` prints after
      these (`unclassified-unit tables`, `ambiguous-unit tables`) are not part
      of this block; both are 0 on this tree. -->
-contemporaneous: 62 tables, 705 rows, 502 matched, 104 different, 97 deferred, 2 unclassified
-inclusive: 63 tables, 745 rows, 540 matched, 106 different, 97 deferred, 2 unclassified
-contemporaneous (legs): 60 tables, 579 rows, 456 matched, 104 different, 17 deferred, 2 unclassified
-contemporaneous (names): 2 tables, 126 rows, 46 matched, 0 different, 80 deferred, 0 unclassified
-contemporaneous (unclassified-unit): 0 tables, 0 rows, 0 matched, 0 different, 0 deferred, 0 unclassified
-inclusive (legs): 61 tables, 619 rows, 494 matched, 106 different, 17 deferred, 2 unclassified
-inclusive (names): 2 tables, 126 rows, 46 matched, 0 different, 80 deferred, 0 unclassified
-inclusive (unclassified-unit): 0 tables, 0 rows, 0 matched, 0 different, 0 deferred, 0 unclassified
 
 ```sh
 # the whole roll-up, as a markdown table (this is what COUNTS.md quotes)
@@ -1373,12 +1381,15 @@ git show ecfcc1b:docs/CLONE-MAP.md > /tmp/cm.md
 tools/count-parity.py --clone-map /tmp/cm.md
 ```
 
-`--check` matches the two aggregate lines **and** the per-unit lines
-**verbatim** — it does not accept "the number 99 appears somewhere", because
-a loose match would pass on a doc that says 399, which is the drift the gate
-exists to catch. It also rejects a document whose unit sub-counts are wrong
-while their sum still matches the aggregate: that is how a name ledger can
-double `deferred` without a new deferral.
+`--check` matches the two aggregate lines, the per-unit lines, **and** the
+status-less unit exception line **verbatim** — it does not accept "the
+number 99 appears somewhere", because a loose match would pass on a doc
+that says 399, which is the drift the gate exists to catch. It also rejects
+a document whose unit sub-counts are wrong while their sum still matches
+the aggregate: that is how a name ledger can double `deferred` without a
+new deferral. And it rejects a document that does not acknowledge a unit
+table with no `status` column, even when the aggregate did not move: that
+is how a blocker inventory can hide a landed leg.
 `--self-test` breaks each of the 12 aggregate numbers in turn, then breaks
 the unit sub-counts in a sum-preserving way, and asserts the check rejects
 every one. It also measures a scratch document with one leg table and one
@@ -1700,8 +1711,8 @@ The typed-handler-surface lane added **one parity table / 8 leg rows**
 (`registration_tests.blood`'s descriptor + enumeration + the two registration-guard
 legs; `signal_query_tests.blood`'s fallible-query + the two decode-failure legs):
 inclusive **62 tables / 640 rows = 619 leg rows + 21 name rows**, the split
-**493 matched · 105 different · 19 deferred legs · 21 deferred names · 2
-unclassified**. The 8 rows are 5 matched + 3 different (the two registration
+**494 matched · 106 different · 17 deferred legs · 21 deferred names · 2
+unclassified** — re-measured at `b0f0f3a` with `count-parity --clone-map`, not transcribed. The 8 rows are 5 matched + 3 different (the two registration
 guards + the run-input decode leg are the `different`s — each dated in
 CLONE-MAP's SETTLE POLISH #6 entry).
 
@@ -1738,8 +1749,31 @@ double-counted). Post-merge suite: **1188 offline passed / 99 skipped** and
 canonical block were re-pasted from `--totals` at the merged state (the
 comment above's rule: never by hand).
 
-### Refresh 2027-01-06 (the `feat/client-names` lane — the 105 `temporalio-client` names)
+### Refresh 2027-01-02 (`feat/parity-blind`) — the silent skip, reported
 
+Wiring the status-less exception line into `--check` forced this edit. The
+line was not in the block, and the check went red until it was. What it
+revealed, measured, not estimated: **19 unit tables with no `status` column,
+167 rows, not counted.** A blocker inventory is not a verdict table, so the
+rows were not folded into the denominator. The canonical aggregate lines
+above did not move. The decision — which of those 17 are inventories and
+which lost a column — is the next commit, not this one.
+### Refresh 2027-01-02 (`feat/parity-blind`) — the booking
+Re-measured after the booking, by re-running `--totals`, not by hand. The
+17 status-less tables were each read. None had lost a `status` column: the
+headers are the ones they were written with, and the cells are blocker
+prose, pin lists, location maps, or `landed` / `dissolved` / `still blocked`
+— not `matched` / `different` / `deferred`, except six `DEFERRED` cells in
+the macro-omission ledger, which is not a parity table. They stay
+un-counted. The exception line does not move.
+What moved is one booked row, not a landing. `build_id_set_properly_on_query_on_first_task`
+was already an offline pass (PR #124) and lived only in the harvest's
+blocker inventory. It is now a counted leg row, `different — the layer/mocks`.
+Inclusive **63 tables / 745 rows → 64 / 746**; leg rows **619 → 620**;
+`different` **106 → 107**. Deferred legs stay **17**. Name rows stay **126**
+(two tables) — this booking is in the leg unit, so it moved nothing there.
+No test was added.
+### Refresh 2027-01-06 (the `feat/client-names` lane — the 105 `temporalio-client` names)
 **Leg rows UNCHANGED at 619. No leg row was added, moved or flipped by this lane** — the
 §9a check: the lane appends one table, and it is a **name** table, so the leg unit does not
 move. The proof is in the **per-unit lines of the canonical block above** — read the
@@ -1747,18 +1781,15 @@ move. The proof is in the **per-unit lines of the canonical block above** — re
 21 rows → 126 rows). *Those lines are quoted only in the canonical block, by the file's own
 rule: the `--self-test` mutates one occurrence of each, so a second copy elsewhere in this file
 would let a stale doc pass the gate.*
-
 **What moved:** the roll-up gained **one table** — CLONE-MAP §"The `temporalio-client` surface —
 the 105 unexamined names, ledgered" (`| upstream name | status |`, 105 rows) — and the name unit
 gained **105 rows**: **46 `matched`** (the names the port serves under a different name or
 shape) and **59 `deferred`** (the names that are genuinely absent). The aggregate deferred count
 therefore reads **97**, of which **17 are legs and 80 are names** — the same category error
 PR #118 fixed for `temporalio-common`, now closed for the client crate as well.
-
 The **canonical block above** was re-pasted from `--totals` at the merged state (the comment
 above's rule: never by hand). `tools/count-parity.py --check` is green and `--self-test` is
 green.
-
 **This lane is docs-only.** No package changed, so the offline count stays **1188** and the
 lint count stays at the **3** baseline. The live suite was **not run** (a sibling lane owns the
 dev server).

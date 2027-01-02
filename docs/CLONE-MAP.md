@@ -8655,6 +8655,60 @@ post-merge split is **494 matched · 106 different · 17 deferred legs · 21 def
 headline + the canonical block + the README Status block were re-measured at the merge
 (`status.sh --write` measured; `count-parity --check` + `--self-test` green).
 
+## Booking — `build_id_set_properly_on_query_on_first_task` was invisible (2027-01-02, `feat/parity-blind`)
+
+**Booking, not a landing.** No new test, no new behavior. PR #124 already landed
+the offline leg under upstream's exact name
+(`deployment_version_tests.blood::build_id_set_properly_on_query_on_first_task`).
+The only copy of the row lived in "Still deferred — with the CURRENT blocker"
+(`| their leg | current blocker (2027-01-01) |`), which has no `status` column,
+so the roll-up moved zero rows when the test landed. That inventory is left as
+an inventory — renaming its header would count 26 prose rows, one of which
+happens to start with `different`. This table is the counted row. The inventory
+row is not removed and is still not counted, so the leg is not double-booked.
+
+| their leg | ours | status |
+|---|---|---|
+| `core_tests/queries.rs::build_id_set_properly_on_query_on_first_task` | `deployment_version_tests.blood` same name | different — the layer/mocks |
+
+**Why `different`, not `matched`.** Their leg
+(`crates/sdk-core/src/core_tests/queries.rs:1035`, read-only) drives the mock
+poll harness: a poll response with query `q` inserted,
+`WorkerVersioningStrategy::None { build_id: "1.0" }`, `respond_legacy_query`
+expected zero times, and `deployment_version_for_current_task.build_id == "1.0"`
+on the live activation and on the following activation, which is completed with
+`query_ok`. The port drives `wm_new` / `wm_new_work_from_server` /
+`wm_get_wf_activation` and asserts the same build id (plus an empty deployment
+name) on a live activation and on a following empty-job replay. It does not
+insert the query, does not complete `query_ok`, and does not assert the
+legacy-query RPC is absent. The version invariant is the same. The layer and
+the query machinery are not.
+
+### The 17 status-less unit tables, classified
+
+Measured before this booking, and unchanged by it (the inventory row stays):
+**17 tables, 161 rows, not counted.** Each was read. None lost a `status`
+column through an edit — each still has the header it was written with, and
+renaming that header would not recover `matched` / `different` / `deferred`
+cells the counter can read, except where noted. Left alone.
+
+**Re-measured at the merge of `feat/client-names` + this booking: 19 tables, 167
+rows.** The +2 are PR #125's two `| upstream name | the port's counterpart | … |`
+cross-check tables — inventories of *how* a name search missed a port, not verdict
+tables, so the same rule leaves them out. The leg-row effect of this booking is
+separate and real: **619 → 620**.
+
+- **Deferred (blocked)** ×4 (`their leg | blocked on`; 7 + 4 + 15 + 12 rows) — blocker inventories. The cells name the missing seam. A few say LANDED in prose; that word is not a verdict the counter reads, and the column was never `status`.
+- **Deferred (blocked)** ×2 (`their test (module) | blocked on`; 23 + 19 rows) — same, the client-crate and Lane 5b blocker lists.
+- **Deferred (blocked)** (`their leg | blocked on`; 3 rows) and **Deferred (not this lane)** (3 rows) — blocker inventories for the lane that was not taking them.
+- **Still deferred** (`their test | blocker`; 2 rows) — two versioning-override / interceptor blockers. Inventory.
+- **Still deferred — with the CURRENT blocker** (`their leg | current blocker (2027-01-01)`; 26 rows) — the harvest's blocker inventory, updated in place as legs landed. One cell starts with `different`; the other 25 are prose. Renaming the header would add 25 unclassified rows. The `build_id_set_properly` row in it is the booking above, not a reason to count the table.
+- **ContinueAsNew preservation legs** (`leg | what it pins`; 3 rows) — an explanatory pin list. The word `matched` is in the section prose under the table, not in a cell. Renaming `what it pins` would not produce a verdict.
+- **WorkflowHistory JSON round-trip** (`their leg | where | ours`; 3 rows) — a location map (their file, our test). Neither column is a misnamed `status`.
+- **What the seam does not unlock** (`their leg | still blocked on`; 7 rows) and **The three query legs** (3 rows) — blocker inventories. Later prose says RESOLVED; the tables themselves are the blocker lists, not verdict tables that lost a column.
+- **Query-expired ordering** (`their leg | why the predicate is false`; 3 rows) — an analysis of a predicate, not a verdict.
+- **Deferred-leg sweep after the prefix** (`their leg | verdict`; 19 rows) — written as `verdict` in `c096195`, not renamed from `status`. Cells are `landed` / `dissolved` / `still blocked`, which the counter does not read. Renaming it would add 19 unclassified rows.
+- **The macro-crate legs** (`leg | current symbol | state`; 9 rows) — a language-forced omission ledger, written as `state` in `3b0ae6d`. Six cells start with `DEFERRED`; three do not (`COVERED`, prose). Counting them would add a deferral population the section says is not expressible (no async, no receiver, no associated types), not recover a lost parity table.
 ## The `temporalio-client` surface — the 105 unexamined names, ledgered (2027-01-06, branch `feat/client-names`)
 
 `temporalio-client` is the **largest unexamined block in the submission**. `tools/api-audit-count.py`

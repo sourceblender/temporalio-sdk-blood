@@ -1729,8 +1729,8 @@ recomputed by the drift pass; COUNTS.md's is the one to read for today's figures
 > `temporalio-client` crate's deferred names (CLONE-MAP §"The `temporalio-client` surface —
 > the 105 unexamined names, ledgered"), of which **46 are `matched`** and **59 are
 > `deferred`**. Counting them as legs made inclusive `deferred` read **97** and rows read
-> **745** with no new behavior deferred. The split:
-> **97 deferred = 17 legs + 80 names**, **745 rows = 619 leg rows + 126 name
+> **746** with no new behavior deferred. The split:
+> **97 deferred = 17 legs + 80 names**, **746 rows = 620 leg rows + 126 name
 > rows**. The two name tables are those ledgers; every other counted status table is a
 > leg table (`their leg` / `their test` / `leg`, or a `#` index plus one of
 > those). `tools/count-parity.py --totals` prints both, and `--check` rejects a

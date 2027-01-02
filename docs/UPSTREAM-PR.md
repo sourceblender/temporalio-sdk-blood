@@ -10,17 +10,21 @@ path and commit); the vendored `.proto` trees keep their own upstream licenses.
 I am asking whether an independent-language port of this SDK is in scope for this repository, and if
 so, what a good home for it looks like.
 
-*(Everything below was measured at `8904f75` — **121 PRs opened, 120 merged** at that commit,
-**122 / 121** after this branch's own landing — by re-running the tools named beside each figure.
-The two most recent landings are #120, a `cancel_during_timer` re-do that added **no** test and
-kept its verdict, and #121, which added **one** test and moved **two** verdicts; the longer
-audit trail is in [`docs/SUBMISSION.md`](SUBMISSION.md), which is measured at the same commit.)*
+*(Everything below was measured at the tip of this merge — **126 PRs opened, 125 merged** before this
+branch's own landing; #16 is the one closed-unmerged PR — by re-running the tools named
+beside each figure. Since the `8904f75` reading: **#122** added **7** tests and **8** leg
+rows, **#123** was docs only (**0** tests, **0** rows), **#124** added **5** tests and **0**
+rows (a reclassification — the strategy landed, the live leg stayed deferred), and this lane
+booked **1** row (`different — the layer/mocks`) and added **0** tests. The longer audit
+trail is in [`docs/SUBMISSION.md`](SUBMISSION.md), measured at the same commit.)*
 
 ## What is demonstrated
 
-**The suite.** `blood test` — **1181 passed, 99 skipped, 0 failed** (1280 declared). With a dev
-server: `TEMPORAL_LIVE=1 blood test` — **1271 passed, 9 skipped, 0 failed**. *(`tools/status.sh
---print`, verdict cache bypassed.)*
+**The suite.** `blood test` — **1193 passed, 99 skipped, 0 failed** (1292 declared). With a dev
+server: `TEMPORAL_LIVE=1 blood test` — **1283 passed, 9 skipped, 0 failed**. *(`tools/status.sh
+--check` at this tip, verdict cache bypassed; the live row is the README's measured figure,
+and a dead-address derivation reproduced 1283 / 9. The live suite was not re-run — a sibling
+lane may be on the dev server.)*
 
 **The interop proof.** CI runs Temporal's *own* Rust `hello-world-worker` — built from sdk-rust at
 the pinned ref — against this client, failing the job if any test skips. From the recorded
@@ -44,18 +48,24 @@ scratch. The one divergent table (`ACTIVITY`, 4 port-only rows) is a dated, deli
 --totals`.)*
 
 ```
-inclusive:        61 tables, 632 rows, 489 matched, 103 different, 38 deferred, 2 unclassified
-inclusive (legs): 60 tables, 611 rows, 489 matched, 103 different, 17 deferred, 2 unclassified
-inclusive (names): 1 table,   21 rows,   0 matched,   0 different, 21 deferred, 0 unclassified
-contemporaneous:  60 tables, 592 rows, 451 matched, 101 different, 38 deferred, 2 unclassified
+contemporaneous: 63 tables, 706 rows, 502 matched, 105 different, 97 deferred, 2 unclassified
+inclusive: 64 tables, 746 rows, 540 matched, 107 different, 97 deferred, 2 unclassified
+contemporaneous (legs): 61 tables, 580 rows, 456 matched, 105 different, 17 deferred, 2 unclassified
+contemporaneous (names): 2 tables, 126 rows, 46 matched, 0 different, 80 deferred, 0 unclassified
+contemporaneous (unclassified-unit): 0 tables, 0 rows, 0 matched, 0 different, 0 deferred, 0 unclassified
+inclusive (legs): 62 tables, 620 rows, 494 matched, 107 different, 17 deferred, 2 unclassified
+inclusive (names): 2 tables, 126 rows, 46 matched, 0 different, 80 deferred, 0 unclassified
+inclusive (unclassified-unit): 0 tables, 0 rows, 0 matched, 0 different, 0 deferred, 0 unclassified
+status-less unit tables (not counted): 19 (167 rows would be added)
 ```
 
 **Do not blur these.** `contemporaneous` excludes the reconstructed Lane 1 table; `inclusive` adds it
-back. Within each scope **611 leg rows ≠ 632 rows**: the extra 21 are public API *type names* in one
-table (`CoreMeter`, `CustomMetricAttributes`, …) — a different unit, not 21 unported tests. So
-**deferred is 17 legs + 21 names = 38**, neither 38 legs nor 17. The 2 `unclassified` figures are
-verdict cells with no verdict word; they are reported by name, never dropped. Leg rows are also not
-unique upstream tests — the roll-up keys on *(upstream name, leg)*.
+back. Within each scope **620 leg rows ≠ 746 rows**: the extra 126 are public API *type names* in two
+tables (`CoreMeter`, `CustomMetricAttributes`, `Slot`, `StartWorkflowInput`, …) — a different unit,
+not 126 unported tests. So **deferred is 17 legs + 80 names = 97**, neither 97 legs nor 17. The 2 `unclassified` figures are
+verdict cells with no verdict word; they are reported by name, never dropped. The status-less line
+is unit tables with no `status` column — blocker inventories, not verdicts, and not in the
+denominator. Leg rows are also not unique upstream tests — the roll-up keys on *(upstream name, leg)*.
 
 ## How to verify in 10 minutes
 
@@ -64,7 +74,7 @@ git clone https://github.com/sourceblender/temporalio-sdk-blood.git && cd tempor
 curl -fsSL https://blood-lang.org/install.sh | sh    # Blood 0.0.28 is pinned in workspace.blood
 export PATH="$HOME/.blood/bin:$PATH"
 
-blood test                                        # -> picked=1280 passed=1181 skipped=99 failed=0
+blood test                                        # -> picked=1292 passed=1193 skipped=99 failed=0
 blood check && blood lint                        # -> ok; 3 intentional advice findings
 sh tools/build-examples.sh                        # -> 6/6 build targets
 sh tools/status.sh --check                        # -> the README's Status block is current
@@ -89,7 +99,7 @@ check name, so a failure reports as *that gate* failing, not as a confusing `tes
 | `blood build` | compiles under `check`, fails under `build` | `main` shipped **27 `unbound_name` rejections** — a `*_tests.blood` file is excluded from a *build* but included in *check*, so a helper defined in a test file was out of the build's scope while its callers were in; `check`/`test`/`lint` all passed. CI had never run `blood build` |
 | `status.sh --check` | README Status-block drift | five numbers every landing invalidated; three lanes hand-refreshed the block and the gatekeeper corrected it twice — once for an off-by-one from a loose `rg` pattern, once for a half-updated block |
 | `status.sh` failure handling | a `set -e` exit hiding a failing suite | `set -e` killed the script at `blood test` itself when a live leg failed, so the diagnostic never ran and the gate exited 1 with no message. The exit is now captured and the gate separates "suite failure" from "broken measurement" from "README drift" |
-| `count-parity.py --check` | a stale parity roll-up | a lane added tables and the roll-up stayed at 44/445 while the tree measured 46/467 — nothing failed for a full landing. It fails when `docs/COUNTS.md`'s aggregate lines *or* its per-unit lines disagree, including when the unit sub-counts are wrong but their sum is right |
+| `count-parity.py --check` | a stale parity roll-up | a lane added tables and the roll-up stayed at 44/445 while the tree measured 46/467 — nothing failed for a full landing. It fails when `docs/COUNTS.md`'s aggregate lines *or* its per-unit lines disagree, including when the unit sub-counts are wrong but their sum is right, and when a unit table with no `status` column is not acknowledged |
 | `status.sh` verdict-cache bypass | a measurement that moves between two invocations | the cache served a tally computed *before* a merge: `--write` printed no "rewrote" line while the next `--check` exited 1. The measurement now sets `BLOOD_NO_VERDICT_CACHE=1`; `--self-test` breaks one number at a time and asserts the check *rejects* each |
 | `count-parity.py` unit classification | mixed units | PR #117 added a table whose rows are public API *type names*; counting them as legs made `deferred` read 42 where 21 are legs and 21 are names — a category error, not a new deferral. The unit is now read from the header and legs and names are reported separately |
 
@@ -157,7 +167,7 @@ dropped: upstream delivers server-initiated activity cancellation over the **Nex
   | `tuner_holder_options_nexus_resource_based`, `tuner_holder_options_all_slot_types` | `ResourceBasedSlotSupplier` (absent; `TunerError.ResourceBasedNotImplemented` is the stand-in) |
   | `tuner_holder_options_nexus_custom` | trait objects — Blood has none, so a custom supplier is not representable |
   | `schedule_updates_do_not_store_a_retained_action_again`, `schedule_update_stores_a_replacement_action` | `experimental` external storage |
-  | `options.rs::child_versioning_overrides_map_to_command` | `VersioningOverride` / `WorkerDeploymentBased` — the standing deployment-versioning deferral |
+  | `options.rs::child_versioning_overrides_map_to_command` | `VersioningOverride` is not ported (`ChildWorkflowOptions.versioning_override` absent). `WorkerDeploymentBased` landed in #124 and does not supply the override enum |
   | `heartbeat_reports_auto_enroll_after_worker_starts` | an in-memory poller meter (their `activity_poller_info` is filled only when one exists; the port has none) |
   | `worker_command_cancel_activity` | the Nexus command poller — `WorkerConfig.validate` still rejects `enable_nexus` |
   | `docker_worker_heartbeat_basic`, `worker_heartbeat_without_exporter` | heartbeat collection of `PluginInfo` / `StorageDriverInfo` (the proto types exist; they are not copied onto the heartbeat) |
@@ -165,7 +175,7 @@ dropped: upstream delivers server-initiated activity cancellation over the **Nex
   | `worker_heartbeat_reports_storage_driver_types` | `WorkerConfig.storage_drivers` (absent; `StorageDriverInfo` is a proto type, not collected) |
   | `workflow_tests.rs::wft_timeout_doesnt_create_unsolvable_autocomplete` | the remote-activity WFT-timeout heartbeat |
   | `workflow_tests.rs::slow_completes_with_small_cache` | `WorkerInterceptor.on_workflow_activation_completion` — Blood has no trait objects, and the leg's observable *is* the interceptor's 100 ms sleep |
-  | `workflow_tests.rs::deployment_version_correct_in_wf_info` | `WorkerVersioningStrategy.WorkerDeploymentBased` |
+  | `workflow_tests.rs::deployment_version_correct_in_wf_info` | the server recording the build id their `apply_wft_complete_data` reads — #124 landed the strategy; dev server 1.33 writes the deployment name only. Reclassification, not a row move |
 
   **One row dissolved, one row landed.** `both_normal_and_sticky_pollers_poll_concurrently` was
   deferred as "concurrent pool + a mock that records `sticky_queue_name`" — but it already
@@ -173,8 +183,13 @@ dropped: upstream delivers server-initiated activity cancellation over the **Nex
   was not a gap. **No new test.** That is the shape of a deferral that has gone stale: the
   ledger said "missing" about something the tree already had. The same sweep landed the leg
   `fail_legacy_query` was deferred on, so that row is now **matched**.
-- **21 deferred public API type names**, in one table — a different unit from the legs above, and all
-  of `temporalio-common`'s remaining 21 names.
+- **80 deferred public API type names**, in two tables — a different unit from the legs above:
+  **21** are `temporalio-common`'s remaining names, **59** are `temporalio-client` names that a
+  scenario-level search found genuinely absent. The same audit found **46 of client's 105
+  apparent gaps were false absences** — the type is ported under another name or folded inline —
+  and those are booked as matched *names*, not as new tests, so the leg count never moved.
+  Of the 59, **14** ride the telemetry/plugins/Nexus deferrals, **14** are blocked on a Blood
+  collection type, and **31** are trait-shaped in ways Blood cannot express.
 - **Client mTLS and a differing SNI.** An `https://` target or a set `tls_options` opens
   `grpc.ChannelConfig.tls_url` (custom CA or system roots), and a `domain` equal to the connect host
   is what gets verified. Client certificates and a differing SNI are **not expressible** —
@@ -183,8 +198,11 @@ dropped: upstream delivers server-initiated activity cancellation over the **Nex
   a public CA and no mTLS is reachable; mTLS is not.
 - **Plugins** (`ClientPlugin` / `worker_plugin`): upstream's is a proc-macro configure surface, so no
   oracle runs without it.
-- **Deployment versioning**: the build-id arm only (`WorkerVersioningStrategy::None`);
-  `WorkerDeploymentBased` is absent.
+- **Deployment versioning**: `WorkerDeploymentBased` landed (#124) — poll and completion send
+  `deployment_options`, and a query-on-first-task build id is booked `different — the layer/mocks`
+  (this lane; the leg was already an offline pass, invisible to the roll-up). The live
+  `deployment_version_correct_in_wf_info` assert stays deferred: dev server 1.33 does not write the
+  build id their apply reads. `LegacyBuildIdBased` is still absent.
 - **The resource-based tuner**: no `sysinfo` in Blood, so `SlotSupplierOptions.ResourceBased` fails
   `ResourceBasedNotImplemented` rather than substituting fixed slots.
 - **The ephemeral server / operator surface**: all 15 `OperatorService` RPCs are absent, so a custom
