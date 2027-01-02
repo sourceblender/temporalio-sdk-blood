@@ -802,13 +802,18 @@ delta than a dozen new lanes would suggest.
 
 ### The headline
 
-> **611 parity rows across 60 parity tables: 488 matched · 100 different · 21
-> deferred · 2 unclassified.** The **contemporaneous** scope — the 59 tables
-> that are not the reconstructed Lane 1 table — is **571 rows: 450 matched ·
-> 98 different · 21 deferred · 2 unclassified**; the **inclusive** scope adds
-> the reconstructed table's 40 rows (38 matched · 2 different). 113 PRs merged
-> (114 opened, #16 closed-unmerged). The suite is **1074 offline passed / 97
-> skipped** and **1162 live passed / 9 skipped**, 0 failed in both. The port
+> **632 parity rows across 61 parity tables: 488 matched · 102 different · 40
+> deferred · 2 unclassified.** Those rows are **two different units**, and since
+> PR #118 the tool reports them separately: **611 rows are upstream *test legs*
+> (488 matched · 102 different · 19 deferred · 2 unclassified)** and **21 rows
+> are *public API type names* in one deferral ledger (all 21 deferred, 0
+> matched)**. The **contemporaneous** scope — the 60 tables that are not the
+> reconstructed Lane 1 table — is **592 rows: 450 matched · 100 different · 40
+> deferred · 2 unclassified** (legs only: 571 rows, 450 matched · 100 different ·
+> 19 deferred); the **inclusive** scope adds the reconstructed table's 40 rows
+> (38 matched · 2 different). 118 PRs merged (119 opened, #16 closed-unmerged).
+> The suite is **1180 offline passed / 98 skipped** and **1269 live passed / 9
+> skipped**, 0 failed in both. The port
 > has **15 of upstream's 16 live state machines** (173 coverage rows, 14 of the
 > 15 tables exact leg-for-leg and `ACTIVITY` carrying 4 port-only rows for the
 > immediate-cancel divergence); the 16th
@@ -1327,12 +1332,12 @@ they disagree with the script, the script is right and this document is stale.
      one occurrence. The two exception-count lines `--totals` prints after
      these (`unclassified-unit tables`, `ambiguous-unit tables`) are not part
      of this block; both are 0 on this tree. -->
-contemporaneous: 60 tables, 592 rows, 450 matched, 98 different, 42 deferred, 2 unclassified
-inclusive: 61 tables, 632 rows, 488 matched, 100 different, 42 deferred, 2 unclassified
-contemporaneous (legs): 59 tables, 571 rows, 450 matched, 98 different, 21 deferred, 2 unclassified
+contemporaneous: 60 tables, 592 rows, 450 matched, 100 different, 40 deferred, 2 unclassified
+inclusive: 61 tables, 632 rows, 488 matched, 102 different, 40 deferred, 2 unclassified
+contemporaneous (legs): 59 tables, 571 rows, 450 matched, 100 different, 19 deferred, 2 unclassified
 contemporaneous (names): 1 tables, 21 rows, 0 matched, 0 different, 21 deferred, 0 unclassified
 contemporaneous (unclassified-unit): 0 tables, 0 rows, 0 matched, 0 different, 0 deferred, 0 unclassified
-inclusive (legs): 60 tables, 611 rows, 488 matched, 100 different, 21 deferred, 2 unclassified
+inclusive (legs): 60 tables, 611 rows, 488 matched, 102 different, 19 deferred, 2 unclassified
 inclusive (names): 1 tables, 21 rows, 0 matched, 0 different, 21 deferred, 0 unclassified
 inclusive (unclassified-unit): 0 tables, 0 rows, 0 matched, 0 different, 0 deferred, 0 unclassified
 
@@ -1662,3 +1667,23 @@ legs. A conflict inside a parity table is still resolved the way §9a of
 [LEDGER-AUDIT.md](LEDGER-AUDIT.md) says: union for prose, dedupe by key for
 rows, then re-run `--totals` — and copy the per-unit lines with the
 aggregate, because a sum that survived the merge can still be the wrong unit.
+
+### Refresh 2027-01-05 (gatekeeper, at the merge of `feat/wait-condition`)
+
+Re-measured at the merged state, and the first refresh done under the unit-aware
+roll-up (PR #118), which changes what "40 deferred" means: **19 are upstream test
+legs, 21 are public API names** in PR #117's deferral ledger. The leg rows stayed
+at 611 across that landing — the unit split is what proves the ledger didn't
+inflate the coverage story, and it is why `matched` never moved when `deferred`
+doubled.
+
+This lane's own delta is two leg rows, `deferred → different`
+(`workflow_cancellation_propagates_to_operations` and one sibling), which is why
+legs' `different` is 100 → 102 and `deferred` 21 → 19 with rows unchanged.
+
+Two gatekeeper notes on the mechanics: (1) pasting `--totals` output verbatim
+into the canonical block also pulled in the two **exception-count** lines the
+block's own comment says are not part of it — removed, and `--check` still green;
+(2) the CLONE-MAP conflict was unioned per §9a, and the unit-aware `--totals`
+confirmed no table row was duplicated (leg rows 611, unchanged), which is the
+check §9a asks for.
