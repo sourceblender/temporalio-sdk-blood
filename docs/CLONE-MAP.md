@@ -6779,3 +6779,83 @@ had disappeared, so no leg was un-skipped.
   `blocked on` without `deferred —` now use that prefix. The parity cells in the
   worker-descriptor table match.
 - `TEMPORAL_LIVE` / `TEMPORAL_RUST_WORKER` skips are env gates, not stale symbols.
+
+## Dev-server namespace rate limit (2027-01-03, branch `feat/live-ratelimit`)
+
+Banked next to the other dev-server behaviors (eventually-consistent list, no self-signal,
+reserved `grpc-timeout`, long polls parking ~1s).
+
+### Item 1 — why shutdown surfaced it: (c), not a retry bug
+
+`RESOURCE_EXHAUSTED` is one of the seven retryable codes on both sides
+(`crates/client/src/retry.rs` `RETRYABLE_ERROR_CODES`; `packages/client/retry.blood`
+`RETRYABLE_ERROR_CODES`). The matched leg is `retry_resource_exhausted`.
+
+Their defaults (`RetryOptions::default`, `crates/client/src/retry.rs`): initial interval
+100ms, randomization 0.2, multiplier 1.7, max interval 5s, max elapsed 10s, max retries 10.
+`ResourceExhausted` also takes the throttle schedule (initial 1s, multiplier 2, max 10s,
+unlimited elapsed, `max_retries = 0`). Task polls use `task_poll_retry_policy` (initial
+200ms, multiplier 2, max 10s, no elapsed cap, unlimited retries) and still add that throttle
+backoff. `RespondWorkflowTaskCompleted` is not excluded — it uses the caller's retry config,
+with a short-circuit only for the completion-buffer-lost predicate
+(`wft_completion_page_request` / our `wft_completion_page_controls`).
+
+`ShutdownWorker` is excluded. Their `WorkerClient::shutdown_worker`
+(`crates/sdk-core/src/worker/client.rs`) inserts
+`RetryConfigForCall(RetryOptions::no_retries())` — one attempt, no backoff. The integ leg
+`shutdown_worker_not_retried` asserts the RPC is sent once. Our
+`WorkerClient.shutdown_worker` does the same (`RetryOptions.no_retries()`). Their
+`initiate_shutdown` warns on anything other than `Unimplemented` / `Unavailable`
+(`crates/sdk-core/src/worker/mod.rs`). So (a) is false — the policy covers the code, the
+RPC opts out — and (b) is false — there is no budget to exhaust, because there is no retry.
+(c) is the faithful answer: the shutdown path deliberately does not retry, and the test
+must tolerate the throttle.
+
+### Item 4 — the leg, not the retry
+
+Production retry is unchanged. `Worker.initiate_shutdown` no longer `dbg`s
+`ResourceExhausted`. Upstream would `warn!`; `dbg` is this port's test transcript, and a
+throttled-but-local shutdown was being read as a broken worker (`worker.blood` the old
+line 581). `Unimplemented` and `Unavailable` were already swallowed, matching their
+`matches!`. Local shutdown still proceeds. Divergence dated here: we do not warn on a
+namespace throttle during shutdown.
+
+### Item 2 — measured ceiling
+
+Method: drained token-bucket probe against the running `temporal server start-dev`
+(CLI 1.11.0, server 1.33.0, `127.0.0.1:7233`, namespace `default`). Eight or four
+in-process gRPC workers hammer one RPC for 1s (drain) then count admits over the next
+window. `RESOURCE_EXHAUSTED` message was `namespace rate limit exceeded` in every case.
+The server's own `host_rps_limit{service_name="frontend"}` gauge read 2400.
+
+| RPC | sustained admits/s | notes |
+|---|---|---|
+| `PollWorkflowTaskQueue` (50ms deadline) | **2400.3** | the namespace ceiling; matches `frontend.namespaceRPS` default 2400 |
+| `SignalWorkflowExecution` | 2501 | same bucket; the extra is leftover burst across the window |
+| `ShutdownWorker` | 1185 | fans out to matching `CancelOutstandingWorkerPolls`; matches `matching.rps` default 1200 |
+| `DescribeNamespace` | 480 | operator slice; `system.operatorRPSRatio` default 0.2 × 2400 |
+| `CountWorkflowExecutions` | 100 | visibility bucket; docs say `frontend.namespaceRPS.visibility` default 10, this server sustains 100 |
+
+Practical rule for the fleet: **one live suite at a time against this dev server's
+`default` namespace.** Do not overlap lanes or gate re-runs on `127.0.0.1:7233`. A single
+suite's parked long polls are cheap (they hold concurrency, not RPS — `frontend.namespaceCount`
+default is 1200). What blows the 2400/s budget is parallel suites plus tight success-loops
+(ListWorkers / list rescan, no sleep) sharing that one namespace. Two full suites, or a
+suite plus a re-run, sit on the same 2400/s bucket and the next `ShutdownWorker` (no
+retries) and the next first poll both lose.
+
+### Item 3 — a throttled poll must not fail the observable
+
+Their `SimpleMaximum` path forwards every poll error after the client retry gives up.
+Task polls retry `ResourceExhausted` with no elapsed cap, so a throttle normally never
+reaches the poller — the activation just waits, and a test timeout looks like "the WFT
+never arrived." When the error does surface (client gave up, or a short-circuit), forwarding
+it fails `poll_workflow_activation` at the first observable and burns
+`LIVE_JOB_POLL_BUDGET` on a throttle rather than on a late task.
+
+`PollScaler.poll_result` now swallows `ResourceExhausted` on a non-autoscaling pool and
+backs off on the existing throttle schedule (1s, ×2, cap 10s) — the same delay their
+autoscaler already uses — and does not forward it. The caller's observable wait is not
+charged. Other codes are still forwarded, matching `SimpleMaximum`. Offline proof:
+`simple_maximum_does_not_forward_namespace_throttle`. Divergence dated here: we do not
+surface a namespace throttle as a failed activation.
