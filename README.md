@@ -16,9 +16,9 @@ and depend on the workspace packages.
 <!-- BEGIN generated-status -->
 | | count | how |
 |---|---|---|
-| Offline tests | **1044 passed**, 94 skipped, 0 failed (1138 declared) | `blood test` |
-| Live tests | **1129 passed**, 9 skipped, 0 failed | `TEMPORAL_LIVE=1 blood test` (needs `temporal server start-dev`) |
-| WorkflowService RPCs | **30** of 123 | `git grep -h -o 'rpc: "[A-Za-z0-9]\+"' -- 'packages/client/*.blood' ':!*_tests.blood' \| sort -u`; proto `rpc ` **declarations** in `service.proto` (the `grep -c` form over-counts — see [docs/API-AUDIT.md](docs/API-AUDIT.md) §7.8 item 5) |
+| Offline tests | **1063 passed**, 94 skipped, 0 failed (1157 declared) | `blood test` |
+| Live tests | **1148 passed**, 9 skipped, 0 failed | `TEMPORAL_LIVE=1 blood test` (needs `temporal server start-dev`) |
+| WorkflowService RPCs | **37** of 123 | `git grep -h -o 'rpc: "[A-Za-z0-9]\+"' -- 'packages/client/*.blood' ':!*_tests.blood' \| sort -u`; proto `rpc ` **declarations** in `service.proto` (the `grep -c` form over-counts — see [docs/API-AUDIT.md](docs/API-AUDIT.md) §7.8 item 5) |
 | State machines | **15** `pub const *_TRANSITIONS` tables · **173** coverage rows | `rg -c 'pub const [A-Z_]+_TRANSITIONS' packages/core/machines.blood` · `rg -c '^\s+covered_transition\(' packages/core/machines.blood` — the looser `covered_transition\(` matches the `pub fn` definition at `machines.blood:569` too and reports 174 |
 <!-- live numbers: measured -->
 <!-- END generated-status -->
@@ -26,6 +26,24 @@ and depend on the workspace packages.
 The numbers above are **generated** — `tools/status.sh` measures them and rewrites
 this block; CI fails if the block and the measurement disagree. Refresh it with
 `sh tools/status.sh --write` before opening a PR (see [CONTRIBUTING.md](CONTRIBUTING.md)).
+
+**"37 of 123" means two different things, and only one of them is a coverage
+claim.** The 123 is the number of `rpc` **declarations** in Temporal's
+`WorkflowService` proto — the whole declared service surface, including the admin,
+batch, replication, nexus, worker-deployment and rule RPCs that no SDK client ever
+calls. The 37 is the number of those declarations this port implements.
+
+The number that answers *"how much of the surface can a client actually reach?"* is
+smaller: upstream's client layer calls **28** `WorkflowService` RPCs, and this port
+implements **all 28** of them — 100 % of the reachable surface — plus 9 further RPCs
+upstream reaches from other layers (the worker's task and heartbeat calls, the
+connect path's `GetSystemInfo`, and the three the upstream integration tests call).
+
+Both denominators are pinned in code
+([`packages/client/client_rpc_surface_tests.blood`](packages/client/client_rpc_surface_tests.blood)),
+so they cannot drift apart silently, and every RPC that is *not* ported has a
+countable ledger row naming what blocks it
+([docs/API-AUDIT.md](docs/API-AUDIT.md) §0.5).
 
 The 93 offline skips are live-gated (92 live legs + the `TODO(envelope)` leg, which is
 capped by grpc 0.0.28's 4 MiB h2 send limit); the 9 live skips are the sdk-rust
@@ -44,7 +62,7 @@ investigation. The **offline** row is 0-failed on every run ([docs/SUBMISSION.md
 |---|---|
 | [`packages/protos`](packages/protos) | Vendored Temporal schemas and checked-in `bproto` output |
 | [`packages/common`](packages/common) | Shared types: payloads, retry policy, task tokens, failure decode |
-| [`packages/client`](packages/client) | gRPC client, workflow handles, the 30 ported RPCs |
+| [`packages/client`](packages/client) | gRPC client, workflow handles, the 37 ported RPCs |
 | [`packages/core`](packages/core) | Worker engine: pollers, the 15 task machines, replay |
 | [`packages/workflow`](packages/workflow) | The typed workflow authoring surface: context, options, cancellation, event groups (their `temporalio-workflow` crate) |
 | [`packages/sdk`](packages/sdk) | User-facing SDK layer (worker, lang executor, replayer) |
