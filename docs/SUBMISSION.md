@@ -1,0 +1,355 @@
+# Submission — a Blood port of `temporalio/sdk-rust`
+
+**What this is.** An independent, faithful port of [temporalio/sdk-rust](https://github.com/temporalio/sdk-rust)
+at **`5aee6c9`** (v1.4.0) into [Blood](https://github.com/anomalyco/blood) **0.0.28**. Same crate
+boundaries, same public naming (`temporalio_*` → `temporalio.*`), same wire behavior. MIT
+attribution is preserved per file ("Ported from temporalio/sdk-rust `<path>` @ `<commit>`");
+the vendored `.proto` trees keep their own upstream licenses.
+
+**This document's rule:** every number is either **mechanically reproducible** (the command
+is given) or **points at a ledger section**. A *snapshot* says so and carries the SHA it
+was verified at. Nothing here is marketing.
+
+**State as of** `f2c81bf` (`origin/main`), **2027-01-03**. 103 PRs, 102 merged.
+
+---
+
+## 1. Evidence
+
+### 1.1 The test suite
+
+| | count | command |
+|---|---:|---|
+| offline passes | **1017** | `blood test --format=json` → `passed=1017` |
+| offline skips | **92** | 91 live-gated legs + 1 `TODO(envelope)` leg |
+| offline failures | **0** | every run, on every machine |
+| declared | **1109** | `blood test --list` |
+| live passes | **1100** | `TEMPORAL_LIVE=1 blood test --format=json` — a *clean* run; see §1.5 |
+| live skips | **9** | 4 Rust-worker-gated + 4 deferred-heartbeat + 1 envelope |
+
+**The offline row is the reliable one.** The **client** live subset — the one CI's
+`live-client` job runs — is stable too: `TEMPORAL_LIVE=1 blood test packages/client -k live`
+→ **23 picked, 19 passed, 4 skipped, 0 failed**.
+
+### 1.2 The enforced gates, and the bug each one was born from
+
+Each gate is a CI job with its own required check name, and each exists because a specific
+real defect reached `main` while that class of defect was unguarded.
+
+| gate | protects against | born from |
+|---|---|---|
+| `blood check` · `blood test` · `blood lint` | type errors, behavioural regressions, lint drift | the standing gates. `blood lint`'s baseline is **3** intentional advice findings (two `bool_param_flag`, one `swappable_str_params`), kept for faithful upstream signatures |
+| [`tools/build-examples.sh`](../tools/build-examples.sh) | **a tree that compiles under `check` but fails under `build`** | `main` @ `791a27f` shipped **27 `unbound_name` rejections**: Blood excludes a `*_tests.blood` file from a *build* but includes it in *check*, so a helper defined in a test file was out of the build's scope while its callers were in scope — and `check`/`test`/`lint` all passed on that broken tree. Fixed in `e8af8c8`. It also checks the executable **count**: a `blood build` that reports success while emitting nothing (a wrong target name silently builds the package's default entry) fails |
+| [`tools/status.sh`](../tools/status.sh) | **README Status-block drift** | the block carried five numbers every landing invalidated; three lanes hand-refreshed it and the gatekeeper corrected it twice — once for an off-by-one from a loose `rg` pattern (the `covered_transition(` pattern also matches the `pub fn` *definition*), once for a half-updated block (the offline row updated, the live row left behind). `--check` measures and compares; `--self-test` breaks one number at a time and asserts the check *rejects* each |
+| [`tools/count-parity.py`](../tools/count-parity.py) | **a stale parity roll-up** | PR #91 added tables and the roll-up stayed at 44/445 while the tree measured 46/467 — nothing failed for a full landing. `--check` measures the CLONE-MAP and fails when `docs/COUNTS.md`'s two canonical lines disagree; `--self-test` proves the gate has teeth |
+| [`tools/api-audit-count.py`](../tools/api-audit-count.py) | **method drift in the API-audit numbers** | the coverage percentage was recomputed by hand each time, so a regex or path change could silently restate it. `--self-test` measures the upstream tree at the **pinned** sdk-rust ref and asserts the figures are byte-for-byte PR #85's published ones; a moved ref fails the gate rather than quietly moving the number |
+
+*(`blood check`/`test`/`lint` are three CI steps; the other four are four jobs. Each job has
+its own name so a failure reports as that gate failing, not as a confusing `test` failure.)*
+
+### 1.3 The parity roll-up — two scopes, both measured
+
+```
+contemporaneous: 58 tables, 550 rows, 427 matched, 87 different, 34 deferred, 2 unclassified
+inclusive:       59 tables, 590 rows, 465 matched, 89 different, 34 deferred, 2 unclassified
+```
+
+`python3 tools/count-parity.py --totals`. The two scopes are **not merged**:
+`contemporaneous` excludes the reconstructed Lane 1 table (its 40 rows come from a
+reconstruction, not a contemporaneous lane); `inclusive` adds it back — a difference of
+1 table and 40 rows. The 2 `unclassified` rows are reported **by name** by the tool
+(exclusion notes and one malformed row), never dropped silently.
+
+### 1.4 The machine inventory
+
+**15 of upstream's 16 live workflow state machines**, **173 coverage rows**, and the tables
+match **leg for leg in both directions** — no upstream leg missing, no row of ours extra.
+The comparison is mechanical: each upstream `fsm!` leg's `(from_state, event, to_state)`
+triple is compared against every `covered_transition(...)` row after normalising the event
+name (upstream carries a payload type and a handler; the port carries the bare name).
+`docs/MACHINE-INV.md` §4a–§4d give the reproduction commands.
+
+The one live machine we do not have is `NexusOperationMachine` (43 upstream legs) —
+**deferred by decision**, not overlooked (§3.3). Upstream's 17th file,
+`cancel_nexus_op_state_machine.rs`, is **commented out of upstream's own build** — a machine
+upstream has *written and parked*, not one it ships.
+
+```sh
+rg -c 'pub const [A-Z_]+_TRANSITIONS' packages/core/machines.blood   # -> 15
+rg -c '^\s+covered_transition\(' packages/core/machines.blood        # -> 173
+```
+
+The *looser* pattern `covered_transition\(` reports **174** because it also matches the
+`pub fn covered_transition` **definition** — the trap the README documents. The per-table
+breakdown is in `docs/MACHINE-INV.md` §4b.
+
+### 1.5 Interop with Temporal's own Rust SDK
+
+**CI runs the real sdk-rust `hello-world-worker` against the Blood client.** The
+`interop-rust` job checks out `temporalio/sdk-rust` at the pinned ref `5aee6c9…`, builds
+`cargo build --release --features examples --example hello-world-worker`, starts it, then
+(1) runs `blood test packages/client -k live` against it — **failing the job if any test
+skips**, because in that job nothing should; (2) runs the Blood starter against the Rust
+worker and asserts the exact output line `Workflow result: Hello, Temporal!`.
+
+The recorded run is
+[`parity/interop/2026-12-31-rust-worker.md`](../parity/interop/2026-12-31-rust-worker.md):
+
+| | |
+|---|---|
+| Blood `start_workflow` → Rust worker picks it up | pass (`workflow_type=HelloWorldWorkflow`, `task_queue=hello-world`) |
+| Blood `get_result` → `"Hello, Temporal!"` | **pass in 32 ms**, one long poll (CLONE-MAP §"M6 Lane 8 stage 7" → "Proof", 2027-01-01; the recorded transcript shows the same run at **36 ms**) |
+| Blood start payload decoded by the Rust data converter | pass (`start input decoded=Temporal`) |
+| 8 concurrent `get_result` long polls on one channel pool | 8 channels opened, all results correct |
+| two *parked* long polls, concurrent vs sequential | 3002 ms vs 6003 ms → real overlap |
+| the full history | 11 events — two workflow tasks and one activity, `history_length=11` |
+
+**The live feature matrix** (5 legs, `packages/core/live_feature_matrix_tests.blood`) — one
+real-server leg per landed capability, each asserting through the recorded **history**
+rather than a list/status enum. All 5 are **matched** against their upstream oracle:
+
+| leg | upstream oracle |
+|---|---|
+| child workflow — a parent starts a child, the child completes, the parent resolves | `integ_tests/workflow_tests/child_workflows.rs` + `core_tests/child_workflows.rs` |
+| external signal to a child — the parent's signal reaches the child's history | `integ_tests/workflow_tests/signals.rs::sends_signal_to_other_wf` |
+| external cancel of a child — the parent's cancel reaches the child's history | `integ_tests/workflow_tests/cancel_external.rs::sends_cancel_to_other_wf` |
+| timer chain — two timers across three workflow tasks, each fire advancing the history | `integ_tests/workflow_tests/timers.rs` |
+| upsert-search-attributes — the patch machinery's upsert lands in the history | `integ_tests/workflow_tests/patches.rs::writes_change_markers` |
+
+**The live suite's flakiness, stated rather than hidden.** `1100 live / 0 failed` is what a
+**clean** run reports, and `tools/status.sh` measured exactly that. But four consecutive
+`TEMPORAL_LIVE=1 blood test packages/core` runs on the same dev server gave **2 clean runs
+and 2 runs with a failure**, and the failing leg was **different each time**
+(`continue_as_new_multiple_concurrent`, `fail_wf_task`, `pause_and_unpause_schedule`, and
+one 30 s timeout in a worker-heartbeat leg). A green run and a red run of *different* legs
+is the signature of a resource ceiling, not a deterministic bug — and the ceiling is
+**measured**: the dev server's `default` namespace admits **2400 RPC/s**
+(`frontend.namespaceRPS` default; CLONE-MAP's rate-limit section banks the probe data and
+the practical rule). **The offline suite is unaffected**, and the `packages/client -k live`
+subset was green in every measurement (19 passed / 4 skipped / 0 failed) — the flakiness is
+confined to the `packages/core` live legs.
+
+### 1.6 The public-API audit
+
+`python3 tools/api-audit-count.py` — the coverage figures are **measured**, and the method's
+self-test still reproduces PR #85's published upstream figures exactly.
+
+| | types | fns | consts | total |
+|---|---:|---:|---:|---:|
+| **their** public surface (sdk-rust `5aee6c9`, 4 crates) | 452 | 662 | 24 | 1138 |
+| **our** `temporalio.client` | 109 | 369 | 18 | 496 |
+| **our** `temporalio.common` | 31 | 167 | 15 | 213 |
+| **our** `temporalio.core` *(out of scope upstream)* | 281 | 887 | 51 | 1219 |
+| **our** `temporalio.sdk` | 51 | 75 | 6 | 132 |
+| **our** `temporalio.workflow` *(out of scope upstream)* | 54 | 86 | 0 | 140 |
+
+**Type-level coverage: 30.1 %** — 136 of their 452 public types have a counterpart
+(`temporalio-client` 74/179 = 41.3 %, `temporalio-common` 14/89, `temporalio-common-wasm`
+23/99, `temporalio-sdk` 25/85). **Ported RPCs: 30 of 241** (30 of 123 `WorkflowService`).
+The metric's **limits are stated in the audit** (`docs/API-AUDIT.md` §0.0) and summarised
+in §5.
+
+---
+
+## 2. How to verify in 10 minutes
+
+```sh
+git clone https://github.com/sourceblender/temporalio-sdk-blood.git
+cd temporalio-sdk-blood
+
+# 0. the toolchain (Blood 0.0.28 is pinned in workspace.blood)
+curl -fsSL https://blood-lang.org/install.sh | sh
+export PATH="$HOME/.blood/bin:$PATH"
+blood --version          # -> 0.0.28
+
+# 1. the offline suite — ~40s, no server needed
+blood test
+#    -> picked=1109 passed=1017 skipped=92 failed=0
+
+# 2. the gates that need no server
+blood check
+blood lint                                    # -> 3 intentional advice findings
+sh tools/build-examples.sh                    # -> 6/6 build targets
+python3 tools/count-parity.py --check         # -> the parity roll-up is current
+python3 tools/api-audit-count.py --self-test  # -> the API-audit method did not drift
+sh tools/status.sh --check                    # -> the README's Status block is current
+
+# 3. the live suite — needs a dev server
+temporal server start-dev &                   # in another terminal
+TEMPORAL_LIVE=1 blood test
+```
+
+**The dev server is optional for the gates** — steps 1–2 need no server and cover the
+whole offline suite; step 3 is the live half. **Two things to know first:**
+
+* **The dev server's `default` namespace is capped at ~2400 RPC/s** (measured; the CLONE-MAP
+  banks the probe). Two full suites, or a suite plus a re-run, sit on the same bucket and
+  the next `ShutdownWorker` (no retries) and the next first poll both lose. **Run one live
+  suite at a time.**
+* **The live suite is flaky** (§1.5) — a single run may report 1–3 failures in
+  `temporalio.core.live`, and *which* legs fail varies. Re-run to confirm.
+
+**The interop proof needs Rust** and is the one thing that takes longer than 10 minutes (a
+cold `cargo build --release --features examples --example hello-world-worker`):
+
+```sh
+git clone https://github.com/temporalio/sdk-rust.git && cd sdk-rust
+git checkout 5aee6c924f036acff448acb07422745c7e348a95
+cargo build --release --features examples --example hello-world-worker
+TEMPORAL_ADDRESS=http://127.0.0.1:7233 ./target/release/examples/hello-world-worker &
+# then, in the port:
+TEMPORAL_LIVE=1 TEMPORAL_RUST_WORKER=1 blood test packages/client -k live
+```
+
+---
+
+## 3. Divergences
+
+Every intentional difference is a **dated entry** in
+[`docs/CLONE-MAP.md`](CLONE-MAP.md). The three groups below are the three *reasons* a
+divergence exists.
+
+### 3.1 Language-forced — Blood cannot do what Rust can
+
+| divergence | what Blood forces | CLONE-MAP |
+|---|---|---|
+| **No proc macros** → declarative registration | upstream's `crates/macros` (4,166 LOC, of which `workflow_definitions.rs` is 3,893) expands `#[workflow]` / `#[signal]` / `#[query]` / `#[update]` into descriptors; Blood has no proc macros, so the port's `RegisteredWorkflow` / `SignalHandler` / `QueryHandler` / `UpdateHandler` **are** the registration data and the name-based dispatch is hand-written. The **macro surface itself is deferred** — their macro derives the descriptor from the *type*; the port hand-writes the literal with the type name as a string | §"Phase-2 step 5 (M5b-2a-1/Lang)" 2026-12-31 · §"Proc-macro decision" 2027-01-01 |
+| **No `Drop` guard** → shared-cell cancellation chain | upstream returns a slot permit in `Drop`; a Blood permit is plain data and the slot is freed by an explicit idempotent `release`. For cancellation, upstream's child token registers *push* callbacks on the parent; Blood stores no capturing closure, so the child's cell holds a **share of the parent's live cell** and propagation is observed **on read** | §"Phase-2 step 1 — core skeleton" 2026-12-31 · §"M6 Lane 8 stage 2c+2d+2e" 2027-01-01 |
+| **`fn` is not `Portable`** → sequential lang polls | a Blood function value is neither `Shareable` nor `Portable`, so a poll cannot be raced against another poll — **measured**: racing the workflow poll against the activity poll cancels the loser's `Channel.recv`. Polls stay sequential, one task per queue | §"Poll shutdown + client RPC widening" 2027-01-01 · §"Phase-2 step 5 (M5b-2a-1/Lang)" 2026-12-31 |
+| **No `sysinfo`** → the resource-based tuner is deferred | Blood has no CPU/memory sampler (`blood pkg search sysinfo` is empty), so `SlotSupplierOptions.ResourceBased` exists only so the validation rule is real; `build_tuner_holder` fails `ResourceBasedNotImplemented` rather than substituting fixed slots. **13 named upstream legs** are deferred on it | §"M6 L0-d — worker tuner / slot suppliers" → "Resource-based verdict" 2027-01-01 |
+| **>4 MiB send envelope** — an **upstream Blood** gap | grpc 0.0.28 hardcodes `http.H2Config.streaming().max_send_body = 4_259_840`; Temporal's 128 MiB cap is unreachable. A gap in **Blood**, not in the port — and it is the evidence for the upstream Blood PR that exposes an h2 `max_send_body` setter | §"Spike results" → "ENVELOPE BLOCKER (open)" 2026-12-31 |
+
+### 3.2 Design-chosen — the port's architecture
+
+| divergence | the choice | CLONE-MAP |
+|---|---|---|
+| **Effects over globals** | Rust's ambient runtime becomes Blood's `needs { … }` / `provide { … }`: the `Worker` is configuration, the runtime is `provide` + `fork`, and `provide` is **lexical**, so the transport is a caller-provided layer rather than part of the connection | §"Phase-2 step 1 — core skeleton" 2026-12-31 · §"Client ergonomics" 2027-01-01 |
+| **Services over trait objects** | upstream's `Arc<dyn WorkerClient>`, `Box<dyn Poller<T>>`, `Arc<dyn SlotSupplier>` become `shareable service`s (`SlotDealer`, `Shutdown`, `PollScaler`, `WorkflowTaskPollSource`, …). Two Blood facts force it: no trait objects, and any struct holding a `Shared`/`Channel`/`Mutex` is **linear**, so a value cannot be copied into a permit the way an `Arc` is cloned | §"Phase-2 step 1 — core skeleton" 2026-12-31 · §"DataConverter seam" 2027-01-01 |
+| **Interceptors as data** | upstream's `WorkerInterceptor` is a `Box<dyn WorkerInterceptor>`; Blood cannot store that, so the three structs the legs assert through are **data** (expected `is_replaying` flags, completion run ids, shutdown task queues) and the drive loop is the hook point. The chain is a `Vec<str>` of names | §"M6 Lane 8 stage 4" 2027-01-01 · §"M6 Lane 8 stage 5" 2027-01-01 |
+| **Capability-gated heartbeat** | the heartbeat loop starts only when the server advertises `worker_heartbeats`, and stops on `Unimplemented`; a deployment version is a field on the payload, **not** a gate. Nexus worker-command polling is **not** started (the capability is recorded and the queue left off) | §"Worker heartbeat loop" 2027-01-01 |
+
+### 3.3 Phased by decision — Nexus
+
+**Nexus is a chosen difference, not a port bug.** A future reader finding Nexus absent
+should stop here, not start porting it.
+
+| | |
+|---|---|
+| **decision** | CLONE-MAP §"Scope decision — Nexus is PHASED for the submission", 2027-01-01 |
+| **sizing report** | [`docs/NEXUS-SCOPE.md`](NEXUS-SCOPE.md) — 1 live machine, 11 RPCs, 2 activation jobs, 2 commands, **54 Nexus-named upstream tests** |
+| **what ships** | everything except Nexus: 15 of upstream's 16 live machines, 30 of 123 `WorkflowService` RPCs, and the `apply_jobs` skip list keeps exactly the two Nexus resolve jobs |
+| **what is deferred, by name** | the 54 Nexus-named tests, plus the ledger rows `cancel_nexus_operation_command_is_annotated`, `nexus_start_claims_the_request_id_for_starts_and_signals`, `test_task_type_combinations_unified`, and the 4 `core_tests/nexus_operations.rs` + 13 `workers.rs` legs |
+| **cost to reverse** | measured: the core slice is 4–5 bounded lanes (~2,650–4,200 LOC); the typed-SDK half is ~4,000–7,000 LOC and is a **proc-macro/codegen** problem, not a porting one. Substrate already in the tree: 4,027 LOC of generated Nexus protos, all 9 history event types, all 11 typed gRPC stubs |
+| **known coupling — named, not dropped** | upstream delivers server-initiated activity cancellation over the **Nexus task queue**, so `worker_command_cancel_activity` is blocked by this decision even though it is not a Nexus feature |
+| **the counter-argument, recorded** | the typed Nexus SDK sits behind upstream's `experimental` Cargo feature, but the **core machinery is not gated** — the strongest argument against the decision, kept so it survives the decision it loses to |
+
+---
+
+## 4. What is **not** done
+
+### 4.1 The 15 survivor rows (PR #103's re-verified ledger)
+
+Each row names the **symbol it waits on**, so the next lane can check it in one `rg` instead
+of reading prose. Source: CLONE-MAP §"INTEG-TAIL — the live-integration sweep's leftovers,
+re-verified" → "Parity — the leftovers that stay blocked" (2027-01-02).
+
+| their leg | blocked on |
+|---|---|
+| `continue_as_new.rs::clear_search_attributes_on_continue_as_new` | `WorkflowStartOptions.search_attributes` (`packages/client`) |
+| `continue_as_new.rs::continue_as_new_suggested_flag_exposed` | `WorkflowContext.continue_as_new_suggested` (`packages/workflow`) — the core half is landed |
+| `continue_as_new.rs::wf_completing_with_continue_as_new` | a leg for `ContinueAsNewOptions.initial_versioning_behavior` |
+| `workflow_tests.rs::nondeterminism_errors_fail_workflow_when_configured_to` **and** `queries_tests.rs::fail_legacy_query` (`with_nde: true` case) | `workflow_types_to_failure_errors` (`packages/core`) |
+| `workflow_tests.rs::wft_timeout_doesnt_create_unsolvable_autocomplete` | the remote-activity WFT-timeout heartbeat |
+| `workflow_tests.rs::slow_completes_with_small_cache` | the worker-interceptor seam |
+| `workflow_tests.rs::deployment_version_correct_in_wf_info` | `WorkerDeploymentOptions` (`packages/core`) |
+| `workflow_tests.rs::history_out_of_order_on_restart` | `workflow_failure_errors` + the worker-restart seam |
+| `workflow_tests.rs::pass_timer_summary_to_metadata` | `TimerOptions.summary` (`packages/workflow`) |
+| `workflow_tests.rs::shutdown_aborts_actively_blocked_poll` | the core-level `PollError::ShutDown` leg (the parked-poll behaviour **is** proven, one layer up) |
+| `queries_tests.rs::queries_handled_before_next_wft` | `buffer_wft_if_outstanding_work` |
+| `cancel_wf.rs::workflow_cancellation_propagates_to_operations` | `WorkflowContext.wait_condition` |
+| `cancel_wf.rs::wf_completing_with_cancelled` | a leg **named** for it (the same canned history is driven by `wt_timer_then_cancel_req`) |
+| `cancel_wf.rs::workflow_cancellation_records_details` + 3 siblings | **covered by the SDK-level cancel surface** (PR #102) — re-homed, mini-runner replaced by the real lang runner |
+
+*(The table groups 15 rows into 13 lines: two pairs share a blocker — the two
+`workflow_types_to_failure_errors` rows and the four re-homed `cancel_wf.rs` rows.)*
+
+### 4.2 The deferred parity rows, in total
+
+**34 deferred rows** across the roll-up (inclusive scope), concentrated in: the INTEG-TAIL
+ledger (15), the worker-descriptor integ legs (4), the tuner (3), the schedules surface (2),
+the activity heartbeat (2), and the local-activity / sticky-queue / replay / update-protocol
+/ options / heartbeat tables (1 each).
+
+### 4.3 The known gaps
+
+| gap | state |
+|---|---|
+| **client mTLS** | **partial** — an `https://` target or a set `tls_options` opens `grpc.ChannelConfig.tls_url` (custom CA or the system roots), and a `domain` equal to the connect host is what gets verified. **Client certificates and a differing SNI are not expressible** — `tls.ClientConfig` has no client identity and `http.H2Socket.connect` takes only a trust store — so those options **fail the connect** rather than being silently dropped. `disable_host_verification` stays dropped, matching upstream's `build_tls_options`. A Temporal Cloud target with a public CA and no mTLS is reachable; **mTLS is not** |
+| **SNI differers** | same gap, same reason: a `domain` differing from the connect host is refused, because Blood's channel always verifies `url.host` |
+| **plugins** | deferred — `ClientPlugin` / `worker_plugin`; upstream's `crates/sdk/src/plugins.rs` is a proc-macro configure surface, so **no oracle runs without it**. The replayer's eager plugin is the only seed |
+| **deployment versioning** | the **build-id arm only** — `WorkerVersioningStrategy::None { build_id }`. `WorkerDeploymentBased` is absent, and `WorkerConfig.deployment_options` is a named blocker |
+| **ephemeral server / operator surface** | all 15 `OperatorService` RPCs are absent, so a custom search attribute cannot be registered on a stock dev server — which is why the lang-issued `UpsertWorkflowSearchAttributes` cannot be proven live there: the server rejects a custom key, and a direct version upsert sends an empty `indexed_fields` map — **upstream does the same** |
+| **resource-based tuner** | deferred — no `sysinfo` in Blood; `ResourceBasedNotImplemented` is the stand-in (§3.1) |
+| **multi-worker registry** | the client-side worker registry (`ClientWorkerSet` / `NamespaceDescriptionSource` / the slot-reservation registry) is **landed** as a *single*-worker registry: "**`ClientWorkerSet` holds one worker.** … A second `register` fails even when task types would not overlap and even when `skip_client_worker_set_check` is set." The flag is accepted but **still does not admit a second worker**. Upstream's ~21 `worker.rs` tests in that area are therefore deferred. (`packages/client/worker_registry.blood` and `packages/client/worker_descriptor_rpc.blood` are in the tree; the *multi*-worker admission is not. CLONE-MAP §"Client worker registry + eager activities" 2027-01-01.) |
+| **Nexus** | phased by decision (§3.3) |
+| **the >4 MiB envelope** | an upstream Blood gap (§3.1) |
+
+### 4.4 The upstream surface not ported, by area
+
+`docs/API-AUDIT.md` §1 and §5 name it per crate. The largest deferred areas: upstream's
+`interceptors` module (54 types, wholly deferred), the pluggable-codec half of
+`data_converters` (12), the outgoing error types (17), `external_storage` (16, doc-hidden and
+experimental upstream), the `telemetry` tree (49), `testing` (13), `opentelemetry` (4), and
+the whole `experimental` surface (0 of ~70 — correct, it is gated upstream).
+
+---
+
+## 5. Numbers we are least sure about
+
+Listed because a submission that hides its weak numbers is not reviewable.
+
+1. **Parity rows are rows, not unique upstream tests.** 590 inclusive rows ≠ 590 distinct
+   upstream tests. One upstream test can carry several rows (different *legs* — the roll-up
+   keys on *(upstream name, leg)*); 127 rows are **grouping rows** whose "ours" cell reads
+   "same name" and stands for a family of legs; 41 more carry a behavioural description
+   rather than a name. **590 is a row count, not a test count.**
+2. **The API coverage is name-level, not shape-level.** A port type that covers an upstream
+   type's role under a different name scores as a *gap* unless the rename is logged; a port
+   type that merely shares a name scores as a *port* even if its shape is a strict subset.
+   **30.1 % is a name-matching figure.** `docs/API-AUDIT.md` §3's mapping tables are the
+   shape-accurate view, and the two do not agree row-for-row.
+3. **Two scopes, and the choice matters.** `contemporaneous` (550 rows) excludes the
+   reconstructed Lane 1 table; `inclusive` (590) includes it. **Neither is "the" number** —
+   quote which one you mean.
+4. **Type coverage has a per-crate denominator; the port's surface is per-package.** The port
+   has packages with **no upstream crate** (`temporalio.core` — 281 types,
+   `temporalio.workflow` — 54). Those port-side types cannot raise the coverage number; they
+   appear in the "ours" column only.
+5. **Generic specialisations collapse.** Upstream has `WorkflowHandle<CT,W>` **and**
+   `UntypedWorkflowHandle<CT>` as two types; the port has one non-generic `WorkflowHandle`.
+   The identifier match counts the first and misses the second (via a reviewed, logged
+   rename — not a guess).
+6. **The live figure is a clean-run figure, not a guarantee.** 1100/0 is what a clean run
+   reports; the suite flakes (§1.5). **1017/0 offline is the reliable number.**
+7. **The machine inventory claims the *tables* match, not that the machines behave
+   identically.** `docs/MACHINE-INV.md` §6 says so explicitly. Behaviour parity lives in the
+   machine implementations and the CLONE-MAP's parity tables.
+8. **The interop proof is one reference commit and one dev server.** The recorded run is
+   sdk-rust `5aee6c9` on server 1.33.0 / CLI 1.11.0. It proves the wire, the payloads and the
+   close-event semantics match *that* worker; it is not a matrix of Temporal versions.
+
+---
+
+## 6. Where the detail lives
+
+`docs/CLONE-MAP.md` — the **divergence log** (every dated entry, per-slice, plus the per-lane
+parity tables and the deferred ledgers) · `docs/COUNTS.md` — the parity roll-up's home
+(measured by `tools/count-parity.py`) · `docs/API-AUDIT.md` — the public-API diff against
+sdk-rust, per crate and per item kind, with the method's limits stated ·
+`docs/MACHINE-INV.md` — the machine inventory, with the leg-for-leg comparison and its
+reproduction commands · `docs/NEXUS-SCOPE.md` — the Nexus sizing report behind §3.3's
+decision · `docs/LEDGER-AUDIT.md` — the overstatement sweep: what the ledgers claimed and
+what was true · `docs/POLISH.md` — the ergonomics backlog (numbered; the TLS field table is
+#8) · `parity/interop/2026-12-31-rust-worker.md` — the recorded interop transcript ·
+`CONTRIBUTING.md` — the contributor workflow and the gates · `AGENTS.md` — the porting rules
+this repo was built under.
