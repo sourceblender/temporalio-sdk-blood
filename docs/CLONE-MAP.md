@@ -8409,3 +8409,145 @@ to `workflow_machines.blood` / `workflows.blood` / `machines.blood` are untouche
   COUNTS.md canonical line moves, so no `status.sh --write`).
 - `machine-compare --check` green (the 1 documented ACTIVITY exception); `build-examples.sh`
   **6/6**; `blood check` clean; `blood lint` **3 = baseline (0 new)**.
+
+## SETTLE POLISH #6 — the typed handler surface behind their proc macros (2027-01-02, branch `feat/typed-handlers`)
+
+The remaining half of POLISH #6 / SUBMISSION §3.1: the `#[workflow]` / `#[signal]` / `#[query]` /
+`#[update]` macro registration, deferred by the stage-7 "Proc-macro decision" entry. This lane
+decided WHICH deferral it is — cosmetic or substantive — with both trees read, then landed the
+substantive pockets.
+
+### The verdict: (i) ergonomic — with three substantive pockets, all landed
+
+**Their macro generates** (`~/Projects/sdk-rust`, READ-ONLY; `crates/macros/src/workflow_definitions.rs`):
+`WorkflowDefinition`/`HasWorkflowDefinition` impls (typed `Input`/`Output` + `name()`,
+`:654-678`); per-handler `SignalDefinition`/`QueryDefinition`/`UpdateDefinition` + the
+`Executable*` impls (`:736-964`); the `WorkflowImplementation` impl whose `definition()` returns
+the `WorkflowDefinitionDescriptor { workflow_type, has_init, init_takes_input, signals: Vec<String>,
+queries: Vec<String>, updates: Vec<UpdateDefinitionDescriptor{name, has_validator}> }`
+(`:1390-1399`); the `decode_*_input` arms (typed payload decode via `from_payloads`) + the
+`dispatch_*` arms (name match) (`:1030-1377`); and the compile-time rejections (`:188-254`,
+`:295-455`): one-attribute-per-method, exactly one `#[run]`, at most one `#[init]`, init
+non-async + returns Self, run async, query non-async + `&self` (the trybuild legs
+`workflows_trybuild/{sync_run_fail,async_query_fail,mut_query_fail}.stderr`), the signal/update
+receiver rules, and the validator-target existence check. **NOT rejected: duplicate handler
+names** — `rg 'duplicate' crates/macros/src` hits only `temporal_transfer`/`nexus_handlers`/
+`fsm_impl`; the workflow parse just pushes, and the generated decode/dispatch match arms SHADOW
+a duplicate (first wins, `:1095-1099` + `:1120-1123`).
+
+**The port's path produces** (`packages/sdk/workflows.blood`): `RegisteredWorkflow {
+workflow_type, run, signals/queries/updates (name + erased fn) }` — the registration data IS the
+handler (the stage-2a divergence); `WorkflowDefinitions.register/find/all` +
+`WorkflowRegistrationError.DuplicateWorkflowType`; the `json_*` adapters (the typed argument
+decode — the generic `In: std.Json` + the decode-failure messages, `:328-473`); and the
+name-based dispatch (`find_*_handler` + `dispatch_signals/queries/updates` — the `decode_*_input`
++ `dispatch_*` equivalents). The runtime machinery (Lane 8 stages 1–3) already DOES everything
+the generated code does — including their descriptor's one runtime-consumed fact: their
+`instance.rs:608-619` reads `definition().updates[].has_validator` at dispatch time; the port's
+`dispatch_updates` reads `UpdateHandler.validate` at the same point.
+
+**So the deferral is ERGONOMICS** — the name DERIVATION from the type (their macro derives the
+descriptor + dispatch from the impl block; the port hand-writes the literal, the dated decision) —
+**with three substantive pockets**, verified missing against both trees and landed:
+
+1. **The descriptor projection** — their `WorkflowDefinitionDescriptor` is a NAMED value with
+   consumers (`list_workflows`' wasm export, `workflow/src/lib.rs:156-158`; the registry's
+   `workflow_definitions()` iterator, `workflow_registry.rs:174-177`; the replayer's
+   `.workflow_definitions().count()` leg, `workflow_replayer_tests.rs:629-634`). The port could
+   enumerate (`WorkflowDefinitions.all/len` — the replayer leg pins it) but had NO
+   descriptor-shaped value, and `has_validator` was never ENUMERATED. Landed:
+   `packages/workflow/runtime_types.blood` (their `runtime/types.rs:31-58`) +
+   `RegisteredWorkflow.definition` / `WorkflowDefinitions.descriptors`
+   (`packages/sdk/workflows.blood`) + the two projection legs.
+2. **The registration guards** — the hand-written-literal hazards their name derivation removes:
+   a DUPLICATE handler name (their arms shadow; the port REJECTS — `.DuplicateHandlerName`) and
+   an EMPTY handler name (their derivation cannot produce one; the port rejects —
+   `.EmptyHandlerName`). `WorkflowDefinitions.register` + the replayer's register path both
+   carry the guard (`validate_handler_names`). Landed with a leg per rejection.
+3. **The input-carrying query adapter** — their macro generates a `decode_query_input` arm for
+   EVERY `#[query]` (input-carrying included: `InteractionWorkflow::get_counter_checked`,
+   `client_interactions.rs:69-80`); the port had only `json_query_call0` (no-argument). Landed:
+   `json_query_call<In, Out>` + the `test_fallible_query` leg (the `is_fallible` path —
+   `workflow_definitions.rs:386-394` + `:827-831`).
+
+The TYPED definitions piece: their `WorkflowDefinition` trait's `Input`/`Output` ASSOCIATED types
+have no Blood analogue (Blood traits have no associated types — the names ledger's `StateMachine`
+row); the typed check lives in the adapters' generics (`In: std.Json`) + the decode-failure
+messages — pinned by the two new decode legs. The names are the descriptor's enumerated lists +
+the guards.
+
+### Parity — the SETTLE POLISH #6 legs (their name → ours)
+
+| their test | ours | notes | status |
+|---|---|---|---|
+| `workflow_replayer_tests.rs::workflow_replayer_applies_plugins`'s `.workflow_definitions().count() == 1` (:629-634) | `replay_tests.blood::workflow_replayer_applies_plugins` (the `WorkflowDefinitions.len(registered) == 1` assertion) | the count leg — ALREADY LANDED (Lane 7); this lane adds the descriptor enumeration beside it | matched |
+| `workflow_definitions.rs`'s `definition()` codegen — `WorkflowImplementation::definition()` (:1390-1399) | `registration_tests.blood::a registered workflow projects its handler descriptor` | the projection leg — `RegisteredWorkflow.definition`; the full descriptor (the names, `has_validator` true/false, the FALSE init fields) | matched |
+| `workflow/src/lib.rs`'s `list_workflows` (:156-158) + `workflow_registry.rs`'s `workflow_definitions()` (:174-177) | `registration_tests.blood::list_workflows enumerates every registered workflow's descriptor` | the enumeration leg — `WorkflowDefinitions.descriptors`, registration order | matched |
+| `client_interactions.rs::test_fallible_query` (:429) | `signal_query_tests.blood::a fallible query answers its failure, then its success after the signal` | the fallible query — the input-carrying `json_query_call` adapter (NEW) + the `.Err(.Failed)` → `QueryResult::Failed` path; their driver is the typed handle (client-side), the port drives the executor; the counter is DERIVED from the deliveries (the stage-2a divergence) | matched |
+| `instance.rs`'s `decode_signal_input` Err arm — `start_signal_routine` (:554-594) | `signal_query_tests.blood::a signal payload that is not the handler's type fails the workflow task` | the typed signal decode failure — their `InterceptedFuture::ready(Err)` → `fail_wft`; the port's `json_signal_call` decode → `.Err(.Failed)` → `failed_task` | matched |
+| `instance.rs`'s `GuestWorkflowInstance::instantiate` — `from_payloads` Err (:378) | `signal_query_tests.blood::a workflow argument that is not the run's type fails the workflow` | the run-input decode failure — their instantiation-time factory failure; the port's run-internal adapter failure (the replay-from-the-start shape — the instantiation IS the first execution) | different — the layer |
+| the macro's name derivation — a DUPLICATE handler name SHADOWS in the decode/dispatch arms (:1095-1099 + :1120-1123; NO rejection exists) | `registration_tests.blood::registering the same handler name twice is an error` | the port REJECTS at registration (`.DuplicateHandlerName` — all three kinds, one leg); their arms accept + shadow | different — the guard |
+| the macro's name derivation — an EMPTY handler name CANNOT exist (a method ident is non-empty) | `registration_tests.blood::an empty handler name is rejected at registration` | the port guards the literal hazard (`.EmptyHandlerName`) — the descriptor ENUMERATES these names, so an empty name is a broken spec | different — the guard |
+
+### The ledger — the macro-crate legs not expressible without the macro
+
+| leg | current symbol | state |
+|---|---|---|
+| `workflows_trybuild/sync_run_fail` ("#[run] methods must be async") | — | DEFERRED — language-forced: Blood has no async; `RegisteredWorkflow.run` is an erased sync fn. The rejection is vacuous. |
+| `workflows_trybuild/async_query_fail` ("#[query] methods must not be async") | — | DEFERRED — same: every ported handler is sync (the stage-2a divergence). |
+| `workflows_trybuild/mut_query_fail` ("#[query] must use &self") | — | DEFERRED — no receiver in Blood: handlers are free fns + a context arg; the query's read-only shape is the runner's dropped commands (the stage-2b divergence). |
+| `typed_signal_with_start/mismatched_signal_fail` (`<S as SignalDefinition>::Workflow == W::Run`) | — | DEFERRED — Blood traits have NO associated types (the names ledger's `StateMachine` row); the marker struct has no Blood analogue. |
+| `macros/src/lib.rs::workflow_attribute_rejects_name_override` | — | DEFERRED — no attributes in Blood: the name IS the `RegisteredWorkflow.workflow_type` field (their `#[run(name = ...)]` override is the literal itself). |
+| `client_interactions.rs::test_typed_signal` / `test_typed_update` / `test_typed_query` / `test_typed_signal_query_update` | the mechanism legs (stage 2a–2c + the fallible-query leg) | the typed-handle driver (`get_workflow_handle::<W>`, `handle.signal(W::method, ...)`) is client-side; the mechanism (signal→counter→completion, update→counter, query→counter) is pinned by the drive legs. |
+| `client_interactions.rs::test_async_signal` | — | DEFERRED — the awaiting handler (the stage-2a divergence: the erased handlers are sync). |
+| `client_interactions.rs::test_update_validation` | the stage-2c line-2 leg (`an update whose validator rejects is rejected without running the handler`) | COVERED — the same validator-rejection mechanism via the drive; the typed `execute_update` driver is client-side. |
+| `client_interactions.rs::test_untyped_signal_query_update` | the client's untyped family (`UntypedSignal`/`UntypedQuery`/`RawValue` — the client tests) | the client-side handle API — out of this lane (registration / definitions / worker wiring). |
+
+### Divergences (dated)
+
+- 2027-01-02 — **the descriptor's `has_init` / `init_takes_input` are ALWAYS FALSE.** Their macro
+  parses `#[init]` into these fields (their `register_workflow_run_with_factory` rejects
+  `HAS_INIT`; the wasm component routes the input on `INIT_TAKES_INPUT`). The port has NO
+  `#[init]`/run split — `RegisteredWorkflow.run` is the single entry, the init job's arguments go
+  to it. The shape stays (faithful-first); the two fields are inert in the port.
+- 2027-01-02 — **the registration REJECTS a duplicate handler name; their arms SHADOW it.** Their
+  macro has NO duplicate check (the decode/dispatch match arms take the first); the port's
+  `WorkflowDefinitions.register` — and the replayer's register path, which pushes directly — both
+  reject `.DuplicateHandlerName { workflow_type, handler, name }`. The hand-written-literal guard
+  (the macro-surface divergence's companion): the literal invites the duplicate the name
+  derivation would not. Their `FactoryRegistrationWithInit` has NO port counterpart (no factory
+  registration exists). The three kinds are independent namespaces (their decode arms are
+  separate matches) — a signal and a query sharing a name stays legal.
+- 2027-01-02 — **the registration rejects an EMPTY handler name.** Their name derivation cannot
+  produce one (a method ident is non-empty); the hand-written literal can — the guard restores
+  the invariant (`.EmptyHandlerName { workflow_type, handler }`). The empty WORKFLOW TYPE is NOT
+  guarded (the far rarer hazard, no leg) — named here so the omission is a record, not an
+  oversight.
+- 2027-01-02 — **the projection drops the fns.** Their descriptor is names-only (`Vec<String>`);
+  the port's registration carries name + fn (the stage-2a divergence — richer);
+  `RegisteredWorkflow.definition` projects the names-only spec their tooling enumerates.
+
+### The deferral restated (the stage-7 "Proc-macro decision" entry, 2027-01-01)
+
+That entry deferred the macro surface with the reasoning "their macro derives the descriptor from
+the TYPE; the port's examples/tests hand-write the `RegisteredWorkflow` literal". This lane
+verified the reading against both trees: the runtime machinery already does everything the
+generated code does (the verdict (i) above), so the deferral stands as ERGONOMICS — the name
+DERIVATION stays manual. What the lane CHANGED under that entry: the descriptor projection + the
+enumeration + the registration guards + the input-carrying query adapter are no longer part of
+the deferral — they were substantive, they are landed. Still deferred with the same reasoning:
+the name derivation from the type, and the compile-time signature rejections (vacuous in Blood:
+no async, no receiver, no associated types — the ledger above names each).
+
+### Arithmetic + proof
+
+- Offline: **1187 passed / 0 failed / 98 skipped** (baseline 1180 + the 7 new legs; `blood test`).
+- Live: **1276 passed / 9 skipped** (the README Status block — `tools/status.sh --write` measured;
+  "the offline-derived live numbers match the measurement exactly").
+- The 7 new legs re-run **20/20** consecutive targeted rounds (the flaky gate; all offline, no
+  sleeps).
+- Ledger rows: **62 tables / 640 rows = 619 legs + 21 names** (the new table: 8 rows — 5 matched,
+  3 different; `count-parity --check` + `--self-test` green; the COUNTS.md canonical block
+  refreshed in the same commit).
+- `machine-compare --check` green (the 1 documented ACTIVITY exception); `build-examples.sh`
+  **6/6**; `blood check` clean; `blood lint` **3 = baseline (0 new)**.
