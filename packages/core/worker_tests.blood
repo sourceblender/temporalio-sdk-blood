@@ -1430,6 +1430,121 @@ priv fn wt_nondeterminism_fails_workflow_case(with_la_marker: bool) -> ()
     }
 }
 
+/// One config shape of their `nondeterminism_errors_fail_workflow_when_configured_to`, offline:
+/// the worker-wide set, the per-type set for this history's workflow type, and a per-type set
+/// that names a different type (must NOT convert). `0` / `1` expect `FailWorkflowExecution`;
+/// `2` expects a workflow-task failure and no workflow failure.
+priv fn wt_failure_errors_case(mode: u64) -> ()
+    needs { std.tasks.Tasks, std.sys.Clock, std.sys.Random }
+    fails { PollError, CompleteWfError } {
+    let resp = wt_nondeterminism_response(wt_nondeterminism_history(false))
+    let counters = std.sync.Shared.new_mutex(dealer_counters(2u64, 2u64))
+    defer std.sync.Shared.release_mutex(move counters)
+    let manual = std.sync.Shared.new_mutex(ManualPoller {
+        steps: [.Ok { resp: .Workflow(resp) }],
+    })
+    defer std.sync.Shared.release_mutex(move manual)
+    let complete_reply = temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedResponse.encode(
+        temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedResponse {},
+    )
+    let fail_reply = temporal.api.workflowservice.v1.RespondWorkflowTaskFailedResponse.encode(
+        temporal.api.workflowservice.v1.RespondWorkflowTaskFailedResponse {},
+    )
+    let script = std.sync.Shared.new_mutex(
+        temporalio.client.Script.empty()
+            .with("RespondWorkflowTaskCompleted", [.Reply { proto: complete_reply }])
+            .with("RespondWorkflowTaskFailed", [.Reply { proto: fail_reply }]),
+    )
+    defer std.sync.Shared.release_mutex(move script)
+    let workflows = new_workflows_state("default", 100u64)
+    defer std.sync.Shared.release_mutex(move workflows)
+    if mode == 0u64 {
+        let errors = std.Set.new<WorkflowErrorType>()
+        let _ = errors.insert(.Nondeterminism)
+        workflows_install_failure_errors(workflows, errors, std.Map.new<str, std.Set<WorkflowErrorType>>())
+    } else if mode == 1u64 {
+        let typed = std.Set.new<WorkflowErrorType>()
+        let _ = typed.insert(.Nondeterminism)
+        let by_type = std.Map.new<str, std.Set<WorkflowErrorType>>()
+        by_type.insert(DEFAULT_WORKFLOW_TYPE.clone(), typed)
+        workflows_install_failure_errors(workflows, std.Set.new<WorkflowErrorType>(), by_type)
+    } else {
+        let typed = std.Set.new<WorkflowErrorType>()
+        let _ = typed.insert(.Nondeterminism)
+        let by_type = std.Map.new<str, std.Set<WorkflowErrorType>>()
+        by_type.insert("other_wf", typed)
+        workflows_install_failure_errors(workflows, std.Set.new<WorkflowErrorType>(), by_type)
+    }
+    let worker = Worker.new(WorkerConfig.new("default", "tq"), wt_connection())
+    defer Worker.release(move worker)
+    let client = WorkerClient.new(wt_connection(), "default", "worker-key")
+    provide {
+        Shutdown.Source(new_shutdown_state(), new_shutdown_wake()),
+        SlotDealer.Fixed(counters.share()),
+        PollerCountObserver.None,
+        WorkflowTaskPollSource.Manual(manual.share()),
+        WorkflowTaskPollBuffer.Permitted,
+        Workflows.Stub(workflows.share(), client, NamespaceCapabilities {}),
+        temporalio.client.GrpcCaller.Scripted(script.share()),
+    } {
+        let activation = Worker.poll_workflow_activation(worker)?
+        assert activation.is_replaying
+        Worker.complete_workflow_activation(worker, wt_nondeterminism_failure())?
+        let requests = std.sync.Shared.with_mutex(script, { s => { temporalio.client.Script.requests(s) } })
+        if mode == 2u64 {
+            assert Workflows.reported_failures() == 1u64
+            let completes = std.sync.Shared.with_mutex(script, { s => { temporalio.client.Script.calls(s, "RespondWorkflowTaskCompleted") } })
+            assert completes == 0u64
+            let fails = std.sync.Shared.with_mutex(script, { s => { temporalio.client.Script.calls(s, "RespondWorkflowTaskFailed") } })
+            assert fails == 1u64
+        } else {
+            assert Workflows.reported_failures() == 0u64
+            assert requests.len() == 1u64
+            let decoded: std.Result<temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedRequest, proto.Error> = try {
+                temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedRequest.decode(
+                    requests[0].proto.view_of(),
+                    proto.Options.standard(),
+                )?
+            }
+            if decoded is .Ok(req) {
+                assert req.commands.len() == 1u64
+                assert req.commands[0].command_type is .FailWorkflowExecution
+            } else {
+                assert false
+            }
+        }
+    }
+}
+
+test "workflow_failure_errors_fail_the_workflow_on_nondeterminism" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        // Their `nondeterminism_errors_fail_workflow_when_configured_to`'s config half, offline.
+        // The live leg also restarts the worker with a different workflow implementation; that
+        // seam is not this test. Enumeration is pinned outside the loop (rstest whole_worker /
+        // per-type / per-type miss).
+        let modes = [0u64, 1u64, 2u64]
+        let i: u64 = 0
+        while i < modes.len() {
+            wt_failure_errors_case(modes[i])?
+            i += 1
+        }
+    }
+}
+
+test "should_fail_workflow_ors_the_worker_set_and_the_per_type_set" {
+    let empty = WorkerConfig.new("default", "tq")
+    assert WorkerConfig.should_fail_workflow(empty, DEFAULT_WORKFLOW_TYPE, .Nondeterminism) == false
+    let wide = WorkerConfig.new("default", "tq")
+    let _ = wide.workflow_failure_errors.insert(.Nondeterminism)
+    assert WorkerConfig.should_fail_workflow(wide, "any", .Nondeterminism)
+    let typed = WorkerConfig.new("default", "tq")
+    let set = std.Set.new<WorkflowErrorType>()
+    let _ = set.insert(.Nondeterminism)
+    typed.workflow_types_to_failure_errors.insert(DEFAULT_WORKFLOW_TYPE.clone(), set)
+    assert WorkerConfig.should_fail_workflow(typed, DEFAULT_WORKFLOW_TYPE, .Nondeterminism)
+    assert WorkerConfig.should_fail_workflow(typed, "other", .Nondeterminism) == false
+}
+
 test "a_nondeterminism_failure_fails_the_workflow_once_with_langs_error" {
     provide { std.tasks.PoolTasks, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
         // Their rstest `a_nondeterminism_failure_fails_the_workflow_once_with_langs_error`

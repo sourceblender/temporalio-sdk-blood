@@ -249,13 +249,15 @@ pub struct WorkflowsState {
     /// layer wraps them. `la_slot_size` is the fixed-slot dispatch gate (their
     /// `max_outstanding_local_activities`, defaulting to their tuner's 100 slots). M5b-2a-2.
     pub la: LaManagerState = la_new_manager_state("", 100u64),
-    /// Fail-on-nondeterminism conversion stand-in for their deferred `workflow_failure_errors`
-    /// WorkerConfig: when set, a lang `Failed` completion whose cause is `NonDeterministicError`
-    /// on the first attempt fails the *workflow* (drives `FailWorkflowExecution` through the
-    /// machines as a forced failure) instead of failing the workflow task. Their
-    /// `WorkerConfig::should_fail_workflow(_, Nondeterminism)`; the per-workflow-type map is not
-    /// ported. M5b-2a-2.
+    /// Compatibility alias for `Nondeterminism` being in `workflow_failure_errors`. Existing
+    /// tests set this directly. OR'd with the sets below — their default (empty set) is false,
+    /// which is this bool's default. Not an upstream field.
     pub fail_workflow_on_nondeterminism: bool = false,
+    /// Their `WorkerConfig.workflow_failure_errors`, copied onto the stream. Empty means a
+    /// nondeterminism error fails the workflow task, not the workflow.
+    pub workflow_failure_errors: std.Set<WorkflowErrorType> = std.Set.new<WorkflowErrorType>(),
+    /// Their `WorkerConfig.workflow_types_to_failure_errors`. The map key is the workflow type.
+    pub workflow_types_to_failure_errors: std.Map<str, std.Set<WorkflowErrorType>> = std.Map.new<str, std.Set<WorkflowErrorType>>(),
     /// Their `WorkerConfig.evict_cached_workflows_on_shutdown`, copied onto the stream. When set,
     /// a poll after shutdown has started evicts idle cached runs with `WorkerShutdown`.
     pub evict_cached_workflows_on_shutdown: bool = false,
@@ -1840,7 +1842,7 @@ priv fn wf_activation_completed(
         }
         let convert: bool = task.attempt <= 1u32
             && lang_cause is .NonDeterministicError
-            && std.sync.Shared.with_mutex(state, { s => { s.fail_workflow_on_nondeterminism } })
+            && wf_should_fail_workflow(state, task.workflow_type.clone())
         if convert {
             forced_failure = true
             // Their `successful_completion(vec![FailWorkflow(failure)], vec![], Unspecified, _, true)`.
@@ -3499,6 +3501,40 @@ priv fn wf_pop_completion_wft(
                 .Err(_) => .None,
             }
         }
+    } })
+}
+
+/// Their `WorkerConfig::should_fail_workflow(_, Nondeterminism)`, plus the bool alias.
+/// A legacy query does not consult this: their convert requires `kind == Task`, and a legacy
+/// query's kind is `LegacyQuery` (`failed_completion`, managed_run.rs:709).
+priv fn wf_should_fail_workflow(
+    state: std.sync.Shared<std.sync.Mutex<WorkflowsState>>,
+    workflow_type: str,
+) -> bool {
+    std.sync.Shared.with_mutex(state, { s => {
+        let worker_wide: bool = s.fail_workflow_on_nondeterminism
+            || s.workflow_failure_errors.contains(.Nondeterminism)
+        if worker_wide {
+            true
+        } else {
+            match s.workflow_types_to_failure_errors.lookup(workflow_type) {
+                .Some(set) => set.contains(.Nondeterminism),
+                .None => false,
+            }
+        }
+    } })
+}
+
+/// Copy a worker config's failure-error sets onto the stream (their config is what
+/// `should_fail_workflow` reads; the stream is where this port's convert runs).
+pub fn workflows_install_failure_errors(
+    state: std.sync.Shared<std.sync.Mutex<WorkflowsState>>,
+    move errors: std.Set<WorkflowErrorType>,
+    move by_type: std.Map<str, std.Set<WorkflowErrorType>>,
+) -> () {
+    let _ = std.sync.Shared.with_mutex(state, { mut s => {
+        s.workflow_failure_errors = errors
+        s.workflow_types_to_failure_errors = by_type
     } })
 }
 

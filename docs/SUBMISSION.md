@@ -291,11 +291,12 @@ re-verified" → "Parity — the leftovers that stay blocked" (2027-01-02).
 | `continue_as_new.rs::clear_search_attributes_on_continue_as_new` | `WorkflowStartOptions.search_attributes` (`packages/client`) |
 | `continue_as_new.rs::continue_as_new_suggested_flag_exposed` | `WorkflowContext.continue_as_new_suggested` (`packages/workflow`) — the core half is landed |
 | `continue_as_new.rs::wf_completing_with_continue_as_new` | a leg for `ContinueAsNewOptions.initial_versioning_behavior` |
-| `workflow_tests.rs::nondeterminism_errors_fail_workflow_when_configured_to` **and** `queries_tests.rs::fail_legacy_query` (`with_nde: true` case) | `workflow_types_to_failure_errors` (`packages/core`) |
+| `workflow_tests.rs::nondeterminism_errors_fail_workflow_when_configured_to` | a worker restart with a different workflow implementation — the set is ported (`workflow_failure_errors` / `workflow_types_to_failure_errors`) |
 | `workflow_tests.rs::wft_timeout_doesnt_create_unsolvable_autocomplete` | the remote-activity WFT-timeout heartbeat |
 | `workflow_tests.rs::slow_completes_with_small_cache` | the worker-interceptor seam |
 | `workflow_tests.rs::deployment_version_correct_in_wf_info` | `WorkerDeploymentOptions` (`packages/core`) |
-| `workflow_tests.rs::history_out_of_order_on_restart` | `workflow_failure_errors` + the worker-restart seam |
+| `workflow_tests.rs::history_out_of_order_on_restart` | a worker restart with a different workflow implementation — the set is ported |
+| `queries_tests.rs::fail_legacy_query` (`with_nde: true` case) | the live closed-workflow query replay (`TMPRL1100`) — their convert does not consult the set for a legacy query (`kind == Task`) |
 | `workflow_tests.rs::pass_timer_summary_to_metadata` | `TimerOptions.summary` (`packages/workflow`) |
 | `workflow_tests.rs::shutdown_aborts_actively_blocked_poll` | the core-level `PollError::ShutDown` leg (the parked-poll behaviour **is** proven, one layer up) |
 | `queries_tests.rs::queries_handled_before_next_wft` | `buffer_wft_if_outstanding_work` |
@@ -303,8 +304,8 @@ re-verified" → "Parity — the leftovers that stay blocked" (2027-01-02).
 | `cancel_wf.rs::wf_completing_with_cancelled` | a leg **named** for it (the same canned history is driven by `wt_timer_then_cancel_req`) |
 | `cancel_wf.rs::workflow_cancellation_records_details` + 3 siblings | **covered by the SDK-level cancel surface** (PR #102) — re-homed, mini-runner replaced by the real lang runner |
 
-*(The table groups 15 rows into 13 lines: two pairs share a blocker — the two
-`workflow_types_to_failure_errors` rows and the four re-homed `cancel_wf.rs` rows.)*
+*(The table groups 15 rows into 14 lines: the four re-homed `cancel_wf.rs` rows share a
+blocker. The failure-error set is ported; those two live legs no longer share it.)*
 
 ### 4.2 The deferred parity rows, in total
 
