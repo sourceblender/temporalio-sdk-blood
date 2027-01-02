@@ -7302,3 +7302,27 @@ history first (`workflows.blood` `wm_new_work_from_server`, then the expired che
 driven catch-up failure was the NDE, not "Query expired", and the expired path already answers
 via `LegacyQuery` (divergence 2027-01-01). Reordering does not by itself make the third assert
 hold. Not fixed here.
+
+## `worker_heartbeat_sticky_cache_miss` — the flake was the leg's empty replay reply (2027-01-03, branch `feat/sticky-flake`)
+
+Not a port bug in the sticky-cache-miss refetch, and not upstream nondeterminism. Eight isolated
+runs at `dc9b017` produced the same activation sequence every time:
+
+`NewWFT prev_started=0 wft_started=3` → eviction activation → `NewWFT prev_started=3 wft_started=8`
+(partial history, run not in cache — the miss is counted here, before the refetch, matching
+`workflow_stream.rs:315-322`) → replay `InitializeWorkflow` with `history_length=3`.
+
+The leg completed that replay init with **empty commands**. The refetched history's next sequence
+contains `TimerStarted` (event 5). `wm_handle_command_event` then raises
+`nondeterminism("No command scheduled for event")` (`workflow_machines.blood:1241`), the same empty
+pop as upstream `handle_command_event` (`workflow_machines.rs:1198`). `complete_failed_activation`
+reports that failure; the `FailWorkflowTask` RPC sometimes does not return inside the 90s test
+timeout (2 of those 8 runs). A fast RPC left the leg green — the miss counter was already ≥ 1 —
+which is why the gate saw it as a flake rather than a hard failure. No `namespace rate limit
+exceeded`.
+
+Upstream's own leg (`worker_heartbeat_tests.rs:711`) does not hand-complete activations: the
+registered workflow re-executes `execute_activity` on replay, so the command is re-issued. Our
+stand-in must do the same. `cache_miss_ok` already re-issues its timer on a replay init; this leg
+now does too (the original 2s timer, seq 1). Fire and eviction are still completed for whichever
+job arrives. The refetch path is unchanged. The row stays `matched`.

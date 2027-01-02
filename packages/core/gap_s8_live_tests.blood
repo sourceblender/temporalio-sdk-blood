@@ -411,6 +411,13 @@ test "worker_heartbeat_sticky_cache_miss" {
                     Worker.complete_workflow_activation(worker, s8_ok(run_id.clone(), [s8_timer(1u32, 2i64)]))?
                     let req = request_workflow_eviction(worker, run_id)
                     assert req is .Requested
+                    // The post-eviction task is incremental and the run is gone, so the core
+                    // refetches full history and ships a replay `InitializeWorkflow` (hist_len of
+                    // the first WFT) before the timer fires. That activation must re-issue the
+                    // timer: an empty completion hits `TimerStarted` with an empty command queue
+                    // (`No command scheduled for event`) and the failure-report RPC sometimes
+                    // hangs the leg. Same replay reply as `cache_miss_ok`. Fire and eviction may
+                    // still arrive in either order; each is completed for the job it carries.
                     let saw_miss = false
                     let polls: u64 = 0
                     while !saw_miss {
@@ -419,13 +426,15 @@ test "worker_heartbeat_sticky_cache_miss" {
                         let next = Worker.poll_workflow_activation(worker)?
                         if activation_is_only_eviction(next) {
                             Worker.complete_workflow_activation(worker, s8_ok(next.run_id.clone(), []))?
+                        } else if s8_has_fire(next) {
+                            if Workflows.heartbeat_sticky_miss() >= 1u64 { saw_miss = true }
+                            Worker.complete_workflow_activation(worker, s8_ok(next.run_id.clone(), [s8_complete("ok")]))?
+                        } else if s8_has_init(next) {
+                            if Workflows.heartbeat_sticky_miss() >= 1u64 { saw_miss = true }
+                            Worker.complete_workflow_activation(worker, s8_ok(next.run_id.clone(), [s8_timer(1u32, 2i64)]))?
                         } else {
                             if Workflows.heartbeat_sticky_miss() >= 1u64 { saw_miss = true }
-                            if s8_has_fire(next) {
-                                Worker.complete_workflow_activation(worker, s8_ok(next.run_id.clone(), [s8_complete("ok")]))?
-                            } else {
-                                Worker.complete_workflow_activation(worker, s8_ok(next.run_id.clone(), []))?
-                            }
+                            Worker.complete_workflow_activation(worker, s8_ok(next.run_id.clone(), []))?
                         }
                     }
                     assert Workflows.heartbeat_sticky_miss() >= 1u64
