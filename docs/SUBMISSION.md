@@ -185,7 +185,10 @@ self-test still reproduces PR #85's published upstream figures exactly.
 
 **Type-level coverage: 30.1 %** — 136 of their 452 public types have a counterpart
 (`temporalio-client` 74/179 = 41.3 %, `temporalio-common` 14/89, `temporalio-common-wasm`
-23/99, `temporalio-sdk` 25/85). **Ported RPCs: 30 of 241** (30 of 123 `WorkflowService`).
+23/99, `temporalio-sdk` 25/85). **Ported RPCs: 37 of 241** (37 of 123 `WorkflowService` declarations). The other two
+denominators are 28 proxier-style `WorkflowService::` sites (all ported; not "reachable" —
+`PollWorkflowTaskQueue` is missing from that 28) and 54 any-call-site names in upstream
+client+core source. Commands: [docs/API-AUDIT.md](docs/API-AUDIT.md).
 The metric's **limits are stated in the audit** (`docs/API-AUDIT.md` §0.0) and summarised
 in §5.
 
@@ -282,7 +285,7 @@ should stop here, not start porting it.
 |---|---|
 | **decision** | CLONE-MAP §"Scope decision — Nexus is PHASED for the submission", 2027-01-01 |
 | **sizing report** | [`docs/NEXUS-SCOPE.md`](NEXUS-SCOPE.md) — 1 live machine, 11 RPCs, 2 activation jobs, 2 commands, **54 Nexus-named upstream tests** |
-| **what ships** | everything except Nexus: 15 of upstream's 16 live machines, 30 of 123 `WorkflowService` RPCs, and the `apply_jobs` skip list keeps exactly the two Nexus resolve jobs |
+| **what ships** | everything except Nexus: 15 of upstream's 16 live machines, 37 of 123 `WorkflowService` declarations (28 of 28 proxier sites; not 54 of 54 call sites), and the `apply_jobs` skip list keeps exactly the two Nexus resolve jobs |
 | **what is deferred, by name** | the 54 Nexus-named tests, plus the ledger rows `cancel_nexus_operation_command_is_annotated`, `nexus_start_claims_the_request_id_for_starts_and_signals`, `test_task_type_combinations_unified`, and the 4 `core_tests/nexus_operations.rs` + 13 `workers.rs` legs |
 | **cost to reverse** | measured: the core slice is 4–5 bounded lanes (~2,650–4,200 LOC); the typed-SDK half is ~4,000–7,000 LOC and is a **proc-macro/codegen** problem, not a porting one. Substrate already in the tree: 4,027 LOC of generated Nexus protos, all 9 history event types, all 11 typed gRPC stubs |
 | **known coupling — named, not dropped** | upstream delivers server-initiated activity cancellation over the **Nexus task queue**, so `worker_command_cancel_activity` is blocked by this decision even though it is not a Nexus feature |

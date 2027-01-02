@@ -7526,18 +7526,22 @@ grep -rhoE '\bWorkflowService::[a-z_]+' crates/client/src crates/sdk-core/src \
 #   -> 28
 ```
 
-**28 WorkflowService RPCs are what a client can actually reach. The port now implements 28 of 28
-of them — 100 % of the reachable surface** — plus 9 further RPCs that upstream reaches from other
-layers (the worker's `StartWorkflowExecution` / `PollActivityTaskQueue` / `RecordWorkerHeartbeat` /
-`QueryWorkflow`, the connect path's `GetSystemInfo`, and `DescribeWorker` / `ListWorkers` /
-`ListScheduleMatchingTimes`, which upstream's own integration tests call).
+**28 WorkflowService RPCs are what `WorkflowService::` matches. The port implements 28 of 28
+of them.** This paragraph used to call that "100 % of the reachable surface". It is not —
+the pattern misses tonic-style sites, and `PollWorkflowTaskQueue` is not in the 28.
+Corrected 2027-01-02; see "Three RPC denominators" below. The port also implements RPCs
+this pattern does not name (`StartWorkflowExecution` / `PollActivityTaskQueue` /
+`RecordWorkerHeartbeat` / `QueryWorkflow`, `GetSystemInfo`, `DescribeWorker` /
+`ListWorkers` / `ListScheduleMatchingTimes`).
 
 The two denominators are pinned in code, so they cannot drift apart silently:
 `packages/client/client_rpc_surface_tests.blood`'s
-`the_client_layer_denominator_is_the_call_sites_not_the_declarations` (28 call sites, all of
-them WorkflowService RPCs the proto declares, all distinct) and
-`the_ported_set_covers_the_upstream_client_layer_calls` (the port's coverage, asserted by the
-MISSING list, which is now empty).
+`the_proxier_call_site_set_is_28_declared_workflow_service_rpcs` (28 call sites, all of
+them WorkflowService RPCs the proto declares, all distinct; renamed 2027-01-02 from
+`the_client_layer_denominator_is_the_call_sites_not_the_declarations`) and
+`the_ported_set_covers_the_proxier_workflow_service_call_sites` (the port's coverage of
+that 28, asserted by the MISSING list, which is empty; renamed the same day from
+`the_ported_set_covers_the_upstream_client_layer_calls`).
 
 ### Part 2 — the seven pass-throughs ported
 
@@ -7676,3 +7680,23 @@ fails alone. The rotating-leg `UnhandledCommand` class was not reproduced on the
 restarted server at either setting (9 full runs, 0 occurrences). The practical rule
 from the rate-limit section still stands for **overlapping** suites. It does not justify
 serializing one suite.
+
+## Three RPC denominators, not a reachable 28 (2027-01-02, branch `feat/live-load`)
+
+PR #110 published "37 of 123" and called **28** the reachable denominator, measured by
+`grep -rhoE '\bWorkflowService::[a-z_]+'` over upstream `crates/client/src` and
+`crates/sdk-core/src`. All 28 are ported. The word "reachable" is wrong:
+`PollWorkflowTaskQueue` is not in that 28, and every worker calls it. The pattern only
+sees `proxier!` sites. Tonic-style sites (`.poll_workflow_task_queue(request)` at
+`crates/sdk-core/src/worker/client.rs:527`, `.get_system_info(...)` in
+`crates/client/src/retry.rs`) are invisible.
+
+| tier | count | command |
+|---|---:|---|
+| proto declarations | 123 | `grep -cE '^\s*rpc ' packages/protos/protos/api_upstream/temporal/api/workflowservice/v1/service.proto` |
+| proxier `WorkflowService::` sites | 28 | `grep -rhoE '\bWorkflowService::[a-z_]+' crates/client/src crates/sdk-core/src \| sed 's/.*:://' \| sort -u \| wc -l` (reference checkout) |
+| any call site in those two source trees | 54 | the union of that pattern and `.snake(` whose name is a proto RPC; the script is in docs/API-AUDIT.md |
+
+The test that used to be named `the_ported_set_covers_the_upstream_client_layer_calls` is
+now `the_ported_set_covers_the_proxier_workflow_service_call_sites`. It proves the 28-tier
+only. The Status row's `of 123` is unchanged — that formula did not change.

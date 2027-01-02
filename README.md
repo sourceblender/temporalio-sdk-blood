@@ -27,22 +27,20 @@ The numbers above are **generated** — `tools/status.sh` measures them and rewr
 this block; CI fails if the block and the measurement disagree. Refresh it with
 `sh tools/status.sh --write` before opening a PR (see [CONTRIBUTING.md](CONTRIBUTING.md)).
 
-**"37 of 123" means two different things, and only one of them is a coverage
-claim.** The 123 is the number of `rpc` **declarations** in Temporal's
-`WorkflowService` proto — the whole declared service surface, including the admin,
-batch, replication, nexus, worker-deployment and rule RPCs that no SDK client ever
-calls. The 37 is the number of those declarations this port implements.
+**"37 of 123" is not one coverage claim.** There are three denominators, and only
+the first is what the Status row measures. Commands and the counterexample are in
+[docs/API-AUDIT.md](docs/API-AUDIT.md) (the RPC-surface note under the headline counts).
 
-The number that answers *"how much of the surface can a client actually reach?"* is
-smaller: upstream's client layer calls **28** `WorkflowService` RPCs, and this port
-implements **all 28** of them — 100 % of the reachable surface — plus 9 further RPCs
-upstream reaches from other layers (the worker's task and heartbeat calls, the
-connect path's `GetSystemInfo`, and the three the upstream integration tests call).
+| tier | count | what it is |
+|---|---:|---|
+| declarations | **123** | `rpc` lines in `WorkflowService`'s `service.proto` |
+| proxier call sites | **28** | unique `WorkflowService::name` in upstream `crates/client/src` and `crates/sdk-core/src` — the public wrapper methods that pattern sees. The port implements all 28. This is **not** "reachable": `PollWorkflowTaskQueue` is not in the 28, and every worker calls it |
+| any call site | **54** | those 28 plus tonic-style `.poll_workflow_task_queue(request)` / `.get_system_info(...)` sites in the same two source trees |
 
-Both denominators are pinned in code
-([`packages/client/client_rpc_surface_tests.blood`](packages/client/client_rpc_surface_tests.blood)),
-so they cannot drift apart silently, and every RPC that is *not* ported has a
-countable ledger row naming what blocks it
+The 37 is how many of the 123 declarations this port's client wrappers name. The
+test that pins the 28 is
+[`the_ported_set_covers_the_proxier_workflow_service_call_sites`](packages/client/client_rpc_surface_tests.blood).
+Every RPC that is not ported has a ledger row naming what blocks it
 ([docs/API-AUDIT.md](docs/API-AUDIT.md) §0.5).
 
 The 93 offline skips are live-gated (92 live legs + the `TODO(envelope)` leg, which is
