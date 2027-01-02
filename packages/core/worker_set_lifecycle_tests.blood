@@ -1,0 +1,259 @@
+namespace temporalio.core
+
+// The worker-side registration lifecycle: `Worker.register_on` (their `Worker::new`'s
+// `client.workers().register_worker(...)`), the two-step deregistration in
+// `Worker.initiate_shutdown` / `Worker.finalize_shutdown` (their `initiate_shutdown`'s "First,
+// disable Eager Workflow Start" + `finalize_shutdown`'s `finalize_unregister`), and the
+// registration data derived from the worker config. The registry legs themselves (the overlap
+// rules, the reservation walk, the heartbeat map, `NamespaceDescriptionSource`) live in
+// `packages/client/worker_registry_tests.blood`; the eager-start closures in
+// `client.blood`'s start path.
+
+// ---------------------------------------------------------------------------------------------
+// The lifecycle
+// ---------------------------------------------------------------------------------------------
+
+test "worker_registers_on_the_set_and_deregisters_on_shutdown" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let set = temporalio.client.ClientWorkerSet.with_key("lifecycle-set")
+        defer temporalio.client.ClientWorkerSet.release(move set)
+        let worker = Worker.new(test_worker_cfg(), mock_connection())
+        let worker = Worker.register_on(worker, set, false)?
+        defer Worker.release(move worker)
+        // Construction-time registration: the set holds the worker's SlotKey (namespace, task
+        // queue) and its instance key.
+        assert temporalio.client.ClientWorkerSet.num_providers(set) == 1u64
+        let registered = temporalio.client.ClientWorkerSet.registered(set)
+        assert registered.len() == 1u64
+        assert registered[0].worker_instance_key == Worker.worker_instance_key(worker)
+        assert registered[0].r#namespace == NAMESPACE
+        assert registered[0].task_queue == "test-tq"
+        let shutdown_reply = temporal.api.workflowservice.v1.ShutdownWorkerResponse.encode(
+            temporal.api.workflowservice.v1.ShutdownWorkerResponse {},
+        )
+        let script = std.sync.Shared.new_mutex(
+            temporalio.client.Script.empty().with("ShutdownWorker", [.Reply { proto: shutdown_reply }]),
+        )
+        defer std.sync.Shared.release_mutex(move script)
+        provide {
+            Shutdown.Source(new_shutdown_state(), new_shutdown_wake()),
+            SlotDealer.Fixed(std.sync.Shared.new_mutex(dealer_counters(2u64, 2u64))),
+            PollerCountObserver.None,
+            WorkflowTaskPollSource.Manual(std.sync.Shared.new_mutex(ManualPoller { steps: [.Dead {}] })),
+            WorkflowTaskPollBuffer.Permitted,
+            ActivityTaskPollSource.Manual(std.sync.Shared.new_mutex(ManualPoller { steps: [.Dead {}] })),
+            ActivityTaskPollBuffer.Permitted,
+            ActivityTaskManager.Live(new_activity_task_manager_state(), new_activity_task_poller(), WorkerClient.duplicate(worker.client)),
+            Workflows.Stub(new_workflows_state(NAMESPACE.clone(), 100u64), WorkerClient.duplicate(worker.client), NamespaceCapabilities {}),
+            temporalio.client.GrpcCaller.Scripted(script.share()),
+        } {
+            Worker.initiate_shutdown(worker)
+            // "First, disable Eager Workflow Start": the slot provider comes off the bucket,
+            // but the entry stays in their `all_workers` until finalize — the two-step
+            // unregister.
+            assert temporalio.client.ClientWorkerSet.num_providers(set) == 0u64
+            assert temporalio.client.ClientWorkerSet.registered_entries(set).len() == 1u64
+            Worker.finalize_shutdown(worker)
+            assert temporalio.client.ClientWorkerSet.registered_entries(set).len() == 0u64
+            assert temporalio.client.ClientWorkerSet.registered(set).len() == 0u64
+        }
+    }
+}
+
+test "register_on_derives_the_registration_from_the_worker_config" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let set = temporalio.client.ClientWorkerSet.with_key("derive-set")
+        defer temporalio.client.ClientWorkerSet.release(move set)
+        let cfg = WorkerConfig.new("derive-ns", "derive-tq")
+        cfg.task_types = WorkerTaskTypes {
+            enable_workflows: true,
+            enable_remote_activities: true,
+            enable_local_activities: false,
+            enable_nexus: false,
+        }
+        cfg.versioning_strategy = .None { build_id: "derive-build" }
+        cfg.max_outstanding_workflow_tasks = .Some(3u64)
+        let worker = Worker.new(cfg, mock_connection())
+        let worker = Worker.register_on(worker, set, false)?
+        defer Worker.release(move worker)
+        let registered = temporalio.client.ClientWorkerSet.registered(set)
+        assert registered.len() == 1u64
+        assert registered[0].worker_instance_key == Worker.worker_instance_key(worker)
+        assert registered[0].r#namespace == "derive-ns"
+        assert registered[0].task_queue == "derive-tq"
+        assert registered[0].enable_workflows
+        assert registered[0].enable_remote_activities
+        if registered[0].deployment is .Some(d) {
+            // Their `deployment_options()` is `Some` only for the absent `WorkerDeploymentBased`
+            // variant; this port reads the build id off `None { build_id }` (dated divergence).
+            assert d.build_id == "derive-build"
+            assert !d.use_worker_versioning
+        } else {
+            assert false
+        }
+        // The eager slots are the worker's WFT permits: `max_outstanding_workflow_tasks` here
+        // (their `SlotProvider` wraps the same dealer).
+        assert registered[0].wft_slots == 3u64
+        // The heartbeat manager is deferred — this port's `Runtime` has no heartbeat interval.
+        assert !registered[0].heartbeat_enabled
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Two workers, one set — the overlap rule and the right-worker dispatch
+// ---------------------------------------------------------------------------------------------
+
+test "register_on_rejects_an_overlapping_second_worker_unless_skipped" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let set = temporalio.client.ClientWorkerSet.with_key("overlap-set")
+        defer temporalio.client.ClientWorkerSet.release(move set)
+        let cfg = WorkerConfig.new("overlap-ns", "overlap-tq")
+        let worker_a = Worker.new(cfg.clone(), mock_connection())
+        let worker_a = Worker.register_on(worker_a, set, false)?
+        defer Worker.release(move worker_a)
+        // Same namespace + task queue + build id: the second registration fails.
+        let worker_b = Worker.new(cfg.clone(), mock_connection())
+        let outcome: std.Result<Worker, temporalio.client.ClientWorkerSetError> = try {
+            Worker.register_on(worker_b, set, false)?
+        }
+        match move outcome {
+            .Err(e) => match move e {
+                .OverlappingTaskTypes { message } => assert message.contains("overlapping worker task types"),
+                _ => assert false,
+            },
+            .Ok(w) => {
+                Worker.release(move w)
+                assert false
+            },
+        }
+        assert temporalio.client.ClientWorkerSet.num_providers(set) == 1u64
+        // `skip_client_worker_set_check` admits it — their replay worker coexists with the real
+        // one on the same queue.
+        let worker_c = Worker.new(cfg, mock_connection())
+        let worker_c = Worker.register_on(worker_c, set, true)?
+        defer Worker.release(move worker_c)
+        assert temporalio.client.ClientWorkerSet.num_providers(set) == 2u64
+    }
+}
+
+test "two_registered_workers_eager_start_dispatches_to_the_reserving_worker" {
+    // `Random.Live`: their `all_workers` is a `HashMap` keyed by a random `Uuid` — two workers
+    // must get distinct instance keys, and `Random.Fixed` mints the same uuid twice. Nothing
+    // this test asserts depends on the draw.
+    provide { std.tasks.PoolTasks, std.sys.Clock.Fixed, std.sys.Random.Live } {
+        let set = temporalio.client.ClientWorkerSet.with_key("two-worker-set")
+        defer temporalio.client.ClientWorkerSet.release(move set)
+        // Worker A: no eager slots. Worker B: one slot. Both on one namespace + task queue —
+        // B registers with skip (the overlap rule, admitted).
+        let cfg_a = WorkerConfig.new("two-ns", "two-tq")
+        cfg_a.max_outstanding_workflow_tasks = .Some(0u64)
+        let worker_a = Worker.new(cfg_a, mock_connection())
+        let worker_a = Worker.register_on(worker_a, set, false)?
+        defer Worker.release(move worker_a)
+        let cfg_b = WorkerConfig.new("two-ns", "two-tq")
+        cfg_b.max_outstanding_workflow_tasks = .Some(1u64)
+        let worker_b = Worker.new(cfg_b, mock_connection())
+        let worker_b = Worker.register_on(worker_b, set, true)?
+        defer Worker.release(move worker_b)
+        assert temporalio.client.ClientWorkerSet.num_providers(set) == 2u64
+        // The eager start reserves from the first worker that HAS a slot — B — and the
+        // response's eager task is dispatched to B, not A (their
+        // `connection_eager_start_dispatches_wft`, two workers).
+        let reply = temporal.api.workflowservice.v1.StartWorkflowExecutionResponse.encode(
+            temporal.api.workflowservice.v1.StartWorkflowExecutionResponse {
+                run_id: "two-worker-run",
+                eager_workflow_task: .Some(temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse {
+                    task_token: [7u8],
+                }),
+            },
+        )
+        let state = std.sync.Shared.new_mutex(
+            temporalio.client.Script.empty().with("StartWorkflowExecution", [.Reply { proto: reply }]),
+        )
+        defer std.sync.Shared.release_mutex(move state)
+        let client = temporalio.client.Client.new(mock_connection(), temporalio.client.ClientOptions.new("two-ns"))
+        let request = temporal.api.workflowservice.v1.StartWorkflowExecutionRequest {
+            r#namespace: "two-ns",
+            workflow_id: "two-worker-wf",
+            workflow_type: .Some(temporal.api.common.v1.WorkflowType { name: "TwoWorkerWorkflow" }),
+            task_queue: .Some(temporal.api.taskqueue.v1.TaskQueue { name: "two-tq", kind: .Unspecified, normal_name: "" }),
+            request_eager_execution: true,
+        }
+        provide { temporalio.client.GrpcCaller.Scripted(state.share()) } {
+            let _ = temporalio.client.Client.start_workflow_execution_with_workers(
+                client,
+                set,
+                request,
+                temporalio.client.CallControls.normal(),
+            )?
+        }
+        let registered = temporalio.client.ClientWorkerSet.registered(set)
+        // A never had a slot to give; B's slot was consumed by the dispatch.
+        assert registered[0].dispatched.len() == 0u64
+        assert registered[0].wft_slots == 0u64
+        assert registered[1].dispatched.len() == 1u64
+        assert registered[1].dispatched[0].task_token.len() == 1u64
+        assert temporalio.client.ClientWorkerSet.slots_left(set) == 0u64
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Live: two workers on one task queue
+// ---------------------------------------------------------------------------------------------
+
+test "live: two workers registered on one task queue coexist and eager-start round-trips" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, tls.Disabled } {
+        if !live_enabled() {
+            std.test.skip("set TEMPORAL_LIVE=1 with `temporal server start-dev` running on 127.0.0.1:7233")
+        }
+        let options = temporalio.client.ConnectionOptions.new(live_address())
+        let options = temporalio.client.ConnectionOptions.set_client_name(move options, "temporal-blood-two-worker-set")
+        let pool_config: temporalio.client.Connection = temporalio.client.Connection.from_options(options.clone())
+        provide {
+            temporalio.client.ChannelPool.Live(pool_config),
+            temporalio.client.GrpcCaller.Network,
+            std.sys.Clock.Live,
+            std.sys.Random.Live,
+        } {
+            let conn: temporalio.client.Connection = temporalio.client.Connection.connect(move options)?
+            let client = temporalio.client.Client.new(conn.clone(), temporalio.client.ClientOptions.new("default"))
+            let set = temporalio.client.ClientWorkerSet.new()
+            defer temporalio.client.ClientWorkerSet.release(move set)
+            // Two workers, one queue: the second registers with skip (same build id → overlap).
+            let worker_a = Worker.new(WorkerConfig.new("default", "two-worker-live-tq"), conn.clone())
+            let worker_a = Worker.register_on(worker_a, set, false)?
+            defer Worker.release(move worker_a)
+            let worker_b = Worker.new(WorkerConfig.new("default", "two-worker-live-tq"), conn.clone())
+            let worker_b = Worker.register_on(worker_b, set, true)?
+            defer Worker.release(move worker_b)
+            assert temporalio.client.ClientWorkerSet.num_providers(set) == 2u64
+            // An eager start through the set round-trips; no poller is registered with the
+            // server, so the response may or may not carry an eager task — either is a success.
+            let request = temporalio.client.build_start_workflow_request(
+                "default",
+                client.connection.identity,
+                "TwoWorkerSetLiveWorkflow",
+                temporalio.common.into_payloads(temporalio.common.RawValue.to_payloads(temporalio.common.RawValue.from_json("hi"))),
+                .None,
+                .None,
+                temporalio.client.WorkflowStartOptions.with_enable_eager_workflow_start(
+                    temporalio.client.WorkflowStartOptions.new(
+                        "two-worker-live-tq",
+                        "two-worker-live-${temporalio.client.new_uuid_v4()}",
+                    ),
+                    true,
+                ),
+            )
+            let response = temporalio.client.Client.start_workflow_execution_with_workers(
+                client,
+                set,
+                request,
+                temporalio.client.CallControls.normal(),
+            )?
+            assert response.run_id != ""
+            // The registration survives the start (the slot comes back when the response
+            // carries no eager task).
+            assert temporalio.client.ClientWorkerSet.num_providers(set) == 2u64
+        }
+    }
+}
