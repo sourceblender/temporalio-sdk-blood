@@ -1742,12 +1742,11 @@ comment above's rule: never by hand).
 
 **Leg rows UNCHANGED at 619. No leg row was added, moved or flipped by this lane** — the
 §9a check: the lane appends one table, and it is a **name** table, so the leg unit does not
-move. Proof, from `tools/count-parity.py --totals` at the merged state:
-
-```
-inclusive (legs): 61 tables, 619 rows, 494 matched, 106 different, 17 deferred, 2 unclassified   # unchanged
-inclusive (names): 2 tables, 126 rows, 46 matched, 0 different, 80 deferred, 0 unclassified      # 1 -> 2 tables
-```
+move. The proof is in the **per-unit lines of the canonical block above** — read the
+`inclusive (legs)` line (unchanged) against the `inclusive (names)` line (1 table → 2 tables,
+21 rows → 126 rows). *Those lines are quoted only in the canonical block, by the file's own
+rule: the `--self-test` mutates one occurrence of each, so a second copy elsewhere in this file
+would let a stale doc pass the gate.*
 
 **What moved:** the roll-up gained **one table** — CLONE-MAP §"The `temporalio-client` surface —
 the 105 unexamined names, ledgered" (`| upstream name | status |`, 105 rows) — and the name unit
