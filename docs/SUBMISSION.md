@@ -10,16 +10,20 @@ the vendored `.proto` trees keep their own upstream licenses.
 is given) or **points at a ledger section**. A *snapshot* says so and carries the SHA it
 was verified at. Nothing here is marketing.
 
-**State as of** `8904f75` (`origin/main`), **2027-01-02**. **121 PRs opened, 120 merged**
-at `8904f75`; **122 opened, 121 merged** after this branch's own landing. #16 is the one
-closed-unmerged PR.
+**State as of** `bd37437` (`feat/parity-blind`, the tree this refresh ships with),
+**2027-01-02**. **124 PRs opened, 123 merged** before this branch's own landing. #16 is
+the one closed-unmerged PR.
 
-*Re-measured 2027-01-02 at `8904f75` (the upstream-PR lane's second cross-check). The
-header previously read `a37cff1` / 119 PRs opened / 118 merged — **#120**
-(`cancel_during_timer` re-do) and **#121** (`feat/core-seams`) landed in between. The PR
-figures come from `gh pr list --state all --limit 300 --json number,state,mergedAt --jq
-'length'` (121) and `--state merged` (120). **Every number below was re-measured by
-re-running the tool, not by editing the previous reading** — see
+*Re-measured 2027-01-02 at `bd37437`. The header previously read `8904f75` / 121 PRs
+opened / 120 merged. Since then: **#122** (`feat/typed-handlers`) added **7** tests and
+**8** leg rows; **#123** was docs only (**0** tests, **0** rows); **#124**
+(`feat/deployment-based`) added **5** tests and **0** rows — a reclassification, the
+strategy landed and the live leg stayed deferred; this lane booked **1** row
+(`build_id_set_properly_on_query_on_first_task`, `different — the layer/mocks`) and
+added **0** tests. The deferred-leg family did not move: still **17**. The PR figures
+come from `gh pr list --state all --limit 300 --json number,state` (124 opened, 123
+merged, 1 closed) and do not include this branch. **Every number below was re-measured
+by re-running the tool, not by editing the previous reading** — see
 [docs/LEDGER-AUDIT.md](LEDGER-AUDIT.md) §11.10 ("measure at the merge, not at the
 draft").*
 
@@ -44,26 +48,20 @@ draft").*
 
 | | count | command |
 |---|---:|---|
-| offline passes | **1181** | `blood test` → `passed=1181` |
+| offline passes | **1193** | `blood test` → `passed=1193` |
 | offline skips | **99** | 98 live-gated legs + 1 `TODO(envelope)` leg |
 | offline failures | **0** | every run, on every machine |
-| declared | **1280** | `blood test --list` |
-| live passes | **1271** | `TEMPORAL_LIVE=1 blood test` — a *clean* run; see §1.5 |
+| declared | **1292** | `blood test --list` |
+| live passes | **1283** | `TEMPORAL_LIVE=1 blood test` — a *clean* run; see §1.5 |
 | live skips | **9** | 4 Rust-worker-gated + 4 deferred-heartbeat + 1 envelope |
 
-*Re-measured 2027-01-02 at `8904f75` (the upstream-PR lane's second cross-check, after
-#120 and #121). The table previously read 1180 offline passes / 98 skips / 1278 declared /
-1269 live passes — the `a37cff1` figures. **The offline row grew by 107 tests** since
-`bc1b8b8`: #115 (audit #5's second pass) corrected the ledgers rather than adding legs,
-#116 fixed the shutdown permit wait and ported the `temporalio-common` metric instruments,
-#117 closed the common-surface lane (the metrics value types, the core-log consumers, the
-payload-visitor seam, the worker-facing configuration types) and added the name ledger,
-#118 split the roll-up by unit, #119 landed the `wait_condition` lane, **#120 re-did
-`cancel_during_timer` with ZERO new tests** (a body rewrite that kept its verdict — see
-below), and #121 added **1** test and moved **2** verdicts. The commands above produce
-the current numbers:
-`blood test` reports `picked=1280 executed=1280 passed=1181 failed=0 skipped=99`, and
-`tools/status.sh --print` measures the live row (1271 passed / 9 skipped / 0 failed).
+*Re-measured 2027-01-02 at `bd37437`. The table previously read 1181 offline passes /
+99 skips / 1280 declared / 1271 live — the `8904f75` figures. Since then **#122 added 7
+tests** (1181 → 1188 offline, 1271 → 1278 live) and **#124 added 5** (1188 → 1193, 1278 →
+1283). **#123 added 0.** This lane added 0. Skips stayed 99 / 9. `tools/status.sh --check`
+at this tip (verdict cache bypassed, live probe pointed at a dead address so a sibling's
+dev server was not used) matched the README's generated block, and the dead-address
+derivation reproduced **1283 passed / 9 skipped**. The live suite was not re-run.
 The 98 live-gated legs break down as 13 `temporalio.client.live` + 10
 `temporalio.client.live integ` + 17 `temporalio.core.live` + 30 `temporalio.core.live integ` +
 16 `temporalio.sdk.live` + 12 further `temporalio.core.*` legs (the 8 `core.worker_heartbeat*`
@@ -101,7 +99,7 @@ real defect reached `main` while that class of defect was unguarded.
 | `blood check` · `blood test` · `blood lint` | type errors, behavioural regressions, lint drift | the standing gates. `blood lint`'s baseline is **3** intentional advice findings (two `bool_param_flag`, one `swappable_str_params`), kept for faithful upstream signatures |
 | [`tools/build-examples.sh`](../tools/build-examples.sh) | **a tree that compiles under `check` but fails under `build`** | `main` @ `791a27f` shipped **27 `unbound_name` rejections**: Blood excludes a `*_tests.blood` file from a *build* but includes it in *check*, so a helper defined in a test file was out of the build's scope while its callers were in scope — and `check`/`test`/`lint` all passed on that broken tree. Fixed in `e8af8c8`. It also checks the executable **count**: a `blood build` that reports success while emitting nothing (a wrong target name silently builds the package's default entry) fails |
 | [`tools/status.sh`](../tools/status.sh) | **README Status-block drift** | the block carried five numbers every landing invalidated; three lanes hand-refreshed it and the gatekeeper corrected it twice — once for an off-by-one from a loose `rg` pattern (the `covered_transition(` pattern also matches the `pub fn` *definition*), once for a half-updated block (the offline row updated, the live row left behind). `--check` measures and compares; `--self-test` breaks one number at a time and asserts the check *rejects* each |
-| [`tools/count-parity.py`](../tools/count-parity.py) | **a stale parity roll-up** | PR #91 added tables and the roll-up stayed at 44/445 while the tree measured 46/467 — nothing failed for a full landing. `--check` measures the CLONE-MAP and fails when `docs/COUNTS.md`'s aggregate lines **or** its per-unit lines disagree, including when the unit sub-counts are wrong but their sum is right; `--self-test` proves the gate has teeth |
+| [`tools/count-parity.py`](../tools/count-parity.py) | **a stale parity roll-up** | PR #91 added tables and the roll-up stayed at 44/445 while the tree measured 46/467 — nothing failed for a full landing. `--check` measures the CLONE-MAP and fails when `docs/COUNTS.md`'s aggregate lines **or** its per-unit lines disagree, including when the unit sub-counts are wrong but their sum is right, and when a unit table with no `status` column is not acknowledged; `--self-test` proves the gate has teeth |
 | [`tools/api-audit-count.py`](../tools/api-audit-count.py) | **method drift in the API-audit numbers** | the coverage percentage was recomputed by hand each time, so a regex or path change could silently restate it. `--self-test` measures the upstream tree at the **pinned** sdk-rust ref and asserts the figures are byte-for-byte PR #85's published ones; a moved ref fails the gate rather than quietly moving the number |
 | [`tools/machine-compare.py`](../tools/machine-compare.py) | **an undocumented machine-table divergence** | `docs/MACHINE-INV.md`'s "leg for leg" claim was hand-parsed, and the parser **under-counted upstream** (a non-greedy `.*?` stops at the first `)`, dropping every leg whose event carries a payload type). The comparison is now a tool with a paren-balanced scanner, and it found that the `ACTIVITY` table carries **4 port-only rows** the document never mentioned. **`--check` is the gate**: it fails when a table's verdict is not `exact` and the divergence is not documented in MACHINE-INV.md's §3 — so the 4 rows pass *because they are logged*, and an undocumented new row fails the build. `--self-test` proves it has teeth |
 
@@ -111,17 +109,20 @@ its own name so a failure reports as that gate failing, not as a confusing `test
 ### 1.3 The parity roll-up — two scopes, both measured, each split by unit
 
 ```
-contemporaneous: 60 tables, 592 rows, 451 matched, 101 different, 38 deferred, 2 unclassified
-inclusive: 61 tables, 632 rows, 489 matched, 103 different, 38 deferred, 2 unclassified
-contemporaneous (legs): 59 tables, 571 rows, 451 matched, 101 different, 17 deferred, 2 unclassified
+contemporaneous: 62 tables, 601 rows, 456 matched, 105 different, 38 deferred, 2 unclassified
+inclusive: 63 tables, 641 rows, 494 matched, 107 different, 38 deferred, 2 unclassified
+contemporaneous (legs): 61 tables, 580 rows, 456 matched, 105 different, 17 deferred, 2 unclassified
 contemporaneous (names): 1 tables, 21 rows, 0 matched, 0 different, 21 deferred, 0 unclassified
-inclusive (legs): 60 tables, 611 rows, 489 matched, 103 different, 17 deferred, 2 unclassified
+contemporaneous (unclassified-unit): 0 tables, 0 rows, 0 matched, 0 different, 0 deferred, 0 unclassified
+inclusive (legs): 62 tables, 620 rows, 494 matched, 107 different, 17 deferred, 2 unclassified
 inclusive (names): 1 tables, 21 rows, 0 matched, 0 different, 21 deferred, 0 unclassified
+inclusive (unclassified-unit): 0 tables, 0 rows, 0 matched, 0 different, 0 deferred, 0 unclassified
+status-less unit tables (not counted): 17 (161 rows would be added)
 ```
 
 `python3 tools/count-parity.py --totals`. The first two lines are the aggregate.
-They are not a leg count: **38 deferred = 17 legs + 21 names**, and **632 rows =
-611 leg rows + 21 name rows**. The 21 names are one table, CLONE-MAP §"The ledger
+They are not a leg count: **38 deferred = 17 legs + 21 names**, and **641 rows =
+620 leg rows + 21 name rows**. The 21 names are one table, CLONE-MAP §"The ledger
 — every remaining name (21 of 89)" (`| upstream name | status |`) — public API
 type names (`CoreMeter`, `CustomMetricAttributes`, …), not 21 newly deferred
 tests. Every other counted status table is a leg table. The two scopes are
@@ -129,31 +130,41 @@ tests. Every other counted status table is a leg table. The two scopes are
 40 rows are legs); `inclusive` adds it back. The 2 `unclassified` figures are
 verdict cells with no verdict word, reported **by name**, never dropped. A
 header that matches neither unit pattern is listed as unclassified-unit and not
-counted as legs; the current tree has none. The multi-worker registry lane
+counted as legs; the current tree has none. The status-less line is unit tables
+with no `status` column — 17 blocker inventories, 161 rows, not in the
+denominator. `--check` requires that line. The multi-worker registry lane
 (#105) added its 18-leg parity table, so both scopes moved.
 
-*Re-measured 2027-01-02 at `8904f75` (the upstream-PR lane's second cross-check). The
-previous reading was `a37cff1`: 100 different / 40 deferred (contemporaneous) and
-102 / 40 (inclusive). **`deferred` fell 19 → 17 and `different` rose 100 → 101 (contemporaneous)
-and 102 → 103 (inclusive) — and that is reclassification, not new work.** #121 moved **two**
-rows: `both_normal_and_sticky_pollers_poll_concurrently` **already existed as `different`** (a
-stale deferral that named a gap the tree did not have — *dissolved*, per its own commit), and
-`fail_legacy_query` became **matched** (its `[TMPRL1100]`-on-`Nondeterminism`-only change
-landed the leg it was deferred on). A third row, `deployment_version_correct_in_wf_info`,
-stayed **deferred** — but its *blocker* was renamed from `WorkerConfig.deployment_options` to
-`WorkerVersioningStrategy.WorkerDeploymentBased`, which is a sharper statement of the same
-gap, not a verdict move. **`matched` moved 488 → 489**, and that one row *is* new: #121 added
-its own leg. **#120 moved nothing at all** — it re-did `cancel_during_timer` so the run parks
-on the real `wait_condition` seam and retired a fabricated 60 s-timer stand-in, and **the
-verdict stayed `matched`**: a body rewrite that kept its verdict. The table and row counts
-(59 / 571 and 60 / 611) are unchanged. Read the fall in `deferred` as "two ledgers were
-re-read and restated", not as "two porting gaps closed".*
+*Re-measured 2027-01-02 at `bd37437`. The previous reading was `8904f75`: inclusive
+61 tables / 632 rows / 489 matched / 103 different / 38 deferred, leg unit 60 / 611 /
+17 deferred. Since then, and only these moves: **#122** added one parity table of **8**
+leg rows (5 matched, 3 different) — 61/632 → 62/640, leg rows 611 → 619, matched
+489 → 494, different 103 → 106. **#123** moved nothing. **#124** moved **0 rows** —
+the five new tests include `build_id_set_properly_on_query_on_first_task`, which lived
+only in a blocker inventory the roll-up does not count, so the headline did not move;
+`deployment_version_correct_in_wf_info` stayed deferred, its blocker restated as the
+server not writing the build id (the strategy itself landed). **This lane** booked that
+invisible leg as one counted row, `different — the layer/mocks`: 62/640 → **63/641**,
+leg rows 619 → **620**, different 106 → **107**. Deferred legs stay **17**. Names stay
+**21**. No test was added. The `8904f75` note below is the prior snapshot, not the
+current split.*
 
-*PR #117, after that re-measurement, added the name ledger. It did not move the
-leg counts — 59 / 571 and 60 / 611 are today's **leg** lines. The aggregate
-moved by exactly that table: +1 table, +21 rows, +21 deferred, all names.
-`docs/COUNTS.md` carries the same lines, including the zero unclassified-unit
-lines the tool also prints.*
+*The `8904f75` reading, kept: previous to it was `a37cff1`: 100 different / 40 deferred
+(contemporaneous) and 102 / 40 (inclusive). **`deferred` fell 19 → 17 and `different` rose
+100 → 101 (contemporaneous) and 102 → 103 (inclusive) — and that is reclassification, not
+new work.** #121 moved **two** rows: `both_normal_and_sticky_pollers_poll_concurrently`
+**already existed as `different`** (a stale deferral that named a gap the tree did not have
+— *dissolved*, per its own commit), and `fail_legacy_query` became **matched**. A third row,
+`deployment_version_correct_in_wf_info`, stayed **deferred** — its blocker at that commit
+was restated as `WorkerVersioningStrategy.WorkerDeploymentBased`. **#120 moved nothing at
+all.** Read that fall in `deferred` as "two ledgers were re-read and restated", not as
+"two porting gaps closed".*
+
+*PR #117, at the `8904f75` re-measurement, added the name ledger. It did not move
+the leg counts of that commit — 59 / 571 and 60 / 611 were that commit's **leg**
+lines, not today's. The aggregate moved by exactly that table: +1 table, +21 rows,
++21 deferred, all names. `docs/COUNTS.md` carries the same lines the tool prints,
+including the zero unclassified-unit lines and the status-less exception line.*
 
 *(The `13aecb6` reading — 92 / 29 and 94 / 29 deferred — and the one before it — 87 / 34
 and 89 / 34 — are the prior snapshots.)*
@@ -225,8 +236,9 @@ rather than a list/status enum. All 5 are **matched** against their upstream ora
 | timer chain — two timers across three workflow tasks, each fire advancing the history | `integ_tests/workflow_tests/timers.rs` |
 | upsert-search-attributes — the patch machinery's upsert lands in the history | `integ_tests/workflow_tests/patches.rs::writes_change_markers` |
 
-**The live suite's flakiness, stated rather than hidden.** `1271 live / 0 failed` is what a
-**clean** run reports, and `tools/status.sh` measured exactly that. But four consecutive
+**The live suite's flakiness, stated rather than hidden.** `1283 live / 0 failed` is what a
+**clean** run reports now, and `tools/status.sh --check` matched the README's measured
+block. The four-run sample below was taken when that clean figure was 1271. But four consecutive
 `TEMPORAL_LIVE=1 blood test packages/core` runs on the same dev server gave **2 clean runs
 and 2 runs with a failure**, and the failing leg was **different each time**
 (`continue_as_new_multiple_concurrent`, `fail_wf_task`, `pause_and_unpause_schedule`, and
@@ -318,7 +330,7 @@ blood --version          # -> 0.0.28
 
 # 1. the offline suite — ~40s, no server needed
 blood test
-#    -> picked=1280 executed=1280 passed=1181 failed=0 skipped=99
+#    -> picked=1292 executed=1292 passed=1193 failed=0 skipped=99
 
 # 2. the gates that need no server
 blood check
@@ -420,7 +432,7 @@ re-verified" → "Parity — the leftovers that stay blocked" (2027-01-02).
 | `workflow_tests.rs::nondeterminism_errors_fail_workflow_when_configured_to` | **LANDED** (`feat/worker-restart`): SDK live leg, both rstest shapes. Different: no prometheus scrape; cache 0 so no sticky reset |
 | `workflow_tests.rs::wft_timeout_doesnt_create_unsolvable_autocomplete` | the remote-activity WFT-timeout heartbeat |
 | `workflow_tests.rs::slow_completes_with_small_cache` | the worker-interceptor seam |
-| `workflow_tests.rs::deployment_version_correct_in_wf_info` | `WorkerDeploymentOptions` (`packages/core`) |
+| `workflow_tests.rs::deployment_version_correct_in_wf_info` | still deferred — #124 landed the strategy; dev server 1.33 does not write the build id their `apply_wft_complete_data` reads. Reclassification, not a row move |
 | `workflow_tests.rs::history_out_of_order_on_restart` | **LANDED** (`feat/worker-restart`): SDK live leg, `get_result` is `Failed`. Different: stop on `TimerStarted`; LA flag set in the test |
 | `queries_tests.rs::fail_legacy_query` (`with_nde: true` case) | the live closed-workflow query replay (`TMPRL1100`) — their convert does not consult the set for a legacy query (`kind == Task`) |
 | `workflow_tests.rs::pass_timer_summary_to_metadata` | **LANDED** (`feat/start-options`, 2027-01-02): `TimerOptions.summary` (`packages/workflow`) + the offline leg `packages/sdk/timer_tests.blood`. Different: the port's leg is the direct-drive shape — dated in the leg's doc |
@@ -471,7 +483,7 @@ the ledger, with none invented.*
 | `tuner_holder_options_nexus_resource_based`, `tuner_holder_options_all_slot_types` | `ResourceBasedSlotSupplier` (absent; `TunerError.ResourceBasedNotImplemented` is the stand-in) |
 | `tuner_holder_options_nexus_custom` | trait objects — Blood has none, so a custom supplier is not representable |
 | `schedule_updates_do_not_store_a_retained_action_again`, `schedule_update_stores_a_replacement_action` | `experimental` external storage |
-| `options.rs::child_versioning_overrides_map_to_command` | `VersioningOverride` / `WorkerDeploymentBased` — the standing deployment-versioning deferral |
+| `options.rs::child_versioning_overrides_map_to_command` | `VersioningOverride` is not ported. `WorkerDeploymentBased` landed in #124 and does not supply the override enum |
 | `heartbeat_reports_auto_enroll_after_worker_starts` | an in-memory poller meter (their `activity_poller_info` is filled only when one exists; the port has none) |
 | `worker_command_cancel_activity` | the Nexus command poller — `WorkerConfig.validate` still rejects `enable_nexus` |
 | `docker_worker_heartbeat_basic`, `worker_heartbeat_without_exporter` | heartbeat collection of `PluginInfo` / `StorageDriverInfo` (the proto types exist; they are not copied onto the heartbeat) |
@@ -479,23 +491,21 @@ the ledger, with none invented.*
 | `worker_heartbeat_reports_storage_driver_types` | `WorkerConfig.storage_drivers` (absent; `StorageDriverInfo` is a proto type, not collected) |
 | `workflow_tests.rs::wft_timeout_doesnt_create_unsolvable_autocomplete` | the remote-activity WFT-timeout heartbeat |
 | `workflow_tests.rs::slow_completes_with_small_cache` | `WorkerInterceptor.on_workflow_activation_completion` — Blood has no trait objects, and the leg's observable *is* the interceptor's 100 ms sleep |
-| `workflow_tests.rs::deployment_version_correct_in_wf_info` | `WorkerVersioningStrategy.WorkerDeploymentBased` |
+| `workflow_tests.rs::deployment_version_correct_in_wf_info` | the server recording the build id their `apply_wft_complete_data` reads — #124 landed the strategy; dev server 1.33 writes the deployment name only. Reclassification, not a row move |
 
 The roll-up's inclusive `deferred` reads **38**, not 17. The other 21 are public
 API **type names** in CLONE-MAP §"The ledger — every remaining name (21 of 89)"
 — a different unit, not 21 more unported tests. The split is in §5.
 
-*Re-measured 2027-01-02 at `8904f75` (the upstream-PR lane's second cross-check). The previous
-reading said **19** deferred leg rows; the measurement now says **17** — **two** rows moved from
-`deferred` to a verdict the coverage already had, and that is **reclassification, not new
-work**. #121 found `both_normal_and_sticky_pollers_poll_concurrently` **already existed as
-`different`** — a stale deferral that named a gap the tree did not have, now *dissolved* — and
-landed the leg `fail_legacy_query` was deferred on (its `[TMPRL1100]`-on-`Nondeterminism`-only
-change), making that row **matched**. A third row, `deployment_version_correct_in_wf_info`,
-stayed `deferred` but its blocker was re-stated sharply as
-`WorkerVersioningStrategy.WorkerDeploymentBased`. The INTEG-TAIL ledger's share fell 4 → **3**.
-The per-table split above is `tools/count-parity.py --json`'s own `deferred` count per table,
-not a hand tally.*
+*Re-measured 2027-01-02 at `bd37437`. The deferred-leg family is still **17**. #124
+restated `deployment_version_correct_in_wf_info`'s blocker — the strategy landed, the
+server does not write the build id their apply reads — and moved **0** rows. This lane's
+booking is `different`, not a new deferral, so the family did not move. The `8904f75`
+reading said **17**, down from **19**: #121 dissolved
+`both_normal_and_sticky_pollers_poll_concurrently` (it already existed as `different`)
+and matched `fail_legacy_query`. That was reclassification, not new work. The per-table
+split above is `tools/count-parity.py --json`'s own `deferred` count per table, not a
+hand tally.*
 
 *(The `a37cff1` reading said 21, then 19 deferred; the 21 was itself the product of eight
 `deferred → different` flips by #113 and #114 — and #119's two — and the `13aecb6` one before
@@ -508,7 +518,7 @@ it said 34.)*
 | **client mTLS** | **partial** — an `https://` target or a set `tls_options` opens `grpc.ChannelConfig.tls_url` (custom CA or the system roots), and a `domain` equal to the connect host is what gets verified. **Client certificates and a differing SNI are not expressible** — `tls.ClientConfig` has no client identity and `http.H2Socket.connect` takes only a trust store — so those options **fail the connect** rather than being silently dropped. `disable_host_verification` stays dropped, matching upstream's `build_tls_options`. A Temporal Cloud target with a public CA and no mTLS is reachable; **mTLS is not** |
 | **SNI differers** | same gap, same reason: a `domain` differing from the connect host is refused, because Blood's channel always verifies `url.host` |
 | **plugins** | deferred — `ClientPlugin` / `worker_plugin`; upstream's `crates/sdk/src/plugins.rs` is a proc-macro configure surface, so **no oracle runs without it**. The replayer's eager plugin is the only seed |
-| **deployment versioning** | the **build-id arm only** — `WorkerVersioningStrategy::None { build_id }`. `WorkerDeploymentBased` is absent, and `WorkerConfig.deployment_options` is a named blocker |
+| **deployment versioning** | `WorkerDeploymentBased` **landed (#124)** — poll and completion send `deployment_options`. The live `deployment_version_correct_in_wf_info` assert stays deferred: dev server 1.33 writes the deployment name and not the build id their apply reads. `LegacyBuildIdBased` is still absent. The query-on-first-task build id is booked `different — the layer/mocks` (this lane; already an offline pass) |
 | **ephemeral server / operator surface** | all 15 `OperatorService` RPCs are absent, so a custom search attribute cannot be registered on a stock dev server — which is why the lang-issued `UpsertWorkflowSearchAttributes` cannot be proven live there: the server rejects a custom key, and a direct version upsert sends an empty `indexed_fields` map — **upstream does the same** |
 | **resource-based tuner** | deferred — no `sysinfo` in Blood; `ResourceBasedNotImplemented` is the stand-in (§3.1) |
 | **multi-worker registry** | **LANDED (PR #105) and no longer a gap.** The registry is **multi-worker**: their `slot_providers` + `all_workers` map is ported as one registration-ordered `Vec<ClientWorkerEntry>`, the registration lifecycle (`Worker.register_on` … `finalize_shutdown`) and the N-worker eager-start selection are ported, and **18 of their `worker.rs` legs pass by name** + 5 lifecycle legs + a live two-workers-on-one-queue leg (CLONE-MAP §"Client worker registry — multi-worker", 2027-01-01). **What remains is only the production shuffle order** — upstream's `worker_ids_in_selection_order` returns registration order in a `cfg!(test)` build and a *shuffle* in production; the port is always registration-ordered, which only reorders which same-queue worker answers an eager reservation |
@@ -540,18 +550,18 @@ figures here are measured with `tools/api-audit-count.py`'s own upstream regexes
 Listed because a submission that hides its weak numbers is not reviewable.
 
 1. **Parity rows are not all the same unit, and leg rows are not unique upstream tests.**
-   The inclusive aggregate is **632 rows = 611 leg rows + 21 name rows**, and
+   The inclusive aggregate is **641 rows = 620 leg rows + 21 name rows**, and
    **38 deferred = 17 legs + 21 names**. The 21 name rows are one table — CLONE-MAP
    §"The ledger — every remaining name (21 of 89)" (`| upstream name | status |`) —
    public API type names (`CoreMeter`, `CustomMetricAttributes`, …), all `deferred`.
    They are not 21 unported tests. Every other counted status table is a **leg**
    table (`their leg`, `their test`, `leg`, or a `#` index plus one of those).
 
-   The 611 leg rows are still not 611 distinct upstream tests. One upstream test can
+   The 620 leg rows are still not 620 distinct upstream tests. One upstream test can
    carry several rows (different *legs* — the roll-up keys on *(upstream name, leg)*);
-   **125** leg rows are **grouping rows** whose "ours" cell reads "same name" and
+   **126** leg rows are **grouping rows** whose "ours" cell reads "same name" and
    stands for a family of legs; **40** more carry a behavioural description rather
-   than a name. **611 is a leg-row count, not a test count.** The older caveat
+   than a name. **620 is a leg-row count, not a test count.** The older caveat
    ("rows are sums of rows, not unique tests") covers that duplication. It does not
    cover the 21 name rows, which are a different unit.
    *The grouping-row figures were measured 2027-01-02 at `bc1b8b8` (audit #5's
@@ -565,9 +575,8 @@ Listed because a submission that hides its weak numbers is not reviewable.
    "same name", 10 variants such as `` `gap_la_marker_tests.blood` same name ``)
    and 40 carry a prose description instead of a name. The 21 name rows have no
    "ours" cell; they are not in that 125.*
-   *Re-confirmed 2027-01-02 at `8904f75`: the leg population is unchanged (60 leg
-   tables, 610 well-formed leg rows, 125 "same name"), so the `bc1b8b8` figures
-   still hold. The 40-prose count is the audit's own hand-rule and is not
+   *Re-derived 2027-01-02 at `bd37437`: 62 leg tables, 619 well-formed, 126 "same name" (the +1 is this lane's booking). The `8904f75` confirmation was: the leg population is unchanged (60 leg
+   tables, 610 well-formed leg rows, 125 "same name"), which is why that confirmation left the `bc1b8b8` grouping figures in place. The 40-prose count is the audit's own hand-rule and is not
    re-derivable from the tool alone; it is carried forward unchanged and flagged
    here for that reason.*
 2. **The API coverage is name-level, not shape-level.** A port type that covers an upstream
@@ -577,8 +586,8 @@ Listed because a submission that hides its weak numbers is not reviewable.
    shape-accurate view, and the two do not agree row-for-row.
 3. **Two scopes, and within each scope two units.** Quote both. `contemporaneous`
    excludes the reconstructed Lane 1 table (40 leg rows); `inclusive` adds it back.
-   The inclusive aggregate is 632 rows / 38 deferred; the leg unit is 611 rows / 17
-   deferred (571 / 17 contemporaneous). The 21 name rows sit in both scopes — the
+   The inclusive aggregate is 641 rows / 38 deferred; the leg unit is 620 rows / 17
+   deferred (580 / 17 contemporaneous). The 21 name rows sit in both scopes — the
    name table is not the reconstructed one. **Neither the aggregate nor the leg
    sub-count is "the" number** — say which unit and which scope.
 4. **Type coverage has a per-crate denominator; the port's surface is per-package.** The port
