@@ -493,12 +493,18 @@ surface is a thin wrapper over them — no codegen work.
 | `packages/workflow` nexus module | no `packages/workflow/nexus*.blood` |
 | `packages/sdk` nexus handler API | no `packages/sdk/nexus.blood` |
 
-> **Note on a stale CLONE-MAP claim.** `docs/CLONE-MAP.md:4146` says the core side
+> **Note on a stale CLONE-MAP claim — RESOLVED 2027-01-02 (audit #5).**
+> `docs/CLONE-MAP.md:4334` said the core side
 > is "LANDED: L0-j event groups, **the nexus machines**, Lane 6". That is **not
 > true** — there is no nexus machine in `packages/core/`. The event-groups half is
-> landed; the nexus-machine half is not. Line `docs/CLONE-MAP.md:3326` gets it
-> right ("deferred (no Nexus machine; Lane 6 / L0-f)"). The two lines contradict
+> landed; the nexus-machine half is not. Line `docs/CLONE-MAP.md:3418` gets it
+> right ("deferred (no Nexus machine; Lane 6 / L0-f)"). The two lines contradicted
 > each other; §2a of this doc is the accurate one.
+>
+> **The CLONE-MAP side is now fixed too** — `:4334` reads "the CORE side: **L0-j
+> event groups are LANDED**; **the nexus machines are NOT ported**". *(The line
+> numbers `:4146` and `:3326` above were themselves stale; audit #5 re-pointed
+> them.)*
 
 ---
 
@@ -549,24 +555,38 @@ behind `experimental`. Treat W8 as a separate, later project.
 
 | row | where | blocker |
 |---|---|---|
-| `cancel_nexus_operation_command_is_annotated` | `docs/CLONE-MAP.md:3326` | "deferred (no Nexus machine; Lane 6 / L0-f)" |
-| `worker_command_cancel_activity` | `docs/CLONE-MAP.md:4754` | "deferred (nexus command poller; `WorkerConfig.validate` still rejects `enable_nexus`)" |
-| `nexus_start_claims_the_request_id_for_starts_and_signals` | `docs/CLONE-MAP.md:2833`, `:2959` | "the Nexus request-id machinery (`__internal::scope_nexus_links` / `claim_nexus_request_id`)" |
-| `tuner_holder_options_nexus_resource_based` | `docs/CLONE-MAP.md:3388` | "deferred (resource-based supplier)" — **blocked by the tuner, not by Nexus** |
-| `tuner_holder_options_nexus_custom` | `docs/CLONE-MAP.md:3389` | "deferred (no trait objects)" — **blocked by Blood's lack of trait objects, not by Nexus** |
-| `core_tests/nexus_operations.rs` (4 legs) | `docs/CLONE-MAP.md:4990` | "the Nexus machinery (not ported)" |
-| `core_tests/workers.rs`'s 13 Nexus legs | `docs/CLONE-MAP.md:4990` | the Nexus machinery |
-| `core_tests/workers.rs::test_task_type_combinations_unified` | `docs/CLONE-MAP.md:4991` | "the four task types' combinations (Nexus + local activities)" |
-| the `workflow_context.rs` nexus legs + `options/nexus.rs` | `docs/CLONE-MAP.md:4146` | stage 3 / stage 6 |
-| `packages/core/worker.blood` `max_outstanding_nexus_tasks` validation | `docs/CLONE-MAP.md:3367` | ported-but-not-dealt (the field exists, the slots do not) |
+| `cancel_nexus_operation_command_is_annotated` | `docs/CLONE-MAP.md:3418` | "deferred (no Nexus machine; Lane 6 / L0-f)" |
+| `worker_command_cancel_activity` | `docs/CLONE-MAP.md:5088` | "deferred (nexus command poller; `WorkerConfig.validate` still rejects `enable_nexus`)" |
+| `nexus_start_claims_the_request_id_for_starts_and_signals` | `docs/CLONE-MAP.md:2921`, `:3047` | "the Nexus request-id machinery (`__internal::scope_nexus_links` / `claim_nexus_request_id`)" |
+| `tuner_holder_options_nexus_resource_based` | `docs/CLONE-MAP.md:3532` | "deferred (resource-based supplier)" — **blocked by the tuner, not by Nexus** |
+| `tuner_holder_options_nexus_custom` | `docs/CLONE-MAP.md:3533` | "deferred (no trait objects)" — **blocked by Blood's lack of trait objects, not by Nexus** |
+| `core_tests/nexus_operations.rs` (4 legs) | `docs/CLONE-MAP.md:5434` | "the Nexus machinery (not ported)" |
+| `core_tests/workers.rs`'s 13 Nexus legs | `docs/CLONE-MAP.md:5434` | the Nexus machinery |
+| `core_tests/workers.rs::test_task_type_combinations_unified` | `docs/CLONE-MAP.md:5435` | "the four task types' combinations (Nexus + local activities)" |
+| the `workflow_context.rs` nexus legs + `options/nexus.rs` | `docs/CLONE-MAP.md:4334` | stage 3 / stage 6 |
+| `packages/core/worker.blood` `max_outstanding_nexus_tasks` validation | `docs/CLONE-MAP.md:3511` | ported-but-not-dealt (the field exists, the slots do not) |
 | `packages/client/retry.blood` `poll_nexus_task_queue` retry tag | `packages/client/retry.blood:694,716` | the tag is listed; there is no RPC to tag |
 | the two nexus resolve jobs in `apply_jobs` | `packages/sdk/workflows.blood:2984-2986` | silently skipped — the workflow can never observe a Nexus result |
 
-**Also affected but NOT Nexus-named:** `docs/CLONE-MAP.md:2352-2353` (the eight
+> **The "where" column was re-pointed on 2027-01-02 (audit #5).** Every CLONE-MAP line
+> number in it was stale — the CLONE-MAP has grown since this sizing report was written,
+> so the pointers no longer named the rows they were written for (`docs/CLONE-MAP.md:3326`,
+> `:4754`, `:2833`, `:2959`, `:3388`, `:3389`, `:4990`, `:4991`, `:4146` and `:3367` now
+> hold unrelated content, and four of them are blank). The **blocker column does not
+> move** — every row was re-checked at `13aecb6` and every blocker still holds; only the
+> pointers are restated, each re-derived by searching the row's own name with `rg -n`.
+> The rule is the one `docs/LEDGER-AUDIT.md` already teaches: **a `file:line` pointer
+> is a snapshot of a moving file.**
+
+**Also affected but NOT Nexus-named:** `docs/CLONE-MAP.md:2428` (the eight
 Nexus legs of `core_tests/workers.rs` and `test_task_type_combinations_unified`),
-`:1162-1163` (`test_worker_cfg` does not enable Nexus, so the four-task-type
-combination matrix stays at three), and `:4075`/`:4124` (the `apply_jobs`
+`:1745` (`test_worker_cfg` does not enable Nexus, so the four-task-type
+combination matrix stays at three), and `:4225` (the `apply_jobs`
 classification ledger, which lists the nexus resolves among the skipped arms).
+
+*(The line numbers `:2352-2353`, `:1162-1163`, `:4075` and `:4124` above were stale —
+they now hold unrelated content. Re-pointed by audit #5 on 2027-01-02; the claims
+themselves do not move.)*
 
 ### 5b. Non-nexus features that silently depend on Nexus machinery
 
@@ -671,7 +691,7 @@ W6 belongs in the core slice rather than the deferred half.
 | "`DispatchNexusTask`" | does not exist; Nexus tasks arrive via `PollNexusTaskQueue` | `service.proto:1338` |
 | "the 17 harvest-named legs + 9 context legs" | "harvest" is our term for the deferred-ledger harvest, not an upstream nexus file. The context-side file has **9** tests. The workspace has **54** nexus-named test functions | `crates/workflow/src/nexus/tests.rs` (9); `docs/CLONE-MAP.md:4934` |
 | "the endpoint registry / nexus endpoint client API surface" | **no such API exists** — the endpoint is a plain string; only raw `OperatorService`/`CloudService` gRPC stubs | `crates/client/src/nexus.rs:274`; `crates/client/src/grpc.rs:1939-1943, 1986-1990` |
-| "the core side is LANDED … the nexus machines" (`docs/CLONE-MAP.md:4146`) | **not landed** — no nexus machine exists in `packages/core/` | `ls packages/core/ \| rg -i nexus` → empty |
+| "the core side is LANDED … the nexus machines" (`docs/CLONE-MAP.md:4334`; was `:4146`) | **not landed** — no nexus machine exists in `packages/core/` | `ls packages/core/ \| rg -i nexus` → empty |
 
 ---
 

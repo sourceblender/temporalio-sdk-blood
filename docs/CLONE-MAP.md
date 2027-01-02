@@ -5696,8 +5696,10 @@ cancellations); the SDK-level context surface lands through legs 5/6/7/12/13 abo
 >    no `IssuedOp`, no `LABackoffLink`/`LABackoffData` and no `ResolvedOutcome` type at all
 >    (`rg -n 'clone_token|TokenHandles|IssuedOp|LABackoffLink|LABackoffData|ResolvedOutcome' ~/Projects/sdk-rust/crates`
 >    → **no hits**). Upstream's equivalents are `LATimerBackoffFut` (`workflow_context.rs:3184`) and
->    `activity_resolution::Status::Backoff` (`:3277, :4612`), and upstream's *leg* for that behaviour
->    is `local_activity_no_timer_retry` @1583 — which the table's row 10 already mirrors. The port's
+>    `activity_resolution::Status::Backoff` (`:3277, :4612`), and the upstream **API surface**
+>    for that behaviour is `local_activity_no_timer_retry` @1583 — a **private method**, not a
+>    test leg (`sed -n '1583p' crates/workflow/src/workflow_context.rs` → `fn local_activity_no_timer_retry(`,
+>    with no `#[test]` above it) — which the table's row 10 already mirrors. The port's
 >    names are its own; the *behaviour* is upstream's.
 
 ### The stage-6 context/options API (no dedicated legs — exercised by the above)
@@ -5736,8 +5738,9 @@ fields (Activity / Child / Signal / CancelExternal / LocalActivity / CAN / Timer
   our strings" (2027-01-03). **The port's own names** — `clone_token` / `clone_token_handles` /
   `LABackoffLink` / `LABackoffData` / `IssuedOp` / `TokenHandles` / `ResolvedOutcome.Backoff` —
   have **no upstream counterpart** (`rg` over `~/Projects/sdk-rust/crates` → no hits); upstream's
-  equivalents are `LATimerBackoffFut` and `activity_resolution::Status::Backoff`, whose leg is
-  `local_activity_no_timer_retry` @1583 — the one row 10 above already mirrors.
+  equivalents are `LATimerBackoffFut` and `activity_resolution::Status::Backoff`, whose API
+  surface is `local_activity_no_timer_retry` @1583 — a private method, not a leg — the one row 10
+  above already mirrors.
 - 2027-01-01 — **the handler seq base.** Their handlers continue ONE shared counter with the
   main routine's; the port seeds handler contexts at `HANDLER_SEQ_BASE` (1000) + the run's
   `handler_seq_cursor` (the cursor merges back for handler-space ops). The base is
@@ -6024,11 +6027,14 @@ LOC, while the typed SDK half (`nexus-rpc`'s proc-macro ecosystem) is ~4,000–7
 
 Facts this entry corrects in the map above:
 
-- **2027-01-01 — `docs/CLONE-MAP.md:4146` overstates the landed state.** It says the core side is
+- **2027-01-01 — `docs/CLONE-MAP.md:4334` overstates the landed state** (the line was
+  `:4146` when this was written; re-pointed by audit #5 on 2027-01-02). It says the core side is
   "LANDED: L0-j event groups, **the nexus machines**, Lane 6". There is **no Nexus machine** in
-  `packages/core/` (`ls packages/core/ | rg -i nexus` is empty); `docs/CLONE-MAP.md:3326` gets it
+  `packages/core/` (`ls packages/core/ | rg -i nexus` is empty); `docs/CLONE-MAP.md:3418` gets it
   right ("deferred (no Nexus machine; Lane 6 / L0-f)"). The event-groups half is landed; the
   nexus-machine half is not. See docs/NEXUS-SCOPE.md §3d.
+  **FIXED 2027-01-02 (audit #5)** — `:4334` now reads "the CORE side: **L0-j event groups
+  are LANDED**; **the nexus machines are NOT ported**".
 - **2027-01-01 — the "two machines" is one.** `cancel_nexus_op_state_machine.rs` (119 LOC) is
   commented out at `crates/sdk-core/src/worker/workflow/machines/mod.rs:5-7` and would not compile
   (no `trait Cancellable` exists in the workspace). The cancel path lives inside
@@ -6037,11 +6043,11 @@ Facts this entry corrects in the map above:
   string (`crates/client/src/nexus.rs:274`); the only bindings are raw `OperatorService`
   (`crates/client/src/grpc.rs:1939-1943`) and `CloudService` (`:1986-1990`) gRPC stubs.
 - **2027-01-01 — a non-Nexus feature is blocked on the Nexus poller.**
-  `worker_command_cancel_activity` (`docs/CLONE-MAP.md:4754`) delivers **server-initiated activity
+  `worker_command_cancel_activity` (`docs/CLONE-MAP.md:5088`; was `:4754`) delivers **server-initiated activity
   cancellation** over the nexus task queue (`crates/sdk-core/src/worker/heartbeat.rs:310-326`).
   That is why the worker-command lane belongs in the core slice, not the deferred half.
 - **2027-01-01 — the "17 harvest legs + 9 context legs" framing does not verify.** "Harvest" is our
-  term for the deferred-ledger harvest (`docs/CLONE-MAP.md:4934`), not an upstream Nexus file. The
+  term for the deferred-ledger harvest (`docs/CLONE-MAP.md:5377`; was `:4934`), not an upstream Nexus file. The
   context-side file `crates/workflow/src/nexus/tests.rs` has 9 tests; the workspace has 54
   nexus-named test functions.
 
@@ -6127,16 +6133,20 @@ the line it corrects.
   command. The seam it needs (`augment_continue_as_new_with_current_values`) is already
   ported, so this is a `packages/core` test slice with no production change. Owner: the
   core lane.
-- **2027-01-01 — `docs/CLONE-MAP.md:4146` (the Nexus overstatement) is scoped here.** The
+- **2027-01-01 — `docs/CLONE-MAP.md:4334` (the Nexus overstatement; was `:4146`) is scoped here.** The
   PR #80 entry above already corrects it; this entry adds what the correction did not say.
   The missing machine is **one**, not two, and it is **43 upstream legs**
   (`crates/sdk-core/src/worker/workflow/machines/nexus_operation_state_machine.rs`, 877 LOC) —
   a 5-lane / 2,650–4,200 LOC core slice per `docs/NEXUS-SCOPE.md` §4. The inventory of
   all 17 upstream machines (16 live, `cancel_nexus_op_state_machine.rs` commented out at
   `machines/mod.rs:7`) and the 15 tables we do have is in `docs/MACHINE-INV.md`; the 15
-  match upstream leg for leg. The prose at `:4146` is still unedited, so the contradiction
-  is still visible to a reader of the table — a **docs** fix, not a code one. Owner: the
+  match upstream leg for leg. The prose at `:4334` was still unedited, so the contradiction
+  was still visible to a reader of the table — a **docs** fix, not a code one. Owner: the
   Nexus core slice (Lane 6).
+  **FIXED 2027-01-02 (audit #5)** — `:4334` now says the nexus machines are NOT ported.
+  (Also note: "the 15 match upstream leg for leg" is **14 of 15** — `ACTIVITY` carries 4
+  port-only rows for the immediate-cancel divergence; `docs/MACHINE-INV.md` §3c has said so
+  since 2027-01-03.)
 - **2027-01-01 — `docs/CLONE-MAP.md:2757`'s heading count is behind.** The heading reads
   "### Parity — the 55 ported tests" but the table under it has **63** rows (numbered
   1–59 plus `41a`–`41d`, one upstream test split into four legs), all carrying a verdict
@@ -7148,12 +7158,12 @@ maps an activity's cancellation to the run's terminal result; the drive's resolu
 
 | their surface | ours |
 |---|---|
-| `WorkflowTermination::Cancelled { details }` + `cancelled()` / `cancelled_with_details(T)` (`crates/workflow-future/src/model.rs:197-231`) | `WorkflowYield.Cancelled { details }` + `WorkflowYield.cancelled()` / `.cancelled_with_details(T)` (`packages/workflow/runtime_model.blood`) |
+| `WorkflowTermination::Cancelled { details }` + `cancelled()` / `cancelled_with_details(T)` (`crates/workflow/src/runtime/model.rs:197-231`) | `WorkflowYield.Cancelled { details }` + `WorkflowYield.cancelled()` / `.cancelled_with_details(T)` (`packages/workflow/runtime_model.blood`) |
 | `TerminalOutcome::Cancelled` → `CancelWorkflowExecution { details }` (`workflow_future.rs:575-580`) | `cancel_workflow_execution_command` (`packages/workflow/workflow_context.blood`) |
-| the runner fold — `Failed(err)` + the run's token cancelled + `err.as_cancelled()` → `Cancelled(cancelled.raw_details())` (`crates/sdk-core/src/worker/workflow/instance.rs:868-876`) | `resolved_to_value`'s Cancelled arm, guarded by the run's `run_cancelled` token (`packages/workflow/workflow_context.blood`) |
+| the runner fold — `Failed(err)` + the run's token cancelled + `err.as_cancelled()` → `Cancelled(cancelled.raw_details())` (`crates/workflow/src/runtime/instance.rs:868-876`) | `resolved_to_value`'s Cancelled arm, guarded by the run's `run_cancelled` token (`packages/workflow/workflow_context.blood`) |
 | `ctx.cancelled()` (`workflow_context.rs:1996-2003`) | `WorkflowContext.cancelled(mut ctx)` (same file) |
 | `ActivityError::cancelled_with_details` | `ActivityError.cancelled_with_details` (`packages/sdk/error.blood`) |
-| `cancelled.raw_details()` — the CAUSE's `CanceledFailureInfo.details`, NOT the top-level house message (`instance.rs:876`) | `cancel_resolution_message` (`packages/sdk/workflows.blood`) — `to_incoming_error` → `ActivityFailureError.cause` → `IncomingError.as_cancelled` → details → `from_json_payload<str>` |
+| `cancelled.raw_details()` — the CAUSE's `CanceledFailureInfo.details`, NOT the top-level house message (`crates/workflow/src/runtime/instance.rs:872`) | `cancel_resolution_message` (`packages/sdk/workflows.blood`) — `to_incoming_error` → `ActivityFailureError.cause` → `IncomingError.as_cancelled` → details → `from_json_payload<str>` |
 
 ### Legs — re-homed, cashed, deferred (`cancel_wf.rs` family)
 
@@ -7203,7 +7213,7 @@ maps an activity's cancellation to the run's terminal result; the drive's resolu
   that carrier: the activity's own details never reach the run because the activity never runs.
   Accepted as the faithful carrier for the port's topology.
 - **The details carrier is the CAUSE's `CanceledFailureInfo.details`** — their `raw_details()`
-  (`instance.rs:876`), NOT the top-level `"Activity cancelled"` house message. The port's
+  (`crates/workflow/src/runtime/instance.rs:872`), NOT the top-level `"Activity cancelled"` house message. The port's
   `cancel_resolution_message` mirrors the walk: `to_incoming_error` → `ActivityFailureError.cause`
   → `IncomingError.as_cancelled` → details[0] → `from_json_payload<str>` `?? message`.
 - **The WFT-buffer starvation fix**: when the WFT lands while the activity arm already blocks, the

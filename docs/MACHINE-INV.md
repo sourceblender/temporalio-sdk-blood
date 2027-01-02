@@ -199,7 +199,10 @@ match upstream leg for leg.
 - Ours: **no Nexus machine at all.** `ls packages/core/ | rg -i nexus` is empty; there is
   no `NEXUS_*_TRANSITIONS` table and no `packages/core/nexus*` file.
 - This is a **decision**, not an oversight: `docs/NEXUS-SCOPE.md` sizes the port and
-  `docs/CLONE-MAP.md:5415` records the deferral.
+  `docs/CLONE-MAP.md:3418` records the deferral ("deferred (no Nexus machine; Lane 6 /
+  L0-f)"); the scope decision itself is `docs/CLONE-MAP.md` §"Scope decision — Nexus is
+  PHASED for the submission". *(The pointer was `:5415`; re-pointed by audit #5 on
+  2027-01-02 — `:5415` now holds an unrelated row.)*
 - **Owner:** the Nexus core slice (Lane 6) — not this lane, not the ledger audit.
 - `cancel_nexus_op` (row 3) is **not** a second missing machine: upstream does not compile
   it either. The Nexus cancel path is a `Cancel` event inside `NexusOperationMachine`.
