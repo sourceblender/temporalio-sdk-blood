@@ -26,10 +26,10 @@ namespace temporalio.sdk
 //   the two shared counters), not a `Vec<Arc<dyn WorkerInterceptor>>`: the replayer bumps
 //   `replay_calls` around the drive and never calls `Worker.run`, so `run_calls` stays 0 —
 //   the two assertions the oracle's `workflow_replayer_applies_plugins` makes.
-// * **`workflow_failure_errors` is the `fail_workflow_on_nondeterminism` bool** — the
-//   harness's single workflow-error type. (Both NDE configurations give the same
-//   observable: the machines-error NDE path reports the WFT failure + a Nondeterminism
-//   eviction either way — their `failed_completion`'s convert only reorders the failure.)
+// * **`fail_workflow_on_nondeterminism` is a compatibility alias** for
+//   `workflow_failure_errors` containing `Nondeterminism`. The sets themselves are ported
+//   (`workflow_failure_errors`, `workflow_types_to_failure_errors`) and installed on the
+//   replay worker's stream. Their default (empty set) matches the bool's default of false.
 // * **The client slice has no `reset_workflow_execution` / history JSON round-trip**, so
 //   the oracle's live legs (and the `WorkflowHistory::from_json` leg of
 //   `workflow_replayer_replays_completed_workflow`) are mirrored with constructed
@@ -149,16 +149,20 @@ pub struct ReplayLifecycleInterceptor {
 /// Options for constructing a workflow replayer (their `WorkflowReplayerOptions`, subset).
 ///
 /// Deferred: `data_converter` (the JSON converters are the slice's fixed converters),
-/// `workflow_types_to_failure_errors` (the per-type error sets), `detect_nondeterministic_
-/// futures`, the WASM components.
+/// `detect_nondeterministic_futures`, the WASM components.
 pub struct WorkflowReplayerOptions {
     workflows: WorkflowDefinitions = WorkflowDefinitions {},
     /// Namespace exposed to workflow code during replay.
     pub r#namespace: str = DEFAULT_REPLAY_NAMESPACE,
     /// Task queue exposed to workflow code during replay.
     pub task_queue: str = DEFAULT_REPLAY_TASK_QUEUE,
-    /// Their `workflow_failure_errors` containing `Nondeterminism` — the bool stand-in.
+    /// Compatibility alias for `Nondeterminism` in `workflow_failure_errors`. Their default
+    /// (empty set) is false. Existing replay tests set this; the sets below are the real shape.
     pub fail_workflow_on_nondeterminism: bool = false,
+    /// Their `WorkflowReplayerOptions.workflow_failure_errors`.
+    pub workflow_failure_errors: std.Set<temporalio.core.WorkflowErrorType> = std.Set.new<temporalio.core.WorkflowErrorType>(),
+    /// Their `WorkflowReplayerOptions.workflow_types_to_failure_errors`.
+    pub workflow_types_to_failure_errors: std.Map<str, std.Set<temporalio.core.WorkflowErrorType>> = std.Map.new<str, std.Set<temporalio.core.WorkflowErrorType>>(),
 }
 
 /// Start a replayer-options builder (their `WorkflowReplayerOptions::new`).
@@ -324,6 +328,11 @@ pub fn WorkflowReplayer.replay_workflows(
     if r.options.fail_workflow_on_nondeterminism {
         let _ = std.sync.Shared.with_mutex(holder.workflows, { mut s => { s.fail_workflow_on_nondeterminism = true } })
     }
+    temporalio.core.workflows_install_failure_errors(
+        holder.workflows,
+        r.options.workflow_failure_errors.clone(),
+        r.options.workflow_types_to_failure_errors.clone(),
+    )
 
     // ---- The interceptor bump already happened in `worker_interceptor` (their
     // `with_workflow_replay_worker` wrapping a single replay-worker run); `run_calls` stays 0

@@ -749,3 +749,94 @@ test "cached_legacy_query_sees_lang_flags_not_yet_in_history" {
         }
     }
 }
+
+test "query_expired_short_circuits_before_history_apply" {
+    // Their `_incoming_wft` (managed_run.rs:254) AutoFails a legacy query the run has already
+    // moved past (`started_id == 0 && previous < last started`) BEFORE `new_work_from_server`.
+    // The query history below carries an activity the run never commanded — applying it raises
+    // `nondeterminism("No command scheduled for event")`. The short-circuit must answer "Query
+    // expired" and must not report that nondeterminism.
+    provide { std.tasks.PoolTasks, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let counters = std.sync.Shared.new_mutex(dealer_counters(2u64, 2u64))
+        defer std.sync.Shared.release_mutex(move counters)
+        let t1 = TestHistoryBuilder {}
+        let _ = TestHistoryBuilder.add_by_type(mut t1, .WorkflowExecutionStarted)
+        TestHistoryBuilder.add_full_wf_task(mut t1)
+        let wft1 = qt_to_task_num_response(t1, 1u64)
+        let t2 = TestHistoryBuilder {}
+        let _ = TestHistoryBuilder.add_by_type(mut t2, .WorkflowExecutionStarted)
+        TestHistoryBuilder.add_full_wf_task(mut t2)
+        let _ = TestHistoryBuilder.add_activity_task_scheduled(mut t2, "uncommanded")
+        TestHistoryBuilder.add_workflow_task_scheduled_and_started(mut t2)
+        let wft2 = qt_to_task_num_response(t2, 2u64)
+        wft2.started_event_id = 0
+        wft2.previous_started_event_id = 0
+        wft2.query = .Some(qt_legacy_query("query-type"))
+        let manual = std.sync.Shared.new_mutex(ManualPoller {
+            steps: [.Ok { resp: .Workflow(wft1) }, .Ok { resp: .Workflow(wft2) }, .Dead],
+        })
+        defer std.sync.Shared.release_mutex(move manual)
+        let reply = temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedResponse.encode(
+            temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedResponse {},
+        )
+        let qr_reply = temporal.api.workflowservice.v1.RespondQueryTaskCompletedResponse.encode(
+            temporal.api.workflowservice.v1.RespondQueryTaskCompletedResponse {},
+        )
+        let fail_reply = temporal.api.workflowservice.v1.RespondWorkflowTaskFailedResponse.encode(
+            temporal.api.workflowservice.v1.RespondWorkflowTaskFailedResponse {},
+        )
+        let script = std.sync.Shared.new_mutex(
+            temporalio.client.Script.empty()
+                .with("RespondWorkflowTaskCompleted", [.Reply { proto: reply }])
+                .with("RespondQueryTaskCompleted", [.Reply { proto: qr_reply }])
+                .with("RespondWorkflowTaskFailed", [.Reply { proto: fail_reply }]),
+        )
+        defer std.sync.Shared.release_mutex(move script)
+        let workflows = new_workflows_state("default", 100u64)
+        defer std.sync.Shared.release_mutex(move workflows)
+        let worker = Worker.new(WorkerConfig.new("default", "tq"), wt_connection())
+        defer Worker.release(move worker)
+        let client = WorkerClient.new(wt_connection(), "default", "worker-key")
+        provide {
+            Shutdown.Source(new_shutdown_state(), new_shutdown_wake()),
+            SlotDealer.Fixed(counters.share()),
+            PollerCountObserver.None,
+            WorkflowTaskPollSource.Manual(manual.share()),
+            WorkflowTaskPollBuffer.Permitted,
+            Workflows.Stub(workflows.share(), client, NamespaceCapabilities {}),
+            temporalio.client.GrpcCaller.Scripted(script.share()),
+        } {
+            let _ = Worker.poll_workflow_activation(worker)?
+            Worker.complete_workflow_activation(worker, wt_start_timer_completion(1u32))?
+            // The expired query is auto-failed inside the poll, then the scripted poller dies.
+            // Either an eviction activation or ShutDown is acceptable; the query RPC is the pin.
+            let polled: std.Result<coresdk.workflow_activation.WorkflowActivation, PollError> = try {
+                Worker.poll_workflow_activation(worker)?
+            }
+            match move polled {
+                .Ok(act) => {
+                    if act.jobs.len() == 1u64 && act.jobs[0].variant is .Some(.RemoveFromCache(_)) {
+                        ()
+                    } else {
+                        assert false
+                    }
+                },
+                .Err(e) => match e {
+                    .ShutDown => (),
+                    .TonicError { status } => {
+                        let _ = status
+                        assert false
+                    },
+                },
+            }
+            let qcalls = std.sync.Shared.with_mutex(script, { s => { temporalio.client.Script.calls(s, "RespondQueryTaskCompleted") } })
+            assert qcalls == 1u64
+            let fails = std.sync.Shared.with_mutex(script, { s => { temporalio.client.Script.calls(s, "RespondWorkflowTaskFailed") } })
+            assert fails == 0u64
+            let qreq = qt_query_request(script, 0u64)
+            assert qreq.completed_type is .Failed
+            assert qreq.cause is .WorkflowWorkerUnhandledFailure
+            assert qreq.error_message == "Query expired"
+        }
+    }
+}

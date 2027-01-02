@@ -249,13 +249,15 @@ pub struct WorkflowsState {
     /// layer wraps them. `la_slot_size` is the fixed-slot dispatch gate (their
     /// `max_outstanding_local_activities`, defaulting to their tuner's 100 slots). M5b-2a-2.
     pub la: LaManagerState = la_new_manager_state("", 100u64),
-    /// Fail-on-nondeterminism conversion stand-in for their deferred `workflow_failure_errors`
-    /// WorkerConfig: when set, a lang `Failed` completion whose cause is `NonDeterministicError`
-    /// on the first attempt fails the *workflow* (drives `FailWorkflowExecution` through the
-    /// machines as a forced failure) instead of failing the workflow task. Their
-    /// `WorkerConfig::should_fail_workflow(_, Nondeterminism)`; the per-workflow-type map is not
-    /// ported. M5b-2a-2.
+    /// Compatibility alias for `Nondeterminism` being in `workflow_failure_errors`. Existing
+    /// tests set this directly. OR'd with the sets below — their default (empty set) is false,
+    /// which is this bool's default. Not an upstream field.
     pub fail_workflow_on_nondeterminism: bool = false,
+    /// Their `WorkerConfig.workflow_failure_errors`, copied onto the stream. Empty means a
+    /// nondeterminism error fails the workflow task, not the workflow.
+    pub workflow_failure_errors: std.Set<WorkflowErrorType> = std.Set.new<WorkflowErrorType>(),
+    /// Their `WorkerConfig.workflow_types_to_failure_errors`. The map key is the workflow type.
+    pub workflow_types_to_failure_errors: std.Map<str, std.Set<WorkflowErrorType>> = std.Map.new<str, std.Set<WorkflowErrorType>>(),
     /// Their `WorkerConfig.evict_cached_workflows_on_shutdown`, copied onto the stream. When set,
     /// a poll after shutdown has started evicts idle cached runs with `WorkerShutdown`.
     pub evict_cached_workflows_on_shutdown: bool = false,
@@ -1044,6 +1046,41 @@ pub layer Workflows.Stub(
                         },
                         .None => wm_new(basics),
                     }
+                    // Their `_incoming_wft` checks "Query expired" BEFORE
+                    // `new_work_from_server` (managed_run.rs:254). The id compared is the
+                    // cached machines' last started id, not the post-apply one. Applying
+                    // first turns a query the run has already moved past into
+                    // `nondeterminism("No command scheduled for event")` and never reaches
+                    // this short-circuit.
+                    let expired: bool = was_legacy_query
+                        && permitted.work.update.wft_started_id == 0
+                        && permitted.work.update.previous_wft_started_id < wm_get_last_wft_started_id(wfm)
+                    if expired {
+                        let expired_task = OutstandingWft {
+                            task_token: task_token,
+                            permit: permitted.permit,
+                            workflow_id: workflow_id,
+                            run_id: run_id,
+                            attempt: attempt,
+                            started_time: started_time,
+                            workflow_type: workflow_type,
+                            update: permitted.work.update,
+                            paginator: permitted.paginator,
+                            machines: wfm,
+                            pending_queries: pq,
+                            activation_kind: .Normal,
+                        }
+                        let _ = complete_failed_activation(
+                            move expired_task,
+                            .WorkflowWorkerUnhandledFailure,
+                            application_failure("Query expired", false),
+                            WorkerClient.duplicate(client),
+                            state,
+                            true,
+                            .Fatal,
+                        )
+                        continue
+                    }
                     let applied = wm_new_work_from_server(
                         mut wfm,
                         permitted.work.update.clone(),
@@ -1110,24 +1147,6 @@ pub layer Workflows.Stub(
                         machines: wfm,
                         pending_queries: pq,
                         activation_kind: .Normal,
-                    }
-                    // Their `_incoming_wft`'s "Query expired" AutoFail: a legacy query whose
-                    // task the run has already moved past — the query is failed through the
-                    // failure path (`LegacyQuery` kind). M5b-2b.
-                    let expired: bool = was_legacy_query
-                        && task.update.wft_started_id == 0
-                        && task.update.previous_wft_started_id < wm_get_last_wft_started_id(task.machines)
-                    if expired {
-                        let _ = complete_failed_activation(
-                            move task,
-                            .WorkflowWorkerUnhandledFailure,
-                            application_failure("Query expired", false),
-                            WorkerClient.duplicate(client),
-                            state,
-                            true,
-                            .Fatal,
-                        )
-                        continue
                     }
                     // Their `WorkflowManager::get_next_activation` (managed_run.rs:1676): the
                     // first activation comes straight out of the machines — but replay with enough
@@ -1823,7 +1842,7 @@ priv fn wf_activation_completed(
         }
         let convert: bool = task.attempt <= 1u32
             && lang_cause is .NonDeterministicError
-            && std.sync.Shared.with_mutex(state, { s => { s.fail_workflow_on_nondeterminism } })
+            && wf_should_fail_workflow(state, task.workflow_type.clone())
         if convert {
             forced_failure = true
             // Their `successful_completion(vec![FailWorkflow(failure)], vec![], Unspecified, _, true)`.
@@ -3482,6 +3501,40 @@ priv fn wf_pop_completion_wft(
                 .Err(_) => .None,
             }
         }
+    } })
+}
+
+/// Their `WorkerConfig::should_fail_workflow(_, Nondeterminism)`, plus the bool alias.
+/// A legacy query does not consult this: their convert requires `kind == Task`, and a legacy
+/// query's kind is `LegacyQuery` (`failed_completion`, managed_run.rs:709).
+priv fn wf_should_fail_workflow(
+    state: std.sync.Shared<std.sync.Mutex<WorkflowsState>>,
+    workflow_type: str,
+) -> bool {
+    std.sync.Shared.with_mutex(state, { s => {
+        let worker_wide: bool = s.fail_workflow_on_nondeterminism
+            || s.workflow_failure_errors.contains(.Nondeterminism)
+        if worker_wide {
+            true
+        } else {
+            match s.workflow_types_to_failure_errors.lookup(workflow_type) {
+                .Some(set) => set.contains(.Nondeterminism),
+                .None => false,
+            }
+        }
+    } })
+}
+
+/// Copy a worker config's failure-error sets onto the stream (their config is what
+/// `should_fail_workflow` reads; the stream is where this port's convert runs).
+pub fn workflows_install_failure_errors(
+    state: std.sync.Shared<std.sync.Mutex<WorkflowsState>>,
+    move errors: std.Set<WorkflowErrorType>,
+    move by_type: std.Map<str, std.Set<WorkflowErrorType>>,
+) -> () {
+    let _ = std.sync.Shared.with_mutex(state, { mut s => {
+        s.workflow_failure_errors = errors
+        s.workflow_types_to_failure_errors = by_type
     } })
 }
 

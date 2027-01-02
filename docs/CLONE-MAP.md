@@ -6972,15 +6972,15 @@ whose names are the `live:` family, not `live integ:`). Offline the 8 legs skip.
 | `workflow_tests/continue_as_new.rs::clear_search_attributes_on_continue_as_new` | `WorkflowStartOptions.search_attributes` — **LANDED** by the tail lane (branch `feat/start-options`, 2027-01-02): `packages/client`'s `SearchAttributeField` + `WorkflowStartOptions.search_attributes` + `encode_search_attributes` (the `MemoField` split) ride `build_start_workflow_request`'s field 15; the lang half (`WorkflowContext.search_attributes`, seeded from `InitializeWorkflow.search_attributes` by `apply_jobs`) + the SDK live leg `packages/sdk/clear_search_attrs_live_tests.blood` carry the leg. The dev-server key divergence (their `CustomTextField` needs the unported operator service; the port uses `TemporalChangeVersion`) is dated in the leg's doc | different — LANDED (branch `feat/start-options`): the SDK live leg; the dev-server key divergence dated |
 | `workflow_tests/continue_as_new.rs::continue_as_new_suggested_flag_exposed` | `WorkflowContext.continue_as_new_suggested()` — **LANDED** by the tail lane (branch `feat/start-options`, 2027-01-02): the CORE half was already there (the activation carries `continue_as_new_suggested` + `target_worker_deployment_version_changed`; `wev_history_byte_size_and_can_suggestion_in_activation` reads them); the lang half landed (`WorkflowContext`'s two fields + the accessors, threaded through `drive_activation_for` → `workflow_context_from` on the `timestamp` pattern) + the offline leg `packages/sdk/command_surface_tests.blood::continue_as_new_suggested_flag_exposed`. Their persistent-future vs the port's replay-from-the-top encoding divergence is dated in the leg's doc | different — LANDED (branch `feat/start-options`): the offline leg; the replay-gated encoding dated |
 | `workflow_tests/continue_as_new.rs::wf_completing_with_continue_as_new` | a canned-history leg: `canned_timer_then_continue_as_new` is in `history_builder.blood`, and the `initial_versioning_behavior` is plumbed (`ContinueAsNewOptions.initial_versioning_behavior` → `into_request` → the CAN command → the CAN machine → the wire), but NO leg asserts the `AutoUpgrade` value on the wire | deferred — blocked on a leg for `ContinueAsNewOptions.initial_versioning_behavior` |
-| `workflow_tests.rs::nondeterminism_errors_fail_workflow_when_configured_to` | `WorkflowConfig.workflow_failure_errors` — the port has only the BOOL stand-in `fail_workflow_on_nondeterminism` (`packages/core/workflows.blood`); the per-TYPE error SETS (`workflow_types_to_failure_errors`) have no analogue. `packages/core` production | deferred — blocked on `workflow_types_to_failure_errors` |
+| `workflow_tests.rs::nondeterminism_errors_fail_workflow_when_configured_to` | the SET is ported (`WorkflowErrorType` + `workflow_failure_errors` / `workflow_types_to_failure_errors`, `should_fail_workflow`). The live leg also restarts the worker with a different workflow implementation (timer, then activity) and asserts `temporal_workflow_failed`. That restart seam is `packages/sdk` / `packages/workflow`, not the set | deferred — blocked on a worker restart with a different workflow implementation |
 | `workflow_tests.rs::wft_timeout_doesnt_create_unsolvable_autocomplete` | a REMOTE ACTIVITY (not a local one), `max_cached_workflows = 0` + `PollerBehavior::SimpleMaximum(1)`, and the WFT-timeout heartbeat on a held ACTIVITY — the 80 % deadline heartbeat (#62) is the LOCAL-ACTIVITY hold (`la_heartbeat_deadline_ns` in `packages/core/activities.blood`), not the remote-activity path | deferred — blocked on the remote-activity WFT-timeout heartbeat |
 | `workflow_tests.rs::slow_completes_with_small_cache` | a WORKER INTERCEPTOR (`on_workflow_activation_completion` sleeps 100 ms) — Blood has no trait objects, and the leg's observable IS the interceptor's slowness | deferred — blocked on the worker-interceptor seam |
 | `workflow_tests.rs::deployment_version_correct_in_wf_info` | `WorkerConfig.deployment_options` — the core's activation builder hard-codes `deployment_version_for_current_task: .None` (`packages/core/workflow_machines.blood`). `packages/core` production | deferred — blocked on `WorkerDeploymentOptions` |
-| `workflow_tests.rs::history_out_of_order_on_restart` | a WORKER RESTART with a DIFFERENT workflow implementation + `workflow_failure_errors = {Nondeterminism}` — the restart half is the `packages/sdk` replayer / worker surface | deferred — blocked on `workflow_failure_errors` + the worker-restart seam |
+| `workflow_tests.rs::history_out_of_order_on_restart` | the SET is ported. The leg still needs a worker restart with a different workflow implementation (LA+activity+timer, then LA+timer+activity) and a live `get_result` failure. `packages/sdk` / `packages/workflow` | deferred — blocked on a worker restart with a different workflow implementation |
 | `workflow_tests.rs::pass_timer_summary_to_metadata` | `TimerOptions.summary` — **LANDED** by the tail lane (branch `feat/start-options`, 2027-01-02): the field + the `StartTimer` command's `user_metadata` (their `command_with_metadata`'s summary leg; their `CancelTimer` is `push_command_no_metadata`, so START only) + the offline leg `packages/sdk/timer_tests.blood::pass_timer_summary_to_metadata` asserting the recorded command's `user_metadata`. The `CompletionExpect` rows check command types only, so the port's leg is the direct-drive shape — dated in the leg's doc | different — LANDED (branch `feat/start-options`): the offline leg; the direct-drive harness dated |
 | `workflow_tests.rs::shutdown_aborts_actively_blocked_poll` | covered AT A DIFFERENT LAYER: `packages/sdk/poll_shutdown_live_tests.blood::stop during a parked poll exits promptly and the queue still completes` proves a parked long poll unblocks on the stop request. The upstream leg's own `PollError::ShutDown` assertion is the core's `fail .ShutDown` (`packages/core/worker.blood`) | deferred — blocked on the core-level `PollError::ShutDown` leg |
 | `queries_tests.rs::queries_handled_before_next_wft` | `buffer_wft_if_outstanding_work` — upstream buffers a NEW task when the run holds an ACTIVATION (`has_activation` → `task_buffer.buffer(work)`); the port's poll loop takes the SUPERSEDE path instead (`packages/core/workflows.blood`, the `hold` decision). MEASURED live: the dev server delivers the signal's WFT ahead of the pending query's task, so the upstream ORDER (query, query, signal) is unreachable until the core buffers | deferred — blocked on `buffer_wft_if_outstanding_work` |
-| `queries_tests.rs::fail_legacy_query` (the `with_nde: true` case) | the NONDETERMINISM path (`TMPRL1100`) — a timer that cannot be scheduled. It needs the per-TYPE failure-error set (`workflow_types_to_failure_errors`); the port has only the BOOL stand-in `fail_workflow_on_nondeterminism` (`packages/core/workflows.blood`) | deferred — blocked on `workflow_types_to_failure_errors` |
+| `queries_tests.rs::fail_legacy_query` (the `with_nde: true` case) | not the set. Their convert requires `kind == Task` (`managed_run.rs:709`); a legacy query's kind is `LegacyQuery`, so `should_fail_workflow` is not consulted. The leg is a live query on a closed run where lang schedules an unmatched timer and the query failure must carry `TMPRL1100` | deferred — blocked on the live closed-workflow query replay (`TMPRL1100`), not the set |
 | `workflow_tests/cancel_wf.rs::workflow_cancellation_propagates_to_operations` | `join!` + `wait_condition` + a child workflow + a local activity, all cancelled together — none of those lang surfaces is in the tree (`packages/workflow`) | deferred — blocked on `WorkflowContext.wait_condition` |
 | `workflow_tests/cancel_wf.rs::wf_completing_with_cancelled` | covered by NAME-ONLY: `packages/core/core_tests_workflow_cancels.blood::wt_timer_then_cancel_req` (its `.Cancel` ending) drives the SAME canned history (`canned_timer_wf_cancel_req_cancelled`) and the SAME activation/command pair (`[InitializeWorkflow]` → `[StartTimer]`, then `[FireTimer, CancelWorkflow]` → `[CancelWorkflowExecution]`) | deferred — blocked on a leg NAMED for it |
 | `workflow_tests/cancel_wf.rs::workflow_cancellation_records_details`, `cancel_during_timer`, `detached_token_shields_work_after_workflow_cancellation`, `workflow_failed_cancellation_propagates_details` | the SDK-level lang runner (`Worker.run_until_completions`) — **LANDED** by the Qwen lane (PR #102, `feat/cancel-lang-surface`): `packages/sdk/cancel_wf_live_tests.blood` carries all four, and the two that used to live in `packages/core/live_workflow_integ_tests.blood` were RE-HOMED there (the mini-runner played lang by hand; the SDK runner plays the real lang) | deferred — covered by the SDK-level cancel surface (PR #102) |
@@ -7569,3 +7569,68 @@ paragraph, so the next reader can pick items off it.
 - 2027-01-04 — **The activity visibility wrappers return the raw response.** Upstream's `Client::list_activities` returns a lazy `ListActivitiesStream` that follows pages and `Client::count_activities` returns an `ActivityExecutionCount` built from the aggregation groups (`crates/client/src/activity.rs`). This port returns one page plus the token, and the raw count response — the same substrate the workflow-visibility pair uses. The `ActivityExecutionCount` grouping type is upstream's own and is not ported.
 - 2027-01-04 — **The activity task-token completions have no caller yet.** Upstream's `AsyncActivityHandle` (`crates/client/src/async_activity_handle.rs`) picks the task-token path when the activity's identifier is a task token and the by-id path otherwise. That type is not ported, so the wrappers are raw substrate — the same state the by-id wrappers were in when they landed. The ledger names the missing caller.
 - 2027-01-04 — **`ShutdownWorker` has no core-side caller yet.** Upstream's `WorkerClient::shutdown_worker` lives in `crates/sdk-core/src/worker/client.rs`; the port's worker lives in `packages/core`, which this lane does not own. The wrapper is landed; the caller that a worker shutdown would use is not. The ledger row names it.
+## Query-expired ordering — checked before history apply (2027-01-04, branch `feat/wft-order`)
+
+Verified in the current tree after PR #107 (retention moved; this check had not). Upstream
+`_incoming_wft` (`managed_run.rs:254`) AutoFails `Fatal("Query expired")` when
+`was_legacy_query && wft_started_id == 0 && previous_wft_started_id < get_last_wft_started_id()`
+**before** `new_work_from_server`. We applied first (`wm_new_work_from_server`) and only then
+checked, so the id was the post-apply one. A legacy query the run had already moved past, whose
+history would not apply, therefore nondeterminism-errored and never reached the short-circuit.
+
+Fixed. The id compared is the cached machines' last started id. Pinned by
+`query_expired_short_circuits_before_history_apply`: the query history carries an activity the
+run never commanded. With the short-circuit forced off, apply fails (`Timer machine does not
+handle this event`) and the query is answered with a nondeterminism cause. With the fix, the
+query RPC is `Query expired` / `WorkflowWorkerUnhandledFailure` and no `RespondWorkflowTaskFailed`
+is sent.
+
+**The three legs do not land.** None of them hit the expiry predicate:
+
+| their leg | why the predicate is false |
+|---|---|
+| `core_tests/queries.rs::query_replay_with_continue_as_new_doesnt_reply_empty_command` | `queries` map, not a legacy query. `was_legacy_query` is false |
+| `core_tests/queries.rs::legacy_query_combined_with_timer_fire_repro` | the legacy task is `ToTaskNum(2)` and does not set `started_event_id = 0`, so `wft_started_id != 0` |
+| `core_tests/queries.rs::a_cached_run_takes_the_next_task_after_a_legacy_query_fails_to_catch_up` | `started_event_id = 0`, but AllHistory's `previous_started_event_id` equals the cached run's last started id (the first WFT). `previous < last` is false |
+
+**Remaining blocker, symbol level.** The catch-up query's history includes a timer the cached run
+(which scheduled a local activity) did not command. `wm_handle_command_event` raises
+`nondeterminism("No command scheduled for event")` (`workflow_machines.blood:1241`, the same empty
+pop as `workflow_machines.rs:1198`). `wf_autofail_history_apply` reports reason `.Nondeterminism`.
+`is_no_report_query_fail` is true only for `.Unspecified` / `.PaginationOrHistoryFetch`, so the
+pending legacy query takes kind `.LegacyQuery` and `respond_legacy_query` answers it. That kind
+table is `failed_completion` (`managed_run.rs:698`). **Suppressing the `LegacyQuery` arm would
+diverge from that function.** The legs' zero-query-RPC observable is not produced there: upstream
+holds the query behind the outstanding LA workflow task (`buffer_wft_if_outstanding_work`) and
+drops it on eviction, so `failed_completion` never sees it. Our poll loop supersedes a new task
+for a run that still holds work (the `hold` decision in `workflows.blood`) instead of buffering
+it. Not fixed here.
+
+## `workflow_failure_errors` — the set, not the bool (2027-01-04, branch `feat/wft-order`)
+
+Their `WorkflowErrorType` has one variant, `Nondeterminism` (`worker/mod.rs:1884`).
+`WorkerConfig.workflow_failure_errors` is a `HashSet` of that, default empty.
+`workflow_types_to_failure_errors` is a `HashMap<String, HashSet<WorkflowErrorType>>`, also
+default empty. `should_fail_workflow` is the worker-wide set OR the per-type set
+(`worker/mod.rs:321`). The only consult site in the activation path is `failed_completion`'s
+convert (`managed_run.rs:709`): `kind == Task && attempt <= 1 && cause == NonDeterministicError`.
+A legacy query's kind is `LegacyQuery`, so the set is not consulted for one.
+
+Ported as the enum plus both sets on `WorkerConfig`, copied onto `WorkflowsState` (the stream
+is where this port's convert runs) and onto the SDK worker / replayer options. The bool
+`fail_workflow_on_nondeterminism` stays as a compatibility alias, OR'd with the sets. Their
+default (empty set) is false, which is the bool's default. Existing tests that set the bool
+still convert.
+
+Offline proof: `should_fail_workflow_ors_the_worker_set_and_the_per_type_set` and
+`workflow_failure_errors_fail_the_workflow_on_nondeterminism` (worker-wide set, matching
+per-type set, and a per-type miss that does not convert). Enumeration pinned outside the loop.
+
+**Not unlocked.** `nondeterminism_errors_fail_workflow_when_configured_to` and
+`history_out_of_order_on_restart` both restart a worker with a different workflow implementation
+(timer-then-activity, and LA+activity+timer then LA+timer+activity) and assert a live workflow
+failure. The set is what those workers are configured with; the missing half is the restart
+seam (`packages/sdk` worker run + `packages/workflow` registrations). Not this lane.
+`fail_legacy_query` (`with_nde: true`) does not need the set: their convert requires
+`kind == Task`, and that leg's query failure is `LegacyQuery`. It still needs the live
+closed-workflow query replay to surface `TMPRL1100`.
