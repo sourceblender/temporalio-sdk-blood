@@ -4601,7 +4601,7 @@ Their surfaces: `cancel_wf.rs`'s `CancelledWf` + `cancel_during_timer` + the shi
 
 | # | their test | ours | notes | status |
 | --- | --- | --- | --- | --- |
-| 6 | `cancel_wf.rs`'s `CancelledWf` (the cancel job + the waiting run) | `a cancel job cancels the run and a waiting function observes it` | the `CancelWorkflow` job cancels the run (first reason wins, idempotent, empty reason → `.None`); the failure carries the reason | different |
+| 6 | `cancel_wf.rs`'s `CancelledWf` (the cancel job + the waiting run) | `a cancel job cancels the run and a waiting function observes it` | the `CancelWorkflow` job cancels the run (first reason wins, idempotent, empty reason → `.None`); the waiting run observes the cancellation through `wait_condition`'s cancel leg (the PR #119 seam — RE-DONE 2027-01-02, branch `feat/cancel-during-timer`; the hand-rolled `if !ctx.cancelled` park was the pre-seam stand-in) and ends as a `.Cancelled` termination (the PR #102 fold — this row's "the failure carries the reason" note is stale since then). **RECLASSIFICATION** (no new test — the test body changed, the verdict did not): the layer divergence stands — the server-side `Canceled` status has no OFFLINE oracle; the RE-HOMED live leg asserts it | different |
 | 7 | `cancel_wf.rs::cancel_during_timer` (the timer-cancel family) | `a cancelled timer resolves TimerResult.Cancelled with a CancelTimer command` | stage 1's divergence RESOLVES — `TimerResult.Cancelled` is reachable; the `CancelTimer` command ships. **But the upstream leg's observable is at a different layer**: upstream (`cancel_wf.rs` @103) asserts the **server-side** execution status is `Canceled` (read via `describe()`); the port asserts the **lang-side** resolution + the `CancelTimer` command. The server-side status has no lang-side oracle leg (see the "the cancellation termination is a workflow FAILURE" divergence below) — the same reason rows 6 and 10 are `different` | different |
 | 8 | `workflow_context.rs::cancelled_timer_accepts_only_one_late_fire` | `a cancelled timer accepts only one late fire` | the late `FireTimer` is SWALLOWED (the `apply_jobs` FireTimer arm checks `cancelled_timers`); the timer stays cancelled | matched |
 | 9 | `workflow_context.rs::fired_timer_does_not_accept_another_fire_after_cancel` | `a fired timer does not accept a cancel` | the fired check precedes the cancel path — a fired timer never re-resolves, no `CancelTimer` ships | matched |
@@ -4653,7 +4653,10 @@ memo → replay/notified rule → callback → `SetPatchMarker` order) + the `No
 - 2027-01-01 — **the cancellation termination is a workflow FAILURE.** Their `CancelledWf` fails
   with a `WorkflowCancellationError` (the server classifies the run `Canceled`); the port's
   `WorkflowYield.Failed` carries the reason message — the server-side status has no lang-side
-  oracle leg.
+  oracle leg. *(SUPERSEDED 2027-01-02: the PR #102 fold gives the run a real `.Cancelled`
+  termination, and the RE-HOMED live leg — `cancel_wf_live_tests.blood` — asserts the server-side
+  `Canceled` status via describe. The layer divergence survives only for the OFFLINE rows of this
+  table, whose oracles are lang-side.)*
 - 2027-01-01 — **the patch callback is a capture-free fn + an atomic counter.** Their
   `Arc<dyn Fn(PatchActivationInput) -> bool>` captures; the port splits the fn
   (`WorkflowContext.patch_activation_callback`) from the invocation counter
@@ -6528,7 +6531,9 @@ legs + the 13 schedule legs + the 10 lane-5c client legs). Offline the 9 legs sk
   `WorkflowExecutionCanceled` in history, describe status `Canceled` — are theirs. *Re-doable now
   `wait_condition` landed (branch `feat/wait-condition`): their `CancelledWf` waits on a CONDITION
   — the port's 60s-timer stand-in could become a `wait_condition(|_| false)` park (the faithful
-  "during outstanding work"); the timer shape is a valid stand-in meanwhile.*
+  "during outstanding work"); the timer shape is a valid stand-in meanwhile. **LANDED** —
+  2027-01-02, branch `feat/cancel-during-timer`: the park IS the `wait_condition` wait; see the
+  `## cancel_during_timer re-done` section.*
 - 2027-01-02 — **the fail leg asserts more than their test.** Their
   `fail_workflow_execution` issues `FailWorkflowExecution` and stops; the port additionally
   asserts `get_result` fails with `Failed` and the history carries `TimerStarted` +
@@ -7173,7 +7178,7 @@ maps an activity's cancellation to the run's terminal result; the drive's resolu
 | their leg (`integ_tests/workflow_tests/cancel_wf.rs`) | ours | status |
 |---|---|---|
 | `workflow_cancellation_records_details` (:64) | RE-HOMED from `packages/core/live_workflow_integ_tests.blood` to `packages/sdk/cancel_wf_live_tests.blood`: the workflow yields `WorkflowYield.cancelled_with_details("contract expired")` and the DRIVE emits the terminal command — the mini-runner used to play lang and build the command itself | matched |
-| `cancel_during_timer` (:103) | RE-HOMED (same file): the 60s timer resolves `TimerResult.Cancelled` under the run's cancellation; the reason assert rides INSIDE the run | matched |
+| `cancel_during_timer` (:103) | RE-HOMED (same file); RE-DONE (2027-01-02, branch `feat/cancel-during-timer`): the run parks on `WorkflowContext.wait_condition` — their `CancelledWf`'s actual condition wait; the 60s-timer stand-in (an operation their workflow never had) is retired. The external cancel resolves the wait with the reason; the reason assert rides INSIDE the run; the run ends CANCELLED with NO details (their `Err(err.into())`); the server-side `Canceled` status rides describe + the history events. 20/20 consecutive targeted live runs green | matched |
 | `detached_token_shields_work_after_workflow_cancellation` (:172) | CASHED — their worker-level shape (the offline drive twin lived in `update_cancel_patch_tests.blood` since stage 2d); asserts their result `"shielded after shield me"` | matched |
 | `workflow_failed_cancellation_propagates_details` (:254) | CASHED — the deferred leg: the activity's cancellation details reach the run's `Cancelled { details }` through the runner-side fold | different |
 | `workflow_cancellation_propagates_to_operations` (:399) | LANDED (`packages/sdk/cancel_wf_live_tests.blood`, branch `feat/wait-condition`): the family's fifth leg — the parent's 30s timer + activity + local activity + child + `wait_condition` all cancel together; the port's SEQUENTIAL body IS their `join!` (replay-from-the-top re-executes every call site); the timer collapses (cancel-before-send — asserted via the parent's `TimerResult::Cancelled`); the child cancels through the `.Ok`-path re-execution; the run ends CANCELLED carrying the activity's `ACTIVITY_ID_NOT_STARTED` details | different |
@@ -8299,3 +8304,108 @@ twice**: `status.sh --check` measured live and matched README (1162 passed / 9 s
 second explicit run was picked 1171 / passed 1162 / failed 0 / skipped 9. Offline measurement
 in the same `--check` matched README's 1074 passed / 97 skipped. That is the fleet acceptance
 bar, met on this server for these two runs — not a claim it cannot flake again under load.
+
+## `cancel_during_timer` re-done — the `wait_condition` park (2027-01-02, branch `feat/cancel-during-timer`)
+
+PR #119's own report flagged the row: `cancel_during_timer` (the dated divergence at :6524) was
+re-doable the sprint after the `wait_condition` seam landed — "their `CancelledWf` waits on a
+condition, so the 60 s-timer stand-in could become a `wait_condition` park." The lane that landed
+the seam re-does it. **LANDED: the live leg AND the offline drive twin now park on the real seam;
+the verdicts do not move (matched / different); the counts do not move (no test added, none
+dropped — the tests' BODIES changed).**
+
+### Their leg vs. our stand-in
+
+Their `cancel_during_timer` (`cancel_wf.rs:103`) runs `CancelledWf`, whose ONLY operation is the
+`ctx.wait_condition(|_| false).await` park — an external cancel (reason "Dieee") resolves the wait
+with the cancellation error (`expect_err("condition wait should inherit workflow cancellation")`),
+the run asserts the reason INSIDE the workflow (`assert_eq!(err.reason(), Some("Dieee"))`) and ends
+`Err(err.into())` — a Cancellation termination with NO details. The leg's name is historical: there
+is NO timer in the workflow (the 500 ms `tokio::sleep` is the test's canceller, not the workflow's
+work). The test then asserts the SERVER-side status via `describe()`.
+
+Our stand-in held a 60 s timer so the cancel "truly lands during outstanding work" (the leg's
+name) — but under the family's cancel-before-worker-start ordering that timer COLLAPSED at issue
+time (`cancelled_before_sent`, no server event). What the stand-in did NOT prove that their leg
+proves:
+
+* that the `wait_condition` park resolves under the run's cancellation — leg 5
+  (`workflow_cancellation_propagates_to_operations`) proved it as the FIFTH operation of the
+  five-operation topology, where the run's TERMINAL carrier is the activity's details;
+* that the condition's cancellation ALONE terminates the run (their `Err(err.into())` fold) — no
+  port leg proved it;
+* the faithful `CancelledWf` topology (the timer was an invented operation their workflow never
+  had).
+
+What the stand-in DID cover — the reason asserted inside the run, the CANCELLED-with-no-details
+termination, the history events, the describe status — all still ride after the re-do.
+
+### What landed
+
+1. **The live leg's workflow under test is REWRITTEN**
+   (`packages/sdk/cancel_wf_live_tests.blood`): `cancel_during_timer_wf_run` parks on
+   `WorkflowContext.wait_condition(ctx, cancel_during_timer_never)` — a dedicated predicate fn,
+   the `fn`-not-Shareable cost (the PR #119 divergence); the `.Cancelled { reason }` leg asserts
+   "Dieee" inside the run and yields `.Err(.Cancelled)` with NO details (their `Err(err.into())`);
+   the 60 s timer + the `cancelled_timers`/`issued_ops` plumbing retire (the terminal
+   `CancelWorkflowExecution` is the DRIVE's fold — the PR #102 precedent, the
+   `cancelled_with_details_wf_erased` shape). The test body's assertions are UNCHANGED:
+   `get_result` Cancelled with no details; `WorkflowExecutionCancelRequested` +
+   `WorkflowExecutionCanceled` in history; describe status Canceled. **20/20 consecutive targeted
+   live runs green** (`TEMPORAL_LIVE=1 blood test -k "cancel_during_timer"`, picked=1 each run).
+   Verdict: **matched** (unchanged — the re-do makes the row FAITHFUL, not different).
+2. **The offline drive twin is REWRITTEN** (`packages/sdk/update_cancel_patch_tests.blood`):
+   `cancelled_wf_run` (the drive-level `CancelledWf`) parks on `wait_condition` instead of the
+   hand-rolled `if !ctx.cancelled` park + the `ctx.cancel_reason` read — the reason now rides the
+   wait's cancellation leg (their `token.reason()`), not a hand-rolled state read. This is where
+   the park-then-wake ACROSS ACTIVATIONS is exercised: the init activation PARKS (the test asserts
+   `!first.finished`), the `CancelWorkflow` job's activation re-executes the run and resolves.
+   Stage-2d row 6's verdict (**different** — the layer: the server-side `Canceled` status has no
+   OFFLINE oracle; the RE-HOMED live leg asserts it) stands. The row's note is RESTATED (its
+   "the failure carries the reason" claim was stale since the PR #102 `.Cancelled` fold). **A
+   landing of the test body with the verdict held — labeled a RECLASSIFICATION-adjacent landing,
+   per the #117 lesson.**
+
+### Divergences (dated 2027-01-02)
+
+- **The wait resolves on the FIRST execution (the cancel-before-send collapse).** The port cancels
+  before the worker starts (the family's standing divergence), so the `CancelWorkflow` job is
+  already in history at the run's first execution — `wait_condition`'s cancel leg resolves
+  immediately; no activation parks. Their workflow parks ~500 ms before the cancel lands (their
+  canceller's `tokio::sleep`; the port's NO-sleeps rule forbids the wall-clock handshake). The
+  park-then-wake mechanism is exercised by the OFFLINE drive twin (the init activation parks; the
+  cancel-job activation resolves) and by `wait_condition_tests.blood`'s mechanism legs.
+- **The reason assert rides inside the run** (the family's standing divergence — unchanged): their
+  mini-runner copy read the reason off the `CancelWorkflow` job; the SDK runner's observable is the
+  workflow's own — the run asserts `err.reason() == "Dieee"` where their test asserts after the
+  await.
+
+### The sibling sweep — the other rows the task named
+
+| row | current symbol | state |
+|---|---|---|
+| the stickyness family (L0-c sticky queues) | `packages/core/sticky.blood` + the sdk sticky fork; the seven "sticky run vs run-retention" legs (`core_tests_workflow_tasks.blood`) | NOT wait_condition-blocked — their blockers are the concurrent poller pool + the run-retention stand-in (the :2456-2457 + :1779 divergences). Unchanged; nothing for the seam to add. |
+| `workflow_cancellation_records_details` | `cancelled_with_details_wf_run` (`cancel_wf_live_tests.blood`) | their shape is `ctx.cancelled().await` — the port matches via `WorkflowContext.cancelled()?`. No timer stand-in; nothing for the seam to add. |
+| `detached_token_shields_work_after_workflow_cancellation` | `shielded_cancellation_wf_run` (same file) | their shape is `cancelled().await` + a SHIELDED 10 ms timer — the port matches. The shielded surface is the TIMER's (`TimerOptions.cancellation_token`), not the condition wait's; the condition-wait shield (`wait_condition_with_options`) is pinned by `wait_condition_tests.blood`'s detached-token mechanism leg. |
+| stage-2d row 6 (`CancelledWf` → the offline twin) | `a cancel job cancels the run and a waiting function observes it` | RE-DONE this lane — the twin parks on the real seam. **RECLASSIFICATION** (the test body changed; the verdict — different, the layer — did not); the row's note is restated. |
+| stage-2d row 7 (`cancel_during_timer` → the offline timer leg) | `a cancelled timer resolves TimerResult.Cancelled with a CancelTimer command` (`cancel_timer_wf`) | UNCHANGED — the offline timer leg still asserts the lang-side `CancelTimer` + the "cancelled" resolution; its verdict (**different** — the layer) stands. Its "no server-side oracle" note is stale SINCE PR #102's re-home: the RE-HOMED live leg now asserts the describe status (recorded in the supersession note under stage 2d's divergences). |
+| `jobless_activations_do_not_drive_clock_conditions` (the clock-gated condition) | `wait_condition_tests.blood`'s mechanism legs (the park + re-evaluation leg) | the named upstream leg stays an oracle citation, not a ported row — the mechanism it proves (the predicate re-evaluated across activations) is pinned by the seam's own mechanism legs. |
+
+### Core production
+
+None needed — the park is the runner's EXISTING `.Err(.Pending)` suspension and the terminal
+`.Cancelled` yield is the PR #102 drive fold; the Grok lane's TMPRL1100/deployment_version edits
+to `workflow_machines.blood` / `workflows.blood` / `machines.blood` are untouched by this leg.
+
+### Arithmetic + proof
+
+- Offline: **1180 passed / 0 failed / 98 skipped** (the full suite — unchanged from baseline; the
+  tests' bodies changed, none added: `blood test`).
+- Live: **1269 passed / 9 skipped** (the README Status block — `tools/status.sh --check` green,
+  "the offline-derived live numbers match the measurement exactly"; the re-done leg is one of the
+  1269, re-run 20/20).
+- Ledger rows: **61 tables / 632 rows = 611 legs + 21 names — UNCHANGED** (the verdicts do not
+  move: matched / different / different hold; `count-parity --check` + `--self-test` green; no
+  COUNTS.md canonical line moves, so no `status.sh --write`).
+- `machine-compare --check` green (the 1 documented ACTIVITY exception); `build-examples.sh`
+  **6/6**; `blood check` clean; `blood lint` **3 = baseline (0 new)**.
