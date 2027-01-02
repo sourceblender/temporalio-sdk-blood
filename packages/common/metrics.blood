@@ -1,0 +1,331 @@
+namespace temporalio.common
+
+// The metrics VALUE types: the parameters, attributes, labels and values a metric recording
+// is made of.
+//
+// Ported from temporalio/sdk-rust `crates/common/src/telemetry/metrics.rs`
+// (`MetricParameters`, `MetricAttributes`, `NewAttributes`, `MetricKeyValue`, `MetricValue`,
+// `OrderedPromLabelSet`) and `crates/common/src/telemetry/metrics/core.rs`
+// (`MetricKind`, `MetricUpdateVal`) @ 5aee6c9.
+//
+// Divergences from sdk-rust (docs/CLONE-MAP.md, dated 2027-01-05):
+//   * Upstream's `MetricAttributes` is an enum whose `OTel`, `Prometheus`, `Buffer` and
+//     `Dynamic` variants hold `Arc`s of trait objects (`Arc<dyn CustomMetricAttributes>`,
+//!     `Arc<OrderedPromLabelSet>`, `Arc<Vec<opentelemetry::KeyValue>>`). Blood has no trait
+//     objects, so the `Dynamic` variant (whose payload IS a trait object) is NOT ported, and
+//     the `OTel` / `Prometheus` / `Buffer` variants are reduced to the VALUE they carry —
+//     the same reduction the rest of this package makes (see `data_converter.blood`).
+//   * Upstream's `OrderedPromLabelSet` keeps its labels in a `BTreeMap<String, MetricValue>`
+//     — a SORTED map. Blood's `std.OrderedMap` keeps INSERTION order, and Blood has no
+//     sorted-map type. So this port's `OrderedPromLabelSet` keeps the labels in a
+//     `std.Map` and its `keys_ordered` accessor returns the keys in the order they were
+//     added, not in sorted order. Upstream's `add_kv` also replaces `-` with `_` in the KEY
+//     (per Prometheus naming conventions) — that rule IS ported, because it is about the
+//     key's spelling and not about the map's ordering.
+//   * Upstream's `MetricValue` has a `Display` impl; this port's has a `std.Show` impl with
+//     the same text.
+//   * Upstream's `NewAttributes::extend` mutates in place; Blood's `mut` parameters
+//     propagate back to the caller, so `extend` takes a `mut` parameter.
+
+/// Parameters used when creating a new metric instrument (name, description, unit).
+///
+/// Ported from `crates/common/src/telemetry/metrics.rs` @ 5aee6c9. Upstream's fields are
+/// `Cow<'static, str>`; Blood's `str` is already a cheap-to-clone owned string, so `Cow`
+/// collapses to `str`.
+@derive(std.Eq, std.Show)
+pub struct MetricParameters {
+    /// The name for the new metric/instrument.
+    pub name: str,
+    /// A description that will appear in metadata if the backend supports it.
+    pub description: str,
+    /// Unit information that will appear in metadata if the backend supports it.
+    pub unit: str,
+}
+
+/// The parameters upstream's `MetricParameters::from(&'static str)` builds: the name, with
+/// an empty description and an empty unit.
+pub fn MetricParameters.from_name(move name: str) -> MetricParameters {
+    MetricParameters { name: name, description: "", unit: "" }
+}
+
+/// The parameters upstream's `MetricParameters::builder().name(..).build()` builds, with
+/// upstream's defaults for the other two fields (both default to the empty string).
+pub fn MetricParameters.new(move name: str, move description: str, move unit: str) -> MetricParameters {
+    MetricParameters { name: name, description: description, unit: unit }
+}
+
+/// Values metric labels may assume.
+///
+/// Ported from `crates/common/src/telemetry/metrics.rs` @ 5aee6c9.
+@derive(std.Eq)
+pub enum MetricValue {
+    /// A string label value.
+    String(str),
+    /// An integer label value.
+    Int(i64),
+    /// A floating-point label value.
+    Float(f64),
+    /// A boolean label value.
+    Bool(bool),
+}
+
+impl std.Show for MetricValue {
+    fn show(v: MetricValue, mut s: str) {
+        match v {
+            MetricValue.String(text) => {
+                s.push(text)
+            },
+            MetricValue.Int(number) => {
+                std.text.push_i64(mut s, number)
+            },
+            MetricValue.Float(number) => {
+                s = "${number}"
+            },
+            MetricValue.Bool(flag) => {
+                if flag { s.push("true") } else { s.push("false") }
+            },
+        }
+    }
+}
+
+/// A K/V pair that can be used to label a specific recording of a metric.
+///
+/// Ported from `crates/common/src/telemetry/metrics.rs` @ 5aee6c9.
+@derive(std.Eq, std.Show)
+pub struct MetricKeyValue {
+    /// The label key.
+    pub key: str,
+    /// The label value.
+    pub value: MetricValue,
+}
+
+/// Create a new key-value pair (their `MetricKeyValue::new`).
+pub fn MetricKeyValue.new(move key: str, move value: MetricValue) -> MetricKeyValue {
+    MetricKeyValue { key: key, value: value }
+}
+
+/// Options that are attached to metrics on a per-call basis.
+///
+/// Ported from `crates/common/src/telemetry/metrics.rs` @ 5aee6c9.
+@derive(std.Eq, std.Show)
+pub struct NewAttributes {
+    /// The key-value pairs for this attribute set.
+    pub attributes: std.Vec<MetricKeyValue>,
+}
+
+/// The empty attribute set (their `NewAttributes::default()`).
+pub fn NewAttributes.default() -> NewAttributes {
+    NewAttributes { attributes: [] }
+}
+
+/// Create an attribute set from its key-value pairs (their `impl From<I> for NewAttributes`).
+pub fn NewAttributes.new(move attributes: std.Vec<MetricKeyValue>) -> NewAttributes {
+    NewAttributes { attributes: attributes }
+}
+
+/// Append additional key-value pairs to this attribute set (their `NewAttributes::extend`).
+///
+/// Blood's `mut` parameters propagate back to the caller, so this mutates the caller's
+/// value in place — upstream's `&mut self` semantics.
+/// Append additional key-value pairs to this attribute set (their `NewAttributes::extend`).
+///
+/// Upstream's `extend` takes `&mut self`, so the caller's value changes in place. This port
+/// returns the new set instead: Blood's `mut` parameters propagate back to the caller, but a
+/// `mut` parameter that also MUTATES A FIELD of a struct it holds by value is not
+/// expressible here, so the value-returning form is used — the same shape the rest of this
+/// package uses for a struct that owns a collection.
+pub fn NewAttributes.extend(move attributes: NewAttributes, move new_kvs: std.Vec<MetricKeyValue>) -> NewAttributes {
+    let combined: std.Vec<MetricKeyValue> = attributes.attributes
+    let i: u64 = 0u64
+    while i < new_kvs.len() {
+        combined.push(new_kvs[i].clone())
+        i = i + 1u64
+    }
+    NewAttributes { attributes: combined }
+}
+
+/// Attributes which are provided every time a call to record a specific metric is made.
+///
+/// Ported from `crates/common/src/telemetry/metrics.rs` @ 5aee6c9. Upstream's variants
+/// `OTel`, `Prometheus`, `Buffer`, `Dynamic`, `NoOp` and `Empty` are reduced here to the
+/// value each carries; upstream's `Dynamic` variant holds an
+/// `Arc<dyn CustomMetricAttributes>` — a trait object, which Blood has no analogue for —
+/// so it is NOT ported. See the file header.
+@derive(std.Eq, std.Show)
+pub enum MetricAttributes {
+    /// OpenTelemetry-backed attributes with key-value pairs.
+    OTel {
+        /// The OpenTelemetry key-value pairs for this attribute set.
+        kvs: std.Vec<MetricKeyValue>,
+    },
+    /// Prometheus-backed attributes with ordered labels.
+    Prometheus {
+        /// The ordered label set.
+        labels: OrderedPromLabelSet,
+    },
+    /// No-op attributes that store labels but do not record.
+    NoOp(std.Map<str, str>),
+    /// Empty placeholder attributes.
+    Empty,
+}
+
+/// The empty attributes (their `MetricAttributes::Empty`).
+pub fn MetricAttributes.empty() -> MetricAttributes {
+    MetricAttributes.Empty
+}
+
+impl std.Default for MetricAttributes {
+    fn default() -> MetricAttributes {
+        MetricAttributes.Empty
+    }
+}
+
+/// The OpenTelemetry attributes for a key-value list (their `MetricAttributes::OTel`).
+pub fn MetricAttributes.otel(move kvs: std.Vec<MetricKeyValue>) -> MetricAttributes {
+    MetricAttributes.OTel { kvs: kvs }
+}
+
+/// The Prometheus attributes for a label set (their `MetricAttributes::Prometheus`).
+pub fn MetricAttributes.prometheus(move labels: OrderedPromLabelSet) -> MetricAttributes {
+    MetricAttributes.Prometheus { labels: labels }
+}
+
+/// The attributes' key-value pairs, whichever variant holds them.
+///
+/// Upstream reads the pairs out of the `OTel` variant and out of the `NoOp` map; the
+/// `Prometheus` variant holds a label set, whose pairs this port reads the same way.
+pub fn MetricAttributes.key_values(move attributes: MetricAttributes) -> std.Vec<MetricKeyValue> {
+    match move attributes {
+        MetricAttributes.OTel { kvs: kvs } => kvs,
+        MetricAttributes.Prometheus { labels: labels } => labels.to_key_values(),
+        MetricAttributes.NoOp(map) => {
+            let out: std.Vec<MetricKeyValue> = []
+            let entries: std.Vec<(str, str)> = map.entries()
+            let i: u64 = 0u64
+            while i < entries.len() {
+                let pair: (str, str) = entries[i].clone()
+                out.push(MetricKeyValue.new(move pair.0, MetricValue.String(move pair.1)))
+                i = i + 1u64
+            }
+            out
+        },
+        MetricAttributes.Empty => [],
+    }
+}
+
+/// Maintains a mapping of metric labels->values with a defined ordering, used for Prometheus
+/// labels.
+///
+/// Ported from `crates/common/src/telemetry/metrics.rs` @ 5aee6c9. Upstream's map is a
+/// `BTreeMap` (SORTED); Blood's `std.Map` keeps INSERTION order and Blood has no sorted-map
+/// type, so `keys_ordered` returns the keys in the order they were added. Upstream's
+/// `add_kv` rule — replacing `-` with `_` in the key, per Prometheus naming conventions —
+/// IS ported, because it is about the key's spelling.
+@derive(std.Eq, std.Show)
+pub struct OrderedPromLabelSet {
+    attributes: std.Map<str, MetricValue>,
+}
+
+/// Create an empty label set (their `OrderedPromLabelSet::new`).
+pub fn OrderedPromLabelSet.new() -> OrderedPromLabelSet {
+    OrderedPromLabelSet { attributes: std.Map.new<str, MetricValue>() }
+}
+
+/// Insert a key-value pair, replacing dashes with underscores per Prometheus conventions
+/// (their `OrderedPromLabelSet::add_kv`).
+pub fn OrderedPromLabelSet.add_kv(move set: OrderedPromLabelSet, move kv: MetricKeyValue) -> OrderedPromLabelSet {
+    let key: str = kv.key.replace("-", "_")
+    let value: MetricValue = move kv.value
+    let map: std.Map<str, MetricValue> = set.attributes
+    map.insert(key, move value)
+    OrderedPromLabelSet { attributes: map }
+}
+
+/// Iterate over label keys, in insertion order.
+///
+/// Upstream's `keys_ordered` returns the keys in SORTED order (its `BTreeMap`); see the
+/// file header for why this port returns insertion order.
+pub fn OrderedPromLabelSet.keys_ordered(set: OrderedPromLabelSet) -> std.Vec<str> {
+    set.attributes.keys()
+}
+
+/// Return a map of label keys to their string values, suitable for Prometheus (their
+/// `as_prom_labels`).
+pub fn OrderedPromLabelSet.as_prom_labels(set: OrderedPromLabelSet) -> std.Map<str, str> {
+    let labels: std.Map<str, str> = std.Map.new<str, str>()
+    let entries: std.Vec<(str, MetricValue)> = set.attributes.entries()
+    let i: u64 = 0u64
+    while i < entries.len() {
+        let pair: (str, MetricValue) = entries[i].clone()
+        let text: str = "${pair.1}"
+        labels.insert(move pair.0, move text)
+        i = i + 1u64
+    }
+    labels
+}
+
+/// The label set's key-value pairs (the pairs `MetricAttributes.key_values` reads).
+pub fn OrderedPromLabelSet.to_key_values(set: OrderedPromLabelSet) -> std.Vec<MetricKeyValue> {
+    let out: std.Vec<MetricKeyValue> = []
+    let entries: std.Vec<(str, MetricValue)> = set.attributes.entries()
+    let i: u64 = 0u64
+    while i < entries.len() {
+        let pair: (str, MetricValue) = entries[i].clone()
+        out.push(MetricKeyValue.new(move pair.0, move pair.1))
+        i = i + 1u64
+    }
+    out
+}
+
+/// The label set built from a `NewAttributes` (their `impl From<NewAttributes> for
+/// OrderedPromLabelSet`).
+pub fn OrderedPromLabelSet.from_attributes(move attributes: NewAttributes) -> OrderedPromLabelSet {
+    let set: OrderedPromLabelSet = OrderedPromLabelSet.new()
+    let kvs: std.Vec<MetricKeyValue> = attributes.attributes
+    let i: u64 = 0u64
+    while i < kvs.len() {
+        set = OrderedPromLabelSet.add_kv(move set, kvs[i].clone())
+        i = i + 1u64
+    }
+    set
+}
+
+/// The kind of metric instrument to create.
+///
+/// Ported from `crates/common/src/telemetry/metrics/core.rs` @ 5aee6c9.
+@derive(Copy, std.Eq, std.Show)
+pub enum MetricKind {
+    /// A monotonically increasing `u64` counter.
+    Counter,
+    /// A `u64` gauge that can go up or down.
+    Gauge,
+    /// An `f64` gauge that can go up or down.
+    GaugeF64,
+    /// A `u64` histogram for recording distributions.
+    Histogram,
+    /// An `f64` histogram for recording distributions.
+    HistogramF64,
+    /// A histogram that records `Duration` values.
+    HistogramDuration,
+    /// An `i64` counter that can go up or down.
+    UpDownCounter,
+}
+
+/// The value to record when updating a metric instrument.
+///
+/// Ported from `crates/common/src/telemetry/metrics/core.rs` @ 5aee6c9.
+@derive(Copy, std.Eq, std.Show)
+pub enum MetricUpdateVal {
+    /// A `u64` delta increment (for counters/histograms).
+    Delta(u64),
+    /// An `f64` delta increment (for f64 histograms).
+    DeltaF64(f64),
+    /// An absolute `u64` value (for gauges).
+    Value(u64),
+    /// An absolute `f64` value (for f64 gauges).
+    ValueF64(f64),
+    /// A duration observation (for duration histograms).
+    Duration(std.time.Duration),
+    /// A signed `i64` delta (for up-down counters).
+    SignedDelta(i64),
+}

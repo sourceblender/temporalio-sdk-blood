@@ -71,7 +71,14 @@ FN_RE = re.compile(r"^\s*pub\s+(?:default\s+)?(?:async\s+)?(?:const\s+|unsafe\s+
 # counting regexes are unchanged. Reproduced here deliberately, and called out.
 CONST_RE = re.compile(r"^\s*pub\s+(const|static)\s+([A-Za-z_][A-Za-z_0-9]*)")
 CONST_FN_RE = re.compile(r"^\s*pub\s+const\s+fn\s+([A-Za-z_][A-Za-z_0-9]*)")
-OURS_TYPE_RE = re.compile(r"^\s*pub\s+(?:struct|enum|trait|type|union)\s+([A-Za-z_][A-Za-z_0-9_.]*)")
+# A Blood `service` is a public TYPE (the compiler names it as the substitute for a trait
+# object), so it counts in the "ours" type column. `pub shareable service Foo` and
+# `pub service Foo` both match. Added 2027-01-05 (`feat/common-surface`): the
+# `temporalio-common` port turns upstream's trait-object seams into `service`s, and
+# without this the ported names would score as gaps.
+OURS_TYPE_RE = re.compile(
+    r"^\s*pub\s+(?:(?:shareable|linear)\s+)?(?:struct|enum|trait|type|union|service)\s+"
+    r"([A-Za-z_][A-Za-z_0-9_.]*)")
 OURS_FN_RE = re.compile(r"^\s*pub\s+fn\s+([A-Za-z_][A-Za-z_0-9_.]*)")
 OURS_CONST_RE = re.compile(r"^\s*pub\s+const\s+([A-Za-z_][A-Za-z_0-9_.]*)")
 
@@ -91,6 +98,24 @@ EXCLUDED_OUR_NAMESPACES = ("examples", "protos", "streams")
 LOGGED_RENAMES = {
     # upstream name -> ours name
     "UntypedWorkflowHandle": "WorkflowHandle",
+    # 2027-01-05 (`feat/common-surface`): upstream's TRAIT-OBJECT seams are ported as
+    # Blood `service`s, and the service / layer names differ from the trait names. Every
+    # one of these is recorded in docs/CLONE-MAP.md's "The `temporalio-common` surface"
+    # section, with the reason Blood cannot express the upstream shape (no trait objects,
+    # no async trait methods, no associated types). See that section's bucket (d).
+    "AsyncPayloadVisitor": "PayloadVisitor",
+    "EncodeVisitor": "PayloadVisitor",
+    "DecodeVisitor": "PayloadVisitor",
+    "CoreLogConsumer": "CoreLogConsumer",
+    "CoreLogBufferedConsumer": "CoreLogConsumer",
+    "CoreLogStreamConsumer": "CoreLogConsumer",
+    "CounterBase": "CounterBackend",
+    "GaugeBase": "GaugeBackend",
+    "GaugeF64Base": "GaugeF64Backend",
+    "HistogramBase": "HistogramBackend",
+    "HistogramF64Base": "HistogramF64Backend",
+    "HistogramDurationBase": "HistogramDurationBackend",
+    "UpDownCounterBase": "UpDownCounterBackend",
 }
 
 

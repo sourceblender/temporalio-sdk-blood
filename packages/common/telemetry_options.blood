@@ -1,0 +1,472 @@
+namespace temporalio.common
+
+// Telemetry configuration types: the options a caller hands to the runtime, and the
+// value-shaped option/aggregation types they contain.
+//
+// Ported from temporalio/sdk-rust `crates/common/src/telemetry.rs` @ 5aee6c9:
+//   * `TelemetryOptions` (+ `METRIC_PREFIX`), `TelemetryInstance`,
+//   * `TaskQueueLabelStrategy`, `OtelCollectorOptions`, `OtlpProtocol`,
+//   * `HistogramAggregation`, `Base2ExponentialHistogramOptions`,
+//   * `PrometheusExporterOptions`, `HistogramBucketOverrides`,
+//   * `Logger`, `LoggerFormat`, `MetricTemporality`,
+//   * `construct_filter_string`.
+//
+// Divergences from sdk-rust (docs/CLONE-MAP.md, dated 2027-01-05):
+//   * Upstream's `TelemetryOptions` holds `Option<Arc<dyn CoreMeter>>` and
+//     `Option<Arc<dyn Subscriber + Send + Sync>>` — trait objects. Blood has NO trait objects
+//     (the compiler says so: "Blood has no trait objects yet: use a closed `enum` with one
+//     variant per case, a generic parameter `<T: Trait>` (monomorphized, no vtable), or a
+//     `service` with one `layer` per implementation"). So `TelemetryOptions` here keeps the
+//     CONFIGURATION shape — the flags, the prefix, the strategy — and DROPS the two
+//     trait-object fields. The meter's own surface is deferred with the rest of the
+//     `CoreMeter` hierarchy; what is ported here is the part that is a plain value.
+//   * Upstream's `TelemetryInstance` is the live handle (it holds the tracing subscriber and
+//     the meter). This port's `TelemetryInstance` is the VALUE it holds — the prefix, the
+//     service-name flag, the label strategy — with the accessor names upstream uses.
+//   * Upstream's `Logger::Push` variant carries an `Arc<dyn CoreLogConsumer>`; that variant's
+//     consumer field is dropped for the same reason. `Logger::Console` keeps its `filter` and
+//     `format`.
+//   * `OtelCollectorOptions::url` is a `url::Url` upstream. Blood has `std.url.Url` (a parsed
+//     URL type), but upstream's field is a `String` in the builder and a `Url` in the struct.
+//     This port keeps it a `str`, because the only consumer of the field in this port is a
+//     caller that hands the URL to an exporter — and `std.url.Url` has no parser this port
+//     needs yet. See the ledger.
+//   * `PrometheusExporterOptions::socket_addr` is a `std::net::SocketAddr` upstream. Blood's
+//     `std.sys.Net` has no `SocketAddr` value type this port can name without an FFI
+//     dependency, so the port keeps it as a `str` in `host:port` form. See the ledger.
+//
+// Everything here is a VALUE type with no behaviour beyond upstream's own constructors and
+// accessors, so every default in this file is upstream's default.
+
+/// The default prefix applied to all Temporal metric names (their `METRIC_PREFIX`).
+pub const METRIC_PREFIX: str = "temporal_"
+
+/// The service name Core attaches to its metrics when `attach_service_name` is set (their
+/// private `TELEM_SERVICE_NAME`).
+pub const TELEM_SERVICE_NAME: str = "temporal-core-sdk"
+
+/// Determines how the `task_queue` label value is set on metrics.
+///
+/// Ported from `crates/common/src/telemetry.rs` @ 5aee6c9.
+@derive(Copy, std.Eq, std.Show)
+pub enum TaskQueueLabelStrategy {
+    /// Always use the normal task queue name, including for actions relating to sticky queues.
+    UseNormal,
+    /// Use the sticky queue name when recording metrics operating on sticky queues.
+    UseNormalAndSticky,
+}
+
+/// The strategy upstream's `TelemetryOptions` defaults to (their
+/// `#[builder(default = TaskQueueLabelStrategy::UseNormal)]`).
+pub fn TaskQueueLabelStrategy.default() -> TaskQueueLabelStrategy {
+    TaskQueueLabelStrategy.UseNormal
+}
+
+/// Controls how console logs are rendered.
+///
+/// Ported from `crates/common/src/telemetry.rs` @ 5aee6c9. Upstream's default is `Compact`.
+@derive(Copy, std.Eq, std.Show)
+pub enum LoggerFormat {
+    /// Render logs compactly on a single line.
+    Compact,
+    /// Render logs in a human-readable format across multiple lines.
+    Pretty,
+    /// Render each log as a JSON object on a single line.
+    Json,
+}
+
+/// The format upstream's `LoggerFormat` defaults to (their `#[default] Compact`).
+pub fn LoggerFormat.default() -> LoggerFormat {
+    LoggerFormat.Compact
+}
+
+/// Types of aggregation temporality for metric export.
+///
+/// See: <https://github.com/open-telemetry/opentelemetry-specification/blob/ce50e4634efcba8da445cc23523243cb893905cb/specification/metrics/datamodel.md#temporality>
+///
+/// Ported from `crates/common/src/telemetry.rs` @ 5aee6c9.
+@derive(Copy, std.Eq, std.Show)
+pub enum MetricTemporality {
+    /// Successive data points repeat the starting timestamp.
+    Cumulative,
+    /// Successive data points advance the starting timestamp.
+    Delta,
+}
+
+/// The temporality upstream's `OtelCollectorOptions` defaults to (their
+/// `#[builder(default = MetricTemporality::Cumulative)]`).
+pub fn MetricTemporality.default() -> MetricTemporality {
+    MetricTemporality.Cumulative
+}
+
+/// Protocol to use for communication with the collector.
+///
+/// Ported from `crates/common/src/telemetry.rs` @ 5aee6c9.
+@derive(Copy, std.Eq, std.Show)
+pub enum OtlpProtocol {
+    /// Use gRPC to communicate with the collector.
+    Grpc,
+    /// Use HTTP to communicate with the collector.
+    Http,
+}
+
+/// The protocol upstream's `OtelCollectorOptions` defaults to (their
+/// `#[builder(default = OtlpProtocol::Grpc)]`).
+pub fn OtlpProtocol.default() -> OtlpProtocol {
+    OtlpProtocol.Grpc
+}
+
+/// Control where logs go.
+///
+/// Ported from `crates/common/src/telemetry.rs` @ 5aee6c9. Upstream's `Logger` has three
+/// variants: `Console { filter, format }`, `Forward { filter }` and
+/// `Push { filter, consumer }`. The `Push` variant's `consumer` is an
+/// `Arc<dyn CoreLogConsumer>` — a trait object, which Blood has no analogue for — so this
+/// port keeps `Push`'s `filter` and drops the consumer. `Forward` is upstream's
+/// `core-telemetry-bridge`-gated variant; the gate is a Cargo feature, not a type
+/// distinction, so the variant is kept here unconditionally.
+@derive(std.Eq, std.Show)
+pub enum Logger {
+    /// Log directly to console.
+    Console {
+        /// An [EnvFilter](https://docs.rs/tracing-subscriber/latest/tracing_subscriber/struct.EnvFilter.html)
+        /// filter string.
+        filter: str,
+        /// The format used to render logs. When unset, `TEMPORAL_CORE_PRETTY_LOGS` selects
+        /// pretty output if present; otherwise logs use the compact format.
+        format: std.Option<LoggerFormat>,
+    },
+    /// Forward logs to Lang — collectable with `fetch_buffered_logs`.
+    Forward {
+        /// An [EnvFilter](https://docs.rs/tracing-subscriber/latest/tracing_subscriber/struct.EnvFilter.html)
+        /// filter string.
+        filter: str,
+    },
+    /// Push logs to Lang. Can be used with `CoreLogBufferedConsumer` to buffer.
+    Push {
+        /// An [EnvFilter](https://docs.rs/tracing-subscriber/latest/tracing_subscriber/struct.EnvFilter.html)
+        /// filter string.
+        filter: str,
+    },
+}
+
+/// The console logger (their `Logger::Console { filter, format }`).
+pub fn Logger.console(move filter: str, format: std.Option<LoggerFormat>) -> Logger {
+    Logger.Console { filter: filter, format: format }
+}
+
+/// The forwarding logger (their `Logger::Forward { filter }`).
+pub fn Logger.forward(move filter: str) -> Logger {
+    Logger.Forward { filter: filter }
+}
+
+/// The pushing logger (their `Logger::Push { filter, consumer }`, minus the trait object).
+pub fn Logger.push(move filter: str) -> Logger {
+    Logger.Push { filter: filter }
+}
+
+/// A log line (which ultimately came from a tracing event) exported from Core->Lang.
+///
+/// Ported from `crates/common/src/telemetry.rs` @ 5aee6c9. Upstream's `CoreLog` carries a
+/// `SystemTime` timestamp and a `HashMap<String, serde_json::Value>` of fields. Blood's
+/// timestamp is `std.time.Timestamp` (nanoseconds since the epoch) and its field values are
+/// `str` — Blood has no `serde_json::Value` analogue that would carry a heterogeneous JSON
+/// tree without a `std.json` re-parse per field. The field values upstream carries are the
+/// tracing span/event key-values, which are strings in practice.
+@derive(std.Eq, std.Show)
+pub struct CoreLog {
+    /// The module within core this message originated from.
+    pub target: str,
+    /// Log message.
+    pub message: str,
+    /// Time log was generated (not when it was exported to lang) — nanoseconds since the epoch.
+    pub timestamp: std.time.Timestamp,
+    /// Message level.
+    pub level: str,
+    /// Arbitrary k/v pairs (span k/vs are collapsed with event k/vs here).
+    pub fields: std.Map<str, str>,
+    /// A list of the outermost to the innermost span names.
+    pub span_contexts: std.Vec<str>,
+}
+
+/// Return timestamp as ms since epoch (their `CoreLog::millis_since_epoch`).
+///
+/// Upstream returns `u128`; the epoch-millisecond count fits in `u64` for every instant
+/// `std.time.Timestamp` can hold, so this port returns `u64`.
+pub fn CoreLog.millis_since_epoch(log: CoreLog) -> u64 {
+    let ns: i64 = log.timestamp.ns
+    if ns < 0 {
+        return 0u64
+    }
+    (ns / 1_000_000).to_u64()
+}
+
+/// A log line with the given fields (a convenience constructor; upstream's `CoreLog` has
+/// public fields and no constructor).
+pub fn CoreLog.new(
+    move target: str,
+    move message: str,
+    timestamp: std.time.Timestamp,
+    move level: str,
+    move fields: std.Map<str, str>,
+    move span_contexts: std.Vec<str>,
+) -> CoreLog {
+    CoreLog {
+        target: target,
+        message: message,
+        timestamp: timestamp,
+        level: level,
+        fields: fields,
+        span_contexts: span_contexts,
+    }
+}
+
+/// Selects how the OTLP exporter aggregates histogram metrics.
+///
+/// Ported from `crates/common/src/telemetry.rs` @ 5aee6c9. Upstream's default is
+/// `ExplicitBuckets`.
+@derive(std.Eq, std.Show)
+pub enum HistogramAggregation {
+    /// Fixed bucket boundaries. Uses Core's defaults per metric, or
+    /// `histogram_bucket_overrides` if specified.
+    ExplicitBuckets,
+    /// OpenTelemetry base-2 exponential histograms, which Prometheus-compatible backends
+    /// store as native histograms. Applies to every histogram, including custom ones created
+    /// through the SDK's metric meter. `histogram_bucket_overrides` must be empty in this
+    /// mode.
+    Base2Exponential(Base2ExponentialHistogramOptions),
+}
+
+/// The aggregation upstream's `OtelCollectorOptions` defaults to (their
+/// `#[builder(default = OtlpProtocol::Grpc)]` neighbour: `histogram_aggregation`).
+pub fn HistogramAggregation.default() -> HistogramAggregation {
+    HistogramAggregation.ExplicitBuckets
+}
+
+/// Options for [`HistogramAggregation::Base2Exponential`].
+///
+/// Ported from `crates/common/src/telemetry.rs` @ 5aee6c9. Upstream's `Default` impl sets
+/// `max_size: 160`, `max_scale: 20`, `name_suffix: "_native"`.
+@derive(std.Eq, std.Show)
+pub struct Base2ExponentialHistogramOptions {
+    /// Maximum number of buckets in each of the positive and negative ranges. Defaults to 160.
+    pub max_size: u32,
+    /// Maximum resolution scale, from -10 to 20. Defaults to 20. Prometheus reduces any scale
+    /// above 8 on ingest.
+    pub max_scale: i8,
+    /// Appended to the name of every histogram, so the exponential series never shares a name
+    /// with the fixed-bucket series it replaces. Defaults to `_native`. Must not be empty.
+    pub name_suffix: str,
+}
+
+/// The base-2 exponential histogram options upstream defaults to (their `impl Default`).
+pub fn Base2ExponentialHistogramOptions.default() -> Base2ExponentialHistogramOptions {
+    Base2ExponentialHistogramOptions {
+        max_size: 160u32,
+        max_scale: 20i8,
+        name_suffix: "_native",
+    }
+}
+
+/// Allows overriding the buckets used by histogram metrics.
+///
+/// Ported from `crates/common/src/telemetry.rs` @ 5aee6c9. Upstream's field is a
+/// `HashMap<String, Vec<f64>>`; Blood's `std.Map` keeps insertion order until `.remove`,
+/// which is the same shape for the purpose (a metric name -> its bucket boundaries).
+@derive(std.Eq, std.Show)
+pub struct HistogramBucketOverrides {
+    /// Overrides where the key is the metric name and the value is the list of bucket
+    /// boundaries. The metric name will apply regardless of name prefixing, if any. IE: the
+    /// name acts like `*metric_name`.
+    pub overrides: std.Map<str, std.Vec<f64>>,
+}
+
+/// The empty overrides upstream's `HistogramBucketOverrides` defaults to (their
+/// `#[derive(Default)]`).
+pub fn HistogramBucketOverrides.default() -> HistogramBucketOverrides {
+    HistogramBucketOverrides { overrides: std.Map.new<str, std.Vec<f64>>() }
+}
+
+/// Options for exporting to an OpenTelemetry Collector.
+///
+/// Ported from `crates/common/src/telemetry.rs` @ 5aee6c9. Every upstream default is
+/// reproduced here as an explicit argument, because Blood has no builder and no default
+/// arguments.
+@derive(std.Eq, std.Show)
+pub struct OtelCollectorOptions {
+    /// The url of the OTel collector to export telemetry and metrics to. Lang SDK should also
+    /// export to this same collector.
+    pub url: str,
+    /// Optional set of HTTP headers to send to the Collector, e.g for authentication.
+    pub headers: std.Map<str, str>,
+    /// Optionally specify how frequently metrics should be exported. Defaults to 1 second.
+    pub metric_periodicity: std.time.Duration,
+    /// Optional timeout for each OTLP export request. If unset, the exporter uses its
+    /// standard environment-variable and default timeout configuration.
+    pub export_timeout: std.Option<std.time.Duration>,
+    /// Specifies the aggregation temporality for metric export. Defaults to cumulative.
+    pub metric_temporality: MetricTemporality,
+    /// A map of tags to be applied to all metrics.
+    pub global_tags: std.Map<str, str>,
+    /// If set to true, use f64 seconds for durations instead of u64 milliseconds.
+    pub use_seconds_for_durations: bool,
+    /// Overrides for histogram buckets. Units depend on the value of
+    /// `use_seconds_for_durations`. Must be empty unless `histogram_aggregation` is
+    /// `ExplicitBuckets`.
+    pub histogram_bucket_overrides: HistogramBucketOverrides,
+    /// Protocol to use for communication with the collector.
+    pub protocol: OtlpProtocol,
+    /// How histogram metrics are aggregated. Defaults to explicit buckets.
+    pub histogram_aggregation: HistogramAggregation,
+}
+
+/// Create collector options with upstream's defaults for every field except `url` (their
+/// `OtelCollectorOptions::builder().url(..).build()`).
+pub fn OtelCollectorOptions.new(move url: str) -> OtelCollectorOptions {
+    OtelCollectorOptions {
+        url: url,
+        headers: std.Map.new<str, str>(),
+        metric_periodicity: std.time.seconds(1),
+        export_timeout: .None,
+        metric_temporality: MetricTemporality.Cumulative,
+        global_tags: std.Map.new<str, str>(),
+        use_seconds_for_durations: false,
+        histogram_bucket_overrides: HistogramBucketOverrides.default(),
+        protocol: OtlpProtocol.Grpc,
+        histogram_aggregation: HistogramAggregation.ExplicitBuckets,
+    }
+}
+
+/// Options for exporting metrics to Prometheus.
+///
+/// Ported from `crates/common/src/telemetry.rs` @ 5aee6c9. Upstream's `socket_addr` is a
+/// `std::net::SocketAddr`; this port keeps it as a `str` in `host:port` form (see the file
+/// header).
+@derive(std.Eq, std.Show)
+pub struct PrometheusExporterOptions {
+    /// The address the Prometheus exporter HTTP server will bind to, in `host:port` form.
+    pub socket_addr: str,
+    /// A map of tags to be applied to all metrics.
+    pub global_tags: std.Map<str, str>,
+    /// If set true, all counters will include a "_total" suffix.
+    pub counters_total_suffix: bool,
+    /// If set true, all histograms will include the unit in their name as a suffix.
+    /// Ex: "_milliseconds".
+    pub unit_suffix: bool,
+    /// If set to true, use f64 seconds for durations instead of u64 milliseconds.
+    pub use_seconds_for_durations: bool,
+    /// Overrides for histogram buckets. Units depend on the value of
+    /// `use_seconds_for_durations`.
+    pub histogram_bucket_overrides: HistogramBucketOverrides,
+}
+
+/// Create exporter options with upstream's defaults for every field except `socket_addr`.
+pub fn PrometheusExporterOptions.new(move socket_addr: str) -> PrometheusExporterOptions {
+    PrometheusExporterOptions {
+        socket_addr: socket_addr,
+        global_tags: std.Map.new<str, str>(),
+        counters_total_suffix: false,
+        unit_suffix: false,
+        use_seconds_for_durations: false,
+        histogram_bucket_overrides: HistogramBucketOverrides.default(),
+    }
+}
+
+/// Telemetry configuration options.
+///
+/// Ported from `crates/common/src/telemetry.rs` @ 5aee6c9. Upstream's `TelemetryOptions` is
+/// `#[non_exhaustive]` with a `bon::Builder`; Blood has no builders, so every field is an
+/// explicit constructor argument here.
+///
+/// The two upstream fields that are trait objects — `metrics: Option<Arc<dyn CoreMeter>>` and
+/// `subscriber_override: Option<Arc<dyn Subscriber + Send + Sync>>` — are NOT in this struct.
+/// Blood has no trait objects; the meter's surface is deferred with the `CoreMeter`
+/// hierarchy. The `logging` field IS kept: upstream's `Logger` is a plain enum.
+@derive(std.Eq, std.Show)
+pub struct TelemetryOptions {
+    /// Optional logger — set as `.None` to disable.
+    pub logging: std.Option<Logger>,
+    /// If set true (the default) explicitly attach a `service_name` label to all metrics. Turn
+    /// this off if your collection system supports the `target_info` metric from the
+    /// OpenMetrics spec.
+    pub attach_service_name: bool,
+    /// A prefix to be applied to all core-created metrics. Defaults to "temporal_".
+    pub metric_prefix: str,
+    /// See [`TaskQueueLabelStrategy`].
+    pub task_queue_label_strategy: TaskQueueLabelStrategy,
+}
+
+/// The telemetry options upstream defaults to (their `impl Default for TelemetryOptions`).
+///
+/// Upstream's default is `logging: None`, `metrics: None`, `attach_service_name: true`,
+/// `metric_prefix: METRIC_PREFIX` and `task_queue_label_strategy: UseNormal`.
+pub fn TelemetryOptions.default() -> TelemetryOptions {
+    TelemetryOptions {
+        logging: .None,
+        attach_service_name: true,
+        metric_prefix: METRIC_PREFIX,
+        task_queue_label_strategy: TaskQueueLabelStrategy.UseNormal,
+    }
+}
+
+/// Holds the configuration the telemetry instance was built from.
+///
+/// Ported from `crates/common/src/telemetry.rs` @ 5aee6c9. Upstream's `TelemetryInstance` also
+/// holds the live tracing subscriber and the metric meter — both trait objects — so this port
+/// keeps the VALUE half: the prefix, the service-name flag and the label strategy, with the
+/// accessor names upstream uses.
+@derive(std.Eq, std.Show)
+pub struct TelemetryInstance {
+    metric_prefix: str,
+    attach_service_name: bool,
+    task_queue_label_strategy: TaskQueueLabelStrategy,
+}
+
+/// Build a telemetry instance from options (upstream's `telemetry_init`).
+pub fn TelemetryInstance.from_options(move options: TelemetryOptions) -> TelemetryInstance {
+    TelemetryInstance {
+        metric_prefix: options.metric_prefix,
+        attach_service_name: options.attach_service_name,
+        task_queue_label_strategy: options.task_queue_label_strategy,
+    }
+}
+
+/// The prefix applied to every metric this instance produces (their `metric_prefix` field).
+pub fn TelemetryInstance.metric_prefix(move t: TelemetryInstance) -> str {
+    t.metric_prefix
+}
+
+/// Whether this instance attaches the service name to its metrics (their
+/// `attach_service_name` field).
+pub fn TelemetryInstance.attach_service_name(move t: TelemetryInstance) -> bool {
+    t.attach_service_name
+}
+
+/// The task-queue label strategy this instance uses (their `task_queue_label_strategy` field).
+pub fn TelemetryInstance.task_queue_label_strategy(move t: TelemetryInstance) -> TaskQueueLabelStrategy {
+    t.task_queue_label_strategy
+}
+
+/// The default key-value attributes this instance attaches to its metrics (their private
+/// `default_kvs`).
+///
+/// Upstream returns one `MetricKeyValue` ("service_name", "temporal-core-sdk") when
+/// `attach_service_name` is set, and an empty vector otherwise. This port returns the same
+/// as a `std.Map` of one entry, or an empty map.
+pub fn TelemetryInstance.default_kvs(move t: TelemetryInstance) -> std.Map<str, str> {
+    let kvs: std.Map<str, str> = std.Map.new<str, str>()
+    if t.attach_service_name {
+        kvs.insert("service_name", move TELEM_SERVICE_NAME)
+    }
+    kvs
+}
+
+/// Help you construct an [EnvFilter] compatible filter string which will forward all core
+/// module traces at `core_level` and all others (from 3rd party modules, etc) at `other_level`.
+///
+/// Ported from `crates/common/src/telemetry.rs` @ 5aee6c9. Upstream's `Level` is
+/// `tracing::Level`; Blood has no tracing level type, so the levels are their text names
+/// ("TRACE", "DEBUG", "INFO", "WARN", "ERROR") and the format string is the same shape.
+pub fn construct_filter_string(core_level: str, other_level: str) -> str {
+    "$other_level,temporalio_common=$core_level,temporalio_sdk_core=$core_level,temporalio_client=$core_level,temporalio_sdk=$core_level"
+}

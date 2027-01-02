@@ -1,0 +1,201 @@
+namespace temporalio.common
+
+// Tests for `metrics.blood` — the metrics value types.
+//
+// Parity oracle: temporalio/sdk-rust `crates/common/src/telemetry/metrics.rs` and
+// `crates/common/src/telemetry/metrics/core.rs` @ 5aee6c9.
+//
+// Upstream's `metrics.rs` has one `#[cfg(test)]` module (`mod tests`, gated on the
+// `core-telemetry-bridge` feature) whose single leg is `gauge_clones_update_independent_heartbeat_counts`.
+// That leg asserts that a cloned gauge updates INDEPENDENT heartbeat counters — a property
+// of upstream's `Arc<AtomicU64>` heartbeat metric, which this port does not have (see the
+// file header and the ledger). Upstream's `prometheus_meter.rs` `mod tests` has five legs
+// (`test_prometheus_meter_dynamic_labels`, `test_extend_attributes`,
+// `test_workflow_e2e_latency_buckets`, `can_record_with_no_labels`,
+// `test_overlapping_fields`, `metric_name_dashes`, `invalid_metric_name`) — these assert
+// the PROMETHEUS LABEL rules, which live in `OrderedPromLabelSet` and ARE ported.
+//
+// The legs below port the label rules and the value shapes.
+
+test "metric parameters carry a name, a description and a unit" {
+    // Their `MetricParameters` with its three fields.
+    let params: MetricParameters = MetricParameters.new("temporal_test_latency", "a latency", "ms")
+    assert params.name == "temporal_test_latency"
+    assert params.description == "a latency"
+    assert params.unit == "ms"
+}
+
+test "metric parameters from a name have empty description and unit" {
+    // Their `impl From<&'static str> for MetricParameters`: the name, with an empty
+    // description and an empty unit.
+    let params: MetricParameters = MetricParameters.from_name("temporal_test_count")
+    assert params.name == "temporal_test_count"
+    assert params.description == ""
+    assert params.unit == ""
+}
+
+test "a metric value carries a string, an integer, a float or a boolean" {
+    // Their `MetricValue` enum with its four variants.
+    assert MetricValue.String("abc") == MetricValue.String("abc")
+    assert MetricValue.Int(7i64) == MetricValue.Int(7i64)
+    assert MetricValue.Float(1.5) == MetricValue.Float(1.5)
+    assert MetricValue.Bool(true) == MetricValue.Bool(true)
+    assert MetricValue.String("abc") != MetricValue.Int(7i64)
+}
+
+test "a metric value renders its own text" {
+    // Their `impl Display for MetricValue`.
+    let text: str = ""
+    std.Show.show(MetricValue.String("abc"), mut text)
+    assert text == "abc"
+
+    let number: str = ""
+    std.Show.show(MetricValue.Int(42i64), mut number)
+    assert number == "42"
+
+    let flag: str = ""
+    std.Show.show(MetricValue.Bool(true), mut flag)
+    assert flag == "true"
+}
+
+test "a metric key-value pair carries a key and a value" {
+    // Their `MetricKeyValue::new`.
+    let kv: MetricKeyValue = MetricKeyValue.new("task_queue", MetricValue.String("default"))
+    assert kv.key == "task_queue"
+    assert kv.value == MetricValue.String("default")
+}
+
+test "new attributes hold their key-value pairs" {
+    // Their `NewAttributes` and its `From<Vec<MetricKeyValue>>`.
+    let attributes: NewAttributes = NewAttributes.new([
+        MetricKeyValue.new("a", MetricValue.String("1")),
+        MetricKeyValue.new("b", MetricValue.String("2")),
+    ])
+    assert attributes.attributes.len() == 2u64
+    assert attributes.attributes[0].key == "a"
+    assert attributes.attributes[1].key == "b"
+}
+
+test "new attributes default to empty" {
+    // Their `NewAttributes::default()`.
+    let attributes: NewAttributes = NewAttributes.default()
+    assert attributes.attributes.len() == 0u64
+}
+
+test "new attributes extend with more key-value pairs" {
+    // Their `NewAttributes::extend`.
+    let attributes: NewAttributes = NewAttributes.new([MetricKeyValue.new("a", MetricValue.String("1"))])
+    let extended: NewAttributes = NewAttributes.extend(attributes, [
+        MetricKeyValue.new("b", MetricValue.String("2")),
+        MetricKeyValue.new("c", MetricValue.String("3")),
+    ])
+    assert extended.attributes.len() == 3u64
+    assert extended.attributes[0].key == "a"
+    assert extended.attributes[2].key == "c"
+}
+
+test "empty attributes are empty" {
+    // Their `MetricAttributes::Empty`.
+    let attributes: MetricAttributes = MetricAttributes.empty()
+    assert attributes == MetricAttributes.Empty
+    assert MetricAttributes.key_values(attributes).len() == 0u64
+}
+
+test "otel attributes carry their key-value pairs" {
+    // Their `MetricAttributes::OTel { kvs }`.
+    let attributes: MetricAttributes = MetricAttributes.otel([
+        MetricKeyValue.new("task_queue", MetricValue.String("default")),
+    ])
+    let kvs: std.Vec<MetricKeyValue> = MetricAttributes.key_values(attributes)
+    assert kvs.len() == 1u64
+    assert kvs[0].key == "task_queue"
+}
+
+test "no-op attributes carry their labels" {
+    // Their `MetricAttributes::NoOp(Arc<HashMap<String, String>>)`.
+    let labels: std.Map<str, str> = std.Map.new<str, str>()
+    labels.insert("task_queue", "default")
+    let attributes: MetricAttributes = MetricAttributes.NoOp(labels)
+    let kvs: std.Vec<MetricKeyValue> = MetricAttributes.key_values(attributes)
+    assert kvs.len() == 1u64
+    assert kvs[0].key == "task_queue"
+    assert kvs[0].value == MetricValue.String("default")
+}
+
+test "a prometheus label set replaces dashes with underscores" {
+    // Their `OrderedPromLabelSet::add_kv`: "Replace '-' with '_' per Prom naming
+    // requirements". This is upstream's `metric_name_dashes` rule.
+    let set: OrderedPromLabelSet = OrderedPromLabelSet.add_kv(
+        OrderedPromLabelSet.new(),
+        MetricKeyValue.new("task-queue-name", MetricValue.String("default")),
+    )
+    let labels: std.Map<str, str> = OrderedPromLabelSet.as_prom_labels(set)
+    assert labels.contains("task_queue_name")
+    assert labels.contains("task-queue-name") == false
+}
+
+test "a prometheus label set renders its values as strings" {
+    // Their `OrderedPromLabelSet::as_prom_labels` returns a `HashMap<&str, String>`.
+    let set: OrderedPromLabelSet = OrderedPromLabelSet.add_kv(
+        OrderedPromLabelSet.new(),
+        MetricKeyValue.new("count", MetricValue.Int(7i64)),
+    )
+    let labels: std.Map<str, str> = OrderedPromLabelSet.as_prom_labels(set)
+    let value: std.Option<str> = labels.get_cloned("count")
+    assert value.is_some()
+    assert (value ?? "") == "7"
+}
+
+test "a prometheus label set is built from new attributes" {
+    // Their `impl From<NewAttributes> for OrderedPromLabelSet`.
+    let attributes: NewAttributes = NewAttributes.new([
+        MetricKeyValue.new("task_queue", MetricValue.String("default")),
+        MetricKeyValue.new("namespace", MetricValue.String("ns")),
+    ])
+    let set: OrderedPromLabelSet = OrderedPromLabelSet.from_attributes(attributes)
+    let keys: std.Vec<str> = OrderedPromLabelSet.keys_ordered(set)
+    assert keys.len() == 2u64
+    assert keys.contains("task_queue")
+    assert keys.contains("namespace")
+}
+
+test "an empty prometheus label set has no keys" {
+    // Their `OrderedPromLabelSet::new`.
+    let set: OrderedPromLabelSet = OrderedPromLabelSet.new()
+    assert OrderedPromLabelSet.keys_ordered(set).len() == 0u64
+}
+
+test "prometheus attributes carry their label set" {
+    // Their `MetricAttributes::Prometheus { labels }`.
+    let set: OrderedPromLabelSet = OrderedPromLabelSet.add_kv(
+        OrderedPromLabelSet.new(),
+        MetricKeyValue.new("task_queue", MetricValue.String("default")),
+    )
+    let attributes: MetricAttributes = MetricAttributes.prometheus(set)
+    let kvs: std.Vec<MetricKeyValue> = MetricAttributes.key_values(attributes)
+    assert kvs.len() == 1u64
+    assert kvs[0].key == "task_queue"
+}
+
+test "a metric kind names the instrument to create" {
+    // Their `MetricKind` enum with its seven variants.
+    assert MetricKind.Counter == MetricKind.Counter
+    assert MetricKind.Gauge == MetricKind.Gauge
+    assert MetricKind.GaugeF64 == MetricKind.GaugeF64
+    assert MetricKind.Histogram == MetricKind.Histogram
+    assert MetricKind.HistogramF64 == MetricKind.HistogramF64
+    assert MetricKind.HistogramDuration == MetricKind.HistogramDuration
+    assert MetricKind.UpDownCounter == MetricKind.UpDownCounter
+    assert MetricKind.Counter != MetricKind.Gauge
+}
+
+test "a metric update carries the value to record" {
+    // Their `MetricUpdateVal` enum with its six variants.
+    assert MetricUpdateVal.Delta(1u64) == MetricUpdateVal.Delta(1u64)
+    assert MetricUpdateVal.DeltaF64(1.5) == MetricUpdateVal.DeltaF64(1.5)
+    assert MetricUpdateVal.Value(2u64) == MetricUpdateVal.Value(2u64)
+    assert MetricUpdateVal.ValueF64(2.5) == MetricUpdateVal.ValueF64(2.5)
+    assert MetricUpdateVal.Duration(std.time.seconds(1)) == MetricUpdateVal.Duration(std.time.seconds(1))
+    assert MetricUpdateVal.SignedDelta(-3i64) == MetricUpdateVal.SignedDelta(-3i64)
+    assert MetricUpdateVal.Delta(1u64) != MetricUpdateVal.Value(1u64)
+}
