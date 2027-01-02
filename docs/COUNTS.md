@@ -781,14 +781,28 @@ delta than a dozen new lanes would suggest.
 > Temporal's 128 MiB decode limit, so any payload over 4 MiB cannot be sent
 > end-to-end.
 >
-> **Re-measured 2027-01-02 at `13aecb6` (audit #5).** The PR count, the offline
-> row and the live row above were stale — they read 104 PRs merged (105
-> opened), 1044 offline passed / 94 skipped and 1129 live passed. The
-> measurements now: `gh pr list --state all --limit 300 --json number,state,mergedAt
-> --jq 'length'` → **112** opened, **111** merged (#16 closed-unmerged);
-> `blood test` → **1067 passed / 96 skipped / 0 failed** (1163 declared);
-> `tools/status.sh --print` → the live row **1154 passed / 9 skipped**. The
-> parity split was already current (94 / 29).
+> **Re-measured 2027-01-02 at `bc1b8b8` (audit #5's second pass).** The headline above
+> was stale in five places and now reads the current measurement: **113 PRs merged**
+> (114 opened), **1074 offline passed / 97 skipped** and **1162 live passed**, with the
+> parity split at **488 / 100 / 21** (inclusive) and **450 / 98 / 21** (contemporaneous).
+> The commands: `gh pr list --state all --limit 300 --json number,state,mergedAt
+> --jq 'length'` → **114** opened, `--state merged` → **113**; `blood test` →
+> **1074 passed / 97 skipped / 0 failed** (1171 declared); `tools/status.sh --print` →
+> the live row **1162 passed / 9 skipped**; `tools/count-parity.py --totals` → the two
+> canonical lines above.
+>
+> **What moved, and why it is not new work.** The `deferred` count fell **29 → 21**
+> while `matched` moved only **486 → 488**. **#113 (the deferred triage) re-read seven
+> ledgers whose coverage already existed** — each of its commits says *"Restated
+> `different`. No new test."* — and **#114 (the `buffer_wft_if_outstanding_work` lane)
+> flipped `queries_handled_before_next_wft` `deferred → different`** with its live leg.
+> The two genuinely new rows are #113's two new legs. **So `deferred` fell by eight
+> because eight ledgers were re-read, not because eight porting gaps closed.** A reader
+> comparing the two roll-ups should read `different` +6 and `deferred` −8 as *the same
+> eight rows moving one column right*, with two new rows added.
+>
+> *(The `13aecb6` reading — 111 PRs merged / 112 opened, 1067 offline / 96 skipped,
+> 1154 live, and the parity split at 94 / 29 — is the prior snapshot.)*
 
 > **Re-verified 2027-01-02 (the lane-owner proxy's appendix pass).** The
 > headline above is unchanged **except** for the verdict split, which moved by
@@ -933,7 +947,8 @@ legs re-cite machine-level ports; stage 4's `replay_using_wf_function` row is
 `already matched` from stage 1 and is inside the 12, not a new port).
 
 *The `different` / `deferred` split in this table was stale (it read 90 / 31 and
-92 / 31) until audit #5 re-measured it at `13aecb6` on 2027-01-02. The
+92 / 31) until audit #5 re-measured it at `13aecb6` on 2027-01-02, and was re-measured
+again at `bc1b8b8` after #113 and #114. The
 `tools/count-parity.py --check` gate reads the two canonical lines at the end of
 this document, not this table — so the table could drift without failing the
 gate. It now carries the measurement's own split.*

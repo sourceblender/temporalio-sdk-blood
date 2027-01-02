@@ -43,7 +43,7 @@ test that pins the 28 is
 Every RPC that is not ported has a ledger row naming what blocks it
 ([docs/API-AUDIT.md](docs/API-AUDIT.md) §0.5).
 
-The 96 offline skips are live-gated (95 live legs + the `TODO(envelope)` leg, which is
+The 97 offline skips are live-gated (96 live legs + the `TODO(envelope)` leg, which is
 capped by grpc 0.0.28's 4 MiB h2 send limit); the 9 live skips are the sdk-rust
 `hello-world-worker` interop legs (4 of them need `TEMPORAL_RUST_WORKER=1`), the four
 deferred worker-heartbeat legs, and that same envelope leg. The parity roll-up is

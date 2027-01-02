@@ -10,13 +10,13 @@ the vendored `.proto` trees keep their own upstream licenses.
 is given) or **points at a ledger section**. A *snapshot* says so and carries the SHA it
 was verified at. Nothing here is marketing.
 
-**State as of** `13aecb6` (`origin/main`), **2027-01-02**. 112 PRs, 111 merged.
+**State as of** `bc1b8b8` (`origin/main`), **2027-01-02**. 114 PRs, 113 merged.
 
-*Re-measured 2027-01-02 at `13aecb6` (audit #5). The header previously read
-`dc9b017` / 2027-01-04 / 105 PRs / 104 merged — the PR count moved as #107–#112
-landed, and the SHA is now the tree this document was verified against. The PR
-figures come from `gh pr list --state all --limit 300 --json number,state,mergedAt
---jq 'length'` (112) and `--state merged` (111); #16 is the one closed-unmerged PR.*
+*Re-measured 2027-01-02 at `bc1b8b8` (audit #5's second pass). The header previously read
+`13aecb6` / 112 PRs / 111 merged — #113 (the deferred triage) and #114 (the
+`buffer_wft_if_outstanding_work` lane) landed in between. The PR figures come from
+`gh pr list --state all --limit 300 --json number,state,mergedAt --jq 'length'` (114) and
+`--state merged` (113); #16 is the one closed-unmerged PR.*
 
 > **PR #105 (the multi-worker registry) landed while this document was being written,**
 > so every number here is re-measured at the merged state — not at the state this branch
@@ -39,21 +39,27 @@ figures come from `gh pr list --state all --limit 300 --json number,state,merged
 
 | | count | command |
 |---|---:|---|
-| offline passes | **1067** | `blood test` → `passed=1067` |
-| offline skips | **96** | 95 live-gated legs + 1 `TODO(envelope)` leg |
+| offline passes | **1074** | `blood test` → `passed=1074` |
+| offline skips | **97** | 96 live-gated legs + 1 `TODO(envelope)` leg |
 | offline failures | **0** | every run, on every machine |
-| declared | **1163** | `blood test --list` |
-| live passes | **1154** | `TEMPORAL_LIVE=1 blood test` — a *clean* run; see §1.5 |
+| declared | **1171** | `blood test --list` |
+| live passes | **1162** | `TEMPORAL_LIVE=1 blood test` — a *clean* run; see §1.5 |
 | live skips | **9** | 4 Rust-worker-gated + 4 deferred-heartbeat + 1 envelope |
 
-*Re-measured 2027-01-02 at `13aecb6` (audit #5). The table previously read 1039 offline
-passes / 93 skips / 1132 declared / 1123 live passes — the figures at `dc9b017`
-(2027-01-04). The commands above produce the current numbers: `blood test` reports
-`picked=1163 executed=858 passed=1067 failed=0 skipped=96 cached=305`, and
-`tools/status.sh --print` measures the live row (1154 passed / 9 skipped / 0 failed).
-The 95 live-gated legs break down as 23 `temporalio.client.live` + 45
+*Re-measured 2027-01-02 at `bc1b8b8` (audit #5's second pass). The table previously read
+1067 offline passes / 96 skips / 1163 declared / 1154 live passes — the `13aecb6` figures.
+**The offline row grew by 7 tests**: #113 (the deferred triage) added **2 new legs** and
+#114 (the `buffer_wft_if_outstanding_work` lane) added its live leg and neighbours. The
+commands above produce the current numbers: `blood test` reports
+`picked=1171 executed=1171 passed=1074 failed=0 skipped=97`, and
+`tools/status.sh --print` measures the live row (1162 passed / 9 skipped / 0 failed).
+The 96 live-gated legs break down as 23 `temporalio.client.live` + 46
 `temporalio.core.live` + 15 `temporalio.sdk.live` + 12 further `temporalio.core.*`
 legs (`core.worker` 7, `core.timer` 2, `core.docker` 2, `core.cache` 1).*
+
+*(The `13aecb6` reading — 1067 offline / 96 skips / 1163 declared / 1154 live, with 95
+live-gated legs — and the `dc9b017` one before it — 1039 / 93 / 1132 / 1123 — are the
+prior snapshots.)*
 
 **The offline row is the reliable one.** The **client** live subset — the one CI's
 `live-client` job runs — is stable too: `TEMPORAL_LIVE=1 blood test packages/client -k live`
@@ -79,8 +85,8 @@ its own name so a failure reports as that gate failing, not as a confusing `test
 ### 1.3 The parity roll-up — two scopes, both measured
 
 ```
-contemporaneous: 59 tables, 571 rows, 448 matched, 92 different, 29 deferred, 2 unclassified
-inclusive:       60 tables, 611 rows, 486 matched, 94 different, 29 deferred, 2 unclassified
+contemporaneous: 59 tables, 571 rows, 450 matched, 98 different, 21 deferred, 2 unclassified
+inclusive:       60 tables, 611 rows, 488 matched, 100 different, 21 deferred, 2 unclassified
 ```
 
 `python3 tools/count-parity.py --totals`. The two scopes are **not merged**:
@@ -90,12 +96,19 @@ reconstruction, not a contemporaneous lane); `inclusive` adds it back — a diff
 (exclusion notes and one malformed row), never dropped silently. The multi-worker
 registry lane (#105) added its 18-leg parity table, so both scopes moved.
 
-*Re-measured 2027-01-02 at `13aecb6` (audit #5). The roll-up's `different` /
-`deferred` split moved as the `feat/wft-order` (#109), `feat/worker-restart` (#112)
-and `feat/live-load` (#111) lanes flipped rows: the previous reading said
-87 / 34 and 89 / 34 deferred; the measurement now says **92 / 29** and
-**94 / 29** — five rows moved from `deferred` to `different`, not new rows.*
-`docs/COUNTS.md` carries the same two lines.
+*Re-measured 2027-01-02 at `bc1b8b8` (audit #5's second pass, after #113 and #114).
+**`deferred` fell 29 → 21 and `different` rose 94 → 100 — and that is
+reclassification, not new work.** #113 (the deferred triage) moved **seven** rows from
+`deferred` to a verdict the coverage already had — each of its commits says *"Restated
+`different`. No new test."* — and #114 (the `buffer_wft_if_outstanding_work` lane) flipped
+`queries_handled_before_next_wft` `deferred → different` with its live leg. **`matched`
+moved only 486 → 488**, because the two genuinely *new* rows are #113's two new legs, not
+the reclassified ones. The table and row counts (59 / 571 and 60 / 611) are unchanged.
+Read the fall in `deferred` as "seven ledgers were re-read and restated", not as "seven
+porting gaps closed".* `docs/COUNTS.md` carries the same two lines.
+
+*(The `13aecb6` reading — 92 / 29 and 94 / 29 deferred — and the one before it — 87 / 34
+and 89 / 34 — are the prior snapshots.)*
 
 ### 1.4 The machine inventory
 
@@ -164,7 +177,7 @@ rather than a list/status enum. All 5 are **matched** against their upstream ora
 | timer chain — two timers across three workflow tasks, each fire advancing the history | `integ_tests/workflow_tests/timers.rs` |
 | upsert-search-attributes — the patch machinery's upsert lands in the history | `integ_tests/workflow_tests/patches.rs::writes_change_markers` |
 
-**The live suite's flakiness, stated rather than hidden.** `1154 live / 0 failed` is what a
+**The live suite's flakiness, stated rather than hidden.** `1162 live / 0 failed` is what a
 **clean** run reports, and `tools/status.sh` measured exactly that. But four consecutive
 `TEMPORAL_LIVE=1 blood test packages/core` runs on the same dev server gave **2 clean runs
 and 2 runs with a failure**, and the failing leg was **different each time**
@@ -201,7 +214,7 @@ self-test still reproduces PR #85's published upstream figures exactly.
 | **their** public surface (sdk-rust `5aee6c9`, 4 crates) | 452 | 662 | 24 | 1138 |
 | **our** `temporalio.client` | 113 | 392 | 18 | 523 |
 | **our** `temporalio.common` | 31 | 167 | 15 | 213 |
-| **our** `temporalio.core` *(out of scope upstream)* | 282 | 892 | 51 | 1225 |
+| **our** `temporalio.core` *(out of scope upstream)* | 283 | 896 | 51 | 1230 |
 | **our** `temporalio.sdk` | 51 | 77 | 6 | 134 |
 | **our** `temporalio.workflow` *(out of scope upstream)* | 54 | 89 | 0 | 143 |
 
@@ -215,11 +228,16 @@ client+core source. Commands: [docs/API-AUDIT.md](docs/API-AUDIT.md).
 The metric's **limits are stated in the audit** (`docs/API-AUDIT.md` §0.0) and summarised
 in §5.
 
-*Re-measured 2027-01-02 at `13aecb6` (audit #5). The table previously read client
-112/383/18/**513**, core 281/890/51/**1222** and workflow 54/86/0/**140**, with
-**30.1 %** coverage (136 of 452) and `temporalio-sdk` at 25/85 = 29.4 %. The current
-figures come from `python3 tools/api-audit-count.py`, whose `--self-test` still
+*Re-measured 2027-01-02 at `bc1b8b8` (audit #5's second pass). Only the `core` row moved
+since `13aecb6` — 282 / 892 / 51 / **1225** → **283 / 896 / 51 / 1230**, the WFT-buffer
+lane's `tb_buffer` / `tb_take_next` pair. **The coverage figures are unchanged at
+30.3 %** (137 of 452): #113 and #114 added *implementations*, not new mapped type names.
+The current figures come from `python3 tools/api-audit-count.py`, whose `--self-test` still
 reproduces PR #85's published upstream figures exactly.*
+
+*(The `13aecb6` reading — client 112/383/18/**513**, core 281/890/51/**1222**, workflow
+54/86/0/**140**, **30.1 %** coverage (136 of 452), `temporalio-sdk` 25/85 = 29.4 % — is the
+prior snapshot.)*
 
 ---
 
@@ -236,7 +254,7 @@ blood --version          # -> 0.0.28
 
 # 1. the offline suite — ~40s, no server needed
 blood test
-#    -> picked=1163 passed=1067 skipped=96 failed=0
+#    -> picked=1171 passed=1074 skipped=97 failed=0
 
 # 2. the gates that need no server
 blood check
@@ -334,7 +352,7 @@ re-verified" → "Parity — the leftovers that stay blocked" (2027-01-02).
 |---|---|
 | `continue_as_new.rs::clear_search_attributes_on_continue_as_new` | **LANDED** (`feat/start-options`, 2027-01-02): `WorkflowStartOptions.search_attributes` (`packages/client`) + the SDK live leg `packages/sdk/clear_search_attrs_live_tests.blood`. Different: the dev-server key divergence (their `CustomTextField` needs the unported operator service) is dated in the leg's doc |
 | `continue_as_new.rs::continue_as_new_suggested_flag_exposed` | **LANDED** (`feat/start-options`, 2027-01-02): `WorkflowContext.continue_as_new_suggested` (`packages/workflow`) — the core half was already there; the lang half landed too. Different: their persistent-future vs the port's replay-from-the-top encoding is dated in the leg's doc |
-| `continue_as_new.rs::wf_completing_with_continue_as_new` | a leg for `ContinueAsNewOptions.initial_versioning_behavior` |
+| `continue_as_new.rs::wf_completing_with_continue_as_new` | **LANDED** (`packages/sdk/command_surface_tests.blood::wf_completing_with_continue_as_new`): the canned `canned_timer_then_continue_as_new("1")` through `fake_sdk_run`, with the mock's completion assert checking `StartTimer` then `ContinueAsNewWorkflowExecution` carrying `initial_versioning_behavior == AutoUpgrade` |
 | `workflow_tests.rs::nondeterminism_errors_fail_workflow_when_configured_to` | **LANDED** (`feat/worker-restart`): SDK live leg, both rstest shapes. Different: no prometheus scrape; cache 0 so no sticky reset |
 | `workflow_tests.rs::wft_timeout_doesnt_create_unsolvable_autocomplete` | the remote-activity WFT-timeout heartbeat |
 | `workflow_tests.rs::slow_completes_with_small_cache` | the worker-interceptor seam |
@@ -342,35 +360,42 @@ re-verified" → "Parity — the leftovers that stay blocked" (2027-01-02).
 | `workflow_tests.rs::history_out_of_order_on_restart` | **LANDED** (`feat/worker-restart`): SDK live leg, `get_result` is `Failed`. Different: stop on `TimerStarted`; LA flag set in the test |
 | `queries_tests.rs::fail_legacy_query` (`with_nde: true` case) | the live closed-workflow query replay (`TMPRL1100`) — their convert does not consult the set for a legacy query (`kind == Task`) |
 | `workflow_tests.rs::pass_timer_summary_to_metadata` | **LANDED** (`feat/start-options`, 2027-01-02): `TimerOptions.summary` (`packages/workflow`) + the offline leg `packages/sdk/timer_tests.blood`. Different: the port's leg is the direct-drive shape — dated in the leg's doc |
-| `workflow_tests.rs::shutdown_aborts_actively_blocked_poll` | the core-level `PollError::ShutDown` leg (the parked-poll behaviour **is** proven, one layer up) |
-| `queries_tests.rs::queries_handled_before_next_wft` | `buffer_wft_if_outstanding_work` |
+| `workflow_tests.rs::shutdown_aborts_actively_blocked_poll` | covered AT A DIFFERENT LAYER (verified 2027-01-03): `packages/sdk/poll_shutdown_live_tests.blood::live: stop during a parked poll exits promptly and the queue still completes` proves a parked long poll unblocks on the stop request (`elapsed_ms < 8000`), then a new run on the same queue completes. Different: the SDK layer, not the core-level `PollError::ShutDown` leg |
+| `queries_tests.rs::queries_handled_before_next_wft` | **LANDED** (`feat/wft-buffer`, PR #114): the poll loop now buffers a NEW task when the run holds an ACTIVATION (`tb_buffer` / `tb_take_next` mirror `BufferedTasks`). Different: the leg's choreography — init completes before the query RPCs, the signal rides the SECOND query, and no sleep; the kinds assert `[query, query, signal, eviction]` |
 | `cancel_wf.rs::workflow_cancellation_propagates_to_operations` | `WorkflowContext.wait_condition` |
-| `cancel_wf.rs::wf_completing_with_cancelled` | a leg **named** for it (the same canned history is driven by `wt_timer_then_cancel_req`) |
+| `cancel_wf.rs::wf_completing_with_cancelled` | **LANDED** — the leg is **named** for it: `packages/sdk/update_cancel_patch_tests.blood::wf_completing_with_cancelled` (the fired timer then the cancel request end the run with `CancelWorkflowExecution`). Different: the mini-runner was replaced by the real lang runner |
 | `cancel_wf.rs::workflow_cancellation_records_details` + 3 siblings | **covered by the SDK-level cancel surface** (PR #102) — re-homed, mini-runner replaced by the real lang runner |
 
 *(The table groups 15 rows into 14 lines: the four re-homed `cancel_wf.rs` rows share a
 blocker. The failure-error set is ported; those two live legs no longer share it.)*
 
-*Re-verified 2027-01-02 at `13aecb6` (audit #5). Three rows had drifted: the table still
-read "blocked on `WorkflowStartOptions.search_attributes`", "blocked on
-`WorkflowContext.continue_as_new_suggested`" and "blocked on `TimerOptions.summary`", while
-the CLONE-MAP's own ledger records all three as **LANDED** by the tail lane
-(`feat/start-options`, 2027-01-02) and the tree carries the legs. The rows above now say
-LANDED. The CLONE-MAP is the source of truth for these verdicts — this table is a summary
-of it.*
+*Re-verified 2027-01-02 at `bc1b8b8` (audit #5's second pass). Four more rows had
+drifted: `wf_completing_with_continue_as_new`, `shutdown_aborts_actively_blocked_poll`,
+`queries_handled_before_next_wft` and `wf_completing_with_cancelled` all read "blocked
+on X" here while the CLONE-MAP's own ledger records them as **LANDED / covered at a
+different layer**. **Ten of the 15 rows are now `different` and five are still
+`deferred`** — the ledger's own split at `bc1b8b8`. The CLONE-MAP is the source of truth
+for these verdicts; this table is a summary of it.*
 
 ### 4.2 The deferred parity rows, in total
 
-**29 deferred rows** across the roll-up (inclusive scope), concentrated in: the INTEG-TAIL
-ledger (10), the worker-descriptor integ legs (4), the tuner (3), the schedules surface (2),
-the activity heartbeat (2), the sticky-queue table (2), and the local-activity / replay /
+**21 deferred rows** across the roll-up (inclusive scope), concentrated in: the INTEG-TAIL
+ledger (5), the worker-descriptor integ legs (4), the tuner (3), the schedules surface (2),
+the activity heartbeat (2), the sticky-queue table (2), and the local-activity /
 update-protocol / options / re-homed-`cancel_wf` tables (1 each).
 
-*Re-measured 2027-01-02 at `13aecb6` (audit #5). The previous reading said **34**
-deferred rows; the measurement now says **29** — five rows moved from `deferred` to
-`different` as the `feat/wft-order` (#109) and `feat/worker-restart` (#112) lanes
-landed. The per-table split above is `tools/count-parity.py --json`'s own
-`deferred` count per table, not a hand tally.*
+*Re-measured 2027-01-02 at `bc1b8b8` (audit #5's second pass). The previous reading said
+**29** deferred rows; the measurement now says **21** — **eight** rows moved from
+`deferred` to `different`, and that is **reclassification, not new work**: #113 (the
+deferred triage) re-read seven ledgers whose coverage already existed (each of its
+commits says *"Restated `different`. No new test."*), and #114 (the
+`buffer_wft_if_outstanding_work` lane) flipped `queries_handled_before_next_wft`
+`deferred → different` with its live leg. The INTEG-TAIL ledger's share fell 10 → **5**.
+The per-table split above is `tools/count-parity.py --json`'s own `deferred` count per
+table, not a hand tally.*
+
+*(The `13aecb6` reading said 34, then 29 deferred; the 34 was itself the product of five
+`deferred → different` flips by #109 and #112.)*
 
 ### 4.3 The known gaps
 
@@ -411,14 +436,16 @@ Listed because a submission that hides its weak numbers is not reviewable.
 
 1. **Parity rows are rows, not unique upstream tests.** 611 inclusive rows ≠ 611 distinct
    upstream tests. One upstream test can carry several rows (different *legs* — the roll-up
-   keys on *(upstream name, leg)*); **124** rows are **grouping rows** whose "ours" cell reads
+   keys on *(upstream name, leg)*); **125** rows are **grouping rows** whose "ours" cell reads
    "same name" and stands for a family of legs; **40** more carry a behavioural description
    rather than a name. **611 is a row count, not a test count.**
-   *Re-measured 2027-01-02 at `13aecb6` (audit #5): the previous reading said 143 grouping
-   rows and 41 behavioural ones. The counts come from `tools/count-parity.py --json`'s own
+   *Re-measured 2027-01-02 at `bc1b8b8` (audit #5's second pass): the previous reading said
+   124 grouping rows and 40 behavioural ones; #114's landed leg added one more "same name"
+   row. (Two readings ago it said 143 and 41.) The counts come from
+   `tools/count-parity.py --json`'s own
    table population (the 3 excluded surface tables dropped), with the "ours" cell read as
-   the cell before the `status` column: 610 well-formed rows, of which 124 contain
-   "same name" (114 exactly "same name", 10 variants such as
+   the cell before the `status` column: 610 well-formed rows, of which 125 contain
+   "same name" (115 exactly "same name", 10 variants such as
    `` `gap_la_marker_tests.blood` same name ``) and 40 carry a prose description
    instead of a name.*
 2. **The API coverage is name-level, not shape-level.** A port type that covers an upstream
