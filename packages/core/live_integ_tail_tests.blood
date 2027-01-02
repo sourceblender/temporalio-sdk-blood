@@ -562,6 +562,215 @@ priv fn live_start_timer_cmd(
 }
 
 // ---------------------------------------------------------------------------------------------
+// Leg 5 — `continue_as_new_reseeds_named_random_streams`: the continued run is INDEPENDENTLY
+// SEEDED. Their oracle: `workflow_tests/continue_as_new.rs::continue_as_new_reseeds_named_random_streams`.
+//
+// Their workflow draws one value from a NAMED random stream (`ctx.random_stream(
+// "continue-as-new-test").random::<u64>()`) and continues as new; the continued run draws again
+// and the two values must DIFFER — "continue-as-new should independently seed named streams".
+//
+// The port asserts the SAME causal fact at the layer the CORE mini-runner can read: the
+// continued run's randomness seed DIFFERS from the first run's. The core derives each run's
+// seed from that run's OWN id (`str_to_randomness_seed(attrs.original_execution_run_id)` —
+// their `str_to_randomness_seed(&attrs.original_execution_run_id)`, byte-for-byte the same
+// call), and upstream's named stream is seeded FROM that seed
+// (`named_random_seed(randomness_seed, name)` — a SipHash-1-3 over the seed and the name).
+// So a per-run seed is exactly what makes the named stream independent, and the port reads it
+// off the `InitializeWorkflow` job the core hands lang.
+//
+// Divergence (2027-01-02): **the port asserts the RUN's reseeded seed, not a DRAW from a
+// named stream.** The named-random-stream surface (`ctx.random_stream(name)`) is NOT in the
+// tree — `WorkflowContext.random` is the single unnamed stream — and it belongs to
+// `packages/workflow`, which another lane owns. The port's assertion is the upstream
+// assertion's CAUSE, not its effect: upstream's named stream is a pure function of the run's
+// seed and the name, so distinct seeds give distinct first draws. The port ALSO asserts the
+// seed equals `str_to_randomness_seed(the run's own id)`, which is what makes the two runs'
+// seeds differ in the first place.
+//
+// Divergence (2027-01-02): **the port's chain is TWO runs, not one-and-a-half.** Their
+// workflow continues as new exactly once and the pair of draws is compared. The port's
+// mini-runner plays lang by hand, so it drives the chain explicitly: the first run continues
+// as new, the second run completes, and the two `InitializeWorkflow` jobs' seeds are compared.
+// ---------------------------------------------------------------------------------------------
+
+test "live integ: continue_as_new_reseeds_named_random_streams — the continued run is independently seeded" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, tls.Disabled } {
+        if !live_enabled() {
+            std.test.skip("set TEMPORAL_LIVE=1 with `temporal server start-dev` running on 127.0.0.1:7233")
+        }
+        let options = temporalio.client.ConnectionOptions.new(live_address())
+        let options = temporalio.client.ConnectionOptions.set_client_name(move options, "temporal-blood-integ-can-seed")
+        let options = temporalio.client.ConnectionOptions.with_compression(move options, .None)
+        let options = temporalio.client.ConnectionOptions.set_identity(move options, "blood-integ-can-seed")
+        let pool_config: temporalio.client.Connection = temporalio.client.Connection.from_options(options.clone())
+        provide {
+            temporalio.client.ChannelPool.Live(pool_config),
+            temporalio.client.GrpcCaller.Network,
+            std.sys.Clock.Live,
+            std.sys.Random.Live,
+        } {
+            let conn: temporalio.client.Connection = temporalio.client.Connection.connect(move options)?
+            let client = temporalio.client.Client.new(conn.clone(), temporalio.client.ClientOptions.new("default"))
+            let task_queue: str = "integ-can-seed-mq-${temporalio.client.new_uuid_v4()}"
+            let workflow_id: str = "integ-can-seed-wf-${temporalio.client.new_uuid_v4()}"
+            let handle = temporalio.client.Client.start_workflow(
+                client.clone(),
+                temporalio.client.UntypedWorkflow.new("ContinueAsNewSeedLive"),
+                temporalio.common.RawValue.from_json("Temporal"),
+                temporalio.client.WorkflowStartOptions.new(task_queue.clone(), workflow_id.clone()),
+            )?
+            let first_run_id: str = temporalio.client.WorkflowHandle.run_id(handle) ?? ""
+            assert first_run_id != ""
+
+            let worker_config = WorkerConfig.new("default", task_queue.clone())
+            let worker = Worker.new(worker_config, conn.clone())
+            let ns_info = Worker.validate(worker)?
+            let capabilities = NamespaceCapabilities.from_namespace_info(ns_info)
+            let poller_behavior = Worker.workflow_poller_behavior(worker)
+            let worker = Worker.with_capabilities(move worker, capabilities)
+            let instance_key: str = Worker.worker_instance_key(worker)
+            let wft_client = WorkerClient.new(conn.clone(), "default", instance_key.clone())
+            let act_client = WorkerClient.new(conn.clone(), "default", instance_key.clone())
+            let wf_client = WorkerClient.new(conn.clone(), "default", instance_key.clone())
+            let mgr_client = WorkerClient.new(conn.clone(), "default", instance_key.clone())
+            let counters = std.sync.Shared.new_mutex(dealer_counters(2u64, 2u64))
+            defer std.sync.Shared.release_mutex(move counters)
+            let scaler = std.sync.Shared.new_mutex(new_poll_scaler_state(poller_behavior, capabilities.poller_autoscaling))
+            defer std.sync.Shared.release_mutex(move scaler)
+            let workflows = new_workflows_state("default", 100u64)
+            defer std.sync.Shared.release_mutex(move workflows)
+            let activities = new_activity_task_manager_state()
+            defer std.sync.Shared.release_mutex(move activities)
+            let act_stream = new_activity_task_poller()
+            let wft_ch = std.sync.Channel.unbounded<std.Result<PermittedWft, grpc.Status>>()
+            let wft_sink = std.sync.Channel.sink(wft_ch)
+            defer std.sync.Sink.release(move wft_sink)
+            let wft_buffer = std.sync.Shared.new_mutex(WftBufferState { channel: wft_ch })
+            defer live_free_wft_buffer(move wft_buffer)
+            let wft_started = new_started_cell()
+            let act_ch = std.sync.Channel.unbounded<std.Result<PermittedAct, grpc.Status>>()
+            let act_sink = std.sync.Channel.sink(act_ch)
+            defer std.sync.Sink.release(move act_sink)
+            let act_buffer = std.sync.Shared.new_mutex(ActBufferState { channel: act_ch })
+            defer live_free_act_buffer(move act_buffer)
+            let act_started = new_started_cell()
+
+            provide {
+                Shutdown.Source(new_shutdown_state(), new_shutdown_wake()),
+                SlotDealer.Fixed(counters.share()),
+                PollerCountObserver.None,
+                PollScaler.Fixed(scaler.share()),
+                WorkflowTaskPollSource.Network(wft_client, PollSourceConfig.new(task_queue.clone())),
+                WorkflowTaskPollBuffer.Live(wft_buffer.share(), wft_started),
+                ActivityTaskPollSource.Network(act_client, PollSourceConfig.new(task_queue.clone())),
+                ActivityTaskPollBuffer.Live(act_buffer.share(), act_started),
+                Workflows.Stub(workflows.share(), wf_client, capabilities),
+                ActivityTaskManager.Live(activities.share(), act_stream, mgr_client),
+            } {
+                scope {
+                    let pollers = fork { run_pollers(wft_sink, act_sink, capabilities.graceful_poll_shutdown) }
+                    defer live_stop_pollers(move pollers)
+
+                    // The two runs' seeds, in chain order.
+                    let seeds: std.Vec<u64> = []
+                    let run_ids: std.Vec<str> = []
+                    let continued: bool = false
+                    let completed: bool = false
+                    let polls: u64 = 0
+                    while !(completed) {
+                        polls = polls + 1u64
+                        if polls > LIVE_JOB_POLL_BUDGET {
+                            assert false
+                        }
+                        let act = Worker.poll_workflow_activation(worker)?
+                        assert act.run_id == first_run_id || seeds.len() > 0u64
+                        let _ = dbg("integ-can-seed: activation jobs = ${live_job_summary(act)}")
+
+                        if live_find_initialize_job(act, "ContinueAsNewSeedLive") is .Some(_) {
+                            // A run's first task: record its seed, then start its timer.
+                            let seed: u64 = 0
+                            let ji: u64 = 0
+                            while ji < act.jobs.len() {
+                                if act.jobs[ji].variant is .Some(.InitializeWorkflow(job)) {
+                                    seed = job.randomness_seed
+                                }
+                                ji = ji + 1u64
+                            }
+                            seeds.push(seed)
+                            run_ids.push(act.run_id.clone())
+                            Worker.complete_workflow_activation(
+                                worker,
+                                live_wf_completion(
+                                    act.run_id.clone(),
+                                    [live_start_timer_cmd(1u32, 0, 200_000_000)],
+                                ),
+                            )?
+                        } else if live_find_fire_timer_job(act, 1u32) is .Some(_) {
+                            if continued {
+                                // The second run: the chain is done.
+                                Worker.complete_workflow_activation(
+                                    worker,
+                                    live_wf_completion(
+                                        act.run_id.clone(),
+                                        [live_complete_cmd("can seed done")],
+                                    ),
+                                )?
+                                completed = true
+                            } else {
+                                // The first run: continue as new.
+                                let can_cmd = coresdk.workflow_commands.WorkflowCommand {
+                                    variant: .Some(.ContinueAsNewWorkflowExecution(
+                                        coresdk.workflow_commands.ContinueAsNewWorkflowExecution {
+                                            workflow_type: "ContinueAsNewSeedLive",
+                                            task_queue: task_queue.clone(),
+                                            arguments: [],
+                                        },
+                                    )),
+                                }
+                                Worker.complete_workflow_activation(
+                                    worker,
+                                    live_wf_completion(act.run_id.clone(), [can_cmd]),
+                                )?
+                                continued = true
+                            }
+                        } else {
+                            Worker.complete_workflow_activation(
+                                worker,
+                                live_wf_completion(act.run_id.clone(), []),
+                            )?
+                        }
+                    }
+                    assert continued
+                    assert seeds.len() == 2u64
+                    assert run_ids.len() == 2u64
+                    // The two runs are DIFFERENT runs ...
+                    assert run_ids[0] != run_ids[1]
+                    // ... and each is seeded from its OWN id (their
+                    // `str_to_randomness_seed(&attrs.original_execution_run_id)`), so the two
+                    // runs' seeds DIFFER — which is what makes the named streams independent.
+                    assert seeds[0] == str_to_randomness_seed(run_ids[0].clone())
+                    assert seeds[1] == str_to_randomness_seed(run_ids[1].clone())
+                    assert seeds[0] != seeds[1]
+                    let _ = dbg("integ-can-seed: the two runs' seeds differ")
+
+                    assert Workflows.retained_workflows() == 0u64
+                    Worker.shutdown(worker)
+                    assert Shutdown.is_triggered()
+                    assert AllPermitsTracker.all_done(worker.tracker)
+                }
+
+                let result = temporalio.client.WorkflowHandle.get_result(
+                    handle,
+                    temporalio.client.WorkflowGetResultOptions.default(),
+                )?
+                let out: str = temporalio.common.RawValue.to_json<str>(move result)?
+                assert out == "can seed done"
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
 // Leg 3 — `fail_wf_task`: the run's FIRST task starts a timer; the timer fires and the
 // completion FAILS with "I did an oopsie". The server retries the task; this time the workflow
 // finishes — but more than one workflow activation is needed, and the FIRST poll response
