@@ -529,6 +529,23 @@ priv fn live_find_remove_from_cache_job(
     .None
 }
 
+/// The eviction reason the activation's `RemoveFromCache` job carries, if any.
+priv fn live_eviction_reason(
+    act: view coresdk.workflow_activation.WorkflowActivation,
+) -> std.Option<coresdk.workflow_activation.RemoveFromCache_EvictionReason> {
+    let i: u64 = 0
+    while i < act.jobs.len() {
+        if act.jobs[i].variant is .Some(.RemoveFromCache(rc)) { return .Some(rc.reason) }
+        i += 1
+    }
+    .None
+}
+
+/// The number of jobs the activation carries.
+priv fn live_job_count(act: view coresdk.workflow_activation.WorkflowActivation) -> u64 {
+    act.jobs.len()
+}
+
 /// A `StartTimer` command for the timer `seq` with the given timeout — the live timer issue
 /// (their `StartTimer { seq, start_to_fire_timeout }`).
 priv fn live_start_timer_cmd(
@@ -761,6 +778,261 @@ test "live integ: fail_wf_task — the failed task is retried by the server and 
                 )?
                 let _ = dbg("integ-fail-wft: history = ${live_event_summary(events)}")
                 assert live_has_event(events, .WorkflowTaskFailed)
+                assert live_has_event(events, .WorkflowExecutionCompleted)
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Leg 4 — `signal_workflow_signal_not_handled_on_workflow_completion`: the run's FIRST task
+// starts a 10ms timer; the timer fires and the activation carries ONLY `FireTimer`. A signal
+// is sent to the server, and lang completes the run WITHOUT having seen that signal — the
+// server rejects the completion with `UnhandledCommand`, the core evicts the run, and the run
+// is restarted. On the second attempt the activation carries BOTH the signal and the timer
+// fire: `[SignalWorkflow, FireTimer]`. Their oracle:
+// `workflow_tests.rs::signal_workflow_signal_not_handled_on_workflow_completion`.
+//
+// Their leg, in order:
+//   1. poll → complete with a `StartTimer { seq: 0, 10ms }`.
+//   2. poll → the activation is `[FireTimer]` ONLY ("First attempt we should only see the
+//      timer being fired").
+//   3. send the signal to the server.
+//   4. `complete_execution` — "not having seen a poll response with a signal in it yet
+//      (unhandled command error will be logged as a warning and an eviction will be issued)".
+//   5. `handle_eviction()` — "We should be told to evict".
+//   6. loop: the run is handled "from the beginning"; this time the activation is
+//      `[SignalWorkflow, FireTimer]`.
+//
+// The port drives the same chain live and asserts the SAME three observable facts:
+//   (a) the first activation after the timer's fire carries ONLY the timer (no signal);
+//   (b) the eviction that follows the unhandled completion carries the reason
+//       `UnhandledCommand` (the server's rejection, mapped by `wf_handle_wft_reporting_errs`);
+//   (c) the next attempt's activation carries the signal AND the timer fire.
+//
+// Divergence (2027-01-02): **their step 4's `complete_execution` is the driver's call; the
+// port's equivalent is the `CompleteWorkflowExecution` command.** The server's rejection
+// (`InvalidArgument` + "UnhandledCommand") is what the core's `wf_handle_wft_reporting_errs`
+// maps to the `UnhandledCommand` eviction reason — the port reads the reason off the
+// eviction job rather than inferring it.
+//
+// Divergence (2027-01-02): **their leg does a FIXED two-iteration loop (their `for i in
+// 1..=2`); the port loops until the observable arrives**, bounded by the poll budget. The
+// observable is the `[SignalWorkflow, FireTimer]` activation, not an iteration count.
+//
+// Divergence (2027-01-02): **the port's core runs with a run cache of ONE, not the harness's
+// cache of ZERO.** The `UnhandledCommand` eviction has to FIND the run: the core's
+// `wf_request_eviction` drops a request for a run that is in neither `outstanding` nor
+// `retained` ("eviction requested for unknown run"), and a FINISHED run at cache 0 leaves the
+// cache the moment its completion returns — before the server's rejection is mapped. With a
+// cache of one the finished run is retained, the eviction is found, and the reason is the
+// `UnhandledCommand` the server sent. This is the SAME observable their leg reads; only the
+// cache size differs. The cache-of-zero shape is the standing M4c stand-in for "unbounded
+// retention", and it is the reason this leg needs the cache of one.
+// ---------------------------------------------------------------------------------------------
+
+test "live integ: signal_workflow_signal_not_handled_on_workflow_completion — the unhandled signal arrives after the eviction" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, tls.Disabled } {
+        if !live_enabled() {
+            std.test.skip("set TEMPORAL_LIVE=1 with `temporal server start-dev` running on 127.0.0.1:7233")
+        }
+        let options = temporalio.client.ConnectionOptions.new(live_address())
+        let options = temporalio.client.ConnectionOptions.set_client_name(move options, "temporal-blood-integ-sig-unhandled")
+        let options = temporalio.client.ConnectionOptions.with_compression(move options, .None)
+        let options = temporalio.client.ConnectionOptions.set_identity(move options, "blood-integ-sig-unhandled")
+        let pool_config: temporalio.client.Connection = temporalio.client.Connection.from_options(options.clone())
+        provide {
+            temporalio.client.ChannelPool.Live(pool_config),
+            temporalio.client.GrpcCaller.Network,
+            std.sys.Clock.Live,
+            std.sys.Random.Live,
+        } {
+            let conn: temporalio.client.Connection = temporalio.client.Connection.connect(move options)?
+            let client = temporalio.client.Client.new(conn.clone(), temporalio.client.ClientOptions.new("default"))
+            let task_queue: str = "integ-sig-unhandled-mq-${temporalio.client.new_uuid_v4()}"
+            let workflow_id: str = "integ-sig-unhandled-wf-${temporalio.client.new_uuid_v4()}"
+            let handle = temporalio.client.Client.start_workflow(
+                client.clone(),
+                temporalio.client.UntypedWorkflow.new("UnhandledSignalLive"),
+                temporalio.common.RawValue.from_json("Temporal"),
+                temporalio.client.WorkflowStartOptions.new(task_queue.clone(), workflow_id.clone()),
+            )?
+            let run_id: str = temporalio.client.WorkflowHandle.run_id(handle) ?? ""
+            assert run_id != ""
+
+            let worker_config = WorkerConfig.new("default", task_queue.clone())
+            let worker = Worker.new(worker_config, conn.clone())
+            let ns_info = Worker.validate(worker)?
+            let capabilities = NamespaceCapabilities.from_namespace_info(ns_info)
+            let poller_behavior = Worker.workflow_poller_behavior(worker)
+            let worker = Worker.with_capabilities(move worker, capabilities)
+            let instance_key: str = Worker.worker_instance_key(worker)
+            let wft_client = WorkerClient.new(conn.clone(), "default", instance_key.clone())
+            let act_client = WorkerClient.new(conn.clone(), "default", instance_key.clone())
+            let wf_client = WorkerClient.new(conn.clone(), "default", instance_key.clone())
+            let mgr_client = WorkerClient.new(conn.clone(), "default", instance_key.clone())
+            let counters = std.sync.Shared.new_mutex(dealer_counters(2u64, 2u64))
+            defer std.sync.Shared.release_mutex(move counters)
+            let scaler = std.sync.Shared.new_mutex(new_poll_scaler_state(poller_behavior, capabilities.poller_autoscaling))
+            defer std.sync.Shared.release_mutex(move scaler)
+            let workflows = new_workflows_state_with_cache("default", 100u64, 1u64)
+            defer std.sync.Shared.release_mutex(move workflows)
+            let activities = new_activity_task_manager_state()
+            defer std.sync.Shared.release_mutex(move activities)
+            let act_stream = new_activity_task_poller()
+            let wft_ch = std.sync.Channel.unbounded<std.Result<PermittedWft, grpc.Status>>()
+            let wft_sink = std.sync.Channel.sink(wft_ch)
+            defer std.sync.Sink.release(move wft_sink)
+            let wft_buffer = std.sync.Shared.new_mutex(WftBufferState { channel: wft_ch })
+            defer live_free_wft_buffer(move wft_buffer)
+            let wft_started = new_started_cell()
+            let act_ch = std.sync.Channel.unbounded<std.Result<PermittedAct, grpc.Status>>()
+            let act_sink = std.sync.Channel.sink(act_ch)
+            defer std.sync.Sink.release(move act_sink)
+            let act_buffer = std.sync.Shared.new_mutex(ActBufferState { channel: act_ch })
+            defer live_free_act_buffer(move act_buffer)
+            let act_started = new_started_cell()
+
+            provide {
+                Shutdown.Source(new_shutdown_state(), new_shutdown_wake()),
+                SlotDealer.Fixed(counters.share()),
+                PollerCountObserver.None,
+                PollScaler.Fixed(scaler.share()),
+                WorkflowTaskPollSource.Network(wft_client, PollSourceConfig.new(task_queue.clone())),
+                WorkflowTaskPollBuffer.Live(wft_buffer.share(), wft_started),
+                ActivityTaskPollSource.Network(act_client, PollSourceConfig.new(task_queue.clone())),
+                ActivityTaskPollBuffer.Live(act_buffer.share(), act_started),
+                Workflows.Stub(workflows.share(), wf_client, capabilities),
+                ActivityTaskManager.Live(activities.share(), act_stream, mgr_client),
+            } {
+                scope {
+                    let pollers = fork { run_pollers(wft_sink, act_sink, capabilities.graceful_poll_shutdown) }
+                    defer live_stop_pollers(move pollers)
+
+                    // Step 1: the first task starts the 10ms timer.
+                    let act1 = Worker.poll_workflow_activation(worker)?
+                    assert act1.run_id == run_id
+                    assert act1.jobs.len() == 1u64
+                    assert act1.jobs[0].variant is .Some(.InitializeWorkflow(_))
+                    Worker.complete_workflow_activation(
+                        worker,
+                        live_wf_completion(
+                            act1.run_id.clone(),
+                            [live_start_timer_cmd(1u32, 0, 10_000_000)],
+                        ),
+                    )?
+                    let _ = dbg("integ-sig-unhandled: the first task started the 10ms timer")
+
+                    // Step 2: the activation carries ONLY the timer fire.
+                    let act2 = Worker.poll_workflow_activation(worker)?
+                    assert act2.run_id == run_id
+                    assert live_job_count(act2) == 1u64
+                    assert live_find_fire_timer_job(act2, 1u32) is .Some(_)
+                    assert live_find_signal_job(act2, "signal1") is .None
+                    let _ = dbg("integ-sig-unhandled: the second activation is FireTimer only")
+
+                    // Step 3: the signal goes to the server.
+                    temporalio.client.WorkflowHandle.signal(
+                        handle,
+                        temporalio.client.UntypedSignal.new("signal1"),
+                        temporalio.common.RawValue.empty(),
+                        temporalio.client.WorkflowSignalOptions.default(),
+                    )?
+                    let _ = dbg("integ-sig-unhandled: the signal was sent")
+
+                    // Step 4: lang completes the run WITHOUT having seen the signal.
+                    Worker.complete_workflow_activation(
+                        worker,
+                        live_wf_completion(
+                            act2.run_id.clone(),
+                            [live_complete_cmd("sig unhandled done")],
+                        ),
+                    )?
+                    let _ = dbg("integ-sig-unhandled: the completion was sent without the signal")
+
+                    // Steps 5-6: the server rejects it; the run is evicted; the next attempt
+                    // carries the signal AND the timer fire.
+                    let evicted: bool = false
+                    let saw_signal_and_timer: bool = false
+                    let polls: u64 = 0
+                    while !(saw_signal_and_timer) {
+                        polls = polls + 1u64
+                        if polls > LIVE_JOB_POLL_BUDGET {
+                            assert false
+                        }
+                        let act = Worker.poll_workflow_activation(worker)?
+                        assert act.run_id == run_id
+                        let _ = dbg("integ-sig-unhandled: activation jobs = ${live_job_summary(act)}")
+
+                        if live_find_remove_from_cache_job(act) is .Some(_) {
+                            // The eviction — the reason is the server's `UnhandledCommand`
+                            // rejection, mapped by `wf_handle_wft_reporting_errs`.
+                            let reason = live_eviction_reason(act)
+                            assert reason is .Some(.UnhandledCommand)
+                            evicted = true
+                            Worker.complete_workflow_activation(
+                                worker,
+                                live_wf_completion(act.run_id.clone(), []),
+                            )?
+                        } else if live_find_signal_job(act, "signal1") is .Some(_)
+                            && live_find_fire_timer_job(act, 1u32) is .Some(_)
+                        {
+                            // The second attempt: the signal AND the timer fire.
+                            assert evicted
+                            assert live_job_count(act) == 2u64
+                            saw_signal_and_timer = true
+                            Worker.complete_workflow_activation(
+                                worker,
+                                live_wf_completion(
+                                    act.run_id.clone(),
+                                    [live_complete_cmd("sig unhandled done")],
+                                ),
+                            )?
+                        } else if act.jobs.len() == 1u64 {
+                            if act.jobs[0].variant is .Some(.InitializeWorkflow(_)) {
+                                // The restarted run ("Loop to the top to handle wf from the
+                                // beginning"): the timer is re-issued, so the replayed
+                                // `TimerStarted` has its command.
+                                Worker.complete_workflow_activation(
+                                    worker,
+                                    live_wf_completion(
+                                        act.run_id.clone(),
+                                        [live_start_timer_cmd(1u32, 0, 10_000_000)],
+                                    ),
+                                )?
+                            } else {
+                                Worker.complete_workflow_activation(
+                                    worker,
+                                    live_wf_completion(act.run_id.clone(), []),
+                                )?
+                            }
+                        } else {
+                            Worker.complete_workflow_activation(
+                                worker,
+                                live_wf_completion(act.run_id.clone(), []),
+                            )?
+                        }
+                    }
+                    assert evicted
+                    let _ = dbg("integ-sig-unhandled: the unhandled signal arrived after the eviction")
+
+                    // The run cache holds the FINISHED run (the leg runs the core with a
+                    // cache of ONE, so the rejection's eviction can find it — see the
+                    // divergence note); the run itself is gone from the WORKING set.
+                    Worker.shutdown(worker)
+                    assert Shutdown.is_triggered()
+                    assert AllPermitsTracker.all_done(worker.tracker)
+                }
+
+                // The run's history: the signal event IS there (the second attempt handled
+                // it), and the run completed.
+                let events = temporalio.client.WorkflowHandle.fetch_history_for_run(
+                    handle,
+                    run_id,
+                    temporalio.client.WorkflowFetchHistoryOptions.default(),
+                )?
+                let _ = dbg("integ-sig-unhandled: history = ${live_event_summary(events)}")
+                assert live_has_event(events, .WorkflowExecutionSignaled)
                 assert live_has_event(events, .WorkflowExecutionCompleted)
             }
         }
