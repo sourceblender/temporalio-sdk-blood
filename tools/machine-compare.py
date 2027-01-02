@@ -31,11 +31,23 @@ VERDICTS
   extra    we have rows upstream does not
   missing  upstream has legs we do not
 
+THE GATE
+  `--check` is the GATE, and it has TEETH. It fails when a table's verdict is
+  not `exact` and the divergence is NOT documented in MACHINE-INV.md's §3 — so
+  the 4 port-only `ACTIVITY` rows pass *because they are logged*, and an
+  undocumented new row fails. It also fails when a documented divergence no
+  longer applies (the document is stale).
+
+  A report-only check stops nothing: this repo learned that when `blood
+  build` was broken on `main` for 76 landings because no CI job built a
+  binary. Every gate in this repo is required to have an observed-red proof.
+
 USAGE
-  tools/machine-compare.py                     # the per-table table
+  tools/machine-compare.py                     # the per-table table (the report)
   tools/machine-compare.py --json              # machine-readable
   tools/machine-compare.py --table ACTIVITY    # one table's extra/missing rows
-  tools/machine-compare.py --upstream-root DIR # point at a different checkout
+  tools/machine-compare.py --check             # THE GATE — fail on an undocumented gap
+  tools/machine-compare.py --upstream-dir DIR  # point at a different checkout
 """
 
 import argparse
@@ -216,15 +228,233 @@ def compare(upstream_dir=None, our_path=OUR_MACHINES):
             "not_ported": {s: len(up[s]) for s in NOT_PORTED if s in up}}
 
 
+def documented_divergences(machine_inv="docs/MACHINE-INV.md"):
+    """The tables MACHINE-INV.md documents as a port-only / gap table.
+
+    WHY: a table whose verdict is not `exact` is only acceptable if the
+    divergence is DOCUMENTED. Without that, the comparison is a report and a
+    report stops nothing — the lesson this repo learned the hard way when
+    `blood build` was broken on `main` for 76 landings because no CI job
+    built a binary.
+
+    A table counts as documented when MACHINE-INV.md has a `###` subsection
+    under §3 ("The gap rows") whose HEADING names the table (or its upstream
+    machine). That is the document's own "this table is not leg for leg, and
+    here is why" list — so the check and the document agree by construction,
+    and adding a table to §3 is the way to make a new divergence legal.
+
+    A table that is NOT documented is a gate failure: the comparison found
+    something the document does not admit to.
+    """
+    import re as _re
+
+    with open(machine_inv, encoding="utf-8") as fh:
+        lines = fh.read().split("\n")
+
+    # §3's subsections only — §1/§2/§4/§5/§6 are the inventory, the
+    # reproduction and the caveats, not the divergence list.
+    in_section3 = False
+    documented = {}
+    for line in lines:
+        if line.startswith("## "):
+            in_section3 = line.startswith("## 3.")
+            continue
+        if not in_section3 or not line.startswith("### "):
+            continue
+        heading = line.lstrip("#").strip()
+        # the table may be named by its own name or by its upstream machine
+        for table, stem in TABLE_TO_UPSTREAM.items():
+            if table in heading or (stem and stem.replace("_", " ") in heading.lower()):
+                documented[table] = heading
+    return documented
+
+
+def check(machine_inv="docs/MACHINE-INV.md", upstream_dir=None):
+    """Fail when a table's verdict is not `exact` and the divergence is undocumented."""
+    return check_paths(OUR_MACHINES, machine_inv,
+                       upstream_dir or default_upstream_dir())
+
+
+def self_test(args):
+    """Prove the `--check` gate has teeth.
+
+    A check that never fails proves nothing — the standard `tools/status.sh`
+    and `tools/count-parity.py` hold themselves to. This breaks ONE thing at a
+    time in a SCRATCH COPY of the tree and asserts the check REJECTS each,
+    then asserts the untouched tree PASSES.
+
+    The three cases:
+      (a) an UNDOCUMENTED extra row in a table   -> must be REJECTED
+      (b) the same row, DOCUMENTED in the scratch -> must be ACCEPTED
+      (c) a documented divergence that no longer applies -> must be REJECTED
+          (the document is stale)
+    """
+    import shutil
+    import tempfile
+
+    machines = args.upstream_dir or default_upstream_dir()
+    tmp = tempfile.mkdtemp(prefix="machine-compare-selftest.")
+    try:
+        scratch_tree = os.path.join(tmp, "machines.blood")
+        scratch_doc = os.path.join(tmp, "MACHINE-INV.md")
+        shutil.copyfile(OUR_MACHINES, scratch_tree)
+        shutil.copyfile(args.machine_inv, scratch_doc)
+        orig_tree = open(OUR_MACHINES, encoding="utf-8").read()
+        orig_doc = open(args.machine_inv, encoding="utf-8").read()
+
+        def rejects(tree_text, doc_text, label):
+            with open(scratch_tree, "w", encoding="utf-8") as fh:
+                fh.write(tree_text)
+            with open(scratch_doc, "w", encoding="utf-8") as fh:
+                fh.write(doc_text)
+            rc = check_paths(scratch_tree, scratch_doc, machines)
+            if rc == 0:
+                print("self-test: FAILED — %s PASSED the check, but it must fail"
+                      % label, file=sys.stderr)
+                return 1
+            print("self-test: %s is rejected" % label)
+            return 0
+
+        def accepts(tree_text, doc_text, label):
+            with open(scratch_tree, "w", encoding="utf-8") as fh:
+                fh.write(tree_text)
+            with open(scratch_doc, "w", encoding="utf-8") as fh:
+                fh.write(doc_text)
+            rc = check_paths(scratch_tree, scratch_doc, machines)
+            if rc != 0:
+                print("self-test: FAILED — %s did not pass the check" % label,
+                      file=sys.stderr)
+                return 1
+            print("self-test: %s is accepted" % label)
+            return 0
+
+        # The scratch row: one extra transition in the PATCH table that upstream
+        # does not have. It is anchored on a line that exists in every tree.
+        anchor = '    covered_transition("Notified", "MarkerCommandRecorded", "MarkerRecorded"),\n'
+        if anchor not in orig_tree:
+            print("self-test: FAILED — the PATCH anchor line is gone from %s"
+                  % OUR_MACHINES, file=sys.stderr)
+            return 1
+        extra_row = '    covered_transition("Notified", "MarkerCommandRecorded", "UndocumentedScratchRow"),\n'
+        broken_tree = orig_tree.replace(anchor, anchor + extra_row, 1)
+
+        # The scratch doc entry: a §3 subsection naming the PATCH table.
+        doc_anchor = "### 3b. `nexus_operation` — phased-nexus, deferred"
+        if doc_anchor not in orig_doc:
+            print("self-test: FAILED — the §3 anchor heading is gone from %s"
+                  % args.machine_inv, file=sys.stderr)
+            return 1
+        doc_entry = ("### 3zz. `PATCH` — SCRATCH (a self-test entry)\n\n"
+                     + doc_anchor)
+        doc_with_entry = orig_doc.replace(doc_anchor, doc_entry, 1)
+
+        fail = 0
+        fail |= rejects(broken_tree, orig_doc,
+                        "an UNDOCUMENTED extra row in the PATCH table")
+        fail |= accepts(broken_tree, doc_with_entry,
+                        "the same extra row once DOCUMENTED")
+        # (c) a documented divergence that no longer applies: TIMER matches
+        # upstream exactly, but the scratch doc calls it a divergence.
+        stale_entry = ("### 3zz. `TIMER` — SCRATCH (a stale entry)\n\n"
+                       + doc_anchor)
+        fail |= rejects(orig_tree, orig_doc.replace(doc_anchor, stale_entry, 1),
+                        "a DOCUMENTED divergence that no longer applies")
+        fail |= accepts(orig_tree, orig_doc,
+                        "the untouched tree")
+
+        if fail:
+            print("self-test: FAILED — the check does not have teeth", file=sys.stderr)
+            return 1
+        print("self-test: the check rejects every wrong table and accepts the right one")
+        return 0
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def check_paths(our_path, machine_inv, upstream_dir):
+    """`check`, against explicit paths (the self-test needs scratch copies)."""
+    m = compare(upstream_dir, our_path)
+    documented = documented_divergences(machine_inv)
+
+    failures = []
+    for r in m["tables"]:
+        if r["verdict"] == "exact" or r["table"] in documented:
+            continue
+        failures.append(r)
+
+    stale = []
+    for table, heading in sorted(documented.items()):
+        row = next((r for r in m["tables"] if r["table"] == table), None)
+        if row is None:
+            stale.append((table, heading, "the table is gone from the tree"))
+        elif row["verdict"] == "exact":
+            stale.append((table, heading,
+                          "the table now matches upstream exactly — the divergence "
+                          "entry is stale"))
+
+    if failures:
+        print("machine-compare: a table does not match upstream and the "
+              "divergence is NOT documented", file=sys.stderr)
+        for r in failures:
+            print("  %s: %s (%d ours vs %d upstream)"
+                  % (r["table"], r["verdict"], r["ours"], r["theirs"]),
+                  file=sys.stderr)
+            for t in r["extra"]:
+                print("    ours only:  {} --({})--> {}".format(*t), file=sys.stderr)
+            for t in r["missing"]:
+                print("    missing:    {} --({})--> {}".format(*t), file=sys.stderr)
+        print("  Document it in %s's §3 (a `###` subsection naming the table), "
+              "or fix the table." % machine_inv, file=sys.stderr)
+        print("::error title=An undocumented machine-table divergence::"
+              "tools/machine-compare.py --check found a transition table that "
+              "does not match upstream's fsm legs and that "
+              "docs/MACHINE-INV.md does not document. Document the divergence "
+              "in MACHINE-INV.md's section 3, or fix the table.",
+              file=sys.stderr)
+    if stale:
+        print("machine-compare: a documented divergence no longer applies",
+              file=sys.stderr)
+        for (table, heading, why) in stale:
+            print("  %s — %s (%s)" % (table, heading, why), file=sys.stderr)
+        print("::error title=Stale machine-inventory divergence::"
+              "docs/MACHINE-INV.md documents a machine-table divergence that no "
+              "longer exists. Remove or update the entry.", file=sys.stderr)
+
+    if failures or stale:
+        return 1
+
+    n_documented = len([r for r in m["tables"]
+                        if r["verdict"] != "exact" and r["table"] in documented])
+    print("machine-compare: every table matches upstream exactly, except the %d "
+          "documented in %s's §3 (%s)" %
+          (n_documented, machine_inv,
+           ", ".join(sorted(documented)) if documented else "none"))
+    return 0
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--json", action="store_true")
     ap.add_argument("--table", help="show one table's extra/missing rows")
+    ap.add_argument("--check", action="store_true",
+                    help="fail when a table's verdict is not 'exact' and the "
+                         "divergence is not documented in MACHINE-INV.md's §3")
+    ap.add_argument("--self-test", action="store_true",
+                    help="prove the --check gate has teeth")
+    ap.add_argument("--machine-inv", default="docs/MACHINE-INV.md",
+                    help="the MACHINE-INV.md that documents the divergences "
+                         "(with --check)")
     ap.add_argument("--upstream-dir",
                     help="upstream's machines/ dir (default: $SDK_RUST_ROOT or "
                          "~/Projects/sdk-rust)")
     args = ap.parse_args(argv)
+
+    if args.self_test:
+        return self_test(args)
+
+    if args.check:
+        return check(args.machine_inv, args.upstream_dir)
 
     m = compare(args.upstream_dir)
 

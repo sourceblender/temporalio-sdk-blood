@@ -10,19 +10,19 @@ the vendored `.proto` trees keep their own upstream licenses.
 is given) or **points at a ledger section**. A *snapshot* says so and carries the SHA it
 was verified at. Nothing here is marketing.
 
-**State as of** `f2c81bf` (`origin/main`), **2027-01-03**. 103 PRs, 102 merged.
+**State as of** `dc9b017` (`origin/main`), **2027-01-04**. 105 PRs, 104 merged.
 
-> **Two lanes are in flight and are NOT in this document's numbers.** At the time of
-> writing, two sibling branches carry work that is not yet on `main`:
+> **PR #105 (the multi-worker registry) landed while this document was being written,**
+> so every number here is re-measured at the merged state — not at the state this branch
+> was cut from. The registry is **multi-worker**: it ports their
+> `slot_providers`/`all_workers` map as one registration-ordered `Vec<ClientWorkerEntry>`,
+> the registration lifecycle (`Worker.register_on` … `finalize_shutdown`), the N-worker
+> eager-start selection, and **18 of their `worker.rs` legs by name** + 5 lifecycle legs +
+> a live two-workers-on-one-queue leg (CLONE-MAP §"Client worker registry — multi-worker",
+> 2027-01-01). The single-worker reading this document previously carried is **gone**.
 >
-> | branch | what it lands | what it changes |
-> |---|---|---|
-> | `feat/multi-worker-registry` | the **multi-worker** `ClientWorkerSet` (a registration-ordered map), `Worker.register_on`, the worker-set lifecycle legs, and the **18-leg** parity table by name — closing the ~21 `worker.rs` ledger rows | 1039 offline / 1115 live; parity 57 tables / 548 rows contemporaneous and 58 / 588 inclusive; the "the registry holds one worker" reading below is **superseded** |
-> | `feat/status-cacheless` | `tools/status.sh` measures the README gate **without the verdict cache**, and a failing live suite says so instead of exiting 1 in silence | no number — the Status block is unchanged (1017 / 1100 / 30 / 173) |
->
-> **Everything below is the `main` state**, because that is what a reviewer clones. Where a
-> sibling lane changes a claim, the claim says so and says what the lane does instead —
-> it does not describe work as landed that is not.
+> **One lane is still in flight:** `feat/sticky-flake` is on the
+> `worker_heartbeat_sticky_cache_miss` flake named in §5. It is **not** counted as fixed.
 
 ---
 
@@ -32,11 +32,11 @@ was verified at. Nothing here is marketing.
 
 | | count | command |
 |---|---:|---|
-| offline passes | **1017** | `blood test --format=json` → `passed=1017` |
-| offline skips | **92** | 91 live-gated legs + 1 `TODO(envelope)` leg |
+| offline passes | **1039** | `blood test --format=json` → `passed=1039` |
+| offline skips | **93** | 92 live-gated legs + 1 `TODO(envelope)` leg |
 | offline failures | **0** | every run, on every machine |
-| declared | **1109** | `blood test --list` |
-| live passes | **1100** | `TEMPORAL_LIVE=1 blood test --format=json` — a *clean* run; see §1.5 |
+| declared | **1132** | `blood test --list` |
+| live passes | **1123** | `TEMPORAL_LIVE=1 blood test --format=json` — a *clean* run; see §1.5 |
 | live skips | **9** | 4 Rust-worker-gated + 4 deferred-heartbeat + 1 envelope |
 
 **The offline row is the reliable one.** The **client** live subset — the one CI's
@@ -55,7 +55,7 @@ real defect reached `main` while that class of defect was unguarded.
 | [`tools/status.sh`](../tools/status.sh) | **README Status-block drift** | the block carried five numbers every landing invalidated; three lanes hand-refreshed it and the gatekeeper corrected it twice — once for an off-by-one from a loose `rg` pattern (the `covered_transition(` pattern also matches the `pub fn` *definition*), once for a half-updated block (the offline row updated, the live row left behind). `--check` measures and compares; `--self-test` breaks one number at a time and asserts the check *rejects* each |
 | [`tools/count-parity.py`](../tools/count-parity.py) | **a stale parity roll-up** | PR #91 added tables and the roll-up stayed at 44/445 while the tree measured 46/467 — nothing failed for a full landing. `--check` measures the CLONE-MAP and fails when `docs/COUNTS.md`'s two canonical lines disagree; `--self-test` proves the gate has teeth |
 | [`tools/api-audit-count.py`](../tools/api-audit-count.py) | **method drift in the API-audit numbers** | the coverage percentage was recomputed by hand each time, so a regex or path change could silently restate it. `--self-test` measures the upstream tree at the **pinned** sdk-rust ref and asserts the figures are byte-for-byte PR #85's published ones; a moved ref fails the gate rather than quietly moving the number |
-| [`tools/machine-compare.py`](../tools/machine-compare.py) | **a stale machine-table comparison** | `docs/MACHINE-INV.md`'s "leg for leg" claim was hand-parsed, and the parser **under-counted upstream** (a non-greedy `.*?` stops at the first `)`, dropping every leg whose event carries a payload type). The comparison is now a tool with a paren-balanced scanner, and it found that the `ACTIVITY` table carries **4 port-only rows** the document never mentioned |
+| [`tools/machine-compare.py`](../tools/machine-compare.py) | **an undocumented machine-table divergence** | `docs/MACHINE-INV.md`'s "leg for leg" claim was hand-parsed, and the parser **under-counted upstream** (a non-greedy `.*?` stops at the first `)`, dropping every leg whose event carries a payload type). The comparison is now a tool with a paren-balanced scanner, and it found that the `ACTIVITY` table carries **4 port-only rows** the document never mentioned. **`--check` is the gate**: it fails when a table's verdict is not `exact` and the divergence is not documented in MACHINE-INV.md's §3 — so the 4 rows pass *because they are logged*, and an undocumented new row fails the build. `--self-test` proves it has teeth |
 
 *(`blood check`/`test`/`lint` are three CI steps; the other four are four jobs. Each job has
 its own name so a failure reports as that gate failing, not as a confusing `test` failure.)*
@@ -63,15 +63,16 @@ its own name so a failure reports as that gate failing, not as a confusing `test
 ### 1.3 The parity roll-up — two scopes, both measured
 
 ```
-contemporaneous: 58 tables, 550 rows, 427 matched, 87 different, 34 deferred, 2 unclassified
-inclusive:       59 tables, 590 rows, 465 matched, 89 different, 34 deferred, 2 unclassified
+contemporaneous: 59 tables, 571 rows, 448 matched, 87 different, 34 deferred, 2 unclassified
+inclusive:       60 tables, 611 rows, 486 matched, 89 different, 34 deferred, 2 unclassified
 ```
 
 `python3 tools/count-parity.py --totals`. The two scopes are **not merged**:
 `contemporaneous` excludes the reconstructed Lane 1 table (its 40 rows come from a
 reconstruction, not a contemporaneous lane); `inclusive` adds it back — a difference of
 1 table and 40 rows. The 2 `unclassified` rows are reported **by name** by the tool
-(exclusion notes and one malformed row), never dropped silently.
+(exclusion notes and one malformed row), never dropped silently. The multi-worker
+registry lane (#105) added its 18-leg parity table, so both scopes moved.
 
 ### 1.4 The machine inventory
 
@@ -140,7 +141,7 @@ rather than a list/status enum. All 5 are **matched** against their upstream ora
 | timer chain — two timers across three workflow tasks, each fire advancing the history | `integ_tests/workflow_tests/timers.rs` |
 | upsert-search-attributes — the patch machinery's upsert lands in the history | `integ_tests/workflow_tests/patches.rs::writes_change_markers` |
 
-**The live suite's flakiness, stated rather than hidden.** `1100 live / 0 failed` is what a
+**The live suite's flakiness, stated rather than hidden.** `1123 live / 0 failed` is what a
 **clean** run reports, and `tools/status.sh` measured exactly that. But four consecutive
 `TEMPORAL_LIVE=1 blood test packages/core` runs on the same dev server gave **2 clean runs
 and 2 runs with a failure**, and the failing leg was **different each time**
@@ -153,6 +154,11 @@ the practical rule). **The offline suite is unaffected**, and the `packages/clie
 subset was green in every measurement (19 passed / 4 skipped / 0 failed) — the flakiness is
 confined to the `packages/core` live legs.
 
+**One live leg is known to be intermittently failing**, which is a different thing from
+order-sensitive flakiness and is named separately in §5:
+`worker_heartbeat_sticky_cache_miss` fails ~1 run in 4–5, and it **pre-dates** the recent
+landings.
+
 ### 1.6 The public-API audit
 
 `python3 tools/api-audit-count.py` — the coverage figures are **measured**, and the method's
@@ -161,10 +167,10 @@ self-test still reproduces PR #85's published upstream figures exactly.
 | | types | fns | consts | total |
 |---|---:|---:|---:|---:|
 | **their** public surface (sdk-rust `5aee6c9`, 4 crates) | 452 | 662 | 24 | 1138 |
-| **our** `temporalio.client` | 109 | 369 | 18 | 496 |
+| **our** `temporalio.client` | 112 | 383 | 18 | 513 |
 | **our** `temporalio.common` | 31 | 167 | 15 | 213 |
-| **our** `temporalio.core` *(out of scope upstream)* | 281 | 887 | 51 | 1219 |
-| **our** `temporalio.sdk` | 51 | 75 | 6 | 132 |
+| **our** `temporalio.core` *(out of scope upstream)* | 281 | 890 | 51 | 1222 |
+| **our** `temporalio.sdk` | 51 | 77 | 6 | 134 |
 | **our** `temporalio.workflow` *(out of scope upstream)* | 54 | 86 | 0 | 140 |
 
 **Type-level coverage: 30.1 %** — 136 of their 452 public types have a counterpart
@@ -188,7 +194,7 @@ blood --version          # -> 0.0.28
 
 # 1. the offline suite — ~40s, no server needed
 blood test
-#    -> picked=1109 passed=1017 skipped=92 failed=0
+#    -> picked=1132 passed=1039 skipped=93 failed=0
 
 # 2. the gates that need no server
 blood check
@@ -196,7 +202,8 @@ blood lint                                    # -> 3 intentional advice findings
 sh tools/build-examples.sh                    # -> 6/6 build targets
 python3 tools/count-parity.py --check         # -> the parity roll-up is current
 python3 tools/api-audit-count.py --self-test  # -> the API-audit method did not drift
-python3 tools/machine-compare.py             # -> the machine tables vs upstream's legs
+python3 tools/machine-compare.py --check      # -> every machine-table divergence is documented
+python3 tools/machine-compare.py --self-test  # -> the gate above has teeth
 sh tools/status.sh --check                    # -> the README's Status block is current
 
 # 3. the live suite — needs a dev server
@@ -252,6 +259,7 @@ divergence exists.
 | **Services over trait objects** | upstream's `Arc<dyn WorkerClient>`, `Box<dyn Poller<T>>`, `Arc<dyn SlotSupplier>` become `shareable service`s (`SlotDealer`, `Shutdown`, `PollScaler`, `WorkflowTaskPollSource`, …). Two Blood facts force it: no trait objects, and any struct holding a `Shared`/`Channel`/`Mutex` is **linear**, so a value cannot be copied into a permit the way an `Arc` is cloned | §"Phase-2 step 1 — core skeleton" 2026-12-31 · §"DataConverter seam" 2027-01-01 |
 | **Interceptors as data** | upstream's `WorkerInterceptor` is a `Box<dyn WorkerInterceptor>`; Blood cannot store that, so the three structs the legs assert through are **data** (expected `is_replaying` flags, completion run ids, shutdown task queues) and the drive loop is the hook point. The chain is a `Vec<str>` of names | §"M6 Lane 8 stage 4" 2027-01-01 · §"M6 Lane 8 stage 5" 2027-01-01 |
 | **Capability-gated heartbeat** | the heartbeat loop starts only when the server advertises `worker_heartbeats`, and stops on `Unimplemented`; a deployment version is a field on the payload, **not** a gate. Nexus worker-command polling is **not** started (the capability is recorded and the queue left off) | §"Worker heartbeat loop" 2027-01-01 |
+| **Registration-ordered worker selection** | upstream's `worker_ids_in_selection_order` returns registration order in a `cfg!(test)` build and a **shuffle** in production; the port is **always** registration-ordered, so the retry legs are deterministic exactly where their test arm is. The production shuffle is the **only** remaining deferral in the registry, and it only reorders which same-queue worker answers an eager reservation | §"Client worker registry — multi-worker" 2027-01-01 |
 
 ### 3.3 Phased by decision — Nexus
 
@@ -315,7 +323,8 @@ the activity heartbeat (2), and the local-activity / sticky-queue / replay / upd
 | **deployment versioning** | the **build-id arm only** — `WorkerVersioningStrategy::None { build_id }`. `WorkerDeploymentBased` is absent, and `WorkerConfig.deployment_options` is a named blocker |
 | **ephemeral server / operator surface** | all 15 `OperatorService` RPCs are absent, so a custom search attribute cannot be registered on a stock dev server — which is why the lang-issued `UpsertWorkflowSearchAttributes` cannot be proven live there: the server rejects a custom key, and a direct version upsert sends an empty `indexed_fields` map — **upstream does the same** |
 | **resource-based tuner** | deferred — no `sysinfo` in Blood; `ResourceBasedNotImplemented` is the stand-in (§3.1) |
-| **multi-worker registry** | **on `main`: the registry holds ONE worker** — "**`ClientWorkerSet` holds one worker.** … A second `register` fails even when task types would not overlap and even when `skip_client_worker_set_check` is set", so upstream's multi-worker `ClientWorkerSet` behaviour is not reachable and upstream's ~21 `worker.rs` tests in that area are deferred. **The `feat/multi-worker-registry` lane supersedes this**: it lands the registration-ordered map, `Worker.register_on`, the lifecycle legs and an 18-leg parity table, closing those rows (CLONE-MAP §"Client worker registry — multi-worker", 2027-01-01). |
+| **multi-worker registry** | **LANDED (PR #105) and no longer a gap.** The registry is **multi-worker**: their `slot_providers` + `all_workers` map is ported as one registration-ordered `Vec<ClientWorkerEntry>`, the registration lifecycle (`Worker.register_on` … `finalize_shutdown`) and the N-worker eager-start selection are ported, and **18 of their `worker.rs` legs pass by name** + 5 lifecycle legs + a live two-workers-on-one-queue leg (CLONE-MAP §"Client worker registry — multi-worker", 2027-01-01). **What remains is only the production shuffle order** — upstream's `worker_ids_in_selection_order` returns registration order in a `cfg!(test)` build and a *shuffle* in production; the port is always registration-ordered, which only reorders which same-queue worker answers an eager reservation |
+| **`worker_heartbeat_sticky_cache_miss` is FLAKY** | an **intermittent** live leg: ~1 failure in 4–5 isolated runs, with `workflows.blood:2051: machines failed on completion: No command scheduled for event`. Verified to **pre-date** the recent landings (1 in 5 at `f2c81bf`, 0 in 4 at `0037750`), so it is not a regression from PR #105 — but it is **not clean**, and the live row's "0 failed" is a clean-run figure. **Under investigation**; a sibling lane (`feat/sticky-flake`) is on it. See §5 |
 | **Nexus** | phased by decision (§3.3) |
 | **the >4 MiB envelope** | an upstream Blood gap (§3.1) |
 
@@ -333,18 +342,18 @@ the whole `experimental` surface (0 of ~70 — correct, it is gated upstream).
 
 Listed because a submission that hides its weak numbers is not reviewable.
 
-1. **Parity rows are rows, not unique upstream tests.** 590 inclusive rows ≠ 590 distinct
+1. **Parity rows are rows, not unique upstream tests.** 611 inclusive rows ≠ 611 distinct
    upstream tests. One upstream test can carry several rows (different *legs* — the roll-up
-   keys on *(upstream name, leg)*); 127 rows are **grouping rows** whose "ours" cell reads
+   keys on *(upstream name, leg)*); 143 rows are **grouping rows** whose "ours" cell reads
    "same name" and stands for a family of legs; 41 more carry a behavioural description
-   rather than a name. **590 is a row count, not a test count.**
+   rather than a name. **611 is a row count, not a test count.**
 2. **The API coverage is name-level, not shape-level.** A port type that covers an upstream
    type's role under a different name scores as a *gap* unless the rename is logged; a port
    type that merely shares a name scores as a *port* even if its shape is a strict subset.
    **30.1 % is a name-matching figure.** `docs/API-AUDIT.md` §3's mapping tables are the
    shape-accurate view, and the two do not agree row-for-row.
-3. **Two scopes, and the choice matters.** `contemporaneous` (550 rows) excludes the
-   reconstructed Lane 1 table; `inclusive` (590) includes it. **Neither is "the" number** —
+3. **Two scopes, and the choice matters.** `contemporaneous` (571 rows) excludes the
+   reconstructed Lane 1 table; `inclusive` (611) includes it. **Neither is "the" number** —
    quote which one you mean.
 4. **Type coverage has a per-crate denominator; the port's surface is per-package.** The port
    has packages with **no upstream crate** (`temporalio.core` — 281 types,
@@ -354,8 +363,19 @@ Listed because a submission that hides its weak numbers is not reviewable.
    `UntypedWorkflowHandle<CT>` as two types; the port has one non-generic `WorkflowHandle`.
    The identifier match counts the first and misses the second (via a reviewed, logged
    rename — not a guess).
-6. **The live figure is a clean-run figure, not a guarantee.** 1100/0 is what a clean run
-   reports; the suite flakes (§1.5). **1017/0 offline is the reliable number.**
+6. **The live figure is a clean-run figure, not a guarantee.** 1123/0 is what a clean run
+   reports; the suite flakes (§1.5) — and one live leg is **known to be intermittently
+   failing**, not merely order-sensitive:
+
+   > **`worker_heartbeat_sticky_cache_miss` is FLAKY.** It fails roughly **1 run in 4–5**
+   > in isolation, with `packages/core/workflows.blood:2051: machines failed on
+   > completion: No command scheduled for event`. It is **not** a regression from the
+   > recent landings: it was measured at **1 failure in 5 at `f2c81bf`** and **0 in 4 at
+   > `0037750`**, i.e. it predates PR #105. It is **under investigation** — a sibling lane
+   > (`feat/sticky-flake`) is on it — and it is **not** claimed clean. A reviewer who runs
+   > the live suite twice will likely see it.
+
+   **1039/0 offline is the reliable number.**
 7. **The machine inventory claims the *tables* match, not that the machines behave
    identically.** And it is **14 of 15** that match exactly: the `ACTIVITY` table carries
    **4 port-only rows** for the immediate-cancel divergence (§1.4). `docs/MACHINE-INV.md`

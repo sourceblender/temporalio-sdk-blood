@@ -2,7 +2,9 @@
 
 **Counted 2027-01-01 on `main` @ `15099f5` (PR #82 — the `modify_workflow_properties`
 machine), rebased onto `feat/ledger-audit`, Blood 0.0.28. · **Re-measured 2027-01-03 at
-`f2c81bf`** by `tools/machine-compare.py`.**
+`f2c81bf`** by `tools/machine-compare.py`. · **Re-verified 2027-01-04 at `dc9b017`** —
+the figures are unchanged: 15 tables, 173 rows, 14 tables exact, `ACTIVITY` with its 4
+documented port-only rows.**
 
 > **Base note.** This inventory was first derived on `main` @ `7fb4557` and re-derived
 > twice as main moved under it: PR #81 (`8d05f05`, the event-groups lane) and PR #82
@@ -67,8 +69,8 @@ So the live upstream surface is **16 machines / 169 transitions**; the full writ
 
 ## 2. The mapping — 17 upstream files → our tables
 
-Our side: **15 tables / 173 rows** today (re-measured 2027-01-03 at `f2c81bf`; it was
-**169** at the 2027-01-01 snapshot).
+Our side: **15 tables / 173 rows** today (re-measured 2027-01-03 at `f2c81bf`, re-verified
+2027-01-04 at `dc9b017`; it was **169** at the 2027-01-01 snapshot).
 
 | # | upstream file (`machines/`) | upstream machine | upstream legs | our table (`pub const …_TRANSITIONS` in `packages/core/machines.blood`) | our rows | status |
 |---:|---|---|---:|---|---:|---|
@@ -114,12 +116,32 @@ are a deliberate divergence, not an error: see §3c.
 Upstream event names carry a payload type and an optional handler; ours carry the bare
 event name. That normalisation is the only concession in the comparison.
 
-**The reproduction is now a tool**, not a paragraph of prose:
+**The reproduction is now a tool**, not a paragraph of prose — and the tool's `--check`
+is a **GATE**, not a report:
 
 ```sh
-python3 tools/machine-compare.py                 # the per-table verdicts
+python3 tools/machine-compare.py                    # the per-table verdicts (the report)
 python3 tools/machine-compare.py --table ACTIVITY   # one table's extra/missing rows
+python3 tools/machine-compare.py --check            # THE GATE — fail on an undocumented gap
+python3 tools/machine-compare.py --self-test        # prove the gate has teeth
 ```
+
+**What the gate enforces.** `--check` fails when a table's verdict is not `exact` and the
+divergence is **not documented in this document's §3** — so §3c's 4 port-only `ACTIVITY`
+rows pass *because they are logged*, and an undocumented new row **fails the build**. It
+also fails when a documented divergence no longer applies (this document is stale).
+
+**The documented-divergence list is §3 itself.** A table counts as documented when §3 has
+a `###` subsection whose heading names it — so adding a `###` subsection here naming a
+table is how a new divergence is made legal, and the check and this document agree by
+construction.
+
+**Why it has teeth.** `--self-test` proves it in a scratch copy of the tree: an
+**undocumented** extra row in the `PATCH` table is **rejected**; the same row once
+**documented** is **accepted**; a documented divergence that no longer applies is
+**rejected**; the untouched tree is **accepted**. A report-only check stops nothing — this
+repo learned that when `blood build` was broken on `main` for 76 landings because no CI
+job built a binary.
 
 It parses upstream's `fsm!` legs with a **paren-balanced** scanner — upstream's legs nest
 parentheses inside the event's payload type (`ActivityTaskScheduled(ActTaskScheduledData)`),

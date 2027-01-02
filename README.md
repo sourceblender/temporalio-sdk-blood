@@ -27,11 +27,16 @@ The numbers above are **generated** — `tools/status.sh` measures them and rewr
 this block; CI fails if the block and the measurement disagree. Refresh it with
 `sh tools/status.sh --write` before opening a PR (see [CONTRIBUTING.md](CONTRIBUTING.md)).
 
-The 92 offline skips are live-gated (91 live legs + the `TODO(envelope)` leg, which is
+The 93 offline skips are live-gated (92 live legs + the `TODO(envelope)` leg, which is
 capped by grpc 0.0.28's 4 MiB h2 send limit); the 9 live skips are the sdk-rust
 `hello-world-worker` interop legs (4 of them need `TEMPORAL_RUST_WORKER=1`), the four
 deferred worker-heartbeat legs, and that same envelope leg. The parity roll-up is
 [docs/COUNTS.md](docs/COUNTS.md).
+
+The live row is a **clean-run** figure: `temporalio.core.live` has order-sensitive legs
+that fail intermittently against a busy dev server, and one leg
+(`worker_heartbeat_sticky_cache_miss`) is known to fail ~1 run in 5 and is under
+investigation. The **offline** row is 0-failed on every run ([docs/SUBMISSION.md](docs/SUBMISSION.md) §5).
 
 ## Packages
 
@@ -153,7 +158,7 @@ Each bullet is one limitation and the CLONE-MAP section that records it.
 - Plugins are deferred (`ClientPlugin`, `worker_plugin`); the replayer's eager plugin is the only seed ([CLONE-MAP](docs/CLONE-MAP.md) §"M6 Lane 8 stage 5" → "Builder surface" and "Divergences", 2027-01-01; §"M6 Lane 5" → "Deferred (blocked)").
 - Deployment versioning is the build-id arm only (`WorkerVersioningStrategy::None { build_id }`); `WorkerDeploymentBased` is absent ([CLONE-MAP](docs/CLONE-MAP.md) §"Worker heartbeat loop" → "Divergences", 2027-01-01; §"M6 Lane 8 stage 5" → "Builder surface").
 - TLS at connect is partial: an `https://` target or a set `tls_options` opens `grpc.ChannelConfig.tls_url` (custom CA, or the system roots). A matching `domain` is the connect host, which is what gets verified. Client certificates, a SNI that differs from the connect host, and disabling host verification are not expressible — Blood's channel takes a trust store and always verifies `url.host` — so those options fail the connect rather than being silently dropped. A Temporal Cloud target with a public CA and no mTLS is reachable; mTLS is not ([CLONE-MAP](docs/CLONE-MAP.md) §"envconfig" → "TLS fields (POLISH #8 — updated 2027-01-01)", 2027-01-01 — the TLS lane landed in PR #87; [POLISH](docs/POLISH.md) #8).
-- The client worker registry holds **one** worker: a second `register` fails even when the task types would not overlap and even when `skip_client_worker_set_check` is set, so upstream's multi-worker `ClientWorkerSet` behaviour is not reachable ([CLONE-MAP](docs/CLONE-MAP.md) §"Client worker registry + eager activities", 2027-01-01). **The `feat/multi-worker-registry` lane supersedes this** — it lands the registration-ordered map, `Worker.register_on` and an 18-leg parity table ([CLONE-MAP](docs/CLONE-MAP.md) §"Client worker registry — multi-worker").
+- The client worker registry is **multi-worker** and ported: their `slot_providers` + `all_workers` map becomes one registration-ordered `Vec<ClientWorkerEntry>`, with the registration lifecycle (`Worker.register_on` … `finalize_shutdown`), the N-worker eager-start selection, and **18 of their `worker.rs` legs passing by name** + 5 lifecycle legs + a live two-workers-on-one-queue leg ([CLONE-MAP](docs/CLONE-MAP.md) §"Client worker registry — multi-worker", 2027-01-01). **What is deferred is only the production shuffle order** — upstream shuffles the selection order in production builds, the port is always registration-ordered; it only reorders which same-queue worker answers an eager reservation.
 - A finished run leaves the cache at cache 0 before the eviction's activation completes, so a server-side `UnhandledCommand` rejection is not mapped to an eviction reason the way upstream's core maps it ([CLONE-MAP](docs/CLONE-MAP.md) §"INTEG-TAIL — the live-integration sweep's leftovers, re-verified" → "Divergences", 2027-01-02).
 
 ## Security
