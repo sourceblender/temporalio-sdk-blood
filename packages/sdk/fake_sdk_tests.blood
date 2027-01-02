@@ -6,8 +6,8 @@ namespace temporalio.sdk
 // Parity oracle: temporalio/sdk-rust `crates/sdk-core/tests/integ_tests/workflow_tests/replay.rs`
 // @ 5aee6c9. `replay_using_wf_function` already lives in `timer_tests.blood` (stage 1,
 // the same drive through `WorkflowReplayer`); the package fn namespace owns the name,
-// so it is not duplicated here. `replay_old_patch_format` needs `ChangesWf` /
-// `ctx.patched` (stage 2e) and is deferred — not reimplemented.
+// so it is not duplicated here. `replay_old_patch_format` is this file: the
+// legacy marker bytes decode, and `ChangesWf` follows `NotifyHasPatch`.
 //
 // No leg in this file needs lang query dispatch. The replayer's `waiting` query stays
 // with stage 2b.
@@ -309,6 +309,65 @@ test "workflow_nondeterministic_replay" {
             .ExpectWorkflowShutdown,
         ])?
         assert log.saw_eviction
+    }
+}
+
+/// Their `ChangesWf` (`patches.rs`) — the `replay_old_patch_format` workflow. The history's
+/// markers are the pre-JSON `patch_id` / `deprecated` bytes; `patched` follows `NotifyHasPatch`.
+fn fs_changes_wf_run(mut ctx: temporalio.workflow.WorkflowContext) -> std.Result<(), temporalio.workflow.WorkflowYield> {
+    let patch_id: str = "integ_test_change_name"
+    if temporalio.workflow.WorkflowContext.patched(mut ctx, patch_id) {
+        let _ = temporalio.workflow.WorkflowContext.timer(
+            mut ctx,
+            temporalio.workflow.TimerOptions.from_duration(std.time.millis(100)),
+        )?
+    } else {
+        let _ = temporalio.workflow.WorkflowContext.timer(
+            mut ctx,
+            temporalio.workflow.TimerOptions.from_duration(std.time.millis(200)),
+        )?
+    }
+    let _ = temporalio.workflow.WorkflowContext.timer(
+        mut ctx,
+        temporalio.workflow.TimerOptions.from_duration(std.time.millis(200)),
+    )?
+    if temporalio.workflow.WorkflowContext.patched(mut ctx, patch_id) {
+        let _ = temporalio.workflow.WorkflowContext.timer(
+            mut ctx,
+            temporalio.workflow.TimerOptions.from_duration(std.time.millis(100)),
+        )?
+    } else {
+        let _ = temporalio.workflow.WorkflowContext.timer(
+            mut ctx,
+            temporalio.workflow.TimerOptions.from_duration(std.time.millis(200)),
+        )?
+    }
+    .Ok(())
+}
+
+fn fs_changes_wf_erased(
+    move ctx: temporalio.workflow.WorkflowContext,
+    move args: std.Vec<temporal.api.common.v1.Payload>,
+) -> WorkflowFinish {
+    let _ = args
+    let value: std.Result<temporal.api.common.v1.Payload, temporalio.workflow.WorkflowYield> = match fs_changes_wf_run(mut ctx) {
+        .Ok(()) => .Ok(temporal.api.common.v1.Payload {}),
+        .Err(e) => .Err(e),
+    }
+    WorkflowFinish { commands: std.mem.take(mut ctx.commands), value: value }
+}
+
+test "replay_old_patch_format" {
+    // Their `old_change_marker_format.bin` through `ChangesWf`. The fixture's markers are the
+    // legacy raw-bytes format; a clean replay is the proof the decoder and `patched` agree.
+    provide { std.tasks.PoolTasks, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.SystemFs } {
+        let history = fs_binary_history("packages/sdk/histories/old_change_marker_format.bin", "fake")?
+        let defs = WorkflowDefinitions.register(
+            WorkflowDefinitions.new(),
+            RegisteredWorkflow { workflow_type: "writes_change_markers", run: fs_changes_wf_erased },
+        )?
+        let icept = FakeSdkInterceptors { fail_on_nondeterminism: true }
+        let _ = replay_sdk_run([history], defs, move icept)?
     }
 }
 

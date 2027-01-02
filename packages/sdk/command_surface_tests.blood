@@ -1003,6 +1003,75 @@ test "continue_as_new_suggested_flag_exposed" {
     }
 }
 
+/// Their `WfWithTimer` + `wf_completing_with_continue_as_new` (`continue_as_new.rs` @165,
+/// `DoesNotUseServer`): a canned `timer_then_continue_as_new` history, first completion is
+/// `StartTimer`, second is `ContinueAsNewWorkflowExecution` with `initial_versioning_behavior`
+/// `AutoUpgrade` on the wire.
+///
+/// Divergence (dated, docs/CLONE-MAP.md, 2027-01-03): their future persists across tasks. The
+/// port re-executes from the top; `timer()` returns `.Fired` once `apply_jobs` has seen
+/// `FireTimer`, then `continue_as_new` issues the terminal command. The wire assert is the
+/// same pair their `completion_asserts_from_expectations` checks.
+fn can_completing_run(
+    mut ctx: temporalio.workflow.WorkflowContext,
+    _input: str,
+) -> std.Result<str, temporalio.workflow.WorkflowYield> {
+    let fired = temporalio.workflow.WorkflowContext.timer(
+        mut ctx,
+        temporalio.workflow.TimerOptions.from_duration(std.time.millis(500)),
+    )?
+    if fired is .Cancelled {
+        return .Err(.Failed { message: "timer cancelled before continue-as-new" })
+    }
+    let opts = temporalio.workflow.ContinueAsNewOptions {
+        initial_versioning_behavior: .Some(.AutoUpgrade),
+    }
+    let y = temporalio.workflow.WorkflowContext.continue_as_new(mut ctx, [], move opts)
+    .Err(y)
+}
+
+fn can_completing_erased(
+    move ctx: temporalio.workflow.WorkflowContext,
+    move args: std.Vec<temporal.api.common.v1.Payload>,
+) -> WorkflowFinish {
+    let value = json_workflow_call(can_completing_run, mut ctx, args)
+    WorkflowFinish { commands: std.mem.take(mut ctx.commands), value: value }
+}
+
+test "wf_completing_with_continue_as_new" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let t = temporalio.core.canned_timer_then_continue_as_new("1")
+        temporalio.core.TestHistoryBuilder.set_wf_input(
+            mut t,
+            temporal.api.common.v1.Payloads { payloads: [temporalio.common.to_json_payload("x")] },
+        )
+        let cfg = temporalio.core.MockPollCfg.from_hist_builder(move t)
+        let expects: std.Vec<temporalio.core.CompletionExpect> = []
+        expects.push(temporalio.core.CompletionExpect {
+            command_types: [.StartTimer],
+            check_commands: true,
+        })
+        expects.push(temporalio.core.CompletionExpect {
+            command_types: [.ContinueAsNewWorkflowExecution],
+            check_commands: true,
+            initial_versioning_behavior: .AutoUpgrade,
+            check_initial_versioning: true,
+        })
+        temporalio.core.MockPollCfg.completion_asserts(
+            mut cfg,
+            temporalio.core.CompletionAssertsBuilder { expects: expects },
+        )
+        let defs = WorkflowDefinitions.register(
+            WorkflowDefinitions.new(),
+            RegisteredWorkflow {
+                workflow_type: temporalio.core.DEFAULT_WORKFLOW_TYPE.clone(),
+                run: can_completing_erased,
+            },
+        )?
+        let _done = fake_sdk_run(move cfg, defs, FakeSdkInterceptors {})?
+    }
+}
+
 // ---------------------------------------------------------------------------------------------
 // The fake-sdk child leg — their `single_child_workflow` core leg driven through the lang worker
 // ---------------------------------------------------------------------------------------------
