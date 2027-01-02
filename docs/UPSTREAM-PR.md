@@ -10,21 +10,22 @@ path and commit); the vendored `.proto` trees keep their own upstream licenses.
 I am asking whether an independent-language port of this SDK is in scope for this repository, and if
 so, what a good home for it looks like.
 
-*(Everything below was measured at the tip of this merge — **126 PRs opened, 125 merged** before this
+*(Everything below was measured at the tip of this merge — **136 PRs opened, 135 merged** before this
 branch's own landing; #16 is the one closed-unmerged PR — by re-running the tools named
-beside each figure. Since the `8904f75` reading: **#122** added **7** tests and **8** leg
-rows, **#123** was docs only (**0** tests, **0** rows), **#124** added **5** tests and **0**
-rows (a reclassification — the strategy landed, the live leg stayed deferred), and this lane
-booked **1** row (`different — the layer/mocks`) and added **0** tests. The longer audit
+beside each figure. The counts since the `8904f75` reading are in
+[`docs/SUBMISSION.md`](SUBMISSION.md) §1; the headline figures here were **re-measured on
+2027-01-02 at `946d8f9`**, not carried forward. The longer audit
 trail is in [`docs/SUBMISSION.md`](SUBMISSION.md), measured at the same commit.)*
 
 ## What is demonstrated
 
-**The suite.** `blood test` — **1193 passed, 99 skipped, 0 failed** (1292 declared). With a dev
-server: `TEMPORAL_LIVE=1 blood test` — **1283 passed, 9 skipped, 0 failed**. *(`tools/status.sh
---check` at this tip, verdict cache bypassed; the live row is the README's measured figure,
-and a dead-address derivation reproduced 1283 / 9. The live suite was not re-run — a sibling
-lane may be on the dev server.)*
+**The suite.** `blood test` — **1212 passed, 100 skipped, 0 failed** (1312 declared). With a dev
+server: `TEMPORAL_LIVE=1 blood test` — **1303 passed, 9 skipped, 0 failed**. *(`tools/status.sh
+--check` at this tip, verdict cache bypassed; the live row is the README's measured figure.
+Both numbers were **re-run in a fresh clone on 2027-01-02** — the offline suite as
+`picked=1312 passed=1212 skipped=100 failed=0`, the live suite cacheless as
+`picked=1312 passed=1303 skipped=9 failed=0`; see
+[`docs/VERIFY-LOG.md`](VERIFY-LOG.md) §1.)*
 
 **The interop proof.** CI runs Temporal's *own* Rust `hello-world-worker` — built from sdk-rust at
 the pinned ref — against this client, failing the job if any test skips. From the recorded
@@ -48,21 +49,21 @@ scratch. The one divergent table (`ACTIVITY`, 4 port-only rows) is a dated, deli
 --totals`.)*
 
 ```
-contemporaneous: 65 tables, 728 rows, 507 matched, 110 different, 109 deferred, 2 unclassified
-inclusive: 66 tables, 768 rows, 545 matched, 112 different, 109 deferred, 2 unclassified
-contemporaneous (legs): 63 tables, 602 rows, 464 matched, 107 different, 29 deferred, 2 unclassified
-contemporaneous (names): 2 tables, 126 rows, 46 matched, 0 different, 80 deferred, 0 unclassified
+contemporaneous: 69 tables, 795 rows, 568 matched, 118 different, 108 deferred, 1 unclassified
+inclusive: 70 tables, 835 rows, 606 matched, 120 different, 108 deferred, 1 unclassified
+contemporaneous (legs): 66 tables, 669 rows, 510 matched, 111 different, 47 deferred, 1 unclassified
+contemporaneous (names): 3 tables, 126 rows, 58 matched, 7 different, 61 deferred, 0 unclassified
 contemporaneous (unclassified-unit): 0 tables, 0 rows, 0 matched, 0 different, 0 deferred, 0 unclassified
-inclusive (legs): 64 tables, 642 rows, 502 matched, 109 different, 29 deferred, 2 unclassified
-inclusive (names): 2 tables, 126 rows, 46 matched, 0 different, 80 deferred, 0 unclassified
+inclusive (legs): 67 tables, 709 rows, 548 matched, 113 different, 47 deferred, 1 unclassified
+inclusive (names): 3 tables, 126 rows, 58 matched, 7 different, 61 deferred, 0 unclassified
 inclusive (unclassified-unit): 0 tables, 0 rows, 0 matched, 0 different, 0 deferred, 0 unclassified
 status-less unit tables (not counted): 19 (167 rows would be added)
 ```
 
 **Do not blur these.** `contemporaneous` excludes the reconstructed Lane 1 table; `inclusive` adds it
-back. Within each scope **682 leg rows ≠ 808 rows**: the extra 126 are public API *type names* in two
+back. Within each scope **709 leg rows ≠ 835 rows**: the extra 126 are public API *type names* in three
 tables (`CoreMeter`, `CustomMetricAttributes`, `Slot`, `StartWorkflowInput`, …) — a different unit,
-not 126 unported tests. So **deferred is 40 legs + 80 names = 120**, neither 120 legs nor 40. The 1 `unclassified` figure is a
+not 126 unported tests. So **deferred is 47 legs + 61 names = 108**, neither 108 legs nor 47. The 1 `unclassified` figure is a
 verdict cell with no verdict word; it is reported by name, never dropped. The status-less line
 is unit tables with no `status` column — blocker inventories, not verdicts, and not in the
 denominator. Leg rows are also not unique upstream tests — the roll-up keys on *(upstream name, leg)*.
@@ -85,12 +86,39 @@ recounting. The status-less exception line does not move: a blocker inventory is
 
 ## How to verify in 10 minutes
 
+**Executed end-to-end on 2027-01-02 at `946d8f9`, in a fresh clone, by someone
+who had not seen this repo before.** The transcript — every command, every
+result, every wall-clock time, and every step that failed as written — is
+[`docs/VERIFY-LOG.md`](VERIFY-LOG.md). Read it if you want the receipts; this
+is the short version.
+
+**Two prerequisites, both stated up front because a stranger cannot guess
+them:**
+
+```sh
+# 1. the PINNED Blood toolchain. `curl ... | sh` installs the LATEST Blood, and
+#    Blood refuses a checkout pinned below its minimum allowed checkout pin --
+#    so the floating installer gets you a hard error on the first command.
+#    `tools/ci-setup.sh blood` reads the pin out of workspace.blood and installs
+#    THAT version from the matching tag. It is what every CI job runs.
+#    Needs Clang 16+ (macOS: `xcode-select --install`; Linux: `apt install clang`).
+sh tools/ci-setup.sh blood
+export PATH="$HOME/.blood/bin:$PATH"
+blood --version          # -> blood 0.0.28
+
+# 2. the upstream reference checkout, for the two gates that measure UPSTREAM's
+#    tree (api-audit, machine-compare). READ-ONLY; point the tools at it if it
+#    is not at ~/Projects/sdk-rust. CI checks out the same pinned ref.
+git clone https://github.com/temporalio/sdk-rust.git ~/Projects/sdk-rust
+git -C ~/Projects/sdk-rust checkout 5aee6c924f036acff448acb07422745c7e348a95
+```
+
+Then:
+
 ```sh
 git clone https://github.com/sourceblender/temporalio-sdk-blood.git && cd temporalio-sdk-blood
-curl -fsSL https://blood-lang.org/install.sh | sh    # Blood 0.0.28 is pinned in workspace.blood
-export PATH="$HOME/.blood/bin:$PATH"
 
-blood test                                        # -> picked=1292 passed=1193 skipped=99 failed=0
+blood test                                        # -> picked=1312 passed=1212 skipped=100 failed=0
 blood check && blood lint                        # -> ok; 3 intentional advice findings
 sh tools/build-examples.sh                        # -> 6/6 build targets
 sh tools/status.sh --check                        # -> the README's Status block is current
@@ -99,13 +127,28 @@ python3 tools/count-parity.py --self-test         # -> the gate above has teeth
 python3 tools/api-audit-count.py --self-test      # -> the API-audit method did not drift
 python3 tools/machine-compare.py --check          # -> every machine-table divergence is documented
 python3 tools/machine-compare.py --self-test      # -> the gate above has teeth
+python3 tools/doc-dates.py --check                # -> no doc date is outside [2026-12-31, 2027-01-02]
 ```
+
+**Two notes on the clone.** Do **not** use `--depth 1`: `doc-dates.py` measures
+against the repository's *first* commit, and on a shallow clone it refuses
+("shallow repository; … Fetch the full history"). And the two upstream-measuring
+gates read `~/Projects/sdk-rust` by default; if your checkout is elsewhere, set
+`API_AUDIT_UPSTREAM_ROOT=<path>/crates` and pass
+`--upstream-dir <path>/crates/sdk-core/src/worker/workflow/machines`.
+
+**Timing, measured:** ~2 min 30 s for a reviewer who already has Blood 0.0.28
+installed and a dev server up; ~3 min cold (adding the toolchain download).
+The 10 minutes is honest — the margin is spent on the interop proof below.
 
 The live half needs a server (`temporal server start-dev`) and is optional for every gate above.
 **One caveat:** the dev server's `default` namespace is capped at **~2400 RPC/s** (measured;
 `frontend.namespaceRPS` default). Two full suites, or a suite plus a re-run, share that bucket and the
 next `ShutdownWorker` and the next first poll both lose. **Run one live suite at a time.** A
 `BLOOD_JOBS=1` cap does *not* fix it — that run is 3–7× slower and still loses the same leg.
+**And the server must be *yours*:** check whether 127.0.0.1:7233 already answers before
+starting one (`temporal operator namespace describe --namespace default --address 127.0.0.1:7233`),
+and stop the other one rather than sharing the bucket — the whole point of the ceiling.
 
 **The seven enforced gates, and the bug each was born from.** Each is a CI job with its own required
 check name, so a failure reports as *that gate* failing, not as a confusing `test` failure.
@@ -166,17 +209,28 @@ dropped: upstream delivers server-initiated activity cancellation over the **Nex
 
 ## What is **not** done
 
-- **29 deferred leg rows** *(from `tools/count-parity.py --verbose`; the leg unit of the
+- **47 deferred leg rows** *(from `tools/count-parity.py --verbose`; the leg unit of the
   inclusive scope)*. Every one names the symbol it waits on — no folklore, no bare "not yet".
-  **The mapping to the table below, measured:** **29 ledger rows** are shown as **22 table
-  lines**, because **7** of those lines each group **two or more** ledger rows that share **one**
-  blocker — the tuner's two resource-based rows, the two `schedules.rs` external-storage rows,
-  the two heartbeat `PluginInfo`/`StorageDriverInfo` rows (the last pair carries different
-  trailing notes, the same blocker), and the four macro-crate compile-time rows (booked
-  2027-01-02) — the other **15** lines carry **one** row each. The rows name **30** upstream
-  legs, because **one** ledger row (the `wft_poller.rs` one) names **two** upstream legs in a
-  single row. *22 lines, 29 rows, 30 legs — and every one of the 30 leg names is in the ledger,
-  with none invented.*
+  **The mapping to the table below, measured:** **47 ledger rows** are shown as **38 table
+  lines** — of the 47, **11 are CLUSTER rows** (each books a family of upstream legs and names
+  the family's blocker; they are listed as a group below, not one line each), and the other
+  **36 are individually named**, shown as **38 lines** because **6** of those lines each group
+  **two or more** rows that share **one** blocker — the tuner's two resource-based rows, the two
+  `schedules.rs` external-storage rows, the two heartbeat `PluginInfo`/`StorageDriverInfo` rows
+  (the last pair carries different trailing notes, the same blocker), the two macro-crate
+  compile-time rows, the four `standalone_activity_tests.rs` rows (one worker gap), and the three
+  codec rows (one `PayloadCodec` gap) — the other **32** lines carry **one** row each. The rows
+  name **48** upstream legs, because **one** ledger row (the `wft_poller.rs` one) names **two**
+  upstream legs in a single row. *38 lines, 47 rows, 48 legs — and every one of the 48 leg names
+  is in the ledger, with none invented.*
+
+  **Eleven of the 47 rows are CLUSTERS, not individual legs** (booked 2027-01-02, the
+  `feat/leg-inventory` lane): `external_storage` (68 fns), `payload_limits` (18),
+  `metrics_tests.rs` (27), the Nexus legs (60), `streams` (14), `search_attributes` (45), the
+  `failure_converter.rs` residue (32), the `workflow_context.rs` residue (32), the sdk driver
+  surface (25), the sdk package's remaining surfaces (64), and the `integ_tests` residue (~250).
+  Each names the **cluster** and its blocker, which is why the table below lists the *individually
+  named* legs and the clusters are accounted for by count.
 
   **The 12 rows booked on 2027-01-02** (the 21 legs the roll-up never counted) are the ones a
   reviewer is most likely to check, so they are named here rather than left in the CLONE-MAP:
@@ -217,6 +271,8 @@ dropped: upstream delivers server-initiated activity cancellation over the **Nex
   | `core_tests/workers.rs::test_task_type_combinations_unified` | the Nexus machinery (not ported, by decision) — `WorkerConfig.validate` still rejects `enable_nexus` |
   | `typed_signal_with_start/mismatched_signal_fail`, `macros/src/lib.rs::workflow_attribute_rejects_name_override` | language-forced — Blood traits have NO associated types, and there are NO attributes. Both pin a **compile-time** observable (a `trybuild` compile-fail expectation), which is not a runtime behavior at all |
   | `client_interactions.rs::test_typed_signal`, `test_async_signal`, `test_update_validation`, `test_untyped_signal_query_update` | the CLIENT-side typed handle — `get_workflow_handle::<W>()` + `handle.signal(W::method, …)` have no port analogue; `test_async_signal` additionally needs `async` (the stage-2a divergence). The MECHANISMS are ported (`signal_query_tests.blood`, `update_cancel_patch_tests.blood`) — the driver is what is missing |
+  | `standalone_activity_tests.rs::get_result`, `::describe`, `::cancel`, `::terminate` | the standalone-activity surface — `Worker.run_until_completions` counts workflow completions only, and `RegisteredActivity.run` is not `Shareable` (`packages/sdk/worker.blood` `lang_loop`), so the worker cannot run beside `ActivityHandle.result`; `ActivityContext.cancelled` and `ActivityContext.record_heartbeat` are not ported (`packages/sdk/activities.blood`) |
+  | `result_decodes_failure_attributes_with_codec`, `describe_decodes_failure_attributes_with_codec`, `describe_leaves_references_to_the_accessor_that_reads_them` | `PayloadCodec` has no transforming codec (their `XorCodec`) — an identity-codec assertion would pass even if decode were skipped; `retrieve_external_payloads` / `ExternalStorageError::NotConfigured` are not ported |
 
   **One row dissolved, one row landed.** `both_normal_and_sticky_pollers_poll_concurrently` was
   deferred as "concurrent pool + a mock that records `sticky_queue_name`" — but it already
@@ -224,13 +280,16 @@ dropped: upstream delivers server-initiated activity cancellation over the **Nex
   was not a gap. **No new test.** That is the shape of a deferral that has gone stale: the
   ledger said "missing" about something the tree already had. The same sweep landed the leg
   `fail_legacy_query` was deferred on, so that row is now **matched**.
-- **80 deferred public API type names**, in two tables — a different unit from the legs above:
-  **21** are `temporalio-common`'s remaining names, **59** are `temporalio-client` names that a
+- **61 deferred public API type names**, in three tables — a different unit from the legs above:
+  **21** are `temporalio-common`'s remaining names, **40** are `temporalio-client` names that a
   scenario-level search found genuinely absent. The same audit found **46 of client's 105
   apparent gaps were false absences** — the type is ported under another name or folded inline —
   and those are booked as matched *names*, not as new tests, so the leg count never moved.
-  Of the 59, **14** ride the telemetry/plugins/Nexus deferrals, **14** are blocked on a Blood
+  Of the 40, **14** ride the telemetry/plugins/Nexus deferrals, **14** are blocked on a Blood
   collection type, and **31** are trait-shaped in ways Blood cannot express.
+  *(Re-measured 2027-01-02 at `946d8f9`: `tools/count-parity.py --totals` reads
+  `contemporaneous (names): 3 tables, 126 rows, 58 matched, 7 different, 61 deferred` — the
+  126 name rows now span **three** tables, and **7** of them are `different`, not `matched`.)*
 - **Client mTLS and a differing SNI.** An `https://` target or a set `tls_options` opens
   `grpc.ChannelConfig.tls_url` (custom CA or system roots), and a `domain` equal to the connect host
   is what gets verified. Client certificates and a differing SNI are **not expressible** —

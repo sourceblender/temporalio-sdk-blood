@@ -27,7 +27,7 @@ The numbers above are **generated** — `tools/status.sh` measures them and rewr
 this block; CI fails if the block and the measurement disagree. Refresh it with
 `sh tools/status.sh --write` before opening a PR (see [CONTRIBUTING.md](CONTRIBUTING.md)).
 
-**"37 of 123" is not one coverage claim.** There are three denominators, and only
+**"42 of 123" is not one coverage claim.** There are three denominators, and only
 the first is what the Status row measures. Commands and the counterexample are in
 [docs/API-AUDIT.md](docs/API-AUDIT.md) (the RPC-surface note under the headline counts).
 
@@ -37,13 +37,13 @@ the first is what the Status row measures. Commands and the counterexample are i
 | proxier call sites | **28** | unique `WorkflowService::name` in upstream `crates/client/src` and `crates/sdk-core/src` — the public wrapper methods that pattern sees. The port implements all 28. This is **not** "reachable": `PollWorkflowTaskQueue` is not in the 28, and every worker calls it |
 | any call site | **54** | those 28 plus tonic-style `.poll_workflow_task_queue(request)` / `.get_system_info(...)` sites in the same two source trees |
 
-The 37 is how many of the 123 declarations this port's client wrappers name. The
+The 42 is how many of the 123 declarations this port's client wrappers name. The
 test that pins the 28 is
 [`the_ported_set_covers_the_proxier_workflow_service_call_sites`](packages/client/client_rpc_surface_tests.blood).
 Every RPC that is not ported has a ledger row naming what blocks it
 ([docs/API-AUDIT.md](docs/API-AUDIT.md) §0.5).
 
-The 97 offline skips are live-gated (96 live legs + the `TODO(envelope)` leg, which is
+The 100 offline skips are live-gated (99 live legs + the `TODO(envelope)` leg, which is
 capped by grpc 0.0.28's 4 MiB h2 send limit); the 9 live skips are the sdk-rust
 `hello-world-worker` interop legs (4 of them need `TEMPORAL_RUST_WORKER=1`), the four
 deferred worker-heartbeat legs, and that same envelope leg. The parity roll-up is
@@ -80,10 +80,20 @@ The **offline** row is 0-failed on every run ([docs/SUBMISSION.md](docs/SUBMISSI
 - macOS 15+ on Apple Silicon, or a [Blood-supported Linux host](https://github.com/anomalyco/blood#get-started)
 - [Temporal CLI](https://docs.temporal.io/cli) for live tests (`temporal server start-dev`)
 
+**Install the *pinned* toolchain, not the latest one.** `curl … | sh` installs the
+latest Blood, and Blood refuses a checkout pinned below its minimum allowed checkout
+pin — so the floating installer gets you a hard error on the first command
+(`pins Blood 0.0.28, which is older than the minimum allowed checkout pin 0.0.30`).
+The repo's own script reads the pin out of `workspace.blood` and installs **that**
+version from the matching tag; it is what every CI job runs. It needs Clang 16+
+(macOS: `xcode-select --install`; Linux: `apt install clang`).
+
 ```sh
-curl -fsSL https://blood-lang.org/install.sh | sh
+git clone https://github.com/sourceblender/temporalio-sdk-blood.git
+cd temporalio-sdk-blood
+sh tools/ci-setup.sh blood
 export PATH="$HOME/.blood/bin:$PATH"
-blood --version   # 0.0.28
+blood --version   # blood 0.0.28
 ```
 
 ## Quick start
@@ -91,8 +101,14 @@ blood --version   # 0.0.28
 ```sh
 git clone https://github.com/sourceblender/temporalio-sdk-blood.git
 cd temporalio-sdk-blood
+sh tools/ci-setup.sh blood      # the PINNED toolchain (see Requirements)
+export PATH="$HOME/.blood/bin:$PATH"
 blood test
 ```
+
+The full verify walkthrough — every gate, the live suite and the interop proof —
+is in [`docs/SUBMISSION.md`](docs/SUBMISSION.md) §2, and the transcript of someone
+actually running it is in [`docs/VERIFY-LOG.md`](docs/VERIFY-LOG.md).
 
 ### Run an example
 
@@ -140,10 +156,32 @@ is the sdk-rust `hello-world-worker` interop gate. Build that worker from a copy
 the reference checkout. The recorded run is
 [parity/interop/2026-12-31-rust-worker.md](parity/interop/2026-12-31-rust-worker.md).
 
+**The dev server must be *yours*.** Check whether 127.0.0.1:7233 already answers
+(`temporal operator namespace describe --namespace default --address 127.0.0.1:7233`)
+before starting one, and stop the other one rather than sharing it — the dev server's
+`default` namespace is capped at ~2400 RPC/s, and a shared bucket costs the next
+`ShutdownWorker` and the next first poll. Run one live suite at a time.
+
 ```sh
 blood check
 blood lint    # 3 intentional advice findings; generated unmarked_copy is excluded
 ```
+
+The **ledger gates** are Python 3 only — no toolchain, no server:
+
+```sh
+sh tools/status.sh --check                    # the README's Status block is current
+python3 tools/count-parity.py --check         # the parity roll-up is current
+python3 tools/api-audit-count.py --self-test  # the API-audit method did not drift
+python3 tools/machine-compare.py --check      # every machine-table divergence is documented
+python3 tools/doc-dates.py --check            # no doc date outside [first commit, HEAD]
+```
+
+`api-audit-count` and `machine-compare` measure **upstream's** tree and need a
+read-only checkout of `temporalio/sdk-rust` at the pinned ref
+`5aee6c924f036acff448acb07422745c7e348a95`; they look for it at `~/Projects/sdk-rust`
+and take `API_AUDIT_UPSTREAM_ROOT` / `--upstream-dir` to point elsewhere.
+`doc-dates` needs the **full** history — a `--depth 1` clone makes it refuse.
 
 CI also **builds** every entry point — `blood check`, `blood test` and `blood lint`
 all pass on a tree whose `blood build` is broken, because Blood excludes a
