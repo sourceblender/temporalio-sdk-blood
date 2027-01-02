@@ -2,8 +2,10 @@
 
 **Date:** 2026-12-31 (original) · **refreshed 2027-01-01** (M7-prep) · **refreshed 2027-01-02**
 (the API-audit refresh) · **refreshed 2027-01-03** (the submission refresh) · **refreshed
-2027-01-04** (the multi-worker refresh) — *the 2027-01-04 figures are verified at `dc9b017`
-on 2027-01-04; the 2027-01-03 figures are verified at `f2c81bf` on 2027-01-03; the
+2027-01-04** (the multi-worker refresh) · **RPC-surface refresh 2027-01-04**
+(`feat/client-rpc-surface`) — *the RPC-surface figures are verified at
+`feat/client-rpc-surface` on 2027-01-04; the 2027-01-04 multi-worker figures are verified at
+`dc9b017` on 2027-01-04; the 2027-01-03 figures are verified at `f2c81bf` on 2027-01-03; the
 2027-01-02 figures are verified at `ad0c057` on 2027-01-02; the 2027-01-01 figures are
 verified at `bb24de2` on 2027-01-01; the 2026-12-31 figures are the original snapshot*
 **Ours:** `/Users/ericmey/Projects/temporalio-sdk-blood` @ `dc9b017` (`origin/main`)
@@ -194,7 +196,7 @@ each of them carries the SHA it was verified at.
 | our `temporalio.client` public items | 216 | **425** | **494** | **496** | **513** | the M3/M5/M6 client lanes (updates, schedules, the RPC widening) landed ~209 items; then the TLS (#87), envconfig (#72) and ListWorkers lanes grew it further; +2 in the INTEG-TAIL (#103) lane; **+17 in the multi-worker registry (#105)** |
 | our `temporalio.common` public items | 85 | **208** | **213** | **213** | **213** | the `DataConverter` seam + payload-limits slice landed; unchanged since |
 | our `temporalio.sdk` public items | ~63 | **76** | **131** | **132** | **134** | the lang slice grew (worker options, activity definitions); the count is now `temporalio.sdk` + `temporalio.workflow` |
-| ported RPCs | 6 / 241 | **28 / 241** | **28 / 241** | **30 / 241** | **30 / 241** | the worker-descriptor lane (`RecordWorkerHeartbeat`, `DescribeWorker`, `ListWorkers`) landed; the multi-worker lane adds no RPC |
+| ported RPCs | 6 / 241 | **28 / 241** | **28 / 241** | **30 / 241** | **37 / 241** | the worker-descriptor lane (`RecordWorkerHeartbeat`, `DescribeWorker`, `ListWorkers`) landed; the multi-worker lane adds no RPC; **the `feat/client-rpc-surface` lane added seven pass-throughs (the namespace family, the three activity task-token completions, `ShutdownWorker`, and the two activity-visibility calls) and re-derived the denominator** |
 | overall type coverage | 19.0 % | **25.2 %** | **30.1 %** | **30.1 %** | **30.1 %** | **136** of their 452 public types have a counterpart — unchanged: the lanes that landed added implementations, not new mapped type names |
 | `temporalio-client` coverage | 22.8 % | **39.1 %** | **41.3 %** | **41.3 %** | **41.3 %** | **74** of 179 (was 70) — unchanged since 2027-01-02 |
 | `temporalio-sdk` coverage | 27.1 % | **20.0 %** | **29.4 %** | **29.4 %** | **29.4 %** | **25** of 85 (was 17) — the lang slice's own surface grew |
@@ -281,12 +283,39 @@ acceptance-program package (`examples/`), not a port of an upstream crate.
 
 | service | RPCs | ported |
 |---|---:|---:|
-| `WorkflowService` | 123 | 30 |
+| `WorkflowService` | 123 | **37** |
 | `OperatorService` | 15 | 0 |
 | `CloudService` | 95 | 0 |
 | `TestService` | 6 | 0 |
 | `HealthService` (`Health`) | 2 | 0 |
-| **total** | **241** | **30** (12.4 %; 24.4 % of `WorkflowService`) |
+| **total** | **241** | **37** (15.4 %; 30.1 % of `WorkflowService`) |
+
+**But "37 of 123" is not a coverage claim — read it with the second denominator.** The 123 is
+the proto's **declaration** count for the whole `WorkflowService`: it includes the admin, batch,
+replication, nexus, deployment and rule RPCs that no SDK client ever calls. The number that
+answers *"how much of the surface can a client actually reach"* is the count of the RPCs
+upstream's **client layer calls**. Measured on the reference checkout (`~/Projects/sdk-rust` @
+`5aee6c9`):
+
+```sh
+grep -rhoE '\bWorkflowService::[a-z_]+' crates/client/src crates/sdk-core/src \
+  | sed 's/.*:://' | sort -u | wc -l
+#   -> 28
+```
+
+**28 WorkflowService RPCs are what a client can reach. The port now implements 28 of 28 of
+them — 100 % of the reachable surface** — plus 9 further RPCs that upstream reaches from other
+layers (the worker's `StartWorkflowExecution` / `PollActivityTaskQueue` /
+`RecordWorkerHeartbeat` / `QueryWorkflow`, the connect path's `GetSystemInfo`, and
+`DescribeWorker` / `ListWorkers` / `ListScheduleMatchingTimes`, which upstream's own
+integration tests call).
+
+The two denominators are pinned in code, so they cannot drift apart silently:
+`packages/client/client_rpc_surface_tests.blood`'s
+`the_client_layer_denominator_is_the_call_sites_not_the_declarations` (28 call sites, all of
+them WorkflowService RPCs the proto declares, all distinct) and
+`the_ported_set_covers_the_upstream_client_layer_calls` (the port's coverage, asserted by the
+MISSING list, which is now empty).
 
 **Verified at `f2c81bf` on 2027-01-03** — the RPC surface **moved**: 28 → **30**. The
 worker-descriptor lane landed two more `WorkflowService` RPCs (`DescribeWorker` and
@@ -297,7 +326,7 @@ The commands:
 ```sh
 # the ported RPCs (the `rpc:` field each wrapper names)
 git grep -h -o 'rpc: "[A-Za-z0-9]\+"' -- 'packages/client/*.blood' ':!*_tests.blood' | sort -u | wc -l
-#   -> 30
+#   -> 37
 
 # the upstream RPC total — DECLARATIONS, not lines containing "rpc "
 grep -rE '^\s*rpc ' packages/protos/protos --include=service.proto | wc -l
@@ -307,19 +336,33 @@ grep -rE '^\s*rpc ' packages/protos/protos --include=service.proto | wc -l
 # the WorkflowService share
 grep -cE '^\s*rpc ' packages/protos/protos/api_upstream/temporal/api/workflowservice/v1/service.proto
 #   -> 123
+
+# the REACHABLE denominator — the RPCs upstream's client layer calls
+# (run in the reference checkout, ~/Projects/sdk-rust)
+grep -rhoE '\bWorkflowService::[a-z_]+' crates/client/src crates/sdk-core/src \
+  | sed 's/.*:://' | sort -u | wc -l
+#   -> 28
 ```
 
-The 30 ported RPCs are the list in `packages/client/client_rpc_surface_tests.blood::crst_ported_rpc_names`:
-`CountWorkflowExecutions` · `CreateSchedule` · `DeleteSchedule` · `DescribeSchedule` ·
-`DescribeWorker` · `DescribeWorkflowExecution` · `ExecuteMultiOperation` · `GetSystemInfo` ·
-`GetWorkflowExecutionHistory` · `ListScheduleMatchingTimes` · `ListSchedules` · `ListWorkers` ·
-`ListWorkflowExecutions` · `PatchSchedule` · `PollActivityTaskQueue` ·
-`PollWorkflowExecutionUpdate` · `QueryWorkflow` · `RecordActivityTaskHeartbeat` ·
-`RecordActivityTaskHeartbeatById` · `RecordWorkerHeartbeat` · `RequestCancelWorkflowExecution` ·
-`RespondActivityTaskCanceledById` · `RespondActivityTaskCompletedById` ·
-`RespondActivityTaskFailedById` · `SignalWithStartWorkflowExecution` · `SignalWorkflowExecution` ·
-`StartWorkflowExecution` · `TerminateWorkflowExecution` · `UpdateSchedule` ·
-`UpdateWorkflowExecution`.
+The 37 ported RPCs are the list in `packages/client/client_rpc_surface_tests.blood::crst_ported_rpc_names`:
+`CountActivityExecutions` · `CountWorkflowExecutions` · `CreateSchedule` · `DeleteSchedule` ·
+`DescribeSchedule` · `DescribeWorker` · `DescribeWorkflowExecution` · `ExecuteMultiOperation` ·
+`GetSystemInfo` · `GetWorkflowExecutionHistory` · `ListActivityExecutions` · `ListNamespaces` ·
+`ListScheduleMatchingTimes` · `ListSchedules` · `ListWorkers` · `ListWorkflowExecutions` ·
+`PatchSchedule` · `PollActivityTaskQueue` · `PollWorkflowExecutionUpdate` · `QueryWorkflow` ·
+`RecordActivityTaskHeartbeat` · `RecordActivityTaskHeartbeatById` · `RecordWorkerHeartbeat` ·
+`RequestCancelWorkflowExecution` · `RespondActivityTaskCanceled` ·
+`RespondActivityTaskCanceledById` · `RespondActivityTaskCompleted` ·
+`RespondActivityTaskCompletedById` · `RespondActivityTaskFailed` ·
+`RespondActivityTaskFailedById` · `ShutdownWorker` · `SignalWithStartWorkflowExecution` ·
+`SignalWorkflowExecution` · `StartWorkflowExecution` · `TerminateWorkflowExecution` ·
+`UpdateSchedule` · `UpdateWorkflowExecution`.
+
+**Re-derived 2027-01-04 at `feat/client-rpc-surface`** — the count moved **30 → 37**. Seven
+pass-through RPCs landed (the namespace family, the three activity task-token completions, the
+worker's `ShutdownWorker` and the two activity-visibility calls); the port now covers **28 of
+28** of the RPCs upstream's client layer calls. See §0.5 for the 86 that remain and what each
+is blocked on.
 
 *Re-derived 2027-01-01 at `bb24de2`.* The count was **27** in this table and **28** in
 §7.8 item 5 (which had it right); the code asserts `ported.len() == 28u64`
@@ -343,6 +386,176 @@ declarations + 2 `HealthService` RPCs = **241**.
 *Re-derived 2027-01-03 at `f2c81bf` — the count is **30**.* The worker-descriptor lane
 (`packages/client/worker_descriptor_rpc.blood`, PR #95's `feat/list-workers`) added
 `DescribeWorker` and `ListWorkers` as client RPCs, so the surface grew by two.
+
+---
+
+## 0.5 The RPC ledger — every WorkflowService RPC that is NOT ported
+
+**86 rows.** One row per RPC, one verdict word per row: `deferred — blocked on X`, where `X` is
+the symbol, the service, or the collection type that stands between the port and the RPC. The
+next reader can pick items off this list; nothing here is a paragraph.
+
+The counts: 123 WorkflowService declarations − 37 ported = **86**. Of those 86, **0** are
+called by upstream's client layer — upstream's client layer calls 28 WorkflowService RPCs and the
+port now implements all 28. The 86 are the declared-but-uncalled remainder: the admin, batch,
+replication, nexus, deployment, versioning, rule and legacy-visibility surfaces.
+
+Two of the rows name a caller rather than a surface, and they are the two families this lane
+touched: the worker's task RPCs are blocked on the core-side worker caller (`packages/core`,
+which this lane does not own), and the namespace-admin family is blocked on the operator-service
+path (upstream reaches it from its integration tests, not from the client layer).
+
+
+**activity-admin** (14)
+
+| RPC | verdict |
+|---|---|
+| `DeleteActivityExecution` | deferred — blocked on the activity-execution surface (upstream calls it from no layer) |
+| `DescribeActivityExecution` | deferred — blocked on the activity-execution surface (upstream calls it from no layer) |
+| `PauseActivity` | deferred — blocked on the activity-options surface (upstream calls it from no layer) |
+| `PauseActivityExecution` | deferred — blocked on the activity-execution surface (upstream calls it from no layer) |
+| `PollActivityExecution` | deferred — blocked on the activity-execution surface (upstream calls it from no layer) |
+| `RequestCancelActivityExecution` | deferred — blocked on the activity-execution surface (upstream calls it from no layer) |
+| `ResetActivity` | deferred — blocked on the activity-options surface (upstream calls it from no layer) |
+| `ResetActivityExecution` | deferred — blocked on the activity-execution surface (upstream calls it from no layer) |
+| `StartActivityExecution` | deferred — blocked on the activity-execution surface (upstream calls it from no layer) |
+| `TerminateActivityExecution` | deferred — blocked on the activity-execution surface (upstream calls it from no layer) |
+| `UnpauseActivity` | deferred — blocked on the activity-options surface (upstream calls it from no layer) |
+| `UnpauseActivityExecution` | deferred — blocked on the activity-execution surface (upstream calls it from no layer) |
+| `UpdateActivityExecutionOptions` | deferred — blocked on the activity-execution surface (upstream calls it from no layer) |
+| `UpdateActivityOptions` | deferred — blocked on the activity-options surface (upstream calls it from no layer) |
+
+**batch** (4)
+
+| RPC | verdict |
+|---|---|
+| `DescribeBatchOperation` | deferred — blocked on the batch-operation surface (upstream calls it from no layer) |
+| `ListBatchOperations` | deferred — blocked on the batch-operation surface (upstream calls it from no layer) |
+| `StartBatchOperation` | deferred — blocked on the batch-operation surface (upstream calls it from no layer) |
+| `StopBatchOperation` | deferred — blocked on the batch-operation surface (upstream calls it from no layer) |
+
+**namespace-admin** (4)
+
+| RPC | verdict |
+|---|---|
+| `DeprecateNamespace` | deferred — blocked on the operator-service path (upstream calls it from `integ_tests`, not the client layer) |
+| `DescribeNamespace` | deferred — blocked on the operator-service path (upstream calls it from `integ_tests`, not the client layer) |
+| `RegisterNamespace` | deferred — blocked on the operator-service path (upstream calls it from `integ_tests`, not the client layer) |
+| `UpdateNamespace` | deferred — blocked on the operator-service path (upstream calls it from `integ_tests`, not the client layer) |
+
+**nexus** (11)
+
+| RPC | verdict |
+|---|---|
+| `CountNexusOperationExecutions` | deferred — blocked on the Nexus phase decision (docs/NEXUS-SCOPE.md) |
+| `DeleteNexusOperationExecution` | deferred — blocked on the Nexus phase decision (docs/NEXUS-SCOPE.md) |
+| `DescribeNexusOperationExecution` | deferred — blocked on the Nexus phase decision (docs/NEXUS-SCOPE.md) |
+| `ListNexusOperationExecutions` | deferred — blocked on the Nexus phase decision (docs/NEXUS-SCOPE.md) |
+| `PollNexusOperationExecution` | deferred — blocked on the Nexus phase decision (docs/NEXUS-SCOPE.md) |
+| `PollNexusTaskQueue` | deferred — blocked on the Nexus phase decision (docs/NEXUS-SCOPE.md) |
+| `RequestCancelNexusOperationExecution` | deferred — blocked on the Nexus phase decision (docs/NEXUS-SCOPE.md) |
+| `RespondNexusTaskCompleted` | deferred — blocked on the Nexus phase decision (docs/NEXUS-SCOPE.md) |
+| `RespondNexusTaskFailed` | deferred — blocked on the Nexus phase decision (docs/NEXUS-SCOPE.md) |
+| `StartNexusOperationExecution` | deferred — blocked on the Nexus phase decision (docs/NEXUS-SCOPE.md) |
+| `TerminateNexusOperationExecution` | deferred — blocked on the Nexus phase decision (docs/NEXUS-SCOPE.md) |
+
+**rules** (5)
+
+| RPC | verdict |
+|---|---|
+| `CreateWorkflowRule` | deferred — blocked on the workflow-rule surface (upstream calls it from no layer) |
+| `DeleteWorkflowRule` | deferred — blocked on the workflow-rule surface (upstream calls it from no layer) |
+| `DescribeWorkflowRule` | deferred — blocked on the workflow-rule surface (upstream calls it from no layer) |
+| `ListWorkflowRules` | deferred — blocked on the workflow-rule surface (upstream calls it from no layer) |
+| `TriggerWorkflowRule` | deferred — blocked on the workflow-rule surface (upstream calls it from no layer) |
+
+**schedule** (1)
+
+| RPC | verdict |
+|---|---|
+| `CountSchedules` | deferred — blocked on the schedule count shape (upstream calls it from no layer) |
+
+**task-queue** (4)
+
+| RPC | verdict |
+|---|---|
+| `DescribeTaskQueue` | deferred — blocked on the task-queue stats shape (upstream calls it from no layer) |
+| `GetClusterInfo` | deferred — blocked on the cluster-info shape (upstream calls it from no layer) |
+| `ListTaskQueuePartitions` | deferred — blocked on the task-queue partition shape (upstream calls it from no layer) |
+| `UpdateTaskQueueConfig` | deferred — blocked on the task-queue config shape (upstream calls it from no layer) |
+
+**visibility** (4)
+
+| RPC | verdict |
+|---|---|
+| `GetSearchAttributes` | deferred — blocked on the operator-service path (upstream calls it from no layer) |
+| `ListArchivedWorkflowExecutions` | deferred — blocked on the legacy visibility list shape (upstream calls it from no layer) |
+| `ListClosedWorkflowExecutions` | deferred — blocked on the legacy visibility list shape (upstream calls it from no layer) |
+| `ListOpenWorkflowExecutions` | deferred — blocked on the legacy visibility list shape (upstream calls it from no layer) |
+
+**worker-config** (3)
+
+| RPC | verdict |
+|---|---|
+| `CountWorkers` | deferred — blocked on the worker-count shape (upstream calls it from no layer) |
+| `FetchWorkerConfig` | deferred — blocked on the worker-config surface (upstream calls it from no layer) |
+| `UpdateWorkerConfig` | deferred — blocked on the worker-config surface (upstream calls it from no layer) |
+
+**worker-deployment** (18)
+
+| RPC | verdict |
+|---|---|
+| `CreateWorkerDeployment` | deferred — blocked on the worker-deployment surface (upstream calls it from no layer) |
+| `CreateWorkerDeploymentVersion` | deferred — blocked on the worker-deployment surface (upstream calls it from no layer) |
+| `DeleteWorkerDeployment` | deferred — blocked on the worker-deployment surface (upstream calls it from no layer) |
+| `DeleteWorkerDeploymentVersion` | deferred — blocked on the worker-deployment surface (upstream calls it from no layer) |
+| `DescribeDeployment` | deferred — blocked on the worker-deployment surface (upstream calls it from no layer) |
+| `DescribeWorkerDeployment` | deferred — blocked on the worker-deployment surface (upstream calls it from no layer) |
+| `DescribeWorkerDeploymentVersion` | deferred — blocked on the worker-deployment surface (upstream calls it from no layer) |
+| `GetCurrentDeployment` | deferred — blocked on the worker-deployment surface (upstream calls it from no layer) |
+| `GetDeploymentReachability` | deferred — blocked on the worker-deployment surface (upstream calls it from no layer) |
+| `ListDeployments` | deferred — blocked on the worker-deployment surface (upstream calls it from no layer) |
+| `ListWorkerDeployments` | deferred — blocked on the worker-deployment surface (upstream calls it from no layer) |
+| `SetCurrentDeployment` | deferred — blocked on the worker-deployment surface (upstream calls it from no layer) |
+| `SetWorkerDeploymentCurrentVersion` | deferred — blocked on the worker-deployment surface (upstream calls it from no layer) |
+| `SetWorkerDeploymentManager` | deferred — blocked on the worker-deployment surface (upstream calls it from no layer) |
+| `SetWorkerDeploymentRampingVersion` | deferred — blocked on the worker-deployment surface (upstream calls it from no layer) |
+| `UpdateWorkerDeploymentVersionComputeConfig` | deferred — blocked on the worker-deployment surface (upstream calls it from no layer) |
+| `UpdateWorkerDeploymentVersionMetadata` | deferred — blocked on the worker-deployment surface (upstream calls it from no layer) |
+| `ValidateWorkerDeploymentVersionComputeConfig` | deferred — blocked on the worker-deployment surface (upstream calls it from no layer) |
+
+**worker-versioning** (5)
+
+| RPC | verdict |
+|---|---|
+| `GetWorkerBuildIdCompatibility` | deferred — blocked on the worker-versioning surface (upstream calls it from no layer) |
+| `GetWorkerTaskReachability` | deferred — blocked on the worker-versioning surface (upstream calls it from no layer) |
+| `GetWorkerVersioningRules` | deferred — blocked on the worker-versioning surface (upstream calls it from no layer) |
+| `UpdateWorkerBuildIdCompatibility` | deferred — blocked on the worker-versioning surface (upstream calls it from no layer) |
+| `UpdateWorkerVersioningRules` | deferred — blocked on the worker-versioning surface (upstream calls it from no layer) |
+
+**workflow-admin** (6)
+
+| RPC | verdict |
+|---|---|
+| `DeleteWorkflowExecution` | deferred — blocked on the core-side worker caller (upstream calls it from no layer) |
+| `PauseWorkflowExecution` | deferred — blocked on the core-side worker caller (upstream calls it from no layer) |
+| `ResetWorkflowExecution` | deferred — blocked on the core-side worker caller (upstream calls it from no layer) |
+| `ScanWorkflowExecutions` | deferred — blocked on a scan/visibility collection type (upstream calls it from no layer) |
+| `UnpauseWorkflowExecution` | deferred — blocked on the core-side worker caller (upstream calls it from no layer) |
+| `UpdateWorkflowExecutionOptions` | deferred — blocked on the core-side worker caller (upstream calls it from no layer) |
+
+**workflow-task** (7)
+
+| RPC | verdict |
+|---|---|
+| `GetWorkflowExecutionHistoryReverse` | deferred — blocked on a reverse-history reader (upstream calls it from no layer) |
+| `PollWorkflowExecutionTimeSkipping` | deferred — blocked on the time-skipping RPC shape (upstream calls it from no layer) |
+| `PollWorkflowTaskQueue` | deferred — blocked on the core-side worker caller (`packages/core` owns the poller) |
+| `ResetStickyTaskQueue` | deferred — blocked on the core-side worker caller (upstream calls it from no layer) |
+| `RespondQueryTaskCompleted` | deferred — blocked on the core-side worker caller (`packages/core` owns the completion) |
+| `RespondWorkflowTaskCompleted` | deferred — blocked on the core-side worker caller (`packages/core` owns the completion) |
+| `RespondWorkflowTaskFailed` | deferred — blocked on the core-side worker caller (`packages/core` owns the completion) |
 
 ---
 
@@ -551,7 +764,7 @@ clamped…" and "Zero means unlimited attempts" sentences are preserved.
 | `UntypedUpdate`, `WorkflowUpdateHandle` | `UntypedUpdate` + `WorkflowUpdateHandle` (non-generic) | **matched** (2027-01-01 — M5b-2b Follow-up #1): generics dropped per the untyped-handle divergence — the handle carries the client by value, results are `RawValue`; their `get_update_handle(update, id)` drops the update-definition param (their body is `let _ = update;`); their `pub(crate) new` is `pub` here (Blood's package boundary is the crate boundary). |
 | `WorkflowExecutionStatus` (11 variants) | `WorkflowExecutionStatus` (11 variants) | **matched** — all 11 variants + `from_raw` + `from_proto` |
 | `WorkflowExecution` (list-workflows, 13 accessors), `ListWorkflowsStream`, `WorkflowExecutionCount`, `WorkflowCountAggregationGroup` | — | **absent** — deferred with list/count (logged at crate level) |
-| `WorkflowService` (123 RPCs) / `OperatorService` (15) / `CloudService` (95) / `TestService` (6) | **30 hand-written `Client.*` RPC wrappers** (the 2026-12-31 reading said 12; recomputed 2027-01-01 at 28, 2027-01-03 at 30) | **subset — 30 / 241 RPCs (12.4 %); 30 / 123 WorkflowService (24.4 %).** Deferred (logged, `call.blood` header + `client-evaluation.md` §4). The count is the number of distinct `rpc:` names the client package's wrappers name: `git grep -h -o 'rpc: "[A-Za-z0-9]\+"' -- 'packages/client/*.blood' ':!*_tests.blood' \| sort -u \| wc -l` → 30 (verified at `f2c81bf` on 2027-01-03). The upstream total is the five vendored `service.proto` files' `rpc ` **declarations** (123 + 15 + 95 + 6 = 239) plus the 2 `HealthService` RPCs = **241**. Note the `Client.*` **function** count is 47 — the extra 19 are accessors (`namespace`, `identity`, `options`, `connection`, `data_converter`) or convenience wrappers over the same RPC (`start_workflow` / `start_workflow_execution`, `list_workflow_executions` / `..._raw`). See §7.8 item 5. |
+| `WorkflowService` (123 RPCs) / `OperatorService` (15) / `CloudService` (95) / `TestService` (6) | **37 hand-written `Client.*` RPC wrappers** (the 2026-12-31 reading said 12; recomputed 2027-01-01 at 28, 2027-01-03 at 30, 2027-01-04 at 37) | **subset — 37 / 241 RPCs (15.4 %); 37 / 123 WorkflowService declarations (30.1 %), and 28 / 28 (100 %) of the REACHABLE surface.** Deferred (logged, `call.blood` header + `client-evaluation.md` §4; the per-RPC ledger is §0.5). The count is the number of distinct `rpc:` names the client package's wrappers name: `git grep -h -o 'rpc: "[A-Za-z0-9]\+"' -- 'packages/client/*.blood' ':!*_tests.blood' \| sort -u \| wc -l` → 37 (verified 2027-01-04 at `feat/client-rpc-surface`). The upstream total is the five vendored `service.proto` files' `rpc ` **declarations** (123 + 15 + 95 + 6 = 239) plus the 2 `HealthService` RPCs = **241**. The **reachable** denominator — the WorkflowService RPCs upstream's client layer actually calls — is **28** (`grep -rhoE '\bWorkflowService::[a-z_]+' crates/client/src crates/sdk-core/src \| sed 's/.*:://' \| sort -u` in the reference checkout); the port implements all 28. Note the `Client.*` **function** count is 56 — the extra 19 are accessors (`namespace`, `identity`, `options`, `connection`, `data_converter`), constructors (`new`, `connect`, `connect_live`) or convenience wrappers over the same RPC (`start_workflow` / `start_workflow_execution`, `list_workflow_executions` / `..._raw`, `signal_with_start_workflow` / `signal_with_start_workflow_execution`). See §7.8 item 5. |
 | `ServiceCallInterceptor`, `TemporalServiceClient`, `PayloadLimitsClient` | `Connection.call_metadata`, `call_bytes`, `ChannelPool` | **renamed** — internal in theirs (`ServiceCallInterceptor` is `pub` but not re-exported); logged for the interceptor part. |
 | `CallbackBasedGrpcService` + `service_override` | `GrpcCaller` service + `GrpcCaller.Scripted` layer | **renamed** — logged (CLONE-MAP 65-66) |
 | `GrpcRequest`, `GrpcSuccessResponse` (in `pub mod callback_based`) | `GrpcRequest`, `GrpcSuccessResponse` (in `temporalio.client` root) | **matched name, module flattened — UNLOGGED** |
@@ -857,7 +1070,7 @@ the per-module counts are unchanged from `ad0c057`):
 |---|---:|---:|---|
 | public types | 179 | **74 mapped** | our client has 80 `pub struct` + 29 `pub enum` (109 total), of which several are additions with no upstream counterpart |
 | public fns (non-RPC) | 232 | 134 name-equal | our client has **369** `pub fn` (verified at `f2c81bf` on 2027-01-03; it was 367 at `ad0c057`); the surplus is the call layer, the channel pool, the script seam and the validators — additions, not ports |
-| gRPC RPCs | 241 | **30** | **12.4 %** overall; **24.4 %** of `WorkflowService` (30/123) |
+| gRPC RPCs | 241 | **37** | **15.4 %** overall; **30.1 %** of `WorkflowService`'s 123 *declarations* (37/123) — but **28 / 28 (100 %)** of the 28 WorkflowService RPCs upstream's client layer actually calls (see §0.5) |
 | error types | 15 | 8 | the 7 deferred are `ActivityInteractionError`, `ActivityResultError`, `AsyncActivityError`, `ClientNewError`, `NexusRequestIdAlreadyUsed`¹, `StartActivityError`, `WorkflowUpdateWithStartError` |
 | options structs | 35 | 20 | the TLS / keep-alive / DNS / proxy / payload-limit set is absent |
 
@@ -878,7 +1091,8 @@ slice's members are name-identifiable.
 
 **Headline (refreshed 2027-01-03 at `f2c81bf`):** **30.1 %** of their total public type surface;
 **41.3 %** of `temporalio-client`; **19.7 %** of `temporalio-common` + `-wasm`;
-**29.4 %** of `temporalio-sdk`; **12.4 %** of their RPC surface (30/241). Zero of the
+**29.4 %** of `temporalio-sdk`; **15.4 %** of their RPC surface (37/241) — and **100 %** of the
+28 WorkflowService RPCs their client layer actually calls (§0.5). Zero of the
 `experimental` surface is ported (correct — it is gated upstream and deferred here).
 
 *(The 2027-01-01 headline read **25.2 %** overall, **39.1 %** of `temporalio-client`,
@@ -1285,9 +1499,9 @@ Two items deserve a note because they are *not* flips and could be mistaken for 
   are counted, once each.
 * `verify_all_workflow_service_methods_implemented` — **different** in both Lane 5 and
   Lane 5b. It is the same upstream test described twice, and it stays **different**: the
-  port implements 28 of the 123 `WorkflowService` RPCs, so upstream's "every RPC is"
-  implemented" assertion is inverted in the port (the ported names must be a *subset* of the
-  proto's). One item, one count.
+  port implements 37 of the 123 `WorkflowService` RPCs (and all 28 that upstream's client
+  layer actually calls), so upstream's "every RPC is implemented" assertion is inverted in
+  the port (the ported names must be a *subset* of the proto's). One item, one count.
 
 ### 7.5 Do the parity rows exist in the tree?
 
@@ -1449,8 +1663,10 @@ files). **No parity row claims a test that never landed.**
    `bb24de2` — 28 ported RPCs, 11.6 % overall / 22.8 % of `WorkflowService`; see the note
    under the table. The §1–§4 narrative itself is still the 2026-12-31 reading.)*
    *(The "28" in this item is the **2027-01-02** refresh's figure, recorded as history.
-   The **current** figure is **30 / 241 (12.4 %)** — **24.4 %** of `WorkflowService` —
-   verified at `f2c81bf` on 2027-01-03; see §0.2's RPC surface table.)*
+   The **current** figure is **37 / 241 (15.4 %)** — **30.1 %** of `WorkflowService`'s 123
+   *declarations*, and **28 / 28 (100 %)** of the *reachable* WorkflowService surface —
+   verified on 2027-01-04 at `feat/client-rpc-surface`; see §0.2's RPC surface table and
+   §0.5's ledger.)*
 6. **§4 R2** says `WorkflowExecutionDescription` is *"4/17 of theirs, with no log entry"*.
    The refresh's census shows our `WorkflowExecutionDescription` is present (it is among the
    70 ported client types), but the 13-accessor question is a *shape* question the
@@ -1623,9 +1839,10 @@ five services, and **28 of 123** WorkflowService RPCs (22.8 %). §3.1's cell is 
 carry these.
 
 *(The **28** here is the **2027-01-01** figure, recorded as history. The current figure is
-**30 / 241 (12.4 %)**, **30 of 123** WorkflowService RPCs (**24.4 %**) — verified at
-`f2c81bf` on 2027-01-03, after the worker-descriptor lane added `DescribeWorker` and
-`ListWorkers`. The same command, re-run, prints `30`.)*
+**37 / 241 (15.4 %)**, **37 of 123** WorkflowService *declarations* (**30.1 %**), and
+**28 / 28 (100 %)** of the *reachable* WorkflowService surface — verified on 2027-01-04 at
+`feat/client-rpc-surface`, after that lane added seven pass-throughs and re-derived the
+denominator. The same command, re-run, prints `37`.)*
 
 **Three traps worth recording.** (a) The `git grep` above must use `\+` or `*`, not
 `+`: git's default is a *basic* regex, where `+` is a literal. The pattern

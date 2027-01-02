@@ -1,0 +1,202 @@
+namespace temporalio.client
+
+// Tests for the worker's graceful-shutdown RPC wrapper.
+//
+// Parity oracle: temporalio/sdk-rust `crates/client/src/grpc.rs` (the `proxier!` entry for
+// `shutdown_worker`) and `crates/sdk-core/src/worker/client.rs` (`WorkerClient::shutdown_worker`)
+// @ 5aee6c9.
+//
+// Their `CallbackBasedGrpcService` becomes `GrpcCaller.Scripted`.
+//
+// Divergences (docs/CLONE-MAP.md): upstream's `WorkerClient` lives in `crates/sdk-core`, and
+// this lane does not own `packages/core`, so the request is built directly here and sent through
+// the raw call layer. The no-retries override upstream inserts at the call site is expressed
+// here as the per-call `RpcOptions.retry_options` override — the same `RetryConfigForCall`
+// extension, carried on `CallControls` instead of on the request.
+
+fn wsr_connection() -> Connection {
+    Connection {
+        target: "http://127.0.0.1:7233",
+        identity: "blood-test",
+        api_key: .None,
+        connect_timeout: .None,
+        retry_options: RetryOptions {
+            initial_interval: std.time.millis(1),
+            randomization_factor: 0.0,
+            multiplier: 1.1,
+            max_interval: std.time.millis(2),
+            max_elapsed_time: .None,
+            max_retries: 10u64,
+        },
+        headers: [],
+        binary_headers: [],
+        client_name: "cute-kitty",
+        client_version: "0.1.0",
+        grpc_compression: .None,
+        max_incoming_grpc_bytes: 4_194_304u64,
+        max_outgoing_grpc_bytes: 4_194_304u64,
+        queue_max_messages: 64u64,
+        queue_max_bytes: 8_388_608u64,
+        allow_private_ips: true,
+        capabilities: .None,
+    }
+}
+
+fn wsr_client() -> Client {
+    Client.new(wsr_connection(), ClientOptions.new("default"))
+}
+
+fn wsr_script(move rpc: str, move steps: std.Vec<ScriptStep>) -> std.sync.Shared<std.sync.Mutex<Script>> {
+    std.sync.Shared.new_mutex(Script.empty().with(move rpc, move steps))
+}
+
+fn wsr_requests(state: std.sync.Shared<std.sync.Mutex<Script>>) -> std.Vec<GrpcRequest> {
+    std.sync.Shared.with_mutex(state, { mut s => { Script.requests(s) } })
+}
+
+fn wsr_calls(state: std.sync.Shared<std.sync.Mutex<Script>>, rpc: str) -> u64 {
+    std.sync.Shared.with_mutex(state, { mut s => { Script.calls(s, rpc) } })
+}
+
+/// The request upstream's `WorkerClient::shutdown_worker` builds.
+fn wsr_request() -> temporal.api.workflowservice.v1.ShutdownWorkerRequest {
+    temporal.api.workflowservice.v1.ShutdownWorkerRequest {
+        r#namespace: "default",
+        sticky_task_queue: "sticky-tq",
+        identity: "blood-test",
+        reason: "graceful shutdown",
+        worker_heartbeat: .None,
+        worker_instance_key: "instance-key-1",
+        task_queue: "task-queue",
+        task_queue_types: [.Workflow, .Activity],
+        unknown: proto.UnknownFields.empty(),
+    }
+}
+
+test "shutdown_worker_sends_the_worker_identity_and_queues" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        // Their `WorkerClient::shutdown_worker` request: the namespace, the identity, the sticky
+        // task queue, the reason ("graceful shutdown"), the worker instance key, the task queue
+        // and the task queue types.
+        let reply = temporal.api.workflowservice.v1.ShutdownWorkerResponse.encode(
+            temporal.api.workflowservice.v1.ShutdownWorkerResponse {},
+        )
+        let state = wsr_script("ShutdownWorker", [ScriptStep.Reply { proto: reply }])
+        defer std.sync.Shared.release_mutex(move state)
+
+        provide { GrpcCaller.Scripted(state.share()) } {
+            let _ = Client.shutdown_worker(
+                wsr_client(),
+                wsr_request(),
+                CallControls.normal(),
+            )?
+        }
+
+        assert wsr_calls(state, "ShutdownWorker") == 1u64
+        let seen = wsr_requests(state)
+        assert seen.len() == 1u64
+        assert seen[0].rpc == "ShutdownWorker"
+        assert seen[0].service == WORKFLOW_SERVICE
+        // It is a namespaced request: the namespace rides on the header.
+        assert (seen[0].metadata.get(TEMPORAL_NAMESPACE_HEADER_KEY) ?? "") == "default"
+        let request = temporal.api.workflowservice.v1.ShutdownWorkerRequest.decode(
+            seen[0].proto.view_of(),
+            proto.Options.standard(),
+        )?
+        assert request.r#namespace == "default"
+        assert request.identity == "blood-test"
+        assert request.sticky_task_queue == "sticky-tq"
+        assert request.reason == "graceful shutdown"
+        assert request.worker_instance_key == "instance-key-1"
+        assert request.task_queue == "task-queue"
+        assert request.task_queue_types.len() == 2u64
+        assert request.task_queue_types[0] == .Workflow
+        assert request.task_queue_types[1] == .Activity
+    }
+}
+
+test "shutdown_worker_is_not_retried_under_the_no_retries_override" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        // Their call site inserts `RetryConfigForCall(RetryOptions::no_retries())` on the request:
+        // a shutdown deregisters the worker, so re-sending it is not safe. The connection's
+        // default budget is generous (10 retries) — the per-call override is what stops the
+        // retry. This is the whole reason the override exists, so it is pinned here.
+        let state = wsr_script("ShutdownWorker", [
+            ScriptStep.Fail { status: grpc.Status.unavailable("server is going away"), kind: .Plain },
+        ])
+        defer std.sync.Shared.release_mutex(move state)
+
+        let controls = CallControls.with_rpc_options(
+            CallControls.normal(),
+            RpcOptions {
+                metadata: RpcMetadata.new(),
+                timeout: .None,
+                retry_options: .Some(RetryOptions.no_retries()),
+            },
+        )
+        provide { GrpcCaller.Scripted(state.share()) } {
+            let outcome: std.Result<temporal.api.workflowservice.v1.ShutdownWorkerResponse, CallFailure> = try {
+                Client.shutdown_worker(wsr_client(), wsr_request(), controls)?
+            }
+            match outcome {
+                .Ok(_) => assert false,
+                .Err(failure) => {
+                    assert failure.status.code == .Unavailable
+                    assert failure.status.message == "server is going away"
+                },
+            }
+        }
+        // Exactly one attempt: the override forbade the retries.
+        assert wsr_calls(state, "ShutdownWorker") == 1u64
+    }
+}
+
+test "shutdown_worker_would_be_retried_without_the_override" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        // The mirror of the previous leg, and the reason the override is not the default: with
+        // the connection's default retry policy the same retryable status IS retried. This pins
+        // that the override — not the RPC — is what changes the behaviour, so the RPC wrapper
+        // does not silently hard-code a policy upstream sets at the call site.
+        let state = wsr_script("ShutdownWorker", [
+            ScriptStep.Fail { status: grpc.Status.unavailable("server is going away"), kind: .Plain },
+            ScriptStep.Reply {
+                proto: temporal.api.workflowservice.v1.ShutdownWorkerResponse.encode(
+                    temporal.api.workflowservice.v1.ShutdownWorkerResponse {},
+                ),
+            },
+        ])
+        defer std.sync.Shared.release_mutex(move state)
+
+        provide { GrpcCaller.Scripted(state.share()) } {
+            let outcome: std.Result<temporal.api.workflowservice.v1.ShutdownWorkerResponse, CallFailure> = try {
+                Client.shutdown_worker(wsr_client(), wsr_request(), CallControls.normal())?
+            }
+            match outcome {
+                .Ok(_) => (),
+                .Err(_) => assert false,
+            }
+        }
+        // Two attempts: the retryable status was retried and the second attempt succeeded.
+        assert wsr_calls(state, "ShutdownWorker") == 2u64
+    }
+}
+
+test "shutdown_worker_uses_the_normal_call_deadline" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        // Their `TemporalServiceClient::call`: a `Normal` call gets `OTHER_CALL_TIMEOUT` (30s).
+        // `ShutdownWorker` is not a long poll upstream, so it carries the 30s deadline.
+        let reply = temporal.api.workflowservice.v1.ShutdownWorkerResponse.encode(
+            temporal.api.workflowservice.v1.ShutdownWorkerResponse {},
+        )
+        let state = wsr_script("ShutdownWorker", [ScriptStep.Reply { proto: reply }])
+        defer std.sync.Shared.release_mutex(move state)
+
+        provide { GrpcCaller.Scripted(state.share()) } {
+            let _ = Client.shutdown_worker(wsr_client(), wsr_request(), CallControls.normal())?
+        }
+
+        let seen = wsr_requests(state)
+        assert seen.len() == 1u64
+        assert seen[0].timeout_ms == 30_000u64
+    }
+}

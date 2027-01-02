@@ -1,0 +1,245 @@
+namespace temporalio.client
+
+// Tests for the activity-visibility RPC wrappers.
+//
+// Parity oracle: temporalio/sdk-rust `crates/client/src/grpc.rs` (the `proxier!` entries for
+// `list_activity_executions` and `count_activity_executions`) and `crates/client/src/lib.rs`
+// (the `Client::list_activities` / `Client::count_activities` call sites) @ 5aee6c9.
+//
+// Their `CallbackBasedGrpcService` becomes `GrpcCaller.Scripted`.
+//
+// Divergences (docs/CLONE-MAP.md):
+//   * Upstream's `list_activities` returns a lazy stream that follows pages; this port's raw
+//     wrapper returns ONE page and hands back the token, exactly as the workflow-visibility
+//     wrapper does. The page shape is what is asserted here.
+//   * Upstream's `count_activities` returns an `ActivityExecutionCount` built from the response's
+//     aggregation groups; this port returns the raw response, so the groups are asserted on the
+//     wire instead.
+
+fn avr_connection() -> Connection {
+    Connection {
+        target: "http://127.0.0.1:7233",
+        identity: "blood-test",
+        api_key: .None,
+        connect_timeout: .None,
+        retry_options: RetryOptions {
+            initial_interval: std.time.millis(1),
+            randomization_factor: 0.0,
+            multiplier: 1.1,
+            max_interval: std.time.millis(2),
+            max_elapsed_time: .None,
+            max_retries: 10u64,
+        },
+        headers: [],
+        binary_headers: [],
+        client_name: "cute-kitty",
+        client_version: "0.1.0",
+        grpc_compression: .None,
+        max_incoming_grpc_bytes: 4_194_304u64,
+        max_outgoing_grpc_bytes: 4_194_304u64,
+        queue_max_messages: 64u64,
+        queue_max_bytes: 8_388_608u64,
+        allow_private_ips: true,
+        capabilities: .None,
+    }
+}
+
+fn avr_client() -> Client {
+    Client.new(avr_connection(), ClientOptions.new("default"))
+}
+
+fn avr_script(move rpc: str, move steps: std.Vec<ScriptStep>) -> std.sync.Shared<std.sync.Mutex<Script>> {
+    std.sync.Shared.new_mutex(Script.empty().with(move rpc, move steps))
+}
+
+fn avr_requests(state: std.sync.Shared<std.sync.Mutex<Script>>) -> std.Vec<GrpcRequest> {
+    std.sync.Shared.with_mutex(state, { mut s => { Script.requests(s) } })
+}
+
+fn avr_calls(state: std.sync.Shared<std.sync.Mutex<Script>>, rpc: str) -> u64 {
+    std.sync.Shared.with_mutex(state, { mut s => { Script.calls(s, rpc) } })
+}
+
+test "list_activity_executions_sends_the_query_and_returns_one_page" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        // Their `Client::list_activities` builds the request with the namespace, the query, the
+        // page size (`0` — "use the server default") and the page token. This port's raw
+        // wrapper sends the request the caller built and returns ONE page with the token.
+        let reply = temporal.api.workflowservice.v1.ListActivityExecutionsResponse.encode(
+            temporal.api.workflowservice.v1.ListActivityExecutionsResponse {
+                executions: [
+                    temporal.api.activity.v1.ActivityExecutionListInfo {
+                        activity_id: "act-0",
+                        run_id: "run-0",
+                        task_queue: "task-queue",
+                        status: .Running,
+                        unknown: proto.UnknownFields.empty(),
+                    },
+                ],
+                next_page_token: std.bytes.of_str("page-2"),
+                unknown: proto.UnknownFields.empty(),
+            },
+        )
+        let state = avr_script("ListActivityExecutions", [ScriptStep.Reply { proto: reply }])
+        defer std.sync.Shared.release_mutex(move state)
+
+        provide { GrpcCaller.Scripted(state.share()) } {
+            let page = Client.list_activity_executions(
+                avr_client(),
+                temporal.api.workflowservice.v1.ListActivityExecutionsRequest {
+                    r#namespace: "default",
+                    page_size: 0,
+                    next_page_token: [],
+                    query: "ActivityType='my-activity'",
+                    unknown: proto.UnknownFields.empty(),
+                },
+                CallControls.normal(),
+            )?
+            assert page.executions.len() == 1u64
+            assert page.executions[0].activity_id == "act-0"
+            assert page.executions[0].run_id == "run-0"
+            assert page.next_page_token == std.bytes.of_str("page-2")
+        }
+
+        assert avr_calls(state, "ListActivityExecutions") == 1u64
+        let seen = avr_requests(state)
+        assert seen.len() == 1u64
+        assert seen[0].rpc == "ListActivityExecutions"
+        assert seen[0].service == WORKFLOW_SERVICE
+        // It is a namespaced request.
+        assert (seen[0].metadata.get(TEMPORAL_NAMESPACE_HEADER_KEY) ?? "") == "default"
+        let request = temporal.api.workflowservice.v1.ListActivityExecutionsRequest.decode(
+            seen[0].proto.view_of(),
+            proto.Options.standard(),
+        )?
+        assert request.r#namespace == "default"
+        assert request.query == "ActivityType='my-activity'"
+        assert request.page_size == 0
+    }
+}
+
+test "count_activity_executions_sends_the_query_and_returns_the_count" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        // Their `Client::count_activities` builds the request with the namespace and the query
+        // only, and turns the response into an `ActivityExecutionCount`. This port returns the
+        // raw response, so the count and the aggregation groups are asserted on the wire.
+        let reply = temporal.api.workflowservice.v1.CountActivityExecutionsResponse.encode(
+            temporal.api.workflowservice.v1.CountActivityExecutionsResponse {
+                count: 42,
+                groups: [
+                    temporal.api.workflowservice.v1.CountActivityExecutionsResponse_AggregationGroup {
+                        group_values: [],
+                        count: 7,
+                        unknown: proto.UnknownFields.empty(),
+                    },
+                ],
+                unknown: proto.UnknownFields.empty(),
+            },
+        )
+        let state = avr_script("CountActivityExecutions", [ScriptStep.Reply { proto: reply }])
+        defer std.sync.Shared.release_mutex(move state)
+
+        provide { GrpcCaller.Scripted(state.share()) } {
+            let response = Client.count_activity_executions(
+                avr_client(),
+                temporal.api.workflowservice.v1.CountActivityExecutionsRequest {
+                    r#namespace: "default",
+                    query: "ActivityType='my-activity'",
+                    unknown: proto.UnknownFields.empty(),
+                },
+                CallControls.normal(),
+            )?
+            assert response.count == 42
+            assert response.groups.len() == 1u64
+            assert response.groups[0].count == 7
+        }
+
+        assert avr_calls(state, "CountActivityExecutions") == 1u64
+        let seen = avr_requests(state)
+        assert seen.len() == 1u64
+        assert seen[0].rpc == "CountActivityExecutions"
+        let request = temporal.api.workflowservice.v1.CountActivityExecutionsRequest.decode(
+            seen[0].proto.view_of(),
+            proto.Options.standard(),
+        )?
+        assert request.r#namespace == "default"
+        assert request.query == "ActivityType='my-activity'"
+    }
+}
+
+test "the_activity_visibility_calls_use_the_normal_call_deadline" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        // Their `TemporalServiceClient::call`: a `Normal` call gets `OTHER_CALL_TIMEOUT` (30s).
+        // Neither activity-visibility RPC is a long poll upstream.
+        let list_reply = temporal.api.workflowservice.v1.ListActivityExecutionsResponse.encode(
+            temporal.api.workflowservice.v1.ListActivityExecutionsResponse {},
+        )
+        let list_state = avr_script("ListActivityExecutions", [ScriptStep.Reply { proto: list_reply }])
+        defer std.sync.Shared.release_mutex(move list_state)
+
+        provide { GrpcCaller.Scripted(list_state.share()) } {
+            let _ = Client.list_activity_executions(
+                avr_client(),
+                temporal.api.workflowservice.v1.ListActivityExecutionsRequest {
+                    r#namespace: "default",
+                    unknown: proto.UnknownFields.empty(),
+                },
+                CallControls.normal(),
+            )?
+        }
+        let list_seen = avr_requests(list_state)
+        assert list_seen.len() == 1u64
+        assert list_seen[0].timeout_ms == 30_000u64
+
+        let count_reply = temporal.api.workflowservice.v1.CountActivityExecutionsResponse.encode(
+            temporal.api.workflowservice.v1.CountActivityExecutionsResponse {},
+        )
+        let count_state = avr_script("CountActivityExecutions", [ScriptStep.Reply { proto: count_reply }])
+        defer std.sync.Shared.release_mutex(move count_state)
+
+        provide { GrpcCaller.Scripted(count_state.share()) } {
+            let _ = Client.count_activity_executions(
+                avr_client(),
+                temporal.api.workflowservice.v1.CountActivityExecutionsRequest {
+                    r#namespace: "default",
+                    unknown: proto.UnknownFields.empty(),
+                },
+                CallControls.normal(),
+            )?
+        }
+        let count_seen = avr_requests(count_state)
+        assert count_seen.len() == 1u64
+        assert count_seen[0].timeout_ms == 30_000u64
+    }
+}
+
+test "list_activity_executions_reports_a_server_status" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        // Their error path: the status the server sent comes back with its code and message.
+        let state = avr_script("ListActivityExecutions", [
+            ScriptStep.Fail { status: grpc.Status.invalid_argument("bad query"), kind: .Plain },
+        ])
+        defer std.sync.Shared.release_mutex(move state)
+
+        provide { GrpcCaller.Scripted(state.share()) } {
+            let outcome: std.Result<temporal.api.workflowservice.v1.ListActivityExecutionsResponse, CallFailure> = try {
+                Client.list_activity_executions(
+                    avr_client(),
+                    temporal.api.workflowservice.v1.ListActivityExecutionsRequest {
+                        r#namespace: "default",
+                        unknown: proto.UnknownFields.empty(),
+                    },
+                    CallControls.normal(),
+                )?
+            }
+            match outcome {
+                .Ok(_) => assert false,
+                .Err(failure) => {
+                    assert failure.status.code == .InvalidArgument
+                    assert failure.status.message == "bad query"
+                },
+            }
+        }
+        assert avr_calls(state, "ListActivityExecutions") == 1u64
+    }
+}

@@ -126,6 +126,15 @@ fn crst_ported_rpc_names() -> std.Vec<str> {
         "PollActivityTaskQueue",
         "ExecuteMultiOperation",
         "RecordWorkerHeartbeat",
+        "DescribeWorker",
+        "ListWorkers",
+        "ListNamespaces",
+        "RespondActivityTaskCompleted",
+        "RespondActivityTaskFailed",
+        "RespondActivityTaskCanceled",
+        "ShutdownWorker",
+        "ListActivityExecutions",
+        "CountActivityExecutions",
     ]
 }
 
@@ -154,6 +163,143 @@ fn crst_workflow_service_proto() -> std.Option<str> needs { std.sys.Fs } {
     crst_workspace_file("${CRST_PROTO_ROOT}api_upstream/temporal/api/workflowservice/v1/service.proto")
 }
 
+/// The WorkflowService RPCs upstream's CLIENT LAYER actually calls.
+///
+/// Upstream's `crates/client/src/grpc.rs` generates a `WorkflowService` trait with one method per
+/// proto declaration (123 of them) — but the *client* only calls a subset of those. This list is
+/// that subset: the `WorkflowService::` call sites in upstream's `crates/client/src` and
+/// `crates/sdk-core/src` (the client library and the worker client that drives it).
+///
+/// Derived upstream by:
+///
+/// ```sh
+/// grep -rhoE '\bWorkflowService::[a-z_]+' crates/client/src crates/sdk-core/src \
+///   | sed 's/.*:://' | sort -u
+/// ```
+///
+/// This is the denominator that answers "how much of the surface a client can actually reach",
+/// as opposed to the 123, which is the whole *declared* service surface (including the
+/// admin / batch / replication / nexus RPCs no SDK client calls).
+///
+/// Divergence (docs/CLONE-MAP.md): the list is transcribed here rather than read from the
+/// upstream checkout, because the checkout is not part of this repository. The names are the
+/// proto's names (upper-camel), so the same `crst_impl_key` comparison applies.
+fn crst_upstream_client_layer_rpcs() -> std.Vec<str> {
+    [
+        "CountWorkflowExecutions",
+        "CreateSchedule",
+        "DeleteSchedule",
+        "DescribeSchedule",
+        "DescribeWorkflowExecution",
+        "ExecuteMultiOperation",
+        "GetWorkflowExecutionHistory",
+        "ListActivityExecutions",
+        "ListNamespaces",
+        "ListSchedules",
+        "ListWorkflowExecutions",
+        "PatchSchedule",
+        "PollWorkflowExecutionUpdate",
+        "RecordActivityTaskHeartbeat",
+        "RecordActivityTaskHeartbeatById",
+        "RequestCancelWorkflowExecution",
+        "RespondActivityTaskCanceled",
+        "RespondActivityTaskCanceledById",
+        "RespondActivityTaskCompleted",
+        "RespondActivityTaskCompletedById",
+        "RespondActivityTaskFailed",
+        "RespondActivityTaskFailedById",
+        "ShutdownWorker",
+        "SignalWithStartWorkflowExecution",
+        "SignalWorkflowExecution",
+        "TerminateWorkflowExecution",
+        "UpdateSchedule",
+        "UpdateWorkflowExecution",
+    ]
+}
+
+/// The upstream client-layer call sites this port has NOT ported.
+///
+/// Empty means the port covers every WorkflowService RPC upstream's client layer calls.
+fn crst_missing_client_layer_rpcs() -> std.Vec<str> {
+    let ported: std.Vec<str> = crst_ported_rpc_names()
+    let call_sites: std.Vec<str> = crst_upstream_client_layer_rpcs()
+    let missing: std.Vec<str> = []
+    for site in call_sites {
+        let site_key: str = crst_impl_key(site)
+        let found: bool = false
+        for name in ported {
+            if crst_impl_key(name) == site_key { found = true }
+        }
+        if !found { missing.push(site.clone()) }
+    }
+    missing
+}
+
+test "the_client_layer_denominator_is_the_call_sites_not_the_declarations" {
+    provide { std.sys.SystemFs } {
+        // The README publishes "WorkflowService RPCs: N of 123". The 123 is the proto's
+        // *declaration* count — the whole declared service surface, including the admin, batch,
+        // replication and nexus RPCs no SDK client ever calls. The number that answers "how much
+        // of the surface can a client actually reach" is the count of the RPCs upstream's client
+        // layer CALLS.
+        //
+        // This test pins that second denominator (28 upstream call sites) and that every one of
+        // them is a WorkflowService RPC the proto declares — so the two denominators cannot drift
+        // apart silently.
+        let proto_def = crst_workflow_service_proto()
+        if proto_def is .Some(text) {
+            let methods: std.Vec<str> = crst_proto_rpc_names(text)
+            let call_sites: std.Vec<str> = crst_upstream_client_layer_rpcs()
+            // The upstream client layer makes 28 WorkflowService calls.
+            assert call_sites.len() == 28u64
+            // Every one of them is an RPC the proto declares.
+            for name in call_sites {
+                let key: str = crst_impl_key(name)
+                let found: bool = false
+                for method in methods {
+                    if crst_proto_key(method) == key { found = true }
+                }
+                if !found { assert false }
+            }
+            // And they are all DISTINCT — no call site is listed twice.
+            let i: u64 = 0
+            while i < call_sites.len() {
+                let j: u64 = i + 1u64
+                while j < call_sites.len() {
+                    assert call_sites[i] != call_sites[j]
+                    j += 1u64
+                }
+                i += 1u64
+            }
+        } else {
+            assert false
+        }
+    }
+}
+
+test "the_ported_set_covers_the_upstream_client_layer_calls" {
+    provide { std.sys.SystemFs } {
+        // The port's coverage of the 28 upstream client-layer call sites. The 28 is the
+        // denominator that means "a client can reach it"; the 123 is the declared surface, of
+        // which the port also implements RPCs upstream reaches from other layers (the worker's
+        // `start_workflow_execution` / `poll_activity_task_queue` / `record_worker_heartbeat` /
+        // `query_workflow`, and the raw-trait-only `get_system_info` / `describe_worker` /
+        // `list_workers` / `list_schedule_matching_times`).
+        //
+        // The port's coverage is asserted by the MISSING list: a call site the port has not
+        // ported must appear here by name. When the list is empty, the port covers every
+        // reachable RPC.
+        let missing: std.Vec<str> = crst_missing_client_layer_rpcs()
+        // Every upstream client-layer call site is ported.
+        assert missing.len() == 0u64
+
+        // The port sends 37 RPCs in total: the 28 call sites plus 9 the upstream client layer
+        // does not call.
+        let ported: std.Vec<str> = crst_ported_rpc_names()
+        assert ported.len() == 37u64
+    }
+}
+
 // ---------------------------------------------------------------------------------------------
 // grpc.rs — the service-membership checks.
 // ---------------------------------------------------------------------------------------------
@@ -171,12 +317,12 @@ test "verify_all_workflow_service_methods_implemented" {
             assert methods.len() == 123u64
 
             let missing: std.Vec<str> = crst_unimplemented_rpcs(text, crst_ported_rpc_names())
-            // The 28 RPCs this port sends are NOT missing.
-            assert missing.len() == 95u64
+            // The 37 RPCs this port sends are NOT missing.
+            assert missing.len() == 86u64
 
             // Every ported RPC name is one the upstream service declares.
             let ported: std.Vec<str> = crst_ported_rpc_names()
-            assert ported.len() == 28u64
+            assert ported.len() == 37u64
             for name in ported {
                 let key: str = crst_impl_key(name)
                 let found: bool = false

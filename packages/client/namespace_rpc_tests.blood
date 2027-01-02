@@ -1,0 +1,197 @@
+namespace temporalio.client
+
+// Tests for the namespace family's typed RPC wrapper.
+//
+// Parity oracle: temporalio/sdk-rust `crates/client/src/grpc.rs` (the `proxier!` entry for
+// `list_namespaces`) @ 5aee6c9, and the two upstream call sites that exercise it:
+// `crates/client/src/proxy.rs` (`list_namespaces` in the HTTP-proxy test) and
+// `crates/sdk-core/tests/integ_tests/client_tests.rs` (`can_use_retry_client`).
+//
+// Their `CallbackBasedGrpcService` becomes `GrpcCaller.Scripted`.
+//
+// Divergences (docs/CLONE-MAP.md):
+//   * Upstream reaches this RPC only through the raw `WorkflowService` trait; this port exposes
+//     the same typed wrapper, and the test drives it directly.
+//   * Upstream's `list_namespaces` call is the one `proxier!` entry with NO `namespaced_request!`
+//     closure, so the call carries no `temporal-namespace` header. The test pins that.
+
+fn nsr_connection() -> Connection {
+    Connection {
+        target: "http://127.0.0.1:7233",
+        identity: "blood-test",
+        api_key: .None,
+        connect_timeout: .None,
+        retry_options: RetryOptions {
+            initial_interval: std.time.millis(1),
+            randomization_factor: 0.0,
+            multiplier: 1.1,
+            max_interval: std.time.millis(2),
+            max_elapsed_time: .None,
+            max_retries: 10u64,
+        },
+        headers: [],
+        binary_headers: [],
+        client_name: "cute-kitty",
+        client_version: "0.1.0",
+        grpc_compression: .None,
+        max_incoming_grpc_bytes: 4_194_304u64,
+        max_outgoing_grpc_bytes: 4_194_304u64,
+        queue_max_messages: 64u64,
+        queue_max_bytes: 8_388_608u64,
+        allow_private_ips: true,
+        capabilities: .None,
+    }
+}
+
+fn nsr_client() -> Client {
+    Client.new(nsr_connection(), ClientOptions.new("default"))
+}
+
+fn nsr_script(move rpc: str, move steps: std.Vec<ScriptStep>) -> std.sync.Shared<std.sync.Mutex<Script>> {
+    std.sync.Shared.new_mutex(Script.empty().with(move rpc, move steps))
+}
+
+fn nsr_requests(state: std.sync.Shared<std.sync.Mutex<Script>>) -> std.Vec<GrpcRequest> {
+    std.sync.Shared.with_mutex(state, { mut s => { Script.requests(s) } })
+}
+
+fn nsr_calls(state: std.sync.Shared<std.sync.Mutex<Script>>, rpc: str) -> u64 {
+    std.sync.Shared.with_mutex(state, { mut s => { Script.calls(s, rpc) } })
+}
+
+test "list_namespaces_sends_no_namespace_header" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        // Their `proxier!` entry for `list_namespaces` is the one WorkflowService entry with NO
+        // `namespaced_request!` closure: it lists every namespace the caller can see, so the
+        // request carries no namespace and the call must not stamp a `temporal-namespace`
+        // header. This is the property that distinguishes it from every other namespaced RPC.
+        let reply = temporal.api.workflowservice.v1.ListNamespacesResponse.encode(
+            temporal.api.workflowservice.v1.ListNamespacesResponse {
+                namespaces: [],
+                next_page_token: std.bytes.of_str("page-2"),
+            },
+        )
+        let state = nsr_script("ListNamespaces", [ScriptStep.Reply { proto: reply }])
+        defer std.sync.Shared.release_mutex(move state)
+
+        provide { GrpcCaller.Scripted(state.share()) } {
+            let response = Client.list_namespaces(
+                nsr_client(),
+                temporal.api.workflowservice.v1.ListNamespacesRequest {},
+                CallControls.normal(),
+            )?
+            // The response decodes: the wrapper's decoder is wired to the reply.
+            assert response.namespaces.len() == 0
+            assert response.next_page_token == std.bytes.of_str("page-2")
+        }
+
+        assert nsr_calls(state, "ListNamespaces") == 1u64
+        let seen = nsr_requests(state)
+        assert seen.len() == 1u64
+        assert seen[0].rpc == "ListNamespaces"
+        assert seen[0].service == WORKFLOW_SERVICE
+        // The RPC is not namespaced: upstream's `proxier!` entry for it has no
+        // `namespaced_request!` closure, so the request's namespace never reaches the wire.
+        // This port's convention for a non-namespaced RPC (the same as `GetSystemInfo`'s) is an
+        // EMPTY `temporal-namespace` header value rather than an absent header.
+        assert (seen[0].metadata.get(TEMPORAL_NAMESPACE_HEADER_KEY) ?? "") == ""
+    }
+}
+
+test "list_namespaces_carries_the_page_token_and_filter" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        // Their request shape (the `ListNamespacesRequest` proto): the page token, the page size
+        // and the namespace filter ride on the request; the wrapper sends the request the caller
+        // built, unchanged.
+        let reply = temporal.api.workflowservice.v1.ListNamespacesResponse.encode(
+            temporal.api.workflowservice.v1.ListNamespacesResponse {},
+        )
+        let state = nsr_script("ListNamespaces", [ScriptStep.Reply { proto: reply }])
+        defer std.sync.Shared.release_mutex(move state)
+
+        provide { GrpcCaller.Scripted(state.share()) } {
+            let _ = Client.list_namespaces(
+                nsr_client(),
+                temporal.api.workflowservice.v1.ListNamespacesRequest {
+                    page_size: 10,
+                    next_page_token: std.bytes.of_str("page-2"),
+                    namespace_filter: .Some(temporal.api.namespace.v1.NamespaceFilter {
+                        include_deleted: true,
+                        unknown: proto.UnknownFields.empty(),
+                    }),
+                    unknown: proto.UnknownFields.empty(),
+                },
+                CallControls.normal(),
+            )?
+        }
+
+        let seen = nsr_requests(state)
+        assert seen.len() == 1u64
+        let request = temporal.api.workflowservice.v1.ListNamespacesRequest.decode(
+            seen[0].proto.view_of(),
+            proto.Options.standard(),
+        )?
+        assert request.page_size == 10
+        assert request.next_page_token == std.bytes.of_str("page-2")
+        if request.namespace_filter is .Some(filter) {
+            assert filter.include_deleted
+        } else {
+            assert false
+        }
+    }
+}
+
+test "list_namespaces_uses_the_normal_call_deadline" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        // Their `TemporalServiceClient::call` sets the default timeout from the call type: a
+        // `Normal` call gets `OTHER_CALL_TIMEOUT` (30s) and a long poll gets
+        // `LONG_POLL_TIMEOUT` (70s). `ListNamespaces` is `Normal` in upstream's `proxier!`
+        // entry, so it carries the 30s deadline.
+        let reply = temporal.api.workflowservice.v1.ListNamespacesResponse.encode(
+            temporal.api.workflowservice.v1.ListNamespacesResponse {},
+        )
+        let state = nsr_script("ListNamespaces", [ScriptStep.Reply { proto: reply }])
+        defer std.sync.Shared.release_mutex(move state)
+
+        provide { GrpcCaller.Scripted(state.share()) } {
+            let _ = Client.list_namespaces(
+                nsr_client(),
+                temporal.api.workflowservice.v1.ListNamespacesRequest {},
+                CallControls.normal(),
+            )?
+        }
+
+        let seen = nsr_requests(state)
+        assert seen.len() == 1u64
+        assert seen[0].timeout_ms == 30_000u64
+    }
+}
+
+test "list_namespaces_reports_a_server_status" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        // Their error path: the status the server sent comes back with its code and message.
+        let state = nsr_script("ListNamespaces", [
+            ScriptStep.Fail { status: grpc.Status.permission_denied("namespace access denied"), kind: .Plain },
+        ])
+        defer std.sync.Shared.release_mutex(move state)
+
+        let outcome: std.Result<temporal.api.workflowservice.v1.ListNamespacesResponse, CallFailure> = try {
+            provide { GrpcCaller.Scripted(state.share()) } {
+                Client.list_namespaces(
+                    nsr_client(),
+                    temporal.api.workflowservice.v1.ListNamespacesRequest {},
+                    CallControls.normal(),
+                )?
+            }
+        }
+        match outcome {
+            .Ok(_) => assert false,
+            .Err(failure) => {
+                assert failure.status.code == .PermissionDenied
+                assert failure.status.message == "namespace access denied"
+            },
+        }
+        // One attempt: a non-retryable status is not retried.
+        assert nsr_calls(state, "ListNamespaces") == 1u64
+    }
+}

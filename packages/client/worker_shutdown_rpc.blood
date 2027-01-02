@@ -1,0 +1,48 @@
+namespace temporalio.client
+
+// Typed WorkflowService RPC wrapper for the worker's graceful shutdown.
+//
+// Ported from temporalio/sdk-rust `crates/client/src/grpc.rs` (the `proxier!` entry for
+// `shutdown_worker`) and `crates/sdk-core/src/worker/client.rs` (the `WorkerClient::shutdown_worker`
+// call site) @ 5aee6c9.
+//
+// Their `proxier!` tag is `namespaced_request!` only — not `IsUserLongPoll`, and not `task_q_str`.
+//
+// The one behaviour this RPC has that the other worker RPCs do not: upstream's CALL SITE — not
+// the `proxier!` entry — inserts a `RetryConfigForCall(RetryOptions::no_retries())` extension on
+// the request before the call. A shutdown is not idempotent from the server's point of view (the
+// worker deregisters), so it must not be retried by the connection's default retry policy.
+//
+// Divergence (docs/CLONE-MAP.md): upstream puts the no-retries policy in the REQUEST extension
+// at the call site; this port's `CallControls` carries the same override as
+// `RpcOptions.retry_options` (their `RetryConfigForCall`), so the caller passes it here rather
+// than the wrapper forcing it. That is the same seam upstream uses — the wrapper does not
+// override it, the caller does.
+
+/// `ShutdownWorker`.
+pub fn Client.shutdown_worker(
+    c: Client,
+    request: temporal.api.workflowservice.v1.ShutdownWorkerRequest,
+    move controls: CallControls,
+) -> temporal.api.workflowservice.v1.ShutdownWorkerResponse
+    needs { GrpcCaller, std.sys.Clock, std.sys.Random }
+    fails { CallFailure } {
+    let ns: str = request.r#namespace.clone()
+    let body = temporal.api.workflowservice.v1.ShutdownWorkerRequest.encode(request)
+    let reply = call_bytes(c.connection, ns, "shutdown_worker", RpcTarget { service: WORKFLOW_SERVICE, rpc: "ShutdownWorker" }, move body, move controls)?
+    decode_shutdown_worker_response(reply.view_of(), response_decode_options(c.connection))?
+}
+
+/// Decode a `ShutdownWorker` response (their `proxier!` decoder).
+priv fn decode_shutdown_worker_response(
+    data: [u8],
+    opts: proto.Options,
+) -> temporal.api.workflowservice.v1.ShutdownWorkerResponse fails { CallFailure } {
+    let out: std.Result<temporal.api.workflowservice.v1.ShutdownWorkerResponse, proto.Error> = try {
+        temporal.api.workflowservice.v1.ShutdownWorkerResponse.decode(data, opts)?
+    }
+    match out {
+        .Ok(v) => v,
+        .Err(_) => fail CallFailure.plain(grpc.Status.internal("invalid response message")),
+    }
+}

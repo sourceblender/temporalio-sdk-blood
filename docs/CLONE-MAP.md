@@ -7503,6 +7503,72 @@ Two different holes on our side, checked against the named collisions:
   default would break that pin. `query_after_execution_complete (evict)` keeps the cache-of-one
   workaround so `keep_finished` retains the run; the reason is written at the leg.
 
+## The RPC surface becomes an inventory — "30 of 123" is re-derived (2027-01-04, branch `feat/client-rpc-surface`)
+
+The README published `WorkflowService RPCs: 30 of 123`. Thirty is the number of distinct
+`rpc: "Name"` names the client package's wrappers name — but 123 is the proto's **declaration**
+count for the whole `WorkflowService`, including the admin, batch, replication, nexus,
+deployment and rule RPCs that no SDK client ever calls. The two numbers measure different
+things, and the "24.4 %" they produced read as a coverage claim about a client that a client
+cannot actually make.
+
+This lane replaces the guess with a measured inventory, in three parts.
+
+### Part 1 — the real denominator
+
+Upstream's `crates/client/src/grpc.rs` generates a `WorkflowService` trait with one method per
+proto declaration (123). The **client layer** calls a subset of those. Measured on the reference
+checkout (`~/Projects/sdk-rust` @ `5aee6c9`):
+
+```sh
+grep -rhoE '\bWorkflowService::[a-z_]+' crates/client/src crates/sdk-core/src \
+  | sed 's/.*:://' | sort -u | wc -l
+#   -> 28
+```
+
+**28 WorkflowService RPCs are what a client can actually reach. The port now implements 28 of 28
+of them — 100 % of the reachable surface** — plus 9 further RPCs that upstream reaches from other
+layers (the worker's `StartWorkflowExecution` / `PollActivityTaskQueue` / `RecordWorkerHeartbeat` /
+`QueryWorkflow`, the connect path's `GetSystemInfo`, and `DescribeWorker` / `ListWorkers` /
+`ListScheduleMatchingTimes`, which upstream's own integration tests call).
+
+The two denominators are pinned in code, so they cannot drift apart silently:
+`packages/client/client_rpc_surface_tests.blood`'s
+`the_client_layer_denominator_is_the_call_sites_not_the_declarations` (28 call sites, all of
+them WorkflowService RPCs the proto declares, all distinct) and
+`the_ported_set_covers_the_upstream_client_layer_calls` (the port's coverage, asserted by the
+MISSING list, which is now empty).
+
+### Part 2 — the seven pass-throughs ported
+
+Upstream's client layer calls 28 WorkflowService RPCs. The port had 22 of them. The seven
+missing ones that need no new infrastructure are ported here; the port now covers **28 of 28**.
+
+| family | RPCs | file |
+|---|---|---|
+| namespace | `ListNamespaces` | `packages/client/namespace_rpc.blood` |
+| activity task-token | `RespondActivityTaskCompleted`, `RespondActivityTaskFailed`, `RespondActivityTaskCanceled` | `packages/client/activity_task_token_rpc.blood` |
+| worker shutdown | `ShutdownWorker` | `packages/client/worker_shutdown_rpc.blood` |
+| activity visibility | `ListActivityExecutions`, `CountActivityExecutions` | `packages/client/activity_visibility_rpc.blood` |
+
+Each is a faithful port: the method name, the request/response mapping, the `proxier!` tag (which
+decides the namespace header and the 30s deadline) and the call site's retry behavior.
+
+**The RPC surface moved 30 → 37** (123 declarations − 37 ported = **86** that are not).
+
+### Part 3 — the ledger of what is NOT ported
+
+`docs/API-AUDIT.md` §0.5 carries the countable list: one row per RPC, one verdict word per row
+(`deferred — blocked on X`), grouped by family, with the counts. It is a list of names, not a
+paragraph, so the next reader can pick items off it.
+
+### Divergences
+
+- 2027-01-04 — **`ListNamespaces` sends an EMPTY `temporal-namespace` header, not an absent one.** Upstream's `proxier!` entry for this RPC is the one WorkflowService entry with NO `namespaced_request!` closure — it lists every namespace, so no namespace reaches the wire. This port's `Connection.call_metadata` always appends the header, so the value is empty. Same convention as the already-ported `GetSystemInfo` (also non-namespaced upstream).
+- 2027-01-04 — **`ShutdownWorker`'s no-retries policy stays at the call site.** Upstream inserts `RetryConfigForCall(RetryOptions::no_retries())` on the request in `crates/sdk-core/src/worker/client.rs` — the `proxier!` entry itself carries only `namespaced_request!`. This port's `CallControls` carries the same override as `RpcOptions.retry_options`, so the caller passes it and the wrapper does not force it. `shutdown_worker_is_not_retried_under_the_no_retries_override` and `shutdown_worker_would_be_retried_without_the_override` pin both sides.
+- 2027-01-04 — **The activity visibility wrappers return the raw response.** Upstream's `Client::list_activities` returns a lazy `ListActivitiesStream` that follows pages and `Client::count_activities` returns an `ActivityExecutionCount` built from the aggregation groups (`crates/client/src/activity.rs`). This port returns one page plus the token, and the raw count response — the same substrate the workflow-visibility pair uses. The `ActivityExecutionCount` grouping type is upstream's own and is not ported.
+- 2027-01-04 — **The activity task-token completions have no caller yet.** Upstream's `AsyncActivityHandle` (`crates/client/src/async_activity_handle.rs`) picks the task-token path when the activity's identifier is a task token and the by-id path otherwise. That type is not ported, so the wrappers are raw substrate — the same state the by-id wrappers were in when they landed. The ledger names the missing caller.
+- 2027-01-04 — **`ShutdownWorker` has no core-side caller yet.** Upstream's `WorkerClient::shutdown_worker` lives in `crates/sdk-core/src/worker/client.rs`; the port's worker lives in `packages/core`, which this lane does not own. The wrapper is landed; the caller that a worker shutdown would use is not. The ledger row names it.
 ## Query-expired ordering — checked before history apply (2027-01-04, branch `feat/wft-order`)
 
 Verified in the current tree after PR #107 (retention moved; this check had not). Upstream
