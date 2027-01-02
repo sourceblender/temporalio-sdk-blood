@@ -398,8 +398,6 @@ enum LangPoll {
     Stop,
 }
 
-const TEMP_ACTIVITY_ONLY: bool = false
-
 /// The workflow-task buffer holds a task lang has not polled yet (their `LongPollBuffer`
 /// non-empty). The starvation fix peeks it: a buffered WFT outranks a blocking activity poll —
 /// a WFT carries a server-side timeout, an empty activity queue does not. `Channel.len` is a
@@ -425,7 +423,6 @@ fn lang_loop(
 } {
     let runs = std.Map.new<str, WorkflowRunState>()
     let finished_workflows: u64 = 0u64
-    let _ = dbg("TEMP sdk: lang_loop ENTERED completions=${std.text.show(completions)}")
     // Sequential polls, not a race of both kinds. Cancelling a losing `Channel.recv` drops the
     // buffered task (measured 2026-12-31, WFT #2). Hello-world's order is workflow, activity,
     // workflow. Stop is not observed here: `watch_stop` initiates shutdown, the poller closes
@@ -445,13 +442,7 @@ fn lang_loop(
     let want_workflow: bool = true
     let draining: bool = false
     let keep: bool = true
-    let iter: u64 = 0u64
     while keep {
-        iter = iter + 1u64
-        if TEMP_ACTIVITY_ONLY && iter > 1u64 {
-            want_workflow = false
-        }
-        let _ = dbg("TEMP sdk: lang_loop iter=${std.text.show(iter)} want_workflow=${std.text.show(want_workflow)}")
         if want_workflow && !core.config.task_types.enable_workflows {
             want_workflow = false
         }
@@ -610,11 +601,9 @@ fn poll_activity_arm(core: temporalio.core.Worker) -> LangPoll
         temporalio.core.Shutdown.wait()
         return .Stop
     }
-    let _ = dbg("TEMP sdk: activity arm polling")
     let polled: std.Result<coresdk.activity_task.ActivityTask, temporalio.core.PollError> = try {
         temporalio.core.Worker.poll_activity_task(core)?
     }
-    let _ = dbg("TEMP sdk: activity arm polled ok=${std.text.show(polled.is_ok())}")
     .Activity(polled)
 }
 
@@ -639,21 +628,6 @@ fn race_poll_arms(
     }
 }
 
-priv fn TEMP_cmd_name(cmd: view coresdk.workflow_commands.WorkflowCommand) -> str {
-    match cmd.variant {
-        .Some(.CompleteWorkflowExecution(_)) => "CompleteWorkflowExecution",
-        .Some(.FailWorkflowExecution(_)) => "FailWorkflowExecution",
-        .Some(.CancelWorkflowExecution(_)) => "CancelWorkflowExecution",
-        .Some(.ContinueAsNewWorkflowExecution(_)) => "ContinueAsNewWorkflowExecution",
-        .Some(.StartTimer(_)) => "StartTimer",
-        .Some(.CancelTimer(_)) => "CancelTimer",
-        .Some(.ScheduleActivity(_)) => "ScheduleActivity",
-        .Some(.RequestCancelActivity(_)) => "RequestCancelActivity",
-        .None => "None",
-        _ => "Other",
-    }
-}
-
 fn handle_workflow(
     core: temporalio.core.Worker,
     workflows: WorkflowDefinitions,
@@ -663,19 +637,10 @@ fn handle_workflow(
 ) -> (bool, WorkflowRunState)
     needs { temporalio.core.Workflows } {
     let run_id: str = activation.run_id.clone()
-    let _ = dbg("TEMP sdk: activation jobs=[${temporalio.core.live_job_summary(activation)}]")
     // Their `BaseWorkflowContext.inner.namespace` — the worker's namespace rides into the run
     // state so the context's external-workflow handles target it. M6 Lane 8 stage 3.
     state.r#namespace = core.config.r#namespace.clone()
     let outcome: DriveOutcome = drive_activation_for(workflows, move state, move activation, task_queue.clone())
-    let cmds_dbg: str = ""
-    let ci: u64 = 0
-    while ci < outcome.commands.len() {
-        if ci > 0u64 { cmds_dbg.push(", ") }
-        cmds_dbg.push(TEMP_cmd_name(outcome.commands[ci]))
-        ci += 1u64
-    }
-    let _ = dbg("TEMP sdk: drive run=${run_id} finished=${outcome.finished} commands=[${cmds_dbg}] failed_task=${outcome.failed_task}")
     if outcome.missing_init || outcome.unknown_workflow {
         let message: str = if outcome.unknown_workflow {
             "workflow type ${outcome.state.workflow_type} is not registered"
@@ -730,11 +695,9 @@ fn handle_activity(
     let token = temporalio.common.TaskToken.new(task.task_token.clone())
     let status: coresdk.activity_result.ActivityExecutionResult_Status = match task.variant {
         .Some(.Start(start)) => {
-            let _ = dbg("TEMP sdk: activity start ${start.activity_type}")
             dispatch_activity(activities, start, task.task_token.clone(), task_queue)
         },
         .Some(.Cancel(_)) => {
-            let _ = dbg("TEMP sdk: activity CANCEL task")
             .Cancelled(coresdk.activity_result.Cancellation {})
         },
         .None => activity_failed("activity task had no variant", "Malformed", true),

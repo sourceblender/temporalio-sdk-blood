@@ -131,10 +131,10 @@ pub struct ActivitySharedState {
     /// still in `ScheduleCommandCreated` (their `on_canceled` COLLAPSES — `cancelled_before_sent`,
     /// the schedule command is dropped, lang resolves `Cancelled(None)`). The port's
     /// immediate-cancel divergence (an already-cancelled token cancels the child at schedule
-    /// time) needs the activity to RUN and be cancelled with its own details — so the cancel is
-    /// DEFERRED here: the flag records the pending cancel, the schedule command survives, and
-    /// the `ActivityTaskScheduled` event's transition emits the `RequestCancelActivityTask`
-    /// (their `(ScheduledEventRecorded, .Cancel)` — the same command, the same event id).
+    /// time) needs the activity to RUN and be cancelled with its own details — so the
+    /// `(ScheduleCommandCreated, .Cancel)` arm EMITS the `RequestCancelActivityTask` in the same
+    /// completion (with the PREDICTED event id) and sets this flag to record that the cancel
+    /// preceded the schedule command's send.
     pub cancel_requested_before_sent: bool,
     pub internal_flags: InternalFlags,
     pub annotations: CommandAnnotations,
@@ -351,17 +351,7 @@ pub fn activity_on_event(
                 }
             }
             m.shared.scheduled_event_id = sched_dat.event_id
-            if m.shared.cancel_requested_before_sent {
-                // The DEFERRED cancel (the port's divergence — see the field's note): their
-                // `(ScheduledEventRecorded, .Cancel)` composition — the `RequestCancelActivityTask`
-                // now carries the recorded event's id.
-                .Ok(ActivityTransition {
-                    commands: [.RequestCancellation(activity_request_cancel_command(m))],
-                    next: .ScheduledActivityCancelCommandCreated,
-                })
-            } else {
-                .Ok(ActivityTransition { commands: [], next: .ScheduledEventRecorded })
-            }
+            .Ok(ActivityTransition { commands: [], next: .ScheduledEventRecorded })
         },
         // ScheduleCommandCreated --(Cancel, shared on_canceled)--> their Canceled: cancelled
         // before sent. The Abandon branch is unreachable from `cancel` (an Abandon machine picks
@@ -826,7 +816,6 @@ pub fn activity_machine_handle_event(
     let event_id = event_dat.event.event_id
     let event_type = event_dat.event.event_type
     let ev = activity_event_from_history(event_dat)?
-    let _ = dbg("TEMP core: activity machine event ${activity_event_name(ev)} (state ${activity_state_name(m.state)})")
     let event_info = EventInfo { event_id: event_id, event_type: event_type }
     let tr = activity_on_event(mut m, ev)?
     m.state = tr.next
@@ -844,7 +833,6 @@ pub fn activity_machine_handle_command(
             return .Err(nondeterminism("Unexpected command produced an invalid transition in ActivityMachine"))
         },
     }
-    let _ = dbg("TEMP core: activity machine COMMAND ${activity_event_name(ev)} (state ${activity_state_name(m.state)})")
     let tr = activity_on_event(mut m, ev)?
     m.state = tr.next
     adapt_activity_commands(mut m, tr, .None)
@@ -868,7 +856,6 @@ pub fn activity_machine_cancel(
         return .Ok([])
     }
     let ev: ActivityEvent = if m.shared.cancellation_type is .Abandon { .Abandon } else { .Cancel }
-    let _ = dbg("TEMP core: activity machine CANCEL request (state ${activity_state_name(m.state)}, type ${activity_event_name(ev)})")
     let tr = activity_on_event(mut m, ev)?
     m.state = tr.next
     let responses: std.Vec<MachineResponse> = []
