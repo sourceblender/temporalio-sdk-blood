@@ -23,7 +23,8 @@ below means "not in the CLONE-MAP divergence log as of `a37658e`".
 > 15.7 %** — the lowest of the five crates, and the first number a reviewer sees after the
 > headline. The `feat/common-surface` lane CLASSIFIED all 89 of that crate's public names
 > (68 ported, 21 deferred with a counted reason) and ported the cheap majority in seven
-> families. **The upstream denominator is unchanged** (89 types, pinned at sdk-rust
+> families. Those 21 names are the parity roll-up's **name** unit (§7.2) — not 21
+> additional test-leg deferrals. **The upstream denominator is unchanged** (89 types, pinned at sdk-rust
 > `5aee6c9`) and **the coverage method is unchanged** — `--self-test` still reproduces
 > PR #85's published upstream figures exactly (CI's `api-audit` job checks it).
 >
@@ -1127,7 +1128,8 @@ reproducible one.
 `feat/common-surface` at `7f909fb`. `temporalio-common` moves **14 / 89 = 15.7 % → 68 / 89
 = 76.4 %**: the `feat/common-surface` lane classified all 89 of the crate's public names
 (68 ported, 21 deferred with a counted reason — the ledger is docs/CLONE-MAP.md's
-"The `temporalio-common` surface" section). The lane also changed the METHOD's "ours"
+"The ledger — every remaining name (21 of 89)", the same 21 the parity roll-up
+counts as its **name** unit rather than as test legs; see §7.2). The lane also changed the METHOD's "ours"
 column: a Blood `shareable service` IS a public type (the compiler names it as the
 substitute for a trait object), so `tools/api-audit-count.py`'s `OURS_TYPE_RE` now matches
 it. The upstream denominator and the coverage method are UNCHANGED —
@@ -1257,7 +1259,8 @@ which is not "every call" (§0.5; the any-call-site tier is 54). Zero of the
 **The `temporalio-common` figure moved from 15.7 % to 76.4 %** in the
 `feat/common-surface` lane: that lane classified all 89 of that crate's public names (68
 ported, 21 deferred with a counted reason — the per-name ledger is docs/CLONE-MAP.md's
-"The `temporalio-common` surface" section) and ported the cheap majority in seven
+"The ledger — every remaining name (21 of 89)", the parity roll-up's name unit,
+not 21 extra test legs; see §7.2) and ported the cheap majority in seven
 families. The RPC figures are unchanged.
 
 *(The previous headline, refreshed 2027-01-02 at `bc1b8b8`, read **30.3 %** overall and
@@ -1646,6 +1649,19 @@ recomputed by the drift pass; COUNTS.md's is the one to read for today's figures
 > contemporaneous: 59 tables, 571 rows, 450 matched, 98 different, 21 deferred, 2 unclassified
 > inclusive:       60 tables, 611 rows, 488 matched, 100 different, 21 deferred, 2 unclassified
 > ```
+>
+> **Unit split (2027-01-02, after PR #117).** Those two lines are today's **leg**
+> sub-counts, not the aggregate. PR #117 added one status table whose 21 rows are
+> public API type names (`| upstream name | status |`, CLONE-MAP §"The ledger —
+> every remaining name (21 of 89)" — `CoreMeter`, `CustomMetricAttributes`, …),
+> every one `deferred`. Counting them as legs made inclusive `deferred` read
+> **42** and rows read **632** with no new behavior deferred. The split:
+> **42 deferred = 21 legs + 21 names**, **632 rows = 611 leg rows + 21 name
+> rows**. The name table is that ledger; every other counted status table is a
+> leg table (`their leg` / `their test` / `leg`, or a `#` index plus one of
+> those). `tools/count-parity.py --totals` prints both, and `--check` rejects a
+> document whose unit sub-counts are wrong even when their sum matches the
+> aggregate.
 >
 > *Re-measured 2027-01-02 at `bc1b8b8` (audit #5's second pass, after #113 and #114).
 > The `deferred` count fell **29 → 21** and `different` rose **94 → 100**. That is

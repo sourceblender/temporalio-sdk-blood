@@ -66,15 +66,19 @@ If your PR adds or edits a parity table in `docs/CLONE-MAP.md`, refresh
 
 ```sh
 python3 tools/count-parity.py --check     # fail if the totals disagree
-python3 tools/count-parity.py --totals    # print the two scope totals
+python3 tools/count-parity.py --totals    # two scope totals, then per-unit lines
 ```
 
-`docs/COUNTS.md`'s two canonical total lines are the roll-up of every parity
-table, and they drift the moment a table is added without a re-tally — CI
-runs `--check` (and a self-test that proves the check rejects a wrong number),
-so a stale roll-up **fails the build**. Copy the two `--totals` lines into
-`docs/COUNTS.md` verbatim; the check matches the whole string, not a loose
-number. The script needs only Python 3 — no toolchain, no dev server.
+`docs/COUNTS.md`'s canonical lines are the roll-up of every parity table, and
+they drift the moment a table is added without a re-tally — CI runs `--check`
+(and a self-test that proves the check rejects a wrong number), so a stale
+roll-up **fails the build**. Copy the `--totals` lines into `docs/COUNTS.md`
+verbatim: the two aggregate scope lines **and** the per-unit lines
+(`(legs)`, `(names)`, `(unclassified-unit)`). The check matches each whole
+string, not a loose number. A document whose unit sub-counts are wrong but
+sum to the right aggregate fails — that is how a table of type names can
+double `deferred` without a new deferral. The script needs only Python 3 —
+no toolchain, no dev server.
 
 ### Refresh the API-audit coverage figures
 
