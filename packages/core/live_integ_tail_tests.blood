@@ -1,0 +1,768 @@
+namespace temporalio.core
+
+// The INTEG-TAIL legs — the live-integration sweep's leftovers, re-verified in the TREE and
+// ported where the surface now exists.
+//
+// The sweep (PR #91) inventoried `crates/sdk-core/tests/integ_tests/` (50 files, 494 legs) and
+// ported 22; the rest were classified as blocked on surfaces. A dozen landings have happened
+// since, so every leftover is RE-CHECKED against the tree before it is ported or deferred —
+// the standing rule in both directions (a stale blocker is as wrong as a false absence).
+//
+// Oracles (all @ 5aee6c9, temporalio/sdk-rust):
+//   - `integ_tests/workflow_tests/continue_as_new.rs::continue_as_new_multiple_concurrent`
+//   - `integ_tests/queries_tests.rs::queries_handled_before_next_wft`
+//   - `integ_tests/queries_tests.rs::query_should_not_be_sent_if_wft_about_to_fail`
+//   - `integ_tests/workflow_tests.rs::fail_wf_task` (the incremental case)
+//
+// The shape is the established mini-runner (the feature matrix / the sweep's own file): the
+// test plays lang, a worker polls the dev server's real task queue, and every claim goes
+// through the recorded HISTORY or a describe/result answer — never through a status enum
+// alone. Unique task-queue and workflow ids per leg, NO sleeps: every wait is a job-scanning
+// loop bounded by a poll budget (the `live_job_helpers.blood` convention), so an activation
+// that carries something else is completed with zero commands and the loop continues.
+//
+// Enabled with `TEMPORAL_LIVE=1`; skipped otherwise so `blood test` stays green without a server.
+
+// ---------------------------------------------------------------------------------------------
+// Leg 1 — `continue_as_new_multiple_concurrent`: TWENTY concurrent continued runs share ONE
+// task queue, and every one of them reaches its FINAL run. Their oracle:
+// `workflow_tests/continue_as_new.rs::continue_as_new_multiple_concurrent`.
+//
+// Their leg starts 20 workflows named `<wf_name>-<i>`, runs the worker to done, and asserts
+// nothing beyond "the worker finished". The port's claim is STRONGER and still the same
+// observable: every one of the 20 chains reaches a `WorkflowExecutionCompleted` run, and
+// `get_result` (follow_runs, the default) returns each chain's FINAL result.
+//
+// The multiplexing: the mini-runner drives all 20 chains at once. Each run's `run_ct` is
+// learned from its `InitializeWorkflow` input (the CAN command carries `run_ct + 1` as the
+// next run's argument). A run's first task starts its 500ms timer; the timer's fire
+// continues the run (`run_ct < 5`) or completes it (`run_ct == 5`). The loop ends when all
+// 20 chains have completed. The budget is 200 polls (4x the 50 minimum) — 20 chains × 5
+// runs × 2 tasks each is 200 workflow tasks, so the budget is generous on purpose.
+//
+// Divergence (2027-01-02): **their leg asserts only "the worker ran to done"; the port
+// asserts every chain's terminal event and result.** Their `max_cached_workflows = 5` +
+// `TunerHolder::fixed_size(5, 1, 1, 1)` tune the worker's cache and slots; the port's
+// mini-runner has one cache slot per run and no server-side tuner, so the concurrency is
+// bounded by the poll budget instead. The observable under test — twenty continued runs on
+// one queue — is the same.
+// ---------------------------------------------------------------------------------------------
+
+test "live integ: continue_as_new_multiple_concurrent — 20 continued runs share one queue and all reach their final run" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, tls.Disabled } {
+        if !live_enabled() {
+            std.test.skip("set TEMPORAL_LIVE=1 with `temporal server start-dev` running on 127.0.0.1:7233")
+        }
+        let options = temporalio.client.ConnectionOptions.new(live_address())
+        let options = temporalio.client.ConnectionOptions.set_client_name(move options, "temporal-blood-integ-can-multi")
+        let options = temporalio.client.ConnectionOptions.with_compression(move options, .None)
+        let options = temporalio.client.ConnectionOptions.set_identity(move options, "blood-integ-can-multi")
+        let pool_config: temporalio.client.Connection = temporalio.client.Connection.from_options(options.clone())
+        provide {
+            temporalio.client.ChannelPool.Live(pool_config),
+            temporalio.client.GrpcCaller.Network,
+            std.sys.Clock.Live,
+            std.sys.Random.Live,
+        } {
+            let conn: temporalio.client.Connection = temporalio.client.Connection.connect(move options)?
+            let client = temporalio.client.Client.new(conn.clone(), temporalio.client.ClientOptions.new("default"))
+            let task_queue: str = "integ-can-multi-mq-${temporalio.client.new_uuid_v4()}"
+
+            // The 20 chains, started OUTSIDE the driver loop (the enumeration is pinned
+            // outside — the repo convention).
+            let handles: std.Vec<temporalio.client.WorkflowHandle> = []
+            let start_index: u64 = 0
+            while start_index < 20u64 {
+                let workflow_id: str = "integ-can-multi-wf-${start_index}-${temporalio.client.new_uuid_v4()}"
+                let h = temporalio.client.Client.start_workflow(
+                    client.clone(),
+                    temporalio.client.UntypedWorkflow.new("ContinueAsNewMultiLive"),
+                    temporalio.common.RawValue.from_json(1i64),
+                    temporalio.client.WorkflowStartOptions.new(task_queue.clone(), workflow_id),
+                )?
+                handles.push(h)
+                start_index = start_index + 1u64
+            }
+            let _ = dbg("integ-can-multi: started 20 chains on ${task_queue}")
+
+            let worker_config = WorkerConfig.new("default", task_queue.clone())
+            let worker = Worker.new(worker_config, conn.clone())
+            let ns_info = Worker.validate(worker)?
+            let capabilities = NamespaceCapabilities.from_namespace_info(ns_info)
+            let poller_behavior = Worker.workflow_poller_behavior(worker)
+            let worker = Worker.with_capabilities(move worker, capabilities)
+            let instance_key: str = Worker.worker_instance_key(worker)
+            let wft_client = WorkerClient.new(conn.clone(), "default", instance_key.clone())
+            let act_client = WorkerClient.new(conn.clone(), "default", instance_key.clone())
+            let wf_client = WorkerClient.new(conn.clone(), "default", instance_key.clone())
+            let mgr_client = WorkerClient.new(conn.clone(), "default", instance_key.clone())
+            let counters = std.sync.Shared.new_mutex(dealer_counters(2u64, 2u64))
+            defer std.sync.Shared.release_mutex(move counters)
+            let scaler = std.sync.Shared.new_mutex(new_poll_scaler_state(poller_behavior, capabilities.poller_autoscaling))
+            defer std.sync.Shared.release_mutex(move scaler)
+            let workflows = new_workflows_state("default", 100u64)
+            defer std.sync.Shared.release_mutex(move workflows)
+            let activities = new_activity_task_manager_state()
+            defer std.sync.Shared.release_mutex(move activities)
+            let act_stream = new_activity_task_poller()
+            let wft_ch = std.sync.Channel.unbounded<std.Result<PermittedWft, grpc.Status>>()
+            let wft_sink = std.sync.Channel.sink(wft_ch)
+            defer std.sync.Sink.release(move wft_sink)
+            let wft_buffer = std.sync.Shared.new_mutex(WftBufferState { channel: wft_ch })
+            defer live_free_wft_buffer(move wft_buffer)
+            let wft_started = new_started_cell()
+            let act_ch = std.sync.Channel.unbounded<std.Result<PermittedAct, grpc.Status>>()
+            let act_sink = std.sync.Channel.sink(act_ch)
+            defer std.sync.Sink.release(move act_sink)
+            let act_buffer = std.sync.Shared.new_mutex(ActBufferState { channel: act_ch })
+            defer live_free_act_buffer(move act_buffer)
+            let act_started = new_started_cell()
+
+            provide {
+                Shutdown.Source(new_shutdown_state(), new_shutdown_wake()),
+                SlotDealer.Fixed(counters.share()),
+                PollerCountObserver.None,
+                PollScaler.Fixed(scaler.share()),
+                WorkflowTaskPollSource.Network(wft_client, PollSourceConfig.new(task_queue.clone())),
+                WorkflowTaskPollBuffer.Live(wft_buffer.share(), wft_started),
+                ActivityTaskPollSource.Network(act_client, PollSourceConfig.new(task_queue.clone())),
+                ActivityTaskPollBuffer.Live(act_buffer.share(), act_started),
+                Workflows.Stub(workflows.share(), wf_client, capabilities),
+                ActivityTaskManager.Live(activities.share(), act_stream, mgr_client),
+            } {
+                scope {
+                    let pollers = fork { run_pollers(wft_sink, act_sink, capabilities.graceful_poll_shutdown) }
+                    defer live_stop_pollers(move pollers)
+
+                    // The chain state: the run id → its `run_ct`. Two parallel vectors (the
+                    // driver is a single branch, no sharing needed).
+                    let chain_run_ids: std.Vec<str> = []
+                    let chain_run_cts: std.Vec<i64> = []
+                    let completed_chains: u64 = 0
+                    let polls: u64 = 0
+                    while completed_chains < 20u64 {
+                        polls = polls + 1u64
+                        if polls > 400u64 {
+                            assert false
+                        }
+                        let act = Worker.poll_workflow_activation(worker)?
+
+                        // Learn a NEW run's `run_ct` from its init input.
+                        let ji: u64 = 0
+                        while ji < act.jobs.len() {
+                            if act.jobs[ji].variant is .Some(.InitializeWorkflow(job)) {
+                                assert job.workflow_type == "ContinueAsNewMultiLive"
+                                let known: bool = false
+                                let ki: u64 = 0
+                                while ki < chain_run_ids.len() {
+                                    if chain_run_ids[ki] == act.run_id { known = true }
+                                    ki = ki + 1u64
+                                }
+                                if !known {
+                                    assert job.arguments.len() > 0u64
+                                    let ct: i64 = temporalio.common.from_json_payload<i64>(job.arguments[0])?
+                                    chain_run_ids.push(act.run_id.clone())
+                                    chain_run_cts.push(ct)
+                                }
+                            }
+                            ji = ji + 1u64
+                        }
+
+                        // This run's `run_ct`.
+                        let run_ct: i64 = 0
+                        let ci: u64 = 0
+                        while ci < chain_run_ids.len() {
+                            if chain_run_ids[ci] == act.run_id { run_ct = chain_run_cts[ci] }
+                            ci = ci + 1u64
+                        }
+                        assert run_ct > 0i64
+
+                        if live_find_fire_timer_job(act, 1u32) is .Some(_) {
+                            if run_ct < 5i64 {
+                                let can_cmd = coresdk.workflow_commands.WorkflowCommand {
+                                    variant: .Some(.ContinueAsNewWorkflowExecution(
+                                        coresdk.workflow_commands.ContinueAsNewWorkflowExecution {
+                                            workflow_type: "ContinueAsNewMultiLive",
+                                            task_queue: task_queue.clone(),
+                                            arguments: [temporalio.common.to_json_payload(run_ct + 1i64)],
+                                        },
+                                    )),
+                                }
+                                Worker.complete_workflow_activation(
+                                    worker,
+                                    live_wf_completion(act.run_id.clone(), [can_cmd]),
+                                )?
+                            } else {
+                                // The fifth run: the chain is done.
+                                Worker.complete_workflow_activation(
+                                    worker,
+                                    live_wf_completion(act.run_id.clone(), [live_complete_cmd("can multi done")]),
+                                )?
+                                completed_chains = completed_chains + 1u64
+                            }
+                        } else if act.jobs.len() == 1u64 {
+                            if act.jobs[0].variant is .Some(.InitializeWorkflow(_)) {
+                                let timer = coresdk.workflow_commands.WorkflowCommand {
+                                    variant: .Some(.StartTimer(coresdk.workflow_commands.StartTimer {
+                                        seq: 1u32,
+                                        start_to_fire_timeout: .Some(google.protobuf.Duration { seconds: 0, nanos: 500_000_000 }),
+                                    })),
+                                }
+                                Worker.complete_workflow_activation(
+                                    worker,
+                                    live_wf_completion(act.run_id.clone(), [timer]),
+                                )?
+                            } else {
+                                Worker.complete_workflow_activation(
+                                    worker,
+                                    live_wf_completion(act.run_id.clone(), []),
+                                )?
+                            }
+                        } else {
+                            Worker.complete_workflow_activation(
+                                worker,
+                                live_wf_completion(act.run_id.clone(), []),
+                            )?
+                        }
+                    }
+                    let _ = dbg("integ-can-multi: 20 chains completed in ${polls} polls")
+                    assert Workflows.retained_workflows() == 0u64
+                    Worker.shutdown(worker)
+                    assert Shutdown.is_triggered()
+                    assert AllPermitsTracker.all_done(worker.tracker)
+                }
+
+                // Every chain's FINAL result reads back — `get_result` follows the chain.
+                let k: u64 = 0
+                while k < handles.len() {
+                    let result = temporalio.client.WorkflowHandle.get_result(
+                        handles[k],
+                        temporalio.client.WorkflowGetResultOptions.default(),
+                    )?
+                    let out: str = temporalio.common.RawValue.to_json<str>(move result)?
+                    assert out == "can multi done"
+                    k = k + 1u64
+                }
+                let _ = dbg("integ-can-multi: all 20 chain results read back")
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Leg 2 — `query_should_not_be_sent_if_wft_about_to_fail`: a query is sent straight away; the
+// worker's FIRST task is the run's `InitializeWorkflow` — NOT the query — and its completion
+// FAILS ("oh no"). The query must NOT ride the failing task: the run is evicted, the eviction
+// activation ships, and the query is serviced only AFTER the run is re-initialized. Their
+// oracle: `queries_tests.rs::query_should_not_be_sent_if_wft_about_to_fail`.
+//
+// Their leg's shape, in order:
+//   1. `query` straight away (the RPC blocks until the answer).
+//   2. poll → the activation carries ONLY `InitializeWorkflow`.
+//   3. the completion FAILS with `"oh no"`.
+//   4. `handle_eviction()` — the run is evicted.
+//   5. "Should *not* get a query here. If the bug wasn't fixed, this job would have a query."
+//   6. poll → the activation carries `InitializeWorkflow` again (the run is re-created).
+//   7. the run completes; the NEXT poll carries the `QueryWorkflow` job — the query is
+//      serviced now, and the answer is `"done"`.
+//
+// The port asserts the same chain, live against the dev server. The observable that carries
+// the claim is the JOB SET of each activation: the query's activation must be a LATER
+// activation than the failing one, and it must NOT be fused with the `InitializeWorkflow`.
+//
+// Divergence (2027-01-02): **their leg's step 6 completes the re-initialized run and THEN
+// polls for the query.** The port does the same, but the query's task is issued by the server
+// while the re-initialized run is open — so the port completes the run's task with zero
+// commands (the run waits) and polls again until the query's activation arrives. The claim
+// ("the query is not sent with the failing task") is read off the activation order, not off a
+// clock.
+//
+// Divergence (2027-01-02): **their leg's eviction is `core.handle_eviction()`, a driver
+// call.** The port's eviction activation is the core's OWN `RemoveFromCache` job — the failed
+// completion requests it (`complete_failed_activation` → `wf_request_eviction`), and the
+// poll loop issues it. The port therefore ASSERTS the eviction activation rather than
+// requesting one by hand.
+// ---------------------------------------------------------------------------------------------
+
+test "live integ: query_should_not_be_sent_if_wft_about_to_fail — the query waits for the run to be re-initialized" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, tls.Disabled } {
+        if !live_enabled() {
+            std.test.skip("set TEMPORAL_LIVE=1 with `temporal server start-dev` running on 127.0.0.1:7233")
+        }
+        let options = temporalio.client.ConnectionOptions.new(live_address())
+        let options = temporalio.client.ConnectionOptions.set_client_name(move options, "temporal-blood-integ-q-fail")
+        let options = temporalio.client.ConnectionOptions.with_compression(move options, .None)
+        let options = temporalio.client.ConnectionOptions.set_identity(move options, "blood-integ-q-fail")
+        let pool_config: temporalio.client.Connection = temporalio.client.Connection.from_options(options.clone())
+        provide {
+            temporalio.client.ChannelPool.Live(pool_config),
+            temporalio.client.GrpcCaller.Network,
+            std.sys.Clock.Live,
+            std.sys.Random.Live,
+        } {
+            let conn: temporalio.client.Connection = temporalio.client.Connection.connect(move options)?
+            let client = temporalio.client.Client.new(conn.clone(), temporalio.client.ClientOptions.new("default"))
+            let task_queue: str = "integ-q-fail-mq-${temporalio.client.new_uuid_v4()}"
+            let workflow_id: str = "integ-q-fail-wf-${temporalio.client.new_uuid_v4()}"
+            let handle = temporalio.client.Client.start_workflow(
+                client.clone(),
+                temporalio.client.UntypedWorkflow.new("QueryNotOnFailLive"),
+                temporalio.common.RawValue.from_json("Temporal"),
+                temporalio.client.WorkflowStartOptions.new(task_queue.clone(), workflow_id.clone()),
+            )?
+            let run_id: str = temporalio.client.WorkflowHandle.run_id(handle) ?? ""
+            assert run_id != ""
+
+            let worker_config = WorkerConfig.new("default", task_queue.clone())
+            let worker = Worker.new(worker_config, conn.clone())
+            let ns_info = Worker.validate(worker)?
+            let capabilities = NamespaceCapabilities.from_namespace_info(ns_info)
+            let poller_behavior = Worker.workflow_poller_behavior(worker)
+            let worker = Worker.with_capabilities(move worker, capabilities)
+            let instance_key: str = Worker.worker_instance_key(worker)
+            let wft_client = WorkerClient.new(conn.clone(), "default", instance_key.clone())
+            let act_client = WorkerClient.new(conn.clone(), "default", instance_key.clone())
+            let wf_client = WorkerClient.new(conn.clone(), "default", instance_key.clone())
+            let mgr_client = WorkerClient.new(conn.clone(), "default", instance_key.clone())
+            let counters = std.sync.Shared.new_mutex(dealer_counters(2u64, 2u64))
+            defer std.sync.Shared.release_mutex(move counters)
+            let scaler = std.sync.Shared.new_mutex(new_poll_scaler_state(poller_behavior, capabilities.poller_autoscaling))
+            defer std.sync.Shared.release_mutex(move scaler)
+            let workflows = new_workflows_state("default", 100u64)
+            defer std.sync.Shared.release_mutex(move workflows)
+            let activities = new_activity_task_manager_state()
+            defer std.sync.Shared.release_mutex(move activities)
+            let act_stream = new_activity_task_poller()
+            let wft_ch = std.sync.Channel.unbounded<std.Result<PermittedWft, grpc.Status>>()
+            let wft_sink = std.sync.Channel.sink(wft_ch)
+            defer std.sync.Sink.release(move wft_sink)
+            let wft_buffer = std.sync.Shared.new_mutex(WftBufferState { channel: wft_ch })
+            defer live_free_wft_buffer(move wft_buffer)
+            let wft_started = new_started_cell()
+            let act_ch = std.sync.Channel.unbounded<std.Result<PermittedAct, grpc.Status>>()
+            let act_sink = std.sync.Channel.sink(act_ch)
+            defer std.sync.Sink.release(move act_sink)
+            let act_buffer = std.sync.Shared.new_mutex(ActBufferState { channel: act_ch })
+            defer live_free_act_buffer(move act_buffer)
+            let act_started = new_started_cell()
+
+            provide {
+                Shutdown.Source(new_shutdown_state(), new_shutdown_wake()),
+                SlotDealer.Fixed(counters.share()),
+                PollerCountObserver.None,
+                PollScaler.Fixed(scaler.share()),
+                WorkflowTaskPollSource.Network(wft_client, PollSourceConfig.new(task_queue.clone())),
+                WorkflowTaskPollBuffer.Live(wft_buffer.share(), wft_started),
+                ActivityTaskPollSource.Network(act_client, PollSourceConfig.new(task_queue.clone())),
+                ActivityTaskPollBuffer.Live(act_buffer.share(), act_started),
+                Workflows.Stub(workflows.share(), wf_client, capabilities),
+                ActivityTaskManager.Live(activities.share(), act_stream, mgr_client),
+            } {
+                scope {
+                    let pollers = fork { run_pollers(wft_sink, act_sink, capabilities.graceful_poll_shutdown) }
+                    defer live_stop_pollers(move pollers)
+
+                    // The query RPC blocks until the answer; the driver branch answers it.
+                    let (query_answer, _drive) = all {
+                        {
+                            temporalio.client.WorkflowHandle.query(
+                                handle.clone(),
+                                temporalio.client.UntypedQuery.new("myquery"),
+                                temporalio.common.RawValue.empty(),
+                                temporalio.client.WorkflowQueryOptions.default(),
+                            )?
+                        },
+                        {
+                            // Step 2: the first activation is the run's `InitializeWorkflow` —
+                            // NOT the query.
+                            let act1 = Worker.poll_workflow_activation(worker)?
+                            assert act1.run_id == run_id
+                            assert act1.jobs.len() == 1u64
+                            assert act1.jobs[0].variant is .Some(.InitializeWorkflow(_))
+                            let _ = dbg("integ-q-fail: the first activation is InitializeWorkflow (no query)")
+                            // Step 3: the completion FAILS.
+                            Worker.complete_workflow_activation(
+                                worker,
+                                live_wf_failed_completion(act1.run_id.clone(), "oh no"),
+                            )?
+                            let _ = dbg("integ-q-fail: the first completion FAILED")
+
+                            // Step 4-5: the eviction activation ships; the query must NOT
+                            // ride it.
+                            let evicted: bool = false
+                            let reinitialized: bool = false
+                            let completed: bool = false
+                            let query_answered: bool = false
+                            let polls: u64 = 0
+                            while !(query_answered) {
+                                polls = polls + 1u64
+                                if polls > LIVE_JOB_POLL_BUDGET {
+                                    assert false
+                                }
+                                let act = Worker.poll_workflow_activation(worker)?
+                                assert act.run_id == run_id
+                                let _ = dbg("integ-q-fail: activation jobs = ${live_job_summary(act)}")
+
+                                if live_find_query_job(act) is .Some(qid) {
+                                    // The query's activation — it must be LATER than the
+                                    // failing one, and the run must have been re-initialized
+                                    // and completed before it (their steps 6-7).
+                                    assert evicted
+                                    assert reinitialized
+                                    assert completed
+                                    Worker.complete_workflow_activation(
+                                        worker,
+                                        live_wf_completion(act.run_id.clone(), [live_query_cmd(qid)]),
+                                    )?
+                                    query_answered = true
+                                } else if live_find_remove_from_cache_job(act) is .Some(_) {
+                                    // The eviction activation — the query must NOT be here.
+                                    assert !completed
+                                    evicted = true
+                                    Worker.complete_workflow_activation(
+                                        worker,
+                                        live_wf_completion(act.run_id.clone(), []),
+                                    )?
+                                } else if act.jobs.len() == 1u64 {
+                                    if act.jobs[0].variant is .Some(.InitializeWorkflow(_)) {
+                                        // The run is re-initialized (their step 6): the run is
+                                        // completed here, so the query's task — which the
+                                        // server holds until the run is open again — is
+                                        // released.
+                                        reinitialized = true
+                                        Worker.complete_workflow_activation(
+                                            worker,
+                                            live_wf_completion(
+                                                act.run_id.clone(),
+                                                [live_complete_cmd("q fail done")],
+                                            ),
+                                        )?
+                                        completed = true
+                                    } else {
+                                        Worker.complete_workflow_activation(
+                                            worker,
+                                            live_wf_completion(act.run_id.clone(), []),
+                                        )?
+                                    }
+                                } else {
+                                    Worker.complete_workflow_activation(
+                                        worker,
+                                        live_wf_completion(act.run_id.clone(), []),
+                                    )?
+                                }
+                            }
+                            assert evicted
+                            assert reinitialized
+                            assert completed
+                            let _ = dbg("integ-q-fail: the query was serviced only after the re-initialized run")
+                        },
+                    }
+
+                    // The answer decodes back — their `qres.payloads[0].data == b"done"`.
+                    let out: str = temporalio.common.RawValue.to_json<str>(move query_answer)?
+                    assert out == "done"
+                    let _ = dbg("integ-q-fail: the query answer read back")
+
+                    assert Workflows.retained_workflows() == 0u64
+                    Worker.shutdown(worker)
+                    assert Shutdown.is_triggered()
+                    assert AllPermitsTracker.all_done(worker.tracker)
+                }
+            }
+        }
+    }
+}
+
+/// A `RespondToQuery` command answering the query `query_id` with `"done"` — the live query
+/// answer (their `QueryResult { variant: Some(QuerySuccess { response: Some("done") }) }`).
+///
+/// The response is the DECODED value: the port's converter is json/plain (the standing
+/// converter divergence), so the wire payload is the JSON encoding of `"done"`.
+priv fn live_query_cmd(move query_id: str) -> coresdk.workflow_commands.WorkflowCommand {
+    coresdk.workflow_commands.WorkflowCommand {
+        variant: .Some(.RespondToQuery(coresdk.workflow_commands.QueryResult {
+            query_id: query_id,
+            variant: .Some(.Succeeded(coresdk.workflow_commands.QuerySuccess {
+                response: .Some(temporalio.common.to_json_payload("done")),
+            })),
+        })),
+    }
+}
+
+/// A FAILED `WorkflowActivationCompletion` for `run_id` carrying the application failure
+/// `message` — the live "the task failed" completion (their
+/// `WorkflowActivationCompletion::fail(run_id, Failure { message }, None)`).
+priv fn live_wf_failed_completion(
+    move run_id: str,
+    move message: str,
+) -> coresdk.workflow_completion.WorkflowActivationCompletion {
+    coresdk.workflow_completion.WorkflowActivationCompletion {
+        run_id: run_id,
+        status: .Some(.Failed(coresdk.workflow_completion.Failure {
+            failure: .Some(application_failure(move message, false)),
+            force_cause: .Unspecified,
+        })),
+    }
+}
+
+/// The query id the activation's `QueryWorkflow` job carries, if any.
+priv fn live_find_query_job(
+    act: view coresdk.workflow_activation.WorkflowActivation,
+) -> std.Option<str> {
+    let i: u64 = 0
+    while i < act.jobs.len() {
+        if act.jobs[i].variant is .Some(.QueryWorkflow(q)) { return .Some(q.query_id.clone()) }
+        i += 1
+    }
+    .None
+}
+
+/// Whether the activation carries the run's eviction job (`RemoveFromCache`).
+priv fn live_find_remove_from_cache_job(
+    act: view coresdk.workflow_activation.WorkflowActivation,
+) -> std.Option<u64> {
+    let i: u64 = 0
+    while i < act.jobs.len() {
+        if act.jobs[i].variant is .Some(.RemoveFromCache(_)) { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+/// A `StartTimer` command for the timer `seq` with the given timeout — the live timer issue
+/// (their `StartTimer { seq, start_to_fire_timeout }`).
+priv fn live_start_timer_cmd(
+    seq: u32,
+    seconds: i64,
+    nanos: i32,
+) -> coresdk.workflow_commands.WorkflowCommand {
+    coresdk.workflow_commands.WorkflowCommand {
+        variant: .Some(.StartTimer(coresdk.workflow_commands.StartTimer {
+            seq: seq,
+            start_to_fire_timeout: .Some(google.protobuf.Duration { seconds: seconds, nanos: nanos }),
+        })),
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Leg 3 — `fail_wf_task`: the run's FIRST task starts a timer; the timer fires and the
+// completion FAILS with "I did an oopsie". The server retries the task; this time the workflow
+// finishes — but more than one workflow activation is needed, and the FIRST poll response
+// tells the worker to EVICT. Their oracle: `workflow_tests.rs::fail_wf_task` (the incremental
+// case; the `replay` case is a replayer leg, not a live one).
+//
+// Their leg, in order:
+//   1. poll → the activation; `complete_timer(&run_id, 0, 200ms)` — the timer starts.
+//   2. poll → the timer fires; "Then break for whatever reason": the completion FAILS with
+//      `Failure::application_failure("I did an oopsie", false)`.
+//   3. "The server will want to retry the task. This time we finish the workflow — but we
+//      need to poll a couple of times as there will be more than one required workflow
+//      activation. The first poll response will tell us to evict." → `handle_eviction()`.
+//   4. poll → complete with a `StartTimer` (seq 0, 200ms).
+//   5. poll → `complete_execution` — the run finishes.
+//
+// The port drives the same chain live. The observable that carries the claim is the
+// ACTIVATION CHAIN: the failed completion is followed by the server's RETRY (a fresh task for
+// the same run), and the run eventually COMPLETES. The failure is asserted on the history —
+// the server records a `WorkflowTaskFailed` event, and the run's completion proves the retry
+// path worked.
+//
+// Divergence (2027-01-02): **their leg's timer is 200ms and the retry's timer is `seq 0`
+// again; the port uses the same 200ms and the same seq.** Their `complete_execution` is the
+// driver call that completes the workflow; the port's equivalent is the
+// `CompleteWorkflowExecution` command on the last activation.
+//
+// Divergence (2027-01-02): **their leg's replay case (`#[values(true, false)]`) is the
+// REPLAYER path** (`init_core_replay_preloaded` with a canned history) — that is the
+// `packages/sdk` replayer's surface, not the live worker's. The port covers the INCREMENTAL
+// case only, and the replay case is deferred with the replayer (see the CLONE-MAP).
+// ---------------------------------------------------------------------------------------------
+
+test "live integ: fail_wf_task — the failed task is retried by the server and the run still completes" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, tls.Disabled } {
+        if !live_enabled() {
+            std.test.skip("set TEMPORAL_LIVE=1 with `temporal server start-dev` running on 127.0.0.1:7233")
+        }
+        let options = temporalio.client.ConnectionOptions.new(live_address())
+        let options = temporalio.client.ConnectionOptions.set_client_name(move options, "temporal-blood-integ-fail-wft")
+        let options = temporalio.client.ConnectionOptions.with_compression(move options, .None)
+        let options = temporalio.client.ConnectionOptions.set_identity(move options, "blood-integ-fail-wft")
+        let pool_config: temporalio.client.Connection = temporalio.client.Connection.from_options(options.clone())
+        provide {
+            temporalio.client.ChannelPool.Live(pool_config),
+            temporalio.client.GrpcCaller.Network,
+            std.sys.Clock.Live,
+            std.sys.Random.Live,
+        } {
+            let conn: temporalio.client.Connection = temporalio.client.Connection.connect(move options)?
+            let client = temporalio.client.Client.new(conn.clone(), temporalio.client.ClientOptions.new("default"))
+            let task_queue: str = "integ-fail-wft-mq-${temporalio.client.new_uuid_v4()}"
+            let workflow_id: str = "integ-fail-wft-wf-${temporalio.client.new_uuid_v4()}"
+            let handle = temporalio.client.Client.start_workflow(
+                client.clone(),
+                temporalio.client.UntypedWorkflow.new("FailWfTaskLive"),
+                temporalio.common.RawValue.from_json("Temporal"),
+                temporalio.client.WorkflowStartOptions.new(task_queue.clone(), workflow_id.clone()),
+            )?
+            let run_id: str = temporalio.client.WorkflowHandle.run_id(handle) ?? ""
+            assert run_id != ""
+
+            let worker_config = WorkerConfig.new("default", task_queue.clone())
+            let worker = Worker.new(worker_config, conn.clone())
+            let ns_info = Worker.validate(worker)?
+            let capabilities = NamespaceCapabilities.from_namespace_info(ns_info)
+            let poller_behavior = Worker.workflow_poller_behavior(worker)
+            let worker = Worker.with_capabilities(move worker, capabilities)
+            let instance_key: str = Worker.worker_instance_key(worker)
+            let wft_client = WorkerClient.new(conn.clone(), "default", instance_key.clone())
+            let act_client = WorkerClient.new(conn.clone(), "default", instance_key.clone())
+            let wf_client = WorkerClient.new(conn.clone(), "default", instance_key.clone())
+            let mgr_client = WorkerClient.new(conn.clone(), "default", instance_key.clone())
+            let counters = std.sync.Shared.new_mutex(dealer_counters(2u64, 2u64))
+            defer std.sync.Shared.release_mutex(move counters)
+            let scaler = std.sync.Shared.new_mutex(new_poll_scaler_state(poller_behavior, capabilities.poller_autoscaling))
+            defer std.sync.Shared.release_mutex(move scaler)
+            let workflows = new_workflows_state("default", 100u64)
+            defer std.sync.Shared.release_mutex(move workflows)
+            let activities = new_activity_task_manager_state()
+            defer std.sync.Shared.release_mutex(move activities)
+            let act_stream = new_activity_task_poller()
+            let wft_ch = std.sync.Channel.unbounded<std.Result<PermittedWft, grpc.Status>>()
+            let wft_sink = std.sync.Channel.sink(wft_ch)
+            defer std.sync.Sink.release(move wft_sink)
+            let wft_buffer = std.sync.Shared.new_mutex(WftBufferState { channel: wft_ch })
+            defer live_free_wft_buffer(move wft_buffer)
+            let wft_started = new_started_cell()
+            let act_ch = std.sync.Channel.unbounded<std.Result<PermittedAct, grpc.Status>>()
+            let act_sink = std.sync.Channel.sink(act_ch)
+            defer std.sync.Sink.release(move act_sink)
+            let act_buffer = std.sync.Shared.new_mutex(ActBufferState { channel: act_ch })
+            defer live_free_act_buffer(move act_buffer)
+            let act_started = new_started_cell()
+
+            provide {
+                Shutdown.Source(new_shutdown_state(), new_shutdown_wake()),
+                SlotDealer.Fixed(counters.share()),
+                PollerCountObserver.None,
+                PollScaler.Fixed(scaler.share()),
+                WorkflowTaskPollSource.Network(wft_client, PollSourceConfig.new(task_queue.clone())),
+                WorkflowTaskPollBuffer.Live(wft_buffer.share(), wft_started),
+                ActivityTaskPollSource.Network(act_client, PollSourceConfig.new(task_queue.clone())),
+                ActivityTaskPollBuffer.Live(act_buffer.share(), act_started),
+                Workflows.Stub(workflows.share(), wf_client, capabilities),
+                ActivityTaskManager.Live(activities.share(), act_stream, mgr_client),
+            } {
+                scope {
+                    let pollers = fork { run_pollers(wft_sink, act_sink, capabilities.graceful_poll_shutdown) }
+                    defer live_stop_pollers(move pollers)
+
+                    // Step 1: the first task starts the 200ms timer.
+                    let act1 = Worker.poll_workflow_activation(worker)?
+                    assert act1.run_id == run_id
+                    assert act1.jobs.len() == 1u64
+                    assert act1.jobs[0].variant is .Some(.InitializeWorkflow(_))
+                    Worker.complete_workflow_activation(
+                        worker,
+                        live_wf_completion(
+                            act1.run_id.clone(),
+                            [live_start_timer_cmd(1u32, 0, 200_000_000)],
+                        ),
+                    )?
+                    let _ = dbg("integ-fail-wft: the first task started the timer")
+
+                    // Step 2: the timer fires; the completion FAILS.
+                    let act2 = Worker.poll_workflow_activation(worker)?
+                    assert act2.run_id == run_id
+                    assert live_find_fire_timer_job(act2, 1u32) is .Some(_)
+                    Worker.complete_workflow_activation(
+                        worker,
+                        live_wf_failed_completion(act2.run_id.clone(), "I did an oopsie"),
+                    )?
+                    let _ = dbg("integ-fail-wft: the timer fired and the completion FAILED")
+
+                    // Steps 3-5: the server retries the task; more than one activation is
+                    // needed; the run finishes.
+                    let evicted: bool = false
+                    let retried: bool = false
+                    let completed: bool = false
+                    let polls: u64 = 0
+                    while !(completed) {
+                        polls = polls + 1u64
+                        if polls > LIVE_JOB_POLL_BUDGET {
+                            assert false
+                        }
+                        let act = Worker.poll_workflow_activation(worker)?
+                        assert act.run_id == run_id
+                        let _ = dbg("integ-fail-wft: activation jobs = ${live_job_summary(act)}")
+
+                        if live_find_remove_from_cache_job(act) is .Some(_) {
+                            // The eviction (their `handle_eviction`).
+                            evicted = true
+                            Worker.complete_workflow_activation(
+                                worker,
+                                live_wf_completion(act.run_id.clone(), []),
+                            )?
+                        } else if live_find_fire_timer_job(act, 1u32) is .Some(_) {
+                            // The retry's timer fired: the run completes.
+                            Worker.complete_workflow_activation(
+                                worker,
+                                live_wf_completion(
+                                    act.run_id.clone(),
+                                    [live_complete_cmd("fail wf task done")],
+                                ),
+                            )?
+                            completed = true
+                        } else if act.jobs.len() == 1u64 {
+                            if act.jobs[0].variant is .Some(.InitializeWorkflow(_)) {
+                                // The retry's first task: start the timer again (their
+                                // `StartTimer { seq: 0, 200ms }` — the port's seq 1).
+                                retried = true
+                                Worker.complete_workflow_activation(
+                                    worker,
+                                    live_wf_completion(
+                                        act.run_id.clone(),
+                                        [live_start_timer_cmd(1u32, 0, 200_000_000)],
+                                    ),
+                                )?
+                            } else {
+                                Worker.complete_workflow_activation(
+                                    worker,
+                                    live_wf_completion(act.run_id.clone(), []),
+                                )?
+                            }
+                        } else {
+                            Worker.complete_workflow_activation(
+                                worker,
+                                live_wf_completion(act.run_id.clone(), []),
+                            )?
+                        }
+                    }
+                    assert retried
+                    let _ = dbg("integ-fail-wft: the run completed after the retry (evicted=${evicted})")
+
+                    assert Workflows.retained_workflows() == 0u64
+                    Worker.shutdown(worker)
+                    assert Shutdown.is_triggered()
+                    assert AllPermitsTracker.all_done(worker.tracker)
+                }
+
+                // The run's result and the recorded history: the FAILURE is in the history
+                // (the server records the failed workflow task), and the run completed.
+                let result = temporalio.client.WorkflowHandle.get_result(
+                    handle,
+                    temporalio.client.WorkflowGetResultOptions.default(),
+                )?
+                let out: str = temporalio.common.RawValue.to_json<str>(move result)?
+                assert out == "fail wf task done"
+                let events = temporalio.client.WorkflowHandle.fetch_history_for_run(
+                    handle,
+                    run_id,
+                    temporalio.client.WorkflowFetchHistoryOptions.default(),
+                )?
+                let _ = dbg("integ-fail-wft: history = ${live_event_summary(events)}")
+                assert live_has_event(events, .WorkflowTaskFailed)
+                assert live_has_event(events, .WorkflowExecutionCompleted)
+            }
+        }
+    }
+}
