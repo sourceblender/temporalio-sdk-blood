@@ -7013,7 +7013,7 @@ whose names are the `live:` family, not `live integ:`). Offline the 8 legs skip.
 | `workflow_tests.rs::nondeterminism_errors_fail_workflow_when_configured_to` | the SET is ported. The live leg restarts the worker with a different workflow implementation (timer, then activity). **LANDED** (`packages/sdk/worker_restart_live_tests.blood`): `Worker.run` + stop sink, then a second `Worker.new` on the same queue with a different `RegisteredWorkflow` of the same type. The machine-error arm of `failed_completion` now converts (their `managed_run.rs:1193` → `:709`). Both rstest shapes (worker-wide set, per-type set) | different — LANDED (branch `feat/worker-restart`): SDK live leg; no prometheus scrape; cache 0 so no `ResetStickyTaskQueue` |
 | `workflow_tests.rs::wft_timeout_doesnt_create_unsolvable_autocomplete` | a REMOTE ACTIVITY (not a local one), `max_cached_workflows = 0` + `PollerBehavior::SimpleMaximum(1)`, and the WFT-timeout heartbeat on a held ACTIVITY — the 80 % deadline heartbeat (#62) is the LOCAL-ACTIVITY hold (`la_heartbeat_deadline_ns` in `packages/core/activities.blood`), not the remote-activity path | deferred — blocked on the remote-activity WFT-timeout heartbeat |
 | `workflow_tests.rs::slow_completes_with_small_cache` | a WORKER INTERCEPTOR (`on_workflow_activation_completion` sleeps 100 ms) — Blood has no trait objects, and the leg's observable IS the interceptor's slowness | deferred — blocked on the worker-interceptor seam |
-| `workflow_tests.rs::deployment_version_correct_in_wf_info` | `WorkerConfig.deployment_options` — the core's activation builder hard-codes `deployment_version_for_current_task: .None` (`packages/core/workflow_machines.blood`). `packages/core` production | deferred — blocked on `WorkerDeploymentOptions` |
+| `workflow_tests.rs::deployment_version_correct_in_wf_info` | `WorkerVersioningStrategy.WorkerDeploymentBased` (`packages/core/worker.blood`) — the activation builder still hard-codes `deployment_version_for_current_task: .None` (`workflow_machines.blood:2705`). `WorkerDeploymentVersion` / `WorkerDeploymentOptions` exist in `packages/common`; core's strategy is only `None { build_id }`, and `current_wft_deployment_info` is never filled from the WFT or from `computed_deployment_version` | deferred — blocked on `WorkerVersioningStrategy.WorkerDeploymentBased` |
 | `workflow_tests.rs::history_out_of_order_on_restart` | the SET is ported. **LANDED** (`packages/sdk/worker_restart_live_tests.blood`): LA+activity+timer, then LA+timer+activity, same type name, `get_result` is `Failed`. The SDK worker leaves `enable_local_activities` false; the test sets the package-visible flag (the core poller already serves LAs). Stop waits for `TimerStarted`, not the activity — stopping earlier left the WFT at attempt > 1 and the convert did not fire | different — LANDED (branch `feat/worker-restart`): SDK live leg; stop on `TimerStarted` rather than their notify; LA flag set in the test |
 | `workflow_tests.rs::pass_timer_summary_to_metadata` | `TimerOptions.summary` — **LANDED** by the tail lane (branch `feat/start-options`, 2027-01-02): the field + the `StartTimer` command's `user_metadata` (their `command_with_metadata`'s summary leg; their `CancelTimer` is `push_command_no_metadata`, so START only) + the offline leg `packages/sdk/timer_tests.blood::pass_timer_summary_to_metadata` asserting the recorded command's `user_metadata`. The `CompletionExpect` rows check command types only, so the port's leg is the direct-drive shape — dated in the leg's doc | different — LANDED (branch `feat/start-options`): the offline leg; the direct-drive harness dated |
 | `queries_tests.rs::queries_handled_before_next_wft` | `buffer_wft_if_outstanding_work` — **LANDED** (`packages/core/live_integ_tail_tests.blood`, branch `feat/wft-buffer`): the poll loop now buffers a NEW task when the run holds an ACTIVATION (`tb_buffer`/`tb_take_next` mirror `BufferedTasks`, workflows.blood:3198-3292; the busy predicate is `outstanding` + `activation_outstanding`, :952-958). The leg's choreography diverges from theirs — init completes BEFORE the query RPCs (their continuously-extracting stream lets the first query race the init attach), the signal rides the SECOND query (the port extracts LAZILY, so a late first-query WFT can land behind the signal's), and NO sleep (the scan loop's next poll waits for the observable). Kinds assert `[query, query, signal, eviction]` | different — LANDED (branch `feat/wft-buffer`): the live leg; the lazy-extraction topology + second-query signal dated |
@@ -8331,3 +8331,27 @@ legacy query, so the failure is the query RPC, not `FailWorkflowExecution`. The 
 `[TMPRL1100] Nondeterminism error: Timer machine does not handle this event`. 20/20
 consecutive targeted live runs. The set is still not consulted — their convert requires
 `kind == Task`.
+
+## `deployment_version_for_current_task` is still `WorkerDeploymentBased` (2027-01-05, `feat/core-seams`)
+
+The hard-code is still there: `wm_get_wf_activation` sets
+`deployment_version_for_current_task: .None` at `packages/core/workflow_machines.blood:2705`
+(was `:2700` before the prefix comments). Upstream fills it from
+`current_wft_deployment_info` while replaying, and from
+`worker_config.computed_deployment_version()` when live
+(`workflow_machines.rs` `get_wf_activation`). That version is
+`WorkerVersioningStrategy::WorkerDeploymentBased(WorkerDeploymentOptions)`'s
+`opts.version` (`worker/mod.rs` `computed_deployment_version`). History's
+`WorkflowTaskCompleted` deployment fields are applied in `apply_wft_complete_data`,
+and `get_metadata_for_wft_complete` writes the worker's version back — neither
+assignment is ported (`current_wft_deployment_info` does not exist on
+`WorkflowMachines`).
+
+PR #117 ported `WorkerDeploymentVersion` and `WorkerDeploymentOptions` in
+`packages/common`. That does not unblock the leg. The leg sets
+`sdk_config.deployment_options` (`WorkerOptions.deployment_options` →
+`WorkerVersioningStrategy::WorkerDeploymentBased`). Core's enum is still only
+`None { build_id }` (`packages/core/worker.blood`). The SDK field that exists is
+`versioning_build_id`, mapped to that `None` arm — a different symbol, and it
+would not replay the previous worker's version after a sticky reset (the leg's
+`1.0` then `2.0` asserts). Stopped on `WorkerVersioningStrategy.WorkerDeploymentBased`.
