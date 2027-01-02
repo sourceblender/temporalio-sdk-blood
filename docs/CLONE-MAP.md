@@ -6982,7 +6982,7 @@ whose names are the `live:` family, not `live integ:`). Offline the 8 legs skip.
 | `queries_tests.rs::queries_handled_before_next_wft` | `buffer_wft_if_outstanding_work` — upstream buffers a NEW task when the run holds an ACTIVATION (`has_activation` → `task_buffer.buffer(work)`); the port's poll loop takes the SUPERSEDE path instead (`packages/core/workflows.blood`, the `hold` decision). MEASURED live: the dev server delivers the signal's WFT ahead of the pending query's task, so the upstream ORDER (query, query, signal) is unreachable until the core buffers | deferred — blocked on `buffer_wft_if_outstanding_work` |
 | `queries_tests.rs::fail_legacy_query` (the `with_nde: true` case) | not the set. Their convert requires `kind == Task` (`managed_run.rs:709`); a legacy query's kind is `LegacyQuery`, so `should_fail_workflow` is not consulted. The leg is a live query on a closed run where lang schedules an unmatched timer and the query failure must carry `TMPRL1100` | deferred — blocked on the live closed-workflow query replay (`TMPRL1100`), not the set |
 | `workflow_tests/cancel_wf.rs::workflow_cancellation_propagates_to_operations` | `join!` + `wait_condition` + a child workflow + a local activity, all cancelled together — none of those lang surfaces is in the tree (`packages/workflow`) | deferred — blocked on `WorkflowContext.wait_condition` |
-| `workflow_tests/cancel_wf.rs::wf_completing_with_cancelled` | covered by NAME-ONLY: `packages/core/core_tests_workflow_cancels.blood::wt_timer_then_cancel_req` (its `.Cancel` ending) drives the SAME canned history (`canned_timer_wf_cancel_req_cancelled`) and the SAME activation/command pair (`[InitializeWorkflow]` → `[StartTimer]`, then `[FireTimer, CancelWorkflow]` → `[CancelWorkflowExecution]`) | deferred — blocked on a leg NAMED for it |
+| `workflow_tests/cancel_wf.rs::wf_completing_with_cancelled` | the named leg exists: `packages/sdk/update_cancel_patch_tests.blood::wf_completing_with_cancelled — the fired timer then the cancel request end the run with CancelWorkflowExecution`. It drives `[InitializeWorkflow]` → `[StartTimer]`, then `[FireTimer, CancelWorkflow]` → `[CancelWorkflowExecution]` with empty details. Their canned-history interceptor is the direct-drive shape (the core twin remains `wt_timer_then_cancel_req`) | different — LANDED by name (`update_cancel_patch_tests.blood`); direct-drive, not the canned-history interceptor |
 | `workflow_tests/cancel_wf.rs::workflow_cancellation_records_details`, `cancel_during_timer`, `detached_token_shields_work_after_workflow_cancellation`, `workflow_failed_cancellation_propagates_details` | the SDK-level lang runner (`Worker.run_until_completions`) — **LANDED** by the Qwen lane (PR #102, `feat/cancel-lang-surface`): `packages/sdk/cancel_wf_live_tests.blood` carries all four, and the two that used to live in `packages/core/live_workflow_integ_tests.blood` were RE-HOMED there (the mini-runner played lang by hand; the SDK runner plays the real lang) | deferred — covered by the SDK-level cancel surface (PR #102) |
 
 ### Divergences
@@ -7801,3 +7801,11 @@ status `deferred`. Verified: `poll_shutdown_live_tests.blood` still parks `Worke
 and asserts the run returns in under 8s and a later workflow on the same queue completes. Their
 `PollError::ShutDown` is that unblock. The core `fail .ShutDown` (`worker.blood`) is the
 disabled-poller arm, not a missing leg. Restated `different`. No new test.
+
+## Deferred triage — `wf_completing_with_cancelled` (2027-01-03)
+
+The leftovers row was blocked on a leg NAMED for it. That leg is
+`packages/sdk/update_cancel_patch_tests.blood::wf_completing_with_cancelled`: FireTimer then
+CancelWorkflow, one `CancelWorkflowExecution`, empty details. Their interceptor reads the jobs
+off a canned history; the port constructs the same job order and asserts the same command.
+Restated `different`. No new test.
