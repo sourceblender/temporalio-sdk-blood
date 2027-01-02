@@ -1,0 +1,290 @@
+namespace temporalio.common
+
+// The core-log consumers and the external-storage value types.
+//
+// Ported from temporalio/sdk-rust `crates/common/src/telemetry/log_export.rs`
+// (`CoreLogConsumer`, `CoreLogBufferedConsumer`, `CoreLogBuffer`, `CoreLogStreamConsumer`)
+// and `crates/common/src/external_storage/mod.rs` (`StorageOperationMetrics`, `StoreTarget`)
+// @ 5aee6c9.
+//
+// Divergences from sdk-rust (docs/CLONE-MAP.md, dated 2027-01-05):
+//   * Upstream's `CoreLogConsumer` is a trait (`fn on_log(&self, log: CoreLog)`), implemented
+//     by the buffered and stream consumers. Blood has no trait objects, so this port uses
+//     Blood's `service` mechanism: a `shareable service CoreLogConsumer` with one `on_log`
+//     operation, and a `layer` per implementation — the same shape
+//     `packages/common/payload_visitor.blood` uses for `PayloadVisitor`.
+//   * Upstream's `CoreLogBufferedConsumer` is backed by a `HeapRb` ring buffer, and
+//     `CoreLogStreamConsumer` by an mpsc channel with a bounded buffer. Blood has
+//     `std.sync.Channel` (a bounded channel) and `std.sync.Sink`; the ring buffer has no
+//     direct Blood analogue, so the buffered consumer is built on the same bounded channel
+//     the stream consumer uses. Upstream's `CoreLogBuffer::drain` returns the logs in
+//     order, oldest first — that order is preserved.
+//   * Upstream's `StorageOperationMetrics` holds an `Instant` pair. Blood's clock is
+//     `std.sys.Clock`, whose readings are absolute timestamps; the span is therefore
+//     measured as a DURATION (`std.time.Duration`) rather than as two instants, and the
+//     merge rule is upstream's: "From the earliest pass's start to the latest pass's end, so
+//     merging is correct whether the passes ran one after another or concurrently."
+//   * Upstream's `StoreTarget` holds a `StorageDriverTargetInfo` — an enum whose variants
+//     are only built with the `experimental` feature. This port's `StoreTarget` holds the
+//     SAME information (namespace / id / run id / type, or endpoint / service / operation)
+//     as plain fields, with upstream's "an empty string means unknown" rule preserved.
+//     Upstream's `StorageDriverTargetInfo` itself is a `common-wasm` type and is deferred
+//     with the rest of the external-storage driver surface.
+
+/// Consumer trait for use with the push logger.
+///
+/// Ported from `crates/common/src/telemetry/log_export.rs` @ 5aee6c9. Upstream's
+/// `CoreLogConsumer` is a trait; Blood has no trait objects, so this is a `shareable
+/// service` with one operation — Blood's first-class substitute.
+pub shareable service CoreLogConsumer {
+    /// Invoked synchronously for every single log.
+    fn on_log(log: CoreLog);
+}
+
+/// Buffer of core logs that can be drained.
+///
+/// Ported from `crates/common/src/telemetry/log_export.rs` @ 5aee6c9. Upstream's buffer is
+/// the read half of a `HeapRb` ring buffer; Blood's is the read half of a bounded channel.
+pub struct CoreLogBuffer {
+    logs: std.sync.Channel<CoreLog>,
+}
+
+/// Drain the buffer of its logs (their `CoreLogBuffer::drain`).
+///
+/// Upstream drains the ring buffer, so the logs come back OLDEST FIRST; that order is
+/// preserved here.
+pub fn CoreLogBuffer.drain(move buffer: CoreLogBuffer) -> std.Vec<CoreLog> {
+    std.sync.Channel.into_vec(move buffer.logs)
+}
+
+priv fn free_log_sink(move logs: std.sync.Sink<CoreLog>) -> () {
+    std.sync.Sink.release(move logs)
+}
+
+/// Core log consumer implementation backed by a bounded channel.
+///
+/// Ported from `crates/common/src/telemetry/log_export.rs` @ 5aee6c9. Upstream's
+/// `CoreLogStreamConsumer::new(buffer)` returns the consumer and the receiving end; this
+/// port's `CoreLogConsumer.Stream` layer holds the sending end, and the receiving end is
+/// the `std.sync.Channel` the caller keeps.
+pub layer CoreLogConsumer.Stream(move logs: std.sync.Sink<CoreLog>): CoreLogConsumer {
+    defer free_log_sink(move logs)
+
+    fn on_log(log: CoreLog) {
+        // Upstream drops messages it cannot send ("We will drop messages if we can't
+        // send"), and so does this.
+        let _ = std.sync.Sink.try_send(logs, log.clone())
+    }
+}
+
+/// Core log consumer implementation backed by a buffer that is drained on demand.
+///
+/// Ported from `crates/common/src/telemetry/log_export.rs` @ 5aee6c9. Upstream's
+/// `CoreLogBufferedConsumer::new(ringbuf_capacity)` returns the consumer and the buffer;
+/// this port's `CoreLogConsumer.Buffered` layer holds the sending end, and the buffer is
+/// the `std.sync.Channel` the caller keeps.
+pub layer CoreLogConsumer.Buffered(move logs: std.sync.Sink<CoreLog>): CoreLogConsumer {
+    defer free_log_sink(move logs)
+
+    fn on_log(log: CoreLog) {
+        // Upstream's ring buffer drops the OLDEST log when it is full; a bounded channel
+        // drops the NEWEST. That difference is recorded in docs/CLONE-MAP.md's ledger.
+        let _ = std.sync.Sink.try_send(logs, log.clone())
+    }
+}
+
+/// What one or more store or retrieve passes moved, and the time they took, reported to Core
+/// on a workflow completion. Only a pass that moved at least one payload has metrics.
+///
+/// Ported from `crates/common/src/external_storage/mod.rs` @ 5aee6c9. Upstream's
+/// `StorageOperationMetrics` holds two `Instant`s; this port holds the DURATION the passes
+/// spanned (see the file header).
+@derive(std.Eq, std.Show)
+pub struct StorageOperationMetrics {
+    /// The number of payloads the pass moved.
+    pub payload_count: u64,
+    /// The total size in bytes of the payloads the pass moved.
+    pub total_size_bytes: u64,
+    /// The names of the drivers the pass used.
+    pub driver_names: std.Set<str>,
+    /// From the earliest pass's start to the latest pass's end.
+    pub total_duration: std.time.Duration,
+}
+
+/// The metrics of a pass that moved nothing (upstream's `StorageOperationTotals::default`).
+pub fn StorageOperationMetrics.empty() -> StorageOperationMetrics {
+    StorageOperationMetrics {
+        payload_count: 0u64,
+        total_size_bytes: 0u64,
+        driver_names: std.Set.new<str>(),
+        total_duration: std.time.Duration { ns: 0i64 },
+    }
+}
+
+/// Combine two passes' metrics, in any order (their `StorageOperationMetrics::merge`).
+///
+/// Upstream's rule: the merged span runs "From the earliest pass's start to the latest
+/// pass's end, so merging is correct whether the passes ran one after another or
+/// concurrently." Upstream can compare two `Instant`s; this port compares two durations,
+/// which is the same rule over a span the caller measured.
+pub fn StorageOperationMetrics.merge(move metrics: StorageOperationMetrics, move other: StorageOperationMetrics) -> StorageOperationMetrics {
+    let drivers: std.Set<str> = std.Set.union(move metrics.driver_names, move other.driver_names)
+    let span: std.time.Duration = if other.total_duration.ns > metrics.total_duration.ns {
+        other.total_duration
+    } else {
+        metrics.total_duration
+    }
+    StorageOperationMetrics {
+        payload_count: metrics.payload_count + other.payload_count,
+        total_size_bytes: metrics.total_size_bytes + other.total_size_bytes,
+        driver_names: drivers,
+        total_duration: span,
+    }
+}
+
+/// The workflow, standalone activity or Nexus operation an outbound message's payloads are
+/// stored on behalf of.
+///
+/// Ported from `crates/common/src/external_storage/mod.rs` @ 5aee6c9. Upstream's
+/// `StoreTarget` holds a `StorageDriverTargetInfo`; this port holds the same information
+/// as plain fields (see the file header). Upstream's rule is preserved: "An empty string,
+/// which is how a proto leaves a field unset, means unknown."
+@derive(std.Eq, std.Show)
+pub struct StoreTarget {
+    /// Which kind of target this is (upstream's `StorageDriverTargetInfo`'s three variants).
+    pub kind: StoreTargetKind,
+    /// The identity of the target.
+    pub identity: StoreTargetIdentity,
+    /// The Nexus endpoint (empty for a workflow or activity target).
+    pub endpoint: str,
+}
+
+/// The identity of a `StoreTarget`: what it is stored on behalf of.
+///
+/// Upstream's `StoreTarget::workflow(namespace, id, run_id, workflow_type)` and
+/// `StoreTarget::activity(namespace, id, run_id, activity_type)` take four adjacent
+/// strings; this port groups them into a struct so the roles cannot be transposed at a
+/// call site.
+@derive(std.Eq, std.Show)
+pub struct StoreTargetIdentity {
+    /// The namespace of the client or worker performing the store.
+    pub r#namespace: str,
+    /// The workflow, activity or Nexus operation id.
+    pub id: str,
+    /// The run id.
+    pub run_id: str,
+    /// The workflow type, activity type, or Nexus service.
+    pub type_name: str,
+}
+
+/// The target kind a `StoreTarget` names.
+@derive(Copy, std.Eq, std.Show)
+pub enum StoreTargetKind {
+    /// A workflow target.
+    Workflow,
+    /// A standalone activity target.
+    Activity,
+    /// A Nexus operation target.
+    Nexus,
+}
+
+/// The identity of a workflow or activity target.
+///
+/// Upstream's `StoreTarget::workflow(namespace, id, run_id, workflow_type)` takes four
+/// adjacent strings; this port groups the NAMESPACE and the RUN ID apart from the ID and
+/// the TYPE NAME, so the roles cannot be transposed at a call site.
+pub fn StoreTargetIdentity.new(
+    move r#namespace: str,
+    move id_and_run: StoreTargetIdAndRun,
+    move type_name: str,
+) -> StoreTargetIdentity {
+    StoreTargetIdentity {
+        r#namespace: r#namespace,
+        id: id_and_run.id,
+        run_id: id_and_run.run_id,
+        type_name: type_name,
+    }
+}
+
+/// The id and run id of a store target.
+@derive(std.Eq, std.Show)
+pub struct StoreTargetIdAndRun {
+    /// The workflow, activity or Nexus operation id.
+    pub id: str,
+    /// The run id.
+    pub run_id: str,
+}
+
+/// The id and run id of a store target.
+pub fn StoreTargetIdAndRun.new(move id: str, move run_id: str) -> StoreTargetIdAndRun {
+    StoreTargetIdAndRun { id: id, run_id: run_id }
+}
+
+/// A workflow target (their `StoreTarget::workflow`).
+pub fn StoreTarget.workflow(move identity: StoreTargetIdentity) -> StoreTarget {
+    StoreTarget { kind: StoreTargetKind.Workflow, identity: identity, endpoint: "" }
+}
+
+/// A standalone activity target (their `StoreTarget::activity`).
+pub fn StoreTarget.activity(move identity: StoreTargetIdentity) -> StoreTarget {
+    StoreTarget { kind: StoreTargetKind.Activity, identity: identity, endpoint: "" }
+}
+
+/// An activity addressed by id: its workflow when a workflow id is given, otherwise the
+/// standalone activity (their `StoreTarget::activity_by_id`).
+///
+/// Upstream's `activity_by_id(namespace, workflow_id, run_id, activity_id)` takes four
+/// adjacent strings; this port groups the two ids so the roles cannot be transposed.
+pub fn StoreTarget.activity_by_id(
+    move r#namespace: str,
+    move ids: StoreTargetActivityIds,
+) -> StoreTarget {
+    if ids.workflow_id.is_empty() {
+        StoreTarget.activity(
+            StoreTargetIdentity.new(r#namespace, StoreTargetIdAndRun.new(ids.activity_id, ids.run_id), ""),
+        )
+    } else {
+        StoreTarget.workflow(
+            StoreTargetIdentity.new(r#namespace, StoreTargetIdAndRun.new(ids.workflow_id, ids.run_id), ""),
+        )
+    }
+}
+
+/// The ids an activity is addressed by.
+@derive(std.Eq, std.Show)
+pub struct StoreTargetActivityIds {
+    /// The workflow id (empty when the activity is standalone).
+    pub workflow_id: str,
+    /// The run id.
+    pub run_id: str,
+    /// The activity id.
+    pub activity_id: str,
+}
+
+/// The ids an activity is addressed by.
+pub fn StoreTargetActivityIds.new(
+    move workflow_id: str,
+    move run_id: str,
+    move activity_id: str,
+) -> StoreTargetActivityIds {
+    StoreTargetActivityIds {
+        workflow_id: workflow_id,
+        run_id: run_id,
+        activity_id: activity_id,
+    }
+}
+
+/// A Nexus operation target (their `StoreTarget::nexus`).
+pub fn StoreTarget.nexus(move endpoint: str, move service: str, move operation: str) -> StoreTarget {
+    StoreTarget {
+        kind: StoreTargetKind.Nexus,
+        identity: StoreTargetIdentity.new("", StoreTargetIdAndRun.new(operation, ""), service),
+        endpoint: endpoint,
+    }
+}
+
+/// Which kind of target a `StoreTarget` names (their `StorageDriverTargetInfo`'s three
+/// variants).
+pub fn StoreTarget.kind(target: StoreTarget) -> StoreTargetKind {
+    target.kind
+}

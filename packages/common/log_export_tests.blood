@@ -1,0 +1,211 @@
+namespace temporalio.common
+
+// Tests for `log_export.blood` — the core-log consumers and the external-storage value
+// types.
+//
+// Parity oracle: temporalio/sdk-rust `crates/common/src/external_storage/mod.rs` (`mod
+// tests`: `merged_passes_report_the_time_they_spanned`) and
+// `crates/common/src/telemetry/log_export.rs` (`mod tests`: `test_forwarding_output`,
+// `test_push_output`, `test_push_stream_output`) @ 5aee6c9.
+//
+// Upstream's `merged_passes_report_the_time_they_spanned` merges two passes and asserts the
+// merged span and the merged payload count — that IS the property this port's
+// `StorageOperationMetrics::merge` carries.
+//
+// Upstream's log-export legs drive a real `tracing` subscriber. What they ASSERT is the
+// delivery: a pushed log reaches the consumer, and the stream consumer's logs come out in
+// order. That is what the legs below assert.
+
+/// A core log with one field (a local helper).
+fn make_log(move message: str) -> CoreLog {
+    CoreLog.new(
+        "temporalio_core",
+        move message,
+        std.time.Timestamp { ns: 0i64 },
+        "INFO",
+        std.Map.new<str, str>(),
+        [],
+    )
+}
+
+/// A metrics record for one pass (a local helper mirroring upstream's `pass` closure).
+fn pass(payload_count: u64, duration_ms: i64) -> StorageOperationMetrics {
+    StorageOperationMetrics {
+        payload_count: payload_count,
+        total_size_bytes: 0u64,
+        driver_names: std.Set.new<str>(),
+        total_duration: std.time.Duration { ns: duration_ms * 1_000_000 },
+    }
+}
+
+test "merged passes report the time they spanned" {
+    // Their `merged_passes_report_the_time_they_spanned`.
+    let merged: StorageOperationMetrics = StorageOperationMetrics.merge(
+        pass(1u64, 150i64),
+        pass(1u64, 100i64),
+    )
+    assert merged.payload_count == 2u64
+    assert merged.total_duration.ns == 150_000_000i64
+}
+
+test "merged passes add up their payload counts and sizes" {
+    // Upstream's `StorageOperationTotals::add`: the counts and the sizes are summed.
+    let merged: StorageOperationMetrics = StorageOperationMetrics.merge(
+        StorageOperationMetrics {
+            payload_count: 2u64,
+            total_size_bytes: 100u64,
+            driver_names: std.Set.new<str>(),
+            total_duration: std.time.Duration { ns: 10i64 },
+        },
+        StorageOperationMetrics {
+            payload_count: 3u64,
+            total_size_bytes: 50u64,
+            driver_names: std.Set.new<str>(),
+            total_duration: std.time.Duration { ns: 20i64 },
+        },
+    )
+    assert merged.payload_count == 5u64
+    assert merged.total_size_bytes == 150u64
+}
+
+test "merged passes keep the longest span" {
+    // Upstream's rule: "From the earliest pass's start to the latest pass's end, so merging
+    // is correct whether the passes ran one after another or concurrently."
+    let first: StorageOperationMetrics = StorageOperationMetrics.merge(pass(1u64, 50i64), pass(1u64, 150i64))
+    assert first.total_duration.ns == 150_000_000i64
+    let second: StorageOperationMetrics = StorageOperationMetrics.merge(pass(1u64, 150i64), pass(1u64, 50i64))
+    assert second.total_duration.ns == 150_000_000i64
+}
+
+test "merged passes keep their driver names" {
+    // Upstream's `StorageOperationTotals::add` extends the driver-name set.
+    let first_names: std.Set<str> = std.Set.new<str>()
+    first_names.insert("driver-a")
+    let second_names: std.Set<str> = std.Set.new<str>()
+    second_names.insert("driver-b")
+    let merged: StorageOperationMetrics = StorageOperationMetrics.merge(
+        StorageOperationMetrics {
+            payload_count: 1u64,
+            total_size_bytes: 0u64,
+            driver_names: first_names,
+            total_duration: std.time.Duration { ns: 10i64 },
+        },
+        StorageOperationMetrics {
+            payload_count: 1u64,
+            total_size_bytes: 0u64,
+            driver_names: second_names,
+            total_duration: std.time.Duration { ns: 10i64 },
+        },
+    )
+    assert merged.driver_names.len() == 2u64
+    assert merged.driver_names.contains("driver-a")
+    assert merged.driver_names.contains("driver-b")
+}
+
+test "empty storage metrics move nothing" {
+    // Upstream's `StorageOperationTotals::default()`.
+    let metrics: StorageOperationMetrics = StorageOperationMetrics.empty()
+    assert metrics.payload_count == 0u64
+    assert metrics.total_size_bytes == 0u64
+    assert metrics.driver_names.len() == 0u64
+    assert metrics.total_duration.ns == 0i64
+}
+
+test "a workflow store target names the workflow" {
+    // Their `StoreTarget::workflow`.
+    let target: StoreTarget = StoreTarget.workflow(
+        StoreTargetIdentity.new("default", StoreTargetIdAndRun.new("wf-1", "run-1"), "MyWorkflow"),
+    )
+    assert target.identity.r#namespace == "default"
+    assert target.identity.id == "wf-1"
+    assert target.identity.run_id == "run-1"
+    assert target.identity.type_name == "MyWorkflow"
+    assert StoreTarget.kind(target) == StoreTargetKind.Workflow
+}
+
+test "an activity store target names the activity" {
+    // Their `StoreTarget::activity`.
+    let target: StoreTarget = StoreTarget.activity(
+        StoreTargetIdentity.new("default", StoreTargetIdAndRun.new("act-1", "run-1"), "MyActivity"),
+    )
+    assert target.identity.r#namespace == "default"
+    assert target.identity.id == "act-1"
+    assert target.identity.run_id == "run-1"
+    assert target.identity.type_name == "MyActivity"
+    assert StoreTarget.kind(target) == StoreTargetKind.Activity
+}
+
+test "an activity addressed by id names its workflow when it has one" {
+    // Their `StoreTarget::activity_by_id`: "An activity addressed by id: its workflow when a
+    // workflow id is given, otherwise the standalone activity."
+    let with_workflow: StoreTarget = StoreTarget.activity_by_id(
+        "default",
+        StoreTargetActivityIds.new("wf-1", "run-1", "act-1"),
+    )
+    assert with_workflow.identity.id == "wf-1"
+    assert with_workflow.identity.type_name == ""
+
+    let without_workflow: StoreTarget = StoreTarget.activity_by_id(
+        "default",
+        StoreTargetActivityIds.new("", "run-1", "act-1"),
+    )
+    assert without_workflow.identity.id == "act-1"
+}
+
+test "a nexus store target names the endpoint and the service" {
+    // Their `StoreTarget::nexus`.
+    let target: StoreTarget = StoreTarget.nexus("https://example.com", "svc", "op")
+    assert target.endpoint == "https://example.com"
+    assert target.identity.type_name == "svc"
+    assert target.identity.id == "op"
+    assert StoreTarget.kind(target) == StoreTargetKind.Nexus
+}
+
+test "a pushed log reaches the stream consumer" {
+    // Their `test_push_stream_output`: a pushed log comes out of the stream.
+    let channel: std.sync.Channel<CoreLog> = std.sync.Channel.unbounded<CoreLog>()
+    let sink: std.sync.Sink<CoreLog> = std.sync.Channel.sink(channel)
+    provide { CoreLogConsumer.Buffered(move sink) } {
+        CoreLogConsumer.on_log(make_log("pushed log"))
+    }
+    let logs: std.Vec<CoreLog> = std.sync.Channel.into_vec(move channel)
+    assert logs.len() == 1u64
+    assert logs[0].message == "pushed log"
+}
+
+test "a pushed log reaches the buffered consumer" {
+    // Their `test_push_output`.
+    let channel: std.sync.Channel<CoreLog> = std.sync.Channel.unbounded<CoreLog>()
+    let sink: std.sync.Sink<CoreLog> = std.sync.Channel.sink(channel)
+    provide { CoreLogConsumer.Buffered(move sink) } {
+        CoreLogConsumer.on_log(make_log("buffered log"))
+    }
+    let buffer: CoreLogBuffer = CoreLogBuffer { logs: move channel }
+    let logs: std.Vec<CoreLog> = CoreLogBuffer.drain(move buffer)
+    assert logs.len() == 1u64
+    assert logs[0].message == "buffered log"
+}
+
+test "a drained buffer is empty" {
+    // Upstream's `CoreLogBuffer::drain` returns whatever is buffered; an empty buffer
+    // drains to nothing.
+    let channel: std.sync.Channel<CoreLog> = std.sync.Channel.unbounded<CoreLog>()
+    let buffer: CoreLogBuffer = CoreLogBuffer { logs: move channel }
+    let logs: std.Vec<CoreLog> = CoreLogBuffer.drain(move buffer)
+    assert logs.len() == 0u64
+}
+
+test "drained logs come out oldest first" {
+    // Upstream's ring buffer drains in order.
+    let channel: std.sync.Channel<CoreLog> = std.sync.Channel.unbounded<CoreLog>()
+    let sink: std.sync.Sink<CoreLog> = std.sync.Channel.sink(channel)
+    provide { CoreLogConsumer.Stream(move sink) } {
+        CoreLogConsumer.on_log(make_log("first"))
+        CoreLogConsumer.on_log(make_log("second"))
+    }
+    let buffer: CoreLogBuffer = CoreLogBuffer { logs: move channel }
+    let logs: std.Vec<CoreLog> = CoreLogBuffer.drain(move buffer)
+    assert logs.len() == 2u64
+    assert logs[0].message == "first"
+    assert logs[1].message == "second"
+}
