@@ -1835,11 +1835,14 @@ recomputed by the drift pass; COUNTS.md's is the one to read for today's figures
 > test fn: **1,675 declared · 702 booked (473 landed-by-verdict + 229 booked by the
 > inventory and the scenario adjudication) · 102 inapplicable · 16 duplicate/gated ·
 > 855 genuinely unlanded** — [docs/LEG-INVENTORY.md](LEG-INVENTORY.md) carries the
-> canonical block and `--check` gates it as the eighth CI job (PR #139). Of the 229
-> booked false absences, 160 came from the inventory's §115 name search (a 13.6 %
-> rate over its residue) and 69 from the follow-up adjudication, whose ≥70 %
-> word-overlap band converted 34.9 % to full landings and whose 50–70 % band
-> converted 0 %. See [docs/LEDGER-AUDIT.md](LEDGER-AUDIT.md) §13.*
+> canonical block and `--check` gates it as the **eighth** of the nine ledger gates (PR #139;
+> `gate-inventory` is the ninth). Of the 229 booked false absences, 160 came from the
+> inventory's §115 name search (**13.6 %** of the **pre-inventory** 1,174-fn residue) and 69
+> from the follow-up adjudication, whose ≥70 % word-overlap band converted **34.9 %** to full
+> landings and whose 50–70 % band converted **0 %** — so **855 remains an UPPER bound** on the
+> unlanded set, not a floor, and the mid band needs a different method. The combined rate is
+> **229 of the 1,134-fn residue = 20.2 %**. See [docs/LEDGER-AUDIT.md](LEDGER-AUDIT.md)
+> §11.21 and §13.*
 >
 > *Re-measured 2027-01-02 at `bc1b8b8` (audit #5's second pass, after #113 and #114).
 > The `deferred` count fell **29 → 21** and `different` rose **94 → 100**. That is

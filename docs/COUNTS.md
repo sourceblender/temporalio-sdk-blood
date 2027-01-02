@@ -74,13 +74,16 @@ classifies every status table that way:
   index, not a unit; if a later cell carries one of those words, the table
   is a leg table. Every counted status table in the tree except one is a
   leg table.
-- **name** — a header cell is `upstream name`. One table: CLONE-MAP
-  §"The ledger — every remaining name (21 of 89)"
-  (`| upstream name | status |`). Its 21 rows are public API type names
-  (`CoreMeter`, `CustomMetricAttributes`, …), every one `deferred`. That is
-  bookkeeping for types this port is not expressing, not 21 newly deferred
-  tests. The ledger rows themselves were not edited — they are fine. The
-  roll-up was what mixed the units.
+- **name** — a header cell is `upstream name`. **Three tables** at this measurement:
+  CLONE-MAP §"The ledger — every remaining name (21 of 89)"
+  (`| upstream name | status |`, **21** rows, every one `deferred`), §"The ledger — every one of
+  the 105 names" (**90** rows: 43 `matched`, 7 `different`, 40 `deferred`), and §"Names ported
+  under their own name" (**15** rows, all `matched`). **21 + 90 + 15 = 126 name rows.** These are
+  public API type names (`CoreMeter`, `CustomMetricAttributes`, …), **not** newly deferred tests.
+  The ledger rows themselves were not edited — they are fine. The roll-up was what mixed the units.
+  *(The reading of "one table" is the `feat/client-names` lane's, before the 105-name ledger and
+  the own-name table landed; the roll-up has counted three name tables since, and the per-unit
+  lines in the canonical block above are what the tool measures.)*
 - **neither** — a header that matches neither pattern is listed as
   unclassified-unit and is **not** counted as legs. A bare `#` with no unit
   word is ambiguous, defaults to leg, and is listed rather than bucketed
@@ -97,15 +100,20 @@ are not a leg count. The split at this measurement:
   rows**, and the same **142 = 81 + 61** deferred
 
 A reviewer who asks why `deferred` is large gets that number: **61 of the 142 are
-names**, from two tables — CLONE-MAP §"The ledger — every remaining name (21 of
-89)" and §"The `temporalio-client` surface — the 105 unexamined names, ledgered"
-(`| upstream name | status |`). The second table landed 2027-01-02 (PR #125, `e5a750b`) and it is
-**not** 105 more deferrals: **46 of its 105 rows are `matched`** (the client
-crate's names the port serves under a different name or shape) and **59 are
-`deferred`** — a figure later audits cut to 61 net, so the sentence that used to
-lead with "80 of 120" now leads with 61 of 142. The remaining **81 deferred legs** are
+names**, from **three** tables — CLONE-MAP §"The ledger — every remaining name (21 of
+89)" (21 rows, all `deferred`), §"The `temporalio-client` surface — the 105 unexamined
+names, ledgered" (**90** rows: 43 `matched`, 7 `different`, 40 `deferred`) and §"Names
+ported under their own name" (**15** rows, all `matched`). **21 + 90 + 15 = 126 name
+rows, 58 matched + 7 different + 61 deferred.** The 105-name table landed 2027-01-02
+(PR #125, `e5a750b`) and it is **not** 105 more deferrals: **46 of its 105 rows are
+ported** (43 `matched`, and 3 of the 46 audited as `different` because a stated
+capability is missing — the client crate's names the port serves under a different
+name or shape) and **40 ride a standing deferral** — a figure later audits cut to 61
+net, so the sentence that used to lead with "80 of 120" now leads with 61 of 142. The
+remaining **81 deferred legs** are
 mostly `feat/leg-adjudication`'s: 34 bookings that name a blocking symbol, added to the
-47 the leg-inventory had already counted. The older caveat — rows are sums of rows,
+**47** the earlier lanes had already counted (**40** from `feat/leg-inventory` + **7**
+from `feat/unbooked-legs`) — **47 + 34 = 81**. The older caveat — rows are sums of rows,
 not unique upstream tests — covers a leg cited twice. It does not cover a
 mixed unit. `--totals` prints the two aggregate lines and then the per-unit
 lines; `--check` rejects a document whose unit sub-counts are wrong even
@@ -118,12 +126,24 @@ table would otherwise hide.
 scenario adjudication) · 102 inapplicable · 16 duplicate/gated · 855 genuinely unlanded**.
 [docs/LEG-INVENTORY.md](LEG-INVENTORY.md) carries the canonical block and the five-bucket table;
 `--check` gates it. The 229 booked-by-this-inventory legs are the §115 search's false absences —
-a 20.2 % false-absence rate over the residue — booked in CLONE-MAP §"Parity — the leg-inventory
+**229 of the 1,134-fn residue = a 20.2 % false-absence rate** (the pre-adjudication reading was
+160 of the pre-inventory 1,174 = 13.6 %) — booked in CLONE-MAP §"Parity — the leg-inventory
 bookings" + §"Parity — the leg-adjudication bookings" (a booking, not a landing; the adjudication
 half worked the ≥70 % word-overlap band WHOLE + a 50–70 % spread sample, 111 fns, and converted
 67 of them out of the residue). The **68 deferred legs are the known-unlanded BOOKED set** (each
-naming its blocking symbol), but they were never the whole LEG set: 786 more fns are the measured
-tail.
+naming its blocking symbol), but they were never the whole LEG set: the 855 residue is **68
+booked-as-deferred + 786 with no port test of that name + 1 §115 false-name-hit ruling**.
+
+**And 855 is an upper bound, not a floor.** The tool bands the residue by best word-overlap
+against the port's test names, and the adjudication **tested those bands**: the ≥70 % band
+converted **34.9 %** to full landings, the 50–70 % band converted **0 %** — 13 partial, 15
+not-landed, **zero** landed, because in 11 of the 13 the carrying test cites a **different**
+upstream oracle (the overlap found the neighbour, not the leg). The tool's post-booking bands are
+**≥70 % TOP 29 · 50–70 % 209 · 34–50 % 173 · <34 % 444**, of which **238 of the 855** carry a
+≥50 % candidate — so **127 are still un-adjudicated**, and the mid band needs a *different*
+method (reading the upstream oracle against the port's, side by side), not more overlap. Quoted
+from `python3 tools/leg-inventory.py --json`; banked in
+[docs/LEDGER-AUDIT.md](LEDGER-AUDIT.md) §11.21.
 Before that pass the roll-up said **17 deferred leg rows** while **21 upstream legs named
 as blocked or unportable in the non-counted blocker tables appeared in NO counted row**: the
 headline was accurate about what it measured and smaller than the honest denominator, in the
