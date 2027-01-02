@@ -164,8 +164,9 @@ sdk-rust is [docs/API-AUDIT.md](docs/API-AUDIT.md), and the state machine invent
 [docs/MACHINE-INV.md](docs/MACHINE-INV.md). **[docs/SUBMISSION.md](docs/SUBMISSION.md)**
 is the summary a reviewer reads first — the evidence, how to verify it in ten minutes, the
 divergences grouped by why they exist, what is *not* done, and the numbers we are least
-sure about. Contributor workflow: [CONTRIBUTING.md](CONTRIBUTING.md). Agent rules:
-[AGENTS.md](AGENTS.md).
+sure about. **[docs/UPSTREAM-PR.md](docs/UPSTREAM-PR.md)** is the postable upstream PR
+description — the shorter cover letter aimed at a Temporal maintainer. Contributor
+workflow: [CONTRIBUTING.md](CONTRIBUTING.md). Agent rules: [AGENTS.md](AGENTS.md).
 
 ## Known limitations
 
