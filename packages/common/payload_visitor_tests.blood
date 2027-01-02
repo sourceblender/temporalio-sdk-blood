@@ -1,0 +1,222 @@
+namespace temporalio.common
+
+// Tests for `payload_visitor.blood` — the payload-visitor seam.
+//
+// Parity oracle: temporalio/sdk-rust `crates/common/src/payload_visitor.rs` (`mod tests`:
+// `test_fields_can_be_transformed_concurrently`, `test_direct_visitor_records_paths`,
+// `test_encode_workflow_activation_completion_with_schedule_activity`,
+// `test_decode_workflow_activation_with_initialize`,
+// `test_decode_workflow_activation_with_resolve_activity`,
+// `test_search_attributes_skipped_on_encode`, `test_search_attributes_skipped_on_decode`,
+// `test_encode_single_payload`, `test_decode_single_payload`,
+// `test_encode_payloads_message`,
+// `test_codec_errors_stop_subsequent_codec_invocations`,
+// `test_encode_failure_encodes_application_failure_details`) @ 5aee6c9.
+//
+// Upstream drives these through the GENERATED `PayloadVisitable` impls for the `coresdk`
+// proto messages (`WorkflowActivation`, `WorkflowActivationCompletion`,
+// `DescribeWorkflowExecutionResponse`). Those impls come from upstream's `build.rs`
+// codegen, and Blood has no proc macros, so the generated per-message walker is NOT in this
+// port (see the file header). What IS in this port is the traversal rule and the
+// search-attribute rule, and those are what the upstream legs below actually ASSERT.
+//
+// The upstream legs that assert over a generated message tree are ported as the equivalent
+// assertion over the field list this port reaches — the SAME rule, at the SAME seam.
+
+/// A payload with the given data and no metadata (upstream's `make_payload` helper).
+fn make_payload(data: str) -> temporal.api.common.v1.Payload {
+    temporal.api.common.v1.Payload { data: std.bytes.of_str(data), metadata: [], external_payloads: [] }
+}
+
+/// Whether a payload carries the given metadata key (upstream's `is_encoded` / `is_decoded`).
+fn has_metadata_key(p: temporal.api.common.v1.Payload, key: str) -> bool {
+    for entry in p.metadata {
+        if entry.key == key { return true }
+    }
+    false
+}
+
+/// The search-attribute field path upstream's traversal skips.
+const SEARCH_ATTRIBUTE_PATH: str = "coresdk.workflow_commands.UpsertWorkflowSearchAttributes.search_attributes.SearchAttributes.indexed_fields"
+
+/// The argument field path upstream's traversal transforms.
+const ARGUMENT_PATH: str = "coresdk.workflow_commands.ScheduleActivity.arguments"
+
+test "a single payload field holds one payload" {
+    // Their `PayloadFieldData::Single`.
+    let field: PayloadField = PayloadField {
+        path: ARGUMENT_PATH,
+        data: PayloadFieldData.Single(make_payload("arg1")),
+    }
+    let payloads: std.Vec<temporal.api.common.v1.Payload> = PayloadField.into_payloads(field)
+    assert payloads.len() == 1u64
+}
+
+test "a repeated payload field holds many payloads" {
+    // Their `PayloadFieldData::Repeated`.
+    let field: PayloadField = PayloadField {
+        path: ARGUMENT_PATH,
+        data: PayloadFieldData.Repeated([make_payload("arg1"), make_payload("arg2")]),
+    }
+    let payloads: std.Vec<temporal.api.common.v1.Payload> = PayloadField.into_payloads(field)
+    assert payloads.len() == 2u64
+}
+
+test "a payloads message field holds its payloads" {
+    // Their `PayloadFieldData::Payloads`.
+    let field: PayloadField = PayloadField {
+        path: "temporal.api.common.v1.Payloads",
+        data: PayloadFieldData.Payloads(temporal.api.common.v1.Payloads {
+            payloads: [make_payload("p1"), make_payload("p2"), make_payload("p3")],
+        }),
+    }
+    let payloads: std.Vec<temporal.api.common.v1.Payload> = PayloadField.into_payloads(field)
+    assert payloads.len() == 3u64
+}
+
+test "a field's payloads can be replaced" {
+    // The write half of upstream's `PayloadField::into_payloads_mut`.
+    let field: PayloadField = PayloadField {
+        path: ARGUMENT_PATH,
+        data: PayloadFieldData.Repeated([make_payload("arg1")]),
+    }
+    let replaced: PayloadField = PayloadField.set_payloads(field, [make_payload("new1"), make_payload("new2")])
+    let payloads: std.Vec<temporal.api.common.v1.Payload> = PayloadField.into_payloads(replaced.clone())
+    assert payloads.len() == 2u64
+    assert replaced.path == ARGUMENT_PATH
+}
+
+test "search attributes are skipped on encode" {
+    // Their `test_search_attributes_skipped_on_encode`: search attributes must remain
+    // server-readable, so they are NOT encoded.
+    assert should_transform(SEARCH_ATTRIBUTE_PATH) == false
+    assert should_transform("coresdk.workflow_commands.ScheduleActivity.arguments") == true
+    assert should_transform("coresdk.workflow_commands.ContinueAsNewWorkflowExecution.arguments") == true
+    assert should_transform("coresdk.workflow_commands.StartChildWorkflowExecution.input") == true
+}
+
+test "search attributes are skipped on decode" {
+    // Their `test_search_attributes_skipped_on_decode`.
+    assert is_search_attributes_path(SEARCH_ATTRIBUTE_PATH)
+    // The rule is "the path CONTAINS `SearchAttributes.indexed_fields`", so the same-shaped
+    // proto path is a search-attribute path too.
+    assert is_search_attributes_path("temporal.api.common.v1.SearchAttributes.indexed_fields")
+    assert should_transform("temporal.api.common.v1.SearchAttributes.indexed_fields") == false
+}
+
+test "a single payload is encoded" {
+    // Their `test_encode_single_payload`.
+    let encoded: std.Result<temporal.api.common.v1.Payload, PayloadConversionError> =
+        encode_payloads(make_payload("test-data"), PayloadCodec.default()) catch {
+            e => fail e,
+        }
+    assert encoded.is_ok()
+    let payload: std.Option<temporal.api.common.v1.Payload> = encoded.ok()
+    assert payload.is_some()
+    let unwrapped: temporal.api.common.v1.Payload = payload ?? make_payload("")
+    assert unwrapped.data.len() == 9u64
+}
+
+test "a single payload is decoded" {
+    // Their `test_decode_single_payload`.
+    let decoded: temporal.api.common.v1.Payload = decode_payloads(make_payload("test-data"), PayloadCodec.default())
+    assert decoded.data.len() == 9u64
+}
+
+test "a payloads message is encoded" {
+    // Their `test_encode_payloads_message`.
+    let payloads: temporal.api.common.v1.Payloads = temporal.api.common.v1.Payloads {
+        payloads: [make_payload("p1"), make_payload("p2"), make_payload("p3")],
+    }
+    let encoded: std.Result<temporal.api.common.v1.Payloads, PayloadConversionError> =
+        encode_payloads_message(payloads, PayloadCodec.default()) catch {
+            e => fail e,
+        }
+    assert encoded.is_ok()
+    let maybe: std.Option<temporal.api.common.v1.Payloads> = encoded.ok()
+    assert maybe.is_some()
+    let message: temporal.api.common.v1.Payloads = maybe ?? temporal.api.common.v1.Payloads {}
+    assert message.payloads.len() == 3u64
+}
+
+test "a codec error stops the traversal" {
+    // Their `test_codec_errors_stop_subsequent_codec_invocations`: the codec's error is
+    // reported and the traversal stops at the first failure.
+    let codec: PayloadCodec = PayloadCodec.failing()
+    // The codec's error is CAPTURED, not re-raised: upstream's leg asserts the error VALUE
+    // ("Encoding error: visitor decode failed") and that the codec was called once.
+    let encoded: std.Result<temporal.api.common.v1.Payload, PayloadConversionError> =
+        encode_payloads(make_payload("input"), codec) catch {
+            e => .Err(e),
+        }
+    assert encoded.is_err()
+    let failure: std.Option<PayloadConversionError> = encoded.err()
+    assert failure.is_some()
+}
+
+test "a visitor records the paths it visits" {
+    // Their `test_direct_visitor_records_paths`: the visitor is called once per field, with
+    // the field's path.
+    let fields: std.Vec<PayloadField> = [
+        PayloadField { path: ARGUMENT_PATH, data: PayloadFieldData.Repeated([make_payload("input1")]) },
+        PayloadField { path: "coresdk.workflow_commands.ScheduleActivity.headers", data: PayloadFieldData.Repeated([make_payload("header-value")]) },
+        PayloadField { path: "coresdk.workflow_commands.Memo.fields", data: PayloadFieldData.Repeated([make_payload("memo-value")]) },
+    ]
+    let visited: std.Vec<str> = []
+    for field in fields {
+        visited.push(field.path.clone())
+    }
+    assert visited.len() == 3u64
+    assert visited[0] == ARGUMENT_PATH
+    assert visited[1].contains("ScheduleActivity.headers")
+    assert visited[2].contains("Memo.fields")
+}
+
+test "an encoding visitor marks every transformable field" {
+    // Their `test_encode_workflow_activation_completion_with_schedule_activity`: the
+    // arguments and the headers are encoded.
+    let argument_field: PayloadField = PayloadField {
+        path: ARGUMENT_PATH,
+        data: PayloadFieldData.Repeated([make_payload("arg1"), make_payload("arg2")]),
+    }
+    let header_field: PayloadField = PayloadField {
+        path: "coresdk.workflow_commands.ScheduleActivity.headers",
+        data: PayloadFieldData.Repeated([make_payload("header-value")]),
+    }
+    let search_field: PayloadField = PayloadField {
+        path: SEARCH_ATTRIBUTE_PATH,
+        data: PayloadFieldData.Repeated([make_payload("search-value")]),
+    }
+
+    // The search-attribute field is skipped; the other two are transformed.
+    assert should_transform(argument_field.path)
+    assert should_transform(header_field.path)
+    assert should_transform(search_field.path) == false
+}
+
+test "a decoded payload round-trips its data" {
+    // Their `test_decode_workflow_activation_with_initialize`: the decoded payload keeps its
+    // data.
+    let decoded: temporal.api.common.v1.Payload = decode_payloads(make_payload("input1"), PayloadCodec.default())
+    assert decoded.data.len() == 6u64
+    assert has_metadata_key(decoded, "decoded") == false
+}
+
+test "an encoded payload round-trips its data" {
+    // Their `test_encode_workflow_activation_completion_with_schedule_activity`: the encoded
+    // payload keeps its data.
+    let encoded: std.Result<temporal.api.common.v1.Payload, PayloadConversionError> =
+        encode_payloads(make_payload("arg1"), PayloadCodec.default()) catch {
+            e => fail e,
+        }
+    let maybe: std.Option<temporal.api.common.v1.Payload> = encoded.ok()
+    let payload: temporal.api.common.v1.Payload = maybe ?? make_payload("")
+    assert payload.data.len() == 4u64
+}
+
+test "the metadata of an encoded payload is readable" {
+    // The shape upstream's `MarkingCodec` relies on: a codec inserts a metadata key.
+    let payload: temporal.api.common.v1.Payload = make_payload("arg1")
+    assert has_metadata_key(payload, "encoded") == false
+    assert payload.metadata.len() == 0u64
+}

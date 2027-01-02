@@ -684,6 +684,25 @@ priv fn shutdown_worker_error_is_tolerated(code: grpc.Code) -> bool {
     code is .Unimplemented || code is .Unavailable || code is .ResourceExhausted
 }
 
+/// Send `ShutdownWorker` so the server completes in-flight polls. Swallows the same codes as
+/// `initiate_shutdown`. Called once up front, and again during the permit wait: a poll that
+/// starts after the first RPC is otherwise stuck until the server's 60 s poll timeout, because
+/// blood cannot cancel the gRPC wait. 2027-01-04.
+priv fn resend_shutdown_worker(w: Worker)
+    needs { temporalio.client.GrpcCaller, std.sys.Clock, std.sys.Random } {
+    let task_queue_types: std.Vec<temporal.api.enums.v1.TaskQueueType> = []
+    if w.config.task_types.enable_workflows { task_queue_types.push(.Workflow) }
+    if w.config.task_types.enable_remote_activities { task_queue_types.push(.Activity) }
+    let out: std.Result<temporal.api.workflowservice.v1.ShutdownWorkerResponse, WorkerRpcError> = try {
+        WorkerClient.shutdown_worker(w.client, w.config.task_queue.clone(), move task_queue_types)?
+    }
+    if out is .Err(e) {
+        if !shutdown_worker_error_is_tolerated(e.status.code) {
+            let _ = dbg("blood-core: shutdown_worker rpc errored during worker shutdown: ${e.status.message}")
+        }
+    }
+}
+
 /// Initiate shutdown: cease polling and stop handing out slots (their `initiate_shutdown`).
 ///
 /// Their version spawns the `ShutdownWorker` RPC in a background task so the server can complete
@@ -723,23 +742,12 @@ pub fn Worker.initiate_shutdown(w: Worker)
     if w.config.task_types.enable_remote_activities { ActivityTaskManager.initiate_shutdown() }
     if already { return }
 
-    let task_queue_types: std.Vec<temporal.api.enums.v1.TaskQueueType> = []
-    if w.config.task_types.enable_workflows { task_queue_types.push(.Workflow) }
-    if w.config.task_types.enable_remote_activities { task_queue_types.push(.Activity) }
-
     // Their spawned task swallows `Unimplemented` / `Unavailable` and warns otherwise; a server
     // that does not know the method still shuts down locally. `ResourceExhausted` is the same
     // shape for a different reason: the RPC is `RetryOptions.no_retries()` (their
     // `RetryConfigForCall`), so a namespace throttle is not retried and must not be reported as
     // a broken worker — local shutdown still proceeds. See docs/CLONE-MAP.md.
-    let out: std.Result<temporal.api.workflowservice.v1.ShutdownWorkerResponse, WorkerRpcError> = try {
-        WorkerClient.shutdown_worker(w.client, w.config.task_queue.clone(), move task_queue_types)?
-    }
-    if out is .Err(e) {
-        if !shutdown_worker_error_is_tolerated(e.status.code) {
-            let _ = dbg("blood-core: shutdown_worker rpc errored during worker shutdown: ${e.status.message}")
-        }
-    }
+    resend_shutdown_worker(w)
 }
 
 /// Initiates async shutdown procedure, eventually ceases all polling of the server and shuts down
@@ -782,15 +790,26 @@ pub fn Worker.shutdown(w: Worker)
     if w.config.task_types.enable_remote_activities { ActivityTaskManager.shutdown() }
 
     // "Wait for all permits to be released, but don't totally hang real-world shutdown."
+    // The bound is real: a missing increment here spun forever whenever a poller still held a
+    // slot (an in-flight long poll, or a task sitting in the poll buffer). Their wait is
+    // bounded for the same reason. 2027-01-04.
     let spins: u64 = 0
     while spins < (SHUTDOWN_PERMIT_WAIT_MS / 10u64) {
         if AllPermitsTracker.all_done(w.tracker) { return }
+        // A poll that started after the first `ShutdownWorker` still holds its slot until the
+        // server completes it. Blood cannot cancel that gRPC wait (measured 2026-12-31), so
+        // re-issue the RPC a few times during the bound — their 10 ms shutdown waker's job,
+        // which is to keep shutdown moving when nothing else will. 2027-01-04.
+        if spins == 20u64 || spins == 100u64 || spins == 300u64 {
+            resend_shutdown_worker(w)
+        }
         let _slept: bool = try {
             std.tasks.sleep(std.time.millis(10))?
             true
         } catch {
             std.tasks.Cancelled { .. } => false,
         }
+        spins += 1
     }
 }
 

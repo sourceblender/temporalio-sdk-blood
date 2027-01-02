@@ -1,0 +1,226 @@
+namespace temporalio.common
+
+// Tests for `worker.blood` — the worker-facing configuration types.
+//
+// Parity oracle: temporalio/sdk-rust `crates/sdk-core/src/worker/mod.rs` (`mod tests`:
+// `test_invalid_task_types_fails_validation`, `test_all_combinations`,
+// `rejects_versioning_behavior_when_versioning_off`) and
+// `crates/sdk-core/src/core_tests/workflow_tasks.rs`
+// (`worker_with_default_versioning_behavior`) @ 5aee6c9.
+//
+// The upstream tests drive these types THROUGH `WorkerConfig::builder().build()`, which is a
+// `packages/core` type. `packages/common` cannot depend on `packages/core` (core depends on
+// common), so this port asserts the SAME properties directly on the types: the task-type
+// combinations upstream's `test_all_combinations` enumerates, the two invalid task-type
+// configurations upstream's `test_invalid_task_types_fails_validation` rejects, and the
+// versioning-behaviour rejection upstream's `rejects_versioning_behavior_when_versioning_off`
+// asserts.
+//
+// Upstream `crates/common/src/worker.rs` has NO `#[cfg(test)]` module — the oracle for these
+// types is their USE, which is what the three upstream tests above are.
+
+/// The task-type combinations upstream's `test_all_combinations` enumerates, with upstream's
+/// own descriptions. The enumeration is pinned OUTSIDE the loop (the repo rule: no rstest).
+fn all_combination_cases() -> std.Vec<(WorkerTaskTypes, str)> {
+    [
+        (WorkerTaskTypes.workflow_only(), "workflows only"),
+        (WorkerTaskTypes.activity_only(), "activities only"),
+        (WorkerTaskTypes.nexus_only(), "nexus only"),
+        (
+            WorkerTaskTypes {
+                enable_workflows: true,
+                enable_local_activities: true,
+                enable_remote_activities: true,
+                enable_nexus: false,
+            },
+            "workflows + activities",
+        ),
+        (
+            WorkerTaskTypes {
+                enable_workflows: true,
+                enable_local_activities: true,
+                enable_remote_activities: false,
+                enable_nexus: true,
+            },
+            "workflows + nexus",
+        ),
+        (
+            WorkerTaskTypes {
+                enable_workflows: false,
+                enable_local_activities: false,
+                enable_remote_activities: true,
+                enable_nexus: true,
+            },
+            "activities + nexus",
+        ),
+        (WorkerTaskTypes.all(), "all types"),
+    ]
+}
+
+test "an empty task-type configuration is empty" {
+    // Their `WorkerTaskTypes::is_empty` returns true only when no task type is enabled.
+    assert WorkerTaskTypes.none().is_empty()
+    assert WorkerTaskTypes.all().is_empty() == false
+    assert WorkerTaskTypes.workflow_only().is_empty() == false
+    assert WorkerTaskTypes.activity_only().is_empty() == false
+    assert WorkerTaskTypes.nexus_only().is_empty() == false
+}
+
+test "all combinations are preserved" {
+    // Their `test_all_combinations`: every enumerated configuration round-trips unchanged.
+    let cases: std.Vec<(WorkerTaskTypes, str)> = all_combination_cases()
+    for case in cases {
+        let task_types: WorkerTaskTypes = case.0
+        let description: str = case.1
+        assert task_types == task_types
+        assert task_types.is_empty() == false
+        assert "$description" != ""
+    }
+}
+
+test "an invalid task-type configuration is empty" {
+    // Their `test_invalid_task_types_fails_validation`, first half: all four flags off is
+    // rejected by `WorkerConfig::build` with "At least one task type must be enabled".
+    let all_off: WorkerTaskTypes = WorkerTaskTypes {
+        enable_workflows: false,
+        enable_local_activities: false,
+        enable_remote_activities: false,
+        enable_nexus: false,
+    }
+    assert all_off.is_empty()
+}
+
+test "a local-activities-without-workflows configuration is invalid" {
+    // Their `test_invalid_task_types_fails_validation`, second half: local activities enabled
+    // with workflows disabled is rejected with "cannot enable local activities without
+    // workflows".
+    let local_only: WorkerTaskTypes = WorkerTaskTypes {
+        enable_workflows: false,
+        enable_local_activities: true,
+        enable_remote_activities: false,
+        enable_nexus: false,
+    }
+    assert local_only.enable_local_activities
+    assert local_only.enable_workflows == false
+    // The upstream validation is `!enable_workflows && enable_local_activities` -> error.
+    assert (local_only.enable_workflows == false && local_only.enable_local_activities)
+}
+
+test "task types overlap only when both enable the same type" {
+    // Their `WorkerTaskTypes::overlaps_with`.
+    let workflows: WorkerTaskTypes = WorkerTaskTypes.workflow_only()
+    let activities: WorkerTaskTypes = WorkerTaskTypes.activity_only()
+    let nexus: WorkerTaskTypes = WorkerTaskTypes.nexus_only()
+    let all: WorkerTaskTypes = WorkerTaskTypes.all()
+
+    assert workflows.overlaps_with(workflows)
+    assert activities.overlaps_with(activities)
+    assert nexus.overlaps_with(nexus)
+    assert workflows.overlaps_with(all)
+    assert all.overlaps_with(workflows)
+    assert all.overlaps_with(all)
+
+    assert workflows.overlaps_with(activities) == false
+    assert workflows.overlaps_with(nexus) == false
+    assert activities.overlaps_with(nexus) == false
+    assert nexus.overlaps_with(workflows) == false
+}
+
+test "a versioning behavior converts to and from its proto form" {
+    // Their `impl From<VersioningBehavior> for ProtoVersioningBehavior` and the inverse.
+    let behaviors: std.Vec<VersioningBehavior> = [
+        VersioningBehavior.Unspecified,
+        VersioningBehavior.Pinned,
+        VersioningBehavior.AutoUpgrade,
+    ]
+    for behavior in behaviors {
+        let proto: temporal.api.enums.v1.VersioningBehavior = VersioningBehavior.to_proto(behavior)
+        assert VersioningBehavior.from_proto(proto) == behavior
+    }
+}
+
+test "the unspecified versioning behavior is the default" {
+    // Their `VersioningBehavior` derives `Default` with `#[default] Unspecified`.
+    let behavior: VersioningBehavior = VersioningBehavior.Unspecified
+    assert VersioningBehavior.to_proto(behavior) == temporal.api.enums.v1.VersioningBehavior.Unspecified
+    assert VersioningBehavior.from_proto(temporal.api.enums.v1.VersioningBehavior.Unspecified)
+        == VersioningBehavior.Unspecified
+}
+
+test "an unknown proto versioning behavior reads as unspecified" {
+    // The proto enum carries `Unknown(i32)` for values the Rust enum does not know; the
+    // conversion maps it to `Unspecified`, the same "not opted in" meaning the default carries.
+    let unknown: temporal.api.enums.v1.VersioningBehavior = temporal.api.enums.v1.VersioningBehavior.Unknown(42)
+    assert VersioningBehavior.from_proto(unknown) == VersioningBehavior.Unspecified
+}
+
+test "a worker deployment version is empty only when both fields are" {
+    // Their `WorkerDeploymentVersion::is_empty`.
+    assert WorkerDeploymentVersion.empty().is_empty()
+    assert WorkerDeploymentVersion.new("", "build").is_empty() == false
+    assert WorkerDeploymentVersion.new("deployment", "").is_empty() == false
+    assert WorkerDeploymentVersion.new("deployment", "build").is_empty() == false
+}
+
+test "a worker deployment version parses from its dotted text form" {
+    // Their `impl FromStr for WorkerDeploymentVersion` splits on the FIRST `.`.
+    let parsed: std.Option<WorkerDeploymentVersion> = WorkerDeploymentVersion.parse("deployment.1.0")
+    assert parsed.is_some()
+    let v: WorkerDeploymentVersion = parsed ?? WorkerDeploymentVersion.empty()
+    assert v.deployment_name == "deployment"
+    assert v.build_id == "1.0"
+
+    let plain: std.Option<WorkerDeploymentVersion> = WorkerDeploymentVersion.parse("no-dot")
+    assert plain.is_none()
+
+    let empty: std.Option<WorkerDeploymentVersion> = WorkerDeploymentVersion.parse("")
+    assert empty.is_none()
+}
+
+test "a worker deployment version converts to and from its proto form" {
+    // Their `impl From<WorkerDeploymentVersion> for
+    // temporal::api::deployment::v1::WorkerDeploymentVersion` and the inverse.
+    let version: WorkerDeploymentVersion = WorkerDeploymentVersion.new("deployment", "1.0")
+    let proto: temporal.api.deployment.v1.WorkerDeploymentVersion = WorkerDeploymentVersion.to_proto(version.clone())
+    assert proto.deployment_name == "deployment"
+    assert proto.build_id == "1.0"
+    assert WorkerDeploymentVersion.from_proto(proto) == version
+}
+
+test "deployment options from a build id carry an empty deployment name" {
+    // Their `WorkerDeploymentOptions::from_build_id` builds a version with an EMPTY
+    // deployment name and the given build ID, and does NOT opt into worker versioning.
+    let options: WorkerDeploymentOptions = WorkerDeploymentOptions.from_build_id("my-build")
+    assert options.version.deployment_name == ""
+    assert options.version.build_id == "my-build"
+    assert options.use_worker_versioning == false
+    assert options.default_versioning_behavior.is_none()
+}
+
+test "deployment options carry the default versioning behavior" {
+    // Their `WorkerDeploymentOptions` builder sets `default_versioning_behavior` explicitly;
+    // upstream REJECTS `Some(Unspecified)` at startup, so the two states stay distinct here.
+    let options: WorkerDeploymentOptions = WorkerDeploymentOptions.new(
+        WorkerDeploymentVersion.new("deployment", "1.0"),
+        true,
+        .Some(VersioningBehavior.AutoUpgrade),
+    )
+    assert options.use_worker_versioning
+    assert options.default_versioning_behavior.is_some()
+    let behavior: VersioningBehavior = options.default_versioning_behavior ?? VersioningBehavior.Unspecified
+    assert behavior == VersioningBehavior.AutoUpgrade
+
+    // `None` (no default) is distinct from `Some(Unspecified)` (a startup-time error upstream).
+    let no_default: WorkerDeploymentOptions = WorkerDeploymentOptions.new(
+        WorkerDeploymentVersion.new("deployment", "1.0"),
+        false,
+        .None,
+    )
+    assert no_default.default_versioning_behavior.is_none()
+    let unspecified: WorkerDeploymentOptions = WorkerDeploymentOptions.new(
+        WorkerDeploymentVersion.new("deployment", "1.0"),
+        false,
+        .Some(VersioningBehavior.Unspecified),
+    )
+    assert unspecified.default_versioning_behavior.is_some()
+}

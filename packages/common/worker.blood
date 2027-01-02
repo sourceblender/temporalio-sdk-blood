@@ -1,0 +1,262 @@
+namespace temporalio.common
+
+// Worker-facing configuration types shared by the client and the SDK.
+//
+// Ported from temporalio/sdk-rust `crates/common/src/worker.rs` (`VersioningBehavior`,
+// `WorkerTaskTypes`, `WorkerDeploymentOptions`, `build_id_from_current_exe`) and
+// `crates/common-wasm/src/worker.rs` (`WorkerDeploymentVersion`) @ 5aee6c9.
+//
+// Divergences from sdk-rust (docs/CLONE-MAP.md, dated 2027-01-05):
+//   * `VersioningBehavior` is upstream's own enum, but it converts one-for-one onto the proto
+//     enum `temporal.api.enums.v1.VersioningBehavior` (upstream `impl From<VersioningBehavior>
+//     for ProtoVersioningBehavior` and the inverse). The proto enum already exists in
+//     `packages/protos`, so this port keeps upstream's Rust-facing name and adds the two
+//     conversions — the proto type is NOT re-exported under a second name.
+//   * `WorkerDeploymentVersion` is upstream a `common-wasm` struct that converts to and from
+//     THREE protos (`coresdk::common::WorkerDeploymentVersion`,
+//     `temporal::api::deployment::v1::WorkerDeploymentVersion`, and itself). This port keeps
+//     the struct as the canonical value and converts to the `temporal.api.deployment.v1`
+//     proto; the `coresdk` proto is not reachable from `packages/common` (it belongs to
+//     `packages/core`), so that conversion is deferred with the rest of the `coresdk` seam.
+//   * `WorkerDeploymentOptions` upstream is `#[non_exhaustive]` with a `bon::Builder`. Blood has
+//     no builders, so this port exposes explicit constructors and setters, one per field —
+//     the same shape `packages/common/retry_policy.blood` uses for `RetryPolicy`.
+//   * `build_id_from_current_exe` reads the running executable's bytes and CRCs them. Blood has
+//     `std.sys.Fs` (read) and `std.crypto` (CRC is not in `std.crypto`), so the hash is
+//     `std.crypto`'s available digest rather than upstream's `crc32fast`. That makes the value
+//     NOT byte-compatible with upstream's CRC32, so it is NOT ported: a build ID that differs
+//     from the Rust SDK's for the same binary is worse than no build ID. See the ledger in
+//     docs/CLONE-MAP.md.
+
+/// Controls how a workflow moves between worker deployment versions.
+///
+/// Ported from `crates/common/src/worker.rs` @ 5aee6c9. Upstream's `#[non_exhaustive]` enum has
+/// three variants; the proto enum `temporal.api.enums.v1.VersioningBehavior` has the same three
+/// plus an `Unknown(i32)` escape hatch for values a newer server sends.
+@derive(Copy, std.Eq, std.Show)
+pub enum VersioningBehavior {
+    /// Do not opt into worker deployment versioning. Upstream's default.
+    Unspecified,
+    /// Pin the workflow to one deployment version.
+    Pinned,
+    /// Automatically move the workflow to its target version.
+    AutoUpgrade,
+}
+
+/// The proto form of a versioning behavior (their `impl From<VersioningBehavior> for
+/// ProtoVersioningBehavior`).
+pub fn VersioningBehavior.to_proto(v: VersioningBehavior) -> temporal.api.enums.v1.VersioningBehavior {
+    match v {
+        VersioningBehavior.Unspecified => temporal.api.enums.v1.VersioningBehavior.Unspecified,
+        VersioningBehavior.Pinned => temporal.api.enums.v1.VersioningBehavior.Pinned,
+        VersioningBehavior.AutoUpgrade => temporal.api.enums.v1.VersioningBehavior.AutoUpgrade,
+    }
+}
+
+/// The Rust-facing form of a proto versioning behavior (their
+/// `impl From<ProtoVersioningBehavior> for VersioningBehavior`).
+///
+/// Upstream's conversion is total over its three variants. The proto enum also carries
+/// `Unknown(i32)` for values this port's enum does not know, so an unknown value maps to
+/// `Unspecified` — the same "not opted in" meaning upstream's default carries.
+pub fn VersioningBehavior.from_proto(v: temporal.api.enums.v1.VersioningBehavior) -> VersioningBehavior {
+    match v {
+        temporal.api.enums.v1.VersioningBehavior.Unspecified => VersioningBehavior.Unspecified,
+        temporal.api.enums.v1.VersioningBehavior.Pinned => VersioningBehavior.Pinned,
+        temporal.api.enums.v1.VersioningBehavior.AutoUpgrade => VersioningBehavior.AutoUpgrade,
+        temporal.api.enums.v1.VersioningBehavior.Unknown(_) => VersioningBehavior.Unspecified,
+    }
+}
+
+/// Specifies which task types a worker will poll for.
+///
+/// Ported from `crates/common/src/worker.rs` @ 5aee6c9. Upstream's struct has four public
+/// `bool` fields; this port keeps the same four names so a caller reading upstream's docs
+/// finds them here.
+@derive(Copy, std.Eq, std.Show)
+pub struct WorkerTaskTypes {
+    /// Whether workflow tasks are enabled.
+    pub enable_workflows: bool,
+    /// Whether local activity tasks are enabled.
+    pub enable_local_activities: bool,
+    /// Whether remote activity tasks are enabled.
+    pub enable_remote_activities: bool,
+    /// Whether nexus tasks are enabled.
+    pub enable_nexus: bool,
+}
+
+/// The all-disabled task types (upstream's `WorkerTaskTypes` has no `Default`, but the struct
+/// literal with every field `false` is what upstream's `is_empty` describes).
+pub fn WorkerTaskTypes.none() -> WorkerTaskTypes {
+    WorkerTaskTypes {
+        enable_workflows: false,
+        enable_local_activities: false,
+        enable_remote_activities: false,
+        enable_nexus: false,
+    }
+}
+
+/// Check if no task types are enabled (their `is_empty`).
+pub fn WorkerTaskTypes.is_empty(t: WorkerTaskTypes) -> bool {
+    !t.enable_workflows
+        && !t.enable_local_activities
+        && !t.enable_remote_activities
+        && !t.enable_nexus
+}
+
+/// Create a config with all task types enabled (their `all`).
+pub fn WorkerTaskTypes.all() -> WorkerTaskTypes {
+    WorkerTaskTypes {
+        enable_workflows: true,
+        enable_local_activities: true,
+        enable_remote_activities: true,
+        enable_nexus: true,
+    }
+}
+
+/// Create a config with only workflow tasks enabled (their `workflow_only`).
+pub fn WorkerTaskTypes.workflow_only() -> WorkerTaskTypes {
+    WorkerTaskTypes {
+        enable_workflows: true,
+        enable_local_activities: false,
+        enable_remote_activities: false,
+        enable_nexus: false,
+    }
+}
+
+/// Create a config with only activity tasks enabled (their `activity_only`).
+///
+/// Upstream's `activity_only` enables REMOTE activities only; local activities stay off.
+pub fn WorkerTaskTypes.activity_only() -> WorkerTaskTypes {
+    WorkerTaskTypes {
+        enable_workflows: false,
+        enable_local_activities: false,
+        enable_remote_activities: true,
+        enable_nexus: false,
+    }
+}
+
+/// Create a config with only nexus tasks enabled (their `nexus_only`).
+pub fn WorkerTaskTypes.nexus_only() -> WorkerTaskTypes {
+    WorkerTaskTypes {
+        enable_workflows: false,
+        enable_local_activities: false,
+        enable_remote_activities: false,
+        enable_nexus: true,
+    }
+}
+
+/// Returns true if any task type is enabled in both configs (their `overlaps_with`).
+pub fn WorkerTaskTypes.overlaps_with(t: WorkerTaskTypes, other: WorkerTaskTypes) -> bool {
+    (t.enable_workflows && other.enable_workflows)
+        || (t.enable_local_activities && other.enable_local_activities)
+        || (t.enable_remote_activities && other.enable_remote_activities)
+        || (t.enable_nexus && other.enable_nexus)
+}
+
+/// Identifies a specific version of a worker deployment.
+///
+/// Ported from `crates/common-wasm/src/worker.rs` @ 5aee6c9. Upstream derives `Clone, Debug,
+/// Eq, PartialEq, Hash` and a `bon::Builder`; Blood has no builders, so this port exposes
+/// explicit constructors and setters.
+@derive(std.Eq, std.Show)
+pub struct WorkerDeploymentVersion {
+    /// Name of the deployment.
+    pub deployment_name: str,
+    /// Build ID for the worker.
+    pub build_id: str,
+}
+
+/// A worker deployment version with both fields empty (their `WorkerDeploymentVersion` has no
+/// `Default`, but `is_empty` describes exactly this state).
+pub fn WorkerDeploymentVersion.empty() -> WorkerDeploymentVersion {
+    WorkerDeploymentVersion { deployment_name: "", build_id: "" }
+}
+
+/// Create a deployment version (their `WorkerDeploymentVersion::builder().deployment_name(..)
+/// .build_id(..).build()`).
+pub fn WorkerDeploymentVersion.new(move deployment_name: str, move build_id: str) -> WorkerDeploymentVersion {
+    WorkerDeploymentVersion { deployment_name: deployment_name, build_id: build_id }
+}
+
+/// Returns true if both the deployment name and build ID are empty (their `is_empty`).
+pub fn WorkerDeploymentVersion.is_empty(v: WorkerDeploymentVersion) -> bool {
+    v.deployment_name.is_empty() && v.build_id.is_empty()
+}
+
+/// Parse a deployment version from its `deployment_name.build_id` text form (their
+/// `impl FromStr for WorkerDeploymentVersion`).
+///
+/// Upstream splits on the FIRST `.`; a string with no `.` is an error (their `Err` type is
+/// `()`, so the error carries no information). This port returns `.None` for the error case,
+/// which is the same information.
+pub fn WorkerDeploymentVersion.parse(s: str) -> std.Option<WorkerDeploymentVersion> {
+    let i: u64 = s.find(".") catch { std.NotFound { .. } => return .None }
+    let name: str = s[0..i].clone()
+    let build_id: str = s[i + 1..].clone()
+    .Some(WorkerDeploymentVersion { deployment_name: name, build_id: build_id })
+}
+
+/// The proto form of a deployment version (their `impl From<WorkerDeploymentVersion> for
+/// temporal::api::deployment::v1::WorkerDeploymentVersion`).
+pub fn WorkerDeploymentVersion.to_proto(move v: WorkerDeploymentVersion) -> temporal.api.deployment.v1.WorkerDeploymentVersion {
+    temporal.api.deployment.v1.WorkerDeploymentVersion {
+        deployment_name: v.deployment_name,
+        build_id: v.build_id,
+    }
+}
+
+/// The Rust-facing form of a proto deployment version (their
+/// `impl From<temporal::api::deployment::v1::WorkerDeploymentVersion> for WorkerDeploymentVersion`).
+pub fn WorkerDeploymentVersion.from_proto(move v: temporal.api.deployment.v1.WorkerDeploymentVersion) -> WorkerDeploymentVersion {
+    WorkerDeploymentVersion {
+        deployment_name: v.deployment_name,
+        build_id: v.build_id,
+    }
+}
+
+/// Configuration for worker deployment versioning.
+///
+/// Ported from `crates/common/src/worker.rs` @ 5aee6c9. Upstream's `bon::Builder` has
+/// `version` as the start field and `use_worker_versioning` defaulting to `false`; Blood has
+/// no builders, so every field is an explicit constructor argument here.
+@derive(std.Eq, std.Show)
+pub struct WorkerDeploymentOptions {
+    /// The deployment version of this worker.
+    pub version: WorkerDeploymentVersion,
+    /// If set, opts in to the Worker Deployment Versioning feature, meaning this worker will
+    /// only receive tasks for workflows it claims to be compatible with.
+    pub use_worker_versioning: bool,
+    /// The default versioning behavior to use for workflows that do not pass one to Core.
+    ///
+    /// Upstream's `Option<VersioningBehavior>`; `.None` means "no default", which upstream
+    /// permits, while `.Some(Unspecified)` is a startup-time error. This port keeps the
+    /// `Option` so the two states stay distinguishable.
+    pub default_versioning_behavior: std.Option<VersioningBehavior>,
+}
+
+/// Create deployment options (their `WorkerDeploymentOptions::builder()....build()`).
+pub fn WorkerDeploymentOptions.new(
+    move version: WorkerDeploymentVersion,
+    use_worker_versioning: bool,
+    default_versioning_behavior: std.Option<VersioningBehavior>,
+) -> WorkerDeploymentOptions {
+    WorkerDeploymentOptions {
+        version: version,
+        use_worker_versioning: use_worker_versioning,
+        default_versioning_behavior: default_versioning_behavior,
+    }
+}
+
+/// Create deployment options from just a build ID, without opting into worker versioning (their
+/// `WorkerDeploymentOptions::from_build_id`).
+///
+/// Upstream builds a `WorkerDeploymentVersion` with an EMPTY deployment name and the given
+/// build ID.
+pub fn WorkerDeploymentOptions.from_build_id(move build_id: str) -> WorkerDeploymentOptions {
+    WorkerDeploymentOptions {
+        version: WorkerDeploymentVersion.new("", move build_id),
+        use_worker_versioning: false,
+        default_versioning_behavior: .None,
+    }
+}

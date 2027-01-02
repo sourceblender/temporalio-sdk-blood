@@ -75,26 +75,36 @@ real defect reached `main` while that class of defect was unguarded.
 | `blood check` · `blood test` · `blood lint` | type errors, behavioural regressions, lint drift | the standing gates. `blood lint`'s baseline is **3** intentional advice findings (two `bool_param_flag`, one `swappable_str_params`), kept for faithful upstream signatures |
 | [`tools/build-examples.sh`](../tools/build-examples.sh) | **a tree that compiles under `check` but fails under `build`** | `main` @ `791a27f` shipped **27 `unbound_name` rejections**: Blood excludes a `*_tests.blood` file from a *build* but includes it in *check*, so a helper defined in a test file was out of the build's scope while its callers were in scope — and `check`/`test`/`lint` all passed on that broken tree. Fixed in `e8af8c8`. It also checks the executable **count**: a `blood build` that reports success while emitting nothing (a wrong target name silently builds the package's default entry) fails |
 | [`tools/status.sh`](../tools/status.sh) | **README Status-block drift** | the block carried five numbers every landing invalidated; three lanes hand-refreshed it and the gatekeeper corrected it twice — once for an off-by-one from a loose `rg` pattern (the `covered_transition(` pattern also matches the `pub fn` *definition*), once for a half-updated block (the offline row updated, the live row left behind). `--check` measures and compares; `--self-test` breaks one number at a time and asserts the check *rejects* each |
-| [`tools/count-parity.py`](../tools/count-parity.py) | **a stale parity roll-up** | PR #91 added tables and the roll-up stayed at 44/445 while the tree measured 46/467 — nothing failed for a full landing. `--check` measures the CLONE-MAP and fails when `docs/COUNTS.md`'s two canonical lines disagree; `--self-test` proves the gate has teeth |
+| [`tools/count-parity.py`](../tools/count-parity.py) | **a stale parity roll-up** | PR #91 added tables and the roll-up stayed at 44/445 while the tree measured 46/467 — nothing failed for a full landing. `--check` measures the CLONE-MAP and fails when `docs/COUNTS.md`'s aggregate lines **or** its per-unit lines disagree, including when the unit sub-counts are wrong but their sum is right; `--self-test` proves the gate has teeth |
 | [`tools/api-audit-count.py`](../tools/api-audit-count.py) | **method drift in the API-audit numbers** | the coverage percentage was recomputed by hand each time, so a regex or path change could silently restate it. `--self-test` measures the upstream tree at the **pinned** sdk-rust ref and asserts the figures are byte-for-byte PR #85's published ones; a moved ref fails the gate rather than quietly moving the number |
 | [`tools/machine-compare.py`](../tools/machine-compare.py) | **an undocumented machine-table divergence** | `docs/MACHINE-INV.md`'s "leg for leg" claim was hand-parsed, and the parser **under-counted upstream** (a non-greedy `.*?` stops at the first `)`, dropping every leg whose event carries a payload type). The comparison is now a tool with a paren-balanced scanner, and it found that the `ACTIVITY` table carries **4 port-only rows** the document never mentioned. **`--check` is the gate**: it fails when a table's verdict is not `exact` and the divergence is not documented in MACHINE-INV.md's §3 — so the 4 rows pass *because they are logged*, and an undocumented new row fails the build. `--self-test` proves it has teeth |
 
 *(`blood check`/`test`/`lint` are three CI steps; the other four are four jobs. Each job has
 its own name so a failure reports as that gate failing, not as a confusing `test` failure.)*
 
-### 1.3 The parity roll-up — two scopes, both measured
+### 1.3 The parity roll-up — two scopes, both measured, each split by unit
 
 ```
-contemporaneous: 59 tables, 571 rows, 450 matched, 98 different, 21 deferred, 2 unclassified
-inclusive:       60 tables, 611 rows, 488 matched, 100 different, 21 deferred, 2 unclassified
+contemporaneous: 60 tables, 592 rows, 450 matched, 98 different, 42 deferred, 2 unclassified
+inclusive: 61 tables, 632 rows, 488 matched, 100 different, 42 deferred, 2 unclassified
+contemporaneous (legs): 59 tables, 571 rows, 450 matched, 98 different, 21 deferred, 2 unclassified
+contemporaneous (names): 1 tables, 21 rows, 0 matched, 0 different, 21 deferred, 0 unclassified
+inclusive (legs): 60 tables, 611 rows, 488 matched, 100 different, 21 deferred, 2 unclassified
+inclusive (names): 1 tables, 21 rows, 0 matched, 0 different, 21 deferred, 0 unclassified
 ```
 
-`python3 tools/count-parity.py --totals`. The two scopes are **not merged**:
-`contemporaneous` excludes the reconstructed Lane 1 table (its 40 rows come from a
-reconstruction, not a contemporaneous lane); `inclusive` adds it back — a difference of
-1 table and 40 rows. The 2 `unclassified` rows are reported **by name** by the tool
-(exclusion notes and one malformed row), never dropped silently. The multi-worker
-registry lane (#105) added its 18-leg parity table, so both scopes moved.
+`python3 tools/count-parity.py --totals`. The first two lines are the aggregate.
+They are not a leg count: **42 deferred = 21 legs + 21 names**, and **632 rows =
+611 leg rows + 21 name rows**. The 21 names are one table, CLONE-MAP §"The ledger
+— every remaining name (21 of 89)" (`| upstream name | status |`) — public API
+type names (`CoreMeter`, `CustomMetricAttributes`, …), not 21 newly deferred
+tests. Every other counted status table is a leg table. The two scopes are
+**not merged**: `contemporaneous` excludes the reconstructed Lane 1 table (its
+40 rows are legs); `inclusive` adds it back. The 2 `unclassified` figures are
+verdict cells with no verdict word, reported **by name**, never dropped. A
+header that matches neither unit pattern is listed as unclassified-unit and not
+counted as legs; the current tree has none. The multi-worker registry lane
+(#105) added its 18-leg parity table, so both scopes moved.
 
 *Re-measured 2027-01-02 at `bc1b8b8` (audit #5's second pass, after #113 and #114).
 **`deferred` fell 29 → 21 and `different` rose 94 → 100 — and that is
@@ -105,7 +115,13 @@ reclassification, not new work.** #113 (the deferred triage) moved **seven** row
 moved only 486 → 488**, because the two genuinely *new* rows are #113's two new legs, not
 the reclassified ones. The table and row counts (59 / 571 and 60 / 611) are unchanged.
 Read the fall in `deferred` as "seven ledgers were re-read and restated", not as "seven
-porting gaps closed".* `docs/COUNTS.md` carries the same two lines.
+porting gaps closed".*
+
+*PR #117, after that re-measurement, added the name ledger. It did not move the
+leg counts — 59 / 571 and 60 / 611 are today's **leg** lines. The aggregate
+moved by exactly that table: +1 table, +21 rows, +21 deferred, all names.
+`docs/COUNTS.md` carries the same lines, including the zero unclassified-unit
+lines the tool also prints.*
 
 *(The `13aecb6` reading — 92 / 29 and 94 / 29 deferred — and the one before it — 87 / 34
 and 89 / 34 — are the prior snapshots.)*
@@ -379,10 +395,14 @@ for these verdicts; this table is a summary of it.*
 
 ### 4.2 The deferred parity rows, in total
 
-**21 deferred rows** across the roll-up (inclusive scope), concentrated in: the INTEG-TAIL
+**21 deferred leg rows** across the roll-up's leg unit (inclusive scope), concentrated in: the INTEG-TAIL
 ledger (5), the worker-descriptor integ legs (4), the tuner (3), the schedules surface (2),
 the activity heartbeat (2), the sticky-queue table (2), and the local-activity /
 update-protocol / options / re-homed-`cancel_wf` tables (1 each).
+
+The roll-up's inclusive `deferred` reads **42**, not 21. The other 21 are public
+API **type names** in CLONE-MAP §"The ledger — every remaining name (21 of 89)"
+— a different unit, not 21 more unported tests. The split is in §5.
 
 *Re-measured 2027-01-02 at `bc1b8b8` (audit #5's second pass). The previous reading said
 **29** deferred rows; the measurement now says **21** — **eight** rows moved from
@@ -434,28 +454,43 @@ figures here are measured with `tools/api-audit-count.py`'s own upstream regexes
 
 Listed because a submission that hides its weak numbers is not reviewable.
 
-1. **Parity rows are rows, not unique upstream tests.** 611 inclusive rows ≠ 611 distinct
-   upstream tests. One upstream test can carry several rows (different *legs* — the roll-up
-   keys on *(upstream name, leg)*); **125** rows are **grouping rows** whose "ours" cell reads
-   "same name" and stands for a family of legs; **40** more carry a behavioural description
-   rather than a name. **611 is a row count, not a test count.**
-   *Re-measured 2027-01-02 at `bc1b8b8` (audit #5's second pass): the previous reading said
-   124 grouping rows and 40 behavioural ones; #114's landed leg added one more "same name"
-   row. (Two readings ago it said 143 and 41.) The counts come from
-   `tools/count-parity.py --json`'s own
-   table population (the 3 excluded surface tables dropped), with the "ours" cell read as
-   the cell before the `status` column: 610 well-formed rows, of which 125 contain
-   "same name" (115 exactly "same name", 10 variants such as
-   `` `gap_la_marker_tests.blood` same name ``) and 40 carry a prose description
-   instead of a name.*
+1. **Parity rows are not all the same unit, and leg rows are not unique upstream tests.**
+   The inclusive aggregate is **632 rows = 611 leg rows + 21 name rows**, and
+   **42 deferred = 21 legs + 21 names**. The 21 name rows are one table — CLONE-MAP
+   §"The ledger — every remaining name (21 of 89)" (`| upstream name | status |`) —
+   public API type names (`CoreMeter`, `CustomMetricAttributes`, …), all `deferred`.
+   They are not 21 unported tests. Every other counted status table is a **leg**
+   table (`their leg`, `their test`, `leg`, or a `#` index plus one of those).
+
+   The 611 leg rows are still not 611 distinct upstream tests. One upstream test can
+   carry several rows (different *legs* — the roll-up keys on *(upstream name, leg)*);
+   **125** leg rows are **grouping rows** whose "ours" cell reads "same name" and
+   stands for a family of legs; **40** more carry a behavioural description rather
+   than a name. **611 is a leg-row count, not a test count.** The older caveat
+   ("rows are sums of rows, not unique tests") covers that duplication. It does not
+   cover the 21 name rows, which are a different unit.
+   *The grouping-row figures were measured 2027-01-02 at `bc1b8b8` (audit #5's
+   second pass), on the population that is now the **leg** unit — the name table
+   did not exist yet. The previous reading said 124 grouping rows and 40
+   behavioural ones; #114's landed leg added one more "same name" row. (Two
+   readings ago it said 143 and 41.) The counts come from
+   `tools/count-parity.py --json`'s own table population (the 3 excluded surface
+   tables dropped), with the "ours" cell read as the cell before the `status`
+   column: 610 well-formed leg rows, of which 125 contain "same name" (115 exactly
+   "same name", 10 variants such as `` `gap_la_marker_tests.blood` same name ``)
+   and 40 carry a prose description instead of a name. The 21 name rows have no
+   "ours" cell; they are not in that 125.*
 2. **The API coverage is name-level, not shape-level.** A port type that covers an upstream
    type's role under a different name scores as a *gap* unless the rename is logged; a port
    type that merely shares a name scores as a *port* even if its shape is a strict subset.
    **30.3 % is a name-matching figure.** `docs/API-AUDIT.md` §3's mapping tables are the
    shape-accurate view, and the two do not agree row-for-row.
-3. **Two scopes, and the choice matters.** `contemporaneous` (571 rows) excludes the
-   reconstructed Lane 1 table; `inclusive` (611) includes it. **Neither is "the" number** —
-   quote which one you mean.
+3. **Two scopes, and within each scope two units.** Quote both. `contemporaneous`
+   excludes the reconstructed Lane 1 table (40 leg rows); `inclusive` adds it back.
+   The inclusive aggregate is 632 rows / 42 deferred; the leg unit is 611 rows / 21
+   deferred (571 / 21 contemporaneous). The 21 name rows sit in both scopes — the
+   name table is not the reconstructed one. **Neither the aggregate nor the leg
+   sub-count is "the" number** — say which unit and which scope.
 4. **Type coverage has a per-crate denominator; the port's surface is per-package.** The port
    has packages with **no upstream crate** (`temporalio.core` — 282 types,
    `temporalio.workflow` — 54). Those port-side types cannot raise the coverage number; they

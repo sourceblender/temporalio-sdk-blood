@@ -547,6 +547,42 @@ tool has to be *run*. **A count that a tool owns can still drift if the tool is 
 after a merge** — which is the same failure as a hand-tallied number, wearing a gate's
 clothes.
 
+---
+
+## 9b. A roll-up is only as honest as its unit (2027-01-02)
+
+**The drift flag, banked from PR #117.** `tools/count-parity.py` counted every
+status table's rows as if they measured the same thing. For ~110 PRs they did:
+each row was one upstream test leg. PR #117 added a table whose 21 rows are
+public API type names (`| upstream name | status |`, CLONE-MAP §"The ledger —
+every remaining name (21 of 89)" — `CoreMeter`, `CustomMetricAttributes`, …),
+every cell `deferred — …`. Legitimate bookkeeping. The roll-up then read
+**42 deferred** where 21 are legs and 21 are names, and the row total grew by
+21 (**632 = 611 leg rows + 21 name rows**) without any behavior being newly
+deferred.
+
+The document already said rows are sums of rows, not unique upstream tests.
+That caveat covers a leg cited twice. It does not cover a **mixed unit**. A
+reviewer who asks why `deferred` doubled deserves a number, not a paragraph.
+
+**The rule.** A roll-up is only as honest as its unit.
+
+- Classify each table by its header, not by assuming every row is a leg.
+  `their leg` / `their test` / `leg` (and a `#` index plus one of those) are
+  legs. `upstream name` is names. A header that matches neither pattern is
+  listed and not counted as legs. A bare `#` with no unit word defaults to
+  leg and is listed, not silently bucketed.
+- Report both units. The two aggregate lines stay, so a quoted total does not
+  silently change meaning; the per-unit lines are what the number actually is.
+- The gate has to fail when the sub-counts are wrong even though their sum is
+  right. That is the exact failure a mixed-unit table hides, and it is the
+  failure a sum-only check cannot see.
+- Do not "fix" the ledger to make the roll-up neat. PR #117's rows are fine.
+  The roll-up was the problem.
+
+`tools/count-parity.py --totals` prints the split; `--check` requires the
+per-unit lines; `--self-test` proves the sum-preserving swap goes red.
+
 
 ---
 

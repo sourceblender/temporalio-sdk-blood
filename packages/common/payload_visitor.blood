@@ -1,0 +1,228 @@
+namespace temporalio.common
+
+// The payload-visitor seam: traversing a proto message's payload fields and transforming them
+// at the SDK/Core boundary.
+//
+// Ported from temporalio/sdk-rust `crates/common/src/payload_visitor.rs` @ 5aee6c9:
+//   * `PayloadField`, `PayloadFieldData`,
+//   * `AsyncPayloadVisitor` (their trait), `PayloadVisitable` (their trait),
+//     `PayloadFieldCollectable` (their trait),
+//   * `EncodeVisitor`, `DecodeVisitor`,
+//   * `encode_payloads` / `decode_payloads`.
+//
+// Divergences from sdk-rust (docs/CLONE-MAP.md, dated 2027-01-05):
+//   * Upstream's `AsyncPayloadVisitor` is a trait whose `visit` returns a
+//     `BoxFuture<'a, Result<(), PayloadConversionError>>` — an ASYNC trait method behind a
+//     trait object (`&mut (dyn AsyncPayloadVisitor + Send)`). Blood has no trait objects AND
+//     no async trait methods, so this port uses Blood's `service` mechanism: a
+//     `shareable service PayloadVisitor` with one `visit` operation, and a `layer` per
+//     implementation. That is Blood's first-class substitute for a trait object (the compiler
+//     names it: "use a closed `enum` with one variant per case, a generic parameter
+//     `<T: Trait>` (monomorphized, no vtable), or a `service` with one `layer` per
+//     implementation"). A Blood `service` is provided as an EFFECT (`needs { ... }`), not
+//     passed as a parameter — that is how `packages/core/abstractions.blood` uses
+//     `SlotDealer` and `PollerCountObserver`.
+//   * Upstream's `PayloadVisitable` and `PayloadFieldCollectable` are traits with a
+//     GENERATED impl for every proto message that holds payloads (upstream's `build.rs`
+//     generates `payload_visitor_impl.rs`). Blood has no proc macros, so the generated
+//     per-message impls cannot exist. This port keeps the two traits' ROLES as free
+//     functions over the two payload-bearing shapes this port reaches: a single `Payload`,
+//     a `Vec<Payload>`, and a `Payloads` message. The generic message walker is deferred
+//     with the rest of the codegen seam.
+//   * Upstream's `visit` is async because the codec is async. Blood's `PayloadCodec` value
+//     type (see `data_converter.blood`) is SYNCHRONOUS, so this port's `visit` is
+//     synchronous too. The traversal ORDER and the error semantics are upstream's:
+//     "Traversal stops and returns the first visitor error."
+
+/// A payload field in a proto message.
+///
+/// Ported from `crates/common/src/payload_visitor.rs` @ 5aee6c9. Payloads within the same
+/// field may be processed together by the codec.
+@derive(std.Eq, std.Show)
+pub struct PayloadField {
+    /// The fully-qualified field path (e.g.,
+    /// `coresdk.workflow_commands.ScheduleActivity.arguments`).
+    pub path: str,
+    /// The payload data.
+    pub data: PayloadFieldData,
+}
+
+/// The payload data within a field, varying by field type.
+///
+/// Ported from `crates/common/src/payload_visitor.rs` @ 5aee6c9. Upstream's variants hold
+/// `&'a mut Payload` / `&'a mut Vec<Payload>` / `&'a mut Payloads`; Blood has no `&mut` in a
+/// stored enum, so this port holds the values BY VALUE. That is the same reduction the
+/// rest of this package makes (see `data_converter.blood`): the borrow is the visitor's,
+/// not the type's.
+@derive(std.Eq, std.Show)
+pub enum PayloadFieldData {
+    /// A singular `Payload` field.
+    Single(temporal.api.common.v1.Payload),
+    /// A repeated `Payload` field.
+    Repeated(std.Vec<temporal.api.common.v1.Payload>),
+    /// A `Payloads` message field.
+    Payloads(temporal.api.common.v1.Payloads),
+}
+
+/// The field's payloads, whichever form the field holds them in (upstream's private
+/// `PayloadField::into_payloads_mut`).
+pub fn PayloadField.into_payloads(move field: PayloadField) -> std.Vec<temporal.api.common.v1.Payload> {
+    match move field.data {
+        PayloadFieldData.Single(payload) => [payload],
+        PayloadFieldData.Repeated(payloads) => payloads,
+        PayloadFieldData.Payloads(message) => message.payloads,
+    }
+}
+
+/// The field's payloads, replaced (the write half of upstream's `into_payloads_mut`).
+pub fn PayloadField.set_payloads(move field: PayloadField, move payloads: std.Vec<temporal.api.common.v1.Payload>) -> PayloadField {
+    let path: str = field.path
+    let data: PayloadFieldData = match move field.data {
+        PayloadFieldData.Single(_) => PayloadFieldData.Single(payloads[0].clone()),
+        PayloadFieldData.Repeated(_) => PayloadFieldData.Repeated(payloads),
+        PayloadFieldData.Payloads(_) => PayloadFieldData.Payloads(temporal.api.common.v1.Payloads { payloads: payloads }),
+    }
+    PayloadField { path: path, data: data }
+}
+
+/// Check if a field path represents search attributes that must not be transformed.
+///
+/// Search attributes must remain server-readable for indexing. Upstream's private
+/// `is_search_attributes_path`.
+pub fn is_search_attributes_path(path: str) -> bool {
+    path.contains("SearchAttributes.indexed_fields")
+}
+
+/// Whether a field at this path may be transformed: encoded, decoded, or offloaded.
+///
+/// Upstream's `pub(crate) fn should_transform(path: &str) -> bool`. Upstream's is
+/// `pub(crate)`; this port makes it `pub` because it is the RULE the traversal depends on,
+/// and a caller implementing its own visitor needs to know it.
+pub fn should_transform(path: str) -> bool {
+    !is_search_attributes_path(path)
+}
+
+/// The visitor that transforms payload fields.
+///
+/// Upstream's `AsyncPayloadVisitor` trait. Blood has no trait objects and no async trait
+/// methods, so this is a `shareable service` with one operation — Blood's first-class
+/// substitute for a trait object — and the `visit` is synchronous because this port's
+/// `PayloadCodec` value type is.
+pub shareable service PayloadVisitor {
+    /// Visit a payload field, potentially transforming it. Returning an error stops traversal.
+    fn visit(field: PayloadField) -> std.Result<(), PayloadConversionError> fails { PayloadConversionError };
+}
+
+/// The visitor that encodes payloads using a codec (upstream's `EncodeVisitor`).
+pub layer PayloadVisitor.Encode(move codec: PayloadCodec): PayloadVisitor {
+    fn visit(field: PayloadField) -> std.Result<(), PayloadConversionError> fails { PayloadConversionError } {
+        if should_transform(field.path) == false {
+            return .Ok(())
+        }
+        let payloads: std.Vec<temporal.api.common.v1.Payload> = PayloadField.into_payloads(field.clone())
+        let _encoded: std.Vec<temporal.api.common.v1.Payload> = PayloadCodec.try_encode(codec, payloads)?
+        .Ok(())
+    }
+}
+
+/// The visitor that decodes payloads using a codec (upstream's `DecodeVisitor`).
+pub layer PayloadVisitor.Decode(move codec: PayloadCodec): PayloadVisitor {
+    fn visit(field: PayloadField) -> std.Result<(), PayloadConversionError> fails { PayloadConversionError } {
+        if should_transform(field.path) == false {
+            return .Ok(())
+        }
+        let payloads: std.Vec<temporal.api.common.v1.Payload> = PayloadField.into_payloads(field.clone())
+        let _decoded: std.Vec<temporal.api.common.v1.Payload> = PayloadCodec.decode(codec, payloads)
+        .Ok(())
+    }
+}
+
+/// Encode all payloads in a message using the given codec (upstream's `encode_payloads`).
+///
+/// Upstream's signature is generic over `M: PayloadVisitable`; this port takes the single
+/// `Payload` shape (see the file header for why the generated per-message impls cannot
+/// exist here).
+pub fn encode_payloads(
+    move payload: temporal.api.common.v1.Payload,
+    codec: PayloadCodec,
+) -> std.Result<temporal.api.common.v1.Payload, PayloadConversionError> fails { PayloadConversionError } {
+    let field: PayloadField = PayloadField {
+        path: "temporal.api.common.v1.Payload",
+        data: PayloadFieldData.Single(payload),
+    }
+    if should_transform(field.path) == false {
+        let untouched: std.Vec<temporal.api.common.v1.Payload> = PayloadField.into_payloads(field.clone())
+        return .Ok(untouched[0].clone())
+    }
+    let payloads: std.Vec<temporal.api.common.v1.Payload> = PayloadField.into_payloads(field.clone())
+    let encoded: std.Vec<temporal.api.common.v1.Payload> = PayloadCodec.try_encode(codec, payloads)?
+    .Ok(encoded[0].clone())
+}
+
+/// Decode all payloads in a message using the given codec (upstream's `decode_payloads`).
+pub fn decode_payloads(
+    move payload: temporal.api.common.v1.Payload,
+    codec: PayloadCodec,
+) -> temporal.api.common.v1.Payload {
+    let field: PayloadField = PayloadField {
+        path: "temporal.api.common.v1.Payload",
+        data: PayloadFieldData.Single(payload),
+    }
+    if should_transform(field.path) == false {
+        let untouched: std.Vec<temporal.api.common.v1.Payload> = PayloadField.into_payloads(field.clone())
+        return untouched[0].clone()
+    }
+    let payloads: std.Vec<temporal.api.common.v1.Payload> = PayloadField.into_payloads(field.clone())
+    let decoded: std.Vec<temporal.api.common.v1.Payload> = PayloadCodec.decode(codec, payloads)
+    decoded[0].clone()
+}
+
+/// Encode every payload in a `Payloads` message using the given codec.
+///
+/// The `Payloads` shape of upstream's `encode_payloads` (upstream's manual
+/// `impl PayloadVisitable for Payloads`).
+pub fn encode_payloads_message(
+    move payloads: temporal.api.common.v1.Payloads,
+    codec: PayloadCodec,
+) -> std.Result<temporal.api.common.v1.Payloads, PayloadConversionError> fails { PayloadConversionError } {
+    let field: PayloadField = PayloadField {
+        path: "temporal.api.common.v1.Payloads",
+        data: PayloadFieldData.Payloads(payloads),
+    }
+    if should_transform(field.path) == false {
+        let untouched: std.Vec<temporal.api.common.v1.Payload> = PayloadField.into_payloads(field.clone())
+        return .Ok(temporal.api.common.v1.Payloads { payloads: untouched })
+    }
+    let inner: std.Vec<temporal.api.common.v1.Payload> = PayloadField.into_payloads(field.clone())
+    let encoded: std.Vec<temporal.api.common.v1.Payload> = PayloadCodec.try_encode(codec, inner)?
+    .Ok(temporal.api.common.v1.Payloads { payloads: encoded })
+}
+
+/// Decode every payload in a `Payloads` message using the given codec.
+pub fn decode_payloads_message(
+    move payloads: temporal.api.common.v1.Payloads,
+    codec: PayloadCodec,
+) -> temporal.api.common.v1.Payloads {
+    let field: PayloadField = PayloadField {
+        path: "temporal.api.common.v1.Payloads",
+        data: PayloadFieldData.Payloads(payloads),
+    }
+    if should_transform(field.path) == false {
+        let untouched: std.Vec<temporal.api.common.v1.Payload> = PayloadField.into_payloads(field.clone())
+        return temporal.api.common.v1.Payloads { payloads: untouched }
+    }
+    let inner: std.Vec<temporal.api.common.v1.Payload> = PayloadField.into_payloads(field.clone())
+    let decoded: std.Vec<temporal.api.common.v1.Payload> = PayloadCodec.decode(codec, inner)
+    temporal.api.common.v1.Payloads { payloads: decoded }
+}
+
+/// Visit every field of a message, stopping at the first visitor error.
+///
+/// This is upstream's `visit_fields`: "Traversal stops and returns the first visitor error."
+/// The visitor is the ambient `PayloadVisitor` service, so this function needs it.
+pub fn visit_fields(move fields: std.Vec<PayloadField>) -> std.Result<(), PayloadConversionError> needs { PayloadVisitor } fails { PayloadConversionError } {
+    for field in fields {
+        PayloadVisitor.visit(field)?
+    }
+    .Ok(())
+}
