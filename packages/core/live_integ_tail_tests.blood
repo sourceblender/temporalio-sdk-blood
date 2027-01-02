@@ -1259,10 +1259,10 @@ test "live integ: signal_workflow_signal_not_handled_on_workflow_completion — 
 // The port drives the same chain live. The observable is the QUERY CALLER's error: the
 // `WorkflowQueryError` the RPC fails with must carry the failure message.
 //
-// Divergence (2027-01-02): **their `with_nde: true` case is the NONDETERMINISM path** (a
-// timer that cannot be scheduled → `TMPRL1100`), which needs the per-type failure-error set
-// (`workflow_types_to_failure_errors`) the port does not have. The port covers the
-// `with_nde: false` case; the NDE case is deferred with that surface.
+// The `with_nde: true` case is the sibling below: an unmatched timer on the replay, and the
+// query caller's error must contain `[TMPRL1100]` (their Display prefix on `Nondeterminism`,
+// not the failure-error set — a legacy query's kind is `LegacyQuery`, so the set is not
+// consulted).
 // ---------------------------------------------------------------------------------------------
 
 test "live integ: fail_legacy_query — a legacy query on a closed run is answered with the failure" {
@@ -1432,6 +1432,188 @@ test "live integ: fail_legacy_query — a legacy query on a closed run is answer
                     // Step 5: the query CALLER got an ERROR, not a value.
                     assert query_result is .None
                     let _ = dbg("integ-legacy-fail: the query RPC failed (the legacy query's failure)")
+
+                    Worker.shutdown(worker)
+                    assert Shutdown.is_triggered()
+                    assert AllPermitsTracker.all_done(worker.tracker)
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Leg 6b — `fail_legacy_query` (the `with_nde: true` case). Their oracle:
+// `queries_tests.rs::fail_legacy_query` (`#[case::with_nde(true)]`).
+//
+// Same closed-run legacy query as the sibling, except the replay completion issues
+// `start_timer_cmd(1, 1ms)` instead of completing the execution. That timer is not in history,
+// so the machines raise `Nondeterminism`. The task still holds the legacy query (a query is not
+// dispatched while another job is in the activation), so `failed_completion`'s kind is
+// `LegacyQuery` — the set is not consulted (`kind == Task` is the convert's guard). The query
+// RPC's failure message is `wm_error_message`, whose `Nondeterminism` arm is their Display:
+// `[TMPRL1100] Nondeterminism error: …`. Their assert is `err_msg.contains("TMPRL1100")`.
+// ---------------------------------------------------------------------------------------------
+
+test "live integ: fail_legacy_query (with_nde) — an unmatched timer fails the legacy query with TMPRL1100" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, tls.Disabled } {
+        if !live_enabled() {
+            std.test.skip("set TEMPORAL_LIVE=1 with `temporal server start-dev` running on 127.0.0.1:7233")
+        }
+        let options = temporalio.client.ConnectionOptions.new(live_address())
+        let options = temporalio.client.ConnectionOptions.set_client_name(move options, "temporal-blood-integ-legacy-nde")
+        let options = temporalio.client.ConnectionOptions.with_compression(move options, .None)
+        let options = temporalio.client.ConnectionOptions.set_identity(move options, "blood-integ-legacy-nde")
+        let pool_config: temporalio.client.Connection = temporalio.client.Connection.from_options(options.clone())
+        provide {
+            temporalio.client.ChannelPool.Live(pool_config),
+            temporalio.client.GrpcCaller.Network,
+            std.sys.Clock.Live,
+            std.sys.Random.Live,
+        } {
+            let conn: temporalio.client.Connection = temporalio.client.Connection.connect(move options)?
+            let client = temporalio.client.Client.new(conn.clone(), temporalio.client.ClientOptions.new("default"))
+            let task_queue: str = "integ-legacy-nde-mq-${temporalio.client.new_uuid_v4()}"
+            let workflow_id: str = "integ-legacy-nde-wf-${temporalio.client.new_uuid_v4()}"
+            let handle = temporalio.client.Client.start_workflow(
+                client.clone(),
+                temporalio.client.UntypedWorkflow.new("FailLegacyQueryNdeLive"),
+                temporalio.common.RawValue.from_json("Temporal"),
+                temporalio.client.WorkflowStartOptions.new(task_queue.clone(), workflow_id.clone()),
+            )?
+            let run_id: str = temporalio.client.WorkflowHandle.run_id(handle) ?? ""
+            assert run_id != ""
+
+            let worker_config = WorkerConfig.new("default", task_queue.clone())
+            let (worker, capabilities) = Worker.described(Worker.new(worker_config, conn.clone()))?
+            let poller_behavior = Worker.workflow_poller_behavior(worker)
+            let worker = Worker.with_capabilities(move worker, capabilities)
+            defer Worker.release(move worker)
+            let instance_key: str = Worker.worker_instance_key(worker)
+            let wft_client = WorkerClient.new(conn.clone(), "default", instance_key.clone())
+            let act_client = WorkerClient.new(conn.clone(), "default", instance_key.clone())
+            let wf_client = WorkerClient.new(conn.clone(), "default", instance_key.clone())
+            let mgr_client = WorkerClient.new(conn.clone(), "default", instance_key.clone())
+            let counters = std.sync.Shared.new_mutex(dealer_counters(2u64, 2u64))
+            defer std.sync.Shared.release_mutex(move counters)
+            let scaler = std.sync.Shared.new_mutex(new_poll_scaler_state(poller_behavior, capabilities.poller_autoscaling))
+            defer std.sync.Shared.release_mutex(move scaler)
+            let workflows = new_workflows_state("default", 100u64)
+            defer std.sync.Shared.release_mutex(move workflows)
+            let activities = new_activity_task_manager_state()
+            defer std.sync.Shared.release_mutex(move activities)
+            let act_stream = new_activity_task_poller()
+            let wft_ch = std.sync.Channel.unbounded<std.Result<PermittedWft, grpc.Status>>()
+            let wft_sink = std.sync.Channel.sink(wft_ch)
+            defer std.sync.Sink.release(move wft_sink)
+            let wft_buffer = std.sync.Shared.new_mutex(WftBufferState { channel: wft_ch })
+            defer live_free_wft_buffer(move wft_buffer)
+            let wft_started = new_started_cell()
+            let act_ch = std.sync.Channel.unbounded<std.Result<PermittedAct, grpc.Status>>()
+            let act_sink = std.sync.Channel.sink(act_ch)
+            defer std.sync.Sink.release(move act_sink)
+            let act_buffer = std.sync.Shared.new_mutex(ActBufferState { channel: act_ch })
+            defer live_free_act_buffer(move act_buffer)
+            let act_started = new_started_cell()
+
+            provide {
+                Shutdown.Source(new_shutdown_state(), new_shutdown_wake()),
+                SlotDealer.Fixed(counters.share()),
+                PollerCountObserver.None,
+                PollScaler.Fixed(scaler.share()),
+                WorkflowTaskPollSource.Network(wft_client, PollSourceConfig.new(task_queue.clone())),
+                WorkflowTaskPollBuffer.Live(wft_buffer.share(), wft_started),
+                ActivityTaskPollSource.Network(act_client, PollSourceConfig.new(task_queue.clone())),
+                ActivityTaskPollBuffer.Live(act_buffer.share(), act_started),
+                Workflows.Stub(workflows.share(), wf_client, capabilities),
+                ActivityTaskManager.Live(activities.share(), act_stream, mgr_client),
+            } {
+                scope {
+                    let pollers = fork { run_pollers(wft_sink, act_sink, capabilities.graceful_poll_shutdown) }
+                    defer live_stop_pollers(move pollers)
+
+                    let act1 = Worker.poll_workflow_activation(worker)?
+                    assert act1.run_id == run_id
+                    assert act1.jobs.len() == 1u64
+                    assert act1.jobs[0].variant is .Some(.InitializeWorkflow(_))
+                    Worker.complete_workflow_activation(
+                        worker,
+                        live_wf_completion(act1.run_id.clone(), [live_complete_cmd("legacy nde done")]),
+                    )?
+                    let _ = dbg("integ-legacy-nde: the run completed")
+
+                    let (saw_code, timer_issued) = all {
+                        {
+                            let r = try {
+                                temporalio.client.WorkflowHandle.query(
+                                    handle.clone(),
+                                    temporalio.client.UntypedQuery.new("myquery"),
+                                    temporalio.common.RawValue.empty(),
+                                    temporalio.client.WorkflowQueryOptions.default(),
+                                )?
+                                let _ = dbg("integ-legacy-nde: the query succeeded; expected TMPRL1100")
+                                assert false
+                                false
+                            } catch {
+                                e => {
+                                    let msg: str = ""
+                                    match e {
+                                        .Rpc { status } => { msg = status.message.clone() },
+                                        .NotFound { status } => { msg = status.message.clone() },
+                                        .Other { message } => { msg = message.clone() },
+                                        .Rejected { .. } => { msg = "rejected" },
+                                        .PayloadConversion { .. } => { msg = "payload conversion" },
+                                    }
+                                    let _ = dbg("integ-legacy-nde: the query caller's error = ${msg}")
+                                    assert msg.contains("TMPRL1100")
+                                    true
+                                },
+                            }
+                            r
+                        },
+                        {
+                            // Their responder polls once after the eviction and completes with
+                            // `start_timer_cmd(1, 1ms)`. The port may see an eviction activation
+                            // first; only the replay `InitializeWorkflow` gets the timer. A
+                            // `QueryWorkflow` before that timer means the replay completed and
+                            // this is the wrong case.
+                            let issued: bool = false
+                            let polls: u64 = 0
+                            while !issued {
+                                polls = polls + 1u64
+                                if polls > LIVE_JOB_POLL_BUDGET {
+                                    assert false
+                                }
+                                let act = Worker.poll_workflow_activation(worker)?
+                                let _ = dbg("integ-legacy-nde: activation jobs = ${live_job_summary(act)}")
+                                if act.jobs.len() == 1u64
+                                    && act.jobs[0].variant is .Some(.InitializeWorkflow(_))
+                                {
+                                    Worker.complete_workflow_activation(
+                                        worker,
+                                        live_wf_completion(
+                                            act.run_id.clone(),
+                                            [live_start_timer_cmd(1u32, 0, 1_000_000)],
+                                        ),
+                                    )?
+                                    issued = true
+                                } else if live_find_query_job(act) is .Some(_) {
+                                    let _ = dbg("integ-legacy-nde: query job arrived before the unmatched timer")
+                                    assert false
+                                } else {
+                                    Worker.complete_workflow_activation(
+                                        worker,
+                                        live_wf_completion(act.run_id.clone(), []),
+                                    )?
+                                }
+                            }
+                            let _ = dbg("integ-legacy-nde: the unmatched timer was issued")
+                            issued
+                        },
+                    }
+                    assert saw_code
+                    assert timer_issued
+                    let _ = dbg("integ-legacy-nde: the query caller saw TMPRL1100")
 
                     Worker.shutdown(worker)
                     assert Shutdown.is_triggered()

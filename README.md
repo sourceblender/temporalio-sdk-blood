@@ -16,8 +16,8 @@ and depend on the workspace packages.
 <!-- BEGIN generated-status -->
 | | count | how |
 |---|---|---|
-| Offline tests | **1187 passed**, 98 skipped, 0 failed (1285 declared) | `blood test` |
-| Live tests | **1276 passed**, 9 skipped, 0 failed | `TEMPORAL_LIVE=1 blood test` (needs `temporal server start-dev`) |
+| Offline tests | **1188 passed**, 99 skipped, 0 failed (1287 declared) | `blood test` |
+| Live tests | **1278 passed**, 9 skipped, 0 failed | `TEMPORAL_LIVE=1 blood test` (needs `temporal server start-dev`) |
 | WorkflowService RPCs | **37** of 123 | `git grep -h -o 'rpc: "[A-Za-z0-9]\+"' -- 'packages/client/*.blood' ':!*_tests.blood' \| sort -u`; proto `rpc ` **declarations** in `service.proto` (the `grep -c` form over-counts — see [docs/API-AUDIT.md](docs/API-AUDIT.md) §7.8 item 5) |
 | State machines | **15** `pub const *_TRANSITIONS` tables · **173** coverage rows | `rg -c 'pub const [A-Z_]+_TRANSITIONS' packages/core/machines.blood` · `rg -c '^\s+covered_transition\(' packages/core/machines.blood` — the looser `covered_transition\(` matches the `pub fn` definition at `machines.blood:569` too and reports 174 |
 <!-- live numbers: measured -->
