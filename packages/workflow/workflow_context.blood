@@ -545,6 +545,14 @@ pub fn WorkflowContext.timer(
             })),
         },
     )
+    // Divergence (dated, docs/CLONE-MAP.md): an ALREADY-CANCELLED token at start reads as an
+    // immediate cancel — the `CancelTimer` rides this execution's completion (their push model
+    // pushes it the moment the group token fires). The timer machine COLLAPSES at
+    // `StartCommandCreated` (`cancelled_before_sent` drops the `StartTimer`) — the cancel-before-
+    // send shape their `on_cancel` also takes; the LA backoff timer relies on it (it folds the LA
+    // to "Activity cancelled" off the `.Cancelled` resolution, never needing the server timer).
+    // The RUN's own 30s timer collapses the same way — its cancellation is asserted through the
+    // parent's view (`TimerResult::Cancelled`), their actual assertion.
     if token_cancelled {
         ctx.cancelled_timers.push(seq)
         record_command(mut ctx, coresdk.workflow_commands.WorkflowCommand {
@@ -610,11 +618,31 @@ pub fn WorkflowContext.start_child_workflow(
         // consumed on every exit (their `.take()` happens on the command path below).
         release_child_token(move opts)
         return match status {
-            .Started { run_id } => .Ok(StartedChildWorkflow {
-                run_id: run_id,
-                workflow_id: workflow_id,
-                child_seq: seq,
-            }),
+            .Started { run_id } => {
+                // Divergence (dated, docs/CLONE-MAP.md): their token PUSHES the child's cancel
+                // through the registered unblocker the moment the ROOT fires
+                // (`CancellableID::ChildWorkflow` — independent of the start call's state). The
+                // pull analogue: this call site RE-EXECUTES every activation, so a re-execution
+                // under the run's cancellation issues the `CancelChildWorkflowExecution` — ONCE
+                // (the dedupe list rides `WorkflowFinish.cancelled_children`). The start has
+                // resolved, so the child machine is `Started`: `(Started, .Cancel)` ships the
+                // cancel and waits for the child's Canceled RESULT (their
+                // `started_child.result().await` → `as_cancelled()`). Without this the child is
+                // never cancelled — the issued-side cancel is shadowed by the recorded start.
+                if ctx.cancelled && !contains_cancelled_child(ctx, seq) {
+                    ctx.cancelled_children.push(seq)
+                    let started_cancel_reason: str = match ctx.cancel_reason {
+                        .Some(r) => r.clone(),
+                        .None => "",
+                    }
+                    record_command(mut ctx, cancel_child_command(seq, started_cancel_reason))
+                }
+                .Ok(StartedChildWorkflow {
+                    run_id: run_id,
+                    workflow_id: workflow_id,
+                    child_seq: seq,
+                })
+            },
             .StartFailed { workflow_id, workflow_type, cause } => .Err(.StartFailed {
                 workflow_id: workflow_id,
                 workflow_type: workflow_type,
@@ -631,6 +659,11 @@ pub fn WorkflowContext.start_child_workflow(
     // reason into the child's cancel (`custom_token_cancels_command_backed_operations` asserts
     // `child_cancellations[0].reason == "group cancelled"`); the pull model reads it here.
     let cancel_reason: std.Option<str> = .None
+    // True when the cancellation is the RUN's root token (no explicit `cancellation_token`). The
+    // run's cancellation DEFERS the child's cancel (the `StartChildWorkflowExecution` must reach
+    // the server and confirm before the `CancelChildWorkflowExecution` lands on a re-execution's
+    // issued-side path); an explicit already-cancelled token cancels immediately (their push).
+    let from_run_cancellation: bool = false
     match token {
         .Some(t) => {
             token_cancelled = WorkflowCancellationToken.is_cancelled(t)
@@ -641,6 +674,7 @@ pub fn WorkflowContext.start_child_workflow(
         },
         .None => {
             token_cancelled = ctx.cancelled
+            from_run_cancellation = true
             cancel_reason = match ctx.cancel_reason {
                 .Some(r) => .Some(r.clone()),
                 .None => .None,
@@ -666,9 +700,13 @@ pub fn WorkflowContext.start_child_workflow(
     let cmd = ChildWorkflowOptions.into_command(move opts, seq, child.type_name.clone(), move input, workflow_id.clone())
     record_command(mut ctx, cmd)
     // Divergence (dated, docs/CLONE-MAP.md): their token PUSHES the cancel through the registered
-    // unblocker when it fires; an ALREADY-CANCELLED token at start reads as an immediate cancel
-    // here — the `CancelChildWorkflowExecution` command rides this execution's completion.
-    if token_cancelled {
+    // unblocker when it fires; an EXPLICIT ALREADY-CANCELLED token at start reads as an immediate
+    // cancel here — the `CancelChildWorkflowExecution` command rides this execution's completion.
+    // The RUN's root cancellation DEFERS: the start must confirm (`ChildWorkflowExecutionStarted`)
+    // before the cancel lands on a re-execution's issued-side path, or the child machine collapses
+    // at `StartCommandCreated` (`cancelled_before_sent` drops the start — the child never runs).
+    // Their `workflow_cancellation_propagates_to_operations` starts the child BEFORE cancelling.
+    if token_cancelled && !from_run_cancellation {
         ctx.cancelled_children.push(seq)
         record_command(mut ctx, cancel_child_command(seq, cancel_reason_text))
     }

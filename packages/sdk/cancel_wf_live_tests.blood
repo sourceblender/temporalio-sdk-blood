@@ -21,6 +21,16 @@ namespace temporalio.sdk
 //     details reach the run's `Cancelled { details }` through the runner-side fold
 //     (`resolved_to_value`'s Cancelled arm under the run's cancelled token — their
 //     `terminal_outcome_from_result`).
+//   * `workflow_cancellation_propagates_to_operations` — LANDED (this lane): the family's FIFTH
+//     leg — the five-operation topology (a 30s timer + an activity + a LOCAL ACTIVITY + a child
+//     workflow + a `wait_condition` parker) cancelled together, asserting each operation's
+//     cancellation through the HISTORY EVENT STREAM (the banked convention: cancel is asserted
+//     through the events, not wall clock). PR #113's triage deferred it on
+//     `WorkflowContext.wait_condition`; the leg also settles the `join!` question — the port's
+//     replay-from-the-top re-execution IS the join (their `join!` polls all five futures every
+//     pass; the port's workflow function calls all five every activation, and the issued/resolved
+//     records make each resolution stable — no join! combinator is needed at the lang surface;
+//     `std.tasks`' `Task.join`/`all`/`race` serve the FORK side, the worker poll loop).
 //
 // Divergences (docs/CLONE-MAP.md, 2027-01-02):
 // * **The cancellation details are a bare JSON string, not a typed struct** (the standing
@@ -505,6 +515,349 @@ test "live: workflow_failed_cancellation_propagates_details — the activity's c
             } else {
                 assert false
             }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// The FIFTH leg — `workflow_cancellation_propagates_to_operations`: the five-operation
+// topology cancelled together. Their `join!` polls all five futures every pass; the port's
+// replay-from-the-top re-execution calls all five every activation (the issued/resolved records
+// make each resolution stable), and the first unresolved `.Err(.Pending)` propagates — the
+// sequential body IS the join. No `join!` combinator is needed at the lang surface (the
+// `std.tasks` `Task.join`/`all`/`race` serve the FORK side — the worker poll loop).
+// ---------------------------------------------------------------------------------------------
+
+/// Their `wait_condition(|_| false)` — the predicate never becomes true; the run's cancellation
+/// resolves the wait (their `condition_result.unwrap_err().reason() == Some("propagate")`). A
+/// plain stored fn — their closure cannot capture, the `fn`-not-Shareable cost.
+pub fn cancellation_propagation_never(_ctx: temporalio.workflow.WorkflowContext) -> bool {
+    false
+}
+
+/// Their `CancellationPropagationChild::run`: `ctx.cancelled().await`, then
+/// `Err(WorkflowTermination::cancelled())`. Their `started.add_permits(1)` handshake is gone with
+/// the cancel-before-worker-start ordering (the family's dated divergence above).
+pub fn cancellation_propagation_child_run(
+    mut ctx: temporalio.workflow.WorkflowContext,
+    _input: str,
+) -> std.Result<str, temporalio.workflow.WorkflowYield> {
+    let _reason = temporalio.workflow.WorkflowContext.cancelled(mut ctx)?
+    let _ = dbg("cancel-prop: child cancelled")
+    .Err(temporalio.workflow.WorkflowYield.cancelled())
+}
+
+pub fn cancellation_propagation_child_erased(
+    move ctx: temporalio.workflow.WorkflowContext,
+    move args: std.Vec<temporal.api.common.v1.Payload>,
+) -> WorkflowFinish {
+    let value = json_workflow_call(cancellation_propagation_child_run, mut ctx, args)
+    WorkflowFinish { commands: std.mem.take(mut ctx.commands), value: value }
+}
+
+pub fn cancellation_propagation_child_workflow() -> RegisteredWorkflow {
+    RegisteredWorkflow { workflow_type: "CancellationPropagationChildLive", run: cancellation_propagation_child_erased }
+}
+
+/// Their `CancellationPropagationParent::run` — the five operations their `join!` combines:
+/// a 30s timer, an activity, a LOCAL ACTIVITY, a child workflow (whose `child_and_signals`
+/// block awaits the child's start, the run's cancellation, the child + external signals, and
+/// the child's RESULT), and a `wait_condition` parker. Each catch-and-continue is replay-safe:
+/// the resolution is consumed once and the re-execution re-folds identically.
+pub fn cancellation_propagation_parent_run(
+    mut ctx: temporalio.workflow.WorkflowContext,
+    _input: str,
+) -> std.Result<str, temporalio.workflow.WorkflowYield> {
+    let _ = dbg("cancel-prop: parent run ENTER")
+    // ---- 1. Their `ctx.timer(Duration::from_secs(30))` — `assert_eq!(timer_result,
+    //      TimerResult::Cancelled)`. Under the run's cancellation the timer cancels on the ISSUE
+    //      side (the immediate-cancel divergence): the `CancelTimer` rides this execution and the
+    //      timer machine COLLAPSES at `StartCommandCreated` (`cancelled_before_sent` drops the
+    //      `StartTimer`) — the timer leaves NO server event (dated divergence; the same collapse
+    //      the LA backoff timer relies on). The PARENT's view — their actual assertion — resolves
+    //      `.Cancelled`. The timer's only `.Err` is `.Pending`, so `?` carries it.
+    let timer_result = temporalio.workflow.WorkflowContext.timer(
+        mut ctx,
+        temporalio.workflow.TimerOptions.from_duration(std.time.seconds(30)),
+    )?
+    match timer_result {
+        .Cancelled => (),
+        .Fired => return .Err(.Failed { message: "the timer fired before the cancel" }),
+    }
+    let _ = dbg("cancel-prop: timer cancelled")
+    // ---- 2. Their `execute_activity(wait_for_cancellation, ...)` — the ACTIVITY's cancellation
+    //      details ride the terminal fold (their `Err(activity_error.into())`).
+    let act_options = temporalio.workflow.ActivityOptions.start_to_close_timeout(std.time.seconds(30))
+    act_options.heartbeat_timeout = .Some(std.time.seconds(1))
+    act_options.cancellation_type = .WaitCancellationCompleted
+    let act_details: std.Option<temporal.api.common.v1.Payloads> = .None
+    let act_result = temporalio.workflow.WorkflowContext.execute_activity(
+        mut ctx,
+        wait_for_cancellation_activity_ref(),
+        "cancel-me",
+        move act_options,
+    )
+    match move act_result {
+        .Ok(_) => return .Err(.Failed { message: "the activity completed successfully" }),
+        .Err(.Pending) => return .Err(.Pending),
+        .Err(.Cancelled { details }) => act_details = details,
+        .Err(y) => return .Err(y),
+    }
+    let _ = dbg("cancel-prop: activity cancelled")
+    // ---- 3. Their `execute_local_activity(wait_for_cancellation, ...)` — the
+    //      LA-under-cancellation behavior: scheduled + cancelled in one completion, the LA machine
+    //      rips it from the request queue and resolves it with the empty cancel ("Activity
+    //      cancelled" — `la_empty_cancel`). The `.Cancelled` catch IS the assertion (their
+    //      `local_activity_result.unwrap_err().as_cancelled().is_some()`); a `.Failed` leg fails
+    //      the run via the catch-all below.
+    let la_options = temporalio.workflow.LocalActivityOptions.default()
+    la_options.cancel_type = .WaitCancellationCompleted
+    let la_result = temporalio.workflow.WorkflowContext.execute_local_activity(
+        mut ctx,
+        wait_for_cancellation_activity_ref(),
+        "cancel-me",
+        move la_options,
+    )
+    match move la_result {
+        .Ok(_) => return .Err(.Failed { message: "the local activity completed successfully" }),
+        .Err(.Pending) => return .Err(.Pending),
+        .Err(.Cancelled { .. }) => (),
+        .Err(y) => return .Err(y),
+    }
+    let _ = dbg("cancel-prop: local activity cancelled")
+    // ---- 4. Their `child_and_signals` block: the child start, the run's cancellation, the
+    //      child + external signals (each inherits the run's cancellation), then the child's
+    //      RESULT.
+    let child_started = temporalio.workflow.WorkflowContext.start_child_workflow(
+        mut ctx,
+        temporalio.workflow.child_workflow_ref("CancellationPropagationChildLive"),
+        // Their child takes `()` — the one-JSON convention needs a payload (an empty arg set
+        // fails `json_workflow_call` with "workflow expected a JSON argument"). The child's run
+        // ignores it (`_input`).
+        [temporalio.common.to_json_payload("cancel-propagation-child")],
+        temporalio.workflow.ChildWorkflowOptions.default(),
+    )
+    match move child_started {
+        .Ok(started) => {
+            let _ = dbg("cancel-prop: child STARTED ok")
+            // Their `ctx.cancelled().await` — the run's cancellation resolves it.
+            let _reason = temporalio.workflow.WorkflowContext.cancelled(mut ctx)?
+            // Their `started_child.signal(noop, ...)` — the signal inherits the run's
+            // cancellation: the signal + its cancel ride one completion, and the signal machine
+            // resolves "Signal was cancelled before being sent".
+            let child_signal = temporalio.workflow.WorkflowContext.signal_child(
+                mut ctx,
+                started,
+                "noop",
+                [],
+                temporalio.workflow.SignalWorkflowOptions {},
+            )
+            match move child_signal {
+                .Ok(()) => return .Err(.Failed { message: "the child signal succeeded" }),
+                .Err(.Pending) => return .Err(.Pending),
+                .Err(.Failed { message }) => {
+                    assert message == "Signal was cancelled before being sent"
+                },
+                .Err(.Cancelled { .. }) => (),
+            }
+            // Their `external_workflow(...).signal(noop, ...)` — the same inheritance (their
+            // target is a workflow this test never starts; the cancel precedes the send either
+            // way).
+            let ext_handle = temporalio.workflow.WorkflowContext.external_workflow(
+                ctx,
+                "cancellation-propagation-target",
+                .None,
+            )
+            let ext_signal = temporalio.workflow.ExternalWorkflowHandle.signal(
+                mut ctx,
+                ext_handle,
+                "noop",
+                [],
+                temporalio.workflow.SignalWorkflowOptions {},
+            )
+            match move ext_signal {
+                .Ok(()) => return .Err(.Failed { message: "the external signal succeeded" }),
+                .Err(.Pending) => return .Err(.Pending),
+                .Err(.Failed { message }) => {
+                    assert message == "Signal was cancelled before being sent"
+                },
+                .Err(.Cancelled { .. }) => (),
+            }
+            let _ = dbg("cancel-prop: child + external signals cancelled")
+            // Their `started_child.result().await` — the child's RESULT: the child run cancels
+            // (its own `cancelled()` wait), and the child machine resolves the parent's child
+            // result as cancelled (their `child_result.unwrap_err().as_cancelled().is_some()`).
+            let child_res = temporalio.workflow.WorkflowContext.await_child_result<str>(mut ctx, started)
+            match move child_res {
+                .Ok(_) => return .Err(.Failed { message: "the child completed successfully" }),
+                .Err(.Pending) => return .Err(.Pending),
+                .Err(.Cancelled { .. }) => (),
+                .Err(.Failed { message }) => return .Err(.Failed { message: "the child failed: ${message}" }),
+            }
+            let _ = dbg("cancel-prop: child result cancelled")
+        },
+        .Err(.Pending) => {
+            let _ = dbg("cancel-prop: child start PENDING")
+            return .Err(.Pending)
+        },
+        .Err(.StartFailed { workflow_id, .. }) => {
+            let _ = dbg("cancel-prop: child start FAILED: ${workflow_id}")
+            return .Err(.Failed { message: "the child start failed: ${workflow_id}" })
+        },
+        .Err(.Cancelled { message }) => {
+            let _ = dbg("cancel-prop: child start CANCELLED: ${message}")
+            return .Err(.Failed { message: message })
+        },
+    }
+    // ---- 5. Their `ctx.wait_condition(|_| false)` — the parked waiter. The predicate never
+    //      becomes true; the run's cancellation resolves it with the cancel's REASON (their
+    //      `condition_result.unwrap_err().reason() == Some("propagate")`). The wait's only
+    //      `.Err` is `.Pending`, so `?` carries it.
+    let cond = temporalio.workflow.WorkflowContext.wait_condition(mut ctx, cancellation_propagation_never)?
+    match cond {
+        .Satisfied => return .Err(.Failed { message: "the wait condition became true" }),
+        .Cancelled { reason } => {
+            if reason is .Some(r) {
+                assert r == "propagate"
+            } else {
+                assert false
+            }
+        },
+    }
+    let _ = dbg("cancel-prop: wait condition cancelled with the run reason")
+    // Their `Err(activity_error.into())` — the run ends CANCELLED carrying the ACTIVITY's
+    // cancellation details. Their carrier is the activity's own stand-in details ("operation
+    // cancelled"); the port's is the server's ACTIVITY_ID_NOT_STARTED — the dated
+    // cancel-before-start divergence (the family's leg 4 asserts the same carrier).
+    .Err(.Cancelled { details: act_details })
+}
+
+pub fn cancellation_propagation_parent_erased(
+    move ctx: temporalio.workflow.WorkflowContext,
+    move args: std.Vec<temporal.api.common.v1.Payload>,
+) -> WorkflowFinish {
+    let value = json_workflow_call(cancellation_propagation_parent_run, mut ctx, args)
+    WorkflowFinish {
+        commands: std.mem.take(mut ctx.commands),
+        cancelled_timers: std.mem.take(mut ctx.cancelled_timers),
+        cancelled_activities: std.mem.take(mut ctx.cancelled_activities),
+        cancelled_las: std.mem.take(mut ctx.cancelled_las),
+        cancelled_children: std.mem.take(mut ctx.cancelled_children),
+        cancelled_signals: std.mem.take(mut ctx.cancelled_signals),
+        issued_ops: std.mem.take(mut ctx.issued_ops),
+        value: value,
+    }
+}
+
+pub fn cancellation_propagation_parent_workflow() -> RegisteredWorkflow {
+    RegisteredWorkflow { workflow_type: "CancellationPropagationParentLive", run: cancellation_propagation_parent_erased }
+}
+
+/// Their `workflow_cancellation_propagates_to_operations` (cancel_wf.rs:399): the canceller
+/// joins `tokio::join!` with `worker.run_until_done()` and cancels after all THREE operations
+/// start (`started.acquire_many(3)`). The port cancels BEFORE the worker starts (the family's
+/// dated divergence) — the cancel is in history before the first task the worker polls, so every
+/// activation that resolves an operation sees the run's cancellation. The five operations'
+/// cancellations are asserted through the HISTORY EVENT STREAM (the banked convention), and the
+/// run's own cancellation carries the activity's details.
+test "live: workflow_cancellation_propagates_to_operations — every in-flight operation cancels together" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, tls.Disabled } {
+        if !sdk_live_enabled() {
+            std.test.skip("set TEMPORAL_LIVE=1 with `temporal server start-dev` running on 127.0.0.1:7233")
+        }
+        let options = temporalio.client.ConnectionOptions.new(sdk_live_address())
+        let options = temporalio.client.ConnectionOptions.set_client_name(move options, "temporal-blood-cancel-propagates")
+        let options = temporalio.client.ConnectionOptions.with_compression(move options, .None)
+        let options = temporalio.client.ConnectionOptions.set_identity(move options, "blood-cancel-propagates")
+        let pool_config: temporalio.client.Connection = temporalio.client.Connection.from_options(options.clone())
+        provide {
+            temporalio.client.ChannelPool.Live(pool_config),
+            temporalio.client.GrpcCaller.Network,
+            std.sys.Clock.Live,
+            std.sys.Random.Live,
+        } {
+            let conn: temporalio.client.Connection = temporalio.client.Connection.connect(move options)?
+            let starter = temporalio.client.Client.new(conn.clone(), temporalio.client.ClientOptions.new("default"))
+            let worker_client = temporalio.client.Client.new(conn, temporalio.client.ClientOptions.new("default"))
+            let task_queue: str = "sdk-cancel-prop-mq-${temporalio.client.new_uuid_v4()}"
+            let workflow_id: str = "sdk-cancel-prop-wf-${temporalio.client.new_uuid_v4()}"
+            let handle = temporalio.client.Client.start_workflow(
+                starter,
+                temporalio.client.UntypedWorkflow.new("CancellationPropagationParentLive"),
+                temporalio.common.RawValue.from_json("Temporal"),
+                temporalio.client.WorkflowStartOptions.new(task_queue.clone(), workflow_id.clone()),
+            )?
+            // Their `wf_handle.cancel(WorkflowCancelOptions::builder().reason("propagate"))` —
+            // the port cancels before the worker starts (the dated divergence above).
+            temporalio.client.WorkflowHandle.cancel(
+                handle,
+                temporalio.client.WorkflowCancelOptions.with_reason(
+                    temporalio.client.WorkflowCancelOptions.default(),
+                    "propagate",
+                ),
+            )?
+            // BOTH workflows registered — the parent's child resolves through the same worker;
+            // the activity serves BOTH the activity and the local activity.
+            let worker_options = WorkerOptions.register_activity(
+                WorkerOptions.register_workflow(
+                    WorkerOptions.register_workflow(
+                        move WorkerOptions.new(task_queue),
+                        cancellation_propagation_child_workflow(),
+                    )?,
+                    cancellation_propagation_parent_workflow(),
+                )?,
+                wait_for_cancellation_registered(),
+            )
+            let worker = Worker.new(Runtime.from_current(), worker_client, move worker_options)?
+            // The SDK worker leaves local activities off; this leg schedules one (the core
+            // poller already serves LAs when the flag is on — the worker-restart precedent).
+            worker.core.config.task_types.enable_local_activities = true
+            // Two completions: the child (cancels), then the parent (needs the child's result —
+            // `run_until_completions` waits for both; the child-live precedent).
+            Worker.run_until_completions(move worker, 2u64)?
+            // Their `WorkflowGetResultError::Cancelled { details }` + the deserialize — the
+            // activity's cancellation details reach the run (their "operation cancelled"; the
+            // port's carrier is the server's ACTIVITY_ID_NOT_STARTED — the dated divergence).
+            let outcome: std.Result<temporalio.common.RawValue, temporalio.client.WorkflowGetResultError> = try {
+                temporalio.client.WorkflowHandle.get_result(
+                    handle,
+                    temporalio.client.WorkflowGetResultOptions.default(),
+                )?
+            }
+            if outcome is .Err(.Cancelled { details }) {
+                let reason: str = temporalio.client.WorkflowResultDetails.deserialize<str>(details)?
+                assert reason == "ACTIVITY_ID_NOT_STARTED"
+                let _ = dbg("sdk-cancel-prop: the run cancelled carrying the activity's details: ${reason}")
+            } else {
+                assert false
+            }
+            // The HISTORY EVENT STREAM carries every operation's cancellation (the banked
+            // convention: cancel is asserted through the events, not wall clock).
+            let run_id: str = temporalio.client.WorkflowHandle.run_id(handle) ?? ""
+            let events = temporalio.client.WorkflowHandle.fetch_history_for_run(
+                handle,
+                run_id,
+                temporalio.client.WorkflowFetchHistoryOptions.default(),
+            )?
+            let _ = dbg("sdk-cancel-prop: history = ${temporalio.core.live_event_summary(events)}")
+            assert temporalio.core.live_has_event(events, .WorkflowExecutionCancelRequested)
+            assert temporalio.core.live_has_event(events, .WorkflowExecutionCanceled)
+            // The timer: the run's cancellation cancels it on the ISSUE side (the immediate-cancel
+            // divergence) — the timer machine COLLAPSES at `StartCommandCreated`
+            // (`cancelled_before_sent` drops the `StartTimer`), so the timer leaves NO server
+            // event (dated divergence — the same collapse the LA backoff timer relies on; the
+            // timer escape that would keep it is the activity machine's, left deferred). The
+            // timer's cancellation is asserted through the PARENT's view instead: `TimerResult::
+            // Cancelled` — their actual assertion — the run's `timer(...)?` resolves `.Cancelled`
+            // and the body continues (the "timer cancelled" marker).
+            assert temporalio.core.live_has_event(events, .ActivityTaskCancelRequested)
+            assert temporalio.core.live_has_event(events, .ActivityTaskCanceled)
+            assert temporalio.core.live_has_event(events, .ChildWorkflowExecutionCanceled)
+            let desc = temporalio.client.WorkflowHandle.describe(
+                handle,
+                temporalio.client.WorkflowDescribeOptions.default(),
+            )?
+            assert temporalio.client.WorkflowExecutionDescription.status(desc) == .Canceled
         }
     }
 }
