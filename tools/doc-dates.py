@@ -502,11 +502,17 @@ def emitted_constants(tree):
         for arg in list(node.args) + [kw.value for kw in node.keywords]:
             emitted.extend(_string_constants(arg))
             for name in _loaded_names(arg):
-                local = assigns.get(func, {}).get(name)
-                if local is not None:
-                    emitted.extend(local)
-                elif func is not None:
-                    emitted.extend(assigns.get(None, {}).get(name, []))
+                # Merge every scope's assignment to this name — local, module,
+                # and cross-function. `result` built by subscript assignment in
+                # one function and dumped in another is the shape a report dict
+                # actually takes (this is how a hardcoded `"date"` in
+                # `api-audit-count.py`'s basis slipped past as NOT-EMITTED), and
+                # a local `result = build()` must not shadow the builder's
+                # literals. Over-approximating toward EMITTED is the safe
+                # direction for a gate — the cost is a comment date treated as
+                # printed, never a printed date treated as a comment.
+                for per_func in assigns.values():
+                    emitted.extend(per_func.get(name, []))
     return emitted
 
 
@@ -1073,6 +1079,16 @@ def _printed_string_case():
             "    print(json.dumps(payload))",
             '    print("module %s" % MODULE_STAMP)',
             "",
+            "def build():",
+            "    result = {}",
+            '    result["basis"] = {"date": "%s"}' % _IMPOSSIBLE_DATE,
+            "    return result",
+            "",
+            "def emit():",
+            "    import json",
+            "    result = build()",
+            "    print(json.dumps(result))",
+            "",
         ])
         with open(report, "w", encoding="utf-8") as fh:
             fh.write(report_text)
@@ -1088,6 +1104,8 @@ def _printed_string_case():
             ("printed string", 'print("basis (%s' % _IMPOSSIBLE_DATE),
             ("interpolated tag", 'tag = "audited %s"' % _IMPOSSIBLE_DATE),
             ("json date field", '"date": "%s"' % _IMPOSSIBLE_DATE),
+            ("json date field built in another function",
+             '    result["basis"] = {"date": "%s"}' % _IMPOSSIBLE_DATE),
             ("module constant a function prints", 'MODULE_STAMP = "%s"' % _IMPOSSIBLE_DATE),
         ]
         rc, out, err = _capture(["--check", "--verbose", "--root", caught])

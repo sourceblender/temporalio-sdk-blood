@@ -559,6 +559,29 @@ _TOTAL_RE = re.compile(
     r"^\| \*\*total\*\* \| \*\*(\d+)\*\* \| \*\*(\d+)\*\* \| \*\*(\d+)\*\* \| \*\*([0-9.]+) %\*\* \|$")
 
 
+# The branch that audited the rename map, named as data — the DATE is not.
+# A hardcoded stamp in a dict that reaches `json.dumps` is a doc date wearing
+# a source-file costume: doc-dates' emitted-string rule saw the literal, the
+# value happened to be true at #128's merge, and it would have silently rotted.
+# Derive it from history instead, the same method PR #133 normalized the docs
+# with (git log --merges --grep=<branch> --format=%ad --date=short).
+RENAME_AUDIT_BRANCH = "feat/logged-renames"
+
+
+def _branch_merge_date(branch):
+    """The day `branch` reached main, from git history — or None if this checkout
+    cannot say (no git, no such merge). None is honest; a stale literal is not."""
+    try:
+        res = subprocess.run(
+            ["git", "log", "--merges", "--grep=" + branch,
+             "--format=%ad", "--date=short", "-n", "1"],
+            capture_output=True, text=True)
+    except OSError:
+        return None
+    out = res.stdout.strip().splitlines()
+    return out[0] if res.returncode == 0 and out and out[0] else None
+
+
 def _pct(ported, theirs):
     """The coverage cell, one decimal, the same formatter the table prints."""
     return "%.1f" % (100.0 * ported / theirs)
@@ -632,7 +655,8 @@ def measure():
         "by_logged_rename": total_by_rename,
         "audited_renames": {"count": len(AUDITED_RENAMES),
                             "names": sorted(AUDITED_RENAMES),
-                            "date": "2027-01-02", "branch": "feat/logged-renames"},
+                            "date": _branch_merge_date(RENAME_AUDIT_BRANCH),
+                            "branch": RENAME_AUDIT_BRANCH},
     }
     return result, ours_types, ours_fns
 
