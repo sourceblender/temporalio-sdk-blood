@@ -454,8 +454,15 @@ worker-descriptor integ legs (4), the tuner / `slot_provider` unit tests (3), th
 integ-sweep ledger (3), the `schedules.rs` unit tests (2), the `heartbeat.rs` unit tests (2),
 and the sticky-queue table / the Nexus event-group row / the `options.rs` table (1 each).
 
-Every one of the 17 names the symbol it waits on. The 17 rows (13 table lines — one row names two upstream legs) and their blockers, as
-the tree records them:
+Every one of the 17 names the symbol it waits on. **The mapping to the table below, measured
+from `tools/count-parity.py --verbose`:** **17 ledger rows** are shown as **14 table lines**,
+because **3** of those lines each group **two** ledger rows that share **one** blocker (the
+tuner's two resource-based rows, the two `schedules.rs` external-storage rows, and the two
+heartbeat `PluginInfo`/`StorageDriverInfo` rows — the last pair carries different trailing
+notes, the same blocker) — the other **11** lines carry **one** row each. The rows name **18**
+upstream legs, because **one** ledger row (the `wft_poller.rs` one) names **two** upstream
+legs in a single row. *14 lines, 17 rows, 18 legs — and every one of the 18 leg names is in
+the ledger, with none invented.*
 
 | their leg | waits on |
 |---|---|

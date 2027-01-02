@@ -913,3 +913,36 @@ visible.* §9a: *a conflict marker is not a signal — the count is.* §11.9: *t
 owns the number has to be re-run after the merge.* Here: **a figure that is re-stated in
 prose has to be re-measured against the tree it will ship with — and the measurement, not
 the edit, is the deliverable.**
+
+### 11.11 A count is only trustworthy if its derivation is printed next to it (2027-01-02)
+
+**Banked from the upstream-PR cover letter, on the sentence that §11.10's own rule had just
+made.** The cover letter's deferred list carried the sentence *"The 17 rows are 14 table lines
+below; one row names two upstream legs."* **Three numbers, and the sentence reconciled two of
+them and got the third wrong**: 14 lines with **one** doubling is 15, not 17, while the
+tool's 17 rows name **18** upstream legs. The reader found it in a minute by counting the
+table.
+
+**The rule.** **A count is only trustworthy if the derivation is printed next to it.** Any
+figure that is a *summary over a presentation* — rows shown as lines, legs named per row,
+cases folded into a table — carries its own arithmetic, and that arithmetic has to be written
+down where the reader can check it. The sentence that survives is not "the 17 rows are 14
+lines"; it is the measured mapping: **17 ledger rows, 14 table lines (3 of them grouping two
+rows that share one blocker), 18 upstream leg names (one row naming two legs).** A reader
+can now re-derive all three in one minute — and if a future edit breaks one of them, the
+sentence breaks with it. Note what "share one blocker" had to mean precisely: two of the
+three grouped pairs carry a byte-identical blocker cell, and the third carries the **same
+blocker with a different trailing note** — so the grouping claim is about the blocker, not
+about the whole cell, and it has to be worded that way.
+
+**Why this is the same family.** §11.10 says *measure at the merge, not at the draft*; this
+says the weaker thing that makes §11.10 checkable. A measurement whose derivation is not
+printed is indistinguishable from a measurement that was asserted — which is the whole
+failure this audit exists to catch, and the failure mode is **arithmetically impossible
+prose**: a sentence that states three counts and quietly fits none of them. The check is
+mechanical and it costs a minute: count the lines, count the names, and see whether the
+sentence's arithmetic closes. **If it does not close, the sentence is wrong, not the
+table** — and the fix is to re-derive from the tool, which is what
+`python3 tools/count-parity.py --verbose` is for. (Here the table was right and the sentence
+was wrong: all 18 leg names matched the ledger's 18 exactly, with none missing and none
+invented.)

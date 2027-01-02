@@ -139,9 +139,16 @@ dropped: upstream delivers server-initiated activity cancellation over the **Nex
 
 ## What is **not** done
 
-- **17 deferred leg rows** *(from `tools/count-parity.py`; the leg unit of the inclusive scope)*.
-  Every one names the symbol it waits on — no folklore, no bare "not yet". The 17 rows
-  are 14 table lines below; one row names two upstream legs:
+- **17 deferred leg rows** *(from `tools/count-parity.py --verbose`; the leg unit of the
+  inclusive scope)*. Every one names the symbol it waits on — no folklore, no bare "not yet".
+  **The mapping to the table below, measured:** **17 ledger rows** are shown as **14 table
+  lines**, because **3** of those lines each group **two** ledger rows that share **one**
+  blocker — the tuner's two resource-based rows, the two `schedules.rs` external-storage rows,
+  and the two heartbeat `PluginInfo`/`StorageDriverInfo` rows (the last pair carries different
+  trailing notes, the same blocker) — the other **11** lines carry **one** row each. The rows
+  name **18** upstream legs, because **one** ledger row (the `wft_poller.rs` one) names **two**
+  upstream legs in a single row. *14 lines, 17 rows, 18 legs — and every one of the 18 leg
+  names is in the ledger, with none invented.*
 
   | their leg | waits on |
   |---|---|
