@@ -12,7 +12,9 @@ namespace temporalio.sdk
 //   `fired_timer_does_not_accept_another_fire_after_cancel` (the timer-cancel paths), the four
 //   `patch_activation_callback_*` + `patch_activation_defaults_to_active` legs.
 // * `crates/sdk-core/tests/integ_tests/workflow_tests/cancel_wf.rs` — the `CancelledWf` shape
-//   (the condition wait inherits the workflow cancellation).
+//   (the condition wait inherits the workflow cancellation) + `wf_completing_with_cancelled`
+//   (the fired-timer-then-cancel canned-history leg; the file's other cancel legs live in
+//   `packages/sdk/cancel_wf_live_tests.blood`).
 //
 // Divergences (docs/CLONE-MAP.md, 2027-01-01):
 //
@@ -32,10 +34,13 @@ namespace temporalio.sdk
 //   `parent_cancellation_ignores_dropped_child_with_callback`'s weak-upgrade mechanism has no
 //   Blood analogue — the leg ports the observable (the child reads the parent's cancellation),
 //   not the dropped-child callback.
-// * **The cancellation termination is a workflow FAILURE.** Their `CancelledWf` fails with a
-//   `WorkflowCancellationError` (the server classifies the run `Canceled`); the port's
-//   `temporalio.workflow.WorkflowYield.Failed` carries the reason message — the server-side status has no lang-side
-//   oracle leg.
+// * **The cancellation termination is a workflow FAILURE — RESOLVED (2027-01-02, the cancel lang
+//   surface).** Their `CancelledWf` fails with a `WorkflowCancellationError` that folds into
+//   `WorkflowTermination::cancelled()` (the server classifies the run `Canceled`); the port's
+//   `temporalio.workflow.WorkflowYield.Cancelled` → `CancelWorkflowExecution` is now the same
+//   position, so the earlier "the failure carries the reason" shape is gone — the reason is
+//   observed INSIDE the run (their `assert_eq!(err.reason(), ...)`) and the termination carries
+//   no details.
 // * **The patch callback is a capture-free fn + an atomic counter.** Their
 //   `Arc<dyn Fn(temporalio.workflow.PatchActivationInput) -> bool>` captures; the port splits the fn
 //   (`temporalio.workflow.WorkflowContext.patch_activation_callback`) from the invocation counter
@@ -168,8 +173,11 @@ pub fn update_fail_wf() -> RegisteredWorkflow {
 // ---------------------------------------------------------------------------------------------
 
 /// Their `CancelledWf::run`: `wait_condition(|_| false)` inherits the workflow cancellation —
-/// the port's run waits until the `CancelWorkflow` job cancels it, then fails with the reason
-/// (their `WorkflowCancellationError` → the workflow failure; the divergence above).
+/// the port's run waits until the `CancelWorkflow` job cancels it, asserts the reason (their
+/// `assert_eq!(err.reason(), Some("Dieee"))`), then ends as a CANCELLATION termination (their
+/// `Err(err.into())` — the `WorkflowCancellationError` folds into `WorkflowTermination::cancelled()`;
+/// the port's `temporalio.workflow.WorkflowYield.Cancelled` → `CancelWorkflowExecution` is the
+/// same position — the resolution note at the file header).
 pub fn cancelled_wf_run(mut ctx: temporalio.workflow.WorkflowContext, _input: str) -> std.Result<str, temporalio.workflow.WorkflowYield> {
     if !ctx.cancelled {
         return .Err(.Pending)
@@ -178,7 +186,8 @@ pub fn cancelled_wf_run(mut ctx: temporalio.workflow.WorkflowContext, _input: st
         .Some(r) => r.clone(),
         .None => "",
     }
-    .Err(.Failed { message: "cancelled:${reason}" })
+    assert reason == "Dieee"
+    .Err(temporalio.workflow.WorkflowYield.cancelled())
 }
 
 pub fn cancelled_wf_erased(
@@ -216,6 +225,7 @@ pub fn cancel_timer_wf_erased(
     WorkflowFinish {
         commands: std.mem.take(mut ctx.commands),
         cancelled_timers: std.mem.take(mut ctx.cancelled_timers),
+        issued_ops: std.mem.take(mut ctx.issued_ops),
         value: value,
     }
 }
@@ -252,6 +262,7 @@ pub fn timer_late_fire_wf_erased(
     WorkflowFinish {
         commands: std.mem.take(mut ctx.commands),
         cancelled_timers: std.mem.take(mut ctx.cancelled_timers),
+        issued_ops: std.mem.take(mut ctx.issued_ops),
         value: value,
     }
 }
@@ -619,7 +630,9 @@ test "a rejected update does not advance the workflow and an accepted one does" 
 
 /// Their `cancel_wf.rs::CancelledWf` + `cancel_during_timer`: the `CancelWorkflow` job cancels
 /// the run (their `notify_cancel`), and the waiting function observes the cancellation — the
-/// failure carries the reason (their `WorkflowCancellationError::reason`).
+/// reason (their `WorkflowCancellationError::reason`) — and the run ends as a CANCELLATION
+/// termination (their `Err(err.into())` → `WorkflowTermination::cancelled()` → the port's
+/// `CancelWorkflowExecution` with no details).
 test "a cancel job cancels the run and a waiting function observes it" {
     {
         let defs = WorkflowDefinitions.register(WorkflowDefinitions.new(), cancelled_wf())?
@@ -638,19 +651,82 @@ test "a cancel job cancels the run and a waiting function observes it" {
         )
         assert cancelled.finished
         assert !cancelled.failed_task
+        // The cancellation termination: `CancelWorkflowExecution` carrying NO details (their
+        // `Err(WorkflowTermination::cancelled())` — the reason rides the cancellation error the
+        // workflow observed, not the termination).
         assert cancelled.commands.len() == 1u64
-        if cancelled.commands[0].variant is .Some(.FailWorkflowExecution(fw)) {
-            if fw.failure is .Some(failure) {
-                assert failure.message == "cancelled:Dieee"
-            } else {
-                assert false
-            }
+        if cancelled.commands[0].variant is .Some(.CancelWorkflowExecution(cwe)) {
+            assert cwe.details.is_none()
         } else {
             assert false
         }
         assert cancelled.state.cancelled
         if cancelled.state.cancel_reason is .Some(r) {
             assert r == "Dieee"
+        } else {
+            assert false
+        }
+    }
+}
+
+/// Their `WfWithTimer`: a 500ms timer, then `Err(WorkflowTermination::cancelled())` — the
+/// timer's resolution is IGNORED and the run ends as a cancellation.
+pub fn wf_with_timer_run(mut ctx: temporalio.workflow.WorkflowContext, _input: str) -> std.Result<str, temporalio.workflow.WorkflowYield> {
+    let _ = temporalio.workflow.WorkflowContext.timer(
+        mut ctx,
+        temporalio.workflow.TimerOptions.from_duration(std.time.millis(500)),
+    )?
+    .Err(temporalio.workflow.WorkflowYield.cancelled())
+}
+
+pub fn wf_with_timer_erased(
+    move ctx: temporalio.workflow.WorkflowContext,
+    move args: std.Vec<temporal.api.common.v1.Payload>,
+) -> WorkflowFinish {
+    let value = json_workflow_call(wf_with_timer_run, mut ctx, args)
+    WorkflowFinish { commands: std.mem.take(mut ctx.commands), value: value }
+}
+
+pub fn wf_with_timer() -> RegisteredWorkflow {
+    RegisteredWorkflow { workflow_type: "WfWithTimer", run: wf_with_timer_erased }
+}
+
+/// Their `wf_completing_with_cancelled` (the canned-history leg — `DoesNotUseServer`): the
+/// second activation carries `FireTimer` + `CancelWorkflow`; lang's single command is
+/// `CancelWorkflowExecution` (their completion assert). The port drives the same shape through
+/// the lang runner: the fire is applied BEFORE the cancel job (their activation's job order), so
+/// the timer resolves `.Fired` and the run ends as a cancellation — the fire's pre-mark does not
+/// swallow it (the run is not cancelled yet when the fire lands).
+test "wf_completing_with_cancelled — the fired timer then the cancel request end the run with CancelWorkflowExecution" {
+    {
+        let defs = WorkflowDefinitions.register(WorkflowDefinitions.new(), wf_with_timer())?
+        let first = drive_activation_for(
+            defs,
+            WorkflowRunState {},
+            move ucp_activation("run-wct", false, move ucp_init_job("WfWithTimer", "wf-wct", "x")),
+            "cancel-tq",
+        )
+        assert !first.finished
+        assert first.commands.len() == 1u64
+        if first.commands[0].variant is .Some(.StartTimer(st)) {
+            assert st.seq == 1u32
+        } else {
+            assert false
+        }
+        // Their activation #2: `[FireTimer, CancelWorkflow]` — the fire FIRST, the cancel job
+        // second (the canned `timer_wf_cancel_req_cancelled` history's ordering).
+        let cancelled = drive_activation_for(
+            defs,
+            first.state,
+            move ucp_activation2("run-wct", true, move ucp_fire_timer_job(1u32), move ucp_cancel_job("Dieee")),
+            "cancel-tq",
+        )
+        assert cancelled.finished
+        assert !cancelled.failed_task
+        assert cancelled.commands.len() == 1u64
+        if cancelled.commands[0].variant is .Some(.CancelWorkflowExecution(cwe)) {
+            // Their `CancelWorkflowExecution::default()` — no details.
+            assert cwe.details.is_none()
         } else {
             assert false
         }

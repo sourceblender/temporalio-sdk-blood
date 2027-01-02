@@ -378,7 +378,7 @@ fn Worker.run_for(move w: Worker, stop: std.sync.Channel<u8>, completions: u64) 
             // already in the buffer is delivered before the sink close. The sdk `Worker` itself
             // cannot be forked: its registered `fn`s are not `Shareable` (see the note below).
             let watcher = fork { watch_stop(core, stop, done) }
-            lang_loop(core, w.workflows, w.activities, task_queue, completions)
+            lang_loop(core, w.workflows, w.activities, task_queue, completions, wft_buffer)
             let _sent = std.sync.Sink.send(done_sink, 1u8)
             temporalio.core.Worker.shutdown(core)
             std.tasks.Task.join_ok(move watcher)
@@ -398,17 +398,28 @@ enum LangPoll {
     Stop,
 }
 
+/// The workflow-task buffer holds a task lang has not polled yet (their `LongPollBuffer`
+/// non-empty). The starvation fix peeks it: a buffered WFT outranks a blocking activity poll —
+/// a WFT carries a server-side timeout, an empty activity queue does not. `Channel.len` is a
+/// peek, not a `recv`, so the measured racing-recv drop (pollers.blood, 2026-12-31) does not
+/// apply.
+priv fn wft_buffer_pending(buf: view std.sync.Shared<std.sync.Mutex<temporalio.core.WftBufferState>>) -> bool {
+    std.sync.Shared.with_mutex(buf, { s => std.sync.Channel.len(s.channel) }) > 0u64
+}
+
 fn lang_loop(
     core: temporalio.core.Worker,
     workflows: WorkflowDefinitions,
     activities: ActivityDefinitions,
     task_queue: str,
     completions: u64,
+    wft_buf: view std.sync.Shared<std.sync.Mutex<temporalio.core.WftBufferState>>,
 ) -> ()
     needs {
     temporalio.core.Workflows,
     temporalio.core.ActivityTaskManager,
     temporalio.core.Shutdown,
+    std.tasks.Tasks,
 } {
     let runs = std.Map.new<str, WorkflowRunState>()
     let finished_workflows: u64 = 0u64
@@ -438,8 +449,29 @@ fn lang_loop(
         if !want_workflow && !core.config.task_types.enable_remote_activities {
             want_workflow = true
         }
+        // STARVATION FIX (2027-01-02, docs/CLONE-MAP.md): a buffered workflow task outranks a
+        // blocking activity poll. The sequential loop alternates arms; when the activity arm's
+        // queue is empty — their server cancelled the activity before dispatch — it would block
+        // forever and starve a WFT the poller already buffered (the `ResolveActivity` carrier in
+        // `workflow_failed_cancellation_propagates_details`), and that WFT carries a server-side
+        // timeout. The peek is a `Channel.len`, not a raced `recv`.
+        if !want_workflow && core.config.task_types.enable_workflows && wft_buffer_pending(wft_buf) {
+            want_workflow = true
+        }
+        // The peek is one-shot: the poller may forward the WFT WHILE the activity arm is already
+        // blocked on an empty queue (measured: WFT 2 lands one poll later and times out). Race the
+        // two arms in that case so the WFT is not starved; the workflow arm is listed first
+        // (race's source-order bias) so a ready WFT wins over a ready activity task.
+        let race_arms: bool = !want_workflow && core.config.task_types.enable_workflows
+        // The race lives in its own fork so the loop's `core` is never captured by a branch:
+        // a forked branch captures by move, and a capture consumed the loop's copy no matter
+        // what the branch read (UseUninit on `handle_workflow(core, ...)`, measured
+        // 2027-01-02). Duplicates are observationally identical for polling — the tracker is
+        // slot kinds over the shared SlotDealer, nothing per-worker.
         let event: LangPoll = if want_workflow {
             poll_workflow_arm(core)
+        } else if race_arms {
+            race_poll_arms(duplicate_core(core), duplicate_core(core))
         } else {
             poll_activity_arm(core)
         }
@@ -575,6 +607,27 @@ fn poll_activity_arm(core: temporalio.core.Worker) -> LangPoll
     .Activity(polled)
 }
 
+/// Starvation-fix race: the workflow arm first (race's source-order bias), so a ready WFT beats
+/// a ready activity task. Lives in its own fork because a forked branch captures by move — and
+/// a capture consumed the caller's local even when the branch never read it (UseUninit on the
+/// next read of the caller's `core`, measured 2027-01-02). The two workers must be distinct
+/// slots; the caller passes duplicates.
+fn race_poll_arms(
+    wf: temporalio.core.Worker,
+    act: temporalio.core.Worker,
+) -> LangPoll
+    needs {
+    temporalio.core.Workflows,
+    temporalio.core.ActivityTaskManager,
+    temporalio.core.Shutdown,
+    std.tasks.Tasks,
+} {
+    race {
+        { poll_workflow_arm(wf) },
+        { poll_activity_arm(act) },
+    }
+}
+
 fn handle_workflow(
     core: temporalio.core.Worker,
     workflows: WorkflowDefinitions,
@@ -641,16 +694,23 @@ fn handle_activity(
     needs { temporalio.core.ActivityTaskManager, temporalio.core.Workflows } {
     let token = temporalio.common.TaskToken.new(task.task_token.clone())
     let status: coresdk.activity_result.ActivityExecutionResult_Status = match task.variant {
-        .Some(.Start(start)) => dispatch_activity(activities, start, task.task_token.clone(), task_queue),
-        .Some(.Cancel(_)) => .Cancelled(coresdk.activity_result.Cancellation {}),
+        .Some(.Start(start)) => {
+            dispatch_activity(activities, start, task.task_token.clone(), task_queue)
+        },
+        .Some(.Cancel(_)) => {
+            .Cancelled(coresdk.activity_result.Cancellation {})
+        },
         .None => activity_failed("activity task had no variant", "Malformed", true),
     }
     let completed: std.Result<(), temporalio.core.CompleteActivityError> = try {
         temporalio.core.Worker.complete_activity_task(core, move token, move status)?
     }
     if completed is .Err(err) {
-        let _ = dbg("temporalio.sdk: activity completion was rejected")
-        let _ = err
+        let reason: str = match move err {
+            temporalio.core.CompleteActivityError.MalformedActivityCompletion { reason: r } => r,
+            temporalio.core.CompleteActivityError.ActivityNotEnabled => "ActivityNotEnabled",
+        }
+        let _ = dbg("temporalio.sdk: activity completion was rejected: ${reason}")
     }
 }
 

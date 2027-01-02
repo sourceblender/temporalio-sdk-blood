@@ -127,6 +127,15 @@ pub struct ActivitySharedState {
     pub attrs: coresdk.workflow_commands.ScheduleActivity,
     pub cancellation_type: coresdk.workflow_commands.ActivityCancellationType,
     pub cancelled_before_sent: bool,
+    /// PORT DIVERGENCE (dated, docs/CLONE-MAP.md): a `.Cancel` that arrives while the machine is
+    /// still in `ScheduleCommandCreated` (their `on_canceled` COLLAPSES — `cancelled_before_sent`,
+    /// the schedule command is dropped, lang resolves `Cancelled(None)`). The port's
+    /// immediate-cancel divergence (an already-cancelled token cancels the child at schedule
+    /// time) needs the activity to RUN and be cancelled with its own details — so the
+    /// `(ScheduleCommandCreated, .Cancel)` arm EMITS the `RequestCancelActivityTask` in the same
+    /// completion (with the PREDICTED event id) and sets this flag to record that the cancel
+    /// preceded the schedule command's send.
+    pub cancel_requested_before_sent: bool,
     pub internal_flags: InternalFlags,
     pub annotations: CommandAnnotations,
 }
@@ -264,6 +273,7 @@ pub fn activity_new(
             attrs: attribs,
             cancellation_type: cancellation_type,
             cancelled_before_sent: false,
+            cancel_requested_before_sent: false,
             internal_flags: internal_flags,
             annotations: annotations,
         },
@@ -309,6 +319,15 @@ pub fn activity_on_event(
         (.ScheduleCommandCreated, .CommandScheduleActivityTask) => {
             .Ok(ActivityTransition { commands: [], next: .ScheduleCommandCreated })
         },
+        // PORT DIVERGENCE (dated, docs/CLONE-MAP.md): the deferred cancel emits its
+        // `RequestCancelActivityTask` while the machine is still at `ScheduleCommandCreated`
+        // (their fsm has no such arm — their cancel reaches `ScheduledActivityCancelCommandCreated`
+        // only after the `ActivityTaskScheduled` event). The command self-loops so
+        // `wm_prepare_commands` can send it alongside the `ScheduleActivityTask` of this same
+        // completion; the activity's cancel-requested state is the server's, not this arm's.
+        (.ScheduleCommandCreated, .CommandRequestCancelActivityTask) => {
+            .Ok(ActivityTransition { commands: [], next: .ScheduleCommandCreated })
+        },
         // ScheduleCommandCreated --(ActivityTaskScheduled, shared on_activity_task_scheduled)-->
         // ScheduledEventRecorded — the id/type determinism check gates on
         // `IdAndTypeDeterminismChecks` (their `internal_flags.borrow_mut().try_use(…,
@@ -334,16 +353,39 @@ pub fn activity_on_event(
             m.shared.scheduled_event_id = sched_dat.event_id
             .Ok(ActivityTransition { commands: [], next: .ScheduledEventRecorded })
         },
-        // ScheduleCommandCreated --(Cancel, shared on_canceled)--> Canceled: cancelled before
-        // sent. The Abandon branch is unreachable from `cancel` (an Abandon machine picks the
-        // `Abandon` event) — their `dbg_panic!` + default.
+        // ScheduleCommandCreated --(Cancel, shared on_canceled)--> their Canceled: cancelled
+        // before sent. The Abandon branch is unreachable from `cancel` (an Abandon machine picks
+        // the `Abandon` event) — their `dbg_panic!` + default.
+        //
+        // PORT DIVERGENCE (dated, docs/CLONE-MAP.md): the non-Abandon `.Cancel` does NOT collapse
+        // — their `on_canceled` sets `cancelled_before_sent` (the schedule command is dropped and
+        // lang resolves `Cancelled(None)`, the activity never running). The port's
+        // immediate-cancel divergence (an already-cancelled token cancels the child at schedule
+        // time) emits the `RequestCancelActivityTask` HERE — in the same completion that carries
+        // the `ScheduleActivityTask` — because their server creates a workflow task on
+        // `ActivityTaskScheduled` (so the deferred `(ScheduledEventRecorded, .Cancel)` emit has a
+        // WFT to ride) while this port's dev server does not: a lone `ScheduleActivityTask`
+        // completion yields no second WFT until the activity's completion is ACCEPTED, and a
+        // `RespondActivityTaskCanceled` is rejected until the activity is cancel-requested
+        // ("unable to mark activity as canceled without activity being request canceled first").
+        // Deferring the emit to the `ActivityTaskScheduled` event therefore circles; emitting now
+        // breaks it. The `scheduled_event_id` is the machine's PREDICTION (wm_cancel_activity sets
+        // it to the event id this completion is about to record) — the server rejects an unset id.
+        // The machine moves to `ScheduledActivityCancelCommandCreated` (the state their
+        // `(ScheduledEventRecorded, .Cancel)` composition reaches) so the cancel-requested and
+        // canceled events resolve it; the port-only arms below absorb the `CommandScheduleActivityTask`
+        // of this same completion and the `ActivityTaskScheduled` confirmation event.
         (.ScheduleCommandCreated, .Cancel) => {
-            m.shared.cancelled_before_sent = true
             if m.shared.cancellation_type is .Abandon {
+                m.shared.cancelled_before_sent = true
                 let _ = dbg("blood-core: can't get on_canceled transition with Abandon cancelation type")
                 .Ok(ActivityTransition { commands: [], next: .Canceled })
             } else {
-                .Ok(ActivityTransition { commands: [.Cancel(.None)], next: .Canceled })
+                m.shared.cancel_requested_before_sent = true
+                .Ok(ActivityTransition {
+                    commands: [.RequestCancellation(activity_request_cancel_command(m))],
+                    next: .ScheduledActivityCancelCommandCreated,
+                })
             }
         },
         // ScheduleCommandCreated --(Abandon, shared on_abandoned)--> Canceled
@@ -402,6 +444,19 @@ pub fn activity_on_event(
         },
         // ScheduledActivityCancelCommandCreated --(CommandRequestCancelActivityTask)--> (self)
         (.ScheduledActivityCancelCommandCreated, .CommandRequestCancelActivityTask) => {
+            .Ok(ActivityTransition { commands: [], next: .ScheduledActivityCancelCommandCreated })
+        },
+        // PORT DIVERGENCE (dated, docs/CLONE-MAP.md): the immediate cancel above reaches
+        // `ScheduledActivityCancelCommandCreated` BEFORE the schedule command is sent and before
+        // the `ActivityTaskScheduled` event is applied — their fsm (which only enters this state
+        // from `ScheduledEventRecorded`) never sees these two events. The command self-loops (the
+        // `ScheduleActivityTask` rides the same completion); the confirmation event records the
+        // server's real event id, correcting the prediction the cancel command carried.
+        (.ScheduledActivityCancelCommandCreated, .CommandScheduleActivityTask) => {
+            .Ok(ActivityTransition { commands: [], next: .ScheduledActivityCancelCommandCreated })
+        },
+        (.ScheduledActivityCancelCommandCreated, .ActivityTaskScheduled(sched_dat)) => {
+            m.shared.scheduled_event_id = sched_dat.event_id
             .Ok(ActivityTransition { commands: [], next: .ScheduledActivityCancelCommandCreated })
         },
         // ScheduledActivityCancelCommandCreated --(ActivityTaskCancelRequested)-->

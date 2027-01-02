@@ -934,14 +934,46 @@ test "activity_machine_transition_coverage" {
     activity_apply(mut m9, .ActivityTaskTimedOut(act_timed_out_dat(5i64, 6i64)), mut observed)
     assert m9.state is .TimedOut
 
-    // H: cancels that beat the send — SCC → Canceled, and the flag the orchestrator's queues
-    // drop on (Cancel and Abandon alike).
+    // H: cancels that beat the send. PORT DIVERGENCE (dated, docs/CLONE-MAP.md): their
+    // `on_canceled` COLLAPSES (SCC → Canceled + `cancelled_before_sent`, the flag the
+    // orchestrator's queues drop on). The port's immediate-cancel machine instead EMITS the
+    // `RequestCancelActivityTask` at (SCC, .Cancel) — the schedule command survives so the
+    // activity runs and is cancelled with its own details — and moves to
+    // ScheduledActivityCancelCommandCreated. The collapse remains for Abandon-type machines
+    // (H4: the (SCC, .Cancel) arm's Abandon branch).
     let m10 = activity_test_machine(10u32)
     activity_apply(mut m10, .Schedule, mut observed)
     activity_apply(mut m10, .Cancel, mut observed)
-    assert m10.state is .Canceled
-    assert m10.shared.cancelled_before_sent == true
-    assert activity_was_cancelled_before_sent(m10)
+    assert m10.state is .ScheduledActivityCancelCommandCreated
+    assert m10.shared.cancel_requested_before_sent == true
+    assert m10.shared.cancelled_before_sent == false
+
+    // H2: the port-only self-loops of the immediate cancel — the schedule command's sent
+    // feedback and the `ActivityTaskScheduled` confirmation event are absorbed by the machine
+    // in ScheduledActivityCancelCommandCreated (their fsm never sees either; the confirmation
+    // corrects the cancel command's predicted event id).
+    activity_apply(mut m10, .CommandScheduleActivityTask, mut observed)
+    assert m10.state is .ScheduledActivityCancelCommandCreated
+    activity_apply(mut m10, .ActivityTaskScheduled(act_scheduled_dat(5i64, "fake_activity", DEFAULT_ACTIVITY_TYPE.clone(), false)), mut observed)
+    assert m10.state is .ScheduledActivityCancelCommandCreated
+    assert m10.shared.scheduled_event_id == 5i64
+
+    // H3: the cancel command's self-loop at ScheduleCommandCreated — the command-issued
+    // feedback of the immediate emit (the port-only arm that lets `wm_prepare_commands` send
+    // it alongside the schedule of the same completion).
+    let m10c = activity_test_machine(10u32)
+    activity_apply(mut m10c, .Schedule, mut observed)
+    activity_apply(mut m10c, .CommandRequestCancelActivityTask, mut observed)
+    assert m10c.state is .ScheduleCommandCreated
+
+    // H4: the Abandon-type collapse — (SCC, .Cancel) → Canceled + the before-sent flag: the
+    // one leg of the row their fsm reaches for Abandon.
+    let m10d = activity_abandon_machine(10u32)
+    activity_apply(mut m10d, .Schedule, mut observed)
+    activity_apply(mut m10d, .Cancel, mut observed)
+    assert m10d.state is .Canceled
+    assert m10d.shared.cancelled_before_sent == true
+    assert activity_was_cancelled_before_sent(m10d)
 
     let m11 = activity_test_machine(11u32)
     activity_apply(mut m11, .Schedule, mut observed)
