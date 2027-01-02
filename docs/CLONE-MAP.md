@@ -59,11 +59,46 @@ follow theirs; see AGENTS.md.
 
 ## Divergence log
 
-- 2027-01-01 — **`preserves_queries` cache 0 and shutdown stay unwired.** Cache 0 still
+> **2027-01-03 — the two entries below are STALE and are marked as such.** They were
+> written on 2027-01-01 and the **gap-fixes-7** lane (also 2027-01-01) dissolved both
+> *after* they were logged. They are kept — the history matters, and a reader comparing
+> against the tree needs to know which is current — but they are no longer the state.
+> The corrections are dated below, and the ledgers they name are the authority:
+>
+> * the **cache-0 / shutdown** entry: dissolved by §"Gap-fixes-7 — cache-0 ending
+>   eviction" and §"Gap-fixes-7 — shutdown does not strand buffered queries" —
+>   `preserves_queries_buffered_during_same_run_eviction` is **36 of 36**, and the
+>   leg passes offline (`blood test packages/core -k preserves_queries` → 1 passed).
+> * the **`a_cached_run`** entry: **narrowed** by gap-fixes-7 (§"The deferred-ledger
+>   harvest" → the `queries.rs` row) — the poll-stream gap was stale, because
+>   `MocksHolder.push_poll` appends to a live scripted queue, so a leg can inject
+>   after the LA heartbeat. The leg was driven; what remains is a **different**
+>   assertion (the zero-query-RPC count), not a missing seam.
+>
+> **What is still a live divergence** is the *cache-0 retention shape* named by the
+> INTEG-TAIL lane (2027-01-02): a finished run leaves the cache at cache 0 before the
+> eviction's activation completes, so a server-side `UnhandledCommand` rejection is not
+> mapped to an eviction reason the way upstream's core maps it. That one is in the
+> INTEG-TAIL section's own "Divergences" list, not here.
+
+- 2027-01-03 — **the `ACTIVITY` transition table carries FOUR port-only rows.** The
+  port's `ACTIVITY_TRANSITIONS` has **33** rows against upstream's activity machine's
+  **29** legs. The extra rows are the **immediate-cancel** divergence (PR #102's
+  cancel-lang-surface lane): upstream's `(ScheduleCommandCreated, .Cancel)` COLLAPSES,
+  while the port emits the `RequestCancelActivityTask` at that point with a **predicted**
+  event id, so two port-only arms absorb the same completion's `CommandScheduleActivityTask`
+  and the `ActivityTaskScheduled` confirmation. **14 of the 15 ported tables still match
+  upstream leg for leg, in both directions**; the `ACTIVITY` table is a **superset**.
+  Measured by `tools/machine-compare.py` (2027-01-03); the detail is in
+  `docs/MACHINE-INV.md` §3c and the source's own `PORT DIVERGENCE` comments. The full
+  rationale is in §"The cancel lang surface — integ-sweep finding (4) closed" (2027-01-02).
+- 2027-01-01 — **~~`preserves_queries` cache 0 and shutdown stay unwired.~~ [STALE —
+  dissolved by gap-fixes-7, 2027-01-01; see the note above.]** Cache 0 still
   drops a finished run (no `RemoveFromCache`). Shutdown-during-eviction would call
   `Worker.initiate_shutdown`, which closes the slot dealer before the buffered queries
   are delivered; that interaction is not proven.
-- 2027-01-01 — **`a_cached_run` was not narrowed.** Their `failed_completion` answers a
+- 2027-01-01 — **~~`a_cached_run` was not narrowed.~~ [STALE — narrowed by gap-fixes-7,
+  2027-01-01; see the note above.]** Their `failed_completion` answers a
   legacy query on `Nondeterminism` / `Fatal`; the test's zero query RPCs are a different
   path (heartbeat, then a history the cache cannot apply, then a non-query NDE). The
   missing seam is a poll stream extended after `force_create_new_workflow_task`.
@@ -7415,3 +7450,55 @@ counts went `priv`), build 6/6, `status.sh --check` + `count-parity --check --se
 green, README's Status block re-measured. The three ledger rows' status cells moved
 `deferred` → `different`, so docs/COUNTS.md's canonical lines re-tallied with them
 (611 rows: 486 matched · 92 different · 31 deferred · 2 unclassified).
+## `worker_heartbeat_sticky_cache_miss` — the flake was the leg's empty replay reply (2027-01-03, branch `feat/sticky-flake`)
+
+Not a port bug in the sticky-cache-miss refetch, and not upstream nondeterminism. Eight isolated
+runs at `dc9b017` produced the same activation sequence every time:
+
+`NewWFT prev_started=0 wft_started=3` → eviction activation → `NewWFT prev_started=3 wft_started=8`
+(partial history, run not in cache — the miss is counted here, before the refetch, matching
+`workflow_stream.rs:315-322`) → replay `InitializeWorkflow` with `history_length=3`.
+
+The leg completed that replay init with **empty commands**. The refetched history's next sequence
+contains `TimerStarted` (event 5). `wm_handle_command_event` then raises
+`nondeterminism("No command scheduled for event")` (`workflow_machines.blood:1241`), the same empty
+pop as upstream `handle_command_event` (`workflow_machines.rs:1198`). `complete_failed_activation`
+reports that failure; the `FailWorkflowTask` RPC sometimes does not return inside the 90s test
+timeout (2 of those 8 runs). A fast RPC left the leg green — the miss counter was already ≥ 1 —
+which is why the gate saw it as a flake rather than a hard failure. No `namespace rate limit
+exceeded`.
+
+Upstream's own leg (`worker_heartbeat_tests.rs:711`) does not hand-complete activations: the
+registered workflow re-executes `execute_activity` on replay, so the command is re-issued. Our
+stand-in must do the same. `cache_miss_ok` already re-issues its timer on a replay init; this leg
+now does too (the original 2s timer, seq 1). Fire and eviction are still completed for whichever
+job arrives. The refetch path is unchanged. The row stays `matched`.
+
+## Finished-run retention — rejection keeps the run; success-at-cache-0 still drops (2027-01-03, branch `feat/sticky-flake`)
+
+Upstream keeps a completed run in the workflow cache until its eviction activation completes.
+`process_post_activation` (`workflow_stream.rs`, the "no more work and we reported workflow
+completion" check) requests `WorkflowExecutionEnding` with no cache-size check, and
+`request_eviction` (`workflow_stream.rs`) finds that run — or replaces the reason. A rejected
+completion never removes the run first: `handle_wft_reporting_errs` (`workflow/mod.rs`) requests
+the eviction while the run is still cached.
+
+Two different holes on our side, checked against the named collisions:
+
+- **Rejection path — port bug, fixed.** A successful lang completion that the server rejects
+  (UnhandledCommand / NotFound / other) used to drop a finished run at cache 0 *before*
+  `wf_handle_wft_reporting_errs`, so the eviction was `NotFound` ("eviction requested for unknown
+  run"). The completion now keeps the machines snapshot on any rejection, then requests the
+  eviction. `signal_workflow_signal_not_handled_on_workflow_completion` runs at cache 0 again;
+  the cache-of-one workaround is gone. This does not touch `complete_failed_activation` (that
+  path already retains until eviction) or the sticky counters (PR #99).
+
+- **Success path at cache 0 — deliberate, not changed.** A finished run whose completion the
+  server accepts still leaves the cache the moment the completion returns (`keep_finished` is
+  false unless `max_cached_workflows > 0` or `evict_finished_at_zero`). The observable that
+  differs: `Worker.request_workflow_eviction` after that completion is `NotFound` at cache 0;
+  upstream finds the run and queues (or replaces) `WorkflowExecutionEnding`. Collides with the
+  M4c pin, not with sticky-cache or the failure path: hello-world and the redelivery legs assert
+  `retained == 0` immediately (`hello_world_live_tests.blood`). Turning ending-eviction on by
+  default would break that pin. `query_after_execution_complete (evict)` keeps the cache-of-one
+  workaround so `keep_finished` retains the run; the reason is written at the leg.

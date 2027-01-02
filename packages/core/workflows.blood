@@ -183,8 +183,9 @@ pub struct WorkflowsState {
     /// for that run reuses them instead of bootstrapping fresh. Retained entries hold no permit;
     /// `shutdown` drains them. With `max_cached_workflows > 0` these entries are the idle half of
     /// the run cache and evict by LRU (M6 L0-b); at 0 the retention of an *unfinished* run is
-    /// unbounded (the M4c stand-in — see docs/CLONE-MAP.md). A *finished* run at 0 is dropped
-    /// unless `evict_finished_at_zero` is set.
+    /// unbounded (the M4c stand-in — see docs/CLONE-MAP.md). A *finished* run at 0 is dropped on a
+    /// successful completion unless `evict_finished_at_zero` is set. A rejected completion still
+    /// retains it, so `wf_handle_wft_reporting_errs` can find the run.
     pub retained: std.Map<str, WorkflowMachines> = std.Map.new<str, WorkflowMachines>(),
     /// The worker's run-cache capacity (their `WorkerConfig.max_cached_workflows`): the bound of
     /// the LRU over `outstanding` + `retained` runs. 0 = the harness's no-cache mode — unfinished
@@ -2310,11 +2311,12 @@ priv fn wf_activation_completed(
     // holds no permit (the task's permit is released below, like their `ManagedRun`'s).
     // A FINISHED run is retained when the cache is nonzero, or when zero-size ending
     // eviction is on — their `process_post_activation` keeps it cached until its
-    // WorkflowExecutionEnding eviction completes. The default cache-0 drop is the M4c
-    // stand-in. M6 L0-b / gap-fixes-7.
+    // WorkflowExecutionEnding eviction completes. The default cache-0 drop on a *successful*
+    // completion is the M4c stand-in. A rejected completion always keeps the snapshot: their
+    // `handle_wft_reporting_errs` requests eviction while the run is still cached
+    // (`workflow/mod.rs`). M6 L0-b / gap-fixes-7.
     let workflow_finished: bool = wm_workflow_is_finished(wfm)
-    let retained_machines: std.Option<WorkflowMachines> =
-        if !workflow_finished || keep_finished { .Some(wfm.clone()) } else { .None }
+    let machines_snapshot = wfm.clone()
     let sdk_metadata = wm_metadata_for_wft_complete(move wfm)
 
     // Their autocomplete arm: a heartbeat core sends without lang reuses the behavior lang
@@ -2408,27 +2410,32 @@ priv fn wf_activation_completed(
         UsedMeteredSemPermit.release(move task.permit)
     }
     // Retention lands here — outside the outstanding map, so no permit rides with it.
-    match move retained_machines {
-        .Some(m) => {
-            let m2 = m
+    // A rejected completion keeps the run even at cache 0: their `handle_wft_reporting_errs`
+    // (`workflow/mod.rs`) requests the eviction while the run is still cached. Dropping first
+    // made that request `NotFound` ("eviction requested for unknown run").
+    let rejected: bool = sent.is_err()
+    let keep_run: bool = !workflow_finished || keep_finished || rejected
+    if keep_run {
+        let m2 = machines_snapshot
+        if !rejected {
             match reset_to {
                 .Some(id) => wm_reset_last_started_id(mut m2, id),
                 .None => (),
             }
-            let _ = std.sync.Shared.with_mutex(state, { mut s => {
-                s.retained.insert(run_id.clone(), m2)
-                // Their `get_mut` on the completion touched the run — it is the MRU now.
-                // M6 L0-b.
-                s.lru = run_lru_touch(s.lru, run_id.clone())
-            } })
-        },
-        .None => {
-            // The finished run left the cache at zero — their `runs.remove` drops its LRU
-            // entry too. M6 L0-b.
-            let _ = std.sync.Shared.with_mutex(state, { mut s => {
-                s.lru = run_lru_remove(s.lru, run_id.clone())
-            } })
-        },
+        }
+        let _ = std.sync.Shared.with_mutex(state, { mut s => {
+            s.retained.insert(run_id.clone(), m2)
+            // Their `get_mut` on the completion touched the run — it is the MRU now.
+            // M6 L0-b.
+            s.lru = run_lru_touch(s.lru, run_id.clone())
+        } })
+    } else {
+        let _ = machines_snapshot
+        // The finished run left the cache at zero — their `runs.remove` drops its LRU
+        // entry too. M6 L0-b. Successful completion only; a rejection took the branch above.
+        let _ = std.sync.Shared.with_mutex(state, { mut s => {
+            s.lru = run_lru_remove(s.lru, run_id.clone())
+        } })
     }
     wf_replay_evict_if_finished(state, run_id.clone(), replay_finished)
     // Their `evict_after_report`: the activation is done and the run is retained, so the
@@ -2472,7 +2479,8 @@ priv fn wf_activation_completed(
         )
         // Their `handle_wft_reporting_errs`: the rejection evicts the run (NotFound →
         // TaskNotFound, UnhandledCommand → UnhandledCommand, else Fatal) and lang sees `Ok`.
-        // An unfinished run was retained above, so the request finds it.
+        // The run was retained above — unfinished, or finished-but-rejected — so the request
+        // finds it.
         wf_handle_wft_reporting_errs(state, run_id.clone(), move e)
     }
 }

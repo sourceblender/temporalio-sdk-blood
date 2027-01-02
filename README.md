@@ -27,10 +27,16 @@ The numbers above are **generated** — `tools/status.sh` measures them and rewr
 this block; CI fails if the block and the measurement disagree. Refresh it with
 `sh tools/status.sh --write` before opening a PR (see [CONTRIBUTING.md](CONTRIBUTING.md)).
 
-The 47 offline skips are live-gated (46 live legs + the `TODO(envelope)` leg, which is
-capped by grpc 0.0.28's 4 MiB h2 send limit); the 5 live skips are the sdk-rust
-`hello-world-worker` interop legs (they need `TEMPORAL_RUST_WORKER=1`) plus that same
-envelope leg. The parity roll-up is [docs/COUNTS.md](docs/COUNTS.md).
+The 93 offline skips are live-gated (92 live legs + the `TODO(envelope)` leg, which is
+capped by grpc 0.0.28's 4 MiB h2 send limit); the 9 live skips are the sdk-rust
+`hello-world-worker` interop legs (4 of them need `TEMPORAL_RUST_WORKER=1`), the four
+deferred worker-heartbeat legs, and that same envelope leg. The parity roll-up is
+[docs/COUNTS.md](docs/COUNTS.md).
+
+The live row is a **clean-run** figure: `temporalio.core.live` has order-sensitive legs
+that fail intermittently against a busy dev server, and one leg
+(`worker_heartbeat_sticky_cache_miss`) is known to fail ~1 run in 5 and is under
+investigation. The **offline** row is 0-failed on every run ([docs/SUBMISSION.md](docs/SUBMISSION.md) §5).
 
 ## Packages
 
@@ -129,22 +135,31 @@ tools/build-examples.sh --list-targets
 
 Every intentional difference from sdk-rust is a dated entry in
 [docs/CLONE-MAP.md](docs/CLONE-MAP.md) (divergence log, plus per-slice notes).
-The lane parity roll-up is [docs/COUNTS.md](docs/COUNTS.md). Contributor workflow:
-[CONTRIBUTING.md](CONTRIBUTING.md). Agent rules: [AGENTS.md](AGENTS.md).
+The lane parity roll-up is [docs/COUNTS.md](docs/COUNTS.md). The public-API diff against
+sdk-rust is [docs/API-AUDIT.md](docs/API-AUDIT.md), and the state machine inventory is
+[docs/MACHINE-INV.md](docs/MACHINE-INV.md). **[docs/SUBMISSION.md](docs/SUBMISSION.md)**
+is the summary a reviewer reads first — the evidence, how to verify it in ten minutes, the
+divergences grouped by why they exist, what is *not* done, and the numbers we are least
+sure about. Contributor workflow: [CONTRIBUTING.md](CONTRIBUTING.md). Agent rules:
+[AGENTS.md](AGENTS.md).
 
 ## Known limitations
 
-- Sends are capped at 4 MiB (`grpc` hardcodes `max_send_body`); Temporal's 128 MiB cap is unreachable — upstream Blood gap ([CLONE-MAP](docs/CLONE-MAP.md) spike results, ENVELOPE BLOCKER).
+Each bullet is one limitation and the CLONE-MAP section that records it.
+
+- Sends are capped at 4 MiB (`grpc` hardcodes `max_send_body`); Temporal's 128 MiB cap is unreachable — upstream Blood gap ([CLONE-MAP](docs/CLONE-MAP.md) §"Spike results" → "ENVELOPE BLOCKER (open)", 2026-12-31).
 - No Nexus: no Nexus machine, no Nexus client, worker-command polling stays off. This is a **phasing decision**,
-  dated and costed in [CLONE-MAP §Scope decision](docs/CLONE-MAP.md) and sized in [docs/NEXUS-SCOPE.md](docs/NEXUS-SCOPE.md)
+  dated and costed in [CLONE-MAP §"Scope decision — Nexus is PHASED for the submission"](docs/CLONE-MAP.md) (2027-01-01) and sized in [docs/NEXUS-SCOPE.md](docs/NEXUS-SCOPE.md)
   (54 named tests, core slice 4-5 lanes); it also holds back server-initiated activity cancellation, which rides
   the Nexus task queue upstream and is named rather than quietly dropped.
-- Resource-based slot supplier is not implemented (`blood pkg search sysinfo` is empty); `SlotSupplierOptions.ResourceBased` fails `ResourceBasedNotImplemented` ([CLONE-MAP](docs/CLONE-MAP.md) M6 L0-d).
-- Lang polls are sequential: `fn` is not `Portable` in Blood 0.0.28, measured ([CLONE-MAP](docs/CLONE-MAP.md) poll-shutdown section).
-- `envconfig` is ported: `ClientOptions.load_from_config` reads `TEMPORAL_CONFIG_FILE` / `TEMPORAL_PROFILE` and a TOML profile, plus `TEMPORAL_ADDRESS`, `TEMPORAL_NAMESPACE`, `TEMPORAL_API_KEY` and the `TEMPORAL_TLS_*` family from the environment. TLS-on (scheme / `tls_options`) and the server CA are applied at channel open; client certificates and a differing SNI are refused (see the TLS bullet). The examples still read `TEMPORAL_ADDRESS` / `TEMPORAL_NAMESPACE` directly, so a stray `temporal.toml` cannot change the hello-world ([CLONE-MAP](docs/CLONE-MAP.md) divergence log, 2026-12-31; PR #72).
-- Plugins are deferred (`ClientPlugin`, `worker_plugin`); the replayer's eager plugin is the only seed ([CLONE-MAP](docs/CLONE-MAP.md) Lane 5 deferred ledger; Lane 8 stage 5 builder table).
-- Deployment versioning is the build-id arm only (`WorkerVersioningStrategy::None { build_id }`); `WorkerDeploymentBased` is absent ([CLONE-MAP](docs/CLONE-MAP.md) worker-heartbeat divergences; Lane 8 stage 5 builder table).
-- TLS at connect is partial: an `https://` target or a set `tls_options` opens `grpc.ChannelConfig.tls_url` (custom CA, or the system roots). A matching `domain` is the connect host, which is what gets verified. Client certificates, a SNI that differs from the connect host, and disabling host verification are not expressible — Blood's channel takes a trust store and always verifies `url.host` — so those options fail the connect rather than being silently dropped. A Temporal Cloud target with a public CA and no mTLS is reachable; mTLS is not ([CLONE-MAP](docs/CLONE-MAP.md); [POLISH](docs/POLISH.md) #8).
+- Resource-based slot supplier is not implemented (`blood pkg search sysinfo` is empty); `SlotSupplierOptions.ResourceBased` fails `ResourceBasedNotImplemented` ([CLONE-MAP](docs/CLONE-MAP.md) §"M6 L0-d — worker tuner / slot suppliers" → "Resource-based verdict", 2027-01-01).
+- Lang polls are sequential: `fn` is not `Portable` in Blood 0.0.28, measured ([CLONE-MAP](docs/CLONE-MAP.md) §"Poll shutdown + client RPC widening", 2027-01-01).
+- `envconfig` is ported: `ClientOptions.load_from_config` reads `TEMPORAL_CONFIG_FILE` / `TEMPORAL_PROFILE` and a TOML profile, plus `TEMPORAL_ADDRESS`, `TEMPORAL_NAMESPACE`, `TEMPORAL_API_KEY` and the `TEMPORAL_TLS_*` family from the environment. TLS-on (scheme / `tls_options`) and the server CA are applied at channel open; client certificates and a differing SNI are refused (see the TLS bullet). The examples still read `TEMPORAL_ADDRESS` / `TEMPORAL_NAMESPACE` directly, so a stray `temporal.toml` cannot change the hello-world ([CLONE-MAP](docs/CLONE-MAP.md) §"envconfig", 2027-01-01 — PR #72; the divergence log's 2026-12-31 `envconfig` entry was superseded by it).
+- Plugins are deferred (`ClientPlugin`, `worker_plugin`); the replayer's eager plugin is the only seed ([CLONE-MAP](docs/CLONE-MAP.md) §"M6 Lane 8 stage 5" → "Builder surface" and "Divergences", 2027-01-01; §"M6 Lane 5" → "Deferred (blocked)").
+- Deployment versioning is the build-id arm only (`WorkerVersioningStrategy::None { build_id }`); `WorkerDeploymentBased` is absent ([CLONE-MAP](docs/CLONE-MAP.md) §"Worker heartbeat loop" → "Divergences", 2027-01-01; §"M6 Lane 8 stage 5" → "Builder surface").
+- TLS at connect is partial: an `https://` target or a set `tls_options` opens `grpc.ChannelConfig.tls_url` (custom CA, or the system roots). A matching `domain` is the connect host, which is what gets verified. Client certificates, a SNI that differs from the connect host, and disabling host verification are not expressible — Blood's channel takes a trust store and always verifies `url.host` — so those options fail the connect rather than being silently dropped. A Temporal Cloud target with a public CA and no mTLS is reachable; mTLS is not ([CLONE-MAP](docs/CLONE-MAP.md) §"envconfig" → "TLS fields (POLISH #8 — updated 2027-01-01)", 2027-01-01 — the TLS lane landed in PR #87; [POLISH](docs/POLISH.md) #8).
+- The client worker registry is **multi-worker** and ported: their `slot_providers` + `all_workers` map becomes one registration-ordered `Vec<ClientWorkerEntry>`, with the registration lifecycle (`Worker.register_on` … `finalize_shutdown`), the N-worker eager-start selection, and **18 of their `worker.rs` legs passing by name** + 5 lifecycle legs + a live two-workers-on-one-queue leg ([CLONE-MAP](docs/CLONE-MAP.md) §"Client worker registry — multi-worker", 2027-01-01). **What is deferred is only the production shuffle order** — upstream shuffles the selection order in production builds, the port is always registration-ordered; it only reorders which same-queue worker answers an eager reservation.
+- A finished run leaves the cache at cache 0 before the eviction's activation completes, so a server-side `UnhandledCommand` rejection is not mapped to an eviction reason the way upstream's core maps it ([CLONE-MAP](docs/CLONE-MAP.md) §"INTEG-TAIL — the live-integration sweep's leftovers, re-verified" → "Divergences", 2027-01-02).
 
 ## Security
 

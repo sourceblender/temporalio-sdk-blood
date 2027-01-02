@@ -1025,15 +1025,13 @@ test "live integ: fail_wf_task — the failed task is retried by the server and 
 // 1..=2`); the port loops until the observable arrives**, bounded by the poll budget. The
 // observable is the `[SignalWorkflow, FireTimer]` activation, not an iteration count.
 //
-// Divergence (2027-01-02): **the port's core runs with a run cache of ONE, not the harness's
-// cache of ZERO.** The `UnhandledCommand` eviction has to FIND the run: the core's
-// `wf_request_eviction` drops a request for a run that is in neither `outstanding` nor
-// `retained` ("eviction requested for unknown run"), and a FINISHED run at cache 0 leaves the
-// cache the moment its completion returns — before the server's rejection is mapped. With a
-// cache of one the finished run is retained, the eviction is found, and the reason is the
-// `UnhandledCommand` the server sent. This is the SAME observable their leg reads; only the
-// cache size differs. The cache-of-zero shape is the standing M4c stand-in for "unbounded
-// retention", and it is the reason this leg needs the cache of one.
+// The rejection path retains the run at cache 0. Upstream's `handle_wft_reporting_errs`
+// (`crates/sdk-core/src/worker/workflow/mod.rs`) requests the eviction while the run is still
+// in the cache. The port used to drop a finished run before that call, so the request was
+// `NotFound` and this leg needed a cache of one. A rejected completion now keeps the snapshot
+// and the `UnhandledCommand` eviction is found at the harness default (cache 0). The
+// success-path drop (a finished run leaves immediately when the server accepts) is a different
+// rule — see the query-after-evict leg.
 // ---------------------------------------------------------------------------------------------
 
 test "live integ: signal_workflow_signal_not_handled_on_workflow_completion — the unhandled signal arrives after the eviction" {
@@ -1079,7 +1077,9 @@ test "live integ: signal_workflow_signal_not_handled_on_workflow_completion — 
             defer std.sync.Shared.release_mutex(move counters)
             let scaler = std.sync.Shared.new_mutex(new_poll_scaler_state(poller_behavior, capabilities.poller_autoscaling))
             defer std.sync.Shared.release_mutex(move scaler)
-            let workflows = new_workflows_state_with_cache("default", 100u64, 1u64)
+            // Cache 0. A rejected completion retains the run so the UnhandledCommand eviction
+            // is found; see the header. The success-path cache-of-one workaround is the other leg.
+            let workflows = new_workflows_state("default", 100u64)
             defer std.sync.Shared.release_mutex(move workflows)
             let activities = new_activity_task_manager_state()
             defer std.sync.Shared.release_mutex(move activities)
@@ -1220,9 +1220,8 @@ test "live integ: signal_workflow_signal_not_handled_on_workflow_completion — 
                     assert evicted
                     let _ = dbg("integ-sig-unhandled: the unhandled signal arrived after the eviction")
 
-                    // The run cache holds the FINISHED run (the leg runs the core with a
-                    // cache of ONE, so the rejection's eviction can find it — see the
-                    // divergence note); the run itself is gone from the WORKING set.
+                    // Cache 0. The rejection retained the run only until its eviction activation
+                    // completed; the working set is empty.
                     Worker.shutdown(worker)
                     assert Shutdown.is_triggered()
                     assert AllPermitsTracker.all_done(worker.tracker)
@@ -1669,11 +1668,18 @@ priv fn live_query_response_cmd(
 // eviction seam — upstream's `core.request_workflow_eviction(&run_id)`) is called with the
 // run's id; the eviction activation ships; then the three queries are answered.
 //
-// Divergence (2027-01-02): **the port's core runs with a run cache of ONE, not the harness's
-// cache of ZERO.** The eviction has to FIND the run, and a FINISHED run at cache 0 leaves the
-// cache the moment its completion returns ("eviction requested for unknown run"). With a
-// cache of one the finished run is retained and the eviction is issued — which is exactly
-// what upstream's `do_evict: true` case exercises. Same reason as the unhandled-signal leg.
+// Workaround (2027-01-03): **this leg still runs the core with a cache of ONE.** Upstream
+// keeps a finished run until its eviction activation completes
+// (`workflow_stream.rs` `process_post_activation`, the `WorkflowExecutionEnding` request at
+// the "no more work and we reported workflow completion" check; `request_eviction` then finds
+// the run, or replaces that reason). Our success path drops a finished run at cache 0 the
+// moment the completion returns (`workflows.blood` `keep_finished`), so a later
+// `Worker.request_workflow_eviction` is `NotFound`. That drop is deliberate: hello-world and
+// the redelivery legs assert `retained == 0` immediately (`hello_world_live_tests.blood`).
+// It is not the sticky-cache counters (PR #99; sticky is off at cache 0, and cache > 0 already
+// retains) and not `complete_failed_activation` (that path already retains until eviction).
+// Cache of one is the knob that engages the retention upstream has at cache 0. The rejection
+// path (the unhandled-signal leg) does not need it.
 //
 // Divergence (2027-01-02): **the port asserts the eviction's REASON is `LangRequested`** (the
 // core's `Worker.request_workflow_eviction` passes that reason), where upstream's leg asserts
@@ -1772,10 +1778,9 @@ test "live integ: query_after_execution_complete (evict) — the evicted run sti
                     // Step 2: the eviction is REQUESTED (upstream's
                     // `core.request_workflow_eviction(&run_id)`).
                     let req = Worker.request_workflow_eviction(worker, run_id)
-                    // The run is in the cache (the cache of one keeps the finished run), so
-                    // the request is QUEUED — not `NotFound`. The run's own completion already
-                    // requested the ending eviction, so the reason is REPLACED by the most
-                    // recent one (the core's "always store the most recent eviction reason").
+                    // Cache of one keeps the finished run (the success-path workaround in the
+                    // header). The completion already requested the ending eviction, so this
+                    // request replaces the reason ("always store the most recent eviction reason").
                     assert req is .Requested || req is .AlreadyRequested
                     let _ = dbg("integ-q-after-evict: the eviction was requested")
 
