@@ -8451,9 +8451,9 @@ descriptor + dispatch from the impl block; the port hand-writes the literal, the
 **with three substantive pockets**, verified missing against both trees and landed:
 
 1. **The descriptor projection** — their `WorkflowDefinitionDescriptor` is a NAMED value with
-   consumers (`list_workflows`' wasm export, `workflow/src/lib.rs:156-158`; the registry's
+   consumers (`list_workflows`' wasm export, `workflow/src/lib.rs:155-158`; the registry's
    `workflow_definitions()` iterator, `workflow_registry.rs:174-177`; the replayer's
-   `.workflow_definitions().count()` leg, `workflow_replayer_tests.rs:629-634`). The port could
+   `.workflow_definitions().count()` leg, `workflow_replayer_tests.rs:627-635`). The port could
    enumerate (`WorkflowDefinitions.all/len` — the replayer leg pins it) but had NO
    descriptor-shaped value, and `has_validator` was never ENUMERATED. Landed:
    `packages/workflow/runtime_types.blood` (their `runtime/types.rs:31-58`) +
@@ -8480,9 +8480,9 @@ the guards.
 
 | their test | ours | notes | status |
 |---|---|---|---|
-| `workflow_replayer_tests.rs::workflow_replayer_applies_plugins`'s `.workflow_definitions().count() == 1` (:629-634) | `replay_tests.blood::workflow_replayer_applies_plugins` (the `WorkflowDefinitions.len(registered) == 1` assertion) | the count leg — ALREADY LANDED (Lane 7); this lane adds the descriptor enumeration beside it | matched |
+| `workflow_replayer_tests.rs::workflow_replayer_applies_plugins`'s `.workflow_definitions().count() == 1` (:627-635) | `replay_tests.blood::workflow_replayer_applies_plugins` (the `WorkflowDefinitions.len(registered) == 1` assertion) | the count leg — ALREADY LANDED (Lane 7); this lane adds the descriptor enumeration beside it | matched |
 | `workflow_definitions.rs`'s `definition()` codegen — `WorkflowImplementation::definition()` (:1390-1399) | `registration_tests.blood::a registered workflow projects its handler descriptor` | the projection leg — `RegisteredWorkflow.definition`; the full descriptor (the names, `has_validator` true/false, the FALSE init fields) | matched |
-| `workflow/src/lib.rs`'s `list_workflows` (:156-158) + `workflow_registry.rs`'s `workflow_definitions()` (:174-177) | `registration_tests.blood::list_workflows enumerates every registered workflow's descriptor` | the enumeration leg — `WorkflowDefinitions.descriptors`, registration order | matched |
+| `workflow/src/lib.rs`'s `list_workflows` (:155-158) + `workflow_registry.rs`'s `workflow_definitions()` (:174-177) | `registration_tests.blood::list_workflows enumerates every registered workflow's descriptor` | the enumeration leg — `WorkflowDefinitions.descriptors`, registration order | matched |
 | `client_interactions.rs::test_fallible_query` (:429) | `signal_query_tests.blood::a fallible query answers its failure, then its success after the signal` | the fallible query — the input-carrying `json_query_call` adapter (NEW) + the `.Err(.Failed)` → `QueryResult::Failed` path; their driver is the typed handle (client-side), the port drives the executor; the counter is DERIVED from the deliveries (the stage-2a divergence) | matched |
 | `instance.rs`'s `decode_signal_input` Err arm — `start_signal_routine` (:554-594) | `signal_query_tests.blood::a signal payload that is not the handler's type fails the workflow task` | the typed signal decode failure — their `InterceptedFuture::ready(Err)` → `fail_wft`; the port's `json_signal_call` decode → `.Err(.Failed)` → `failed_task` | matched |
 | `instance.rs`'s `GuestWorkflowInstance::instantiate` — `from_payloads` Err (:378) | `signal_query_tests.blood::a workflow argument that is not the run's type fails the workflow` | the run-input decode failure — their instantiation-time factory failure; the port's run-internal adapter failure (the replay-from-the-start shape — the instantiation IS the first execution) | different — the layer |
