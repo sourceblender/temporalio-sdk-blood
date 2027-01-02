@@ -7526,18 +7526,22 @@ grep -rhoE '\bWorkflowService::[a-z_]+' crates/client/src crates/sdk-core/src \
 #   -> 28
 ```
 
-**28 WorkflowService RPCs are what a client can actually reach. The port now implements 28 of 28
-of them — 100 % of the reachable surface** — plus 9 further RPCs that upstream reaches from other
-layers (the worker's `StartWorkflowExecution` / `PollActivityTaskQueue` / `RecordWorkerHeartbeat` /
-`QueryWorkflow`, the connect path's `GetSystemInfo`, and `DescribeWorker` / `ListWorkers` /
-`ListScheduleMatchingTimes`, which upstream's own integration tests call).
+**28 WorkflowService RPCs are what `WorkflowService::` matches. The port implements 28 of 28
+of them.** This paragraph used to call that "100 % of the reachable surface". It is not —
+the pattern misses tonic-style sites, and `PollWorkflowTaskQueue` is not in the 28.
+Corrected 2027-01-02; see "Three RPC denominators" below. The port also implements RPCs
+this pattern does not name (`StartWorkflowExecution` / `PollActivityTaskQueue` /
+`RecordWorkerHeartbeat` / `QueryWorkflow`, `GetSystemInfo`, `DescribeWorker` /
+`ListWorkers` / `ListScheduleMatchingTimes`).
 
 The two denominators are pinned in code, so they cannot drift apart silently:
 `packages/client/client_rpc_surface_tests.blood`'s
-`the_client_layer_denominator_is_the_call_sites_not_the_declarations` (28 call sites, all of
-them WorkflowService RPCs the proto declares, all distinct) and
-`the_ported_set_covers_the_upstream_client_layer_calls` (the port's coverage, asserted by the
-MISSING list, which is now empty).
+`the_proxier_call_site_set_is_28_declared_workflow_service_rpcs` (28 call sites, all of
+them WorkflowService RPCs the proto declares, all distinct; renamed 2027-01-02 from
+`the_client_layer_denominator_is_the_call_sites_not_the_declarations`) and
+`the_ported_set_covers_the_proxier_workflow_service_call_sites` (the port's coverage of
+that 28, asserted by the MISSING list, which is empty; renamed the same day from
+`the_ported_set_covers_the_upstream_client_layer_calls`).
 
 ### Part 2 — the seven pass-throughs ported
 
@@ -7634,3 +7638,65 @@ seam (`packages/sdk` worker run + `packages/workflow` registrations). Not this l
 `fail_legacy_query` (`with_nde: true`) does not need the set: their convert requires
 `kind == Task`, and that leg's query failure is `LegacyQuery`. It still needs the live
 closed-workflow query replay to surface `TMPRL1100`.
+
+## The live-load class is not a jobs cap (2027-01-02, branch `feat/live-load`)
+
+The gate's third live-failure class was wall-clock load: two consecutive cacheless full
+live runs failed 1 and 2 legs, a **different leg each time**, zero `namespace rate limit`
+lines, and the first failure text was `workflows.blood:744: error reporting WFT to server:
+UnhandledCommand`. Each of those legs passes in isolation. The hypothesis was that
+`blood test`'s default parallelism (`BLOOD_JOBS`, from the RAM/cgroup limit) starves a
+poller until the server expires the workflow task.
+
+**Not shipped.** A jobs cap does not remove the class, and it is not affordable relative
+to the run that is already clean.
+
+The dev server on `127.0.0.1:7233` had **5032 running workflows** (up 7h43m). It was
+restarted (`brew services restart temporal`) before the measurement, because that backlog
+is a confound for a wall-clock experiment. Then cacheless `TEMPORAL_LIVE=1 blood test`
+(`BLOOD_NO_VERDICT_CACHE=1`):
+
+| setting | runs | failures | wall clock | what failed |
+|---|---|---|---|---|
+| `BLOOD_JOBS=1` | 6 | 2 | 157s cold, then 68 / 99 / 88 / 80 / 99s | both failures: `worker_heartbeat_failure_metrics` `timeout cases=1: case timed out after 30000 ms`. Zero `UnhandledCommand`. Zero rate-limit lines. |
+| default `BLOOD_JOBS` (unset) | 3 | 0 | 22 / 22 / 21s | 1151 passed, 9 skipped, every run |
+
+The heartbeat timeout is **not** the parallel-jobs class. Five isolation runs at
+`BLOOD_JOBS=1` were 1 timeout (44s) and 4 passes (3–6s). A traced hang
+(`--show-output`, 40s timeout) completes every activity attempt, then blocks in
+`Worker.poll_workflow_activation`. The poll logs `NewWFT … prev_started=3 wft_started=9`
+and a second `NewWFT … prev_started=0 wft_started=3` for the same run, and never returns
+an activation. That is inside `Workflows.Stub.next_workflow_activation`
+(`packages/core/workflows.blood`), the path whose comment says upstream's
+`buffer_wft_if_outstanding_work` is not ported. Raising the runner timeout does not
+deliver a swallowed activation. Raising `workflow_task_timeout` does not either — the
+task was already received. **Do not edit that production file from this lane**; the
+buffer work is in flight there. A test-side wait cannot observe an activation the
+machinery does not return.
+
+`BLOOD_JOBS=1` is therefore not wired into `tools/status.sh` or the CI live job. It
+makes the measurement 3–7× slower (68–157s vs 21–22s) and still fails the one leg that
+fails alone. The rotating-leg `UnhandledCommand` class was not reproduced on the
+restarted server at either setting (9 full runs, 0 occurrences). The practical rule
+from the rate-limit section still stands for **overlapping** suites. It does not justify
+serializing one suite.
+
+## Three RPC denominators, not a reachable 28 (2027-01-02, branch `feat/live-load`)
+
+PR #110 published "37 of 123" and called **28** the reachable denominator, measured by
+`grep -rhoE '\bWorkflowService::[a-z_]+'` over upstream `crates/client/src` and
+`crates/sdk-core/src`. All 28 are ported. The word "reachable" is wrong:
+`PollWorkflowTaskQueue` is not in that 28, and every worker calls it. The pattern only
+sees `proxier!` sites. Tonic-style sites (`.poll_workflow_task_queue(request)` at
+`crates/sdk-core/src/worker/client.rs:527`, `.get_system_info(...)` in
+`crates/client/src/retry.rs`) are invisible.
+
+| tier | count | command |
+|---|---:|---|
+| proto declarations | 123 | `grep -cE '^\s*rpc ' packages/protos/protos/api_upstream/temporal/api/workflowservice/v1/service.proto` |
+| proxier `WorkflowService::` sites | 28 | `grep -rhoE '\bWorkflowService::[a-z_]+' crates/client/src crates/sdk-core/src \| sed 's/.*:://' \| sort -u \| wc -l` (reference checkout) |
+| any call site in those two source trees | 54 | the union of that pattern and `.snake(` whose name is a proto RPC; the script is in docs/API-AUDIT.md |
+
+The test that used to be named `the_ported_set_covers_the_upstream_client_layer_calls` is
+now `the_ported_set_covers_the_proxier_workflow_service_call_sites`. It proves the 28-tier
+only. The Status row's `of 123` is unchanged — that formula did not change.
