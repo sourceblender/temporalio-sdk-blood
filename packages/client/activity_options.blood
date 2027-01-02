@@ -1,0 +1,339 @@
+namespace temporalio.client
+
+// Options for starting, describing, listing, counting, cancelling and terminating a standalone
+// activity.
+//
+// Ported from temporalio/sdk-rust `crates/client/src/options_structs.rs` (`ActivityStartOptions`
+// and the activity option structs / id-policy enums) and `crates/common-wasm/src/lib.rs`
+// (`ActivityCloseTimeouts`) and `crates/common-wasm/src/priority.rs` (`Priority`) @ 5aee6c9.
+//
+// Divergences (docs/CLONE-MAP.md, dated 2027-01-02):
+//   * `ActivityCloseTimeouts` already lives in `temporalio.workflow` (their common-wasm type,
+//     placed next to the workflow command options). The client package does not depend on the
+//     workflow package, so this file keeps the client-facing copy their `Client::start_activity`
+//     takes. The two enums have the same variants.
+//   * `search_attributes` is `Option<Vec<SearchAttributeField>>`, the same split
+//     `WorkflowStartOptions` uses for their typed `SearchAttributes`. The typed key/value
+//     wrapper is not a second type here.
+//   * Their builders (`bon::Builder`) are functions: `ActivityStartOptions.new` plus
+//     `with_start_to_close_timeout` / `with_schedule_to_close_timeout`. Optional fields default
+//     on the struct, which is their `#[builder(default)]`.
+
+/// Represents Activity schedule-to-close and start-to-close timeouts for the purposes of
+/// specifying Activity options. Specifying at least one of them is required, but specifying
+/// both is also allowed. Note that this type does not cover all available timeout options for
+/// an Activity.
+@derive(Copy, std.Eq, std.Show)
+pub enum ActivityCloseTimeouts {
+    /// Total time the Activity is allowed to run, including retries.
+    ScheduleToClose(std.time.Duration),
+    /// Maximum time of a single Activity execution attempt. Note that the Temporal Server doesn't
+    /// detect Worker process failures directly. It relies on this timeout to detect that an
+    /// Activity that didn't complete on time. So this timeout should be as short as the longest
+    /// possible execution of the Activity body. Potentially long running Activities must specify
+    /// `heartbeat_timeout` in options and heartbeat from the activity periodically for timely
+    /// failure detection.
+    StartToClose(std.time.Duration),
+    /// Applies both execution-attempt and overall-completion bounds.
+    ScheduleAndStartToClose {
+        /// Total time the Activity is allowed to run, including retries.
+        schedule_to_close: std.time.Duration,
+        /// Maximum time of a single Activity execution attempt.
+        start_to_close: std.time.Duration,
+    },
+}
+
+/// Returns the schedule-to-close bound, if this value carries one (their
+/// `ActivityCloseTimeouts::schedule_to_close`).
+pub fn ActivityCloseTimeouts.schedule_to_close(t: ActivityCloseTimeouts) -> std.Option<std.time.Duration> {
+    match t {
+        .ScheduleToClose(d) => .Some(d),
+        .StartToClose(_) => .None,
+        .ScheduleAndStartToClose { schedule_to_close, start_to_close: _ } => .Some(schedule_to_close),
+    }
+}
+
+/// Returns the start-to-close bound, if this value carries one (their
+/// `ActivityCloseTimeouts::start_to_close`).
+pub fn ActivityCloseTimeouts.start_to_close(t: ActivityCloseTimeouts) -> std.Option<std.time.Duration> {
+    match t {
+        .ScheduleToClose(_) => .None,
+        .StartToClose(d) => .Some(d),
+        .ScheduleAndStartToClose { schedule_to_close: _, start_to_close } => .Some(start_to_close),
+    }
+}
+
+/// Specifies behavior when starting a standalone activity if there's a *closed* activity with
+/// the same ID. See `ActivityStartOptions.id_reuse_policy`.
+///
+/// Their `#[default]` is `AllowDuplicate` — not the proto's `Unspecified`.
+@derive(Copy, std.Eq, std.Show)
+pub enum ActivityIdReusePolicy {
+    /// Always allow starting an activity using the same activity ID. This is the default.
+    AllowDuplicate,
+    /// Allow starting an activity using the same ID only when the last execution did not complete
+    /// successfully.
+    AllowDuplicateFailedOnly,
+    /// Do not permit re-use of the ID for this activity.
+    RejectDuplicate,
+}
+
+/// Their `#[derive(Default)]` / `#[default] AllowDuplicate`.
+pub fn ActivityIdReusePolicy.default() -> ActivityIdReusePolicy {
+    .AllowDuplicate
+}
+
+/// Their `From<ActivityIdReusePolicy> for ProtoActivityIdReusePolicy`.
+pub fn ActivityIdReusePolicy.to_proto(p: ActivityIdReusePolicy) -> temporal.api.enums.v1.ActivityIdReusePolicy {
+    match p {
+        .AllowDuplicate => .AllowDuplicate,
+        .AllowDuplicateFailedOnly => .AllowDuplicateFailedOnly,
+        .RejectDuplicate => .RejectDuplicate,
+    }
+}
+
+/// Specifies behavior when starting a standalone activity if there's a *running* activity with
+/// the same ID. See `ActivityStartOptions.id_conflict_policy`.
+///
+/// Their `#[default]` is `Fail`.
+@derive(Copy, std.Eq, std.Show)
+pub enum ActivityIdConflictPolicy {
+    /// Don't start a new activity; instead return `StartActivityError.AlreadyStarted`.
+    Fail,
+    /// Don't start a new activity; instead return a handle for the running activity.
+    UseExisting,
+}
+
+/// Their `#[derive(Default)]` / `#[default] Fail`.
+pub fn ActivityIdConflictPolicy.default() -> ActivityIdConflictPolicy {
+    .Fail
+}
+
+/// Their `From<ActivityIdConflictPolicy> for ProtoActivityIdConflictPolicy`.
+pub fn ActivityIdConflictPolicy.to_proto(p: ActivityIdConflictPolicy) -> temporal.api.enums.v1.ActivityIdConflictPolicy {
+    match p {
+        .Fail => .Fail,
+        .UseExisting => .UseExisting,
+    }
+}
+
+/// Priority contains metadata that controls relative ordering of task processing when tasks are
+/// backlogged in a queue. Initially, Priority will be used in activity and workflow task queues.
+///
+/// All fields default to `.None`, which means "inherit from the calling workflow" or, if there
+/// is no calling workflow, "use the server default."
+///
+/// Despite being named "Priority", this type also contains fields that control "fairness"
+/// mechanisms. The overall semantics: first, consider `priority_key` — a lower number goes first.
+pub struct Priority {
+    /// Priority key is a positive integer from 1 to n, where smaller integers correspond to higher
+    /// priorities (tasks run sooner). The maximum priority value (minimum priority) is determined
+    /// by server configuration, and defaults to 5. The server default priority is `(min + max) / 2`
+    /// (3 with the default max of 5). `.None` means inherit or use the server default.
+    pub priority_key: std.Option<u32> = .None,
+    /// Fairness key is a short string used as a key for a fairness balancing mechanism. It may
+    /// correspond to a tenant id, or to a fixed string like "high" or "low". Fairness keys are
+    /// limited to 64 bytes. `.None` means inherit or use the server default (empty string).
+    pub fairness_key: std.Option<str> = .None,
+    /// Fairness weight attached to the workflow or activity. The server default weight is 1.0.
+    /// Weight values are clamped by the server to the range [0.001, 1000]. `.None` means inherit
+    /// or use the server default.
+    pub fairness_weight: std.Option<f32> = .None,
+}
+
+/// Their `#[derive(Default)]` — every field `.None` (inherit / server default).
+pub fn Priority.default() -> Priority {
+    Priority {}
+}
+
+/// Their `From<Priority> for temporal.api.common.v1.Priority`. `.None` becomes the proto zero.
+pub fn Priority.to_proto(p: Priority) -> temporal.api.common.v1.Priority {
+    let key: i32 = match p.priority_key {
+        .Some(n) => n.to_i32(),
+        .None => 0,
+    }
+    let fairness_key: str = match p.fairness_key {
+        .Some(k) => k.clone(),
+        .None => "",
+    }
+    let fairness_weight: f32 = match p.fairness_weight {
+        .Some(w) => w,
+        .None => 0.0,
+    }
+    temporal.api.common.v1.Priority {
+        priority_key: key,
+        fairness_key: fairness_key,
+        fairness_weight: fairness_weight,
+    }
+}
+
+/// Their `From<temporal.api.common.v1.Priority> for Priority`. A zero proto field is `.None`.
+pub fn Priority.from_proto(p: temporal.api.common.v1.Priority) -> Priority {
+    let priority_key: std.Option<u32> = if p.priority_key <= 0 {
+        .None
+    } else {
+        .Some(p.priority_key.to_u32())
+    }
+    let fairness_key: std.Option<str> = if p.fairness_key.len() == 0 {
+        .None
+    } else {
+        .Some(p.fairness_key.clone())
+    }
+    let fairness_weight: std.Option<f32> = if std.f32.to_bits(p.fairness_weight) == 0 {
+        .None
+    } else {
+        .Some(p.fairness_weight)
+    }
+    Priority {
+        priority_key: priority_key,
+        fairness_key: fairness_key,
+        fairness_weight: fairness_weight,
+    }
+}
+
+/// Options for starting a standalone activity.
+///
+/// Their `ActivityStartOptions`. `task_queue`, `id` and `close_timeouts` are required (their
+/// builder `start_fn` fields). The other fields default.
+///
+/// `search_attributes` is the port's `SearchAttributeField` list, not their typed
+/// `SearchAttributes` — the same split `WorkflowStartOptions` already uses. Their start request
+/// also carries `completion_callbacks`, `links`, `on_conflict_options`,
+/// `request_eager_execution` and a Nexus serialization context; those are not fields of this
+/// struct upstream either, and the request leaves them at the proto default.
+pub struct ActivityStartOptions {
+    /// Task queue to run this activity on.
+    pub task_queue: str,
+    /// Activity ID of the started activity. It's recommended to use a meaningful business ID.
+    pub id: str,
+    /// Timeouts for activity completion. See `ActivityCloseTimeouts`.
+    pub close_timeouts: ActivityCloseTimeouts,
+    /// If set, specifies maximum time the activity can wait in the task queue before being picked
+    /// up by a worker. This timeout is non-retryable.
+    pub schedule_to_start_timeout: std.Option<std.time.Duration> = .None,
+    /// If set, specifies maximum time between successful heartbeats.
+    pub heartbeat_timeout: std.Option<std.time.Duration> = .None,
+    /// Controls how the activity is retried. If not set, the server will assign a default retry
+    /// policy.
+    pub retry_policy: std.Option<temporalio.common.RetryPolicy> = .None,
+    /// Priority to use when starting this activity.
+    pub priority: Priority = Priority.default(),
+    /// Specifies behavior if there's a *closed* activity with the same ID.
+    pub id_reuse_policy: ActivityIdReusePolicy = ActivityIdReusePolicy.default(),
+    /// Specifies behavior if there's a *running* activity with the same ID. Note that there can
+    /// only be one running activity for each Activity ID.
+    pub id_conflict_policy: ActivityIdConflictPolicy = ActivityIdConflictPolicy.default(),
+    /// Search attributes for the activity. `.None` leaves the request field unset.
+    pub search_attributes: std.Option<std.Vec<SearchAttributeField>> = .None,
+    /// Headers to include with the start request.
+    pub header: std.Option<temporal.api.common.v1.Header> = .None,
+    /// Single-line static summary for the activity, shown in the Temporal UI.
+    pub summary: std.Option<str> = .None,
+    /// Multi-line static details for the activity, shown in the Temporal UI.
+    pub static_details: std.Option<str> = .None,
+    /// Time to wait before dispatching the first activity task. This delay is not applied to
+    /// retry attempts.
+    pub start_delay: std.Option<std.time.Duration> = .None,
+}
+
+/// Their `ActivityStartOptions::new(task_queue, id, close_timeouts)` with every other field
+/// defaulted.
+pub fn ActivityStartOptions.new(
+    move task_queue: str,
+    move id: str,
+    close_timeouts: ActivityCloseTimeouts,
+) -> ActivityStartOptions {
+    ActivityStartOptions {
+        task_queue: task_queue,
+        id: id,
+        close_timeouts: close_timeouts,
+    }
+}
+
+/// Their `ActivityStartOptions::with_start_to_close_timeout`.
+pub fn ActivityStartOptions.with_start_to_close_timeout(
+    move task_queue: str,
+    move activity_id: str,
+    start_to_close_timeout: std.time.Duration,
+) -> ActivityStartOptions {
+    ActivityStartOptions.new(task_queue, activity_id, .StartToClose(start_to_close_timeout))
+}
+
+/// Their `ActivityStartOptions::with_schedule_to_close_timeout`.
+pub fn ActivityStartOptions.with_schedule_to_close_timeout(
+    move task_queue: str,
+    move activity_id: str,
+    schedule_to_close_timeout: std.time.Duration,
+) -> ActivityStartOptions {
+    ActivityStartOptions.new(task_queue, activity_id, .ScheduleToClose(schedule_to_close_timeout))
+}
+
+/// Options for listing activities. Their struct is empty; the query is a separate argument.
+pub struct ActivityListOptions {}
+
+/// Their `#[derive(Default)]` for the empty list options.
+pub fn ActivityListOptions.default() -> ActivityListOptions {
+    ActivityListOptions {}
+}
+
+/// Options for counting activities. Their struct is empty; the query is a separate argument.
+pub struct ActivityCountOptions {}
+
+/// Their `#[derive(Default)]` for the empty count options.
+pub fn ActivityCountOptions.default() -> ActivityCountOptions {
+    ActivityCountOptions {}
+}
+
+/// Controls which optional fields will be requested in `ActivityHandle.describe`. The fields will
+/// be present in the returned `ActivityExecutionDescription`, subject to data availability and
+/// server support.
+///
+/// Note that these fields contain payloads that can be arbitrarily large. It's recommended not to
+/// include them unless they're needed.
+pub struct ActivityDescribeOptions {
+    /// If set and the activity received input, the input will be included.
+    pub include_input: bool = false,
+    /// If set and the activity is closed, the activity outcome will be included.
+    pub include_outcome: bool = false,
+    /// If set and the activity sent heartbeat details, the heartbeat details will be included.
+    pub include_heartbeat_details: bool = false,
+    /// If set and the activity has a failed attempt, the last failure will be included.
+    pub include_last_failure: bool = false,
+}
+
+/// Their `#[derive(Default)]` — every include flag false.
+pub fn ActivityDescribeOptions.default() -> ActivityDescribeOptions {
+    ActivityDescribeOptions {}
+}
+
+/// Options for `ActivityHandle.cancel`.
+pub struct ActivityCancelOptions {
+    /// Reason for cancellation. Can be empty.
+    pub reason: str = "",
+}
+
+/// Their `#[derive(Default)]` — empty reason.
+pub fn ActivityCancelOptions.default() -> ActivityCancelOptions {
+    ActivityCancelOptions {}
+}
+
+/// Options for `ActivityHandle.terminate`.
+pub struct ActivityTerminateOptions {
+    /// Reason for termination. Can be empty.
+    pub reason: str = "",
+}
+
+/// Their `#[derive(Default)]` — empty reason.
+pub fn ActivityTerminateOptions.default() -> ActivityTerminateOptions {
+    ActivityTerminateOptions {}
+}
+
+/// `Option<Duration>` -> `Option<google.protobuf.Duration>` (their `try_into` on an optional
+/// timeout). Unrepresentable spans are clamped by `duration_to_proto_duration`, not rejected —
+/// their `StartActivityError::Other` path for a failed `TryInto` has no carrier here.
+pub fn opt_duration_to_proto(d: std.Option<std.time.Duration>) -> std.Option<google.protobuf.Duration> {
+    match d {
+        .None => .None,
+        .Some(dur) => .Some(temporalio.common.duration_to_proto_duration(dur)),
+    }
+}

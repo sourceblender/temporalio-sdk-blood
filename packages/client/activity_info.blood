@@ -1,0 +1,546 @@
+namespace temporalio.client
+
+// Client-facing activity execution info, description and count types.
+//
+// Ported from temporalio/sdk-rust `crates/client/src/activity/activity_execution_info.rs`
+// (`ActivityExecutionInfo`, `ActivityExecutionDescription`) and `crates/client/src/activity.rs`
+// (`ActivityExecutionCount`, `ActivityExecutionCountAggregationGroup`) @ 5aee6c9.
+//
+// Divergences (docs/CLONE-MAP.md, dated 2027-01-02):
+//   * `ActivityExecutionInfoLike` is a trait over the info and description types. Blood has no
+//     trait objects, so the shared accessors are methods on each type and the trait is not a
+//     type. The ledger row stays deferred for that reason.
+//   * `ActivityExecutionDescription` is not generic over an `ActivityDefinition`. Input, outcome
+//     and heartbeat details are generic at the call (`T: std.Json`), the same split the data
+//     converter already uses. `untyped` is therefore the identity.
+//   * External-storage retrieval (`retrieve_external_payloads`) is not ported. Payload decode
+//     goes through `DataConverter`, whose codec is identity or failing — there is no transforming
+//     codec to apply to a `Failure` tree. `last_failure` / a failed outcome are
+//     `to_incoming_error` on the failure the server returned.
+//   * `ActivityExecutionCountAggregationGroup.get` / `try_get` need `SearchAttributeValue`, which
+//     is not ported. The group exposes `count` and the raw `group_values`, the same reduction
+//     `WorkflowCountAggregationGroup` already records.
+//   * Their `last_worker_identity` is `is_empty().then_some(...)`, which returns `Some` only when
+//     the identity is empty. That contradicts the doc comment and `canceled_reason`'s
+//     `(!is_empty()).then_some`. This port returns `Some` when the identity is non-empty.
+
+/// Contains basic information about an activity. Obtained from `Client.list_activities`.
+pub struct ActivityExecutionInfo {
+    raw: temporal.api.activity.v1.ActivityExecutionListInfo,
+}
+
+/// Their `From<ActivityExecutionListInfo> for ActivityExecutionInfo`.
+pub fn ActivityExecutionInfo.from_list(
+    move raw: temporal.api.activity.v1.ActivityExecutionListInfo,
+) -> ActivityExecutionInfo {
+    ActivityExecutionInfo { raw: raw }
+}
+
+/// Raw protobuf object from the server response (their `raw_info`).
+pub fn ActivityExecutionInfo.raw_info(
+    info: ActivityExecutionInfo,
+) -> temporal.api.activity.v1.ActivityExecutionListInfo {
+    info.raw.clone()
+}
+
+/// ID of the activity.
+pub fn ActivityExecutionInfo.activity_id(info: ActivityExecutionInfo) -> str {
+    info.raw.activity_id.clone()
+}
+
+/// Run ID of a particular execution of the activity.
+pub fn ActivityExecutionInfo.activity_run_id(info: ActivityExecutionInfo) -> str {
+    info.raw.run_id.clone()
+}
+
+/// Type of the activity. Empty when the server omitted `activity_type`.
+pub fn ActivityExecutionInfo.activity_type(info: ActivityExecutionInfo) -> str {
+    match info.raw.activity_type {
+        .Some(t) => t.name.clone(),
+        .None => "",
+    }
+}
+
+/// Time the activity was originally scheduled.
+pub fn ActivityExecutionInfo.schedule_time(info: ActivityExecutionInfo) -> std.Option<std.time.Timestamp> {
+    match info.raw.schedule_time {
+        .Some(ts) => temporalio.common.proto_ts_to_system_time(ts),
+        .None => .None,
+    }
+}
+
+/// Time when the activity transitioned to a closed state.
+pub fn ActivityExecutionInfo.close_time(info: ActivityExecutionInfo) -> std.Option<std.time.Timestamp> {
+    match info.raw.close_time {
+        .Some(ts) => temporalio.common.proto_ts_to_system_time(ts),
+        .None => .None,
+    }
+}
+
+/// A general status for this activity. An unknown proto value is `Unknown`.
+pub fn ActivityExecutionInfo.status(info: ActivityExecutionInfo) -> ActivityExecutionStatus {
+    ActivityExecutionStatus.from_proto(info.raw.status)
+}
+
+/// The task queue this activity was scheduled on.
+pub fn ActivityExecutionInfo.task_queue(info: ActivityExecutionInfo) -> str {
+    info.raw.task_queue.clone()
+}
+
+/// The difference between close time and scheduled time. Only populated if the activity is closed.
+pub fn ActivityExecutionInfo.execution_duration(info: ActivityExecutionInfo) -> std.Option<std.time.Duration> {
+    match info.raw.execution_duration {
+        .Some(d) => temporalio.common.proto_duration_to_duration(d),
+        .None => .None,
+    }
+}
+
+/// Contains the current state of the activity execution. Obtained from `ActivityHandle.describe`.
+/// Methods that deserialize payloads use the `DataConverter` of the client associated with the
+/// activity handle.
+pub struct ActivityExecutionDescription {
+    raw_info: temporal.api.activity.v1.ActivityExecutionInfo,
+    raw_input: std.Option<temporal.api.common.v1.Payloads>,
+    raw_outcome: std.Option<temporal.api.activity.v1.ActivityExecutionOutcome_Value>,
+    data_converter: temporalio.common.DataConverter,
+}
+
+/// Build a description from a describe response (their `ActivityExecutionDescription::new`).
+///
+/// Fails with `ActivityInteractionError.Other` when `info` is missing — their
+/// `"info missing in describe response"`. External-storage retrieval is not applied; see the
+/// file header.
+pub fn ActivityExecutionDescription.from_response(
+    data_converter: temporalio.common.DataConverter,
+    move response: temporal.api.workflowservice.v1.DescribeActivityExecutionResponse,
+) -> ActivityExecutionDescription fails { ActivityInteractionError } {
+    let .Some(raw_info) = response.info else {
+        fail .Other { message: "info missing in describe response" }
+    }
+    let raw_outcome: std.Option<temporal.api.activity.v1.ActivityExecutionOutcome_Value> = match response.outcome {
+        .Some(outcome) => outcome.value,
+        .None => .None,
+    }
+    ActivityExecutionDescription {
+        raw_info: raw_info,
+        raw_input: response.input,
+        raw_outcome: raw_outcome,
+        data_converter: data_converter,
+    }
+}
+
+/// Their `untyped`. There is no `ActivityDefinition` type parameter, so this is the identity.
+pub fn ActivityExecutionDescription.untyped(d: ActivityExecutionDescription) -> ActivityExecutionDescription {
+    d.clone()
+}
+
+/// Raw protobuf object from the server response (their `raw_info`).
+pub fn ActivityExecutionDescription.raw_info(
+    d: ActivityExecutionDescription,
+) -> temporal.api.activity.v1.ActivityExecutionInfo {
+    d.raw_info.clone()
+}
+
+/// ID of the activity.
+pub fn ActivityExecutionDescription.activity_id(d: ActivityExecutionDescription) -> str {
+    d.raw_info.activity_id.clone()
+}
+
+/// Run ID of a particular execution of the activity.
+pub fn ActivityExecutionDescription.activity_run_id(d: ActivityExecutionDescription) -> str {
+    d.raw_info.run_id.clone()
+}
+
+/// Type of the activity. Empty when the server omitted `activity_type`.
+pub fn ActivityExecutionDescription.activity_type(d: ActivityExecutionDescription) -> str {
+    match d.raw_info.activity_type {
+        .Some(t) => t.name.clone(),
+        .None => "",
+    }
+}
+
+/// Time the activity was originally scheduled.
+pub fn ActivityExecutionDescription.schedule_time(d: ActivityExecutionDescription) -> std.Option<std.time.Timestamp> {
+    match d.raw_info.schedule_time {
+        .Some(ts) => temporalio.common.proto_ts_to_system_time(ts),
+        .None => .None,
+    }
+}
+
+/// Time when the activity transitioned to a closed state.
+pub fn ActivityExecutionDescription.close_time(d: ActivityExecutionDescription) -> std.Option<std.time.Timestamp> {
+    match d.raw_info.close_time {
+        .Some(ts) => temporalio.common.proto_ts_to_system_time(ts),
+        .None => .None,
+    }
+}
+
+/// A general status for this activity.
+pub fn ActivityExecutionDescription.status(d: ActivityExecutionDescription) -> ActivityExecutionStatus {
+    ActivityExecutionStatus.from_proto(d.raw_info.status)
+}
+
+/// The task queue this activity was scheduled on.
+pub fn ActivityExecutionDescription.task_queue(d: ActivityExecutionDescription) -> str {
+    d.raw_info.task_queue.clone()
+}
+
+/// True if activity input is present. See `ActivityDescribeOptions.include_input`.
+pub fn ActivityExecutionDescription.has_input(d: ActivityExecutionDescription) -> bool {
+    d.raw_input is .Some(_)
+}
+
+/// Raw payload of activity input, if it was requested.
+pub fn ActivityExecutionDescription.raw_input(
+    d: ActivityExecutionDescription,
+) -> std.Option<temporal.api.common.v1.Payloads> {
+    d.raw_input.clone()
+}
+
+/// Deserialize activity input. Returns `.None` if not present.
+pub fn ActivityExecutionDescription.input<T: std.Json>(
+    d: ActivityExecutionDescription,
+) -> std.Option<T> fails { temporalio.common.PayloadConversionError } {
+    let .Some(input) = d.raw_input else { return .None }
+    .Some(d.data_converter.from_payloads<T>(input.payloads.clone())?)
+}
+
+/// True if activity outcome is present. See `ActivityDescribeOptions.include_outcome`.
+pub fn ActivityExecutionDescription.has_outcome(d: ActivityExecutionDescription) -> bool {
+    d.raw_outcome is .Some(_)
+}
+
+/// Raw outcome value, if it was requested and available.
+pub fn ActivityExecutionDescription.raw_outcome(
+    d: ActivityExecutionDescription,
+) -> std.Option<temporal.api.activity.v1.ActivityExecutionOutcome_Value> {
+    d.raw_outcome.clone()
+}
+
+/// Deserialize activity outcome. `.None` if not present. A failure outcome is `Err` of the inner
+/// result, not of this call — this call fails only when a successful result's payloads do not
+/// decode.
+pub fn ActivityExecutionDescription.outcome<T: std.Json>(
+    d: ActivityExecutionDescription,
+) -> std.Option<std.Result<T, temporalio.common.IncomingError>>
+    fails { temporalio.common.PayloadConversionError } {
+    match d.raw_outcome {
+        .None => .None,
+        .Some(.Result(payloads)) => .Some(.Ok(d.data_converter.from_payloads<T>(payloads.payloads.clone())?)),
+        .Some(.Failure(failure)) => .Some(.Err(temporalio.common.to_incoming_error(failure.clone()))),
+    }
+}
+
+/// More detailed breakdown of `ActivityExecutionStatus.Running`.
+pub fn ActivityExecutionDescription.run_state(d: ActivityExecutionDescription) -> PendingActivityState {
+    PendingActivityState.from_proto(d.raw_info.run_state)
+}
+
+/// Indicates how long the caller is willing to wait for an activity completion. Limits how long
+/// retries will be attempted.
+pub fn ActivityExecutionDescription.schedule_to_close_timeout(
+    d: ActivityExecutionDescription,
+) -> std.Option<std.time.Duration> {
+    match d.raw_info.schedule_to_close_timeout {
+        .Some(dur) => temporalio.common.proto_duration_to_duration(dur),
+        .None => .None,
+    }
+}
+
+/// Limits time an activity task can stay in a task queue before a worker picks it up. This
+/// timeout is always non-retryable.
+pub fn ActivityExecutionDescription.schedule_to_start_timeout(
+    d: ActivityExecutionDescription,
+) -> std.Option<std.time.Duration> {
+    match d.raw_info.schedule_to_start_timeout {
+        .Some(dur) => temporalio.common.proto_duration_to_duration(dur),
+        .None => .None,
+    }
+}
+
+/// Maximum time a single activity attempt is allowed to execute after being picked up by a
+/// worker. This timeout is always retryable.
+pub fn ActivityExecutionDescription.start_to_close_timeout(
+    d: ActivityExecutionDescription,
+) -> std.Option<std.time.Duration> {
+    match d.raw_info.start_to_close_timeout {
+        .Some(dur) => temporalio.common.proto_duration_to_duration(dur),
+        .None => .None,
+    }
+}
+
+/// Maximum permitted time between successful worker heartbeats.
+pub fn ActivityExecutionDescription.heartbeat_timeout(
+    d: ActivityExecutionDescription,
+) -> std.Option<std.time.Duration> {
+    match d.raw_info.heartbeat_timeout {
+        .Some(dur) => temporalio.common.proto_duration_to_duration(dur),
+        .None => .None,
+    }
+}
+
+/// The retry policy for the activity.
+pub fn ActivityExecutionDescription.retry_policy(
+    d: ActivityExecutionDescription,
+) -> std.Option<temporalio.common.RetryPolicy> {
+    match d.raw_info.retry_policy {
+        .Some(raw) => .Some(temporalio.common.RetryPolicy.from_raw(raw.clone())),
+        .None => .None,
+    }
+}
+
+/// True if heartbeat details are present.
+pub fn ActivityExecutionDescription.has_heartbeat_details(d: ActivityExecutionDescription) -> bool {
+    d.raw_info.heartbeat_details is .Some(_)
+}
+
+/// Deserialize heartbeat details. Returns `.None` if not present.
+pub fn ActivityExecutionDescription.heartbeat_details<T: std.Json>(
+    d: ActivityExecutionDescription,
+) -> std.Option<T> fails { temporalio.common.PayloadConversionError } {
+    let .Some(details) = d.raw_info.heartbeat_details else { return .None }
+    .Some(d.data_converter.from_payloads<T>(details.payloads.clone())?)
+}
+
+/// Time the last heartbeat was recorded.
+pub fn ActivityExecutionDescription.last_heartbeat_time(
+    d: ActivityExecutionDescription,
+) -> std.Option<std.time.Timestamp> {
+    match d.raw_info.last_heartbeat_time {
+        .Some(ts) => temporalio.common.proto_ts_to_system_time(ts),
+        .None => .None,
+    }
+}
+
+/// Time the last attempt was started.
+pub fn ActivityExecutionDescription.last_started_time(
+    d: ActivityExecutionDescription,
+) -> std.Option<std.time.Timestamp> {
+    match d.raw_info.last_started_time {
+        .Some(ts) => temporalio.common.proto_ts_to_system_time(ts),
+        .None => .None,
+    }
+}
+
+/// The attempt this activity is currently on. A negative proto value (their `try_into` failure)
+/// is 0.
+pub fn ActivityExecutionDescription.attempt(d: ActivityExecutionDescription) -> u32 {
+    if d.raw_info.attempt > 0 { d.raw_info.attempt.to_u32() } else { 0u32 }
+}
+
+/// How long this activity has been running, including retries and backoff. Their description
+/// repeats the trait method; this is that method.
+pub fn ActivityExecutionDescription.execution_duration(
+    d: ActivityExecutionDescription,
+) -> std.Option<std.time.Duration> {
+    match d.raw_info.execution_duration {
+        .Some(dur) => temporalio.common.proto_duration_to_duration(dur),
+        .None => .None,
+    }
+}
+
+/// Scheduled time + schedule to close timeout.
+pub fn ActivityExecutionDescription.expiration_time(
+    d: ActivityExecutionDescription,
+) -> std.Option<std.time.Timestamp> {
+    match d.raw_info.expiration_time {
+        .Some(ts) => temporalio.common.proto_ts_to_system_time(ts),
+        .None => .None,
+    }
+}
+
+/// True if last failure is present.
+pub fn ActivityExecutionDescription.has_last_failure(d: ActivityExecutionDescription) -> bool {
+    d.raw_info.last_failure is .Some(_)
+}
+
+/// Deserialize last failure. Returns `.None` if not present.
+pub fn ActivityExecutionDescription.last_failure(
+    d: ActivityExecutionDescription,
+) -> std.Option<temporalio.common.IncomingError> {
+    match d.raw_info.last_failure {
+        .Some(failure) => .Some(temporalio.common.to_incoming_error(failure.clone())),
+        .None => .None,
+    }
+}
+
+/// Identity of the last worker that attempted this activity. `.None` when the server sent an
+/// empty string. See the file header for the upstream inversion this does not copy.
+pub fn ActivityExecutionDescription.last_worker_identity(d: ActivityExecutionDescription) -> std.Option<str> {
+    if d.raw_info.last_worker_identity.len() == 0 {
+        .None
+    } else {
+        .Some(d.raw_info.last_worker_identity.clone())
+    }
+}
+
+/// Time from the last attempt failure to the next activity retry.
+pub fn ActivityExecutionDescription.current_retry_interval(
+    d: ActivityExecutionDescription,
+) -> std.Option<std.time.Duration> {
+    match d.raw_info.current_retry_interval {
+        .Some(dur) => temporalio.common.proto_duration_to_duration(dur),
+        .None => .None,
+    }
+}
+
+/// The time when the last activity attempt completed.
+pub fn ActivityExecutionDescription.last_attempt_complete_time(
+    d: ActivityExecutionDescription,
+) -> std.Option<std.time.Timestamp> {
+    match d.raw_info.last_attempt_complete_time {
+        .Some(ts) => temporalio.common.proto_ts_to_system_time(ts),
+        .None => .None,
+    }
+}
+
+/// The time when the next activity attempt will be scheduled.
+pub fn ActivityExecutionDescription.next_attempt_schedule_time(
+    d: ActivityExecutionDescription,
+) -> std.Option<std.time.Timestamp> {
+    match d.raw_info.next_attempt_schedule_time {
+        .Some(ts) => temporalio.common.proto_ts_to_system_time(ts),
+        .None => .None,
+    }
+}
+
+/// The Worker Deployment Version this activity was dispatched to most recently.
+pub fn ActivityExecutionDescription.last_deployment_version(
+    d: ActivityExecutionDescription,
+) -> std.Option<temporalio.common.WorkerDeploymentVersion> {
+    match d.raw_info.last_deployment_version {
+        .Some(v) => .Some(temporalio.common.WorkerDeploymentVersion.from_proto(v.clone())),
+        .None => .None,
+    }
+}
+
+/// Priority metadata. A missing proto priority is the all-inherit default.
+pub fn ActivityExecutionDescription.priority(d: ActivityExecutionDescription) -> Priority {
+    match d.raw_info.priority {
+        .Some(p) => Priority.from_proto(p.clone()),
+        .None => Priority.default(),
+    }
+}
+
+/// Search attributes of the activity, as the port's `SearchAttributeField` list. Their method
+/// returns the typed `SearchAttributes`; this is the same split `WorkflowStartOptions` uses.
+/// `.None` when the server omitted the field.
+pub fn ActivityExecutionDescription.search_attributes(
+    d: ActivityExecutionDescription,
+) -> std.Option<std.Vec<SearchAttributeField>> {
+    match d.raw_info.search_attributes {
+        .None => .None,
+        .Some(raw) => {
+            let fields: std.Vec<SearchAttributeField> = []
+            for entry in raw.indexed_fields {
+                if entry.value is .Some(payload) {
+                    fields.push(SearchAttributeField { key: entry.key.clone(), value: payload.clone() })
+                }
+            }
+            .Some(fields)
+        },
+    }
+}
+
+/// Deserialize the static summary that was set when the activity was scheduled. `.None` if not
+/// present.
+pub fn ActivityExecutionDescription.static_summary(
+    d: ActivityExecutionDescription,
+) -> std.Option<str> fails { temporalio.common.PayloadConversionError } {
+    let .Some(meta) = d.raw_info.user_metadata else { return .None }
+    let .Some(summary) = meta.summary else { return .None }
+    .Some(d.data_converter.from_payload<str>(summary.clone())?)
+}
+
+/// Deserialize the static details that were set when the activity was scheduled. `.None` if not
+/// present.
+pub fn ActivityExecutionDescription.static_details(
+    d: ActivityExecutionDescription,
+) -> std.Option<str> fails { temporalio.common.PayloadConversionError } {
+    let .Some(meta) = d.raw_info.user_metadata else { return .None }
+    let .Some(details) = meta.details else { return .None }
+    .Some(d.data_converter.from_payload<str>(details.clone())?)
+}
+
+/// Reason for activity cancellation if the activity was canceled and a reason was provided.
+pub fn ActivityExecutionDescription.canceled_reason(d: ActivityExecutionDescription) -> std.Option<str> {
+    if d.raw_info.canceled_reason.len() == 0 {
+        .None
+    } else {
+        .Some(d.raw_info.canceled_reason.clone())
+    }
+}
+
+/// Time to wait before dispatching the first activity task. This delay is not applied to retry
+/// attempts.
+pub fn ActivityExecutionDescription.start_delay(d: ActivityExecutionDescription) -> std.Option<std.time.Duration> {
+    match d.raw_info.start_delay {
+        .Some(dur) => temporalio.common.proto_duration_to_duration(dur),
+        .None => .None,
+    }
+}
+
+/// Aggregation group from an activity count query with a group-by clause.
+///
+/// Their `get` / `try_get` decode a group value through `SearchAttributeValue`. That trait is not
+/// ported (the workflow count group exposes raw payloads for the same reason), so this type
+/// serves `count` and `group_values` and does not invent a typed getter.
+pub struct ActivityExecutionCountAggregationGroup {
+    raw: temporal.api.workflowservice.v1.CountActivityExecutionsResponse_AggregationGroup,
+}
+
+/// Their `from_proto`.
+pub fn ActivityExecutionCountAggregationGroup.from_proto(
+    move raw: temporal.api.workflowservice.v1.CountActivityExecutionsResponse_AggregationGroup,
+) -> ActivityExecutionCountAggregationGroup {
+    ActivityExecutionCountAggregationGroup { raw: raw }
+}
+
+/// The group values, as raw payloads. Their `get` / `try_get` are not served — see the type doc.
+pub fn ActivityExecutionCountAggregationGroup.group_values(
+    g: ActivityExecutionCountAggregationGroup,
+) -> std.Vec<temporal.api.common.v1.Payload> {
+    g.raw.group_values.clone()
+}
+
+/// The approximate number of activities matching for this group (their `count`).
+///
+/// Their doc comment says "workflows"; the field is the group's activity count. A negative proto
+/// count is 0, matching `WorkflowCountAggregationGroup.count`.
+pub fn ActivityExecutionCountAggregationGroup.count(g: ActivityExecutionCountAggregationGroup) -> u64 {
+    if g.raw.count < 0 { 0u64 } else { g.raw.count.to_u64() }
+}
+
+/// Result of an activity count operation.
+///
+/// If the query includes a group-by clause, `groups` contains the aggregated counts and `count`
+/// is the sum of all group counts.
+pub struct ActivityExecutionCount {
+    count: u64,
+    groups: std.Vec<ActivityExecutionCountAggregationGroup>,
+}
+
+/// Their `ActivityExecutionCount::from_response`.
+pub fn ActivityExecutionCount.from_response(
+    move response: temporal.api.workflowservice.v1.CountActivityExecutionsResponse,
+) -> ActivityExecutionCount {
+    let count: u64 = if response.count < 0 { 0u64 } else { response.count.to_u64() }
+    let groups: std.Vec<ActivityExecutionCountAggregationGroup> = []
+    for group in response.groups {
+        groups.push(ActivityExecutionCountAggregationGroup.from_proto(group.clone()))
+    }
+    ActivityExecutionCount { count: count, groups: groups }
+}
+
+/// The approximate number of activities matching the query. If grouping was applied, this is the
+/// sum of all group counts.
+pub fn ActivityExecutionCount.count(c: ActivityExecutionCount) -> u64 {
+    c.count
+}
+
+/// The groups if the query had a group-by clause, or empty if not.
+pub fn ActivityExecutionCount.groups(
+    c: ActivityExecutionCount,
+) -> std.Vec<ActivityExecutionCountAggregationGroup> {
+    c.groups.clone()
+}
