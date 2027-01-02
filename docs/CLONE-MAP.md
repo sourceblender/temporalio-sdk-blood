@@ -8646,3 +8646,300 @@ post-merge split is **494 matched · 106 different · 17 deferred legs · 21 def
 2 unclassified** (the two verdicts moved by the core-seams lane, not by this one). The
 headline + the canonical block + the README Status block were re-measured at the merge
 (`status.sh --write` measured; `count-parity --check` + `--self-test` green).
+
+## The `temporalio-client` surface — the 105 unexamined names, ledgered (2027-01-06, branch `feat/client-names`)
+
+`temporalio-client` is the **largest unexamined block in the submission**. `tools/api-audit-count.py`
+reads its public surface as **179 types, 74 ported, 105 deferred, 41.3 %** — a number with **no
+per-name reason** attached to it. Every other crate's deferrals have been bucketed (PR #117
+ledgered `temporalio-common`'s 89 names into four buckets; the useful finding there was that
+the "blocked on a Blood collection" bucket was **zero**). This section does the same for the
+105, and the finding here is the mirror image of #117's: the "blocked on a Blood collection"
+bucket is **not** zero, and — more importantly — **the 105 was never 105**.
+
+### The enumeration (the command that produces the list)
+
+```sh
+python3 tools/api-audit-count.py --json | python3 -c "import json,sys; print(json.load(sys.stdin)['coverage']['client']['missed'])"
+#   -> the 105 names, sorted
+```
+
+The tool's own method (documented in its docstring and in docs/API-AUDIT.md §0): each upstream
+`pub struct|enum|trait|type|union` in `crates/client/src/**/*.rs`, each file **truncated at its
+first `#[cfg(test)]` module**, is "ported" if an identically-named type is in our public surface
+or the CLONE-MAP logs a rename for it; everything else is "deferred". The denominator is 179 and
+the coverage method is **unchanged** by this lane — `tools/api-audit-count.py --self-test` still
+reproduces PR #85's published upstream figures exactly.
+
+### The cross-check — 46 of the 105 are FALSE ABSENCES
+
+The tool's match is **name-level**. PR #115's lesson is that an absence claim must be searched
+**by scenario, not by name** — a lane once claimed no `RetryPolicy` existed when
+`RetryPolicyValue` did. Applying that here, every one of the 105 was re-searched by the role
+its upstream definition holds, not by its spelling. **46 of the 105 have a counterpart in the
+port under a different name or a different shape**, and the tool scores them as gaps.
+
+The three clearest false absences — all three now `matched` in the ledger below:
+
+| upstream name | the port's counterpart | why the name search missed it |
+|---|---|---|
+| `Slot` | `temporalio.core.WftSlot` + `WftSlot.schedule_wft` (`packages/core/slot_provider.blood`) | the port's copy lives in a **different package** (`temporalio.core`, not `temporalio.client`), so a client-namespace search never sees it |
+| `CallbackBasedGrpcService` | the `temporalio.client.GrpcCaller` **shareable service** + its `GrpcCaller.Scripted` layer (`packages/client/callback_based.blood`) | upstream's `tower::Service` override became a Blood `service` (the compiler's own substitute for a trait object), so the NAME is gone and the ROLE is intact |
+| `WorkflowUpdateWithStartOptions` | `UpdateWithStartCall` (`packages/client/multi_op_rpc.blood`) | upstream's single struct was **split** — the port keeps the existing `WorkflowStartOptions` and adds `update_id` / `update_header` |
+
+And the classic PR-#115 pattern, three times over:
+
+| upstream name | the port's counterpart |
+|---|---|
+| `RetryConfigForCall` | `RpcOptions.retry_options` (`packages/client/options.blood`) — whose doc comment **names upstream's extension** |
+| `IsWorkerTaskLongPoll` | `CallType.TaskLongPoll` (`packages/client/retry.blood`) + `CallControls.task_long_poll()` (`packages/client/call.blood`) |
+| `RequestExt` | `RpcOptions.timeout` + `CallControls` → `call_timeout_ms` (`packages/client/options.blood`, `packages/client/call.blood`) |
+
+**35 of the 54 `interceptors.rs` names** are of one kind: upstream's `*Input` / `*Output`
+structs exist only to feed the `ClientInterceptor` trait. Their **payload** is served by the
+port's own options structs, handles and raw RPC wrappers — `StartWorkflowOutput` →
+`WorkflowHandle`, `StartWorkflowUpdateOutput` → `WorkflowUpdateHandle` (**the same four fields**:
+`update_id`, `workflow_id`, `run_id`, `known_outcome`), `ListWorkflowsPageOutput` →
+`WorkflowListPage` (**the same two fields**), `DescribeScheduleOutput` → `ScheduleDescription`,
+`CreateScheduleOutput` → `ScheduleHandle`, `CountWorkflowsOutput` → `WorkflowExecutionCount`.
+**Only the 5 traits, the 4 async-activity inputs and the 10 Nexus structs are genuinely absent
+from that module** — the interceptor *chain* is the standing divergence, and the chain's absence
+does not make its input structs absent.
+
+**The consequence:** the coverage number `41.3 %` is **name-level** (the tool's own §0.1 limit
+1: *"a port type that covers the upstream type's role under a different name scores as a GAP
+unless the rename is logged"*). The ledger below **logs the renames**, so the next tool change
+can score them. **59 names are truly absent; 46 are ported under another name or shape.**
+
+### The four buckets — 105 names, one row each
+
+The same four buckets PR #117 used for `temporalio-common`, so the two crates' ledgers are
+readable side by side.
+
+| bucket | meaning | count |
+|---|---|---:|
+| **(a) ported** | the role is served in the port — under another name (**29**) or inline in an existing type / method / proto (**17**); the two together are the 46 | **46** |
+| **(b) blocked on a Blood collection** | Blood has no type for what the name holds; the port needs one added (a client-facing enum wrapper, a channel knob, a replaceable-client wrapper, a lazy stream) | **14** |
+| **(c) rides a standing deferral** | the name is part of a surface this repo has already deferred as a whole — the interceptor chain, the standalone-activity surface, the async-activity surface, the Nexus phase, the plugin surface, the operator-service path | **31** |
+| **(d) not applicable to Blood** | Blood cannot express the name's SHAPE — a trait object, an `Any` downcast, a boxed trait-object error | **14** |
+
+46 + 14 + 31 + 14 = **105** — the denominator the tool measures, unchanged.
+
+Bucket (a) is **46**, not 0: 29 names are ported under a **different** name (`PORTED-AS`) and 17
+under an **existing** type or method (`INLINE`). The PR-#117 precedent found bucket (b) was zero
+there; here bucket (b) is **14** and bucket (a) is **46** — the opposite shape, because the
+client crate's surface is mostly *options and request/response structs*, which the port already
+serves under other names.
+
+### The families — grouped by cause, with counts
+
+| family | names | what it is | buckets |
+|---|---:|---|---|
+| **the interceptor input/output structs** | **38** | upstream's `*Input` / `*Output` structs that exist only to feed the `ClientInterceptor` trait — the workflow-visibility, schedule, update and async-activity pairs (35 of them live in `interceptors.rs`; the other 3 — `ScheduleWorkflowInput`, `ListSchedulesStream`, `WorkflowUpdateWithStartOptions` — live in `schedules.rs` / `options_structs.rs` but belong to the same family) | a: 38 |
+| **the standalone-activity surface** | **20** | upstream's `ActivityHandle` / `ActivityExecutionInfo` family / activity option structs / activity error enums — a client that can start, describe, cancel and terminate a standalone activity | c: 10, b: 9, d: 1 |
+| **the Nexus surface** | **11** | upstream's 10 Nexus interceptor structs + `NexusRequestIdAlreadyUsed` | c: 11 |
+| **the plugin surface** | **11** | upstream's `plugins.rs` (6) + the `envconfig.rs` extension trio (4) + `ClientConfigEnv` (1) | d: 9, c: 1, a: 1 |
+| **the async-activity surface** | **8** | upstream's `AsyncActivityHandle` / `ActivityIdentifier` / `ActivityHeartbeatResponse` + the 4 async-activity interceptor inputs | c: 7, a: 1 |
+| **the request-extension / call-control seams** | **6** | upstream's `request_extensions.rs` (3) + `PayloadLimitsClient` + `Slot` + `CallbackBasedGrpcService` | a: 6 |
+| **the interceptor chain traits** | **5** | `ClientInterceptor`, `HasArgs`, `Next`, `Sealed`, `TemporalClientValue` | c: 1, d: 4 |
+| **the channel-options surface** | **3** | `ClientKeepAliveOptions`, `DnsLoadBalancingOptions`, `HttpConnectProxyOptions` | b: 3 |
+| **the operator-service surface** | **2** | `RegisterNamespaceOptions`, `ArchivalState` | c: 1, b: 1 |
+| **the replaceable-client seam** | **1** | `SharedReplaceableClient` | b: 1 |
+| **total** | **105** | | a: 46, b: 14, c: 31, d: 14 |
+
+### The submission's claim, restated
+
+The old claim was **"105 deferred, no reason given"**. The claim this section supports is:
+
+> **Of the 105, 46 are already ported under a different name or shape** (the tool's name-level
+> match cannot see them), **59 are genuinely absent** — and of those 59, **31 ride a standing
+> deferral** this repo has already recorded (the interceptor chain, the standalone-activity
+> surface, the async-activity surface, the Nexus phase, the plugin surface, the operator-service
+> path), **14 are blocked on a Blood collection** the port would have to add (a client-facing enum
+> wrapper, a channel knob, a replaceable-client wrapper, a lazy page stream), and **14 are not
+> expressible in Blood** (a trait object, an `Any` downcast, a boxed trait-object error).
+
+### What would move the number — ranked by name-count payoff
+
+Three changes, ranked. Each is scored by **how many of the 105 names it would move**, and each
+names the thing that has to exist first.
+
+1. **Log the 46 renames in the tool's `LOGGED_RENAMES` map — 46 names, no code.** This is the
+   biggest single move in the whole ledger, and it costs **no code at all**: the names ARE
+   ported; the tool scores them as gaps because it matches identifiers. `Slot` →
+   `WftSlot` (a different package), `CallbackBasedGrpcService` → the `GrpcCaller` service,
+   `WorkflowUpdateWithStartOptions` → `UpdateWithStartCall`, and **35 of the 54
+   `interceptors.rs` names** → the port's options / handle / page types. Logging them moves
+   `temporalio-client` from **74 / 179 = 41.3 %** to **120 / 179 = 67.0 %** with **zero new
+   code**. It is a *measurement* change and must be logged as one (the CLONE-MAP's divergence
+   log, as PR #117's #11 did for the `service`-is-a-type method change). **Caveat, stated
+   plainly:** the map is name-level too, so each entry must be an **explicit** upstream→ours
+   pair with a file:line on both sides, never a guess.
+2. **The standalone-activity surface — 20 names, one coherent slice.** This is the biggest
+   *real* block: upstream's `Client.start_activity` / `ActivityHandle` /
+   `ActivityExecutionInfo` family / the activity option structs / the activity error enums, and
+   the port already has the **RPC substrate** (`packages/client/activity_rpc.blood`,
+   `activity_by_id_rpc.blood`, `activity_task_token_rpc.blood`, `activity_visibility_rpc.blood`).
+   What it lacks is the **client-facing layer above them** — the handle, the options structs, the
+   client-facing enums, the error enums. **Blocker:** the client-facing enum wrappers (`b`, 9
+   names) are *cheap* — the generated proto enums already exist, so the work is a
+   `to_proto` / `from_proto` pair per enum — while the handle + the standalone-activity *errors*
+   ride the `ActivityHandle` type itself (`c`, 10 names).
+3. **The channel-options trio — 3 names, but it unblocks the whole connection layer.**
+   `ClientKeepAliveOptions` / `DnsLoadBalancingOptions` / `HttpConnectProxyOptions` are small,
+   but each needs a **Blood channel seam** that does not exist: a keep-alive knob, a
+   re-resolve timer, a CONNECT-tunnel connector. This is the same family as the **mTLS +
+   differing-SNI gap** docs/SUBMISSION.md §4.3 already records — a channel-level gap, not a
+   client-level one. **Low name-count payoff (3), high leverage:** it is the same gap that
+   blocks client certificates and a differing SNI.
+
+**Explicitly NOT on this list, and why:**
+
+- **The 14 "not applicable to Blood" names (bucket d) — do not chase them.** `HasArgs`, `Next`,
+  `Sealed`, `TemporalClientValue`, the 6 plugin names, the 3 `envconfig` extension names,
+  `ActivityExecutionInfoLike`: each is a **trait object**, an `Any` downcast, or a boxed
+  trait-object error. Blood has none of the three, and a Blood `service` does not replace
+  them (a `service` is an *ambient effect*; it cannot be stored in a struct field, and it has
+  no `Any`). Porting them would mean a language change, not a port.
+- **The 11 Nexus names (bucket c) — phased by decision**, not by effort. docs/NEXUS-SCOPE.md
+  owns that decision; a ledger row that re-argues it would be wrong.
+- **The 5 interceptor-chain traits — the standing divergence.** The chain's *absence* is
+  deliberate and dated. What is worth porting is the **chain's data** (the port already has
+  `WorkerInterceptor` as data hooks); the `Arc<dyn ClientInterceptor>` list is not coming.
+
+### The ledger — every one of the 105 names
+
+One row per name. The `status` cell starts with the verdict word (`matched` — or `deferred` —
+followed by the reason), which is the shape `tools/count-parity.py` reads as a **name**-unit row
+(the header cell is `upstream name`), so the roll-up's per-unit lines stay honest: these are
+**names**, not test legs.
+
+| upstream name | status |
+|---|---|
+| `ActivityCancelOptions` | deferred — the standalone-activity surface: the port has no `ActivityHandle::cancel` |
+| `ActivityCountOptions` | deferred — blocked on the activity-visibility surface: the port's `Client.count_activity_executions` takes the raw proto request (`packages/client/activity_visibility_rpc.blood`), with no client-facing options struct |
+| `ActivityDescribeOptions` | deferred — the standalone-activity surface: the port has no `describe_activity_execution` wrapper at all |
+| `ActivityExecutionCount` | deferred — blocked on the activity-visibility surface: the port's `Client.count_activity_executions` returns the RAW proto response; upstream's `{ count, groups }` grouping type is not ported (the port's `WorkflowExecutionCount` is the WORKFLOW analogue, not this one) — `packages/client/activity_visibility_rpc.blood` says so |
+| `ActivityExecutionCountAggregationGroup` | deferred — blocked on the activity-visibility surface: one aggregation group of an activity count; the port's `WorkflowCountAggregationGroup` is the workflow analogue |
+| `ActivityExecutionDescription` | deferred — the standalone-activity surface: the port has no `describe_activity_execution` wrapper |
+| `ActivityExecutionInfo` | deferred — the standalone-activity surface: upstream's wrapper over `ActivityExecutionListInfo` with typed accessors is not ported; the port has only the generated proto message |
+| `ActivityExecutionInfoLike` | deferred — n/a: upstream's shared trait over `ActivityExecutionInfo` and `ActivityExecutionDescription` — Blood has no trait objects, and neither underlying type is ported |
+| `ActivityExecutionStatus` | deferred — blocked on a client-facing enum wrapper: the generated proto enum exists, but the port has no `temporalio.client.ActivityExecutionStatus` and no `to_proto` / `from_proto` |
+| `ActivityHandle` | deferred — the standalone-activity surface: upstream's `ActivityHandle` (result / describe / cancel / terminate) is not ported |
+| `ActivityHeartbeatResponse` | matched — the port returns the generated `temporal.api.workflowservice.v1.RecordActivityTaskHeartbeatResponse`, whose three fields (`cancel_requested`, `activity_paused`, `activity_reset`) are identical to upstream's wrapper (`packages/client/activity_rpc.blood`) |
+| `ActivityIdConflictPolicy` | deferred — blocked on a client-facing enum wrapper: the generated proto enum `temporal.api.enums.v1.ActivityIdConflictPolicy` exists, but the port has no `temporalio.client` counterpart |
+| `ActivityIdReusePolicy` | deferred — blocked on a client-facing enum wrapper: the generated proto enum `temporal.api.enums.v1.ActivityIdReusePolicy` exists, but the port has no `temporalio.client` counterpart |
+| `ActivityIdentifier` | deferred — the async-activity surface: upstream's enum `{ TaskToken, ByIdWorkflow, ByIdStandalone }` is the DISPATCH that picks between the two RPC arms; the port has separate by-id and task-token wrappers and only the `activity_resource_id` helper, so the dispatch has no carrier |
+| `ActivityInteractionError` | deferred — the standalone-activity surface: the port has no `ActivityHandle`, so the handle's error enum has no carrier |
+| `ActivityListOptions` | deferred — blocked on the activity-visibility surface: the port's `Client.list_activity_executions` takes the raw proto request (`packages/client/activity_visibility_rpc.blood`), with no client-facing options struct |
+| `ActivityResultError` | deferred — the standalone-activity surface: the port has no `ActivityHandle::result` |
+| `ActivityStartOptions` | deferred — the standalone-activity surface: upstream's `Client.start_activity` is not ported, so the `StartActivityExecution` RPC wrapper has no caller (`packages/client/live_integ_tests.blood` notes this) |
+| `ActivityTerminateOptions` | deferred — the standalone-activity surface: the port has no `ActivityHandle::terminate` |
+| `ArchivalState` | deferred — blocked on a client-facing enum wrapper: the generated proto enum `temporal.api.enums.v1.ArchivalState` exists, but the port has no `temporalio.client.ArchivalState` and no `to_proto` (contrast the ported `temporalio.client.WorkflowExecutionStatus`) |
+| `AsyncActivityError` | deferred — the async-activity surface: upstream's `AsyncActivityHandle` is not ported (`packages/client/activity_task_token_rpc.blood` says so) |
+| `AsyncActivityHandle` | deferred — the async-activity surface: upstream's `AsyncActivityHandle` is not ported, so the by-id / task-token RPC wrappers have no caller (`packages/client/activity_task_token_rpc.blood`) |
+| `BackfillScheduleInput` | matched — `ScheduleHandle.backfill(backfills, opts: BackfillScheduleOptions)` (`packages/client/schedule_handle.blood`) |
+| `CallbackBasedGrpcService` | matched — the `temporalio.client.GrpcCaller` shareable service with its `GrpcCaller.Scripted` layer (`packages/client/callback_based.blood`) — upstream's `tower::Service` override becomes a service/effect seam |
+| `CancelNexusOperationInput` | deferred — the Nexus phase decision (docs/NEXUS-SCOPE.md): the port has no Nexus client, so the operation id / run id / reason / rpc options has no carrier |
+| `CancelWorkflowInput` | matched — `WorkflowCancelOptions { reason, request_id, rpc_options }` (`packages/client/options.blood`) |
+| `ClientConfigEnv` | matched — the port threads the env override as a plain `std.Option<std.Map<str, str>>` through `load_client_config` / `load_client_config_profile` / `apply_env`, reading the process env through `std.sys.Env` (`packages/client/envconfig.blood`) — the same role, a simpler shape |
+| `ClientConfigExtension` | deferred — n/a: upstream's `ClientConfigExtension` is an experimental trait whose `client_plugin` hook returns an `Option<ErasedClientPlugin>` — a trait object; Blood has no trait objects. The port's `ClientConfigProfile.ext` is a raw `std.Map<str, toml.Value>` that nothing consumes |
+| `ClientConfigExtensionError` | deferred — n/a: upstream's `{ extension_name, source: ConfigError }` wraps an error from a trait-object hook; only the port's `ConfigError` exists |
+| `ClientConfigExtensionRequest` | deferred — n/a: upstream's request is `{ profile: &ClientConfigProfile, env: Option<ClientConfigEnv> }` and it is handed to a trait-object hook; with no hook mechanism the request has no carrier |
+| `ClientInterceptor` | deferred — the standing interceptor divergence: upstream's `ClientInterceptor` is a trait with ~40 async hooks held as `Arc<dyn ClientInterceptor>`; Blood has no trait objects and no async trait methods |
+| `ClientKeepAliveOptions` | deferred — blocked on Blood's HTTP/2 channel: `std.net.http` has no keep-alive knob, so upstream's HTTP/2 keep-alive ping interval + timeout cannot be expressed (`packages/client/options.blood` logs the deferral) |
+| `ClientNewError` | deferred — the plugin surface: upstream's `ClientNewError` has exactly one variant (`Plugin(PluginApplyError)`), and the port has no client plugin, so the variant has no analogue |
+| `ClientPlugin` | deferred — n/a: upstream's `ClientPlugin` is a trait with `configure_connection_options` / `configure_client_options` hooks, registered as `Arc<dyn ClientPlugin>`; Blood has no trait objects. (The port's `temporalio.sdk.WorkerPlugin` is the replayer-worker plugin — a different concept, not a counterpart) |
+| `CompleteAsyncActivityInput` | deferred — the async-activity surface: upstream's `AsyncActivityHandle` is not ported, so the by-id / task-token RPC wrappers (`packages/client/activity_rpc.blood`, `packages/client/activity_task_token_rpc.blood`) have no caller to carry the activity's identifier + the erased result |
+| `CountNexusOperationsInput` | deferred — the Nexus phase decision (docs/NEXUS-SCOPE.md): the port has no Nexus client, so the query + the count options has no carrier |
+| `CountWorkflowsInput` | matched — `Client.count_workflow_executions(query, opts: WorkflowCountOptions)` (`packages/client/workflow_list.blood`) |
+| `CountWorkflowsOutput` | matched — `WorkflowExecutionCount { count, groups }` + `WorkflowExecutionCount.from_response` (`packages/client/workflow_list.blood`) — upstream's own shape |
+| `CreateScheduleInput` | matched — `Client.create_schedule_handle(schedule_id, opts: CreateScheduleOptions)` (`packages/client/schedule_handle.blood`) |
+| `CreateScheduleOutput` | matched — `ScheduleHandle { client, namespace, schedule_id }` (`packages/client/schedule_handle.blood`) |
+| `DeleteScheduleInput` | matched — `ScheduleHandle.delete(opts: DeleteScheduleOptions)` (`packages/client/schedule_handle.blood`) |
+| `DescribeNexusOperationInput` | deferred — the Nexus phase decision (docs/NEXUS-SCOPE.md): the port has no Nexus client, so the operation id / run id / rpc options has no carrier |
+| `DescribeScheduleInput` | matched — `ScheduleHandle.describe(rpc_options)` (`packages/client/schedule_handle.blood`) |
+| `DescribeScheduleOutput` | matched — `ScheduleDescription` (`packages/client/schedule.blood`), which holds the raw `DescribeScheduleResponse` |
+| `DescribeWorkflowInput` | matched — `WorkflowHandle.describe(opts: WorkflowDescribeOptions)` (`packages/client/options.blood`) |
+| `DescribeWorkflowOutput` | matched — `WorkflowExecutionDescription` (`packages/client/workflow_handle.blood`), which holds the raw `DescribeWorkflowExecutionResponse` |
+| `DnsLoadBalancingOptions` | deferred — blocked on Blood's channel: DNS re-resolution needs a channel-level resolver hook and a background re-resolve timer, neither of which `std.net.http` exposes |
+| `ErasedClientPlugin` | deferred — n/a: upstream's struct holds `Arc<dyn ClientPlugin>` + `Vec<Arc<dyn WorkerPluginData>>` — two trait objects |
+| `FailAsyncActivityInput` | deferred — the async-activity surface: upstream's `AsyncActivityHandle` is not ported, so the by-id / task-token RPC wrappers (`packages/client/activity_rpc.blood`, `packages/client/activity_task_token_rpc.blood`) have no caller to carry the activity's identifier + the `ApplicationFailure` + the erased last-heartbeat details |
+| `FetchWorkflowHistoryPageInput` | matched — `WorkflowFetchHistoryOptions` (`packages/client/options.blood`) |
+| `FetchWorkflowHistoryPageOutput` | matched — `WorkflowHandle.fetch_history_for_run` returns the flattened `std.Vec<HistoryEvent>` and follows the pages internally (`packages/client/workflow_handle.blood`); the page token is a loop local, not exposed |
+| `HasArgs` | deferred — n/a: upstream's `HasArgs` gives type-erased access to an interceptor input's arguments (`args_ref<T: Any>` / `args_mut<T: Any>` / `replace_args<T>`) — a Rust `Any` downcast, which Blood has no analogue for |
+| `HeartbeatAsyncActivityInput` | deferred — the async-activity surface: upstream's `AsyncActivityHandle` is not ported, so the by-id / task-token RPC wrappers (`packages/client/activity_rpc.blood`, `packages/client/activity_task_token_rpc.blood`) have no caller to carry the activity's identifier + the erased heartbeat details |
+| `HttpConnectProxyOptions` | deferred — blocked on Blood's channel: an HTTP CONNECT tunnel needs a custom connector (upstream's `proxy.rs` drives `hyper` directly); Blood's `http.H2Socket.connect` takes a trust store and a URL, with no proxy seam |
+| `IsWorkerTaskLongPoll` | matched — `CallType.TaskLongPoll` (`packages/client/retry.blood`) + `CallControls.task_long_poll()` (`packages/client/call.blood`) |
+| `ListActivitiesStream` | deferred — blocked on the activity-visibility surface: the port returns one raw page plus the token; upstream's lazy paginating stream is not ported (`packages/client/activity_visibility_rpc.blood`) |
+| `ListNexusOperationsPageInput` | deferred — the Nexus phase decision (docs/NEXUS-SCOPE.md): the port has no Nexus client, so the query / next page token / page size / rpc options has no carrier |
+| `ListNexusOperationsPageOutput` | deferred — the Nexus phase decision (docs/NEXUS-SCOPE.md): the port has no Nexus client, so the operations + the next page token has no carrier |
+| `ListSchedulesPageInput` | matched — `ListSchedulesOptions` (`packages/client/schedule.blood`) |
+| `ListSchedulesPageOutput` | matched — `Client.list_schedule_summaries` returns `std.Vec<ScheduleSummary>` (`packages/client/schedule_handle.blood`) |
+| `ListSchedulesStream` | matched — `Client.list_schedule_summaries` follows the pages internally and returns a `std.Vec<ScheduleSummary>` (`packages/client/schedule_handle.blood`) — the same role, an eager `Vec` instead of a lazy stream |
+| `ListWorkflowsPageInput` | matched — `WorkflowListOptions` (`packages/client/options.blood`), with the query as a separate argument |
+| `ListWorkflowsPageOutput` | matched — `WorkflowListPage { executions, next_page_token }` (`packages/client/workflow_list.blood`) — the same two fields upstream's struct carries |
+| `Next` | deferred — n/a: upstream's `Next<'a, I, O>` is a continuation holding `Box<dyn FnOnce(I) -> O>`; Blood has no trait objects and no closure-carrying continuation type |
+| `NexusRequestIdAlreadyUsed` | deferred — the Nexus phase decision (docs/NEXUS-SCOPE.md): there is no Nexus handler to claim a request id |
+| `PauseScheduleInput` | matched — `ScheduleHandle.pause(note, opts: PauseScheduleOptions)` (`packages/client/schedule_handle.blood`) |
+| `PayloadLimitsClient` | matched — the port has `temporalio.common.PayloadErrorLimits` (`packages/common/payload_limits.blood`) and enforces it with an explicit `validate_request_payload_limits` check (`packages/core/worker_client.blood`) — the same role, an explicit check instead of a transparent wrapper |
+| `PendingActivityState` | deferred — blocked on a client-facing enum wrapper: the generated proto enum exists, but the port has no `temporalio.client` counterpart |
+| `PluginApplyError` | deferred — n/a: upstream's `{ plugin_name, target, source: PluginError }` carries a trait-object source |
+| `PluginError` | deferred — n/a: upstream's `PluginError(Box<dyn Error + Send + Sync>)` is a boxed trait-object error; Blood has no erased error type. (The port's `WorkflowReplayWorkerError.Plugin` is the replayer-worker's variant — a different subsystem) |
+| `PluginTarget` | deferred — n/a: upstream's enum names the configuration target a plugin failed to modify; it has no role without a plugin mechanism |
+| `PollNexusOperationInput` | deferred — the Nexus phase decision (docs/NEXUS-SCOPE.md): the port has no Nexus client, so the operation id / run id / wait stage / rpc options has no carrier |
+| `PollNexusOperationOutput` | deferred — the Nexus phase decision (docs/NEXUS-SCOPE.md): the port has no Nexus client, so the run id / wait stage / operation token / outcome has no carrier |
+| `PollWorkflowUpdateInput` | matched — the poll loop lives inside `WorkflowUpdateHandle.get_result` (`packages/client/update_handle.blood`) |
+| `PollWorkflowUpdateOutput` | matched — `WorkflowUpdateHandle.known_outcome` is the port's `std.Option<temporal.api.update.v1.Outcome>` (`packages/client/update_handle.blood`) |
+| `QueryWorkflowInput` | matched — `WorkflowHandle.query(query, input, opts: WorkflowQueryOptions)` (`packages/client/workflow_handle.blood`) |
+| `QueryWorkflowOutput` | matched — `WorkflowHandle.query` returns `temporalio.common.RawValue` (`packages/client/workflow_handle.blood`) |
+| `RegisterNamespaceOptions` | deferred — the operator-service path: all 15 `OperatorService` RPCs are absent (docs/API-AUDIT.md §0.5), so a namespace cannot be registered; upstream reaches this from its integration tests, not the client layer |
+| `ReportAsyncActivityCancellationInput` | deferred — the async-activity surface: upstream's `AsyncActivityHandle` is not ported, so the by-id / task-token RPC wrappers (`packages/client/activity_rpc.blood`, `packages/client/activity_task_token_rpc.blood`) have no caller to carry the activity's identifier + the erased cancellation details |
+| `RequestExt` | matched — the port carries the timeout in `RpcOptions.timeout` + `CallControls`, and `call_timeout_ms` resolves the deadline (`packages/client/options.blood`, `packages/client/call.blood`) — the same role, no extension trait |
+| `RetryConfigForCall` | matched — `RpcOptions.retry_options` (`packages/client/options.blood`), whose doc comment names upstream's `RetryConfigForCall` extension |
+| `ScheduleWorkflowInput` | matched — `ScheduleAction.StartWorkflow.input` is a `std.Option<temporalio.common.RawValue>`, encoded at action-build time (`packages/client/schedule.blood`) — upstream's `Arc<dyn SerializableScheduleInput>` becomes a concrete value |
+| `Sealed` | deferred — n/a: upstream's `Sealed` is a private supertrait gating `TemporalClientValue` (upstream `interceptors.rs:49`, inside `mod temporal_client_value`); it is a sealed-trait pattern Blood has no equivalent for |
+| `SendScheduleUpdateInput` | matched — `ScheduleHandle.send_update(update: ScheduleUpdate, rpc_options)` (`packages/client/schedule_handle.blood`) |
+| `SharedReplaceableClient` | deferred — blocked on a replaceable-client wrapper: upstream's struct holds `Arc<RwLock<C>>` + an `AtomicU32` generation counter so a clone's cached client is refreshed when the shared client is replaced; the port's `Client` is a plain value with no replacement seam |
+| `SignalWithStartWorkflowInput` | matched — `Client.signal_with_start_workflow(workflow, workflow_input, signal, signal_input, options)` (`packages/client/signal_with_start.blood`); the request is composed inline |
+| `SignalWorkflowInput` | matched — `WorkflowHandle.signal(signal, input, opts: WorkflowSignalOptions)` (`packages/client/workflow_handle.blood`) |
+| `Slot` | matched — `temporalio.core.WftSlot` with `WftSlot.schedule_wft` (`packages/core/slot_provider.blood`), documented as their `Slot::schedule_wft` — the same reservation role, a struct instead of a trait |
+| `StartActivityError` | deferred — the standalone-activity surface: upstream's `Client.start_activity` is not ported |
+| `StartNexusOperationInput` | deferred — the Nexus phase decision (docs/NEXUS-SCOPE.md): the port has no Nexus client, so the endpoint / service / operation / options / headers / erased args has no carrier |
+| `StartNexusOperationOutput` | deferred — the Nexus phase decision (docs/NEXUS-SCOPE.md): the port has no Nexus client, so the operation id + the run id has no carrier |
+| `StartWorkflowInput` | matched — `Client.start_workflow` takes `UntypedWorkflow` + `temporalio.common.RawValue` + `WorkflowStartOptions` inline (`packages/client/client.blood`); the role is served, the dedicated wrapper struct is not needed |
+| `StartWorkflowOutput` | matched — the port returns a `WorkflowHandle` carrying `WorkflowExecutionInfo { workflow_id, run_id }` (`packages/client/workflow_handle.blood`) |
+| `StartWorkflowUpdateInput` | matched — `WorkflowHandle.start_update(update, input, opts: WorkflowStartUpdateOptions)` (`packages/client/workflow_handle.blood`) |
+| `StartWorkflowUpdateOutput` | matched — `WorkflowUpdateHandle` carries exactly upstream's four fields — `update_id`, `workflow_id`, `run_id`, `known_outcome` (`packages/client/update_handle.blood`) |
+| `TemporalClientValue` | deferred — n/a: upstream's `TemporalClientValue` is a type-erased payload holder (`Box<dyn TemporalClientValue>` with `as_any` / `as_any_mut`); the port uses a concrete `temporalio.common.RawValue` everywhere, so the ROLE is served but the ERASED shape is not expressible |
+| `TerminateNexusOperationInput` | deferred — the Nexus phase decision (docs/NEXUS-SCOPE.md): the port has no Nexus client, so the operation id / run id / reason / rpc options has no carrier |
+| `TerminateWorkflowInput` | matched — `WorkflowTerminateOptions { reason, details, rpc_options }` (`packages/client/options.blood`) |
+| `TriggerScheduleInput` | matched — `ScheduleHandle.trigger(overlap_policy, opts: TriggerScheduleOptions)` (`packages/client/schedule_handle.blood`) |
+| `UnpauseScheduleInput` | matched — `ScheduleHandle.unpause(note, opts: UnpauseScheduleOptions)` (`packages/client/schedule_handle.blood`) |
+| `UpdateScheduleInput` | matched — `ScheduleHandle.update(rpc_options, updater)` (`packages/client/schedule_handle.blood`) |
+| `UpdateWithStartWorkflowInput` | matched — `UpdateWithStartCall` (`packages/client/multi_op_rpc.blood`) — the port splits upstream's single struct into the existing `WorkflowStartOptions` plus `update_id` / `update_header` |
+| `UpdateWithStartWorkflowOutput` | matched — `Client.start_update_with_start_workflow` returns a `WorkflowUpdateHandle`; `Client.execute_update_with_start_workflow` returns the `RawValue` (`packages/client/multi_op_rpc.blood`) |
+| `WorkerPluginData` | deferred — n/a: upstream's `WorkerPluginData` is an opaque `Any + Send + Sync` marker trait for worker-plugin propagation data carried THROUGH the client; Blood has no `Any` and no opaque marker |
+| `WorkflowUpdateWithStartOptions` | matched — `UpdateWithStartCall` (`packages/client/multi_op_rpc.blood`); the port splits upstream's single struct into the existing `WorkflowStartOptions` plus `update_id` / `update_header` — the same role, a different shape |
+
+### Divergences (dated 2027-01-06)
+
+1. **The client crate's "105 deferred" was 46 false absences + 59 real ones.** The audit tool
+   matches identifiers; the port serves 46 of those roles under other names. The `interceptors.rs`
+   module is the bulk of it — **35 of its 54 names are ported** (24 under another name, 11
+   inline), and only the 5 traits, the 4 async-activity inputs and the 10 Nexus structs are
+   absent. The port's own docs/API-AUDIT.md §5.1 "Where the client crate's 105 remaining types
+   are" table (which reads `interceptors.rs` 54 / 0 ported / 54 deferred) **over-reports
+   absence**; it is restated there as a role-level view alongside the name-level one.
+2. **A port type in a different package is not a gap.** `Slot` is ported as
+   `temporalio.core.WftSlot`, and the tool's "ours" surface is per-namespace, so a client-crate
+   search never sees it. The tool's denominator is per-crate while the port's surface is
+   per-package (the tool's own §0.1 limit 3) — this is the same limit, seen from the other side.
+3. **A `service` can stand in for a trait object, and the name changes with it.** Upstream's
+   `CallbackBasedGrpcService` is a `tower::Service` override; the port's `GrpcCaller` is a
+   `shareable service` with a `Scripted` layer. The ROLE is preserved; the spelling is not, and
+   a name-level audit cannot see it.
+4. **The interceptor chain's absence does not make its input structs absent.** Upstream's
+   `*Input` / `*Output` structs exist to feed `ClientInterceptor`; the port has no chain, but it
+   has the *operations*, with the input carried by an options struct and the output by a typed
+   return value. **The chain is deferred (dated, standing); the operations are ported.**

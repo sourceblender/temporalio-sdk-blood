@@ -90,14 +90,19 @@ The two aggregate scope lines stay the sum of every counted status table, so
 the form CI already quotes does not change meaning underneath a reader. They
 are not a leg count. The split at this measurement:
 
-- inclusive **rows are 632 = 611 leg rows + 21 name rows**
-- inclusive **deferred is 42 = 21 legs + 21 names**
+- inclusive **rows are 745 = 619 leg rows + 126 name rows**
+- inclusive **deferred is 97 = 17 legs + 80 names**
 - contemporaneous is the same split minus the reconstructed Lane 1 table
-  (40 leg rows, none of them deferred): **592 = 571 leg rows + 21 name
-  rows**, and the same **42 = 21 + 21** deferred
+  (40 leg rows, none of them deferred): **705 = 579 leg rows + 126 name
+  rows**, and the same **97 = 17 + 80** deferred
 
-A reviewer who asks why `deferred` doubled gets that number: the second 21
-are names, from that one table. The older caveat — rows are sums of rows,
+A reviewer who asks why `deferred` jumped gets that number: **80 of the 97 are
+names**, from two tables — CLONE-MAP §"The ledger — every remaining name (21 of
+89)" and §"The `temporalio-client` surface — the 105 unexamined names, ledgered"
+(`| upstream name | status |`). The second table landed 2026-01-06 and it is
+**not** 105 more deferrals: **46 of its 105 rows are `matched`** (the client
+crate's names the port serves under a different name or shape) and **59 are
+`deferred`**. The older caveat — rows are sums of rows,
 not unique upstream tests — covers a leg cited twice. It does not cover a
 mixed unit. `--totals` prints the two aggregate lines and then the per-unit
 lines; `--check` rejects a document whose unit sub-counts are wrong even
@@ -1333,13 +1338,13 @@ they disagree with the script, the script is right and this document is stale.
      one occurrence. The two exception-count lines `--totals` prints after
      these (`unclassified-unit tables`, `ambiguous-unit tables`) are not part
      of this block; both are 0 on this tree. -->
-contemporaneous: 61 tables, 600 rows, 456 matched, 104 different, 38 deferred, 2 unclassified
-inclusive: 62 tables, 640 rows, 494 matched, 106 different, 38 deferred, 2 unclassified
+contemporaneous: 62 tables, 705 rows, 502 matched, 104 different, 97 deferred, 2 unclassified
+inclusive: 63 tables, 745 rows, 540 matched, 106 different, 97 deferred, 2 unclassified
 contemporaneous (legs): 60 tables, 579 rows, 456 matched, 104 different, 17 deferred, 2 unclassified
-contemporaneous (names): 1 tables, 21 rows, 0 matched, 0 different, 21 deferred, 0 unclassified
+contemporaneous (names): 2 tables, 126 rows, 46 matched, 0 different, 80 deferred, 0 unclassified
 contemporaneous (unclassified-unit): 0 tables, 0 rows, 0 matched, 0 different, 0 deferred, 0 unclassified
 inclusive (legs): 61 tables, 619 rows, 494 matched, 106 different, 17 deferred, 2 unclassified
-inclusive (names): 1 tables, 21 rows, 0 matched, 0 different, 21 deferred, 0 unclassified
+inclusive (names): 2 tables, 126 rows, 46 matched, 0 different, 80 deferred, 0 unclassified
 inclusive (unclassified-unit): 0 tables, 0 rows, 0 matched, 0 different, 0 deferred, 0 unclassified
 
 ```sh
@@ -1732,3 +1737,29 @@ double-counted). Post-merge suite: **1188 offline passed / 99 skipped** and
 **1278 live passed / 9 skipped**, 0 failed in both. The headline + the
 canonical block were re-pasted from `--totals` at the merged state (the
 comment above's rule: never by hand).
+
+### Refresh 2027-01-06 (the `feat/client-names` lane — the 105 `temporalio-client` names)
+
+**Leg rows UNCHANGED at 619. No leg row was added, moved or flipped by this lane** — the
+§9a check: the lane appends one table, and it is a **name** table, so the leg unit does not
+move. Proof, from `tools/count-parity.py --totals` at the merged state:
+
+```
+inclusive (legs): 61 tables, 619 rows, 494 matched, 106 different, 17 deferred, 2 unclassified   # unchanged
+inclusive (names): 2 tables, 126 rows, 46 matched, 0 different, 80 deferred, 0 unclassified      # 1 -> 2 tables
+```
+
+**What moved:** the roll-up gained **one table** — CLONE-MAP §"The `temporalio-client` surface —
+the 105 unexamined names, ledgered" (`| upstream name | status |`, 105 rows) — and the name unit
+gained **105 rows**: **46 `matched`** (the names the port serves under a different name or
+shape) and **59 `deferred`** (the names that are genuinely absent). The aggregate deferred count
+therefore reads **97**, of which **17 are legs and 80 are names** — the same category error
+PR #118 fixed for `temporalio-common`, now closed for the client crate as well.
+
+The **canonical block above** was re-pasted from `--totals` at the merged state (the comment
+above's rule: never by hand). `tools/count-parity.py --check` is green and `--self-test` is
+green.
+
+**This lane is docs-only.** No package changed, so the offline count stays **1188** and the
+lint count stays at the **3** baseline. The live suite was **not run** (a sibling lane owns the
+dev server).

@@ -1115,14 +1115,46 @@ reproducible one.
 
 ### 5.1 By crate
 
-| crate | their public types | ported | deferred | coverage | *2027-01-05 snapshot* | *2027-01-04 snapshot* | *2027-01-03 snapshot* | *2027-01-01 snapshot* |
-|---|---:|---:|---:|---:|---|---|---|---|
-| `temporalio-client` | 179 | 74 | 105 | **41.3 %** | 74 / 105 = 41.3 % | 74 / 105 = 41.3 % | 74 / 105 = 41.3 % | 70 / 109 = 39.1 % |
-| `temporalio-common` | 89 | **68** | **21** | **76.4 %** | 68 / 21 = 76.4 % | 14 / 75 = 15.7 % | — | — |
-| `temporalio-common-wasm` | 99 | **24** | **75** | **24.2 %** | 24 / 75 = 24.2 % | 23 / 76 = 23.2 % | — | — |
-| `temporalio-common` + `-wasm` | 188 | **92** | **96** | **48.9 %** | 92 / 96 = 48.9 % | 37 / 151 = 19.7 % | 37 / 151 = 19.7 % | 27 / 161 = 14.4 % |
-| `temporalio-sdk` | 85 | **26** | **59** | **30.6 %** | 26 / 59 = 30.6 % | 25 / 60 = 29.4 % | 25 / 60 = 29.4 % | 17 / 68 = 20.0 % |
-| **total** | **452** | **192** | **260** | **42.5 %** | 192 / 260 = 42.5 % | 136 / 316 = 30.1 % | 136 / 316 = 30.1 % | 114 / 338 = 25.2 % |
+| crate | their public types | ported | deferred | coverage | *2027-01-06 snapshot* | *2027-01-05 snapshot* | *2027-01-04 snapshot* | *2027-01-03 snapshot* | *2027-01-01 snapshot* |
+|---|---:|---:|---:|---:|---|---|---|---|---|
+| `temporalio-client` | 179 | 74 | 105 | **41.3 %** | 74 / 105 = 41.3 % | 74 / 105 = 41.3 % | 74 / 105 = 41.3 % | 74 / 105 = 41.3 % | 70 / 109 = 39.1 % |
+| `temporalio-common` | 89 | **68** | **21** | **76.4 %** | 68 / 21 = 76.4 % | 68 / 21 = 76.4 % | 14 / 75 = 15.7 % | — | — |
+| `temporalio-common-wasm` | 99 | **24** | **75** | **24.2 %** | 24 / 75 = 24.2 % | 24 / 75 = 24.2 % | 23 / 76 = 23.2 % | — | — |
+| `temporalio-common` + `-wasm` | 188 | **92** | **96** | **48.9 %** | 92 / 96 = 48.9 % | 92 / 96 = 48.9 % | 37 / 151 = 19.7 % | 37 / 151 = 19.7 % | 27 / 161 = 14.4 % |
+| `temporalio-sdk` | 85 | **26** | **59** | **30.6 %** | 26 / 59 = 30.6 % | 26 / 59 = 30.6 % | 25 / 60 = 29.4 % | 25 / 60 = 29.4 % | 17 / 68 = 20.0 % |
+| **total** | **452** | **192** | **260** | **42.5 %** | 192 / 260 = 42.5 % | 192 / 260 = 42.5 % | 136 / 316 = 30.1 % | 136 / 316 = 30.1 % | 114 / 338 = 25.2 % |
+
+**The 2027-01-06 snapshot — the `temporalio-client` names are ledgered, and the 105 was
+never 105.** This lane classified all **105** of the client crate's deferred names, one row
+each, into the same four buckets PR #117 used for `temporalio-common` — **the ledger is
+docs/CLONE-MAP.md §"The `temporalio-client` surface — the 105 unexamined names, ledgered"**
+(`| upstream name | status |`, 105 rows), the same rows the parity roll-up counts as its
+**name** unit rather than as test legs (see §7.2).
+
+**The COVERAGE numbers above did not move, and that is the finding.** The tool's match is
+**name-level** (§0.1 limit 1: *"a port type that covers the upstream type's role under a
+different name scores as a GAP unless the rename is logged"*), and re-searching the 105 **by
+scenario, not by name** (PR #115's lesson) found that **46 of them are already ported** under a
+different name or a different shape — `Slot` → `temporalio.core.WftSlot`,
+`CallbackBasedGrpcService` → the `GrpcCaller` **service**, `WorkflowUpdateWithStartOptions` →
+`UpdateWithStartCall`, `RetryConfigForCall` → `RpcOptions.retry_options`,
+`IsWorkerTaskLongPoll` → `CallType.TaskLongPoll`, and **35 of the 54 `interceptors.rs` names**,
+whose `*Input` / `*Output` structs exist only to feed the (deferred) `ClientInterceptor` chain
+while the port serves the *operations* through its own options structs and handles.
+
+**59 of the 105 are genuinely absent**, and they bucket as **31 riding a standing deferral**
+(the interceptor chain, the standalone-activity surface, the async-activity surface, the Nexus
+phase, the plugin surface, the operator-service path) + **14 blocked on a Blood collection**
+(a client-facing enum wrapper, a channel knob, a replaceable-client wrapper, a lazy page
+stream) + **14 not expressible in Blood** (a trait object, an `Any` downcast, a boxed
+trait-object error). **59 + 14 + 31 + 14 = 105.**
+
+The coverage figure stays **41.3 %** because the tool cannot see a rename that is not in its
+`LOGGED_RENAMES` map, and **this lane does not change the tool** (tools/ is not this lane's).
+Logging the 46 would move `temporalio-client` to **120 / 179 = 67.0 %** with **zero new
+code** — that is the top-ranked item in the ledger's "what would move the number" section, and
+it is a **measurement** change to be logged as one (as PR #117's divergence 11 was for the
+`service`-is-a-type method change).
 
 **The 2027-01-05 snapshot** was measured with `tools/api-audit-count.py` on
 `feat/common-surface` at `7f909fb`. `temporalio-common` moves **14 / 89 = 15.7 % → 68 / 89
@@ -1186,6 +1218,45 @@ the denominator (their 452 types are unchanged; their crate is still at `5aee6c9
 | `rpc_options.rs` | 3 | 3 | 0 | fully ported |
 | everything else | 10 | 3 | 7 | one each in `grpc.rs` / `proxy.rs` / `replaceable.rs` / `retry.rs` / `worker.rs` / `workflow_status.rs` / `activity/activity_handle.rs` |
 | **total** | **179** | **74** | **105** | |
+
+**The table above is NAME-level, and it OVER-REPORTS ABSENCE — restated 2027-01-06**
+(`feat/client-names`). It reads `interceptors.rs` as **0 ported / 54 deferred**, but the
+port serves **35 of those 54 roles** under other names: upstream's `*Input` / `*Output`
+structs exist only to feed the deferred `ClientInterceptor` chain, while the port serves the
+*operations* through its own options structs, handles and raw RPC wrappers
+(`StartWorkflowOutput` → `WorkflowHandle`; `StartWorkflowUpdateOutput` → `WorkflowUpdateHandle`,
+the same four fields; `ListWorkflowsPageOutput` → `WorkflowListPage`, the same two fields;
+`DescribeScheduleOutput` → `ScheduleDescription`; `CreateScheduleOutput` → `ScheduleHandle`;
+`CountWorkflowsOutput` → `WorkflowExecutionCount`).
+
+**The ROLE-level view — the same 105 names, re-searched by scenario, not by name** (PR #115's
+lesson). "Ported" here means the **role** is served in the port, under this name, under another
+name, or inline in an existing type/method/proto:
+
+| upstream file | their types | ported (role) | absent | note |
+|---|---:|---:|---:|---|
+| `interceptors.rs` | 54 | **35** | 19 | the 5 chain traits + the 4 async-activity inputs + 10 Nexus structs are absent; the other 35 are ported |
+| `options_structs.rs` | 35 | 23 | 12 | the keep-alive / DNS / proxy option structs are absent; the TLS set landed (#87) |
+| `schedules.rs` | 24 | 24 | 0 | the schedules *surface* landed (M6), and `ScheduleWorkflowInput` / `ListSchedulesStream` are ported as a `RawValue` / an eager `Vec` |
+| `errors.rs` | 15 | 9 | 6 | the Nexus / activity / update-with-start error enums are absent |
+| `workflow_handle.rs` | 12 | 12 | 0 | upstream's `UntypedWorkflowHandle<CT>` collapses into the port's one non-generic `WorkflowHandle` (§0.0's limit 2) |
+| `plugins.rs` | 6 | 0 | 6 | experimental upstream — correctly deferred |
+| `request_extensions.rs` | 5 | 5 | 0 | absorbed into `RpcOptions` / `CallType` / `CallControls` (logged) |
+| `activity/activity_execution_info.rs` | 5 | 0 | 5 | the standalone-activity surface is deferred |
+| `envconfig.rs` | 4 | 1 | 3 | `ClientConfigEnv` is ported as a plain `std.Map`; the extension trio is not |
+| `activity.rs` | 3 | 0 | 3 | |
+| `async_activity_handle.rs` | 3 | 1 | 2 | `ActivityHeartbeatResponse` is the generated proto response; the handle and the identifier are not |
+| `callback_based.rs` | 3 | 3 | 0 | `CallbackBasedGrpcService` is the `GrpcCaller` **service** + its `Scripted` layer |
+| `rpc_options.rs` | 3 | 3 | 0 | fully ported |
+| everything else | 7 | 4 | 3 | `Slot` → `temporalio.core.WftSlot`; `PayloadLimitsClient` → the explicit `validate_request_payload_limits` check; `HttpConnectProxyOptions` / `SharedReplaceableClient` absent |
+| **total** | **179** | **120** | **59** | |
+
+**"120 of 179 = 67.0 %" is the ROLE-level coverage; "74 of 179 = 41.3 %" is the NAME-level
+coverage the tool measures.** The two are not directly comparable row-for-row (§0.1 limit 1) —
+this table's "ported (role)" column is a **hand-classified** view, one row per name, from the
+ledger in docs/CLONE-MAP.md §"The `temporalio-client` surface — the 105 unexamined names,
+ledgered"; the tool's column is the **reproducible** one, and it is the tool's number that
+binds until the 46 renames are logged in its `LOGGED_RENAMES` map.
 
 **Where the common crates' remaining types are** — **re-derived at `feat/common-surface` on
 2027-01-05** (the previous reading is kept below as a dated snapshot):
@@ -1650,14 +1721,17 @@ recomputed by the drift pass; COUNTS.md's is the one to read for today's figures
 > inclusive:       60 tables, 611 rows, 488 matched, 100 different, 21 deferred, 2 unclassified
 > ```
 >
-> **Unit split (2027-01-02, after PR #117).** Those two lines are today's **leg**
-> sub-counts, not the aggregate. PR #117 added one status table whose 21 rows are
-> public API type names (`| upstream name | status |`, CLONE-MAP §"The ledger —
-> every remaining name (21 of 89)" — `CoreMeter`, `CustomMetricAttributes`, …),
-> every one `deferred`. Counting them as legs made inclusive `deferred` read
-> **42** and rows read **632** with no new behavior deferred. The split:
-> **42 deferred = 21 legs + 21 names**, **632 rows = 611 leg rows + 21 name
-> rows**. The name table is that ledger; every other counted status table is a
+> **Unit split (2027-01-06, after PR #117 and the `feat/client-names` lane).** Those two
+> lines are today's **leg** sub-counts, not the aggregate. PR #117 added one status table
+> whose 21 rows are public API type names (`| upstream name | status |`, CLONE-MAP §"The
+> ledger — every remaining name (21 of 89)" — `CoreMeter`, `CustomMetricAttributes`, …),
+> every one `deferred`. The `feat/client-names` lane added a second one — **105 rows**, the
+> `temporalio-client` crate's deferred names (CLONE-MAP §"The `temporalio-client` surface —
+> the 105 unexamined names, ledgered"), of which **46 are `matched`** and **59 are
+> `deferred`**. Counting them as legs made inclusive `deferred` read **97** and rows read
+> **745** with no new behavior deferred. The split:
+> **97 deferred = 17 legs + 80 names**, **745 rows = 619 leg rows + 126 name
+> rows**. The two name tables are those ledgers; every other counted status table is a
 > leg table (`their leg` / `their test` / `leg`, or a `#` index plus one of
 > those). `tools/count-parity.py --totals` prints both, and `--check` rejects a
 > document whose unit sub-counts are wrong even when their sum matches the
