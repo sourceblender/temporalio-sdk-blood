@@ -802,17 +802,17 @@ delta than a dozen new lanes would suggest.
 
 ### The headline
 
-> **632 parity rows across 61 parity tables: 488 matched · 102 different · 40
+> **632 parity rows across 61 parity tables: 489 matched · 103 different · 38
 > deferred · 2 unclassified.** Those rows are **two different units**, and since
 > PR #118 the tool reports them separately: **611 rows are upstream *test legs*
-> (488 matched · 102 different · 19 deferred · 2 unclassified)** and **21 rows
+> (489 matched · 103 different · 17 deferred · 2 unclassified)** and **21 rows
 > are *public API type names* in one deferral ledger (all 21 deferred, 0
 > matched)**. The **contemporaneous** scope — the 60 tables that are not the
-> reconstructed Lane 1 table — is **592 rows: 450 matched · 100 different · 40
-> deferred · 2 unclassified** (legs only: 571 rows, 450 matched · 100 different ·
-> 19 deferred); the **inclusive** scope adds the reconstructed table's 40 rows
-> (38 matched · 2 different). 118 PRs merged (119 opened, #16 closed-unmerged).
-> The suite is **1180 offline passed / 98 skipped** and **1269 live passed / 9
+> reconstructed Lane 1 table — is **592 rows: 451 matched · 101 different · 38
+> deferred · 2 unclassified** (legs only: 571 rows, 451 matched · 101 different ·
+> 17 deferred); the **inclusive** scope adds the reconstructed table's 40 rows
+> (38 matched · 2 different). 119 PRs merged (120 opened, #16 closed-unmerged).
+> The suite is **1181 offline passed / 99 skipped** and **1271 live passed / 9
 > skipped**, 0 failed in both. The port
 > has **15 of upstream's 16 live state machines** (173 coverage rows, 14 of the
 > 15 tables exact leg-for-leg and `ACTIVITY` carrying 4 port-only rows for the
@@ -1687,3 +1687,20 @@ block's own comment says are not part of it — removed, and `--check` still gre
 (2) the CLONE-MAP conflict was unioned per §9a, and the unit-aware `--totals`
 confirmed no table row was duplicated (leg rows 611, unchanged), which is the
 check §9a asks for.
+
+### Refresh 2027-01-05 (gatekeeper, at the merge of `feat/core-seams`)
+
+Leg rows unchanged at 611 — this landing moved **verdicts**, not coverage:
+`fail_legacy_query` (`with_nde`) landed `matched` via the faithful `[TMPRL1100]`
+prefix, and `both_normal_and_sticky_pollers_poll_concurrently` **dissolved** (it
+already existed as `different`; the row was stale, not the code). Deferred legs
+19 → 17. The §9a check was run and passed: the CLONE-MAP union left the leg-row
+count exactly where main had it, so nothing was double-counted.
+
+The remaining 17 are now each named at a symbol (a `StickyPollerShared` watch,
+no Nexus machine, `ResourceBasedSlotSupplier`, no trait objects, experimental
+external storage, `VersioningOverride` / `WorkerDeploymentBased`, an in-memory
+poller meter, `PluginInfo` / `StorageDriverInfo`, `WorkerConfig.storage_drivers`,
+the remote-activity WFT-timeout heartbeat, `WorkerInterceptor
+.on_workflow_activation_completion`) — which is the state a submission wants:
+a queue with reasons, not a percentage.
