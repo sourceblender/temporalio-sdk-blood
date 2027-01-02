@@ -25,6 +25,13 @@ HOW A ROW IS COUNTED
         verdict is read from the LAST cell and the malformation is REPORTED.
   * three tables have a `status` column but are NOT test tables; they are
     excluded by name (see EXCLUDED_TABLES) and reported.
+  * a table whose header carries a unit word (`their leg` / `their test` /
+    `leg` / `upstream name`) but no `status` column is NOT counted. A blocker
+    inventory is not a verdict table, and folding it in would change the
+    denominator silently — the failure a silent skip was already hiding.
+    It is reported instead: the table count, and how many rows would be added
+    if the tables were counted. That number is the decision; the listing is
+    the investigation.
 
 HOW A TABLE'S UNIT IS CLASSIFIED
   Rows of different tables do not measure the same thing. For ~110 PRs each
@@ -188,6 +195,34 @@ def _word_cell(cell, word):
     return cell == word or cell.startswith(word + " ") or cell.startswith(word + "(")
 
 
+def has_unit_header(hdr):
+    """True when a header cell is a unit word, with or without a qualifier.
+
+    This is the inclusion signal for a table the status-column rule skips.
+    A bare `#` is an index, not a unit word, and is not in this set — those
+    tables are not parity tables waiting to be counted.
+    """
+    cells = [header_cell_key(c) for c in hdr]
+    return any(_word_cell(c, w) for c in cells for w in (_NAME_WORDS + _LEG_WORDS))
+
+
+def statusless_line(tables):
+    """The one line `--totals` prints for unit tables with no `status` column.
+
+    The row count is how many rows would join the denominator if the tables
+    were counted. They are not counted.
+    """
+    rows = sum(t["rows"] for t in tables)
+    return ("status-less unit tables (not counted): %d (%d rows would be added)"
+            % (len(tables), rows))
+
+
+def statusless_detail(t):
+    """One per-table line. The row count is on the line, not in a follow-up."""
+    return "  %s — `| %s |` (%s; %d rows, not counted)" % (
+        t["heading"], header_shown(t["header"]), t["unit"], t["rows"])
+
+
 def classify_unit(hdr):
     """Return (unit, note) for a status table's header.
 
@@ -241,9 +276,24 @@ def measure(path):
     unclassified = []  # (heading, line, raw cell, why)
     unclassified_unit = []  # tables whose header matched neither pattern
     ambiguous_unit = []     # `#` with no unit word; counted as legs, listed
+    statusless_unit = []    # unit header, no status column; reported, not counted
 
     for (start, end, hdr, rows) in find_tables(text):
         if "status" not in hdr:
+            # The skip used to be silent. A unit header with no status column
+            # is the table a lane writes when it is inventorying blockers, and
+            # it is also the table a lane writes when it loses the status
+            # column. Report it. Do not count it: recounting an inventory is
+            # a different silent denominator change.
+            if has_unit_header(hdr):
+                unit, _note = classify_unit(hdr)
+                statusless_unit.append({
+                    "heading": heading_for(lines, start),
+                    "start": start,
+                    "header": hdr,
+                    "unit": unit,
+                    "rows": len(rows),
+                })
             continue
         sig = "|".join(header_cell_key(h) for h in hdr)
         if sig in EXCLUDED_TABLES:
@@ -320,7 +370,9 @@ def measure(path):
             "tables": results,
             "excluded_tables": excluded, "unclassified_rows": unclassified,
             "unclassified_unit_tables": unclassified_unit,
-            "ambiguous_unit_tables": ambiguous_unit}
+            "ambiguous_unit_tables": ambiguous_unit,
+            "statusless_unit_tables": statusless_unit,
+            "statusless_unit_line": statusless_line(statusless_unit)}
 
 
 def json_ready(m):
@@ -394,6 +446,10 @@ def _print_unit_exceptions(m):
     print("ambiguous-unit tables (defaulted to leg): %d" % len(amb))
     for t in amb:
         print("  %s — `| %s |`" % (t["heading"], header_shown(t["header"])))
+    sl = m["statusless_unit_tables"]
+    print(statusless_line(sl))
+    for t in sl:
+        print(statusless_detail(t))
 
 
 def self_test(args, measurement):
@@ -589,6 +645,11 @@ def _self_test_scratch(tmp):
 | name | status |
 |---|---|
 | add_cancelled | ported |
+
+## Status-less inventory
+| their leg | current blocker |
+|---|---|
+| alpha | matched — looks like a verdict |
 """
     path = os.path.join(tmp, "CLONE-MAP.md")
     with open(path, "w") as fh:
@@ -646,6 +707,21 @@ def _self_test_scratch(tmp):
     # Aggregate still includes the unclassified-unit row; legs do not.
     expect(m["inclusive"]["rows"] == 9 and bu["leg"]["rows"] + bu["name"]["rows"] == 8,
            "the aggregate counts the unmatched table; the leg total does not")
+    # A unit header with no status column, even one whose cell says `matched`,
+    # is not a verdict. Counting it would be the silent denominator change the
+    # report exists to prevent.
+    sl = m["statusless_unit_tables"]
+    expect(len(sl) == 1 and sl[0]["heading"] == "Status-less inventory"
+           and sl[0]["unit"] == "leg" and sl[0]["rows"] == 1
+           and sl[0]["header"] == ["their leg", "current blocker"],
+           "a `| their leg | current blocker |` table is listed, not counted")
+    expect(statusless_line(sl) ==
+           "status-less unit tables (not counted): 1 (1 rows would be added)",
+           "the exception line says how many rows would be added")
+    expect(m["inclusive"]["matched"] == 5 and m["inclusive"]["rows"] == 9,
+           "a matched-looking cell in a status-less table does not move the totals")
+    expect(all(t["heading"] != "Status-less inventory" for t in m["tables"]),
+           "the status-less table is absent from the counted set")
     if fail:
         return False
     print("self-test: scratch doc reports legs and names separately, and an "
@@ -722,7 +798,8 @@ def format_verbose(m):
             out.append("L%d  unit=%s  verdict=%s  %s" % (
                 d["line"], r["unit"], d["verdict"], d["row"]))
         out.append("")
-    if m["unclassified_unit_tables"] or m["ambiguous_unit_tables"]:
+    if (m["unclassified_unit_tables"] or m["ambiguous_unit_tables"]
+            or m["statusless_unit_tables"]):
         out.append("### Unit exceptions")
         out.append("")
     for t in m["unclassified_unit_tables"]:
@@ -731,6 +808,13 @@ def format_verbose(m):
     for t in m["ambiguous_unit_tables"]:
         out.append("- ambiguous (defaulted to leg): %s — `| %s |`" % (
             t["heading"], header_shown(t["header"])))
+    if m["statusless_unit_tables"]:
+        out.append("- " + statusless_line(m["statusless_unit_tables"]))
+    for t in m["statusless_unit_tables"]:
+        out.append("- status-less unit (not counted): %s — `| %s |` "
+                   "(%s; %d rows would be added)" % (
+                       t["heading"], header_shown(t["header"]), t["unit"],
+                       t["rows"]))
     return "\n".join(out)
 
 
@@ -825,6 +909,16 @@ def main(argv=None):
     if m["ambiguous_unit_tables"]:
         for t in m["ambiguous_unit_tables"]:
             print("- %s — `| %s |`" % (t["heading"], header_shown(t["header"])))
+    else:
+        print("(none)")
+    print()
+    print("### Status-less unit tables (unit header, no `status` column; not counted)")
+    print()
+    print(statusless_line(m["statusless_unit_tables"]))
+    print()
+    if m["statusless_unit_tables"]:
+        for t in m["statusless_unit_tables"]:
+            print("- %s" % statusless_detail(t).strip())
     else:
         print("(none)")
     print()
