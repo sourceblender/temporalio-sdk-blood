@@ -1243,8 +1243,8 @@ they disagree with the script, the script is right and this document is stale.
 <!-- The two lines below are the MACHINE-CHECKED totals. `tools/count-parity.py
      --check` requires them to match the CLONE-MAP exactly, verbatim. Edit them
      by hand only together with the CLONE-MAP, and re-run the script. -->
-contemporaneous: 55 tables, 521 rows, 417 matched, 85 different, 18 deferred, 1 unclassified
-inclusive: 56 tables, 561 rows, 455 matched, 87 different, 18 deferred, 1 unclassified
+contemporaneous: 57 tables, 542 rows, 421 matched, 86 different, 34 deferred, 1 unclassified
+inclusive: 58 tables, 582 rows, 459 matched, 88 different, 34 deferred, 1 unclassified
 
 ```sh
 # the whole roll-up, as a markdown table (this is what COUNTS.md quotes)
@@ -1442,3 +1442,58 @@ The merge also produced the first **conflict inside the generated Status block**
 — both lanes ran `tools/status.sh --write`, so both rewrote the same lines. The
 resolution is mechanical: take either side and re-run `--write` at the merged
 state. Never hand-merge a generated block.
+
+## Roll-up refresh (2027-01-02, `feat/integ-tail-2`, base `2536161`)
+
+**Two tables added, both by the INTEG-TAIL lane; the canonical total lines moved
+once.** Everything above is a dated snapshot and is left as it was written.
+
+### The two new tables
+
+| table | rows | matched | different | deferred | what it is |
+|---|---:|---:|---:|---:|---|
+| *Parity — the 5 ported legs (their name → ours)* | 5 | 4 | 1 | 0 | the INTEG-TAIL lane's live legs in `packages/core/live_integ_tail_tests.blood` |
+| *Parity — the leftovers that stay blocked (re-verified, with the CURRENT symbol)* | 16 | 0 | 0 | 16 | the sweep's leftovers, re-checked against the tree, each with its CURRENT blocker and owning lane |
+
+The second table is new in KIND for this document: a **deferred row that names the
+symbol it waits on**. The sweep (PR #91) classified 472 leftovers in prose; this
+lane re-checked **every** one of the four named groups and wrote the surviving
+blockers as ROWS, so the count is machine-measured like the rest and a reader can
+see the blocker without reading prose.
+
+### The movement
+
+Against PR #92's figures (56 tables / 561 rows inclusive):
+
+| | tables | rows | matched | different | deferred | unclassified |
+|---|---:|---:|---:|---:|---:|---:|
+| before (`2536161`) | 56 | 561 | 455 | 87 | 18 | 1 |
+| after (`feat/integ-tail-2`) | 58 | 582 | 459 | 88 | 34 | 1 |
+
+**+2 tables, +21 rows, +4 matched, +1 different, +16 deferred.** The arithmetic is
+exact: the two new tables carry 5 + 16 = 21 rows, of which 4 are `matched`, 1 is
+`different` and 16 are `deferred`.
+
+### Why 16 deferrals is not a regression
+
+A `deferred` row is **not** a lost row — it is a leg whose blocker is **named at
+the symbol level**, so the next lane can check it in one `rg`. Before this pass
+those 16 blockers lived only in the sweep's prose (or in nothing at all, which is
+what PR #97's absence sweep found). The count of deferred rows went UP because
+the deferrals became **countable**, not because more legs were abandoned.
+
+The **seven blockers that dissolved** are in the CLONE-MAP's §"The blockers that
+DID dissolve" list, and the two **absence claims that were half-stale** (the
+search-attribute carry-over and the continue-as-new suggestion) are in its §"What
+the re-verification found on the ABSENCE side". Both halves of the standing rule —
+check before porting AND before deferring — are recorded there.
+
+### The tree state at this roll-up
+
+Measured on this branch, `main` @ `2536161`:
+
+```
+offline:  1015 passed / 87 skipped   (the 5 new legs are TEMPORAL_LIVE-gated skips)
+live:     the "live integ:" family  37/37 green against the dev server
+lint:     3 advice (the baseline; 0 new)
+```
