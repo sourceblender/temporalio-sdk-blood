@@ -42,6 +42,15 @@ THE GATE
   build` was broken on `main` for 76 landings because no CI job built a
   binary. Every gate in this repo is required to have an observed-red proof.
 
+  THE OBSERVED-RED PROOF (2027-01-04, branch `feat/submission-doc`):
+    commit 48ad757 "scratch: an UNDOCUMENTED extra row in the PATCH table"
+      -> `machine-compare.py --check` EXITED 1, naming the offending row
+         (`PATCH: extra (6 ours vs 5 upstream)`).
+    the revert of that commit
+      -> `machine-compare.py --check` EXITED 0.
+  Both are on the branch, so the proof is auditable rather than asserted.
+  `--self-test` reproduces the same thing in a scratch copy, on every run.
+
 USAGE
   tools/machine-compare.py                     # the per-table table (the report)
   tools/machine-compare.py --json              # machine-readable
