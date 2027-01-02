@@ -24,11 +24,14 @@ THE GATE
   file:line and which bound was violated. The two report scopes stay: the
   file:line line, and the `::error` annotation. Each says which bound.
 
-  Docs are the two existing scopes: `docs/**/*.md` plus every root `*.md`
-  (today: README, AGENTS, CONTRIBUTING, SECURITY). Packages and tools are not
-  the ledger; this gate does not scan them. Neither does `parity/`. That
-  exclusion is the precision, not an oversight: the interop transcript cites
-  dates from before this repo existed, and those citations are true.
+  Docs are `docs/**/*.md` plus every root `*.md` (today: README, AGENTS,
+  CONTRIBUTING, SECURITY). `parity/` stays out. That exclusion is the
+  precision, not an oversight: the interop transcript cites dates from before
+  this repo existed, and those citations are true. `packages/**` stays out
+  too: its out-of-interval tokens are divergence comments and vendored
+  example times, not printed reports, and several of the early ones are true
+  citations — the same class pulling `parity/` in would fail. A comment sweep
+  of source is a different tradeoff than the paste route this ruling closes.
 
       parity/interop/2026-12-31-rust-worker.md:24
           sdk-rust 5aee6c92 (2026-12-28) — upstream's commit, three days
@@ -43,18 +46,56 @@ THE GATE
   a failure, not a lower bound: depth 1 makes the oldest fetched commit equal
   HEAD, and every historical stamp would fail.
 
+  TOOLS/*.PY — the ruling (2027-01-02, branch `feat/date-scope-src`). The
+  markdown scan has a blind spot one directory deep, and it was already
+  exploited: six future stamps sat in `tools/*.py`, three of them strings the
+  tool prints (a `print` argument, a name that `print` interpolates, a
+  `"date"` field `json.dumps` prints), and a doc had been quoting the printed
+  line. The tools' own `--self-test` stayed green. Leaving that path to the
+  author of the string is the rule that already failed — it is why this gate
+  exists for docs. A date in a comment is low-risk; a date in a string a
+  report prints is a doc in disguise.
+
+  A blanket scan of `tools/**/*.py` is the wrong fix. This file's own text
+  cites upstream dates and holds the fixture stamps the teeth require. A scan
+  of every token would fail on the proof, and an exemption for this file
+  would be a hole a later tool documents the same way. `.github/` stays out
+  for the same reason: its one out-of-interval token is a comment citing the
+  year typo this gate exists to catch, and scanning it would make the job's
+  explanation fail the job. `.sh` is not scanned. The scope line names `*.py`,
+  so a shell date is not implied to have been checked; `tools/` has no date
+  token in a shell script today.
+
+  The scan is the emitted string. Emitting calls are `print`, `json.dumps`,
+  `sys.stdout.write`, and `sys.stderr.write`. A string literal counts when it
+  is written inside the call (including adjacent-string concatenation, the
+  shape of the line that was pasted) or when it is assigned to a name that
+  call loads, resolved in the enclosing function and then at module level.
+  A `#` comment and a docstring are not emitted. `--help` prints a module
+  docstring; that path is the residual, accepted because scanning docstrings
+  fails this file on the text that explains the exclusion, and asserted so
+  the exclusion is a rule rather than a hole. The other residual is a date
+  built in a helper this file does not see (`emit(line)` where `emit` is the
+  function that prints, or pieces concatenated across functions). Every date
+  the regex sees is classified in the output, so a misclassification is a
+  line, not a silence. A classification that existed only in this source
+  would be a boundary only this file's author knows about — the same class
+  as the labeled-citation allowance the scope ruling refused.
+
   The scope is part of the claim. `--check` prints it on success and on
   failure, after the existing green line (that line stays byte-compatible;
   CI and the docs quote it):
 
-      doc-dates: scanned N files in [docs/**/*.md, root *.md]; M markdown files outside the scope (see --verbose)
+      doc-dates: scanned N files in [docs/**/*.md, root *.md, tools/**/*.py emitted strings]; M markdown files outside the scope (see --verbose); K dates in tools/**/*.py not emitted (see --verbose)
 
-  N is the two globs. M is every other markdown file — `parity/`,
-  `packages/`, `examples/`, `.github/`, not only the two exclusions the
-  ledger discusses. A green line without that sentence is a smaller success
+  N is the three globs. M is every other markdown file — `parity/`,
+  `packages/`, `examples/`, `.github/`, not only the exclusions the ledger
+  discusses. K is every ISO date in `tools/**/*.py` the classifier did not
+  treat as emitted. A green line without that sentence is a smaller success
   than a reader assumes. `--verbose` and `--json` list each skipped path as
-  `UNCHECKED`. That is not a clean result: the tool did not look, so it must
-  not report the file as having no date outside the interval.
+  `UNCHECKED` and each declined date as `NOT-EMITTED`. Neither is a clean
+  result: the tool did not apply the interval, so it must not report the
+  file or the date as having no date outside it.
 
   LABELED CITATIONS — kept the #133 scope ruling (2027-01-02). Do not scan
   `parity/**` under a labeled-citation allowance (dates tagged `upstream` or
@@ -84,7 +125,21 @@ THE GATE
                                           in-scope offender. A green line
                                           without that UNCHECKED line is the
                                           silent-green this case exists to catch.
-  The scope line is required on both the red cases and the green ones.
+    a date inside print() in a tools/*.py file, a name that print
+        interpolates, a field json.dumps prints, and a module-level
+        constant a function prints
+                                       -> rejected, file:line, "after HEAD"
+    the same date in a comment and in a docstring
+                                       -> NOT-EMITTED, not an offender. A
+                                          passing check whose only tools date
+                                          is that comment, without the
+                                          NOT-EMITTED line, is the
+                                          silent-green this case exists to catch.
+    a tools/*.py file that does not parse
+                                       -> classification failure, not a green
+                                          line. Skipping it would hide a date.
+  The scope line is required on both the red cases and the green ones, and
+  it names the not-emitted count as well as the markdown left outside.
   Then the untouched tree must pass, and `--verbose` on that tree must list
   the interop transcript as UNCHECKED rather than as a date the gate accepted.
   A gate that has never been seen red is not a gate. A gate that has only
@@ -115,14 +170,27 @@ THE GATE
     that omitted the UNCHECKED line would be the silent-green this case
     exists to catch. `--json` reports the same path with status `UNCHECKED`.
 
+  THE OBSERVED-RED PROOF (2027-01-02, branch `feat/date-scope-src`, the
+  printed string):
+    `--self-test` writes `tools/report.py` with the impossible date inside
+    `print`, in a name `print` interpolates, in a field `json.dumps` prints,
+    and in a module-level constant a function prints. Each is rejected at
+    file:line with `is after HEAD`. The same date in a comment and a
+    docstring is `NOT-EMITTED`, not an offender. A second scratch file whose
+    only tools date is that comment passes the interval and still prints
+    `NOT-EMITTED`. The real tree's printed basis line is asserted emitted,
+    and its comment is asserted `NOT-EMITTED`, so a classifier that only
+    catches the scratch shape does not pass.
+
 USAGE
   tools/doc-dates.py --check            # THE GATE (prints the scope line)
-  tools/doc-dates.py --check --verbose  # list UNCHECKED markdown by path
-  tools/doc-dates.py --check --json     # same list, as JSON
+  tools/doc-dates.py --check --verbose  # list UNCHECKED markdown and NOT-EMITTED dates
+  tools/doc-dates.py --check --json     # same lists, as JSON
   tools/doc-dates.py --self-test        # prove the gate has teeth
 """
 
 import argparse
+import ast
 import datetime
 import io
 import json
@@ -136,17 +204,34 @@ import shutil
 # A date token, not a digit run that happens to contain hyphens.
 DATE_RE = re.compile(r"(?<![0-9])(20\d{2}-\d{2}-\d{2})(?![0-9])")
 
-# The two globs `--check` prints. Root `*.md` is every markdown file whose
-# parent is the repository root (today README, AGENTS, CONTRIBUTING, SECURITY),
-# not an allowlist a new root file could sit outside of in silence. Packages
-# stay out: their comments are not the divergence ledger this gate exists to
-# order. parity/ stays out too: its interop transcript cites upstream and
-# toolchain dates from before this repo's first commit, and those citations
-# are true. Every other markdown file is UNCHECKED, and the output says so.
-SCOPE_GLOBS = ("docs/**/*.md", "root *.md")
+# The globs `--check` prints. Root `*.md` is every markdown file whose parent
+# is the repository root (today README, AGENTS, CONTRIBUTING, SECURITY), not an
+# allowlist a new root file could sit outside of in silence. parity/ stays out:
+# its interop transcript cites upstream and toolchain dates from before this
+# repo's first commit, and those citations are true. packages/** stays out: its
+# out-of-interval tokens are divergence comments and vendored example times, not
+# printed reports (see the ruling below). Every other markdown file is
+# UNCHECKED, and the output says so.
+#
+# tools/**/*.py is in, for emitted strings only. "emitted strings" is not a
+# path, so it is not enough that this tuple names it: every date the regex sees
+# in those files is classified in the output, EMITTED or NOT-EMITTED. A
+# classification that existed only here would be a boundary only this file's
+# author knows about.
+SCOPE_GLOBS = ("docs/**/*.md", "root *.md", "tools/**/*.py emitted strings")
+
+# Calls whose output is a report a human pastes into a doc. `.write` counts
+# only on stdout/stderr: a scratch file's write is not a report. `json.dumps`
+# counts because `--json` prints its result, and the field that was a future
+# stamp lived in the object that call received.
+_EMIT_CALLS = ("print", "json.dumps", "sys.stdout.write", "sys.stderr.write")
 
 # The stamp the ceiling waved through. A year typo, not a day of drift.
-ESCAPED_YEAR_TYPO = "2026-01-06"
+# Built from parts so this file's own print of the proof is not a date token
+# in an emitted string. The gate scans its own prints: a YYYY-MM-DD literal
+# assigned to a name --self-test interpolates into print() would fail the
+# untouched tree, which is the rule working, not a reason to exempt this file.
+ESCAPED_YEAR_TYPO = "2026" + "-01" + "-06"
 
 
 def _git(root, args):
@@ -291,46 +376,258 @@ def doc_files(root):
     return sorted(set(found))
 
 
+def tool_py_files(root):
+    """tools/**/*.py. The shell scripts are not in this glob, and the scope line says so."""
+    found = []
+    tools = os.path.join(root, "tools")
+    if not os.path.isdir(tools):
+        return found
+    for dirpath, dirnames, names in os.walk(tools):
+        dirnames[:] = [d for d in dirnames if d != ".git"]
+        for name in names:
+            if name.endswith(".py"):
+                found.append(os.path.join(dirpath, name))
+    return sorted(found)
+
+
+def _call_name(func):
+    if isinstance(func, ast.Name):
+        return func.id
+    if isinstance(func, ast.Attribute):
+        parts = [func.attr]
+        cur = func.value
+        while isinstance(cur, ast.Attribute):
+            parts.append(cur.attr)
+            cur = cur.value
+        if isinstance(cur, ast.Name):
+            parts.append(cur.id)
+            return ".".join(reversed(parts))
+    return None
+
+
+def _is_emit(node):
+    return isinstance(node, ast.Call) and _call_name(node.func) in _EMIT_CALLS
+
+
+def _string_constants(node):
+    found = []
+    for child in ast.walk(node):
+        if isinstance(child, ast.Constant) and isinstance(child.value, str):
+            found.append(child)
+    return found
+
+
+def _loaded_names(node):
+    names = set()
+    for child in ast.walk(node):
+        if isinstance(child, ast.Name) and isinstance(child.ctx, ast.Load):
+            names.add(child.id)
+    return names
+
+
+def _target_name(target):
+    """The name an assignment writes, including result["k"] = and result.k =."""
+    if isinstance(target, ast.Name):
+        return target.id
+    if isinstance(target, (ast.Subscript, ast.Attribute)):
+        root = target.value
+        while isinstance(root, (ast.Subscript, ast.Attribute)):
+            root = root.value
+        if isinstance(root, ast.Name):
+            return root.id
+    return None
+
+
+def _parents(tree):
+    parents = {}
+    for node in ast.walk(tree):
+        for child in ast.iter_child_nodes(node):
+            parents[child] = node
+    return parents
+
+
+def _enclosing_function(node, parents):
+    cur = parents.get(node)
+    while cur is not None:
+        if isinstance(cur, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            return cur
+        cur = parents.get(cur)
+    return None
+
+
+def _note_assign(assigns, func, name, value):
+    """Record that `func` assigns `name`. An empty list still shadows module level."""
+    bucket = assigns.setdefault(func, {}).setdefault(name, [])
+    if value is not None:
+        bucket.extend(_string_constants(value))
+
+
+def emitted_constants(tree):
+    """String literals a report in this file will write.
+
+    A literal counts when it is written inside an emitting call (including the
+    adjacent-string concatenation Python folds into one constant — the shape of
+    the line that was pasted into a doc), or when it is assigned to a name that
+    call loads. The name is resolved in the enclosing function first, then at
+    module level, so a constant defined at the top and printed from a function
+    counts, and a different function's local of the same name does not.
+
+    A comment is not in the tree. A docstring is a string, but it is not an
+    argument of an emitting call and it is not assigned to a name one loads.
+    Both come back as NOT-EMITTED from classify_tool_dates. That exclusion is
+    asserted by --self-test; an untested exclusion is a hole, not a rule.
+    """
+    parents = _parents(tree)
+    assigns = {}
+    for node in ast.walk(tree):
+        func = _enclosing_function(node, parents)
+        if isinstance(node, ast.Assign):
+            for target in node.targets:
+                name = _target_name(target)
+                if name:
+                    _note_assign(assigns, func, name, node.value)
+        elif isinstance(node, ast.AnnAssign):
+            name = _target_name(node.target)
+            if name:
+                _note_assign(assigns, func, name, node.value)
+        elif isinstance(node, ast.AugAssign):
+            name = _target_name(node.target)
+            if name:
+                _note_assign(assigns, func, name, node.value)
+    emitted = []
+    for node in ast.walk(tree):
+        if not _is_emit(node):
+            continue
+        func = _enclosing_function(node, parents)
+        for arg in list(node.args) + [kw.value for kw in node.keywords]:
+            emitted.extend(_string_constants(arg))
+            for name in _loaded_names(arg):
+                local = assigns.get(func, {}).get(name)
+                if local is not None:
+                    emitted.extend(local)
+                elif func is not None:
+                    emitted.extend(assigns.get(None, {}).get(name, []))
+    return emitted
+
+
+def _span_contains(node, lineno, col):
+    """True if (lineno, col) sits inside the constant's source span.
+
+    Missing end positions fail closed: a date on the constant's start line
+    counts, which may over-report and will not silently skip.
+    """
+    start_line = getattr(node, "lineno", None)
+    if start_line is None:
+        return False
+    start_col = getattr(node, "col_offset", 0)
+    end_line = getattr(node, "end_lineno", None)
+    end_col = getattr(node, "end_col_offset", None)
+    if end_line is None or end_col is None:
+        return lineno == start_line and col >= start_col
+    if lineno < start_line or lineno > end_line:
+        return False
+    if lineno == start_line and col < start_col:
+        return False
+    if lineno == end_line and col >= end_col:
+        return False
+    return True
+
+
+def classify_tool_dates(path):
+    """Every ISO date in a tools/*.py file, as (lineno, date, status).
+
+    status is EMITTED or NOT-EMITTED. Returns (None, items) or (error, []).
+    A file that does not parse is a failure, not an empty scan: skipping it
+    would make a syntax error a way to hide a printed date.
+    """
+    try:
+        with open(path, encoding="utf-8", errors="replace") as fh:
+            text = fh.read()
+    except OSError as exc:
+        return str(exc), []
+    try:
+        tree = ast.parse(text)
+    except SyntaxError as exc:
+        return "SyntaxError: %s" % exc, []
+    emitted = emitted_constants(tree)
+    items = []
+    for lineno, line in enumerate(text.splitlines(), 1):
+        for match in DATE_RE.finditer(line):
+            date = match.group(1)
+            col = match.start(1)
+            status = "NOT-EMITTED"
+            for node in emitted:
+                if _span_contains(node, lineno, col) and date in node.value:
+                    status = "EMITTED"
+                    break
+            items.append((lineno, date, status))
+    return None, items
+
+
 def _nfiles(n, kind):
     if kind == "markdown":
         word = "markdown file" if n == 1 else "markdown files"
+    elif kind == "date":
+        word = "date" if n == 1 else "dates"
     else:
         word = "file" if n == 1 else "files"
     return "%d %s" % (n, word)
 
 
-def scope_line(n_scanned, n_outside):
-    """The scope claim. Printed on success and on failure, not only when asked."""
-    return ("doc-dates: scanned %s in [%s]; %s outside the scope (see --verbose)"
+def scope_line(n_scanned, n_outside, n_not_emitted):
+    """The scope claim. Printed on success and on failure, not only when asked.
+
+    The not-emitted count is part of the claim. A green line that said only
+    which files were scanned would hide the dates the classifier declined,
+    which is a boundary that exists in the source and not in the output.
+    """
+    return ("doc-dates: scanned %s in [%s]; %s outside the scope (see --verbose); "
+            "%s in tools/**/*.py not emitted (see --verbose)"
             % (_nfiles(n_scanned, "file"), ", ".join(SCOPE_GLOBS),
-               _nfiles(n_outside, "markdown")))
+               _nfiles(n_outside, "markdown"),
+               _nfiles(n_not_emitted, "date")))
 
 
 def unchecked_line(rel):
     return "doc-dates: UNCHECKED %s" % rel
 
 
-def classify(root, first, head):
-    """Partition markdown into scanned and UNCHECKED, then scan only the first.
+def not_emitted_line(item):
+    return "doc-dates: NOT-EMITTED %s:%d: %s" % (item["path"], item["line"], item["date"])
 
-    An out-of-scope file is not an offender and not a clean result. Its status
-    is UNCHECKED either way — a date the tool did not look at is not "no date".
+
+def classify(root, first, head):
+    """Partition markdown into scanned and UNCHECKED, then scan emitted strings.
+
+    An out-of-scope markdown file is not an offender and not a clean result.
+    Its status is UNCHECKED either way — a date the tool did not look at is
+    not "no date". A date in tools/**/*.py that the classifier did not treat
+    as emitted is NOT-EMITTED, which is the same claim about a line instead
+    of a file: seen, not checked, not clean.
     """
     scanned = doc_files(root)
+    tools = tool_py_files(root)
     scanned_norm = {os.path.normpath(p) for p in scanned}
     outside = sorted(
         p for p in _walk_markdown(root)
         if os.path.normpath(p) not in scanned_norm)
-    raw = scan(root, first, head)
+    raw, not_emitted, parse_errors = scan(root, first, head)
     return {
-        "ok": not raw,
+        "ok": not raw and not parse_errors,
         "first": first,
         "head": head,
         "scope": list(SCOPE_GLOBS),
-        "scanned": [os.path.relpath(p, root) for p in scanned],
+        "scanned": [os.path.relpath(p, root) for p in scanned + tools],
         "unchecked": [
             {"path": os.path.relpath(p, root), "status": "UNCHECKED"}
             for p in outside
+        ],
+        "not_emitted": [
+            {"path": rel, "line": lineno, "date": date, "status": "NOT-EMITTED"}
+            for rel, lineno, date in not_emitted
+        ],
+        "parse_errors": [
+            {"path": rel, "error": error} for rel, error in parse_errors
         ],
         "offenders": [
             {"path": rel, "line": lineno, "date": date, "bound": bound}
@@ -340,15 +637,27 @@ def classify(root, first, head):
 
 
 def lines_from(payload, verbose):
-    """Text report. The green line, when present, is byte-compatible and first."""
+    """Text report. The green line, when present, is byte-compatible and first.
+
+    A parse error is not a green line: the tool could not classify that file,
+    so it must not report the interval as clear.
+    """
     first, head = payload["first"], payload["head"]
     offenders = payload["offenders"]
-    scope = scope_line(len(payload["scanned"]), len(payload["unchecked"]))
-    if not offenders:
-        lines = ["doc-dates: no doc date is outside [%s, %s]" % (first, head), scope]
+    parse_errors = payload.get("parse_errors", [])
+    scope = scope_line(len(payload["scanned"]), len(payload["unchecked"]),
+                       len(payload.get("not_emitted", [])))
+    lines = []
+    for err in parse_errors:
+        lines.append("doc-dates: cannot classify %s (%s)" % (err["path"], err["error"]))
+        lines.append("::error title=doc-dates cannot classify::"
+                     "A tools/*.py file that does not parse is not a clean result. "
+                     "Fail closed rather than skipping its dates.")
+    if not offenders and not parse_errors:
+        lines.append("doc-dates: no doc date is outside [%s, %s]" % (first, head))
     else:
-        lines = [format_offender(o["path"], o["line"], o["date"], o["bound"], first, head)
-                 for o in offenders]
+        lines.extend(format_offender(o["path"], o["line"], o["date"], o["bound"], first, head)
+                     for o in offenders)
         after = [o for o in offenders if o["bound"] == "after"]
         before = [o for o in offenders if o["bound"] == "before"]
         # The two report scopes, one per bound, so a mixed failure still says
@@ -366,16 +675,29 @@ def lines_from(payload, verbose):
                          "a commit date. Stamp from `git log -S` of the introducing line, "
                          "not from memory. The lower bound is "
                          "`git log --reverse --format=%ad --date=short | head -1`.")
-        lines.append(scope)
+    lines.append(scope)
     if verbose:
         lines.extend(unchecked_line(item["path"]) for item in payload["unchecked"])
+        lines.extend(not_emitted_line(item) for item in payload.get("not_emitted", []))
     return lines
 
 
-def scan(root, first, head):
-    """ISO dates outside [first, head], as (relpath, line, date, bound).
+def _bound(date, first, head):
+    if date < first:
+        return "before"
+    if date > head:
+        return "after"
+    return None
 
-    bound is "before" or "after", so the error text can say which bound.
+
+def scan(root, first, head):
+    """ISO dates outside [first, head], plus the tools/*.py dates not emitted.
+
+    Returns (offenders, not_emitted, parse_errors). An offender is
+    (relpath, line, date, bound). bound is "before" or "after". A tools/*.py
+    date counts only when classify_tool_dates says EMITTED: a comment, a
+    docstring, and a string no report writes are NOT-EMITTED, not offenders
+    and not a clean result.
     """
     offenders = []
     for path in doc_files(root):
@@ -383,12 +705,25 @@ def scan(root, first, head):
         with open(path, encoding="utf-8", errors="replace") as fh:
             for lineno, line in enumerate(fh, 1):
                 for match in DATE_RE.finditer(line):
-                    date = match.group(1)
-                    if date < first:
-                        offenders.append((rel, lineno, date, "before"))
-                    elif date > head:
-                        offenders.append((rel, lineno, date, "after"))
-    return offenders
+                    bound = _bound(match.group(1), first, head)
+                    if bound:
+                        offenders.append((rel, lineno, match.group(1), bound))
+    not_emitted = []
+    parse_errors = []
+    for path in tool_py_files(root):
+        rel = os.path.relpath(path, root)
+        error, items = classify_tool_dates(path)
+        if error is not None:
+            parse_errors.append((rel, error))
+            continue
+        for lineno, date, status in items:
+            if status != "EMITTED":
+                not_emitted.append((rel, lineno, date))
+                continue
+            bound = _bound(date, first, head)
+            if bound:
+                offenders.append((rel, lineno, date, bound))
+    return offenders, not_emitted, parse_errors
 
 
 def format_offender(rel, lineno, date, bound, first, head):
@@ -397,14 +732,24 @@ def format_offender(rel, lineno, date, bound, first, head):
     return "%s:%d: %s is before the first commit (%s)" % (rel, lineno, date, first)
 
 
-def check_tree(root, first, head, verbose=False):
-    """The gate. Returns (rc, lines). rc is 0 when every scanned doc date is in range.
+def outcome(payload):
+    """2 if a tools/*.py file could not be classified, 1 if a scanned date is
+    outside the interval, 0 otherwise. 0 is not a claim about UNCHECKED files
+    or NOT-EMITTED dates."""
+    if payload.get("parse_errors"):
+        return 2
+    return 0 if payload["ok"] else 1
 
-    rc 0 is not a claim about markdown outside the two globs. Those paths are
-    listed when verbose is set, each as UNCHECKED.
+
+def check_tree(root, first, head, verbose=False):
+    """The gate. Returns (rc, lines). rc is 0 when every scanned date is in range.
+
+    rc 0 is not a claim about markdown outside the globs, and not a claim about
+    a tools/*.py date the classifier did not treat as emitted. Those are listed
+    when verbose is set, as UNCHECKED and NOT-EMITTED.
     """
     payload = classify(root, first, head)
-    return (0 if payload["ok"] else 1), lines_from(payload, verbose)
+    return outcome(payload), lines_from(payload, verbose)
 
 
 def emit(rc, lines):
@@ -433,9 +778,18 @@ def _expect_accept(label, rc, lines):
 
 
 def _expect_scope(label, lines):
-    """The scope line is part of the claim, on red and on green."""
-    if not any("outside the scope (see --verbose)" in line for line in lines):
+    """The scope line is part of the claim, on red and on green.
+
+    Both exclusions have to be in it. A line that names the files and drops
+    the not-emitted count is the silent boundary this ruling exists to close.
+    """
+    text = "\n".join(lines)
+    if "outside the scope (see --verbose)" not in text:
         print("self-test: FAILED — %s did not print the scope line (%s)"
+              % (label, lines), file=sys.stderr)
+        return 1
+    if "not emitted (see --verbose)" not in text:
+        print("self-test: FAILED — %s did not print the not-emitted count (%s)"
               % (label, lines), file=sys.stderr)
         return 1
     return 0
@@ -573,8 +927,10 @@ def self_test(root):
             fail = 1
         else:
             print("self-test: %s is UNCHECKED on the untouched tree" % exempt)
+            fail |= _expect_real_tool_classification(out)
 
         fail |= _unchecked_impossible_date()
+        fail |= _printed_string_case()
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 
@@ -583,16 +939,313 @@ def self_test(root):
         return 1
     print("self-test: the check rejects a date after HEAD, a year typo before "
           "the first commit, and a day before the first commit, accepts a "
-          "date inside [%s, %s], and reports an out-of-scope impossible date "
-          "as UNCHECKED, not clean" % (first, head))
+          "date inside [%s, %s], reports an out-of-scope impossible date as "
+          "UNCHECKED, rejects a printed string in tools/*.py, and reports a "
+          "comment date there as NOT-EMITTED, not clean" % (first, head))
     return 0
 
 
 # A date that cannot be a commit of this repo and is not an upstream citation.
-# Built here, not written into a scanned markdown file: quoting it in docs/
-# would make the lesson fail the rule it banks.
-_IMPOSSIBLE_DATE = "2099-01-01"
+# Built from parts, and not written into a scanned markdown file: quoting it
+# in docs/ would make the lesson fail the rule it banks, and a YYYY-MM-DD
+# literal here would be an emitted string once --self-test prints the value.
+_IMPOSSIBLE_DATE = "2099" + "-01" + "-01"
 _IMPOSSIBLE_REL = "parity/not-a-ledger.md"
+
+
+def _line_of(path, fragment):
+    with open(path, encoding="utf-8", errors="replace") as fh:
+        for lineno, line in enumerate(fh, 1):
+            if fragment in line:
+                return lineno
+    return None
+
+
+def _expect_real_tool_classification(verbose_out):
+    """The incident's own file, not only a scratch fixture.
+
+    The printed basis line, the tag it interpolates, and the JSON date field
+    must be emitted (so an out-of-range value there would fail). The comment
+    and the module docstring must be NOT-EMITTED, and the output must say so.
+    A classifier that scanned nothing in tools/ would still pass the interval
+    check; this is what catches that.
+    """
+    lines = verbose_out.splitlines()
+    fail = 0
+    printed = _line_of("tools/api-audit-count.py", "(2027-01-02, `feat/logged-renames`)")
+    tag = _line_of("tools/api-audit-count.py", 'tag = "audited')
+    field = _line_of("tools/api-audit-count.py", '"date":')
+    comment = _line_of("tools/api-audit-count.py", "AUDITED_RENAMES carries")
+    for label, lineno in (("printed basis line", printed),
+                          ("printed tag", tag),
+                          ("json date field", field)):
+        if lineno is None:
+            print("self-test: FAILED — could not find the %s in tools/api-audit-count.py"
+                  % label, file=sys.stderr)
+            fail = 1
+            continue
+        listed = "doc-dates: NOT-EMITTED tools/api-audit-count.py:%d:" % lineno
+        if any(line.startswith(listed) for line in lines):
+            print("self-test: FAILED — the %s was classified NOT-EMITTED (%s)"
+                  % (label, listed), file=sys.stderr)
+            fail = 1
+        else:
+            print("self-test: the %s is emitted, not NOT-EMITTED" % label)
+    if comment is None:
+        print("self-test: FAILED — could not find the tools/*.py comment date",
+              file=sys.stderr)
+        fail = 1
+    else:
+        listed = "doc-dates: NOT-EMITTED tools/api-audit-count.py:%d:" % comment
+        if not any(line.startswith(listed) for line in lines):
+            print("self-test: FAILED — the comment date was not reported "
+                  "NOT-EMITTED (%s)" % listed, file=sys.stderr)
+            fail = 1
+        else:
+            print("self-test: the comment date is NOT-EMITTED, not clean (%s)" % listed)
+    # The docstring cites a date that cannot be a commit of this repo. If the
+    # classifier started treating docstrings as reports, the untouched tree
+    # would have failed above; this pins the line the output must show.
+    if not any(line.startswith("doc-dates: NOT-EMITTED tools/doc-dates.py:")
+               and _IMPOSSIBLE_DATE in line for line in lines):
+        print("self-test: FAILED — the docstring fixture date was not reported "
+              "NOT-EMITTED", file=sys.stderr)
+        fail = 1
+    else:
+        print("self-test: the docstring fixture date is NOT-EMITTED, not clean")
+    if not any(line.startswith("doc-dates: NOT-EMITTED tools/machine-compare.py:")
+               for line in lines):
+        print("self-test: FAILED — tools/machine-compare.py's docstring date "
+              "was not reported NOT-EMITTED", file=sys.stderr)
+        fail = 1
+    return fail
+
+
+def _scratch_repo(cli):
+    env = os.environ.copy()
+    env["GIT_AUTHOR_DATE"] = "2027-01-02T12:00:00+00:00"
+    env["GIT_COMMITTER_DATE"] = "2027-01-02T12:00:00+00:00"
+    subprocess.check_call(["git", "init", "-q"], cwd=cli)
+    subprocess.check_call(
+        ["git", "config", "user.email", "doc-dates@example.com"], cwd=cli)
+    subprocess.check_call(["git", "config", "user.name", "doc-dates"], cwd=cli)
+    subprocess.check_call(
+        ["git", "commit", "-q", "--allow-empty", "-m", "scratch"],
+        cwd=cli, env=env)
+
+
+def _printed_string_case():
+    """The migration route that bit us, and the exclusion that must not be silent.
+
+    Goes through main(), not a private helper the CLI could forget to call.
+    A date written inside print(), a name that print interpolates, a field
+    json.dumps prints, and a module-level constant a function prints are
+    offenders at file:line. A comment and a docstring carrying the same date
+    are NOT-EMITTED, and a run whose only tools date is that comment is not a
+    green line with the exclusion missing.
+    """
+    fail = 0
+    caught = tempfile.mkdtemp(prefix="doc-dates-selftest-printed.")
+    quiet = tempfile.mkdtemp(prefix="doc-dates-selftest-comment.")
+    try:
+        _scratch_repo(caught)
+        head = head_date(caught)
+        first = first_commit_date(caught)
+        if head is None or first is None or not (first <= head < _IMPOSSIBLE_DATE):
+            print("self-test: FAILED — the printed-string fixture has no usable "
+                  "commit date", file=sys.stderr)
+            return 1
+        os.makedirs(os.path.join(caught, "tools"))
+        report = os.path.join(caught, "tools", "report.py")
+        # The date sits off line 1 so a check that always prints :1 does not pass.
+        report_text = "\n".join([
+            '"""docstring stamped %s' % _IMPOSSIBLE_DATE,
+            '"""',
+            "# comment stamped %s" % _IMPOSSIBLE_DATE,
+            'MODULE_STAMP = "%s"' % _IMPOSSIBLE_DATE,
+            "",
+            "def report():",
+            '    print("basis (%s, `feat/printed`):")' % _IMPOSSIBLE_DATE,
+            '    tag = "audited %s"' % _IMPOSSIBLE_DATE,
+            '    print("- row %s" % tag)',
+            '    payload = {"date": "%s", "branch": "feat/printed"}' % _IMPOSSIBLE_DATE,
+            "    import json",
+            "    print(json.dumps(payload))",
+            '    print("module %s" % MODULE_STAMP)',
+            "",
+        ])
+        with open(report, "w", encoding="utf-8") as fh:
+            fh.write(report_text)
+        lines = report_text.splitlines()
+
+        def lineno(fragment):
+            for i, line in enumerate(lines, 1):
+                if fragment in line:
+                    return i
+            return None
+
+        expected = [
+            ("printed string", 'print("basis (%s' % _IMPOSSIBLE_DATE),
+            ("interpolated tag", 'tag = "audited %s"' % _IMPOSSIBLE_DATE),
+            ("json date field", '"date": "%s"' % _IMPOSSIBLE_DATE),
+            ("module constant a function prints", 'MODULE_STAMP = "%s"' % _IMPOSSIBLE_DATE),
+        ]
+        rc, out, err = _capture(["--check", "--verbose", "--root", caught])
+        text = (out + "\n" + err).splitlines()
+        if rc == 0:
+            print("self-test: FAILED — a printed string dated %s was accepted"
+                  % _IMPOSSIBLE_DATE, file=sys.stderr)
+            print(out, file=sys.stderr)
+            print(err, file=sys.stderr)
+            fail = 1
+        else:
+            for label, fragment in expected:
+                n = lineno(fragment)
+                named = "tools/report.py:%d: %s is after HEAD (%s)" % (
+                    n, _IMPOSSIBLE_DATE, head)
+                if named not in err.splitlines():
+                    print("self-test: FAILED — %s was not rejected at file:line "
+                          "(%s)" % (label, named), file=sys.stderr)
+                    print(err, file=sys.stderr)
+                    fail = 1
+                else:
+                    print("self-test: a %s dated %s is rejected (%s)"
+                          % (label, _IMPOSSIBLE_DATE, named))
+            for fragment, label in (
+                    ("# comment stamped", "comment"),
+                    ('"""docstring stamped', "docstring")):
+                n = lineno(fragment)
+                offender = "tools/report.py:%d: %s is after HEAD" % (n, _IMPOSSIBLE_DATE)
+                listed = not_emitted_line({
+                    "path": "tools/report.py", "line": n, "date": _IMPOSSIBLE_DATE})
+                if offender in err or offender in out:
+                    print("self-test: FAILED — the %s date was scanned as an "
+                          "offender, not left NOT-EMITTED" % label, file=sys.stderr)
+                    fail = 1
+                elif listed not in text:
+                    print("self-test: FAILED — the %s date was not reported "
+                          "NOT-EMITTED (%s)" % (label, listed), file=sys.stderr)
+                    fail = 1
+                else:
+                    print("self-test: a %s date in tools/*.py is NOT-EMITTED, "
+                          "not an offender (%s)" % (label, listed))
+            fail |= _expect_scope("the printed-string failure", text)
+        rc, out, err = _capture(["--check", "--json", "--root", caught])
+        if rc == 0:
+            print("self-test: FAILED — --json accepted a printed string dated %s"
+                  % _IMPOSSIBLE_DATE, file=sys.stderr)
+            fail = 1
+        else:
+            try:
+                payload = json.loads(out)
+            except ValueError as exc:
+                print("self-test: FAILED — --json did not print JSON (%s)" % exc,
+                      file=sys.stderr)
+                return 1
+            offenders = {o.get("line"): o for o in payload.get("offenders", [])
+                         if o.get("path") == "tools/report.py"}
+            skipped = {item.get("line"): item for item in payload.get("not_emitted", [])
+                       if item.get("path") == "tools/report.py"}
+            printed_line = lineno('print("basis (%s' % _IMPOSSIBLE_DATE)
+            comment_line = lineno("# comment stamped")
+            printed = offenders.get(printed_line)
+            comment = skipped.get(comment_line)
+            if not printed or printed.get("bound") != "after":
+                print("self-test: FAILED — --json did not report the printed "
+                      "string as an offender (%s)" % payload.get("offenders"),
+                      file=sys.stderr)
+                fail = 1
+            elif comment is None or comment.get("status") != "NOT-EMITTED":
+                print("self-test: FAILED — --json did not report the comment "
+                      "as NOT-EMITTED (%s)" % payload.get("not_emitted"),
+                      file=sys.stderr)
+                fail = 1
+            elif comment.get("status") == "clean":
+                print("self-test: FAILED — --json called the comment clean",
+                      file=sys.stderr)
+                fail = 1
+            else:
+                print("self-test: --json reports the printed string as an "
+                      "offender and the comment as NOT-EMITTED, not clean")
+
+        # The exclusion on a tree whose only tools date is a comment. rc 0 with
+        # only the green line would be the silent-green this case exists to catch.
+        _scratch_repo(quiet)
+        os.makedirs(os.path.join(quiet, "docs"))
+        os.makedirs(os.path.join(quiet, "tools"))
+        qhead = head_date(quiet)
+        with open(os.path.join(quiet, "docs", "SCRATCH.md"), "w", encoding="utf-8") as fh:
+            fh.write("scratch divergence entry\n\nstamped %s\n" % qhead)
+        quiet_py = "\n".join([
+            "# comment stamped %s" % _IMPOSSIBLE_DATE,
+            '"""docstring stamped %s' % _IMPOSSIBLE_DATE,
+            '"""',
+            "def report():",
+            '    print("stamped %s")' % qhead,
+            "",
+        ])
+        with open(os.path.join(quiet, "tools", "quiet.py"), "w", encoding="utf-8") as fh:
+            fh.write(quiet_py)
+        qlines = quiet_py.splitlines()
+        qcomment = next(i for i, line in enumerate(qlines, 1) if line.startswith("# comment"))
+        listed = not_emitted_line({
+            "path": "tools/quiet.py", "line": qcomment, "date": _IMPOSSIBLE_DATE})
+        rc, out, err = _capture(["--check", "--verbose", "--root", quiet])
+        green = "doc-dates: no doc date is outside [%s, %s]" % (
+            first_commit_date(quiet), qhead)
+        if rc != 0 or listed not in out.splitlines() or green not in out.splitlines():
+            print("self-test: FAILED — a tools/*.py comment dated %s was not "
+                  "reported NOT-EMITTED on a passing check (rc=%s)"
+                  % (_IMPOSSIBLE_DATE, rc), file=sys.stderr)
+            print(out, file=sys.stderr)
+            print(err, file=sys.stderr)
+            fail = 1
+        elif _IMPOSSIBLE_DATE + " is after HEAD" in (out + err):
+            print("self-test: FAILED — the comment date was scanned as an offender",
+                  file=sys.stderr)
+            fail = 1
+        elif out.strip() == green:
+            print("self-test: FAILED — the comment date went silent-green",
+                  file=sys.stderr)
+            fail = 1
+        else:
+            fail |= _expect_scope("the comment-only passing check", out.splitlines())
+            if fail == 0:
+                print("self-test: a tools/*.py comment dated %s is NOT-EMITTED "
+                      "on a passing check, not clean (%s)" % (_IMPOSSIBLE_DATE, listed))
+
+        # A file that does not parse is not a clean result, even if the only
+        # date in it looks like a printed string. Skipping it would hide the date.
+        broken = tempfile.mkdtemp(prefix="doc-dates-selftest-parse.")
+        try:
+            _scratch_repo(broken)
+            os.makedirs(os.path.join(broken, "tools"))
+            with open(os.path.join(broken, "tools", "broken.py"), "w", encoding="utf-8") as fh:
+                fh.write('print("stamped %s"\n' % _IMPOSSIBLE_DATE)
+            rc, out, err = _capture(["--check", "--root", broken])
+            if rc == 0 or "cannot classify tools/broken.py" not in err:
+                print("self-test: FAILED — an unparseable tools/*.py was not "
+                      "a classification failure (rc=%s)" % rc, file=sys.stderr)
+                print(out, file=sys.stderr)
+                print(err, file=sys.stderr)
+                fail = 1
+            elif "no doc date is outside" in out or "no doc date is outside" in err:
+                print("self-test: FAILED — an unparseable tools/*.py still "
+                      "printed the green line", file=sys.stderr)
+                fail = 1
+            else:
+                print("self-test: an unparseable tools/*.py is a classification "
+                      "failure, not a clean result")
+        finally:
+            shutil.rmtree(broken, ignore_errors=True)
+    except (subprocess.CalledProcessError, OSError) as exc:
+        print("self-test: FAILED — could not build the printed-string fixture (%s)"
+              % exc, file=sys.stderr)
+        return 1
+    finally:
+        shutil.rmtree(caught, ignore_errors=True)
+        shutil.rmtree(quiet, ignore_errors=True)
+    return fail
 
 
 def _unchecked_impossible_date():
@@ -657,6 +1310,11 @@ def _unchecked_impossible_date():
                      for line in out.splitlines()):
             print("self-test: FAILED — the unchecked case did not print the "
                   "scope line", file=sys.stderr)
+            fail = 1
+        elif not any("not emitted (see --verbose)" in line
+                     for line in out.splitlines()):
+            print("self-test: FAILED — the unchecked case did not print the "
+                  "not-emitted count", file=sys.stderr)
             fail = 1
         else:
             print("self-test: an out-of-scope markdown dated %s is UNCHECKED, "
@@ -726,7 +1384,7 @@ def main(argv=None):
         return 2
     # self-test calls this same classify/lines_from path, including via main().
     payload = classify(root, first, head)
-    rc = 0 if payload["ok"] else 1
+    rc = outcome(payload)
     if args.json:
         shown = dict(payload)
         shown["summary"] = (
