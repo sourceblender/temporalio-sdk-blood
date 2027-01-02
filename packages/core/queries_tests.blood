@@ -840,3 +840,89 @@ test "query_expired_short_circuits_before_history_apply" {
         }
     }
 }
+
+test "task_buffer_holds_supersedes_and_returns_slots" {
+    // The buffer's permit accounting — no double-hold, no leak. A task that arrives while its
+    // run has an activation outstanding is buffered HOLDING its slot (their `BufferedTasks`
+    // holds `PermittedWFT`s, mod.rs:1464-1530). A second real WFT SUPERSEDES the buffered one
+    // and the old task's slot comes back (their `let _ = self.wft.insert(task)` drops the old
+    // `PermittedWFT`, mod.rs:1503). Delivering and completing the buffered task returns its
+    // slot, so every slot is back at the baseline.
+    provide { std.tasks.PoolTasks, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let counters = std.sync.Shared.new_mutex(dealer_counters(4u64, 4u64))
+        defer std.sync.Shared.release_mutex(move counters)
+        let t = canned_single_timer("1")
+        let wft1 = qt_to_task_num_response(t, 1u64)
+        // w1 and w2 are the same incremental task (#2); w2 supersedes w1 in the buffer.
+        let w1 = qt_one_task_response(t, 2u64)
+        let w2 = qt_one_task_response(t, 2u64)
+        let manual = std.sync.Shared.new_mutex(ManualPoller {
+            steps: [
+                .Ok { resp: .Workflow(wft1) },
+                .Ok { resp: .Workflow(w1) },
+                .Ok { resp: .Workflow(w2) },
+                .Dead,
+            ],
+        })
+        defer std.sync.Shared.release_mutex(move manual)
+        let reply = temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedResponse.encode(
+            temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedResponse {},
+        )
+        let script = std.sync.Shared.new_mutex(
+            temporalio.client.Script.empty().with("RespondWorkflowTaskCompleted", [.Reply { proto: reply }]),
+        )
+        defer std.sync.Shared.release_mutex(move script)
+        let workflows = new_workflows_state("default", 100u64)
+        defer std.sync.Shared.release_mutex(move workflows)
+        let worker = Worker.new(WorkerConfig.new("default", "tq"), wt_connection())
+        defer Worker.release(move worker)
+        let client = WorkerClient.new(wt_connection(), "default", "worker-key")
+        provide {
+            Shutdown.Source(new_shutdown_state(), new_shutdown_wake()),
+            SlotDealer.Fixed(counters.share()),
+            PollerCountObserver.None,
+            WorkflowTaskPollSource.Manual(manual.share()),
+            WorkflowTaskPollBuffer.Permitted,
+            Workflows.Stub(workflows.share(), client, NamespaceCapabilities {}),
+            temporalio.client.GrpcCaller.Scripted(script.share()),
+        } {
+            // 1. wft1's activation: the run's slot is held while lang works on it.
+            let _ = Worker.poll_workflow_activation(worker)?
+            assert SlotDealer.extant(.Workflow) == 1u64
+
+            // 2. w1 and w2 arrive while that activation is still outstanding: both buffer (the
+            //    run is busy), w2 superseding w1 and returning w1's slot. The poller then dies.
+            //    Held now: wft1's slot + w2's slot = 2 — w1's would make 3.
+            let polled: std.Result<coresdk.workflow_activation.WorkflowActivation, PollError> = try {
+                Worker.poll_workflow_activation(worker)?
+            }
+            match move polled {
+                .Ok(_) => assert false,
+                .Err(e) => match e {
+                    .ShutDown => (),
+                    .TonicError { status } => {
+                        let _ = status
+                        assert false
+                    },
+                },
+            }
+            assert SlotDealer.extant(.Workflow) == 2u64
+
+            // 3. Completing wft1's activation reports its WFT and returns the run's slot. The
+            //    buffered w2's slot is still held.
+            Worker.complete_workflow_activation(worker, wt_start_timer_completion(1u32))?
+            assert SlotDealer.extant(.Workflow) == 1u64
+
+            // 4. The next poll delivers the buffered w2 (the run is free): its slot is in use
+            //    by the activation it produced.
+            let activation2 = Worker.poll_workflow_activation(worker)?
+            assert activation2.run_id == "run-id"
+            assert SlotDealer.extant(.Workflow) == 1u64
+
+            // 5. Completing w2 reports its WFT and returns the last slot.
+            Worker.complete_workflow_activation(worker, wt_complete_workflow_completion())?
+            assert SlotDealer.extant(.Workflow) == 0u64
+            assert AllPermitsTracker.all_done(worker.tracker)
+        }
+    }
+}
