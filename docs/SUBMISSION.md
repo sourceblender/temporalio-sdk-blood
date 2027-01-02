@@ -10,7 +10,13 @@ the vendored `.proto` trees keep their own upstream licenses.
 is given) or **points at a ledger section**. A *snapshot* says so and carries the SHA it
 was verified at. Nothing here is marketing.
 
-**State as of** `dc9b017` (`origin/main`), **2027-01-04**. 105 PRs, 104 merged.
+**State as of** `13aecb6` (`origin/main`), **2027-01-02**. 112 PRs, 111 merged.
+
+*Re-measured 2027-01-02 at `13aecb6` (audit #5). The header previously read
+`dc9b017` / 2027-01-04 / 105 PRs / 104 merged — the PR count moved as #107–#112
+landed, and the SHA is now the tree this document was verified against. The PR
+figures come from `gh pr list --state all --limit 300 --json number,state,mergedAt
+--jq 'length'` (112) and `--state merged` (111); #16 is the one closed-unmerged PR.*
 
 > **PR #105 (the multi-worker registry) landed while this document was being written,**
 > so every number here is re-measured at the merged state — not at the state this branch
@@ -33,12 +39,21 @@ was verified at. Nothing here is marketing.
 
 | | count | command |
 |---|---:|---|
-| offline passes | **1039** | `blood test --format=json` → `passed=1039` |
-| offline skips | **93** | 92 live-gated legs + 1 `TODO(envelope)` leg |
+| offline passes | **1067** | `blood test` → `passed=1067` |
+| offline skips | **96** | 95 live-gated legs + 1 `TODO(envelope)` leg |
 | offline failures | **0** | every run, on every machine |
-| declared | **1132** | `blood test --list` |
-| live passes | **1123** | `TEMPORAL_LIVE=1 blood test --format=json` — a *clean* run; see §1.5 |
+| declared | **1163** | `blood test --list` |
+| live passes | **1154** | `TEMPORAL_LIVE=1 blood test` — a *clean* run; see §1.5 |
 | live skips | **9** | 4 Rust-worker-gated + 4 deferred-heartbeat + 1 envelope |
+
+*Re-measured 2027-01-02 at `13aecb6` (audit #5). The table previously read 1039 offline
+passes / 93 skips / 1132 declared / 1123 live passes — the figures at `dc9b017`
+(2027-01-04). The commands above produce the current numbers: `blood test` reports
+`picked=1163 executed=858 passed=1067 failed=0 skipped=96 cached=305`, and
+`tools/status.sh --print` measures the live row (1154 passed / 9 skipped / 0 failed).
+The 95 live-gated legs break down as 23 `temporalio.client.live` + 45
+`temporalio.core.live` + 15 `temporalio.sdk.live` + 12 further `temporalio.core.*`
+legs (`core.worker` 7, `core.timer` 2, `core.docker` 2, `core.cache` 1).*
 
 **The offline row is the reliable one.** The **client** live subset — the one CI's
 `live-client` job runs — is stable too: `TEMPORAL_LIVE=1 blood test packages/client -k live`
@@ -64,8 +79,8 @@ its own name so a failure reports as that gate failing, not as a confusing `test
 ### 1.3 The parity roll-up — two scopes, both measured
 
 ```
-contemporaneous: 59 tables, 571 rows, 448 matched, 87 different, 34 deferred, 2 unclassified
-inclusive:       60 tables, 611 rows, 486 matched, 89 different, 34 deferred, 2 unclassified
+contemporaneous: 59 tables, 571 rows, 448 matched, 92 different, 29 deferred, 2 unclassified
+inclusive:       60 tables, 611 rows, 486 matched, 94 different, 29 deferred, 2 unclassified
 ```
 
 `python3 tools/count-parity.py --totals`. The two scopes are **not merged**:
@@ -74,6 +89,13 @@ reconstruction, not a contemporaneous lane); `inclusive` adds it back — a diff
 1 table and 40 rows. The 2 `unclassified` rows are reported **by name** by the tool
 (exclusion notes and one malformed row), never dropped silently. The multi-worker
 registry lane (#105) added its 18-leg parity table, so both scopes moved.
+
+*Re-measured 2027-01-02 at `13aecb6` (audit #5). The roll-up's `different` /
+`deferred` split moved as the `feat/wft-order` (#109), `feat/worker-restart` (#112)
+and `feat/live-load` (#111) lanes flipped rows: the previous reading said
+87 / 34 and 89 / 34 deferred; the measurement now says **92 / 29** and
+**94 / 29** — five rows moved from `deferred` to `different`, not new rows.*
+`docs/COUNTS.md` carries the same two lines.
 
 ### 1.4 The machine inventory
 
@@ -142,7 +164,7 @@ rather than a list/status enum. All 5 are **matched** against their upstream ora
 | timer chain — two timers across three workflow tasks, each fire advancing the history | `integ_tests/workflow_tests/timers.rs` |
 | upsert-search-attributes — the patch machinery's upsert lands in the history | `integ_tests/workflow_tests/patches.rs::writes_change_markers` |
 
-**The live suite's flakiness, stated rather than hidden.** `1123 live / 0 failed` is what a
+**The live suite's flakiness, stated rather than hidden.** `1154 live / 0 failed` is what a
 **clean** run reports, and `tools/status.sh` measured exactly that. But four consecutive
 `TEMPORAL_LIVE=1 blood test packages/core` runs on the same dev server gave **2 clean runs
 and 2 runs with a failure**, and the failing leg was **different each time**
@@ -177,20 +199,27 @@ self-test still reproduces PR #85's published upstream figures exactly.
 | | types | fns | consts | total |
 |---|---:|---:|---:|---:|
 | **their** public surface (sdk-rust `5aee6c9`, 4 crates) | 452 | 662 | 24 | 1138 |
-| **our** `temporalio.client` | 112 | 383 | 18 | 513 |
+| **our** `temporalio.client` | 113 | 392 | 18 | 523 |
 | **our** `temporalio.common` | 31 | 167 | 15 | 213 |
-| **our** `temporalio.core` *(out of scope upstream)* | 281 | 890 | 51 | 1222 |
+| **our** `temporalio.core` *(out of scope upstream)* | 282 | 892 | 51 | 1225 |
 | **our** `temporalio.sdk` | 51 | 77 | 6 | 134 |
-| **our** `temporalio.workflow` *(out of scope upstream)* | 54 | 86 | 0 | 140 |
+| **our** `temporalio.workflow` *(out of scope upstream)* | 54 | 89 | 0 | 143 |
 
-**Type-level coverage: 30.1 %** — 136 of their 452 public types have a counterpart
-(`temporalio-client` 74/179 = 41.3 %, `temporalio-common` 14/89, `temporalio-common-wasm`
-23/99, `temporalio-sdk` 25/85). **Ported RPCs: 37 of 241** (37 of 123 `WorkflowService` declarations). The other two
+**Type-level coverage: 30.3 %** — 137 of their 452 public types have a counterpart
+(`temporalio-client` 74/179 = 41.3 %, `temporalio-common` 14/89 = 15.7 %,
+`temporalio-common-wasm` 23/99 = 23.2 %, `temporalio-sdk` 26/85 = 30.6 %).
+**Ported RPCs: 37 of 241** (37 of 123 `WorkflowService` declarations). The other two
 denominators are 28 proxier-style `WorkflowService::` sites (all ported; not "reachable" —
 `PollWorkflowTaskQueue` is missing from that 28) and 54 any-call-site names in upstream
 client+core source. Commands: [docs/API-AUDIT.md](docs/API-AUDIT.md).
 The metric's **limits are stated in the audit** (`docs/API-AUDIT.md` §0.0) and summarised
 in §5.
+
+*Re-measured 2027-01-02 at `13aecb6` (audit #5). The table previously read client
+112/383/18/**513**, core 281/890/51/**1222** and workflow 54/86/0/**140**, with
+**30.1 %** coverage (136 of 452) and `temporalio-sdk` at 25/85 = 29.4 %. The current
+figures come from `python3 tools/api-audit-count.py`, whose `--self-test` still
+reproduces PR #85's published upstream figures exactly.*
 
 ---
 
@@ -207,7 +236,7 @@ blood --version          # -> 0.0.28
 
 # 1. the offline suite — ~40s, no server needed
 blood test
-#    -> picked=1132 passed=1039 skipped=93 failed=0
+#    -> picked=1163 passed=1067 skipped=96 failed=0
 
 # 2. the gates that need no server
 blood check
@@ -324,10 +353,16 @@ blocker. The failure-error set is ported; those two live legs no longer share it
 
 ### 4.2 The deferred parity rows, in total
 
-**34 deferred rows** across the roll-up (inclusive scope), concentrated in: the INTEG-TAIL
-ledger (15), the worker-descriptor integ legs (4), the tuner (3), the schedules surface (2),
-the activity heartbeat (2), and the local-activity / sticky-queue / replay / update-protocol
-/ options / heartbeat tables (1 each).
+**29 deferred rows** across the roll-up (inclusive scope), concentrated in: the INTEG-TAIL
+ledger (10), the worker-descriptor integ legs (4), the tuner (3), the schedules surface (2),
+the activity heartbeat (2), the sticky-queue table (2), and the local-activity / replay /
+update-protocol / options / re-homed-`cancel_wf` tables (1 each).
+
+*Re-measured 2027-01-02 at `13aecb6` (audit #5). The previous reading said **34**
+deferred rows; the measurement now says **29** — five rows moved from `deferred` to
+`different` as the `feat/wft-order` (#109) and `feat/worker-restart` (#112) lanes
+landed. The per-table split above is `tools/count-parity.py --json`'s own
+`deferred` count per table, not a hand tally.*
 
 ### 4.3 The known gaps
 
@@ -349,8 +384,16 @@ the activity heartbeat (2), and the local-activity / sticky-queue / replay / upd
 `docs/API-AUDIT.md` §1 and §5 name it per crate. The largest deferred areas: upstream's
 `interceptors` module (54 types, wholly deferred), the pluggable-codec half of
 `data_converters` (12), the outgoing error types (17), `external_storage` (16, doc-hidden and
-experimental upstream), the `telemetry` tree (49), `testing` (13), `opentelemetry` (4), and
+experimental upstream), the `telemetry` tree (61), `testing` (13), `opentelemetry` (4), and
 the whole `experimental` surface (0 of ~70 — correct, it is gated upstream).
+
+*The `telemetry` figure was stale (it read 49) until audit #5 re-measured it on
+2027-01-02 at `13aecb6`: upstream's `telemetry` tree is **61** public types —
+`common`'s `telemetry/metrics.rs` 31, `telemetry.rs` 15, `telemetry/metrics/core.rs` 9,
+`telemetry/log_export.rs` 3, `telemetry/otel.rs` 1, `telemetry/prometheus_meter.rs` 1,
+`telemetry/prometheus_server.rs` 1 — plus `sdk`'s `opentelemetry.rs` 4. The other
+figures here are measured with `tools/api-audit-count.py`'s own upstream regexes
+(`pub struct|enum|trait|type|union`, each file truncated at its first `#[cfg(test)]`).*
 
 ---
 
@@ -360,19 +403,26 @@ Listed because a submission that hides its weak numbers is not reviewable.
 
 1. **Parity rows are rows, not unique upstream tests.** 611 inclusive rows ≠ 611 distinct
    upstream tests. One upstream test can carry several rows (different *legs* — the roll-up
-   keys on *(upstream name, leg)*); 143 rows are **grouping rows** whose "ours" cell reads
-   "same name" and stands for a family of legs; 41 more carry a behavioural description
+   keys on *(upstream name, leg)*); **124** rows are **grouping rows** whose "ours" cell reads
+   "same name" and stands for a family of legs; **40** more carry a behavioural description
    rather than a name. **611 is a row count, not a test count.**
+   *Re-measured 2027-01-02 at `13aecb6` (audit #5): the previous reading said 143 grouping
+   rows and 41 behavioural ones. The counts come from `tools/count-parity.py --json`'s own
+   table population (the 3 excluded surface tables dropped), with the "ours" cell read as
+   the cell before the `status` column: 610 well-formed rows, of which 124 contain
+   "same name" (114 exactly "same name", 10 variants such as
+   `` `gap_la_marker_tests.blood` same name ``) and 40 carry a prose description
+   instead of a name.*
 2. **The API coverage is name-level, not shape-level.** A port type that covers an upstream
    type's role under a different name scores as a *gap* unless the rename is logged; a port
    type that merely shares a name scores as a *port* even if its shape is a strict subset.
-   **30.1 % is a name-matching figure.** `docs/API-AUDIT.md` §3's mapping tables are the
+   **30.3 % is a name-matching figure.** `docs/API-AUDIT.md` §3's mapping tables are the
    shape-accurate view, and the two do not agree row-for-row.
 3. **Two scopes, and the choice matters.** `contemporaneous` (571 rows) excludes the
    reconstructed Lane 1 table; `inclusive` (611) includes it. **Neither is "the" number** —
    quote which one you mean.
 4. **Type coverage has a per-crate denominator; the port's surface is per-package.** The port
-   has packages with **no upstream crate** (`temporalio.core` — 281 types,
+   has packages with **no upstream crate** (`temporalio.core` — 282 types,
    `temporalio.workflow` — 54). Those port-side types cannot raise the coverage number; they
    appear in the "ours" column only.
 5. **Generic specialisations collapse.** Upstream has `WorkflowHandle<CT,W>` **and**

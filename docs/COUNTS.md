@@ -779,6 +779,15 @@ delta than a dozen new lanes would suggest.
 > One blocker bounds payload work: **grpc's 4 MiB hardcoded send cap**, against
 > Temporal's 128 MiB decode limit, so any payload over 4 MiB cannot be sent
 > end-to-end.
+>
+> **Re-measured 2027-01-02 at `13aecb6` (audit #5).** The PR count, the offline
+> row and the live row above were stale — they read 104 PRs merged (105
+> opened), 1044 offline passed / 94 skipped and 1129 live passed. The
+> measurements now: `gh pr list --state all --limit 300 --json number,state,mergedAt
+> --jq 'length'` → **112** opened, **111** merged (#16 closed-unmerged);
+> `blood test` → **1067 passed / 96 skipped / 0 failed** (1163 declared);
+> `tools/status.sh --print` → the live row **1154 passed / 9 skipped**. The
+> parity split was already current (94 / 29).
 
 > **Re-verified 2027-01-02 (the lane-owner proxy's appendix pass).** The
 > headline above is unchanged **except** for the verdict split, which moved by
@@ -921,6 +930,12 @@ the original rows were counted — so it gets its own line and its own total.
 of unique upstream tests: the same name appears in more than one table (live
 legs re-cite machine-level ports; stage 4's `replay_using_wf_function` row is
 `already matched` from stage 1 and is inside the 12, not a new port).
+
+*The `different` / `deferred` split in this table was stale (it read 90 / 31 and
+92 / 31) until audit #5 re-measured it at `13aecb6` on 2027-01-02. The
+`tools/count-parity.py --check` gate reads the two canonical lines at the end of
+this document, not this table — so the table could drift without failing the
+gate. It now carries the measurement's own split.*
 
 ### Three tables verified by hand against their lane's own text
 

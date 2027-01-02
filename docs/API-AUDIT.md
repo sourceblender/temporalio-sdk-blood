@@ -95,6 +95,25 @@ below means "not in the CLONE-MAP divergence log as of `a37658e`".
 > verified at** and the **date it was verified on**, in the form *"verified at `<SHA>` on
 > `<YYYY-MM-DD>`"*. A number without that pair is a *snapshot*, not a current measurement.
 >
+> **Refresh 2027-01-02 (audit #5) — verified at `13aecb6` on 2027-01-02.**
+> Six landings moved the tree since the `dc9b017` snapshot: #107 (the sticky-cache-miss
+> leg fix), #109 (`feat/wft-order` — the `workflow_failure_errors` **set**), #110
+> (`feat/client-rpc-surface` — the RPC widening), #111 (`feat/live-load` — the
+> three-denominator RPC framing), #112 (`feat/worker-restart` — the `failed_completion`
+> convert arm) and the intervening merges. **The METHOD did not drift** —
+> `--self-test` still reproduces PR #85's published upstream figures exactly.
+>
+> **What moved:** `temporalio.client` 513 → **523**, `temporalio.core` 1222 → **1225**,
+> `temporalio.workflow` 140 → **143**, `temporalio.sdk` **134** unchanged,
+> `temporalio.common` **213** unchanged. The **upstream** side is unchanged (pinned at
+> sdk-rust `5aee6c9`), so **type coverage moved to 30.3 %** (137 of their 452 — one
+> more mapped type in `temporalio-sdk`, now 26 of 85 = 30.6 %); the other crates are
+> unchanged (`temporalio-client` 74/179 = 41.3 %, `temporalio-common` 14/89 = 15.7 %,
+> `temporalio-common-wasm` 23/99 = 23.2 %). **Ported RPCs are unchanged at 37 of 241**,
+> and the three denominators are unchanged (123 declarations / 28 proxier call sites /
+> 54 any-call sites). The test counts moved to **1067 offline passes / 96 skips /
+> 0 failures (1163 declared)** and **1154 live passes / 9 skips**.
+>
 > **A convention this document now uses throughout:** every figure carries the
 > **SHA it was verified at** and the **date it was verified on**, in the form
 > *"verified at `<SHA>` on `<YYYY-MM-DD>`"*. A number without that pair is a
@@ -191,29 +210,33 @@ snapshots stay comparable, and calls it out in the source. It is a quirk of the
 not a current figure. The current figures are in the "headline counts" table below, and
 each of them carries the SHA it was verified at.
 
-| quantity | 2026-12-31 | 2027-01-01 (`a37658e`) | 2027-01-02 (`ad0c057`) | 2027-01-03 (`f2c81bf`) | **2027-01-04 (`dc9b017`)** | why |
-|---|---:|---:|---:|---:|---:|---|
-| our `temporalio.client` public items | 216 | **425** | **494** | **496** | **513** | the M3/M5/M6 client lanes (updates, schedules, the RPC widening) landed ~209 items; then the TLS (#87), envconfig (#72) and ListWorkers lanes grew it further; +2 in the INTEG-TAIL (#103) lane; **+17 in the multi-worker registry (#105)** |
-| our `temporalio.common` public items | 85 | **208** | **213** | **213** | **213** | the `DataConverter` seam + payload-limits slice landed; unchanged since |
-| our `temporalio.sdk` public items | ~63 | **76** | **131** | **132** | **134** | the lang slice grew (worker options, activity definitions); the count is now `temporalio.sdk` + `temporalio.workflow` |
-| ported RPCs | 6 / 241 | **28 / 241** | **28 / 241** | **30 / 241** | **37 / 241** | the worker-descriptor lane (`RecordWorkerHeartbeat`, `DescribeWorker`, `ListWorkers`) landed; the multi-worker lane adds no RPC; **the `feat/client-rpc-surface` lane added seven pass-throughs (the namespace family, the three activity task-token completions, `ShutdownWorker`, and the two activity-visibility calls) and re-derived the denominator** |
-| overall type coverage | 19.0 % | **25.2 %** | **30.1 %** | **30.1 %** | **30.1 %** | **136** of their 452 public types have a counterpart — unchanged: the lanes that landed added implementations, not new mapped type names |
-| `temporalio-client` coverage | 22.8 % | **39.1 %** | **41.3 %** | **41.3 %** | **41.3 %** | **74** of 179 (was 70) — unchanged since 2027-01-02 |
-| `temporalio-sdk` coverage | 27.1 % | **20.0 %** | **29.4 %** | **29.4 %** | **29.4 %** | **25** of 85 (was 17) — the lang slice's own surface grew |
-| `temporalio-common` + `-wasm` | 11.7 % | **14.4 %** | **19.5 %** | **19.5 %** | **19.5 %** | **37** of 188 (was 27) — `common` 14/89 + `common-wasm` 23/99 |
-| offline tests | 758 | **761** | **1005** | **1017** | **1039** | see §7.1 for the current figures and their scope |
-| live-gated legs (skip without a dev server) | (not separately counted) | **45** | **69** | **91** | **92** | **23** `temporalio.client.live` + **45** `temporalio.core.live` + **12** `temporalio.sdk.live` + **12** other `temporalio.core.*` live-gated legs |
-| total green with `TEMPORAL_LIVE=1` | — | **795** | **1070** | **1100** | **1123** | 1039 offline + the live-gated legs that ran (9 skipped) — but see the **live-flakiness caveat** in §7.1 |
+| quantity | 2026-12-31 | 2027-01-01 (`a37658e`) | 2027-01-02 (`ad0c057`) | 2027-01-03 (`f2c81bf`) | 2027-01-04 (`dc9b017`) | **2027-01-02 (`13aecb6`)** | why |
+|---|---:|---:|---:|---:|---:|---:|---|
+| our `temporalio.client` public items | 216 | **425** | **494** | **496** | **513** | **523** | the M3/M5/M6 client lanes (updates, schedules, the RPC widening) landed ~209 items; then the TLS (#87), envconfig (#72) and ListWorkers lanes grew it further; +2 in the INTEG-TAIL (#103) lane; **+17 in the multi-worker registry (#105)**; **+10 in the client RPC-surface lane (#110)** |
+| our `temporalio.common` public items | 85 | **208** | **213** | **213** | **213** | **213** | the `DataConverter` seam + payload-limits slice landed; unchanged since |
+| our `temporalio.sdk` public items | ~63 | **76** | **131** | **132** | **134** | **134** | the lang slice grew (worker options, activity definitions); the count is now `temporalio.sdk` + `temporalio.workflow` |
+| ported RPCs | 6 / 241 | **28 / 241** | **28 / 241** | **30 / 241** | **37 / 241** | **37 / 241** | the worker-descriptor lane (`RecordWorkerHeartbeat`, `DescribeWorker`, `ListWorkers`) landed; the multi-worker lane adds no RPC; **the `feat/client-rpc-surface` lane added seven pass-throughs (the namespace family, the three activity task-token completions, `ShutdownWorker`, and the two activity-visibility calls) and re-derived the denominator** — unchanged since |
+| overall type coverage | 19.0 % | **25.2 %** | **30.1 %** | **30.1 %** | **30.1 %** | **30.3 %** | **137** of their 452 public types have a counterpart — unchanged since 2027-01-02 except for one more mapped type in `temporalio-sdk` (26 of 85) |
+| `temporalio-client` coverage | 22.8 % | **39.1 %** | **41.3 %** | **41.3 %** | **41.3 %** | **41.3 %** | **74** of 179 (was 70) — unchanged since 2027-01-02 |
+| `temporalio-sdk` coverage | 27.1 % | **20.0 %** | **29.4 %** | **29.4 %** | **29.4 %** | **30.6 %** | **26** of 85 (was 17, then 25) — the lang slice's own surface grew |
+| `temporalio-common` + `-wasm` | 11.7 % | **14.4 %** | **19.5 %** | **19.5 %** | **19.5 %** | **19.5 %** | **37** of 188 (was 27) — `common` 14/89 + `common-wasm` 23/99 |
+| offline tests | 758 | **761** | **1005** | **1017** | **1039** | **1067** | see §7.1 for the current figures and their scope |
+| live-gated legs (skip without a dev server) | (not separately counted) | **45** | **69** | **91** | **92** | **95** | **23** `temporalio.client.live` + **45** `temporalio.core.live` + **15** `temporalio.sdk.live` + **12** other `temporalio.core.*` live-gated legs (`core.worker` 7, `core.timer` 2, `core.docker` 2, `core.cache` 1) |
+| total green with `TEMPORAL_LIVE=1` | — | **795** | **1070** | **1100** | **1123** | **1154** | 1067 offline + the live-gated legs that ran (9 skipped) — but see the **live-flakiness caveat** in §7.1 |
 
 *(The 2027-01-03 column was measured with `tools/api-audit-count.py` and `blood test` at
 `f2c81bf` on 2027-01-03; the test-count row was read from `blood test --format=json` and
 `tools/status.sh` on the same tree. The 2026-12-31, 2027-01-01 and 2027-01-02 columns are
 left as they were written.)*
 
-*Current (2027-01-04 at `dc9b017`):* **1039 offline green** (1132 declared, 93 skipped, 0
-failed) and **1123 live green** (9 skipped) *in a clean run*. See §7.1 for the per-lane
+*Current (2027-01-02 at `13aecb6`):* **1067 offline green** (1163 declared, 96 skipped, 0
+failed) and **1154 live green** (9 skipped) *in a clean run*. See §7.1 for the per-lane
 split, the commands, and the caveat that the live suite does not reach 0-failed on every
 run.
+
+*(The previous current reading — 1039 offline green / 1132 declared / 93 skipped, and
+1123 live green — was the `dc9b017` snapshot of 2027-01-04; it is kept in §0.1's table
+above as a dated column.)*
 
 The `temporalio-sdk` coverage *fell* while the port grew: the 2026-12-31 denominator counted
 only the lang slice's own crate, whereas the refresh measures the same upstream crate
@@ -226,7 +249,7 @@ five modules is ported yet.
 ### Headline counts
 
 *Theirs* are the upstream figures, unchanged by this pass — the script reproduces them
-exactly (§0.0). *Ours* were re-derived on **2027-01-04 at `dc9b017`** with
+exactly (§0.0). *Ours* were re-derived on **2027-01-02 at `13aecb6`** with
 `tools/api-audit-count.py` (`blood map --sig`, blood 0.0.28) — the command is in §0's
 method above. The `protos` (generated) row and the `examples` / `streams` rows are
 excluded from every coverage number, as §0.0's limits say.
@@ -238,25 +261,29 @@ excluded from every coverage number, as §0.0's limits say.
 | their `temporalio-common-wasm` | 99 | 211 | 8 | **318** |
 | their `temporalio-sdk` | 85 | 134 | 2 | **221** |
 | **their total** | **452** (+5) | **662** (+241) | **24** | **1138** (+246) |
-| our `temporalio.client` | 112 | 383 | 18 | **513** |
+| our `temporalio.client` | 113 | 392 | 18 | **523** |
 | our `temporalio.common` | 31 | 167 | 15 | **213** |
-| our `temporalio.core` (the worker engine — out of scope upstream) | 281 | 890 | 51 | **1222** |
+| our `temporalio.core` (the worker engine — out of scope upstream) | 282 | 892 | 51 | **1225** |
 | our `temporalio.sdk` (lang slice) | 51 | 77 | 6 | **134** |
-| our `temporalio.workflow` (the lang authoring surface — out of scope upstream) | 54 | 86 | 0 | **140** |
+| our `temporalio.workflow` (the lang authoring surface — out of scope upstream) | 54 | 89 | 0 | **143** |
 | our `temporalio.protos` / `.examples` / `.streams` *(excluded — not a ported API surface)* | 0 | 1 / 47 / 1 | 0 / 14 / 0 | **63** |
 | our `temporalio.protos` (generated, for scale) | 1263 | 5159 | 129 | **6551** |
 
-**The client row's own split** (the numbers §5.2 quotes): **83 `pub struct` + 29 `pub enum`
-= 112 types**, **383 `pub fn`**, **18 `pub const`**. Verified at `dc9b017` on 2027-01-04 with
+**The client row's own split** (the numbers §5.2 quotes): **84 `pub struct` + 29 `pub enum`
+= 113 types**, **392 `pub fn`**, **18 `pub const`**. Verified at `13aecb6` on 2027-01-02 with
 
 ```sh
 python3 tools/api-audit-count.py --ours-only   # the authoritative form
-#   -> client      types=112  fns=383  consts=18  total=513
+#   -> client      types=113  fns=392  consts=18  total=523
 ```
 
 (the per-kind split above is the same measurement, read off `blood map --sig` by the
-script's own regexes: `pub struct temporalio\.client` → 83, `pub enum` → 29, `pub fn` →
-383, `pub const` → 18.)
+script's own regexes: `pub struct temporalio\.client` → 84, `pub enum` → 29, `pub fn` →
+392, `pub const` → 18.)
+
+(The `dc9b017` snapshot of this table read **83 / 29 / 112 types, 383 `pub fn`, 513
+total** — verified at `dc9b017` on 2027-01-04; the RPC-surface lane (#110) added one
+client type and nine fns since.)
 
 (The 2027-01-03 snapshot of this table read **109 / 369 / 18 / 496** — verified at
 `f2c81bf` on 2027-01-03 — the 2027-01-02 snapshot read **109 / 367 / 18 / 494** — verified
@@ -265,12 +292,13 @@ at `bb24de2` on 2027-01-01 — and the `a37658e` snapshot read **89 / 322 / 14 /
 growth is the envconfig (#72), registry (#70), proto closure (#66), heartbeat (#68), TLS
 (#87) and ListWorkers lanes, then the INTEG-TAIL (#103) lane, then the **multi-worker
 registry (#105)** — which added **3 client types** (`ClientWorkerEntry`,
-`RegisteredClientWorker`, `RegisteredDeployment`) and the registry's methods. The
-`temporalio.core` row moved 279 → 281 → 281 and the `sdk` row 102 → 51 → 51 because
+`RegisteredClientWorker`, `RegisteredDeployment`) and the registry's methods — and the
+**client RPC-surface lane (#110)**. The
+`temporalio.core` row moved 279 → 281 → 281 → **282** and the `sdk` row 102 → 51 → 51 because
 **`temporalio.workflow` is now its own package**: the 2027-01-01 "lang slice" row was
 `temporalio.sdk` + `temporalio.workflow` combined, and the two are reported separately now.
-`sdk` + `workflow` is 105 types / 163 fns / 6 consts / **274** — so the lang authoring
-surface grew 247 → 268 → 272 → **274**.)
+`sdk` + `workflow` is 105 types / 166 fns / 6 consts / **277** — so the lang authoring
+surface grew 247 → 268 → 272 → **277**.)
 
 `packages/streams` is still a **placeholder stub** (one `crate_name()` fn); `packages/protos`
 hand-glue is one `crate_name()`; the generated tree under `packages/protos/gen/` is `bproto`
@@ -1441,9 +1469,15 @@ recomputed by the drift pass; COUNTS.md's is the one to read for today's figures
 > PR #94), and the canonical line at `dc9b017` is:
 >
 > ```
-> contemporaneous: 59 tables, 571 rows, 448 matched, 87 different, 34 deferred, 2 unclassified
-> inclusive:       60 tables, 611 rows, 486 matched, 89 different, 34 deferred, 2 unclassified
+> contemporaneous: 59 tables, 571 rows, 448 matched, 92 different, 29 deferred, 2 unclassified
+> inclusive:       60 tables, 611 rows, 486 matched, 94 different, 29 deferred, 2 unclassified
 > ```
+>
+> *Re-measured 2027-01-02 at `13aecb6` (audit #5). The `different` / `deferred` split
+> moved — the previous reading said 87 / 34 and 89 / 34; the measurement now says
+> **92 / 29** and **94 / 29**. Five rows moved from `deferred` to `different` as
+> the `feat/wft-order` (#109) and `feat/worker-restart` (#112) lanes landed. The
+> table and row counts (59 / 571 and 60 / 611) are unchanged.*
 >
 > **Two scopes, and they are not merged** — `contemporaneous` excludes the reconstructed
 > Lane 1 table (its rows come from a reconstruction, not from a contemporaneous lane), and
