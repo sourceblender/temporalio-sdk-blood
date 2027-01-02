@@ -695,6 +695,14 @@ start-dev`, h2c 127.0.0.1:7233):
   with the config surface), so the harness always takes the report path — their
   `fail_wft_then_recover` shape. The machine error still maps `Nondeterminism →
   WorkflowTaskFailedCause::NonDeterministicError`.
+  **SUPERSEDED 2027-01-04** — both config keys are now **ported**: `workflow_failure_errors`
+  and `workflow_types_to_failure_errors` are on core `WorkerConfig`
+  (`packages/core/worker.blood:197` / `:200`), copied onto `WorkflowsState`
+  (`packages/core/workflows.blood:258` / `:260`), on the SDK worker
+  (`packages/sdk/worker.blood:94`) and on the replayer
+  (`packages/sdk/workflow_replayer.blood:163` / `:165`), with the **convert arm** landed in
+  `failed_completion` (`packages/core/workflows.blood:3547-3569`). See §"`workflow_failure_errors`
+  — the set, not the bool".
 - 2026-12-31 — **`failed_wft_started_ids` eviction drops an arbitrary id.** Their BTreeSet
   `pop_first` removes the SMALLEST id when the set exceeds `MAX_FAILED_WFTS`; blood's `std.Set`
   has no ordered pop, so `wm_note_failed_wft` drops `items[0]` — the first item the set hands
@@ -1196,6 +1204,11 @@ Divergences:
 - 2026-12-31 — **`fail_workflow_on_nondeterminism` is a bool stand-in** for their deferred
   `workflow_failure_errors`. The nondeterminism conversion (a *forced* `FailWorkflowExecution`
   through the machines) is gated on `WorkflowsState.fail_workflow_on_nondeterminism`.
+  **SUPERSEDED 2027-01-04** — the bool is now a **compatibility alias**, not a stand-in: the
+  **sets** are ported and the bool is OR'd with them
+  (`packages/core/workflows.blood:252-255` and `:3547-3548`). The conversion is gated on
+  `wf_should_fail_workflow` (the worker-wide set OR the per-type set), not on the bool alone.
+  See §"`workflow_failure_errors` — the set, not the bool".
 - 2026-12-31 — **The forced-failure command trim keeps only the last `.FailWorkflowExecution`.** Their
   `prepare_complete_resp`: the server already has the replayed task lang's queued commands, so a
   forced failure during replay sends only its `FailWorkflowExecution` (not the replayed commands
@@ -2606,6 +2619,10 @@ tests pass** (489 + 8). Branch: `m6-l0i-replay-worker`.
   historator Blocked; untested by the ported legs.
 - 2027-01-01 — **`skip_client_worker_set_check` is not ported** (a deferred `WorkerConfig`
   field); the replay worker's `into_core_worker` sets everything else.
+  **SUPERSEDED 2027-01-01** — the field **is** ported (`packages/core/worker.blood:418`)
+  and the multi-worker registry honours it: `skip_client_worker_set_check_admits_the_second_worker`
+  (`packages/client/worker_registry_tests.blood:138`) is the leg. See §"Client worker
+  registry — multi-worker".
 - 2027-01-01 — **`force_new_wft` on the normal report path**: their `prepare_complete_resp`
   computes `due_to_heartbeat_timeout || (can_report_eviction && outstanding_las)`; the port's
   normal path reduces it to `outstanding_las && has_query_responses` — the LA gate in
@@ -2750,8 +2767,8 @@ edits — `workflows.blood` / `workflow_machines.blood` / `run_cache.blood` were
 | `worker_shutdown_awaits_activity_completion_flushing_result` | a hung in-flight RPC. `GrpcCaller.Scripted` answers synchronously; no seam to park a call and release it after shutdown starts |
 | `max_tq_acts_set_passed_to_poll_properly` | gap 4: `WorkerConfig.max_task_queue_activities_per_second` is not copied onto `PollSourceConfig` when the SDK starts the activity poller (`PollSourceConfig.new(task_queue)` only). The client encodes the field when a caller sets `PollActivityOptions.max_tasks_per_sec` |
 | `max_worker_acts_per_second_respected` | the activity rate limiter (`PollRateLimiter`), deferred with the tuner |
-| `no_eager_activities_requested_when_worker_options_disable_it` | eager activities (not ported) |
-| `activity_tasks_from_completion_are_delivered` | eager activities returned on a workflow-task completion (not ported) |
+| `no_eager_activities_requested_when_worker_options_disable_it` | **LANDED** — `packages/core/eager_activities_tests.blood:79` (the leg by name) |
+| `activity_tasks_from_completion_are_delivered` | **LANDED** — `packages/core/eager_activities_tests.blood:113` (the leg by name) |
 | `retryable_net_error_exhaustion_is_nonfatal` | gap 5: a retryable `Internal` on complete fails the completion (`MalformedActivityCompletion`). Their core swallows it and shutdown still finishes |
 | `cant_complete_activity_with_unset_result_payload` | gap 6: `Completed { result: None }` is sent. Their core rejects it as `MalformedActivityCompletion` before any RPC |
 | `graceful_shutdown` | `graceful_shutdown_period` (outstanding activities are not cancelled on shutdown — noted on `activities.blood`) |
@@ -2871,7 +2888,7 @@ file touched — the lane adds test files only.
 | 40 | `rpc_options_reach_the_request` (lib.rs) | `client_lib_tests.blood::rpc_options_reach_the_list_request` | matched |
 | 41 | `rpc_options_reach_the_request` (lib.rs) | `client_lib_tests.blood::a per-call retry config reaches_the_list_request` | matched |
 | 41a | `start_workflow_encodes_memo_with_payload_converter_and_codec` (lib.rs) | `client_lib_tests.blood::start_workflow_encodes_memo_with_payload_converter_and_codec` | matched (no codec layer) |
-| 41b | `start_workflow_encodes_user_metadata_with_codec` (lib.rs) | `client_lib_tests.blood::start_workflow_encodes_user_metadata_with_codec` | matched (the `signal_with_start: true` case is DEFERRED — the `SignalWithStartWorkflowExecution` RPC is not ported) |
+| 41b | `start_workflow_encodes_user_metadata_with_codec` (lib.rs) | `client_lib_tests.blood::start_workflow_encodes_user_metadata_with_codec` | matched (the `signal_with_start: true` case is DEFERRED — the RPC is ported since the client RPC-surface lane, PR #110, but the **leg** is still missing) |
 | 41c | `start_workflow_reports_memo_serialization_errors` (lib.rs) | `client_lib_tests.blood::start_workflow_reports_memo_serialization_errors` | different (unreachable here — see the production gap below) |
 | 41d | `list_workflows_yields_codec_error_then_ends` (lib.rs) | `client_lib_tests.blood::list_workflows_yields_codec_error_then_ends` | different (the error surfaces from the page's accessor, not from a stream item) |
 | 42 | `WorkflowStartError::from_status` (errors.rs) | `client_errors_tests.blood::the start error attributes an already_exists_status` | matched |
@@ -2916,8 +2933,8 @@ file touched — the lane adds test files only.
 | `result_decodes_failure_attributes_with_codec` / `describe_decodes_failure_attributes_with_codec` / `describe_leaves_references_to_the_accessor_that_reads_them` (activity/activity_handle.rs) | the `PollActivityExecution` / `DescribeActivityExecution` RPCs + the standalone-activity handle + the external-storage reference machinery |
 | `payload_limits_warn_only_vs_error` (grpc.rs) | already ported in `packages/common/payload_limits_tests.blood` |
 | `start_workflow_sends_versioning_override` (lib.rs) | `VersioningOverride` is not on this port's `WorkflowStartOptions` (the versioning-override surface is deferred with the worker-versioning work) |
-| `signal_with_start_workflow_encodes_memo` (lib.rs) | the `SignalWithStartWorkflowExecution` RPC is not ported |
-| the four `signal_with_start_*` interceptor legs (lib.rs) | the `SignalWithStartWorkflowExecution` RPC + the `ClientInterceptor` chain |
+| `signal_with_start_workflow_encodes_memo` (lib.rs) | the RPC is ported (`packages/client/signal_with_start.blood:70`, `rpc: "SignalWithStartWorkflowExecution"` — the client RPC-surface lane, PR #110); the **leg** is still missing |
+| the four `signal_with_start_*` interceptor legs (lib.rs) | the `ClientInterceptor` chain (the RPC is ported since PR #110) |
 | the five `interceptors_*` / `custom_client_defaults_to_empty_chain` / `payload_conversion_waits_for_next_future_poll` legs (lib.rs) | the `ClientInterceptor` chain (deferred — see the standing interceptor divergence) |
 | the seven `update_with_start_*` legs (lib.rs) | the `ExecuteMultiOperation` RPC + the `WorkflowUpdateWithStartError` type + the multi-operation protos |
 
@@ -2970,8 +2987,8 @@ lane adds test files only.
   `start_workflow_execution` `proxier!` closure reserves a WFT slot before the request goes out
   and attaches the reservation's `WorkerDeploymentOptions` as
   `eager_worker_deployment_options`; with a worker set registered but no free slot it also clears
-  `request_eager_execution`. The client-side worker registry is not ported, so the lane ports the
-  observable legs that do not need it: with no worker set the eager-start flag reaches the
+  `request_eager_execution`. The client-side worker registry **is** ported (the multi-worker
+  lane, 2027-01-01), so the lane ports the observable legs that do not need it: with no worker set the eager-start flag reaches the
   request untouched and no deployment options are attached, and a start whose reply carries an
   `eager_workflow_task` still succeeds and yields the server's run id. The dispatch leg is
   DEFERRED with the worker subsystem.
@@ -3161,7 +3178,7 @@ fixtures) landed in the three commits before this lane's SDK + test commits.
 | `.register_workflow::<T>()` | `WorkflowReplayerOptions.register_workflow(opts, wf)` |
 | `.with_worker_plugins(...)` (experimental) | `WorkflowReplayerOptions.worker_plugin(opts, plugin)` |
 | `.with_worker_interceptors(...)` | `WorkflowReplayerOptions.worker_interceptor(opts, interceptor)` |
-| `.workflow_failure_errors({Nondeterminism})` | `WorkflowReplayerOptions.fail_workflow_on_nondeterminism: bool` (the bool stand-in) |
+| `.workflow_failure_errors({Nondeterminism})` | `WorkflowReplayerOptions.workflow_failure_errors: std.Set<WorkflowErrorType>` (`packages/sdk/workflow_replayer.blood:163`) + `workflow_types_to_failure_errors: std.Map<str, std.Set<WorkflowErrorType>>` (`:165`). **The bool `fail_workflow_on_nondeterminism` (`:161`) is a compatibility alias, not the whole surface** — corrected 2027-01-04 (the sets landed; see §"`workflow_failure_errors` — the set, not the bool") |
 | `WorkflowReplayFailure` (Nondeterminism / WorkflowTaskFailure) | `WorkflowReplayFailure` (+ `InvalidHistory` / `Internal`) |
 | `WorkflowReplayResult` / `ReplayHistory` | same names (`ReplayHistory.events` / `.workflow_id` accessors) |
 | `ReplayOutcomeInterceptor::on_workflow_activation` | the observer inside `rd_drive_one_activation` (`rd_replay_failure`) — one outcome per `RemoveFromCache` job, in delivery order |
@@ -3399,7 +3416,7 @@ builder's mutator closure had been replaced by `complete_time`, so the index sta
 | `cancel_child_workflow_command_is_annotated` | same name (worker-driven) | matched (2/2). Machine-level `cw_cancel_child_workflow_command_is_annotated` not duplicated |
 | `patch_search_attribute_upsert_is_annotated` | same name | matched (marker + `TemporalChangeVersion` upsert) |
 | `cancel_nexus_operation_command_is_annotated` | — | deferred (no Nexus machine; Lane 6 / L0-f) |
-| `local_activity_marker_records_activation_index` | new, pins the builder sink | different (not one of their names) — **CORRECTED 2027-01-03: the "not one of their names" was a FALSE absence**; the upstream leg EXISTS (`managed_run.rs::each_local_activity_marker_records_its_position` @3275) and is tracked as **deferred** at CLONE-MAP:2622. See the dated note below |
+| `local_activity_marker_records_activation_index` | new, pins the builder sink | different (not one of their names) — **CORRECTED 2027-01-03: the "not one of their names" was a FALSE absence**; the upstream leg EXISTS (`managed_run.rs::each_local_activity_marker_records_its_position` @3275). **CORRECTED AGAIN 2027-01-03 (audit #5 re-verified 2027-01-02 at `13aecb6`): the "tracked as deferred at CLONE-MAP:2622" pointer was stale twice over** — `:2622` no longer holds that row (it reads "*the LA-eviction leg's `drain_pollers_and_shutdown` is skipped*"), and the leg **LANDED** (`packages/core/gap_la_marker_tests.blood:145`, `feat/gap-fixes-9`). The upstream leg is ported **by name** and the parity row is `matched` (`:6887`) |
 
 ### Divergences
 
@@ -3585,7 +3602,13 @@ lane adds one test file.
   if the server really said gzip. A successful call proves every link. Measured against the dev
   server: a `ListWorkflowExecutions` answer is 555 bytes uncompressed and 378 bytes gzipped.
 - 2027-01-01 — **`ListNamespaces` and `DescribeNamespace` are not ported** (14 of the 123
-  `WorkflowService` RPCs are). `can_use_retry_client` therefore runs the same
+  `WorkflowService` RPCs are).
+  **SUPERSEDED (the client RPC-surface lane, PR #110, 2027-01-04)** — `ListNamespaces`
+  **is** ported (`packages/client/namespace_rpc.blood:32`, `rpc: "ListNamespaces"`).
+  `DescribeNamespace` still has no public `Client.*` wrapper — it is used internally by the
+  registry (`packages/client/worker_registry.blood`) — so it remains unported as a *public*
+  surface. The port now names **37** of the 123 `WorkflowService` declarations.
+  `can_use_retry_client` therefore runs the same
   ten-consecutive-retried-calls shape over `CountWorkflowExecutions`, and the two timeout legs run
   their zero-deadline shape over `ListWorkflowExecutions`. What each leg proves is the same either
   way — the retry machinery and the gRPC deadline, not the RPC that carries them.
@@ -4230,7 +4253,7 @@ of this entry (the gatekeeper fans it out; this lane is stage 1 only).
   |---|---|---|
   | `crates/sdk-core/src/core_tests/workers.rs::unchunked_history_skips_jobless_tasks` @74 (the assert @117-123) | `activation.timestamp == Some(Timestamp { seconds: 100 + final_started_id, nanos: 0 })` — the activation's timestamp IS the WFT-started event's time | `packages/core/core_tests_workers.blood:954` `test "unchunked_history_skips_jobless_tasks"` — asserts the same (the port's timestamp base is `1_700_000_000 + event_id`); **this is the CLONE-MAP's row 13 of the 16-leg worker-lifecycle table (`matched`)** |
   | `crates/sdk-core/src/core_tests/workers.rs::signals_in_separate_heartbeat_tasks_preserve_live_clocks` @139 (the observed tuple @188-192) | each activation's `timestamp` is the WFT-started event's time | `packages/core/core_tests_workers.blood` (the same file; the leg is `matched` as row 14) |
-  | `crates/sdk-core/tests/integ_tests/workflow_tests/local_activities.rs::legacy_query_must_not_execute_local_activity` @3026 (the asserts @3106, @3132, @3160) | `activation.timestamp == history.last_event().event_time` — the clock is the **history's** time, not the wall clock — and it **persists unchanged** across the query activation | **NOT PORTED — named as a follow-up below** |
+  | `crates/sdk-core/tests/integ_tests/workflow_tests/local_activities.rs::legacy_query_must_not_execute_local_activity` @3026 (the asserts @3106, @3132, @3160) | `activation.timestamp == history.last_event().event_time` — the clock is the **history's** time, not the wall clock — and it **persists unchanged** across the query activation | **LANDED** — `packages/core/legacy_query_la_tests.blood:189` `test "legacy_query_must_not_execute_local_activity"` (the leg by name; the parity row is `matched` at §"The integ-sweep tail" below) |
 
   The searches that produced the null (and the ones that did not) are recorded in
   [docs/LEDGER-AUDIT.md](LEDGER-AUDIT.md) §"Absence claims must be searched by scenario, not by
@@ -4247,14 +4270,16 @@ of this entry (the gatekeeper fans it out; this lane is stage 1 only).
   same API; the port's leg is the one that pins the semantics upstream's `workflow_context.rs:551-558`
   actually implements.
 
-  **Follow-up (named, not hidden):** upstream's
+  **Follow-up (named, not hidden) — RESOLVED 2027-01-03:** upstream's
   `local_activities.rs::legacy_query_must_not_execute_local_activity` (4 rstest cases:
-  `task_started` × `cached` × `unchunked`) is **not ported and appears in no deferred list** — a
-  fresh gap this lane found. It asserts the activation's timestamp equals the history's last event
+  `task_started` × `cached` × `unchunked`) is **LANDED** —
+  `packages/core/legacy_query_la_tests.blood:189` `test "legacy_query_must_not_execute_local_activity"`
+  (the leg by name). It asserts the activation's timestamp equals the history's last event
   time and that it survives a legacy-query activation. The port's `wm_set_current_time`
   (`packages/core/workflow_machines.blood:367-374`) is a faithful port of their `set_current_time`
   (`workflow_machines.rs:1291-1294`), and the clock's *value* is already asserted by the two
-  `workers.rs` legs, so the leg is **small** — but it is a leg, and it is not written.
+  `workers.rs` legs, so the leg is **small** — and it is now written. The parity row is
+  `matched` (§"The integ-sweep tail" below).
 
 - 2027-01-01 — **`TimerResult.Cancelled` is unreachable in this slice.** Their timer future resolves
   `Fired` or `Cancelled`; cancellation (`TimerOptions.cancellation_token`, the `CancelTimer`
@@ -4306,7 +4331,7 @@ merges in order, the next rebases.
 | **3 — the command surface** | child workflows (`StartChildWorkflowExecution` + the two resolve jobs), signal-external, cancel-external (the core machines are LANDED: the external-resolve machines + `child_workflow_machine`), `continue_as_new` | the child/external legs of `workflow_context.rs` + `options.rs` (11) | stages 2a–2e (they share the context) | after 2 |
 | **4 — the fake-sdk harness + the 12 replay legs** | the lang `Worker` over a MockPoll core worker (their `build_fake_sdk_intercepted_with_options` / `Worker::new_from_core_options`) + the `WorkerInterceptor` struct surface + the 12 `replay.rs` legs by name (the timer blocker is GONE) + the replayer's `waiting`-query legs once 2b lands | `replay.rs` (12) + the `workflow_replayer_tests.rs` query legs | stage 1 (done); 2b for the query legs | the harness is independent of 2a–2e; the legs ride after |
 | **5 — the interceptors + plugins breadth** | the `WorkerInterceptor` / `WorkflowInterceptor` surfaces (their `interceptors.rs` 310 + `workflow_interceptors.rs`), the plugin breadth (their `plugins.rs` 849 — the replayer's eager plugin is the seed), `WorkerBuilder` breadth (deployment options, the tuner wiring) | `workflow_interceptors.rs` (4) + the plugin/interceptor legs | stage 4 (the interceptor struct pattern) | yes |
-| **6 — nexus + event groups (context side)** | the context's nexus APIs + event groups (the CORE side is LANDED: L0-j event groups, the nexus machines, Lane 6) | `nexus/tests.rs` (9) + `event_groups.rs` (5) + `options/nexus.rs` (1) | L0-f/L0-j (landed); stage 3 | yes — the Lane 6 fleet's territory |
+| **6 — nexus + event groups (context side)** | the context's nexus APIs + event groups (the CORE side: **L0-j event groups are LANDED**; **the nexus machines are NOT ported** — there is no Nexus machine in `packages/core/`; Nexus is phased for the submission, see `docs/NEXUS-SCOPE.md`) | `nexus/tests.rs` (9) + `event_groups.rs` (5) + `options/nexus.rs` (1) | L0-f/L0-j (event groups landed); stage 3 | yes — the Lane 6 fleet's territory |
 | **7 — the `packages/workflow` migration** | MOVE the context types from `packages/sdk` to `packages/workflow` (their crate boundary — M6-PLAN §Lane 8's split table), with the re-export the sdk keeps | — | stages 2–6 (the full context surface first — migrating a half-moved context churns every file twice) | last |
 
 **What does NOT need a stage:** the sync codec / payload-converter tuples (the DataConverter seam
@@ -4496,7 +4521,7 @@ Extends stage 4's interceptors-as-data. No trait objects, no `packages/sdk/workf
 | `versioning_build_id` | **landed subset** — `WorkerVersioningStrategy::None { build_id }` only |
 | `WorkerDeploymentOptions` / `WorkerDeploymentBased` | **deferred 2027-01-01** — core's enum has no deployment variant |
 | plugins (`worker_plugin`) | **deferred 2027-01-01** — proc-macro surface, no oracle without the macro. The replayer's eager plugin (Lane 7) stays the seed |
-| heartbeat throttle, eager-activity reservations, `workflow_failure_errors` sets, Nexus poller, WASM | **deferred 2027-01-01** — not on core `WorkerConfig`, or core rejects `enable_nexus` |
+| heartbeat throttle, eager-activity reservations, ~~`workflow_failure_errors` sets~~, Nexus poller, WASM | **deferred 2027-01-01** — not on core `WorkerConfig`, or core rejects `enable_nexus`. **The `workflow_failure_errors` sets LANDED 2027-01-04** (`packages/core/worker.blood:197` / `:200`) — the rest of the row still holds |
 | `enable_local_activities` auto-on when both are registered | **deferred 2027-01-01** — their `to_core_options` sets it; the activity poller has no local-activity branch, so turning the flag on would lie |
 | `{pid}@{hostname}` when connection identity is empty | **deferred 2027-01-01** — no hostname API without adding `Env` to `Worker.new`; live callers set an identity |
 | activity-inbound / client interceptor trait objects | **deferred 2027-01-01** — data hooks only. Client RPC wiring is `packages/client` |
@@ -5671,8 +5696,10 @@ cancellations); the SDK-level context surface lands through legs 5/6/7/12/13 abo
 >    no `IssuedOp`, no `LABackoffLink`/`LABackoffData` and no `ResolvedOutcome` type at all
 >    (`rg -n 'clone_token|TokenHandles|IssuedOp|LABackoffLink|LABackoffData|ResolvedOutcome' ~/Projects/sdk-rust/crates`
 >    → **no hits**). Upstream's equivalents are `LATimerBackoffFut` (`workflow_context.rs:3184`) and
->    `activity_resolution::Status::Backoff` (`:3277, :4612`), and upstream's *leg* for that behaviour
->    is `local_activity_no_timer_retry` @1583 — which the table's row 10 already mirrors. The port's
+>    `activity_resolution::Status::Backoff` (`:3277, :4612`), and the upstream **API surface**
+>    for that behaviour is `local_activity_no_timer_retry` @1583 — a **private method**, not a
+>    test leg (`sed -n '1583p' crates/workflow/src/workflow_context.rs` → `fn local_activity_no_timer_retry(`,
+>    with no `#[test]` above it) — which the table's row 10 already mirrors. The port's
 >    names are its own; the *behaviour* is upstream's.
 
 ### The stage-6 context/options API (no dedicated legs — exercised by the above)
@@ -5711,8 +5738,9 @@ fields (Activity / Child / Signal / CancelExternal / LocalActivity / CAN / Timer
   our strings" (2027-01-03). **The port's own names** — `clone_token` / `clone_token_handles` /
   `LABackoffLink` / `LABackoffData` / `IssuedOp` / `TokenHandles` / `ResolvedOutcome.Backoff` —
   have **no upstream counterpart** (`rg` over `~/Projects/sdk-rust/crates` → no hits); upstream's
-  equivalents are `LATimerBackoffFut` and `activity_resolution::Status::Backoff`, whose leg is
-  `local_activity_no_timer_retry` @1583 — the one row 10 above already mirrors.
+  equivalents are `LATimerBackoffFut` and `activity_resolution::Status::Backoff`, whose API
+  surface is `local_activity_no_timer_retry` @1583 — a private method, not a leg — the one row 10
+  above already mirrors.
 - 2027-01-01 — **the handler seq base.** Their handlers continue ONE shared counter with the
   main routine's; the port seeds handler contexts at `HANDLER_SEQ_BASE` (1000) + the run's
   `handler_seq_cursor` (the cursor merges back for handler-space ops). The base is
@@ -5999,11 +6027,14 @@ LOC, while the typed SDK half (`nexus-rpc`'s proc-macro ecosystem) is ~4,000–7
 
 Facts this entry corrects in the map above:
 
-- **2027-01-01 — `docs/CLONE-MAP.md:4146` overstates the landed state.** It says the core side is
+- **2027-01-01 — `docs/CLONE-MAP.md:4334` overstates the landed state** (the line was
+  `:4146` when this was written; re-pointed by audit #5 on 2027-01-02). It says the core side is
   "LANDED: L0-j event groups, **the nexus machines**, Lane 6". There is **no Nexus machine** in
-  `packages/core/` (`ls packages/core/ | rg -i nexus` is empty); `docs/CLONE-MAP.md:3326` gets it
+  `packages/core/` (`ls packages/core/ | rg -i nexus` is empty); `docs/CLONE-MAP.md:3418` gets it
   right ("deferred (no Nexus machine; Lane 6 / L0-f)"). The event-groups half is landed; the
   nexus-machine half is not. See docs/NEXUS-SCOPE.md §3d.
+  **FIXED 2027-01-02 (audit #5)** — `:4334` now reads "the CORE side: **L0-j event groups
+  are LANDED**; **the nexus machines are NOT ported**".
 - **2027-01-01 — the "two machines" is one.** `cancel_nexus_op_state_machine.rs` (119 LOC) is
   commented out at `crates/sdk-core/src/worker/workflow/machines/mod.rs:5-7` and would not compile
   (no `trait Cancellable` exists in the workspace). The cancel path lives inside
@@ -6012,11 +6043,11 @@ Facts this entry corrects in the map above:
   string (`crates/client/src/nexus.rs:274`); the only bindings are raw `OperatorService`
   (`crates/client/src/grpc.rs:1939-1943`) and `CloudService` (`:1986-1990`) gRPC stubs.
 - **2027-01-01 — a non-Nexus feature is blocked on the Nexus poller.**
-  `worker_command_cancel_activity` (`docs/CLONE-MAP.md:4754`) delivers **server-initiated activity
+  `worker_command_cancel_activity` (`docs/CLONE-MAP.md:5088`; was `:4754`) delivers **server-initiated activity
   cancellation** over the nexus task queue (`crates/sdk-core/src/worker/heartbeat.rs:310-326`).
   That is why the worker-command lane belongs in the core slice, not the deferred half.
 - **2027-01-01 — the "17 harvest legs + 9 context legs" framing does not verify.** "Harvest" is our
-  term for the deferred-ledger harvest (`docs/CLONE-MAP.md:4934`), not an upstream Nexus file. The
+  term for the deferred-ledger harvest (`docs/CLONE-MAP.md:5377`; was `:4934`), not an upstream Nexus file. The
   context-side file `crates/workflow/src/nexus/tests.rs` has 9 tests; the workspace has 54
   nexus-named test functions.
 
@@ -6102,16 +6133,20 @@ the line it corrects.
   command. The seam it needs (`augment_continue_as_new_with_current_values`) is already
   ported, so this is a `packages/core` test slice with no production change. Owner: the
   core lane.
-- **2027-01-01 — `docs/CLONE-MAP.md:4146` (the Nexus overstatement) is scoped here.** The
+- **2027-01-01 — `docs/CLONE-MAP.md:4334` (the Nexus overstatement; was `:4146`) is scoped here.** The
   PR #80 entry above already corrects it; this entry adds what the correction did not say.
   The missing machine is **one**, not two, and it is **43 upstream legs**
   (`crates/sdk-core/src/worker/workflow/machines/nexus_operation_state_machine.rs`, 877 LOC) —
   a 5-lane / 2,650–4,200 LOC core slice per `docs/NEXUS-SCOPE.md` §4. The inventory of
   all 17 upstream machines (16 live, `cancel_nexus_op_state_machine.rs` commented out at
   `machines/mod.rs:7`) and the 15 tables we do have is in `docs/MACHINE-INV.md`; the 15
-  match upstream leg for leg. The prose at `:4146` is still unedited, so the contradiction
-  is still visible to a reader of the table — a **docs** fix, not a code one. Owner: the
+  match upstream leg for leg. The prose at `:4334` was still unedited, so the contradiction
+  was still visible to a reader of the table — a **docs** fix, not a code one. Owner: the
   Nexus core slice (Lane 6).
+  **FIXED 2027-01-02 (audit #5)** — `:4334` now says the nexus machines are NOT ported.
+  (Also note: "the 15 match upstream leg for leg" is **14 of 15** — `ACTIVITY` carries 4
+  port-only rows for the immediate-cancel divergence; `docs/MACHINE-INV.md` §3c has said so
+  since 2027-01-03.)
 - **2027-01-01 — `docs/CLONE-MAP.md:2757`'s heading count is behind.** The heading reads
   "### Parity — the 55 ported tests" but the table under it has **63** rows (numbered
   1–59 plus `41a`–`41d`, one upstream test split into four legs), all carrying a verdict
@@ -7123,12 +7158,12 @@ maps an activity's cancellation to the run's terminal result; the drive's resolu
 
 | their surface | ours |
 |---|---|
-| `WorkflowTermination::Cancelled { details }` + `cancelled()` / `cancelled_with_details(T)` (`crates/workflow-future/src/model.rs:197-231`) | `WorkflowYield.Cancelled { details }` + `WorkflowYield.cancelled()` / `.cancelled_with_details(T)` (`packages/workflow/runtime_model.blood`) |
+| `WorkflowTermination::Cancelled { details }` + `cancelled()` / `cancelled_with_details(T)` (`crates/workflow/src/runtime/model.rs:197-231`) | `WorkflowYield.Cancelled { details }` + `WorkflowYield.cancelled()` / `.cancelled_with_details(T)` (`packages/workflow/runtime_model.blood`) |
 | `TerminalOutcome::Cancelled` → `CancelWorkflowExecution { details }` (`workflow_future.rs:575-580`) | `cancel_workflow_execution_command` (`packages/workflow/workflow_context.blood`) |
-| the runner fold — `Failed(err)` + the run's token cancelled + `err.as_cancelled()` → `Cancelled(cancelled.raw_details())` (`crates/sdk-core/src/worker/workflow/instance.rs:868-876`) | `resolved_to_value`'s Cancelled arm, guarded by the run's `run_cancelled` token (`packages/workflow/workflow_context.blood`) |
+| the runner fold — `Failed(err)` + the run's token cancelled + `err.as_cancelled()` → `Cancelled(cancelled.raw_details())` (`crates/workflow/src/runtime/instance.rs:868-876`) | `resolved_to_value`'s Cancelled arm, guarded by the run's `run_cancelled` token (`packages/workflow/workflow_context.blood`) |
 | `ctx.cancelled()` (`workflow_context.rs:1996-2003`) | `WorkflowContext.cancelled(mut ctx)` (same file) |
 | `ActivityError::cancelled_with_details` | `ActivityError.cancelled_with_details` (`packages/sdk/error.blood`) |
-| `cancelled.raw_details()` — the CAUSE's `CanceledFailureInfo.details`, NOT the top-level house message (`instance.rs:876`) | `cancel_resolution_message` (`packages/sdk/workflows.blood`) — `to_incoming_error` → `ActivityFailureError.cause` → `IncomingError.as_cancelled` → details → `from_json_payload<str>` |
+| `cancelled.raw_details()` — the CAUSE's `CanceledFailureInfo.details`, NOT the top-level house message (`crates/workflow/src/runtime/instance.rs:872`) | `cancel_resolution_message` (`packages/sdk/workflows.blood`) — `to_incoming_error` → `ActivityFailureError.cause` → `IncomingError.as_cancelled` → details → `from_json_payload<str>` |
 
 ### Legs — re-homed, cashed, deferred (`cancel_wf.rs` family)
 
@@ -7178,7 +7213,7 @@ maps an activity's cancellation to the run's terminal result; the drive's resolu
   that carrier: the activity's own details never reach the run because the activity never runs.
   Accepted as the faithful carrier for the port's topology.
 - **The details carrier is the CAUSE's `CanceledFailureInfo.details`** — their `raw_details()`
-  (`instance.rs:876`), NOT the top-level `"Activity cancelled"` house message. The port's
+  (`crates/workflow/src/runtime/instance.rs:872`), NOT the top-level `"Activity cancelled"` house message. The port's
   `cancel_resolution_message` mirrors the walk: `to_incoming_error` → `ActivityFailureError.cause`
   → `IncomingError.as_cancelled` → details[0] → `from_json_payload<str>` `?? message`.
 - **The WFT-buffer starvation fix**: when the WFT lands while the activity arm already blocks, the

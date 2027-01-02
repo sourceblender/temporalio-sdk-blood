@@ -511,6 +511,45 @@ rg -n -i -e 'no upstream' -e 'no counterpart' -e 'port-only' -e 'no dedicated' -
 
 ---
 
+## 9a. Resolving a CLONE-MAP conflict: union is for prose, dedupe is for table rows (2027-01-02)
+
+**The drift flag, banked from the gatekeeper's discovery at the #114 merge.** When two lanes
+touch the same CLONE-MAP section, git hands back a conflict and the tempting resolution is
+**union** — take both sides. **Union is correct for prose and wrong for table rows.** A
+markdown table's rows are *counted*: `tools/count-parity.py` reads every body row of every
+status table and tallies its verdict. Unioning two versions of the same table therefore
+**duplicates the rows**, and a duplicated row is counted twice — so the roll-up inflates
+without any human adding a test.
+
+At the #114 gate this produced a **phantom +4 rows** (615 against a real 611) before
+`tools/count-parity.py --totals` exposed it. The fix was a separate commit
+(`52103de` — "Dedupe the ledger rows my union merge duplicated; re-measure (611 rows,
+21 deferred — the +4 was my merge artifact)").
+
+**The rule.**
+
+- **Union resolves append-only prose.** Two lanes each adding a dated divergence entry, a
+  paragraph, a bullet — both belong; take both.
+- **Dedupe by key resolves table rows.** A table row is identified by its **key** (the
+  upstream leg's name, usually the first cell). Two versions of the same key are **one row**,
+  and the *later* verdict is the one that counts — because the later lane re-read the ledger
+  and knows more. Take the row with the newer verdict and the newer "blocked on" text; drop
+  the duplicate. **Never keep both.**
+- **Re-measure `--totals` after ANY conflict inside a table.** The conflict marker is not the
+  signal; the *count* is. `python3 tools/count-parity.py --totals` before and after is the
+  whole check, and it takes a second.
+
+**Why this belongs next to §9.** §9's rule is "a null is only credible if the query is
+visible" — a conflict resolution is the same class of silent edit. A union merge is a
+**null-shaped edit**: it produces no conflict marker, no warning, no test failure — it just
+adds rows to a table that a tool counts. The one thing that catches it is a tool, and the
+tool has to be *run*. **A count that a tool owns can still drift if the tool is not re-run
+after a merge** — which is the same failure as a hand-tallied number, wearing a gate's
+clothes.
+
+
+---
+
 ## 10. The absence-claim sweep, classified (2027-01-03)
 
 **The population.** The one-liner above returns **59 hits** in the docs at this commit
@@ -524,15 +563,25 @@ upstream**. They classify as:
 
 | # | the claim | location | verdict | the search that settles it |
 |---|---|---|---|---|
-| 1 | "there is NO upstream leg at all" (stage 3 fake-sdk row 26) | `COUNTS.md:1059`, `CLONE-MAP.md:4774` | **FALSE** (already fixed by PR #96) | `rg -n 'start_child_workflow\|started\.result' …/child_workflows.rs` → `child_workflow_happy_path` @88 |
-| 2 | "`workflow_context.rs`'s `workflow_time()` API (no dedicated test)" | `CLONE-MAP.md:4121` | **FALSE** — fixed 2027-01-03 | `rg -n 'activation\.timestamp' …/sdk-core/{src/core_tests,tests}` → `core_tests/workers.rs:118,191` + `local_activities.rs:3106,3132,3160` |
-| 3 | "`local_activity_marker_records_activation_index` … not one of their names" (a port-only test) | `CLONE-MAP.md:3359`, `API-AUDIT.md:1175` | **FALSE** — fixed 2027-01-03 | `rg -n 'activation_index' …/sdk-core/src` → `managed_run.rs::each_local_activity_marker_records_its_position` @3275 |
-| 4 | "The stage-6 context/options API (no dedicated legs — exercised by the above)" | `CLONE-MAP.md:5474` | **FALSE** — fixed 2027-01-03 | `rg -n 'upsert_memo_with_options\|patched_with_options' …/event_groups.rs` → `event_groups_cancel_external_upsert_and_patch_commands` @1222 |
-| 5 | "the CORE machine family is matched in `packages/core/event_groups_tests.blood`" (the remaining `event_groups.rs` legs) | `CLONE-MAP.md:5469-5472` | **FALSE** — fixed 2027-01-03; it contradicted the M3 note **in the same section** | `rg -n '^test "' packages/core/event_groups_tests.blood` → 5 declarations, none of them the SDK integ labels/scopes/aggregation/codec legs |
-| 6 | "the lane brief named `crates/sdk-core/src/core_tests/local_activity.rs` … **That file does not exist upstream.**" | `CLONE-MAP.md:3750` | **CONFIRMED** | `ls ~/Projects/sdk-rust/crates/sdk-core/src/core_tests/` → `local_activity_workflow_task.rs` + `local_activity_eviction.rs`; `find … -name 'local_activity*.rs'` → no `local_activity.rs`. A **file-path** claim, so the scenario rule does not apply — and it holds. |
-| 7 | "**Added (no counterpart):** `max_incoming_grpc_bytes`, `max_outgoing_grpc_bytes`, `queue_max_messages`, `queue_max_bytes`, `allow_private_ips`" | `API-AUDIT.md:453`, `:622` | **CONFIRMED** | `rg -n 'max_incoming_grpc_bytes\|max_outgoing_grpc_bytes\|queue_max_messages\|queue_max_bytes\|allow_private_ips' ~/Projects/sdk-rust/crates` → **no hits**. These are the port's *own* additions; upstream genuinely has no counterpart. |
-| 8 | "`WorkflowStartOptions.memo: Option<Vec<MemoField>>` + `MemoField` … new type with no upstream counterpart" | `API-AUDIT.md:588`, `:620` | **CONFIRMED** | `rg -n 'struct MemoField' ~/Projects/sdk-rust/crates` → no hits; upstream has `MemoValue`/`MemoValues` (`common-wasm/src/memo.rs:112,138`) and `WorkflowStartOptions.memo: Option<MemoValues>` (`client/src/options_structs.rs:556`) — which the row already says. |
-| 9 | "Upstream's `crates/sdk-core/src/` carries surfaces with no counterpart in our `packages/core/`" (the Nexus machine, `worker/nexus.rs`, `resource_based.rs`, `ephemeral_server/`) | `API-AUDIT.md:810-818`, `LEDGER-AUDIT.md:164` | **CONFIRMED** | `ls` each of the four upstream paths → all four exist; the port has none (`ls packages/core/ \| rg -i nexus` → empty). The Nexus half is a **scope** decision (`docs/NEXUS-SCOPE.md`), not an oversight. |
+| 1 | "there is NO upstream leg at all" (stage 3 fake-sdk row 26) | `COUNTS.md:1189`, `CLONE-MAP.md:4774` → **re-pointed, see note** | **FALSE** (already fixed by PR #96) | `rg -n 'start_child_workflow\|started\.result' …/child_workflows.rs` → `child_workflow_happy_path` @88 |
+| 2 | "`workflow_context.rs`'s `workflow_time()` API (no dedicated test)" | `CLONE-MAP.md:4239` → **re-pointed, see note** | **FALSE** — fixed 2027-01-03 | `rg -n 'activation\.timestamp' …/sdk-core/{src/core_tests,tests}` → `core_tests/workers.rs:118,191` + `local_activities.rs:3106,3132,3160` |
+| 3 | "`local_activity_marker_records_activation_index` … not one of their names" (a port-only test) | `CLONE-MAP.md:3419`, `API-AUDIT.md:1699` → **re-pointed, see note** | **FALSE** — fixed 2027-01-03 | `rg -n 'activation_index' …/sdk-core/src` → `managed_run.rs::each_local_activity_marker_records_its_position` @3275 |
+| 4 | "The stage-6 context/options API (no dedicated legs — exercised by the above)" | `CLONE-MAP.md:5705` → **re-pointed, see note** | **FALSE** — fixed 2027-01-03 | `rg -n 'upsert_memo_with_options\|patched_with_options' …/event_groups.rs` → `event_groups_cancel_external_upsert_and_patch_commands` @1222 |
+| 5 | "the CORE machine family is matched in `packages/core/event_groups_tests.blood`" (the remaining `event_groups.rs` legs) | `CLONE-MAP.md:5651` → **re-pointed, see note** | **FALSE** — fixed 2027-01-03; it contradicted the M3 note **in the same section** | `rg -n '^test "' packages/core/event_groups_tests.blood` → 5 declarations, none of them the SDK integ labels/scopes/aggregation/codec legs |
+| 6 | "the lane brief named `crates/sdk-core/src/core_tests/local_activity.rs` … **That file does not exist upstream.**" | `CLONE-MAP.md:3868` → **re-pointed, see note** | **CONFIRMED** | `ls ~/Projects/sdk-rust/crates/sdk-core/src/core_tests/` → `local_activity_workflow_task.rs` + `local_activity_eviction.rs`; `find … -name 'local_activity*.rs'` → no `local_activity.rs`. A **file-path** claim, so the scenario rule does not apply — and it holds. |
+| 7 | "**Added (no counterpart):** `max_incoming_grpc_bytes`, `max_outgoing_grpc_bytes`, `queue_max_messages`, `queue_max_bytes`, `allow_private_ips`" | `API-AUDIT.md:817`, `:984` → **re-pointed, see note** | **CONFIRMED** | `rg -n 'max_incoming_grpc_bytes\|max_outgoing_grpc_bytes\|queue_max_messages\|queue_max_bytes\|allow_private_ips' ~/Projects/sdk-rust/crates` → **no hits**. These are the port's *own* additions; upstream genuinely has no counterpart. |
+| 8 | "`WorkflowStartOptions.memo: Option<Vec<MemoField>>` + `MemoField` … new type with no upstream counterpart" | `API-AUDIT.md:984` → **re-pointed, see note** | **CONFIRMED** | `rg -n 'struct MemoField' ~/Projects/sdk-rust/crates` → no hits; upstream has `MemoValue`/`MemoValues` (`common-wasm/src/memo.rs:112,138`) and `WorkflowStartOptions.memo: Option<MemoValues>` (`client/src/options_structs.rs:556`) — which the row already says. |
+| 9 | "Upstream's `crates/sdk-core/src/` carries surfaces with no counterpart in our `packages/core/`" (the Nexus machine, `worker/nexus.rs`, `resource_based.rs`, `ephemeral_server/`) | `API-AUDIT.md:1187-1194`, `LEDGER-AUDIT.md:164` → **re-pointed, see note** | **CONFIRMED** | `ls` each of the four upstream paths → all four exist; the port has none (`ls packages/core/ \| rg -i nexus` → empty). The Nexus half is a **scope** decision (`docs/NEXUS-SCOPE.md`), not an oversight. |
+
+> **The "location" column was re-pointed on 2027-01-02 (audit #5).** Every line number in
+> it was stale — the CLONE-MAP and the API-AUDIT have grown since 2027-01-03, so the
+> pointers no longer named the lines they were written for. The **verdicts do not move**
+> (all nine were re-checked at `13aecb6` and every one still holds); only the pointers
+> are restated, each re-derived by searching the cited phrase with `rg -n`. The lesson
+> is the one this document already teaches: **a `file:line` pointer is a snapshot of a
+> moving file.** A claim whose *location* is the evidence needs the location re-derived
+> at the same moment the claim is verified — otherwise the pointer rots silently and
+> the claim reads as unverified.
 
 **No verdict moved, so no number moved.** Claims 2, 3, 4 and 5 are **annotation** corrections: the
 rows they annotate keep their verdicts (`matched` / `different` / `different`). The **port-only
@@ -546,9 +595,17 @@ inclusive), and `docs/COUNTS.md`'s canonical lines are untouched.
   @3026 (4 rstest cases) — asserts the activation's timestamp is the **history's** last-event time
   and that it survives a legacy-query activation. **Ported nowhere, in no deferred list.** Named in
   `CLONE-MAP.md`'s stage-1 divergences (2027-01-03).
+  **RESOLVED 2027-01-03** — the leg has **landed**:
+  `packages/core/legacy_query_la_tests.blood:189` `test "legacy_query_must_not_execute_local_activity"`
+  (the leg by name); the parity row is `matched` (`CLONE-MAP.md` §"The integ-sweep tail").
+  *Re-verified by audit #5 on 2027-01-02 at `13aecb6` — the "Ported nowhere" line above was
+  a stale absence claim.*
 - `crates/sdk-core/tests/integ_tests/workflow_tests/event_groups.rs::event_groups_cancel_external_upsert_and_patch_commands`
   @1222 — the one upstream leg that exercises the whole stage-6 context/options surface. Named as
   the follow-up in `CLONE-MAP.md`'s stage-6 section (2027-01-03).
+  **STILL A GAP** — re-verified by audit #5 on 2027-01-02 at `13aecb6`: no port-side test
+  carries that name (`rg -n 'event_groups_cancel_external_upsert_and_patch_commands' packages/`
+  → no hits).
 
 **UNDECIDABLE from the docs alone — one item.** `API-AUDIT.md:619` ("ours has
 `NexusOperationFailureError.operation_id`, upstream has `operation_token()` … upstream has no
@@ -561,3 +618,224 @@ at all. The row describes a pre-rename state (the rename landed; `LEDGER-AUDIT.m
 This is a **stale row**, not an absence error, and it belongs to the API-AUDIT's owner, not to this
 lane — flagged here, **not edited**.
 
+
+---
+
+## 11. Audit 2027-01-02 — the six-landings drift (`main` @ `13aecb6`, re-measured at `bc1b8b8`)
+
+**Run 2027-01-02 on `origin/main` @ `13aecb6`, branch `feat/audit-5`, Blood 0.0.28.
+Re-measured the same day at `bc1b8b8` after #113 and #114 landed** (see §11.8).
+
+The four prior audits (PRs #84 / #92 / #94 / #96) corrected 9 contradicted claims, 4 false
+absence claims and 7 stale blockers. Since #106 the repo took **six** landings —
+#107 (the sticky-cache-miss leg fix), #109 (`feat/wft-order` — the `workflow_failure_errors`
+**set**), #110 (`feat/client-rpc-surface` — the RPC widening), #111 (`feat/live-load` — the
+three-denominator RPC framing), #112 (`feat/worker-restart` — the `failed_completion` convert
+arm) and the intervening merges — several of which changed exactly what the docs describe.
+**Docs written against a tree that moved are the failure mode this fleet keeps hitting, so
+this pass re-derived every checkable claim in the submission-facing docs against the current
+tree.**
+
+**Base note.** The tree moved under the previous audit too: PR #106's finding was that the
+machine inventory asserted "all 15 tables match leg for leg" when four port-only ACTIVITY
+rows had landed under it unnoticed. That finding is **still logged and still true** — but it
+is now the *documented* state (`docs/MACHINE-INV.md` §3c names the 4 rows), and
+`tools/machine-compare.py --check` now fails the build if they are ever unlogged. **No
+machine-table drift in this pass.**
+
+### 11.1 Headline
+
+| | count |
+|---|---:|
+| **claims checked** — every figure and every existence assertion in `README.md`'s prose, `docs/SUBMISSION.md`, `docs/COUNTS.md`, `docs/API-AUDIT.md`, plus the absence claims and `file:line` citations in `docs/CLONE-MAP.md`, `docs/NEXUS-SCOPE.md`, `docs/MACHINE-INV.md`, `docs/LEDGER-AUDIT.md` and `docs/POLISH.md` | **163** |
+| — **numbers** (a figure with a tool or a stated command behind it) | **58** |
+| — **existence / absence** (a claim that something is present, absent or deferred) | **75** |
+| — **citations** (a `file.rs:NNN` or `CLONE-MAP.md:NNN` pointer) | **30** |
+| **contradicted — fixed** | **24** |
+| **false absences — fixed** | **11** |
+| **stale citations — re-pointed** | **30** |
+| **confirmed — no change** | **109** |
+
+### 11.2 The numbers that were contradicted (before → after)
+
+Every "after" below is produced by a tool or a stated command; the command is named in the
+doc next to the figure.
+
+| | before | after | the command |
+|---|---:|---:|---|
+| offline passes | 1039 | **1067** | `blood test` → `picked=1163 passed=1067 skipped=96 failed=0` |
+| offline skips | 93 | **96** | same |
+| declared | 1132 | **1163** | `blood test --list` |
+| live passes | 1123 | **1154** | `TEMPORAL_LIVE=1 blood test` → `passed=1154 skipped=9 failed=0` |
+| live-gated legs | 92 | **95** | the `skip cases=1: set TEMPORAL_LIVE=1` families |
+| parity `different` / `deferred` (contemporaneous) | 87 / 34 | **92 / 29** | `tools/count-parity.py --totals` |
+| parity `different` / `deferred` (inclusive) | 89 / 34 | **94 / 29** | same |
+| COUNTS.md's two-scope table split | 90 / 31 and 92 / 31 | **92 / 29** and **94 / 29** | same — the canonical lines were current, so `--check` never saw the table drift |
+| deferred rows in total (SUBMISSION §4.2) | 34 | **29** | `tools/count-parity.py --json`'s per-table `deferred` count |
+| the INTEG-TAIL ledger's share of the deferred | 15 | **10** | same |
+| grouping rows (the "ours" cell reads "same name") | 143 | **124** | `count-parity.py`'s own table population, "ours" = the cell before `status` |
+| behavioural-description rows | 41 | **40** | same |
+| type coverage | 30.1 % | **30.3 %** | `tools/api-audit-count.py` (137 of 452) |
+| `temporalio-sdk` coverage | 29.4 % (25/85) | **30.6 %** (26/85) | same |
+| our `temporalio.client` | 112 / 383 / 18 / 513 | **113 / 392 / 18 / 523** | same (`blood map --sig`) |
+| our `temporalio.core` | 281 / 890 / 51 / 1222 | **282 / 892 / 51 / 1225** | same |
+| our `temporalio.workflow` | 54 / 86 / 0 / 140 | **54 / 89 / 0 / 143** | same |
+| upstream's `telemetry` tree | 49 | **61** | the tool's own upstream regexes (61 in `common`, 4 in `sdk`) |
+| PRs opened / merged | 105 / 104 | **112 / 111** | `gh pr list --state all --limit 300 --json number,state,mergedAt --jq 'length'` |
+| the SUBMISSION state header's SHA | `dc9b017` | **`13aecb6`** | — |
+
+**Verified and NOT touched** (so the claim stands): the machine inventory (15 tables / 173
+rows / 169 upstream live legs / 14 of 15 exact with `ACTIVITY`'s 4 port-only rows), the RPC
+surface (37 of 241; the 123 / 28 / 54 denominators; the 86-row §0.5 ledger), the lint
+baseline (3), the client live subset (23 picked / 19 passed / 4 skipped), the
+`cancel_nexus_op_state_machine.rs` "commented out of upstream's build" claim, and the
+`~70` experimental surface.
+
+### 11.3 The false absences (the claim said absent; the symbol is in the tree)
+
+Each was checked by searching the tree for the **symbol the claim names** — not for the
+port's own strings, per §9's rule.
+
+| # | the claim | where | what is actually true |
+|---|---|---|---|
+| 1 | "the CORE side is LANDED: L0-j event groups, **the nexus machines**" | `CLONE-MAP.md:4334` | **No Nexus machine exists** in `packages/core/` — no `NEXUS_*_TRANSITIONS`, no `packages/core/nexus*`; `machine-compare` reports `nexus_operation` as 43 unported legs. **This is the claim that already caused one mis-scoping episode (§C3).** |
+| 2 | "`skip_client_worker_set_check` is not ported" | `CLONE-MAP.md:2607` | **Ported** (`packages/core/worker.blood:418`) and honoured — `skip_client_worker_set_check_admits_the_second_worker` (`packages/client/worker_registry_tests.blood:138`) |
+| 3 | "the client-side worker registry is not ported" | `CLONE-MAP.md:2973` | **Ported** by #105 (`packages/client/worker_registry.blood`, 32 tests) |
+| 4 | "eager activities (not ported)" | `CLONE-MAP.md:2753-2754` | **Both legs ported by name** (`packages/core/eager_activities_tests.blood:79` and `:113`) |
+| 5 | "`ListNamespaces` and `DescribeNamespace` are not ported" | `CLONE-MAP.md:3587` | `ListNamespaces` **is** ported (`packages/client/namespace_rpc.blood:32`); `DescribeNamespace` still has no *public* wrapper — the row now says so precisely |
+| 6 | "the `SignalWithStartWorkflowExecution` RPC is not ported" | `CLONE-MAP.md:2878`, `:2923` | **Ported** (`packages/client/signal_with_start.blood:70`). What is missing is the **leg**, not the RPC |
+| 7 | "`legacy_query_must_not_execute_local_activity` **NOT PORTED** … a fresh gap" | `CLONE-MAP.md:4243`, `COUNTS.md:373`, `LEDGER-AUDIT.md:545` | **Landed** (`packages/core/legacy_query_la_tests.blood:189`); the parity row is `matched` |
+| 8 | "`each_local_activity_marker_records_its_position` … tracked as **deferred** at CLONE-MAP:2622" | `CLONE-MAP.md:3419` (+ API-AUDIT, COUNTS) | **Landed** (`packages/core/gap_la_marker_tests.blood:145`) — and `:2622` no longer holds that row at all |
+| 9 | "the `workflow_failure_errors` **config keys are absent** / the bool is a **stand-in** / the sets are **deferred**" | `CLONE-MAP.md:691`, `:1196`, `:3164`, `:4524` | **The sets landed** (#109) on core `WorkerConfig`, `WorkflowsState`, the SDK worker and the replayer, with the `failed_completion` convert arm (#112). The bool is a **compatibility alias** |
+| 10 | "**typed workflows are not ported**: `packages/workflow/workflow.blood` is still a placeholder" | `POLISH.md:96` | `packages/workflow` **landed** — 3,784 LOC across 8 files; `workflow.blood` is a 29-line crate-name stub, one of eight. What is still deferred is the macro-derived registration half |
+| 11 | "`Memo`, `MemoValue`, `MemoValues` … **absent**" | `API-AUDIT.md:894` | `Memo` **is** ported (`packages/common/data_converter.blood:333`) with the `memo_view` accessor; only `MemoValue` / `MemoValues` (the typed write side) are absent |
+
+**Also corrected as stale existence claims:** `README.md:46` ("the 93 offline skips … 92 live
+legs" → 96 / 95), `API-AUDIT.md:906` ("23 of 85 … until `packages/workflow` lands" → 26 of 85,
+and it landed), and `API-AUDIT.md:983` (the `operation_id` / `operation_token` row, flagged
+stale in §10 on 2027-01-03 and never edited — the port has `operation_token()` already).
+
+**Verified as correctly stated, and NOT touched:** the `worker_heartbeat_sticky_cache_miss`
+story — all **9** occurrences say "fixed (PR #107)"; none says "flaky" or "under
+investigation", and the still-flaky `worker_heartbeat_failure_metrics` is kept distinct. The
+multi-worker registry wording (only the *production shuffle order* is deferred). The
+three-tier RPC framing — **no** "reachable 28" leftovers anywhere. The `sysinfo` gap is
+correctly framed as a *Blood* gap with its `blood pkg search sysinfo` check recorded.
+
+### 11.4 The stale citations
+
+**A `file:line` pointer is a snapshot of a moving file.** 30 pointers no longer named what
+they were written for; the claims do not move, only the pointers.
+
+- **Upstream paths that no longer exist** (the worst kind — a reader cannot follow them at
+  all): `crates/workflow-future/src/model.rs:197-231` → `crates/workflow/src/runtime/model.rs`
+  (line numbers exact), and `crates/sdk-core/src/worker/workflow/instance.rs:868-876` →
+  `crates/workflow/src/runtime/instance.rs` (the fold exact at 868-876, but `raw_details()`
+  is at **872**, not 876 — a real off-by-four).
+- **A private method called a leg**: "upstream's *leg* for that behaviour is
+  `local_activity_no_timer_retry` @1583" — it is `fn local_activity_no_timer_retry(`, a
+  private method with no `#[test]` above it. Row 10 of the same table already described it
+  correctly; the prose now matches.
+- **CLONE-MAP pointers that no longer name their row**: `:4309`→`:4334`, `:2622`→`:3418`,
+  `:4754`→`:5088`, `:4934`→`:5377`, `:2352`→`:2428`, `:1162`→`:1745`, `:4075`→`:4225`,
+  `:4990`→`:5434`, `:4991`→`:5435`, `:3388`→`:3532`, `:3389`→`:3533`, `:3367`→`:3511`,
+  `:2833`/`:2959`→`:2921`/`:3047`, `:4146`→`:4334`, `:5415`→`:3418`.
+- **LEDGER-AUDIT §10's own "location" column**: all nine rows pointed at lines that had
+  moved (four of the CLONE-MAP ones now hold unrelated content). Re-pointed; the nine
+  **verdicts** do not move — every one was re-checked and still holds.
+- **NEXUS-SCOPE §5a's "where" column**: all ten CLONE-MAP pointers were stale (four were
+  blank). Re-pointed; the blocker column does not move.
+
+**40 further citations were checked line by line against `~/Projects/sdk-rust` and are
+exact** — `worker/mod.rs:412`, `:1884`, `:321`, `:1656`; `workflow/mod.rs:1657`;
+`managed_run.rs:254`, `:698`, `:709`, `:1193`, `:1298`; `workflow_machines.rs:1198`, `:1291`;
+`workflow_stream.rs:315`, `:549`; `workflow_context.rs:551`, `:1583`, `:1996`, `:3184`;
+`heartbeat.rs:310`; `client.rs:527`; `retry.rs`; `nexus.rs:274`; `grpc.rs:1939`, `:1986`;
+`machines/mod.rs:5-7`; `error.rs:1032`; `workflow_handle.rs:1605`; `plugin_tests.rs:606`;
+`workflow_replayer_tests.rs:150`; `workflow_tasks.rs:3474`; `workflow_future.rs:575`;
+`lib.rs:104`; plus the two API-AUDIT citations (`client.rs:527`, `error.rs:1032`).
+
+### 11.5 What this pass did **not** do
+
+- **No code was changed.** Every edit is in `docs/` or `README.md`.
+- **No verdict was invented.** Where a claim could not be checked mechanically it is marked
+  *unverified*, not *contradicted*.
+- **The dated snapshots were kept.** Where a document's convention is to keep the old
+  reading visible (API-AUDIT's §0.1 column table, §7.1's per-lane tables), the old column
+  stays and the new one is added beside it.
+- **One claim is outside this lane**: `packages/core/replay.blood:45` carries the same stale
+  "`skip_client_worker_set_check` is not ported" comment as §11.3's finding 2. It is a
+  **source file**, owned by a sibling lane — **recorded here, not edited**.
+
+### 11.6 The gate this pass exposed
+
+`tools/count-parity.py --check` matches the doc's two canonical lines **whole-string**. That
+is the right gate — but it means a *secondary* restatement of the same figures (COUNTS.md's
+two-scope table; SUBMISSION §1.3's copy of the block) can drift **without failing the
+build**, exactly as §11.2's `COUNTS.md` row did. The same holds for `tools/status.sh
+--check`, which reads README's **generated** block but not README's **prose** under it (the
+"93 offline skips" line). **A gate that reads one canonical copy does not police its
+restatements.** The lesson is the one §9 states for absence claims, applied to numbers:
+**a figure that is restated in prose needs the restatement checked too, or it rots
+silently.**
+
+### 11.7 The rule this pass adds
+
+**Re-derive the claim and its location at the same moment.** A `file:line` pointer is
+evidence, and evidence expires when the file moves. §9's rule was "search by scenario, not
+by our strings"; this pass's rule is the same discipline applied to pointers: **when a claim
+is re-verified, re-derive the pointer in the same pass and write down the search that
+settles it.** A pointer that has not been re-derived since the target moved is not
+evidence — it is decoration.
+
+### 11.8 The second pass — the tree moved again (`bc1b8b8`)
+
+**Re-measured 2027-01-02 at `bc1b8b8`, after #113 (the deferred triage) and #114 (the
+`buffer_wft_if_outstanding_work` lane) landed.** The first pass's figures were already
+dated to their SHA — the `verified at <SHA>` convention did its job and made the staleness
+*legible* rather than silent — but a submission artifact should quote the current commit,
+so the whole set was re-derived and refreshed.
+
+| | at `13aecb6` | at `bc1b8b8` | what moved |
+|---|---:|---:|---|
+| offline passes | 1067 | **1074** | +7 tests: #113's 2 new legs + #114's live leg and neighbours |
+| offline skips | 96 | **97** | one more live-gated leg (96 live-gated now) |
+| declared | 1163 | **1171** | |
+| live passes | 1154 | **1162** | |
+| parity `matched` (inclusive) | 486 | **488** | the 2 genuinely new rows |
+| parity `different` (inclusive) | 94 | **100** | +6 reclassified |
+| parity `deferred` (inclusive) | 29 | **21** | −8 reclassified (**not** eight gaps closed) |
+| our `temporalio.core` | 282 / 892 / 51 / 1225 | **283 / 896 / 51 / 1230** | the WFT-buffer lane's `tb_buffer` / `tb_take_next` |
+| type coverage | 30.3 % (137/452) | **30.3 % (137/452)** | unchanged — implementations, not new mapped names |
+| ported RPCs | 37 of 241 | **37 of 241** | unchanged |
+| machines | 15 / 173 | **15 / 173** | unchanged |
+| PRs opened / merged | 112 / 111 | **114 / 113** | |
+
+**The `deferred` fall is reclassification, and the docs now say so in one clause.** #113
+moved **seven** rows from `deferred` to a verdict the coverage already had — each of its
+commits says *"Restated `different`. No new test."* — and #114 flipped
+`queries_handled_before_next_wft` `deferred → different` with the WFT-buffer lane's live
+leg. **`matched` moved only 486 → 488**, because the two *new* rows are #113's two new legs.
+So `deferred` fell 29 → 21 **because eight ledgers were re-read**, not because eight porting
+gaps closed. §1.3 (SUBMISSION), §4.2 (SUBMISSION) and §"The headline" (COUNTS.md) each
+carry that clause.
+
+**Also refreshed:** the API-AUDIT's §7.1 per-lane table gained a `bc1b8b8` column and
+§0.1's snapshot table gained one (the trend line is the table's value, so the history
+columns stay); SUBMISSION's §1.1 / §1.3 / §1.5 / §1.6 / §2 / §4.1 / §4.2 / §5.1; README's
+prose skip count (96 → **97**); COUNTS.md's headline note.
+
+**What was already current at `bc1b8b8`** (main had regenerated them, so they were left
+alone): README's **generated** Status block, COUNTS.md's two canonical lines and its
+two-scope table, and the machine inventory.
+
+### 11.9 The rule this second pass adds
+
+**A merge is an edit, and it must be measured like one.** §11.7 said a claim and its
+location must be re-derived together. This pass adds the merge-time case: **a conflict
+resolved by union inside a parity table duplicates rows and inflates the count** — a
+**phantom +4** at the #114 gate, caught only because `count-parity --totals` was run
+afterwards. §9a has the rule in full: **union for prose, dedupe by key for table rows, and
+re-measure `--totals` after any conflict inside a table.** The generalisation: **a
+conflict marker is not a signal — the count is.** The tool that owns the number has to be
+re-run after the merge, or the number drifts wearing the gate's clothes.

@@ -93,7 +93,7 @@ left as written (they are the historical record of the friction).
 | 3 | **CLOSED** | `WorkflowHandle.get_result_json<T: std.Json>` — `packages/client/workflow_handle.blood:410` | PR #19 (`8d158a4`) |
 | 4 | **CLOSED** | `Client.start_workflow_borrowed` — `packages/client/client.blood:556` | PR #19 (`8d158a4`) |
 | 5 | **CLOSED** (docs-only) | the convention is now written down: one `temporalio.<crate>` namespace per package (`package.blood`'s `name:`), the packages table in README.md, and the per-call-site `ActivityRef<In, Out>` (`packages/sdk/activities.blood:84`) hides the stringly activity type. The wall is Blood's, and the convention is documented rather than fought. | PR #15 (`f72f043`, commit `9d2899c`) + README.md |
-| 6 | **PARTIAL** | `ActivityRef` hides the stringly *activity* type (PR #15), but **typed workflows are not ported**: `packages/workflow/workflow.blood` is still a placeholder (`crate_name()` only), and `start_workflow` still takes a stringly `UntypedWorkflow` (`packages/client/workflow_handle.blood:111`). Blocker: the `temporalio.workflow` crate slice. **Owner: a `packages/workflow` lane** (not core, not sdk). | — |
+| 6 | **PARTIAL** | `ActivityRef` hides the stringly *activity* type (PR #15). **The authoring half CLOSED 2027-01-01** (M6 Lane 8 stage 7 — `feat/m6-lane8-stage7-crate-boundary`): the typed workflow surface is `packages/workflow` — their `temporalio-workflow` crate boundary, **3,784 LOC across 8 files** (`workflow_context.blood` 2,071 · `options.blood` 778 · `runtime_model.blood` 305 · `event_groups.blood` 290 · `cancellation.blood` 189 · `event_groups_tests.blood` 98 · `package.blood` 24 · `workflow.blood` 29). (`packages/workflow/workflow.blood` is a 29-line crate-name stub, but it is one of eight files, not the whole package.) What still holds is the **macro-derived registration half** — `start_workflow` still takes a stringly `UntypedWorkflow` (`packages/client/workflow_handle.blood:111`), because Blood has no proc macros; the descriptor is hand-written registration data (CLONE-MAP §"Phase-2 step 5 (M5b-2a-1/Lang)" 2026-12-31 · §"Proc-macro decision" 2027-01-01). | PR #15 (`f72f043`) for `ActivityRef`; M6 Lane 8 stage 7 (2027-01-01) for the authoring half |
 | 7 | **CLOSED** | `ClientOptions.load_from_config` — `packages/client/envconfig.blood:1099`; reads `TEMPORAL_CONFIG_FILE`/`TEMPORAL_PROFILE`/TOML profiles plus `TEMPORAL_ADDRESS`, `TEMPORAL_NAMESPACE`, `TEMPORAL_API_KEY` and 9 `TEMPORAL_TLS_*` vars (`packages/client/envconfig.blood:373-396`) | PR #72 (`d661c01`, commit `cda355e`) |
 | 8 | **PARTIAL** | Expressible half is live (`feat/gap-fixes-6`): `Connection.channel_config` opens `grpc.ChannelConfig.tls_url` when the target is `https://` or `tls_options` is set. Field status below. Still not expressible: client certs, a SNI that differs from the connect host, disabling host verification. | this pass |
 | 9 | **CLOSED** (docs-only) | `allow_private_ips` defaults to `true` (`packages/client/connection.blood:176`) and is a deliberate divergence (CLONE-MAP divergence log, 2026-12-31). It is now **called out in the submission README** — a new `### allow_private_ips defaults to true` subsection under Security, with the consequence (a private/loopback target is reachable by default) and the mitigation (`allow_private_ips: false`). | this pass (README.md) |
@@ -104,9 +104,12 @@ left as written (they are the historical record of the friction).
 Only docs and CI — no `packages/*` code was touched, so every item that needs a code
 change is left as a **named follow-up** for the owning lane:
 
-- **#6 typed workflows** → a `packages/workflow` slice must port the `temporalio.workflow`
-  crate (workflow determinism + the typed workflow handle) before `start_workflow` can stop
-  taking an `UntypedWorkflow`.
+- **#6 typed workflows** → the **authoring half is CLOSED** (M6 Lane 8 stage 7, 2027-01-01):
+  `packages/workflow` is the typed workflow surface (their `temporalio-workflow` crate
+  boundary — context, options, cancellation, event groups, runtime-model types). What is
+  still deferred is the **macro-derived registration half**: Blood has no proc macros, so
+  `start_workflow` still takes a stringly `UntypedWorkflow` and the descriptor is hand-written
+  registration data (CLONE-MAP §"Proc-macro decision" 2027-01-01).
 - **#8 TLS at connect** → the expressible half landed (`feat/gap-fixes-6`). Remaining gaps are
   Blood's: no client-certificate slot on `grpc.ChannelConfig` / `tls.ClientConfig`, no SNI
   separate from `url.host`, host verification cannot be disabled. See the field table below.
