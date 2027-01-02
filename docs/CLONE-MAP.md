@@ -4418,7 +4418,7 @@ core; both land together because the query-only activation shape and the signal 
 | 4 | `queries.rs::query_only_activation_should_not_advance_workflow` (`CompleteOnSecondPollWf`) | `a query-only activation does not advance the workflow` | the query-only activation answers `get_value` and the workflow stays pending | matched |
 | 5 | `queries.rs::nonexistent_query_should_not_advance_workflow` | `a nonexistent query does not advance the workflow` | the unknown name is answered with a failure; the workflow still does not advance | matched |
 | 6 | `queries.rs::non_legacy_query_should_see_state_after_workflow_advances` (`CounterWf`, queries.rs:186) | `a non-legacy query sees the state after the workflow advances` | q1 = `1` (before the signal), q2 = `2` (after the signal advances the run) — the counter DERIVED from the delivery record (see divergence) | different |
-| 7 | the replayer legs' `waiting` query | `the waiting query reports the wait state and flips as the workflow advances` | the core replay historator injects no queries into its poll responses (a CORE gap — deferred-with-name), so the leg rides `drive_activation_for` directly against the replayer's registered-workflow shape | deferred |
+| 7 | the replayer legs' `waiting` query | `the waiting query reports the wait state and flips as the workflow advances` | the core replay historator still injects no queries (a CORE gap), so the leg rides `drive_activation_for` in `signal_query_tests.blood`: waiting `get_value` is false, the signal advances the run, the next query is true | different — direct-drive; the historator still does not inject queries |
 | 8 | `workflow_replayer_tests.rs`'s signal-carrying replay leg | `replay: a signal-carrying history replays through the registered signal handler` | the stage-1 `replay_using_wf_function` pattern extended: WES + first WFT (waiting) + `WorkflowExecutionSignaled` + second WFT (handler runs from history) + completion — a clean replay (no failure) is the proof | matched |
 | 9 | the live oracle (their `signal_workflow` canned history's source workflow) | `live: a lang signal handler runs when the server delivers the signal` | the signal sent right after `start_workflow` lands in the first WFT or a later one (the run yields `Pending` until delivery; `run_until_completions` handles either); the dev-server result `"received"` proves the lang handler ran | matched |
 
@@ -7809,3 +7809,10 @@ The leftovers row was blocked on a leg NAMED for it. That leg is
 CancelWorkflow, one `CancelWorkflowExecution`, empty details. Their interceptor reads the jobs
 off a canned history; the port constructs the same job order and asserts the same command.
 Restated `different`. No new test.
+
+## Deferred triage — the replayer `waiting` query (2027-01-03)
+
+`signal_query_tests.blood::the waiting query reports the wait state and flips as the workflow advances`
+already asserts the flip (false, then the signal, then true). The historator still injects no
+queries, so the leg cannot ride `replay_sdk_run`. That is a harness difference, not a missing
+query dispatch. Restated `different`. No new test.
