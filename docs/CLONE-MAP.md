@@ -8005,3 +8005,60 @@ Restated `different`. No new test.
 already asserts the flip (false, then the signal, then true). The historator still injects no
 queries, so the leg cannot ride `replay_sdk_run`. That is a harness difference, not a missing
 query dispatch. Restated `different`. No new test.
+
+## The heartbeat hang is the permit wait, not `bump_stream` (2027-01-04, branch `feat/bump-stream`)
+
+PR #114's residual hypothesis — their stream extracts continuously because a 10 ms waker drives
+`bump_stream` (`workflow/mod.rs:815-823`), and the port's no-op leaves a follow-up WFT waiting
+for a poll — is **falsified**. That loop lives only inside `Workflows::shutdown`, to keep the
+processing thread's stream polled while it joins. `BumpStream` itself yields nothing
+(`workflow_stream.rs:172-176`). Live extraction is the background `workflow-processing` thread
+(`workflow/mod.rs:222-277`), not the waker.
+
+Traced `worker_heartbeat_failure_metrics` in isolation (accumulated dev server, not restarted).
+The follow-up WFT is extracted and returned: `reused=true`, `job0=resolve`, `last_processed=9`.
+The test sees `s8_has_resolve`, completes with `Failed`, and `RespondWorkflowTaskFailed` returns.
+The timeout is after that, inside `Worker.shutdown`, past a successful `ShutdownWorker`. stderr
+on timeout is printed twice with identical `wall_ns` values — the "re-instantiation cycle
+`0/3 → 9`" in the #114 note is that duplicate, not a second activation.
+
+**The bug.** `Worker.shutdown`'s permit wait (`packages/core/worker.blood`) never incremented
+`spins`, so "don't totally hang" was an infinite 10 ms sleep whenever a poller still held a slot.
+A long poll in flight at shutdown (or a retried WFT sitting in the poll buffer) made `all_done`
+false, and the test died at the runner timeout before `live_stop_pollers` could join.
+
+**What shipped.**
+
+- The wait increments `spins` and stays bounded at `SHUTDOWN_PERMIT_WAIT_MS` (5 s). The bound is
+  theirs, not ours: `worker/mod.rs:1241-1244` wraps `all_done()` in
+  `tokio::time::timeout(Duration::from_secs(5), all_done)` under the very comment this port
+  quotes ("don't totally hang real-world shutdown"), and their `AllPermitsTracker::all_done`
+  (`worker/mod.rs:601-605`) is itself unbounded — the 5 s lives in the wrapper. Verified at the
+  gate 2027-01-04, so the two waits agree by value and by construction, not by coincidence.
+- Ordering is satisfied by construction rather than by a wait: they `spawn` the RPC in
+  `initiate_shutdown` and then **await its handle before draining permits**, because "otherwise
+  graceful poll shutdown deadlocks" (`worker/mod.rs:1212-1216`). This port sends it synchronously
+  inside `initiate_shutdown` (a divergence banked when the shutdown path was ported), so the RPC
+  has necessarily completed before the permit wait begins.
+
+- During that wait, `ShutdownWorker` is re-issued at 200 ms, 1 s, and 3 s. Blood cannot cancel an
+  in-flight gRPC long poll (measured 2026-12-31), so a poll that starts after the first RPC would
+  otherwise sit until the server's 60 s poll timeout and the join would hang. Their 10 ms waker
+  drives a cancellable stream; this re-issue is the stand-in that actually unblocks our poller.
+  Dated divergence, not a behavior change on the happy path (the first RPC still goes out once
+  from `initiate_shutdown`; the extras fire only while a slot is still held).
+- `bump_stream` stays a no-op. A pending `next_workflow_activation` blocks on the poll-buffer
+  channel, which the poller closes on exit. There is no activation-stream waker to push.
+
+**Proof.** `worker_heartbeat_failure_metrics` 20/20 consecutive after the fix (baseline 4–5/20).
+PR #114's four query legs + the interaction leg, 10× each, all green, topology unchanged (this
+commit does not touch the poll/extraction path): `a_cached_run_takes_the_next_task_after_a_legacy_query_fails_to_catch_up`,
+`query_replay_with_continue_as_new_doesnt_reply_empty_command`,
+`legacy_query_combined_with_timer_fire_repro`,
+`a_buffered_query_after_a_converted_machine_error_is_a_new_activation_not_a_second_pass` (offline,
+10/10), and live `queries_handled_before_next_wft` (10/10). Cacheless full live suite
+(`TEMPORAL_LIVE=1 blood test`, `BLOOD_NO_VERDICT_CACHE=1`, accumulated server) **0 failures
+twice**: `status.sh --check` measured live and matched README (1162 passed / 9 skipped), and a
+second explicit run was picked 1171 / passed 1162 / failed 0 / skipped 9. Offline measurement
+in the same `--check` matched README's 1074 passed / 97 skipped. That is the fleet acceptance
+bar, met on this server for these two runs — not a claim it cannot flake again under load.
