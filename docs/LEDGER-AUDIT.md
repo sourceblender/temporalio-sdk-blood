@@ -1012,6 +1012,60 @@ ordering, and ordering is what the dates are for.**
 This is §9's rule in its date form. §9: *a null is only credible if the query
 is visible.* §11.11: *a count is only trustworthy if its derivation is printed
 next to it.* Here: **a date is only an ordering if it is a commit's date.**
+
+### 11.14 A bound in one direction is not a validity rule (2027-01-02)
+
+**Banked from widening the doc-date gate from a ceiling to a range.** §11.13's
+gate refused a stamp later than HEAD. It caught the future stamps — the PR
+counted ~190 of them on the days after HEAD (01-03 through 01-06), and the
+sweep moved 220 date tokens on 197 lines (`e023a3f`) — and **0 invented ones**,
+because invented dates don't care which way they point. At the merge the
+gatekeeper found `docs/COUNTS.md` claiming a table landed on 6 January of the
+previous year: a year typo, four months in the past, which a future-only rule
+waves straight through. Corrected by hand to 2027-01-02, PR #125's merge
+`e5a750b` (`7822bb2`). "No date is in the future" and "no date is invented" are
+different claims, and only the second is the one the ledger needs. The bad
+token is not repeated here: this file is in the scan, and quoting it would
+make the lesson fail the rule it banks.
+
+**The rule.** **A bound in one direction is not a validity rule.** A stamp
+outside the repository's own commit-date interval `[first commit, HEAD]` is
+unfounded in either direction.
+
+- Lower bound: `git log --reverse --format=%ad --date=short | head -1` (this
+  repo: 2026-12-31). Upper bound: HEAD's author date. Both inclusive.
+- `tools/doc-dates.py --check` names `file:line` and which bound was violated
+  (`is after HEAD` / `is before the first commit`), in both report scopes (the
+  file:line line and the `::error` annotation). `--self-test` rejects a date
+  after HEAD, a day before the first commit, and a year typo of HEAD's
+  month-day written in the first commit's year — a year the repository uses,
+  so a year-range check waves it through, and months from the bound, so a
+  day-drift check does too. It also rejects the escaped January-6 stamp. A
+  date inside the interval is accepted. CI job `doc-dates`; the checkout is
+  full history (`fetch-depth: 0`), because a shallow clone's oldest commit is
+  not the first commit and the tool fails closed rather than using it.
+- This pass's sweep of the widened rule found **0** new hits. The year typo
+  was already corrected. Nothing else in the two scan scopes sits outside the
+  interval.
+
+**What is not an error, and why the rule stays precise.** The gate's two scopes
+are `docs/**/*.md` and the root markdown. Outside them, legitimate pre-history
+dates exist, and they are not errors:
+
+- `parity/interop/2026-12-31-rust-worker.md:24` cites sdk-rust `5aee6c92`,
+  three days before this repo's first commit.
+- The same file, line 27, cites the rustc and cargo release dates from the
+  November before the repo existed.
+
+Those are upstream and toolchain dates, not ledger stamps. Pulling `parity/`
+into the scan to "catch" them would make a true citation fail, which is a
+softer class this tree does not need inside the ledger. Within the two scopes
+this pass found no pre-history citation, so a date before the first commit is
+an error there.
+
+This is §11.13 with the missing direction. §11.13: *a ledger whose timestamps
+run ahead of its own commits has no ordering.* Here: **a bound in one direction
+is not a validity rule.**
 ---
 
 ## 12. Audit 2027-01-02 — the 21 legs the roll-up never counted (`feat/unbooked-legs`)
