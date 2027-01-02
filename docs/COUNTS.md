@@ -802,17 +802,18 @@ delta than a dozen new lanes would suggest.
 
 ### The headline
 
-> **632 parity rows across 61 parity tables: 489 matched · 103 different · 38
+> **640 parity rows across 62 parity tables: 494 matched · 106 different · 38
 > deferred · 2 unclassified.** Those rows are **two different units**, and since
-> PR #118 the tool reports them separately: **611 rows are upstream *test legs*
-> (489 matched · 103 different · 17 deferred · 2 unclassified)** and **21 rows
+> PR #118 the tool reports them separately: **619 rows are upstream *test legs*
+> (494 matched · 106 different · 17 deferred · 2 unclassified)** and **21 rows
 > are *public API type names* in one deferral ledger (all 21 deferred, 0
-> matched)**. The **contemporaneous** scope — the 60 tables that are not the
-> reconstructed Lane 1 table — is **592 rows: 451 matched · 101 different · 38
-> deferred · 2 unclassified** (legs only: 571 rows, 451 matched · 101 different ·
+> matched)**. The **contemporaneous** scope — the 61 tables that are not the
+> reconstructed Lane 1 table — is **600 rows: 456 matched · 104 different · 38
+> deferred · 2 unclassified** (legs only: 579 rows, 456 matched · 104 different ·
 > 17 deferred); the **inclusive** scope adds the reconstructed table's 40 rows
-> (38 matched · 2 different). 119 PRs merged (120 opened, #16 closed-unmerged).
-> The suite is **1181 offline passed / 99 skipped** and **1271 live passed / 9
+> (38 matched · 2 different). 120 PRs merged (122 opened, #16 closed-unmerged,
+> #122 this lane).
+> The suite is **1188 offline passed / 99 skipped** and **1278 live passed / 9
 > skipped**, 0 failed in both. The port
 > has **15 of upstream's 16 live state machines** (173 coverage rows, 14 of the
 > 15 tables exact leg-for-leg and `ACTIVITY` carrying 4 port-only rows for the
@@ -1332,12 +1333,12 @@ they disagree with the script, the script is right and this document is stale.
      one occurrence. The two exception-count lines `--totals` prints after
      these (`unclassified-unit tables`, `ambiguous-unit tables`) are not part
      of this block; both are 0 on this tree. -->
-contemporaneous: 60 tables, 592 rows, 451 matched, 101 different, 38 deferred, 2 unclassified
-inclusive: 61 tables, 632 rows, 489 matched, 103 different, 38 deferred, 2 unclassified
-contemporaneous (legs): 59 tables, 571 rows, 451 matched, 101 different, 17 deferred, 2 unclassified
+contemporaneous: 61 tables, 600 rows, 456 matched, 104 different, 38 deferred, 2 unclassified
+inclusive: 62 tables, 640 rows, 494 matched, 106 different, 38 deferred, 2 unclassified
+contemporaneous (legs): 60 tables, 579 rows, 456 matched, 104 different, 17 deferred, 2 unclassified
 contemporaneous (names): 1 tables, 21 rows, 0 matched, 0 different, 21 deferred, 0 unclassified
 contemporaneous (unclassified-unit): 0 tables, 0 rows, 0 matched, 0 different, 0 deferred, 0 unclassified
-inclusive (legs): 60 tables, 611 rows, 489 matched, 103 different, 17 deferred, 2 unclassified
+inclusive (legs): 61 tables, 619 rows, 494 matched, 106 different, 17 deferred, 2 unclassified
 inclusive (names): 1 tables, 21 rows, 0 matched, 0 different, 21 deferred, 0 unclassified
 inclusive (unclassified-unit): 0 tables, 0 rows, 0 matched, 0 different, 0 deferred, 0 unclassified
 
@@ -1688,6 +1689,23 @@ block's own comment says are not part of it — removed, and `--check` still gre
 confirmed no table row was duplicated (leg rows 611, unchanged), which is the
 check §9a asks for.
 
+### Refresh 2027-01-02 (SETTLE POLISH #6, branch `feat/typed-handlers`)
+
+The typed-handler-surface lane added **one parity table / 8 leg rows**
+(`registration_tests.blood`'s descriptor + enumeration + the two registration-guard
+legs; `signal_query_tests.blood`'s fallible-query + the two decode-failure legs):
+inclusive **62 tables / 640 rows = 619 leg rows + 21 name rows**, the split
+**493 matched · 105 different · 19 deferred legs · 21 deferred names · 2
+unclassified**. The 8 rows are 5 matched + 3 different (the two registration
+guards + the run-input decode leg are the `different`s — each dated in
+CLONE-MAP's SETTLE POLISH #6 entry).
+
+The suite moved with them: **1180 → 1187 offline passed** (the 7 new legs — the
+guard legs each cover three kinds in one leg) and **1269 → 1276 live passed**
+(no new live legs; the offline legs ride the live suite). **120 PRs merged**
+(121 opened). The canonical block + the headline were refreshed in the same
+commit per the standing rule; `count-parity --check` + `--self-test` green.
+
 ### Refresh 2027-01-05 (gatekeeper, at the merge of `feat/core-seams`)
 
 Leg rows unchanged at 611 — this landing moved **verdicts**, not coverage:
@@ -1704,3 +1722,13 @@ poller meter, `PluginInfo` / `StorageDriverInfo`, `WorkerConfig.storage_drivers`
 the remote-activity WFT-timeout heartbeat, `WorkerInterceptor
 .on_workflow_activation_completion`) — which is the state a submission wants:
 a queue with reasons, not a percentage.
+
+### Merge re-measurement 2027-01-02 (origin/main #121 `feat/core-seams` into `feat/typed-handlers`)
+
+The core-seams lane landed underneath: two verdicts `deferred → different`, no
+new leg rows (their refresh note above; §9a union verified — the merged
+CLONE-MAP leaves leg rows at **619 = 611 at main + this lane's 8**, nothing
+double-counted). Post-merge suite: **1188 offline passed / 99 skipped** and
+**1278 live passed / 9 skipped**, 0 failed in both. The headline + the
+canonical block were re-pasted from `--totals` at the merged state (the
+comment above's rule: never by hand).

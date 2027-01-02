@@ -281,8 +281,71 @@ pub fn WorkflowDefinitions.len(d: WorkflowDefinitions) -> u64 {
     d.workflows.len()
 }
 
+/// The registration's handler-name validation (SETTLE POLISH #6). Their `#[workflow_methods]`
+/// derives the handler names from the methods, so neither an empty nor a duplicated name reaches
+/// the registry there; the port hand-writes the `RegisteredWorkflow` literal (the macro-surface
+/// divergence — CLONE-MAP §"Proc-macro decision" 2027-01-01), so `WorkflowDefinitions.register`
+/// checks. Their macros do NOT reject a duplicate — the generated decode/dispatch match arms SHADOW
+/// it (first wins, `workflow_definitions.rs:1095-1099` + `:1120-1123`) — and neither did the port's
+/// `find_*_handler` until this guard. The port rejects instead: the dated divergence in
+/// docs/CLONE-MAP.md.
+///
+/// The three kinds are INDEPENDENT namespaces (their `decode_signal_input` /
+/// `decode_query_input` / `decode_update_input` are separate matches): a signal and a query
+/// sharing a name is legal.
+priv fn validate_handler_names(w: RegisteredWorkflow) -> std.Result<(), WorkflowRegistrationError> {
+    let si: u64 = 0
+    while si < w.signals.len() {
+        let name: str = w.signals[si].name
+        if name.len() == 0u64 {
+            return .Err(.EmptyHandlerName { workflow_type: w.workflow_type.clone(), handler: "signal" })
+        }
+        let sj: u64 = si + 1u64
+        while sj < w.signals.len() {
+            if w.signals[sj].name == name {
+                return .Err(.DuplicateHandlerName { workflow_type: w.workflow_type.clone(), handler: "signal", name: name.clone() })
+            }
+            sj += 1u64
+        }
+        si += 1u64
+    }
+    let qi: u64 = 0
+    while qi < w.queries.len() {
+        let name: str = w.queries[qi].name
+        if name.len() == 0u64 {
+            return .Err(.EmptyHandlerName { workflow_type: w.workflow_type.clone(), handler: "query" })
+        }
+        let qj: u64 = qi + 1u64
+        while qj < w.queries.len() {
+            if w.queries[qj].name == name {
+                return .Err(.DuplicateHandlerName { workflow_type: w.workflow_type.clone(), handler: "query", name: name.clone() })
+            }
+            qj += 1u64
+        }
+        qi += 1u64
+    }
+    let ui: u64 = 0
+    while ui < w.updates.len() {
+        let name: str = w.updates[ui].name
+        if name.len() == 0u64 {
+            return .Err(.EmptyHandlerName { workflow_type: w.workflow_type.clone(), handler: "update" })
+        }
+        let uj: u64 = ui + 1u64
+        while uj < w.updates.len() {
+            if w.updates[uj].name == name {
+                return .Err(.DuplicateHandlerName { workflow_type: w.workflow_type.clone(), handler: "update", name: name.clone() })
+            }
+            uj += 1u64
+        }
+        ui += 1u64
+    }
+    .Ok(())
+}
+
 /// Register a workflow implementation. Errors if the type is already registered (their
-/// `register_workflow`).
+/// `register_workflow`), or if the registration's handler names are empty or duplicated
+/// (SETTLE POLISH #6 — the hand-written-literal guard; their macro derivation cannot produce
+/// either).
 pub fn WorkflowDefinitions.register(
     move d: WorkflowDefinitions,
     move workflow: RegisteredWorkflow,
@@ -293,6 +356,10 @@ pub fn WorkflowDefinitions.register(
             fail .DuplicateWorkflowType { workflow_type: workflow.workflow_type.clone() }
         }
         i += 1
+    }
+    match validate_handler_names(workflow) {
+        .Ok(()) => (),
+        .Err(e) => fail e,
     }
     d.workflows.push(workflow)
     d
@@ -320,6 +387,65 @@ pub fn WorkflowDefinitions.find(d: WorkflowDefinitions, workflow_type: str) -> s
 /// merge in `WorkflowReplayer.new` enumerates them. M6 Lane 7.
 pub fn WorkflowDefinitions.all(d: WorkflowDefinitions) -> std.Vec<RegisteredWorkflow> {
     d.workflows.clone()
+}
+
+/// Their `WorkflowImplementation::definition()` — the `#[workflow_methods]` codegen's descriptor
+/// (`crates/macros/src/workflow_definitions.rs:1390-1399`): the workflow type name + the handler
+/// NAMES + the updates' `has_validator`. The port's registration carries name + fn (the stage-2a
+/// divergence — richer than the names-only descriptor); the projection drops the fns — the
+/// descriptor is the names-only spec their tooling enumerates.
+///
+/// `has_init` / `init_takes_input` are FALSE — the port has no `#[init]`/run split (the
+/// `WorkflowDefinitionDescriptor`'s divergence note, `packages/workflow/runtime_types.blood`).
+/// SETTLE POLISH #6 (2027-01-02).
+pub fn RegisteredWorkflow.definition(w: RegisteredWorkflow) -> temporalio.workflow.WorkflowDefinitionDescriptor {
+    let signals: std.Vec<str> = []
+    let i: u64 = 0
+    while i < w.signals.len() {
+        signals.push(w.signals[i].name.clone())
+        i += 1u64
+    }
+    let queries: std.Vec<str> = []
+    let j: u64 = 0
+    while j < w.queries.len() {
+        queries.push(w.queries[j].name.clone())
+        j += 1u64
+    }
+    let updates: std.Vec<temporalio.workflow.UpdateDefinitionDescriptor> = []
+    let k: u64 = 0
+    while k < w.updates.len() {
+        // Their `has_validator` is the macro's `#[update_validator(name)]` link; the port's is
+        // the registration's validator slot (the same fact — `UpdateHandler.validate`).
+        let has_validator: bool = w.updates[k].validate is .Some(_)
+        updates.push(temporalio.workflow.UpdateDefinitionDescriptor {
+            name: w.updates[k].name.clone(),
+            has_validator: has_validator,
+        })
+        k += 1u64
+    }
+    temporalio.workflow.WorkflowDefinitionDescriptor {
+        workflow_type: w.workflow_type.clone(),
+        has_init: false,
+        init_takes_input: false,
+        signals: signals,
+        queries: queries,
+        updates: updates,
+    }
+}
+
+/// Their `WorkflowDefinitions::workflow_definitions()` — the registry's descriptor iterator
+/// (`crates/sdk/src/workflow_registry.rs:174-177`) — plus the wasm `list_workflows` component
+/// export it feeds (`crates/workflow/src/lib.rs:155-158`,
+/// `vec![<W as WorkflowImplementation>::definition(), ...]`): every registration's descriptor,
+/// in registration order. SETTLE POLISH #6 (2027-01-02).
+pub fn WorkflowDefinitions.descriptors(d: WorkflowDefinitions) -> std.Vec<temporalio.workflow.WorkflowDefinitionDescriptor> {
+    let out: std.Vec<temporalio.workflow.WorkflowDefinitionDescriptor> = []
+    let i: u64 = 0
+    while i < d.workflows.len() {
+        out.push(RegisteredWorkflow.definition(d.workflows[i]))
+        i += 1u64
+    }
+    out
 }
 
 /// Decode one JSON argument, call `f`, and encode the workflow result.
@@ -398,6 +524,35 @@ pub fn json_query_call0<Out: std.Json>(
     mut ctx: temporalio.workflow.WorkflowContext,
 ) -> std.Result<temporal.api.common.v1.Payload, temporalio.workflow.WorkflowYield> {
     let value: Out = match f(mut ctx) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    .Ok(temporalio.common.to_json_payload(value))
+}
+
+/// Decode one JSON argument, call a query handler that takes an input (their `#[query]` method
+/// WITH an argument — their `InteractionWorkflow::get_counter_checked`,
+/// `client_interactions.rs:69-80`), and encode its result. The macro's counterpart is the
+/// generated `decode_query_input` arm (`workflow_definitions.rs:1296-1315` — the same
+/// `generate_decode_arm` as signals/updates); the no-argument shape is `json_query_call0`.
+/// SETTLE POLISH #6 (2027-01-02): the input-carrying query adapter was missing — the ported
+/// queries were all `json_query_call0`.
+pub fn json_query_call<In: std.Json, Out: std.Json>(
+    f: fn(mut temporalio.workflow.WorkflowContext, In) -> std.Result<Out, temporalio.workflow.WorkflowYield>,
+    mut ctx: temporalio.workflow.WorkflowContext,
+    payloads: std.Vec<temporal.api.common.v1.Payload>,
+) -> std.Result<temporal.api.common.v1.Payload, temporalio.workflow.WorkflowYield> {
+    if payloads.len() == 0u64 {
+        return .Err(.Failed { message: "query handler expected a JSON argument" })
+    }
+    let decoded: std.Result<In, temporalio.common.PayloadConversionError> = try {
+        temporalio.common.from_json_payload<In>(payloads[0])?
+    }
+    let input: In = match move decoded {
+        .Ok(v) => v,
+        .Err(_) => return .Err(.Failed { message: "query argument was not the expected JSON type" }),
+    }
+    let value: Out = match f(mut ctx, input) {
         .Ok(v) => v,
         .Err(e) => return .Err(e),
     }
