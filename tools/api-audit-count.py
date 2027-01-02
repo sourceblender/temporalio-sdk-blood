@@ -43,9 +43,15 @@ THE METHOD'S LIMITS — read before quoting a percentage
 
 USAGE
   tools/api-audit-count.py                # the tables, as markdown
-  tools/api-audit-count.py --json         # machine-readable
+  tools/api-audit-count.py --json         # machine-readable (incl. the "basis" field)
   tools/api-audit-count.py --ours-only    # just OUR public surface counts
-  tools/api-audit-count.py --self-test    # prove the method still reproduces PR #85's baseline
+  tools/api-audit-count.py --self-test    # PR #85's baseline + the rename ledger's teeth
+  tools/api-audit-count.py --clone-map X  # the CLONE-MAP to read the ledger from
+                                          # (--self-test and --ours-column)
+
+Since 2027-01-07 (`feat/logged-renames`) the report also prints the BASIS of
+every credited name — by identifier match vs by logged rename, with each
+rename's carrier — so no coverage percentage is ever a bare number.
 """
 
 import argparse
@@ -95,6 +101,161 @@ EXCLUDED_OUR_NAMESPACES = ("examples", "protos", "streams")
 # Upstream type -> ours, where the CLONE-MAP divergence log records the rename
 # and the port's type is the counterpart. Keep this list EXPLICIT: an
 # unlogged guess here would be exactly the "inference" this repo refuses.
+#
+# 2027-01-07 (`feat/logged-renames`): AUDITED_RENAMES carries the 43 renames the
+# client-crate audit logged — each an EXPLICIT upstream→ours pair whose ledger row
+# (docs/CLONE-MAP.md, "| `Name` | matched — ...") cites file:line on BOTH sides.
+# A carrier is normally a TYPE (struct/enum/trait/service); five names' roles are
+# served INLINE BY A PUB FN (marked "(method)" below) — the judgment is made
+# visible by the basis the report and --json print. The 3 PARTIALS are NOT here:
+# ListSchedulesStream, PayloadLimitsClient, WorkflowUpdateWithStartOptions — a
+# partial is stated as a partial, not credited. The self-test proves (a) this map
+# and the ledger's matched rows agree BOTH ways (no drift), (b) every carrier
+# resolves in the public surface, and (c) dropping one entry moves the number.
+AUDITED_RENAMES = {
+    # their async_activity_handle.rs:504 → Client.record_activity_task_heartbeat
+    # (packages/client/activity_rpc.blood:17; by-id variant :45) — same three fields.
+    "ActivityHeartbeatResponse": "record_activity_task_heartbeat",  # method
+    # their interceptors.rs:1132 → ScheduleBackfill (packages/client/schedule.blood:356),
+    # carried by ScheduleHandle.backfill (packages/client/schedule_handle.blood:160).
+    "BackfillScheduleInput": "ScheduleBackfill",
+    # their callback_based.rs:42 → the GrpcCaller shareable service
+    # (packages/client/callback_based.blood:91; its Scripted layer at :219) — Blood's
+    # substitute for the trait-object service override.
+    "CallbackBasedGrpcService": "GrpcCaller",
+    # their interceptors.rs:953 → WorkflowCancelOptions (packages/client/options.blood:565),
+    # carried by WorkflowHandle.cancel (packages/client/workflow_handle.blood:509).
+    "CancelWorkflowInput": "WorkflowCancelOptions",
+    # their envconfig.rs:121 → the map-or-process env decision threaded through
+    # load_client_config / load_client_config_profile / apply_env
+    # (packages/client/envconfig.blood:272, :307, :371).
+    "ClientConfigEnv": "load_client_config",  # method
+    # their interceptors.rs:519 → WorkflowCountOptions (packages/client/options.blood:690),
+    # the opts argument of Client.count_workflow_executions (workflow_list.blood:249).
+    "CountWorkflowsInput": "WorkflowCountOptions",
+    # their interceptors.rs:529 → WorkflowExecutionCount (packages/client/workflow_list.blood:166);
+    # the raw response stays reachable via count_workflow_executions_raw (workflow_rpc.blood:87).
+    "CountWorkflowsOutput": "WorkflowExecutionCount",
+    # their interceptors.rs:981 → CreateScheduleOptions (packages/client/schedule.blood:256),
+    # the opts argument of Client.create_schedule_handle (schedule_handle.blood:186).
+    "CreateScheduleInput": "CreateScheduleOptions",
+    # their interceptors.rs:991 → ScheduleHandle (packages/client/schedule_handle.blood:19).
+    "CreateScheduleOutput": "ScheduleHandle",
+    # their interceptors.rs:1086 → DeleteScheduleOptions (packages/client/schedule.blood:299),
+    # carried by ScheduleHandle.delete (schedule_handle.blood:90).
+    "DeleteScheduleInput": "DeleteScheduleOptions",
+    # their interceptors.rs:1040 → ScheduleHandle.describe (packages/client/schedule_handle.blood:46)
+    # — the schedule_id is on the handle.
+    "DescribeScheduleInput": "ScheduleHandle",
+    # their interceptors.rs:1050 → ScheduleDescription (packages/client/schedule.blood:538;
+    # raw accessors at :720, :725).
+    "DescribeScheduleOutput": "ScheduleDescription",
+    # their interceptors.rs:543 → WorkflowDescribeOptions (packages/client/options.blood:707),
+    # carried by WorkflowHandle.describe (workflow_handle.blood:886).
+    "DescribeWorkflowInput": "WorkflowDescribeOptions",
+    # their interceptors.rs:555 → WorkflowExecutionDescription with the pub
+    # raw_description (packages/client/workflow_handle.blood:639).
+    "DescribeWorkflowOutput": "WorkflowExecutionDescription",
+    # their interceptors.rs:569 → WorkflowFetchHistoryOptions (packages/client/options.blood:718)
+    # + WorkflowHandle.fetch_history_for_run (workflow_handle.blood:268); the single-page form
+    # is the raw Client.get_workflow_execution_history (client.blood:346).
+    "FetchWorkflowHistoryPageInput": "WorkflowFetchHistoryOptions",
+    # their interceptors.rs:583 (events + next_page_token) → the raw
+    # GetWorkflowExecutionHistoryResponse, carried by Client.get_workflow_execution_history
+    # (packages/client/client.blood:346); fetch_history_for_run flattens the pages
+    # (workflow_handle.blood:268).
+    "FetchWorkflowHistoryPageOutput": "get_workflow_execution_history",  # method
+    # their request_extensions.rs:12 → CallType.TaskLongPoll (packages/client/retry.blood:146)
+    # + CallControls.task_long_poll() (packages/client/call.blood:54).
+    "IsWorkerTaskLongPoll": "CallType",
+    # their interceptors.rs:1007 → ListSchedulesOptions (packages/client/schedule.blood:284);
+    # the raw Client.list_schedules RPC carries next_page_token (schedule_rpc.blood:150).
+    "ListSchedulesPageInput": "ListSchedulesOptions",
+    # their interceptors.rs:1021 (schedules + next_page_token) → the raw
+    # ListSchedulesResponse, carried by Client.list_schedules
+    # (packages/client/schedule_rpc.blood:150); the high-level
+    # list_schedule_summaries collects them into Vec<ScheduleSummary>.
+    "ListSchedulesPageOutput": "list_schedules",  # method
+    # their interceptors.rs:488 → WorkflowListOptions (packages/client/options.blood:657),
+    # the query a separate argument of Client.list_workflow_executions
+    # (packages/client/workflow_list.blood:219).
+    "ListWorkflowsPageInput": "WorkflowListOptions",
+    # their interceptors.rs:500 → WorkflowListPage (packages/client/workflow_list.blood:202)
+    # — the same two fields.
+    "ListWorkflowsPageOutput": "WorkflowListPage",
+    # their interceptors.rs:1096 → PauseScheduleOptions (packages/client/schedule.blood:310),
+    # carried by ScheduleHandle.pause (schedule_handle.blood:112).
+    "PauseScheduleInput": "PauseScheduleOptions",
+    # their interceptors.rs:925 → the poll loop inside WorkflowUpdateHandle.get_result
+    # (packages/client/update_handle.blood:144) — the handle carries the ids.
+    "PollWorkflowUpdateInput": "WorkflowUpdateHandle",
+    # their interceptors.rs:939 → WorkflowUpdateHandle.known_outcome
+    # (packages/client/update_handle.blood:88) + the decoded result of get_result (:144).
+    "PollWorkflowUpdateOutput": "WorkflowUpdateHandle",
+    # their interceptors.rs:659 → WorkflowQueryOptions (packages/client/options.blood:549),
+    # carried by WorkflowHandle.query (workflow_handle.blood:583).
+    "QueryWorkflowInput": "WorkflowQueryOptions",
+    # their interceptors.rs:716 → WorkflowHandle.query returns temporalio.common.RawValue
+    # (packages/client/workflow_handle.blood:583); the raw QueryWorkflowResponse stays
+    # reachable via Client.query_workflow (client.blood:300).
+    "QueryWorkflowOutput": "RawValue",
+    # their request_extensions.rs:45 → RpcOptions.timeout (packages/client/options.blood:183)
+    # resolved by call_timeout_ms (packages/client/retry.blood:406).
+    "RequestExt": "RpcOptions",
+    # their request_extensions.rs:31 → RpcOptions.retry_options (packages/client/options.blood:186),
+    # applied per call at packages/client/retry.blood:444.
+    "RetryConfigForCall": "RpcOptions",
+    # their schedules.rs:101 → ScheduleAction.StartWorkflow.input
+    # (packages/client/schedule.blood:61), encoded at create
+    # (ScheduleAction.into_proto, called at schedule_handle.blood:196).
+    "ScheduleWorkflowInput": "ScheduleAction",
+    # their interceptors.rs:1074 → ScheduleHandle.send_update
+    # (packages/client/schedule_handle.blood:79); ScheduleUpdate at schedule.blood:740.
+    "SendScheduleUpdateInput": "ScheduleUpdate",
+    # their interceptors.rs:369 → Client.signal_with_start_workflow
+    # (packages/client/signal_with_start.blood:92) — the request composed inline.
+    "SignalWithStartWorkflowInput": "signal_with_start_workflow",  # method
+    # their interceptors.rs:602 → WorkflowSignalOptions (packages/client/options.blood:531),
+    # carried by WorkflowHandle.signal (workflow_handle.blood:467).
+    "SignalWorkflowInput": "WorkflowSignalOptions",
+    # their worker.rs:33 (a trait whose surface is ONE method, schedule_wft) →
+    # temporalio.core.WftSlot.schedule_wft (packages/core/slot_provider.blood:19, :44).
+    "Slot": "WftSlot",
+    # their interceptors.rs:169 → Client.start_workflow (packages/client/client.blood:535)
+    # — the role is served inline; the dedicated wrapper struct is not needed.
+    "StartWorkflowInput": "WorkflowStartOptions",
+    # their interceptors.rs:469 (workflow_id + run_id) → WorkflowHandle carrying
+    # WorkflowExecutionInfo (packages/client/workflow_handle.blood:155, :79).
+    "StartWorkflowOutput": "WorkflowHandle",
+    # their interceptors.rs:730 → WorkflowStartUpdateOptions
+    # (packages/client/options.blood:741), carried by WorkflowHandle.start_update
+    # (packages/client/update_handle.blood:213).
+    "StartWorkflowUpdateInput": "WorkflowStartUpdateOptions",
+    # their interceptors.rs:787 → WorkflowUpdateHandle carries exactly upstream's four
+    # fields — update_id, workflow_id, run_id, known_outcome
+    # (packages/client/update_handle.blood:77).
+    "StartWorkflowUpdateOutput": "WorkflowUpdateHandle",
+    # their interceptors.rs:967 → WorkflowTerminateOptions (packages/client/options.blood:598),
+    # carried by WorkflowHandle.terminate (workflow_handle.blood:550).
+    "TerminateWorkflowInput": "WorkflowTerminateOptions",
+    # their interceptors.rs:1120 → TriggerScheduleOptions (packages/client/schedule.blood:332),
+    # carried by ScheduleHandle.trigger (schedule_handle.blood:144).
+    "TriggerScheduleInput": "TriggerScheduleOptions",
+    # their interceptors.rs:1108 → UnpauseScheduleOptions (packages/client/schedule.blood:321),
+    # carried by ScheduleHandle.unpause (schedule_handle.blood:129).
+    "UnpauseScheduleInput": "UnpauseScheduleOptions",
+    # their interceptors.rs:1064 → ScheduleHandle.update (packages/client/schedule_handle.blood:65)
+    # — describe, apply, send; their handle method (schedules.rs:1160) does the same.
+    "UpdateScheduleInput": "ScheduleHandle",
+    # their interceptors.rs:817 → UpdateWithStartCall (packages/client/multi_op_rpc.blood:92)
+    # — every DECLARED field of their input has a carrier.
+    "UpdateWithStartWorkflowInput": "UpdateWithStartCall",
+    # their interceptors.rs:895 → Client.start_update_with_start_workflow returns a
+    # WorkflowUpdateHandle (packages/client/multi_op_rpc.blood:161; update_handle.blood:77).
+    "UpdateWithStartWorkflowOutput": "WorkflowUpdateHandle",
+}
+
+# The common-surface renames (PR #85 / `feat/common-surface` era) + the audited 43.
 LOGGED_RENAMES = {
     # upstream name -> ours name
     "UntypedWorkflowHandle": "WorkflowHandle",
@@ -116,6 +277,7 @@ LOGGED_RENAMES = {
     "HistogramF64Base": "HistogramF64Backend",
     "HistogramDurationBase": "HistogramDurationBackend",
     "UpDownCounterBase": "UpDownCounterBackend",
+    **AUDITED_RENAMES,
 }
 
 
@@ -229,8 +391,38 @@ PR85_BASELINE = {
 }
 
 
-def self_test():
-    """Prove the method still reproduces PR #85's published upstream figures."""
+def ledger_matched_names(clone_map="docs/CLONE-MAP.md"):
+    """The `matched` rows of every CLONE-MAP ledger whose header is exactly
+    `| upstream name | status |` — the client and common ledgers. The roll-up
+    (tools/count-parity.py) detects name-unit tables by the same header, so
+    this reads the SAME artifact the audit writes its verdicts into."""
+    with open(clone_map, encoding="utf-8") as fh:
+        lines = fh.read().split("\n")
+    names = set()
+    i, n = 0, len(lines)
+    while i < n:
+        if not lines[i].startswith("|"):
+            i += 1
+            continue
+        j = i
+        while j < n and lines[j].startswith("|"):
+            j += 1
+        block = lines[i:j]
+        hdr = [c.strip() for c in block[0].strip().strip("|").split("|")]
+        if hdr == ["upstream name", "status"]:
+            for row in block[2:]:
+                cells = [c.strip() for c in row.strip().strip("|").split("|")]
+                if len(cells) >= 2:
+                    m = re.match(r"^`([A-Za-z_][A-Za-z_0-9]*)`$", cells[0])
+                    if m and cells[1].startswith("matched"):
+                        names.add(m.group(1))
+        i = j
+    return names
+
+
+def self_test(clone_map="docs/CLONE-MAP.md"):
+    """Prove the method still reproduces PR #85's published upstream figures,
+    AND that the logged renames, the ledger and the percentage cannot drift."""
     fail = 0
     for crate in CRATES:
         types, fns, consts = count_upstream(crate)
@@ -249,6 +441,75 @@ def self_test():
               "figures in docs/API-AUDIT.md are no longer comparable with the "
               "earlier snapshots", file=sys.stderr)
         return 1
+
+    # (2) THE TWO ARTIFACTS CANNOT DRIFT: the audited renames are exactly the
+    #     ledger's `matched` rows. A rename in LOGGED_RENAMES with no matched
+    #     ledger row cannot be credited (and vice versa — a ledger `matched`
+    #     row the tool does not credit is the same lie, mirrored).
+    matched = ledger_matched_names(clone_map)
+    extra_in_map = sorted(set(AUDITED_RENAMES) - matched)
+    missing_from_map = sorted(matched - set(AUDITED_RENAMES))
+    if extra_in_map or missing_from_map:
+        print("self-test: FAILED — LOGGED_RENAMES and the %s ledger disagree: "
+              "in the map but not the ledger: %s; in the ledger but not the map: %s"
+              % (clone_map, extra_in_map, missing_from_map), file=sys.stderr)
+        fail = 1
+    else:
+        print("self-test: the %d audited renames and the ledger's matched rows "
+              "agree — both ways, no drift" % len(AUDITED_RENAMES))
+
+    # (3) Every audited carrier RESOLVES in the public surface (a type or a
+    #     pub fn). An entry whose carrier is nowhere credits nothing — the
+    #     ledger would say matched while the tool scores a gap.
+    surf = ours_surface()
+    ours_types, ours_fns = set(), set()
+    for ns in surf:
+        ours_types |= set(surf[ns]["types"])
+        for f in surf[ns]["fns"]:
+            ours_fns.add(f.split(".")[-1])
+    unresolved = sorted((t, c) for t, c in AUDITED_RENAMES.items()
+                        if c not in ours_types and c not in ours_fns)
+    if unresolved:
+        print("self-test: FAILED — %d audited renames carry a carrier that is "
+              "not in the public surface: %s" % (len(unresolved), unresolved),
+              file=sys.stderr)
+        fail = 1
+    else:
+        methods = sorted(t for t, c in AUDITED_RENAMES.items() if c in ours_fns)
+        print("self-test: all %d audited carriers resolve in the public surface "
+              "(%d type-carried, %d method-carried: %s)"
+              % (len(AUDITED_RENAMES), len(AUDITED_RENAMES) - len(methods),
+                 len(methods), methods))
+
+    # (4) TEETH: dropping one audited entry moves the number. Remove "Slot"
+    #     (their worker.rs:33 → temporalio.core.WftSlot) and the client crate's
+    #     ported count must fall by exactly one — the percentage is earned by
+    #     the map, not by accident.
+    client_types = count_upstream("client")[0]
+    def credit(renames):
+        n = 0
+        for t in client_types:
+            ours_name = renames.get(t)
+            if (t in ours_types or snake_to_pascal(t) in ours_types
+                    or (ours_name and (ours_name in ours_types
+                                       or ours_name in ours_fns))):
+                n += 1
+        return n
+    without_slot = {k: v for k, v in LOGGED_RENAMES.items() if k != "Slot"}
+    with_n, without_n = credit(LOGGED_RENAMES), credit(without_slot)
+    if with_n - without_n != 1 or "Slot" not in client_types:
+        print("self-test: FAILED — dropping the Slot entry moved the client's "
+              "ported count by %d (expected 1: %d → %d)"
+              % (with_n - without_n, with_n, without_n), file=sys.stderr)
+        fail = 1
+    else:
+        print("self-test: the client's ported count is earned by the map — "
+              "dropping one entry moves it %d → %d (%.1f %% → %.1f %% of %d)"
+              % (with_n, without_n, 100.0 * with_n / len(client_types),
+                 100.0 * without_n / len(client_types), len(client_types)))
+
+    if fail:
+        return 1
     print("self-test: the method reproduces PR #85's published upstream figures "
           "exactly — the snapshots stay comparable")
     return 0
@@ -260,23 +521,29 @@ def main(argv=None):
     ap.add_argument("--json", action="store_true")
     ap.add_argument("--ours-only", action="store_true")
     ap.add_argument("--self-test", action="store_true",
-                    help="prove the method still reproduces PR #85's published figures")
+                    help="PR #85's published figures + the rename ledger's teeth "
+                         "(map ↔ ledger agree both ways; carriers resolve; "
+                         "dropping an entry moves the number)")
     ap.add_argument("--ours-column", action="store_true",
                     help="census the CLONE-MAP's \"ours\"-column tables (API-AUDIT §7.5)")
     ap.add_argument("--clone-map", default="docs/CLONE-MAP.md",
-                    help="the CLONE-MAP to census (with --ours-column)")
+                    help="the CLONE-MAP to read (--self-test's ledger check, "
+                         "--ours-column)")
     args = ap.parse_args(argv)
 
     if args.self_test:
-        return self_test()
+        return self_test(args.clone_map)
 
     if args.ours_column:
         return print_ours_column(args.clone_map)
 
     ours = ours_surface()
     ours_types = set()
+    ours_fns = set()
     for ns in ours:
         ours_types |= set(ours[ns]["types"])
+        for f in ours[ns]["fns"]:
+            ours_fns.add(f.split(".")[-1])
 
     if args.ours_only:
         for ns in sorted(ours):
@@ -299,26 +566,53 @@ def main(argv=None):
             result["ours"][ns] = row
 
     total_types = total_ported = 0
+    total_by_name = total_by_rename = 0
     for crate in CRATES:
         types, fns, consts = count_upstream(crate)
         result["theirs"][crate] = {"types": len(types), "fns": len(fns),
                                    "consts": len(consts),
                                    "total": len(types) + len(fns) + len(consts)}
         ported, missed = [], []
+        # WHY a name is credited — the basis of the percentage, per name:
+        #   identifier      — the upstream name (snake→Pascal) IS an ours type.
+        #   logged-rename   — credited ONLY via LOGGED_RENAMES; the carrier is
+        #                     recorded so the report can print it (type or method).
+        reasons, carriers = {}, {}
         for t in types:
             total_types += 1
             ours_name = LOGGED_RENAMES.get(t)
-            if (t in ours_types or snake_to_pascal(t) in ours_types
-                    or (ours_name and ours_name in ours_types)):
+            if t in ours_types or snake_to_pascal(t) in ours_types:
                 total_ported += 1
                 ported.append(t)
+                reasons[t] = "identifier"
+            elif ours_name and (ours_name in ours_types or ours_name in ours_fns):
+                total_ported += 1
+                ported.append(t)
+                reasons[t] = "logged-rename"
+                carriers[t] = ours_name
             else:
                 missed.append(t)
+        by_name = sum(1 for t in ported if reasons[t] == "identifier")
+        by_rename = len(ported) - by_name
+        total_by_name += by_name
+        total_by_rename += by_rename
         result["coverage"][crate] = {"theirs": len(types), "ported": len(ported),
-                                     "deferred": len(missed), "missed": sorted(missed)}
+                                     "deferred": len(missed), "missed": sorted(missed),
+                                     "by_name": by_name, "by_logged_rename": by_rename,
+                                     "logged_renames": {t: carriers[t]
+                                                        for t in sorted(ported)
+                                                        if reasons[t] == "logged-rename"}}
     result["total"] = {"theirs": total_types, "ported": total_ported,
                        "deferred": total_types - total_ported,
-                       "coverage_pct": round(100.0 * total_ported / total_types, 1)}
+                       "coverage_pct": round(100.0 * total_ported / total_types, 1),
+                       "by_name": total_by_name, "by_logged_rename": total_by_rename}
+    result["basis"] = {
+        "ported": total_ported, "by_name": total_by_name,
+        "by_logged_rename": total_by_rename,
+        "audited_renames": {"count": len(AUDITED_RENAMES),
+                            "names": sorted(AUDITED_RENAMES),
+                            "date": "2027-01-07", "branch": "feat/logged-renames"},
+    }
 
     if args.json:
         print(json.dumps(result, indent=2))
@@ -353,6 +647,27 @@ def main(argv=None):
     tot = result["total"]
     print("| **total** | **%d** | **%d** | **%d** | **%.1f %%** |" %
           (tot["theirs"], tot["ported"], tot["deferred"], tot["coverage_pct"]))
+    print()
+    print("**Basis** — every credited name by reason, so no percentage is bare "
+          "(2027-01-07, `feat/logged-renames`):")
+    print()
+    print("| crate | ported | by identifier match | by logged rename |")
+    print("|---|---:|---:|---:|")
+    for crate in CRATES:
+        c = result["coverage"][crate]
+        print("| `temporalio-%s` | %d | %d | %d |" %
+              (crate, c["ported"], c["by_name"], c["by_logged_rename"]))
+    print("| **total** | **%d** | **%d** | **%d** |" %
+          (tot["ported"], tot["by_name"], tot["by_logged_rename"]))
+    print()
+    print("The %d logged renames (upstream → ours carrier; the carrier kind, and "
+          "the ledger row carrying file:line on both sides):" % tot["by_logged_rename"])
+    print()
+    for crate in CRATES:
+        for t, carrier in sorted(result["coverage"][crate]["logged_renames"].items()):
+            kind = "method" if (carrier not in ours_types and carrier in ours_fns) else "type"
+            tag = "audited 2027-01-07" if t in AUDITED_RENAMES else "earlier lane"
+            print("- `%s` (%s): `%s` — %s, %s" % (t, crate, carrier, kind, tag))
     return 0
 
 

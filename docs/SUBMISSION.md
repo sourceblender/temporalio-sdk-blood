@@ -288,9 +288,10 @@ self-test still reproduces PR #85's published upstream figures exactly.
 | **our** `temporalio.sdk` | 51 | 77 | 6 | 134 |
 | **our** `temporalio.workflow` *(out of scope upstream)* | 56 | 91 | 0 | 147 |
 
-**Type-level coverage: 42.5 %** — 192 of their 452 public types have a counterpart
-(`temporalio-client` 74/179 = 41.3 %, `temporalio-common` 68/89 = 76.4 %,
-`temporalio-common-wasm` 24/99 = 24.2 %, `temporalio-sdk` 26/85 = 30.6 %).
+**Type-level coverage: 52.0 %** — 235 of their 452 public types have a counterpart
+(`temporalio-client` 117/179 = 65.4 %, `temporalio-common` 68/89 = 76.4 %,
+`temporalio-common-wasm` 24/99 = 24.2 %, `temporalio-sdk` 26/85 = 30.6 %). The 43-name
+increase is **audited renaming, not new code** — see the note below.
 **Ported RPCs: 37 of 241** (37 of 123 `WorkflowService` declarations). The other two
 denominators are 28 proxier-style `WorkflowService::` sites (all ported; not "reachable" —
 `PollWorkflowTaskQueue` is missing from that 28) and 54 any-call-site names in upstream
@@ -311,6 +312,22 @@ unchanged. **#120 and #121 did not move the coverage at all** — re-verified at
 still **42.5 %** (192 of 452), because neither landing added a *mapped* public type name. The
 current figures come from `python3 tools/api-audit-count.py`, whose `--self-test` still
 reproduces PR #85's published upstream figures exactly.*
+
+*Re-measured 2027-01-05 at `feat/logged-renames`. **Coverage moved 42.5 % → 52.0 %
+(192 → 235 of 452) with zero new code**, and the honest description of the move is
+*bookkeeping that had to be audited first*: PR #125 found 46 of `temporalio-client`'s
+105 apparent gaps were **false absences** — the type is ported under another name or
+folded inline — and this lane re-tried each of the 46 as a refutation. **43 survive and
+are logged; 3 are partial** and are booked as `different`, not `matched`, which is why
+client is **117/179 = 65.4 %** and not the pre-audit 67.0 %. The three partials are named
+with what's missing (`ListSchedulesStream` lazy-vs-eager, `PayloadLimitsClient`
+validation breadth, `WorkflowUpdateWithStartOptions`'s four absent option fields). The
+same audit **refuted 10 of the 14 "blocked on a Blood collection" labels** — bucket (b)
+is 4, not 14 — so the client story is now "14 trait-shaped, 40 riding a standing
+deferral, 4 a real std seam", not one vague container excuse. `tools/api-audit-count.py`
+prints the **basis** of every credited name (identifier match vs logged rename, carrier
+kind), and its `--self-test` proves the map and the ledger agree both ways and that
+deleting one entry moves client 117 → 116.*
 
 *(The `bc1b8b8` reading — client 113/392/18/**523**, common 31/167/15/**213**, core
 283/896/51/**1230**, workflow 54/89/0/**143**, **30.3 %** coverage (137 of 452) — and the
