@@ -14,7 +14,10 @@ namespace temporalio.common
 // `google.protobuf.Timestamp` and `google.protobuf.Duration` have no `std.Json` impl, and
 // Blood's externally tagged enum is `{"Variant":{"0":...}}` rather than prost's newtype
 // `{"Variant":{fields}}`. This file is the hand-written mirror for the event types their
-// history-JSON legs actually use. Any other attribute variant fails closed — it is not
+// history fixtures actually contain. Measured 2027-01-03 against
+// `sdk-core/tests/histories/*.json` and the length-delimited gold `.bin`:
+// the five variants below, plus `ActivityTaskScheduled`, `MarkerRecorded`, and
+// `WorkflowExecutionSignaled`. Any other attribute variant fails closed — it is not
 // dropped.
 
 /// JSON conversion failed (the `Json` half of their `WorkflowHistoryError`).
@@ -272,6 +275,62 @@ priv struct HjCompleted {
     pub new_execution_run_id: str = "",
 }
 
+/// `temporal.api.common.v1.ActivityType` — one string. The gold histories and
+/// `add_activity_task_scheduled` set `name` and nothing else.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct HjActivityType {
+    pub name: str = "",
+}
+
+/// Fields the gold `.bin` and the history builder set on an activity schedule.
+/// `header` / `retry_policy` / `session_options` are absent in those histories;
+/// a populated one fails closed rather than being dropped.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct HjActivityScheduled {
+    pub activity_id: str = "",
+    pub activity_type: std.Option<HjActivityType> = .None,
+    pub task_queue: std.Option<HjTaskQueue> = .None,
+    pub header: std.Option<HjAbsent> = .None,
+    pub input: std.Option<HjPayloads> = .None,
+    pub schedule_to_close_timeout: std.Option<str> = .None,
+    pub schedule_to_start_timeout: std.Option<str> = .None,
+    pub start_to_close_timeout: std.Option<str> = .None,
+    pub heartbeat_timeout: std.Option<str> = .None,
+    pub workflow_task_completed_event_id: i64 = 0,
+    pub retry_policy: std.Option<HjAbsent> = .None,
+    pub use_workflow_build_id: bool = false,
+    pub priority: std.Option<HjPriority> = .None,
+    pub session_options: std.Option<HjAbsent> = .None,
+}
+
+/// Prost encodes `details` as a map of name → `Payloads` (their `HashMap`), not as
+/// an array of entries. The gold markers carry `data` and `result` and a
+/// `workflow_task_completed_event_id`. Header and failure are absent there.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct HjMarker {
+    pub marker_name: str = "",
+    pub details: std.Option<std.Map<str, HjPayloads>> = .None,
+    pub workflow_task_completed_event_id: i64 = 0,
+    pub header: std.Option<HjAbsent> = .None,
+    pub failure: std.Option<HjAbsent> = .None,
+}
+
+/// `add_we_signaled` and the gold histories set `signal_name` and `input`.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct HjSignaled {
+    pub signal_name: str = "",
+    pub input: std.Option<HjPayloads> = .None,
+    pub identity: str = "",
+    pub header: std.Option<HjAbsent> = .None,
+    pub skip_generate_workflow_task: bool = false,
+    pub external_workflow_execution: std.Option<HjAbsent> = .None,
+    pub request_id: str = "",
+}
+
 // ---------------------------------------------------------------------------------------------
 // Event conversion
 // ---------------------------------------------------------------------------------------------
@@ -360,6 +419,18 @@ priv fn attrs_from_variant(name: str, inner: str) -> temporal.api.history.v1.His
         let j: HjCompleted = decode_inner(name, inner)?
         return .WorkflowExecutionCompletedEventAttributes(completed_from_json(move j)?)
     }
+    if name == "ActivityTaskScheduledEventAttributes" {
+        let j: HjActivityScheduled = decode_inner(name, inner)?
+        return .ActivityTaskScheduledEventAttributes(activity_scheduled_from_json(move j)?)
+    }
+    if name == "MarkerRecordedEventAttributes" {
+        let j: HjMarker = decode_inner(name, inner)?
+        return .MarkerRecordedEventAttributes(marker_from_json(move j)?)
+    }
+    if name == "WorkflowExecutionSignaledEventAttributes" {
+        let j: HjSignaled = decode_inner(name, inner)?
+        return .WorkflowExecutionSignaledEventAttributes(signaled_from_json(move j)?)
+    }
     fail .Json { message: "unsupported history event attributes: ${name}" }
 }
 
@@ -383,7 +454,7 @@ priv fn attrs_to_raw(attrs: std.Option<temporal.api.history.v1.HistoryEvent_Attr
         .Some(.WorkflowExecutionTimedOutEventAttributes(_)) => unsupported_attr("WorkflowExecutionTimedOutEventAttributes")?,
         .Some(.WorkflowTaskTimedOutEventAttributes(_)) => unsupported_attr("WorkflowTaskTimedOutEventAttributes")?,
         .Some(.WorkflowTaskFailedEventAttributes(_)) => unsupported_attr("WorkflowTaskFailedEventAttributes")?,
-        .Some(.ActivityTaskScheduledEventAttributes(_)) => unsupported_attr("ActivityTaskScheduledEventAttributes")?,
+        .Some(.ActivityTaskScheduledEventAttributes(a)) => wrap_variant("ActivityTaskScheduledEventAttributes", std.json.encode(activity_scheduled_to_json(a)?)),
         .Some(.ActivityTaskStartedEventAttributes(_)) => unsupported_attr("ActivityTaskStartedEventAttributes")?,
         .Some(.ActivityTaskCompletedEventAttributes(_)) => unsupported_attr("ActivityTaskCompletedEventAttributes")?,
         .Some(.ActivityTaskFailedEventAttributes(_)) => unsupported_attr("ActivityTaskFailedEventAttributes")?,
@@ -393,8 +464,8 @@ priv fn attrs_to_raw(attrs: std.Option<temporal.api.history.v1.HistoryEvent_Attr
         .Some(.ActivityTaskCancelRequestedEventAttributes(_)) => unsupported_attr("ActivityTaskCancelRequestedEventAttributes")?,
         .Some(.ActivityTaskCanceledEventAttributes(_)) => unsupported_attr("ActivityTaskCanceledEventAttributes")?,
         .Some(.TimerCanceledEventAttributes(_)) => unsupported_attr("TimerCanceledEventAttributes")?,
-        .Some(.MarkerRecordedEventAttributes(_)) => unsupported_attr("MarkerRecordedEventAttributes")?,
-        .Some(.WorkflowExecutionSignaledEventAttributes(_)) => unsupported_attr("WorkflowExecutionSignaledEventAttributes")?,
+        .Some(.MarkerRecordedEventAttributes(a)) => wrap_variant("MarkerRecordedEventAttributes", std.json.encode(marker_to_json(a)?)),
+        .Some(.WorkflowExecutionSignaledEventAttributes(a)) => wrap_variant("WorkflowExecutionSignaledEventAttributes", std.json.encode(signaled_to_json(a)?)),
         .Some(.WorkflowExecutionTerminatedEventAttributes(_)) => unsupported_attr("WorkflowExecutionTerminatedEventAttributes")?,
         .Some(.WorkflowExecutionCancelRequestedEventAttributes(_)) => unsupported_attr("WorkflowExecutionCancelRequestedEventAttributes")?,
         .Some(.WorkflowExecutionCanceledEventAttributes(_)) => unsupported_attr("WorkflowExecutionCanceledEventAttributes")?,
@@ -657,6 +728,143 @@ priv fn completed_to_json(a: temporal.api.history.v1.WorkflowExecutionCompletedE
         result: payloads_to(a.result)?,
         workflow_task_completed_event_id: a.workflow_task_completed_event_id,
         new_execution_run_id: a.new_execution_run_id.clone(),
+    }
+}
+
+priv fn activity_scheduled_from_json(
+    move j: HjActivityScheduled,
+) -> temporal.api.history.v1.ActivityTaskScheduledEventAttributes fails { HistoryJsonError } {
+    reject_absent("header", j.header)?
+    reject_absent("retry_policy", j.retry_policy)?
+    reject_absent("session_options", j.session_options)?
+    temporal.api.history.v1.ActivityTaskScheduledEventAttributes {
+        activity_id: j.activity_id,
+        activity_type: match move j.activity_type {
+            .None => .None,
+            .Some(t) => .Some(temporal.api.common.v1.ActivityType { name: t.name }),
+        },
+        task_queue: task_queue_from(move j.task_queue),
+        input: payloads_from(j.input)?,
+        schedule_to_close_timeout: parse_opt_duration(j.schedule_to_close_timeout)?,
+        schedule_to_start_timeout: parse_opt_duration(j.schedule_to_start_timeout)?,
+        start_to_close_timeout: parse_opt_duration(j.start_to_close_timeout)?,
+        heartbeat_timeout: parse_opt_duration(j.heartbeat_timeout)?,
+        workflow_task_completed_event_id: j.workflow_task_completed_event_id,
+        use_workflow_build_id: j.use_workflow_build_id,
+        priority: priority_from(move j.priority),
+    }
+}
+
+priv fn activity_scheduled_to_json(
+    a: temporal.api.history.v1.ActivityTaskScheduledEventAttributes,
+) -> HjActivityScheduled fails { HistoryJsonError } {
+    reject_unknown("ActivityTaskScheduledEventAttributes", a.unknown.len())?
+    reject_some("header", a.header is .Some(_))?
+    reject_some("retry_policy", a.retry_policy is .Some(_))?
+    reject_some("session_options", a.session_options is .Some(_))?
+    HjActivityScheduled {
+        activity_id: a.activity_id.clone(),
+        activity_type: match a.activity_type {
+            .None => .None,
+            .Some(t) => {
+                reject_unknown("ActivityType", t.unknown.len())?
+                .Some(HjActivityType { name: t.name.clone() })
+            },
+        },
+        task_queue: task_queue_to(a.task_queue)?,
+        input: payloads_to(a.input)?,
+        schedule_to_close_timeout: format_opt_duration(a.schedule_to_close_timeout)?,
+        schedule_to_start_timeout: format_opt_duration(a.schedule_to_start_timeout)?,
+        start_to_close_timeout: format_opt_duration(a.start_to_close_timeout)?,
+        heartbeat_timeout: format_opt_duration(a.heartbeat_timeout)?,
+        workflow_task_completed_event_id: a.workflow_task_completed_event_id,
+        use_workflow_build_id: a.use_workflow_build_id,
+        priority: priority_to(a.priority)?,
+    }
+}
+
+priv fn marker_details_from(
+    move j: std.Option<std.Map<str, HjPayloads>>,
+) -> std.Vec<temporal.api.history.v1.MarkerRecordedEventAttributes_DetailsEntry> fails { HistoryJsonError } {
+    match move j {
+        .None => [],
+        .Some(m) => {
+            let keys = m.keys_view().to_vec()
+            keys.sort()
+            let out: std.Vec<temporal.api.history.v1.MarkerRecordedEventAttributes_DetailsEntry> = []
+            for k in keys {
+                let v: HjPayloads = match m.lookup(k) {
+                    .Some(p) => p,
+                    .None => fail .Json { message: "marker details key disappeared" },
+                }
+                out.push(temporal.api.history.v1.MarkerRecordedEventAttributes_DetailsEntry {
+                    key: k.clone(),
+                    value: payloads_from(.Some(v))?,
+                })
+            }
+            out
+        },
+    }
+}
+
+priv fn marker_details_to(
+    entries: std.Vec<temporal.api.history.v1.MarkerRecordedEventAttributes_DetailsEntry>,
+) -> std.Option<std.Map<str, HjPayloads>> fails { HistoryJsonError } {
+    if entries.len() == 0u64 { return .None }
+    let m = std.Map.new<str, HjPayloads>()
+    for e in entries {
+        reject_unknown("MarkerRecorded.details", e.unknown.len())?
+        match payloads_to(e.value)? {
+            .Some(p) => m.insert(e.key.clone(), p),
+            .None => m.insert(e.key.clone(), HjPayloads {}),
+        }
+    }
+    .Some(m)
+}
+
+priv fn marker_from_json(move j: HjMarker) -> temporal.api.history.v1.MarkerRecordedEventAttributes fails { HistoryJsonError } {
+    reject_absent("header", j.header)?
+    reject_absent("failure", j.failure)?
+    temporal.api.history.v1.MarkerRecordedEventAttributes {
+        marker_name: j.marker_name,
+        details: marker_details_from(j.details)?,
+        workflow_task_completed_event_id: j.workflow_task_completed_event_id,
+    }
+}
+
+priv fn marker_to_json(a: temporal.api.history.v1.MarkerRecordedEventAttributes) -> HjMarker fails { HistoryJsonError } {
+    reject_unknown("MarkerRecordedEventAttributes", a.unknown.len())?
+    reject_some("header", a.header is .Some(_))?
+    reject_some("failure", a.failure is .Some(_))?
+    HjMarker {
+        marker_name: a.marker_name.clone(),
+        details: marker_details_to(a.details)?,
+        workflow_task_completed_event_id: a.workflow_task_completed_event_id,
+    }
+}
+
+priv fn signaled_from_json(move j: HjSignaled) -> temporal.api.history.v1.WorkflowExecutionSignaledEventAttributes fails { HistoryJsonError } {
+    reject_absent("header", j.header)?
+    reject_absent("external_workflow_execution", j.external_workflow_execution)?
+    temporal.api.history.v1.WorkflowExecutionSignaledEventAttributes {
+        signal_name: j.signal_name,
+        input: payloads_from(j.input)?,
+        identity: j.identity,
+        skip_generate_workflow_task: j.skip_generate_workflow_task,
+        request_id: j.request_id,
+    }
+}
+
+priv fn signaled_to_json(a: temporal.api.history.v1.WorkflowExecutionSignaledEventAttributes) -> HjSignaled fails { HistoryJsonError } {
+    reject_unknown("WorkflowExecutionSignaledEventAttributes", a.unknown.len())?
+    reject_some("header", a.header is .Some(_))?
+    reject_some("external_workflow_execution", a.external_workflow_execution is .Some(_))?
+    HjSignaled {
+        signal_name: a.signal_name.clone(),
+        input: payloads_to(a.input)?,
+        identity: a.identity.clone(),
+        skip_generate_workflow_task: a.skip_generate_workflow_task,
+        request_id: a.request_id.clone(),
     }
 }
 
