@@ -413,7 +413,7 @@ client is **117/179 = 65.4 %** and not the pre-audit 67.0 %. The three partials 
 with what's missing (`ListSchedulesStream` lazy-vs-eager, `PayloadLimitsClient`
 validation breadth, `WorkflowUpdateWithStartOptions`'s four absent option fields). The
 same audit **refuted 10 of the 14 "blocked on a Blood collection" labels** — bucket (b)
-is 4, not 14 — so the client story is now "14 trait-shaped, 40 riding a standing
+is 4, not 14 — so the client story is now "15 not expressible in Blood, 40 riding a standing
 deferral, 4 a real std seam", not one vague container excuse. `tools/api-audit-count.py`
 prints the **basis** of every credited name (identifier match vs logged rename, carrier
 kind), and its `--self-test` proves the map and the ledger agree both ways and that
@@ -540,7 +540,7 @@ divergence exists.
 
 | divergence | what Blood forces | CLONE-MAP |
 |---|---|---|
-| **No proc macros** → declarative registration | upstream's `crates/macros` (4,166 LOC, of which `workflow_definitions.rs` is 3,893) expands `#[workflow]` / `#[signal]` / `#[query]` / `#[update]` into descriptors; Blood has no proc macros, so the port's `RegisteredWorkflow` / `SignalHandler` / `QueryHandler` / `UpdateHandler` **are** the registration data and the name-based dispatch is hand-written. The **macro surface itself is deferred** — their macro derives the descriptor from the *type*; the port hand-writes the literal with the type name as a string | §"Phase-2 step 5 (M5b-2a-1/Lang)" 2026-12-31 · §"Proc-macro decision" 2027-01-01 |
+| **No proc macros** → declarative registration | upstream's `crates/macros` is **4,166 LOC** (**3,893** of it under `src/`, the rest under `tests/`; the largest single file, `workflow_definitions.rs`, is **1,424**) and it expands `#[workflow]` / `#[signal]` / `#[query]` / `#[update]` into descriptors; Blood has no proc macros, so the port's `RegisteredWorkflow` / `SignalHandler` / `QueryHandler` / `UpdateHandler` **are** the registration data and the name-based dispatch is hand-written. The **macro surface itself is deferred** — their macro derives the descriptor from the *type*; the port hand-writes the literal with the type name as a string | §"Phase-2 step 5 (M5b-2a-1/Lang)" 2026-12-31 · §"Proc-macro decision" 2027-01-01 |
 | **No `Drop` guard** → shared-cell cancellation chain | upstream returns a slot permit in `Drop`; a Blood permit is plain data and the slot is freed by an explicit idempotent `release`. For cancellation, upstream's child token registers *push* callbacks on the parent; Blood stores no capturing closure, so the child's cell holds a **share of the parent's live cell** and propagation is observed **on read** | §"Phase-2 step 1 — core skeleton" 2026-12-31 · §"M6 Lane 8 stage 2c+2d+2e" 2027-01-01 |
 | **`fn` is not `Portable`** → sequential lang polls | a Blood function value is neither `Shareable` nor `Portable`, so a poll cannot be raced against another poll — **measured**: racing the workflow poll against the activity poll cancels the loser's `Channel.recv`. Polls stay sequential, one task per queue | §"Poll shutdown + client RPC widening" 2027-01-01 · §"Phase-2 step 5 (M5b-2a-1/Lang)" 2026-12-31 |
 | **No `sysinfo`** → the resource-based tuner is deferred | Blood has no CPU/memory sampler (`blood pkg search sysinfo` is empty), so `SlotSupplierOptions.ResourceBased` exists only so the validation rule is real; `build_tuner_holder` fails `ResourceBasedNotImplemented` rather than substituting fixed slots. **14 named upstream legs** are deferred on it (CLONE-MAP §"Resource-based verdict" lists them by name) | §"M6 L0-d — worker tuner / slot suppliers" → "Resource-based verdict" 2027-01-01 |
@@ -783,15 +783,24 @@ or a different shape — the audit tool matches *identifiers*, so it cannot see 
 | bucket | count | what it is |
 |---|---:|---|
 | **(a) ported** | **46** | the role is served — 29 under another name, 17 inline in an existing type/method/proto |
-| **(b) blocked on a Blood collection** | **14** | a client-facing enum wrapper, a channel knob, a replaceable-client wrapper, a lazy page stream |
-| **(c) rides a standing deferral** | **31** | the interceptor chain, the standalone-activity surface, the async-activity surface, the Nexus phase, the plugin surface, the operator-service path |
-| **(d) not applicable to Blood** | **14** | a trait object, an `Any` downcast, a boxed trait-object error |
+| **(b) blocked on a Blood capability — NOT a collection** | **4** | a **std channel seam** (a keep-alive knob, a DNS resolver hook, a CONNECT connector — 3 names) or a **replacement seam** (1 name) |
+| **(c) rides a standing deferral** | **40** | the interceptor chain, the standalone-activity surface, the async-activity surface, the Nexus phase, the plugin surface, the operator-service path |
+| **(d) not applicable to Blood** | **15** | a trait object, an `Any` downcast, a boxed trait-object error |
 
-**46 + 14 + 31 + 14 = 105.** By family: the interceptor input/output structs **38**, the
+**46 + 4 + 40 + 15 = 105.** By family: the interceptor input/output structs **38**, the
 standalone-activity surface **20**, the Nexus surface **11**, the plugin surface **11**, the
 async-activity surface **8**, the request-extension / call-control seams **6**, the interceptor
 chain traits **5**, the channel-options trio **3**, the operator-service pair **2**, the
 replaceable-client seam **1**.
+
+*(This table is the **audited** split (CLONE-MAP §"The `temporalio-client` surface — the 105
+unexamined names, ledgered" → "The enumeration"). The previous reading here — **(b) 14,
+(c) 31, (d) 14** — was the **pre-audit** labelling, and the audit **refuted 10 of the (b) 14**
+("not one of them is a HashMap-of-anything, an `Arc<dyn Any>` or a heterogeneous map"): 9 were
+already expressible and moved to (c), and 1 (`ListActivitiesStream`, a `Pin<Box<dyn Stream>>`)
+was a trait object in disguise and moved to (d). The **59 genuinely absent** figure is unchanged
+either way — 4 + 40 + 15 = 59 — so the headline never moved; only the reasons did. The family
+counts and the 105 denominator are unchanged too.)*
 
 **What would move the number, ranked:** (1) **log the 46 renames in the tool's
 `LOGGED_RENAMES` map — 46 names, zero new code**, taking `temporalio-client` from

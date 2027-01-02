@@ -10,11 +10,11 @@ path and commit); the vendored `.proto` trees keep their own upstream licenses.
 I am asking whether an independent-language port of this SDK is in scope for this repository, and if
 so, what a good home for it looks like.
 
-*(Everything below was measured at the tip of this merge — **136 PRs opened, 135 merged** before this
+*(Everything below was measured at the tip of this merge — **143 PRs opened, 142 merged** before this
 branch's own landing; #16 is the one closed-unmerged PR — by re-running the tools named
 beside each figure. The counts since the `8904f75` reading are in
 [`docs/SUBMISSION.md`](SUBMISSION.md) §1; the headline figures here were **re-measured on
-2027-01-02 at `946d8f9`**, not carried forward. The longer audit
+2027-01-02 at `a397abc`**, not carried forward. The longer audit
 trail is in [`docs/SUBMISSION.md`](SUBMISSION.md), measured at the same commit.)*
 
 ## What is demonstrated
@@ -71,13 +71,15 @@ denominator. Leg rows are also not unique upstream tests — the roll-up keys on
 **The leg denominator is measured: 1,675 declared, 702 booked, 102 inapplicable, 16 duplicates,
 855 genuinely unlanded.** `tools/leg-inventory.py` joins every declared upstream test fn against the
 ledger's booked rows and classifies the residue into five buckets ([docs/LEG-INVENTORY.md](LEG-INVENTORY.md)
-carries the canonical block; `--check` gates it, as the eighth CI job since PR #139). Of the 702
-booked, **229 are §115-search false absences** — landed-but-unbooked — booked by the inventory
-itself (160, a 13.6 % rate over its residue) and by the scenario adjudication that followed
-(69 more; the ≥70 % word-overlap band converted 34.9 % full-landing, the 50–70 % band 0 %).
-Every one is a booking, not a landing. The **68 deferred legs are the known-unlanded BOOKED set**
-(each naming its blocking symbol), but they were never the whole LEG set: 786 more fns are the
-measured tail. Before 2027-01-02 the roll-up said **17 deferred leg
+carries the canonical block; `--check` gates it, as the **eighth** of the nine ledger gates since
+PR #139). Of the 702 booked, **229 are §115-search false absences** — landed-but-unbooked — booked
+by the inventory itself (160, a **13.6 %** rate over the **pre-inventory** 1,174-fn residue) and
+by the scenario adjudication that followed (69 more; the ≥70 % word-overlap band converted
+**34.9 %** to full landings, the 50–70 % band **0 %**). Every one is a booking, not a landing. The
+combined rate is **229 of the 1,134-fn residue = 20.2 %**. The **68 deferred legs are the
+known-unlanded BOOKED set** (each naming its blocking symbol), but they were never the whole LEG
+set: the 855 residue is **68 + 786 with no port test of that name + 1 §115 false-name-hit
+ruling**. Before 2027-01-02 the roll-up said **17 deferred leg
 rows** while **21 upstream legs named as blocked or unportable in the non-counted blocker tables
 appeared in NO counted row** — the headline was accurate about what it measured and smaller than
 the honest denominator, in the flattering direction. Those 21 are now booked (10 of them were
@@ -86,13 +88,27 @@ honest if the search for its own omissions is mechanical** — PR #127's report 
 tables is what made them discoverable, which is the argument for **reporting** rather than silently
 recounting. The status-less exception line does not move: a blocker inventory is not a parity table.
 
+**And 855 is an upper bound, not a floor.** The tool bands the residue by best word-overlap
+against the port's test names; the scenario adjudication **tested those bands** by ruling each
+fn on both sides. The ≥70 % band converted **34.9 %** to full landings; the 50–70 % band
+converted **0 %** — 13 partial, 15 not-landed, **zero** landed — because in 11 of those 13 the
+carrying test cites a **different** upstream oracle. **The overlap found the neighbour, not the
+leg.** So **127 of the 238 ≥50 %-candidate fns are still un-adjudicated**, the mid band needs a
+*different* method (reading the upstream oracle against the port's, side by side), and the number
+cannot yet be called honest. The measured rates are in
+[docs/SUBMISSION.md](SUBMISSION.md) §1.3 and
+[docs/LEDGER-AUDIT.md](LEDGER-AUDIT.md) §11.21.
+
 ## How to verify in 10 minutes
 
 **Executed end-to-end on 2027-01-02 at `946d8f9`, in a fresh clone, by someone
 who had not seen this repo before.** The transcript — every command, every
 result, every wall-clock time, and every step that failed as written — is
 [`docs/VERIFY-LOG.md`](VERIFY-LOG.md). Read it if you want the receipts; this
-is the short version.
+is the short version. **The gate list has grown since that run** (`api-audit-count.py
+--check`, `leg-inventory.py --check` and `gate-inventory.py --check` landed after
+it), so the transcript's step list is shorter than the block below; the added
+commands are the same ones CI runs, and **all nine gates are green at `a397abc`**.
 
 **Two prerequisites, both stated up front because a stranger cannot guess
 them:**
@@ -108,9 +124,9 @@ sh tools/ci-setup.sh blood
 export PATH="$HOME/.blood/bin:$PATH"
 blood --version          # -> blood 0.0.28
 
-# 2. the upstream reference checkout, for the two gates that measure UPSTREAM's
-#    tree (api-audit, machine-compare). READ-ONLY; point the tools at it if it
-#    is not at ~/Projects/sdk-rust. CI checks out the same pinned ref.
+# 2. the upstream reference checkout, for the three gates that measure UPSTREAM's
+#    tree (api-audit, machine-compare, leg-inventory). READ-ONLY; point the tools
+#    at it if it is not at ~/Projects/sdk-rust. CI checks out the same pinned ref.
 git clone https://github.com/temporalio/sdk-rust.git ~/Projects/sdk-rust
 git -C ~/Projects/sdk-rust checkout 5aee6c924f036acff448acb07422745c7e348a95
 ```
@@ -131,16 +147,18 @@ python3 tools/api-audit-count.py --self-test      # -> the method did not drift,
 python3 tools/machine-compare.py --check          # -> every machine-table divergence is documented
 python3 tools/machine-compare.py --self-test      # -> the gate above has teeth
 python3 tools/doc-dates.py --check                # -> no doc date is outside [2026-12-31, 2027-01-02]
+python3 tools/leg-inventory.py --check            # -> docs/LEG-INVENTORY.md's denominator is current
 python3 tools/gate-inventory.py --check           # -> every tools/ --check and --self-test is a CI step
 python3 tools/gate-inventory.py --self-test       # -> an unwired check is red; an unclassifiable usage block is not a clean result
 ```
 
 **Two notes on the clone.** Do **not** use `--depth 1`: `doc-dates.py` measures
 against the repository's *first* commit, and on a shallow clone it refuses
-("shallow repository; … Fetch the full history"). And the two upstream-measuring
+("shallow repository; … Fetch the full history"). And the three upstream-measuring
 gates read `~/Projects/sdk-rust` by default; if your checkout is elsewhere, set
-`API_AUDIT_UPSTREAM_ROOT=<path>/crates` and pass
-`--upstream-dir <path>/crates/sdk-core/src/worker/workflow/machines`.
+`API_AUDIT_UPSTREAM_ROOT=<path>/crates`, pass
+`--upstream-dir <path>/crates/sdk-core/src/worker/workflow/machines`, and give
+`leg-inventory.py` `--upstream <path>`.
 
 **Timing, measured:** ~2 min 30 s for a reviewer who already has Blood 0.0.28
 installed and a dev server up; ~3 min cold (adding the toolchain download).
@@ -155,18 +173,23 @@ next `ShutdownWorker` and the next first poll both lose. **Run one live suite at
 starting one (`temporal operator namespace describe --namespace default --address 127.0.0.1:7233`),
 and stop the other one rather than sharing the bucket — the whole point of the ceiling.
 
-**The eight enforced gates, plus the meta-gate, and the bug each was born from.** Each is a CI job with its own required
+**The nine enforced gates, and the bug each was born from.** Each is a CI job with its own required
 check name, so a failure reports as *that gate* failing, not as a confusing `test` failure. The count
-here had drifted (six written down while seven jobs existed; then seven written down while eight
-ran) — that drift is what the meta-gate exists to make visible.
+here had drifted twice (six written down while seven jobs existed; then seven written down while eight
+ran) — that drift is what the meta-gate exists to make visible. **Nine** = the `test` job's three
+standing steps (`blood check` · `blood test` · `blood lint`) plus the eight ledger jobs `build`,
+`status`, `parity`, `doc-dates`, `leg-inventory`, `api-audit`, `machine-compare`, `gate-inventory`.
+CI also runs `codegen-reproducible`, `live-client` and `interop-rust`, which are build and
+integration steps rather than ledger gates; with the `changes` filter and the `test` matrix's two
+OS rows, **`.github/workflows/ci.yml` declares 13 jobs and expands to 14 job instances**.
 
 | gate | protects against | born from |
 |---|---|---|
-| `blood check` · `blood test` · `blood lint` | type errors, behavioural regressions, lint drift | the standing gates. `blood lint`'s baseline is **3** intentional advice findings |
+| `blood check` · `blood test` · `blood lint` | type errors, behavioural regressions, lint drift | the standing gates. `blood lint`'s baseline is **3** intentional advice findings (two `bool_param_flag`, one `swappable_str_params`) |
 | `blood build` (`tools/build-examples.sh`) | compiles under `check`, fails under `build` | `main` shipped **27 `unbound_name` rejections** — a `*_tests.blood` file is excluded from a *build* but included in *check*, so a helper defined in a test file was out of the build's scope while its callers were in; `check`/`test`/`lint` all passed. CI had never run `blood build` |
-| `status.sh --check` | README Status-block drift | five numbers every landing invalidated; three lanes hand-refreshed the block and the gatekeeper corrected it twice — once for an off-by-one from a loose `rg` pattern, once for a half-updated block. Two further teeth live in the same job: a `set -e` exit used to hide a failing suite before the diagnostic ran, and the verdict cache used to serve a tally computed *before* a merge (`BLOOD_NO_VERDICT_CACHE=1`; `--self-test` breaks one number at a time) |
+| `status.sh --check` | README Status-block drift | five numbers every landing invalidated; three lanes hand-refreshed the block and the gatekeeper corrected it twice — once for an off-by-one from a loose `rg` pattern, once for a half-updated block. Two further teeth live in the same job: a `set -e` exit used to hide a failing suite before the diagnostic ran, and the verdict cache used to serve a tally computed *before* a merge (`BLOOD_NO_VERDICT_CACHE=1`; `--self-test` breaks one number at a time). **Then #142: the gate itself was red for two merges because its offline measurement did not clear `TEMPORAL_LIVE`, so CI's `live-client` runner — which exports it — measured 1303/9 where the README's offline row says 1212/100. The README was right and the gate was wrong** |
 | `count-parity.py --check` | a stale parity roll-up | a lane added tables and the roll-up stayed at 44/445 while the tree measured 46/467 — nothing failed for a full landing. It fails when `docs/COUNTS.md`'s aggregate lines *or* its per-unit lines disagree, including when the unit sub-counts are wrong but their sum is right. The unit is read from the header: PR #117's name-rows had been counted as legs, and `deferred` read 42 where 21 were legs and 21 were names |
-| `api-audit-count.py --check` and `--self-test` | method drift, and a coverage block left behind | the coverage percentage was recomputed by hand. `--self-test` measures the upstream tree at the pinned sdk-rust ref and asserts the figures are byte-for-byte PR #85's published ones, and proves `--check` rejects a stale block. `--check` compares the canonical coverage table in `docs/API-AUDIT.md` whole-string against the measurement. This doc quotes the percentage in prose; it does not carry a second copy of that block |
+| `api-audit-count.py --check` and `--self-test` | method drift, and a coverage block left behind | the coverage percentage was recomputed by hand. `--self-test` measures the upstream tree at the pinned sdk-rust ref and asserts the figures are byte-for-byte PR #85's published ones, and proves `--check` rejects a stale block. `--check` compares the canonical coverage table in `docs/API-AUDIT.md` whole-string against the measurement. This doc quotes the percentage in prose; it does not carry a second copy of that block. **Then #143: the job claimed it needed no toolchain while `--self-test` calls `blood map --sig`, so on a runner with no `blood` the job died in `FileNotFoundError` before either flag ran** — a gate that cannot start enforces nothing |
 | `doc-dates.py --check` | divergence stamps outside the repo's own history | PR #130's sweep moved **220 date tokens on 197 lines**: every commit here is dated `2026-12-31`…`2027-01-02` while the docs ran up to four days ahead — one line was stamped four days ahead of every commit and "amended" a day before that stamp, an amendment dated before what it amends. Dated entries are how a reader tells a port bug from a chosen difference; stamps outside the history make the ordering fiction. Its first catch was the gatekeeper's own merge. |
 | `machine-compare.py --check` | an undocumented machine-table divergence | the "leg for leg" claim was hand-parsed, and a non-greedy `.*?` dropped every leg whose event carries a payload type. The paren-balanced scanner found **4 port-only `ACTIVITY` rows** the document never mentioned. `--check` fails when a divergence is not in MACHINE-INV.md §3 |
 | `leg-inventory.py --check` | a stale leg denominator | PR #136 shipped the tool with a working `--check` and **no CI job**. Two landings later the doc still said 682 booked rows while the tree measured 709, and nothing went red. #139 wired it as its own required check |
@@ -175,12 +198,19 @@ ran) — that drift is what the meta-gate exists to make visible.
 ## Divergences, grouped
 
 Every intentional difference is a dated entry in [`docs/CLONE-MAP.md`](CLONE-MAP.md) — 15 live
-entries in the top-level divergence log (2 more marked STALE and superseded) plus 52 per-lane
+entries in the top-level divergence log (2 more marked STALE and superseded) plus **46** per-lane
 "Divergences" lists inside the slice sections. The full tables, with CLONE-MAP citations, are in
 [`docs/SUBMISSION.md`](SUBMISSION.md) §3.
 
+*(The counts above are re-derived from `docs/CLONE-MAP.md` at `a397abc`: the top-level
+"## Divergence log" carries **17** `- ` entries, of which **2** are marked `STALE`, leaving
+**15 live**; and the per-lane lists are the **46** `Divergences` headings (32 `### Divergences`
++ 14 `Divergences:`), spread over 45 sections — §"Parity 3" carries two. The previous reading of
+"52 per-lane" was a hand count that had drifted.)*
+
 **Language-forced (5) — Blood cannot do what Rust can.** **No proc macros → declarative
-registration**: upstream's `crates/macros` (4,166 LOC, of which `workflow_definitions.rs` is 3,893)
+registration**: upstream's `crates/macros` is **4,166 LOC** (**3,893** of it under `src/`, the
+rest under `tests/`; the largest single file, `workflow_definitions.rs`, is **1,424**), and it
 expands `#[workflow]`/`#[signal]`/`#[query]`/`#[update]` into descriptors, so in the port
 `RegisteredWorkflow`/`SignalHandler`/`QueryHandler`/`UpdateHandler` **are** the registration data
 and dispatch is hand-written. **No `Drop` → shared-cell cancellation chain**: upstream frees a slot
@@ -299,9 +329,14 @@ dropped: upstream delivers server-initiated activity cancellation over the **Nex
   scenario-level search found genuinely absent. The same audit found **46 of client's 105
   apparent gaps were false absences** — the type is ported under another name or folded inline —
   and those are booked as matched *names*, not as new tests, so the leg count never moved.
-  Of the 40, **14** ride the telemetry/plugins/Nexus deferrals, **14** are blocked on a Blood
-  collection type, and **31** are trait-shaped in ways Blood cannot express.
-  *(Re-measured 2027-01-02 at `946d8f9`: `tools/count-parity.py --totals` reads
+  The **59 genuinely absent** client names bucket as **40 riding a standing deferral** (the
+  interceptor chain, the standalone-activity surface, the async-activity surface, the Nexus
+  phase, the plugin surface, the operator-service path) · **15 not expressible in Blood** (a
+  trait object, an `Any` downcast, a boxed trait-object error) · **4 blocked on a Blood
+  capability** (a std channel seam ×3, a replacement seam ×1). **46 + 4 + 40 + 15 = 105.**
+  *(The audit refuted the old "blocked on a Blood collection" label for 10 of its 14: not one of
+  them was a heterogeneous map.)*
+  *(Re-measured 2027-01-02 at `a397abc`: `tools/count-parity.py --totals` reads
   `contemporaneous (names): 3 tables, 126 rows, 58 matched, 7 different, 61 deferred` — the
   126 name rows now span **three** tables, and **7** of them are `different`, not `matched`.)*
 - **Client mTLS and a differing SNI.** An `https://` target or a set `tls_options` opens

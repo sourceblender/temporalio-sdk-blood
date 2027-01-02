@@ -1198,12 +1198,21 @@ different name or a different shape — `Slot` → `temporalio.core.WftSlot`,
 whose `*Input` / `*Output` structs exist only to feed the (deferred) `ClientInterceptor` chain
 while the port serves the *operations* through its own options structs and handles.
 
-**59 of the 105 are genuinely absent**, and they bucket as **31 riding a standing deferral**
+**59 of the 105 are genuinely absent**, and they bucket as **40 riding a standing deferral**
 (the interceptor chain, the standalone-activity surface, the async-activity surface, the Nexus
-phase, the plugin surface, the operator-service path) + **14 blocked on a Blood collection**
-(a client-facing enum wrapper, a channel knob, a replaceable-client wrapper, a lazy page
-stream) + **14 not expressible in Blood** (a trait object, an `Any` downcast, a boxed
-trait-object error). **59 + 14 + 31 + 14 = 105.**
+phase, the plugin surface, the operator-service path) + **15 not expressible in Blood** (a trait
+object, an `Any` downcast, a boxed trait-object error) + **4 blocked on a Blood capability** (a
+std channel seam ×3, a replacement seam ×1). **46 + 4 + 40 + 15 = 105.**
+
+*(This is the **audited** split. The pre-audit reading, which the `feat/logged-renames` audit
+superseded, was **31 + 14 + 14** — and its own arithmetic did not close ("59 + 14 + 31 + 14 =
+105"). The audit **refuted 10 of the old bucket (b)'s 14**: not one of them was a
+HashMap-of-anything, an `Arc<dyn Any>` or a heterogeneous map — 9 were already expressible and
+moved to (c), and 1 (`ListActivitiesStream`, a `Pin<Box<dyn Stream>>`) was a trait object in
+disguise and moved to (d). The **59 genuinely absent** figure never moved — 4 + 40 + 15 = 59 —
+so only the reasons changed. The authority is
+[docs/CLONE-MAP.md](CLONE-MAP.md) §"The `temporalio-client` surface — the 105 unexamined names,
+ledgered" → "The enumeration".)*
 
 The coverage figure stays **41.3 %** because the tool cannot see a rename that is not in its
 `LOGGED_RENAMES` map, and **this lane does not change the tool** (tools/ is not this lane's).
