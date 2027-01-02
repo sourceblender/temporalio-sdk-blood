@@ -1,0 +1,869 @@
+namespace temporalio.common
+
+// Type-safe search attributes — the typed `SearchAttributes` collection, the typed
+// `SearchAttributeKey`, `SearchAttributeUpdate`, the `SearchAttributeValue` trait and the
+// SDK-owned `Timestamp` newtype.
+//
+// Ported from temporalio/sdk-rust `crates/common-wasm/src/search_attributes.rs` @ 5aee6c9.
+//
+// Divergences (docs/CLONE-MAP.md, dated 2027-01-02):
+//   * Their `SearchAttributeValue` is a SEALED trait (`mod private::Sealed` + impls). Blood
+//     traits have no supertraits, so `Sealed` has no counterpart name and the ported trait is
+//     open; the six impls (bool, i64, f64, str, Vec<str>, Timestamp) are the contract.
+//   * Their `From<prost_types::Timestamp>` / `From<Timestamp> for prost_types::Timestamp` /
+//     `From<SystemTime>` / `TryFrom<Timestamp> for SystemTime` impls become free functions
+//     (`Timestamp.from_prost` / `Timestamp.to_prost` / `timestamp_from_system_time` /
+//     `timestamp_to_system_time`): Blood has no `From` trait with associated types, and a free
+//     function per source type is the idiom. The SystemTime role is `std.time.Timestamp` — the
+//     same equation `wkt.blood`'s `proto_ts_to_system_time` / `system_time_to_proto_ts` make.
+//   * Their `value_set` PANICS (`.expect`) where the port's FAILS — the 2027-01-01
+//     panic-to-fail mapping (`EventGroup.with_label` in `packages/workflow`). `try_value_set`
+//     keeps their Result form.
+//   * Their `Timestamp` Display falls back to `Timestamp(seconds, nanos)` when the instant is
+//     out of chrono's range; the port's `std.Show` does the same against `std.time`'s coverage
+//     (1677-2262), which is NARROWER than chrono's — a structural difference, logged.
+//   * Their RFC3339 formatting uses chrono `SecondsFormat::Nanos` (always nine fractional
+//     digits); `std.time.format_rfc3339` is the SHORTEST form that names the instant, so the
+//     port formats the nine-digit form itself (`timestamp_to_rfc3339`).
+//   * Their `get` logs a `warn!` on a failed deserialize; the port returns `.None` silently —
+//     `try_get` is the explicit-error entry point, and Blood's `std.Log` is a service the
+//     collection does not need.
+
+/// Metadata key for the search attribute value type, kept consistent across all SDKs (their
+/// `TYPE_METADATA_KEY`).
+pub const TYPE_METADATA_KEY: str = "type"
+
+/// Errors arising from search attribute serialization or deserialization (their
+/// `SearchAttributeError`).
+///
+/// Divergence from sdk-rust: their `#[non_exhaustive]` enum has no Blood analogue; the three
+/// variants are ported as-is, and `PayloadConversion` carries the port's
+/// `PayloadConversionError` (already reduced — `EncodingError { message: str }`).
+pub enum SearchAttributeError {
+    /// Payload conversion failed.
+    PayloadConversion(PayloadConversionError),
+    /// The payload is missing required metadata or has an unexpected encoding.
+    InvalidPayload {
+        /// Description of what was wrong with the payload.
+        reason: str,
+    },
+    /// A timestamp value could not be formatted or parsed as RFC3339.
+    InvalidTimestamp(str),
+}
+
+impl std.Show for SearchAttributeError {
+    fn show(e: SearchAttributeError, mut s: str) {
+        match e {
+            .PayloadConversion(c) => {
+                s.push("failed to convert search attribute payload: ")
+                s.push(std.text.show(c))
+            },
+            .InvalidPayload { reason } => {
+                s.push("invalid search attribute payload: ")
+                s.push(reason)
+            },
+            .InvalidTimestamp(message) => {
+                s.push("invalid timestamp: ")
+                s.push(message)
+            },
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// SDK-owned Timestamp type
+// ---------------------------------------------------------------------------
+
+/// An SDK-owned timestamp for Datetime search attributes (their `Timestamp`).
+///
+/// This type decouples the public API from `google.protobuf.Timestamp`. The conversion
+/// functions are `Timestamp.from_prost` / `Timestamp.to_prost` (their `From` impls both
+/// ways) and `timestamp_from_system_time` / `timestamp_to_system_time` (their
+/// `From<SystemTime>` / `TryFrom<Timestamp> for SystemTime`).
+///
+/// The `nanos` field is ALWAYS in `[0, 999_999_999]` — `Timestamp.new` clamps — the protobuf
+/// convention their `From<SystemTime>` normalization maintains.
+@derive(std.Eq, std.Ord, std.Hash)
+pub struct Timestamp {
+    seconds: i64,
+    nanos: i32,
+}
+
+/// The maximum valid value for nanoseconds (their `MAX_NANOS`).
+pub const MAX_NANOS: i32 = 999_999_999
+
+/// Creates a new `Timestamp`.
+///
+/// # Arguments
+/// * `seconds` — seconds since the Unix epoch (negative for pre-epoch).
+/// * `nanos` — non-negative nanosecond offset within the second, in the range
+///   `[0, 999_999_999]`. Values outside this range are clamped.
+pub fn Timestamp.new(seconds: i64, nanos: i32) -> Timestamp {
+    Timestamp { seconds: seconds, nanos: std.num.clamp(nanos, 0, MAX_NANOS) }
+}
+
+/// Returns seconds since the Unix epoch.
+pub fn Timestamp.seconds(t: Timestamp) -> i64 {
+    t.seconds
+}
+
+/// Returns the nanosecond component (always in `[0, 999_999_999]`).
+pub fn Timestamp.nanos(t: Timestamp) -> i32 {
+    t.nanos
+}
+
+/// Returns this timestamp as a `google.protobuf.Timestamp` (their `to_prost` + their
+/// `From<Timestamp> for prost_types::Timestamp` — the same conversion, one function).
+pub fn Timestamp.to_prost(move t: Timestamp) -> google.protobuf.Timestamp {
+    google.protobuf.Timestamp { seconds: t.seconds, nanos: t.nanos }
+}
+
+/// A `google.protobuf.Timestamp` -> `Timestamp` (their `From<prost_types::Timestamp>`).
+/// Their impl routes through `Timestamp::new`, so an out-of-range `nanos` clamps here too.
+pub fn Timestamp.from_prost(move ts: google.protobuf.Timestamp) -> Timestamp {
+    Timestamp.new(ts.seconds, ts.nanos)
+}
+
+/// `std.time.Timestamp` -> `Timestamp` (their `From<std::time::SystemTime>`).
+///
+/// Their impl normalizes a pre-epoch instant to the protobuf convention — nanos always
+/// non-negative, e.g. 1.25s before epoch is `{ seconds: -2, nanos: 750_000_000 }`. The port
+/// reuses `wkt.blood`'s `split_nanos`, which produces exactly that normalization (a negative
+/// ns floor-divides the seconds and carries the remainder positive).
+pub fn timestamp_from_system_time(st: std.time.Timestamp) -> Timestamp {
+    let parts: (i64, i32) = split_nanos(st.ns)
+    Timestamp.new(parts.0, parts.1)
+}
+
+/// `Timestamp` -> `std.time.Timestamp` (their `TryFrom<Timestamp> for SystemTime`).
+///
+/// Their impl is `checked_add` / `checked_sub` on the epoch and fails with
+/// `InvalidTimestamp("timestamp out of SystemTime range")` when the instant is out of range;
+/// the port's `.None` is the same observable — `std.time.Timestamp` carries nanoseconds as an
+/// `i64`, so the only failure is the seconds multiplication overflowing. (The house equation
+/// for `TryFrom<SystemTime>` is `.None`, not `.Err` — `wkt.blood`'s `proto_ts_to_system_time`.)
+pub fn timestamp_to_system_time(t: Timestamp) -> std.Option<std.time.Timestamp> {
+    let total: std.Option<i64> = try {
+        .Some(std.i64.checked_add(std.i64.checked_mul(t.seconds, NANOS_PER_SECOND)?, t.nanos.to_i64())?)
+    } catch {
+        std.Overflow => .None,
+    }
+    match total {
+        .Some(ns) => .Some(std.time.Timestamp { ns: ns }),
+        .None => .None,
+    }
+}
+
+impl std.Show for Timestamp {
+    /// Their `Display`: the RFC3339 string (e.g. `2023-11-14T22:13:20.000000000Z`), falling
+    /// back to `Timestamp(seconds, nanos)` when the instant is out of range — the same shape,
+    /// against `std.time`'s coverage instead of chrono's.
+    fn show(t: Timestamp, mut s: str) {
+        match timestamp_to_rfc3339(t) {
+            .Ok(rfc) => s.push(rfc),
+            .Err(_) => {
+                s.push("Timestamp(")
+                std.text.push_i64(mut s, t.seconds)
+                s.push(", ")
+                std.text.push_i64(mut s, t.nanos.to_i64())
+                s.push(")")
+            },
+        }
+    }
+}
+
+/// Format a `Timestamp` as an RFC3339 string with NINE fractional digits (chrono's
+/// `SecondsFormat::Nanos`, their `timestamp_to_rfc3339`).
+///
+/// `std.time.format_rfc3339` emits the SHORTEST form that names the instant (no fraction for
+/// a whole second, `.5` not `.500000000`), so the port builds the nine-digit form from the
+/// civil date and time. Out-of-range instants fail with `InvalidTimestamp` — their
+/// `DateTime::from_timestamp` failure — and the range bound is `std.time`'s civil coverage
+/// (1677-2262), not chrono's wider one.
+priv fn timestamp_to_rfc3339(t: Timestamp) -> std.Result<str, SearchAttributeError> {
+    let total: std.Result<i64, SearchAttributeError> = try {
+        .Ok(std.i64.checked_add(std.i64.checked_mul(t.seconds, NANOS_PER_SECOND)?, t.nanos.to_i64())?)
+    } catch {
+        std.Overflow => .Err(.InvalidTimestamp(timestamp_out_of_range_msg(t))),
+    }
+    let ns: i64 = match total {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    // The civil-day range check reproduces their "cannot represent as DateTime" failure.
+    let days: i64 = ns / 86_400_000_000_000
+    if days < std.time.CIVIL_MIN_DAY || days > std.time.CIVIL_MAX_DAY {
+        return .Err(.InvalidTimestamp(timestamp_out_of_range_msg(t)))
+    }
+    let dt = std.time.utc(std.time.Timestamp { ns: ns })
+    let built: str = std.time.format_date(dt.date)
+    built.push("T")
+    built.push(std.time.format_time(dt.time))
+    built.push(".")
+    push_nanos9(mut built, dt.time.nano)
+    built.push("Z")
+    .Ok(built)
+}
+
+/// Their `format!("cannot represent seconds={} nanos={} as DateTime", …)` message.
+priv fn timestamp_out_of_range_msg(t: Timestamp) -> str {
+    let m: str = "cannot represent seconds="
+    std.text.push_i64(mut m, t.seconds)
+    m.push(" nanos=")
+    std.text.push_i64(mut m, t.nanos.to_i64())
+    m.push(" as DateTime")
+    m
+}
+
+/// Nine zero-padded fractional digits — `0` is `000000000`, `500000000` is `500000000`.
+priv fn push_nanos9(mut out: str, nano: u32) {
+    let digits: str = ""
+    let dg: str = digits
+    std.text.push_u64(mut dg, nano.to_u64())
+    let missing: u64 = 9 - dg.len()
+    if missing > 0 {
+        let zeros: str = ""
+        let zs: str = zeros
+        let i: u64 = 0
+        while i < missing {
+            zs.push("0")
+            i += 1
+        }
+        out.push(zs)
+    }
+    out.push(dg)
+}
+
+/// Parse an RFC3339 string into a `Timestamp` (their `rfc3339_to_timestamp`).
+///
+/// Surrounding quotes are stripped — some SDKs or raw payloads pass the RFC3339 string with
+/// JSON-style quotes still attached (their `trim_matches('"')`). Their parse error carries
+/// chrono's message; the port's carries the offending string (the `Malformed { at }` offset
+/// has no text analogue).
+/// Their `trim_matches('"')` — strip every leading and trailing quote.
+priv fn strip_search_attr_quotes(s: str) -> str {
+    let cur: str = s.clone()
+    while cur.starts_with("\"") {
+        cur = cur[1..].clone()
+    }
+    while cur.ends_with("\"") {
+        cur = cur[..cur.len() - 1].clone()
+    }
+    cur
+}
+
+priv fn rfc3339_to_timestamp(s: str) -> std.Result<Timestamp, SearchAttributeError> {
+    let stripped: str = strip_search_attr_quotes(s)
+    let parsed: std.Result<std.time.Timestamp, std.Malformed> =
+        try { .Ok(std.time.parse_rfc3339(stripped)?) } catch { std.Malformed { .. } => .Err(std.Malformed { at: 0 }) }
+    let st: std.time.Timestamp = match parsed {
+        .Ok(v) => v,
+        .Err(_) => {
+            let m: str = "failed to parse RFC3339 '"
+            m.push(stripped)
+            m.push("'")
+            return .Err(.InvalidTimestamp(m))
+        },
+    }
+    // `split_nanos` keeps the protobuf convention: nanos always non-negative, seconds
+    // floor-divided for pre-epoch instants — chrono's `timestamp()` + `timestamp_subsec_nanos()`.
+    let parts: (i64, i32) = split_nanos(st.ns)
+    .Ok(Timestamp.new(parts.0, parts.1))
+}
+
+// ---------------------------------------------------------------------------
+// SearchAttributeValue trait
+// ---------------------------------------------------------------------------
+
+/// A value type that can be stored as a Temporal search attribute (their sealed
+/// `SearchAttributeValue` trait — open in the port; see the header divergences).
+///
+/// Their sealed supertrait has no Blood analogue (traits have no supertraits), and this trait
+/// is implemented for: `bool`, `i64`, `f64`, `str`, `std.Vec<str>`, and `Timestamp`.
+pub trait SearchAttributeValue {
+    /// Encode this value into a search attribute `Payload`.
+    fn to_search_attribute_payload(
+        v: Self,
+        indexed_value_type: temporal.api.enums.v1.IndexedValueType,
+    ) -> std.Result<temporal.api.common.v1.Payload, SearchAttributeError>
+
+    /// Decode a value from a search attribute `Payload`.
+    fn from_search_attribute_payload(
+        payload: temporal.api.common.v1.Payload,
+    ) -> std.Result<Self, SearchAttributeError>
+
+    /// The default `IndexedValueType` for this value type.
+    ///
+    /// This is used internally when a key does not explicitly specify the indexed value
+    /// type. Most callers should use the `SearchAttributeKey` constructors rather than
+    /// calling this directly.
+    fn default_indexed_value_type() -> temporal.api.enums.v1.IndexedValueType
+}
+
+// ---------------------------------------------------------------------------
+// Shared JSON payload helpers (reuses the SDK's JSON payload encoding conventions)
+// ---------------------------------------------------------------------------
+
+/// The metadata value for an `IndexedValueType` (their `type_metadata_str`).
+///
+/// Divergence: their prost enum is closed (eight variants); the generated Blood enum carries
+/// `Unknown(i32)` for proto3 open enums, which maps to `"Unspecified"` — their
+/// `IndexedValueType::try_from` does the same for an out-of-range wire value.
+priv fn type_metadata_str(ivt: temporal.api.enums.v1.IndexedValueType) -> str {
+    match ivt {
+        .Bool => "Bool",
+        .Int => "Int",
+        .Double => "Double",
+        .Keyword => "Keyword",
+        .Text => "Text",
+        .Datetime => "Datetime",
+        .KeywordList => "KeywordList",
+        .Unspecified => "Unspecified",
+        .Unknown(_) => "Unspecified",
+    }
+}
+
+/// Encode a JSON-serializable value into a search attribute `Payload` (their
+/// `encode_json_search_attr`): the SDK's JSON payload converter, then the search-attribute
+/// `type` metadata key.
+priv fn encode_json_search_attr<T: std.Json>(
+    value: T,
+    indexed_value_type: temporal.api.enums.v1.IndexedValueType,
+) -> std.Result<temporal.api.common.v1.Payload, SearchAttributeError> {
+    let payload: temporal.api.common.v1.Payload = to_json_payload(value)
+    payload.metadata.push(temporal.api.common.v1.Payload_MetadataEntry {
+        key: TYPE_METADATA_KEY,
+        value: std.bytes.of_str(type_metadata_str(indexed_value_type)),
+    })
+    .Ok(payload)
+}
+
+/// Decode a search attribute `Payload` back into a concrete type (their
+/// `decode_json_search_attr`) — delegates the payload interpretation to the JSON payload
+/// converter (`payload.blood`), exactly as their converter delegation does.
+priv fn decode_json_search_attr<T: std.Json>(
+    payload: temporal.api.common.v1.Payload,
+) -> std.Result<T, SearchAttributeError> {
+    let decoded: std.Result<T, PayloadConversionError> =
+        try { .Ok(from_json_payload<T>(payload)?) } catch { e => .Err(e) }
+    match decoded {
+        .Ok(v) => .Ok(v),
+        .Err(e) => .Err(.PayloadConversion(e)),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The six SearchAttributeValue impls
+// ---------------------------------------------------------------------------
+
+impl SearchAttributeValue for bool {
+    fn to_search_attribute_payload(
+        v: bool,
+        indexed_value_type: temporal.api.enums.v1.IndexedValueType,
+    ) -> std.Result<temporal.api.common.v1.Payload, SearchAttributeError> {
+        encode_json_search_attr(v, indexed_value_type)
+    }
+
+    fn from_search_attribute_payload(
+        payload: temporal.api.common.v1.Payload,
+    ) -> std.Result<bool, SearchAttributeError> {
+        decode_json_search_attr<bool>(payload)
+    }
+
+    fn default_indexed_value_type() -> temporal.api.enums.v1.IndexedValueType {
+        temporal.api.enums.v1.IndexedValueType.Bool
+    }
+}
+
+impl SearchAttributeValue for i64 {
+    fn to_search_attribute_payload(
+        v: i64,
+        indexed_value_type: temporal.api.enums.v1.IndexedValueType,
+    ) -> std.Result<temporal.api.common.v1.Payload, SearchAttributeError> {
+        encode_json_search_attr(v, indexed_value_type)
+    }
+
+    fn from_search_attribute_payload(
+        payload: temporal.api.common.v1.Payload,
+    ) -> std.Result<i64, SearchAttributeError> {
+        decode_json_search_attr<i64>(payload)
+    }
+
+    fn default_indexed_value_type() -> temporal.api.enums.v1.IndexedValueType {
+        temporal.api.enums.v1.IndexedValueType.Int
+    }
+}
+
+impl SearchAttributeValue for str {
+    fn to_search_attribute_payload(
+        v: str,
+        indexed_value_type: temporal.api.enums.v1.IndexedValueType,
+    ) -> std.Result<temporal.api.common.v1.Payload, SearchAttributeError> {
+        encode_json_search_attr(v, indexed_value_type)
+    }
+
+    fn from_search_attribute_payload(
+        payload: temporal.api.common.v1.Payload,
+    ) -> std.Result<str, SearchAttributeError> {
+        decode_json_search_attr<str>(payload)
+    }
+
+    fn default_indexed_value_type() -> temporal.api.enums.v1.IndexedValueType {
+        temporal.api.enums.v1.IndexedValueType.Keyword
+    }
+}
+
+impl SearchAttributeValue for std.Vec<str> {
+    fn to_search_attribute_payload(
+        v: std.Vec<str>,
+        indexed_value_type: temporal.api.enums.v1.IndexedValueType,
+    ) -> std.Result<temporal.api.common.v1.Payload, SearchAttributeError> {
+        encode_json_search_attr(v, indexed_value_type)
+    }
+
+    fn from_search_attribute_payload(
+        payload: temporal.api.common.v1.Payload,
+    ) -> std.Result<std.Vec<str>, SearchAttributeError> {
+        decode_json_search_attr<std.Vec<str>>(payload)
+    }
+
+    fn default_indexed_value_type() -> temporal.api.enums.v1.IndexedValueType {
+        temporal.api.enums.v1.IndexedValueType.KeywordList
+    }
+}
+
+// f64 requires a manual impl to reject NaN and Infinity, which serde_json silently
+// serializes as `null` rather than returning an error (their comment — the port's
+// `to_json_payload` has the same null special-case).
+impl SearchAttributeValue for f64 {
+    fn to_search_attribute_payload(
+        v: f64,
+        indexed_value_type: temporal.api.enums.v1.IndexedValueType,
+    ) -> std.Result<temporal.api.common.v1.Payload, SearchAttributeError> {
+        if !std.f64.is_finite(v) {
+            let reason: str = "f64 search attribute value must be finite, got "
+            reason.push(std.text.show(v))
+            return .Err(.InvalidPayload { reason: reason })
+        }
+        encode_json_search_attr(v, indexed_value_type)
+    }
+
+    fn from_search_attribute_payload(
+        payload: temporal.api.common.v1.Payload,
+    ) -> std.Result<f64, SearchAttributeError> {
+        decode_json_search_attr<f64>(payload)
+    }
+
+    fn default_indexed_value_type() -> temporal.api.enums.v1.IndexedValueType {
+        temporal.api.enums.v1.IndexedValueType.Double
+    }
+}
+
+// Timestamp's wire form is the RFC3339 STRING (their impl): encode the nine-digit form,
+// decode the string and parse it back.
+impl SearchAttributeValue for Timestamp {
+    fn to_search_attribute_payload(
+        v: Timestamp,
+        indexed_value_type: temporal.api.enums.v1.IndexedValueType,
+    ) -> std.Result<temporal.api.common.v1.Payload, SearchAttributeError> {
+        match timestamp_to_rfc3339(v) {
+            .Ok(rfc) => encode_json_search_attr(rfc, indexed_value_type),
+            .Err(e) => .Err(e),
+        }
+    }
+
+    fn from_search_attribute_payload(
+        payload: temporal.api.common.v1.Payload,
+    ) -> std.Result<Timestamp, SearchAttributeError> {
+        let text: std.Result<str, SearchAttributeError> = decode_json_search_attr<str>(payload)
+        match text {
+            .Ok(s) => rfc3339_to_timestamp(s),
+            .Err(e) => .Err(e),
+        }
+    }
+
+    fn default_indexed_value_type() -> temporal.api.enums.v1.IndexedValueType {
+        temporal.api.enums.v1.IndexedValueType.Datetime
+    }
+}
+
+// ---------------------------------------------------------------------------
+// SearchAttributeKey
+// ---------------------------------------------------------------------------
+
+/// A typed handle for a named search attribute, carrying its value type at the type level
+/// (their `SearchAttributeKey<T>`). Construct via the factory functions such as
+/// `SearchAttributeKey.bool`, `SearchAttributeKey.keyword`, etc.
+///
+/// # Key names
+///
+/// Their key names are `&'static str`, which enables compile-time construction via `const`
+/// but means runtime-determined key names are not supported. The port's `name` is a
+/// `view str` — the same lifetime shape (the view borrows the caller's text; a string
+/// literal's view outlives the call) — and the key is `Copy` like theirs. For dynamic key
+/// names use `SearchAttributes.raw_payload` as an escape hatch for untyped access.
+///
+/// Divergence (docs/CLONE-MAP.md): their `value_set` / `value_unset` / `name` /
+/// `indexed_value_type` are METHODS on the key; Blood has no inherent impl blocks, so the
+/// methods are free functions named `SearchAttributeKey.<fn>` (the house idiom —
+/// `RawValue.empty`, `Memo.get`).
+@derive(Copy)
+pub struct SearchAttributeKey<T> {
+    name: view str,
+    indexed_value_type: temporal.api.enums.v1.IndexedValueType,
+}
+
+/// Returns the attribute name used as the key in the proto map (their `name`).
+pub fn SearchAttributeKey.name<T>(move k: SearchAttributeKey<T>) -> view str {
+    k.name
+}
+
+/// Returns the `IndexedValueType` configured for this key (their `indexed_value_type`).
+pub fn SearchAttributeKey.indexed_value_type<T>(move k: SearchAttributeKey<T>) -> temporal.api.enums.v1.IndexedValueType {
+    k.indexed_value_type
+}
+
+/// Create a `SearchAttributeUpdate` that sets the attribute to the given value (their
+/// `value_set`).
+///
+/// # Fails
+///
+/// FAILS where theirs PANICS (`.expect`) — the 2027-01-01 panic-to-fail mapping. This can
+/// happen for `f64` values that are `NaN` or `Infinity` (which are not valid JSON), or for
+/// `Timestamp` values with out-of-range seconds. Use `SearchAttributeKey.try_value_set` for
+/// the Result form.
+pub fn SearchAttributeKey.value_set<T: SearchAttributeValue>(
+    move k: SearchAttributeKey<T>,
+    move v: T,
+) -> SearchAttributeUpdate fails { SearchAttributeError } {
+    match SearchAttributeKey.try_value_set(k, v) {
+        .Ok(u) => u,
+        .Err(e) => fail e,
+    }
+}
+
+/// Fallible version of `value_set`. Returns an error instead of panicking if the value
+/// cannot be serialized (their `try_value_set`).
+pub fn SearchAttributeKey.try_value_set<T: SearchAttributeValue>(
+    move k: SearchAttributeKey<T>,
+    move v: T,
+) -> std.Result<SearchAttributeUpdate, SearchAttributeError> {
+    match v.to_search_attribute_payload(k.indexed_value_type) {
+        .Ok(payload) => .Ok(SearchAttributeUpdate {
+            name: k.name.to_owned(),
+            payload: .Some(payload),
+        }),
+        .Err(e) => .Err(e),
+    }
+}
+
+/// Create a `SearchAttributeUpdate` that removes this attribute (their `value_unset`).
+pub fn SearchAttributeKey.value_unset<T>(move k: SearchAttributeKey<T>) -> SearchAttributeUpdate {
+    SearchAttributeUpdate { name: k.name.to_owned(), payload: .None }
+}
+
+/// Create a key for a `Bool`-typed search attribute.
+pub fn SearchAttributeKey.bool(name: str) -> SearchAttributeKey<bool> {
+    SearchAttributeKey { name: name, indexed_value_type: temporal.api.enums.v1.IndexedValueType.Bool }
+}
+
+/// Create a key for an `Int`-typed search attribute.
+pub fn SearchAttributeKey.int(name: str) -> SearchAttributeKey<i64> {
+    SearchAttributeKey { name: name, indexed_value_type: temporal.api.enums.v1.IndexedValueType.Int }
+}
+
+/// Create a key for a `Double`-typed search attribute.
+pub fn SearchAttributeKey.float(name: str) -> SearchAttributeKey<f64> {
+    SearchAttributeKey { name: name, indexed_value_type: temporal.api.enums.v1.IndexedValueType.Double }
+}
+
+/// Create a key for a `Keyword`-typed search attribute.
+pub fn SearchAttributeKey.keyword(name: str) -> SearchAttributeKey<str> {
+    SearchAttributeKey { name: name, indexed_value_type: temporal.api.enums.v1.IndexedValueType.Keyword }
+}
+
+/// Create a key for a `Text`-typed search attribute.
+pub fn SearchAttributeKey.text(name: str) -> SearchAttributeKey<str> {
+    SearchAttributeKey { name: name, indexed_value_type: temporal.api.enums.v1.IndexedValueType.Text }
+}
+
+/// Create a key for a `Datetime`-typed search attribute.
+pub fn SearchAttributeKey.datetime(name: str) -> SearchAttributeKey<Timestamp> {
+    SearchAttributeKey { name: name, indexed_value_type: temporal.api.enums.v1.IndexedValueType.Datetime }
+}
+
+/// Create a key for a `KeywordList`-typed search attribute.
+pub fn SearchAttributeKey.keyword_list(name: str) -> SearchAttributeKey<std.Vec<str>> {
+    SearchAttributeKey { name: name, indexed_value_type: temporal.api.enums.v1.IndexedValueType.KeywordList }
+}
+
+// ---------------------------------------------------------------------------
+// SearchAttributeUpdate
+// ---------------------------------------------------------------------------
+
+/// A pending mutation to a single search attribute (their `SearchAttributeUpdate`).
+///
+/// When `payload` is `.None`, the attribute should be removed. The semantics differ slightly
+/// depending on how the update is consumed:
+///
+/// - `SearchAttributes.new` / `SearchAttributes.apply`: a `.None` payload removes the key
+///   from the in-memory collection (the key is simply absent).
+/// - `SearchAttributes.updates_to_proto`: a `.None` payload produces an EMPTY `Payload` in
+///   the proto map, signaling the server to clear that attribute.
+pub struct SearchAttributeUpdate {
+    /// The attribute name.
+    pub name: str,
+    /// The payload being set, or `.None` to remove the attribute.
+    pub payload: std.Option<temporal.api.common.v1.Payload>,
+}
+
+/// Returns the attribute name being updated (their `name`).
+pub fn SearchAttributeUpdate.name(u: SearchAttributeUpdate) -> str {
+    u.name.clone()
+}
+
+/// Returns `true` if this update removes the attribute (their `is_unset`).
+pub fn SearchAttributeUpdate.is_unset(u: SearchAttributeUpdate) -> bool {
+    u.payload.is_none()
+}
+
+// ---------------------------------------------------------------------------
+// SearchAttributes
+// ---------------------------------------------------------------------------
+
+/// A collection of search attribute payloads, providing type-safe access via
+/// `SearchAttributeKey` (their `SearchAttributes`).
+///
+/// Divergence (docs/CLONE-MAP.md): their backing store is a `BTreeMap<String, Payload>`; the
+/// port's `fields` is a `Vec` of the generated keyed-entry struct kept SORTED by key with
+/// last-wins deduplication — the same observable (lexicographic `keys()`, order-independent
+/// `==`, one entry per key) that the generated proto's own writer relies on.
+@derive(std.Eq, std.Show, std.Default)
+pub struct SearchAttributes {
+    /// The keyed entries, sorted by key (their `BTreeMap`'s order). The module's functions
+    /// maintain the sort + dedup invariant; the field is public so the client's codec pass
+    /// can read it (the `Memo.raw` precedent).
+    pub fields: std.Vec<temporal.api.common.v1.SearchAttributes_IndexedFieldsEntry>,
+}
+
+/// Drop every entry whose key is `name` (their `BTreeMap::remove`).
+priv fn sa_remove_named(
+    fields: std.Vec<temporal.api.common.v1.SearchAttributes_IndexedFieldsEntry>,
+    name: str,
+) -> std.Vec<temporal.api.common.v1.SearchAttributes_IndexedFieldsEntry> {
+    let kept: std.Vec<temporal.api.common.v1.SearchAttributes_IndexedFieldsEntry> = []
+    for e in fields.clone() {
+        if e.key != name {
+            kept.push(e.clone())
+        }
+    }
+    kept
+}
+
+/// Re-sort the entries by key (their `BTreeMap`'s order) — `Vec.sort_by` is stable, and the
+/// collection deduplicates by key, so the order is total.
+priv fn sa_sort(mut fields: std.Vec<temporal.api.common.v1.SearchAttributes_IndexedFieldsEntry>) {
+    fields.sort_by({ (a: temporal.api.common.v1.SearchAttributes_IndexedFieldsEntry, b: temporal.api.common.v1.SearchAttributes_IndexedFieldsEntry) -> std.Ordering => a.key.cmp(b.key) })
+}
+
+/// The index of the entry whose key is `name`, or `.None` (their `HashMap` lookup position).
+priv fn sa_find_entry(
+    fields: std.Vec<temporal.api.common.v1.SearchAttributes_IndexedFieldsEntry>,
+    name: view str,
+) -> std.Option<u64> {
+    let i: u64 = 0
+    while i < fields.len() {
+        if fields[i].key == name {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+/// Find the entry's payload by key; a `.None` entry value reads as an EMPTY payload (their
+/// prost decode: a map entry's missing value is `Payload::default()`).
+priv fn sa_find_payload(
+    fields: std.Vec<temporal.api.common.v1.SearchAttributes_IndexedFieldsEntry>,
+    name: view str,
+) -> std.Option<temporal.api.common.v1.Payload> {
+    let i: u64 = 0
+    while i < fields.len() {
+        if fields[i].key == name {
+            match fields[i].value {
+                .Some(p) => return .Some(p.clone()),
+                .None => return .Some(temporal.api.common.v1.Payload {}),
+            }
+        }
+        i += 1
+    }
+    .None
+}
+
+/// Construct from a list of updates (their `SearchAttributes::new`).
+///
+/// Updates with `.None` payloads remove any existing entry for that key.
+pub fn SearchAttributes.new(move updates: std.Vec<SearchAttributeUpdate>) -> SearchAttributes {
+    let fields: std.Vec<temporal.api.common.v1.SearchAttributes_IndexedFieldsEntry> = []
+    for u in updates {
+        fields = sa_remove_named(fields, u.name)
+        match u.payload {
+            .Some(p) => fields.push(temporal.api.common.v1.SearchAttributes_IndexedFieldsEntry {
+                key: u.name.clone(),
+                value: .Some(p.clone()),
+            }),
+            .None => {},
+        }
+    }
+    sa_sort(mut fields)
+    SearchAttributes { fields: fields }
+}
+
+/// Apply a single update to this collection (their `SearchAttributes::apply`). If the update
+/// sets a value, it is inserted (replacing any existing entry); if the update unsets a value,
+/// the entry is removed.
+pub fn SearchAttributes.apply(
+    mut attrs: SearchAttributes,
+    move update: SearchAttributeUpdate,
+) {
+    attrs.fields = sa_remove_named(attrs.fields, update.name)
+    match update.payload {
+        .Some(p) => attrs.fields.push(temporal.api.common.v1.SearchAttributes_IndexedFieldsEntry {
+            key: update.name.clone(),
+            value: .Some(p.clone()),
+        }),
+        .None => {},
+    }
+    sa_sort(mut attrs.fields)
+}
+
+/// Retrieve a typed value. Returns `.None` if the key is absent or deserialization fails
+/// (graceful degradation — no panic on type mismatch). Their impl logs a `warn!` here; the
+/// port does not (see the header divergences).
+pub fn SearchAttributes.get<T: SearchAttributeValue>(
+    attrs: SearchAttributes,
+    key: SearchAttributeKey<T>,
+) -> std.Option<T> {
+    let found: std.Option<temporal.api.common.v1.Payload> = sa_find_payload(attrs.fields, SearchAttributeKey.name(key))
+    match found {
+        .None => .None,
+        .Some(p) => match T.from_search_attribute_payload(p) {
+            .Ok(v) => .Some(v),
+            .Err(_) => .None,
+        },
+    }
+}
+
+/// Retrieve a typed value, distinguishing "key absent" from "deserialization failed" (their
+/// `try_get`). Returns `.Ok(.None)` if the key is absent, `.Ok(.Some(val))` on success, or
+/// `.Err` if the payload is present but cannot be deserialized.
+pub fn SearchAttributes.try_get<T: SearchAttributeValue>(
+    attrs: SearchAttributes,
+    key: SearchAttributeKey<T>,
+) -> std.Result<std.Option<T>, SearchAttributeError> {
+    let found: std.Option<temporal.api.common.v1.Payload> = sa_find_payload(attrs.fields, SearchAttributeKey.name(key))
+    match found {
+        .None => .Ok(.None),
+        .Some(p) => match T.from_search_attribute_payload(p) {
+            .Ok(v) => .Ok(.Some(v)),
+            .Err(e) => .Err(e),
+        },
+    }
+}
+
+/// Returns `true` if a payload exists for the given key (their `contains_key`).
+pub fn SearchAttributes.contains_key<T>(
+    attrs: SearchAttributes,
+    key: SearchAttributeKey<T>,
+) -> bool {
+    sa_find_payload(attrs.fields, SearchAttributeKey.name(key)).is_some()
+}
+
+/// Returns true if there are no search attributes (their `is_empty`).
+pub fn SearchAttributes.is_empty(attrs: SearchAttributes) -> bool {
+    attrs.fields.len() == 0
+}
+
+/// Returns the number of search attributes (their `len`).
+pub fn SearchAttributes.len(attrs: SearchAttributes) -> u64 {
+    attrs.fields.len()
+}
+
+/// The attribute names in lexicographic order (their `keys` — a `BTreeMap`'s keys iterator;
+/// the port returns the sorted list, the `Memo.keys` shape).
+pub fn SearchAttributes.keys(attrs: SearchAttributes) -> std.Vec<str> {
+    let out: std.Vec<str> = []
+    for e in attrs.fields {
+        out.push(e.key.clone())
+    }
+    out
+}
+
+/// Returns the raw payload for the given attribute name, if present. This is useful for
+/// advanced use cases such as forwarding payloads without deserializing them (their
+/// `raw_payload`).
+pub fn SearchAttributes.raw_payload(
+    attrs: SearchAttributes,
+    name: view str,
+) -> std.Option<temporal.api.common.v1.Payload> {
+    sa_find_payload(attrs.fields, name)
+}
+
+/// Convert to the proto wire representation (their `to_proto` — the `BTreeMap` clone).
+pub fn SearchAttributes.to_proto(attrs: SearchAttributes) -> temporal.api.common.v1.SearchAttributes {
+    let indexed: std.Vec<temporal.api.common.v1.SearchAttributes_IndexedFieldsEntry> = []
+    for e in attrs.fields {
+        indexed.push(e.clone())
+    }
+    temporal.api.common.v1.SearchAttributes { indexed_fields: indexed }
+}
+
+/// Convert to the proto wire representation, consuming the collection (their `into_proto`).
+pub fn SearchAttributes.into_proto(move attrs: SearchAttributes) -> temporal.api.common.v1.SearchAttributes {
+    temporal.api.common.v1.SearchAttributes { indexed_fields: attrs.fields }
+}
+
+/// Construct from the proto wire representation, cloning the inner entries (their
+/// `SearchAttributes::from_proto(&Proto)`). The entries are re-sorted — their `BTreeMap`
+/// construction is what gives `keys()` its replay-stable order.
+pub fn SearchAttributes.from_proto(raw: temporal.api.common.v1.SearchAttributes) -> SearchAttributes {
+    let fields: std.Vec<temporal.api.common.v1.SearchAttributes_IndexedFieldsEntry> = []
+    for e in raw.indexed_fields {
+        fields.push(e.clone())
+    }
+    sa_sort(mut fields)
+    SearchAttributes { fields: fields }
+}
+
+/// Construct from an OWNED proto, moving the inner entries without cloning (their
+/// `From<ProtoSearchAttributes> for SearchAttributes` — Blood has no `From` trait, so the
+/// two `from_proto` shapes are two functions).
+pub fn SearchAttributes.from_proto_owned(move raw: temporal.api.common.v1.SearchAttributes) -> SearchAttributes {
+    let fields: std.Vec<temporal.api.common.v1.SearchAttributes_IndexedFieldsEntry> = raw.indexed_fields
+    sa_sort(mut fields)
+    SearchAttributes { fields: fields }
+}
+
+/// Convert a list of updates to the proto representation, producing EMPTY-DATA payloads for
+/// entries that were unset (their `SearchAttributes::updates_to_proto` —
+/// `update.payload.unwrap_or_default()`). This is used when building an upsert command that
+/// needs to explicitly clear attributes on the server.
+pub fn SearchAttributes.updates_to_proto(move updates: std.Vec<SearchAttributeUpdate>) -> temporal.api.common.v1.SearchAttributes {
+    let indexed: std.Vec<temporal.api.common.v1.SearchAttributes_IndexedFieldsEntry> = []
+    for u in updates {
+        // Their `HashMap::insert`: last-wins on a repeated key.
+        let payload: temporal.api.common.v1.Payload = match u.payload {
+            .Some(p) => p.clone(),
+            .None => temporal.api.common.v1.Payload {},
+        }
+        let at: std.Option<u64> = sa_find_entry(indexed, u.name)
+        match at {
+            .Some(idx) => indexed[idx].value = .Some(payload),
+            .None => indexed.push(temporal.api.common.v1.SearchAttributes_IndexedFieldsEntry {
+                key: u.name.clone(),
+                value: .Some(payload),
+            }),
+        }
+    }
+    temporal.api.common.v1.SearchAttributes { indexed_fields: indexed }
+}

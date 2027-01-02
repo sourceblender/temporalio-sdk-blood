@@ -1,0 +1,589 @@
+namespace temporalio.common
+
+// Tests for `search_attributes.blood` — the typed `SearchAttributes` collection, the typed
+// `SearchAttributeKey` / `SearchAttributeUpdate`, the `SearchAttributeValue` trait and the
+// SDK-owned `Timestamp`.
+//
+// Parity oracle: temporalio/sdk-rust `crates/common-wasm/src/search_attributes.rs` @ 5aee6c9 —
+// the test names are the upstream `mod tests` fn names (44 of the 45; `decode_garbage_json_data`
+// stays carried by `payload_tests.blood` — the module's decode purely delegates to the JSON
+// converter, and CLONE-MAP books that leg against the payload_tests carrier).
+//
+// The two `value_set_panics_*` legs are the 2027-01-01 panic-to-fail mapping (Blood has no
+// observable panic): the port FAILS where theirs `.expect`s — the tests assert the failure.
+
+// The upstream test module's keys, as locals per test (their `const`s): the port's key names
+// are runtime `view str`, so there is no const construction.
+
+/// Their `assert_payload_metadata`: the encoding is `json/plain` and the search-attribute
+/// `type` metadata is the expected `IndexedValueType` name.
+priv fn assert_payload_metadata(p: temporal.api.common.v1.Payload, expected_type: str) {
+    let encoding_ok: bool = false
+    let type_ok: bool = false
+    for e in p.metadata {
+        if e.key == ENCODING_PAYLOAD_KEY {
+            assert e.value == std.bytes.of_str(JSON_ENCODING_VAL)
+            encoding_ok = true
+        }
+        if e.key == TYPE_METADATA_KEY {
+            assert e.value == std.bytes.of_str(expected_type)
+            type_ok = true
+        }
+    }
+    assert encoding_ok
+    assert type_ok
+}
+
+test "round_trip_bool" {
+    let val: bool = true
+    let payload = SearchAttributeValue.to_search_attribute_payload(val, temporal.api.enums.v1.IndexedValueType.Bool)?
+    assert_payload_metadata(payload, "Bool")
+    let decoded: bool = SearchAttributeValue.from_search_attribute_payload<bool>(payload)?
+    assert decoded
+    assert true
+}
+
+test "round_trip_int" {
+    let val: i64 = -42i64
+    let payload = SearchAttributeValue.to_search_attribute_payload(val, temporal.api.enums.v1.IndexedValueType.Int)?
+    assert_payload_metadata(payload, "Int")
+    let decoded: i64 = SearchAttributeValue.from_search_attribute_payload<i64>(payload)?
+    assert decoded == -42i64
+    assert true
+}
+
+test "round_trip_double" {
+    let val: f64 = 1.23f64
+    let payload = SearchAttributeValue.to_search_attribute_payload(val, temporal.api.enums.v1.IndexedValueType.Double)?
+    assert_payload_metadata(payload, "Double")
+    let decoded: f64 = SearchAttributeValue.from_search_attribute_payload<f64>(payload)?
+    assert std.f64.abs(decoded - 1.23f64) < std.f64.EPSILON
+    assert true
+}
+
+test "round_trip_keyword" {
+    let val: str = "hello"
+    let payload = SearchAttributeValue.to_search_attribute_payload(val, temporal.api.enums.v1.IndexedValueType.Keyword)?
+    assert_payload_metadata(payload, "Keyword")
+    let decoded: str = SearchAttributeValue.from_search_attribute_payload<str>(payload)?
+    assert decoded == "hello"
+    assert true
+}
+
+test "round_trip_text" {
+    let val: str = "some long text"
+    let payload = SearchAttributeValue.to_search_attribute_payload(val, temporal.api.enums.v1.IndexedValueType.Text)?
+    assert_payload_metadata(payload, "Text")
+    let decoded: str = SearchAttributeValue.from_search_attribute_payload<str>(payload)?
+    assert decoded == "some long text"
+    assert true
+}
+
+test "round_trip_datetime" {
+    let ts = Timestamp.new(1_700_000_000, 123_456_789)
+    let payload = SearchAttributeValue.to_search_attribute_payload(ts, temporal.api.enums.v1.IndexedValueType.Datetime)?
+    assert_payload_metadata(payload, "Datetime")
+
+    // Their `serde_json::from_slice::<String>(&payload.data)` — the wire form is the RFC3339
+    // STRING; the port decodes the JSON string and checks its shape.
+    let json_str: str = std.json.decode<str>(std.text.from_utf8_slice(payload.data.view_of())?)?
+    assert json_str.ends_with("Z")
+    assert json_str.contains("T")
+
+    let decoded: Timestamp = SearchAttributeValue.from_search_attribute_payload<Timestamp>(payload)?
+    assert Timestamp.seconds(decoded) == Timestamp.seconds(ts)
+    assert Timestamp.nanos(decoded) == Timestamp.nanos(ts)
+
+    // The typed collection round-trip rides the same wire.
+    let dt_key = SearchAttributeKey.datetime("my_datetime")
+    let attrs = SearchAttributes.new([SearchAttributeKey.value_set(dt_key, ts.clone())?])
+    let got: std.Option<Timestamp> = SearchAttributes.get(attrs, dt_key)
+    let assert .Some(got_ts) = got
+    assert Timestamp.seconds(got_ts) == Timestamp.seconds(ts)
+    assert Timestamp.nanos(got_ts) == Timestamp.nanos(ts)
+    assert true
+}
+
+test "round_trip_datetime_no_nanos" {
+    let ts = Timestamp.new(0, 0)
+    let payload = SearchAttributeValue.to_search_attribute_payload(ts, temporal.api.enums.v1.IndexedValueType.Datetime)?
+    let decoded: Timestamp = SearchAttributeValue.from_search_attribute_payload<Timestamp>(payload)?
+    assert Timestamp.seconds(decoded) == 0i64
+    assert Timestamp.nanos(decoded) == 0
+    assert true
+}
+
+test "round_trip_keyword_list" {
+    let val: std.Vec<str> = ["a", "b", "c"]
+    let payload = SearchAttributeValue.to_search_attribute_payload(val, temporal.api.enums.v1.IndexedValueType.KeywordList)?
+    assert_payload_metadata(payload, "KeywordList")
+    let decoded: std.Vec<str> = SearchAttributeValue.from_search_attribute_payload<std.Vec<str>>(payload)?
+    assert decoded == ["a", "b", "c"]
+    assert true
+}
+
+test "typed_search_attributes_new_and_get" {
+    let bool_key = SearchAttributeKey.bool("my_bool")
+    let int_key = SearchAttributeKey.int("my_int")
+    let float_key = SearchAttributeKey.float("my_float")
+    let kw_key = SearchAttributeKey.keyword("my_keyword")
+    let text_key = SearchAttributeKey.text("my_text")
+    let kwl_key = SearchAttributeKey.keyword_list("my_keyword_list")
+
+    let attrs = SearchAttributes.new([
+        SearchAttributeKey.value_set(bool_key, true)?,
+        SearchAttributeKey.value_set(int_key, 99i64)?,
+        SearchAttributeKey.value_set(float_key, 2.72f64)?,
+        SearchAttributeKey.value_set(kw_key, "kw_val")?,
+        SearchAttributeKey.value_set(text_key, "text_val")?,
+        SearchAttributeKey.value_set(kwl_key, ["x", "y"])?,
+    ])
+
+    assert SearchAttributes.len(attrs) == 6u64
+    assert !SearchAttributes.is_empty(attrs)
+    let got_bool: std.Option<bool> = SearchAttributes.get(attrs, bool_key)
+    assert got_bool == .Some(true)
+    let got_int: std.Option<i64> = SearchAttributes.get(attrs, int_key)
+    assert got_int == .Some(99i64)
+    let got_float: std.Option<f64> = SearchAttributes.get(attrs, float_key)
+    let assert .Some(f) = got_float
+    assert std.f64.abs(f - 2.72f64) < std.f64.EPSILON
+    let got_kw: std.Option<str> = SearchAttributes.get(attrs, kw_key)
+    assert got_kw == .Some("kw_val")
+    let got_text: std.Option<str> = SearchAttributes.get(attrs, text_key)
+    assert got_text == .Some("text_val")
+    let got_kwl: std.Option<std.Vec<str>> = SearchAttributes.get(attrs, kwl_key)
+    assert got_kwl == .Some(["x", "y"])
+    assert true
+}
+
+test "to_proto_from_proto_round_trip" {
+    let bool_key = SearchAttributeKey.bool("my_bool")
+    let int_key = SearchAttributeKey.int("my_int")
+    let attrs = SearchAttributes.new([
+        SearchAttributeKey.value_set(bool_key, false)?,
+        SearchAttributeKey.value_set(int_key, 7i64)?,
+    ])
+
+    let proto = SearchAttributes.to_proto(attrs)
+    assert proto.indexed_fields.len() == 2u64
+
+    let restored = SearchAttributes.from_proto(proto)
+    let got_bool: std.Option<bool> = SearchAttributes.get(restored, bool_key)
+    assert got_bool == .Some(false)
+    let got_int: std.Option<i64> = SearchAttributes.get(restored, int_key)
+    assert got_int == .Some(7i64)
+    assert true
+}
+
+test "value_unset_removes_entry" {
+    let bool_key = SearchAttributeKey.bool("my_bool")
+    let attrs = SearchAttributes.new([
+        SearchAttributeKey.value_set(bool_key, true)?,
+        SearchAttributeKey.value_unset(bool_key),
+    ])
+    assert SearchAttributes.is_empty(attrs)
+    let got: std.Option<bool> = SearchAttributes.get(attrs, bool_key)
+    assert got == .None
+    assert true
+}
+
+test "keyword_vs_text_disambiguation" {
+    let kw_key = SearchAttributeKey.keyword("my_keyword")
+    let text_key = SearchAttributeKey.text("my_text")
+    let kw_update = SearchAttributeKey.value_set(kw_key, "same_value")?
+    let text_update = SearchAttributeKey.value_set(text_key, "same_value")?
+
+    let kw_payload: temporal.api.common.v1.Payload = match kw_update.payload {
+        .Some(p) => p,
+        .None => fail SearchAttributeError.InvalidPayload { reason: "unreachable" },
+    }
+    let text_payload: temporal.api.common.v1.Payload = match text_update.payload {
+        .Some(p) => p,
+        .None => fail SearchAttributeError.InvalidPayload { reason: "unreachable" },
+    }
+
+    assert_payload_metadata(kw_payload, "Keyword")
+    assert_payload_metadata(text_payload, "Text")
+
+    assert SearchAttributeKey.indexed_value_type(kw_key) == temporal.api.enums.v1.IndexedValueType.Keyword
+    assert SearchAttributeKey.indexed_value_type(text_key) == temporal.api.enums.v1.IndexedValueType.Text
+    assert true
+}
+
+test "get_returns_none_for_missing_key" {
+    let bool_key = SearchAttributeKey.bool("my_bool")
+    let int_key = SearchAttributeKey.int("my_int")
+    let attrs = SearchAttributes.default()
+    let got: std.Option<bool> = SearchAttributes.get(attrs, bool_key)
+    assert got == .None
+    assert !SearchAttributes.contains_key(attrs, int_key)
+    assert true
+}
+
+test "get_returns_none_for_type_mismatch" {
+    let bool_key = SearchAttributeKey.bool("my_bool")
+    let attrs = SearchAttributes.new([SearchAttributeKey.value_set(bool_key, true)?])
+    // Read the bool payload as an i64 — graceful None, no failure.
+    let mismatched_key = SearchAttributeKey.int("my_bool")
+    let got: std.Option<i64> = SearchAttributes.get(attrs, mismatched_key)
+    assert got == .None
+    assert true
+}
+
+test "updates_to_proto_includes_empty_payload_for_unset" {
+    let bool_key = SearchAttributeKey.bool("my_bool")
+    let int_key = SearchAttributeKey.int("my_int")
+    let proto = SearchAttributes.updates_to_proto([
+        SearchAttributeKey.value_set(bool_key, true)?,
+        SearchAttributeKey.value_unset(int_key),
+    ])
+
+    // Their `indexed_fields.get("my_bool")` — the port's keyed-entry list lookup (the
+    // `Memo.get` clone idiom: the loop binds by view, the kept payload is cloned).
+    let bool_payload: std.Option<temporal.api.common.v1.Payload> = .None
+    let int_payload: std.Option<temporal.api.common.v1.Payload> = .None
+    for e in proto.indexed_fields {
+        if e.key == "my_bool" {
+            if e.value is .Some(v) {
+                bool_payload = .Some(v.clone())
+            } else {
+                bool_payload = .Some(temporal.api.common.v1.Payload {})
+            }
+        }
+        if e.key == "my_int" {
+            if e.value is .Some(v) {
+                int_payload = .Some(v.clone())
+            } else {
+                int_payload = .Some(temporal.api.common.v1.Payload {})
+            }
+        }
+    }
+    let assert .Some(bp) = bool_payload
+    assert bp.data.len() > 0u64
+    let assert .Some(ip) = int_payload
+    assert ip.data.len() == 0u64
+    assert ip.metadata.len() == 0u64
+    assert true
+}
+
+test "contains_key_returns_true_when_present" {
+    let int_key = SearchAttributeKey.int("my_int")
+    let attrs = SearchAttributes.new([SearchAttributeKey.value_set(int_key, 42i64)?])
+    assert SearchAttributes.contains_key(attrs, int_key)
+    assert true
+}
+
+test "timestamp_rfc3339_format" {
+    let ts = Timestamp.new(1_700_000_000, 0)
+    let rfc = timestamp_to_rfc3339(ts)?
+    // Their `SecondsFormat::Nanos` emits full precision even for zero nanos.
+    assert rfc == "2023-11-14T22:13:20.000000000Z"
+    assert true
+}
+
+test "timestamp_rfc3339_with_nanos" {
+    let ts = Timestamp.new(1_700_000_000, 500_000_000)
+    let rfc = timestamp_to_rfc3339(ts)?
+    assert rfc == "2023-11-14T22:13:20.500000000Z"
+
+    let parsed = rfc3339_to_timestamp(rfc)?
+    assert Timestamp.seconds(parsed) == Timestamp.seconds(ts)
+    assert Timestamp.nanos(parsed) == Timestamp.nanos(ts)
+    assert true
+}
+
+test "search_attribute_update_accessors" {
+    let bool_key = SearchAttributeKey.bool("my_bool")
+    let set = SearchAttributeKey.value_set(bool_key, true)?
+    assert SearchAttributeUpdate.name(set) == "my_bool"
+    assert !SearchAttributeUpdate.is_unset(set)
+
+    let unset = SearchAttributeKey.value_unset(bool_key)
+    assert SearchAttributeUpdate.name(unset) == "my_bool"
+    assert SearchAttributeUpdate.is_unset(unset)
+    assert true
+}
+
+test "timestamp_from_prost_types" {
+    let prost_ts = google.protobuf.Timestamp { seconds: 1_000_000i64, nanos: 42 }
+    let ts = Timestamp.from_prost(prost_ts)
+    assert Timestamp.seconds(ts) == 1_000_000i64
+    assert Timestamp.nanos(ts) == 42
+
+    let back = Timestamp.to_prost(ts)
+    assert back.seconds == 1_000_000i64
+    assert back.nanos == 42
+    assert true
+}
+
+test "timestamp_from_system_time — std.time.Timestamp is the SystemTime role" {
+    // Their `UNIX_EPOCH + Duration::new(1_700_000_000, 123_456_700)`; the port's SystemTime
+    // role is `std.time.Timestamp` (nanoseconds since the epoch).
+    let st = std.time.Timestamp { ns: 1_700_000_000_123_456_700i64 }
+    let ts = timestamp_from_system_time(st)
+    assert Timestamp.seconds(ts) == 1_700_000_000i64
+    assert Timestamp.nanos(ts) == 123_456_700
+
+    let back: std.Option<std.time.Timestamp> = timestamp_to_system_time(ts)
+    let assert .Some(b) = back
+    assert b.ns == st.ns
+    assert true
+}
+
+test "timestamp_pre_epoch_normalized" {
+    // 1.25 seconds before epoch → { seconds: -2, nanos: 750_000_000 } (their protobuf
+    // normalization; the port reuses wkt.blood's `split_nanos`).
+    let st = std.time.Timestamp { ns: -1_250_000_000i64 }
+    let ts = timestamp_from_system_time(st)
+    assert Timestamp.seconds(ts) == -2i64
+    assert Timestamp.nanos(ts) == 750_000_000
+
+    let back: std.Option<std.time.Timestamp> = timestamp_to_system_time(ts)
+    let assert .Some(b) = back
+    assert b.ns == st.ns
+    assert true
+}
+
+test "timestamp_pre_epoch_exact_second" {
+    // Exactly 5 seconds before epoch.
+    let st = std.time.Timestamp { ns: -5_000_000_000i64 }
+    let ts = timestamp_from_system_time(st)
+    assert Timestamp.seconds(ts) == -5i64
+    assert Timestamp.nanos(ts) == 0
+
+    let back: std.Option<std.time.Timestamp> = timestamp_to_system_time(ts)
+    let assert .Some(b) = back
+    assert b.ns == st.ns
+    assert true
+}
+
+test "timestamp_pre_epoch_rfc3339_round_trip" {
+    let ts = Timestamp.new(-2, 750_000_000)
+    let payload = SearchAttributeValue.to_search_attribute_payload(ts, temporal.api.enums.v1.IndexedValueType.Datetime)?
+    let decoded: Timestamp = SearchAttributeValue.from_search_attribute_payload<Timestamp>(payload)?
+    assert Timestamp.seconds(decoded) == Timestamp.seconds(ts)
+    assert Timestamp.nanos(decoded) == Timestamp.nanos(ts)
+    assert true
+}
+
+test "value_set_panics_on_nan" {
+    // Their `#[should_panic(expected = "search attribute serialization failed ...")]`.
+    // Blood fails instead of trapping (CLONE-MAP, 2027-01-02).
+    let float_key = SearchAttributeKey.float("my_float")
+    let rejected: std.Result<SearchAttributeUpdate, SearchAttributeError> =
+        try { SearchAttributeKey.value_set(float_key, std.f64.NAN)? }
+    let assert .Err(.InvalidPayload { reason }) = rejected
+    assert reason.starts_with("f64 search attribute value must be finite, got ")
+    assert true
+}
+
+test "value_set_panics_on_infinity" {
+    // Their `#[should_panic]`; Blood fails instead of trapping (CLONE-MAP, 2027-01-02).
+    let float_key = SearchAttributeKey.float("my_float")
+    let rejected: std.Result<SearchAttributeUpdate, SearchAttributeError> =
+        try { SearchAttributeKey.value_set(float_key, std.f64.INFINITY)? }
+    let assert .Err(.InvalidPayload { reason }) = rejected
+    assert reason.starts_with("f64 search attribute value must be finite, got ")
+    assert true
+}
+
+test "try_value_set_returns_error_on_nan" {
+    let float_key = SearchAttributeKey.float("my_float")
+    let result = SearchAttributeKey.try_value_set(float_key, std.f64.NAN)
+    assert result.is_err()
+    assert true
+}
+
+test "try_value_set_returns_error_on_infinity" {
+    let float_key = SearchAttributeKey.float("my_float")
+    let result = SearchAttributeKey.try_value_set(float_key, std.f64.INFINITY)
+    assert result.is_err()
+    assert true
+}
+
+test "round_trip_empty_string" {
+    let val: str = ""
+    let payload = SearchAttributeValue.to_search_attribute_payload(val, temporal.api.enums.v1.IndexedValueType.Keyword)?
+    let decoded: str = SearchAttributeValue.from_search_attribute_payload<str>(payload)?
+    assert decoded == ""
+    assert true
+}
+
+test "round_trip_empty_keyword_list" {
+    let val: std.Vec<str> = []
+    let payload = SearchAttributeValue.to_search_attribute_payload(val, temporal.api.enums.v1.IndexedValueType.KeywordList)?
+    let decoded: std.Vec<str> = SearchAttributeValue.from_search_attribute_payload<std.Vec<str>>(payload)?
+    let empty: std.Vec<str> = []
+    assert decoded == empty
+    assert true
+}
+
+test "round_trip_large_int_boundaries" {
+    for val in [std.i64.MAX, std.i64.MIN, 0i64] {
+        let payload = SearchAttributeValue.to_search_attribute_payload(val, temporal.api.enums.v1.IndexedValueType.Int)?
+        let decoded: i64 = SearchAttributeValue.from_search_attribute_payload<i64>(payload)?
+        assert decoded == val
+    }
+    assert true
+}
+
+test "decode_missing_encoding_metadata" {
+    // No metadata at all — their converter errors (the search-attribute decode delegates to
+    // the JSON converter, which fails on a missing `encoding` key).
+    let payload = temporal.api.common.v1.Payload { metadata: [], data: std.bytes.of_str("true") }
+    let result: std.Result<bool, SearchAttributeError> =
+        try { SearchAttributeValue.from_search_attribute_payload<bool>(payload)? }
+    assert result.is_err()
+    assert true
+}
+
+test "decode_wrong_encoding_metadata" {
+    let metadata: std.Vec<temporal.api.common.v1.Payload_MetadataEntry> =
+        [temporal.api.common.v1.Payload_MetadataEntry {
+            key: ENCODING_PAYLOAD_KEY,
+            value: std.bytes.of_str(BINARY_PLAIN_ENCODING_VAL),
+        }]
+    let payload = temporal.api.common.v1.Payload { metadata: metadata, data: std.bytes.of_str("true") }
+    let result: std.Result<bool, SearchAttributeError> =
+        try { SearchAttributeValue.from_search_attribute_payload<bool>(payload)? }
+    assert result.is_err()
+    assert true
+}
+
+test "search_attribute_keys_have_replay_stable_order" {
+    // Their `From<ProtoSearchAttributes>` over a HashMap — the port's collection re-sorts, so
+    // `keys()` is lexicographic whatever the wire order.
+    let raw = temporal.api.common.v1.SearchAttributes { indexed_fields: [
+        temporal.api.common.v1.SearchAttributes_IndexedFieldsEntry { key: "zebra", value: .None },
+        temporal.api.common.v1.SearchAttributes_IndexedFieldsEntry { key: "alpha", value: .None },
+        temporal.api.common.v1.SearchAttributes_IndexedFieldsEntry { key: "middle", value: .None },
+    ] }
+    let attrs = SearchAttributes.from_proto(raw)
+    assert SearchAttributes.keys(attrs) == ["alpha", "middle", "zebra"]
+    assert true
+}
+
+test "raw_payload_returns_payload" {
+    let bool_key = SearchAttributeKey.bool("my_bool")
+    let attrs = SearchAttributes.new([SearchAttributeKey.value_set(bool_key, true)?])
+    let payload: std.Option<temporal.api.common.v1.Payload> = SearchAttributes.raw_payload(attrs, "my_bool")
+    let assert .Some(p) = payload
+    assert p.data.len() > 0u64
+    let missing: std.Option<temporal.api.common.v1.Payload> = SearchAttributes.raw_payload(attrs, "nonexistent")
+    assert missing == .None
+    assert true
+}
+
+test "into_proto_moves_without_clone" {
+    let int_key = SearchAttributeKey.int("my_int")
+    let attrs = SearchAttributes.new([SearchAttributeKey.value_set(int_key, 7i64)?])
+    let proto = SearchAttributes.into_proto(attrs)
+    assert proto.indexed_fields.len() == 1u64
+    assert true
+}
+
+test "search_attribute_key_is_copy" {
+    // Their `const` + Copy semantics: the port's key is `@derive(Copy)` over a `view str`.
+    let key = SearchAttributeKey.bool("my_bool")
+    let key2 = key // Copy, not move
+    assert SearchAttributeKey.name(key) == SearchAttributeKey.name(key2)
+    assert SearchAttributeKey.name(key) == "my_bool"
+    assert true
+}
+
+test "timestamp_new_clamps_negative_nanos" {
+    let ts = Timestamp.new(100, -42)
+    assert Timestamp.seconds(ts) == 100i64
+    assert Timestamp.nanos(ts) == 0
+    assert true
+}
+
+test "timestamp_new_clamps_excessive_nanos" {
+    let ts = Timestamp.new(100, 2_000_000_000)
+    assert Timestamp.seconds(ts) == 100i64
+    assert Timestamp.nanos(ts) == 999_999_999
+    assert true
+}
+
+test "timestamp_to_prost_round_trips" {
+    let ts = Timestamp.new(1_700_000_000, 123_456_789)
+    let prost_ts = Timestamp.to_prost(ts.clone())
+    assert prost_ts.seconds == 1_700_000_000i64
+    assert prost_ts.nanos == 123_456_789
+    let back = Timestamp.from_prost(prost_ts)
+    assert back == ts
+    assert true
+}
+
+test "apply_inserts_and_removes" {
+    let int_key = SearchAttributeKey.int("my_int")
+    let attrs = SearchAttributes.new([SearchAttributeKey.value_set(int_key, 42i64)?])
+    let first: std.Option<i64> = SearchAttributes.get(attrs, int_key)
+    assert first == .Some(42i64)
+
+    // Apply an update that changes the value.
+    SearchAttributes.apply(mut attrs, SearchAttributeKey.value_set(int_key, 99i64)?)
+    let second: std.Option<i64> = SearchAttributes.get(attrs, int_key)
+    assert second == .Some(99i64)
+
+    // Apply an unset.
+    SearchAttributes.apply(mut attrs, SearchAttributeKey.value_unset(int_key))
+    let third: std.Option<i64> = SearchAttributes.get(attrs, int_key)
+    assert third == .None
+    assert SearchAttributes.is_empty(attrs)
+    assert true
+}
+
+test "from_owned_proto_moves_without_clone" {
+    let int_key = SearchAttributeKey.int("k")
+    let update = SearchAttributeKey.value_set(int_key, 7i64)?
+    let payload: temporal.api.common.v1.Payload = match update.payload {
+        .Some(p) => p,
+        .None => fail SearchAttributeError.InvalidPayload { reason: "unreachable" },
+    }
+    let proto = temporal.api.common.v1.SearchAttributes { indexed_fields: [
+        temporal.api.common.v1.SearchAttributes_IndexedFieldsEntry { key: "k", value: .Some(payload) },
+    ] }
+    let attrs = SearchAttributes.from_proto_owned(proto)
+    let k_key = SearchAttributeKey.int("k")
+    let got: std.Option<i64> = SearchAttributes.get(attrs, k_key)
+    assert got == .Some(7i64)
+    assert true
+}
+
+test "search_attributes_equality" {
+    let bool_key = SearchAttributeKey.bool("my_bool")
+    let int_key = SearchAttributeKey.int("my_int")
+    let a = SearchAttributes.new([
+        SearchAttributeKey.value_set(bool_key, true)?,
+        SearchAttributeKey.value_set(int_key, 42i64)?,
+    ])
+    let b = SearchAttributes.new([
+        SearchAttributeKey.value_set(bool_key, true)?,
+        SearchAttributeKey.value_set(int_key, 42i64)?,
+    ])
+    let c = SearchAttributes.new([
+        SearchAttributeKey.value_set(bool_key, false)?,
+        SearchAttributeKey.value_set(int_key, 42i64)?,
+    ])
+    assert a == b
+    assert a != c
+    assert true
+}
+
+test "from_proto_trait_matches_from_proto_method" {
+    // Their two `From` shapes: `from_proto(&Proto)` and `From<Proto> for SearchAttributes`.
+    // Blood has no `From` trait, so the two shapes are two functions — the observable they
+    // must match is the reconstructed collection.
+    let int_key = SearchAttributeKey.int("my_int")
+    let bool_key = SearchAttributeKey.bool("my_bool")
+    let proto = SearchAttributes.to_proto(SearchAttributes.new([
+        SearchAttributeKey.value_set(int_key, 99i64)?,
+        SearchAttributeKey.value_set(bool_key, true)?,
+    ]))
+    let via_method = SearchAttributes.from_proto(proto)
+    let via_trait = SearchAttributes.from_proto_owned(proto)
+    assert via_method == via_trait
+    assert true
+}
