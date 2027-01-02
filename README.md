@@ -167,20 +167,32 @@ blood check
 blood lint    # 3 intentional advice findings; generated unmarked_copy is excluded
 ```
 
-The **ledger gates** are Python 3 only — no toolchain, no server:
+The **ledger gates** are Python 3 only — no toolchain, no server. **There are nine**, and each
+is a CI job with its own required check name:
 
 ```sh
 sh tools/status.sh --check                    # the README's Status block is current
 python3 tools/count-parity.py --check         # the parity roll-up is current
+python3 tools/api-audit-count.py --check      # docs/API-AUDIT.md's coverage block is current
 python3 tools/api-audit-count.py --self-test  # the API-audit method did not drift
 python3 tools/machine-compare.py --check      # every machine-table divergence is documented
 python3 tools/doc-dates.py --check            # no doc date outside [first commit, HEAD]
+python3 tools/leg-inventory.py --check        # docs/LEG-INVENTORY.md's denominator is current
+python3 tools/gate-inventory.py --check       # every tools/ --check and --self-test is a CI step
 ```
 
-`api-audit-count` and `machine-compare` measure **upstream's** tree and need a
+(The ninth is the meta-gate: `gate-inventory.py` fails when a `tools/*.{py,sh}` tool exposes
+`--check` or `--self-test` and no CI step runs that flag — so the gate list above cannot drift
+from CI's actual job list again. The nine are the `test` job's three standing steps plus the
+eight ledger jobs `build`, `status`, `parity`, `doc-dates`, `leg-inventory`, `api-audit`,
+`machine-compare`, `gate-inventory`; `.github/workflows/ci.yml` declares 13 jobs and expands to
+14 job instances, the other four being `changes`, `codegen-reproducible`, `live-client` and
+`interop-rust`.)
+
+`api-audit-count`, `machine-compare` and `leg-inventory` measure **upstream's** tree and need a
 read-only checkout of `temporalio/sdk-rust` at the pinned ref
 `5aee6c924f036acff448acb07422745c7e348a95`; they look for it at `~/Projects/sdk-rust`
-and take `API_AUDIT_UPSTREAM_ROOT` / `--upstream-dir` to point elsewhere.
+and take `API_AUDIT_UPSTREAM_ROOT` / `--upstream-dir` / `--upstream` to point elsewhere.
 `doc-dates` needs the **full** history — a `--depth 1` clone makes it refuse.
 
 CI also **builds** every entry point — `blood check`, `blood test` and `blood lint`

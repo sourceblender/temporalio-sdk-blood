@@ -63,7 +63,6 @@ this repo, executing the walkthrough in a fresh clone
 skipped=9`, 28 s, against a dev server **a sibling lane was also using**. The
 counts moved because lanes landed (1283 → 1303), not because the measurement
 changed; the *clean-run* property held on a **shared** bucket too.
-
 So server uptime and accumulated namespace state are **not** confounders, and the
 suite has no dependency on state a previous run left behind. When a live leg
 fails, the two hypotheses worth testing are, in order: (1) a real defect in the
@@ -185,6 +184,62 @@ checkout of `temporalio/sdk-rust` (READ-ONLY; `SDK_RUST_ROOT` or
 inside the event's payload type (`ActivityTaskScheduled(ActTaskScheduledData)`),
 so a non-greedy `.*?` pattern drops those legs — which makes a correct port
 look like it has extra rows. The tool parses with a paren-balanced scanner.
+
+### Refresh the leg denominator with the ledger
+
+`docs/LEG-INVENTORY.md` claims a measured split of upstream's declared test surface
+(1,675 fns) into booked / false-absence / inapplicable / duplicate / genuinely-unlanded.
+That claim is derived by joining upstream's declared test fns against the parity
+roll-up's leg-row population, so it goes stale the moment a lane books a row anywhere
+else in the tree. It is measured by `tools/leg-inventory.py`:
+
+```sh
+python3 tools/leg-inventory.py             # the canonical block (paste into this file)
+python3 tools/leg-inventory.py --buckets   # ... with the (iii)/(iv) reasons
+python3 tools/leg-inventory.py --candidates # the (v) residue's scenario candidates, banded
+python3 tools/leg-inventory.py --json       # machine-readable
+python3 tools/leg-inventory.py --check     # THIS FILE's canonical block vs a fresh measurement
+python3 tools/leg-inventory.py --self-test # the join can fail
+```
+
+**If your PR adds or edits a leg row in `docs/CLONE-MAP.md`, refresh
+`docs/LEG-INVENTORY.md`'s canonical block in the same commit** — the check compares
+the block whole-string, so a doc left at the old figure **fails the build**. The tool
+needs a read-only checkout of `temporalio/sdk-rust` at the pinned ref; point it at
+your copy with `--upstream <path>`.
+
+**A booked row is not a landing.** Bucket (ii) — *landed-but-unbooked* — is the set of
+fns the port **already carries** under another name; booking one is bookkeeping, not
+a new test. If your PR adds a real test, it moves bucket (i); if it books a leg the
+port already had, it moves bucket (ii). The buckets are `declared = i + ii + iii + iv
++ v` and the tool prints the per-crate breakdown, so a block that does not close is
+visible.
+
+### The gates are wired — and a new one has to be wired too
+
+There are **nine** ledger gates, each a CI job with its own required check name:
+
+| gate | protects against |
+|---|---|
+| `blood check` · `blood test` · `blood lint` | type errors, behavioural regressions, lint drift |
+| `tools/build-examples.sh` | a tree that compiles under `check` but fails under `build` |
+| `tools/status.sh --check` | README Status-block drift |
+| `tools/count-parity.py --check` | a stale parity roll-up |
+| `tools/api-audit-count.py --check` | a coverage block the measurement has left behind |
+| `tools/doc-dates.py --check` | divergence stamps outside the repo's own history |
+| `tools/machine-compare.py --check` | an undocumented machine-table divergence |
+| `tools/leg-inventory.py --check` | a stale leg denominator |
+| `tools/gate-inventory.py --check` | **a check that exists and is never run** |
+
+`tools/gate-inventory.py --check` is the meta-gate: it enumerates `tools/*.{py,sh}`,
+classifies each usage block, and fails when a tool exposes `--check` or `--self-test`
+and **no CI step runs that flag**. So if you add a gate flag to a tool, you must also
+add the CI step that runs it — otherwise the meta-gate is red.
+
+```sh
+python3 tools/gate-inventory.py --check      # every tools/ --check and --self-test is a CI step
+python3 tools/gate-inventory.py --self-test  # an unwired tool is red
+```
 
 Live tests need a local Temporal server:
 

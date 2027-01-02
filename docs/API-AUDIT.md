@@ -1198,12 +1198,21 @@ different name or a different shape — `Slot` → `temporalio.core.WftSlot`,
 whose `*Input` / `*Output` structs exist only to feed the (deferred) `ClientInterceptor` chain
 while the port serves the *operations* through its own options structs and handles.
 
-**59 of the 105 are genuinely absent**, and they bucket as **31 riding a standing deferral**
+**59 of the 105 are genuinely absent**, and they bucket as **40 riding a standing deferral**
 (the interceptor chain, the standalone-activity surface, the async-activity surface, the Nexus
-phase, the plugin surface, the operator-service path) + **14 blocked on a Blood collection**
-(a client-facing enum wrapper, a channel knob, a replaceable-client wrapper, a lazy page
-stream) + **14 not expressible in Blood** (a trait object, an `Any` downcast, a boxed
-trait-object error). **59 + 14 + 31 + 14 = 105.**
+phase, the plugin surface, the operator-service path) + **15 not expressible in Blood** (a trait
+object, an `Any` downcast, a boxed trait-object error) + **4 blocked on a Blood capability** (a
+std channel seam ×3, a replacement seam ×1). **46 + 4 + 40 + 15 = 105.**
+
+*(This is the **audited** split. The pre-audit reading, which the `feat/logged-renames` audit
+superseded, was **31 + 14 + 14** — and its own arithmetic did not close ("59 + 14 + 31 + 14 =
+105"). The audit **refuted 10 of the old bucket (b)'s 14**: not one of them was a
+HashMap-of-anything, an `Arc<dyn Any>` or a heterogeneous map — 9 were already expressible and
+moved to (c), and 1 (`ListActivitiesStream`, a `Pin<Box<dyn Stream>>`) was a trait object in
+disguise and moved to (d). The **59 genuinely absent** figure never moved — 4 + 40 + 15 = 59 —
+so only the reasons changed. The authority is
+[docs/CLONE-MAP.md](CLONE-MAP.md) §"The `temporalio-client` surface — the 105 unexamined names,
+ledgered" → "The enumeration".)*
 
 The coverage figure stays **41.3 %** because the tool cannot see a rename that is not in its
 `LOGGED_RENAMES` map, and **this lane does not change the tool** (tools/ is not this lane's).
@@ -1826,11 +1835,14 @@ recomputed by the drift pass; COUNTS.md's is the one to read for today's figures
 > test fn: **1,675 declared · 702 booked (473 landed-by-verdict + 229 booked by the
 > inventory and the scenario adjudication) · 102 inapplicable · 16 duplicate/gated ·
 > 855 genuinely unlanded** — [docs/LEG-INVENTORY.md](LEG-INVENTORY.md) carries the
-> canonical block and `--check` gates it as the eighth CI job (PR #139). Of the 229
-> booked false absences, 160 came from the inventory's §115 name search (a 13.6 %
-> rate over its residue) and 69 from the follow-up adjudication, whose ≥70 %
-> word-overlap band converted 34.9 % to full landings and whose 50–70 % band
-> converted 0 %. See [docs/LEDGER-AUDIT.md](LEDGER-AUDIT.md) §13.*
+> canonical block and `--check` gates it as the **eighth** of the nine ledger gates (PR #139;
+> `gate-inventory` is the ninth). Of the 229 booked false absences, 160 came from the
+> inventory's §115 name search (**13.6 %** of the **pre-inventory** 1,174-fn residue) and 69
+> from the follow-up adjudication, whose ≥70 % word-overlap band converted **34.9 %** to full
+> landings and whose 50–70 % band converted **0 %** — so **855 remains an UPPER bound** on the
+> unlanded set, not a floor, and the mid band needs a different method. The combined rate is
+> **229 of the 1,134-fn residue = 20.2 %**. See [docs/LEDGER-AUDIT.md](LEDGER-AUDIT.md)
+> §11.21 and §13.*
 >
 > *Re-measured 2027-01-02 at `bc1b8b8` (audit #5's second pass, after #113 and #114).
 > The `deferred` count fell **29 → 21** and `different` rose **94 → 100**. That is
