@@ -10,7 +10,7 @@ path and commit); the vendored `.proto` trees keep their own upstream licenses.
 I am asking whether an independent-language port of this SDK is in scope for this repository, and if
 so, what a good home for it looks like.
 
-*(Everything below was measured at `bd37437` — **124 PRs opened, 123 merged** before this
+*(Everything below was measured at the tip of this merge — **126 PRs opened, 125 merged** before this
 branch's own landing; #16 is the one closed-unmerged PR — by re-running the tools named
 beside each figure. Since the `8904f75` reading: **#122** added **7** tests and **8** leg
 rows, **#123** was docs only (**0** tests, **0** rows), **#124** added **5** tests and **0**
@@ -48,21 +48,21 @@ scratch. The one divergent table (`ACTIVITY`, 4 port-only rows) is a dated, deli
 --totals`.)*
 
 ```
-contemporaneous: 62 tables, 601 rows, 456 matched, 105 different, 38 deferred, 2 unclassified
-inclusive: 63 tables, 641 rows, 494 matched, 107 different, 38 deferred, 2 unclassified
+contemporaneous: 63 tables, 706 rows, 502 matched, 105 different, 97 deferred, 2 unclassified
+inclusive: 64 tables, 746 rows, 540 matched, 107 different, 97 deferred, 2 unclassified
 contemporaneous (legs): 61 tables, 580 rows, 456 matched, 105 different, 17 deferred, 2 unclassified
-contemporaneous (names): 1 tables, 21 rows, 0 matched, 0 different, 21 deferred, 0 unclassified
+contemporaneous (names): 2 tables, 126 rows, 46 matched, 0 different, 80 deferred, 0 unclassified
 contemporaneous (unclassified-unit): 0 tables, 0 rows, 0 matched, 0 different, 0 deferred, 0 unclassified
 inclusive (legs): 62 tables, 620 rows, 494 matched, 107 different, 17 deferred, 2 unclassified
-inclusive (names): 1 tables, 21 rows, 0 matched, 0 different, 21 deferred, 0 unclassified
+inclusive (names): 2 tables, 126 rows, 46 matched, 0 different, 80 deferred, 0 unclassified
 inclusive (unclassified-unit): 0 tables, 0 rows, 0 matched, 0 different, 0 deferred, 0 unclassified
-status-less unit tables (not counted): 17 (161 rows would be added)
+status-less unit tables (not counted): 19 (167 rows would be added)
 ```
 
 **Do not blur these.** `contemporaneous` excludes the reconstructed Lane 1 table; `inclusive` adds it
-back. Within each scope **620 leg rows ≠ 641 rows**: the extra 21 are public API *type names* in one
-table (`CoreMeter`, `CustomMetricAttributes`, …) — a different unit, not 21 unported tests. So
-**deferred is 17 legs + 21 names = 38**, neither 38 legs nor 17. The 2 `unclassified` figures are
+back. Within each scope **620 leg rows ≠ 746 rows**: the extra 126 are public API *type names* in two
+tables (`CoreMeter`, `CustomMetricAttributes`, `Slot`, `StartWorkflowInput`, …) — a different unit,
+not 126 unported tests. So **deferred is 17 legs + 80 names = 97**, neither 97 legs nor 17. The 2 `unclassified` figures are
 verdict cells with no verdict word; they are reported by name, never dropped. The status-less line
 is unit tables with no `status` column — blocker inventories, not verdicts, and not in the
 denominator. Leg rows are also not unique upstream tests — the roll-up keys on *(upstream name, leg)*.
@@ -183,8 +183,13 @@ dropped: upstream delivers server-initiated activity cancellation over the **Nex
   was not a gap. **No new test.** That is the shape of a deferral that has gone stale: the
   ledger said "missing" about something the tree already had. The same sweep landed the leg
   `fail_legacy_query` was deferred on, so that row is now **matched**.
-- **21 deferred public API type names**, in one table — a different unit from the legs above, and all
-  of `temporalio-common`'s remaining 21 names.
+- **80 deferred public API type names**, in two tables — a different unit from the legs above:
+  **21** are `temporalio-common`'s remaining names, **59** are `temporalio-client` names that a
+  scenario-level search found genuinely absent. The same audit found **46 of client's 105
+  apparent gaps were false absences** — the type is ported under another name or folded inline —
+  and those are booked as matched *names*, not as new tests, so the leg count never moved.
+  Of the 59, **14** ride the telemetry/plugins/Nexus deferrals, **14** are blocked on a Blood
+  collection type, and **31** are trait-shaped in ways Blood cannot express.
 - **Client mTLS and a differing SNI.** An `https://` target or a set `tls_options` opens
   `grpc.ChannelConfig.tls_url` (custom CA or system roots), and a `domain` equal to the connect host
   is what gets verified. Client certificates and a differing SNI are **not expressible** —
