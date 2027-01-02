@@ -111,20 +111,21 @@ its own name so a failure reports as that gate failing, not as a confusing `test
 ### 1.3 The parity roll-up — two scopes, both measured, each split by unit
 
 ```
-contemporaneous: 60 tables, 592 rows, 451 matched, 101 different, 38 deferred, 2 unclassified
-inclusive: 61 tables, 632 rows, 489 matched, 103 different, 38 deferred, 2 unclassified
-contemporaneous (legs): 59 tables, 571 rows, 451 matched, 101 different, 17 deferred, 2 unclassified
-contemporaneous (names): 1 tables, 21 rows, 0 matched, 0 different, 21 deferred, 0 unclassified
-inclusive (legs): 60 tables, 611 rows, 489 matched, 103 different, 17 deferred, 2 unclassified
-inclusive (names): 1 tables, 21 rows, 0 matched, 0 different, 21 deferred, 0 unclassified
+contemporaneous: 62 tables, 705 rows, 502 matched, 104 different, 97 deferred, 2 unclassified
+inclusive: 63 tables, 745 rows, 540 matched, 106 different, 97 deferred, 2 unclassified
+contemporaneous (legs): 60 tables, 579 rows, 456 matched, 104 different, 17 deferred, 2 unclassified
+contemporaneous (names): 2 tables, 126 rows, 46 matched, 0 different, 80 deferred, 0 unclassified
+inclusive (legs): 61 tables, 619 rows, 494 matched, 106 different, 17 deferred, 2 unclassified
+inclusive (names): 2 tables, 126 rows, 46 matched, 0 different, 80 deferred, 0 unclassified
 ```
 
 `python3 tools/count-parity.py --totals`. The first two lines are the aggregate.
-They are not a leg count: **38 deferred = 17 legs + 21 names**, and **632 rows =
-611 leg rows + 21 name rows**. The 21 names are one table, CLONE-MAP §"The ledger
-— every remaining name (21 of 89)" (`| upstream name | status |`) — public API
-type names (`CoreMeter`, `CustomMetricAttributes`, …), not 21 newly deferred
-tests. Every other counted status table is a leg table. The two scopes are
+They are not a leg count: **97 deferred = 17 legs + 80 names**, and **745 rows =
+619 leg rows + 126 name rows**. The names are two tables, CLONE-MAP §"The ledger
+— every remaining name (21 of 89)" and §"The `temporalio-client` surface — the 105
+unexamined names, ledgered" (both `| upstream name | status |`) — public API
+type names (`CoreMeter`, `CustomMetricAttributes`, `Slot`, `StartWorkflowInput`, …),
+not newly deferred tests. Every other counted status table is a leg table. The two scopes are
 **not merged**: `contemporaneous` excludes the reconstructed Lane 1 table (its
 40 rows are legs); `inclusive` adds it back. The 2 `unclassified` figures are
 verdict cells with no verdict word, reported **by name**, never dropped. A
@@ -533,6 +534,56 @@ the whole `experimental` surface (0 of ~70 — correct, it is gated upstream).
 figures here are measured with `tools/api-audit-count.py`'s own upstream regexes
 (`pub struct|enum|trait|type|union`, each file truncated at its first `#[cfg(test)]`).*
 
+#### 4.4.1 The `temporalio-client` 105 — the largest unexamined block, now ledgered
+
+**Read this before reading "41.3 %".** `temporalio-client` is the **biggest deferred block in
+the submission** — **179 upstream public types, 74 ported, 105 deferred, 41.3 %** — and until
+2027-01-06 that **105 had no per-name reason** attached to it. It is now **ledgered, one row per
+name**, in **CLONE-MAP §"The `temporalio-client` surface — the 105 unexamined names, ledgered"**
+(`| upstream name | status |`, 105 rows — the same rows the parity roll-up counts as its
+**name** unit, not as test legs).
+
+**The finding is that the 105 was never 105.** Re-searching every name **by scenario, not by
+name** (PR #115's lesson) found that **46 of the 105 are already ported** under a different name
+or a different shape — the audit tool matches *identifiers*, so it cannot see them:
+
+- `Slot` → `temporalio.core.WftSlot` (a **different package** — a client-namespace search never
+  sees it), `CallbackBasedGrpcService` → the `GrpcCaller` **shareable service**,
+  `WorkflowUpdateWithStartOptions` → `UpdateWithStartCall`, `RetryConfigForCall` →
+  `RpcOptions.retry_options`, `IsWorkerTaskLongPoll` → `CallType.TaskLongPoll`;
+- and **35 of the 54 `interceptors.rs` names** — upstream's `*Input` / `*Output` structs exist
+  only to feed the deferred `ClientInterceptor` chain, while the port serves the *operations*
+  through its own options structs and handles (`StartWorkflowUpdateOutput` →
+  `WorkflowUpdateHandle`, **the same four fields**; `ListWorkflowsPageOutput` →
+  `WorkflowListPage`, **the same two fields**).
+
+**59 of the 105 are genuinely absent**, bucketed the way PR #117 bucketed `temporalio-common`:
+
+| bucket | count | what it is |
+|---|---:|---|
+| **(a) ported** | **46** | the role is served — 29 under another name, 17 inline in an existing type/method/proto |
+| **(b) blocked on a Blood collection** | **14** | a client-facing enum wrapper, a channel knob, a replaceable-client wrapper, a lazy page stream |
+| **(c) rides a standing deferral** | **31** | the interceptor chain, the standalone-activity surface, the async-activity surface, the Nexus phase, the plugin surface, the operator-service path |
+| **(d) not applicable to Blood** | **14** | a trait object, an `Any` downcast, a boxed trait-object error |
+
+**46 + 14 + 31 + 14 = 105.** By family: the interceptor input/output structs **38**, the
+standalone-activity surface **20**, the Nexus surface **11**, the plugin surface **11**, the
+async-activity surface **8**, the request-extension / call-control seams **6**, the interceptor
+chain traits **5**, the channel-options trio **3**, the operator-service pair **2**, the
+replaceable-client seam **1**.
+
+**What would move the number, ranked:** (1) **log the 46 renames in the tool's
+`LOGGED_RENAMES` map — 46 names, zero new code**, taking `temporalio-client` from
+**74 / 179 = 41.3 %** to **120 / 179 = 67.0 %** (a *measurement* change, logged as one);
+(2) **the standalone-activity surface — 20 names**, one coherent slice, with the RPC substrate
+already landed and the client-facing layer above it missing; (3) **the channel-options trio** —
+3 names, but the same channel-level gap as the mTLS / differing-SNI items in §4.3 above.
+
+**The coverage number in `docs/API-AUDIT.md` §5.1 is unchanged by this ledger** — the tool
+cannot score a rename that is not in its map, and this lane did not change the tool. The
+ledger's own **role-level** view reads **120 of 179 = 67.0 %**; the tool's **name-level**
+figure remains the reproducible one and still reads **41.3 %**.
+
 ---
 
 ## 5. Numbers we are least sure about
@@ -540,20 +591,21 @@ figures here are measured with `tools/api-audit-count.py`'s own upstream regexes
 Listed because a submission that hides its weak numbers is not reviewable.
 
 1. **Parity rows are not all the same unit, and leg rows are not unique upstream tests.**
-   The inclusive aggregate is **632 rows = 611 leg rows + 21 name rows**, and
-   **38 deferred = 17 legs + 21 names**. The 21 name rows are one table — CLONE-MAP
-   §"The ledger — every remaining name (21 of 89)" (`| upstream name | status |`) —
-   public API type names (`CoreMeter`, `CustomMetricAttributes`, …), all `deferred`.
-   They are not 21 unported tests. Every other counted status table is a **leg**
-   table (`their leg`, `their test`, `leg`, or a `#` index plus one of those).
+   The inclusive aggregate is **745 rows = 619 leg rows + 126 name rows**, and
+   **97 deferred = 17 legs + 80 names**. The 126 name rows are two tables — CLONE-MAP
+   §"The ledger — every remaining name (21 of 89)" and §"The `temporalio-client` surface
+   — the 105 unexamined names, ledgered" (both `| upstream name | status |`) —
+   public API type names (`CoreMeter`, `CustomMetricAttributes`, `Slot`,
+   `StartWorkflowInput`, …), not 126 unported tests. Every other counted status table is
+   a **leg** table (`their leg`, `their test`, `leg`, or a `#` index plus one of those).
 
-   The 611 leg rows are still not 611 distinct upstream tests. One upstream test can
+   The 619 leg rows are still not 619 distinct upstream tests. One upstream test can
    carry several rows (different *legs* — the roll-up keys on *(upstream name, leg)*);
    **125** leg rows are **grouping rows** whose "ours" cell reads "same name" and
    stands for a family of legs; **40** more carry a behavioural description rather
-   than a name. **611 is a leg-row count, not a test count.** The older caveat
+   than a name. **619 is a leg-row count, not a test count.** The older caveat
    ("rows are sums of rows, not unique tests") covers that duplication. It does not
-   cover the 21 name rows, which are a different unit.
+   cover the 126 name rows, which are a different unit.
    *The grouping-row figures were measured 2027-01-02 at `bc1b8b8` (audit #5's
    second pass), on the population that is now the **leg** unit — the name table
    did not exist yet. The previous reading said 124 grouping rows and 40
@@ -570,16 +622,25 @@ Listed because a submission that hides its weak numbers is not reviewable.
    still hold. The 40-prose count is the audit's own hand-rule and is not
    re-derivable from the tool alone; it is carried forward unchanged and flagged
    here for that reason.*
+   *Re-measured 2026-01-06 (the `feat/client-names` lane): the **leg** unit is
+   **unchanged at 619 rows / 17 deferred** — the lane's table is a **name** table, so it
+   moves the name unit only (21 → 126 rows). The grouping-row and prose figures above are
+   therefore carried forward unchanged: the leg population did not move.*
 2. **The API coverage is name-level, not shape-level.** A port type that covers an upstream
    type's role under a different name scores as a *gap* unless the rename is logged; a port
    type that merely shares a name scores as a *port* even if its shape is a strict subset.
    **42.5 % is a name-matching figure.** `docs/API-AUDIT.md` §3's mapping tables are the
    shape-accurate view, and the two do not agree row-for-row.
+   **The `temporalio-client` crate is the sharpest instance of this** — §4.4.1 above:
+   **46 of its 105 "deferred" names are ported under a different name or shape**, and the
+   ledger's role-level view reads **120 / 179 = 67.0 %** against the tool's name-level
+   **74 / 179 = 41.3 %**. The tool's number is the reproducible one and is the one that
+   binds; the ledger's is the shape-accurate one.
 3. **Two scopes, and within each scope two units.** Quote both. `contemporaneous`
    excludes the reconstructed Lane 1 table (40 leg rows); `inclusive` adds it back.
-   The inclusive aggregate is 632 rows / 38 deferred; the leg unit is 611 rows / 17
-   deferred (571 / 17 contemporaneous). The 21 name rows sit in both scopes — the
-   name table is not the reconstructed one. **Neither the aggregate nor the leg
+   The inclusive aggregate is 745 rows / 97 deferred; the leg unit is 619 rows / 17
+   deferred (579 / 17 contemporaneous). The 126 name rows sit in both scopes — neither
+   name table is the reconstructed one. **Neither the aggregate nor the leg
    sub-count is "the" number** — say which unit and which scope.
 4. **Type coverage has a per-crate denominator; the port's surface is per-package.** The port
    has packages with **no upstream crate** (`temporalio.core` — 294 types,
