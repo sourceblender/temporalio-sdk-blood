@@ -9630,3 +9630,76 @@ to go or the four fns would stay booked-as-deferred.
 | `crates/common-wasm/src/search_attributes.rs::from_owned_proto_moves_without_clone` | `packages/common/search_attributes_tests.blood::from_owned_proto_moves_without_clone` | matched — the owned-proto shape (divergence 2's `from_proto_owned`) reads the int key back |
 | `crates/common-wasm/src/search_attributes.rs::search_attributes_equality` | `packages/common/search_attributes_tests.blood::search_attributes_equality` | matched — equal constructions are `==` under the port's order-independent store; a differing value is `!=` |
 | `crates/common-wasm/src/search_attributes.rs::from_proto_trait_matches_from_proto_method` | `packages/common/search_attributes_tests.blood::from_proto_trait_matches_from_proto_method` | matched — the two `from_proto` shapes reconstruct EQUAL collections (divergence 2's two functions carry their two `From` impls' one observable) |
+
+## The `failure_converter` residue — the survey (2027-01-02, branch `feat/failure-converter`)
+
+MILESTONE C2 opens with the survey the cluster row stands for. The upstream file
+(`crates/common-wasm/src/data_converters/failure_converter.rs` @ 5aee6c9, 2,474 lines)
+declares **37 test fns**; the leg-inventory join confirms **5 are booked** (the decode core —
+the `different` row above, carried by `packages/common/failure_tests.blood` under descriptive
+names) and **32 are residue** — the cluster row's count is EXACT. None of the 32 is booked
+elsewhere: the join gives all 32 bucket (v), and the port carries no test of any of their names
+(the §115 name search is empty for them).
+
+**Three survey findings, before any code:**
+
+1. **`decode_garbage_json_data` is C1's, not this file's.** The job names it as a shape to
+   verify; it lives in `crates/common-wasm/src/search_attributes.rs:1113` (the search-attributes
+   module), and the leg-adjudication table already books it against the `payload_tests.blood`
+   carrier (the module's decode purely delegates to the JSON converter). Nothing lands here for
+   it; the failure_converter analogue of that error shape is `failed_error_conversion_message`
+   ("Failed converting error to failure: …"), which this lane ports.
+2. **The booked cause-chain leg is decode-only in substance.**
+   `failure_converter_encodes_and_decodes_cause_chain` is one of the 5 decode-core legs, but its
+   ENCODE side (`DefaultFailureConverter::new(true)` + `encode_common_attributes` — the
+   stack-trace/message attachment into `encoded_attributes`) has no port assertion: the booked
+   carrier tests the decode half. This lane lands the encode surface AND pins the round-trip as
+   a second carrier under the upstream name; the booked row stays (the join books a fn once).
+3. **The blocked leg is the only nexus-rpc-dependent one.** Seven of the eight nexus legs need
+   only `NexusOperationError` (a common-wasm error.rs type) + `NexusOperationDecodeHint` (this
+   file) + the encode surface — all portable. The eighth,
+   `nested_nexus_failures_preserve_context_details_and_encoded_attributes`, needs
+   `nexus_rpc::OperationError` / `nexus_rpc::HandlerError` / `OutgoingNexusError` — the
+   nexus-rpc crate's typed error surface, which NEXUS-SCOPE phases with the typed SDK half.
+
+**The 32 legs, pre-classified** (31 residue, 1 blocked; 0 landed — nothing in the 32 had landed
+under any name):
+
+| their leg | pre-classification | group / note |
+|---|---|---|
+| `nested_nexus_failures_preserve_context_details_and_encoded_attributes` | blocked — `nexus_rpc::OperationError` / `HandlerError` / `OutgoingNexusError` (NEXUS-SCOPE's phased typed surface) | nexus |
+| `nexus_operation_errors_preserve_wrapper_metadata_and_normalized_cause` | residue — needs `NexusOperationError` + `NexusOperationDecodeHint::Failed` + the encode round-trip | nexus |
+| `nexus_operation_cancellation_survives_outgoing_conversion` | residue — + `OutgoingWorkflowError::from(NexusOperationError)` + `as_cancelled` | nexus |
+| `nexus_bare_failure_preserves_resolution_status` | residue — `NexusOperationDecodeHint::Cancelled` / `TimedOut` synthesize the resolution cause | nexus |
+| `nexus_unwrapped_application_failure_retains_its_reason` | residue — the `Failed` hint over a bare application failure | nexus |
+| `nexus_wrapped_resolution_retains_details_and_metadata` | residue — cancelled/timeout resolution carrying details | nexus |
+| `nexus_payload_conversion_errors_use_generic_application_failure_encoding` | residue — `NexusOperationError::Serialization` → the generic encoding | nexus |
+| `application_failures_preserve_nested_nexus_errors` | residue — the source-chain walk over a `NexusOperationError` node | nexus |
+| `application_failures_preserve_metadata` | residue — the outgoing `ApplicationFailure` encode (type / non_retryable / category / details) | encode |
+| `application_failures_encode_serializable_details_with_payload_converter` | residue — details through the payload converter | encode |
+| `application_failures_surface_detail_encoding_errors_with_original_message` | residue — the `failed_error_conversion_message` fallback | encode |
+| `application_failures_decode_details_through_payload_converter` | residue — the decoded `details<T>` accessor | encode/decode |
+| `nested_application_failures_surface_detail_encoding_errors_in_fallback_failure` | residue — the nested-source fallback | encode |
+| `application_failures_do_not_duplicate_their_source_as_cause` | residue — the cause-less source encode | encode |
+| `application_failures_keep_special_causes_nested` | residue — a known-kind source encodes as the cause | encode |
+| `application_failures_fall_back_to_source_error` | residue — the same walk, cause-before-encode asserted | encode |
+| `application_failures_skip_generic_wrappers_around_known_causes` | residue — the generic-wrapper skip in `encode_application_failure_cause` | encode |
+| `application_failures_serialize_unknown_nested_causes_as_application_failures` | residue — encode + decode symmetry over a generic inner cause | encode/decode |
+| `start_failed_child_workflow_errors_fall_back_to_application_failures` | residue — `ChildWorkflowStartError::StartFailed` → the generic application failure | encode |
+| `application_failures_decode_with_normalized_cause` | residue — the decoded app failure keeps its normalized cause | decode |
+| `decoded_application_failures_preserve_cause` | residue — decode → re-encode round-trip (their `from_failure` bridge) | encode/decode |
+| `application_failures_decode_wrapped_known_causes_without_collapsing_wrapper` | residue — a known-kind cause survives decoding unwrapped | decode |
+| `activity_decode_hint_preserves_timeout_reason` | residue — `ActivityExecutionDecodeHint` + the activity failure metadata | hints |
+| `activity_cancelled_decode_hint_adapts_expected_shape` | residue — the three cancelled-hint shapes (rstest family — one port test) | hints |
+| `child_workflow_decode_hint_preserves_child_failure_proto` | residue — `ChildWorkflowExecutionDecodeHint` + the child proto metadata | hints |
+| `child_workflow_execution_decode_hint_adapts_expected_cause` | residue — the two cause shapes (rstest family) | hints |
+| `child_workflow_start_decode_hint_preserves_top_level_cancellation` | residue — `ChildWorkflowStartDecodeHint` | hints |
+| `workflow_signal_decode_hint_recognizes_not_found` | residue — `WorkflowSignalDecodeHint` + the NotFound cause | hints |
+| `cancel_external_workflow_decode_hint_recognizes_not_found` | residue — `CancelExternalWorkflowDecodeHint` + the NotFound cause | hints |
+| `child_workflow_signal_decode_hint_preserves_failure_proto` | residue — the default (Failed) signal hint | hints |
+| `outgoing_cancelled_activity_errors_encode_to_cancelled_failures` | residue — `OutgoingActivityError::Cancelled` → "Activity cancelled" + `CanceledFailureInfo` | outgoing activity |
+| `outgoing_cancelled_activity_errors_encode_serializable_details_with_payload_converter` | residue — the cancellation details round-trip | outgoing activity |
+
+The booking (one row per leg, `matched` / `different` / `deferred`) lands with the port in
+§"The `failure_converter` residue — the booking" below; the leg-inventory cluster row
+("the `failure_converter.rs` residue — 32 fns … deferred") retires there, prose preserved.
