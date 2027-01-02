@@ -32,6 +32,26 @@ Add or update tests for changed behavior.
 Ported slices should mirror the corresponding temporalio/sdk-rust tests where
 those tests still describe the intended behavior.
 
+### Attributing a live-test failure
+
+A live failure is a **code bug or the documented throttle** — not environment
+drift. That was an open hypothesis for most of the port, and it is now closed by
+measurement rather than by preference: on 2027-01-05 the full cacheless live
+suite (`BLOOD_NO_VERDICT_CACHE=1 TEMPORAL_LIVE=1 blood test`) was run **twice
+against a freshly restarted dev server** — each time killing a long-lived
+`temporal server start-dev` and starting one with empty state — and both runs
+were clean (**1283 passed / 9 skipped / 0 failed**, 1292 declared). The same
+suite had just passed on a server with 4 h 36 m of uptime.
+
+So server uptime and accumulated namespace state are **not** confounders, and the
+suite has no dependency on state a previous run left behind. When a live leg
+fails, the two hypotheses worth testing are, in order: (1) a real defect in the
+port — the historical record supports this, since the flake family that looked
+like load sensitivity turned out to be a missing `spins += 1` in the shutdown
+permit wait; (2) the dev server's `default` namespace ceiling of **~2400 RPC/s**,
+which surfaces as `namespace rate limit exceeded`. "The server has been running
+too long" is retired.
+
 ### Keep the README's Status block honest
 
 The [README](README.md)'s Status table carries five numbers that every landing
