@@ -120,3 +120,78 @@ test "opentelemetry_replay_history_json_roundtrips" {
         }
     }
 }
+
+/// Encode, decode, and compare proto bytes. Fails with the codec's message on a miss.
+fn hj_round_trip(move events: std.Vec<temporal.api.history.v1.HistoryEvent>) -> bool fails {
+    temporalio.common.HistoryJsonError,
+} {
+    let before = hj_encode_events(events)
+    let text = temporalio.common.history_events_to_json(move events)?
+    let decoded = temporalio.common.history_events_from_json(text)?
+    let after = hj_encode_events(decoded)
+    if before.len() != after.len() {
+        return false
+    }
+    let i: u64 = 0
+    while i < before.len() {
+        if before[i] != after[i] {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+test "fixture_history_variants_roundtrip" {
+    // The variants the gold `.bin` adds on top of the opentelemetry JSON fixture:
+    // ActivityTaskScheduled, MarkerRecorded, WorkflowExecutionSignaled. Built the way
+    // `TestHistoryBuilder` builds them — those are the fields the fixture bytes actually set.
+    let t = TestHistoryBuilder {}
+    let _ = TestHistoryBuilder.add_by_type(mut t, .WorkflowExecutionStarted)
+    TestHistoryBuilder.add_full_wf_task(mut t)
+    let _ = TestHistoryBuilder.add_activity_task_scheduled(mut t, "act-1")
+    let _ = TestHistoryBuilder.add_we_signaled(mut t, "signal", [temporalio.common.to_json_payload("go")])
+    let _ = TestHistoryBuilder.add_local_activity_marker(
+        mut t,
+        1u32,
+        "la-1",
+        .Some(temporalio.common.to_json_payload("done")),
+        .None,
+        .None,
+    )
+    let _ = TestHistoryBuilder.add_workflow_execution_completed(mut t)
+    let events = TestHistoryBuilder.into_events(move t)
+    assert events.len() == 8u64
+    assert hj_round_trip(move events)?
+}
+
+test "gold_bin_histories_roundtrip_the_variants_they_contain" {
+    // 69 length-delimited histories. Measured variants: the five already supported, plus
+    // ActivityTaskScheduled (3), MarkerRecorded (354), WorkflowExecutionSignaled (2).
+    // No links, user_metadata, principal, or event_group_markers on those events.
+    provide { std.sys.SystemFs } {
+        let loaded = rd_workspace_bytes("packages/core/histories/la_replay_without_activation_index.bin")?
+        let bytes: std.Vec<u8> = match move loaded {
+            .Some(b) => b,
+            .None => {
+                assert false
+                []
+            },
+        }
+        assert bytes.len() > 0u64
+        let reader = LengthDelimitedReader.new(bytes)
+        let n: u64 = 0
+        loop {
+            let next = LengthDelimitedReader.next_history(mut reader)?
+            match move next {
+                .None => break,
+                .Some(hist) => {
+                    n += 1
+                    assert hj_round_trip(move hist.events)?
+                },
+            }
+        }
+        assert n == 69u64
+        assert LengthDelimitedReader.is_empty(reader)
+    }
+}

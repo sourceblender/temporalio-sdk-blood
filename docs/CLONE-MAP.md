@@ -6740,3 +6740,27 @@ Checked, not landed:
 - 2027-01-03 — **the responder is a job-name table, not a closure and not a new `RdReplayMode` variant.** `RdReplayMode` stays the fixed enum the gold/fanout legs use. These three legs do not go through it.
 - 2027-01-03 — **`unchunked_held_la_resolutions_preserve_separate_activations` did not need the table.** Upstream pushes explicit commands at explicit steps. The "branching responder" correction (2027-01-03) over-applied a blocker that belongs only to `each_local_activity_marker_records_its_position`. The history builder and the held-resolution path were already sufficient. Verified by running the leg, not by re-reading the ledger.
 - 2027-01-03 — **`cancel_does_not_pull_resolution_from_later_activation` uses the table for the seq branch** (`["la-1"]` cancels 3, `["la-3"]` completes). Upstream matches on `seq` inside the test loop, which is the same selection.
+
+## History JSON codec — the variants real histories contain (2027-01-03, branch `feat/gap-fixes-9`)
+
+PR #93 landed 5 attribute variants and named "the other ~55" as the gap, failing closed
+by name. Measured before extending, rather than grinding the enum.
+
+**Method.** `rg` of `sdk-rust/crates/sdk-core/tests/histories/*.json`, a protobuf wire
+walk of `la_replay_without_activation_index.bin` (69 length-delimited `History`s), and
+the `add_*` calls inside our 42 `canned_*` builders (`history_builder.blood`).
+
+| source | attribute variants |
+|---|---|
+| `opentelemetry_replay_history.json` (the only history JSON) | the 5 already supported. Timestamps are all `Z`. `links` / `user_metadata` / `principal` / `event_group_markers` are null or empty. `external_payloads` does not appear |
+| gold `.bin` (69 histories, the replay fixtures) | those 5, plus `ActivityTaskScheduled` (3; fields 1–2 only), `MarkerRecorded` (354; name, details, wft-completed id), `WorkflowExecutionSignaled` (2; name + input). No event carries links, user_metadata, principal, or event_group_markers |
+| `canned_*` builders | additional proto variants (timers, the rest of the activity lifecycle, child workflows, cancels, continue-as-new). None of those are in a history file. They are not JSON |
+
+The codec now covers the fixture set: 5 → **8**. `gold_bin_histories_roundtrip_the_variants_they_contain`
+round-trips all 69 histories (encoded event bytes). `fixture_history_variants_roundtrip`
+round-trips a builder history of the three added variants. Fail-closed arms in
+`attrs_to_raw`: **56 → 53**. The 53 do not appear in any history file. No fixture needs
+a non-`Z` timestamp, a populated `links` / `user_metadata`, or `Payload.external_payloads`.
+
+Not this slice: the canned-builder variants. They are synthetic proto, not a history a
+JSON leg decodes. Covering them would be the next codec pass, not a fixture gap.
