@@ -226,6 +226,18 @@ pub struct WorkflowsState {
     /// At an eviction completion the evicted run's own entry moves to the front (their
     /// `finish_activation` returning the run's buffered tasks first). M6 L0-b.
     pub buffered: std.Map<str, PermittedWFT> = std.Map.new<str, PermittedWFT>(),
+    /// One run's buffered tasks — the port of their `ManagedRun.task_buffer` (their
+    /// `BufferedTasks`, workflow/mod.rs): a task that arrives while the run HOLDS outstanding
+    /// work (their `buffer_wft_if_outstanding_work`'s `has_activation || wft.is_some() ||
+    /// more_pending_work()`) waits here instead of superseding the run's task. The three slots
+    /// are their three fields, with the same association rules: `queries` is their
+    /// `query_only_tasks` (query-only tasks for the run's CURRENT WFT), `wft` is their
+    /// `wft` (at most one buffered real WFT — a new one supersedes it and clears
+    /// `queries_for_buffered`), and `queries_for_buffered` is their
+    /// `query_only_tasks_for_buffered` (query-only tasks for the buffered WFT — they must all
+    /// be handled before the buffered WFT). Delivery is their `get_next_wft`'s order: queries,
+    /// then the buffered WFT's queries, then the buffered WFT. 2027-01-03.
+    pub task_buffer: std.Map<str, RunTaskBuffer> = std.Map.new<str, RunTaskBuffer>(),
     /// The run whose eviction activation most recently completed (their `finish_activation`
     /// returning the evicted run's buffered tasks first): when it re-buffers a task, the pop
     /// prefers that entry over the queue's front. Cleared on the next pop. M6 L0-b.
@@ -570,10 +582,14 @@ pub fn has_non_legacy_query_response(commands: view std.Vec<WFCommand>) -> bool 
 /// the server retries the task — the first-attempt-only rule lives in `report_wft_failure`.
 ///
 /// The `kind` computation is theirs: a legacy query's failure is answered through the query RPC
-/// (`LegacyQuery`), an auto-fail whose reason is a page fetch drops the query for a retry
-/// (`RetryableLegacyQuery` — unreachable from this harness's call sites, which never carry an
-/// `Unspecified`/`PaginationOrHistoryFetch` reason; the history-fetch path produces it via
-/// `WftFailureKind.for_history_fetch`), and everything else fails the task. M5b-2b.
+/// (`LegacyQuery`), an auto-fail whose reason is `Unspecified`/`PaginationOrHistoryFetch` drops
+/// the query for a retry (`RetryableLegacyQuery` — reachable from `wf_autofail_history_apply`,
+/// whose reason their `AutoFail` normalization makes `Unspecified`; the history-fetch path
+/// produces it via `WftFailureKind.for_history_fetch`), and everything else fails the task.
+/// M5b-2b.
+///
+/// `am_broken` is their `ManagedRun.am_broken`: their `update_to_acts(Err)` sets it before
+/// either `failed_completion` branch, and it gates the eviction (below). Catch-up leg.
 priv fn complete_failed_activation(
     move task: OutstandingWft,
     move cause: temporal.api.enums.v1.WorkflowTaskFailedCause,
@@ -581,6 +597,7 @@ priv fn complete_failed_activation(
     move client: WorkerClient,
     state: std.sync.Shared<std.sync.Mutex<WorkflowsState>>,
     is_auto_fail: bool,
+    am_broken: bool,
     move reason: coresdk.workflow_activation.RemoveFromCache_EvictionReason,
 ) -> WFTReportStatus
     needs { SlotDealer, temporalio.client.GrpcCaller, std.sys.Clock, std.sys.Random } {
@@ -618,20 +635,20 @@ priv fn complete_failed_activation(
             s.reported_failures = s.reported_failures + 1u64
         } })
     }
-    // Their `failed_completion` requests the eviction unconditionally — at a zero cache too
-    // (their zero-size mode evicts the run once the workflow task completes, and the driver's
-    // `release_run` on the eviction activation is what frees a task token a `DropWft` failure
-    // never reported). The run keeps its machines until that activation completes. M6 GAP-5.
+    // Their `failed_completion`'s `rur` (managed_run.rs:684-696): the eviction is requested
+    // unless the query failure is retryable AND the run is not broken — `is_no_report_query_fail
+    // && !am_broken` skips it. Their `update_to_acts(Err)` sets `am_broken = true` before
+    // either branch, so a broken run evicts even a `RetryableLegacyQuery` (the catch-up leg's
+    // query task — their `request_eviction` there). The run keeps its machines until that
+    // activation completes. M6 GAP-5.
     let _ = std.sync.Shared.with_mutex(state, { mut s => {
         s.retained.insert(failed_run_id.clone(), failed_machines)
         s.lru = run_lru_touch(s.lru, failed_run_id.clone())
     } })
-    match kind {
-        .RetryableLegacyQuery => (),
-        _ => {
-            let msg: str = "Workflow activation completion failed: ${fail_message}"
-            let _ = wf_request_eviction(state, failed_run_id, msg, reason, .None)
-        },
+    let evict_run: bool = !(is_no_report_query_fail && !am_broken)
+    if evict_run {
+        let msg: str = "Workflow activation completion failed: ${fail_message}"
+        let _ = wf_request_eviction(state, failed_run_id, msg, reason, .None)
     }
     status
 }
@@ -641,6 +658,15 @@ priv fn complete_failed_activation(
 /// `NonDeterministicError`) and the run is evicted; the `RemoveFromCache` activation, when it
 /// can ship immediately, is what the poll returns. Dropping the task would hide the failure
 /// from the server.
+///
+/// The eviction reason is `Unspecified`, not the machine error's own: their `_incoming_wft`
+/// machines errors carry `complete_resp_chan: None` (the `RunUpdateErr` From,
+/// managed_run.rs:1795-1799), so `update_to_acts` emits an `AutoFail` activation, and the
+/// stream completes it with `is_autocomplete = true`, which normalizes the reason to
+/// `Unspecified` (workflow_stream.rs:373-377). The kind table then drops a pending legacy
+/// query for a retry (`RetryableLegacyQuery`) instead of answering it — the catch-up leg's
+/// zero query RPCs — and the run is broken (`am_broken = true`, managed_run.rs:1194), so the
+/// eviction still ships. 2027-01-03.
 priv fn wf_autofail_history_apply(
     state: std.sync.Shared<std.sync.Mutex<WorkflowsState>>,
     move client: WorkerClient,
@@ -652,14 +678,11 @@ priv fn wf_autofail_history_apply(
         .Nondeterminism { .. } => .NonDeterministicError,
         .Fatal { .. } => .WorkflowWorkerUnhandledFailure,
     }
-    let reason: coresdk.workflow_activation.RemoveFromCache_EvictionReason = match e {
-        .Nondeterminism { .. } => .Nondeterminism,
-        .Fatal { .. } => .Fatal,
-    }
+    let reason: coresdk.workflow_activation.RemoveFromCache_EvictionReason = .Unspecified
     let msg = wm_error_message(e)
     let _ = dbg("blood-core: machines failed applying history: ${msg}")
     let failure = application_failure(move msg, false)
-    let _ = complete_failed_activation(move task, cause, failure, client, state, true, reason)
+    let _ = complete_failed_activation(move task, cause, failure, client, state, true, true, reason)
     wf_issue_next_eviction(state)
 }
 
@@ -825,11 +848,24 @@ pub layer Workflows.Stub(
             } else {
                 .None
             }
+            // A task a run buffered while it held outstanding work (their
+            // `buffer_wft_if_outstanding_work` → `task_buffer`) pops here once the run is
+            // free — their `update_to_acts`'s "after each run update, check if it's ready to
+            // handle any buffered task", pulled to the poll's top like the two above.
+            let from_task_buffer: std.Option<PermittedWFT> =
+                if from_complete is .None && from_query is .None {
+                    wf_pop_ready_task_buffer(state)
+                } else {
+                    .None
+                }
             let popped: std.Option<PermittedWFT> = match from_complete {
                 .Some(p) => .Some(p),
                 .None => match from_query {
                     .Some(p) => .Some(p),
-                    .None => wf_pop_buffered_for_slot(state),
+                    .None => match from_task_buffer {
+                        .Some(p) => .Some(p),
+                        .None => wf_pop_buffered_for_slot(state),
+                    },
                 },
             }
             let extracted: std.Option<WFTExtractorOutput> = .None
@@ -875,6 +911,10 @@ pub layer Workflows.Stub(
                     )
                     // ---- M6 L0-b: the cache decisions (their `_instantiate_or_update`), in
                     // their order:
+                    // (0) a task for a run with an activation outstanding to lang is buffered
+                    //     into the run's own task buffer (their
+                    //     `buffer_wft_if_outstanding_work`'s `has_activation`/`more_pending_work`
+                    //     terms; the DoNothing state keeps the supersede path — see below);
                     // (1) a task for a run that is trying to evict waits for the eviction
                     //     (their `buffer_wft_if_outstanding_work`'s about_to_issue_evict);
                     // (2) a task for an unseen run while the cache is full buffers, and the
@@ -882,17 +922,40 @@ pub layer Workflows.Stub(
                     // (3) an incremental task for an unseen run is a cache miss — the history
                     //     is refetched from the start (their `HistoryFetchReq::Full` →
                     //     `FullHistoryReload`).
-                    // Divergence: their `buffer_wft_if_outstanding_work` buffers *every* new
-                    // WFT for a run holding a WFT; the harness keeps its supersede path for a
-                    // run in the DoNothing state (the mock feeder never hands two tasks for
-                    // one run at once, so only case (1) is reachable through it).
+                    // Divergence (dated 2027-01-03): their about_to_issue_evict term buffers
+                    // into the RUN's task buffer (drained and re-instantiated at the eviction's
+                    // completion, query-first); the port keeps case (1)'s cache-slot buffer
+                    // (`s.buffered` + `evict_hint`) — one task per run, the same observable for
+                    // the single-task legs M6 L0-b pins — and case (0) is the ported
+                    // `BufferedTasks` proper.
                     let permitted: PermittedWFT = initial_permitted
                     let hold: u64 = 0u64
                     let evicting: bool = std.sync.Shared.with_mutex(state, { s => {
                         match s.evictions.lookup(run_id) { .Some(_) => true, .None => false }
                     } })
+                    // Their `buffer_wft_if_outstanding_work`'s busy predicate
+                    // (`has_activation || about_to_issue_evict || wft.is_some() ||
+                    // more_pending_work()`, managed_run.rs:1000-1017) maps to the port's
+                    // `outstanding` map, whose entries carry the same two states:
+                    // `activation_outstanding=true` is their `activation.is_some()` (an
+                    // activation outstanding to lang — their `has_activation`), and the
+                    // DoNothing state (`activation_outstanding=false`) is their
+                    // `wft.is_some() && activation.is_none()` (a completion held for the run's
+                    // local activities). The buffer serves the FIRST — their
+                    // `has_activation`/`more_pending_work()` terms, the machines riding the
+                    // task. Divergence (dated 2027-01-03): their `wft.is_some()` term would
+                    // ALSO buffer the DoNothing state; the port keeps its supersede path for
+                    // it (the reuse path's outstanding branch below) — a task for a run held
+                    // for its local activities is delivered at once (the query escape hatch
+                    // `la_query_reaches_lang_while_the_activity_is_outstanding` pins), the
+                    // stale completion's permit released as it is superseded.
+                    let busy: bool = std.sync.Shared.with_mutex(state, { s => {
+                        match s.outstanding.lookup(run_id) { .Some(t) => t.activation_outstanding, .None => false }
+                    } })
                     if evicting {
                         hold = 1u64
+                    } else if busy {
+                        hold = 3u64
                     } else {
                         let cached: bool = std.sync.Shared.with_mutex(state, { s => {
                             let o: bool = match s.outstanding.lookup(run_id) { .Some(_) => true, .None => false }
@@ -938,6 +1001,18 @@ pub layer Workflows.Stub(
                                 s.buffered.insert(run_id.clone(), permitted)
                             } })
                             wf_reconcile_buffered(state)
+                        } else if hold == 3u64 {
+                            // Their `task_buffer.buffer(work)` — the permit rides with the
+                            // buffered `PermittedWFT` (their `BufferedTasks` holds
+                            // `PermittedWFT`s); a superseding real WFT releases the old one in
+                            // `tb_buffer`. 2027-01-03.
+                            let _ = std.sync.Shared.with_mutex(state, { mut s => {
+                                let b: RunTaskBuffer = match s.task_buffer.lookup(run_id) {
+                                    .Some(existing) => existing,
+                                    .None => RunTaskBuffer {},
+                                }
+                                s.task_buffer.insert(run_id.clone(), tb_buffer(move b, permitted))
+                            } })
                         }
                         continue
                     }
@@ -982,11 +1057,11 @@ pub layer Workflows.Stub(
                     // comes straight out of them (their `get_next_activation`). Run retention (the
                     // harness's stand-in for their run cache): a run that completed a previous WFT
                     // with the workflow unfinished kept its machines in `retained` — reuse them
-                    // for this sequence instead. A run whose previous WFT is still *outstanding*
-                    // (a `DoNothing` completion left it there) keeps its machines too — their
-                    // `buffer_wft_if_outstanding_work` reuses the run's cache entry; the stale
-                    // task's permit is released here (their old WFT's permit is dropped when the
-                    // new one supersedes it).
+                    // for this sequence instead. A task for a run still *outstanding* is buffered
+                    // by the busy check above (case (0)) instead — so the outstanding branch
+                    // below is a fallback now: a delivered buffered task finds its run retained
+                    // (their `incoming_wft` on the cached run) or gone (evicted — re-instantiated
+                    // from the task's own history).
                     let reuse: std.Option<(WorkflowMachines, std.Option<UsedMeteredSemPermit>)> =
                         std.sync.Shared.with_mutex(state, { mut s => {
                             let r: std.Option<WorkflowMachines> = s.retained.remove(run_id.clone())
@@ -1077,6 +1152,7 @@ pub layer Workflows.Stub(
                             WorkerClient.duplicate(client),
                             state,
                             true,
+                            false,
                             .Fatal,
                         )
                         continue
@@ -1350,6 +1426,18 @@ pub layer Workflows.Stub(
                     .Some(p) => {
                         UsedMeteredSemPermit.release(move p.permit)
                     },
+                    .None => (),
+                }
+            }
+            // Their `RunCache`'s drop tears down every `ManagedRun` — and with it the runs'
+            // `BufferedTasks` (their permits come back). 2027-01-03.
+            let tb_keys: std.Vec<str> = []
+            for k in s.task_buffer.keys_view() {
+                tb_keys.push(k.clone())
+            }
+            for k in tb_keys {
+                match s.task_buffer.remove(k) {
+                    .Some(b) => tb_free(move b),
                     .None => (),
                 }
             }
@@ -1880,7 +1968,7 @@ priv fn wf_activation_completed(
             // the hook here predates that and must ride the same helper). M6 Lane 7.
             let hook_replaying: bool = task.machines.replaying
             let hook_run_id: str = run_id.clone()
-            let _ = complete_failed_activation(move task, lang_cause, lang_failure, WorkerClient.duplicate(client), state, false, .LangFail)
+            let _ = complete_failed_activation(move task, lang_cause, lang_failure, WorkerClient.duplicate(client), state, false, false, .LangFail)
             wf_replay_evict_if_finished(state, hook_run_id, !hook_replaying)
             return
         }
@@ -1925,6 +2013,19 @@ priv fn wf_activation_completed(
     // ---- The M5b-2b query legs (their `ManagedRun::successful_completion`).
     // `has_pending_query` is read here — before anything could drain the task's queries.
     let has_pending_query: bool = task.pending_queries.len() > 0u64
+    // Their `pending_work_is_legacy_query` (the `kind == WftFailureKind::Task` guard of the
+    // nondeterminism convert, managed_run.rs:698) is read here too — before anything could
+    // drain the task's queries — and gates the convert in the machine-error arm below. The
+    // port computes its kind INSIDE `complete_failed_activation`, so the convert carries the
+    // same condition from this pre-drain read.
+    let pending_is_legacy_query: bool = task.activation_kind is .LegacyQuery
+    if !pending_is_legacy_query {
+        let lq: u64 = 0
+        while lq < task.pending_queries.len() {
+            if task.pending_queries[lq].query_id == LEGACY_QUERY_ID { pending_is_legacy_query = true }
+            lq += 1u64
+        }
+    }
 
     // Their AttachedQueries guard: an activation whose queries completed this task must
     // have produced a (non-legacy) query response.
@@ -1938,6 +2039,7 @@ priv fn wf_activation_completed(
             WorkerClient.duplicate(client),
             state,
             true,
+            false,
             .Fatal,
         )
         return
@@ -2080,9 +2182,14 @@ priv fn wf_activation_completed(
         // hide that. Their live worker is the one that would otherwise retry the
         // task forever; a replay worker does not.
         let replay_only: bool = std.sync.Shared.with_mutex(state, { s => s.replay_only })
+        // Their convert's first guard is `kind == WftFailureKind::Task`, and the kind table's
+        // `Task` arm is exactly `!pending_work_is_legacy_query` (managed_run.rs:698) — the
+        // pre-drain read at the top of this function. A pending legacy query's failure answers
+        // through the query RPC (or drops for a retry); it does not fail the workflow.
         let convert: bool = task.attempt <= 1u32
             && cause is .NonDeterministicError
             && !replay_only
+            && !pending_is_legacy_query
             && wf_should_fail_workflow(state, task.workflow_type.clone())
         let converted: bool = false
         if convert {
@@ -2102,7 +2209,7 @@ priv fn wf_activation_completed(
         if !converted {
             let failure = application_failure(move msg, false)
             task.machines = wfm
-            let _ = complete_failed_activation(move task, cause, failure, WorkerClient.duplicate(client), state, true, reason)
+            let _ = complete_failed_activation(move task, cause, failure, WorkerClient.duplicate(client), state, true, false, reason)
             wf_replay_evict_if_finished(state, run_id.clone(), replay_finished)
             return
         }
@@ -2159,7 +2266,7 @@ priv fn wf_activation_completed(
                         }
                         let failure = application_failure(wm_error_message(e2), false)
                         task.machines = wfm
-                        let _ = complete_failed_activation(move task, cause, failure, WorkerClient.duplicate(client), state, true, reason)
+                        let _ = complete_failed_activation(move task, cause, failure, WorkerClient.duplicate(client), state, true, false, reason)
                         wf_replay_evict_if_finished(state, run_id.clone(), replay_finished)
                         return
                     }
@@ -2179,6 +2286,7 @@ priv fn wf_activation_completed(
                         WorkerClient.duplicate(client),
                         state,
                         true,
+                        false,
                         .PaginationOrHistoryFetch,
                     )
                     wf_replay_evict_if_finished(state, run_id.clone(), replay_finished)
@@ -2988,7 +3096,15 @@ priv fn wf_run_has_queued_followup(s: view WorkflowsState, run_id: str) -> bool 
     }
     match s.buffered.lookup(run_id) {
         .Some(_) => true,
-        .None => false,
+        .None => {
+            // Their `has_buffered_wft` — the run's own task buffer counts too: their
+            // `process_post_activation` applies a buffered task BEFORE the ending-eviction
+            // check, so the eviction must wait for it. 2027-01-03.
+            match s.task_buffer.lookup(run_id) {
+                .Some(b) => tb_has_tasks(b),
+                .None => false,
+            }
+        },
     }
 }
 
@@ -3077,6 +3193,123 @@ priv fn wf_issue_for_run(
             }
         }
     } })
+}
+
+/// One run's buffered tasks — the port of their `ManagedRun.task_buffer: BufferedTasks`
+/// (workflow/mod.rs @5aee6c9). The three slots carry their association rules: a query-only task
+/// joins `queries` while no real WFT is buffered, else `queries_for_buffered`; a real WFT takes
+/// the `wft` slot, superseding any previous one and clearing `queries_for_buffered` with it.
+/// 2027-01-03.
+pub struct RunTaskBuffer {
+    /// Their `BufferedTasks.wft`: at most one buffered real WFT ("any new one will immediately
+    /// supersede any old one" — their comment).
+    pub wft: std.Option<PermittedWFT> = .None,
+    /// Their `BufferedTasks.query_only_tasks`: query-only tasks for the run's current WFT. All
+    /// are handled before the next real WFT (their comment).
+    pub queries: std.Vec<PermittedWFT> = [],
+    /// Their `BufferedTasks.query_only_tasks_for_buffered`: query-only tasks for the buffered
+    /// WFT. "They will all be discarded if a buffered wft is replaced before being handled."
+    pub queries_for_buffered: std.Vec<PermittedWFT> = [],
+}
+
+/// Their `BufferedTasks::has_tasks` — note `queries_for_buffered` does not count on its own:
+/// it only exists while `wft` is Some.
+pub fn tb_has_tasks(b: view RunTaskBuffer) -> bool {
+    b.wft is .Some(_) || b.queries.len() > 0u64
+}
+
+/// Their `BufferedTasks::buffer` — the association rules above. The superseded WFT's permit and
+/// the cleared `queries_for_buffered` permits come back: their `let _ = self.wft.insert(task)`
+/// drops the old `PermittedWFT` (and its permit), and the `clear()` drops the queries' permits.
+/// 2027-01-03.
+pub fn tb_buffer(move b: RunTaskBuffer, move task: PermittedWFT) -> RunTaskBuffer
+    needs { SlotDealer } {
+    if PreparedWFT.is_query_only(task.work) {
+        // Query-only: the current WFT's queries go first; while a real WFT is buffered, the
+        // query belongs to THAT WFT and must be handled before it.
+        if b.wft is .None {
+            b.queries.push(task)
+        } else {
+            b.queries_for_buffered.push(task)
+        }
+        b
+    } else {
+        // A real WFT: it supersedes the buffered one — the old task's permit comes back —
+        // and the superseded WFT's queries die with it.
+        match b.wft {
+            .Some(old) => UsedMeteredSemPermit.release(move old.permit),
+            .None => (),
+        }
+        let qi: u64 = 0
+        while qi < b.queries_for_buffered.len() {
+            let dropped: PermittedWFT = b.queries_for_buffered[qi].clone()
+            UsedMeteredSemPermit.release(move dropped.permit)
+            qi += 1u64
+        }
+        b.queries_for_buffered = []
+        b.wft = .Some(task)
+        b
+    }
+}
+
+/// Their `BufferedTasks::get_next_wft` — "Queries are returned first for the current workflow
+/// task, if there are any. If not, the next WFT that would advance history is returned":
+/// `queries`, then `queries_for_buffered`, then `wft`. One task per call — the caller re-checks
+/// readiness before the next (their `update_to_acts`'s `!has_any_pending_work(true)` gate).
+/// 2027-01-03.
+pub fn tb_take_next(move b: RunTaskBuffer) -> (RunTaskBuffer, std.Option<PermittedWFT>) {
+    if b.queries.len() > 0u64 {
+        let q: PermittedWFT = b.queries[0].clone()
+        let kept: std.Vec<PermittedWFT> = []
+        let i: u64 = 1
+        while i < b.queries.len() {
+            kept.push(b.queries[i].clone())
+            i += 1
+        }
+        b.queries = kept
+        return (b, .Some(q))
+    }
+    if b.wft is .Some(_) {
+        if b.queries_for_buffered.len() > 0u64 {
+            let q: PermittedWFT = b.queries_for_buffered[0].clone()
+            let kept: std.Vec<PermittedWFT> = []
+            let i: u64 = 1
+            while i < b.queries_for_buffered.len() {
+                kept.push(b.queries_for_buffered[i].clone())
+                i += 1
+            }
+            b.queries_for_buffered = kept
+            return (b, .Some(q))
+        }
+        let w: std.Option<PermittedWFT> = b.wft
+        b.wft = .None
+        match w {
+            .Some(t) => return (b, .Some(t)),
+            .None => (),
+        }
+    }
+    (b, .None)
+}
+
+/// Release every permit a buffer holds — their `Drop for BufferedTasks` (the run leaves the
+/// cache with the buffer undelivered, say at shutdown). Idempotent per slot.
+pub fn tb_free(move b: RunTaskBuffer) -> () needs { SlotDealer } {
+    match b.wft {
+        .Some(p) => UsedMeteredSemPermit.release(move p.permit),
+        .None => (),
+    }
+    let i: u64 = 0
+    while i < b.queries.len() {
+        let t: PermittedWFT = b.queries[i].clone()
+        UsedMeteredSemPermit.release(move t.permit)
+        i += 1u64
+    }
+    let j: u64 = 0
+    while j < b.queries_for_buffered.len() {
+        let t: PermittedWFT = b.queries_for_buffered[j].clone()
+        UsedMeteredSemPermit.release(move t.permit)
+        j += 1u64
+    }
 }
 
 /// A legacy query waiting to be applied, plus the slot taken when it was buffered.
@@ -3231,6 +3464,57 @@ priv fn wf_pop_buffered_for_slot(
     let has_buff: bool = std.sync.Shared.with_mutex(state, { s => { s.buffered.len() > 0u64 } })
     if has_buff {
         wf_reconcile_buffered(state)
+    }
+    popped
+}
+
+/// Their `BufferedTasks::get_next_wft`'s delivery, pulled to the top of the poll (their
+/// `update_to_acts`'s "after each run update, check if it's ready to handle any buffered task"
+/// + `process_post_activation`'s evicted-run drain — a run evicted with buffered tasks re-
+/// instantiates here, because the eviction's completion took it out of `outstanding`/`evictions`):
+/// a run's buffer pops when the run has no outstanding work beyond the buffer — their
+/// `!has_any_pending_work(true)`, which in the port means the run is in none of `outstanding` /
+/// `evictions` / `pending`. The pop order is their `get_next_wft`'s: the current WFT's queries,
+/// then the buffered WFT's queries, then the buffered WFT. One task per call — the caller
+/// applies it and the run is busy again, so the rest wait for the next free point. 2027-01-03.
+priv fn wf_pop_ready_task_buffer(
+    state: std.sync.Shared<std.sync.Mutex<WorkflowsState>>,
+) -> std.Option<PermittedWFT> {
+    let ready_run: std.Option<str> = std.sync.Shared.with_mutex(state, { s => {
+        let keys: std.Vec<str> = []
+        for k in s.task_buffer.keys_view() {
+            keys.push(k.clone())
+        }
+        let out: std.Option<str> = .None
+        let i: u64 = 0
+        while i < keys.len() {
+            let rid: str = keys[i].clone()
+            let holding: bool = match s.outstanding.lookup(rid) { .Some(_) => true, .None => false }
+            let ev: bool = match s.evictions.lookup(rid) { .Some(_) => true, .None => false }
+            let pe: bool = match s.pending.lookup(rid) { .Some(_) => true, .None => false }
+            if !holding && !ev && !pe {
+                out = .Some(rid)
+                break
+            }
+            i += 1u64
+        }
+        out
+    } })
+    let popped: std.Option<PermittedWFT> = match ready_run {
+        .Some(rid) => std.sync.Shared.with_mutex(state, { mut s => {
+            let b: RunTaskBuffer = match s.task_buffer.lookup(rid) {
+                .Some(existing) => existing,
+                .None => RunTaskBuffer {},
+            }
+            let (b2, t): (RunTaskBuffer, std.Option<PermittedWFT>) = tb_take_next(move b)
+            if tb_has_tasks(b2) {
+                let _ = s.task_buffer.insert(rid, b2)
+            } else {
+                let _ = s.task_buffer.remove(rid)
+            }
+            t
+        } }),
+        .None => .None,
     }
     popped
 }
