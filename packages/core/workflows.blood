@@ -582,10 +582,14 @@ pub fn has_non_legacy_query_response(commands: view std.Vec<WFCommand>) -> bool 
 /// the server retries the task — the first-attempt-only rule lives in `report_wft_failure`.
 ///
 /// The `kind` computation is theirs: a legacy query's failure is answered through the query RPC
-/// (`LegacyQuery`), an auto-fail whose reason is a page fetch drops the query for a retry
-/// (`RetryableLegacyQuery` — unreachable from this harness's call sites, which never carry an
-/// `Unspecified`/`PaginationOrHistoryFetch` reason; the history-fetch path produces it via
-/// `WftFailureKind.for_history_fetch`), and everything else fails the task. M5b-2b.
+/// (`LegacyQuery`), an auto-fail whose reason is `Unspecified`/`PaginationOrHistoryFetch` drops
+/// the query for a retry (`RetryableLegacyQuery` — reachable from `wf_autofail_history_apply`,
+/// whose reason their `AutoFail` normalization makes `Unspecified`; the history-fetch path
+/// produces it via `WftFailureKind.for_history_fetch`), and everything else fails the task.
+/// M5b-2b.
+///
+/// `am_broken` is their `ManagedRun.am_broken`: their `update_to_acts(Err)` sets it before
+/// either `failed_completion` branch, and it gates the eviction (below). Catch-up leg.
 priv fn complete_failed_activation(
     move task: OutstandingWft,
     move cause: temporal.api.enums.v1.WorkflowTaskFailedCause,
@@ -593,6 +597,7 @@ priv fn complete_failed_activation(
     move client: WorkerClient,
     state: std.sync.Shared<std.sync.Mutex<WorkflowsState>>,
     is_auto_fail: bool,
+    am_broken: bool,
     move reason: coresdk.workflow_activation.RemoveFromCache_EvictionReason,
 ) -> WFTReportStatus
     needs { SlotDealer, temporalio.client.GrpcCaller, std.sys.Clock, std.sys.Random } {
@@ -630,20 +635,20 @@ priv fn complete_failed_activation(
             s.reported_failures = s.reported_failures + 1u64
         } })
     }
-    // Their `failed_completion` requests the eviction unconditionally — at a zero cache too
-    // (their zero-size mode evicts the run once the workflow task completes, and the driver's
-    // `release_run` on the eviction activation is what frees a task token a `DropWft` failure
-    // never reported). The run keeps its machines until that activation completes. M6 GAP-5.
+    // Their `failed_completion`'s `rur` (managed_run.rs:684-696): the eviction is requested
+    // unless the query failure is retryable AND the run is not broken — `is_no_report_query_fail
+    // && !am_broken` skips it. Their `update_to_acts(Err)` sets `am_broken = true` before
+    // either branch, so a broken run evicts even a `RetryableLegacyQuery` (the catch-up leg's
+    // query task — their `request_eviction` there). The run keeps its machines until that
+    // activation completes. M6 GAP-5.
     let _ = std.sync.Shared.with_mutex(state, { mut s => {
         s.retained.insert(failed_run_id.clone(), failed_machines)
         s.lru = run_lru_touch(s.lru, failed_run_id.clone())
     } })
-    match kind {
-        .RetryableLegacyQuery => (),
-        _ => {
-            let msg: str = "Workflow activation completion failed: ${fail_message}"
-            let _ = wf_request_eviction(state, failed_run_id, msg, reason, .None)
-        },
+    let evict_run: bool = !(is_no_report_query_fail && !am_broken)
+    if evict_run {
+        let msg: str = "Workflow activation completion failed: ${fail_message}"
+        let _ = wf_request_eviction(state, failed_run_id, msg, reason, .None)
     }
     status
 }
@@ -653,6 +658,15 @@ priv fn complete_failed_activation(
 /// `NonDeterministicError`) and the run is evicted; the `RemoveFromCache` activation, when it
 /// can ship immediately, is what the poll returns. Dropping the task would hide the failure
 /// from the server.
+///
+/// The eviction reason is `Unspecified`, not the machine error's own: their `_incoming_wft`
+/// machines errors carry `complete_resp_chan: None` (the `RunUpdateErr` From,
+/// managed_run.rs:1795-1799), so `update_to_acts` emits an `AutoFail` activation, and the
+/// stream completes it with `is_autocomplete = true`, which normalizes the reason to
+/// `Unspecified` (workflow_stream.rs:373-377). The kind table then drops a pending legacy
+/// query for a retry (`RetryableLegacyQuery`) instead of answering it — the catch-up leg's
+/// zero query RPCs — and the run is broken (`am_broken = true`, managed_run.rs:1194), so the
+/// eviction still ships. 2027-01-03.
 priv fn wf_autofail_history_apply(
     state: std.sync.Shared<std.sync.Mutex<WorkflowsState>>,
     move client: WorkerClient,
@@ -664,14 +678,11 @@ priv fn wf_autofail_history_apply(
         .Nondeterminism { .. } => .NonDeterministicError,
         .Fatal { .. } => .WorkflowWorkerUnhandledFailure,
     }
-    let reason: coresdk.workflow_activation.RemoveFromCache_EvictionReason = match e {
-        .Nondeterminism { .. } => .Nondeterminism,
-        .Fatal { .. } => .Fatal,
-    }
+    let reason: coresdk.workflow_activation.RemoveFromCache_EvictionReason = .Unspecified
     let msg = wm_error_message(e)
     let _ = dbg("blood-core: machines failed applying history: ${msg}")
     let failure = application_failure(move msg, false)
-    let _ = complete_failed_activation(move task, cause, failure, client, state, true, reason)
+    let _ = complete_failed_activation(move task, cause, failure, client, state, true, true, reason)
     wf_issue_next_eviction(state)
 }
 
@@ -1141,6 +1152,7 @@ pub layer Workflows.Stub(
                             WorkerClient.duplicate(client),
                             state,
                             true,
+                            false,
                             .Fatal,
                         )
                         continue
@@ -1956,7 +1968,7 @@ priv fn wf_activation_completed(
             // the hook here predates that and must ride the same helper). M6 Lane 7.
             let hook_replaying: bool = task.machines.replaying
             let hook_run_id: str = run_id.clone()
-            let _ = complete_failed_activation(move task, lang_cause, lang_failure, WorkerClient.duplicate(client), state, false, .LangFail)
+            let _ = complete_failed_activation(move task, lang_cause, lang_failure, WorkerClient.duplicate(client), state, false, false, .LangFail)
             wf_replay_evict_if_finished(state, hook_run_id, !hook_replaying)
             return
         }
@@ -2014,6 +2026,7 @@ priv fn wf_activation_completed(
             WorkerClient.duplicate(client),
             state,
             true,
+            false,
             .Fatal,
         )
         return
@@ -2147,7 +2160,7 @@ priv fn wf_activation_completed(
         let _ = dbg("blood-core: machines failed on completion: ${msg}")
         let failure = application_failure(move msg, false)
         task.machines = wfm
-        let _ = complete_failed_activation(move task, cause, failure, WorkerClient.duplicate(client), state, true, reason)
+        let _ = complete_failed_activation(move task, cause, failure, WorkerClient.duplicate(client), state, true, false, reason)
         wf_replay_evict_if_finished(state, run_id.clone(), replay_finished)
         return
     }
@@ -2203,7 +2216,7 @@ priv fn wf_activation_completed(
                         }
                         let failure = application_failure(wm_error_message(e2), false)
                         task.machines = wfm
-                        let _ = complete_failed_activation(move task, cause, failure, WorkerClient.duplicate(client), state, true, reason)
+                        let _ = complete_failed_activation(move task, cause, failure, WorkerClient.duplicate(client), state, true, false, reason)
                         wf_replay_evict_if_finished(state, run_id.clone(), replay_finished)
                         return
                     }
@@ -2223,6 +2236,7 @@ priv fn wf_activation_completed(
                         WorkerClient.duplicate(client),
                         state,
                         true,
+                        false,
                         .PaginationOrHistoryFetch,
                     )
                     wf_replay_evict_if_finished(state, run_id.clone(), replay_finished)

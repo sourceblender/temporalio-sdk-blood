@@ -926,3 +926,255 @@ test "task_buffer_holds_supersedes_and_returns_slots" {
         }
     }
 }
+
+/// A poll response for the run's full history (their `hist_to_poll_resp(&t, wfid, AllHistory)`).
+fn qt_all_history_response(
+    t: TestHistoryBuilder,
+) -> temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse {
+    let info = TestHistoryBuilder.full_history_info(t)
+    let resp = HistoryInfo.as_poll_wft_response(info)
+    resp.task_token = std.bytes.of_str("wft-token")
+    resp.workflow_execution = .Some(temporal.api.common.v1.WorkflowExecution {
+        workflow_id: "wf-id",
+        run_id: "run-id",
+    })
+    resp.workflow_execution_task_queue = .Some(temporal.api.taskqueue.v1.TaskQueue { name: "tq" })
+    resp
+}
+
+/// Lang's reply scheduling the local activity (their `schedule_local_activity_cmd(1, "1",
+/// TryCancel, 60s)` — the catch-up leg's lang side).
+fn qt_la_schedule_completion(move run_id: str) -> coresdk.workflow_completion.WorkflowActivationCompletion {
+    coresdk.workflow_completion.WorkflowActivationCompletion {
+        run_id: run_id,
+        status: .Some(.Successful(coresdk.workflow_completion.Success {
+            commands: [
+                coresdk.workflow_commands.WorkflowCommand {
+                    variant: .Some(.ScheduleLocalActivity(coresdk.workflow_commands.ScheduleLocalActivity {
+                        seq: 1u32,
+                        activity_id: "1",
+                        activity_type: "test_act",
+                        start_to_close_timeout: .Some(google.protobuf.Duration { seconds: 60, nanos: 0 }),
+                        retry_policy: .Some(temporal.api.common.v1.RetryPolicy {
+                            initial_interval: .Some(google.protobuf.Duration { seconds: 0, nanos: 10_000_000i32 }),
+                            backoff_coefficient: 1.0,
+                            maximum_attempts: 1i32,
+                        }),
+                        cancellation_type: .TryCancel,
+                    })),
+                },
+            ],
+            used_internal_flags: [],
+            versioning_behavior: .Unspecified,
+        })),
+    }
+}
+
+/// An empty completion (their `WorkflowActivationCompletion::empty`).
+fn qt_empty_completion(move run_id: str) -> coresdk.workflow_completion.WorkflowActivationCompletion {
+    coresdk.workflow_completion.WorkflowActivationCompletion {
+        run_id: run_id,
+        status: .Some(.Successful(coresdk.workflow_completion.Success {
+            commands: [],
+            used_internal_flags: [],
+            versioning_behavior: .Unspecified,
+        })),
+    }
+}
+
+/// The `WorkflowTaskFailedCause` the script saw for workflow-task-failure call #n.
+priv fn qt_wft_fail_cause(
+    script: std.sync.Shared<std.sync.Mutex<temporalio.client.Script>>,
+    n: u64,
+) -> temporal.api.enums.v1.WorkflowTaskFailedCause {
+    let requests = std.sync.Shared.with_mutex(script, { s => { temporalio.client.Script.requests(s) } })
+    let found: temporal.api.enums.v1.WorkflowTaskFailedCause = .Unspecified
+    let seen: u64 = 0u64
+    let i: u64 = 0
+    while i < requests.len() {
+        if requests[i].rpc == "RespondWorkflowTaskFailed" {
+            let decoded: std.Result<temporal.api.workflowservice.v1.RespondWorkflowTaskFailedRequest, proto.Error> = try {
+                temporal.api.workflowservice.v1.RespondWorkflowTaskFailedRequest.decode(
+                    requests[i].proto.view_of(),
+                    proto.Options.standard(),
+                )?
+            }
+            if decoded is .Ok(req) {
+                if seen == n { found = req.cause }
+                seen += 1u64
+            }
+        }
+        i += 1u64
+    }
+    found
+}
+
+test "a_cached_run_takes_the_next_task_after_a_legacy_query_fails_to_catch_up" {
+    // Their `a_cached_run_takes_the_next_task_after_a_legacy_query_fails_to_catch_up`
+    // (queries.rs @1220). The choreography, in the port's synchronous harness:
+    //   1. WFT 1 (a 200ms WFT timeout) initializes the run; lang schedules a local activity, so
+    //      the completion is held (their DoNothing) and the WFT-timeout heartbeat reports it at
+    //      80% (160ms) — the heartbeat is the server leg's `heartbeat.notified()` gate.
+    //   2. The server then sends a query-only task (their `started_event_id = 0` + a legacy
+    //      query) whose history carries a timer the run never commanded. The cached run's
+    //      machines fail to apply it (their `AutoFail` — `complete_resp_chan: None`), so the
+    //      failure is completed with `is_autocomplete = true`: the reason normalizes to
+    //      `Unspecified`, the pending legacy query takes kind `RetryableLegacyQuery` and is
+    //      DROPPED (zero query RPCs) — and the run, broken (`am_broken`), still evicts.
+    //   3. The timer-fired task then re-instantiates the evicted run ("start" again); its
+    //      completion hits the same empty-pop nondeterminism, this time a plain task failure
+    //      (`NonDeterministicError`), and evicts again.
+    //   Observables (their asserts): the activation kinds are
+    //   [start, eviction, start, eviction], `RespondQueryTaskCompleted` is never called, and
+    //   exactly one `RespondWorkflowTaskFailed` carries `NonDeterministicError`.
+    provide { std.tasks.PoolTasks, std.sys.Clock.Test, std.sys.Random.Fixed } {
+        let counters = std.sync.Shared.new_mutex(dealer_counters(2u64, 2u64))
+        defer std.sync.Shared.release_mutex(move counters)
+        // Their initial history: WES with a 200ms WFT timeout + WFT 1 scheduled/started.
+        let t0 = TestHistoryBuilder {}
+        let _ = TestHistoryBuilder.add_wfe_started_with_wft_timeout(
+            mut t0,
+            google.protobuf.Duration { seconds: 0, nanos: 200_000_000i32 },
+        )
+        TestHistoryBuilder.add_workflow_task_scheduled_and_started(mut t0)
+        let r1 = qt_to_task_num_response(t0, 1u64)
+        // Their server leg after the heartbeat: WFT 1 completed, WFT 2 scheduled/started/
+        // completed, then a timer started. The query-only task carries all of it.
+        let t2 = t0
+        let _ = TestHistoryBuilder.add_workflow_task_completed(mut t2)
+        TestHistoryBuilder.add_workflow_task_scheduled_and_started(mut t2)
+        let _ = TestHistoryBuilder.add_workflow_task_completed(mut t2)
+        let timer_started_event_id = TestHistoryBuilder.add_timer_started(mut t2, "1")
+        let r2 = qt_all_history_response(t2)
+        r2.query = .Some(qt_legacy_query("q"))
+        r2.started_event_id = 0
+        // The timer fires; WFT 3 follows.
+        let _ = TestHistoryBuilder.add_timer_fired(mut t2, timer_started_event_id, "1")
+        TestHistoryBuilder.add_workflow_task_scheduled_and_started(mut t2)
+        let r3 = qt_all_history_response(t2)
+        let manual = std.sync.Shared.new_mutex(ManualPoller {
+            steps: [
+                .Ok { resp: .Workflow(r1) },
+                .Ok { resp: .Workflow(r2) },
+                .Ok { resp: .Workflow(r3) },
+                .Dead,
+            ],
+        })
+        defer std.sync.Shared.release_mutex(move manual)
+        let reply = temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedResponse.encode(
+            temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedResponse {},
+        )
+        let qr_reply = temporal.api.workflowservice.v1.RespondQueryTaskCompletedResponse.encode(
+            temporal.api.workflowservice.v1.RespondQueryTaskCompletedResponse {},
+        )
+        let fail_reply = temporal.api.workflowservice.v1.RespondWorkflowTaskFailedResponse.encode(
+            temporal.api.workflowservice.v1.RespondWorkflowTaskFailedResponse {},
+        )
+        let script = std.sync.Shared.new_mutex(
+            temporalio.client.Script.empty()
+                .with("RespondWorkflowTaskCompleted", [.Reply { proto: reply }])
+                .with("RespondQueryTaskCompleted", [.Reply { proto: qr_reply }])
+                .with("RespondWorkflowTaskFailed", [.Reply { proto: fail_reply }]),
+        )
+        defer std.sync.Shared.release_mutex(move script)
+        let workflows = new_workflows_state("default", 100u64)
+        defer std.sync.Shared.release_mutex(move workflows)
+        let config = WorkerConfig.new("default", "tq")
+        config.task_types.enable_local_activities = true
+        let worker = Worker.new(config, wt_connection())
+        defer Worker.release(move worker)
+        let client = WorkerClient.new(wt_connection(), "default", "worker-key")
+        provide {
+            Shutdown.Source(new_shutdown_state(), new_shutdown_wake()),
+            SlotDealer.Fixed(counters.share()),
+            PollerCountObserver.None,
+            WorkflowTaskPollSource.Manual(manual.share()),
+            WorkflowTaskPollBuffer.Permitted,
+            Workflows.Stub(workflows.share(), client, NamespaceCapabilities {}),
+            temporalio.client.GrpcCaller.Scripted(script.share()),
+        } {
+            // Their lang loop: InitializeWorkflow schedules the local activity; RemoveFromCache
+            // completes empty; anything else panics.
+            let kinds: std.Vec<str> = []
+            // 1. The first activation initializes the run; lang schedules the local activity, so
+            //    the completion is held (their DoNothing) with a WFT-timeout heartbeat armed.
+            let act1 = Worker.poll_workflow_activation(worker)?
+            if act1.jobs.len() != 1u64 { assert false }
+            if act1.jobs[0].variant is .Some(.InitializeWorkflow(_)) { () } else { assert false }
+            kinds.push("start")
+            Worker.complete_workflow_activation(worker, qt_la_schedule_completion(act1.run_id.clone()))?
+            // 2. Their server leg's `heartbeat.notified()` gate: at 80% of the 200ms timeout the
+            //    held completion is reported (force_create_new_workflow_task), and the run's WFT
+            //    leaves the outstanding map. The query task is sent only after this.
+            std.sys.Clock.Test.advance(std.time.millis(160))
+            // 3. The rest — the query task's NDE + eviction, the re-instantiation, the second
+            //    NDE + eviction — through the lang loop.
+            let done: bool = false
+            while !done {
+                let polled: std.Result<coresdk.workflow_activation.WorkflowActivation, PollError> = try {
+                    Worker.poll_workflow_activation(worker)?
+                }
+                match move polled {
+                    .Ok(act) => {
+                        if act.jobs.len() == 0u64 { assert false }
+                        match act.jobs[0].variant {
+                            .Some(.InitializeWorkflow(_)) => {
+                                kinds.push("start")
+                                Worker.complete_workflow_activation(
+                                    worker,
+                                    qt_la_schedule_completion(act.run_id.clone()),
+                                )?
+                            },
+                            .Some(.RemoveFromCache(_)) => {
+                                kinds.push("eviction")
+                                Worker.complete_workflow_activation(
+                                    worker,
+                                    qt_empty_completion(act.run_id.clone()),
+                                )?
+                            },
+                            _ => assert false,
+                        }
+                    },
+                    .Err(e) => match e {
+                        .ShutDown => done = true,
+                        .TonicError { status } => {
+                            let _ = status
+                            assert false
+                        },
+                    },
+                }
+            }
+            // Their three asserts.
+            assert kinds.len() == 4u64
+            assert kinds[0] == "start"
+            assert kinds[1] == "eviction"
+            assert kinds[2] == "start"
+            assert kinds[3] == "eviction"
+            let qcalls = std.sync.Shared.with_mutex(script, { s => { temporalio.client.Script.calls(s, "RespondQueryTaskCompleted") } })
+            assert qcalls == 0u64
+            let fails = std.sync.Shared.with_mutex(script, { s => { temporalio.client.Script.calls(s, "RespondWorkflowTaskFailed") } })
+            assert fails == 1u64
+            assert qt_wft_fail_cause(script, 0u64) is .NonDeterministicError
+            // The heartbeat gate their server leg waits on: exactly one WFT completion carries
+            // `force_create_new_workflow_task` (the held WFT reported at 80% of its timeout).
+            let reqs = std.sync.Shared.with_mutex(script, { s => { temporalio.client.Script.requests(s) } })
+            let heartbeats: u64 = 0
+            let i: u64 = 0
+            while i < reqs.len() {
+                if reqs[i].rpc == "RespondWorkflowTaskCompleted" {
+                    let decoded: std.Result<temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedRequest, proto.Error> = try {
+                        temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedRequest.decode(
+                            reqs[i].proto.view_of(),
+                            proto.Options.standard(),
+                        )?
+                    }
+                    if decoded is .Ok(req) && req.force_create_new_workflow_task {
+                        heartbeats += 1u64
+                    }
+                }
+                i += 1u64
+            }
+            assert heartbeats == 1u64
+        }
+    }
+}
