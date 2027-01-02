@@ -875,3 +875,74 @@ afterwards. §9a has the rule in full: **union for prose, dedupe by key for tabl
 re-measure `--totals` after any conflict inside a table.** The generalisation: **a
 conflict marker is not a signal — the count is.** The tool that owns the number has to be
 re-run after the merge, or the number drifts wearing the gate's clothes.
+
+### 11.10 The third artifact this week — measure at the merge, not at the draft (2027-01-02)
+
+**Banked from the upstream-PR lane.** Three artifacts drafted this week had their tool
+figures go stale between drafting and landing: this audit's §11.8 pass (measured at
+`bc1b8b8`, superseded twice), `docs/COUNTS.md`'s headline (regenerated at each merge by
+its owner, so it never went stale — the *prose restatements* of it did), and the
+upstream PR cover letter `docs/UPSTREAM-PR.md` (measured at `a37cff1`, superseded by #120
+and #121 within the hour). Each was correct when written and wrong when merged, and the
+failure is invisible to every gate in the repo — `count-parity --check` reads
+`docs/COUNTS.md`'s canonical lines, `status.sh --check` reads README's **generated**
+block, and neither reads the prose that restates the same figures. §11.6 named this
+("a gate that reads one canonical copy does not police its restatements"); this is the
+third instance, and it is the instance that makes the rule cheap.
+
+**The rule.**
+
+- **Measure at the merge, not at the draft.** Any document quoting tool-derived figures
+  must be re-run against the tip **in the same commit that lands it**. A draft measured
+  against `origin/main` is a draft measured against a tree that is about to move.
+- **Re-run the tool; do not re-edit the number.** The whole point of the tools is that
+  the figure is reproducible — a hand-edited figure is exactly the thing the tools
+  exist to replace. Every refresh in this pass was produced by re-running
+  `tools/status.sh --print`, `tools/count-parity.py --totals`,
+  `tools/api-audit-count.py` and `tools/machine-compare.py` at the new tip, not by
+  transcribing the previous document with the digits changed.
+- **Say which landing moved what.** A refresh that only carries the new numbers loses
+  the distinction §1.3 exists to protect: a landing that adds a **test** and a landing
+  that **restates a verdict** move the same counters in opposite directions. #120
+  (`cancel_during_timer`) moved **no** test and **no** verdict — a body rewrite that kept
+  its verdict; #121 (+1 test) moved **two** verdicts. Quoting the totals alone would
+  read both as "work landed".
+
+This is §9's rule in its third form. §9: *a null is only credible if the query is
+visible.* §9a: *a conflict marker is not a signal — the count is.* §11.9: *the tool that
+owns the number has to be re-run after the merge.* Here: **a figure that is re-stated in
+prose has to be re-measured against the tree it will ship with — and the measurement, not
+the edit, is the deliverable.**
+
+### 11.11 A count is only trustworthy if its derivation is printed next to it (2027-01-02)
+
+**Banked from the upstream-PR cover letter, on the sentence that §11.10's own rule had just
+made.** The cover letter's deferred list carried the sentence *"The 17 rows are 14 table lines
+below; one row names two upstream legs."* **Three numbers, and the sentence reconciled two of
+them and got the third wrong**: 14 lines with **one** doubling is 15, not 17, while the
+tool's 17 rows name **18** upstream legs. The reader found it in a minute by counting the
+table.
+
+**The rule.** **A count is only trustworthy if the derivation is printed next to it.** Any
+figure that is a *summary over a presentation* — rows shown as lines, legs named per row,
+cases folded into a table — carries its own arithmetic, and that arithmetic has to be written
+down where the reader can check it. The sentence that survives is not "the 17 rows are 14
+lines"; it is the measured mapping: **17 ledger rows, 14 table lines (3 of them grouping two
+rows that share one blocker), 18 upstream leg names (one row naming two legs).** A reader
+can now re-derive all three in one minute — and if a future edit breaks one of them, the
+sentence breaks with it. Note what "share one blocker" had to mean precisely: two of the
+three grouped pairs carry a byte-identical blocker cell, and the third carries the **same
+blocker with a different trailing note** — so the grouping claim is about the blocker, not
+about the whole cell, and it has to be worded that way.
+
+**Why this is the same family.** §11.10 says *measure at the merge, not at the draft*; this
+says the weaker thing that makes §11.10 checkable. A measurement whose derivation is not
+printed is indistinguishable from a measurement that was asserted — which is the whole
+failure this audit exists to catch, and the failure mode is **arithmetically impossible
+prose**: a sentence that states three counts and quietly fits none of them. The check is
+mechanical and it costs a minute: count the lines, count the names, and see whether the
+sentence's arithmetic closes. **If it does not close, the sentence is wrong, not the
+table** — and the fix is to re-derive from the tool, which is what
+`python3 tools/count-parity.py --verbose` is for. (Here the table was right and the sentence
+was wrong: all 18 leg names matched the ledger's 18 exactly, with none missing and none
+invented.)
