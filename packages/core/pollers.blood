@@ -429,7 +429,21 @@ pub layer PollScaler.Fixed(move state: std.sync.Shared<std.sync.Mutex<PollScaler
                 // ---- Their Err arm: only an autoscaling pool backs off on errors.
                 .Some(e) => {
                     if !autoscaling {
-                        PollOutcome { forward: true, backoff: .None }
+                        // Their `SimpleMaximum` forwards every error (the client retry already
+                        // ran). A namespace `ResourceExhausted` is the exception we keep: forwarding
+                        // it fails the activation the lang side is waiting on, which is how a
+                        // throttled poll becomes a "WFT never arrived" failure. Swallow it and
+                        // back off on the throttle schedule, the same delay their autoscaler uses,
+                        // so the caller's observable budget is not spent on a throttle.
+                        if e.code is .ResourceExhausted {
+                            let throttle_delay: std.time.Duration = PollBackoff.next(mut s.throttle_backoff)
+                            PollOutcome {
+                                forward: false,
+                                backoff: .Some(temporalio.client.jittered(throttle_delay, POLL_BACKOFF_RANDOMIZATION)),
+                            }
+                        } else {
+                            PollOutcome { forward: true, backoff: .None }
+                        }
                     } else {
                         let warning: std.Option<std.time.Duration> =
                             PersistentPollErrorWarningState.record_error(mut s.persistent_error_warning, std.time.wall_ns())
