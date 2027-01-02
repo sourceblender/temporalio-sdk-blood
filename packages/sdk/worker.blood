@@ -92,6 +92,12 @@ pub struct WorkerOptions {
     /// options' build id, without opting into worker versioning). `""` is core's default.
     /// The `WorkerDeploymentBased` variant is not representable in core.
     pub versioning_build_id: str = "",
+    /// The client worker set this worker registers on at construction (their `Worker::new`'s
+    /// `client.workers().register_worker(...)` — their set lives on the `Connection`). This
+    /// port's `Client` does not hold one, so the caller supplies it here AND to
+    /// `Client.start_workflow_execution_with_workers`; `.None` is the no-set path (no eager
+    /// workflow-task slots). Divergence dated in docs/CLONE-MAP.md, 2027-01-01.
+    pub client_worker_set: std.Option<temporalio.client.ClientWorkerSet> = .None,
 }
 
 /// Start a worker-options builder (their `WorkerOptions::new`).
@@ -99,14 +105,50 @@ pub fn WorkerOptions.new(move task_queue: str) -> WorkerOptions {
     WorkerOptions { task_queue: task_queue }
 }
 
+/// Set the client worker set the worker registers on (their `WorkerOptions` has no such
+/// field — their set lives on the client; this port's caller supplies it).
+pub fn WorkerOptions.with_client_worker_set(
+    move opts: WorkerOptions,
+    move set: temporalio.client.ClientWorkerSet,
+) -> WorkerOptions {
+    // The set is linear: move the old value out, then consume it. `WorkerOptions.new` leaves
+    // `.None`, so there is nothing to consume in the normal path.
+    let old = move opts.client_worker_set
+    opts.client_worker_set = .Some(set)
+    match move old {
+        .Some(s) => temporalio.client.ClientWorkerSet.release(move s),
+        .None => (),
+    }
+    opts
+}
+
 /// Register a workflow implementation (their `WorkerOptionsBuilder::register_workflow`).
 pub fn WorkerOptions.register_workflow(
     move opts: WorkerOptions,
     move workflow: RegisteredWorkflow,
 ) -> WorkerOptions fails { WorkflowRegistrationError } {
-    let workflows = WorkflowDefinitions.register(move opts.workflows, move workflow)?
-    opts.workflows = workflows
-    opts
+    // `try` + `match` instead of `?`: `opts` carries a linear field (the client worker set),
+    // and a linear value must be consumed on every exit path — the `?` failure path would
+    // drop it.
+    let registered: std.Result<WorkflowDefinitions, WorkflowRegistrationError> = try {
+        WorkflowDefinitions.register(move opts.workflows, move workflow)?
+    }
+    match move registered {
+        .Ok(workflows) => {
+            opts.workflows = workflows
+            opts
+        },
+        .Err(e) => {
+            // Consume the linear field before the failure exits the scope (`opts.workflows`
+            // was already moved into the registration attempt).
+            let old = move opts.client_worker_set
+            match move old {
+                .Some(s) => temporalio.client.ClientWorkerSet.release(move s),
+                .None => (),
+            }
+            fail e
+        },
+    }
 }
 
 /// Register an activity implementation (their `register_activities` / `register_activity`, for one
@@ -153,6 +195,12 @@ pub fn Worker.new(
     needs { std.sys.Random }
     fails { WorkerCreateError } {
     if WorkflowDefinitions.is_empty(options.workflows) && ActivityDefinitions.is_empty(options.activities) {
+        // Consume the linear field before the failure exits the scope.
+        let old = move options.client_worker_set
+        match move old {
+            .Some(s) => temporalio.client.ClientWorkerSet.release(move s),
+            .None => (),
+        }
         fail .NoHandlers
     }
     let enable_workflows: bool = !WorkflowDefinitions.is_empty(options.workflows)
@@ -201,10 +249,41 @@ pub fn Worker.new(
     match move cfg {
         .Ok(()) => (),
         .Err(e) => match move e {
-            .Invalid { message } => fail .InvalidConfig { message: message },
+            .Invalid { message } => {
+                // Consume the linear field before the failure exits the scope.
+                let old = move options.client_worker_set
+                match move old {
+                    .Some(s) => temporalio.client.ClientWorkerSet.release(move s),
+                    .None => (),
+                }
+                fail .InvalidConfig { message: message }
+            },
         },
     }
-    let core = temporalio.core.Worker.new(move config, temporalio.client.Client.connection(client))
+    let core0 = temporalio.core.Worker.new(move config, temporalio.client.Client.connection(client))
+    // Their `Worker::new` registers on the client's set at construction, and the error is an
+    // `anyhow` string there; this port types it at the create boundary like the config errors
+    // above (their `Worker::new` returns `Result`).
+    let core: temporalio.core.Worker = match move options.client_worker_set {
+        .None => core0,
+        .Some(set) => {
+            let registered: std.Result<temporalio.core.Worker, temporalio.client.ClientWorkerSetError> = try {
+                temporalio.core.Worker.register_on(core0, set, false)?
+            }
+            // `register_on` borrows the set (the worker holds a share); this arm's binding is
+            // consumed on both paths.
+            match move registered {
+                .Ok(w) => {
+                    temporalio.client.ClientWorkerSet.release(move set)
+                    w
+                },
+                .Err(e) => {
+                    temporalio.client.ClientWorkerSet.release(move set)
+                    fail .Initialization { message: temporalio.client.ClientWorkerSetError.message(move e) }
+                },
+            }
+        },
+    }
     Worker {
         runtime: runtime,
         core: core,
@@ -219,6 +298,13 @@ pub fn Worker.new(
 /// The task queue this worker polls (their `WorkerOptions.task_queue`).
 pub fn Worker.task_queue(w: Worker) -> str {
     w.task_queue.clone()
+}
+
+/// Consume a worker that will not run: frees the core's client worker set handle (the rest of
+/// the sdk worker is plain data or Copy). Tests that build a worker only to read its config
+/// end here; the runner path consumes the worker through `run_for`.
+pub fn Worker.release(move w: Worker) -> () {
+    temporalio.core.Worker.release(move w.core)
 }
 
 /// Whether the runtime was built with environment info suppressed.
@@ -280,7 +366,13 @@ fn Worker.run_for(move w: Worker, stop: std.sync.Channel<u8>, completions: u64) 
     let ns_info: temporal.api.r#namespace.v1.NamespaceInfo = match move validated {
         .Ok(info) => info,
         .Err(e) => match move e {
-            .NamespaceDescribeError { status, r#namespace } => fail .Validation { message: status.message, r#namespace: r#namespace },
+            .NamespaceDescribeError { status, r#namespace } => {
+                // Consume the linear core (its client worker set handle) before the failure
+                // exits the scope; the success path below moves `w.core` into `with_capabilities`.
+                let failed_core = move w.core
+                temporalio.core.Worker.release(move failed_core)
+                fail .Validation { message: status.message, r#namespace: r#namespace }
+            },
         },
     }
     let capabilities = temporalio.core.NamespaceCapabilities.from_namespace_info(ns_info)
@@ -380,10 +472,14 @@ fn Worker.run_for(move w: Worker, stop: std.sync.Channel<u8>, completions: u64) 
             let watcher = fork { watch_stop(core, stop, done) }
             lang_loop(core, w.workflows, w.activities, task_queue, completions, wft_buffer)
             let _sent = std.sync.Sink.send(done_sink, 1u8)
-            temporalio.core.Worker.shutdown(core)
+            // Their `run_until`'s tail: `core_worker.finalize_shutdown()` after the run
+            // resolves — this is also where the client worker set entry goes away
+            // (`finalize_unregister`), after `initiate_shutdown` took the slot provider off.
+            temporalio.core.Worker.finalize_shutdown(core)
             std.tasks.Task.join_ok(move watcher)
             std.tasks.Task.join_ok(move pollers)
             std.tasks.Task.join_ok(move sticky_poller)
+            temporalio.core.Worker.release(core)
         }
     }
 }
@@ -613,8 +709,8 @@ fn poll_activity_arm(core: temporalio.core.Worker) -> LangPoll
 /// next read of the caller's `core`, measured 2027-01-02). The two workers must be distinct
 /// slots; the caller passes duplicates.
 fn race_poll_arms(
-    wf: temporalio.core.Worker,
-    act: temporalio.core.Worker,
+    move wf: temporalio.core.Worker,
+    move act: temporalio.core.Worker,
 ) -> LangPoll
     needs {
     temporalio.core.Workflows,
@@ -622,10 +718,16 @@ fn race_poll_arms(
     temporalio.core.Shutdown,
     std.tasks.Tasks,
 } {
-    race {
+    // The arms borrow the two duplicates; when the race decides, both frames are gone and
+    // the duplicates are consumed. The caller passes `duplicate_core` copies, whose set
+    // handles are `.None`, so the release frees nothing.
+    let event: LangPoll = race {
         { poll_workflow_arm(wf) },
         { poll_activity_arm(act) },
     }
+    temporalio.core.Worker.release(wf)
+    temporalio.core.Worker.release(act)
+    event
 }
 
 fn handle_workflow(

@@ -2875,7 +2875,7 @@ file touched — the lane adds test files only.
 | the three `replaceable.rs` tests | `SharedReplaceableClient` (their `Cow`-returning, generation-counting client wrapper) — not ported |
 | `plugins_follow_target_lifecycles` (plugins.rs) | the `ClientPlugin` trait + `apply_connection_plugins` / `apply_client_plugins` — not ported |
 | the ~19 `envconfig.rs` tests | **closed 2027-01-01** — see §"envconfig" |
-| the ~21 `worker.rs` tests | `ClientWorkerSet` / `NamespaceDescriptionSource` / the slot-reservation registry — the client-side worker registry is not ported |
+| the ~21 `worker.rs` tests | **closed 2027-01-01** — the 18 `mod tests` legs + the grpc closures; see §"Client worker registry — multi-worker" |
 | the ~43 `schedules.rs` tests | the `DescribeSchedule` / `UpdateSchedule` / `DeleteSchedule` / `PatchSchedule` / `ListSchedules` RPCs + the schedule handle — none of the five schedule RPCs is ported |
 | `by_id_requests_carry_resource_id` (async_activity_handle.rs, rstest 2 cases) | `AsyncActivityHandle` + the `RespondActivityTaskCompletedById` / `RespondActivityTaskFailedById` / `RespondActivityTaskCanceledById` RPCs (only `RecordActivityTaskHeartbeatById` is ported) |
 | `result_decodes_failure_attributes_with_codec` / `describe_decodes_failure_attributes_with_codec` / `describe_leaves_references_to_the_accessor_that_reads_them` (activity/activity_handle.rs) | the `PollActivityExecution` / `DescribeActivityExecution` RPCs + the standalone-activity handle + the external-storage reference machinery |
@@ -3004,11 +3004,11 @@ lane adds test files only.
 | the three `replaceable.rs` tests | `SharedReplaceableClient` — unchanged from Lane 5's ledger |
 | `plugins_follow_target_lifecycles` (plugins.rs) | the `ClientPlugin` trait — unchanged from Lane 5's ledger |
 | the ~19 `envconfig.rs` tests | **closed 2027-01-01** — see §"envconfig" |
-| the ~21 `worker.rs` tests | `ClientWorkerSet` / `NamespaceDescriptionSource` / the slot-reservation registry — unchanged from Lane 5's ledger |
+| the ~21 `worker.rs` tests | **closed 2027-01-01** — the 18 `mod tests` legs + the grpc closures; see §"Client worker registry — multi-worker" |
 | the ~43 `schedules.rs` tests | the schedule handle + the `ScheduleDescription` / `ScheduleSummary` types (24 schedule types are absent; the five schedule RPCs have no client wrapper) — unchanged from Lane 5's ledger |
 | `result_decodes_failure_attributes_with_codec` / `describe_decodes_failure_attributes_with_codec` / `describe_leaves_references_to_the_accessor_that_reads_them` (activity/activity_handle.rs) | the `PollActivityExecution` / `DescribeActivityExecution` RPCs + the standalone-activity handle — unchanged from Lane 5's ledger |
 | the seven `nexus/tests.rs` tests | the `#[nexus_rpc::service]` macro + the Nexus client + the interceptor chain — unchanged from Lane 5's ledger |
-| the `start_workflow_execution` slot-reservation leg + the eager-task dispatch leg (grpc.rs) | the client-side worker registry — reported as a production gap above |
+| the `start_workflow_execution` slot-reservation leg + the eager-task dispatch leg (grpc.rs) | **closed 2027-01-01** — ported in `worker_registry_tests.blood`; see §"Client worker registry — multi-worker" |
 
 ## Gap fixes — call_bytes keeps CallFailureKind (2027-01-01, `feat/gap-fixes`)
 
@@ -5084,16 +5084,16 @@ is zipped with those permits and pushed on `eager_activities_tx` — a channel i
 poller, not a poll RPC. Start responses do not carry activity tasks.
 
 This port's workers are not registered on the client. `Worker.new` consumes a `Client` value;
-core `Worker` is configuration. There is no multi-worker-per-client map.
+core `Worker` is configuration. There is no multi-worker-per-client map. **Superseded
+2027-01-01** (branch `feat/multi-worker-registry`) — the map landed as a
+registration-ordered `Vec<ClientWorkerEntry>` and the worker-side edge is
+`temporalio.core.Worker.register_on`; see §"Client worker registry — multi-worker".
 
-- 2027-01-01 — **`ClientWorkerSet` holds one worker.** Their set is a map, shuffled in
-  production, deterministic in tests, with heartbeat callbacks and a per-namespace
-  `NamespaceDescriptionSource`. A second `register` fails even when task types would not
-  overlap and even when `skip_client_worker_set_check` is set. The set is a `Shared` the
-  caller passes to `Client.start_workflow_execution_with_workers`. It is not a field of
-  `Client`: Blood has no `Drop`, and a `Shared` on every client would leak in the existing
-  tests. `Client.start_workflow` stays the no-worker-set path (flag unchanged). SDK
-  `Worker.run` does not register yet (`packages/sdk` is another session).
+- 2027-01-01 — **`ClientWorkerSet` holds one worker.** **Superseded 2027-01-01** — the
+  multi-worker map landed; see §"Client worker registry — multi-worker". Still true: the set
+  is a `Shared` the caller passes to `Client.start_workflow_execution_with_workers`. It is
+  not a field of `Client`: Blood has no `Drop`, and a `Shared` on every client would leak in
+  the existing tests. `Client.start_workflow` stays the no-worker-set path (flag unchanged).
 - 2027-01-01 — **eager activities are installed explicitly.** `install_eager_activities` is
   their `at_task_mgr.and_then` (remote activities on, task-queue rate not positive, cap > 0).
   Until that call, the stream has no handle and clears `request_eager_execution`, which is
@@ -5106,14 +5106,115 @@ core `Worker` is configuration. There is no multi-worker-per-client map.
 | their test | ours | status |
 |---|---|---|
 | `eager_reservations_attach_deployment_options` (no worker set) | `client_lib_tests.blood` same name | matched (unchanged) |
-| the same, with a worker set (both versioning modes) | `worker_registry_tests.blood::eager_reservations_attach_deployment_options_when_a_worker_is_registered` | matched (single worker) |
+| the same, with a worker set (both versioning modes) | `worker_registry_tests.blood::eager_reservations_attach_deployment_options_when_a_worker_is_registered` | matched |
 | no slot clears the flag | `eager_reservations_clear_the_flag_when_the_worker_has_no_slot` | matched |
 | `connection_eager_start_dispatches_wft` | `connection_eager_start_dispatches_wft_to_the_registered_worker` | matched (dispatch is a vec on the worker, not a trait object) |
 | `no_eager_activities_requested_when_worker_options_disable_it` | same name, both rstest reasons | matched |
 | `activity_tasks_from_completion_are_delivered` | same name | matched (cap 2, different queue cleared, two tasks polled without an activity poll) |
 
-Deferred with the multi-worker set: the ~21 `worker.rs` tests that need a second worker,
-heartbeat callbacks, or `NamespaceDescriptionSource`; shuffle order; SDK auto-registration.
+**Closed 2027-01-01** — the multi-worker set landed (branch `feat/multi-worker-registry`):
+the ~21 `worker.rs` legs are ported by name (their 18 `mod tests` + the grpc closures), the
+SDK auto-registration is `Worker.register_on`; the production shuffle order is the one dated
+divergence left. See §"Client worker registry — multi-worker".
+
+## Client worker registry — multi-worker (2027-01-01, `packages/client` + `packages/core` + `packages/sdk`, branch `feat/multi-worker-registry`)
+
+The structural reduction the single-worker set left: PR #70's `ClientWorkerSet` holds one
+worker; their set (`crates/client/src/worker.rs` @ `5aee6c9`) is a multi-worker map. This
+lane ports the map, the registration lifecycle, and the N-worker eager-start selection.
+
+**Map shape.** Their set is `slot_providers: HashMap<SlotKey, Vec<RegisteredWorkerInfo>>`
+(the SlotKey is namespace + task queue) + `all_workers: HashMap<Uuid, Arc<dyn ClientWorker>>`
++ a per-namespace `shared_worker` for heartbeat callbacks. This port keeps the same data as
+ONE registration-ordered `Vec<ClientWorkerEntry>`: each entry carries its own SlotKey
+(namespace, task queue) and an `in_slot_providers` flag — that flag IS the two-map split:
+`unregister_slot_provider` clears it (their `slot_providers` bucket), `finalize_unregister`
+removes the entry (their `all_workers` map). Vec order is their
+`worker_ids_in_selection_order`'s `cfg!(test)` arm (registration order).
+`ClientWorkerSet.registered` reads the bucket, `registered_entries` the full map.
+
+**Selection / dispatch.** `try_reserve_wft_slot` walks the SlotKey's workers in registration
+order; the first workflow worker with `wft_slots > 0` wins, and the reservation carries that
+worker's instance key + deployment options (their `Box<dyn Slot>` becomes the key — the
+registry identifies the worker, `finish_start` dispatches the response's
+`eager_workflow_task` back to the reserver; a `schedule_wft` error is warn-only and the slot
+comes back, as does the slot when the response carries no eager task).
+
+**Lifecycle.** Their `Worker::new` registers on `client.workers()` at construction;
+`initiate_shutdown` unregisters the slot provider first ("First, disable Eager Workflow
+Start"); `finalize_shutdown` — which takes `self` — removes the entry. This port: core
+`Worker` gains an optional `ClientWorkerSet` handle; `Worker.register_on` registers at
+construction (the sdk `Worker.new` calls it when `WorkerOptions.client_worker_set` is set,
+and `WorkerCreateError.Initialization` carries the failure — their `anyhow` string); the two
+deregistration steps land in `Worker.initiate_shutdown` / `Worker.finalize_shutdown` (errors
+swallowed like their `let _res`); the sdk `run_for` ends with `finalize_shutdown`, their
+`run_until`'s tail. The handle is linear, so `Worker` is linear: `Worker.release` consumes
+one, `Worker.described` absorbs the validate + with-capabilities rebind pattern the live
+legs used (the inline `validate?` leaked the worker on its failure path), and the mock
+holders' release functions consume the held worker.
+
+- 2027-01-01 — **Selection order is registration order, always.** Their
+  `worker_ids_in_selection_order` returns registration order in a test build and a shuffle in
+  production; this port is always registration-ordered, so the retry legs are deterministic
+  exactly where their `cfg!(test)` arm is. The production shuffle is deferred — it only
+  reorders which same-queue worker answers an eager reservation.
+- 2027-01-01 — **`NamespaceDescriptionSource` entries live until the set is released, and
+  the fetch is synchronous.** Their `Weak` refs let a per-namespace source die with the last
+  worker; this port's entries live until the last `ClientWorkerSet.release`. Their async
+  concurrent fetch (`tokio::join!` + a call counter) becomes a distinguishable-fetch trick:
+  the fetch-runs-once observable holds (a resolved cell never re-fetches), the concurrency
+  does not.
+- 2027-01-01 — **`heartbeat_enabled` is false from worker registration.** Their heartbeat
+  manager exists only when the runtime supplies a heartbeat interval; this port's `Runtime`
+  defers that (their `WorkerHeartbeatOptions`). The registry's heartbeat half is data —
+  `HeartbeatNamespace` (namespace + the callback `keys`) + the `register_mock_shared_worker`
+  seam their direct-map-insert test needs — and the concrete loop is
+  `temporalio.core.SharedNamespaceWorker`, which lives behind the dependency edge (core deps
+  on client).
+- 2027-01-01 — **The deployment build id is read off `WorkerVersioningStrategy::None { build_id }`.**
+  Their `deployment_options()` is `Some` only for `WorkerDeploymentBased`, which core does not
+  have yet; a build id still disambiguates same-queue workers (their overlap rule keys on it).
+- 2027-01-01 — **`wft_slots` is derived sdk-side.** Their `SlotProvider` wraps the worker's
+  WFT permit dealer; the sdk `Worker.new` already computes `max_wft` (tuner →
+  max_outstanding → `DEFAULT_WORKFLOW_SLOTS` = 2) and core cannot see that constant, so the
+  registration reads the same sources — and `register_on` repeats the default in core for
+  direct core use.
+- 2027-01-01 — **`skip_client_worker_set_check` is honored** (supersedes the heartbeat
+  section's divergence): a skipped second worker on the same queue is admitted — their
+  replay-worker coexistence.
+- 2027-01-01 — **Two workers need distinct instance keys in tests.** Their `all_workers` is a
+  `HashMap` keyed by a random `Uuid`; `Worker.new` mints the key with `new_uuid_v4`, so a
+  `Random.Fixed` test mints the same key twice and dispatch-by-key hits the first entry. The
+  two-worker dispatch leg runs `Random.Live`.
+
+### Parity
+
+Their 18 `worker.rs` `mod tests` legs, by name (`packages/client/worker_registry_tests.blood`
++ `packages/core/worker_set_lifecycle_tests.blood`):
+
+| their test | ours | status |
+|---|---|---|
+| `namespace_description_source_resolves_once` | `namespace_description_source_resolves_once` | matched (sequential distinguishable fetch — the concurrency divergence above) |
+| `namespace_description_source_resolves_unimplemented_as_default` | same name | matched |
+| `namespace_description_sources_are_scoped_by_namespace` | same name | matched (their `Arc::ptr_eq`, observably: the cell stays resolved) |
+| `reserve_wft_slot_retries_another_worker_when_first_has_no_slot` | same name | matched |
+| `reserve_wft_slot_retries_respects_slot_boundary` | same name | matched |
+| `registry_keeps_one_provider_per_namespace` | same name | matched |
+| `worker_control_task_queue_enabled_reflects_shared_worker` | same name | matched |
+| `duplicate_namespace_task_queue_registration_fails` | same name | matched |
+| `duplicate_namespace_with_different_build_ids_succeeds` | same name | matched |
+| `multiple_workers_same_namespace_share_heartbeat_manager` | same name | matched |
+| `different_namespaces_get_separate_heartbeat_managers` | same name | matched |
+| `unregister_heartbeat_workers_cleans_up_shared_worker_when_last_removed` | same name | matched |
+| `workflow_and_activity_only_workers_coexist` | same name | matched |
+| `overlapping_capabilities_rejected` | same name | matched |
+| `wft_slot_reservation_ignores_non_workflow_workers` | same name | matched |
+| `worker_invalid_type_config_rejected` (2 cases) | `register_rejects_a_worker_with_no_capability` + `register_rejects_local_activities_without_workflows` | matched (split by variant — their one fn, two bail strings) |
+| `unregister_with_multiple_workers` | same name | matched |
+| `worker_unregister_order` | same name | matched |
+| their `Worker::new` registration + the shutdown deregister (spread over `sdk-core`'s `mod.rs`, no single test) | `worker_registers_on_the_set_and_deregisters_on_shutdown` + `register_on_derives_the_registration_from_the_worker_config` + `register_on_rejects_an_overlapping_second_worker_unless_skipped` | matched |
+| `connection_eager_start_dispatches_wft` (grpc.rs) at two workers | `two_registered_workers_eager_start_dispatches_to_the_reserving_worker` | matched |
+| two workers on one queue, live | `live: two workers registered on one task queue coexist and eager-start round-trips` | matched |
 
 ## envconfig (2027-01-01, `packages/client`, branch `feat/envconfig`)
 
@@ -6620,7 +6721,7 @@ server is up. Offline they skip on `TEMPORAL_LIVE`.
 - 2027-01-02 — **Sticky-cache and slot counters are the subsystems' own tallies, read at snapshot time.** Hit is an incremental real update that reused a cached run (`managed_run`). Miss is an incremental task for a run not in the cache, counted before the refetch (`workflow_stream`). Size is `Workflows.cached_workflows` (their `RunCache.len` gauge). Workflow `total_processed_tasks` is the `wf_task_latency` call count; `total_failed_tasks` is `FailedActivationWFTReport` construction. Activity processed/failed are `act_execution_latency` / `act_execution_failed`. `last_interval_*` is the client's `update_slots` delta, stored on the heartbeat slot. PluginInfo, StorageDriverInfo, and the docker OTEL exporter are still absent.
 - 2027-01-01 — **`detect_worker_environment` is opt-in.** Native runtime, empty version, platform architecture from `std.os.host_cpu`, macos vs linux from `std.os.macos`. OS version, libc, and hosting environments (docker / k8s / lambda) stay unset — no `sysinfo`, no `/.dockerenv`. The unit-test presence flag is still an empty `EnvironmentInfo` unless the slot sets `detect_environment`.
 - 2027-01-01 — **Host name is still caller-supplied** (`"blood-worker"` in the live legs). Process id is `std.os.current_pid`, not `gethostname` / `process::id`.
-- 2027-01-01 — **`skip_client_worker_set_check` still does not admit a second worker.** The flag is accepted; the single-worker registry rejects overlap anyway. The integ leg starts one worker, so the server-visible claim (a heartbeat with no environment) holds.
+- 2027-01-01 — **`skip_client_worker_set_check` still does not admit a second worker.** The flag is accepted; the single-worker registry rejects overlap anyway. The integ leg starts one worker, so the server-visible claim (a heartbeat with no environment) holds. **Superseded 2027-01-01** — the multi-worker registry honors the flag (§"Client worker registry — multi-worker"): `register_rejects_an_overlapping_worker` vs `skip_client_worker_set_check_admits_the_second_worker`.
 - 2027-01-01 — **Describe vs list is field-wise**, not prost `Eq`. We do not hold both decoded heartbeats as owned values at once. Compared: instance key, task queue, identity, environment, status.
 - 2027-01-01 — **`ListWorkers` and `DescribeWorker` are RPCs 29 and 30 of 123.** `git grep` only sees tracked files, so `status.sh` reports 30 once these wrappers are committed.
 

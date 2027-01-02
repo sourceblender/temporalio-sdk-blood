@@ -3,29 +3,48 @@ namespace temporalio.client
 // Client-side worker registry for eager workflow start.
 //
 // Ported from temporalio/sdk-rust `crates/client/src/worker.rs` (`ClientWorkerSet`,
-// `try_reserve_wft_slot`, `register` / `unregister_slot_provider` / `finalize_unregister`)
-// and the `start_workflow_execution` proxier closures in `crates/client/src/grpc.rs`
-// @ 5aee6c9.
+// `ClientWorkerSetImpl`, `NamespaceDescriptionSource`, the `SharedNamespaceWorkerTrait`
+// registry side) and the `start_workflow_execution` proxier closures in
+// `crates/client/src/grpc.rs` @ 5aee6c9.
 //
-// Their set is multi-worker: a map of (namespace, task queue) → workers, shuffled selection,
-// heartbeat callbacks, and a per-namespace `NamespaceDescriptionSource`. This port keeps one
-// worker (docs/CLONE-MAP.md, 2027-01-01). Blood workers are not registered on the client today
-// — `Worker.new` consumes a `Client` value — so the set is a value the caller passes into
-// `Client.start_workflow_execution_with_workers`, not a field of `Client` (a `Shared` on
-// `Client` has no `Drop` to release).
+// Their set is a multi-worker map: `slot_providers: HashMap<SlotKey,
+// Vec<RegisteredWorkerInfo>>` keyed by (namespace, task queue), plus `all_workers` keyed by
+// worker instance key, plus a per-namespace `shared_worker` for heartbeat callbacks. This
+// port keeps the same map as a registration-ordered `Vec` whose entries carry their own
+// SlotKey (docs/CLONE-MAP.md, 2027-01-01). Blood workers are not registered on `Client` —
+// `Worker.new` consumes a `Client` value — so the set is a `Shared` value the caller passes
+// into `Client.start_workflow_execution_with_workers`; the worker-side registration hook is
+// `temporalio.core.Worker.register_on`, which deregisters on
+// `Worker.initiate_shutdown` / `Worker.finalize_shutdown`.
 
 /// Why a worker could not be registered or unregistered (their `anyhow::bail` strings).
 pub enum ClientWorkerSetError {
-    /// No task type is enabled.
+    /// No task type is enabled. Their message: "Worker must have at least one capability
+    /// enabled (workflows, activities, or nexus)".
     NoCapability,
-    /// Local activities without workflows.
+    /// Local activities without workflows. Their message: "Local activities cannot be enabled
+    /// without workflows".
     LocalActivitiesWithoutWorkflows,
-    /// A second worker. Their set would keep it when task types do not overlap; this port holds one.
-    SingleWorker { message: str },
-    /// `unregister` / `finalize` of a key that is not registered.
+    /// A second worker on the same namespace + task queue + build id with overlapping task
+    /// types. The message is their full `bail!` string.
+    OverlappingTaskTypes { message: str },
+    /// `unregister` / `finalize` of a key that is not registered. Their finalize message:
+    /// "Worker not found in all_workers".
     NotRegistered,
-    /// `finalize_unregister` before `unregister_slot_provider`.
+    /// `finalize_unregister` before `unregister_slot_provider`. Their message: "Worker still
+    /// in slot_providers during finalize".
     StillInSlotProviders,
+}
+
+/// Their error-to-`String` rendering (their `anyhow` prints the `bail!` strings).
+pub fn ClientWorkerSetError.message(move e: ClientWorkerSetError) -> str {
+    match move e {
+        .NoCapability => "Worker must have at least one capability enabled (workflows, activities, or nexus)",
+        .LocalActivitiesWithoutWorkflows => "Local activities cannot be enabled without workflows",
+        .OverlappingTaskTypes { message } => message,
+        .NotRegistered => "Worker not found in all_workers",
+        .StillInSlotProviders => "Worker still in slot_providers during finalize",
+    }
 }
 
 /// Deployment options copied onto `eager_worker_deployment_options` (their
@@ -46,6 +65,10 @@ pub struct RegisteredClientWorker {
     pub enable_remote_activities: bool = false,
     pub enable_nexus: bool = false,
     pub deployment: std.Option<RegisteredDeployment> = .None,
+    /// Their `heartbeat_enabled() && heartbeat_callback().is_some()`: the worker joins the
+    /// per-namespace shared heartbeat worker. Their concrete loop is
+    /// `temporalio.core.SharedNamespaceWorker` — the registry keeps the callback map as data.
+    pub heartbeat_enabled: bool = false,
     /// Workflow-task slots this worker will still grant (their `try_reserve_wft_slot`).
     pub wft_slots: u64 = 0,
     /// `schedule_wft` fails and the slot is released (their mock slot that returns Err).
@@ -72,22 +95,146 @@ pub fn RegisteredClientWorker.workflow(
     }
 }
 
-/// The reserved slot plus the worker's deployment options (their `SlotReservation`).
+/// The reserved worker plus the worker's deployment options (their `SlotReservation`). Their
+/// `slot: Box<dyn Slot>` is the reservation handle; the registry identifies the worker by its
+/// `worker_instance_key`, and `finish_start` dispatches back to that worker.
 pub struct SlotReservation {
+    pub worker_instance_key: str,
     pub deployment: std.Option<RegisteredDeployment>,
+}
+
+/// One entry of their `slot_providers` list (their `RegisteredWorkerInfo`) plus the entry's
+/// membership flag. Their set splits one worker across `slot_providers` (the list under a
+/// SlotKey) and `all_workers` (the map by instance key); `unregister_slot_provider` removes
+/// from the list and `finalize_unregister` removes from the map. The flag is that split.
+pub struct ClientWorkerEntry {
+    pub worker: RegisteredClientWorker,
+    pub in_slot_providers: bool,
+}
+
+/// One entry of their `shared_worker: HashMap<String, Box<dyn SharedNamespaceWorkerTrait>>`:
+/// the heartbeat callbacks registered for one namespace.
+pub struct HeartbeatNamespace {
+    pub r#namespace: str,
+    /// The `worker_instance_key`s with a registered heartbeat callback (their `WorkerCallbacks`
+    /// map keys).
+    pub keys: std.Vec<str> = [],
+    /// Their `SharedNamespaceWorkerTrait::worker_control_task_queue_enabled`, which the
+    /// registry delegates to. False in production: the nexus command poller that would enable
+    /// it is deferred.
+    pub control_task_queue_enabled: bool = false,
+}
+
+/// A connection-scoped source for a namespace description shared by all workers in that
+/// namespace (their `NamespaceDescriptionSource`).
+///
+/// Divergence (docs/CLONE-MAP.md, 2027-01-01): their set stores a `Weak` per namespace and
+/// the workers hold the `Arc`, so the source dies with the last worker of that namespace.
+/// Blood has no `Weak` — a registry entry lives until the set is released.
+pub struct NamespaceDescriptionSource {
+    /// Their `OnceCell<DescribeNamespaceResponse>`: `.None` until resolved.
+    inner: std.sync.Shared<std.sync.Mutex<std.Option<temporal.api.workflowservice.v1.DescribeNamespaceResponse>>>,
+}
+
+/// Their `NamespaceDescriptionSource::unresolved`.
+pub fn NamespaceDescriptionSource.new() -> NamespaceDescriptionSource {
+    NamespaceDescriptionSource {
+        inner: std.sync.Shared.new_mutex(std.Option.None),
+    }
+}
+
+/// Another handle to the same source (their `Arc::clone`).
+pub fn NamespaceDescriptionSource.share(src: NamespaceDescriptionSource) -> NamespaceDescriptionSource {
+    NamespaceDescriptionSource { inner: src.inner.share() }
+}
+
+/// Release this handle. The last release frees the source.
+pub fn NamespaceDescriptionSource.release(move src: NamespaceDescriptionSource) -> () {
+    std.sync.Shared.release_mutex(move src.inner)
+}
+
+/// Their `NamespaceDescriptionSource::get`.
+pub fn NamespaceDescriptionSource.get(
+    src: NamespaceDescriptionSource,
+) -> std.Option<temporal.api.workflowservice.v1.DescribeNamespaceResponse> {
+    std.sync.Shared.with_mutex(src.inner, { m => {
+        match m {
+            .Some(d) => .Some(d.clone()),
+            .None => .None,
+        }
+    } })
+}
+
+/// Their `NamespaceDescriptionSource::resolve`.
+///
+/// Their `OnceCell::get_or_try_init`: the first caller runs `fetch`; a caller that finds the
+/// cell resolved returns it without fetching. `Unimplemented` initializes the cell with the
+/// default response; any other error propagates and leaves the cell unresolved.
+///
+/// Divergence (docs/CLONE-MAP.md, 2027-01-01): their `fetch` is an async future concurrent
+/// callers await; Blood's is called synchronously, so two resolves on one thread never
+/// interleave. The observable their `namespace_description_source_resolves_once` pins — the
+/// fetch runs exactly once — holds either way.
+pub fn NamespaceDescriptionSource.resolve(
+    src: NamespaceDescriptionSource,
+    fetch: () -> std.Result<temporal.api.workflowservice.v1.DescribeNamespaceResponse, grpc.Status>,
+) -> std.Result<temporal.api.workflowservice.v1.DescribeNamespaceResponse, grpc.Status> {
+    let already: std.Option<temporal.api.workflowservice.v1.DescribeNamespaceResponse> =
+        std.sync.Shared.with_mutex(src.inner, { m => {
+            match m {
+                .Some(d) => .Some(d.clone()),
+                .None => .None,
+            }
+        } })
+    if already is .Some(d) {
+        return .Ok(d)
+    }
+    match fetch() {
+        .Err(status) if status.code is .Unimplemented => {
+            let default = temporal.api.workflowservice.v1.DescribeNamespaceResponse {}
+            let _ = std.sync.Shared.with_mutex(src.inner, { mut m => {
+                m = .Some(default.clone())
+            } })
+            .Ok(default)
+        },
+        .Err(e) => .Err(e),
+        .Ok(d) => {
+            let owned: temporal.api.workflowservice.v1.DescribeNamespaceResponse = d.clone()
+            let _ = std.sync.Shared.with_mutex(src.inner, { mut m => {
+                m = .Some(owned.clone())
+            } })
+            .Ok(owned)
+        },
+    }
+}
+
+priv struct NamespaceDescriptionEntry {
+    pub r#namespace: str,
+    pub source: NamespaceDescriptionSource,
 }
 
 priv struct ClientWorkerSetImpl {
     grouping_key: str,
-    worker: std.Option<RegisteredClientWorker> = .None,
-    /// Their `unregister_slot_provider` removed the slot provider; the worker stays until finalize.
-    slot_unregistered: bool = false,
+    /// Their `slot_providers: HashMap<SlotKey, Vec<RegisteredWorkerInfo>>` plus
+    /// `all_workers: HashMap<Uuid, Arc<dyn ClientWorker>>` — one registration-ordered Vec.
+    /// Each entry carries its own SlotKey (namespace + task queue); filtering by key is the
+    /// map lookup. Registration order is their `worker_ids_in_selection_order` in a test
+    /// build (the `cfg!(test)` arm) — this port is always in that order (dated divergence).
+    workers: std.Vec<ClientWorkerEntry> = [],
+    /// Their `shared_worker` — one heartbeat entry per namespace, in first-registration
+    /// order.
+    heartbeat: std.Vec<HeartbeatNamespace> = [],
+    /// Their `namespace_descriptions` — one source per namespace. Theirs holds `Weak`s;
+    /// these entries live until the set is released (dated divergence).
+    descriptions: std.Vec<NamespaceDescriptionEntry> = [],
 }
 
 /// The result of the start-workflow proxier closure (their slot `Option`).
 pub struct PreparedEagerStart {
     pub request: temporal.api.workflowservice.v1.StartWorkflowExecutionRequest,
-    pub reserved: bool,
+    /// The worker that reserved a slot (their `slot: Option<Box<dyn Slot>>` — the reservation
+    /// handle identifies the worker). `.None` means the flag was cleared or never consulted.
+    pub reserver: std.Option<str> = .None,
 }
 
 /// A connection-scoped registry of workers that can take an eager workflow task.
@@ -115,9 +262,15 @@ pub fn ClientWorkerSet.share(set: ClientWorkerSet) -> ClientWorkerSet {
     ClientWorkerSet { inner: set.inner.share() }
 }
 
-/// Release this handle. The last release frees the set.
+/// Release this handle. The last release frees the set — and with it every namespace
+/// description source the set created (their `Weak`s die with the last worker; these live
+/// until the set is released, the dated divergence above).
 pub fn ClientWorkerSet.release(move set: ClientWorkerSet) -> () {
-    std.sync.Shared.release_mutex(move set.inner)
+    std.sync.Shared.release_mutex_with(move set.inner) { move impl => {
+        for entry in move impl.descriptions {
+            std.sync.Shared.release_mutex(move entry.source.inner)
+        }
+    } }
 }
 
 /// Their `worker_grouping_key`.
@@ -125,33 +278,44 @@ pub fn ClientWorkerSet.worker_grouping_key(set: ClientWorkerSet) -> str {
     std.sync.Shared.with_mutex(set.inner, { impl => { impl.grouping_key.clone() } })
 }
 
-/// Workers still offering eager slots (their test-only `num_providers`).
-pub fn ClientWorkerSet.num_providers(set: ClientWorkerSet) -> u64 {
-    std.sync.Shared.with_mutex(set.inner, { impl => {
-        if impl.worker is .Some(_) && !impl.slot_unregistered { 1u64 } else { 0u64 }
-    } })
+/// Their `Debug` rendering of a bool inside the task-types string.
+priv fn bool_label(b: bool) -> str {
+    if b { "true" } else { "false" }
 }
 
-/// Eager workflow tasks this set has dispatched.
-pub fn ClientWorkerSet.dispatched(
-    set: ClientWorkerSet,
-) -> std.Vec<temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse> {
-    std.sync.Shared.with_mutex(set.inner, { impl => {
-        match impl.worker {
-            .Some(w) => w.dispatched.clone(),
-            .None => [],
-        }
-    } })
+/// Their `deployment_options().map(|opts| opts.version.build_id)`: the deployment's build id,
+/// `""` when the worker has none.
+priv fn worker_build_id(w: RegisteredClientWorker) -> str {
+    match w.deployment {
+        .Some(d) => d.build_id.clone(),
+        .None => "",
+    }
 }
 
-/// Slots the registered worker will still grant. `0` when nobody is registered.
-pub fn ClientWorkerSet.slots_left(set: ClientWorkerSet) -> u64 {
-    std.sync.Shared.with_mutex(set.inner, { impl => {
-        match impl.worker {
-            .Some(w) => w.wft_slots,
-            .None => 0u64,
-        }
-    } })
+/// Their `WorkerTaskTypes::overlaps_with`: any task type enabled in both.
+priv fn task_types_overlap(a: RegisteredClientWorker, b: RegisteredClientWorker) -> bool {
+    (a.enable_workflows && b.enable_workflows)
+        || (a.enable_local_activities && b.enable_local_activities)
+        || (a.enable_remote_activities && b.enable_remote_activities)
+        || (a.enable_nexus && b.enable_nexus)
+}
+
+/// Their `WorkerTaskTypes` `Debug` rendering, for the overlap `bail!` string.
+priv fn task_types_show(w: RegisteredClientWorker) -> str {
+    "WorkerTaskTypes { enable_workflows: ${bool_label(w.enable_workflows)}, enable_local_activities: ${bool_label(w.enable_local_activities)}, enable_remote_activities: ${bool_label(w.enable_remote_activities)}, enable_nexus: ${bool_label(w.enable_nexus)} }"
+}
+
+/// Their overlap `bail!` string's `{slot_key:?}` half.
+priv fn slot_key_show(r#namespace: str, task_queue: str) -> str {
+    "SlotKey { namespace: \"${r#namespace}\", task_queue: \"${task_queue}\" }"
+}
+
+/// Their overlap `bail!` message (worker.rs's `register`).
+priv fn overlapping_message(
+    existing: RegisteredClientWorker,
+    incoming: RegisteredClientWorker,
+) -> str {
+    "Registration of multiple workers with overlapping worker task types on the same namespace, task queue, and deployment build ID not allowed: ${slot_key_show(incoming.r#namespace, incoming.task_queue)}, worker_instance_key: \"${existing.worker_instance_key}\" build_id: \"${worker_build_id(incoming)}\", new task types: ${task_types_show(incoming)}, existing task types: ${task_types_show(existing)}."
 }
 
 priv fn has_capability(w: RegisteredClientWorker) -> bool {
@@ -160,8 +324,9 @@ priv fn has_capability(w: RegisteredClientWorker) -> bool {
 
 /// Register one worker (their `register_worker`).
 ///
-/// `skip_client_worker_set_check` is accepted for the signature. A second worker still fails:
-/// this port stores one worker, not their map (docs/CLONE-MAP.md, 2027-01-01).
+/// Their order: the capability and local-activity checks, then the overlap check (skipped
+/// when `skip_client_worker_set_check`), then the heartbeat callback registration on the
+/// per-namespace shared worker, then the insertion into `slot_providers` + `all_workers`.
 pub fn ClientWorkerSet.register(
     set: ClientWorkerSet,
     move worker: RegisteredClientWorker,
@@ -173,62 +338,131 @@ pub fn ClientWorkerSet.register(
     if !worker.enable_workflows && worker.enable_local_activities {
         fail .LocalActivitiesWithoutWorkflows
     }
+    let build_id: str = worker_build_id(worker)
     let rejected: std.Option<str> = std.sync.Shared.with_mutex(set.inner, { mut impl => {
-        if impl.worker is .Some(_) {
-            let _ = skip_client_worker_set_check
-            .Some(
-                "Registration of multiple workers with overlapping worker task types is not supported in the single-worker port",
-            )
-        } else {
-            impl.worker = .Some(worker)
-            impl.slot_unregistered = false
+        if skip_client_worker_set_check {
             .None
+        } else {
+            let found: std.Option<str> = .None
+            let i: u64 = 0
+            while i < impl.workers.len() {
+                let e = impl.workers[i].worker
+                if e.r#namespace == worker.r#namespace
+                    && e.task_queue == worker.task_queue
+                    && worker_build_id(e) == build_id
+                    && task_types_overlap(e, worker) {
+                    found = .Some(overlapping_message(e, worker))
+                    break
+                }
+                i += 1
+            }
+            found
         }
     } })
     if rejected is .Some(message) {
-        fail .SingleWorker { message: message }
+        fail .OverlappingTaskTypes { message: message }
     }
+    std.sync.Shared.with_mutex(set.inner, { mut impl => {
+        // Their heartbeat registration: the first heartbeat worker of a namespace creates
+        // the shared worker; later ones register callbacks on it. The callback map is the
+        // entry's `keys`.
+        if worker.heartbeat_enabled {
+            let key: str = worker.worker_instance_key.clone()
+            let ns: str = worker.r#namespace.clone()
+            let at: u64 = 0
+            let found: bool = false
+            while at < impl.heartbeat.len() {
+                if impl.heartbeat[at].r#namespace == ns {
+                    impl.heartbeat[at].keys.push(key.clone())
+                    found = true
+                    break
+                }
+                at += 1
+            }
+            if !found {
+                impl.heartbeat.push(HeartbeatNamespace { r#namespace: ns, keys: [key] })
+            }
+        }
+        impl.workers.push(ClientWorkerEntry { worker: worker, in_slot_providers: true })
+    } })
 }
 
-/// Stop offering eager slots (their `unregister_slot_provider`). The worker stays until finalize.
+/// Stop offering eager slots (their `unregister_slot_provider` — "Slot provider should be
+/// unregistered at the beginning of worker shutdown"). The worker stays registered until
+/// `finalize_unregister`.
 pub fn ClientWorkerSet.unregister_slot_provider(
     set: ClientWorkerSet,
     worker_instance_key: str,
 ) -> () fails { ClientWorkerSetError } {
     let missing: bool = std.sync.Shared.with_mutex(set.inner, { mut impl => {
-        match impl.worker {
-            .Some(w) => {
-                if w.worker_instance_key != worker_instance_key {
-                    true
-                } else {
-                    impl.slot_unregistered = true
-                    false
-                }
-            },
-            .None => true,
+        let i: u64 = 0
+        let found: bool = false
+        while i < impl.workers.len() {
+            if impl.workers[i].worker.worker_instance_key == worker_instance_key {
+                impl.workers[i].in_slot_providers = false
+                found = true
+                break
+            }
+            i += 1
         }
+        !found
     } })
     if missing {
         fail .NotRegistered
     }
 }
 
-/// Drop the worker after its slot provider is gone (their `finalize_unregister`).
+/// Drop the worker after its slot provider is gone (their `finalize_unregister`). Also
+/// unregisters the worker's heartbeat callback, removing the shared namespace worker when
+/// its last callback is gone.
 pub fn ClientWorkerSet.finalize_unregister(
     set: ClientWorkerSet,
     worker_instance_key: str,
 ) -> () fails { ClientWorkerSetError } {
     let err: std.Option<ClientWorkerSetError> = std.sync.Shared.with_mutex(set.inner, { mut impl => {
-        match impl.worker {
+        let i: u64 = 0
+        let at: std.Option<u64> = .None
+        while i < impl.workers.len() {
+            if impl.workers[i].worker.worker_instance_key == worker_instance_key {
+                at = .Some(i)
+                break
+            }
+            i += 1
+        }
+        match at {
             .None => .Some(.NotRegistered),
-            .Some(w) => {
-                if w.worker_instance_key != worker_instance_key {
-                    .Some(.NotRegistered)
-                } else if !impl.slot_unregistered {
+            .Some(idx) => {
+                if impl.workers[idx].in_slot_providers {
                     .Some(.StillInSlotProviders)
                 } else {
-                    impl.worker = .None
-                    impl.slot_unregistered = false
+                    // Their `finalize_unregister`: remove from `all_workers`, unregister the
+                    // heartbeat callback, drop the shared namespace worker when empty.
+                    let ns: str = impl.workers[idx].worker.r#namespace.clone()
+                    let key: str = impl.workers[idx].worker.worker_instance_key.clone()
+                    let had_heartbeat: bool = impl.workers[idx].worker.heartbeat_enabled
+                    let _ = impl.workers.try_remove(idx)
+                    if had_heartbeat {
+                        let hb: u64 = 0
+                        while hb < impl.heartbeat.len() {
+                            if impl.heartbeat[hb].r#namespace == ns {
+                                let k: u64 = 0
+                                let dead: bool = false
+                                while k < impl.heartbeat[hb].keys.len() {
+                                    if impl.heartbeat[hb].keys[k] == key {
+                                        let _ = impl.heartbeat[hb].keys.try_remove(k)
+                                        dead = true
+                                        break
+                                    }
+                                    k += 1
+                                }
+                                if dead && impl.heartbeat[hb].keys.len() == 0u64 {
+                                    let _ = impl.heartbeat.try_remove(hb)
+                                }
+                                break
+                            }
+                            hb += 1
+                        }
+                    }
                     .None
                 }
             },
@@ -240,55 +474,232 @@ pub fn ClientWorkerSet.finalize_unregister(
             .StillInSlotProviders => fail .StillInSlotProviders,
             .NoCapability => fail .NoCapability,
             .LocalActivitiesWithoutWorkflows => fail .LocalActivitiesWithoutWorkflows,
-            .SingleWorker { message } => fail .SingleWorker { message: message },
+            .OverlappingTaskTypes { message } => fail .OverlappingTaskTypes { message: message },
         }
     }
 }
 
-priv fn impl_try_reserve(
-    mut impl: ClientWorkerSetImpl,
+/// Workers still offering eager slots (their test-only `num_providers`: the sum of the
+/// `slot_providers` bucket lengths).
+pub fn ClientWorkerSet.num_providers(set: ClientWorkerSet) -> u64 {
+    std.sync.Shared.with_mutex(set.inner, { impl => {
+        let total: u64 = 0
+        let i: u64 = 0
+        while i < impl.workers.len() {
+            if impl.workers[i].in_slot_providers {
+                total += 1
+            }
+            i += 1
+        }
+        total
+    } })
+}
+
+/// Heartbeat callbacks registered across all namespaces (their test-only
+/// `num_heartbeat_workers`).
+pub fn ClientWorkerSet.num_heartbeat_workers(set: ClientWorkerSet) -> u64 {
+    std.sync.Shared.with_mutex(set.inner, { impl => {
+        let sum: u64 = 0
+        let i: u64 = 0
+        while i < impl.heartbeat.len() {
+            sum += impl.heartbeat[i].keys.len()
+            i += 1
+        }
+        sum
+    } })
+}
+
+/// How many namespaces have a shared heartbeat worker (their test reads
+/// `impl_ref.shared_worker.len()`).
+pub fn ClientWorkerSet.num_heartbeat_namespaces(set: ClientWorkerSet) -> u64 {
+    std.sync.Shared.with_mutex(set.inner, { impl => { impl.heartbeat.len() } })
+}
+
+/// The namespaces with a shared heartbeat worker, in first-registration order (their test
+/// reads `shared_worker.contains_key(...)`).
+pub fn ClientWorkerSet.heartbeat_namespaces(set: ClientWorkerSet) -> std.Vec<str> {
+    std.sync.Shared.with_mutex(set.inner, { impl => {
+        let out: std.Vec<str> = []
+        let i: u64 = 0
+        while i < impl.heartbeat.len() {
+            out.push(impl.heartbeat[i].r#namespace.clone())
+            i += 1
+        }
+        out
+    } })
+}
+
+/// Whether the shared worker for `namespace` is polling the worker control task queue (their
+/// `worker_control_task_queue_enabled`). False when no shared worker exists for it.
+pub fn ClientWorkerSet.worker_control_task_queue_enabled(set: ClientWorkerSet, r#namespace: str) -> bool {
+    std.sync.Shared.with_mutex(set.inner, { impl => {
+        let i: u64 = 0
+        while i < impl.heartbeat.len() {
+            if impl.heartbeat[i].r#namespace == r#namespace {
+                return impl.heartbeat[i].control_task_queue_enabled
+            }
+            i += 1
+        }
+        false
+    } })
+}
+
+/// Their test writes `worker_manager.write().shared_worker.insert(...)` directly with a
+/// `MockSharedNamespaceWorker`. This is that seam: create (or update) the namespace's
+/// heartbeat entry without registering a worker.
+pub fn ClientWorkerSet.register_mock_shared_worker(
+    set: ClientWorkerSet,
     r#namespace: str,
-    task_queue: str,
-) -> std.Option<SlotReservation> {
-    if impl.slot_unregistered {
-        return .None
-    }
-    let taken = impl.worker
-    impl.worker = .None
-    let worker = match move taken {
-        .Some(w) => w,
-        .None => return .None,
-    }
-    if worker.r#namespace != r#namespace || worker.task_queue != task_queue {
-        impl.worker = .Some(worker)
-        return .None
-    }
-    if !worker.enable_workflows || worker.wft_slots == 0u64 {
-        impl.worker = .Some(worker)
-        return .None
-    }
-    worker.wft_slots = worker.wft_slots - 1u64
-    worker.outstanding_reservations = worker.outstanding_reservations + 1u64
-    let deployment: std.Option<RegisteredDeployment> = match worker.deployment {
-        .Some(d) => std.Option<RegisteredDeployment>.Some(RegisteredDeployment {
-            deployment_name: d.deployment_name.clone(),
-            build_id: d.build_id.clone(),
-            use_worker_versioning: d.use_worker_versioning,
-        }),
-        .None => .None,
-    }
-    impl.worker = .Some(worker)
-    .Some(SlotReservation { deployment: deployment })
+    control_task_queue_enabled: bool,
+) -> () {
+    let _ = std.sync.Shared.with_mutex(set.inner, { mut impl => {
+        let i: u64 = 0
+        let found: bool = false
+        while i < impl.heartbeat.len() {
+            if impl.heartbeat[i].r#namespace == r#namespace {
+                impl.heartbeat[i].control_task_queue_enabled = control_task_queue_enabled
+                found = true
+                break
+            }
+            i += 1
+        }
+        if !found {
+            impl.heartbeat.push(HeartbeatNamespace {
+                r#namespace: r#namespace.clone(),
+                control_task_queue_enabled: control_task_queue_enabled,
+            })
+        }
+    } })
+}
+
+/// The registered workers still in `slot_providers`, in registration order (their test reads
+/// the bucket Vec and asserts `providers[i].worker_id` / `providers[i].build_id`).
+pub fn ClientWorkerSet.registered(set: ClientWorkerSet) -> std.Vec<RegisteredClientWorker> {
+    std.sync.Shared.with_mutex(set.inner, { impl => {
+        let out: std.Vec<RegisteredClientWorker> = []
+        let i: u64 = 0
+        while i < impl.workers.len() {
+            if impl.workers[i].in_slot_providers {
+                out.push(impl.workers[i].worker.clone())
+            }
+            i += 1
+        }
+        out
+    } })
+}
+
+/// The instance keys of EVERY registered worker, in registration order — their `all_workers`
+/// map's keys. This is the view that shows the entry between `unregister_slot_provider` and
+/// `finalize_unregister` (the worker's `initiate_shutdown` → `finalize_shutdown` window):
+/// `registered` is the slot-provider bucket and drops out at the first step.
+pub fn ClientWorkerSet.registered_entries(set: ClientWorkerSet) -> std.Vec<str> {
+    std.sync.Shared.with_mutex(set.inner, { impl => {
+        let out: std.Vec<str> = []
+        let i: u64 = 0
+        while i < impl.workers.len() {
+            out.push(impl.workers[i].worker.worker_instance_key.clone())
+            i += 1
+        }
+        out
+    } })
+}
+
+/// Their `namespace_description_source`: the per-namespace source, created on first use.
+pub fn ClientWorkerSet.namespace_description_source(
+    set: ClientWorkerSet,
+    r#namespace: str,
+) -> NamespaceDescriptionSource {
+    std.sync.Shared.with_mutex(set.inner, { mut impl => {
+        let i: u64 = 0
+        while i < impl.descriptions.len() {
+            if impl.descriptions[i].r#namespace == r#namespace {
+                return NamespaceDescriptionSource.share(impl.descriptions[i].source)
+            }
+            i += 1
+        }
+        let source = NamespaceDescriptionSource.new()
+        impl.descriptions.push(NamespaceDescriptionEntry {
+            r#namespace: r#namespace.clone(),
+            source: NamespaceDescriptionSource.share(source),
+        })
+        source
+    } })
+}
+
+/// Eager workflow tasks this set has dispatched, across all workers in registration order.
+pub fn ClientWorkerSet.dispatched(
+    set: ClientWorkerSet,
+) -> std.Vec<temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse> {
+    std.sync.Shared.with_mutex(set.inner, { impl => {
+        let out: std.Vec<temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse> = []
+        let i: u64 = 0
+        while i < impl.workers.len() {
+            let d = impl.workers[i].worker.dispatched.clone()
+            let k: u64 = 0
+            while k < d.len() {
+                out.push(d[k].clone())
+                k += 1
+            }
+            i += 1
+        }
+        out
+    } })
+}
+
+/// Slots the registered workers will still grant, summed. `0` when nobody is registered.
+pub fn ClientWorkerSet.slots_left(set: ClientWorkerSet) -> u64 {
+    std.sync.Shared.with_mutex(set.inner, { impl => {
+        let sum: u64 = 0
+        let i: u64 = 0
+        while i < impl.workers.len() {
+            sum += impl.workers[i].worker.wft_slots
+            i += 1
+        }
+        sum
+    } })
 }
 
 /// Reserve one workflow-task slot (their `try_reserve_wft_slot`). `.None` clears eager start.
+///
+/// Their selection walks the SlotKey's worker list and asks each workflow worker for a slot
+/// until one answers (`reserve_wft_slot_retries_another_worker_when_first_has_no_slot`).
+/// Their `worker_ids_in_selection_order` shuffles in production and returns registration
+/// order in a test build; this port is always registration-ordered (dated divergence).
 pub fn ClientWorkerSet.try_reserve_wft_slot(
     set: ClientWorkerSet,
     move r#namespace: str,
     move task_queue: str,
 ) -> std.Option<SlotReservation> {
     std.sync.Shared.with_mutex(set.inner, { mut impl => {
-        impl_try_reserve(mut impl, r#namespace, task_queue)
+        let i: u64 = 0
+        while i < impl.workers.len() {
+            if impl.workers[i].in_slot_providers
+                && impl.workers[i].worker.r#namespace == r#namespace
+                && impl.workers[i].worker.task_queue == task_queue
+                && impl.workers[i].worker.enable_workflows
+                && impl.workers[i].worker.wft_slots > 0u64 {
+                impl.workers[i].worker.wft_slots = impl.workers[i].worker.wft_slots - 1u64
+                impl.workers[i].worker.outstanding_reservations =
+                    impl.workers[i].worker.outstanding_reservations + 1u64
+                let deployment: std.Option<RegisteredDeployment> =
+                    match impl.workers[i].worker.deployment {
+                        .Some(d) => std.Option<RegisteredDeployment>.Some(RegisteredDeployment {
+                            deployment_name: d.deployment_name.clone(),
+                            build_id: d.build_id.clone(),
+                            use_worker_versioning: d.use_worker_versioning,
+                        }),
+                        .None => .None,
+                    }
+                return .Some(SlotReservation {
+                    worker_instance_key: impl.workers[i].worker.worker_instance_key.clone(),
+                    deployment: deployment,
+                })
+            }
+            // Their loop asks the next worker: `worker.try_reserve_wft_slot()` returned
+            // None for every workflow worker on the SlotKey.
+            i += 1
+        }
+        .None
     } })
 }
 
@@ -317,7 +728,7 @@ pub fn ClientWorkerSet.prepare_start(
     move request: temporal.api.workflowservice.v1.StartWorkflowExecutionRequest,
 ) -> PreparedEagerStart {
     if !request.request_eager_execution {
-        return PreparedEagerStart { request: request, reserved: false }
+        return PreparedEagerStart { request: request, reserver: .None }
     }
     let task_queue: str = match request.task_queue {
         .Some(q) => q.name.clone(),
@@ -328,72 +739,97 @@ pub fn ClientWorkerSet.prepare_start(
     match move reservation {
         .None => {
             request.request_eager_execution = false
-            PreparedEagerStart { request: request, reserved: false }
+            PreparedEagerStart { request: request, reserver: .None }
         },
         .Some(slot) => {
             if slot.deployment is .Some(d) {
                 request.eager_worker_deployment_options = .Some(deployment_to_proto(move d))
             }
-            PreparedEagerStart { request: request, reserved: true }
+            PreparedEagerStart { request: request, reserver: .Some(slot.worker_instance_key) }
         },
     }
 }
 
-priv fn impl_release_one(mut impl: ClientWorkerSetImpl) -> () {
-    let taken = impl.worker
-    impl.worker = .None
-    match move taken {
-        .Some(w) => {
-            if w.outstanding_reservations > 0u64 {
-                w.outstanding_reservations = w.outstanding_reservations - 1u64
-                w.wft_slots = w.wft_slots + 1u64
+/// Give one reserved slot back (their `Slot`'s permit returning to the semaphore when the RPC
+/// fails or the response has no task).
+pub fn ClientWorkerSet.release_reservation(set: ClientWorkerSet, worker_instance_key: str) -> () {
+    let _ = std.sync.Shared.with_mutex(set.inner, { mut impl => {
+        let i: u64 = 0
+        while i < impl.workers.len() {
+            if impl.workers[i].worker.worker_instance_key == worker_instance_key {
+                if impl.workers[i].worker.outstanding_reservations > 0u64 {
+                    impl.workers[i].worker.outstanding_reservations =
+                        impl.workers[i].worker.outstanding_reservations - 1u64
+                    impl.workers[i].worker.wft_slots = impl.workers[i].worker.wft_slots + 1u64
+                }
+                break
             }
-            impl.worker = .Some(w)
-        },
-        .None => (),
-    }
+            i += 1
+        }
+    } })
 }
 
-/// Give a reserved slot back (their `Drop` for `Slot` when the RPC fails or the response has no task).
-pub fn ClientWorkerSet.release_reservation(set: ClientWorkerSet) -> () {
-    let _ = std.sync.Shared.with_mutex(set.inner, { mut impl => { impl_release_one(mut impl) } })
-}
-
-/// Their response closure: dispatch `eager_workflow_task`, or release the slot.
+/// Their response closure: dispatch `eager_workflow_task` to the worker that reserved the
+/// slot, or release the slot.
 ///
-/// A `schedule_wft` error is not returned. Their comment: the WFT will be retried after a timeout.
+/// A `schedule_wft` error is not returned. Their comment: the WFT will be retried after a
+/// timeout.
 pub fn ClientWorkerSet.finish_start(
     set: ClientWorkerSet,
-    reserved: bool,
+    reserver: std.Option<str>,
     response: temporal.api.workflowservice.v1.StartWorkflowExecutionResponse,
 ) -> () {
-    if !reserved {
+    if reserver is .None {
         return
+    }
+    let key: str = match reserver {
+        .Some(k) => k.clone(),
+        .None => "",
     }
     let task: std.Option<temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse> = response.eager_workflow_task.clone()
     let _ = std.sync.Shared.with_mutex(set.inner, { mut impl => {
+        let idx: std.Option<u64> = .None
+        let i: u64 = 0
+        while i < impl.workers.len() {
+            if impl.workers[i].worker.worker_instance_key == key {
+                idx = .Some(i)
+                break
+            }
+            i += 1
+        }
         match move task {
-            .None => impl_release_one(mut impl),
-            .Some(wft) => {
-                let taken = impl.worker
-                impl.worker = .None
-                match move taken {
+            .None => {
+                // The response carries no eager task: their `Slot` drop returns the permit.
+                match idx {
+                    .Some(j) => {
+                        if impl.workers[j].worker.outstanding_reservations > 0u64 {
+                            impl.workers[j].worker.outstanding_reservations =
+                                impl.workers[j].worker.outstanding_reservations - 1u64
+                            impl.workers[j].worker.wft_slots = impl.workers[j].worker.wft_slots + 1u64
+                        }
+                    },
                     .None => (),
-                    .Some(w) => {
-                        if w.reject_schedule {
+                }
+            },
+            .Some(wft) => {
+                match idx {
+                    .Some(j) => {
+                        if impl.workers[j].worker.reject_schedule {
                             let _ = dbg("blood-client: eager workflow task rejected by worker")
-                            if w.outstanding_reservations > 0u64 {
-                                w.outstanding_reservations = w.outstanding_reservations - 1u64
-                                w.wft_slots = w.wft_slots + 1u64
+                            if impl.workers[j].worker.outstanding_reservations > 0u64 {
+                                impl.workers[j].worker.outstanding_reservations =
+                                    impl.workers[j].worker.outstanding_reservations - 1u64
+                                impl.workers[j].worker.wft_slots = impl.workers[j].worker.wft_slots + 1u64
                             }
                         } else {
-                            if w.outstanding_reservations > 0u64 {
-                                w.outstanding_reservations = w.outstanding_reservations - 1u64
+                            if impl.workers[j].worker.outstanding_reservations > 0u64 {
+                                impl.workers[j].worker.outstanding_reservations =
+                                    impl.workers[j].worker.outstanding_reservations - 1u64
                             }
-                            w.dispatched.push(wft)
+                            impl.workers[j].worker.dispatched.push(wft)
                         }
-                        impl.worker = .Some(w)
                     },
+                    .None => (),
                 }
             },
         }
