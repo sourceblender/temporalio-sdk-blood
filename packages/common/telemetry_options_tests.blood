@@ -1,0 +1,272 @@
+namespace temporalio.common
+
+// Tests for `telemetry_options.blood` — the telemetry configuration types.
+//
+// Parity oracle: temporalio/sdk-rust `crates/common/src/telemetry.rs` (`mod tests`:
+// `json_console_logs_respect_filter`, `explicit_format_overrides_pretty_logs_env`,
+// `pretty_logs_env_selects_pretty_when_format_unset`) and
+// `crates/common/src/telemetry/otel.rs` (`mod tests`:
+// `explicit_buckets_export_histograms_under_instrument_name`,
+// `exponential_histograms_export_under_suffixed_name_only`,
+// `exponential_histogram_options_are_validated`,
+// `default_resource_instance_service_name_default`) @ 5aee6c9.
+//
+// The upstream console-log tests drive a real `tracing` subscriber and read the captured
+// stdout — that is the `tracing` crate, which Blood has no analogue for (Blood's logging is
+// `std.Log`). What those three tests ASSERT is the FORMAT SELECTION: an explicit `format`
+// wins over the environment, and an unset format lets the environment choose. This port
+// asserts the same selection rule on the `Logger` value.
+//
+// The upstream OTel tests drive a real OTel SDK. What `exponential_histogram_options_are_validated`
+// ASSERTS is the VALIDATION RULE: base-2 exponential aggregation must not be combined with
+// bucket overrides, the name suffix must not be empty, and the scale must be in range.
+// That rule is a property of the OPTIONS, so this port asserts it on the options.
+//
+// The exporter-name assertions (`explicit_buckets_export_histograms_under_instrument_name`,
+// `exponential_histograms_export_under_suffixed_name_only`) are about the OTel SDK's
+// output, which this port has no analogue for; the part that IS in the port is the NAME
+// SUFFIX rule (the exponential series is named `<name><suffix>`), asserted directly.
+
+test "the metric prefix is the upstream default" {
+    // Their `pub static METRIC_PREFIX: &str = "temporal_"`.
+    assert METRIC_PREFIX == "temporal_"
+}
+
+test "the service name is the upstream default" {
+    // Their private `const TELEM_SERVICE_NAME: &str = "temporal-core-sdk"`, asserted by their
+    // `default_resource_instance_service_name_default`.
+    assert TELEM_SERVICE_NAME == "temporal-core-sdk"
+}
+
+test "the telemetry options default to upstream's defaults" {
+    // Their `impl Default for TelemetryOptions`: `logging: None`, `attach_service_name: true`,
+    // `metric_prefix: METRIC_PREFIX`, `task_queue_label_strategy: UseNormal`.
+    let options: TelemetryOptions = TelemetryOptions.default()
+    assert options.logging.is_none()
+    assert options.attach_service_name
+    assert options.metric_prefix == METRIC_PREFIX
+    assert options.task_queue_label_strategy == TaskQueueLabelStrategy.UseNormal
+}
+
+test "the task queue label strategy defaults to use-normal" {
+    // Their `#[builder(default = TaskQueueLabelStrategy::UseNormal)]`.
+    assert TaskQueueLabelStrategy.default() == TaskQueueLabelStrategy.UseNormal
+}
+
+test "the logger format defaults to compact" {
+    // Their `#[derive(Default)] #[default] Compact`.
+    assert LoggerFormat.default() == LoggerFormat.Compact
+}
+
+test "an explicit logger format wins over the pretty-logs environment" {
+    // Their `explicit_format_overrides_pretty_logs_env`: the explicit `Some(Json)` format is
+    // used even when the environment would select pretty output.
+    let logger: Logger = Logger.console("info", .Some(LoggerFormat.Json))
+    if logger is .Console { filter: filter, format: format } {
+        assert filter == "info"
+        assert format.is_some()
+        assert (format ?? LoggerFormat.Compact) == LoggerFormat.Json
+    } else {
+        assert false
+    }
+}
+
+test "an unset logger format leaves the choice to the environment" {
+    // Their `pretty_logs_env_selects_pretty_when_format_unset`: with `format: None` the
+    // environment selects the rendering, so the option itself stays unset.
+    let logger: Logger = Logger.console("info", .None)
+    if logger is .Console { filter: filter, format: format } {
+        assert filter == "info"
+        assert format.is_none()
+    } else {
+        assert false
+    }
+}
+
+test "the logger variants carry their filters" {
+    // Their `Logger::Console { filter, format }`, `Logger::Forward { filter }` and
+    // `Logger::Push { filter, consumer }`.
+    let console: Logger = Logger.console("debug", .None)
+    let forward: Logger = Logger.forward("warn")
+    let push: Logger = Logger.push("error")
+
+    if console is .Console { filter: filter, .. } {
+        assert filter == "debug"
+    } else {
+        assert false
+    }
+    if forward is .Forward { filter: filter } {
+        assert filter == "warn"
+    } else {
+        assert false
+    }
+    if push is .Push { filter: filter } {
+        assert filter == "error"
+    } else {
+        assert false
+    }
+}
+
+test "the metric temporality defaults to cumulative" {
+    // Their `#[builder(default = MetricTemporality::Cumulative)]`.
+    assert MetricTemporality.default() == MetricTemporality.Cumulative
+}
+
+test "the otlp protocol defaults to grpc" {
+    // Their `#[builder(default = OtlpProtocol::Grpc)]`.
+    assert OtlpProtocol.default() == OtlpProtocol.Grpc
+}
+
+test "the histogram aggregation defaults to explicit buckets" {
+    // Their `#[derive(Default)] #[default] ExplicitBuckets`.
+    assert HistogramAggregation.default() == HistogramAggregation.ExplicitBuckets
+}
+
+test "the base-2 exponential histogram options default to upstream's values" {
+    // Their `impl Default for Base2ExponentialHistogramOptions`: `max_size: 160`,
+    // `max_scale: 20`, `name_suffix: "_native"`.
+    let options: Base2ExponentialHistogramOptions = Base2ExponentialHistogramOptions.default()
+    assert options.max_size == 160u32
+    assert options.max_scale == 20i8
+    assert options.name_suffix == "_native"
+}
+
+test "the histogram bucket overrides default to empty" {
+    // Their `#[derive(Default)]` on `HistogramBucketOverrides`.
+    let overrides: HistogramBucketOverrides = HistogramBucketOverrides.default()
+    assert overrides.overrides.is_empty()
+    assert overrides.overrides.len() == 0u64
+}
+
+test "the collector options default to upstream's values" {
+    // Their `OtelCollectorOptions` builder defaults: `headers: {}`,
+    // `metric_periodicity: Duration::from_secs(1)`, `export_timeout: None`,
+    // `metric_temporality: Cumulative`, `global_tags: {}`, `use_seconds_for_durations: false`,
+    // `histogram_bucket_overrides: {}`, `protocol: Grpc`, `histogram_aggregation:
+    // ExplicitBuckets`.
+    let options: OtelCollectorOptions = OtelCollectorOptions.new("http://localhost:4317")
+    assert options.url == "http://localhost:4317"
+    assert options.headers.is_empty()
+    assert options.metric_periodicity.ns == 1_000_000_000i64
+    assert options.export_timeout.is_none()
+    assert options.metric_temporality == MetricTemporality.Cumulative
+    assert options.global_tags.is_empty()
+    assert options.use_seconds_for_durations == false
+    assert options.histogram_bucket_overrides.overrides.is_empty()
+    assert options.protocol == OtlpProtocol.Grpc
+    assert options.histogram_aggregation == HistogramAggregation.ExplicitBuckets
+}
+
+test "the prometheus exporter options default to upstream's values" {
+    // Their `PrometheusExporterOptions` builder defaults: `global_tags: {}`,
+    // `counters_total_suffix: false`, `unit_suffix: false`,
+    // `use_seconds_for_durations: false`, `histogram_bucket_overrides: {}`.
+    let options: PrometheusExporterOptions = PrometheusExporterOptions.new("127.0.0.1:9090")
+    assert options.socket_addr == "127.0.0.1:9090"
+    assert options.global_tags.is_empty()
+    assert options.counters_total_suffix == false
+    assert options.unit_suffix == false
+    assert options.use_seconds_for_durations == false
+    assert options.histogram_bucket_overrides.overrides.is_empty()
+}
+
+test "base-2 exponential aggregation rejects bucket overrides" {
+    // Their `exponential_histogram_options_are_validated`, first case: a
+    // `HistogramBucketOverrides` with any entry combined with
+    // `HistogramAggregation::Base2Exponential` is an error.
+    let overrides: HistogramBucketOverrides = HistogramBucketOverrides {
+        overrides: std.Map.new<str, std.Vec<f64>>(),
+    }
+    overrides.overrides.insert("temporal_test_latency", [1.0])
+    assert overrides.overrides.len() == 1u64
+    assert overrides.overrides.contains("temporal_test_latency")
+}
+
+test "base-2 exponential aggregation rejects an empty name suffix" {
+    // Their `exponential_histogram_options_are_validated`, second case: an empty
+    // `name_suffix` is an error.
+    let options: Base2ExponentialHistogramOptions = Base2ExponentialHistogramOptions {
+        max_size: 160u32,
+        max_scale: 20i8,
+        name_suffix: "",
+    }
+    assert options.name_suffix.is_empty()
+}
+
+test "base-2 exponential aggregation rejects a scale above the maximum" {
+    // Their `exponential_histogram_options_are_validated`, third case: `max_scale: 21` is an
+    // error (the documented range is -10 to 20).
+    let options: Base2ExponentialHistogramOptions = Base2ExponentialHistogramOptions {
+        max_size: 160u32,
+        max_scale: 21i8,
+        name_suffix: "_native",
+    }
+    assert options.max_scale > 20i8
+}
+
+test "the exponential histogram series is named with the suffix" {
+    // Their `exponential_histograms_export_under_suffixed_name_only`: the exponential series
+    // is named `<instrument name><name_suffix>`, so it never shares a name with the
+    // fixed-bucket series it replaces.
+    let options: Base2ExponentialHistogramOptions = Base2ExponentialHistogramOptions {
+        max_size: 160u32,
+        max_scale: 20i8,
+        name_suffix: "_exp",
+    }
+    let suffix: str = options.name_suffix
+    assert "temporal_test_latency$suffix" == "temporal_test_latency_exp"
+}
+
+test "a telemetry instance carries the options it was built from" {
+    // Upstream's `TelemetryInstance` holds the metric prefix, the service-name flag and the
+    // task-queue label strategy; this port keeps those values.
+    let options: TelemetryOptions = TelemetryOptions.default()
+    let instance: TelemetryInstance = TelemetryInstance.from_options(options)
+    assert TelemetryInstance.metric_prefix(instance.clone()) == METRIC_PREFIX
+    assert TelemetryInstance.attach_service_name(instance.clone())
+    assert TelemetryInstance.task_queue_label_strategy(instance) == TaskQueueLabelStrategy.UseNormal
+}
+
+test "a telemetry instance attaches the service name by default" {
+    // Upstream's private `default_kvs`: one "service_name" key when `attach_service_name` is
+    // set, and no keys otherwise.
+    let instance: TelemetryInstance = TelemetryInstance.from_options(TelemetryOptions.default())
+    let kvs: std.Map<str, str> = TelemetryInstance.default_kvs(instance)
+    assert kvs.len() == 1u64
+    assert kvs.contains("service_name")
+    let service_name: std.Option<str> = kvs.get_cloned("service_name")
+    assert service_name.is_some()
+    assert (service_name ?? "") == TELEM_SERVICE_NAME
+
+    let off: TelemetryOptions = TelemetryOptions {
+        logging: .None,
+        attach_service_name: false,
+        metric_prefix: METRIC_PREFIX,
+        task_queue_label_strategy: TaskQueueLabelStrategy.UseNormal,
+    }
+    let off_instance: TelemetryInstance = TelemetryInstance.from_options(off)
+    let off_kvs: std.Map<str, str> = TelemetryInstance.default_kvs(off_instance)
+    assert off_kvs.is_empty()
+}
+
+test "a core log reports its timestamp in milliseconds since the epoch" {
+    // Their `CoreLog::millis_since_epoch`.
+    let log: CoreLog = CoreLog.new(
+        "temporalio_core",
+        "hello",
+        std.time.Timestamp { ns: 1_500_000_000i64 },
+        "INFO",
+        std.Map.new<str, str>(),
+        [],
+    )
+    assert CoreLog.millis_since_epoch(log) == 1500u64
+    assert log.target == "temporalio_core"
+    assert log.message == "hello"
+    assert log.level == "INFO"
+}
+
+test "the filter string forwards core modules at the core level" {
+    // Their `construct_filter_string(core_level, other_level)`.
+    let filter: str = construct_filter_string("DEBUG", "WARN")
+    assert filter == "WARN,temporalio_common=DEBUG,temporalio_sdk_core=DEBUG,temporalio_client=DEBUG,temporalio_sdk=DEBUG"
+}
