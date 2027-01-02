@@ -162,6 +162,43 @@ print(d["picked"], d["passed"], d["skipped"], d.get("failed", 0), sep=" ")
 PY
 }
 
+# run_measured_suite <offline|live> <json-path> <command...>
+#
+# `set -e` used to kill the script at `blood test` itself when a live leg
+# failed (a sibling lane's namespace throttle, for one), so the diagnostic on
+# the next line never ran and the gate exited 1 with no message. Capture the
+# exit (`|| exit_code=$?`, the same idiom as the CI test job) and then say
+# which of the two failures it was:
+#   (a) the JSON is readable and failed>0 — a suite failure, not README drift
+#   (b) the JSON is absent or unreadable — the measurement itself broke
+# A nonzero exit with a readable tally of 0 failures is (b) as well: the
+# command failed and the tally does not explain it.
+run_measured_suite() {
+    which=$1
+    json_path=$2
+    shift 2
+    exit_code=0
+    "$@" > "$json_path" || exit_code=$?
+    json_ok=0
+    # A failing `read_counts` must not trip `set -e`; the `if` test is exempt.
+    if [ ! -s "$json_path" ] || ! read_counts "$json_path" > "$json_path.counts"; then
+        json_ok=1
+    fi
+    if [ "$json_ok" -ne 0 ]; then
+        echo "::error title=${which} suite measurement broken::blood test exited ${exit_code} and the JSON was unreadable or absent. This is not README drift." >&2
+        die "the $which suite's JSON was unreadable or absent (blood test exited ${exit_code}) — the measurement is broken, not a README drift"
+    fi
+    read -r _declared _passed _skipped failed_n < "$json_path.counts"
+    if [ "${failed_n:-0}" -ne 0 ]; then
+        echo "::error title=${which} suite failed::${failed_n} failing test(s). This is a suite failure, not README drift." >&2
+        die "the $which suite has ${failed_n} failing test(s) — this is a suite failure, not README drift"
+    fi
+    if [ "$exit_code" -ne 0 ]; then
+        echo "::error title=${which} suite measurement broken::blood test exited ${exit_code} with 0 failing tests in the JSON. This is not README drift." >&2
+        die "the $which suite's measurement exited ${exit_code} with 0 failing tests — the measurement is broken, not a README drift"
+    fi
+}
+
 tmpdir=$(mktemp -d)
 trap 'rm -rf "$tmpdir"' EXIT
 
@@ -178,14 +215,11 @@ command -v python3 >/dev/null 2>&1 || die "python3 is required to read blood's J
 export BLOOD_NO_VERDICT_CACHE=1
 
 say "measuring the offline suite (blood test, verdict cache bypassed)"
-blood test --format=json > "$tmpdir/offline.json"
-read_counts "$tmpdir/offline.json" > "$tmpdir/offline.counts"
+run_measured_suite offline "$tmpdir/offline.json" blood test --format=json
 # `read` with a here-doc-free form: the counts file is four whitespace-separated
 # integers, so `read` splits it into the four variables without word-splitting
 # surprises.
-read -r offline_declared offline_passed offline_skipped offline_failed < "$tmpdir/offline.counts"
-
-[ "${offline_failed:-0}" -eq 0 ] || die "the offline suite has ${offline_failed} failing test(s); the README cannot claim a green tree"
+read -r offline_declared offline_passed offline_skipped offline_failed < "$tmpdir/offline.json.counts"
 
 # The skip count a LIVE run would have, measured without a server: point the
 # client at a dead address and run with TEMPORAL_LIVE=1. The live legs then
@@ -253,10 +287,8 @@ fi
 
 if [ "$live_source" = measured ]; then
     say "dev server answers on ${status_addr} — measuring the live suite (verdict cache bypassed)"
-    TEMPORAL_LIVE=1 blood test --format=json > "$tmpdir/live.json"
-    read_counts "$tmpdir/live.json" > "$tmpdir/live.counts"
-    read -r live_declared live_passed live_skipped live_failed < "$tmpdir/live.counts"
-    [ "${live_failed:-0}" -eq 0 ] || die "the live suite has ${live_failed} failing test(s)"
+    TEMPORAL_LIVE=1 run_measured_suite live "$tmpdir/live.json" blood test --format=json
+    read -r live_declared live_passed live_skipped live_failed < "$tmpdir/live.json.counts"
     [ "$live_declared" -eq "$offline_declared" ] \
         || die "live and offline disagree on the declared count ($live_declared vs $offline_declared)"
     # The derived fallback's identity, checked against the measurement:
@@ -554,6 +586,56 @@ if [ "$mode" = self-test ]; then
             fi
         fi
     fi
+
+    # suite-failure-speaks: a live (or offline) `blood test` that exits
+    # nonzero must not vanish under `set -e`. A stub that exits 1 with valid
+    # JSON and failed>0 must produce the suite-failure message, naming the
+    # count and saying it is not README drift. A stub that exits 1 and writes
+    # nothing must say the JSON was absent — the other case, so the two
+    # cannot be confused.
+    stub_fail="$tmpdir/failing-measure.sh"
+    cat > "$stub_fail" << 'EOF'
+#!/bin/sh
+printf '%s\n' '{"picked": 4, "passed": 2, "skipped": 0, "failed": 2}'
+exit 1
+EOF
+    chmod +x "$stub_fail"
+    suite_msg=$(run_measured_suite live "$tmpdir/stub-fail.json" "$stub_fail" 2>&1) && suite_rc=0 || suite_rc=$?
+    case "$suite_msg" in
+        *"2 failing test(s)"*"suite failure, not README drift"*)
+            if [ "$suite_rc" -eq 0 ]; then
+                say "self-test: FAILED — the suite-failure message appeared but the measurement exited 0"
+                fail=1
+            else
+                say "self-test: a nonzero measurement with failed>0 names the count and says it is not README drift"
+            fi
+            ;;
+        *)
+            say "self-test: FAILED — a nonzero measurement with failed>0 did not speak (rc=$suite_rc): ${suite_msg:-<no output>}"
+            fail=1
+            ;;
+    esac
+    stub_absent="$tmpdir/absent-measure.sh"
+    cat > "$stub_absent" << 'EOF'
+#!/bin/sh
+exit 1
+EOF
+    chmod +x "$stub_absent"
+    absent_msg=$(run_measured_suite offline "$tmpdir/stub-absent.json" "$stub_absent" 2>&1) && absent_rc=0 || absent_rc=$?
+    case "$absent_msg" in
+        *"JSON was unreadable or absent"*"not a README drift"*)
+            if [ "$absent_rc" -eq 0 ]; then
+                say "self-test: FAILED — the absent-JSON message appeared but the measurement exited 0"
+                fail=1
+            else
+                say "self-test: a nonzero measurement that writes no JSON says the measurement is broken, not README drift"
+            fi
+            ;;
+        *)
+            say "self-test: FAILED — an absent JSON measurement did not speak (rc=$absent_rc): ${absent_msg:-<no output>}"
+            fail=1
+            ;;
+    esac
 
     if [ "$fail" -ne 0 ]; then
         die "self-test failed: the check does not have teeth"
