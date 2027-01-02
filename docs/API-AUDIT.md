@@ -266,19 +266,19 @@ snapshots stay comparable, and calls it out in the source. It is a quirk of the
 not a current figure. The current figures are in the "headline counts" table below, and
 each of them carries the SHA it was verified at.
 
-| quantity | 2026-12-31 | 2027-01-01 (`a37658e`) | 2027-01-02 (`ad0c057`) | 2027-01-03 (`f2c81bf`) | 2027-01-04 (`dc9b017`) | 2027-01-02 (`13aecb6`) | 2027-01-02 (`bc1b8b8`) | **2027-01-05 (`feat/common-surface`)** | why |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|---|
-| our `temporalio.client` public items | 216 | **425** | **494** | **496** | **513** | **523** | **523** | **526** | the M3/M5/M6 client lanes (updates, schedules, the RPC widening) landed ~209 items; then the TLS (#87), envconfig (#72) and ListWorkers lanes grew it further; +2 in the INTEG-TAIL (#103) lane; **+17 in the multi-worker registry (#105)**; **+10 in the client RPC-surface lane (#110)**; **+3 in the `feat/common-surface` lane — the "ours" column now counts Blood `service`s as types** |
-| our `temporalio.common` public items | 85 | **208** | **213** | **213** | **213** | **213** | **213** | **393** | the `DataConverter` seam + payload-limits slice landed; **the `feat/common-surface` lane ported 41 upstream names under their own names and added the `service` types the method now counts (+180 items)** |
-| our `temporalio.sdk` public items | ~63 | **76** | **131** | **132** | **134** | **134** | **134** | **134** | the lang slice grew (worker options, activity definitions); the count is now `temporalio.sdk` + `temporalio.workflow` |
-| ported RPCs | 6 / 241 | **28 / 241** | **28 / 241** | **30 / 241** | **37 / 241** | **37 / 241** | **37 / 241** | **37 / 241** | the worker-descriptor lane (`RecordWorkerHeartbeat`, `DescribeWorker`, `ListWorkers`) landed; the multi-worker lane adds no RPC; **the `feat/client-rpc-surface` lane added seven pass-throughs (the namespace family, the three activity task-token completions, `ShutdownWorker`, and the two activity-visibility calls) and re-derived the denominator** — unchanged since |
-| overall type coverage | 19.0 % | **25.2 %** | **30.1 %** | **30.1 %** | **30.1 %** | **30.3 %** | **30.3 %** | **42.5 %** | **192** of their 452 public types have a counterpart — **+55 in the `feat/common-surface` lane, all in `temporalio-common`** |
-| `temporalio-client` coverage | 22.8 % | **39.1 %** | **41.3 %** | **41.3 %** | **41.3 %** | **41.3 %** | **41.3 %** | **41.3 %** | **74** of 179 (was 70) — unchanged since 2027-01-02 |
-| `temporalio-sdk` coverage | 27.1 % | **20.0 %** | **29.4 %** | **29.4 %** | **29.4 %** | **30.6 %** | **30.6 %** | **30.6 %** | **26** of 85 (was 17, then 25) — the lang slice's own surface grew |
-| `temporalio-common` + `-wasm` | 11.7 % | **14.4 %** | **19.5 %** | **19.5 %** | **19.5 %** | **19.5 %** | **19.5 %** | **48.9 %** | **92** of 188 (was 37) — `common` **68/89** (was 14) + `common-wasm` 24/99 (was 23) — the `feat/common-surface` lane classified all 89 of `common`'s names, and it ported `WorkerDeploymentVersion`, which upstream's `common-wasm` also declares, so the `common-wasm` denominator gains one too |
-| offline tests | 758 | **761** | **1005** | **1017** | **1039** | **1067** | **1074** | see §7.1 for the current figures and their scope |
-| live-gated legs (skip without a dev server) | (not separately counted) | **45** | **69** | **91** | **92** | **95** | **96** | **23** `temporalio.client.live` + **46** `temporalio.core.live` + **15** `temporalio.sdk.live` + **12** other `temporalio.core.*` live-gated legs (`core.worker` 7, `core.timer` 2, `core.docker` 2, `core.cache` 1) |
-| total green with `TEMPORAL_LIVE=1` | — | **795** | **1070** | **1100** | **1123** | **1154** | **1162** | 1074 offline + the live-gated legs that ran (9 skipped) — but see the **live-flakiness caveat** in §7.1 |
+| quantity | 2026-12-31 | 2027-01-01 (`a37658e`) | 2027-01-02 (`ad0c057`) | 2027-01-03 (`f2c81bf`) | 2027-01-04 (`dc9b017`) | 2027-01-02 (`13aecb6`) | 2027-01-02 (`bc1b8b8`) | **2027-01-05 (`feat/common-surface`)** | **2027-01-07 (`feat/logged-renames`)** | why |
+|---|---:|---:|---:|---:|---:|---:|---:|---:| ---: |---|
+| our `temporalio.client` public items | 216 | **425** | **494** | **496** | **513** | **523** | **523** | **526** | **526** | the M3/M5/M6 client lanes (updates, schedules, the RPC widening) landed ~209 items; then the TLS (#87), envconfig (#72) and ListWorkers lanes grew it further; +2 in the INTEG-TAIL (#103) lane; **+17 in the multi-worker registry (#105)**; **+10 in the client RPC-surface lane (#110)**; **+3 in the `feat/common-surface` lane — the "ours" column now counts Blood `service`s as types** |
+| our `temporalio.common` public items | 85 | **208** | **213** | **213** | **213** | **213** | **213** | **393** | **393** | the `DataConverter` seam + payload-limits slice landed; **the `feat/common-surface` lane ported 41 upstream names under their own names and added the `service` types the method now counts (+180 items)** |
+| our `temporalio.sdk` public items | ~63 | **76** | **131** | **132** | **134** | **134** | **134** | **134** | **134** | the lang slice grew (worker options, activity definitions); the count is now `temporalio.sdk` + `temporalio.workflow` |
+| ported RPCs | 6 / 241 | **28 / 241** | **28 / 241** | **30 / 241** | **37 / 241** | **37 / 241** | **37 / 241** | **37 / 241** | **37 / 241** | the worker-descriptor lane (`RecordWorkerHeartbeat`, `DescribeWorker`, `ListWorkers`) landed; the multi-worker lane adds no RPC; **the `feat/client-rpc-surface` lane added seven pass-throughs (the namespace family, the three activity task-token completions, `ShutdownWorker`, and the two activity-visibility calls) and re-derived the denominator** — unchanged since |
+| overall type coverage | 19.0 % | **25.2 %** | **30.1 %** | **30.1 %** | **30.1 %** | **30.3 %** | **30.3 %** | **42.5 %** | **52.0 %** | **192** of their 452 public types have a counterpart — **+55 in the `feat/common-surface` lane, all in `temporalio-common`**; **+43 in the `feat/logged-renames` audit — the tool's `LOGGED_RENAMES` now carries the 43 logged renames, zero code** |
+| `temporalio-client` coverage | 22.8 % | **39.1 %** | **41.3 %** | **41.3 %** | **41.3 %** | **41.3 %** | **41.3 %** | **41.3 %** | **65.4 %** | **117** of 179 (was 74) — **+43 in the `feat/logged-renames` audit: the logged renames, zero code; the 3 audited partials are NOT credited** |
+| `temporalio-sdk` coverage | 27.1 % | **20.0 %** | **29.4 %** | **29.4 %** | **29.4 %** | **30.6 %** | **30.6 %** | **30.6 %** | **30.6 %** | **26** of 85 (was 17, then 25) — the lang slice's own surface grew |
+| `temporalio-common` + `-wasm` | 11.7 % | **14.4 %** | **19.5 %** | **19.5 %** | **19.5 %** | **19.5 %** | **19.5 %** | **48.9 %** | **48.9 %** | **92** of 188 (was 37) — `common` **68/89** (was 14) + `common-wasm` 24/99 (was 23) — the `feat/common-surface` lane classified all 89 of `common`'s names, and it ported `WorkerDeploymentVersion`, which upstream's `common-wasm` also declares, so the `common-wasm` denominator gains one too |
+| offline tests | 758 | **761** | **1005** | **1017** | **1039** | **1067** | **1074** | see §7.1 for the current figures and their scope | see §7.1 — **unchanged: the `feat/logged-renames` lane is docs + tool, no code** | the `feat/logged-renames` lane is docs + tool — it adds no tests |
+| live-gated legs (skip without a dev server) | (not separately counted) | **45** | **69** | **91** | **92** | **95** | **96** | **23** `temporalio.client.live` + **46** `temporalio.core.live` + **15** `temporalio.sdk.live` + **12** other `temporalio.core.*` live-gated legs (`core.worker` 7, `core.timer` 2, `core.docker` 2, `core.cache` 1) | **unchanged** — no new legs (docs + tool lane) | the `feat/logged-renames` lane adds no legs |
+| total green with `TEMPORAL_LIVE=1` | — | **795** | **1070** | **1100** | **1123** | **1154** | **1162** | 1074 offline + the live-gated legs that ran (9 skipped) — but see the **live-flakiness caveat** in §7.1 | unchanged from the previous column — **no code in this lane**; see §7.1 for the current offline figure | the `feat/logged-renames` lane is docs + tool — no code, so no live total moves |
 
 *(The 2027-01-03 column was measured with `tools/api-audit-count.py` and `blood test` at
 `f2c81bf` on 2027-01-03; the test-count row was read from `blood test --format=json` and
@@ -1115,14 +1115,34 @@ reproducible one.
 
 ### 5.1 By crate
 
-| crate | their public types | ported | deferred | coverage | *2027-01-06 snapshot* | *2027-01-05 snapshot* | *2027-01-04 snapshot* | *2027-01-03 snapshot* | *2027-01-01 snapshot* |
-|---|---:|---:|---:|---:|---|---|---|---|---|
-| `temporalio-client` | 179 | 74 | 105 | **41.3 %** | 74 / 105 = 41.3 % | 74 / 105 = 41.3 % | 74 / 105 = 41.3 % | 74 / 105 = 41.3 % | 70 / 109 = 39.1 % |
-| `temporalio-common` | 89 | **68** | **21** | **76.4 %** | 68 / 21 = 76.4 % | 68 / 21 = 76.4 % | 14 / 75 = 15.7 % | — | — |
-| `temporalio-common-wasm` | 99 | **24** | **75** | **24.2 %** | 24 / 75 = 24.2 % | 24 / 75 = 24.2 % | 23 / 76 = 23.2 % | — | — |
-| `temporalio-common` + `-wasm` | 188 | **92** | **96** | **48.9 %** | 92 / 96 = 48.9 % | 92 / 96 = 48.9 % | 37 / 151 = 19.7 % | 37 / 151 = 19.7 % | 27 / 161 = 14.4 % |
-| `temporalio-sdk` | 85 | **26** | **59** | **30.6 %** | 26 / 59 = 30.6 % | 26 / 59 = 30.6 % | 25 / 60 = 29.4 % | 25 / 60 = 29.4 % | 17 / 68 = 20.0 % |
-| **total** | **452** | **192** | **260** | **42.5 %** | 192 / 260 = 42.5 % | 192 / 260 = 42.5 % | 136 / 316 = 30.1 % | 136 / 316 = 30.1 % | 114 / 338 = 25.2 % |
+| crate | their public types | ported | deferred | coverage | *2027-01-07 snapshot* | *2027-01-06 snapshot* | *2027-01-05 snapshot* | *2027-01-04 snapshot* | *2027-01-03 snapshot* | *2027-01-01 snapshot* |
+|---|---:|---:|---:|---:|---|---|---|---|---|---|
+| `temporalio-client` | 179 | **117** | **62** | **65.4 %** | 117 / 62 = 65.4 % | 74 / 105 = 41.3 % | 74 / 105 = 41.3 % | 74 / 105 = 41.3 % | 74 / 105 = 41.3 % | 70 / 109 = 39.1 % |
+| `temporalio-common` | 89 | **68** | **21** | **76.4 %** | 68 / 21 = 76.4 % | 68 / 21 = 76.4 % | 68 / 21 = 76.4 % | 14 / 75 = 15.7 % | — | — |
+| `temporalio-common-wasm` | 99 | **24** | **75** | **24.2 %** | 24 / 75 = 24.2 % | 24 / 75 = 24.2 % | 24 / 75 = 24.2 % | 23 / 76 = 23.2 % | — | — |
+| `temporalio-common` + `-wasm` | 188 | **92** | **96** | **48.9 %** | 92 / 96 = 48.9 % | 92 / 96 = 48.9 % | 92 / 96 = 48.9 % | 37 / 151 = 19.7 % | 37 / 151 = 19.7 % | 27 / 161 = 14.4 % |
+| `temporalio-sdk` | 85 | **26** | **59** | **30.6 %** | 26 / 59 = 30.6 % | 26 / 59 = 30.6 % | 26 / 59 = 30.6 % | 25 / 60 = 29.4 % | 25 / 60 = 29.4 % | 17 / 68 = 20.0 % |
+| **total** | **452** | **235** | **217** | **52.0 %** | 235 / 217 = 52.0 % | 192 / 260 = 42.5 % | 192 / 260 = 42.5 % | 136 / 316 = 30.1 % | 136 / 316 = 30.1 % | 114 / 338 = 25.2 % |
+
+**The 2027-01-07 snapshot — the audit LOGGED 43 of the 46, and the tool prints its
+basis.** The `feat/logged-renames` lane re-adversaried all 46 false-absence claims name by
+name — their definition in `~/Projects/sdk-rust` and ours, a file:line on each side, three
+tests per name (same observable contract / reachable from the public surface / no missing
+capability). **43 logged, 3 partial, 0 rejected**: the partials are `ListSchedulesStream`
+(their lazy per-item `Stream` vs our eager `Vec<ScheduleSummary>`, all-or-error),
+`PayloadLimitsClient` (their every-request generated validation over the blob AND memo
+classes vs our three explicit worker blob sites + a heartbeat warn path), and
+`WorkflowUpdateWithStartOptions` (our carrier lacks `links`, `completion_callbacks`,
+`priority`, `versioning_override`). The tool's `LOGGED_RENAMES` now carries the 43 — 38
+type-carried, 5 method-carried, the judgment made visible by the report's new **basis**
+table — and `temporalio-client` moves **74 / 179 = 41.3 % → 117 / 179 = 65.4 %**, the
+whole-repo total **192 / 452 = 42.5 % → 235 / 452 = 52.0 %**, with **zero new code**. The
+pre-audit estimate of 67.0 % counted the 3 partials as full. The "blocked on a Blood
+collection" bucket was audited too: **4 verified** (a std channel seam ×3, a replacement
+seam ×1 — NOT collections), **10 refuted** (9 already expressible → the standing-deferral
+bucket, 1 a trait object) — the buckets are restated **46 / 4 / 40 / 15** in
+docs/CLONE-MAP.md (dated divergence entry 5). The ledger (docs/CLONE-MAP.md) carries every
+verdict with both sides' file:line.
 
 **The 2027-01-06 snapshot — the `temporalio-client` names are ledgered, and the 105 was
 never 105.** This lane classified all **105** of the client crate's deferred names, one row
@@ -1154,7 +1174,9 @@ The coverage figure stays **41.3 %** because the tool cannot see a rename that i
 Logging the 46 would move `temporalio-client` to **120 / 179 = 67.0 %** with **zero new
 code** — that is the top-ranked item in the ledger's "what would move the number" section, and
 it is a **measurement** change to be logged as one (as PR #117's divergence 11 was for the
-`service`-is-a-type method change).
+`service`-is-a-type method change). *(Done 2027-01-07 — and at **43, not 46**: the audit
+logged 43 and marked 3 partial; the move is **117 / 179 = 65.4 %**, the 2027-01-07 snapshot
+above. The bucket arithmetic at 31 + 14 + 14 is likewise restated 40 + 4 + 15.)*
 
 **The 2027-01-05 snapshot** was measured with `tools/api-audit-count.py` on
 `feat/common-surface` at `7f909fb`. `temporalio-common` moves **14 / 89 = 15.7 % → 68 / 89
@@ -1251,12 +1273,18 @@ name, or inline in an existing type/method/proto:
 | everything else | 7 | 4 | 3 | `Slot` → `temporalio.core.WftSlot`; `PayloadLimitsClient` → the explicit `validate_request_payload_limits` check; `HttpConnectProxyOptions` / `SharedReplaceableClient` absent |
 | **total** | **179** | **120** | **59** | |
 
-**"120 of 179 = 67.0 %" is the ROLE-level coverage; "74 of 179 = 41.3 %" is the NAME-level
-coverage the tool measures.** The two are not directly comparable row-for-row (§0.1 limit 1) —
-this table's "ported (role)" column is a **hand-classified** view, one row per name, from the
-ledger in docs/CLONE-MAP.md §"The `temporalio-client` surface — the 105 unexamined names,
-ledgered"; the tool's column is the **reproducible** one, and it is the tool's number that
-binds until the 46 renames are logged in its `LOGGED_RENAMES` map.
+**"120 of 179 = 67.0 %" is the ROLE-level coverage; "74 of 179 = 41.3 %" was the NAME-level
+coverage the tool measured until 2027-01-07.** The two are not directly comparable
+row-for-row (§0.1 limit 1) — this table's "ported (role)" column is a **hand-classified**
+view, one row per name, from the ledger in docs/CLONE-MAP.md §"The `temporalio-client`
+surface — the 105 unexamined names, ledgered"; the tool's column is the **reproducible**
+one. **The 2027-01-07 audit (`feat/logged-renames`) resolved the condition this paragraph
+left open:** 43 of the 46 are now logged in the tool's `LOGGED_RENAMES` map, so the
+NAME-level number is **117 / 179 = 65.4 %** — and the 3 partials (`ListSchedulesStream`,
+`PayloadLimitsClient`, `WorkflowUpdateWithStartOptions`) count at the ROLE level, their
+role being served, but are NOT credited by the tool: a stated capability is missing (a lazy
+`Stream`, the every-request payload-limit dispatch, four option fields), and a partial is
+stated as a partial. The 67.0 % vs 65.4 % gap IS the 3 partials.
 
 **Where the common crates' remaining types are** — **re-derived at `feat/common-surface` on
 2027-01-05** (the previous reading is kept below as a dated snapshot):
@@ -1728,6 +1756,10 @@ recomputed by the drift pass; COUNTS.md's is the one to read for today's figures
 > every one `deferred`. The `feat/client-names` lane added a second one — **105 rows**, the
 > `temporalio-client` crate's deferred names (CLONE-MAP §"The `temporalio-client` surface —
 > the 105 unexamined names, ledgered"), of which **46 are `matched`** and **59 are
+> `deferred`** — amended 2027-01-07 (`feat/logged-renames`): the audit re-tried all 46
+> claims name by name and the ledger now reads **43 `matched`**, **3 `different`** (the
+> audited PARTIALS `ListSchedulesStream`, `PayloadLimitsClient`,
+> `WorkflowUpdateWithStartOptions` — **reclassification, not new work**) and **59
 > `deferred`**. Counting them as legs made inclusive `deferred` read **97** and rows read
 > **745** with no new behavior deferred. The split:
 > **97 deferred = 17 legs + 80 names**, **745 rows = 619 leg rows + 126 name
