@@ -540,6 +540,17 @@ pub fn Worker.unused_wft_permits(w: Worker) -> u64 needs { Workflows } {
     Workflows.unused_wft_permits()
 }
 
+/// Codes their shutdown task swallows, plus a namespace throttle.
+///
+/// `Unimplemented` / `Unavailable` match their `matches!` (a server that does not know
+/// `ShutdownWorker` still shuts down locally). `ResourceExhausted` does not match upstream —
+/// they `warn!` it — but the RPC is `no_retries` on both sides, so the throttle is not a
+/// failed worker. `dbg` is this port's test transcript; emitting it makes a throttled
+/// shutdown look like a regression. Local shutdown proceeds either way.
+priv fn shutdown_worker_error_is_tolerated(code: grpc.Code) -> bool {
+    code is .Unimplemented || code is .Unavailable || code is .ResourceExhausted
+}
+
 /// Initiate shutdown: cease polling and stop handing out slots (their `initiate_shutdown`).
 ///
 /// Their version spawns the `ShutdownWorker` RPC in a background task so the server can complete
@@ -572,12 +583,15 @@ pub fn Worker.initiate_shutdown(w: Worker)
     if w.config.task_types.enable_remote_activities { task_queue_types.push(.Activity) }
 
     // Their spawned task swallows `Unimplemented` / `Unavailable` and warns otherwise; a server
-    // that does not know the method still shuts down locally.
+    // that does not know the method still shuts down locally. `ResourceExhausted` is the same
+    // shape for a different reason: the RPC is `RetryOptions.no_retries()` (their
+    // `RetryConfigForCall`), so a namespace throttle is not retried and must not be reported as
+    // a broken worker — local shutdown still proceeds. See docs/CLONE-MAP.md.
     let out: std.Result<temporal.api.workflowservice.v1.ShutdownWorkerResponse, WorkerRpcError> = try {
         WorkerClient.shutdown_worker(w.client, w.config.task_queue.clone(), move task_queue_types)?
     }
     if out is .Err(e) {
-        if !(e.status.code is .Unimplemented || e.status.code is .Unavailable) {
+        if !shutdown_worker_error_is_tolerated(e.status.code) {
             let _ = dbg("blood-core: shutdown_worker rpc errored during worker shutdown: ${e.status.message}")
         }
     }

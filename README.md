@@ -16,10 +16,10 @@ and depend on the workspace packages.
 <!-- BEGIN generated-status -->
 | | count | how |
 |---|---|---|
-| Offline tests | **1015 passed**, 90 skipped, 0 failed (1105 declared) | `blood test` |
-| Live tests | **1096 passed**, 9 skipped, 0 failed | `TEMPORAL_LIVE=1 blood test` (needs `temporal server start-dev`) |
+| Offline tests | **1017 passed**, 92 skipped, 0 failed (1109 declared) | `blood test` |
+| Live tests | **1100 passed**, 9 skipped, 0 failed | `TEMPORAL_LIVE=1 blood test` (needs `temporal server start-dev`) |
 | WorkflowService RPCs | **30** of 123 | `git grep -h -o 'rpc: "[A-Za-z0-9]\+"' -- 'packages/client/*.blood' ':!*_tests.blood' \| sort -u`; proto `rpc ` **declarations** in `service.proto` (the `grep -c` form over-counts — see [docs/API-AUDIT.md](docs/API-AUDIT.md) §7.8 item 5) |
-| State machines | **15** `pub const *_TRANSITIONS` tables · **169** coverage rows | `rg -c 'pub const [A-Z_]+_TRANSITIONS' packages/core/machines.blood` · `rg -c '^\s+covered_transition\(' packages/core/machines.blood` — the looser `covered_transition\(` matches the `pub fn` definition at `machines.blood:569` too and reports 170 |
+| State machines | **15** `pub const *_TRANSITIONS` tables · **173** coverage rows | `rg -c 'pub const [A-Z_]+_TRANSITIONS' packages/core/machines.blood` · `rg -c '^\s+covered_transition\(' packages/core/machines.blood` — the looser `covered_transition\(` matches the `pub fn` definition at `machines.blood:569` too and reports 174 |
 <!-- live numbers: measured -->
 <!-- END generated-status -->
 

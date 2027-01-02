@@ -354,7 +354,7 @@ pub fn WorkflowContext.execute_activity<In: std.Json, Out: std.Json>(
     }
     let found: std.Option<ResolvedActivity> = take_resolved(mut ctx, seq)
     if found is .Some(resolved) {
-        return resolved_to_value<Out>(move resolved)
+        return resolved_to_value<Out>(move resolved, ctx.cancelled)
     }
     // Their cached future: an ISSUED activity is never re-recorded.
     if contains_issued_op(ctx.issued_ops, .Activity { seq: seq }) {
@@ -504,7 +504,24 @@ pub fn WorkflowContext.timer(
         }
         return .Err(.Pending)
     }
-    // ---- The ISSUE side.
+    // ---- The ISSUE side. The timer is ALWAYS issued (their `WorkflowNext` pushes the
+    // `StartTimer` command on the first poll — `push_command_with_metadata`); a run that is
+    // ALREADY cancelled — the port's cancel-before-worker-start lands the `CancelWorkflow` job in
+    // this same activation — issues it AND cancels it in one completion. The `CancelTimer` needs
+    // the machine the `StartTimer` registers (their `CancellableID::Timer` cancel →
+    // `maybe_unblock` + `CancelTimer`; without the issue the core's `wm_cancel_timer` finds no
+    // machine). M6 Lane 8 cancel surface.
+    ctx.issued_ops.push(.Timer { seq: seq, inherits_root: inherits_root })
+    record_command(
+        mut ctx,
+        coresdk.workflow_commands.WorkflowCommand {
+            event_group_markers: direct_markers.clone(),
+            variant: .Some(.StartTimer(coresdk.workflow_commands.StartTimer {
+                seq: seq,
+                start_to_fire_timeout: .Some(temporalio.common.duration_to_proto_duration(duration)),
+            })),
+        },
+    )
     if token_cancelled {
         ctx.cancelled_timers.push(seq)
         record_command(mut ctx, coresdk.workflow_commands.WorkflowCommand {
@@ -513,17 +530,6 @@ pub fn WorkflowContext.timer(
         })
         return .Ok(.Cancelled)
     }
-    ctx.issued_ops.push(.Timer { seq: seq, inherits_root: inherits_root })
-    record_command(
-        mut ctx,
-        coresdk.workflow_commands.WorkflowCommand {
-            event_group_markers: direct_markers,
-            variant: .Some(.StartTimer(coresdk.workflow_commands.StartTimer {
-                seq: seq,
-                start_to_fire_timeout: .Some(temporalio.common.duration_to_proto_duration(duration)),
-            })),
-        },
-    )
     .Err(.Pending)
 }
 
@@ -987,6 +993,24 @@ fn continue_as_new_command(
     }
 }
 
+/// A `CancelWorkflowExecution` lang command (their
+/// `workflow_command::Variant::CancelWorkflowExecution`) — the TERMINAL command the DRIVE pushes
+/// when the workflow function yields `temporalio.workflow.WorkflowYield.Cancelled` (their
+/// `TerminalOutcome::Cancelled(details)` → `CancelWorkflowExecution { details }`,
+/// `crates/sdk/src/workflow_future.rs`). `details` are the cancellation details payloads; `.None`
+/// carries none (their `CancelledWf`'s `Err(WorkflowTermination::cancelled())`). M6 Lane 8 cancel
+/// surface — the boundary-correct sibling of `continue_as_new_command`: the terminal command is
+/// the DRIVE's to build, so `record_command` stays file-local.
+fn cancel_workflow_execution_command(
+    move details: std.Option<temporal.api.common.v1.Payloads>,
+) -> coresdk.workflow_commands.WorkflowCommand {
+    coresdk.workflow_commands.WorkflowCommand {
+        variant: .Some(.CancelWorkflowExecution(coresdk.workflow_commands.CancelWorkflowExecution {
+            details: details,
+        })),
+    }
+}
+
 /// The current time according to the workflow (their `WorkflowContext::workflow_time`) — the
 /// activation's `timestamp`, which the workflow task started events set. NOT wall-clock time: it
 /// is the deterministic workflow clock, and it is `.None` before the first WFT start.
@@ -1004,6 +1028,18 @@ pub fn WorkflowContext.workflow_time(ctx: WorkflowContext) -> std.Option<std.tim
 /// draw the same values.
 pub fn WorkflowContext.random(mut ctx: WorkflowContext) -> u64 {
     ctx.random.next()
+}
+
+/// Their `WorkflowContext::cancelled()` — the future that resolves to the run's cancellation
+/// reason (`Option<String>`, their `token.reason()`) once the run is cancelled. The port's
+/// yield shape: `.Ok(reason)` once the `CancelWorkflow` job has cancelled the run (their
+/// `notify_cancel`), `.Err(.Pending)` before — the caller's `?` suspends the workflow until the
+/// next activation delivers the job. M6 Lane 8 cancel surface.
+pub fn WorkflowContext.cancelled(mut ctx: WorkflowContext) -> std.Result<std.Option<str>, WorkflowYield> {
+    if !ctx.cancelled {
+        return .Err(.Pending)
+    }
+    .Ok(ctx.cancel_reason.clone())
 }
 
 /// Whether this run has seen the named signal's delivery (their
@@ -1297,7 +1333,7 @@ pub fn WorkflowContext.execute_local_activity<In: std.Json, Out: std.Json>(
                 // The spare token + groups are dead on this path — consume the linear token.
                 WorkflowCancellationToken.release_opt(move options.cancellation_token)
                 let rebuilt: ResolvedActivity = ResolvedActivity { seq: seq, outcome: outcome }
-                resolved_to_value<Out>(move rebuilt)
+                resolved_to_value<Out>(move rebuilt, ctx.cancelled)
             },
         }
     }
@@ -1570,7 +1606,7 @@ priv fn la_run_retry<In2: std.Json, Out: std.Json>(
                 WorkflowCancellationToken.release_opt(move spare_token)
                 WorkflowCancellationToken.release_opt(move options.cancellation_token)
                 let rebuilt: ResolvedActivity = ResolvedActivity { seq: retry_seq, outcome: outcome }
-                resolved_to_value<Out>(move rebuilt)
+                resolved_to_value<Out>(move rebuilt, ctx.cancelled)
             },
         }
     }
@@ -1875,7 +1911,10 @@ fn contains_cancelled_signal(ctx: WorkflowContext, seq: u32) -> bool {
     false
 }
 
-fn resolved_to_value<Out: std.Json>(move resolved: ResolvedActivity) -> std.Result<Out, WorkflowYield> {
+fn resolved_to_value<Out: std.Json>(
+    move resolved: ResolvedActivity,
+    run_cancelled: bool,
+) -> std.Result<Out, WorkflowYield> {
     match move resolved.outcome {
         .Completed { encoding, data } => {
             let payload = temporalio.common.encoded_payload(encoding, move data)
@@ -1888,7 +1927,21 @@ fn resolved_to_value<Out: std.Json>(move resolved: ResolvedActivity) -> std.Resu
             }
         },
         .Failed { message } => .Err(.Failed { message: message }),
-        .Cancelled { message } => .Err(.Failed { message: message }),
+        .Cancelled { message } => {
+            // Their `terminal_outcome_from_result` (instance.rs): the run's cancellation token
+            // IS cancelled AND the failure is cancellation-shaped → the cancellation
+            // termination CARRYING the failure's details (their `FailedCancellationDetailsWf`).
+            // The resolution's Cancelled status is the shape knowledge; the run's cancelled
+            // flag is the guard. The port's details are the failure message as a JSON payload
+            // (the dated one-JSON convention — the typed-details surface is not the round trip).
+            if run_cancelled {
+                .Err(.Cancelled {
+                    details: temporalio.common.into_payloads([temporalio.common.to_json_payload(message)]),
+                })
+            } else {
+                .Err(.Failed { message: message })
+            }
+        },
         // A PLAIN activity never resolves Backoff (the machine retries inline) — the fold is
         // the old mapping. The LA path consumes the Backoff BEFORE this (the chain link). M6
         // Lane 8 stage 6.

@@ -1243,8 +1243,8 @@ they disagree with the script, the script is right and this document is stale.
 <!-- The two lines below are the MACHINE-CHECKED totals. `tools/count-parity.py
      --check` requires them to match the CLONE-MAP exactly, verbatim. Edit them
      by hand only together with the CLONE-MAP, and re-run the script. -->
-contemporaneous: 57 tables, 544 rows, 424 matched, 86 different, 33 deferred, 1 unclassified
-inclusive: 58 tables, 584 rows, 462 matched, 88 different, 33 deferred, 1 unclassified
+contemporaneous: 58 tables, 550 rows, 427 matched, 87 different, 34 deferred, 2 unclassified
+inclusive: 59 tables, 590 rows, 465 matched, 89 different, 34 deferred, 2 unclassified
 
 ```sh
 # the whole roll-up, as a markdown table (this is what COUNTS.md quotes)
@@ -1463,16 +1463,19 @@ see the blocker without reading prose.
 
 ### The movement
 
-Against PR #92's figures (56 tables / 561 rows inclusive):
+The two new tables carry **8 + 15 = 23 rows**, of which 7 are `matched`, 1 is
+`different` and 15 are `deferred`. The lane's own movement, against the state it
+branched from (`2536161`):
 
 | | tables | rows | matched | different | deferred | unclassified |
 |---|---:|---:|---:|---:|---:|---:|
 | before (`2536161`) | 56 | 561 | 455 | 87 | 18 | 1 |
-| after (`feat/integ-tail-2`) | 58 | 584 | 462 | 88 | 33 | 1 |
+| this lane, merged onto `0037750` | 59 | 590 | 465 | 89 | 34 | 2 |
 
-**+2 tables, +23 rows, +7 matched, +1 different, +15 deferred.** The arithmetic is
-exact: the two new tables carry 8 + 15 = 23 rows, of which 7 are `matched`, 1 is
-`different` and 15 are `deferred`.
+The merged figures include the two sibling lanes' own tables (PR #101's
+rate-limit hardening and PR #102's cancel lang surface), so the movement is the
+SUM of three lanes, not this lane's alone. The canonical lines are measured, not
+hand-added.
 
 ### Why 15 deferrals is not a regression
 
@@ -1490,10 +1493,16 @@ check before porting AND before deferring — are recorded there.
 
 ### The tree state at this roll-up
 
-Measured on this branch, `main` @ `2536161`:
+Measured on this branch, at the merged state (`0037750` + this lane):
 
 ```
-offline:  1015 passed / 90 skipped   (the 8 new legs are TEMPORAL_LIVE-gated skips)
-live:     the "live integ:" family  40/40 green against the dev server
+offline:  1017 passed / 92 skipped   (1109 declared)
+live:     the "live integ:" family  38/38 green against the dev server
 lint:     3 advice (the baseline; 0 new)
+build:    6/6 examples
 ```
+
+The offline pass count is **1017**, not 1015: the two sibling lanes added two
+offline legs. This lane's own contribution is **+8 live-gated skips** (the eight
+`TEMPORAL_LIVE` skips its new file carries) — the declarations and the skips move
+together, and the PASS count is unchanged by this lane.

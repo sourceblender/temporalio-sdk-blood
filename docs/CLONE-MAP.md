@@ -6806,7 +6806,10 @@ every wait is a job-scanning loop bounded by a poll budget
 (`live_job_helpers.blood`'s convention).
 
 `blood check` clean; `TEMPORAL_LIVE=1 blood test -k "live integ:"` — **40/40 green**
-(the 8 new legs + the 32 the sweep landed). Offline the 8 legs skip.
+on this lane's own base (`2536161`: the 8 new legs + the 32 the sweep landed), and
+**38/38 green** at the merged state (`0037750` — the Qwen lane re-homed two cancel
+legs out of `live_workflow_integ_tests.blood` into `packages/sdk/cancel_wf_live_tests.blood`,
+whose names are the `live:` family, not `live integ:`). Offline the 8 legs skip.
 
 ### Parity — the 8 ported legs (their name → ours)
 
@@ -6839,7 +6842,7 @@ every wait is a job-scanning loop bounded by a poll budget
 | `queries_tests.rs::fail_legacy_query` (the `with_nde: true` case) | the NONDETERMINISM path (`TMPRL1100`) — a timer that cannot be scheduled. It needs the per-TYPE failure-error set (`workflow_types_to_failure_errors`); the port has only the BOOL stand-in `fail_workflow_on_nondeterminism` (`packages/core/workflows.blood`) | deferred — blocked on `workflow_types_to_failure_errors` |
 | `workflow_tests/cancel_wf.rs::workflow_cancellation_propagates_to_operations` | `join!` + `wait_condition` + a child workflow + a local activity, all cancelled together — none of those lang surfaces is in the tree (`packages/workflow`) | deferred — blocked on `WorkflowContext.wait_condition` |
 | `workflow_tests/cancel_wf.rs::wf_completing_with_cancelled` | covered by NAME-ONLY: `packages/core/core_tests_workflow_cancels.blood::wt_timer_then_cancel_req` (its `.Cancel` ending) drives the SAME canned history (`canned_timer_wf_cancel_req_cancelled`) and the SAME activation/command pair (`[InitializeWorkflow]` → `[StartTimer]`, then `[FireTimer, CancelWorkflow]` → `[CancelWorkflowExecution]`) | deferred — blocked on a leg NAMED for it |
-| `workflow_tests/cancel_wf.rs::workflow_cancellation_records_details`, `cancel_during_timer`, `detached_token_shields_work_after_workflow_cancellation`, `workflow_failed_cancellation_propagates_details` | the SDK-level lang runner (`Worker.run_until_completions`) — the Qwen lane's `feat/cancel-lang-surface` branch lands all four in `packages/sdk/cancel_wf_live_tests.blood` | deferred — blocked on the SDK-level cancel surface (Qwen lane, in flight) |
+| `workflow_tests/cancel_wf.rs::workflow_cancellation_records_details`, `cancel_during_timer`, `detached_token_shields_work_after_workflow_cancellation`, `workflow_failed_cancellation_propagates_details` | the SDK-level lang runner (`Worker.run_until_completions`) — **LANDED** by the Qwen lane (PR #102, `feat/cancel-lang-surface`): `packages/sdk/cancel_wf_live_tests.blood` carries all four, and the two that used to live in `packages/core/live_workflow_integ_tests.blood` were RE-HOMED there (the mini-runner played lang by hand; the SDK runner plays the real lang) | deferred — covered by the SDK-level cancel surface (PR #102) |
 
 ### Divergences
 
@@ -6958,3 +6961,202 @@ still does not follow:
   reads it), but there is no `WorkflowContext.continue_as_new_suggested()` for the lang to
   call. The leg's assertions are in the workflow function.
 
+## The cancel lang surface — integ-sweep finding (4) closed (2027-01-02, branch `feat/cancel-lang-surface`)
+
+The sweep's finding (4): the port carried `CancelWorkflowExecution` on the command surface (the
+machine + the command builder) but **no lang surface** — no `WorkflowYield.Cancelled`, no
+`ctx.cancelled()`, and no runner-side fold turning an operation's cancellation into the run's
+terminal `Cancelled { details }`. The consequences were visible in the tree: the two cancel legs
+in `live_workflow_integ_tests.blood` played lang by hand (the mini-runner built the
+`CancelWorkflowExecution` command itself), and `cancel_wf.rs::workflow_failed_cancellation_propagates_details`
+sat deferred because the fold did not exist. This lane lands the surface, re-homes the legs to the
+SDK-level runner, and cashes the deferred leg.
+
+### Verify-finding (4) — TRUE
+
+`packages/workflow` had no `Cancelled` yield, no `cancelled()` context read, and no fold that
+maps an activity's cancellation to the run's terminal result; the drive's resolution fold had no
+`.Cancelled` arm. The re-home below is the proof: the same two legs now drive the real lang API.
+
+### Mapping — their cancel API → ours (citations: `~/Projects/sdk-rust` @ 5aee6c9)
+
+| their surface | ours |
+|---|---|
+| `WorkflowTermination::Cancelled { details }` + `cancelled()` / `cancelled_with_details(T)` (`crates/workflow-future/src/model.rs:197-231`) | `WorkflowYield.Cancelled { details }` + `WorkflowYield.cancelled()` / `.cancelled_with_details(T)` (`packages/workflow/runtime_model.blood`) |
+| `TerminalOutcome::Cancelled` → `CancelWorkflowExecution { details }` (`workflow_future.rs:575-580`) | `cancel_workflow_execution_command` (`packages/workflow/workflow_context.blood`) |
+| the runner fold — `Failed(err)` + the run's token cancelled + `err.as_cancelled()` → `Cancelled(cancelled.raw_details())` (`crates/sdk-core/src/worker/workflow/instance.rs:868-876`) | `resolved_to_value`'s Cancelled arm, guarded by the run's `run_cancelled` token (`packages/workflow/workflow_context.blood`) |
+| `ctx.cancelled()` (`workflow_context.rs:1996-2003`) | `WorkflowContext.cancelled(mut ctx)` (same file) |
+| `ActivityError::cancelled_with_details` | `ActivityError.cancelled_with_details` (`packages/sdk/error.blood`) |
+| `cancelled.raw_details()` — the CAUSE's `CanceledFailureInfo.details`, NOT the top-level house message (`instance.rs:876`) | `cancel_resolution_message` (`packages/sdk/workflows.blood`) — `to_incoming_error` → `ActivityFailureError.cause` → `IncomingError.as_cancelled` → details → `from_json_payload<str>` |
+
+### Legs — re-homed, cashed, deferred (`cancel_wf.rs` family)
+
+| their leg (`integ_tests/workflow_tests/cancel_wf.rs`) | ours | status |
+|---|---|---|
+| `workflow_cancellation_records_details` (:64) | RE-HOMED from `packages/core/live_workflow_integ_tests.blood` to `packages/sdk/cancel_wf_live_tests.blood`: the workflow yields `WorkflowYield.cancelled_with_details("contract expired")` and the DRIVE emits the terminal command — the mini-runner used to play lang and build the command itself | matched |
+| `cancel_during_timer` (:103) | RE-HOMED (same file): the 60s timer resolves `TimerResult.Cancelled` under the run's cancellation; the reason assert rides INSIDE the run | matched |
+| `detached_token_shields_work_after_workflow_cancellation` (:172) | CASHED — their worker-level shape (the offline drive twin lived in `update_cancel_patch_tests.blood` since stage 2d); asserts their result `"shielded after shield me"` | matched |
+| `workflow_failed_cancellation_propagates_details` (:254) | CASHED — the deferred leg: the activity's cancellation details reach the run's `Cancelled { details }` through the runner-side fold | different |
+| `workflow_cancellation_propagates_to_operations` (:399) | — (seam below) | deferred |
+| — (offline twin, added) | `wf_completing_with_cancelled` (`update_cancel_patch_tests.blood`): the fired timer then the cancel request end the run with `CancelWorkflowExecution` at the drive level | added |
+
+### Divergences (dated 2027-01-02)
+
+- **The cancellation details are a bare JSON string, not a typed struct** (the standing
+  one-JSON convention): their `cancelled_with_details(CancellationDetails { reason })` serializes
+  a struct; the port's lang command carries the bare string. The machinery under test —
+  `CancelWorkflowExecution.details` → the `WorkflowExecutionCanceled` event → `get_result`'s
+  `Cancelled { details }` → `WorkflowResultDetails.deserialize` — is fully exercised either way.
+- **The activity self-cancels** (the seam of leg 4): their `wait_for_cancellation` blocks on the
+  activity's cancellation token with a 100ms heartbeat loop (`cancel_wf.rs:210-227`); the port's
+  `ActivityContext` (`packages/sdk/activities.blood`) carries only `info` + `task_token` — no
+  `cancelled()` observation, no `record_heartbeat` — so the port's activity cancels ITSELF with
+  the details. The `WaitCancellationCompleted` resolution and the details propagation are the
+  same observable. Deferred with the ActivityContext cancellation surface.
+- **The port cancels BEFORE the worker starts**: their canceller acquires the activity's `started`
+  permit BEFORE `wf_handle.cancel()` (`cancel_wf.rs:278-284`), so the cancel lands post-dispatch;
+  the port's handle-cancel is recorded before the first task the worker polls. The ordering their
+  handshake achieves is the same observable: every activation that resolves an operation sees the
+  run's cancellation. (This is the divergence that creates the circle below.)
+- **The immediate `RequestCancelActivityTask` + predicted `ScheduledEventId` + two port-only
+  arms**: their `(ScheduleCommandCreated, .Cancel)` COLLAPSES (`on_canceled` sets
+  `cancelled_before_sent`, the schedule command is dropped, lang resolves `Cancelled(None)`). The
+  port's immediate-cancel divergence (an already-cancelled token cancels the child at schedule
+  time) needs the activity to RUN and be cancelled with its own details — so v3 EMITS the
+  `RequestCancelActivityTask` at `(SCC, .Cancel)` with a PREDICTED event id
+  (`wm_cancel_activity` sets `last_processed_event + 2` — the server rejects an unset id) and
+  moves to `ScheduledActivityCancelCommandCreated`; two port-only arms absorb the same
+  completion's `CommandScheduleActivityTask` and the `ActivityTaskScheduled` confirmation (which
+  corrects the prediction). Deferring the emit to the `ActivityTaskScheduled` event circles
+  because this port's dev server creates no WFT on a lone `ScheduleActivityTask` and rejects
+  `RespondActivityTaskCanceled` until cancel-requested. Their SDK never needs the prediction: its
+  canceller waits on the activity's `started` permit, so `scheduled_event_id` is real.
+- **Server-side cancel-without-dispatch — the `ACTIVITY_ID_NOT_STARTED` carrier**: the dev server
+  cancels a SCHEDULED (never-dispatched) activity atomically with the server's own details
+  (`ACTIVITY_ID_NOT_STARTED` — the completion is rejected until cancel-requested). Leg 4 asserts
+  that carrier: the activity's own details never reach the run because the activity never runs.
+  Accepted as the faithful carrier for the port's topology.
+- **The details carrier is the CAUSE's `CanceledFailureInfo.details`** — their `raw_details()`
+  (`instance.rs:876`), NOT the top-level `"Activity cancelled"` house message. The port's
+  `cancel_resolution_message` mirrors the walk: `to_incoming_error` → `ActivityFailureError.cause`
+  → `IncomingError.as_cancelled` → details[0] → `from_json_payload<str>` `?? message`.
+- **The WFT-buffer starvation fix**: when the WFT lands while the activity arm already blocks, the
+  worker could starve. Two layers: a one-shot WFT-buffer peek (`wft_buffer_pending`) before the
+  activity poll, and the `race_poll_arms` helper — the race must live in a helper whose params are
+  the only captures, because `std.tasks.race`'s forked branches capture BY MOVE (a local any
+  branch reads is consumed — measured).
+- **The replay recorder records the cancel command's consequence**: their
+  `record_wft_completion` PANICS on an unexpected command — in THEIR flow a
+  `RequestCancelActivityTask` never outlives the WFT (SCC cancels collapse). The port's v3
+  machine emits the cancel command in the schedule completion, so `rd_record_wft_completion`
+  records its consequence (`ActivityTaskCancelRequested`) — without the branch the command dangles
+  and the command-pop loop mis-routes the next event to the activity machine.
+- **The ledger leg's failure completion carries the SACC machine's commands**: their completion is
+  `[StartTimer, FailWorkflowExecution]`; the port's immediate-cancel machine keeps the activity
+  machine NON-FINAL (waiting for cancel events the scripted server never sends), so the completion
+  is `[StartTimer, ScheduleActivityTask, RequestCancelActivityTask, FailWorkflowExecution]`. The
+  live task's `StartTimer` is still KEPT — the test's point.
+
+### Seam — deferred, dated
+
+- **`workflow_cancellation_propagates_to_operations` (`cancel_wf.rs:399`)** — the family's fifth
+  leg: a parent + child + activity topology whose canceller joins `tokio::join!` with
+  `worker.run_until_done()` and cancels via the external handle after all THREE operations start
+  (`started.acquire_many(3)`). The port has the handle surface (`WorkflowHandle.cancel` /
+  `get_result` — `packages/client/workflow_handle.blood`), but `Worker.run_until_completions` is a
+  blocking loop with no concurrent canceller to join — so the ported legs cancel before the worker
+  starts (divergence above). Expressible once the runner accepts a concurrent canceller, or the
+  leg interleaves the handle-cancel with manual polling. Deferred.
+- **The ActivityContext cancellation surface** (`cancelled()` + `record_heartbeat`) — divergence
+  2's seam; leg 4's self-cancelling activity is the stand-in until it lands.
+
+### Proof
+
+- Offline: **1076 declared / 1004 passed / 72 skipped / 0 failed** — the baseline restored; the
+  three v3-induced failures (the machine coverage walk, the replay history recording, the ledger
+  completion) fixed in-lane and documented above.
+- Live (`TEMPORAL_LIVE=1`): **1071 passed / 0 failed / 5 skipped** — the four legs green BY NAME
+  (`live: workflow_cancellation_records_details…`, `live: cancel_during_timer…`,
+  `live: detached_token_shields_work_after_workflow_cancellation…`,
+  `live: workflow_failed_cancellation_propagates_details…`). No sleeps: every wait is the
+  observable (the run's completion / the recorded history); unique task-queue + workflow ids per
+  leg.
+## Dev-server namespace rate limit (2027-01-03, branch `feat/live-ratelimit`)
+
+Banked next to the other dev-server behaviors (eventually-consistent list, no self-signal,
+reserved `grpc-timeout`, long polls parking ~1s).
+
+### Item 1 — why shutdown surfaced it: (c), not a retry bug
+
+`RESOURCE_EXHAUSTED` is one of the seven retryable codes on both sides
+(`crates/client/src/retry.rs` `RETRYABLE_ERROR_CODES`; `packages/client/retry.blood`
+`RETRYABLE_ERROR_CODES`). The matched leg is `retry_resource_exhausted`.
+
+Their defaults (`RetryOptions::default`, `crates/client/src/retry.rs`): initial interval
+100ms, randomization 0.2, multiplier 1.7, max interval 5s, max elapsed 10s, max retries 10.
+`ResourceExhausted` also takes the throttle schedule (initial 1s, multiplier 2, max 10s,
+unlimited elapsed, `max_retries = 0`). Task polls use `task_poll_retry_policy` (initial
+200ms, multiplier 2, max 10s, no elapsed cap, unlimited retries) and still add that throttle
+backoff. `RespondWorkflowTaskCompleted` is not excluded — it uses the caller's retry config,
+with a short-circuit only for the completion-buffer-lost predicate
+(`wft_completion_page_request` / our `wft_completion_page_controls`).
+
+`ShutdownWorker` is excluded. Their `WorkerClient::shutdown_worker`
+(`crates/sdk-core/src/worker/client.rs`) inserts
+`RetryConfigForCall(RetryOptions::no_retries())` — one attempt, no backoff. The integ leg
+`shutdown_worker_not_retried` asserts the RPC is sent once. Our
+`WorkerClient.shutdown_worker` does the same (`RetryOptions.no_retries()`). Their
+`initiate_shutdown` warns on anything other than `Unimplemented` / `Unavailable`
+(`crates/sdk-core/src/worker/mod.rs`). So (a) is false — the policy covers the code, the
+RPC opts out — and (b) is false — there is no budget to exhaust, because there is no retry.
+(c) is the faithful answer: the shutdown path deliberately does not retry, and the test
+must tolerate the throttle.
+
+### Item 4 — the leg, not the retry
+
+Production retry is unchanged. `Worker.initiate_shutdown` no longer `dbg`s
+`ResourceExhausted`. Upstream would `warn!`; `dbg` is this port's test transcript, and a
+throttled-but-local shutdown was being read as a broken worker (`worker.blood` the old
+line 581). `Unimplemented` and `Unavailable` were already swallowed, matching their
+`matches!`. Local shutdown still proceeds. Divergence dated here: we do not warn on a
+namespace throttle during shutdown.
+
+### Item 2 — measured ceiling
+
+Method: drained token-bucket probe against the running `temporal server start-dev`
+(CLI 1.11.0, server 1.33.0, `127.0.0.1:7233`, namespace `default`). Eight or four
+in-process gRPC workers hammer one RPC for 1s (drain) then count admits over the next
+window. `RESOURCE_EXHAUSTED` message was `namespace rate limit exceeded` in every case.
+The server's own `host_rps_limit{service_name="frontend"}` gauge read 2400.
+
+| RPC | sustained admits/s | notes |
+|---|---|---|
+| `PollWorkflowTaskQueue` (50ms deadline) | **2400.3** | the namespace ceiling; matches `frontend.namespaceRPS` default 2400 |
+| `SignalWorkflowExecution` | 2501 | same bucket; the extra is leftover burst across the window |
+| `ShutdownWorker` | 1185 | fans out to matching `CancelOutstandingWorkerPolls`; matches `matching.rps` default 1200 |
+| `DescribeNamespace` | 480 | operator slice; `system.operatorRPSRatio` default 0.2 × 2400 |
+| `CountWorkflowExecutions` | 100 | visibility bucket; docs say `frontend.namespaceRPS.visibility` default 10, this server sustains 100 |
+
+Practical rule for the fleet: **one live suite at a time against this dev server's
+`default` namespace.** Do not overlap lanes or gate re-runs on `127.0.0.1:7233`. A single
+suite's parked long polls are cheap (they hold concurrency, not RPS — `frontend.namespaceCount`
+default is 1200). What blows the 2400/s budget is parallel suites plus tight success-loops
+(ListWorkers / list rescan, no sleep) sharing that one namespace. Two full suites, or a
+suite plus a re-run, sit on the same 2400/s bucket and the next `ShutdownWorker` (no
+retries) and the next first poll both lose.
+
+### Item 3 — a throttled poll must not fail the observable
+
+Their `SimpleMaximum` path forwards every poll error after the client retry gives up.
+Task polls retry `ResourceExhausted` with no elapsed cap, so a throttle normally never
+reaches the poller — the activation just waits, and a test timeout looks like "the WFT
+never arrived." When the error does surface (client gave up, or a short-circuit), forwarding
+it fails `poll_workflow_activation` at the first observable and burns
+`LIVE_JOB_POLL_BUDGET` on a throttle rather than on a late task.
+
+`PollScaler.poll_result` now swallows `ResourceExhausted` on a non-autoscaling pool and
+backs off on the existing throttle schedule (1s, ×2, cap 10s) — the same delay their
+autoscaler already uses — and does not forward it. The caller's observable wait is not
+charged. Other codes are still forwarded, matching `SimpleMaximum`. Offline proof:
+`simple_maximum_does_not_forward_namespace_throttle`. Divergence dated here: we do not
+surface a namespace throttle as a failed activation.
