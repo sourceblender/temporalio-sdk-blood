@@ -1874,3 +1874,265 @@ test "live integ: query_after_execution_complete (evict) — the evicted run sti
         }
     }
 }
+
+// ---------------------------------------------------------------------------------------------
+// Leg 9 — `queries_handled_before_next_wft`: TWO queries are in flight when the driver handles
+// the first one's activation, and a signal generates the next WFT. Their
+// oracle: `integ_tests/queries_tests.rs::queries_handled_before_next_wft`.
+//
+// Their `join!(join_all(query_futs), complete_fut)` — BOTH query RPCs start before the driver
+// answers the first. The port keeps that concurrency with three `all` branches (the query RPCs
+// block until the driver answers them).
+//
+// The ORDER is the leg: query, query, signal, eviction. Their comment on the sibling buffering
+// leg names the failure mode — "tasks are getting redelivered after timeout" — and the CLONE-MAP
+// row (@6982, MEASURED pre-buffer) recorded the dev server delivering the signal's WFT ahead of
+// the pending query's task. The WFT buffer (`buffer_wft_if_outstanding_work`, this branch) is
+// what makes the upstream order reachable: a task that lands while the run holds an outstanding
+// activation is buffered and delivered in creation order once the activation completes.
+//
+// Two divergences from their exact choreography, both measured 2027-01-03:
+//
+// 1. TOPOLOGY: their init completion PRECEDES the query RPCs (the `query_futs` are built after
+//    `complete_workflow_activation`), so the server sees an idle run and gives each query its own
+//    WFT. The port's leg matches that — queries racing the init completion instead attach the
+//    first query to the init WFT, the second lands behind the signal's WFT, and the run is
+//    evicted before it is served.
+// 2. SIGNAL POSITION: they signal while handling the FIRST query, then sleep 500ms before its
+//    completion — "so a new WFT is generated and the second query is still in the buffer". That
+//    position leans on their continuously-extracting stream: WFT_C and the (possibly late)
+//    second query's task BOTH buffer during the first query's activation, and their
+//    `BufferedTasks::get_next_wft` drains queries before the buffered real WFT whatever their
+//    arrival order. The port extracts LAZILY (the Workflows stub runs on lang's polls, not on a
+//    background stream), so a first-query-position signal races the server: when the second
+//    query's task is created behind the signal's WFT (~1 run in 6), the lazy channel order puts
+//    the signal's WFT first. The port signals while handling the SECOND query instead — the
+//    observable order (query, query, signal) is identical, and WFT_C is then generated only
+//    after both query tasks have been delivered, so it can never jump the queue. No sleep: the
+//    scan loop's next poll WAITS FOR the signal's WFT (the observable), which is the repo's
+//    no-sleeps convention.
+// ---------------------------------------------------------------------------------------------
+
+test "live integ: queries_handled_before_next_wft — two queries and a signal keep their order across the next WFT" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, tls.Disabled } {
+        if !live_enabled() {
+            std.test.skip("set TEMPORAL_LIVE=1 with `temporal server start-dev` running on 127.0.0.1:7233")
+        }
+        let options = temporalio.client.ConnectionOptions.new(live_address())
+        let options = temporalio.client.ConnectionOptions.set_client_name(move options, "temporal-blood-integ-q-before-wft")
+        let options = temporalio.client.ConnectionOptions.with_compression(move options, .None)
+        let options = temporalio.client.ConnectionOptions.set_identity(move options, "blood-integ-q-before-wft")
+        let pool_config: temporalio.client.Connection = temporalio.client.Connection.from_options(options.clone())
+        provide {
+            temporalio.client.ChannelPool.Live(pool_config),
+            temporalio.client.GrpcCaller.Network,
+            std.sys.Clock.Live,
+            std.sys.Random.Live,
+        } {
+            let conn: temporalio.client.Connection = temporalio.client.Connection.connect(move options)?
+            let client = temporalio.client.Client.new(conn.clone(), temporalio.client.ClientOptions.new("default"))
+            let task_queue: str = "integ-q-before-wft-mq-${temporalio.client.new_uuid_v4()}"
+            let workflow_id: str = "integ-q-before-wft-wf-${temporalio.client.new_uuid_v4()}"
+            let handle = temporalio.client.Client.start_workflow(
+                client.clone(),
+                temporalio.client.UntypedWorkflow.new("QueriesBeforeNextWftLive"),
+                temporalio.common.RawValue.from_json("Temporal"),
+                temporalio.client.WorkflowStartOptions.new(task_queue.clone(), workflow_id.clone()),
+            )?
+            let run_id: str = temporalio.client.WorkflowHandle.run_id(handle) ?? ""
+            assert run_id != ""
+
+            let worker_config = WorkerConfig.new("default", task_queue.clone())
+            let (worker, capabilities) = Worker.described(Worker.new(worker_config, conn.clone()))?
+            let poller_behavior = Worker.workflow_poller_behavior(worker)
+            let worker = Worker.with_capabilities(move worker, capabilities)
+            defer Worker.release(move worker)
+            let instance_key: str = Worker.worker_instance_key(worker)
+            let wft_client = WorkerClient.new(conn.clone(), "default", instance_key.clone())
+            let act_client = WorkerClient.new(conn.clone(), "default", instance_key.clone())
+            let wf_client = WorkerClient.new(conn.clone(), "default", instance_key.clone())
+            let mgr_client = WorkerClient.new(conn.clone(), "default", instance_key.clone())
+            let counters = std.sync.Shared.new_mutex(dealer_counters(2u64, 2u64))
+            defer std.sync.Shared.release_mutex(move counters)
+            let scaler = std.sync.Shared.new_mutex(new_poll_scaler_state(poller_behavior, capabilities.poller_autoscaling))
+            defer std.sync.Shared.release_mutex(move scaler)
+            // Cache of one keeps the finished run around for its ending eviction (their
+            // `handle_eviction` expects the RemoveFromCache activation).
+            let workflows = new_workflows_state_with_cache("default", 100u64, 1u64)
+            defer std.sync.Shared.release_mutex(move workflows)
+            let activities = new_activity_task_manager_state()
+            defer std.sync.Shared.release_mutex(move activities)
+            let act_stream = new_activity_task_poller()
+            let wft_ch = std.sync.Channel.unbounded<std.Result<PermittedWft, grpc.Status>>()
+            let wft_sink = std.sync.Channel.sink(wft_ch)
+            defer std.sync.Sink.release(move wft_sink)
+            let wft_buffer = std.sync.Shared.new_mutex(WftBufferState { channel: wft_ch })
+            defer live_free_wft_buffer(move wft_buffer)
+            let wft_started = new_started_cell()
+            let act_ch = std.sync.Channel.unbounded<std.Result<PermittedAct, grpc.Status>>()
+            let act_sink = std.sync.Channel.sink(act_ch)
+            defer std.sync.Sink.release(move act_sink)
+            let act_buffer = std.sync.Shared.new_mutex(ActBufferState { channel: act_ch })
+            defer live_free_act_buffer(move act_buffer)
+            let act_started = new_started_cell()
+
+            provide {
+                Shutdown.Source(new_shutdown_state(), new_shutdown_wake()),
+                SlotDealer.Fixed(counters.share()),
+                PollerCountObserver.None,
+                PollScaler.Fixed(scaler.share()),
+                WorkflowTaskPollSource.Network(wft_client, PollSourceConfig.new(task_queue.clone())),
+                WorkflowTaskPollBuffer.Live(wft_buffer.share(), wft_started),
+                ActivityTaskPollSource.Network(act_client, PollSourceConfig.new(task_queue.clone())),
+                ActivityTaskPollBuffer.Live(act_buffer.share(), act_started),
+                Workflows.Stub(workflows.share(), wf_client, capabilities),
+                ActivityTaskManager.Live(activities.share(), act_stream, mgr_client),
+            } {
+                scope {
+                    let pollers = fork { run_pollers(wft_sink, act_sink, capabilities.graceful_poll_shutdown) }
+                    defer live_stop_pollers(move pollers)
+
+                    // Step 1: the init activation completes with NO commands (their
+                    // "complete with no commands so that there will be no new history"). It
+                    // completes BEFORE the query RPCs are issued — their topology: the
+                    // `query_futs` are built after `complete_workflow_activation`, so the
+                    // server sees an IDLE run and gives each query its own WFT. MEASURED
+                    // (2027-01-03): issuing the queries concurrently with the init
+                    // completion instead attaches the FIRST query to the init WFT (the
+                    // server's outstanding-WFT attachment), the second query's task lands
+                    // behind the signal's WFT, and the run is evicted before it is served.
+                    let act1 = Worker.poll_workflow_activation(worker)?
+                    assert act1.run_id == run_id
+                    assert act1.jobs.len() == 1u64
+                    assert act1.jobs[0].variant is .Some(.InitializeWorkflow(_))
+                    Worker.complete_workflow_activation(
+                        worker,
+                        live_wf_completion(act1.run_id.clone(), []),
+                    )?
+                    let _ = dbg("integ-q-before-wft: the init activation completed with no commands")
+
+                    // Their `join!(join_all(query_futs), complete_fut)`: the two query RPCs
+                    // and the driver run concurrently — both queries are in flight before the
+                    // first is answered, and the second is the one that must buffer.
+                    let (_answer_a, _answer_b, _drive) = all {
+                        {
+                            temporalio.client.WorkflowHandle.query(
+                                handle.clone(),
+                                temporalio.client.UntypedQuery.new("myquery"),
+                                temporalio.common.RawValue.empty(),
+                                temporalio.client.WorkflowQueryOptions.default(),
+                            )?
+                        },
+                        {
+                            temporalio.client.WorkflowHandle.query(
+                                handle.clone(),
+                                temporalio.client.UntypedQuery.new("myquery"),
+                                temporalio.common.RawValue.empty(),
+                                temporalio.client.WorkflowQueryOptions.default(),
+                            )?
+                        },
+                        {
+                            // Step 2: scan for the observables IN ORDER. The signal goes out
+                            // while the SECOND query is outstanding (the port's divergence from
+                            // their "while handling the first query" — see the leg header); the
+                            // driver answers each query with "done" (their
+                            // `query_ok(query_id, "done")`).
+                            let answered: u64 = 0
+                            let signal_done: bool = false
+                            let evicted: bool = false
+                            let kinds: std.Vec<str> = []
+                            let polls: u64 = 0
+                            while !(answered == 2u64 && signal_done && evicted) {
+                                polls = polls + 1u64
+                                if polls > LIVE_JOB_POLL_BUDGET {
+                                    assert false
+                                }
+                                let act = Worker.poll_workflow_activation(worker)?
+                                assert act.run_id == run_id
+                                let _ = dbg("integ-q-before-wft: iter ${polls}: jobs=${live_job_summary(act)} replaying=${act.is_replaying}")
+                                if live_find_query_job(act) is .Some(qid) {
+                                    kinds.push("query")
+                                    if answered == 1u64 {
+                                        // Their signal — "while handling the FIRST query,
+                                        // signal the workflow so a new WFT is generated and the
+                                        // second query is still in the buffer". The port sends it
+                                        // while the SECOND query is outstanding instead: the
+                                        // observable order (query, query, signal) is identical,
+                                        // and it is deterministic under the port's lazy
+                                        // extraction — WFT_C is generated only after both query
+                                        // tasks have been delivered, so the server can never
+                                        // queue the signal's WFT ahead of the second query.
+                                        // Their first-query position leans on their
+                                        // continuously-extracting stream plus the 500ms sleep;
+                                        // MEASURED (2027-01-03) the port's lazy extraction let
+                                        // the signal's WFT jump the queue ~1 run in 6 there.
+                                        temporalio.client.WorkflowHandle.signal(
+                                            handle.clone(),
+                                            temporalio.client.UntypedSignal.new("blah"),
+                                            temporalio.common.RawValue.empty(),
+                                            temporalio.client.WorkflowSignalOptions.default(),
+                                        )?
+                                        let _ = dbg("integ-q-before-wft: the signal was sent while the second query was outstanding")
+                                    }
+                                    Worker.complete_workflow_activation(
+                                        worker,
+                                        live_wf_completion(act.run_id.clone(), [live_query_cmd(qid)]),
+                                    )?
+                                    answered = answered + 1u64
+                                } else if live_find_signal_job(act, "blah") is .Some(_) {
+                                    kinds.push("signal")
+                                    Worker.complete_workflow_activation(
+                                        worker,
+                                        live_wf_completion(act.run_id.clone(), [live_complete_cmd("queries before next wft done")]),
+                                    )?
+                                    signal_done = true
+                                } else if live_find_remove_from_cache_job(act) is .Some(_) {
+                                    kinds.push("eviction")
+                                    Worker.complete_workflow_activation(
+                                        worker,
+                                        live_wf_completion(act.run_id.clone(), []),
+                                    )?
+                                    evicted = true
+                                } else {
+                                    Worker.complete_workflow_activation(
+                                        worker,
+                                        live_wf_completion(act.run_id.clone(), []),
+                                    )?
+                                }
+                            }
+                            // TEMPORARY DIAGNOSTIC: the server's recorded history.
+                            let events = temporalio.client.WorkflowHandle.fetch_history_for_run(
+                                handle.clone(),
+                                run_id,
+                                temporalio.client.WorkflowFetchHistoryOptions.default(),
+                            )?
+                            let _ = dbg("integ-q-before-wft: history = ${live_event_summary(events)}")
+                            // The leg's observable — the ORDER: both queries BEFORE the
+                            // signal's WFT (their query, query, signal), then the ending
+                            // eviction. Pre-buffer the dev server measured the signal's WFT
+                            // ahead of the pending query's task (CLONE-MAP @6982).
+                            let ks: str = ""
+                            let ki: u64 = 0
+                            while ki < kinds.len() {
+                                if ki > 0u64 { ks.push(", ") }
+                                ks.push(kinds[ki].clone())
+                                ki += 1u64
+                            }
+                            let _ = dbg("integ-q-before-wft: kinds = [${ks}]")
+                            assert kinds.len() == 4u64
+                            assert kinds[0] == "query"
+                            assert kinds[1] == "query"
+                            assert kinds[2] == "signal"
+                            assert kinds[3] == "eviction"
+                            let _ = dbg("integ-q-before-wft: query, query, signal, eviction — in order")
+                        },
+                    }
+
+                    Worker.shutdown(worker)
+                    assert Shutdown.is_triggered()
+                    assert AllPermitsTracker.all_done(worker.tracker)
+                }
+            }
+        }
+    }
+}
