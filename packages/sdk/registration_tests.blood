@@ -1,0 +1,325 @@
+namespace temporalio.sdk
+
+// SETTLE POLISH #6 — the typed handler surface behind their proc macros: the registration
+// validation + the descriptor projection (the declarative equivalent of `#[workflow_methods]`'
+// codegen).
+//
+// Parity oracles (temporalio/sdk-rust @ 5aee6c9):
+// * `crates/macros/src/workflow_definitions.rs:1390-1399` — the `WorkflowImplementation::definition()`
+//   codegen: the `WorkflowDefinitionDescriptor { workflow_type, has_init, init_takes_input,
+//   signals, queries, updates }` projection.
+// * `crates/workflow/src/lib.rs:156-158` — the `list_workflows` component export
+//   (`vec![<W as WorkflowImplementation>::definition(), ...]`).
+// * `crates/sdk/src/workflow_registry.rs:174-177` — `workflow_definitions()`, the registry's
+//   descriptor iterator (the replayer's plugin leg reads its count —
+//   `workflow_replayer_tests.rs:629-634`, ported as `workflow_replayer_applies_plugins`).
+// * `crates/macros/src/workflow_definitions.rs:188-254` — the macro's compile-time rejections:
+//   their macros reject a DUPLICATE handler name nowhere (the decode/dispatch arms SHADOW the
+//   first — `:1095-1099` + `:1120-1123`), but the name derivation cannot produce an EMPTY name.
+//   The port hand-writes the registration literal, so `WorkflowDefinitions.register` guards both.
+//
+// The deferral restated (docs/CLONE-MAP.md, SETTLE POLISH #6 entry): the macro surface is
+// ERGONOMICS — the runtime machinery (Lane 8 stages 1–3: the json adapters' typed decode, the
+// `find_*_handler` name dispatch, the update protocol) already does everything the generated
+// code does. What was substantive: the descriptor projection (this file's legs 1–2), the
+// registration guards (legs 3–4), and the input-carrying query adapter
+// (`json_query_call` — the leg rides `signal_query_tests.blood`).
+
+// ---------------------------------------------------------------------------------------------
+// The no-op registration family (the registration shape, nothing more)
+// ---------------------------------------------------------------------------------------------
+
+fn reg_noop_run(
+    move ctx: temporalio.workflow.WorkflowContext,
+    move args: std.Vec<temporal.api.common.v1.Payload>,
+) -> WorkflowFinish {
+    let _ = args
+    WorkflowFinish { commands: [], value: .Ok(temporalio.common.binary_null_payload()) }
+}
+
+fn reg_noop_signal(
+    move ctx: temporalio.workflow.WorkflowContext,
+    move args: std.Vec<temporal.api.common.v1.Payload>,
+) -> WorkflowFinish {
+    let _ = args
+    WorkflowFinish { commands: [], value: .Ok(temporalio.common.binary_null_payload()) }
+}
+
+fn reg_noop_validate(
+    move ctx: temporalio.workflow.WorkflowContext,
+    move args: std.Vec<temporal.api.common.v1.Payload>,
+) -> std.Result<(), temporalio.workflow.WorkflowYield> {
+    let _ = args
+    .Ok(())
+}
+
+fn reg_noop_update(
+    move ctx: temporalio.workflow.WorkflowContext,
+    move args: std.Vec<temporal.api.common.v1.Payload>,
+) -> WorkflowFinish {
+    let _ = args
+    WorkflowFinish { commands: [], value: .Ok(temporalio.common.binary_null_payload()) }
+}
+
+fn reg_noop_query(
+    move ctx: temporalio.workflow.WorkflowContext,
+    move args: std.Vec<temporal.api.common.v1.Payload>,
+) -> std.Result<temporal.api.common.v1.Payload, temporalio.workflow.WorkflowYield> {
+    let _ = args
+    .Ok(temporalio.common.binary_null_payload())
+}
+
+// ---------------------------------------------------------------------------------------------
+// Leg 1 — the descriptor projection (their `WorkflowImplementation::definition()`)
+// ---------------------------------------------------------------------------------------------
+
+/// A registration carrying all three handler kinds — two signals, one query, two updates (one
+/// WITH a validator, one WITHOUT).
+fn reg_descriptor_workflow() -> RegisteredWorkflow {
+    RegisteredWorkflow {
+        workflow_type: "DescriptorWf",
+        run: reg_noop_run,
+        signals: [
+            SignalHandler { name: "sig-a", run: reg_noop_signal },
+            SignalHandler { name: "sig-b", run: reg_noop_signal },
+        ],
+        queries: [QueryHandler { name: "get-a", run: reg_noop_query }],
+        updates: [
+            UpdateHandler { name: "upd-a", validate: .Some(reg_noop_validate), run: reg_noop_update },
+            UpdateHandler { name: "upd-b", run: reg_noop_update },
+        ],
+    }
+}
+
+/// Their `#[workflow_methods]` generates `definition()` from the TYPE; the port PROJECTS it from
+/// the registration data (`RegisteredWorkflow.definition`). The projection is the names-only
+/// spec their tooling enumerates — the fns drop (the registration carries name + fn; the
+/// stage-2a divergence). `has_init` / `init_takes_input` are FALSE (the port has no
+/// `#[init]`/run split — the `WorkflowDefinitionDescriptor`'s divergence note).
+/// SETTLE POLISH #6 (2027-01-02).
+test "a registered workflow projects its handler descriptor" {
+    {
+        let desc = RegisteredWorkflow.definition(reg_descriptor_workflow())
+        assert desc.workflow_type == "DescriptorWf"
+        assert !desc.has_init
+        assert !desc.init_takes_input
+        assert desc.signals.len() == 2u64
+        assert desc.signals[0] == "sig-a"
+        assert desc.signals[1] == "sig-b"
+        assert desc.queries.len() == 1u64
+        assert desc.queries[0] == "get-a"
+        assert desc.updates.len() == 2u64
+        assert desc.updates[0].name == "upd-a"
+        assert desc.updates[0].has_validator
+        assert desc.updates[1].name == "upd-b"
+        assert !desc.updates[1].has_validator
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Leg 2 — the enumeration (their `list_workflows` / `workflow_definitions()`)
+// ---------------------------------------------------------------------------------------------
+
+fn reg_enum_wf_a() -> RegisteredWorkflow {
+    RegisteredWorkflow {
+        workflow_type: "EnumA",
+        run: reg_noop_run,
+        signals: [SignalHandler { name: "a-sig", run: reg_noop_signal }],
+    }
+}
+
+fn reg_enum_wf_b() -> RegisteredWorkflow {
+    RegisteredWorkflow {
+        workflow_type: "EnumB",
+        run: reg_noop_run,
+        updates: [UpdateHandler { name: "b-upd", validate: .Some(reg_noop_validate), run: reg_noop_update }],
+    }
+}
+
+/// Their `list_workflows` (workflow/src/lib.rs:156-158) + `workflow_definitions()`
+/// (workflow_registry.rs:174-177): EVERY registration's descriptor, in registration order. The
+/// replayer's plugin leg reads the same enumeration's count (`.workflow_definitions().count() ==
+/// 1` — `workflow_replayer_tests.rs:629-634`; the port's `workflow_replayer_applies_plugins`
+/// already pins it via `WorkflowDefinitions.len`). SETTLE POLISH #6 (2027-01-02).
+test "list_workflows enumerates every registered workflow's descriptor" {
+    {
+        let defs_a = WorkflowDefinitions.register(WorkflowDefinitions.new(), reg_enum_wf_a())?
+        let defs = WorkflowDefinitions.register(defs_a, reg_enum_wf_b())?
+        let descs = WorkflowDefinitions.descriptors(defs)
+        assert descs.len() == 2u64
+        assert descs[0].workflow_type == "EnumA"
+        assert descs[0].signals.len() == 1u64
+        assert descs[0].signals[0] == "a-sig"
+        assert descs[0].queries.len() == 0u64
+        assert descs[0].updates.len() == 0u64
+        assert descs[1].workflow_type == "EnumB"
+        assert descs[1].signals.len() == 0u64
+        assert descs[1].queries.len() == 0u64
+        assert descs[1].updates.len() == 1u64
+        assert descs[1].updates[0].name == "b-upd"
+        assert descs[1].updates[0].has_validator
+        assert !descs[0].has_init
+        assert !descs[0].init_takes_input
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Legs 3–4 — the registration guards (the hand-written-literal hazards their name derivation
+// removes: a duplicate name SHADOWS in their decode/dispatch arms; an empty name cannot exist
+// there at all)
+// ---------------------------------------------------------------------------------------------
+
+fn reg_dup_signal_workflow() -> RegisteredWorkflow {
+    RegisteredWorkflow {
+        workflow_type: "DupSignalWf",
+        run: reg_noop_run,
+        signals: [
+            SignalHandler { name: "dup", run: reg_noop_signal },
+            SignalHandler { name: "dup", run: reg_noop_signal },
+        ],
+    }
+}
+
+fn reg_dup_query_workflow() -> RegisteredWorkflow {
+    RegisteredWorkflow {
+        workflow_type: "DupQueryWf",
+        run: reg_noop_run,
+        queries: [
+            QueryHandler { name: "dup", run: reg_noop_query },
+            QueryHandler { name: "dup", run: reg_noop_query },
+        ],
+    }
+}
+
+fn reg_dup_update_workflow() -> RegisteredWorkflow {
+    RegisteredWorkflow {
+        workflow_type: "DupUpdateWf",
+        run: reg_noop_run,
+        updates: [
+            UpdateHandler { name: "dup", run: reg_noop_update },
+            UpdateHandler { name: "dup", run: reg_noop_update },
+        ],
+    }
+}
+
+/// Their macros do NOT reject a duplicate handler name — the generated decode/dispatch match
+/// arms SHADOW the duplicate (first wins). The port REJECTS at registration instead: the
+/// hand-written registration literal (the macro-surface divergence) invites the duplicate the
+/// name derivation would not. All three kinds, one leg (the kinds are independent namespaces —
+/// a signal and a query sharing a name stays legal). SETTLE POLISH #6 (2027-01-02).
+test "registering the same handler name twice is an error" {
+    // The signal kind.
+    let dup_signal: std.Result<WorkflowDefinitions, WorkflowRegistrationError> = try {
+        WorkflowDefinitions.register(WorkflowDefinitions.new(), reg_dup_signal_workflow())?
+    }
+    if dup_signal is .Err(err) {
+        if err is .DuplicateHandlerName { workflow_type, handler, name } {
+            assert workflow_type == "DupSignalWf"
+            assert handler == "signal"
+            assert name == "dup"
+        } else {
+            assert false
+        }
+    } else {
+        assert false
+    }
+    // The query kind.
+    let dup_query: std.Result<WorkflowDefinitions, WorkflowRegistrationError> = try {
+        WorkflowDefinitions.register(WorkflowDefinitions.new(), reg_dup_query_workflow())?
+    }
+    if dup_query is .Err(err) {
+        if err is .DuplicateHandlerName { workflow_type, handler, name } {
+            assert workflow_type == "DupQueryWf"
+            assert handler == "query"
+            assert name == "dup"
+        } else {
+            assert false
+        }
+    } else {
+        assert false
+    }
+    // The update kind.
+    let dup_update: std.Result<WorkflowDefinitions, WorkflowRegistrationError> = try {
+        WorkflowDefinitions.register(WorkflowDefinitions.new(), reg_dup_update_workflow())?
+    }
+    if dup_update is .Err(err) {
+        if err is .DuplicateHandlerName { workflow_type, handler, name } {
+            assert workflow_type == "DupUpdateWf"
+            assert handler == "update"
+            assert name == "dup"
+        } else {
+            assert false
+        }
+    } else {
+        assert false
+    }
+}
+
+fn reg_empty_signal_workflow() -> RegisteredWorkflow {
+    RegisteredWorkflow {
+        workflow_type: "EmptySignalWf",
+        run: reg_noop_run,
+        signals: [SignalHandler { name: "", run: reg_noop_signal }],
+    }
+}
+
+fn reg_empty_query_workflow() -> RegisteredWorkflow {
+    RegisteredWorkflow {
+        workflow_type: "EmptyQueryWf",
+        run: reg_noop_run,
+        queries: [QueryHandler { name: "", run: reg_noop_query }],
+    }
+}
+
+fn reg_empty_update_workflow() -> RegisteredWorkflow {
+    RegisteredWorkflow {
+        workflow_type: "EmptyUpdateWf",
+        run: reg_noop_run,
+        updates: [UpdateHandler { name: "", run: reg_noop_update }],
+    }
+}
+
+/// The macro's name derivation cannot produce an empty name (a method ident is non-empty); the
+/// hand-written literal can — and the descriptor ENUMERATES these names, so an empty name is a
+/// broken spec the registry refuses. SETTLE POLISH #6 (2027-01-02).
+test "an empty handler name is rejected at registration" {
+    let empty_signal: std.Result<WorkflowDefinitions, WorkflowRegistrationError> = try {
+        WorkflowDefinitions.register(WorkflowDefinitions.new(), reg_empty_signal_workflow())?
+    }
+    if empty_signal is .Err(err) {
+        if err is .EmptyHandlerName { workflow_type, handler } {
+            assert workflow_type == "EmptySignalWf"
+            assert handler == "signal"
+        } else {
+            assert false
+        }
+    } else {
+        assert false
+    }
+    let empty_query: std.Result<WorkflowDefinitions, WorkflowRegistrationError> = try {
+        WorkflowDefinitions.register(WorkflowDefinitions.new(), reg_empty_query_workflow())?
+    }
+    if empty_query is .Err(err) {
+        if err is .EmptyHandlerName { workflow_type, handler } {
+            assert workflow_type == "EmptyQueryWf"
+            assert handler == "query"
+        } else {
+            assert false
+        }
+    } else {
+        assert false
+    }
+    let empty_update: std.Result<WorkflowDefinitions, WorkflowRegistrationError> = try {
+        WorkflowDefinitions.register(WorkflowDefinitions.new(), reg_empty_update_workflow())?
+    }
+    if empty_update is .Err(err) {
+        if err is .EmptyHandlerName { workflow_type, handler } {
+            assert workflow_type == "EmptyUpdateWf"
+            assert handler == "update"
+        } else {
+            assert false
+        }
+    } else {
+        assert false
+    }
+}

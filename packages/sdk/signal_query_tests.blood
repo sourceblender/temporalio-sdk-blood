@@ -538,6 +538,287 @@ fn sq_query_bool(outcome: DriveOutcome, move query_id: str) -> bool {
 }
 
 // ---------------------------------------------------------------------------------------------
+// The InteractionWorkflow fallible-query family (their `client_interactions.rs`)
+// ---------------------------------------------------------------------------------------------
+
+/// Their `InteractionWorkflow::run`'s result (`ReturnVal { counter, log }`,
+/// `client_interactions.rs:23-27`): the port carries the counter — the `log` is an append family
+/// (the stage-2a divergence: an INCREMENT mutation has no replay-from-the-top SET slot), so the
+/// port's result drops it. SETTLE POLISH #6 (2027-01-02).
+@derive(std.Json, Copy)
+pub struct FallibleQueryReturn {
+    pub counter: u32,
+}
+
+/// Their `InteractionWorkflow`'s `counter` (a struct field the `increment` handler mutates,
+/// `client_interactions.rs:47-50`): the port DERIVES it from the delivered `increment` payloads
+/// (the stage-2a divergence — the delivery record IS the state change). SETTLE POLISH #6.
+priv fn fallible_query_derived_counter(ctx: temporalio.workflow.WorkflowContext) -> u32 {
+    let total: u32 = 0u32
+    let i: u64 = 0
+    while i < ctx.signals.len() {
+        let sig: temporalio.workflow.ReceivedSignal = ctx.signals[i].clone()
+        if sig.name == "increment" && sig.input.len() > 0u64 {
+            let payload: temporal.api.common.v1.Payload = temporalio.common.encoded_payload(sig.input[0].encoding.clone(), sig.input[0].data.clone())
+            let amount: u32 = temporalio.common.from_json_payload<u32>(payload) ?? 0u32
+            total += amount
+        }
+        i += 1u64
+    }
+    total
+}
+
+/// Their `InteractionWorkflow::run`: `wait_condition(|s| s.counter == wait_for_value).await?`
+/// (`client_interactions.rs:32-48`) — the port's run parks until the DERIVED counter equals the
+/// run's input (the wait_condition re-evaluation across activations IS the park). SETTLE POLISH #6.
+pub fn fallible_query_wf_run(
+    mut ctx: temporalio.workflow.WorkflowContext,
+    wait_for_value: u32,
+) -> std.Result<FallibleQueryReturn, temporalio.workflow.WorkflowYield> {
+    if fallible_query_derived_counter(ctx) != wait_for_value {
+        return .Err(.Pending)
+    }
+    .Ok(FallibleQueryReturn { counter: wait_for_value })
+}
+
+/// Their `InteractionWorkflow::increment` (`self.counter += amount`,
+/// `client_interactions.rs:47-50`): the port's handler DECODES the amount (the adapter checks the
+/// type) and the DELIVERY carries it — the run/query derive the counter from the deliveries (the
+/// handler body has no state to mutate; the delivery record IS the state change). SETTLE POLISH #6.
+pub fn fallible_query_increment(
+    mut ctx: temporalio.workflow.WorkflowContext,
+    amount: u32,
+) -> std.Result<(), temporalio.workflow.WorkflowYield> {
+    let _ = amount
+    .Ok(())
+}
+
+/// Their `InteractionWorkflow::get_counter_checked` (`client_interactions.rs:69-80`): a query
+/// WITH an input that FAILS — `Result<i32, Error>` (the macro's `is_fallible` path,
+/// `workflow_definitions.rs:386-394` + the `Ok(...)` wrapping at `:827-831`). The port's query
+/// returns `.Err(.Failed { .. })` — the runner answers the query with a failure (their
+/// `QueryResponse::Err` → `QueryResult::Failed`). The adapter is the input-carrying
+/// `json_query_call` (SETTLE POLISH #6 — the input-carrying query adapter was missing).
+pub fn fallible_query_get_counter_checked(
+    mut ctx: temporalio.workflow.WorkflowContext,
+    min: u32,
+) -> std.Result<u32, temporalio.workflow.WorkflowYield> {
+    let counter: u32 = fallible_query_derived_counter(ctx)
+    if counter < min {
+        return .Err(.Failed { message: "Counter ${counter} is below minimum ${min}" })
+    }
+    .Ok(counter)
+}
+
+pub fn fallible_query_wf_erased(
+    move ctx: temporalio.workflow.WorkflowContext,
+    move args: std.Vec<temporal.api.common.v1.Payload>,
+) -> WorkflowFinish {
+    let value = json_workflow_call(fallible_query_wf_run, mut ctx, args)
+    WorkflowFinish { commands: std.mem.take(mut ctx.commands), value: value }
+}
+
+pub fn fallible_query_increment_erased(
+    move ctx: temporalio.workflow.WorkflowContext,
+    move args: std.Vec<temporal.api.common.v1.Payload>,
+) -> WorkflowFinish {
+    let value = unit_finish_value(json_signal_call(fallible_query_increment, mut ctx, args))
+    WorkflowFinish { commands: std.mem.take(mut ctx.commands), value: value }
+}
+
+pub fn fallible_query_get_counter_checked_erased(
+    move ctx: temporalio.workflow.WorkflowContext,
+    move args: std.Vec<temporal.api.common.v1.Payload>,
+) -> std.Result<temporal.api.common.v1.Payload, temporalio.workflow.WorkflowYield> {
+    json_query_call(fallible_query_get_counter_checked, mut ctx, args)
+}
+
+/// The registered `InteractionWorkflow`'s fallible-query shape — the descriptor's `queries`
+/// carries `get_counter_checked` (an input-carrying query) + `signals` carries `increment`.
+pub fn fallible_query_workflow() -> RegisteredWorkflow {
+    RegisteredWorkflow {
+        workflow_type: "InteractionWorkflow",
+        run: fallible_query_wf_erased,
+        signals: [SignalHandler { name: "increment", run: fallible_query_increment_erased }],
+        queries: [QueryHandler { name: "get_counter_checked", run: fallible_query_get_counter_checked_erased }],
+    }
+}
+
+fn fq_init_job(move workflow_type: str, move workflow_id: str, move argument: u32) -> coresdk.workflow_activation.WorkflowActivationJob {
+    coresdk.workflow_activation.WorkflowActivationJob {
+        variant: .Some(.InitializeWorkflow(coresdk.workflow_activation.InitializeWorkflow {
+            workflow_type: workflow_type,
+            workflow_id: workflow_id,
+            arguments: [temporalio.common.to_json_payload(argument)],
+            randomness_seed: 1u64,
+        })),
+    }
+}
+
+fn fq_query_job(move query_id: str, move query_type: str, move arguments: std.Vec<temporal.api.common.v1.Payload>) -> coresdk.workflow_activation.WorkflowActivationJob {
+    coresdk.workflow_activation.WorkflowActivationJob {
+        variant: .Some(.QueryWorkflow(coresdk.workflow_activation.QueryWorkflow {
+            query_id: query_id,
+            query_type: query_type,
+            arguments: arguments,
+        })),
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// The SETTLE POLISH #6 legs — the typed handler surface behind their proc macros
+// ---------------------------------------------------------------------------------------------
+
+/// Their `client_interactions.rs::test_fallible_query` — the `#[query]` that returns a Result
+/// (the macro's `is_fallible` path): a query WITH an input whose handler FAILS answers the query
+/// with a failure ("Counter 0 is below minimum 10"); after the signal advances the run, the same
+/// query succeeds (counter 50); the second signal completes the run (their final
+/// `result.counter == 100`). The port drives the same flow through the executor — their driver
+/// is the typed handle (`handle.query(W::get_counter_checked, ...)`, the client side); the
+/// mechanism is the oracle. SETTLE POLISH #6 (2027-01-02).
+test "a fallible query answers its failure, then its success after the signal" {
+    {
+        let defs = WorkflowDefinitions.register(WorkflowDefinitions.new(), fallible_query_workflow())?
+        // ---- The init activation: the run parks (the derived counter 0 != 100).
+        let first = drive_activation_for(
+            defs,
+            WorkflowRunState {},
+            move sq_activation("run-fq", false, move fq_init_job("InteractionWorkflow", "wf-fq", 100u32)),
+            "fq-tq",
+        )
+        assert !first.finished
+        assert !first.missing_init
+
+        // ---- The failing query (their step 2): counter 0 < 10 → the failure command.
+        let q1 = drive_activation_for(
+            defs,
+            first.state,
+            move sq_activation("run-fq", true, move fq_query_job("q1", "get_counter_checked", [temporalio.common.to_json_payload(10u32)])),
+            "fq-tq",
+        )
+        assert !q1.finished
+        assert q1.commands.len() == 1u64
+        if q1.commands[0].variant is .Some(.RespondToQuery(result)) {
+            if result.variant is .Some(.Failed(failure)) {
+                assert failure.message == "Counter 0 is below minimum 10"
+            } else {
+                assert false
+            }
+        } else {
+            assert false
+        }
+
+        // ---- The signal (their step 3): the delivery carries the amount; the run still parks.
+        let sig = drive_activation_for(
+            defs,
+            q1.state,
+            move sq_activation("run-fq", true, move sq_signal_job("increment", [temporalio.common.to_json_payload(50u32)])),
+            "fq-tq",
+        )
+        assert !sig.finished
+        assert sig.state.signals.len() == 1u64
+
+        // ---- The succeeding query (their step 4): counter 50 >= 10 → the success payload.
+        let q2 = drive_activation_for(
+            defs,
+            sig.state,
+            move sq_activation("run-fq", true, move fq_query_job("q2", "get_counter_checked", [temporalio.common.to_json_payload(10u32)])),
+            "fq-tq",
+        )
+        assert !q2.finished
+        assert q2.commands.len() == 1u64
+        if q2.commands[0].variant is .Some(.RespondToQuery(result)) {
+            if result.variant is .Some(.Succeeded(success)) {
+                if success.response is .Some(payload) {
+                    let counter: u32 = temporalio.common.from_json_payload<u32>(payload)?
+                    assert counter == 50u32
+                } else {
+                    assert false
+                }
+            } else {
+                assert false
+            }
+        } else {
+            assert false
+        }
+
+        // ---- The second signal completes the run (their final assert: result.counter == 100).
+        let done = drive_activation_for(
+            defs,
+            q2.state,
+            move sq_activation("run-fq", true, move sq_signal_job("increment", [temporalio.common.to_json_payload(50u32)])),
+            "fq-tq",
+        )
+        assert done.finished
+        assert !done.failed_task
+        if done.commands[done.commands.len() - 1u64].variant is .Some(.CompleteWorkflowExecution(complete)) {
+            if complete.result is .Some(payload) {
+                let rval: FallibleQueryReturn = temporalio.common.from_json_payload<FallibleQueryReturn>(payload)?
+                assert rval.counter == 100u32
+            } else {
+                assert false
+            }
+        } else {
+            assert false
+        }
+    }
+}
+
+/// Their `decode_signal_input`'s Err arm (instance.rs:554-594 — the typed signal dispatch's
+/// payload decode): a signal payload that is not the handler's input type fails the workflow
+/// TASK (their `InterceptedFuture::ready(Err(err))` → `RoutineCompletion::Signal(Err)` →
+/// `fail_wft`). The port's adapter fails the same way (the `json_signal_call` decode →
+/// `.Err(.Failed { .. })` → the dispatch's failure → `failed_task`). SETTLE POLISH #6
+/// (2027-01-02).
+test "a signal payload that is not the handler's type fails the workflow task" {
+    {
+        let defs = WorkflowDefinitions.register(WorkflowDefinitions.new(), signal_receiver_workflow())?
+        let first = drive_activation_for(
+            defs,
+            WorkflowRunState {},
+            move sq_activation("run-signal-bad", false, move sq_init_job("SignalReceiver", "wf-signal-bad", "x")),
+            "signal-tq",
+        )
+        let bad = drive_activation_for(
+            defs,
+            first.state,
+            move sq_activation("run-signal-bad", true, move sq_signal_job("signame", [temporalio.common.to_json_payload(5u32)])),
+            "signal-tq",
+        )
+        assert bad.failed_task
+        assert bad.task_failure_message == "signal argument was not the expected JSON type"
+    }
+}
+
+/// Their `GuestWorkflowInstance::instantiate`'s `from_payloads` Err (instance.rs:378 — the run
+/// input's decode at instantiation): a workflow argument that is not the run's type fails the
+/// run. The port's adapter fails inside the run fn (the replay-from-the-start shape — the
+/// instantiation IS the first execution): the same `.Err(.Failed { .. })` → the failure command.
+/// SETTLE POLISH #6 (2027-01-02).
+test "a workflow argument that is not the run's type fails the workflow" {
+    {
+        let defs = WorkflowDefinitions.register(WorkflowDefinitions.new(), signal_receiver_workflow())?
+        let bad = drive_activation_for(
+            defs,
+            WorkflowRunState {},
+            move sq_activation("run-wf-bad", false, move fq_init_job("SignalReceiver", "wf-wf-bad", 5u32)),
+            "signal-tq",
+        )
+        assert bad.finished
+        assert !bad.failed_task
+        if bad.commands[bad.commands.len() - 1u64].variant is .Some(.FailWorkflowExecution(fail)) {
+            if fail.failure is .Some(f) {
+                assert f.message == "workflow argument was not the expected JSON type"
+            } else {
+                assert false
+            }
+        } else {
+            assert false
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
 // The replayer leg: a signal-carrying canned history through the REAL replayer
 // ---------------------------------------------------------------------------------------------
 
