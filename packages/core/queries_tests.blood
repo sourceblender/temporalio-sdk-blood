@@ -1178,3 +1178,215 @@ test "a_cached_run_takes_the_next_task_after_a_legacy_query_fails_to_catch_up" {
         }
     }
 }
+
+/// Lang's reply scheduling the activity, cancelling it immediately (TryCancel) and continuing as
+/// new (their `query_replay_with_continue_as_new_doesnt_reply_empty_command`'s first completion:
+/// `from_cmd(schedule_activity_cmd(...)) + RequestCancelActivity + ContinueAsNewWorkflowExecution`
+/// in one `from_cmds`).
+fn qt_can_choreography_completion(move run_id: str) -> coresdk.workflow_completion.WorkflowActivationCompletion {
+    coresdk.workflow_completion.WorkflowActivationCompletion {
+        run_id: run_id,
+        status: .Some(.Successful(coresdk.workflow_completion.Success {
+            commands: [
+                coresdk.workflow_commands.WorkflowCommand {
+                    variant: .Some(.ScheduleActivity(coresdk.workflow_commands.ScheduleActivity {
+                        seq: 0u32,
+                        activity_id: "act-id",
+                        activity_type: DEFAULT_ACTIVITY_TYPE,
+                        task_queue: "whatever",
+                        schedule_to_start_timeout: .Some(google.protobuf.Duration { seconds: 60, nanos: 0 }),
+                        start_to_close_timeout: .Some(google.protobuf.Duration { seconds: 60, nanos: 0 }),
+                        schedule_to_close_timeout: .Some(google.protobuf.Duration { seconds: 60, nanos: 0 }),
+                        heartbeat_timeout: .Some(google.protobuf.Duration { seconds: 60, nanos: 0 }),
+                        cancellation_type: .TryCancel,
+                    })),
+                },
+                coresdk.workflow_commands.WorkflowCommand {
+                    variant: .Some(.RequestCancelActivity(coresdk.workflow_commands.RequestCancelActivity {
+                        seq: 0u32,
+                    })),
+                },
+                coresdk.workflow_commands.WorkflowCommand {
+                    variant: .Some(.ContinueAsNewWorkflowExecution(
+                        coresdk.workflow_commands.ContinueAsNewWorkflowExecution {
+                            workflow_type: "",
+                            task_queue: "",
+                            arguments: [],
+                        },
+                    )),
+                },
+            ],
+            used_internal_flags: [],
+            versioning_behavior: .Unspecified,
+        })),
+    }
+}
+
+test "query_replay_with_continue_as_new_doesnt_reply_empty_command" {
+    // Their `query_replay_with_continue_as_new_doesnt_reply_empty_command` (queries.rs @626).
+    // The repro: a query replay over a continue-as-new run must not reply the WFT completion
+    // with EMPTY commands — the buffered `ContinueAsNewWorkflowExecution` rides the SAME
+    // completion as the query response (their `assert_eq!(resp.commands.len(), 1)` /
+    // `assert_eq!(resp.query_responses.len(), 1)` on the single `complete_workflow_task` call).
+    //
+    // The choreography: the first task carries history + a new-style query (`pr.queries`).
+    // Lang schedules an activity, cancels it immediately (TryCancel) and continues as new — the
+    // immediate cancel produces another activation (the activity resolve), and the query
+    // arrives after it. Their eviction request between the query poll and its completion is
+    // load-bearing: "Repro required a pending eviction during complete."
+    //
+    // PORT DIVERGENCE (the immediate-cancel one, docs/CLONE-MAP.md PR #102 lane): their
+    // `(ScheduleCommandCreated, .Cancel)` COLLAPSES (the schedule command drops, lang resolves
+    // `Cancelled(None)`), so their single command is the bare `ContinueAsNewWorkflowExecution`.
+    // The port's immediate-cancel machine EMITS the `RequestCancelActivityTask` in the same
+    // completion and keeps the activity machine non-final, so the port's completion carries
+    // [ScheduleActivityTask, RequestCancelActivityTask, ContinueAsNewWorkflowExecution] — the
+    // same precedent as the ledger leg's `[StartTimer, ScheduleActivityTask,
+    // RequestCancelActivityTask, FailWorkflowExecution]` (CLONE-MAP, cancel_wf family). The
+    // leg's point — the query response is NOT replied on an empty-commands completion — holds
+    // either way; the count pins the port's truth.
+    provide { std.tasks.PoolTasks, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let counters = std.sync.Shared.new_mutex(dealer_counters(2u64, 2u64))
+        defer std.sync.Shared.release_mutex(move counters)
+        // Their `canned_histories::single_timer("1")`, up to WFT #1, carrying their
+        // `pr.queries` map.
+        let t = canned_single_timer("1")
+        let r1 = qt_to_task_num_response(t, 1u64)
+        r1.queries = [
+            temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse_QueriesEntry {
+                key: "the-query",
+                value: .Some(qt_legacy_query("query-type")),
+            },
+        ]
+        let manual = std.sync.Shared.new_mutex(ManualPoller {
+            steps: [.Ok { resp: .Workflow(r1) }, .Dead],
+        })
+        defer std.sync.Shared.release_mutex(move manual)
+        let reply = temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedResponse.encode(
+            temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedResponse {},
+        )
+        let qr_reply = temporal.api.workflowservice.v1.RespondQueryTaskCompletedResponse.encode(
+            temporal.api.workflowservice.v1.RespondQueryTaskCompletedResponse {},
+        )
+        let script = std.sync.Shared.new_mutex(
+            temporalio.client.Script.empty()
+                .with("RespondWorkflowTaskCompleted", [.Reply { proto: reply }])
+                .with("RespondQueryTaskCompleted", [.Reply { proto: qr_reply }]),
+        )
+        defer std.sync.Shared.release_mutex(move script)
+        // Their `mock.worker_cfg(|wc| wc.max_cached_workflows = 10)`.
+        let workflows = new_workflows_state_with_cache("default", 100u64, 10u64)
+        defer std.sync.Shared.release_mutex(move workflows)
+        let worker = Worker.new(WorkerConfig.new("default", "tq"), wt_connection())
+        defer Worker.release(move worker)
+        let client = WorkerClient.new(wt_connection(), "default", "worker-key")
+        provide {
+            Shutdown.Source(new_shutdown_state(), new_shutdown_wake()),
+            SlotDealer.Fixed(counters.share()),
+            PollerCountObserver.None,
+            WorkflowTaskPollSource.Manual(manual.share()),
+            WorkflowTaskPollBuffer.Permitted,
+            Workflows.Stub(workflows.share(), client, NamespaceCapabilities {}),
+            temporalio.client.GrpcCaller.Scripted(script.share()),
+        } {
+            // 1. The init activation: lang schedules the activity, cancels it immediately and
+            //    continues as new.
+            let act1 = Worker.poll_workflow_activation(worker)?
+            if act1.jobs.len() != 1u64 { assert false }
+            if act1.jobs[0].variant is .Some(.InitializeWorkflow(_)) { () } else { assert false }
+            Worker.complete_workflow_activation(worker, qt_can_choreography_completion(act1.run_id.clone()))?
+            // 2. "Scheduling and immediately canceling an activity produces another activation
+            //    which is important in this repro" — the activity resolve.
+            let act2 = Worker.poll_workflow_activation(worker)?
+            if act2.jobs.len() != 1u64 { assert false }
+            if act2.jobs[0].variant is .Some(.ResolveActivity(_)) { () } else { assert false }
+            Worker.complete_workflow_activation(worker, qt_empty_completion(act2.run_id.clone()))?
+            // 3. The query activation — then their eviction request ("Repro required a pending
+            //    eviction during complete").
+            let act3 = Worker.poll_workflow_activation(worker)?
+            if act3.jobs.len() != 1u64 { assert false }
+            if act3.jobs[0].variant is .Some(.QueryWorkflow(q)) {
+                assert q.query_id == "the-query"
+            } else {
+                assert false
+            }
+            let qid: str = "the-query"
+            let ev = Worker.request_workflow_eviction(worker, act3.run_id.clone())
+            if ev is .Requested { () } else { assert false }
+            let q_run = act3.run_id.clone()
+            Worker.complete_workflow_activation(
+                worker,
+                coresdk.workflow_completion.WorkflowActivationCompletion {
+                    run_id: q_run,
+                    status: .Some(.Successful(coresdk.workflow_completion.Success {
+                        commands: [qt_query_cmd(move qid)],
+                        used_internal_flags: [],
+                        versioning_behavior: .Unspecified,
+                    })),
+                },
+            )?
+            // 4. Their `drain_pollers_and_shutdown`: only the eviction's RemoveFromCache
+            //    activation may still ship before the shut-down.
+            let done: bool = false
+            while !done {
+                let polled: std.Result<coresdk.workflow_activation.WorkflowActivation, PollError> = try {
+                    Worker.poll_workflow_activation(worker)?
+                }
+                match move polled {
+                    .Ok(act) => {
+                        if act.jobs.len() == 0u64 { assert false }
+                        if act.jobs[0].variant is .Some(.RemoveFromCache(_)) {
+                            Worker.complete_workflow_activation(
+                                worker,
+                                qt_empty_completion(act.run_id.clone()),
+                            )?
+                        } else {
+                            assert false
+                        }
+                    },
+                    .Err(e) => match e {
+                        .ShutDown => done = true,
+                        .TonicError { status } => {
+                            let _ = status
+                            assert false
+                        },
+                    },
+                }
+            }
+            // Their asserts: exactly ONE complete_workflow_task call, carrying BOTH the command
+            // and the query response.
+            let wcalls = std.sync.Shared.with_mutex(script, { s => { temporalio.client.Script.calls(s, "RespondWorkflowTaskCompleted") } })
+            assert wcalls == 1u64
+            let req = qt_wft_request(script, 0u64)
+            assert req.query_results.len() == 1u64
+            assert req.query_results[0].key == "the-query"
+            // The repro's point: the completion is NOT empty — the buffered continue-as-new
+            // rides it (plus the immediate-cancel machine's two activity commands, the dated
+            // divergence above).
+            assert req.commands.len() == 3u64
+            let has_can: bool = false
+            let has_sched: bool = false
+            let has_cancel: bool = false
+            let ci: u64 = 0
+            while ci < req.commands.len() {
+                match req.commands[ci].command_type {
+                    .ContinueAsNewWorkflowExecution => has_can = true,
+                    .ScheduleActivityTask => has_sched = true,
+                    .RequestCancelActivityTask => has_cancel = true,
+                    _ => (),
+                }
+                ci += 1u64
+            }
+            assert has_can
+            assert has_sched
+            assert has_cancel
+            // The new-style query never goes out through the query RPC (their
+            // `expect_respond_legacy_query().times(0)` — the query rides the completion).
+            let qcalls = std.sync.Shared.with_mutex(script, { s => { temporalio.client.Script.calls(s, "RespondQueryTaskCompleted") } })
+            assert qcalls == 0u64
+            // The permits: nothing double-held, nothing leaked.
+            assert SlotDealer.extant(.Workflow) == 0u64
+            assert AllPermitsTracker.all_done(worker.tracker)
+        }
+    }
+}
