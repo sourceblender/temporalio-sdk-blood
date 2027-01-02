@@ -214,8 +214,16 @@ command -v python3 >/dev/null 2>&1 || die "python3 is required to read blood's J
 # cache was keyed on was the pre-merge one.
 export BLOOD_NO_VERDICT_CACHE=1
 
-say "measuring the offline suite (blood test, verdict cache bypassed)"
-run_measured_suite offline "$tmpdir/offline.json" blood test --format=json
+say "measuring the offline suite (blood test, verdict cache bypassed, TEMPORAL_LIVE cleared)"
+# The offline row must measure the OFFLINE suite even when the calling
+# environment exports TEMPORAL_LIVE=1 — which is exactly what the CI
+# `live-client` job does for its live run. Without the `env -u`, the "offline"
+# measurement executed the live legs too (1303 passed / 9 skipped instead of
+# 1212 / 100), the derived-live identity downstream broke, and the gate
+# demanded that the README's OFFLINE row carry the LIVE figures. The README
+# was right; the gate was wrong. The live measurement below sets the variable
+# explicitly, so clearing it here cannot lose the live numbers.
+run_measured_suite offline "$tmpdir/offline.json" env -u TEMPORAL_LIVE blood test --format=json
 # `read` with a here-doc-free form: the counts file is four whitespace-separated
 # integers, so `read` splits it into the four variables without word-splitting
 # surprises.
@@ -584,6 +592,44 @@ if [ "$mode" = self-test ]; then
                     say "self-test: a repeat measurement does not serve cached verdicts"
                 fi
             fi
+        fi
+    fi
+
+    # env-leakage: the offline measurement must report the OFFLINE numbers
+    # even when the calling environment exports TEMPORAL_LIVE=1 — the exact
+    # shape of the CI `live-client` job, where the leak made the gate demand
+    # the README's offline row carry the live figures (main was red for two
+    # merges over it). A scratch package with one plain test and one
+    # live-gated test: the script's offline command, run with the variable
+    # exported, must still SKIP the gated test; the live command shape must
+    # execute it.
+    envpkg="$tmpdir/env-leak-pkg"
+    mkdir -p "$envpkg"
+    printf 'Package { name: "status_env_leak", version: "0.1.0" }\n' > "$envpkg/package.blood"
+    printf 'namespace status_env_leak\n\nfn live_enabled() -> bool needs { std.sys.Env } {\n    if std.sys.Env.var("TEMPORAL_LIVE") is .Some(v) { v == "1" } else { false }\n}\n\ntest "plain" { assert true }\n\ntest "gated" {\n    provide { std.sys.Host } {\n        if !live_enabled() {\n            std.test.skip("set TEMPORAL_LIVE=1")\n        }\n        assert true\n    }\n}\n' > "$envpkg/gate_tests.blood"
+    leak_json="$tmpdir/env-leak-offline.json"
+    if ! (cd "$envpkg" && TEMPORAL_LIVE=1 run_measured_suite offline "$leak_json" env -u TEMPORAL_LIVE blood test --format=json); then
+        say "self-test: FAILED — the offline measurement broke under an exported TEMPORAL_LIVE"
+        fail=1
+    else
+        leak_skipped=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["skipped"])' "$leak_json")
+        if [ "$leak_skipped" -ne 1 ]; then
+            say "self-test: FAILED — with TEMPORAL_LIVE exported, the offline measurement skipped $leak_skipped instead of 1 (the env leaked into the offline row)"
+            fail=1
+        else
+            say "self-test: an exported TEMPORAL_LIVE does not leak into the offline measurement"
+        fi
+    fi
+    if ! (cd "$envpkg" && TEMPORAL_LIVE=1 run_measured_suite live "$tmpdir/env-leak-live.json" env TEMPORAL_LIVE=1 blood test --format=json); then
+        say "self-test: FAILED — the live-shaped measurement did not run"
+        fail=1
+    else
+        leak_passed=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["passed"])' "$tmpdir/env-leak-live.json")
+        if [ "$leak_passed" -ne 2 ]; then
+            say "self-test: FAILED — with TEMPORAL_LIVE set, only $leak_passed of 2 tests passed (the scratch gate is not keyed to the variable)"
+            fail=1
+        else
+            say "self-test: the scratch gate executes when TEMPORAL_LIVE is set, so the skip above was a real offline measurement"
         fi
     fi
 
