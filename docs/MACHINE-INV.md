@@ -1,8 +1,8 @@
 # Machine inventory — upstream state machines ↔ ours
 
 **Counted 2027-01-01 on `main` @ `15099f5` (PR #82 — the `modify_workflow_properties`
-machine), rebased onto `feat/ledger-audit`, Blood 0.0.28. · **Re-measured 2027-01-03 at
-`f2c81bf`** by `tools/machine-compare.py`. · **Re-verified 2027-01-04 at `dc9b017`** —
+machine), rebased onto `feat/ledger-audit`, Blood 0.0.28. · **Re-measured 2027-01-01 at
+`f2c81bf`** by `tools/machine-compare.py`. · **Re-verified 2027-01-01 at `dc9b017`** —
 the figures are unchanged: 15 tables, 173 rows, 14 tables exact, `ACTIVITY` with its 4
 documented port-only rows.**
 
@@ -10,7 +10,7 @@ documented port-only rows.**
 > twice as main moved under it: PR #81 (`8d05f05`, the event-groups lane) and PR #82
 > (`15099f5`, the `modify_workflow_properties` machine).
 
-> **The 2027-01-03 re-measurement — one table is NO LONGER "leg for leg".** The
+> **The 2027-01-01 re-measurement — one table is NO LONGER "leg for leg".** The
 > INTEG-TAIL (#103), cancel-lang-surface (#102) and live-ratelimit (#101) lanes landed
 > since 2027-01-01, and the cancel-lang-surface lane added **four port-only rows** to the
 > `ACTIVITY` table (see §3c). So the accurate statement is:
@@ -60,7 +60,7 @@ upstream — it is not "a machine upstream has and we don't"; it is a machine up
 So the live upstream surface is **16 machines / 169 transitions**; the full written set is
 **17 files / 214 transitions** (which is the number `docs/core-evaluation.md:158` quotes).
 
-> **Correction (2027-01-03, `tools/machine-compare.py`).** This section said
+> **Correction (2027-01-01, `tools/machine-compare.py`).** This section said
 > *"16 machines / **212** transitions"*. **169 is the correct live figure.** The 214
 > written legs break down as **169 live + 43 `nexus_operation` + 2 `cancel_nexus_op`**;
 > the 2027-01-01 text subtracted only the commented-out file (2) and forgot the Nexus
@@ -69,8 +69,8 @@ So the live upstream surface is **16 machines / 169 transitions**; the full writ
 
 ## 2. The mapping — 17 upstream files → our tables
 
-Our side: **15 tables / 173 rows** today (re-measured 2027-01-03 at `f2c81bf`, re-verified
-2027-01-04 at `dc9b017`; it was **169** at the 2027-01-01 snapshot).
+Our side: **15 tables / 173 rows** today (re-measured 2027-01-01 at `f2c81bf`, re-verified
+2027-01-01 at `dc9b017`; it was **169** at the 2027-01-01 snapshot).
 
 | # | upstream file (`machines/`) | upstream machine | upstream legs | our table (`pub const …_TRANSITIONS` in `packages/core/machines.blood`) | our rows | status |
 |---:|---|---|---:|---|---:|---|
@@ -209,7 +209,7 @@ match upstream leg for leg.
 
 ## 4. Reproduction
 
-> **The canonical reproduction is now `python3 tools/machine-compare.py`** (2027-01-03).
+> **The canonical reproduction is now `python3 tools/machine-compare.py`** (2027-01-01).
 > It re-derives the table count, the row count, the upstream leg counts and the per-table
 > verdict in one command, and it is the *only* number in this document that should be
 > quoted without reading the caveat below. The commands in §4a–§4d are kept because they
@@ -347,7 +347,7 @@ workflow_task_state_machine.rs                     7
 Same parser, but comparing the normalised `(from, event, to)` triples against our table
 rows. Verdict `EXACT` means the two sets are equal in both directions.
 
-**Re-derived 2027-01-03 with `tools/machine-compare.py`:**
+**Re-derived 2027-01-01 with `tools/machine-compare.py`:**
 
 | our table | our rows | upstream legs | verdict |
 |---|---:|---:|---|
@@ -421,4 +421,4 @@ implementation files (`packages/core/*_machine.blood`) and the CLONE-MAP parity 
   parked*.
 - It does **not** claim the upstream live leg count is 212. **It is 169** (214 written,
   minus the 43 `nexus_operation` legs and the 2 `cancel_nexus_op` legs); the 2027-01-01
-> figure of 212 counted the Nexus legs as live and was corrected on 2027-01-03.
+> figure of 212 counted the Nexus legs as live and was corrected on 2027-01-01.

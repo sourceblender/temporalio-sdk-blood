@@ -59,7 +59,7 @@ follow theirs; see AGENTS.md.
 
 ## Divergence log
 
-> **2027-01-03 — the two entries below are STALE and are marked as such.** They were
+> **2027-01-01 — the two entries below are STALE and are marked as such.** They were
 > written on 2027-01-01 and the **gap-fixes-7** lane (also 2027-01-01) dissolved both
 > *after* they were logged. They are kept — the history matters, and a reader comparing
 > against the tree needs to know which is current — but they are no longer the state.
@@ -81,7 +81,7 @@ follow theirs; see AGENTS.md.
 > mapped to an eviction reason the way upstream's core maps it. That one is in the
 > INTEG-TAIL section's own "Divergences" list, not here.
 
-- 2027-01-03 — **the `ACTIVITY` transition table carries FOUR port-only rows.** The
+- 2027-01-01 — **the `ACTIVITY` transition table carries FOUR port-only rows.** The
   port's `ACTIVITY_TRANSITIONS` has **33** rows against upstream's activity machine's
   **29** legs. The extra rows are the **immediate-cancel** divergence (PR #102's
   cancel-lang-surface lane): upstream's `(ScheduleCommandCreated, .Cancel)` COLLAPSES,
@@ -89,7 +89,7 @@ follow theirs; see AGENTS.md.
   event id, so two port-only arms absorb the same completion's `CommandScheduleActivityTask`
   and the `ActivityTaskScheduled` confirmation. **14 of the 15 ported tables still match
   upstream leg for leg, in both directions**; the `ACTIVITY` table is a **superset**.
-  Measured by `tools/machine-compare.py` (2027-01-03); the detail is in
+  Measured by `tools/machine-compare.py` (2027-01-01); the detail is in
   `docs/MACHINE-INV.md` §3c and the source's own `PORT DIVERGENCE` comments. The full
   rationale is in §"The cancel lang surface — integ-sweep finding (4) closed" (2027-01-02).
 - 2027-01-01 — **~~`preserves_queries` cache 0 and shutdown stay unwired.~~ [STALE —
@@ -695,7 +695,7 @@ start-dev`, h2c 127.0.0.1:7233):
   with the config surface), so the harness always takes the report path — their
   `fail_wft_then_recover` shape. The machine error still maps `Nondeterminism →
   WorkflowTaskFailedCause::NonDeterministicError`.
-  **SUPERSEDED 2027-01-04** — both config keys are now **ported**: `workflow_failure_errors`
+  **SUPERSEDED 2027-01-02** — both config keys are now **ported**: `workflow_failure_errors`
   and `workflow_types_to_failure_errors` are on core `WorkerConfig`
   (`packages/core/worker.blood:197` / `:200`), copied onto `WorkflowsState`
   (`packages/core/workflows.blood:258` / `:260`), on the SDK worker
@@ -1204,7 +1204,7 @@ Divergences:
 - 2026-12-31 — **`fail_workflow_on_nondeterminism` is a bool stand-in** for their deferred
   `workflow_failure_errors`. The nondeterminism conversion (a *forced* `FailWorkflowExecution`
   through the machines) is gated on `WorkflowsState.fail_workflow_on_nondeterminism`.
-  **SUPERSEDED 2027-01-04** — the bool is now a **compatibility alias**, not a stand-in: the
+  **SUPERSEDED 2027-01-02** — the bool is now a **compatibility alias**, not a stand-in: the
   **sets** are ported and the bool is OR'd with them
   (`packages/core/workflows.blood:252-255` and `:3547-3548`). The conversion is gated on
   `wf_should_fail_workflow` (the worker-wide set OR the per-type set), not on the bool alone.
@@ -2677,9 +2677,9 @@ two `replay_flag.rs` legs ported below pin the same behavior end to end.
 | `unchunked_held_la_resolutions_preserve_separate_activations` | the marker's `activation_index` (the builder's mutator closure was replaced by `complete_time`; `activation_index` is `.None`) |
 | `cancel_does_not_pull_resolution_from_later_activation` | the marker's `activation_index` + the Fanout driver |
 | `each_local_activity_marker_records_its_position` | the marker's `activation_index` + the closure responders |
-| `unchunked_held_la_resolutions_preserve_separate_activations` | **CORRECTED 2027-01-03:** the marker's `activation_index` is **NO LONGER the blocker** — L0-j shipped the sink (`add_local_activity_marker_at`, `history_builder.blood:682`), the machine stamps the index (`local_activity_machine.blood:756,812`), and `lad_has_held_preresolution` (`local_activity_data.blood:216`) reads it. What remains is the **branching responder** (`RdReplayMode` needs a job-name-matching variant) |
-| `cancel_does_not_pull_resolution_from_later_activation` | **CORRECTED 2027-01-03:** as above — the index blocker is GONE; the Fanout driver landed (Lane 7) and the remaining blocker is the branching responder |
-| `each_local_activity_marker_records_its_position` | **CORRECTED 2027-01-03:** as above — the index blocker is GONE; the remaining blocker is the **branching responder** (upstream's `respond` closure matches on the activation's job names; the port's `RdReplayMode::Respond { on_first }` is a fixed three-variant enum) |
+| `unchunked_held_la_resolutions_preserve_separate_activations` | **CORRECTED 2027-01-01:** the marker's `activation_index` is **NO LONGER the blocker** — L0-j shipped the sink (`add_local_activity_marker_at`, `history_builder.blood:682`), the machine stamps the index (`local_activity_machine.blood:756,812`), and `lad_has_held_preresolution` (`local_activity_data.blood:216`) reads it. What remains is the **branching responder** (`RdReplayMode` needs a job-name-matching variant) |
+| `cancel_does_not_pull_resolution_from_later_activation` | **CORRECTED 2027-01-01:** as above — the index blocker is GONE; the Fanout driver landed (Lane 7) and the remaining blocker is the branching responder |
+| `each_local_activity_marker_records_its_position` | **CORRECTED 2027-01-01:** as above — the index blocker is GONE; the remaining blocker is the **branching responder** (upstream's `respond` closure matches on the activation's job names; the port's `RdReplayMode::Respond { on_first }` is a fixed three-variant enum) |
 | `HistoryFeeder`/`HistoryFeederStream` | ✓ **LANDED (Lane 7, `3783a3d` + `0167ed4`)** — the lang-side feed with the `WorkflowReplayer` (`history_feeder_streams_until_dropped`) |
 
 ### The L0-c conflict shape (merge note)
@@ -3178,7 +3178,7 @@ fixtures) landed in the three commits before this lane's SDK + test commits.
 | `.register_workflow::<T>()` | `WorkflowReplayerOptions.register_workflow(opts, wf)` |
 | `.with_worker_plugins(...)` (experimental) | `WorkflowReplayerOptions.worker_plugin(opts, plugin)` |
 | `.with_worker_interceptors(...)` | `WorkflowReplayerOptions.worker_interceptor(opts, interceptor)` |
-| `.workflow_failure_errors({Nondeterminism})` | `WorkflowReplayerOptions.workflow_failure_errors: std.Set<WorkflowErrorType>` (`packages/sdk/workflow_replayer.blood:163`) + `workflow_types_to_failure_errors: std.Map<str, std.Set<WorkflowErrorType>>` (`:165`). **The bool `fail_workflow_on_nondeterminism` (`:161`) is a compatibility alias, not the whole surface** — corrected 2027-01-04 (the sets landed; see §"`workflow_failure_errors` — the set, not the bool") |
+| `.workflow_failure_errors({Nondeterminism})` | `WorkflowReplayerOptions.workflow_failure_errors: std.Set<WorkflowErrorType>` (`packages/sdk/workflow_replayer.blood:163`) + `workflow_types_to_failure_errors: std.Map<str, std.Set<WorkflowErrorType>>` (`:165`). **The bool `fail_workflow_on_nondeterminism` (`:161`) is a compatibility alias, not the whole surface** — corrected 2027-01-02 (the sets landed; see §"`workflow_failure_errors` — the set, not the bool") |
 | `WorkflowReplayFailure` (Nondeterminism / WorkflowTaskFailure) | `WorkflowReplayFailure` (+ `InvalidHistory` / `Internal`) |
 | `WorkflowReplayResult` / `ReplayHistory` | same names (`ReplayHistory.events` / `.workflow_id` accessors) |
 | `ReplayOutcomeInterceptor::on_workflow_activation` | the observer inside `rd_drive_one_activation` (`rd_replay_failure`) — one outcome per `RemoveFromCache` job, in delivery order |
@@ -3416,11 +3416,11 @@ builder's mutator closure had been replaced by `complete_time`, so the index sta
 | `cancel_child_workflow_command_is_annotated` | same name (worker-driven) | matched (2/2). Machine-level `cw_cancel_child_workflow_command_is_annotated` not duplicated |
 | `patch_search_attribute_upsert_is_annotated` | same name | matched (marker + `TemporalChangeVersion` upsert) |
 | `cancel_nexus_operation_command_is_annotated` | — | deferred (no Nexus machine; Lane 6 / L0-f) |
-| `local_activity_marker_records_activation_index` | new, pins the builder sink | different (not one of their names) — **CORRECTED 2027-01-03: the "not one of their names" was a FALSE absence**; the upstream leg EXISTS (`managed_run.rs::each_local_activity_marker_records_its_position` @3275). **CORRECTED AGAIN 2027-01-03 (audit #5 re-verified 2027-01-02 at `13aecb6`): the "tracked as deferred at CLONE-MAP:2622" pointer was stale twice over** — `:2622` no longer holds that row (it reads "*the LA-eviction leg's `drain_pollers_and_shutdown` is skipped*"), and the leg **LANDED** (`packages/core/gap_la_marker_tests.blood:145`, `feat/gap-fixes-9`). The upstream leg is ported **by name** and the parity row is `matched` (`:6887`) |
+| `local_activity_marker_records_activation_index` | new, pins the builder sink | different (not one of their names) — **CORRECTED 2027-01-01: the "not one of their names" was a FALSE absence**; the upstream leg EXISTS (`managed_run.rs::each_local_activity_marker_records_its_position` @3275). **CORRECTED AGAIN 2027-01-02 (audit #5 re-verified 2027-01-02 at `13aecb6`): the "tracked as deferred at CLONE-MAP:2622" pointer was stale twice over** — `:2622` no longer holds that row (it reads "*the LA-eviction leg's `drain_pollers_and_shutdown` is skipped*"), and the leg **LANDED** (`packages/core/gap_la_marker_tests.blood:145`, `feat/gap-fixes-9`). The upstream leg is ported **by name** and the parity row is `matched` (`:6887`) |
 
 ### Divergences
 
-- 2027-01-03 (the counterpart-harvest lane) — **the row's "not one of their names" was a FALSE
+- 2027-01-01 (the counterpart-harvest lane) — **the row's "not one of their names" was a FALSE
   absence, and the deferred row's blocker is STALE.** The row said the port's
   `local_activity_marker_records_activation_index` matches no upstream leg. Searching upstream by
   the **scenario** — "a local activity marker records the position it was delivered in" — finds the
@@ -3463,7 +3463,7 @@ builder's mutator closure had been replaced by `complete_time`, so the index sta
   `unchunked_held_la_resolutions_preserve_separate_activations` and
   `cancel_does_not_pull_resolution_from_later_activation` become writable. The searches that
   produced this are recorded in [docs/LEDGER-AUDIT.md](LEDGER-AUDIT.md) §"Absence claims must be
-  searched by scenario, not by our strings" (2027-01-03).
+  searched by scenario, not by our strings" (2027-01-01).
 
 - 2027-01-01 — **Empty id / label fails instead of panicking.** Their `EventGroup::new` /
   `with_label` assert. Blood has no panic-and-catch; the constructors fail `EventGroupError`.
@@ -3481,12 +3481,12 @@ builder's mutator closure had been replaced by `complete_time`, so the index sta
   `cancel_does_not_pull_resolution_from_later_activation` need the Fanout replay driver in
   `replay_tests.blood` (Qwen's file). The builder can now record the index; the drivers are not
   cheap and are not this lane's.
-  > **2027-01-03 (the counterpart-harvest lane) — the Fanout half of this blocker is also GONE.**
+  > **2027-01-01 (the counterpart-harvest lane) — the Fanout half of this blocker is also GONE.**
   > The Fanout driver landed with Lane 7 (`RdFanoutWorkflow`, `replay_tests.blood:535`; the
   > L0-i deferred table's `local_activity_fanout_replay` row is marked `✓ LANDED (Lane 7)`). The
   > **remaining** blocker for the three legs is the **branching responder** — upstream's `respond`
   > closure matches on the activation's JOB NAMES, and the port's `RdReplayMode::Respond { on_first }`
-  > is a fixed three-variant enum. See the 2027-01-03 entry at the top of this section's
+  > is a fixed three-variant enum. See the 2027-01-01 entry at the top of this section's
   > Divergences for the full citation set, and the L0-i deferred table's three corrected rows.
 - 2027-01-01 — **`stickyness.rs` is unrelated.** Those three integ legs still need a real server
   and the lang SDK sticky worker (L0-c). Event groups do not unblock them.
@@ -3603,7 +3603,7 @@ lane adds one test file.
   server: a `ListWorkflowExecutions` answer is 555 bytes uncompressed and 378 bytes gzipped.
 - 2027-01-01 — **`ListNamespaces` and `DescribeNamespace` are not ported** (14 of the 123
   `WorkflowService` RPCs are).
-  **SUPERSEDED (the client RPC-surface lane, PR #110, 2027-01-04)** — `ListNamespaces`
+  **SUPERSEDED (the client RPC-surface lane, PR #110, 2027-01-02)** — `ListNamespaces`
   **is** ported (`packages/client/namespace_rpc.blood:32`, `rpc: "ListNamespaces"`).
   `DescribeNamespace` still has no public `Client.*` wrapper — it is used internally by the
   registry (`packages/client/worker_registry.blood`) — so it remains unported as a *public*
@@ -3893,7 +3893,7 @@ is named so the parity claim is traceable.
 | 6 | `la_cancel_from_lang_delivers_a_cancel_task_to_the_running_activity` | `local_activities.rs::can_cancel_in_flight` | matched |
 | 7 | `la_cancel_from_lang_drops_an_activity_that_was_never_dispatched` | `local_activities.rs::cancel_all_in_run_drops_la_not_yet_dispatched` | matched |
 | 8 | `la_slot_gate_holds_the_second_activity_until_the_first_completes` | `local_activities.rs::max_concurrent_respected` | matched |
-| 9 | `la_query_reaches_lang_while_the_activity_is_outstanding` | `queries.rs::a_cached_run_takes_the_next_task_after_a_legacy_query_fails_to_catch_up` (the LA side) | matched — the DoNothing SUPERSEDE divergence pin: their `buffer_wft_if_outstanding_work` `wft.is_some()` term would buffer a task for a run held for its local activities (managed_run.rs:1000-1017); the port's busy predicate checks only `activation_outstanding` (workflows.blood:952-958), so the query is delivered at once. Dated 2027-01-03 in the EOF log |
+| 9 | `la_query_reaches_lang_while_the_activity_is_outstanding` | `queries.rs::a_cached_run_takes_the_next_task_after_a_legacy_query_fails_to_catch_up` (the LA side) | matched — the DoNothing SUPERSEDE divergence pin: their `buffer_wft_if_outstanding_work` `wft.is_some()` term would buffer a task for a run held for its local activities (managed_run.rs:1000-1017); the port's busy predicate checks only `activation_outstanding` (workflows.blood:952-958), so the query is delivered at once. Dated 2027-01-02 in the EOF log |
 | 10 | `la_backoff_above_the_local_retry_threshold_reports_a_backoff_to_lang` | `local_activities.rs::respects_timer_backoff_threshold` | matched |
 | 11 | `la_non_retryable_failure_is_reported_to_lang_without_a_retry` | `local_activities.rs::respects_non_retryable_error_types` | matched |
 | 12 | `la_resolution_records_a_local_activity_marker_command` | their `completion_mock_fn`'s deep `RecordMarker` assert | matched |
@@ -4236,14 +4236,14 @@ of this entry (the gatekeeper fans it out; this lane is stage 1 only).
 | --- | --- | --- | --- | --- |
 | 1 | `workflow_tests/replay.rs::replay_using_wf_function` | same name | matched shape: the replayer × `TimersWf` × `canned_long_sequential_timers(10)` — ten sequential timers, each firing in its own workflow task, replayed through the REAL user fn. Their leg runs a full SDK worker over the core replay worker; ours the lang `WorkflowReplayer` (the same drive loop) | matched |
 | 2 | `core_tests/workflow_tasks.rs::single_timer` (the `wt_single_timer` shape) | `timers_wf schedules a timer, FireTimer unblocks it, the loop schedules the next` | their core leg HAND-PLAYS the commands; ours drives the real fn through `drive_activation_for` (init → `StartTimer(seq=1)` → `FireTimer(1)` → `StartTimer(seq=2)` → `FireTimer(2)` → complete with `"2 timers fired"`) | different |
-| 3 | `workflow_context.rs`'s `workflow_time()` API — **CORRECTED 2027-01-03: the "(no dedicated test)" annotation was a FALSE absence** (see the dated note below) | `workflow_time is the activation's workflow-time clock` | the clock is the activation timestamp (proto round-trip asserted: `1767225600`), `.None` before the first WFT start | matched |
+| 3 | `workflow_context.rs`'s `workflow_time()` API — **CORRECTED 2027-01-01: the "(no dedicated test)" annotation was a FALSE absence** (see the dated note below) | `workflow_time is the activation's workflow-time clock` | the clock is the activation timestamp (proto round-trip asserted: `1767225600`), `.None` before the first WFT start | matched |
 | 4 | `workflow_context.rs`'s `random()` / `WorkflowRandomState` | `the random stream is deterministic from the randomness seed` | same seed → same draws; a different seed → different draws; `UpdateRandomSeed` overrides the init seed | different |
 | 5 | the live oracle (their `timer_workflow_history.bin`'s source workflow) | `live: a timer workflow runs end-to-end and the result proves the timers fired` | 2 sequential timers on the dev server (3 WFTs, `NewWFT` ×3 in the transcript); `get_result` = `"2 timers fired"` — the workflow completes only after BOTH `FireTimer` jobs | matched |
 | 6 | `workflow_replayer_tests.rs::workflow_replayer_reports_nondeterminism` (UPGRADED) | same name (`replay_tests.blood`) | the nondeterminism branch now calls the real `timer()` API instead of pushing `StartTimer` by hand — the NDE still lands (the recorded history has no timer), and the timer seq is now their timer counter's 1, not the activity counter's 2 | matched |
 
 ### Divergences
 
-- 2027-01-03 (the counterpart-harvest lane) — **row 3's "(no dedicated test)" was a FALSE absence.**
+- 2027-01-01 (the counterpart-harvest lane) — **row 3's "(no dedicated test)" was a FALSE absence.**
   The row claimed no upstream leg exercises `workflow_time()`. Searching upstream for the
   **scenario** (the *observable* — "the activation's timestamp IS the workflow clock") rather than
   for the *API name* finds **three** upstream legs that assert exactly that observable, and the
@@ -4257,7 +4257,7 @@ of this entry (the gatekeeper fans it out; this lane is stage 1 only).
 
   The searches that produced the null (and the ones that did not) are recorded in
   [docs/LEDGER-AUDIT.md](LEDGER-AUDIT.md) §"Absence claims must be searched by scenario, not by
-  our strings" (2027-01-03). **The verdict does not move** — the row was already `matched`, and the
+  our strings" (2027-01-01). **The verdict does not move** — the row was already `matched`, and the
   port's test asserts the *source* of the clock, which is a **stronger** claim than upstream's
   (upstream's legs assert the clock's *value*; only the `workers.rs` pair asserts its *source*).
   What moves is the **annotation**: the row is no longer "no dedicated test", it names the three
@@ -4270,7 +4270,7 @@ of this entry (the gatekeeper fans it out; this lane is stage 1 only).
   same API; the port's leg is the one that pins the semantics upstream's `workflow_context.rs:551-558`
   actually implements.
 
-  **Follow-up (named, not hidden) — RESOLVED 2027-01-03:** upstream's
+  **Follow-up (named, not hidden) — RESOLVED 2027-01-02:** upstream's
   `local_activities.rs::legacy_query_must_not_execute_local_activity` (4 rstest cases:
   `task_started` × `cached` × `unchunked`) is **LANDED** —
   `packages/core/legacy_query_la_tests.blood:189` `test "legacy_query_must_not_execute_local_activity"`
@@ -4519,9 +4519,9 @@ Extends stage 4's interceptors-as-data. No trait objects, no `packages/sdk/workf
 | `tuner` (`TunerHolder`, fixed-size) | **landed** — dealer uses the tuner's slots; mutually exclusive with `max_outstanding_*`. Unset still uses the 2-slot hello-world default, not their 100 |
 | `evict_cached_workflows_on_shutdown` | **landed** — forwarded and copied onto the workflow stream at run |
 | `versioning_build_id` | **landed subset** — `WorkerVersioningStrategy::None { build_id }` only |
-| `WorkerDeploymentOptions` / `WorkerDeploymentBased` | **landed 2027-01-05** — `WorkerOptions.deployment_options` → `WorkerVersioningStrategy.WorkerDeploymentBased`; poll and completion send `deployment_options`. `LegacyBuildIdBased` is still absent |
+| `WorkerDeploymentOptions` / `WorkerDeploymentBased` | **landed 2027-01-02** — `WorkerOptions.deployment_options` → `WorkerVersioningStrategy.WorkerDeploymentBased`; poll and completion send `deployment_options`. `LegacyBuildIdBased` is still absent |
 | plugins (`worker_plugin`) | **deferred 2027-01-01** — proc-macro surface, no oracle without the macro. The replayer's eager plugin (Lane 7) stays the seed |
-| heartbeat throttle, eager-activity reservations, ~~`workflow_failure_errors` sets~~, Nexus poller, WASM | **deferred 2027-01-01** — not on core `WorkerConfig`, or core rejects `enable_nexus`. **The `workflow_failure_errors` sets LANDED 2027-01-04** (`packages/core/worker.blood:197` / `:200`) — the rest of the row still holds |
+| heartbeat throttle, eager-activity reservations, ~~`workflow_failure_errors` sets~~, Nexus poller, WASM | **deferred 2027-01-01** — not on core `WorkerConfig`, or core rejects `enable_nexus`. **The `workflow_failure_errors` sets LANDED 2027-01-02** (`packages/core/worker.blood:197` / `:200`) — the rest of the row still holds |
 | `enable_local_activities` auto-on when both are registered | **deferred 2027-01-01** — their `to_core_options` sets it; the activity poller has no local-activity branch, so turning the flag on would lie |
 | `{pid}@{hostname}` when connection identity is empty | **deferred 2027-01-01** — no hostname API without adding `Env` to `Worker.new`; live callers set an identity |
 | activity-inbound / client interceptor trait objects | **deferred 2027-01-01** — data hooks only. Client RPC wiring is `packages/client` |
@@ -5752,7 +5752,7 @@ cancel-external-upsert-patch/timer-commands/LA-cancel-backoff) assert on HISTORY
 machine family is matched in `packages/core/event_groups_tests.blood` (Lane 3 + the stage-6
 cancellations); the SDK-level context surface lands through legs 5/6/7/12/13 above.
 
-> **2027-01-03 (the counterpart-harvest lane) — the sentence above is a PARTLY FALSE absence,
+> **2027-01-01 (the counterpart-harvest lane) — the sentence above is a PARTLY FALSE absence,
 > and so is the heading under it.** Two claims are corrected:
 >
 > 1. **"the CORE machine family is matched in `packages/core/event_groups_tests.blood`" does NOT
@@ -5810,10 +5810,10 @@ cancellations); the SDK-level context surface lands through legs 5/6/7/12/13 abo
 >    names are its own; the *behaviour* is upstream's.
 
 ### The stage-6 context/options API (no dedicated legs — exercised by the above)
-<!-- CORRECTED 2027-01-03 (the counterpart-harvest lane): "no dedicated legs" is a FALSE
+<!-- CORRECTED 2027-01-01 (the counterpart-harvest lane): "no dedicated legs" is a FALSE
      absence -- upstream HAS dedicated legs for this surface. The heading's parenthetical is
      wrong; the item list below is right. See the dated note immediately above this heading
-     (and the 2027-01-03 entry at the top of this section's Divergences) for the upstream legs
+     (and the 2027-01-01 entry at the top of this section's Divergences) for the upstream legs
      and the named follow-up. -->
 
 `WorkflowContext.event_groups` (the `ActiveEventGroups` scope) + `record_command`'s merge onto
@@ -5829,7 +5829,7 @@ fields (Activity / Child / Signal / CancelExternal / LocalActivity / CAN / Timer
 
 ### Divergences (dated)
 
-- 2027-01-03 (the counterpart-harvest lane) — **the stage-6 context/options API HAS dedicated
+- 2027-01-01 (the counterpart-harvest lane) — **the stage-6 context/options API HAS dedicated
   upstream legs; the "no dedicated legs" heading above is withdrawn.** Upstream's
   `event_groups.rs::event_groups_cancel_external_upsert_and_patch_commands` @1222 exercises the
   whole surface in one workflow (`CancelAndMetadataWf::run` @1139): `with_event_group` @1142,
@@ -5842,7 +5842,7 @@ fields (Activity / Child / Signal / CancelExternal / LocalActivity / CAN / Timer
   by name anywhere in `packages/`"). **`event_groups_cancel_external_upsert_and_patch_commands` is
   the named follow-up.** The searches are in
   [docs/LEDGER-AUDIT.md](LEDGER-AUDIT.md) §"Absence claims must be searched by scenario, not by
-  our strings" (2027-01-03). **The port's own names** — `clone_token` / `clone_token_handles` /
+  our strings" (2027-01-01). **The port's own names** — `clone_token` / `clone_token_handles` /
   `LABackoffLink` / `LABackoffData` / `IssuedOp` / `TokenHandles` / `ResolvedOutcome.Backoff` —
   have **no upstream counterpart** (`rg` over `~/Projects/sdk-rust/crates` → no hits); upstream's
   equivalents are `LATimerBackoffFut` and `activity_resolution::Status::Backoff`, whose API
@@ -6253,7 +6253,7 @@ the line it corrects.
   **FIXED 2027-01-02 (audit #5)** — `:4334` now says the nexus machines are NOT ported.
   (Also note: "the 15 match upstream leg for leg" is **14 of 15** — `ACTIVITY` carries 4
   port-only rows for the immediate-cancel divergence; `docs/MACHINE-INV.md` §3c has said so
-  since 2027-01-03.)
+  since 2027-01-02.)
 - **2027-01-01 — `docs/CLONE-MAP.md:2757`'s heading count is behind.** The heading reads
   "### Parity — the 55 ported tests" but the table under it has **63** rows (numbered
   1–59 plus `41a`–`41d`, one upstream test split into four legs), all carrying a verdict
@@ -6912,7 +6912,7 @@ server is up. Offline they skip on `TEMPORAL_LIVE`.
 - 2027-01-01 — **Describe vs list is field-wise**, not prost `Eq`. We do not hold both decoded heartbeats as owned values at once. Compared: instance key, task queue, identity, environment, status.
 - 2027-01-01 — **`ListWorkers` and `DescribeWorker` are RPCs 29 and 30 of 123.** `git grep` only sees tracked files, so `status.sh` reports 30 once these wrappers are committed.
 
-## The integ-sweep tail — the `legacy_query_must_not_execute_local_activity` gap (2027-01-03, branch `feat/integ-tail`)
+## The integ-sweep tail — the `legacy_query_must_not_execute_local_activity` gap (2027-01-01, branch `feat/integ-tail`)
 
 The live-integration sweep (PR #91) left six groups of `integ_tests/` legs named as needing
 surfaces. This lane re-verified each prerequisite IN THE TREE and ported the legs whose
@@ -6945,40 +6945,40 @@ The three claims, one for one:
 
 ### Divergences
 
-- 2027-01-03 — **the port scans for the two activations instead of assuming their indices.**
+- 2027-01-01 — **the port scans for the two activations instead of assuming their indices.**
   Upstream's two cases put the query activation and the activity-resolution activation in
   OPPOSITE orders (`!task_started` → the query first; `task_started` → the resolution first),
   and upstream's assertions are index-specific. The port scans for both, in the order the
   harness produces them, and asserts each one's timestamp where it appears — the same
   observable, the repo's "WAIT FOR THE OBSERVABLE" convention.
-- 2027-01-03 — **the query's timestamp is unchanged relative to the PREVIOUS activation, not
+- 2027-01-01 — **the query's timestamp is unchanged relative to the PREVIOUS activation, not
   relative to `first_task_time` in every case.** Upstream asserts the unchangedness only in the
   `!task_started` case (in the `task_started` case upstream's resolution activation runs first
   and advances the clock). The port asserts the SAME invariant in both cases — the query
   activation's timestamp equals the activation before it — and upstream's `!task_started`
   assertion is reproduced verbatim (the query activation's timestamp IS `first_task_time`).
-- 2027-01-03 — **the local-activity claim is asserted WITHOUT the race.** Upstream races the
+- 2027-01-01 — **the local-activity claim is asserted WITHOUT the race.** Upstream races the
   activity poll against the query handling and panics if the activity arrives; the port asserts
   the same end state — the LA manager holds no outstanding activity — which is what the race
   establishes. The port's activity poller is `Manual` with a single `.Dead {}` step, so an
   activity task would also be observable as the step being consumed.
-- 2027-01-03 — **the clock's base is the port's builder's, not upstream's.** Upstream stamps
+- 2027-01-01 — **the clock's base is the port's builder's, not upstream's.** Upstream stamps
   every event's time to `100 + event_id`; the port's builder stamps `1_700_000_000 + event_id`.
   The RELATION the leg asserts (the activation's timestamp IS the history's event time) is
   unchanged — the same adaptation the `unchunked_history_skips_jobless_tasks` leg documents.
-- 2027-01-03 — **the port reads the history's last event's time off the builder's public
+- 2027-01-01 — **the port reads the history's last event's time off the builder's public
   `events` field** rather than adding a `last_event` helper to the production builder (the
   production `packages/core` files are another lane's).
-- 2027-01-03 — **the poll-count check is off** (`cfg.enforce_correct_number_of_polls = false`,
+- 2027-01-01 — **the poll-count check is off** (`cfg.enforce_correct_number_of_polls = false`,
   the setting the `gap_*_tests.blood` legs use). The leg's OWN assertions are the claims; the
   harness's "every canned response was taken" tally cannot be satisfied when the run's workflow
   task is deliberately left undelivered in the `!cached` half (upstream's leg ends on the
   eviction too). The legacy-query tally (`num_expected_legacy_query_resps = 1`) stays ON.
-- 2027-01-03 — **the eviction is requested explicitly** with `Worker.request_workflow_eviction`
+- 2027-01-01 — **the eviction is requested explicitly** with `Worker.request_workflow_eviction`
   (the port's seam for upstream's `core.request_workflow_eviction(&run_id)`, the same call the
   `run_cache_tests.blood` legs use) rather than arriving on its own.
 
-## Job-name command table — the three LA marker legs (2027-01-03, branch `feat/gap-fixes-9`)
+## Job-name command table — the three LA marker legs (2027-01-01, branch `feat/gap-fixes-9`)
 
 Their `respond` closure matches an activation's job names. Blood cannot store that closure,
 and `RdReplayMode::Respond { on_first }` is a fixed three-variant enum for one workflow. The
@@ -6997,7 +6997,7 @@ straight replays of a prebuilt history. All three pass offline, by name, in
 `[(1, 2, 0), (2, 1, 0), (3, 1, 1), (4, 2, 1)]`, and replay reproduces the live activations.
 
 The ledger cells at the L0-i deferred table (`:2622-2624`) are marked LANDED. The older
-duplicate rows under them (the `activation_index` note and the 2027-01-03 correction) are
+duplicate rows under them (the `activation_index` note and the 2027-01-01 correction) are
 historical and superseded by this section. `local_activity_marker_records_activation_index`
 stays `different`: it pins the builder sink, not the machine behaviour this table ports.
 
@@ -7025,11 +7025,11 @@ Checked, not landed:
 
 ### Divergences
 
-- 2027-01-03 — **the responder is a job-name table, not a closure and not a new `RdReplayMode` variant.** `RdReplayMode` stays the fixed enum the gold/fanout legs use. These three legs do not go through it.
-- 2027-01-03 — **`unchunked_held_la_resolutions_preserve_separate_activations` did not need the table.** Upstream pushes explicit commands at explicit steps. The "branching responder" correction (2027-01-03) over-applied a blocker that belongs only to `each_local_activity_marker_records_its_position`. The history builder and the held-resolution path were already sufficient. Verified by running the leg, not by re-reading the ledger.
-- 2027-01-03 — **`cancel_does_not_pull_resolution_from_later_activation` uses the table for the seq branch** (`["la-1"]` cancels 3, `["la-3"]` completes). Upstream matches on `seq` inside the test loop, which is the same selection.
+- 2027-01-01 — **the responder is a job-name table, not a closure and not a new `RdReplayMode` variant.** `RdReplayMode` stays the fixed enum the gold/fanout legs use. These three legs do not go through it.
+- 2027-01-01 — **`unchunked_held_la_resolutions_preserve_separate_activations` did not need the table.** Upstream pushes explicit commands at explicit steps. The "branching responder" correction (2027-01-01) over-applied a blocker that belongs only to `each_local_activity_marker_records_its_position`. The history builder and the held-resolution path were already sufficient. Verified by running the leg, not by re-reading the ledger.
+- 2027-01-01 — **`cancel_does_not_pull_resolution_from_later_activation` uses the table for the seq branch** (`["la-1"]` cancels 3, `["la-3"]` completes). Upstream matches on `seq` inside the test loop, which is the same selection.
 
-## History JSON codec — the variants real histories contain (2027-01-03, branch `feat/gap-fixes-9`)
+## History JSON codec — the variants real histories contain (2027-01-01, branch `feat/gap-fixes-9`)
 
 PR #93 landed 5 attribute variants and named "the other ~55" as the gap, failing closed
 by name. Measured before extending, rather than grinding the enum.
@@ -7053,7 +7053,7 @@ a non-`Z` timestamp, a populated `links` / `user_metadata`, or `Payload.external
 Not this slice: the canned-builder variants. They are synthetic proto, not a history a
 JSON leg decodes. Covering them would be the next codec pass, not a fixture gap.
 
-## Skip-reason sweep (2027-01-03, branch `feat/gap-fixes-9`)
+## Skip-reason sweep (2027-01-01, branch `feat/gap-fixes-9`)
 
 Every `std.test.skip(` in `packages/` was re-checked against the tree. No named blocker
 had disappeared, so no leg was un-skipped.
@@ -7126,7 +7126,7 @@ whose names are the `live:` family, not `live integ:`). Offline the 8 legs skip.
 | `workflow_tests.rs::history_out_of_order_on_restart` | the SET is ported. **LANDED** (`packages/sdk/worker_restart_live_tests.blood`): LA+activity+timer, then LA+timer+activity, same type name, `get_result` is `Failed`. The SDK worker leaves `enable_local_activities` false; the test sets the package-visible flag (the core poller already serves LAs). Stop waits for `TimerStarted`, not the activity — stopping earlier left the WFT at attempt > 1 and the convert did not fire | different — LANDED (branch `feat/worker-restart`): SDK live leg; stop on `TimerStarted` rather than their notify; LA flag set in the test |
 | `workflow_tests.rs::pass_timer_summary_to_metadata` | `TimerOptions.summary` — **LANDED** by the tail lane (branch `feat/start-options`, 2027-01-02): the field + the `StartTimer` command's `user_metadata` (their `command_with_metadata`'s summary leg; their `CancelTimer` is `push_command_no_metadata`, so START only) + the offline leg `packages/sdk/timer_tests.blood::pass_timer_summary_to_metadata` asserting the recorded command's `user_metadata`. The `CompletionExpect` rows check command types only, so the port's leg is the direct-drive shape — dated in the leg's doc | different — LANDED (branch `feat/start-options`): the offline leg; the direct-drive harness dated |
 | `queries_tests.rs::queries_handled_before_next_wft` | `buffer_wft_if_outstanding_work` — **LANDED** (`packages/core/live_integ_tail_tests.blood`, branch `feat/wft-buffer`): the poll loop now buffers a NEW task when the run holds an ACTIVATION (`tb_buffer`/`tb_take_next` mirror `BufferedTasks`, workflows.blood:3198-3292; the busy predicate is `outstanding` + `activation_outstanding`, :952-958). The leg's choreography diverges from theirs — init completes BEFORE the query RPCs (their continuously-extracting stream lets the first query race the init attach), the signal rides the SECOND query (the port extracts LAZILY, so a late first-query WFT can land behind the signal's), and NO sleep (the scan loop's next poll waits for the observable). Kinds assert `[query, query, signal, eviction]` | different — LANDED (branch `feat/wft-buffer`): the live leg; the lazy-extraction topology + second-query signal dated |
-| `workflow_tests.rs::shutdown_aborts_actively_blocked_poll` | covered AT A DIFFERENT LAYER, verified 2027-01-03: `packages/sdk/poll_shutdown_live_tests.blood::live: stop during a parked poll exits promptly and the queue still completes` proves a parked long poll unblocks on the stop request (`elapsed_ms < 8000`, then a new run on the same queue completes). The core's `fail .ShutDown` is `packages/core/worker.blood` (a disabled poller). Their `PollError::ShutDown` on an in-flight poll is that SDK observable, not a missing core leg | different — covered at the SDK layer (`poll_shutdown_live_tests.blood`); core `fail .ShutDown` is the disabled-poller arm |
+| `workflow_tests.rs::shutdown_aborts_actively_blocked_poll` | covered AT A DIFFERENT LAYER, verified 2027-01-02: `packages/sdk/poll_shutdown_live_tests.blood::live: stop during a parked poll exits promptly and the queue still completes` proves a parked long poll unblocks on the stop request (`elapsed_ms < 8000`, then a new run on the same queue completes). The core's `fail .ShutDown` is `packages/core/worker.blood` (a disabled poller). Their `PollError::ShutDown` on an in-flight poll is that SDK observable, not a missing core leg | different — covered at the SDK layer (`poll_shutdown_live_tests.blood`); core `fail .ShutDown` is the disabled-poller arm |
 | `queries_tests.rs::fail_legacy_query` (the `with_nde: true` case) | `live integ: fail_legacy_query (with_nde) — an unmatched timer fails the legacy query with TMPRL1100` | matched |
 | `workflow_tests/cancel_wf.rs::workflow_cancellation_propagates_to_operations` | `join!` + `wait_condition` + a child workflow + a local activity, all cancelled together — **LANDED** (branch `feat/wait-condition`, 2027-01-02): `WorkflowContext.wait_condition`/`wait_condition_with_options` (`packages/workflow`) + the SDK live leg `packages/sdk/cancel_wf_live_tests.blood::live: workflow_cancellation_propagates_to_operations`. Their `tokio::join!` over five futures is the port's SEQUENTIAL body (replay-from-the-top re-executes every call site; the first unresolved `.Err(.Pending)` propagates — the sequential IS the join; `std.tasks`' `Task.join`/`all`/`race` serve the FORK side). The timer COLLAPSES (cancel-before-send — its cancellation is asserted through the parent's `TimerResult::Cancelled`); the child + activity + LA cancel through the server events; the run ends CANCELLED carrying the activity's `ACTIVITY_ID_NOT_STARTED` details | different — LANDED (branch `feat/wait-condition`): the SDK live leg; `join!` = sequential re-execution + the timer collapse + the child's `.Ok`-path cancel dated |
 | `workflow_tests/cancel_wf.rs::wf_completing_with_cancelled` | the named leg exists: `packages/sdk/update_cancel_patch_tests.blood::wf_completing_with_cancelled — the fired timer then the cancel request end the run with CancelWorkflowExecution`. It drives `[InitializeWorkflow]` → `[StartTimer]`, then `[FireTimer, CancelWorkflow]` → `[CancelWorkflowExecution]` with empty details. Their canned-history interceptor is the direct-drive shape (the core twin remains `wt_timer_then_cancel_req`) | different — LANDED by name (`update_cancel_patch_tests.blood`); direct-drive, not the canned-history interceptor |
@@ -7180,7 +7180,7 @@ whose names are the `live:` family, not `live integ:`). Offline the 8 legs skip.
 - 2027-01-02 — **`fail_legacy_query`'s `with_nde: true` case is the NONDETERMINISM path**
   (`TMPRL1100`). The note that it needed `workflow_types_to_failure_errors` was wrong (a
   legacy query's kind is `LegacyQuery`); the real gap was `wm_error_message` omitting their
-  Display prefix. **LANDED 2027-01-05** (`feat/core-seams`): the sibling live leg.
+  Display prefix. **LANDED 2027-01-02** (`feat/core-seams`): the sibling live leg.
 - 2027-01-02 — **the legacy-query legs assert the QUERY CALLER's error, not a status code.**
   Their `err_msg.contains(query_err)` becomes the port's `WorkflowQueryError`'s message
   (`Rpc { status }` / `NotFound { status }` / `Other { message }`) containing `"oh no broken"` —
@@ -7371,7 +7371,7 @@ maps an activity's cancellation to the run's terminal result; the drive's resolu
   `live: workflow_failed_cancellation_propagates_details…`). No sleeps: every wait is the
   observable (the run's completion / the recorded history); unique task-queue + workflow ids per
   leg.
-## Dev-server namespace rate limit (2027-01-03, branch `feat/live-ratelimit`)
+## Dev-server namespace rate limit (2027-01-01, branch `feat/live-ratelimit`)
 
 Banked next to the other dev-server behaviors (eventually-consistent list, no self-signal,
 reserved `grpc-timeout`, long polls parking ~1s).
@@ -7451,7 +7451,7 @@ charged. Other codes are still forwarded, matching `SimpleMaximum`. Offline proo
 `simple_maximum_does_not_forward_namespace_throttle`. Divergence dated here: we do not
 surface a namespace throttle as a failed activation.
 
-## The three query legs — the NDE is the empty command queue, not the throttle (2027-01-03, branch `feat/status-cacheless`)
+## The three query legs — the NDE is the empty command queue, not the throttle (2027-01-01, branch `feat/status-cacheless`)
 
 Re-checked in tree after PR #101, not re-ported. The query-alongside pump and the job-name
 responder still do not unlock these three. The remaining blocker is history-apply
@@ -7463,7 +7463,7 @@ nondeterminism, narrowed to one symbol.
 | `core_tests/queries.rs::legacy_query_combined_with_timer_fire_repro` | the same |
 | `core_tests/queries.rs::a_cached_run_takes_the_next_task_after_a_legacy_query_fails_to_catch_up` | the same. Two of three asserts already matched on the gap-fixes-7 drive; the third (zero query RPCs) does not |
 
-**RESOLVED 2027-01-04** (`feat/wft-buffer`): all three land. The catch-up leg's zero-query-RPC
+**RESOLVED 2027-01-02** (`feat/wft-buffer`): all three land. The catch-up leg's zero-query-RPC
 observable is produced by the AutoFail reason normalization, not by suppressing the `LegacyQuery`
 arm — their `AutoFail` completion carries `complete_resp_chan: None` (`managed_run.rs:1795-1799`),
 so it completes with `is_autocomplete = true` and the reason normalizes to `Unspecified`
@@ -7608,7 +7608,7 @@ counts went `priv`), build 6/6, `status.sh --check` + `count-parity --check --se
 green, README's Status block re-measured. The three ledger rows' status cells moved
 `deferred` → `different`, so docs/COUNTS.md's canonical lines re-tallied with them
 (611 rows: 486 matched · 92 different · 31 deferred · 2 unclassified).
-## `worker_heartbeat_sticky_cache_miss` — the flake was the leg's empty replay reply (2027-01-03, branch `feat/sticky-flake`)
+## `worker_heartbeat_sticky_cache_miss` — the flake was the leg's empty replay reply (2027-01-01, branch `feat/sticky-flake`)
 
 Not a port bug in the sticky-cache-miss refetch, and not upstream nondeterminism. Eight isolated
 runs at `dc9b017` produced the same activation sequence every time:
@@ -7632,7 +7632,7 @@ stand-in must do the same. `cache_miss_ok` already re-issues its timer on a repl
 now does too (the original 2s timer, seq 1). Fire and eviction are still completed for whichever
 job arrives. The refetch path is unchanged. The row stays `matched`.
 
-## Finished-run retention — rejection keeps the run; success-at-cache-0 still drops (2027-01-03, branch `feat/sticky-flake`)
+## Finished-run retention — rejection keeps the run; success-at-cache-0 still drops (2027-01-01, branch `feat/sticky-flake`)
 
 Upstream keeps a completed run in the workflow cache until its eviction activation completes.
 `process_post_activation` (`workflow_stream.rs`, the "no more work and we reported workflow
@@ -7661,7 +7661,7 @@ Two different holes on our side, checked against the named collisions:
   default would break that pin. `query_after_execution_complete (evict)` keeps the cache-of-one
   workaround so `keep_finished` retains the run; the reason is written at the leg.
 
-## The RPC surface becomes an inventory — "30 of 123" is re-derived (2027-01-04, branch `feat/client-rpc-surface`)
+## The RPC surface becomes an inventory — "30 of 123" is re-derived (2027-01-01, branch `feat/client-rpc-surface`)
 
 The README published `WorkflowService RPCs: 30 of 123`. Thirty is the number of distinct
 `rpc: "Name"` names the client package's wrappers name — but 123 is the proto's **declaration**
@@ -7726,12 +7726,12 @@ paragraph, so the next reader can pick items off it.
 
 ### Divergences
 
-- 2027-01-04 — **`ListNamespaces` sends an EMPTY `temporal-namespace` header, not an absent one.** Upstream's `proxier!` entry for this RPC is the one WorkflowService entry with NO `namespaced_request!` closure — it lists every namespace, so no namespace reaches the wire. This port's `Connection.call_metadata` always appends the header, so the value is empty. Same convention as the already-ported `GetSystemInfo` (also non-namespaced upstream).
-- 2027-01-04 — **`ShutdownWorker`'s no-retries policy stays at the call site.** Upstream inserts `RetryConfigForCall(RetryOptions::no_retries())` on the request in `crates/sdk-core/src/worker/client.rs` — the `proxier!` entry itself carries only `namespaced_request!`. This port's `CallControls` carries the same override as `RpcOptions.retry_options`, so the caller passes it and the wrapper does not force it. `shutdown_worker_is_not_retried_under_the_no_retries_override` and `shutdown_worker_would_be_retried_without_the_override` pin both sides.
-- 2027-01-04 — **The activity visibility wrappers return the raw response.** Upstream's `Client::list_activities` returns a lazy `ListActivitiesStream` that follows pages and `Client::count_activities` returns an `ActivityExecutionCount` built from the aggregation groups (`crates/client/src/activity.rs`). This port returns one page plus the token, and the raw count response — the same substrate the workflow-visibility pair uses. The `ActivityExecutionCount` grouping type is upstream's own and is not ported.
-- 2027-01-04 — **The activity task-token completions have no caller yet.** Upstream's `AsyncActivityHandle` (`crates/client/src/async_activity_handle.rs`) picks the task-token path when the activity's identifier is a task token and the by-id path otherwise. That type is not ported, so the wrappers are raw substrate — the same state the by-id wrappers were in when they landed. The ledger names the missing caller.
-- 2027-01-04 — **`ShutdownWorker` has no core-side caller yet.** Upstream's `WorkerClient::shutdown_worker` lives in `crates/sdk-core/src/worker/client.rs`; the port's worker lives in `packages/core`, which this lane does not own. The wrapper is landed; the caller that a worker shutdown would use is not. The ledger row names it.
-## Query-expired ordering — checked before history apply (2027-01-04, branch `feat/wft-order`)
+- 2027-01-01 — **`ListNamespaces` sends an EMPTY `temporal-namespace` header, not an absent one.** Upstream's `proxier!` entry for this RPC is the one WorkflowService entry with NO `namespaced_request!` closure — it lists every namespace, so no namespace reaches the wire. This port's `Connection.call_metadata` always appends the header, so the value is empty. Same convention as the already-ported `GetSystemInfo` (also non-namespaced upstream).
+- 2027-01-01 — **`ShutdownWorker`'s no-retries policy stays at the call site.** Upstream inserts `RetryConfigForCall(RetryOptions::no_retries())` on the request in `crates/sdk-core/src/worker/client.rs` — the `proxier!` entry itself carries only `namespaced_request!`. This port's `CallControls` carries the same override as `RpcOptions.retry_options`, so the caller passes it and the wrapper does not force it. `shutdown_worker_is_not_retried_under_the_no_retries_override` and `shutdown_worker_would_be_retried_without_the_override` pin both sides.
+- 2027-01-01 — **The activity visibility wrappers return the raw response.** Upstream's `Client::list_activities` returns a lazy `ListActivitiesStream` that follows pages and `Client::count_activities` returns an `ActivityExecutionCount` built from the aggregation groups (`crates/client/src/activity.rs`). This port returns one page plus the token, and the raw count response — the same substrate the workflow-visibility pair uses. The `ActivityExecutionCount` grouping type is upstream's own and is not ported.
+- 2027-01-01 — **The activity task-token completions have no caller yet.** Upstream's `AsyncActivityHandle` (`crates/client/src/async_activity_handle.rs`) picks the task-token path when the activity's identifier is a task token and the by-id path otherwise. That type is not ported, so the wrappers are raw substrate — the same state the by-id wrappers were in when they landed. The ledger names the missing caller.
+- 2027-01-01 — **`ShutdownWorker` has no core-side caller yet.** Upstream's `WorkerClient::shutdown_worker` lives in `crates/sdk-core/src/worker/client.rs`; the port's worker lives in `packages/core`, which this lane does not own. The wrapper is landed; the caller that a worker shutdown would use is not. The ledger row names it.
+## Query-expired ordering — checked before history apply (2027-01-01, branch `feat/wft-order`)
 
 Verified in the current tree after PR #107 (retention moved; this check had not). Upstream
 `_incoming_wft` (`managed_run.rs:254`) AutoFails `Fatal("Query expired")` when
@@ -7769,7 +7769,7 @@ drops it on eviction, so `failed_completion` never sees it. Our poll loop supers
 for a run that still holds work (the `hold` decision in `workflows.blood`) instead of buffering
 it. Not fixed here.
 
-**RESOLVED 2027-01-04** (`feat/wft-buffer`), two ways, both dated in the EOF divergence log:
+**RESOLVED 2027-01-02** (`feat/wft-buffer`), two ways, both dated in the EOF divergence log:
 (1) the buffer now ports — a task arriving while the run holds an ACTIVATION buffers into the
 per-run `task_buffer` (`tb_buffer`/`tb_take_next`, workflows.blood:3198-3292); (2) the catch-up
 leg's zero-query-RPC observable lands via the AutoFail reason normalization — the port now matches
@@ -7778,7 +7778,7 @@ through the `LegacyQuery` arm (17cfbf0). The DoNothing state (an LA hold) keeps 
 SUPERSEDE path — a deliberate divergence their `wft.is_some()` term would buffer (pinned by
 `la_query_reaches_lang_while_the_activity_is_outstanding`).
 
-## `workflow_failure_errors` — the set, not the bool (2027-01-04, branch `feat/wft-order`)
+## `workflow_failure_errors` — the set, not the bool (2027-01-01, branch `feat/wft-order`)
 
 Their `WorkflowErrorType` has one variant, `Nondeterminism` (`worker/mod.rs:1884`).
 `WorkerConfig.workflow_failure_errors` is a `HashSet` of that, default empty.
@@ -7802,7 +7802,7 @@ per-type set, and a per-type miss that does not convert). Enumeration pinned out
 `packages/sdk/worker_restart_live_tests.blood`. The restart was already expressible
 (`Worker.run` + stop sink, then a second `Worker.new`). The missing convert was the
 machine-error arm. `fail_legacy_query` (`with_nde: true`) does not need the set: their convert requires
-`kind == Task`, and that leg's query failure is `LegacyQuery`. **LANDED 2027-01-05**
+`kind == Task`, and that leg's query failure is `LegacyQuery`. **LANDED 2027-01-02**
 (`feat/core-seams`): `wm_error_message`'s `Nondeterminism` arm is their Display, so the
 query RPC carries `[TMPRL1100]`.
 
@@ -7841,7 +7841,7 @@ task was already received. **Do not edit that production file from this lane**; 
 buffer work is in flight there. A test-side wait cannot observe an activation the
 machinery does not return.
 
-**RESOLVED 2027-01-04** (`feat/wft-buffer`): the buffer was ported (`tb_buffer` /
+**RESOLVED 2027-01-02** (`feat/wft-buffer`): the buffer was ported (`tb_buffer` /
 `tb_take_next`, `e10b3ce`) and this hang was RE-PROVED 20× — it did NOT fix it. Same
 signature, failure rate within noise (branch 13/40 vs baseline 4/20 at the 30s budget;
 180s traces: branch 3/3 hang, baseline 1/3; the post-merge re-proof is 5/20, hbm-run-*,
@@ -7936,7 +7936,7 @@ Proof, accumulated dev server (291 running workflows at the start; not restarted
 run); `history_out_of_order_on_restart` 20/20 after the `TimerStarted` wait (9/20 before
 it). Offline: `a_mismatched_replay_command_fails_the_workflow_when_configured`.
 
-## The WFT buffer lane — `buffer_wft_if_outstanding_work` (2027-01-04, branch `feat/wft-buffer`)
+## The WFT buffer lane — `buffer_wft_if_outstanding_work` (2027-01-02, branch `feat/wft-buffer`)
 
 This lane ports their `ManagedRun::buffer_wft_if_outstanding_work`
 (`managed_run.rs:1000-1017`) and the `BufferedTasks` it feeds (`workflow/mod.rs:1464-1527`),
@@ -7965,7 +7965,7 @@ returns the last slot — every slot back at baseline (`AllPermitsTracker.all_do
 
 ### Divergences (dated)
 
-- 2027-01-03 — **Option B busy predicate; the DoNothing state keeps SUPERSEDE.** Their busy
+- 2027-01-02 — **Option B busy predicate; the DoNothing state keeps SUPERSEDE.** Their busy
   predicate is `has_activation || about_to_issue_evict || self.wft.is_some() ||
   more_pending_work()` (`managed_run.rs:1000-1017`). The port buffers only on
   `activation_outstanding = true` (their `has_activation` / `more_pending_work()` terms, the
@@ -7978,7 +7978,7 @@ returns the last slot — every slot back at baseline (`AllPermitsTracker.all_do
   likewise keeps the port's cache-slot buffer (`s.buffered` + `evict_hint`, one task per run)
   rather than the run's task buffer; the same observable for the single-task legs M6 L0-b pins.
 
-- 2027-01-03 — **AutoFail normalizes the eviction reason; `complete_failed_activation` gains
+- 2027-01-02 — **AutoFail normalizes the eviction reason; `complete_failed_activation` gains
   `am_broken`.** Their machines-error completions carry `complete_resp_chan: None`
   (`managed_run.rs:1795-1799`, the `RunUpdateErr` `From`), so an `AutoFail` activation completes
   with `is_autocomplete = true`, which normalizes the eviction reason to `Unspecified`
@@ -7990,7 +7990,7 @@ returns the last slot — every slot back at baseline (`AllPermitsTracker.all_do
   `RetryableLegacyQuery`, so the catch-up leg's query is DROPPED (zero query RPCs) while the run
   still leaves the cache. The wev leg's pin flipped `.Nondeterminism` → `.Unspecified` to match.
 
-- 2027-01-04 — **The CAN leg's three commands (the immediate-cancel divergence, PR #102).**
+- 2027-01-02 — **The CAN leg's three commands (the immediate-cancel divergence, PR #102).**
   Their `query_replay_with_continue_as_new_doesnt_reply_empty_command` records a single
   `ContinueAsNewWorkflowExecution`: their `(ScheduleCommandCreated, .Cancel)` COLLAPSES (the
   schedule command drops, lang resolves `Cancelled(None)`). The port's immediate-cancel machine
@@ -8002,7 +8002,7 @@ returns the last slot — every slot back at baseline (`AllPermitsTracker.all_do
   leg's point (the query response is NOT replied on an empty-commands completion) holds either
   way; the count pins the port's truth. Landed 79e5da8, verdict `different`.
 
-- 2027-01-04 — **The live leg's choreography (the port extracts LAZILY).**
+- 2027-01-02 — **The live leg's choreography (the port extracts LAZILY).**
   `queries_handled_before_next_wft` (`packages/core/live_integ_tail_tests.blood:1879+`) diverges
   from their exact choreography in three measured ways: (1) TOPOLOGY — init completes BEFORE the
   query RPCs, because their continuously-extracting stream lets the first query race the init
@@ -8013,7 +8013,7 @@ returns the last slot — every slot back at baseline (`AllPermitsTracker.all_do
   (3) NO sleep — the scan loop's next poll waits for the observable. The kinds assert is
   `[query, query, signal, eviction]` (the eviction included via their `handle_eviction`).
 
-- 2027-01-04 — **The heartbeat hang is NOT the buffer (PR #111's hypothesis falsified).** The
+- 2027-01-02 — **The heartbeat hang is NOT the buffer (PR #111's hypothesis falsified).** The
   PR #111 section above ("The live-load class is not a jobs cap") traced
   `worker_heartbeat_failure_metrics`'s 30s timeout to `next_workflow_activation`, "the path whose
   comment says upstream's `buffer_wft_if_outstanding_work` is not ported." The buffer is now
@@ -8060,7 +8060,7 @@ batches and the live-leg 20× are in the run logs (`hb-run-*`, `hbb-run-*`, `hbt
 in line with the baseline's 4/20 — the buffer did not fix the hang.
 
 
-## Deferred triage — `wf_completing_with_continue_as_new` (2027-01-03, branch `feat/deferred-triage`)
+## Deferred triage — `wf_completing_with_continue_as_new` (2027-01-02, branch `feat/deferred-triage`)
 
 The leftovers row named a missing leg, not a missing surface. `canned_timer_then_continue_as_new`
 and `ContinueAsNewOptions.initial_versioning_behavior` → `into_request` → the CAN machine's
@@ -8074,12 +8074,12 @@ rows cannot see the attribute. Offline, no server. One targeted run green.
 
 ### Divergence
 
-- 2027-01-03 — **replay-from-the-top, not a persisted future.** Their `WfWithTimer` awaits the
+- 2027-01-02 — **replay-from-the-top, not a persisted future.** Their `WfWithTimer` awaits the
   timer then `continue_as_new` on the same future. The port re-executes; `timer()` returns
   `.Fired` once `apply_jobs` has recorded `FireTimer`, then issues the terminal command. The
   wire pair (StartTimer, then ContinueAsNew with AutoUpgrade) is their assert.
 
-## Deferred triage — `replay_old_patch_format` (2027-01-03, branch `feat/deferred-triage`)
+## Deferred triage — `replay_old_patch_format` (2027-01-02, branch `feat/deferred-triage`)
 
 The 2027-01-01 deferral said `apply_jobs` still skips `NotifyHasPatch` and `ctx.patched` was
 stage 2e. Both have since landed (`apply_jobs`'s `NotifyHasPatch` arm, `WorkflowContext.patched`,
@@ -8091,14 +8091,14 @@ stage 2e. Both have since landed (`apply_jobs`'s `NotifyHasPatch` arm, `Workflow
 timer shape). A clean replay is their `worker.run().unwrap()`. Offline, one targeted run green.
 The completion payload is an empty `Payload` (their `Ok(())`); the history accepted it.
 
-## Deferred triage — `failed_tasks_from_every_history_page_are_named` (2027-01-03)
+## Deferred triage — `failed_tasks_from_every_history_page_are_named` (2027-01-02)
 
 The 2026-12-31 note deferred this on `add_wfe_started_with_wft_timeout` (absent) and a paged
 mock client. Both are in the tree, and `packages/core/worker_tests.blood` already ports the
 leg by name: started id 21, previous 11, `failed_tasks == [8, 16]`, `previous_started_time`
 from event 11. The status cell was the stale part. No new test.
 
-## Deferred triage — `shutdown_aborts_actively_blocked_poll` (2027-01-03)
+## Deferred triage — `shutdown_aborts_actively_blocked_poll` (2027-01-02)
 
 The leftovers row already said the observable is covered at a different layer and then left the
 status `deferred`. Verified: `poll_shutdown_live_tests.blood` still parks `Worker.run`, stops it,
@@ -8106,7 +8106,7 @@ and asserts the run returns in under 8s and a later workflow on the same queue c
 `PollError::ShutDown` is that unblock. The core `fail .ShutDown` (`worker.blood`) is the
 disabled-poller arm, not a missing leg. Restated `different`. No new test.
 
-## Deferred triage — `wf_completing_with_cancelled` (2027-01-03)
+## Deferred triage — `wf_completing_with_cancelled` (2027-01-02)
 
 The leftovers row was blocked on a leg NAMED for it. That leg is
 `packages/sdk/update_cancel_patch_tests.blood::wf_completing_with_cancelled`: FireTimer then
@@ -8114,7 +8114,7 @@ CancelWorkflow, one `CancelWorkflowExecution`, empty details. Their interceptor 
 off a canned history; the port constructs the same job order and asserts the same command.
 Restated `different`. No new test.
 
-## Deferred triage — the replayer `waiting` query (2027-01-03)
+## Deferred triage — the replayer `waiting` query (2027-01-02)
 
 `signal_query_tests.blood::the waiting query reports the wait state and flips as the workflow advances`
 already asserts the flip (false, then the signal, then true). The historator still injects no
@@ -8200,7 +8200,7 @@ CANCELLED carrying the activity's `ACTIVITY_ID_NOT_STARTED`; the history carries
   and MUST cancel immediately (the `.Cancelled` resolution folds the LA) — deferring it broke
   `local_activity_token_cancels_the_backoff_timer` — so the timer keeps the immediate cancel while
   the child (no such collision) defers.
-## The `temporalio-common` surface — classified, ported, and ledgered (2027-01-05, branch `feat/common-surface`)
+## The `temporalio-common` surface — classified, ported, and ledgered (2027-01-02, branch `feat/common-surface`)
 
 The `temporalio-common` crate's public-surface coverage read **14 of 89 types (15.7 %)** — the
 lowest of the five crates, and the first number a reviewer sees after the headline in
@@ -8246,7 +8246,7 @@ Seven commits, each one family, each with offline legs named from upstream's own
 | log export + external storage | `crates/common/src/telemetry/log_export.rs` + `crates/common/src/external_storage/mod.rs` | `CoreLogBuffer`, `StorageOperationMetrics`, `StoreTarget` | 13 |
 | metric instruments | `crates/common/src/telemetry/metrics.rs` | `Counter`, `Gauge`, `GaugeF64`, `Histogram`, `HistogramF64`, `HistogramDuration`, `UpDownCounter`, `TemporalMeter`, `HeartbeatMetric`, `NoOpCoreMeter`, `NoOpInstrument` | 12 |
 
-### Divergences (dated 2027-01-05)
+### Divergences (dated 2027-01-02)
 
 1. **Blood has no trait objects.** Upstream's telemetry and payload-visitor surface is built
    over `Arc<dyn …>`: `AsyncPayloadVisitor`, `CoreLogConsumer`, `CoreMeter`,
@@ -8353,7 +8353,7 @@ the tool's `LOGGED_RENAMES` map records each of those renames, so the measuremen
 them as ported rather than as gaps — the same treatment upstream's
 `UntypedWorkflowHandle` → `WorkflowHandle` rename already gets.
 
-## The heartbeat hang is the permit wait, not `bump_stream` (2027-01-04, branch `feat/bump-stream`)
+## The heartbeat hang is the permit wait, not `bump_stream` (2027-01-02, branch `feat/bump-stream`)
 
 PR #114's residual hypothesis — their stream extracts continuously because a 10 ms waker drives
 `bump_stream` (`workflow/mod.rs:815-823`), and the port's no-op leaves a follow-up WFT waiting
@@ -8381,7 +8381,7 @@ false, and the test died at the runner timeout before `live_stop_pollers` could 
   `tokio::time::timeout(Duration::from_secs(5), all_done)` under the very comment this port
   quotes ("don't totally hang real-world shutdown"), and their `AllPermitsTracker::all_done`
   (`worker/mod.rs:601-605`) is itself unbounded — the 5 s lives in the wrapper. Verified at the
-  gate 2027-01-04, so the two waits agree by value and by construction, not by coincidence.
+  gate 2027-01-02, so the two waits agree by value and by construction, not by coincidence.
 - Ordering is satisfied by construction rather than by a wait: they `spawn` the RPC in
   `initiate_shutdown` and then **await its handle before draining permits**, because "otherwise
   graceful poll shutdown deadlocks" (`worker/mod.rs:1212-1216`). This port sends it synchronously
@@ -8410,7 +8410,7 @@ second explicit run was picked 1171 / passed 1162 / failed 0 / skipped 9. Offlin
 in the same `--check` matched README's 1074 passed / 97 skipped. That is the fleet acceptance
 bar, met on this server for these two runs — not a claim it cannot flake again under load.
 
-## `[TMPRL1100]` is the `Nondeterminism` Display, not a blanket prefix (2027-01-05, `feat/core-seams`)
+## `[TMPRL1100]` is the `Nondeterminism` Display, not a blanket prefix (2027-01-02, `feat/core-seams`)
 
 Their `WFMachinesError` (`crates/sdk-core/src/worker/workflow/mod.rs`) is `thiserror`:
 
@@ -8441,7 +8441,7 @@ legacy query, so the failure is the query RPC, not `FailWorkflowExecution`. The 
 consecutive targeted live runs. The set is still not consulted — their convert requires
 `kind == Task`.
 
-## `deployment_version_for_current_task` — strategy landed, live leg narrowed (2027-01-05, `feat/deployment-based`)
+## `deployment_version_for_current_task` — strategy landed, live leg narrowed (2027-01-02, `feat/deployment-based`)
 
 The hard-code is gone. `wm_get_wf_activation` reports `current_wft_deployment_info`
 while replaying (a query-only activation is always replaying) and this worker's
@@ -8473,7 +8473,7 @@ the replay path: `all_query` forces `is_replaying`, so the activation uses
 `VersioningBehavior` on `WorkerDeploymentOptions.default_versioning_behavior`,
 not a `WorkflowInfo` field. `packages/workflow` was not touched.
 
-## Deferred-leg sweep after the prefix (2027-01-05, `feat/core-seams`)
+## Deferred-leg sweep after the prefix (2027-01-02, `feat/core-seams`)
 
 Re-checked the 19 counted deferred leg rows. One landed (the prefix commit).
 One counted cell was stale and is restated `different` — the test already
@@ -8823,7 +8823,7 @@ separate and real: **619 → 620**.
 - **Query-expired ordering** (`their leg | why the predicate is false`; 3 rows) — an analysis of a predicate, not a verdict.
 - **Deferred-leg sweep after the prefix** (`their leg | verdict`; 19 rows) — written as `verdict` in `c096195`, not renamed from `status`. Cells are `landed` / `dissolved` / `still blocked`, which the counter does not read. Renaming it would add 19 unclassified rows.
 - **The macro-crate legs** (`leg | current symbol | state`; 9 rows) — a language-forced omission ledger, written as `state` in `3b0ae6d`. Six cells start with `DEFERRED`; three do not (`COVERED`, prose). Counting them would add a deferral population the section says is not expressible (no async, no receiver, no associated types), not recover a lost parity table.
-## The `temporalio-client` surface — the 105 unexamined names, ledgered (2027-01-06, branch `feat/client-names`)
+## The `temporalio-client` surface — the 105 unexamined names, ledgered (2027-01-02, branch `feat/client-names`)
 
 `temporalio-client` is the **largest unexamined block in the submission**. `tools/api-audit-count.py`
 reads its public surface as **179 types, 74 ported, 105 deferred, 41.3 %** — a number with **no
@@ -8833,7 +8833,7 @@ the "blocked on a Blood collection" bucket was **zero**). This section does the 
 105, and the finding here is the mirror image of #117's: the "blocked on a Blood collection"
 bucket is **not** zero, and — more importantly — **the 105 was never 105**.
 
-**Audited 2027-01-05 (branch `feat/logged-renames`).** The 46 false-absence claims were
+**Audited 2027-01-02 (branch `feat/logged-renames`).** The 46 false-absence claims were
 re-adversaried name by name — their definition in `~/Projects/sdk-rust` and ours, a file:line
 on each side, three tests per name (same observable contract / reachable from the public
 surface / no missing capability). Result: **43 logged, 3 partial, 0 rejected** — the partials
@@ -8858,7 +8858,7 @@ or the CLONE-MAP logs a rename for it; everything else is "deferred". The denomi
 the coverage method is **unchanged** by this lane — `tools/api-audit-count.py --self-test` still
 reproduces PR #85's published upstream figures exactly.
 
-### The cross-check — 46 of the 105 are FALSE ABSENCES (audited 2027-01-05: 43 logged, 3 partial, 0 rejected)
+### The cross-check — 46 of the 105 are FALSE ABSENCES (audited 2027-01-02: 43 logged, 3 partial, 0 rejected)
 
 The tool's match is **name-level**. PR #115's lesson is that an absence claim must be searched
 **by scenario, not by name** — a lane once claimed no `RetryPolicy` existed when
@@ -8866,7 +8866,7 @@ The tool's match is **name-level**. PR #115's lesson is that an absence claim mu
 its upstream definition holds, not by its spelling. **46 of the 105 have a counterpart in the
 port under a different name or a different shape**, and the tool scores them as gaps.
 
-**The audit (2027-01-05).** Each of the 46 was then re-tried as a REFUTATION: read their
+**The audit (2027-01-02).** Each of the 46 was then re-tried as a REFUTATION: read their
 definition in `~/Projects/sdk-rust/crates/client/src` and ours, cite a file:line on each side,
 and apply three tests — (1) same observable contract (what a caller can do with the upstream
 type is achievable through our symbol), (2) reachable from our public surface (a private helper
@@ -8929,7 +8929,7 @@ readable side by side.
 
 | bucket | meaning | count |
 |---|---|---:|
-| **(a) ported** | the role is served in the port — under another name (**29**) or inline in an existing type / method / proto (**17**); the two together are the 46. **Audited 2027-01-05: 43 logged in full, 3 PARTIAL** — `ListSchedulesStream`, `PayloadLimitsClient`, `WorkflowUpdateWithStartOptions`: the role is served, a stated capability is missing | **46** |
+| **(a) ported** | the role is served in the port — under another name (**29**) or inline in an existing type / method / proto (**17**); the two together are the 46. **Audited 2027-01-02: 43 logged in full, 3 PARTIAL** — `ListSchedulesStream`, `PayloadLimitsClient`, `WorkflowUpdateWithStartOptions`: the role is served, a stated capability is missing | **46** |
 | **(b) blocked on a Blood capability — NOT a collection** | the port needs a capability or a seam that does not exist: a **std channel seam** (a keep-alive knob, a DNS resolver hook, a CONNECT connector — 3 names) or a **replacement seam** (1 name). The audit refuted the old "collection" label for 10 of the 14: not one of the 14 is a HashMap-of-anything, an `Arc<dyn Any>` or a heterogeneous map | **4** |
 | **(c) rides a standing deferral** | the name is part of a surface this repo has already deferred as a whole — the interceptor chain, the standalone-activity surface, the async-activity surface, the Nexus phase, the plugin surface, the operator-service path. **+9 from the refuted bucket (b)**: the client-facing enum wrappers + the activity-visibility option/count types are already expressible — the port's own `WorkflowExecutionStatus` / `WorkflowExecutionCount` / `WorkflowCountAggregationGroup` are the precedents — so they are **unbuilt, not blocked** | **40** |
 | **(d) not applicable to Blood** | Blood cannot express the name's SHAPE — a trait object, an `Any` downcast, a boxed trait-object error. **+1 from the refuted bucket (b)**: `ListActivitiesStream` wraps a `Pin<Box<dyn Stream>>` — a trait object in disguise | **15** |
@@ -8964,7 +8964,7 @@ serves under other names.
 The old claim was **"105 deferred, no reason given"**. The claim this section supports is:
 
 > **Of the 105, 46 are already ported under a different name or shape** (the tool's name-level
-> match cannot see them) — audited 2027-01-05: **43 logged in full, 3 partial** (the role is
+> match cannot see them) — audited 2027-01-02: **43 logged in full, 3 partial** (the role is
 > served; a stated capability is missing) — and **59 are genuinely absent**: **40 ride a standing
 > deferral** this repo has already recorded (the interceptor chain, the standalone-activity
 > surface, the async-activity surface, the Nexus phase, the plugin surface, the operator-service
@@ -8978,7 +8978,7 @@ The old claim was **"105 deferred, no reason given"**. The claim this section su
 Three changes, ranked. Each is scored by **how many of the 105 names it would move**, and each
 names the thing that has to exist first.
 
-1. **DONE (2027-01-05, `feat/logged-renames`) — log the renames in the tool's `LOGGED_RENAMES`
+1. **DONE (2027-01-02, `feat/logged-renames`) — log the renames in the tool's `LOGGED_RENAMES`
    map: 43 names, no code.** The audit logged **43 of the 46** — the 3 partials
    (`ListSchedulesStream`, `PayloadLimitsClient`, `WorkflowUpdateWithStartOptions`) are NOT
    logged: each lacks a capability the upstream type carries (a lazy `Stream`, the every-request
@@ -9099,13 +9099,13 @@ followed by the reason), which is the shape `tools/count-parity.py` reads as a *
 | `ListNexusOperationsPageOutput` | deferred — the Nexus phase decision (docs/NEXUS-SCOPE.md): the port has no Nexus client, so the operations + the next page token has no carrier |
 | `ListSchedulesPageInput` | matched — their `interceptors.rs:1007`; ours `ListSchedulesOptions` (`packages/client/schedule.blood:284`) + the raw `Client.list_schedules` RPC carries `next_page_token` (`packages/client/schedule_rpc.blood:150`) |
 | `ListSchedulesPageOutput` | matched — their `interceptors.rs:1021` (`schedules` + `next_page_token`); ours the raw `ListSchedulesResponse` carries both fields (`Client.list_schedules`, `packages/client/schedule_rpc.blood:150`); the high-level `list_schedule_summaries` collects them into `Vec<ScheduleSummary>` |
-| `ListSchedulesStream` | different — **partial** (audited 2027-01-05): their `schedules.rs:445` is a lazy `Stream` yielding `Result<ScheduleSummary, ScheduleError>` per item; ours `Client.list_schedule_summaries` (`packages/client/schedule_handle.blood:253`) follows the pages eagerly and returns `std.Vec<ScheduleSummary>` — all-or-error, no per-item delivery. **Missing:** the lazy async iteration (`Stream::poll_next`) + the error-then-end semantics |
+| `ListSchedulesStream` | different — **partial** (audited 2027-01-02): their `schedules.rs:445` is a lazy `Stream` yielding `Result<ScheduleSummary, ScheduleError>` per item; ours `Client.list_schedule_summaries` (`packages/client/schedule_handle.blood:253`) follows the pages eagerly and returns `std.Vec<ScheduleSummary>` — all-or-error, no per-item delivery. **Missing:** the lazy async iteration (`Stream::poll_next`) + the error-then-end semantics |
 | `ListWorkflowsPageInput` | matched — their `interceptors.rs:488`; ours `WorkflowListOptions { page_size, next_page_token, rpc_options }` (`packages/client/options.blood:657`), the query a separate argument of `Client.list_workflow_executions` (`packages/client/workflow_list.blood:219`) |
 | `ListWorkflowsPageOutput` | matched — their `interceptors.rs:500`; ours `WorkflowListPage { executions, next_page_token }` (`packages/client/workflow_list.blood:202`) — the same two fields |
 | `Next` | deferred — n/a: upstream's `Next<'a, I, O>` is a continuation holding `Box<dyn FnOnce(I) -> O>`; Blood has no trait objects and no closure-carrying continuation type |
 | `NexusRequestIdAlreadyUsed` | deferred — the Nexus phase decision (docs/NEXUS-SCOPE.md): there is no Nexus handler to claim a request id |
 | `PauseScheduleInput` | matched — their `interceptors.rs:1096`; ours `ScheduleHandle.pause(note, opts: PauseScheduleOptions)` (`packages/client/schedule_handle.blood:112`; `PauseScheduleOptions` at `packages/client/schedule.blood:310`) |
-| `PayloadLimitsClient` | different — **partial** (audited 2027-01-05): their `grpc.rs:417` wraps the worker client so EVERY outbound call is validated — the generated `validate_known_payload_limits` covers every payload-bearing request root, blob AND memo classes; ours `WorkerClient.payload_error_limits` + `WorkerClient.with_payload_error_limits` (`packages/core/worker_client.blood:133`, `:194`) enforce at three explicit worker blob sites (`guard_activity_blob`, `:436`) + the heartbeat warn path (`packages/common/payload_limits.blood:206`, used at `packages/core/activities.blood:493`). **Missing:** the per-request dispatch covering the memo class + every request root — our call sites opt in one at a time, the opposite of their "uniformly across all outbound requests — current and future" |
+| `PayloadLimitsClient` | different — **partial** (audited 2027-01-02): their `grpc.rs:417` wraps the worker client so EVERY outbound call is validated — the generated `validate_known_payload_limits` covers every payload-bearing request root, blob AND memo classes; ours `WorkerClient.payload_error_limits` + `WorkerClient.with_payload_error_limits` (`packages/core/worker_client.blood:133`, `:194`) enforce at three explicit worker blob sites (`guard_activity_blob`, `:436`) + the heartbeat warn path (`packages/common/payload_limits.blood:206`, used at `packages/core/activities.blood:493`). **Missing:** the per-request dispatch covering the memo class + every request root — our call sites opt in one at a time, the opposite of their "uniformly across all outbound requests — current and future" |
 | `PendingActivityState` | deferred — blocked on a client-facing enum wrapper: the generated proto enum exists, but the port has no `temporalio.client` counterpart |
 | `PluginApplyError` | deferred — n/a: upstream's `{ plugin_name, target, source: PluginError }` carries a trait-object source |
 | `PluginError` | deferred — n/a: upstream's `PluginError(Box<dyn Error + Send + Sync>)` is a boxed trait-object error; Blood has no erased error type. (The port's `WorkflowReplayWorkerError.Plugin` is the replayer-worker's variant — a different subsystem) |
@@ -9143,9 +9143,9 @@ followed by the reason), which is the shape `tools/count-parity.py` reads as a *
 | `UpdateWithStartWorkflowInput` | matched — their `interceptors.rs:817`; ours `UpdateWithStartCall` (`packages/client/multi_op_rpc.blood:92`) — every DECLARED field of their input has a carrier (the workflow/update via the definitions, the args via the inputs, the controls via `start.rpc_options`); the OPTIONS STRUCT's own gap (four fields) is stated on the `WorkflowUpdateWithStartOptions` row |
 | `UpdateWithStartWorkflowOutput` | matched — their `interceptors.rs:895`; ours `Client.start_update_with_start_workflow` returns a `WorkflowUpdateHandle` carrying `workflow_id`, `update_id`, `run_id`, `known_outcome` (`packages/client/multi_op_rpc.blood:161`; `packages/client/update_handle.blood:77`) |
 | `WorkerPluginData` | deferred — n/a: upstream's `WorkerPluginData` is an opaque `Any + Send + Sync` marker trait for worker-plugin propagation data carried THROUGH the client; Blood has no `Any` and no opaque marker |
-| `WorkflowUpdateWithStartOptions` | different — **partial** (audited 2027-01-05): their `options_structs.rs:624` carries 20 fields; ours `UpdateWithStartCall` (`packages/client/multi_op_rpc.blood:92`) + `WorkflowStartOptions` (`packages/client/options.blood:300`) carry 16 of them. **Missing:** `links`, `completion_callbacks`, `priority`, `versioning_override` (the last dated at `packages/client/multi_op_rpc.blood:158`). The split (start options + `update_id` / `update_header`) is right; the option set is not full |
+| `WorkflowUpdateWithStartOptions` | different — **partial** (audited 2027-01-02): their `options_structs.rs:624` carries 20 fields; ours `UpdateWithStartCall` (`packages/client/multi_op_rpc.blood:92`) + `WorkflowStartOptions` (`packages/client/options.blood:300`) carry 16 of them. **Missing:** `links`, `completion_callbacks`, `priority`, `versioning_override` (the last dated at `packages/client/multi_op_rpc.blood:158`). The split (start options + `update_id` / `update_header`) is right; the option set is not full |
 
-### Divergences (dated 2027-01-06, amended 2027-01-05)
+### Divergences (dated 2027-01-02, amended 2027-01-02)
 
 1. **The client crate's "105 deferred" was 46 false absences + 59 real ones.** The audit tool
    matches identifiers; the port serves 46 of those roles under other names. The `interceptors.rs`
@@ -9166,7 +9166,7 @@ followed by the reason), which is the shape `tools/count-parity.py` reads as a *
    `*Input` / `*Output` structs exist to feed `ClientInterceptor`; the port has no chain, but it
    has the *operations*, with the input carried by an options struct and the output by a typed
    return value. **The chain is deferred (dated, standing); the operations are ported.**
-5. **2027-01-05 (branch `feat/logged-renames`) — the audit re-tried all 46 claims, and the
+5. **2027-01-02 (branch `feat/logged-renames`) — the audit re-tried all 46 claims, and the
    tool now LOGS 43 of them and prints its basis.** Each of the 46 was read on both sides
    (their definition in `~/Projects/sdk-rust/crates/client/src`, ours at a file:line) against
    three tests: same observable contract / reachable from the public surface / no missing

@@ -36,7 +36,7 @@ those tests still describe the intended behavior.
 
 A live failure is a **code bug or the documented throttle** — not environment
 drift. That was an open hypothesis for most of the port, and it is now closed by
-measurement rather than by preference: on 2027-01-05 the full cacheless live
+measurement rather than by preference: on 2027-01-02 the full cacheless live
 suite (`BLOOD_NO_VERDICT_CACHE=1 TEMPORAL_LIVE=1 blood test`) was run **twice
 against a freshly restarted dev server** — each time killing a long-lived
 `temporal server start-dev` and starting one with empty state — and both runs
@@ -186,6 +186,12 @@ blood map --sig 'std.*<keyword>*'
   impact.
 - Link the issue when there is one.
 - Log intentional divergences from sdk-rust in `docs/CLONE-MAP.md`.
+  **Stamp the entry from `date`, never from memory** — `date +%Y-%m-%d`, or
+  `git log -1 --format=%ad --date=short` for the commit that introduced the
+  line. This repo's lanes have drifted 3–4 days forward twice.
+  A brief's date is not evidence of the date.
+  `python3 tools/doc-dates.py --check` rejects a stamp later than HEAD
+  (CI job `doc-dates`).
 - Wait for checks and review before merging.
 
 Never put credentials, private hostnames, personal data, conversation text,

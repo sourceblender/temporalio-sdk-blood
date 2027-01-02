@@ -334,7 +334,7 @@ still **42.5 %** (192 of 452), because neither landing added a *mapped* public t
 current figures come from `python3 tools/api-audit-count.py`, whose `--self-test` still
 reproduces PR #85's published upstream figures exactly.*
 
-*Re-measured 2027-01-05 at `feat/logged-renames`. **Coverage moved 42.5 % → 52.0 %
+*Re-measured 2027-01-02 at `feat/logged-renames`. **Coverage moved 42.5 % → 52.0 %
 (192 → 235 of 452) with zero new code**, and the honest description of the move is
 *bookkeeping that had to be audited first*: PR #125 found 46 of `temporalio-client`'s
 105 apparent gaps were **false absences** — the type is ported under another name or
@@ -476,7 +476,7 @@ re-verified" → "Parity — the leftovers that stay blocked" (2027-01-02).
 | `workflow_tests.rs::history_out_of_order_on_restart` | **LANDED** (`feat/worker-restart`): SDK live leg, `get_result` is `Failed`. Different: stop on `TimerStarted`; LA flag set in the test |
 | `queries_tests.rs::fail_legacy_query` (`with_nde: true` case) | the live closed-workflow query replay (`TMPRL1100`) — their convert does not consult the set for a legacy query (`kind == Task`) |
 | `workflow_tests.rs::pass_timer_summary_to_metadata` | **LANDED** (`feat/start-options`, 2027-01-02): `TimerOptions.summary` (`packages/workflow`) + the offline leg `packages/sdk/timer_tests.blood`. Different: the port's leg is the direct-drive shape — dated in the leg's doc |
-| `workflow_tests.rs::shutdown_aborts_actively_blocked_poll` | covered AT A DIFFERENT LAYER (verified 2027-01-03): `packages/sdk/poll_shutdown_live_tests.blood::live: stop during a parked poll exits promptly and the queue still completes` proves a parked long poll unblocks on the stop request (`elapsed_ms < 8000`), then a new run on the same queue completes. Different: the SDK layer, not the core-level `PollError::ShutDown` leg |
+| `workflow_tests.rs::shutdown_aborts_actively_blocked_poll` | covered AT A DIFFERENT LAYER (verified 2027-01-01): `packages/sdk/poll_shutdown_live_tests.blood::live: stop during a parked poll exits promptly and the queue still completes` proves a parked long poll unblocks on the stop request (`elapsed_ms < 8000`), then a new run on the same queue completes. Different: the SDK layer, not the core-level `PollError::ShutDown` leg |
 | `queries_tests.rs::queries_handled_before_next_wft` | **LANDED** (`feat/wft-buffer`, PR #114): the poll loop now buffers a NEW task when the run holds an ACTIVATION (`tb_buffer` / `tb_take_next` mirror `BufferedTasks`). Different: the leg's choreography — init completes before the query RPCs, the signal rides the SECOND query, and no sleep; the kinds assert `[query, query, signal, eviction]` |
 | `cancel_wf.rs::workflow_cancellation_propagates_to_operations` | **LANDED** (`feat/wait-condition`, 2027-01-02): `WorkflowContext.wait_condition`/`wait_condition_with_options` (`packages/workflow`) + the SDK live leg `packages/sdk/cancel_wf_live_tests.blood`. Different: their `tokio::join!` over five futures is the port's SEQUENTIAL body (replay-from-the-top re-executes every call site — the first unresolved `.Err(.Pending)` propagates); the timer collapses (cancel-before-send — asserted via the parent's `TimerResult::Cancelled`); the child cancels through the `.Ok`-path re-execution |
 | `cancel_wf.rs::wf_completing_with_cancelled` | **LANDED** — the leg is **named** for it: `packages/sdk/update_cancel_patch_tests.blood::wf_completing_with_cancelled` (the fired timer then the cancel request end the run with `CancelWorkflowExecution`). Different: the mini-runner was replaced by the real lang runner |
@@ -623,7 +623,7 @@ figures here are measured with `tools/api-audit-count.py`'s own upstream regexes
 
 **Read this before reading "41.3 %".** `temporalio-client` is the **biggest deferred block in
 the submission** — **179 upstream public types, 74 ported, 105 deferred, 41.3 %** — and until
-2027-01-06 that **105 had no per-name reason** attached to it. It is now **ledgered, one row per
+2027-01-02 that **105 had no per-name reason** attached to it. It is now **ledgered, one row per
 name**, in **CLONE-MAP §"The `temporalio-client` surface — the 105 unexamined names, ledgered"**
 (`| upstream name | status |`, 105 rows — the same rows the parity roll-up counts as its
 **name** unit, not as test legs).
@@ -706,11 +706,11 @@ Listed because a submission that hides its weak numbers is not reviewable.
    tables, 610 well-formed leg rows, 125 "same name"), which is why that confirmation left the `bc1b8b8` grouping figures in place. The 40-prose count is the audit's own hand-rule and is not
    re-derivable from the tool alone; it is carried forward unchanged and flagged
    here for that reason.*
-   *Re-measured 2027-01-05 (the `feat/client-names` lane): the **leg** unit is
+   *Re-measured 2027-01-02 (the `feat/client-names` lane): the **leg** unit is
    **unchanged at 619 rows / 17 deferred** — the lane's table is a **name** table, so it
    moves the name unit only (21 → 126 rows). The grouping-row and prose figures above are
    therefore carried forward unchanged: the leg population did not move.*
-   *Re-measured 2027-01-05 (the `feat/parity-blind` booking): the **leg** unit moved
+   *Re-measured 2027-01-02 (the `feat/parity-blind` booking): the **leg** unit moved
    **619 → 620 rows** — one row that had been invisible (a `their leg | current
    blocker` table with no `status` column) is now booked, `different`. Deferred legs
    are unchanged at 17. The grouping-row split is as-of `bd37437` (619 well-formed /
