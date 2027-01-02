@@ -1071,7 +1071,23 @@ is not a validity rule.**
 
 **A gate's scope is part of its claim — a check that doesn't say what it skipped is reporting a smaller success than the one readers assume.**
 
-`tools/doc-dates.py --check` prints the files it scanned and the count it left outside that scope; `--verbose` and `--json` list those paths as `UNCHECKED`. A date in an unscanned file is not a clean result.
+`tools/doc-dates.py --check` prints the files it scanned and the count it left outside that scope; `--verbose` and `--json` list those paths as `UNCHECKED`. A date in an unscanned file is not a clean result. What the scan includes after the tools/ blind spot, and what it declines inside `tools/**/*.py`, is §11.16.
+
+### 11.16 A gate's output is the claim (2027-01-02)
+
+**A gate's output is the claim; a scope that exists only in the source is a boundary that only the source's author knows about.**
+
+**Banked from the tools/ blind spot.** §11.15 printed the markdown the scan skipped and left `packages/**` and `parity/**` out. A later gate found six future stamps in `tools/*.py` that `--check` did not see. Three of them were strings the tool prints — a `print` argument, a name that `print` interpolates, and a `"date"` field `json.dumps` prints — and a doc had been quoting the printed line. The tools' own `--self-test` stayed green. A comment date is not that route. A printed line is a doc in disguise.
+
+Scanning every token in `tools/**/*.py` is the wrong fix. `tools/doc-dates.py` cites upstream dates and holds the fixture stamps the teeth require; a blanket scan fails on the proof, and an exemption for that file is a hole a later tool documents the same way. `.github/workflows/ci.yml` has the year-typo citation in a comment; scanning it would make the job's explanation fail the job. `packages/**` is the other direction: this pass counted **39** date tokens outside the interval in **17** files (divergence comments dated after HEAD, plus vendored proto examples and a replay history whose event times predate the repo). Not mass-edited. Those are source comments and fixture times, not printed reports, and several of the early ones are true citations — the same class §11.14 refused to fail by pulling `parity/` in. A comment sweep of source is a different tradeoff than the paste route.
+
+**The rule.** The scan is the emitted string in `tools/**/*.py`, and the output says which dates were seen and not emitted. `--check` prints `scanned N files in [docs/**/*.md, root *.md, tools/**/*.py emitted strings]` and the count of dates classified `NOT-EMITTED`. `--verbose` and `--json` list each. A date the classifier declined is not a clean result. `--self-test` rejects a printed string at file:line (the direct `print`, the interpolated name, the `json.dumps` field, and a module-level constant a function prints) and asserts a comment and a docstring carrying the same date are `NOT-EMITTED`, including on a passing check — an untested exclusion is a hole, not a rule.
+
+The cost. The follow is one file, one hop into the names an emitting call loads. A date built in a helper the scanner does not see is not caught. `--help` prints a module docstring, and that path is `NOT-EMITTED` on purpose, because scanning docstrings fails the gate on the text that explains the exclusion. `.sh` is not in the glob the scope line prints.
+
+This pass's sweep of the widened rule found **0** offenders in emitted strings. The six stamps had already been normalized to the merge dates of the branches they name (`5031158`). Nothing in the scanned scopes sits outside the interval.
+
+This is §11.15 with the boundary moved out of the source. §11.15: *a gate's scope is part of its claim.* Here: **a gate's output is the claim; a scope that exists only in the source is a boundary that only the source's author knows about.**
 ---
 
 ## 12. Audit 2027-01-02 — the 21 legs the roll-up never counted (`feat/unbooked-legs`)
