@@ -1,0 +1,98 @@
+namespace temporalio.common
+
+// Tests for `fsm.blood` — the state-machine error and transition-result types.
+//
+// Parity oracle: temporalio/sdk-rust `crates/common/src/fsm_trait.rs` @ 5aee6c9.
+//
+// Upstream's `fsm_trait.rs` has NO `#[cfg(test)]` module of its own. The oracle for
+// `MachineError` and `TransitionResult` is the `Display` impl and the constructors, which
+// the SDK's own machines use — upstream's `impl<E: Error> Display for MachineError<E>`
+// writes "Invalid transition" for the invalid-transition case and the underlying error's
+// own `Display` for the other case, and `TransitionResult::ok` / `::from` / `::commands` /
+// `::into_cmd_result` define the outcome shapes.
+//
+// Upstream's `StateMachine` TRAIT is NOT ported (Blood's traits have no associated types),
+// so the trait's methods (`on_event`, `name`, `state`, `shared_state`,
+// `has_reached_final_state`, `from_parts`, `visualizer`) have no counterpart here. See
+// docs/CLONE-MAP.md's ledger.
+
+test "an invalid transition is reported as such" {
+    // Their `MachineError::InvalidTransition`, whose `Display` is "Invalid transition".
+    let error: MachineError<str> = MachineError.invalid_transition()
+    assert error == MachineError.InvalidTransition
+    let rendered: str = ""
+    std.Show.show(error, mut rendered)
+    assert rendered == "Invalid transition"
+}
+
+test "an underlying error is reported with its own text" {
+    // Their `MachineError::Underlying(e)`, whose `Display` is the inner error's `Display`.
+    let error: MachineError<str> = MachineError.underlying("boom")
+    assert error == MachineError.Underlying("boom")
+    let rendered: str = ""
+    std.Show.show(error, mut rendered)
+    assert rendered == "boom"
+}
+
+test "a successful transition carries its commands and its new state" {
+    // Their `TransitionResult::Ok { commands, new_state }` and `TransitionResult::ok`.
+    let result: TransitionResult<str, i64> = TransitionResult.ok(["a", "b"], 7i64)
+    let commands: std.Option<std.Vec<str>> = TransitionResult.commands(result.clone())
+    assert commands.is_some()
+    assert (commands ?? []) == ["a", "b"]
+    let new_state: std.Option<i64> = TransitionResult.new_state(result)
+    assert new_state.is_some()
+    assert (new_state ?? 0i64) == 7i64
+}
+
+test "a successful transition with no commands carries only its new state" {
+    // Their `TransitionResult::from(current_state)`: no commands, the destination state.
+    let result: TransitionResult<str, i64> = TransitionResult.from(3i64)
+    let commands: std.Option<std.Vec<str>> = TransitionResult.commands(result.clone())
+    assert commands.is_some()
+    assert (commands ?? ["x"]).len() == 0u64
+    let new_state: std.Option<i64> = TransitionResult.new_state(result)
+    assert (new_state ?? 0i64) == 3i64
+}
+
+test "a failed transition carries its error" {
+    // Their `TransitionResult::Err(e)`.
+    let result: TransitionResult<str, i64> = TransitionResult.err(MachineError.invalid_transition())
+    let error: std.Option<MachineError<str>> = TransitionResult.error(result)
+    assert error.is_some()
+    assert (error ?? MachineError.Underlying("x")) == MachineError.InvalidTransition
+    let commands: std.Option<std.Vec<str>> = TransitionResult.commands(
+        TransitionResult.err<str, i64>(MachineError.invalid_transition()),
+    )
+    assert commands.is_none()
+}
+
+test "a transition result becomes a command result" {
+    // Their `TransitionResult::into_cmd_result`: the success case yields the commands and
+    // the new state; the failure case yields the `MachineError`.
+    let ok: TransitionResult<str, i64> = TransitionResult.ok(["cmd"], 1i64)
+    let outcome: std.Result<(std.Vec<str>, i64), MachineError<str>> =
+        TransitionResult.into_cmd_result(ok)
+    assert outcome.is_ok()
+    let pair: std.Option<(std.Vec<str>, i64)> = outcome.ok()
+    assert pair.is_some()
+    let unwrapped: (std.Vec<str>, i64) = pair ?? ([""], 0i64)
+    assert unwrapped.0.len() == 1u64
+    assert unwrapped.1 == 1i64
+
+    let failed: TransitionResult<str, i64> = TransitionResult.err(MachineError.invalid_transition())
+    let failure: std.Result<(std.Vec<str>, i64), MachineError<str>> =
+        TransitionResult.into_cmd_result(failed)
+    assert failure.is_err()
+    let error: std.Option<MachineError<str>> = failure.err()
+    assert (error ?? MachineError.Underlying("x")) == MachineError.InvalidTransition
+}
+
+test "a machine error's two cases are distinct" {
+    // Upstream's `MachineError` has exactly two variants, and the `From<E>` impl maps an
+    // inner error to `Underlying`.
+    let invalid: MachineError<str> = MachineError.InvalidTransition
+    let underlying: MachineError<str> = MachineError.Underlying("boom")
+    assert invalid != underlying
+    assert MachineError.underlying("boom") == underlying
+}

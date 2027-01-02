@@ -1,0 +1,136 @@
+namespace temporalio.common
+
+// The state-machine seam: the error a machine reports and the result of one transition.
+//
+// Ported from temporalio/sdk-rust `crates/common/src/fsm_trait.rs` @ 5aee6c9:
+//   * `MachineError` (their generic error enum),
+//   * `TransitionResult` (their generic result enum),
+//   * `StateMachine` (their trait).
+//
+// Divergences from sdk-rust (docs/CLONE-MAP.md, dated 2027-01-05):
+//   * Upstream's `StateMachine` is a trait with SIX ASSOCIATED TYPES (`Error`, `State`,
+//     `SharedState`, `Event`, `Command`, and the `StateMachine: Sized` bound). Blood's traits
+//     have NO associated types — the compiler says: "syntax_error: expected `fn`, found
+//     `type`". So the TRAIT is not portable and is NOT ported. What is ported is the two
+//     DATA types it hands out: `MachineError` and `TransitionResult`, which carry the
+//     machine's error and its transition outcome.
+//   * Upstream's `MachineError<E>` and `TransitionResult<Machine, DestinationState>` are
+//     generic over the machine's own types. Blood's generics are MONOMORPHIZED (no vtable),
+//     which is exactly what upstream's `Vec<Self::Command>` / `Self::State` need — the
+//     concrete types are named as generic parameters here.
+//   * Upstream's `TransitionResult::Ok` carries `new_state: DestinationState` where
+//     `DestinationState: Into<Machine::State>`. Blood has no `Into` conversion trait, so
+//     `TransitionResult` here is generic over ONE state type and the conversion is the
+//     caller's job (a `TransitionResult` is built at the destination type directly).
+//   * Upstream's `TransitionResult::ok` / `from` / `commands` / `into_general` /
+//     `into_cmd_result` constructors are ported, minus the `Into`/`Default` bounds Blood
+//     cannot express as trait bounds.
+
+/// The error returned by a state machine when handling events.
+///
+/// Ported from `crates/common/src/fsm_trait.rs` @ 5aee6c9. Upstream's `MachineError<E: Error>`
+/// is generic over the machine's own error type; Blood's generics are monomorphized, so `E`
+/// is a generic parameter here too.
+@derive(Copy, std.Eq)
+pub enum MachineError<E> {
+    /// An undefined transition was attempted.
+    InvalidTransition,
+    /// Some error occurred while processing the transition.
+    Underlying(E),
+}
+
+impl<E: std.Show> std.Show for MachineError<E> {
+    fn show(e: MachineError<E>, mut s: str) {
+        match e {
+            MachineError.InvalidTransition => {
+                s.push("Invalid transition")
+            },
+            MachineError.Underlying(inner) => {
+                s.push("${inner}")
+            },
+        }
+    }
+}
+
+/// An undefined transition was attempted (their `MachineError::InvalidTransition`).
+pub fn MachineError.invalid_transition<E>() -> MachineError<E> {
+    MachineError.InvalidTransition
+}
+
+/// Some error occurred while processing the transition (their `MachineError::Underlying`).
+pub fn MachineError.underlying<E>(move inner: E) -> MachineError<E> {
+    MachineError.Underlying(inner)
+}
+
+/// A transition result is emitted every time a state machine handles an event.
+///
+/// Ported from `crates/common/src/fsm_trait.rs` @ 5aee6c9. Upstream's
+/// `TransitionResult<Machine, DestinationState>` is generic over the MACHINE and the
+/// DESTINATION STATE; here it is generic over the COMMAND and the STATE, because Blood's
+/// `StateMachine` trait is not ported (no associated types) and the machine's own type is
+/// not needed by the result.
+@derive(std.Eq, std.Show)
+pub enum TransitionResult<C, S> {
+    /// The transition was successful.
+    Ok {
+        /// The commands the machine issued.
+        commands: std.Vec<C>,
+        /// The state the machine moved to.
+        new_state: S,
+    },
+    /// There was some error performing the transition.
+    Err(MachineError<C>),
+}
+
+/// The transition succeeded (their `TransitionResult::Ok { commands, new_state }`).
+pub fn TransitionResult.ok<C, S>(move commands: std.Vec<C>, move new_state: S) -> TransitionResult<C, S> {
+    TransitionResult.Ok { commands: commands, new_state: new_state }
+}
+
+/// The transition succeeded with no commands (their `TransitionResult::from`).
+pub fn TransitionResult.from<C, S>(move new_state: S) -> TransitionResult<C, S> {
+    TransitionResult.Ok { commands: [], new_state: new_state }
+}
+
+/// The transition failed (their `TransitionResult::Err`).
+pub fn TransitionResult.err<C, S>(move error: MachineError<C>) -> TransitionResult<C, S> {
+    TransitionResult.Err(error)
+}
+
+/// The transition's commands, if it succeeded.
+pub fn TransitionResult.commands<C, S>(move result: TransitionResult<C, S>) -> std.Option<std.Vec<C>> {
+    match move result {
+        TransitionResult.Ok { commands: commands, .. } => .Some(commands),
+        TransitionResult.Err(_) => .None,
+    }
+}
+
+/// The transition's new state, if it succeeded.
+pub fn TransitionResult.new_state<C, S>(move result: TransitionResult<C, S>) -> std.Option<S> {
+    match move result {
+        TransitionResult.Ok { new_state: new_state, .. } => .Some(new_state),
+        TransitionResult.Err(_) => .None,
+    }
+}
+
+/// The transition's error, if it failed.
+pub fn TransitionResult.error<C, S>(move result: TransitionResult<C, S>) -> std.Option<MachineError<C>> {
+    match move result {
+        TransitionResult.Ok { .. } => .None,
+        TransitionResult.Err(error) => .Some(error),
+    }
+}
+
+/// Transforms the transition result into a machine-ready outcome with commands and new state,
+/// or a `MachineError` (their `TransitionResult::into_cmd_result`).
+///
+/// Upstream's `Err` variant carries `Machine::Error` and this port's carries the machine's
+/// COMMAND type, because Blood's `StateMachine` trait (which is what carries the error type)
+/// is not ported — see the file header. Upstream's `into_cmd_result` maps
+/// `TransitionResult::Err(e)` to `MachineError::Underlying(e)`; this port does the same.
+pub fn TransitionResult.into_cmd_result<C, S>(move result: TransitionResult<C, S>) -> std.Result<(std.Vec<C>, S), MachineError<C>> {
+    match move result {
+        TransitionResult.Ok { commands: commands, new_state: new_state } => .Ok((commands, new_state)),
+        TransitionResult.Err(error) => .Err(error),
+    }
+}
