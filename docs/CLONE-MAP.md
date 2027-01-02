@@ -8148,7 +8148,9 @@ did not).
 ### What the number is now
 
 `tools/api-audit-count.py` measures **68 of 89 = 76.4 %** for `temporalio-common`, up from
-**14 of 89 = 15.7 %**. The whole-repo total moves **30.3 % → 42.5 %**.
+**14 of 89 = 15.7 %**. The whole-repo total moves **30.3 % → 42.5 %** (137 → 192 of their
+452). `temporalio-common-wasm` moves **23 → 24 of 99** on its own account: upstream's
+`common-wasm` also declares `WorkerDeploymentVersion`, which this lane ported.
 
 The 21 names the tool still counts as deferred are the (c) and (d) buckets above. **Thirteen
 of the 41 names this lane ported are counted under their UPSTREAM names** because they were

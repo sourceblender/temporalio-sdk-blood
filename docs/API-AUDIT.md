@@ -28,7 +28,7 @@ below means "not in the CLONE-MAP divergence log as of `a37658e`".
 > PR #85's published upstream figures exactly (CI's `api-audit` job checks it).
 >
 > **What moved:** `temporalio.common` moves **14 / 89 = 15.7 % → 68 / 89 = 76.4 %** and
-> the whole-repo total moves **30.3 % → 42.3 %** (137 → 191 of their 452). The
+> the whole-repo total moves **30.3 % → 42.5 %** (137 → 192 of their 452). The
 > `temporalio-client`, `temporalio-common-wasm` and `temporalio-sdk` per-crate COVERAGE
 > figures are unchanged.
 >
@@ -271,10 +271,10 @@ each of them carries the SHA it was verified at.
 | our `temporalio.common` public items | 85 | **208** | **213** | **213** | **213** | **213** | **213** | **393** | the `DataConverter` seam + payload-limits slice landed; **the `feat/common-surface` lane ported 41 upstream names under their own names and added the `service` types the method now counts (+180 items)** |
 | our `temporalio.sdk` public items | ~63 | **76** | **131** | **132** | **134** | **134** | **134** | **134** | the lang slice grew (worker options, activity definitions); the count is now `temporalio.sdk` + `temporalio.workflow` |
 | ported RPCs | 6 / 241 | **28 / 241** | **28 / 241** | **30 / 241** | **37 / 241** | **37 / 241** | **37 / 241** | **37 / 241** | the worker-descriptor lane (`RecordWorkerHeartbeat`, `DescribeWorker`, `ListWorkers`) landed; the multi-worker lane adds no RPC; **the `feat/client-rpc-surface` lane added seven pass-throughs (the namespace family, the three activity task-token completions, `ShutdownWorker`, and the two activity-visibility calls) and re-derived the denominator** — unchanged since |
-| overall type coverage | 19.0 % | **25.2 %** | **30.1 %** | **30.1 %** | **30.1 %** | **30.3 %** | **30.3 %** | **42.3 %** | **191** of their 452 public types have a counterpart — **+54 in the `feat/common-surface` lane, all in `temporalio-common`** |
+| overall type coverage | 19.0 % | **25.2 %** | **30.1 %** | **30.1 %** | **30.1 %** | **30.3 %** | **30.3 %** | **42.5 %** | **192** of their 452 public types have a counterpart — **+55 in the `feat/common-surface` lane, all in `temporalio-common`** |
 | `temporalio-client` coverage | 22.8 % | **39.1 %** | **41.3 %** | **41.3 %** | **41.3 %** | **41.3 %** | **41.3 %** | **41.3 %** | **74** of 179 (was 70) — unchanged since 2027-01-02 |
 | `temporalio-sdk` coverage | 27.1 % | **20.0 %** | **29.4 %** | **29.4 %** | **29.4 %** | **30.6 %** | **30.6 %** | **30.6 %** | **26** of 85 (was 17, then 25) — the lang slice's own surface grew |
-| `temporalio-common` + `-wasm` | 11.7 % | **14.4 %** | **19.5 %** | **19.5 %** | **19.5 %** | **19.5 %** | **19.5 %** | **48.4 %** | **91** of 188 (was 37) — `common` **68/89** (was 14) + `common-wasm` 23/99 — the `feat/common-surface` lane classified all 89 of `common`'s names |
+| `temporalio-common` + `-wasm` | 11.7 % | **14.4 %** | **19.5 %** | **19.5 %** | **19.5 %** | **19.5 %** | **19.5 %** | **48.9 %** | **92** of 188 (was 37) — `common` **68/89** (was 14) + `common-wasm` 24/99 (was 23) — the `feat/common-surface` lane classified all 89 of `common`'s names, and it ported `WorkerDeploymentVersion`, which upstream's `common-wasm` also declares, so the `common-wasm` denominator gains one too |
 | offline tests | 758 | **761** | **1005** | **1017** | **1039** | **1067** | **1074** | see §7.1 for the current figures and their scope |
 | live-gated legs (skip without a dev server) | (not separately counted) | **45** | **69** | **91** | **92** | **95** | **96** | **23** `temporalio.client.live` + **46** `temporalio.core.live` + **15** `temporalio.sdk.live` + **12** other `temporalio.core.*` live-gated legs (`core.worker` 7, `core.timer` 2, `core.docker` 2, `core.cache` 1) |
 | total green with `TEMPORAL_LIVE=1` | — | **795** | **1070** | **1100** | **1123** | **1154** | **1162** | 1074 offline + the live-gated legs that ran (9 skipped) — but see the **live-flakiness caveat** in §7.1 |
@@ -1118,10 +1118,10 @@ reproducible one.
 |---|---:|---:|---:|---:|---|---|---|---|
 | `temporalio-client` | 179 | 74 | 105 | **41.3 %** | 74 / 105 = 41.3 % | 74 / 105 = 41.3 % | 74 / 105 = 41.3 % | 70 / 109 = 39.1 % |
 | `temporalio-common` | 89 | **68** | **21** | **76.4 %** | 68 / 21 = 76.4 % | 14 / 75 = 15.7 % | — | — |
-| `temporalio-common-wasm` | 99 | 23 | 76 | **23.2 %** | 23 / 76 = 23.2 % | 23 / 76 = 23.2 % | — | — |
-| `temporalio-common` + `-wasm` | 188 | 91 | 97 | **48.4 %** | 91 / 97 = 48.4 % | 37 / 151 = 19.7 % | 37 / 151 = 19.7 % | 27 / 161 = 14.4 % |
-| `temporalio-sdk` | 85 | **26** | **59** | **30.6 %** | 25 / 60 = 29.4 % | 25 / 60 = 29.4 % | 25 / 60 = 29.4 % | 17 / 68 = 20.0 % |
-| **total** | **452** | **191** | **261** | **42.3 %** | 191 / 261 = 42.3 % | 136 / 316 = 30.1 % | 136 / 316 = 30.1 % | 114 / 338 = 25.2 % |
+| `temporalio-common-wasm` | 99 | **24** | **75** | **24.2 %** | 24 / 75 = 24.2 % | 23 / 76 = 23.2 % | — | — |
+| `temporalio-common` + `-wasm` | 188 | **92** | **96** | **48.9 %** | 92 / 96 = 48.9 % | 37 / 151 = 19.7 % | 37 / 151 = 19.7 % | 27 / 161 = 14.4 % |
+| `temporalio-sdk` | 85 | **26** | **59** | **30.6 %** | 26 / 59 = 30.6 % | 25 / 60 = 29.4 % | 25 / 60 = 29.4 % | 17 / 68 = 20.0 % |
+| **total** | **452** | **192** | **260** | **42.5 %** | 192 / 260 = 42.5 % | 136 / 316 = 30.1 % | 136 / 316 = 30.1 % | 114 / 338 = 25.2 % |
 
 **The 2027-01-05 snapshot** was measured with `tools/api-audit-count.py` on
 `feat/common-surface` at `7f909fb`. `temporalio-common` moves **14 / 89 = 15.7 % → 68 / 89
@@ -1247,8 +1247,8 @@ slice's members are name-identifiable.
 | **Worker-side baseline** (`temporalio-sdk` 85 types + `temporalio-workflow` re-exports, `common::worker`, `activity_definition`, outgoing `error` types) | ~120 | 17 | **~14 %** (the lang slice; the `temporalio-core` engine — which upstream is a *separate* crate — is **not** ported in full, but it is not in this crate's denominator either) |
 | **Schedules / standalone activities / async activities** (`schedules` 24, `activity*` 9, `async_activity_handle` 3) | 36 | 0 | **0 %** for the standalone-activity and async-activity sets; the schedules *surface* landed (7 of `schedules.rs`'s 24 types), the schedules *client* was ported in M6 |
 
-**Headline (refreshed 2027-01-05 at `feat/common-surface`):** **42.3 %** of their total public
-type surface; **41.3 %** of `temporalio-client`; **48.4 %** of `temporalio-common` +
+**Headline (refreshed 2027-01-05 at `feat/common-surface`):** **42.5 %** of their total public
+type surface; **41.3 %** of `temporalio-client`; **48.9 %** of `temporalio-common` +
 `-wasm`; **76.4 %** of `temporalio-common` alone; **30.6 %** of `temporalio-sdk`; **15.4 %**
 of their RPC surface (37/241) — and **28 / 28** of the proxier `WorkflowService::` sites,
 which is not "every call" (§0.5; the any-call-site tier is 54). Zero of the
