@@ -64,6 +64,30 @@ margin, not with a strawman.
 time): the Temporal dev server start (~3 s), the **interop proof** (below),
 and — for anyone who has to read the numbers — the doc itself.
 
+### 1.1 The block, re-run after the fixes
+
+The walkthrough was re-run from a **second fresh clone** of the fixed branch
+(`e2842d6`), following the corrected instructions, to confirm the fixes work
+as written:
+
+| step | result | time |
+|---|---|---|
+| `sh tools/ci-setup.sh blood` → `blood --version` | `blood 0.0.28` | 6 s |
+| `blood test` | `picked=1312 passed=1212 failed=0 skipped=100` | 36 s |
+| `blood check` | `ok: check` | 5 s |
+| `blood lint` | 3 advice findings | 1 s |
+| `sh tools/build-examples.sh` | `all 6 build target(s) succeeded` | 8 s |
+| `python3 tools/count-parity.py --check` | `70 tables / 835 rows inclusive` | 0 s |
+| `python3 tools/count-parity.py --self-test` | `rejects every wrong number and accepts the right one` | 0 s |
+| `python3 tools/api-audit-count.py --self-test` | `reproduces PR #85's published upstream figures exactly` | 0 s |
+| `python3 tools/machine-compare.py --check` | `every table matches upstream exactly, except the 1 documented … (ACTIVITY)` | 0 s |
+| `python3 tools/machine-compare.py --self-test` | `rejects every wrong table and accepts the right one` | 0 s |
+| `sh tools/status.sh --check` | `README.md's Status block matches the measurement` | 42 s |
+| `python3 tools/doc-dates.py --check` | `no doc date is outside [2026-12-31, 2027-01-02]` | 0 s |
+
+**All twelve green, ~2 min 20 s wall-clock** — and the toolchain step now
+takes **6 s** instead of failing.
+
 ---
 
 ## 2. What failed as written, and the fix
@@ -271,3 +295,33 @@ The README's Status block was **already current** (1212/100/1312, 1303/9) —
 - **The `blood build` gate as a *separate* CI job** — exercised through
   `tools/build-examples.sh` (6/6) and one direct `blood build`, which is what
   the job runs.
+
+---
+
+## 8. A gate that is **red on `main`** — found, not fixed
+
+`tools/leg-inventory.py --check` — the seventh ledger gate, over
+`docs/LEG-INVENTORY.md` — **fails at `946d8f9`**:
+
+```
+leg-inventory: docs/LEG-INVENTORY.md does not carry the canonical block
+::error title=docs/LEG-INVENTORY.md is stale::Re-run 'tools/leg-inventory.py' and paste the block.
+```
+
+The tool measures **709 booked leg rows**; the document carries a block
+re-measured against an earlier tree (it says *682 leg rows*, and quotes
+*632 booked* / *923 genuinely unlanded*). So the document and the tool
+disagree, and the gate that exists to catch exactly that is red.
+
+**This lane did not fix it, and the reason is worth stating plainly:** the
+leg inventory is another lane's live work — it is where the leg bookings are
+being made — and its document is not this lane's to re-measure. Fixing it here
+would have meant pasting a block that the other lane is about to replace, and
+the two edits would race.
+
+**What this lane did do about it:** the figures the walkthrough's documents
+quote from it are now attributed to the lane that owns them, and the red
+state is named in [`docs/SUBMISSION.md`](SUBMISSION.md) §1.3 and §1.2 rather
+than left for a reader to trip over. The `1,675 declared` upstream test-fn
+count is still correct — that is the measurement, not the booking, and it did
+not move.
