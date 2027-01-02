@@ -10,10 +10,12 @@ namespace temporalio.sdk
 //     built the `CancelWorkflowExecution` command itself; here the lang workflow yields
 //     `temporalio.workflow.WorkflowYield.Cancelled` (their `WorkflowTermination::cancelled_with_details`)
 //     and the DRIVE emits the terminal command.
-//   * `cancel_during_timer` — RE-HOMED (same date and reason): the workflow's 60s timer
-//     resolves `TimerResult.Cancelled` under the run's cancellation, the workflow asserts the
-//     reason and yields `Cancelled` — the `CancelTimer` + `CancelWorkflowExecution` completion is
-//     the lang runner's, not the test's.
+//   * `cancel_during_timer` — RE-HOMED (same date and reason) and RE-DONE (2027-01-02, branch
+//     `feat/cancel-during-timer`): their `CancelledWf`'s ONLY operation is the
+//     `wait_condition(|_| false)` park, and so is the port's — the 60s-timer stand-in is retired.
+//     The external cancel resolves the wait with the reason, the workflow asserts it inside the
+//     run and yields `Cancelled` — the `CancelWorkflowExecution` completion is the lang runner's,
+//     not the test's.
 //   * `detached_token_shields_work_after_workflow_cancellation` — CASHED (the shielded-token
 //     leg had an offline drive twin in `update_cancel_patch_tests.blood` since stage 2d; this is
 //     their worker-level shape: the run completes `"shielded after shield me"`).
@@ -45,11 +47,16 @@ namespace temporalio.sdk
 //   the port's `ActivityContext` has no `cancelled()`/`record_heartbeat` (deferred, dated), so
 //   the activity cancels ITSELF with the details — the `WaitCancellationCompleted` resolution
 //   and the details propagation are the same observable.
-// * **`cancel_during_timer` holds a 60s timer instead of a bare condition wait** (the standing
-//   sweep divergence): their `CancelledWf` waits on a condition; the port's run holds an
-//   outstanding timer so the external cancel truly lands "during" outstanding work. The reason
-//   assert — which their mini-runner copy read off the `CancelWorkflow` job — rides INSIDE the
-//   run (the workflow observes the reason and asserts it, their `assert_eq!(err.reason(), ...)`).
+// * **`cancel_during_timer`'s park IS the bare condition wait** (the standing sweep divergence
+//   RESOLVED, 2027-01-02, branch `feat/cancel-during-timer`): their `CancelledWf` waits on a
+//   condition; the port's run parks on `WorkflowContext.wait_condition` the same way (the 60s
+//   timer — an invented operation their workflow never had — is retired). Under the family's
+//   cancel-before-worker-start ordering the wait resolves on the first execution (the cancel is
+//   already in history — the cancel-before-send collapse); the park-then-wake across activations
+//   is exercised by the offline drive twin (`update_cancel_patch_tests.blood`'s CancelledWf leg)
+//   and `wait_condition_tests.blood`'s mechanism legs. The reason assert — which their
+//   mini-runner copy read off the `CancelWorkflow` job — rides INSIDE the run (the workflow
+//   observes the reason and asserts it, their `assert_eq!(err.reason(), ...)`).
 //
 // Enabled with `TEMPORAL_LIVE=1`, like the other sdk live legs. Unique task-queue and workflow
 // ids per leg; NO sleeps — `run_until_completions` waits for the observable (the run's
@@ -82,29 +89,44 @@ pub fn cancelled_with_details_wf() -> RegisteredWorkflow {
     RegisteredWorkflow { workflow_type: "CancelledWithDetailsLive", run: cancelled_with_details_wf_erased }
 }
 
-/// Their `CancelledWf::run` (the `cancel_during_timer` shape): the condition wait inherits the
-/// workflow cancellation — the port's run holds a 60s timer so the cancel lands "during"
-/// outstanding work; the timer resolves `TimerResult.Cancelled` under the run's cancellation,
-/// the workflow asserts the reason (their `assert_eq!(err.reason(), Some("Dieee"))`) and ends
-/// as a cancellation (their `Err(err.into())` → `WorkflowTermination::cancelled()`).
+/// Their `CancelledWf::run` (the `cancel_during_timer` shape): the run's ONLY operation is the
+/// `wait_condition(|_| false)` park — the condition never becomes true; the external cancel
+/// resolves it (their `expect_err("condition wait should inherit workflow cancellation")`), the
+/// run asserts the reason (their `assert_eq!(err.reason(), Some("Dieee"))`) and `Err(err.into())`
+/// ends it as a cancellation (their `WorkflowTermination::cancelled()` — NO details). The
+/// 60s-timer stand-in is retired: the leg's name is historical (their workflow carries no timer
+/// either — the 500 ms sleep is the test's canceller, not the workflow's work).
+/// The predicate is a dedicated top-level fn — the `fn`-not-Shareable cost (the PR #119
+/// divergence): a parameterised predicate cannot capture.
+pub fn cancel_during_timer_never(_ctx: temporalio.workflow.WorkflowContext) -> bool {
+    false
+}
+
 pub fn cancel_during_timer_wf_run(
     mut ctx: temporalio.workflow.WorkflowContext,
     _input: str,
 ) -> std.Result<str, temporalio.workflow.WorkflowYield> {
-    let result = temporalio.workflow.WorkflowContext.timer(
+    // Their `ctx.wait_condition(|_| false).await` — the wait's only `.Err` is `.Pending`, so `?`
+    // suspends the run until the cancel arrives (the park); the resolution rides the `.Ok` slot
+    // (the `WaitConditionResult` convention). Under the family's cancel-before-worker-start
+    // ordering the cancel is already in history at the first execution — the wait resolves on
+    // the FIRST execution (the cancel-before-send collapse the family's timer carries).
+    let outcome = temporalio.workflow.WorkflowContext.wait_condition(
         mut ctx,
-        temporalio.workflow.TimerOptions.from_duration(std.time.seconds(60)),
+        cancel_during_timer_never,
     )?
-    match result {
-        .Cancelled => {
-            let reason: str = match ctx.cancel_reason {
-                .Some(r) => r.clone(),
-                .None => "",
+    match outcome {
+        .Cancelled { reason } => {
+            // Their `assert_eq!(err.reason(), Some("Dieee"))` — the reason rides INSIDE the run.
+            if reason is .Some(r) {
+                assert r == "Dieee"
+            } else {
+                assert false
             }
-            assert reason == "Dieee"
+            // Their `Err(err.into())` — the cancellation termination, NO details.
             .Err(temporalio.workflow.WorkflowYield.cancelled())
         },
-        .Fired => .Err(.Failed { message: "the timer fired before the cancel" }),
+        .Satisfied => .Err(.Failed { message: "the condition became true" }),
     }
 }
 
@@ -113,12 +135,10 @@ pub fn cancel_during_timer_wf_erased(
     move args: std.Vec<temporal.api.common.v1.Payload>,
 ) -> WorkflowFinish {
     let value = json_workflow_call(cancel_during_timer_wf_run, mut ctx, args)
-    WorkflowFinish {
-        commands: std.mem.take(mut ctx.commands),
-        cancelled_timers: std.mem.take(mut ctx.cancelled_timers),
-        issued_ops: std.mem.take(mut ctx.issued_ops),
-        value: value,
-    }
+    // No timer and no issued ops — the condition wait is purely the workflow side; the terminal
+    // `CancelWorkflowExecution` is the DRIVE's fold of the `.Cancelled` yield (the PR #102
+    // precedent: `cancelled_with_details_wf_erased`).
+    WorkflowFinish { commands: std.mem.take(mut ctx.commands), value: value }
 }
 
 pub fn cancel_during_timer_wf() -> RegisteredWorkflow {
@@ -315,9 +335,10 @@ test "live: workflow_cancellation_records_details — a cancelled run carries th
     }
 }
 
-/// Their `cancel_during_timer`: an EXTERNAL cancel (with a reason) closes the run as Canceled.
-/// The reason assert rides INSIDE the run (their mini-runner copy read the job; the SDK
-/// runner's observable is the workflow's own cancellation — the dated divergence above).
+/// Their `cancel_during_timer`: an EXTERNAL cancel (with a reason) closes the run as Canceled —
+/// the run's only operation is the `wait_condition` park, which the cancel resolves (the reason
+/// assert rides INSIDE the run; their mini-runner copy read the job, the SDK runner's observable
+/// is the workflow's own cancellation — the dated divergence above).
 test "live: cancel_during_timer — an external cancel closes the run as Canceled" {
     provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, tls.Disabled } {
         if !sdk_live_enabled() {

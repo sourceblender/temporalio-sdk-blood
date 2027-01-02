@@ -178,16 +178,31 @@ pub fn update_fail_wf() -> RegisteredWorkflow {
 /// `Err(err.into())` — the `WorkflowCancellationError` folds into `WorkflowTermination::cancelled()`;
 /// the port's `temporalio.workflow.WorkflowYield.Cancelled` → `CancelWorkflowExecution` is the
 /// same position — the resolution note at the file header).
+/// RE-DONE (2027-01-02, branch `feat/cancel-during-timer`): the park IS the real
+/// `WorkflowContext.wait_condition` seam (PR #119) — the hand-rolled `if !ctx.cancelled` park was
+/// the pre-seam stand-in for the same fold. The drive-level twin is where the park-then-wake
+/// across activations is actually exercised: the init activation PARKS (the run is not cancelled
+/// yet), the `CancelWorkflow` job's activation re-executes the run and the wait's cancel leg
+/// resolves it with the reason.
+pub fn cancelled_wf_never(_ctx: temporalio.workflow.WorkflowContext) -> bool {
+    false
+}
+
 pub fn cancelled_wf_run(mut ctx: temporalio.workflow.WorkflowContext, _input: str) -> std.Result<str, temporalio.workflow.WorkflowYield> {
-    if !ctx.cancelled {
-        return .Err(.Pending)
+    let outcome = temporalio.workflow.WorkflowContext.wait_condition(mut ctx, cancelled_wf_never)?
+    match outcome {
+        .Cancelled { reason } => {
+            // Their `assert_eq!(err.reason(), Some("Dieee"))` — the reason rides the wait's
+            // cancellation leg (their `token.reason()`), NOT a hand-rolled state read.
+            let reason_text: str = match reason {
+                .Some(r) => r.clone(),
+                .None => "",
+            }
+            assert reason_text == "Dieee"
+            .Err(temporalio.workflow.WorkflowYield.cancelled())
+        },
+        .Satisfied => .Err(.Failed { message: "the condition became true" }),
     }
-    let reason: str = match ctx.cancel_reason {
-        .Some(r) => r.clone(),
-        .None => "",
-    }
-    assert reason == "Dieee"
-    .Err(temporalio.workflow.WorkflowYield.cancelled())
 }
 
 pub fn cancelled_wf_erased(
@@ -195,11 +210,8 @@ pub fn cancelled_wf_erased(
     move args: std.Vec<temporal.api.common.v1.Payload>,
 ) -> WorkflowFinish {
     let value = json_workflow_call(cancelled_wf_run, mut ctx, args)
-    WorkflowFinish {
-        commands: std.mem.take(mut ctx.commands),
-        cancelled_timers: std.mem.take(mut ctx.cancelled_timers),
-        value: value,
-    }
+    // No timer issued — the condition wait is purely the workflow side.
+    WorkflowFinish { commands: std.mem.take(mut ctx.commands), value: value }
 }
 
 pub fn cancelled_wf() -> RegisteredWorkflow {
@@ -630,9 +642,12 @@ test "a rejected update does not advance the workflow and an accepted one does" 
 
 /// Their `cancel_wf.rs::CancelledWf` + `cancel_during_timer`: the `CancelWorkflow` job cancels
 /// the run (their `notify_cancel`), and the waiting function observes the cancellation — the
-/// reason (their `WorkflowCancellationError::reason`) — and the run ends as a CANCELLATION
-/// termination (their `Err(err.into())` → `WorkflowTermination::cancelled()` → the port's
-/// `CancelWorkflowExecution` with no details).
+/// reason (their `WorkflowCancellationError::reason`) — through the REAL `wait_condition` seam
+/// (PR #119; re-done 2027-01-02, branch `feat/cancel-during-timer` — the hand-rolled
+/// `if !ctx.cancelled` park was the pre-seam stand-in for the same fold), and the run ends as a
+/// CANCELLATION termination (their `Err(err.into())` → `WorkflowTermination::cancelled()` → the
+/// port's `CancelWorkflowExecution` with no details). The init activation parks; the cancel job's
+/// activation re-executes the run and resolves the wait — the park-then-wake across activations.
 test "a cancel job cancels the run and a waiting function observes it" {
     {
         let defs = WorkflowDefinitions.register(WorkflowDefinitions.new(), cancelled_wf())?
