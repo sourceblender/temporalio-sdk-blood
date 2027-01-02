@@ -1117,12 +1117,26 @@ reproducible one.
 
 | crate | their public types | ported | deferred | coverage | *2027-01-02 snapshot* | *2027-01-02 snapshot* | *2027-01-02 snapshot* | *2027-01-01 snapshot* | *2027-01-01 snapshot* | *2027-01-01 snapshot* |
 |---|---:|---:|---:|---:|---|---|---|---|---|---|
-| `temporalio-client` | 179 | **117** | **62** | **65.4 %** | 117 / 62 = 65.4 % | 74 / 105 = 41.3 % | 74 / 105 = 41.3 % | 74 / 105 = 41.3 % | 74 / 105 = 41.3 % | 70 / 109 = 39.1 % |
+| `temporalio-client` | 179 | **135** | **44** | **75.4 %** | 117 / 62 = 65.4 % | 74 / 105 = 41.3 % | 74 / 105 = 41.3 % | 74 / 105 = 41.3 % | 74 / 105 = 41.3 % | 70 / 109 = 39.1 % |
 | `temporalio-common` | 89 | **68** | **21** | **76.4 %** | 68 / 21 = 76.4 % | 68 / 21 = 76.4 % | 68 / 21 = 76.4 % | 14 / 75 = 15.7 % | — | — |
-| `temporalio-common-wasm` | 99 | **24** | **75** | **24.2 %** | 24 / 75 = 24.2 % | 24 / 75 = 24.2 % | 24 / 75 = 24.2 % | 23 / 76 = 23.2 % | — | — |
-| `temporalio-common` + `-wasm` | 188 | **92** | **96** | **48.9 %** | 92 / 96 = 48.9 % | 92 / 96 = 48.9 % | 92 / 96 = 48.9 % | 37 / 151 = 19.7 % | 37 / 151 = 19.7 % | 27 / 161 = 14.4 % |
+| `temporalio-common-wasm` | 99 | **25** | **74** | **25.3 %** | 24 / 75 = 24.2 % | 24 / 75 = 24.2 % | 24 / 75 = 24.2 % | 23 / 76 = 23.2 % | — | — |
+| `temporalio-common` + `-wasm` | 188 | **93** | **95** | **49.5 %** | 92 / 96 = 48.9 % | 92 / 96 = 48.9 % | 92 / 96 = 48.9 % | 37 / 151 = 19.7 % | 37 / 151 = 19.7 % | 27 / 161 = 14.4 % |
 | `temporalio-sdk` | 85 | **26** | **59** | **30.6 %** | 26 / 59 = 30.6 % | 26 / 59 = 30.6 % | 26 / 59 = 30.6 % | 25 / 60 = 29.4 % | 25 / 60 = 29.4 % | 17 / 68 = 20.0 % |
-| **total** | **452** | **235** | **217** | **52.0 %** | 235 / 217 = 52.0 % | 192 / 260 = 42.5 % | 192 / 260 = 42.5 % | 136 / 316 = 30.1 % | 136 / 316 = 30.1 % | 114 / 338 = 25.2 % |
+| **total** | **452** | **254** | **198** | **56.2 %** | 235 / 217 = 52.0 % | 192 / 260 = 42.5 % | 192 / 260 = 42.5 % | 136 / 316 = 30.1 % | 136 / 316 = 30.1 % | 114 / 338 = 25.2 % |
+
+**The 2027-01-02 snapshot — the standalone-activity surface, and a jump that is HALF
+bookkeeping.** `temporalio-client` moves **117 → 135 of 179 = 75.4 %** and the whole-repo total
+**235 → 254 of 452 = 56.2 %**. Of the 19 names credited, **15 are bookings, not landings** — the
+types already existed in `packages/client` (`activity_info.blood`, `activity_options.blood`,
+`errors.blood`) and PR #125's ledger had them filed under "rides a standing deferral" because nobody
+had looked at the slice from that angle. The real surface is **19 new offline legs** (defaults,
+proto↔enum mapping, error decoding, scripted RPC shape) and **1 live integ leg**
+(`list_and_count`). Four names are credited as `different`, not `matched` — `ActivityHandle` and
+`ActivityExecutionDescription` (no interceptor, no `retrieve_external_payloads`, no transforming
+codec), `ActivityExecutionCountAggregationGroup` (needs `SearchAttributeValue`), `ListActivitiesStream`
+(eager `Vec`, not a lazy `Stream`) — and **`ActivityExecutionInfoLike` stayed `deferred` outright**:
+the methods exist on both types, the *trait shape* is not expressible. Deferred legs also rose
+**29 → 36**: the same close read that found 19 ported names found 7 legs nobody had named.
 
 **The 2027-01-02 snapshot — the audit LOGGED 43 of the 46, and the tool prints its
 basis.** The `feat/logged-renames` lane re-adversaried all 46 false-absence claims name by
