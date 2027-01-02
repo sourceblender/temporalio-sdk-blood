@@ -1,0 +1,522 @@
+namespace temporalio.sdk
+
+// A worker restart with a different workflow implementation, the shape their
+// `workflow_tests.rs::nondeterminism_errors_fail_workflow_when_configured_to` and
+// `history_out_of_order_on_restart` use.
+//
+// The restart is already expressible: `Worker.run` stops when a forked watcher sends on
+// the stop sink (`poll_shutdown_live_tests.blood`), and a second `Worker.new` on the same
+// task queue registers a different `RegisteredWorkflow` under the same type name. Their
+// "different implementation" is that second registration, not a new worker API.
+//
+// What those legs also need — and what the lang-`Failed` convert did not cover — is a
+// machine nondeterminism (a replayed command that does not match history) becoming
+// `FailWorkflowExecution` when `workflow_failure_errors` says so. That convert is
+// `workflows.blood`'s completion arm, their `failed_completion` (managed_run.rs:709)
+// reached from the machine-error arm (managed_run.rs:1193).
+//
+// Divergence (dated, docs/CLONE-MAP.md): cache stays 0, so the signal's task lands on the
+// normal queue and `ResetStickyTaskQueue` is unnecessary. Their assertion scrapes
+// `temporal_workflow_failed`; this port has no prometheus endpoint, so the observable is
+// `get_result`'s `Failed` (the counter's cause). No sleeps: the watcher long-polls history
+// or `get_result`.
+
+fn wr_live_enabled() -> bool needs { std.sys.Env } {
+    if std.sys.Env.var("TEMPORAL_LIVE") is .Some(v) { v == "1" } else { false }
+}
+
+fn wr_live_address() -> str needs { std.sys.Env } {
+    if std.sys.Env.var("TEMPORAL_ADDRESS") is .Some(v) { v } else { "http://127.0.0.1:7233" }
+}
+
+/// Their `StdActivities::echo`.
+fn wr_echo(_ctx: ActivityContext, input: str) -> std.Result<str, ActivityError> {
+    .Ok(input.clone())
+}
+
+fn wr_echo_erased(
+    move ctx: ActivityContext,
+    move args: std.Vec<temporal.api.common.v1.Payload>,
+) -> coresdk.activity_result.ActivityExecutionResult_Status {
+    json_activity_call(wr_echo, move ctx, move args)
+}
+
+fn wr_echo_activity() -> RegisteredActivity {
+    RegisteredActivity { activity_type: "RestartEcho", run: wr_echo_erased }
+}
+
+fn wr_echo_ref() -> temporalio.workflow.ActivityRef<str, str> {
+    temporalio.workflow.activity_ref<str, str>("RestartEcho")
+}
+
+/// Their first implementation: a long timer. The worker is stopped once `TimerStarted` is
+/// in history, so the timer never fires.
+fn wr_timer_run(
+    mut ctx: temporalio.workflow.WorkflowContext,
+    _name: str,
+) -> std.Result<str, temporalio.workflow.WorkflowYield> {
+    let fired = temporalio.workflow.WorkflowContext.timer(
+        mut ctx,
+        temporalio.workflow.TimerOptions.from_duration(std.time.seconds(1000)),
+    )?
+    let _ = fired
+    .Ok("timer")
+}
+
+fn wr_timer_erased(
+    move ctx: temporalio.workflow.WorkflowContext,
+    move args: std.Vec<temporal.api.common.v1.Payload>,
+) -> WorkflowFinish {
+    let value = json_workflow_call(wr_timer_run, mut ctx, args)
+    WorkflowFinish { commands: std.mem.take(mut ctx.commands), value: value }
+}
+
+/// Their second implementation: an activity where the first implementation started a timer.
+fn wr_activity_run(
+    mut ctx: temporalio.workflow.WorkflowContext,
+    _name: str,
+) -> std.Result<str, temporalio.workflow.WorkflowYield> {
+    let echoed = temporalio.workflow.WorkflowContext.execute_activity(
+        mut ctx,
+        wr_echo_ref(),
+        "hi",
+        temporalio.workflow.ActivityOptions.start_to_close_timeout(std.time.seconds(5)),
+    )?
+    .Ok(echoed)
+}
+
+fn wr_activity_erased(
+    move ctx: temporalio.workflow.WorkflowContext,
+    move args: std.Vec<temporal.api.common.v1.Payload>,
+) -> WorkflowFinish {
+    let value = json_workflow_call(wr_activity_run, mut ctx, args)
+    WorkflowFinish { commands: std.mem.take(mut ctx.commands), value: value }
+}
+
+/// Their first `history_out_of_order` implementation: local activity, then activity, then timer.
+fn wr_hoo_first_run(
+    mut ctx: temporalio.workflow.WorkflowContext,
+    _name: str,
+) -> std.Result<str, temporalio.workflow.WorkflowYield> {
+    let la = temporalio.workflow.LocalActivityOptions.default()
+    la.start_to_close_timeout = .Some(std.time.seconds(5))
+    let echoed = temporalio.workflow.WorkflowContext.execute_local_activity(mut ctx, wr_echo_ref(), "hi", move la)?
+    let acted = temporalio.workflow.WorkflowContext.execute_activity(
+        mut ctx,
+        wr_echo_ref(),
+        "hi",
+        temporalio.workflow.ActivityOptions.start_to_close_timeout(std.time.seconds(5)),
+    )?
+    let fired = temporalio.workflow.WorkflowContext.timer(
+        mut ctx,
+        temporalio.workflow.TimerOptions.from_duration(std.time.seconds(5)),
+    )?
+    .Ok("${echoed}-${acted}-${std.text.show(fired)}")
+}
+
+fn wr_hoo_first_erased(
+    move ctx: temporalio.workflow.WorkflowContext,
+    move args: std.Vec<temporal.api.common.v1.Payload>,
+) -> WorkflowFinish {
+    let value = json_workflow_call(wr_hoo_first_run, mut ctx, args)
+    WorkflowFinish { commands: std.mem.take(mut ctx.commands), value: value }
+}
+
+/// Their second implementation: the timer is inserted between the local activity and the
+/// activity, so replay disagrees with the recorded activity.
+fn wr_hoo_second_run(
+    mut ctx: temporalio.workflow.WorkflowContext,
+    _name: str,
+) -> std.Result<str, temporalio.workflow.WorkflowYield> {
+    let la = temporalio.workflow.LocalActivityOptions.default()
+    la.start_to_close_timeout = .Some(std.time.seconds(5))
+    let echoed = temporalio.workflow.WorkflowContext.execute_local_activity(mut ctx, wr_echo_ref(), "hi", move la)?
+    let fired = temporalio.workflow.WorkflowContext.timer(
+        mut ctx,
+        temporalio.workflow.TimerOptions.from_duration(std.time.seconds(1)),
+    )?
+    let acted = temporalio.workflow.WorkflowContext.execute_activity(
+        mut ctx,
+        wr_echo_ref(),
+        "hi",
+        temporalio.workflow.ActivityOptions.start_to_close_timeout(std.time.seconds(5)),
+    )?
+    let fired_again = temporalio.workflow.WorkflowContext.timer(
+        mut ctx,
+        temporalio.workflow.TimerOptions.from_duration(std.time.seconds(2)),
+    )?
+    .Ok("${echoed}-${std.text.show(fired)}-${acted}-${std.text.show(fired_again)}")
+}
+
+fn wr_hoo_second_erased(
+    move ctx: temporalio.workflow.WorkflowContext,
+    move args: std.Vec<temporal.api.common.v1.Payload>,
+) -> WorkflowFinish {
+    let value = json_workflow_call(wr_hoo_second_run, mut ctx, args)
+    WorkflowFinish { commands: std.mem.take(mut ctx.commands), value: value }
+}
+
+priv fn wr_register(
+    move task_queue: str,
+    move workflow: RegisteredWorkflow,
+    with_activity: bool,
+    whole_worker: bool,
+    workflow_type: str,
+) -> WorkerOptions fails { WorkflowRegistrationError } {
+    let opts = WorkerOptions.register_workflow(WorkerOptions.new(task_queue), move workflow)?
+    let registered = if with_activity {
+        WorkerOptions.register_activity(move opts, wr_echo_activity())
+    } else {
+        opts
+    }
+    if whole_worker {
+        let _ = registered.workflow_failure_errors.insert(.Nondeterminism)
+    } else {
+        let set = std.Set.new<temporalio.core.WorkflowErrorType>()
+        let _ = set.insert(.Nondeterminism)
+        registered.workflow_types_to_failure_errors.insert(workflow_type.clone(), set)
+    }
+    registered
+}
+
+fn wr_has_event(
+    events: std.Vec<temporal.api.history.v1.HistoryEvent>,
+    want: temporal.api.enums.v1.EventType,
+) -> bool {
+    let i: u64 = 0
+    let found: bool = false
+    while i < events.len() {
+        if events[i].event_type == want { found = true }
+        i += 1
+    }
+    found
+}
+
+/// Poll history until `want` appears, then stop the worker. `wait_new_event` is not used:
+/// a long poll started after the event is already the latest history waits for the *next*
+/// event (measured: TimerStarted landed between the non-waiting fetch and the long poll, and
+/// the long poll sat until the test timeout). Their loop sleeps 100ms; this one does not —
+/// each attempt is a history RPC, bounded so a stuck worker still stops. The caller asserts
+/// `found`.
+fn wr_wait_event_then_stop(
+    handle: temporalio.client.WorkflowHandle,
+    run_id: str,
+    want: temporal.api.enums.v1.EventType,
+    found: std.sync.Shared<std.sync.Mutex<bool>>,
+    stop: std.sync.Sink<u8>,
+) -> ()
+    needs { temporalio.client.GrpcCaller, std.sys.Clock, std.sys.Random } {
+    let opts = temporalio.client.WorkflowFetchHistoryOptions.default()
+    let attempts: u64 = 0
+    let saw: bool = false
+    while attempts < 400u64 && !saw {
+        let fetched: std.Result<std.Vec<temporal.api.history.v1.HistoryEvent>, temporalio.client.WorkflowInteractionError> = try {
+            temporalio.client.WorkflowHandle.fetch_history_for_run(handle, run_id, opts)?
+        }
+        if fetched is .Ok(events) { saw = wr_has_event(events, want) }
+        attempts += 1
+    }
+    let _ = std.sync.Shared.with_mutex(found, { mut s => { s = saw } })
+    let _ = dbg("restart-watch: event seen=${saw} after ${attempts} history polls")
+    let _sent = std.sync.Sink.send(stop, 1u8)
+}
+
+/// Their `get_result` wait: the close event is the observable. A failure is a close, so the
+/// `Failed` error still stops the worker.
+fn wr_wait_closed_then_stop(
+    handle: temporalio.client.WorkflowHandle,
+    stop: std.sync.Sink<u8>,
+) -> ()
+    needs { temporalio.client.GrpcCaller, std.sys.Clock, std.sys.Random } {
+    let closed: std.Result<temporalio.common.RawValue, temporalio.client.WorkflowGetResultError> = try {
+        temporalio.client.WorkflowHandle.get_result(handle, temporalio.client.WorkflowGetResultOptions.default())?
+    }
+    let kind: str = match closed {
+        .Ok(_) => "completed",
+        .Err(.Failed { .. }) => "failed",
+        .Err(.Cancelled { .. }) => "cancelled",
+        .Err(.Terminated { .. }) => "terminated",
+        .Err(.TimedOut) => "timed-out",
+        .Err(.ContinuedAsNew) => "continued",
+        .Err(_) => "other",
+    }
+    let _ = dbg("restart-watch: workflow closed as ${kind}")
+    let _sent = std.sync.Sink.send(stop, 1u8)
+}
+
+fn wr_watcher_handle(
+    move conn: temporalio.client.Connection,
+    move workflow_id: str,
+    move run_id: str,
+) -> temporalio.client.WorkflowHandle {
+    let client = temporalio.client.Client.new(move conn, temporalio.client.ClientOptions.new("default"))
+    temporalio.client.WorkflowHandle.new(
+        move client,
+        temporalio.client.WorkflowExecutionInfo.new("default", workflow_id, .Some(run_id), .None),
+    )
+}
+
+/// Run `worker` until the forked watcher has seen `want` in history (or exhausted its polls).
+fn wr_run_until_event(
+    move worker: Worker,
+    conn: temporalio.client.Connection,
+    workflow_id: str,
+    run_id: str,
+    want: temporal.api.enums.v1.EventType,
+) -> bool
+    needs {
+    temporalio.client.GrpcCaller,
+    std.sys.Clock,
+    std.sys.Random,
+    std.tasks.Tasks,
+}
+    fails { WorkerRunError } {
+    let found = std.sync.Shared.new_mutex(false)
+    let stop = std.sync.Channel.unbounded<u8>()
+    let stop_sink = std.sync.Channel.sink(stop)
+    defer std.sync.Channel.release(move stop)
+    defer std.sync.Sink.release(move stop_sink)
+    let ran: std.Result<(), WorkerRunError> = .Ok(())
+    scope {
+        let stopper = fork {
+            let handle = wr_watcher_handle(conn.clone(), workflow_id.clone(), run_id.clone())
+            let flag = found.share()
+            wr_wait_event_then_stop(handle, run_id.clone(), want, flag, stop_sink)
+            std.sync.Shared.release_mutex(move flag)
+        }
+        ran = try { Worker.run(move worker, stop)? }
+        std.tasks.Task.join_ok(move stopper)
+    }
+    let saw = std.sync.Shared.with_mutex(found, { s => s })
+    std.sync.Shared.release_mutex(move found)
+    ran?
+    saw
+}
+
+/// Run `worker` until `get_result` observes the workflow close, then return.
+fn wr_run_until_closed(
+    move worker: Worker,
+    conn: temporalio.client.Connection,
+    workflow_id: str,
+    run_id: str,
+) -> ()
+    needs {
+    temporalio.client.GrpcCaller,
+    std.sys.Clock,
+    std.sys.Random,
+    std.tasks.Tasks,
+}
+    fails { WorkerRunError } {
+    let stop = std.sync.Channel.unbounded<u8>()
+    let stop_sink = std.sync.Channel.sink(stop)
+    defer std.sync.Channel.release(move stop)
+    defer std.sync.Sink.release(move stop_sink)
+    scope {
+        let stopper = fork {
+            let handle = wr_watcher_handle(conn.clone(), workflow_id.clone(), run_id.clone())
+            wr_wait_closed_then_stop(handle, stop_sink)
+        }
+        let ran: std.Result<(), WorkerRunError> = try { Worker.run(move worker, stop)? }
+        std.tasks.Task.join_ok(move stopper)
+        ran?
+    }
+}
+
+fn wr_assert_failed(handle: temporalio.client.WorkflowHandle) -> ()
+    needs { temporalio.client.GrpcCaller, std.sys.Clock, std.sys.Random }
+    fails { temporalio.client.WorkflowInteractionError } {
+    let outcome: std.Result<temporalio.common.RawValue, temporalio.client.WorkflowGetResultError> = try {
+        temporalio.client.WorkflowHandle.get_result(handle, temporalio.client.WorkflowGetResultOptions.default())?
+    }
+    let failed: bool = false
+    let message: str = ""
+    if outcome is .Err(.Failed { error }) {
+        failed = true
+        message = temporalio.common.IncomingError.message(error)
+    }
+    assert failed
+    assert message != ""
+    let events = temporalio.client.WorkflowHandle.fetch_history(handle, temporalio.client.WorkflowFetchHistoryOptions.default())?
+    assert wr_has_event(events.events, .WorkflowExecutionFailed)
+    let _ = dbg("restart: workflow failed (${message})")
+}
+
+fn wr_nde_case(conn: temporalio.client.Connection, whole_worker: bool) -> ()
+    needs {
+    temporalio.client.GrpcCaller,
+    std.sys.Clock,
+    std.sys.Random,
+    std.tasks.Tasks,
+}
+    fails {
+    temporalio.client.WorkflowStartError,
+    temporalio.client.WorkflowInteractionError,
+    WorkerCreateError,
+    WorkflowRegistrationError,
+    WorkerRunError,
+} {
+    let task_queue: str = "sdk-nde-${temporalio.client.new_uuid_v4()}"
+    let workflow_id: str = "sdk-nde-${temporalio.client.new_uuid_v4()}"
+    let wf_type: str = "nondeterminism_errors_fail_workflow_when_configured_to"
+    let starter = temporalio.client.Client.new(conn.clone(), temporalio.client.ClientOptions.new("default"))
+    // No execution timeout: a 45s span encoded through `with_execution_timeout` timed the
+    // run out before the signal (measured: TimerStarted then WorkflowExecutionTimedOut in the
+    // same history fetch). Their leg sets none. The 1000s timer keeps the run open.
+    let handle = temporalio.client.Client.start_workflow(
+        starter,
+        temporalio.client.UntypedWorkflow.new(wf_type.clone()),
+        temporalio.common.RawValue.from_json("x"),
+        temporalio.client.WorkflowStartOptions.new(task_queue.clone(), workflow_id.clone()),
+    )?
+    let run_id: str = temporalio.client.WorkflowHandle.run_id(handle) ?? ""
+    assert run_id != ""
+    let _ = dbg("nde: whole_worker=${whole_worker} queue=${task_queue} run=${run_id}")
+    let first = wr_register(task_queue.clone(), RegisteredWorkflow { workflow_type: wf_type.clone(), run: wr_timer_erased }, false, whole_worker, wf_type.clone())?
+    let worker_a = Worker.new(
+        Runtime.from_current(),
+        temporalio.client.Client.new(conn.clone(), temporalio.client.ClientOptions.new("default")),
+        move first,
+    )?
+    let saw_timer = wr_run_until_event(move worker_a, conn, workflow_id, run_id, .TimerStarted)?
+    assert saw_timer
+    temporalio.client.WorkflowHandle.signal(
+        handle,
+        temporalio.client.UntypedSignal.new("hi"),
+        temporalio.common.RawValue.from_json("hi"),
+        temporalio.client.WorkflowSignalOptions.default(),
+    )?
+    let second = wr_register(
+        task_queue.clone(),
+        RegisteredWorkflow { workflow_type: wf_type.clone(), run: wr_activity_erased },
+        true,
+        whole_worker,
+        wf_type.clone(),
+    )?
+    let worker_b = Worker.new(
+        Runtime.from_current(),
+        temporalio.client.Client.new(conn.clone(), temporalio.client.ClientOptions.new("default")),
+        move second,
+    )?
+    wr_run_until_closed(move worker_b, conn, workflow_id, run_id)?
+    wr_assert_failed(handle)?
+}
+
+fn wr_hoo_case(conn: temporalio.client.Connection) -> ()
+    needs {
+    temporalio.client.GrpcCaller,
+    std.sys.Clock,
+    std.sys.Random,
+    std.tasks.Tasks,
+}
+    fails {
+    temporalio.client.WorkflowStartError,
+    temporalio.client.WorkflowInteractionError,
+    WorkerCreateError,
+    WorkflowRegistrationError,
+    WorkerRunError,
+} {
+    let task_queue: str = "sdk-hoo-${temporalio.client.new_uuid_v4()}"
+    let workflow_id: str = "sdk-hoo-${temporalio.client.new_uuid_v4()}"
+    let wf_type: str = "history_out_of_order_on_restart"
+    let starter = temporalio.client.Client.new(conn.clone(), temporalio.client.ClientOptions.new("default"))
+    let handle = temporalio.client.Client.start_workflow(
+        starter,
+        temporalio.client.UntypedWorkflow.new(wf_type.clone()),
+        temporalio.common.RawValue.from_json("x"),
+        temporalio.client.WorkflowStartOptions.new(task_queue.clone(), workflow_id.clone()),
+    )?
+    let run_id: str = temporalio.client.WorkflowHandle.run_id(handle) ?? ""
+    assert run_id != ""
+    let _ = dbg("hoo: queue=${task_queue} run=${run_id}")
+    let first = wr_register(
+        task_queue.clone(),
+        RegisteredWorkflow { workflow_type: wf_type.clone(), run: wr_hoo_first_erased },
+        true,
+        true,
+        wf_type.clone(),
+    )?
+    let worker_a = Worker.new(
+        Runtime.from_current(),
+        temporalio.client.Client.new(conn.clone(), temporalio.client.ClientOptions.new("default")),
+        move first,
+    )?
+    // The SDK worker leaves local activities off (`enable_local_activities: false`). Their
+    // leg schedules one; the core poller already serves LAs when the flag is on, and a test
+    // in this package can set it (the field is package-visible). Not a production change.
+    worker_a.core.config.task_types.enable_local_activities = true
+    // Wait for the timer, not the activity. Their notify fires after the activity and
+    // before the timer command; stopping on ActivityTaskCompleted left that WFT outstanding,
+    // so the server retried it at attempt > 1 and `failed_completion`'s convert (attempt <= 1)
+    // did not fire — measured 9/20 timeouts, "Missing associated machine" retries.
+    // TimerStarted means that WFT completed. The 5s timer then schedules a fresh attempt-1
+    // task, which is what their second worker replays.
+    let saw_timer = wr_run_until_event(move worker_a, conn, workflow_id, run_id, .TimerStarted)?
+    assert saw_timer
+    let second = wr_register(
+        task_queue.clone(),
+        RegisteredWorkflow { workflow_type: wf_type.clone(), run: wr_hoo_second_erased },
+        true,
+        true,
+        wf_type,
+    )?
+    let worker_b = Worker.new(
+        Runtime.from_current(),
+        temporalio.client.Client.new(conn.clone(), temporalio.client.ClientOptions.new("default")),
+        move second,
+    )?
+    worker_b.core.config.task_types.enable_local_activities = true
+    wr_run_until_closed(move worker_b, conn, workflow_id, run_id)?
+    wr_assert_failed(handle)?
+}
+
+test "live: nondeterminism_errors_fail_workflow_when_configured_to — restarted worker fails the workflow" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, tls.Disabled } {
+        if !wr_live_enabled() {
+            std.test.skip("set TEMPORAL_LIVE=1 with `temporal server start-dev` running on 127.0.0.1:7233")
+        }
+        let options = temporalio.client.ConnectionOptions.new(wr_live_address())
+        let options = temporalio.client.ConnectionOptions.set_client_name(move options, "temporal-blood-sdk-restart")
+        let options = temporalio.client.ConnectionOptions.with_compression(move options, .None)
+        let options = temporalio.client.ConnectionOptions.set_identity(move options, "blood-sdk-restart")
+        let pool_config: temporalio.client.Connection = temporalio.client.Connection.from_options(options.clone())
+        provide {
+            temporalio.client.ChannelPool.Live(pool_config),
+            temporalio.client.GrpcCaller.Network,
+            std.sys.Clock.Live,
+            std.sys.Random.Live,
+        } {
+            let conn: temporalio.client.Connection = temporalio.client.Connection.connect(move options)?
+            // Their rstest `whole_worker: true/false`. Pinned outside the loop.
+            let modes = [true, false]
+            assert modes.len() == 2u64
+            let i: u64 = 0
+            while i < modes.len() {
+                wr_nde_case(conn, modes[i])?
+                i += 1
+            }
+            assert i == 2u64
+        }
+    }
+}
+
+test "live: history_out_of_order_on_restart — restarted worker fails the workflow" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, tls.Disabled } {
+        if !wr_live_enabled() {
+            std.test.skip("set TEMPORAL_LIVE=1 with `temporal server start-dev` running on 127.0.0.1:7233")
+        }
+        let options = temporalio.client.ConnectionOptions.new(wr_live_address())
+        let options = temporalio.client.ConnectionOptions.set_client_name(move options, "temporal-blood-sdk-hoo")
+        let options = temporalio.client.ConnectionOptions.with_compression(move options, .None)
+        let options = temporalio.client.ConnectionOptions.set_identity(move options, "blood-sdk-hoo")
+        let pool_config: temporalio.client.Connection = temporalio.client.Connection.from_options(options.clone())
+        provide {
+            temporalio.client.ChannelPool.Live(pool_config),
+            temporalio.client.GrpcCaller.Network,
+            std.sys.Clock.Live,
+            std.sys.Random.Live,
+        } {
+            let conn: temporalio.client.Connection = temporalio.client.Connection.connect(move options)?
+            wr_hoo_case(conn)?
+        }
+    }
+}

@@ -2013,6 +2013,19 @@ priv fn wf_activation_completed(
     // ---- The M5b-2b query legs (their `ManagedRun::successful_completion`).
     // `has_pending_query` is read here — before anything could drain the task's queries.
     let has_pending_query: bool = task.pending_queries.len() > 0u64
+    // Their `pending_work_is_legacy_query` (the `kind == WftFailureKind::Task` guard of the
+    // nondeterminism convert, managed_run.rs:698) is read here too — before anything could
+    // drain the task's queries — and gates the convert in the machine-error arm below. The
+    // port computes its kind INSIDE `complete_failed_activation`, so the convert carries the
+    // same condition from this pre-drain read.
+    let pending_is_legacy_query: bool = task.activation_kind is .LegacyQuery
+    if !pending_is_legacy_query {
+        let lq: u64 = 0
+        while lq < task.pending_queries.len() {
+            if task.pending_queries[lq].query_id == LEGACY_QUERY_ID { pending_is_legacy_query = true }
+            lq += 1u64
+        }
+    }
 
     // Their AttachedQueries guard: an activation whose queries completed this task must
     // have produced a (non-legacy) query response.
@@ -2144,9 +2157,13 @@ priv fn wf_activation_completed(
     let replay_finished: bool = !wfm.replaying
     wf_replay_post_activate(state, run_id.clone(), copy_task_token(task.task_token), wfm.replaying)
     if applied is .Err(e) {
-        // Their `update_to_acts(Err(fail))` → `failed_completion`: a machine error (bad
-        // command, nondeterminism, replay failure) reports the WFT failure — first attempt
-        // only — and the server retries the task. The workflow is NOT silently dropped.
+        // Their `update_to_acts(Err(fail))` → `failed_completion` (managed_run.rs:1193): a
+        // machine error reports the WFT failure — first attempt only — unless the convert
+        // in `failed_completion` (managed_run.rs:709) turns a first-attempt
+        // `NonDeterministicError` into `FailWorkflowExecution` when `should_fail_workflow`
+        // says so. A replayed command that does not match history hits this arm, not lang's
+        // `Failed` completion, so the convert has to run here too or the server retries the
+        // task forever.
         let cause: temporal.api.enums.v1.WorkflowTaskFailedCause = match e {
             .Nondeterminism { .. } => .NonDeterministicError,
             .Fatal { .. } => .WorkflowWorkerUnhandledFailure,
@@ -2158,11 +2175,44 @@ priv fn wf_activation_completed(
         }
         let msg = wm_error_message(e)
         let _ = dbg("blood-core: machines failed on completion: ${msg}")
-        let failure = application_failure(move msg, false)
-        task.machines = wfm
-        let _ = complete_failed_activation(move task, cause, failure, WorkerClient.duplicate(client), state, true, false, reason)
-        wf_replay_evict_if_finished(state, run_id.clone(), replay_finished)
-        return
+        // A replay worker must still surface the nondeterminism to the replayer
+        // (`workflow_replayer_returns_every_outcome_in_order` expects
+        // `replay_failure` to be `Nondeterminism` even when the set is installed).
+        // Converting here would complete the task with `FailWorkflowExecution` and
+        // hide that. Their live worker is the one that would otherwise retry the
+        // task forever; a replay worker does not.
+        let replay_only: bool = std.sync.Shared.with_mutex(state, { s => s.replay_only })
+        // Their convert's first guard is `kind == WftFailureKind::Task`, and the kind table's
+        // `Task` arm is exactly `!pending_work_is_legacy_query` (managed_run.rs:698) — the
+        // pre-drain read at the top of this function. A pending legacy query's failure answers
+        // through the query RPC (or drops for a retry); it does not fail the workflow.
+        let convert: bool = task.attempt <= 1u32
+            && cause is .NonDeterministicError
+            && !replay_only
+            && !pending_is_legacy_query
+            && wf_should_fail_workflow(state, task.workflow_type.clone())
+        let converted: bool = false
+        if convert {
+            let fail_cmd = WFCommand {
+                variant: .FailWorkflowExecution(coresdk.workflow_commands.FailWorkflowExecution {
+                    failure: .Some(application_failure(msg.clone(), false)),
+                }),
+                annotations: empty_annotations(),
+            }
+            let retried = wm_iterate_machines(mut wfm, [fail_cmd])
+            if retried is .Ok(()) {
+                converted = true
+                forced_failure = true
+                let _ = dbg("blood-core: nondeterminism converted to FailWorkflowExecution")
+            }
+        }
+        if !converted {
+            let failure = application_failure(move msg, false)
+            task.machines = wfm
+            let _ = complete_failed_activation(move task, cause, failure, WorkerClient.duplicate(client), state, true, false, reason)
+            wf_replay_evict_if_finished(state, run_id.clone(), replay_finished)
+            return
+        }
     }
 
     // ---- Their `update_to_acts` → `_check_more_activations`: after the completion the run

@@ -760,10 +760,10 @@ delta than a dozen new lanes would suggest.
 
 ### The headline
 
-> **611 parity rows across 60 parity tables: 486 matched · 92 different · 31
+> **611 parity rows across 60 parity tables: 486 matched · 94 different · 29
 > deferred · 2 unclassified.** The **contemporaneous** scope — the 59 tables
 > that are not the reconstructed Lane 1 table — is **571 rows: 448 matched ·
-> 90 different · 31 deferred · 2 unclassified**; the **inclusive** scope adds
+> 92 different · 29 deferred · 2 unclassified**; the **inclusive** scope adds
 > the reconstructed table's 40 rows (38 matched · 2 different). 104 PRs merged
 > (105 opened, #16 closed-unmerged). The suite is **1044 offline passed / 94
 > skipped** and **1129 live passed / 9 skipped**, 0 failed in both. The port
@@ -1245,8 +1245,8 @@ they disagree with the script, the script is right and this document is stale.
 <!-- The two lines below are the MACHINE-CHECKED totals. `tools/count-parity.py
      --check` requires them to match the CLONE-MAP exactly, verbatim. Edit them
      by hand only together with the CLONE-MAP, and re-run the script. -->
-contemporaneous: 59 tables, 571 rows, 448 matched, 90 different, 31 deferred, 2 unclassified
-inclusive: 60 tables, 611 rows, 486 matched, 92 different, 31 deferred, 2 unclassified
+contemporaneous: 59 tables, 571 rows, 448 matched, 92 different, 29 deferred, 2 unclassified
+inclusive: 60 tables, 611 rows, 486 matched, 94 different, 29 deferred, 2 unclassified
 
 ```sh
 # the whole roll-up, as a markdown table (this is what COUNTS.md quotes)
