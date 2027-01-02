@@ -3870,7 +3870,7 @@ is named so the parity claim is traceable.
 | 6 | `la_cancel_from_lang_delivers_a_cancel_task_to_the_running_activity` | `local_activities.rs::can_cancel_in_flight` | matched |
 | 7 | `la_cancel_from_lang_drops_an_activity_that_was_never_dispatched` | `local_activities.rs::cancel_all_in_run_drops_la_not_yet_dispatched` | matched |
 | 8 | `la_slot_gate_holds_the_second_activity_until_the_first_completes` | `local_activities.rs::max_concurrent_respected` | matched |
-| 9 | `la_query_reaches_lang_while_the_activity_is_outstanding` | `queries.rs::a_cached_run_takes_the_next_task_after_a_legacy_query_fails_to_catch_up` (the LA side) | matched |
+| 9 | `la_query_reaches_lang_while_the_activity_is_outstanding` | `queries.rs::a_cached_run_takes_the_next_task_after_a_legacy_query_fails_to_catch_up` (the LA side) | matched — the DoNothing SUPERSEDE divergence pin: their `buffer_wft_if_outstanding_work` `wft.is_some()` term would buffer a task for a run held for its local activities (managed_run.rs:1000-1017); the port's busy predicate checks only `activation_outstanding` (workflows.blood:952-958), so the query is delivered at once. Dated 2027-01-03 in the EOF log |
 | 10 | `la_backoff_above_the_local_retry_threshold_reports_a_backoff_to_lang` | `local_activities.rs::respects_timer_backoff_threshold` | matched |
 | 11 | `la_non_retryable_failure_is_reported_to_lang_without_a_retry` | `local_activities.rs::respects_non_retryable_error_types` | matched |
 | 12 | `la_resolution_records_a_local_activity_marker_command` | their `completion_mock_fn`'s deep `RecordMarker` assert | matched |
@@ -5405,7 +5405,7 @@ was missing when the ledger was written.
 | `core_tests/activity_tasks.rs::graceful_shutdown` | `graceful_shutdown_period` is on `WorkerConfig` but the outstanding activities are NOT cancelled on shutdown (`activities.blood` lists it) |
 | `core_tests/activity_tasks.rs::retryable_net_error_exhaustion_is_nonfatal` | the port's retryable `Internal` on an activity completion is retried by the CLIENT's retry layer; the leg needs the exhaustion (no retries left) to be non-fatal |
 | `core_tests/activity_tasks.rs::no_eager_activities_requested_when_worker_options_disable_it`, `activity_tasks_from_completion_are_delivered` | ✓ **LANDED (PR #70, `d15798b`)** — `packages/core/eager_activities_tests.blood` (the eager-activity delivery + the client worker registry) |
-| `core_tests/queries.rs::query_replay_with_continue_as_new_doesnt_reply_empty_command`, `legacy_query_combined_with_timer_fire_repro`, `a_cached_run_takes_the_next_task_after_a_legacy_query_fails_to_catch_up` | **narrowed** (`feat/gap-fixes-7`). The poll-stream gap was stale: `MocksHolder.push_poll` appends to a live scripted queue (`test_help.blood`) and clears `all_work_delivered`, so a leg can inject after the LA heartbeat. Drove the catch-up leg that way. Activations were `start, eviction, start, eviction` and WFT 3 failed `NonDeterministicError` — their two asserts. The third (zero query RPCs) did not: the query history fails to apply (`No command scheduled for event`, `workflows.blood` `wf_autofail_history_apply`) and `failed_completion`'s `LegacyQuery` arm answers it, the same arm `qx_query_failure_because_nondeterminism_legacy` pins. Suppressing that arm would diverge from their `failed_completion` (`managed_run.rs:698`). Not a missing stream |
+| `core_tests/queries.rs::query_replay_with_continue_as_new_doesnt_reply_empty_command`, `legacy_query_combined_with_timer_fire_repro`, `a_cached_run_takes_the_next_task_after_a_legacy_query_fails_to_catch_up` | **narrowed** (`feat/gap-fixes-7`). The poll-stream gap was stale: `MocksHolder.push_poll` appends to a live scripted queue (`test_help.blood`) and clears `all_work_delivered`, so a leg can inject after the LA heartbeat. Drove the catch-up leg that way. Activations were `start, eviction, start, eviction` and WFT 3 failed `NonDeterministicError` — their two asserts. The third (zero query RPCs) did not: the query history fails to apply (`No command scheduled for event`, `workflows.blood` `wf_autofail_history_apply`) and `failed_completion`'s `LegacyQuery` arm answers it, the same arm `qx_query_failure_because_nondeterminism_legacy` pins. Suppressing that arm would diverge from their `failed_completion` (`managed_run.rs:698`). Not a missing stream. **RESOLVED** (`feat/wft-buffer`): all three land — the catch-up leg via the AutoFail reason normalization (their `AutoFail` completion carries `complete_resp_chan: None` → `is_autocomplete = true` → the reason normalizes to `Unspecified` → the pending legacy query takes kind `RetryableLegacyQuery` and is DROPPED, zero query RPCs; the run, `am_broken`, still evicts — 17cfbf0), the continue-as-new query-replay leg (79e5da8 — different: the port's immediate-cancel divergence PR #102 emits `[ScheduleActivityTask, RequestCancelActivityTask, ContinueAsNewWorkflowExecution]`, their single command is a `(ScheduleCommandCreated, .Cancel)` collapse), and the combined leg (819e7ae) |
 | `core_tests/nexus_operations.rs` (4 legs) + `core_tests/workers.rs`'s 13 Nexus legs | the Nexus machinery (not ported) |
 | `core_tests/workers.rs::test_task_type_combinations_unified` | the four task types' combinations (Nexus + local activities) |
 | `core_tests/workflow_tasks.rs::both_normal_and_sticky_pollers_poll_concurrently` | ✓ **different** (`feat/gap-fixes-5`) — both queues polled with two slots outstanding. Not their ratio balancer; one task per queue |
@@ -6979,7 +6979,7 @@ whose names are the `live:` family, not `live integ:`). Offline the 8 legs skip.
 | `workflow_tests.rs::history_out_of_order_on_restart` | the SET is ported. **LANDED** (`packages/sdk/worker_restart_live_tests.blood`): LA+activity+timer, then LA+timer+activity, same type name, `get_result` is `Failed`. The SDK worker leaves `enable_local_activities` false; the test sets the package-visible flag (the core poller already serves LAs). Stop waits for `TimerStarted`, not the activity — stopping earlier left the WFT at attempt > 1 and the convert did not fire | different — LANDED (branch `feat/worker-restart`): SDK live leg; stop on `TimerStarted` rather than their notify; LA flag set in the test |
 | `workflow_tests.rs::pass_timer_summary_to_metadata` | `TimerOptions.summary` — **LANDED** by the tail lane (branch `feat/start-options`, 2027-01-02): the field + the `StartTimer` command's `user_metadata` (their `command_with_metadata`'s summary leg; their `CancelTimer` is `push_command_no_metadata`, so START only) + the offline leg `packages/sdk/timer_tests.blood::pass_timer_summary_to_metadata` asserting the recorded command's `user_metadata`. The `CompletionExpect` rows check command types only, so the port's leg is the direct-drive shape — dated in the leg's doc | different — LANDED (branch `feat/start-options`): the offline leg; the direct-drive harness dated |
 | `workflow_tests.rs::shutdown_aborts_actively_blocked_poll` | covered AT A DIFFERENT LAYER: `packages/sdk/poll_shutdown_live_tests.blood::stop during a parked poll exits promptly and the queue still completes` proves a parked long poll unblocks on the stop request. The upstream leg's own `PollError::ShutDown` assertion is the core's `fail .ShutDown` (`packages/core/worker.blood`) | deferred — blocked on the core-level `PollError::ShutDown` leg |
-| `queries_tests.rs::queries_handled_before_next_wft` | `buffer_wft_if_outstanding_work` — upstream buffers a NEW task when the run holds an ACTIVATION (`has_activation` → `task_buffer.buffer(work)`); the port's poll loop takes the SUPERSEDE path instead (`packages/core/workflows.blood`, the `hold` decision). MEASURED live: the dev server delivers the signal's WFT ahead of the pending query's task, so the upstream ORDER (query, query, signal) is unreachable until the core buffers | deferred — blocked on `buffer_wft_if_outstanding_work` |
+| `queries_tests.rs::queries_handled_before_next_wft` | `buffer_wft_if_outstanding_work` — **LANDED** (`packages/core/live_integ_tail_tests.blood`, branch `feat/wft-buffer`): the poll loop now buffers a NEW task when the run holds an ACTIVATION (`tb_buffer`/`tb_take_next` mirror `BufferedTasks`, workflows.blood:3198-3292; the busy predicate is `outstanding` + `activation_outstanding`, :952-958). The leg's choreography diverges from theirs — init completes BEFORE the query RPCs (their continuously-extracting stream lets the first query race the init attach), the signal rides the SECOND query (the port extracts LAZILY, so a late first-query WFT can land behind the signal's), and NO sleep (the scan loop's next poll waits for the observable). Kinds assert `[query, query, signal, eviction]` | different — LANDED (branch `feat/wft-buffer`): the live leg; the lazy-extraction topology + second-query signal dated |
 | `queries_tests.rs::fail_legacy_query` (the `with_nde: true` case) | not the set. Their convert requires `kind == Task` (`managed_run.rs:709`); a legacy query's kind is `LegacyQuery`, so `should_fail_workflow` is not consulted. The leg is a live query on a closed run where lang schedules an unmatched timer and the query failure must carry `TMPRL1100` | deferred — blocked on the live closed-workflow query replay (`TMPRL1100`), not the set |
 | `workflow_tests/cancel_wf.rs::workflow_cancellation_propagates_to_operations` | `join!` + `wait_condition` + a child workflow + a local activity, all cancelled together — none of those lang surfaces is in the tree (`packages/workflow`) | deferred — blocked on `WorkflowContext.wait_condition` |
 | `workflow_tests/cancel_wf.rs::wf_completing_with_cancelled` | covered by NAME-ONLY: `packages/core/core_tests_workflow_cancels.blood::wt_timer_then_cancel_req` (its `.Cancel` ending) drives the SAME canned history (`canned_timer_wf_cancel_req_cancelled`) and the SAME activation/command pair (`[InitializeWorkflow]` → `[StartTimer]`, then `[FireTimer, CancelWorkflow]` → `[CancelWorkflowExecution]`) | deferred — blocked on a leg NAMED for it |
@@ -7314,6 +7314,15 @@ nondeterminism, narrowed to one symbol.
 | `core_tests/queries.rs::legacy_query_combined_with_timer_fire_repro` | the same |
 | `core_tests/queries.rs::a_cached_run_takes_the_next_task_after_a_legacy_query_fails_to_catch_up` | the same. Two of three asserts already matched on the gap-fixes-7 drive; the third (zero query RPCs) does not |
 
+**RESOLVED 2027-01-04** (`feat/wft-buffer`): all three land. The catch-up leg's zero-query-RPC
+observable is produced by the AutoFail reason normalization, not by suppressing the `LegacyQuery`
+arm — their `AutoFail` completion carries `complete_resp_chan: None` (`managed_run.rs:1795-1799`),
+so it completes with `is_autocomplete = true` and the reason normalizes to `Unspecified`
+(`workflow_stream.rs:373-377`); the pending legacy query then takes kind `RetryableLegacyQuery` and
+is DROPPED, while the broken run (`am_broken`) still evicts (17cfbf0). The continue-as-new
+query-replay leg lands 79e5da8 (different — the port's immediate-cancel emits three commands) and
+the combined leg 819e7ae. The per-leg detail is in the EOF divergence log below.
+
 **The symbol.** `nondeterminism("No command scheduled for event")`, raised by
 `wm_handle_command_event` when the command queue is empty
 (`packages/core/workflow_machines.blood:1241`, the same string again at `:1246`). Upstream's
@@ -7589,7 +7598,8 @@ handle this event`) and the query is answered with a nondeterminism cause. With 
 query RPC is `Query expired` / `WorkflowWorkerUnhandledFailure` and no `RespondWorkflowTaskFailed`
 is sent.
 
-**The three legs do not land.** None of them hit the expiry predicate:
+**The three legs do not land here.** None of them hit the expiry predicate (all three land later
+on this branch via the buffer + the AutoFail reason normalization — the RESOLVED note below):
 
 | their leg | why the predicate is false |
 |---|---|
@@ -7609,6 +7619,15 @@ holds the query behind the outstanding LA workflow task (`buffer_wft_if_outstand
 drops it on eviction, so `failed_completion` never sees it. Our poll loop supersedes a new task
 for a run that still holds work (the `hold` decision in `workflows.blood`) instead of buffering
 it. Not fixed here.
+
+**RESOLVED 2027-01-04** (`feat/wft-buffer`), two ways, both dated in the EOF divergence log:
+(1) the buffer now ports — a task arriving while the run holds an ACTIVATION buffers into the
+per-run `task_buffer` (`tb_buffer`/`tb_take_next`, workflows.blood:3198-3292); (2) the catch-up
+leg's zero-query-RPC observable lands via the AutoFail reason normalization — the port now matches
+their `is_autocomplete = true` → `Unspecified` → `RetryableLegacyQuery` drop instead of answering
+through the `LegacyQuery` arm (17cfbf0). The DoNothing state (an LA hold) keeps the port's
+SUPERSEDE path — a deliberate divergence their `wft.is_some()` term would buffer (pinned by
+`la_query_reaches_lang_while_the_activity_is_outstanding`).
 
 ## `workflow_failure_errors` — the set, not the bool (2027-01-04, branch `feat/wft-order`)
 
@@ -7671,6 +7690,17 @@ deliver a swallowed activation. Raising `workflow_task_timeout` does not either 
 task was already received. **Do not edit that production file from this lane**; the
 buffer work is in flight there. A test-side wait cannot observe an activation the
 machinery does not return.
+
+**RESOLVED 2027-01-04** (`feat/wft-buffer`): the buffer was ported (`tb_buffer` /
+`tb_take_next`, `e10b3ce`) and this hang was RE-PROVED 20× — it did NOT fix it. Same
+signature, failure rate within noise (branch 13/40 vs baseline 4/20 at the 30s budget;
+180s traces: branch 3/3 hang, baseline 1/3; the post-merge re-proof is 5/20, hbm-run-*,
+in line with the baseline). The "hang = un-ported buffer path" hypothesis is falsified;
+the residual cause is the lazy-extraction gap — their stream extracts continuously with a
+10ms `bump_stream` waker (`workflow/mod.rs:815-823`), the port's `bump_stream` is a NO-OP
+(`workflows.blood:1366`). The EOF divergence log ("The WFT buffer lane") carries the detail.
+The "do not edit that production file" guard held: the buffer landed there without
+disturbing this leg.
 
 `BLOOD_JOBS=1` is therefore not wired into `tools/status.sh` or the CI live job. It
 makes the measurement 3–7× slower (68–157s vs 21–22s) and still fails the one leg that
@@ -7755,3 +7785,128 @@ Proof, accumulated dev server (291 running workflows at the start; not restarted
 `nondeterminism_errors_fail_workflow_when_configured_to` 20/20 (both rstest shapes each
 run); `history_out_of_order_on_restart` 20/20 after the `TimerStarted` wait (9/20 before
 it). Offline: `a_mismatched_replay_command_fails_the_workflow_when_configured`.
+
+## The WFT buffer lane — `buffer_wft_if_outstanding_work` (2027-01-04, branch `feat/wft-buffer`)
+
+This lane ports their `ManagedRun::buffer_wft_if_outstanding_work`
+(`managed_run.rs:1000-1017`) and the `BufferedTasks` it feeds (`workflow/mod.rs:1464-1527`),
+then lands the query legs that were blocked on it, merges PR #112's convert into the same
+completion path, and pins the buffer×convert interaction. Commits, in order: `e10b3ce` (the
+per-run `task_buffer`), `5763eba` (the permit leg), `17cfbf0` (the AutoFail reason
+normalization + `am_broken` + the catch-up leg), `79e5da8` (the continue-as-new query-replay
+leg), `819e7ae` (the combined leg), `2bb061d` (the live leg), `c998778` (the PR #112 merge),
+`9255429` (the interaction leg).
+
+**The buffer is a faithful port.** `RunTaskBuffer` / `tb_buffer` / `tb_take_next` /
+`tb_has_tasks` / `tb_free` (`packages/core/workflows.blood:3198-3320`) mirror `BufferedTasks`
+slot for slot: a query-only task joins `queries` while no real WFT is buffered, else
+`queries_for_buffered`; a real WFT takes the `wft` slot, superseding the old one and releasing
+its permit plus the cleared `queries_for_buffered` permits (their `let _ = self.wft.insert(task)`
+drops the old `PermittedWFT`, `workflow/mod.rs:1503`); `tb_take_next` is their `get_next_wft`'s
+order — `queries`, then `queries_for_buffered`, then `wft` (`workflow/mod.rs:1516-1527`). The
+buffer serves the FIRST of their two busy terms — `has_activation` (an activation outstanding
+to lang) — and the busy predicate is the port's `outstanding` map entry's `activation_outstanding`
+flag (`workflows.blood:952-958`).
+
+**Permit accounting is proven, not assumed** — `task_buffer_holds_supersedes_and_returns_slots`
+(`packages/core/queries_tests.blood`): a task buffered while its run is busy HOLDS its slot, a
+superseding real WFT returns the old task's slot, and delivering + completing the buffered task
+returns the last slot — every slot back at baseline (`AllPermitsTracker.all_done`).
+
+### Divergences (dated)
+
+- 2027-01-03 — **Option B busy predicate; the DoNothing state keeps SUPERSEDE.** Their busy
+  predicate is `has_activation || about_to_issue_evict || self.wft.is_some() ||
+  more_pending_work()` (`managed_run.rs:1000-1017`). The port buffers only on
+  `activation_outstanding = true` (their `has_activation` / `more_pending_work()` terms, the
+  machines riding the task). Their `wft.is_some()` term would ALSO buffer the DoNothing state —
+  a completion held for the run's local activities (`activation_outstanding = false`). The port
+  keeps its SUPERSEDE path for that state: a task for an LA-held run is delivered at once, the
+  stale completion's permit released as it is superseded. Pinned by
+  `la_query_reaches_lang_while_the_activity_is_outstanding` (the LA table's row 9) — the query
+  escape hatch reaches lang while the activity is outstanding. The `about_to_issue_evict` term
+  likewise keeps the port's cache-slot buffer (`s.buffered` + `evict_hint`, one task per run)
+  rather than the run's task buffer; the same observable for the single-task legs M6 L0-b pins.
+
+- 2027-01-03 — **AutoFail normalizes the eviction reason; `complete_failed_activation` gains
+  `am_broken`.** Their machines-error completions carry `complete_resp_chan: None`
+  (`managed_run.rs:1795-1799`, the `RunUpdateErr` `From`), so an `AutoFail` activation completes
+  with `is_autocomplete = true`, which normalizes the eviction reason to `Unspecified`
+  (`workflow_stream.rs:373-377`). The port passed `.Nondeterminism` directly, so a pending legacy
+  query took kind `.LegacyQuery` and was ANSWERED instead of dropped. `complete_failed_activation`
+  gained `am_broken: bool` — only `wf_autofail_history_apply` passes `true` (their broken path,
+  `managed_run.rs:1194`) — and the eviction gate is upstream's
+  `!(is_no_report_query_fail && !am_broken)` (`managed_run.rs:685`): a broken run evicts even a
+  `RetryableLegacyQuery`, so the catch-up leg's query is DROPPED (zero query RPCs) while the run
+  still leaves the cache. The wev leg's pin flipped `.Nondeterminism` → `.Unspecified` to match.
+
+- 2027-01-04 — **The CAN leg's three commands (the immediate-cancel divergence, PR #102).**
+  Their `query_replay_with_continue_as_new_doesnt_reply_empty_command` records a single
+  `ContinueAsNewWorkflowExecution`: their `(ScheduleCommandCreated, .Cancel)` COLLAPSES (the
+  schedule command drops, lang resolves `Cancelled(None)`). The port's immediate-cancel machine
+  EMITS the `RequestCancelActivityTask` in the same completion and keeps the activity machine
+  non-final, so the port's completion carries
+  `[ScheduleActivityTask, RequestCancelActivityTask, ContinueAsNewWorkflowExecution]` — the same
+  precedent as the cancel_wf family's
+  `[StartTimer, ScheduleActivityTask, RequestCancelActivityTask, FailWorkflowExecution]`. The
+  leg's point (the query response is NOT replied on an empty-commands completion) holds either
+  way; the count pins the port's truth. Landed 79e5da8, verdict `different`.
+
+- 2027-01-04 — **The live leg's choreography (the port extracts LAZILY).**
+  `queries_handled_before_next_wft` (`packages/core/live_integ_tail_tests.blood:1879+`) diverges
+  from their exact choreography in three measured ways: (1) TOPOLOGY — init completes BEFORE the
+  query RPCs, because their continuously-extracting stream lets the first query race the init
+  attach while the port extracts a WFT only inside `next_workflow_activation` (driven by lang
+  polls); (2) the SIGNAL rides the SECOND query, not the first — a late first-query WFT (~1 run
+  in 6) can land behind the signal's WFT under lazy extraction, so with the signal at the second
+  query the third WFT is generated only after both query tasks are delivered (deterministic);
+  (3) NO sleep — the scan loop's next poll waits for the observable. The kinds assert is
+  `[query, query, signal, eviction]` (the eviction included via their `handle_eviction`).
+
+- 2027-01-04 — **The heartbeat hang is NOT the buffer (PR #111's hypothesis falsified).** The
+  PR #111 section above ("The live-load class is not a jobs cap") traced
+  `worker_heartbeat_failure_metrics`'s 30s timeout to `next_workflow_activation`, "the path whose
+  comment says upstream's `buffer_wft_if_outstanding_work` is not ported." The buffer is now
+  ported — and the hang persists with the SAME signature (init `prev_started=0 wft_started=3` →
+  `NewWFT prev_started=3 wft_started=9` → sometimes a re-instantiation cycle `0/3 → 9` → never
+  returns an activation). The residual cause is the lazy-extraction gap, not the buffer: their
+  stream extracts continuously and a 10ms waker drives `bump_stream` (`workflow/mod.rs:815-823`),
+  while the port's `bump_stream` is a NO-OP (`workflows.blood:1366`) — a blocked channel `recv`
+  is not woken by completions. See the 20× data below.
+
+### The buffer×convert interaction (PR #112 heads-up)
+
+When a query is buffered rather than superseded, does buffered delivery ever present a SECOND
+activation for the same WFT such that the machine-error arm's `attempt <= 1` convert runs twice?
+**No.** `a_buffered_query_after_a_converted_machine_error_is_a_new_activation_not_a_second_pass`
+(`packages/core/queries_tests.blood`, 9255429): a query-only task buffers while the outstanding
+WFT fails with a first-attempt nondeterminism that converts to `FailWorkflowExecution`; the
+buffered query then ships as its OWN activation (its own query job) and the WFT-completion count
+stays at 1. What makes the port safe (their `failed_completion` carries the same
+`attempt <= 1` guard, `managed_run.rs:709`): `wf_activation_completed` removes the task from
+`outstanding` at the top (`workflows.blood:1846-1847`), so a completed task cannot re-enter the
+arm; the only same-task re-insert (the multi-sequence replay, `:2236-2239`) is unreachable after
+a successful convert — `FailWorkflowExecution` leaves the workflow terminal (no outgoing jobs,
+`wm_activation_needed` false) and `forced_failure` skips the page-fetch branch (`:2243`); and a
+buffered task pops only when the run is in none of `outstanding`/`evictions`/`pending`
+(`:3492-3495`) and then ships as a `.NewWFT` (`:874`) — a fresh task with its own token and
+attempt. Theirs is the same shape: `incoming_wft` panics if the run still has a WFT
+(`managed_run.rs:196-198`) and the drain pops only `!has_any_pending_work(true)`
+(`managed_run.rs:985-996`). The ending eviction is also deferred while the run's task buffer
+holds a task (`wf_run_has_queued_followup`, `workflows.blood:3100-3106`), so the buffered query
+is applied before the run leaves the cache.
+
+### Proof
+
+Offline canonical (default engine, `BLOOD_NO_VERDICT_CACHE=1`): baseline `0b485e3` was
+1066 passed / 1160 picked / 94 skipped / 0 failed / 0 refused; after the PR #112 merge it was
+1071 / 1168 / 97 / 0 / 0; after the interaction leg the tree is **1072 passed / 1169 picked /
+97 skipped / 0 failed / 0 refused** (+1 leg, +1 picked — no regression). `blood lint` is back at
+the baseline 3 (the CAN leg's `needless_clone` fixed). Live legs run against the ACCUMULATED dev
+server (one `temporal server start-dev`, not restarted between batches). The heartbeat 20×
+batches and the live-leg 20× are in the run logs (`hb-run-*`, `hbb-run-*`, `hbt*-*`, `hbb2-*`,
+`qbw2-*`, `hbm-*`): the live leg `queries_handled_before_next_wft` is 20/20 consecutive
+(qbw2-run-1..20); `worker_heartbeat_failure_metrics` post-merge is **5/20 timeouts** (hbm-run-*),
+in line with the baseline's 4/20 — the buffer did not fix the hang.
+
+
