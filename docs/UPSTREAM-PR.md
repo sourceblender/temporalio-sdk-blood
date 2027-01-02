@@ -128,6 +128,8 @@ python3 tools/api-audit-count.py --self-test      # -> the API-audit method did 
 python3 tools/machine-compare.py --check          # -> every machine-table divergence is documented
 python3 tools/machine-compare.py --self-test      # -> the gate above has teeth
 python3 tools/doc-dates.py --check                # -> no doc date is outside [2026-12-31, 2027-01-02]
+python3 tools/gate-inventory.py --check           # -> every tools/ --check and --self-test is a CI step
+python3 tools/gate-inventory.py --self-test       # -> an unwired check is red; an unclassifiable usage block is not a clean result
 ```
 
 **Two notes on the clone.** Do **not** use `--depth 1`: `doc-dates.py` measures
@@ -150,18 +152,22 @@ next `ShutdownWorker` and the next first poll both lose. **Run one live suite at
 starting one (`temporal operator namespace describe --namespace default --address 127.0.0.1:7233`),
 and stop the other one rather than sharing the bucket — the whole point of the ceiling.
 
-**The seven enforced gates, and the bug each was born from.** Each is a CI job with its own required
-check name, so a failure reports as *that gate* failing, not as a confusing `test` failure.
+**The eight enforced gates, plus the meta-gate, and the bug each was born from.** Each is a CI job with its own required
+check name, so a failure reports as *that gate* failing, not as a confusing `test` failure. The count
+here had drifted (six written down while seven jobs existed; then seven written down while eight
+ran) — that drift is what the meta-gate exists to make visible.
 
 | gate | protects against | born from |
 |---|---|---|
-| `blood build` | compiles under `check`, fails under `build` | `main` shipped **27 `unbound_name` rejections** — a `*_tests.blood` file is excluded from a *build* but included in *check*, so a helper defined in a test file was out of the build's scope while its callers were in; `check`/`test`/`lint` all passed. CI had never run `blood build` |
-| `status.sh --check` | README Status-block drift | five numbers every landing invalidated; three lanes hand-refreshed the block and the gatekeeper corrected it twice — once for an off-by-one from a loose `rg` pattern, once for a half-updated block |
-| `status.sh` failure handling | a `set -e` exit hiding a failing suite | `set -e` killed the script at `blood test` itself when a live leg failed, so the diagnostic never ran and the gate exited 1 with no message. The exit is now captured and the gate separates "suite failure" from "broken measurement" from "README drift" |
-| `count-parity.py --check` | a stale parity roll-up | a lane added tables and the roll-up stayed at 44/445 while the tree measured 46/467 — nothing failed for a full landing. It fails when `docs/COUNTS.md`'s aggregate lines *or* its per-unit lines disagree, including when the unit sub-counts are wrong but their sum is right, and when a unit table with no `status` column is not acknowledged |
-| `status.sh` verdict-cache bypass | a measurement that moves between two invocations | the cache served a tally computed *before* a merge: `--write` printed no "rewrote" line while the next `--check` exited 1. The measurement now sets `BLOOD_NO_VERDICT_CACHE=1`; `--self-test` breaks one number at a time and asserts the check *rejects* each |
-| `doc-dates.py --check` | divergence stamps outside the repo's own history | PR #130's sweep moved **220 date tokens on 197 lines**: every commit here is dated `2026-12-31`…`2027-01-02` while the docs ran up to four days ahead — one line was stamped four days ahead of every commit and "amended" a day before that stamp, an amendment dated before what it amends. Dated entries are how a reader tells a port bug from a chosen difference; stamps outside the history make the ordering fiction. Its first catch was the gatekeeper's own merge.
-| `count-parity.py` unit classification | mixed units | PR #117 added a table whose rows are public API *type names*; counting them as legs made `deferred` read 42 where 21 are legs and 21 are names — a category error, not a new deferral. The unit is now read from the header and legs and names are reported separately |
+| `blood check` · `blood test` · `blood lint` | type errors, behavioural regressions, lint drift | the standing gates. `blood lint`'s baseline is **3** intentional advice findings |
+| `blood build` (`tools/build-examples.sh`) | compiles under `check`, fails under `build` | `main` shipped **27 `unbound_name` rejections** — a `*_tests.blood` file is excluded from a *build* but included in *check*, so a helper defined in a test file was out of the build's scope while its callers were in; `check`/`test`/`lint` all passed. CI had never run `blood build` |
+| `status.sh --check` | README Status-block drift | five numbers every landing invalidated; three lanes hand-refreshed the block and the gatekeeper corrected it twice — once for an off-by-one from a loose `rg` pattern, once for a half-updated block. Two further teeth live in the same job: a `set -e` exit used to hide a failing suite before the diagnostic ran, and the verdict cache used to serve a tally computed *before* a merge (`BLOOD_NO_VERDICT_CACHE=1`; `--self-test` breaks one number at a time) |
+| `count-parity.py --check` | a stale parity roll-up | a lane added tables and the roll-up stayed at 44/445 while the tree measured 46/467 — nothing failed for a full landing. It fails when `docs/COUNTS.md`'s aggregate lines *or* its per-unit lines disagree, including when the unit sub-counts are wrong but their sum is right. The unit is read from the header: PR #117's name-rows had been counted as legs, and `deferred` read 42 where 21 were legs and 21 were names |
+| `api-audit-count.py --self-test` | method drift in the API-audit numbers | the coverage percentage was recomputed by hand, so a regex or path change could silently restate it. `--self-test` measures the upstream tree at the pinned sdk-rust ref and asserts the figures are byte-for-byte PR #85's published ones. The tool exposes no `--check`; the self-test *is* the gate |
+| `doc-dates.py --check` | divergence stamps outside the repo's own history | PR #130's sweep moved **220 date tokens on 197 lines**: every commit here is dated `2026-12-31`…`2027-01-02` while the docs ran up to four days ahead — one line was stamped four days ahead of every commit and "amended" a day before that stamp, an amendment dated before what it amends. Dated entries are how a reader tells a port bug from a chosen difference; stamps outside the history make the ordering fiction. Its first catch was the gatekeeper's own merge. |
+| `machine-compare.py --check` | an undocumented machine-table divergence | the "leg for leg" claim was hand-parsed, and a non-greedy `.*?` dropped every leg whose event carries a payload type. The paren-balanced scanner found **4 port-only `ACTIVITY` rows** the document never mentioned. `--check` fails when a divergence is not in MACHINE-INV.md §3 |
+| `leg-inventory.py --check` | a stale leg denominator | PR #136 shipped the tool with a working `--check` and **no CI job**. Two landings later the doc still said 682 booked rows while the tree measured 709, and nothing went red. #139 wired it as its own required check |
+| `gate-inventory.py --check` | a check that exists and is never run | the same hole, one level up — the meta-gate. #136's `--check` was decorative until a human noticed, and the gate list in this section had already drifted from the jobs that run. `--check` fails when a `tools/*.{py,sh}` tool exposes `--check` or `--self-test` and no CI step runs that flag, when a usage block cannot be classified, or when CI names a tool that is not there. The job runs the tool, so the inventory finds itself. Required check name: `gate-inventory (tools --check is a CI step)` |
 
 ## Divergences, grouped
 

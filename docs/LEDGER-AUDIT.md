@@ -1088,6 +1088,16 @@ The cost. The follow is one file, one hop into the names an emitting call loads.
 This pass's sweep of the widened rule found **0** offenders in emitted strings. The six stamps had already been normalized to the merge dates of the branches they name (`5031158`). Nothing in the scanned scopes sits outside the interval.
 
 This is §11.15 with the boundary moved out of the source. §11.15: *a gate's scope is part of its claim.* Here: **a gate's output is the claim; a scope that exists only in the source is a boundary that only the source's author knows about.**
+
+### 11.17 A gate's existence is not its enforcement (2027-01-02)
+
+**A gate's existence is not its enforcement — the check that nobody runs is how a correct tool quietly stops being true.**
+
+**Banked from the leg-inventory hole, one level up.** PR #136 shipped `tools/leg-inventory.py` with a working `--check` and no CI job running it. Two landings later `docs/LEG-INVENTORY.md` still said 682 booked rows while the tree measured 709, and nothing went red. #139 wired the job by hand. Before that, #131 found the gate list in the docs had drifted from CI's actual jobs — six written down while seven existed. Both are the same hole: a check never run is a guess that happens to be true until it isn't.
+
+**The rule.** Every tool in `tools/` that exposes `--check` must have a CI step that runs `--check`, and likewise `--self-test`. `tools/gate-inventory.py --check` is that rule, and the job runs it, so the inventory finds itself. An exemption is a named entry with a reason string in the tool, printed in the output — the same convention as `count-parity.py`'s `EXCLUDED_TABLES`. A tool whose usage block cannot be classified is a classification failure, not a clean row: an unclassifiable tool is the case that hides the hole. A CI step that names a tool that does not exist fails the same way.
+
+This is §11.6 with the missing direction. §11.6: *a gate that reads one canonical copy does not police its restatements.* Here: **a gate that exists in the tree and not in CI does not police anything.**
 ---
 
 ## 12. Audit 2027-01-02 — the 21 legs the roll-up never counted (`feat/unbooked-legs`)
