@@ -760,13 +760,13 @@ delta than a dozen new lanes would suggest.
 
 ### The headline
 
-> **611 parity rows across 60 parity tables: 486 matched · 89 different · 34
+> **611 parity rows across 60 parity tables: 486 matched · 92 different · 31
 > deferred · 2 unclassified.** The **contemporaneous** scope — the 59 tables
 > that are not the reconstructed Lane 1 table — is **571 rows: 448 matched ·
-> 87 different · 34 deferred · 2 unclassified**; the **inclusive** scope adds
+> 90 different · 31 deferred · 2 unclassified**; the **inclusive** scope adds
 > the reconstructed table's 40 rows (38 matched · 2 different). 104 PRs merged
-> (105 opened, #16 closed-unmerged). The suite is **1039 offline passed / 93
-> skipped** and **1123 live passed / 9 skipped**, 0 failed in both. The port
+> (105 opened, #16 closed-unmerged). The suite is **1044 offline passed / 94
+> skipped** and **1129 live passed / 9 skipped**, 0 failed in both. The port
 > has **15 of upstream's 16 live state machines** (173 coverage rows, 14 of the
 > 15 tables exact leg-for-leg and `ACTIVITY` carrying 4 port-only rows for the
 > immediate-cancel divergence); the 16th
@@ -914,10 +914,10 @@ the original rows were counted — so it gets its own line and its own total.
 
 | scope | tables | rows | matched | different | deferred | unclassified |
 |---|---:|---:|---:|---:|---:|---:|
-| **contemporaneous** — every status table except the reconstructed Lane 1 one | 59 | **571** | **448** | **87** | **34** | **2** |
-| **inclusive** — contemporaneous + the reconstructed Lane 1 table | 60 | **611** | **486** | **89** | **34** | **2** |
+| **contemporaneous** — every status table except the reconstructed Lane 1 one | 59 | **571** | **448** | **90** | **31** | **2** |
+| **inclusive** — contemporaneous + the reconstructed Lane 1 table | 60 | **611** | **486** | **92** | **31** | **2** |
 
-571 = 448 + 87 + 34 + 2. 611 = 486 + 89 + 34 + 2. Both are sums of rows, not
+571 = 448 + 90 + 31 + 2. 611 = 486 + 92 + 31 + 2. Both are sums of rows, not
 of unique upstream tests: the same name appears in more than one table (live
 legs re-cite machine-level ports; stage 4's `replay_using_wf_function` row is
 `already matched` from stage 1 and is inside the 12, not a new port).
@@ -1245,8 +1245,8 @@ they disagree with the script, the script is right and this document is stale.
 <!-- The two lines below are the MACHINE-CHECKED totals. `tools/count-parity.py
      --check` requires them to match the CLONE-MAP exactly, verbatim. Edit them
      by hand only together with the CLONE-MAP, and re-run the script. -->
-contemporaneous: 59 tables, 571 rows, 448 matched, 87 different, 34 deferred, 2 unclassified
-inclusive: 60 tables, 611 rows, 486 matched, 89 different, 34 deferred, 2 unclassified
+contemporaneous: 59 tables, 571 rows, 448 matched, 90 different, 31 deferred, 2 unclassified
+inclusive: 60 tables, 611 rows, 486 matched, 92 different, 31 deferred, 2 unclassified
 
 ```sh
 # the whole roll-up, as a markdown table (this is what COUNTS.md quotes)

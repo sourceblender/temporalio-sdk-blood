@@ -7412,4 +7412,6 @@ dev server's ~2400 RPC/s throttle, PR #101) and ran clean in between (1129/9/0) 
 writing run; the new live leg was green twice in targeted runs (second
 `BLOOD_NO_VERDICT_CACHE=1`). Lint back to the 3-warning baseline (the five helpers' bool
 counts went `priv`), build 6/6, `status.sh --check` + `count-parity --check --self-test`
-green, README's Status block re-measured.
+green, README's Status block re-measured. The three ledger rows' status cells moved
+`deferred` → `different`, so docs/COUNTS.md's canonical lines re-tallied with them
+(611 rows: 486 matched · 92 different · 31 deferred · 2 unclassified).
