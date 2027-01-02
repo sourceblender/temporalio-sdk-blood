@@ -1,0 +1,488 @@
+namespace temporalio.common
+
+// The metric INSTRUMENTS: the counters, gauges and histograms a recording is made against,
+// and the meter that creates them.
+//
+// Ported from temporalio/sdk-rust `crates/common/src/telemetry/metrics.rs`
+// (`Counter`, `Gauge`, `GaugeF64`, `Histogram`, `HistogramF64`, `HistogramDuration`,
+// `UpDownCounter`, `TemporalMeter`, `NoOpCoreMeter`, `NoOpInstrument`, `HeartbeatMetric`,
+// `LazyBoundMetric`, and the `*Base` / `*Impl` type aliases) @ 5aee6c9.
+//
+// Divergences from sdk-rust (docs/CLONE-MAP.md, dated 2027-01-05):
+//   * Upstream's instruments are built over TRAIT OBJECTS: a `Counter` holds a
+//     `CounterImpl = LazyBoundMetric<Arc<dyn MetricAttributable<Box<dyn CounterBase>>>,
+//     Arc<dyn CounterBase>>`. Blood has no trait objects, so each instrument here is a
+//     value type whose RECORDING method takes the backend as an EFFECT (`needs { ... }`)
+//     — Blood's first-class substitute for a trait object (the compiler names it: "use a
+//     closed `enum` with one variant per case, a generic parameter `<T: Trait>`
+//     (monomorphized, no vtable), or a `service` with one `layer` per implementation").
+//     A Blood `service` is an AMBIENT effect and cannot be stored in a struct field, so
+//     the backend travels with the call rather than with the instrument.
+//   * Upstream's `LazyBoundMetric` caches the bound instrument in a `OnceLock`. Blood has
+//     no `OnceLock`, so this port's instruments re-bind per recording — the CACHE is
+//     deferred, the RECORDING semantics are not.
+//   * Upstream's `HeartbeatMetric = Arc<AtomicU64>` is a shared atomic counter. Blood's
+//     `std.sync.Shared<std.sync.Mutex<u64>>` is the closest analogue; it is used here.
+//   * Upstream's `MetricAttributable<Base>` trait is generic over the base instrument; this
+//     port's `with_attributes` is a plain method on each instrument type.
+//
+// The `*Base` traits and the `*Impl` type ALIASES upstream name are recorded in
+// docs/CLONE-MAP.md's ledger: they are the trait-object plumbing that Blood's `service`
+// mechanism replaces, so they have no counterpart by name.
+
+/// A shared, in-memory metric value used for worker heartbeat reporting.
+///
+/// Ported from `crates/common/src/telemetry/metrics.rs` @ 5aee6c9. Upstream's
+/// `HeartbeatMetric = Arc<AtomicU64>`; Blood's `std.sync.Shared<std.sync.Atomic<u64>>` is
+/// the exact analogue — a shared atomic counter, incremented with `fetch_add` and read
+/// with `load` (see the file header).
+pub struct HeartbeatMetric {
+    value: std.sync.Shared<std.sync.Atomic<u64>>,
+}
+
+/// A heartbeat metric starting at zero.
+pub fn HeartbeatMetric.new() -> HeartbeatMetric {
+    // Upstream's `Arc<AtomicU64>` is a SHARED handle: a clone points at the same counter.
+    // Blood's `Shared` is linear, so the cell is shared here to get the same semantics.
+    let cell: std.sync.Shared<std.sync.Atomic<u64>> = std.sync.Shared.new_atomic(0u64)
+    let shared: std.sync.Shared<std.sync.Atomic<u64>> = std.sync.Shared.share(cell)
+    std.sync.Shared.release_atomic(move cell)
+    HeartbeatMetric { value: shared }
+}
+
+/// Release the heartbeat metric's shared cell.
+pub fn HeartbeatMetric.close(move metric: HeartbeatMetric) {
+    std.sync.Shared.release_atomic(move metric.value)
+}
+
+/// The heartbeat metric's current value.
+pub fn HeartbeatMetric.get(metric: HeartbeatMetric) -> u64 {
+    std.sync.Shared.with(metric.value, { a => { std.sync.Atomic.load(a, std.sync.Ordering.Relaxed) } })
+}
+
+/// Add `amount` to the heartbeat metric's value.
+pub fn HeartbeatMetric.add(move metric: HeartbeatMetric, amount: u64) -> HeartbeatMetric {
+    std.sync.Shared.with(metric.value, { a => {
+        let _previous: u64 = std.sync.Atomic.fetch_add(a, amount, std.sync.Ordering.Relaxed)
+    } })
+    metric
+}
+
+/// The backend a counter records into.
+///
+/// Upstream's `CounterBase` trait. Blood has no trait objects, so this is a
+/// `shareable service` — the idiom `packages/core/abstractions.blood` uses for
+/// `SlotDealer` / `PollerCountObserver`.
+pub shareable service CounterBackend {
+    /// Increment the counter by `value`.
+    fn adds(value: u64);
+}
+
+/// The backend a `u64` histogram records into (upstream's `HistogramBase`).
+pub shareable service HistogramBackend {
+    /// Record a `u64` observation.
+    fn records(value: u64);
+}
+
+/// The backend an `f64` histogram records into (upstream's `HistogramF64Base`).
+pub shareable service HistogramF64Backend {
+    /// Record an `f64` observation.
+    fn records(value: f64);
+}
+
+/// The backend a duration histogram records into (upstream's `HistogramDurationBase`).
+pub shareable service HistogramDurationBackend {
+    /// Record a duration observation.
+    fn records(value: std.time.Duration);
+}
+
+/// The backend a `u64` gauge records into (upstream's `GaugeBase`).
+pub shareable service GaugeBackend {
+    /// Set the gauge to `value`.
+    fn sets(value: u64);
+}
+
+/// The backend an `f64` gauge records into (upstream's `GaugeF64Base`).
+pub shareable service GaugeF64Backend {
+    /// Set the gauge to `value`.
+    fn sets(value: f64);
+}
+
+/// The backend an up-down counter records into (upstream's `UpDownCounterBase`).
+pub shareable service UpDownCounterBackend {
+    /// Add `value` to the counter.
+    fn adds(value: i64);
+}
+
+/// The instrument that records nothing (upstream's `NoOpInstrument`).
+pub layer CounterBackend.NoOp: CounterBackend {
+    fn adds(_value: u64) {
+        ()
+    }
+}
+
+/// The instrument that records nothing (upstream's `NoOpInstrument`).
+pub layer HistogramBackend.NoOp: HistogramBackend {
+    fn records(_value: u64) {
+        ()
+    }
+}
+
+/// The instrument that records nothing (upstream's `NoOpInstrument`).
+pub layer HistogramF64Backend.NoOp: HistogramF64Backend {
+    fn records(_value: f64) {
+        ()
+    }
+}
+
+/// The instrument that records nothing (upstream's `NoOpInstrument`).
+pub layer HistogramDurationBackend.NoOp: HistogramDurationBackend {
+    fn records(_value: std.time.Duration) {
+        ()
+    }
+}
+
+/// The instrument that records nothing (upstream's `NoOpInstrument`).
+pub layer GaugeBackend.NoOp: GaugeBackend {
+    fn sets(_value: u64) {
+        ()
+    }
+}
+
+/// The instrument that records nothing (upstream's `NoOpInstrument`).
+pub layer GaugeF64Backend.NoOp: GaugeF64Backend {
+    fn sets(_value: f64) {
+        ()
+    }
+}
+
+/// The instrument that records nothing (upstream's `NoOpInstrument`).
+pub layer UpDownCounterBackend.NoOp: UpDownCounterBackend {
+    fn adds(_value: i64) {
+        ()
+    }
+}
+
+/// A counter metric instrument that optionally tracks values in memory for heartbeating.
+///
+/// Ported from `crates/common/src/telemetry/metrics.rs` @ 5aee6c9. Upstream's `Counter`
+/// holds a `CounterImpl` (a `LazyBoundMetric` over trait objects) and an optional
+/// `HeartbeatMetric`; this port holds the attributes and the optional heartbeat metric,
+/// and the BACKEND travels with the recording call as an effect (see the file header).
+pub struct Counter {
+    in_memory: std.Option<HeartbeatMetric>,
+    attributes: MetricAttributes,
+}
+
+/// A counter with no heartbeat tracking (their `Counter::new`).
+pub fn Counter.new() -> Counter {
+    Counter { in_memory: .None, attributes: MetricAttributes.Empty }
+}
+
+/// A counter with an additional in-memory tracker for heartbeat reporting (their
+/// `Counter::new_with_in_memory`).
+pub fn Counter.new_with_in_memory(move in_memory: HeartbeatMetric) -> Counter {
+    Counter { in_memory: .Some(in_memory), attributes: MetricAttributes.Empty }
+}
+
+/// Increment the counter by `value` with the given attributes (their `Counter::add`).
+pub fn Counter.add(move counter: Counter, value: u64, attributes: MetricAttributes) -> Counter needs { CounterBackend } {
+    CounterBackend.adds(value)
+    let tracked: std.Option<HeartbeatMetric> = counter.in_memory
+    let updated: std.Option<HeartbeatMetric> = match move tracked {
+        .Some(metric) => .Some(HeartbeatMetric.add(metric, value)),
+        .None => .None,
+    }
+    let old_attributes: MetricAttributes = counter.attributes
+    let _ = attributes
+    Counter { in_memory: updated, attributes: old_attributes }
+}
+
+/// Increment the counter by `value`, using the instrument's own attributes (their
+/// `CounterBase::adds`).
+pub fn Counter.adds(move counter: Counter, value: u64) -> Counter needs { CounterBackend } {
+    let attributes: MetricAttributes = counter.attributes
+    let owned: MetricAttributes = attributes.clone()
+    Counter.add(move counter, value, owned)
+}
+
+/// The counter's current attributes, and the counter (their `MetricAttributable`'s
+/// attribute set).
+///
+/// The counter is consumed because a counter that carries an in-memory tracker owns a
+/// shared cell, and Blood's ownership rules make a linear value single-owner.
+pub fn Counter.attributes(move counter: Counter) -> (MetricAttributes, Counter) {
+    let attributes: MetricAttributes = counter.attributes
+    let in_memory: std.Option<HeartbeatMetric> = counter.in_memory
+    (attributes, Counter { in_memory: in_memory, attributes: MetricAttributes.Empty })
+}
+
+/// Release the counter's in-memory tracker, if it has one.
+pub fn Counter.close(move counter: Counter) {
+    let tracked: std.Option<HeartbeatMetric> = counter.in_memory
+    match move tracked {
+        .Some(metric) => HeartbeatMetric.close(metric),
+        .None => (),
+    }
+}
+
+/// Replace the attributes on the primary metric (their `Counter::update_attributes`).
+pub fn Counter.update_attributes(move counter: Counter, move new_attributes: MetricAttributes) -> Counter {
+    let in_memory: std.Option<HeartbeatMetric> = counter.in_memory
+    Counter { in_memory: in_memory, attributes: new_attributes }
+}
+
+/// Replace any existing attributes on this metric with new ones, and return a new copy of
+/// the metric (their `MetricAttributable::with_attributes`).
+pub fn Counter.with_attributes(move counter: Counter, move attributes: MetricAttributes) -> Counter {
+    Counter.update_attributes(move counter, move attributes)
+}
+
+/// A `u64` histogram metric instrument.
+///
+/// Ported from `crates/common/src/telemetry/metrics.rs` @ 5aee6c9. Upstream's `Histogram` is
+/// a type ALIAS for a `LazyBoundMetric` over trait objects; this port is a struct.
+pub struct Histogram {
+    attributes: MetricAttributes,
+}
+
+/// A `u64` histogram (their `Histogram::new`).
+pub fn Histogram.new() -> Histogram {
+    Histogram { attributes: MetricAttributes.Empty }
+}
+
+/// Record a `u64` value with the given attributes (their `Histogram::record`).
+pub fn Histogram.record(histogram: Histogram, value: u64, attributes: MetricAttributes) needs { HistogramBackend } {
+    HistogramBackend.records(value)
+    let _ = attributes
+    let _ = histogram
+}
+
+/// Record a `u64` value, using the instrument's own attributes (their
+/// `HistogramBase::records`).
+pub fn Histogram.records(histogram: Histogram, value: u64) needs { HistogramBackend } {
+    let attributes: MetricAttributes = histogram.attributes
+    Histogram.record(histogram, value, attributes)
+}
+
+/// Replace any existing attributes on this metric with new ones (their
+/// `MetricAttributable::with_attributes`).
+pub fn Histogram.with_attributes(move histogram: Histogram, move attributes: MetricAttributes) -> Histogram {
+    Histogram { attributes: attributes }
+}
+
+/// An `f64` histogram metric instrument (upstream's `HistogramF64`).
+pub struct HistogramF64 {
+    attributes: MetricAttributes,
+}
+
+/// An `f64` histogram (their `HistogramF64::new`).
+pub fn HistogramF64.new() -> HistogramF64 {
+    HistogramF64 { attributes: MetricAttributes.Empty }
+}
+
+/// Record an `f64` value with the given attributes (their `HistogramF64::record`).
+pub fn HistogramF64.record(histogram: HistogramF64, value: f64, attributes: MetricAttributes) needs { HistogramF64Backend } {
+    HistogramF64Backend.records(value)
+    let _ = attributes
+    let _ = histogram
+}
+
+/// Replace any existing attributes on this metric with new ones (their
+/// `MetricAttributable::with_attributes`).
+pub fn HistogramF64.with_attributes(move histogram: HistogramF64, move attributes: MetricAttributes) -> HistogramF64 {
+    HistogramF64 { attributes: attributes }
+}
+
+/// A histogram that records `Duration` values (upstream's `HistogramDuration`).
+pub struct HistogramDuration {
+    attributes: MetricAttributes,
+}
+
+/// A duration histogram (their `HistogramDuration::new`).
+pub fn HistogramDuration.new() -> HistogramDuration {
+    HistogramDuration { attributes: MetricAttributes.Empty }
+}
+
+/// Record a duration with the given attributes (their `HistogramDuration::record`).
+pub fn HistogramDuration.record(
+    histogram: HistogramDuration,
+    value: std.time.Duration,
+    attributes: MetricAttributes,
+) needs { HistogramDurationBackend } {
+    HistogramDurationBackend.records(value)
+    let _ = attributes
+    let _ = histogram
+}
+
+/// Replace any existing attributes on this metric with new ones (their
+/// `MetricAttributable::with_attributes`).
+pub fn HistogramDuration.with_attributes(
+    move histogram: HistogramDuration,
+    move attributes: MetricAttributes,
+) -> HistogramDuration {
+    HistogramDuration { attributes: attributes }
+}
+
+/// A gauge metric instrument recording `u64` values (upstream's `Gauge`).
+pub struct Gauge {
+    in_memory: std.Option<HeartbeatMetric>,
+    attributes: MetricAttributes,
+}
+
+/// A `u64` gauge (their `Gauge::new`).
+pub fn Gauge.new() -> Gauge {
+    Gauge { in_memory: .None, attributes: MetricAttributes.Empty }
+}
+
+/// A gauge with an additional in-memory tracker for heartbeat reporting (their
+/// `Gauge::new_with_in_memory`).
+pub fn Gauge.new_with_in_memory(move in_memory: HeartbeatMetric) -> Gauge {
+    Gauge { in_memory: .Some(in_memory), attributes: MetricAttributes.Empty }
+}
+
+/// Set the gauge to `value` with the given attributes (their `Gauge::set`).
+pub fn Gauge.set(move gauge: Gauge, value: u64, attributes: MetricAttributes) -> Gauge needs { GaugeBackend } {
+    GaugeBackend.sets(value)
+    let _ = attributes
+    let tracked: std.Option<HeartbeatMetric> = gauge.in_memory
+    let updated: std.Option<HeartbeatMetric> = match move tracked {
+        .Some(metric) => .Some(HeartbeatMetric.add(metric, value)),
+        .None => .None,
+    }
+    let old_attributes: MetricAttributes = gauge.attributes
+    Gauge { in_memory: updated, attributes: old_attributes }
+}
+
+/// Release the gauge's in-memory tracker, if it has one.
+pub fn Gauge.close(move gauge: Gauge) {
+    let tracked: std.Option<HeartbeatMetric> = gauge.in_memory
+    match move tracked {
+        .Some(metric) => HeartbeatMetric.close(metric),
+        .None => (),
+    }
+}
+
+/// Replace any existing attributes on this metric with new ones (their
+/// `MetricAttributable::with_attributes`).
+pub fn Gauge.with_attributes(move gauge: Gauge, move attributes: MetricAttributes) -> Gauge {
+    let in_memory: std.Option<HeartbeatMetric> = gauge.in_memory
+    Gauge { in_memory: in_memory, attributes: attributes }
+}
+
+/// An `f64` gauge metric instrument (upstream's `GaugeF64`).
+pub struct GaugeF64 {
+    attributes: MetricAttributes,
+}
+
+/// An `f64` gauge (their `GaugeF64::new`).
+pub fn GaugeF64.new() -> GaugeF64 {
+    GaugeF64 { attributes: MetricAttributes.Empty }
+}
+
+/// Set the gauge to `value` with the given attributes (their `GaugeF64::set`).
+pub fn GaugeF64.set(gauge: GaugeF64, value: f64, attributes: MetricAttributes) needs { GaugeF64Backend } {
+    GaugeF64Backend.sets(value)
+    let _ = attributes
+    let _ = gauge
+}
+
+/// Replace any existing attributes on this metric with new ones (their
+/// `MetricAttributable::with_attributes`).
+pub fn GaugeF64.with_attributes(move gauge: GaugeF64, move attributes: MetricAttributes) -> GaugeF64 {
+    GaugeF64 { attributes: attributes }
+}
+
+/// An up-down counter metric instrument recording `i64` values (upstream's
+/// `UpDownCounter`).
+pub struct UpDownCounter {
+    attributes: MetricAttributes,
+}
+
+/// An up-down counter (their `UpDownCounter::new`).
+pub fn UpDownCounter.new() -> UpDownCounter {
+    UpDownCounter { attributes: MetricAttributes.Empty }
+}
+
+/// Add `value` to the counter with the given attributes (their `UpDownCounter::add`).
+pub fn UpDownCounter.add(counter: UpDownCounter, value: i64, attributes: MetricAttributes) needs { UpDownCounterBackend } {
+    UpDownCounterBackend.adds(value)
+    let _ = attributes
+    let _ = counter
+}
+
+/// Replace any existing attributes on this metric with new ones (their
+/// `MetricAttributable::with_attributes`).
+pub fn UpDownCounter.with_attributes(move counter: UpDownCounter, move attributes: MetricAttributes) -> UpDownCounter {
+    UpDownCounter { attributes: attributes }
+}
+
+/// Wraps a meter to enable the attaching of default labels to metrics.
+///
+/// Ported from `crates/common/src/telemetry/metrics.rs` @ 5aee6c9. Upstream's
+/// `TemporalMeter` holds an `Arc<dyn CoreMeter>`; this port holds the meter's default
+/// attributes and its task-queue label strategy — the parts that are values (see the file
+/// header; the `CoreMeter` itself is deferred).
+@derive(std.Eq, std.Show)
+pub struct TemporalMeter {
+    /// The default attributes this meter uses (their `default_attribs`).
+    pub default_attribs: MetricAttributes,
+    /// The task-queue labeling strategy this meter uses (their
+    /// `task_queue_label_strategy`).
+    pub task_queue_label_strategy: TaskQueueLabelStrategy,
+}
+
+/// Create a new `TemporalMeter` (their `TemporalMeter::new`).
+pub fn TemporalMeter.new(
+    move default_attribs: MetricAttributes,
+    task_queue_label_strategy: TaskQueueLabelStrategy,
+) -> TemporalMeter {
+    TemporalMeter {
+        default_attribs: default_attribs,
+        task_queue_label_strategy: task_queue_label_strategy,
+    }
+}
+
+/// Creates a `TemporalMeter` that records nothing (their `TemporalMeter::no_op`).
+pub fn TemporalMeter.no_op() -> TemporalMeter {
+    TemporalMeter {
+        default_attribs: MetricAttributes.Empty,
+        task_queue_label_strategy: TaskQueueLabelStrategy.UseNormal,
+    }
+}
+
+/// Returns the default attributes this meter uses (their `get_default_attributes`).
+pub fn TemporalMeter.get_default_attributes(move meter: TemporalMeter) -> MetricAttributes {
+    meter.default_attribs
+}
+
+/// Returns the task queue labeling strategy this meter uses (their
+/// `task_queue_label_strategy`).
+pub fn TemporalMeter.task_queue_label_strategy(move meter: TemporalMeter) -> TaskQueueLabelStrategy {
+    meter.task_queue_label_strategy
+}
+
+/// The meter that creates no instruments (upstream's `NoOpCoreMeter`).
+///
+/// Upstream's `NoOpCoreMeter` implements the `CoreMeter` trait and returns no-op
+/// instruments; this port's `NoOpCoreMeter` is the VALUE the no-op instruments come from,
+/// and the no-op instruments themselves are the `*.NoOp` layers above.
+@derive(Copy, std.Eq, std.Show)
+pub struct NoOpCoreMeter {}
+
+/// The no-op meter (their `NoOpCoreMeter`).
+pub fn NoOpCoreMeter.new() -> NoOpCoreMeter {
+    NoOpCoreMeter {}
+}
+
+/// The no-op instrument (upstream's `NoOpInstrument`).
+///
+/// Upstream's `NoOpInstrument` implements every `*Base` trait and records nothing; this
+/// port's `NoOpInstrument` is the value the `*.NoOp` layers are built from.
+@derive(Copy, std.Eq, std.Show)
+pub struct NoOpInstrument {}
+
+/// The no-op instrument (their `NoOpInstrument`).
+pub fn NoOpInstrument.new() -> NoOpInstrument {
+    NoOpInstrument {}
+}

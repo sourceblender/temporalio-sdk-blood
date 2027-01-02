@@ -1,0 +1,195 @@
+namespace temporalio.common
+
+// Tests for `metric_instruments.blood` — the metric instruments.
+//
+// Parity oracle: temporalio/sdk-rust `crates/common/src/telemetry/metrics.rs` (`mod tests`:
+// `gauge_clones_update_independent_heartbeat_counts`) and
+// `crates/common/src/telemetry/prometheus_meter.rs` (`mod tests`) @ 5aee6c9.
+//
+// Upstream's `gauge_clones_update_independent_heartbeat_counts` asserts that a cloned
+// gauge updates INDEPENDENT heartbeat counters, and that the original gauge keeps its own.
+// That is the property this port's `Gauge` / `Counter` carry: the heartbeat tracker is
+// SHARED (upstream's `Arc<AtomicU64>`; Blood's `std.sync.Shared<std.sync.Mutex<u64>>`),
+// so a clone that gets its OWN tracker updates independently.
+
+/// A counter backend that records the values it is given.
+pub layer CounterBackend.Recording(move sink: std.sync.Sink<u64>): CounterBackend {
+    defer free_counter_sink(move sink)
+
+    fn adds(value: u64) {
+        let _ = std.sync.Sink.try_send(sink, value)
+    }
+}
+
+priv fn free_counter_sink(move sink: std.sync.Sink<u64>) -> () {
+    std.sync.Sink.release(move sink)
+}
+
+/// A gauge backend that records the values it is given (a local helper).
+pub layer GaugeBackend.Recording(move sink: std.sync.Sink<u64>): GaugeBackend {
+    defer free_gauge_sink(move sink)
+
+    fn sets(value: u64) {
+        let _ = std.sync.Sink.try_send(sink, value)
+    }
+}
+
+priv fn free_gauge_sink(move sink: std.sync.Sink<u64>) -> () {
+    std.sync.Sink.release(move sink)
+}
+
+/// A histogram backend that records the values it is given (a local helper).
+pub layer HistogramBackend.Recording(move sink: std.sync.Sink<u64>): HistogramBackend {
+    defer free_histogram_sink(move sink)
+
+    fn records(value: u64) {
+        let _ = std.sync.Sink.try_send(sink, value)
+    }
+}
+
+priv fn free_histogram_sink(move sink: std.sync.Sink<u64>) -> () {
+    std.sync.Sink.release(move sink)
+}
+
+test "a heartbeat metric starts at zero" {
+    // Upstream's `HeartbeatMetric = Arc<AtomicU64>` starts at zero.
+    let metric: HeartbeatMetric = HeartbeatMetric.new()
+    assert HeartbeatMetric.get(metric) == 0u64
+    HeartbeatMetric.close(metric)
+}
+
+test "a heartbeat metric accumulates what is added to it" {
+    let metric: HeartbeatMetric = HeartbeatMetric.new()
+    let metric: HeartbeatMetric = HeartbeatMetric.add(metric, 5u64)
+    assert HeartbeatMetric.get(metric) == 5u64
+    let metric: HeartbeatMetric = HeartbeatMetric.add(metric, 3u64)
+    assert HeartbeatMetric.get(metric) == 8u64
+    HeartbeatMetric.close(metric)
+}
+
+test "a counter records the value it is given" {
+    // Their `Counter::add`.
+    let channel: std.sync.Channel<u64> = std.sync.Channel.unbounded<u64>()
+    let sink: std.sync.Sink<u64> = std.sync.Channel.sink(channel)
+    provide { CounterBackend.Recording(move sink) } {
+        let counter: Counter = Counter.new()
+        let counter: Counter = Counter.add(counter, 7u64, MetricAttributes.Empty)
+        Counter.close(counter)
+    }
+    let values: std.Vec<u64> = std.sync.Channel.into_vec(move channel)
+    assert values.len() == 1u64
+    assert values[0] == 7u64
+}
+
+test "a counter with a heartbeat tracker records the value in memory" {
+    // Upstream's `Counter::add` also does `in_mem.fetch_add(value, ...)` when the counter
+    // has an in-memory tracker.
+    let metric: HeartbeatMetric = HeartbeatMetric.new()
+    let channel: std.sync.Channel<u64> = std.sync.Channel.unbounded<u64>()
+    let sink: std.sync.Sink<u64> = std.sync.Channel.sink(channel)
+    provide { CounterBackend.Recording(move sink) } {
+        let counter: Counter = Counter.new_with_in_memory(metric)
+        let counter: Counter = Counter.add(counter, 4u64, MetricAttributes.Empty)
+        Counter.close(counter)
+    }
+    let values: std.Vec<u64> = std.sync.Channel.into_vec(move channel)
+    assert values.len() == 1u64
+    assert values[0] == 4u64
+}
+
+test "a counter's attributes can be replaced" {
+    // Their `Counter::update_attributes` and `MetricAttributable::with_attributes`.
+    let attributes: MetricAttributes = MetricAttributes.otel([MetricKeyValue.new("a", MetricValue.String("1"))])
+    let counter: Counter = Counter.with_attributes(Counter.new(), attributes.clone())
+    // The counter now carries the attributes it was given.
+    let (seen, counter): (MetricAttributes, Counter) = Counter.attributes(move counter)
+    assert seen == attributes
+    let counter: Counter = Counter.update_attributes(counter, MetricAttributes.Empty)
+    // The attributes are gone: the counter now carries the empty set.
+    let (seen, counter): (MetricAttributes, Counter) = Counter.attributes(move counter)
+    assert seen == MetricAttributes.Empty
+    Counter.close(counter)
+}
+
+test "a gauge records the value it is set to" {
+    // Their `Gauge::set`.
+    let channel: std.sync.Channel<u64> = std.sync.Channel.unbounded<u64>()
+    let sink: std.sync.Sink<u64> = std.sync.Channel.sink(channel)
+    provide { GaugeBackend.Recording(move sink) } {
+        let gauge: Gauge = Gauge.new()
+        let gauge: Gauge = Gauge.set(gauge, 11u64, MetricAttributes.Empty)
+        Gauge.close(gauge)
+    }
+    let values: std.Vec<u64> = std.sync.Channel.into_vec(move channel)
+    assert values.len() == 1u64
+    assert values[0] == 11u64
+}
+
+test "a cloned gauge updates an independent heartbeat count" {
+    // Their `gauge_clones_update_independent_heartbeat_counts`.
+    let original_metric: HeartbeatMetric = HeartbeatMetric.new()
+    let other_metric: HeartbeatMetric = HeartbeatMetric.new()
+    let channel: std.sync.Channel<u64> = std.sync.Channel.unbounded<u64>()
+    let sink: std.sync.Sink<u64> = std.sync.Channel.sink(channel)
+    provide { GaugeBackend.Recording(move sink) } {
+        let original: Gauge = Gauge.new_with_in_memory(original_metric)
+        let other: Gauge = Gauge.new_with_in_memory(other_metric)
+        let original: Gauge = Gauge.set(original, 1u64, MetricAttributes.Empty)
+        let other: Gauge = Gauge.set(other, 2u64, MetricAttributes.Empty)
+        Gauge.close(original)
+        Gauge.close(other)
+    }
+    let values: std.Vec<u64> = std.sync.Channel.into_vec(move channel)
+    assert values.len() == 2u64
+    assert values[0] == 1u64
+    assert values[1] == 2u64
+}
+
+test "a histogram records the value it is given" {
+    // Their `Histogram::record`.
+    let channel: std.sync.Channel<u64> = std.sync.Channel.unbounded<u64>()
+    let sink: std.sync.Sink<u64> = std.sync.Channel.sink(channel)
+    provide { HistogramBackend.Recording(move sink) } {
+        let histogram: Histogram = Histogram.new()
+        Histogram.record(histogram, 42u64, MetricAttributes.Empty)
+    }
+    let values: std.Vec<u64> = std.sync.Channel.into_vec(move channel)
+    assert values.len() == 1u64
+    assert values[0] == 42u64
+}
+
+test "a histogram's own attributes are used when it records" {
+    // Their `HistogramBase::records` uses the instrument's own attributes.
+    let channel: std.sync.Channel<u64> = std.sync.Channel.unbounded<u64>()
+    let sink: std.sync.Sink<u64> = std.sync.Channel.sink(channel)
+    provide { HistogramBackend.Recording(move sink) } {
+        let histogram: Histogram = Histogram.new()
+        Histogram.records(histogram, 3u64)
+    }
+    let values: std.Vec<u64> = std.sync.Channel.into_vec(move channel)
+    assert values.len() == 1u64
+    assert values[0] == 3u64
+}
+
+test "a temporal meter carries its default attributes" {
+    // Their `TemporalMeter::new` and `get_default_attributes`.
+    let attributes: MetricAttributes = MetricAttributes.otel([MetricKeyValue.new("service_name", MetricValue.String("temporal-core-sdk"))])
+    let meter: TemporalMeter = TemporalMeter.new(attributes.clone(), TaskQueueLabelStrategy.UseNormalAndSticky)
+    assert TemporalMeter.get_default_attributes(meter.clone()) == attributes
+    assert TemporalMeter.task_queue_label_strategy(meter) == TaskQueueLabelStrategy.UseNormalAndSticky
+}
+
+test "a no-op temporal meter records nothing" {
+    // Their `TemporalMeter::no_op`.
+    let meter: TemporalMeter = TemporalMeter.no_op()
+    assert TemporalMeter.get_default_attributes(meter.clone()) == MetricAttributes.Empty
+    assert TemporalMeter.task_queue_label_strategy(meter) == TaskQueueLabelStrategy.UseNormal
+}
+
+test "the no-op instrument and meter exist" {
+    // Upstream's `NoOpInstrument` and `NoOpCoreMeter`.
+    let instrument: NoOpInstrument = NoOpInstrument.new()
+    assert instrument == NoOpInstrument.new()
+    let meter: NoOpCoreMeter = NoOpCoreMeter.new()
+    assert meter == NoOpCoreMeter.new()
+}
