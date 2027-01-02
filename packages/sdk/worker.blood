@@ -88,6 +88,12 @@ pub struct WorkerOptions {
     /// `WorkerConfig.evict_cached_workflows_on_shutdown`). `Worker.run` copies this onto the
     /// workflow stream, which is the consumer.
     pub evict_cached_workflows_on_shutdown: bool = false,
+    /// Error types that fail the workflow instead of the workflow task (their
+    /// `WorkerOptions.workflow_failure_errors`). Empty by default. `Worker.run` copies this onto
+    /// the workflow stream, which is the consumer.
+    pub workflow_failure_errors: std.Set<temporalio.core.WorkflowErrorType> = std.Set.new<temporalio.core.WorkflowErrorType>(),
+    /// The same, for specific workflow types (their `workflow_types_to_failure_errors`).
+    pub workflow_types_to_failure_errors: std.Map<str, std.Set<temporalio.core.WorkflowErrorType>> = std.Map.new<str, std.Set<temporalio.core.WorkflowErrorType>>(),
     /// Build id stored as `WorkerVersioningStrategy::None { build_id }` (their deployment
     /// options' build id, without opting into worker versioning). `""` is core's default.
     /// The `WorkerDeploymentBased` variant is not representable in core.
@@ -220,6 +226,8 @@ pub fn Worker.new(
     config.max_outstanding_local_activities = options.max_outstanding_local_activities
     config.tuner = options.tuner
     config.evict_cached_workflows_on_shutdown = options.evict_cached_workflows_on_shutdown
+    config.workflow_failure_errors = options.workflow_failure_errors.clone()
+    config.workflow_types_to_failure_errors = options.workflow_types_to_failure_errors.clone()
     if options.versioning_build_id != "" {
         config.versioning_strategy = .None { build_id: options.versioning_build_id.clone() }
     }
@@ -394,9 +402,12 @@ fn Worker.run_for(move w: Worker, stop: std.sync.Channel<u8>, completions: u64) 
     defer std.sync.Shared.release_mutex(move scaler)
     let workflows_state = temporalio.core.new_workflows_state(r#namespace.clone(), la_slots_for_run(core.config))
     let evict_on_shutdown: bool = core.config.evict_cached_workflows_on_shutdown
+    let failure_errors = core.config.workflow_failure_errors.clone()
+    let failure_errors_by_type = core.config.workflow_types_to_failure_errors.clone()
     let _ = std.sync.Shared.with_mutex(workflows_state, { mut s => {
         s.evict_cached_workflows_on_shutdown = evict_on_shutdown
     } })
+    temporalio.core.workflows_install_failure_errors(workflows_state, failure_errors, failure_errors_by_type)
     let sticky_name: std.Option<str> = clone_opt_string(core.sticky_queue_name)
     let sticky_for_state: std.Option<str> = clone_opt_string(sticky_name)
     if sticky_for_state is .Some(name) {
@@ -892,6 +903,8 @@ fn clone_core_config(c: temporalio.core.WorkerConfig) -> temporalio.core.WorkerC
         max_outstanding_nexus_tasks: c.max_outstanding_nexus_tasks,
         tuner: c.tuner,
         evict_cached_workflows_on_shutdown: c.evict_cached_workflows_on_shutdown,
+        workflow_failure_errors: c.workflow_failure_errors.clone(),
+        workflow_types_to_failure_errors: c.workflow_types_to_failure_errors.clone(),
         replay_only: c.replay_only,
         versioning_strategy: .None { build_id: build_id },
     }
