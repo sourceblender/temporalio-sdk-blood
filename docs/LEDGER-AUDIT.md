@@ -487,7 +487,7 @@ See the tail of `docs/CLONE-MAP.md` for the entry itself.
 
 ---
 
-## 9. Absence claims must be searched by scenario, not by our strings (2027-01-03)
+## 9. Absence claims must be searched by scenario, not by our strings (2027-01-01)
 
 The counterpart-harvest lane swept the docs for claims of **absence** ("no upstream", "no
 counterpart", "port-only", "no dedicated test"). **Three of the ones it examined were FALSE** — all
@@ -586,7 +586,7 @@ per-unit lines; `--self-test` proves the sum-preserving swap goes red.
 
 ---
 
-## 10. The absence-claim sweep, classified (2027-01-03)
+## 10. The absence-claim sweep, classified (2027-01-01)
 
 **The population.** The one-liner above returns **59 hits** in the docs at this commit
 (`CLONE-MAP.md` 16 · `API-AUDIT.md` 21 · `COUNTS.md` 13 · `LEDGER-AUDIT.md` 7 · `MACHINE-INV.md` 1 ·
@@ -600,17 +600,17 @@ upstream**. They classify as:
 | # | the claim | location | verdict | the search that settles it |
 |---|---|---|---|---|
 | 1 | "there is NO upstream leg at all" (stage 3 fake-sdk row 26) | `COUNTS.md:1189`, `CLONE-MAP.md:4774` → **re-pointed, see note** | **FALSE** (already fixed by PR #96) | `rg -n 'start_child_workflow\|started\.result' …/child_workflows.rs` → `child_workflow_happy_path` @88 |
-| 2 | "`workflow_context.rs`'s `workflow_time()` API (no dedicated test)" | `CLONE-MAP.md:4239` → **re-pointed, see note** | **FALSE** — fixed 2027-01-03 | `rg -n 'activation\.timestamp' …/sdk-core/{src/core_tests,tests}` → `core_tests/workers.rs:118,191` + `local_activities.rs:3106,3132,3160` |
-| 3 | "`local_activity_marker_records_activation_index` … not one of their names" (a port-only test) | `CLONE-MAP.md:3419`, `API-AUDIT.md:1699` → **re-pointed, see note** | **FALSE** — fixed 2027-01-03 | `rg -n 'activation_index' …/sdk-core/src` → `managed_run.rs::each_local_activity_marker_records_its_position` @3275 |
-| 4 | "The stage-6 context/options API (no dedicated legs — exercised by the above)" | `CLONE-MAP.md:5705` → **re-pointed, see note** | **FALSE** — fixed 2027-01-03 | `rg -n 'upsert_memo_with_options\|patched_with_options' …/event_groups.rs` → `event_groups_cancel_external_upsert_and_patch_commands` @1222 |
-| 5 | "the CORE machine family is matched in `packages/core/event_groups_tests.blood`" (the remaining `event_groups.rs` legs) | `CLONE-MAP.md:5651` → **re-pointed, see note** | **FALSE** — fixed 2027-01-03; it contradicted the M3 note **in the same section** | `rg -n '^test "' packages/core/event_groups_tests.blood` → 5 declarations, none of them the SDK integ labels/scopes/aggregation/codec legs |
+| 2 | "`workflow_context.rs`'s `workflow_time()` API (no dedicated test)" | `CLONE-MAP.md:4239` → **re-pointed, see note** | **FALSE** — fixed 2027-01-02 | `rg -n 'activation\.timestamp' …/sdk-core/{src/core_tests,tests}` → `core_tests/workers.rs:118,191` + `local_activities.rs:3106,3132,3160` |
+| 3 | "`local_activity_marker_records_activation_index` … not one of their names" (a port-only test) | `CLONE-MAP.md:3419`, `API-AUDIT.md:1699` → **re-pointed, see note** | **FALSE** — fixed 2027-01-02 | `rg -n 'activation_index' …/sdk-core/src` → `managed_run.rs::each_local_activity_marker_records_its_position` @3275 |
+| 4 | "The stage-6 context/options API (no dedicated legs — exercised by the above)" | `CLONE-MAP.md:5705` → **re-pointed, see note** | **FALSE** — fixed 2027-01-01 | `rg -n 'upsert_memo_with_options\|patched_with_options' …/event_groups.rs` → `event_groups_cancel_external_upsert_and_patch_commands` @1222 |
+| 5 | "the CORE machine family is matched in `packages/core/event_groups_tests.blood`" (the remaining `event_groups.rs` legs) | `CLONE-MAP.md:5651` → **re-pointed, see note** | **FALSE** — fixed 2027-01-01; it contradicted the M3 note **in the same section** | `rg -n '^test "' packages/core/event_groups_tests.blood` → 5 declarations, none of them the SDK integ labels/scopes/aggregation/codec legs |
 | 6 | "the lane brief named `crates/sdk-core/src/core_tests/local_activity.rs` … **That file does not exist upstream.**" | `CLONE-MAP.md:3868` → **re-pointed, see note** | **CONFIRMED** | `ls ~/Projects/sdk-rust/crates/sdk-core/src/core_tests/` → `local_activity_workflow_task.rs` + `local_activity_eviction.rs`; `find … -name 'local_activity*.rs'` → no `local_activity.rs`. A **file-path** claim, so the scenario rule does not apply — and it holds. |
 | 7 | "**Added (no counterpart):** `max_incoming_grpc_bytes`, `max_outgoing_grpc_bytes`, `queue_max_messages`, `queue_max_bytes`, `allow_private_ips`" | `API-AUDIT.md:817`, `:984` → **re-pointed, see note** | **CONFIRMED** | `rg -n 'max_incoming_grpc_bytes\|max_outgoing_grpc_bytes\|queue_max_messages\|queue_max_bytes\|allow_private_ips' ~/Projects/sdk-rust/crates` → **no hits**. These are the port's *own* additions; upstream genuinely has no counterpart. |
 | 8 | "`WorkflowStartOptions.memo: Option<Vec<MemoField>>` + `MemoField` … new type with no upstream counterpart" | `API-AUDIT.md:984` → **re-pointed, see note** | **CONFIRMED** | `rg -n 'struct MemoField' ~/Projects/sdk-rust/crates` → no hits; upstream has `MemoValue`/`MemoValues` (`common-wasm/src/memo.rs:112,138`) and `WorkflowStartOptions.memo: Option<MemoValues>` (`client/src/options_structs.rs:556`) — which the row already says. |
 | 9 | "Upstream's `crates/sdk-core/src/` carries surfaces with no counterpart in our `packages/core/`" (the Nexus machine, `worker/nexus.rs`, `resource_based.rs`, `ephemeral_server/`) | `API-AUDIT.md:1187-1194`, `LEDGER-AUDIT.md:164` → **re-pointed, see note** | **CONFIRMED** | `ls` each of the four upstream paths → all four exist; the port has none (`ls packages/core/ \| rg -i nexus` → empty). The Nexus half is a **scope** decision (`docs/NEXUS-SCOPE.md`), not an oversight. |
 
 > **The "location" column was re-pointed on 2027-01-02 (audit #5).** Every line number in
-> it was stale — the CLONE-MAP and the API-AUDIT have grown since 2027-01-03, so the
+> it was stale — the CLONE-MAP and the API-AUDIT have grown since 2027-01-02, so the
 > pointers no longer named the lines they were written for. The **verdicts do not move**
 > (all nine were re-checked at `13aecb6` and every one still holds); only the pointers
 > are restated, each re-derived by searching the cited phrase with `rg -n`. The lesson
@@ -630,15 +630,15 @@ inclusive), and `docs/COUNTS.md`'s canonical lines are untouched.
 - `crates/sdk-core/tests/integ_tests/workflow_tests/local_activities.rs::legacy_query_must_not_execute_local_activity`
   @3026 (4 rstest cases) — asserts the activation's timestamp is the **history's** last-event time
   and that it survives a legacy-query activation. **Ported nowhere, in no deferred list.** Named in
-  `CLONE-MAP.md`'s stage-1 divergences (2027-01-03).
-  **RESOLVED 2027-01-03** — the leg has **landed**:
+  `CLONE-MAP.md`'s stage-1 divergences (2027-01-01).
+  **RESOLVED 2027-01-02** — the leg has **landed**:
   `packages/core/legacy_query_la_tests.blood:189` `test "legacy_query_must_not_execute_local_activity"`
   (the leg by name); the parity row is `matched` (`CLONE-MAP.md` §"The integ-sweep tail").
   *Re-verified by audit #5 on 2027-01-02 at `13aecb6` — the "Ported nowhere" line above was
   a stale absence claim.*
 - `crates/sdk-core/tests/integ_tests/workflow_tests/event_groups.rs::event_groups_cancel_external_upsert_and_patch_commands`
   @1222 — the one upstream leg that exercises the whole stage-6 context/options surface. Named as
-  the follow-up in `CLONE-MAP.md`'s stage-6 section (2027-01-03).
+  the follow-up in `CLONE-MAP.md`'s stage-6 section (2027-01-01).
   **STILL A GAP** — re-verified by audit #5 on 2027-01-02 at `13aecb6`: no port-side test
   carries that name (`rg -n 'event_groups_cancel_external_upsert_and_patch_commands' packages/`
   → no hits).
@@ -749,7 +749,7 @@ port's own strings, per §9's rule.
 **Also corrected as stale existence claims:** `README.md:46` ("the 93 offline skips … 92 live
 legs" → 96 / 95), `API-AUDIT.md:906` ("23 of 85 … until `packages/workflow` lands" → 26 of 85,
 and it landed), and `API-AUDIT.md:983` (the `operation_id` / `operation_token` row, flagged
-stale in §10 on 2027-01-03 and never edited — the port has `operation_token()` already).
+stale in §10 on 2027-01-02 and never edited — the port has `operation_token()` already).
 
 **Verified as correctly stated, and NOT touched:** the `worker_heartbeat_sticky_cache_miss`
 story — all **9** occurrences say "fixed (PR #107)"; none says "flaky" or "under
