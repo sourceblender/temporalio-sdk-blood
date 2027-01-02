@@ -1,0 +1,724 @@
+namespace temporalio.client
+
+// Offline tests for the standalone-activity surface.
+//
+// Parity oracle: temporalio/sdk-rust `crates/client/src/activity.rs`,
+// `crates/client/src/activity/activity_handle.rs`,
+// `crates/client/src/activity/activity_execution_info.rs`,
+// `crates/client/src/options_structs.rs` and `crates/client/src/errors.rs` @ 5aee6c9.
+//
+// Their `activity*` modules have three `#[tokio::test]`s
+// (`result_decodes_failure_attributes_with_codec`,
+// `describe_decodes_failure_attributes_with_codec`,
+// `describe_leaves_references_to_the_accessor_that_reads_them`). Those assert a transforming
+// `XorCodec` and external-storage retrieval. This port's `PayloadCodec` is identity or failing,
+// and `retrieve_external_payloads` is not ported, so those three are ledgered rather than
+// rewritten as weaker identity-codec tests. What is tested here is the contract those files
+// publish without a codec: construction, defaults, proto mapping, error decoding, and the
+// handle's request/response shape against a scripted `GrpcCaller`.
+
+fn as_connection() -> Connection {
+    Connection {
+        target: "http://127.0.0.1:7233",
+        identity: "blood-test",
+        api_key: .None,
+        connect_timeout: .None,
+        retry_options: RetryOptions {
+            initial_interval: std.time.millis(1),
+            randomization_factor: 0.0,
+            multiplier: 1.1,
+            max_interval: std.time.millis(2),
+            max_elapsed_time: .None,
+            max_retries: 1u64,
+        },
+        headers: [],
+        binary_headers: [],
+        client_name: "cute-kitty",
+        client_version: "0.1.0",
+        grpc_compression: .None,
+        max_incoming_grpc_bytes: 4_194_304u64,
+        max_outgoing_grpc_bytes: 4_194_304u64,
+        queue_max_messages: 64u64,
+        queue_max_bytes: 8_388_608u64,
+        allow_private_ips: true,
+        capabilities: .None,
+    }
+}
+
+fn as_client() -> Client {
+    Client.new(as_connection(), ClientOptions.new("default"))
+}
+
+fn as_script(move rpc: str, move steps: std.Vec<ScriptStep>) -> std.sync.Shared<std.sync.Mutex<Script>> {
+    std.sync.Shared.new_mutex(Script.empty().with(move rpc, move steps))
+}
+
+fn as_requests(state: std.sync.Shared<std.sync.Mutex<Script>>) -> std.Vec<GrpcRequest> {
+    std.sync.Shared.with_mutex(state, { mut s => { Script.requests(s) } })
+}
+
+fn as_code_i32(code: grpc.Code) -> i32 {
+    grpc.Code.to_u8(code).to_i32()
+}
+
+fn as_pack(type_url: str, move value: std.Vec<u8>) -> google.protobuf.Any {
+    google.protobuf.Any { type_url: type_url.clone(), value: value }
+}
+
+fn as_already_started_status(move run_id: str) -> grpc.Status fails { grpc.Status } {
+    let failure = temporal.api.errordetails.v1.ActivityExecutionAlreadyStartedFailure {
+        start_request_id: "req-1",
+        run_id: run_id,
+    }
+    let rpc = google.rpc.Status {
+        code: as_code_i32(.AlreadyExists),
+        message: "already started",
+        details: [
+            as_pack(
+                "type.googleapis.com/temporal.api.errordetails.v1.ActivityExecutionAlreadyStartedFailure",
+                temporal.api.errordetails.v1.ActivityExecutionAlreadyStartedFailure.encode(failure),
+            ),
+        ],
+    }
+    grpc.Status.with_details_bin(grpc.Status.already_exists("already started"), google.rpc.Status.encode(rpc).view_of())?
+}
+
+fn as_json_payloads(text: str) -> temporal.api.common.v1.Payloads {
+    let payloads = temporalio.common.DataConverter.default().to_payloads(text.clone())
+    temporal.api.common.v1.Payloads { payloads: payloads }
+}
+
+fn as_app_failure(move message: str) -> temporal.api.failure.v1.Failure {
+    temporal.api.failure.v1.Failure { message: message }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Construction and defaults. Their derives (`Default`, `From`) are the contract; the activity
+// modules have no separate `#[test]` for them.
+// ---------------------------------------------------------------------------------------------
+
+test "activity_start_options_defaults_match_their_builder" {
+    let opts = ActivityStartOptions.with_schedule_to_close_timeout("tq", "act-1", std.time.seconds(60))
+    assert opts.task_queue == "tq"
+    assert opts.id == "act-1"
+    assert ActivityCloseTimeouts.schedule_to_close(opts.close_timeouts) == .Some(std.time.seconds(60))
+    assert ActivityCloseTimeouts.start_to_close(opts.close_timeouts) == .None
+    assert opts.schedule_to_start_timeout == .None
+    assert opts.heartbeat_timeout == .None
+    assert opts.retry_policy == .None
+    assert opts.priority.priority_key == .None
+    assert opts.priority.fairness_key == .None
+    assert opts.priority.fairness_weight == .None
+    assert opts.id_reuse_policy == ActivityIdReusePolicy.default()
+    assert opts.id_reuse_policy == .AllowDuplicate
+    assert opts.id_conflict_policy == ActivityIdConflictPolicy.default()
+    assert opts.id_conflict_policy == .Fail
+    if opts.search_attributes is .None { assert true } else { assert false }
+    assert opts.header == .None
+    assert opts.summary == .None
+    assert opts.static_details == .None
+    assert opts.start_delay == .None
+    assert ActivityIdReusePolicy.to_proto(.AllowDuplicate) == .AllowDuplicate
+    assert ActivityIdReusePolicy.to_proto(.AllowDuplicateFailedOnly) == .AllowDuplicateFailedOnly
+    assert ActivityIdReusePolicy.to_proto(.RejectDuplicate) == .RejectDuplicate
+    assert ActivityIdConflictPolicy.to_proto(.Fail) == .Fail
+    assert ActivityIdConflictPolicy.to_proto(.UseExisting) == .UseExisting
+}
+
+test "activity_close_timeouts_split_both_bounds" {
+    let both = ActivityCloseTimeouts.ScheduleAndStartToClose {
+        schedule_to_close: std.time.seconds(30),
+        start_to_close: std.time.seconds(5),
+    }
+    assert ActivityCloseTimeouts.schedule_to_close(both) == .Some(std.time.seconds(30))
+    assert ActivityCloseTimeouts.start_to_close(both) == .Some(std.time.seconds(5))
+    assert ActivityCloseTimeouts.start_to_close(.StartToClose(std.time.seconds(2))) == .Some(std.time.seconds(2))
+    assert ActivityCloseTimeouts.schedule_to_close(.StartToClose(std.time.seconds(2))) == .None
+}
+
+test "activity_describe_cancel_terminate_options_default_empty" {
+    let describe = ActivityDescribeOptions.default()
+    assert describe.include_input == false
+    assert describe.include_outcome == false
+    assert describe.include_heartbeat_details == false
+    assert describe.include_last_failure == false
+    assert ActivityCancelOptions.default().reason == ""
+    assert ActivityTerminateOptions.default().reason == ""
+    let _list = ActivityListOptions.default()
+    let _count = ActivityCountOptions.default()
+}
+
+test "priority_round_trips_and_treats_proto_zero_as_inherit" {
+    let proto = Priority.to_proto(Priority {
+        priority_key: .Some(1u32),
+        fairness_key: .Some("tenant"),
+        fairness_weight: .Some(2.5),
+    })
+    assert proto.priority_key == 1
+    assert proto.fairness_key == "tenant"
+    let back = Priority.from_proto(proto)
+    assert back.priority_key == .Some(1u32)
+    assert back.fairness_key == .Some("tenant")
+    assert back.fairness_weight is .Some(_)
+    let inherit = Priority.from_proto(temporal.api.common.v1.Priority {})
+    assert inherit.priority_key == .None
+    assert inherit.fairness_key == .None
+    assert inherit.fairness_weight == .None
+    assert Priority.default().priority_key == .None
+}
+
+test "activity_execution_status_maps_every_proto_value_and_unknown" {
+    assert ActivityExecutionStatus.default() == .Unspecified
+    assert ActivityExecutionStatus.from_raw(0) == .Unspecified
+    assert ActivityExecutionStatus.from_raw(1) == .Running
+    assert ActivityExecutionStatus.from_raw(2) == .Completed
+    assert ActivityExecutionStatus.from_raw(3) == .Failed
+    assert ActivityExecutionStatus.from_raw(4) == .Canceled
+    assert ActivityExecutionStatus.from_raw(5) == .Terminated
+    assert ActivityExecutionStatus.from_raw(6) == .TimedOut
+    assert ActivityExecutionStatus.from_raw(7) == .Paused
+    assert ActivityExecutionStatus.from_raw(99) == .Unknown
+    assert ActivityExecutionStatus.from_proto(.Running) == .Running
+    assert ActivityExecutionStatus.from_proto(temporal.api.enums.v1.ActivityExecutionStatus.Unknown(42)) == .Unknown
+}
+
+test "pending_activity_state_maps_every_proto_value_and_unknown" {
+    assert PendingActivityState.default() == .Unspecified
+    assert PendingActivityState.from_raw(0) == .Unspecified
+    assert PendingActivityState.from_raw(1) == .Scheduled
+    assert PendingActivityState.from_raw(2) == .Started
+    assert PendingActivityState.from_raw(3) == .CancelRequested
+    assert PendingActivityState.from_raw(4) == .Paused
+    assert PendingActivityState.from_raw(5) == .PauseRequested
+    assert PendingActivityState.from_raw(-1) == .Unknown
+    assert PendingActivityState.from_proto(.Started) == .Started
+    assert PendingActivityState.from_proto(temporal.api.enums.v1.PendingActivityState.Unknown(9)) == .Unknown
+}
+
+// ---------------------------------------------------------------------------------------------
+// Error decoding. Their `From<Status>` impls.
+// ---------------------------------------------------------------------------------------------
+
+test "start_activity_error_decodes_already_started_and_leaves_a_bare_already_exists_as_rpc" {
+    let status = as_already_started_status("run-9")?
+    let err = StartActivityError.from_status(status)
+    if err is .AlreadyStarted { run_id, status } {
+        assert run_id == "run-9"
+        assert status.code is .AlreadyExists
+        assert std.text.show(err) == "Activity already started with run_id=run-9"
+    } else {
+        assert false
+    }
+    let bare = StartActivityError.from_status(grpc.Status.already_exists("taken"))
+    if bare is .Rpc { status } {
+        assert status.code is .AlreadyExists
+    } else {
+        assert false
+    }
+    let other = StartActivityError.from_status(grpc.Status.internal("boom"))
+    if other is .Rpc { status } {
+        assert status.code is .Internal
+        assert std.text.show(other) == "Server error: ${std.text.show(status)}"
+    } else {
+        assert false
+    }
+}
+
+test "activity_interaction_and_result_errors_map_not_found" {
+    let missing = ActivityInteractionError.from_status(grpc.Status.not_found("no such activity"))
+    if missing is .NotFound { status } {
+        assert status.code is .NotFound
+        assert std.text.show(missing) == "Activity not found"
+    } else {
+        assert false
+    }
+    let rpc = ActivityInteractionError.from_status(grpc.Status.internal("boom"))
+    if rpc is .Rpc { status } {
+        assert status.code is .Internal
+    } else {
+        assert false
+    }
+    let result_missing = ActivityResultError.from_status(grpc.Status.not_found("gone"))
+    if result_missing is .NotFound { status } {
+        assert status.code is .NotFound
+        assert std.text.show(result_missing) == "Activity not found"
+    } else {
+        assert false
+    }
+    assert std.text.show(ActivityResultError.Terminated) == "Activity terminated"
+    assert std.text.show(ActivityResultError.TimedOut { timeout_type: .Heartbeat }) == "Activity timed out: Heartbeat"
+}
+
+// ---------------------------------------------------------------------------------------------
+// Handle and client methods against a scripted caller.
+// ---------------------------------------------------------------------------------------------
+
+test "start_activity_sends_the_options_and_returns_the_run_id" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let reply = temporal.api.workflowservice.v1.StartActivityExecutionResponse.encode(
+            temporal.api.workflowservice.v1.StartActivityExecutionResponse { run_id: "run-1", started: true },
+        )
+        let state = as_script("StartActivityExecution", [ScriptStep.Reply { proto: reply }])
+        defer std.sync.Shared.release_mutex(move state)
+        provide { GrpcCaller.Scripted(state.share()) } {
+            let opts = ActivityStartOptions.with_start_to_close_timeout("task-queue", "act-1", std.time.seconds(10))
+            opts.heartbeat_timeout = .Some(std.time.seconds(2))
+            opts.summary = .Some("hi")
+            opts.priority = Priority { priority_key: .Some(1u32) }
+            opts.id_conflict_policy = .UseExisting
+            let handle = Client.start_activity(as_client(), "echo", "Hello", move opts)?
+            assert ActivityHandle.activity_id(handle) == "act-1"
+            assert ActivityHandle.run_id(handle) == .Some("run-1")
+        }
+        let seen = as_requests(state)
+        assert seen.len() == 1u64
+        assert seen[0].rpc == "StartActivityExecution"
+        let request = temporal.api.workflowservice.v1.StartActivityExecutionRequest.decode(
+            seen[0].proto.view_of(),
+            proto.Options.standard(),
+        )?
+        assert request.r#namespace == "default"
+        assert request.activity_id == "act-1"
+        assert request.identity == "blood-test"
+        assert request.request_id.len() == 36
+        assert (request.activity_type ?? temporal.api.common.v1.ActivityType {}).name == "echo"
+        let tq = request.task_queue ?? temporal.api.taskqueue.v1.TaskQueue {}
+        assert tq.name == "task-queue"
+        assert tq.kind == .Normal
+        assert request.start_to_close_timeout is .Some(_)
+        assert request.schedule_to_close_timeout == .None
+        assert request.heartbeat_timeout is .Some(_)
+        assert request.id_reuse_policy == .AllowDuplicate
+        assert request.id_conflict_policy == .UseExisting
+        assert request.input is .Some(_)
+        assert request.user_metadata is .Some(_)
+        assert (request.priority ?? temporal.api.common.v1.Priority {}).priority_key == 1
+        // An empty run id is not stored (their `(!resp.run_id.is_empty()).then_some`).
+    }
+}
+
+test "start_activity_with_an_empty_run_id_leaves_the_handle_unpinned" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let reply = temporal.api.workflowservice.v1.StartActivityExecutionResponse.encode(
+            temporal.api.workflowservice.v1.StartActivityExecutionResponse {},
+        )
+        let state = as_script("StartActivityExecution", [ScriptStep.Reply { proto: reply }])
+        defer std.sync.Shared.release_mutex(move state)
+        provide { GrpcCaller.Scripted(state.share()) } {
+            let handle = Client.start_activity(
+                as_client(),
+                "echo",
+                "Hello",
+                ActivityStartOptions.with_schedule_to_close_timeout("tq", "act-1", std.time.seconds(5)),
+            )?
+            assert ActivityHandle.run_id(handle) == .None
+        }
+    }
+}
+
+test "get_activity_handle_and_untyped_handle_do_not_call_the_server" {
+    let typed = Client.get_activity_handle(as_client(), "act-1", .Some("run-1"))
+    assert ActivityHandle.activity_id(typed) == "act-1"
+    assert ActivityHandle.run_id(typed) == .Some("run-1")
+    let untyped = Client.get_untyped_activity_handle(as_client(), "act-1", .None)
+    assert ActivityHandle.activity_id(untyped) == "act-1"
+    assert ActivityHandle.run_id(untyped) == .None
+}
+
+test "result_polls_again_when_the_outcome_is_none_then_decodes_the_payload" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let empty = temporal.api.workflowservice.v1.PollActivityExecutionResponse.encode(
+            temporal.api.workflowservice.v1.PollActivityExecutionResponse {},
+        )
+        let done = temporal.api.workflowservice.v1.PollActivityExecutionResponse.encode(
+            temporal.api.workflowservice.v1.PollActivityExecutionResponse {
+                run_id: "run-1",
+                outcome: .Some(temporal.api.activity.v1.ActivityExecutionOutcome {
+                    value: .Some(.Result(as_json_payloads("Hello"))),
+                }),
+            },
+        )
+        let state = as_script("PollActivityExecution", [
+            ScriptStep.Reply { proto: empty },
+            ScriptStep.Reply { proto: done },
+        ])
+        defer std.sync.Shared.release_mutex(move state)
+        provide { GrpcCaller.Scripted(state.share()) } {
+            let handle = Client.get_activity_handle(as_client(), "act-1", .Some("run-1"))
+            let got: str = ActivityHandle.result<str>(handle)?
+            assert got == "Hello"
+        }
+        let seen = as_requests(state)
+        assert seen.len() == 2u64
+        let request = temporal.api.workflowservice.v1.PollActivityExecutionRequest.decode(
+            seen[0].proto.view_of(),
+            proto.Options.standard(),
+        )?
+        assert request.r#namespace == "default"
+        assert request.activity_id == "act-1"
+        assert request.run_id == "run-1"
+        let latest = temporal.api.workflowservice.v1.PollActivityExecutionRequest.decode(
+            seen[1].proto.view_of(),
+            proto.Options.standard(),
+        )?
+        assert latest.run_id == "run-1"
+    }
+}
+
+test "result_maps_canceled_terminated_and_failed_and_an_unpinned_run_sends_an_empty_run_id" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let canceled = temporal.api.workflowservice.v1.PollActivityExecutionResponse.encode(
+            temporal.api.workflowservice.v1.PollActivityExecutionResponse {
+                outcome: .Some(temporal.api.activity.v1.ActivityExecutionOutcome {
+                    value: .Some(.Failure(temporal.api.failure.v1.Failure {
+                        message: "canceled",
+                        failure_info: .Some(.CanceledFailureInfo(temporal.api.failure.v1.CanceledFailureInfo {
+                            details: .Some(as_json_payloads("why")),
+                        })),
+                    })),
+                }),
+            },
+        )
+        let state = as_script("PollActivityExecution", [ScriptStep.Reply { proto: canceled }])
+        defer std.sync.Shared.release_mutex(move state)
+        provide { GrpcCaller.Scripted(state.share()) } {
+            let handle = Client.get_activity_handle(as_client(), "act-1", .None)
+            let err = try { ActivityHandle.result<str>(handle)? }
+            if err is .Err(e) {
+                if e is .Cancelled { details } {
+                    assert temporalio.common.DecodablePayloads.raw(details).len() == 1u64
+                    assert std.text.show(e) == "Activity canceled"
+                } else {
+                    assert false
+                }
+            } else {
+                assert false
+            }
+        }
+        let seen = as_requests(state)
+        let request = temporal.api.workflowservice.v1.PollActivityExecutionRequest.decode(
+            seen[0].proto.view_of(),
+            proto.Options.standard(),
+        )?
+        assert request.run_id == ""
+    }
+}
+
+test "result_maps_terminated_and_a_plain_failure_and_not_found" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let terminated = temporal.api.workflowservice.v1.PollActivityExecutionResponse.encode(
+            temporal.api.workflowservice.v1.PollActivityExecutionResponse {
+                outcome: .Some(temporal.api.activity.v1.ActivityExecutionOutcome {
+                    value: .Some(.Failure(temporal.api.failure.v1.Failure {
+                        failure_info: .Some(.TerminatedFailureInfo(temporal.api.failure.v1.TerminatedFailureInfo {})),
+                    })),
+                }),
+            },
+        )
+        let failed = temporal.api.workflowservice.v1.PollActivityExecutionResponse.encode(
+            temporal.api.workflowservice.v1.PollActivityExecutionResponse {
+                outcome: .Some(temporal.api.activity.v1.ActivityExecutionOutcome {
+                    value: .Some(.Failure(as_app_failure("private message"))),
+                }),
+            },
+        )
+        let term_state = as_script("PollActivityExecution", [ScriptStep.Reply { proto: terminated }])
+        defer std.sync.Shared.release_mutex(move term_state)
+        provide { GrpcCaller.Scripted(term_state.share()) } {
+            let err = try {
+                ActivityHandle.result<str>(Client.get_activity_handle(as_client(), "act-1", .Some("run-1")))?
+            }
+            if err is .Err(e) {
+                if e is .Terminated { assert true } else { assert false }
+            } else {
+                assert false
+            }
+        }
+        let fail_state = as_script("PollActivityExecution", [ScriptStep.Reply { proto: failed }])
+        defer std.sync.Shared.release_mutex(move fail_state)
+        provide { GrpcCaller.Scripted(fail_state.share()) } {
+            let err = try {
+                ActivityHandle.result<str>(Client.get_activity_handle(as_client(), "act-1", .Some("run-1")))?
+            }
+            if err is .Err(e) {
+                if e is .ActivityFailed { error } {
+                    assert temporalio.common.IncomingError.message(error) == "private message"
+                } else {
+                    assert false
+                }
+            } else {
+                assert false
+            }
+        }
+        let missing_state = as_script("PollActivityExecution", [
+            ScriptStep.Fail { status: grpc.Status.not_found("no such activity"), kind: .Plain },
+        ])
+        defer std.sync.Shared.release_mutex(move missing_state)
+        provide { GrpcCaller.Scripted(missing_state.share()) } {
+            let err = try {
+                ActivityHandle.result<str>(Client.get_activity_handle(as_client(), "missing", .Some("nope")))?
+            }
+            if err is .Err(e) {
+                if e is .NotFound { status } {
+                    assert status.code is .NotFound
+                } else {
+                    assert false
+                }
+            } else {
+                assert false
+            }
+        }
+    }
+}
+
+test "describe_sends_the_include_flags_and_reads_status_input_and_outcome" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let reply = temporal.api.workflowservice.v1.DescribeActivityExecutionResponse.encode(
+            temporal.api.workflowservice.v1.DescribeActivityExecutionResponse {
+                info: .Some(temporal.api.activity.v1.ActivityExecutionInfo {
+                    activity_id: "act-1",
+                    run_id: "run-1",
+                    activity_type: .Some(temporal.api.common.v1.ActivityType { name: "echo" }),
+                    status: .Completed,
+                    run_state: .Started,
+                    task_queue: "tq",
+                    attempt: 2,
+                    last_worker_identity: "worker-a",
+                    canceled_reason: "",
+                    heartbeat_details: .Some(as_json_payloads("hb")),
+                    last_failure: .Some(as_app_failure("last")),
+                    priority: .Some(temporal.api.common.v1.Priority { priority_key: 4 }),
+                    user_metadata: .Some(temporal.api.sdk.v1.UserMetadata {
+                        summary: .Some(temporalio.common.DataConverter.default().to_payload("sum")?),
+                    }),
+                }),
+                input: .Some(as_json_payloads("Hello")),
+                outcome: .Some(temporal.api.activity.v1.ActivityExecutionOutcome {
+                    value: .Some(.Result(as_json_payloads("Hello"))),
+                }),
+            },
+        )
+        let state = as_script("DescribeActivityExecution", [ScriptStep.Reply { proto: reply }])
+        defer std.sync.Shared.release_mutex(move state)
+        provide { GrpcCaller.Scripted(state.share()) } {
+            let handle = Client.get_activity_handle(as_client(), "act-1", .Some("run-1"))
+            let opts = ActivityDescribeOptions.default()
+            opts.include_input = true
+            opts.include_outcome = true
+            opts.include_heartbeat_details = true
+            opts.include_last_failure = true
+            let desc = ActivityHandle.describe(handle, opts)?
+            assert ActivityExecutionDescription.activity_id(desc) == "act-1"
+            assert ActivityExecutionDescription.activity_run_id(desc) == "run-1"
+            assert ActivityExecutionDescription.activity_type(desc) == "echo"
+            assert ActivityExecutionDescription.status(desc) == .Completed
+            assert ActivityExecutionDescription.run_state(desc) == .Started
+            assert ActivityExecutionDescription.task_queue(desc) == "tq"
+            assert ActivityExecutionDescription.attempt(desc) == 2u32
+            assert ActivityExecutionDescription.has_input(desc)
+            assert ActivityExecutionDescription.input<str>(desc)? == .Some("Hello")
+            assert ActivityExecutionDescription.has_outcome(desc)
+            let outcome = ActivityExecutionDescription.outcome<str>(desc)?
+            if outcome is .Some(.Ok(text)) {
+                assert text == "Hello"
+            } else {
+                assert false
+            }
+            assert ActivityExecutionDescription.heartbeat_details<str>(desc)? == .Some("hb")
+            assert ActivityExecutionDescription.has_last_failure(desc)
+            let last = ActivityExecutionDescription.last_failure(desc)
+            if last is .Some(error) {
+                assert temporalio.common.IncomingError.message(error) == "last"
+            } else {
+                assert false
+            }
+            assert ActivityExecutionDescription.last_worker_identity(desc) == .Some("worker-a")
+            assert ActivityExecutionDescription.canceled_reason(desc) == .None
+            assert ActivityExecutionDescription.static_summary(desc)? == .Some("sum")
+            assert ActivityExecutionDescription.static_details(desc)? == .None
+            assert ActivityExecutionDescription.priority(desc).priority_key == .Some(4u32)
+            assert ActivityExecutionDescription.activity_id(ActivityExecutionDescription.untyped(desc)) == "act-1"
+        }
+        let seen = as_requests(state)
+        let request = temporal.api.workflowservice.v1.DescribeActivityExecutionRequest.decode(
+            seen[0].proto.view_of(),
+            proto.Options.standard(),
+        )?
+        assert request.include_input
+        assert request.include_outcome
+        assert request.include_heartbeat_details
+        assert request.include_last_failure
+        assert request.run_id == "run-1"
+    }
+}
+
+test "describe_without_info_is_other_and_a_negative_attempt_is_zero" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let reply = temporal.api.workflowservice.v1.DescribeActivityExecutionResponse.encode(
+            temporal.api.workflowservice.v1.DescribeActivityExecutionResponse {},
+        )
+        let state = as_script("DescribeActivityExecution", [ScriptStep.Reply { proto: reply }])
+        defer std.sync.Shared.release_mutex(move state)
+        provide { GrpcCaller.Scripted(state.share()) } {
+            let err = try {
+                ActivityHandle.describe(
+                    Client.get_activity_handle(as_client(), "act-1", .None),
+                    ActivityDescribeOptions.default(),
+                )?
+            }
+            if err is .Err(e) {
+                if e is .Other { message } {
+                    assert message == "info missing in describe response"
+                } else {
+                    assert false
+                }
+            } else {
+                assert false
+            }
+        }
+        let info = temporal.api.activity.v1.ActivityExecutionInfo { attempt: -3, status: .Running }
+        let desc = ActivityExecutionDescription.from_response(
+            temporalio.common.DataConverter.default(),
+            temporal.api.workflowservice.v1.DescribeActivityExecutionResponse { info: .Some(info) },
+        )?
+        assert ActivityExecutionDescription.attempt(desc) == 0u32
+        assert ActivityExecutionDescription.last_worker_identity(desc) == .None
+    }
+}
+
+test "cancel_and_terminate_send_the_reason_identity_and_a_request_id" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let cancel_reply = temporal.api.workflowservice.v1.RequestCancelActivityExecutionResponse.encode(
+            temporal.api.workflowservice.v1.RequestCancelActivityExecutionResponse {},
+        )
+        let cancel_state = as_script("RequestCancelActivityExecution", [ScriptStep.Reply { proto: cancel_reply }])
+        defer std.sync.Shared.release_mutex(move cancel_state)
+        provide { GrpcCaller.Scripted(cancel_state.share()) } {
+            ActivityHandle.cancel(
+                Client.get_activity_handle(as_client(), "act-1", .Some("run-1")),
+                ActivityCancelOptions { reason: "test cancel" },
+            )?
+        }
+        let cancel_req = temporal.api.workflowservice.v1.RequestCancelActivityExecutionRequest.decode(
+            as_requests(cancel_state)[0].proto.view_of(),
+            proto.Options.standard(),
+        )?
+        assert cancel_req.activity_id == "act-1"
+        assert cancel_req.run_id == "run-1"
+        assert cancel_req.identity == "blood-test"
+        assert cancel_req.reason == "test cancel"
+        assert cancel_req.request_id.len() == 36
+        let term_reply = temporal.api.workflowservice.v1.TerminateActivityExecutionResponse.encode(
+            temporal.api.workflowservice.v1.TerminateActivityExecutionResponse {},
+        )
+        let term_state = as_script("TerminateActivityExecution", [ScriptStep.Reply { proto: term_reply }])
+        defer std.sync.Shared.release_mutex(move term_state)
+        provide { GrpcCaller.Scripted(term_state.share()) } {
+            ActivityHandle.terminate(
+                Client.get_activity_handle(as_client(), "act-1", .None),
+                ActivityTerminateOptions { reason: "test terminate" },
+            )?
+        }
+        let term_req = temporal.api.workflowservice.v1.TerminateActivityExecutionRequest.decode(
+            as_requests(term_state)[0].proto.view_of(),
+            proto.Options.standard(),
+        )?
+        assert term_req.reason == "test terminate"
+        assert term_req.run_id == ""
+        assert term_req.request_id.len() == 36
+    }
+}
+
+test "list_activities_follows_pages_and_count_activities_wraps_groups" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let page1 = temporal.api.workflowservice.v1.ListActivityExecutionsResponse.encode(
+            temporal.api.workflowservice.v1.ListActivityExecutionsResponse {
+                executions: [
+                    temporal.api.activity.v1.ActivityExecutionListInfo {
+                        activity_id: "act-0",
+                        run_id: "run-0",
+                        activity_type: .Some(temporal.api.common.v1.ActivityType { name: "echo" }),
+                        task_queue: "tq",
+                        status: .Running,
+                    },
+                ],
+                next_page_token: std.bytes.of_str("page-2"),
+            },
+        )
+        let page2 = temporal.api.workflowservice.v1.ListActivityExecutionsResponse.encode(
+            temporal.api.workflowservice.v1.ListActivityExecutionsResponse {
+                executions: [
+                    temporal.api.activity.v1.ActivityExecutionListInfo {
+                        activity_id: "act-1",
+                        run_id: "run-1",
+                        status: .Completed,
+                        task_queue: "tq",
+                    },
+                ],
+            },
+        )
+        let list_state = as_script("ListActivityExecutions", [
+            ScriptStep.Reply { proto: page1 },
+            ScriptStep.Reply { proto: page2 },
+        ])
+        defer std.sync.Shared.release_mutex(move list_state)
+        provide { GrpcCaller.Scripted(list_state.share()) } {
+            let listed = Client.list_activities(as_client(), "TaskQueue='tq'", ActivityListOptions.default())?
+            assert listed.len() == 2u64
+            assert ActivityExecutionInfo.activity_id(listed[0]) == "act-0"
+            assert ActivityExecutionInfo.activity_run_id(listed[0]) == "run-0"
+            assert ActivityExecutionInfo.activity_type(listed[0]) == "echo"
+            assert ActivityExecutionInfo.status(listed[0]) == .Running
+            assert ActivityExecutionInfo.task_queue(listed[0]) == "tq"
+            assert ActivityExecutionInfo.activity_id(listed[1]) == "act-1"
+            assert ActivityExecutionInfo.status(listed[1]) == .Completed
+            assert ActivityExecutionInfo.activity_type(listed[1]) == ""
+        }
+        let seen = as_requests(list_state)
+        assert seen.len() == 2u64
+        let first = temporal.api.workflowservice.v1.ListActivityExecutionsRequest.decode(
+            seen[0].proto.view_of(),
+            proto.Options.standard(),
+        )?
+        assert first.query == "TaskQueue='tq'"
+        assert first.page_size == 0
+        assert first.next_page_token.len() == 0u64
+        let second = temporal.api.workflowservice.v1.ListActivityExecutionsRequest.decode(
+            seen[1].proto.view_of(),
+            proto.Options.standard(),
+        )?
+        assert second.next_page_token == std.bytes.of_str("page-2")
+        let count_reply = temporal.api.workflowservice.v1.CountActivityExecutionsResponse.encode(
+            temporal.api.workflowservice.v1.CountActivityExecutionsResponse {
+                count: 2,
+                groups: [
+                    temporal.api.workflowservice.v1.CountActivityExecutionsResponse_AggregationGroup {
+                        count: 2,
+                        group_values: [as_json_payloads("tq").payloads[0].clone()],
+                    },
+                ],
+            },
+        )
+        let count_state = as_script("CountActivityExecutions", [ScriptStep.Reply { proto: count_reply }])
+        defer std.sync.Shared.release_mutex(move count_state)
+        provide { GrpcCaller.Scripted(count_state.share()) } {
+            let count = Client.count_activities(as_client(), "TaskQueue='tq'", ActivityCountOptions.default())?
+            assert ActivityExecutionCount.count(count) == 2u64
+            assert ActivityExecutionCount.groups(count).len() == 1u64
+            assert ActivityExecutionCountAggregationGroup.count(ActivityExecutionCount.groups(count)[0]) == 2u64
+            assert ActivityExecutionCountAggregationGroup.group_values(ActivityExecutionCount.groups(count)[0]).len() == 1u64
+        }
+    }
+}
+
+test "activity_execution_info_status_unknown_and_missing_type_are_the_fallbacks" {
+    let info = ActivityExecutionInfo.from_list(temporal.api.activity.v1.ActivityExecutionListInfo {
+        activity_id: "act",
+        status: .Unknown(77),
+    })
+    assert ActivityExecutionInfo.status(info) == .Unknown
+    assert ActivityExecutionInfo.activity_type(info) == ""
+    assert ActivityExecutionInfo.schedule_time(info) == .None
+    assert ActivityExecutionInfo.execution_duration(info) == .None
+    assert ActivityExecutionInfo.raw_info(info).activity_id == "act"
+}

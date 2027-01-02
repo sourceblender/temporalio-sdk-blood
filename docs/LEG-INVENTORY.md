@@ -185,6 +185,16 @@ duplicates.
 | 23 | `crates/sdk-core/tests/integ_tests/external_storage_tests.rs` |
 | … | the remaining 593 across 109 more files (`--unmatched` lists them) |
 
+  **One trap worth naming, because it caught the gatekeeper.** Bucket (v) contains **102
+  `common-wasm` legs**, and a reader who knows the repo will object: CLONE-MAP's crate map says
+  *"wasm deferred."* Those are different claims. That divergence is about the **wasm target** —
+  the component model, `wasm-bindgen` glue, the browser runtime — while `crates/common-wasm`'s
+  **content** was *promoted into scope* on 2026-12-31 precisely because Phase 1 needed its wire
+  types (`RetryPolicy` and friends), and it is ported into `packages/common`. A crate named for a
+  platform we don't target is not thereby out of scope, and 18 of those 102 turned out to be
+  **already landed under other names** once the scenario search was run. Naming a platform is not
+  the same as making a scope decision — worth saying because the inference is easy and wrong.
+
   **The estimate bound.** The name search is the MECHANICAL half of §115; the scenario half is
   not adjudicated fn by fn here. The tool's `--json` reports, for every (v) fn, its best
   word-overlap against the port's test names: **301 of 923 carry a ≥50 % candidate** (the port

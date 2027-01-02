@@ -1,0 +1,370 @@
+namespace temporalio.client
+
+// Handle for a standalone activity execution, plus the client methods that start, list and count
+// them.
+//
+// Ported from temporalio/sdk-rust `crates/client/src/activity/activity_handle.rs` (`ActivityHandle`)
+// and `crates/client/src/lib.rs` (`Client::start_activity`, `get_activity_handle`,
+// `get_untyped_activity_handle`, `list_activities`, `count_activities`) @ 5aee6c9.
+//
+// Divergences (docs/CLONE-MAP.md, dated 2027-01-02):
+//   * Their handle is generic over `ActivityDefinition`. Blood has no such trait, and the data
+//     converter is generic at the call (`T: std.Json`). `get_activity_handle` and
+//     `get_untyped_activity_handle` therefore return the same handle; the activity type name is
+//     an argument of `start_activity`, not a type parameter of the handle.
+//   * Their `start_activity` / `result` / `describe` go through `ClientInterceptor` and
+//     `retrieve_external_payloads`. The interceptor chain is the standing divergence. External
+//     storage is not ported; payload encode/decode goes through `DataConverter`.
+//   * Their `list_activities` returns a lazy `ListActivitiesStream` (`Pin<Box<dyn Stream>>`).
+//     This method follows pages and returns `Vec<ActivityExecutionInfo>`. The stream type stays
+//     deferred — its shape is not expressible. The eager follow is what `list_and_count` collects.
+//   * An unrepresentable timeout is clamped by `duration_to_proto_duration`, not reported as
+//     `StartActivityError.Other`.
+//   * `ActivityHandle.new` is `pub`. Theirs is `pub(crate)`; Blood has no crate-private
+//     visibility, and `WorkflowHandle.new` is already public.
+
+/// Handle associated with a standalone activity execution that can be used to wait for the result
+/// or to manage execution of the activity. Obtained from `Client.start_activity` or
+/// `Client.get_activity_handle`.
+///
+/// If `run_id` is set, the handle always targets that specific execution. If `run_id` is `.None`,
+/// each method call targets the latest run of the specified `activity_id` at the time the method
+/// is called — consecutive method calls may target different executions if an activity was started
+/// again with the same ID.
+pub struct ActivityHandle {
+    client: Client,
+    activity_id: str,
+    run_id: std.Option<str>,
+}
+
+/// Their `ActivityHandle::new`.
+pub fn ActivityHandle.new(
+    move client: Client,
+    move activity_id: str,
+    move run_id: std.Option<str>,
+) -> ActivityHandle {
+    ActivityHandle { client: client, activity_id: activity_id, run_id: run_id }
+}
+
+/// Activity ID this handle is associated with.
+pub fn ActivityHandle.activity_id(h: ActivityHandle) -> str {
+    h.activity_id.clone()
+}
+
+/// Run ID of the activity execution this handle is associated with. `.None` means each method
+/// call targets the latest run of `activity_id` at the time the method is called.
+pub fn ActivityHandle.run_id(h: ActivityHandle) -> std.Option<str> {
+    h.run_id.clone()
+}
+
+/// The client this handle calls through.
+pub fn ActivityHandle.client(h: ActivityHandle) -> Client {
+    h.client.clone()
+}
+
+priv fn run_id_wire(h: ActivityHandle) -> str {
+    match h.run_id {
+        .Some(id) => id.clone(),
+        .None => "",
+    }
+}
+
+/// Map a poll/describe failure outcome to `ActivityResultError` (their `result` match on
+/// `FailureInfo`). A canceled failure's details are kept as `DecodablePayloads`. Terminated is
+/// its own variant. Everything else — including timeouts — is `ActivityFailed`, which is what
+/// their `result` does (`to_error` on any other `failure_info`).
+priv fn result_error_from_failure(
+    move failure: temporal.api.failure.v1.Failure,
+    data_converter: temporalio.common.DataConverter,
+) -> ActivityResultError {
+    match failure.failure_info {
+        .Some(.CanceledFailureInfo(info)) => {
+            let payloads: std.Vec<temporal.api.common.v1.Payload> = match info.details {
+                .Some(details) => details.payloads.clone(),
+                .None => [],
+            }
+            .Cancelled {
+                details: temporalio.common.DecodablePayloads.new(payloads, data_converter),
+            }
+        },
+        .Some(.TerminatedFailureInfo(_)) => .Terminated,
+        _ => .ActivityFailed { error: temporalio.common.to_incoming_error(failure) },
+    }
+}
+
+/// Wait for the activity to complete and fetch its result. If the activity was not successful
+/// (failed, canceled, timed out), this returns `ActivityResultError.ActivityFailed` — except a
+/// canceled failure, which is `Cancelled`, and a terminated failure, which is `Terminated`.
+///
+/// Polls `PollActivityExecution` until `outcome.value` is set. An outcome of `.None` polls again,
+/// which is their loop. The call has no timeout of its own beyond the RPC deadline.
+pub fn ActivityHandle.result<T: std.Json>(h: ActivityHandle) -> T
+    needs { GrpcCaller, std.sys.Clock, std.sys.Random }
+    fails { ActivityResultError } {
+    let dc = Client.data_converter(h.client)
+    // An outcome of `.None` polls again (their `continue`). A bare `continue` is not a Blood
+    // loop; falling off the end of the body is the next poll. The `return` / `fail` arms are
+    // what keeps the loop typed.
+    loop {
+        let resp = try {
+            Client.poll_activity_execution(
+                h.client,
+                temporal.api.workflowservice.v1.PollActivityExecutionRequest {
+                    r#namespace: Client.namespace(h.client),
+                    activity_id: h.activity_id.clone(),
+                    run_id: run_id_wire(h),
+                },
+                CallControls.normal(),
+            )?
+        } catch {
+            CallFailure { status, .. } => fail ActivityResultError.from_status(status),
+        }
+        let ready: std.Option<temporal.api.activity.v1.ActivityExecutionOutcome_Value> = match resp.outcome {
+            .None => .None,
+            .Some(outcome) => outcome.value,
+        }
+        if ready is .Some(value) {
+            match value {
+                .Result(payloads) => {
+                    let decoded = try {
+                        dc.from_payloads<T>(payloads.payloads.clone())?
+                    } catch {
+                        e => fail .PayloadConversion { error: e },
+                    }
+                    return decoded
+                },
+                .Failure(failure) => fail result_error_from_failure(failure.clone(), dc),
+            }
+        }
+    }
+}
+
+/// Describes the current state of the activity execution.
+pub fn ActivityHandle.describe(
+    h: ActivityHandle,
+    options: ActivityDescribeOptions,
+) -> ActivityExecutionDescription
+    needs { GrpcCaller, std.sys.Clock, std.sys.Random }
+    fails { ActivityInteractionError } {
+    let resp = try {
+        Client.describe_activity_execution(
+            h.client,
+            temporal.api.workflowservice.v1.DescribeActivityExecutionRequest {
+                r#namespace: Client.namespace(h.client),
+                activity_id: h.activity_id.clone(),
+                run_id: run_id_wire(h),
+                include_input: options.include_input,
+                include_outcome: options.include_outcome,
+                include_heartbeat_details: options.include_heartbeat_details,
+                include_last_failure: options.include_last_failure,
+            },
+            CallControls.normal(),
+        )?
+    } catch {
+        CallFailure { status, .. } => fail ActivityInteractionError.from_status(status),
+    }
+    ActivityExecutionDescription.from_response(Client.data_converter(h.client), move resp)?
+}
+
+/// Requests cancellation of the activity. Does not wait for the cancellation to complete.
+pub fn ActivityHandle.cancel(h: ActivityHandle, options: ActivityCancelOptions) -> ()
+    needs { GrpcCaller, std.sys.Clock, std.sys.Random }
+    fails { ActivityInteractionError } {
+    let _ = try {
+        Client.request_cancel_activity_execution(
+            h.client,
+            temporal.api.workflowservice.v1.RequestCancelActivityExecutionRequest {
+                r#namespace: Client.namespace(h.client),
+                activity_id: h.activity_id.clone(),
+                run_id: run_id_wire(h),
+                identity: Client.identity(h.client),
+                request_id: new_uuid_v4(),
+                reason: options.reason.clone(),
+            },
+            CallControls.normal(),
+        )?
+    } catch {
+        CallFailure { status, .. } => fail ActivityInteractionError.from_status(status),
+    }
+}
+
+/// Terminates activity execution.
+pub fn ActivityHandle.terminate(h: ActivityHandle, options: ActivityTerminateOptions) -> ()
+    needs { GrpcCaller, std.sys.Clock, std.sys.Random }
+    fails { ActivityInteractionError } {
+    let _ = try {
+        Client.terminate_activity_execution(
+            h.client,
+            temporal.api.workflowservice.v1.TerminateActivityExecutionRequest {
+                r#namespace: Client.namespace(h.client),
+                activity_id: h.activity_id.clone(),
+                run_id: run_id_wire(h),
+                identity: Client.identity(h.client),
+                request_id: new_uuid_v4(),
+                reason: options.reason.clone(),
+            },
+            CallControls.normal(),
+        )?
+    } catch {
+        CallFailure { status, .. } => fail ActivityInteractionError.from_status(status),
+    }
+}
+
+/// Start a standalone activity (their `Client::start_activity`).
+///
+/// `activity_type` is their `ActivityDefinition::name`. The input is encoded with the client's
+/// data converter. Returns a handle whose `run_id` is set when the server reported one.
+///
+/// The interceptor chain is not applied (standing divergence). External-storage store of the
+/// request payloads is not applied.
+pub fn Client.start_activity<T: std.Json>(
+    c: Client,
+    activity_type: str,
+    input: T,
+    move options: ActivityStartOptions,
+) -> ActivityHandle
+    needs { GrpcCaller, std.sys.Clock, std.sys.Random }
+    fails { StartActivityError } {
+    let dc = Client.data_converter(c)
+    let encoded = dc.to_payloads(input)
+    let user_metadata = try {
+        encode_user_metadata_with(options.summary, options.static_details, dc)?
+    } catch {
+        e => fail .PayloadConversion { error: e },
+    }
+    let search_attributes = try {
+        encode_search_attributes(options.search_attributes, dc)?
+    } catch {
+        e => fail .PayloadConversion { error: e },
+    }
+    let activity_id: str = options.id.clone()
+    let retry_policy: std.Option<temporal.api.common.v1.RetryPolicy> = match options.retry_policy {
+        .Some(p) => .Some(temporalio.common.RetryPolicy.into_raw(p.clone())),
+        .None => .None,
+    }
+    let request = temporal.api.workflowservice.v1.StartActivityExecutionRequest {
+        r#namespace: Client.namespace(c),
+        identity: Client.identity(c),
+        request_id: new_uuid_v4(),
+        activity_id: activity_id.clone(),
+        activity_type: .Some(temporal.api.common.v1.ActivityType { name: activity_type.clone() }),
+        task_queue: .Some(temporal.api.taskqueue.v1.TaskQueue {
+            name: options.task_queue.clone(),
+            kind: .Normal,
+            normal_name: "",
+        }),
+        schedule_to_close_timeout: opt_duration_to_proto(ActivityCloseTimeouts.schedule_to_close(options.close_timeouts)),
+        schedule_to_start_timeout: opt_duration_to_proto(options.schedule_to_start_timeout),
+        start_to_close_timeout: opt_duration_to_proto(ActivityCloseTimeouts.start_to_close(options.close_timeouts)),
+        heartbeat_timeout: opt_duration_to_proto(options.heartbeat_timeout),
+        retry_policy: retry_policy,
+        input: temporalio.common.into_payloads(encoded),
+        id_reuse_policy: ActivityIdReusePolicy.to_proto(options.id_reuse_policy),
+        id_conflict_policy: ActivityIdConflictPolicy.to_proto(options.id_conflict_policy),
+        search_attributes: search_attributes,
+        header: options.header.clone(),
+        user_metadata: user_metadata,
+        priority: .Some(Priority.to_proto(options.priority)),
+        start_delay: opt_duration_to_proto(options.start_delay),
+    }
+    let response = try {
+        Client.start_activity_execution(c, request, CallControls.normal())?
+    } catch {
+        CallFailure { status, .. } => fail StartActivityError.from_status(status),
+    }
+    let run_id: std.Option<str> = if response.run_id.len() == 0 {
+        .None
+    } else {
+        .Some(response.run_id.clone())
+    }
+    ActivityHandle.new(c.clone(), activity_id, run_id)
+}
+
+/// Get a handle to an existing standalone activity execution. If `run_id` is not specified, the
+/// handle always targets the latest execution with matching ID.
+///
+/// The validity of the handle is not checked until a method is called on it. An invalid ID or
+/// run ID makes that method return `NotFound`.
+///
+/// Their method also takes an `ActivityDefinition` used only as a type parameter. This port has
+/// no such parameter; `result` is generic at the call. `get_untyped_activity_handle` is the same
+/// function.
+pub fn Client.get_activity_handle(
+    c: Client,
+    move activity_id: str,
+    move run_id: std.Option<str>,
+) -> ActivityHandle {
+    ActivityHandle.new(c.clone(), activity_id, run_id)
+}
+
+/// Get an untyped handle to an existing standalone activity execution. See
+/// `Client.get_activity_handle` — the two are the same value. Their split exists so the typed
+/// handle's `result` returns `ActivityT::Output` and the untyped handle's returns a raw value
+/// the caller decodes. Here both are generic at the call.
+pub fn Client.get_untyped_activity_handle(
+    c: Client,
+    move activity_id: str,
+    move run_id: std.Option<str>,
+) -> ActivityHandle {
+    Client.get_activity_handle(c, activity_id, run_id)
+}
+
+/// List activities matching a query, following pages (their `Client::list_activities`).
+///
+/// Their return is a lazy `ListActivitiesStream`. This follows every page and returns the
+/// executions as `ActivityExecutionInfo`. `options` is their empty `ActivityListOptions` — the
+/// page size is the server default (`0`) and the query is the argument, matching their request.
+pub fn Client.list_activities(
+    c: Client,
+    query: str,
+    _options: ActivityListOptions,
+) -> std.Vec<ActivityExecutionInfo>
+    needs { GrpcCaller, std.sys.Clock, std.sys.Random }
+    fails { ClientError } {
+    let ns: str = Client.namespace(c)
+    let initial: std.Vec<ActivityExecutionInfo> = []
+    loop (token: std.Vec<u8> = [], out: std.Vec<ActivityExecutionInfo> = initial) {
+        let response = try {
+            Client.list_activity_executions(
+                c,
+                temporal.api.workflowservice.v1.ListActivityExecutionsRequest {
+                    r#namespace: ns.clone(),
+                    page_size: 0,
+                    next_page_token: token,
+                    query: query.clone(),
+                },
+                CallControls.normal(),
+            )?
+        } catch {
+            CallFailure { status, .. } => fail .Rpc { status: status },
+        }
+        for item in response.executions {
+            out.push(ActivityExecutionInfo.from_list(item.clone()))
+        }
+        if response.next_page_token.len() == 0 { break out }
+        continue(response.next_page_token, out)
+    }
+}
+
+/// Count activities matching a query (their `Client::count_activities`).
+pub fn Client.count_activities(
+    c: Client,
+    query: str,
+    _options: ActivityCountOptions,
+) -> ActivityExecutionCount
+    needs { GrpcCaller, std.sys.Clock, std.sys.Random }
+    fails { ClientError } {
+    let response = try {
+        Client.count_activity_executions(
+            c,
+            temporal.api.workflowservice.v1.CountActivityExecutionsRequest {
+                r#namespace: Client.namespace(c),
+                query: query.clone(),
+            },
+            CallControls.normal(),
+        )?
+    } catch {
+        CallFailure { status, .. } => fail .Rpc { status: status },
+    }
+    ActivityExecutionCount.from_response(move response)
+}

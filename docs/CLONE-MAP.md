@@ -3660,10 +3660,11 @@ covered offline by `update_handle_tests.blood::get_update_handle_polls_again_whe
 (`ListOpenWorkflowExecutions` / `ListClosedWorkflowExecutions`),
 `visibility_tests.rs::client_create_namespace` (`RegisterNamespace`),
 `visibility_tests.rs::client_describe_namespace` (`DescribeNamespace`),
-`standalone_activity_tests.rs::get_result` / `::describe` / `::cancel` / `::terminate` /
-`::list_and_count` (`StartActivityExecution`, `DescribeActivityExecution`,
-`CancelActivityExecution`, `TerminateActivityExecution`, `ListActivityExecutions`,
-`CountActivityExecutions`).
+`standalone_activity_tests.rs::get_result` / `::describe` / `::cancel` / `::terminate`
+(the RPCs are ported as of 2027-01-02; the blocker is `Worker.run_until_completions`
+counting workflow completions only, plus `RegisteredActivity.run` not being Shareable,
+and — for cancel/terminate — `ActivityContext.cancelled` / `record_heartbeat`).
+`::list_and_count` landed the same day (client-only; the worker is not forked).
 
 The full list, with the reason for each, is at the bottom of
 `packages/client/live_integ_tests.blood`.
@@ -9112,25 +9113,12 @@ followed by the reason), which is the shape `tools/count-parity.py` reads as a *
 
 | upstream name | status |
 |---|---|
-| `ActivityCancelOptions` | deferred — the standalone-activity surface: the port has no `ActivityHandle::cancel` |
-| `ActivityCountOptions` | deferred — blocked on the activity-visibility surface: the port's `Client.count_activity_executions` takes the raw proto request (`packages/client/activity_visibility_rpc.blood`), with no client-facing options struct |
-| `ActivityDescribeOptions` | deferred — the standalone-activity surface: the port has no `describe_activity_execution` wrapper at all |
-| `ActivityExecutionCount` | deferred — blocked on the activity-visibility surface: the port's `Client.count_activity_executions` returns the RAW proto response; upstream's `{ count, groups }` grouping type is not ported (the port's `WorkflowExecutionCount` is the WORKFLOW analogue, not this one) — `packages/client/activity_visibility_rpc.blood` says so |
-| `ActivityExecutionCountAggregationGroup` | deferred — blocked on the activity-visibility surface: one aggregation group of an activity count; the port's `WorkflowCountAggregationGroup` is the workflow analogue |
-| `ActivityExecutionDescription` | deferred — the standalone-activity surface: the port has no `describe_activity_execution` wrapper |
-| `ActivityExecutionInfo` | deferred — the standalone-activity surface: upstream's wrapper over `ActivityExecutionListInfo` with typed accessors is not ported; the port has only the generated proto message |
-| `ActivityExecutionInfoLike` | deferred — n/a: upstream's shared trait over `ActivityExecutionInfo` and `ActivityExecutionDescription` — Blood has no trait objects, and neither underlying type is ported |
-| `ActivityExecutionStatus` | deferred — blocked on a client-facing enum wrapper: the generated proto enum exists, but the port has no `temporalio.client.ActivityExecutionStatus` and no `to_proto` / `from_proto` |
-| `ActivityHandle` | deferred — the standalone-activity surface: upstream's `ActivityHandle` (result / describe / cancel / terminate) is not ported |
+| `ActivityExecutionCountAggregationGroup` | different — **partial** (2027-01-02): `count` and raw `group_values` are served (`activity_info.blood`). **Missing:** `get` / `try_get` — they decode through `SearchAttributeValue`, which is not ported (the workflow group's raw-payload reduction, restated for this name) |
+| `ActivityExecutionDescription` | different — **partial** (2027-01-02): the accessors are served (`activity_info.blood`), including default-converter decode of input / outcome / heartbeat / summary. **Missing:** `retrieve_external_payloads` and a Failure-tree codec walk — `PayloadCodec` is identity or failing, so the three `activity_handle.rs` tokio tests stay deferred as legs. Not generic over `ActivityDefinition`; `input` / `outcome` are generic at the call |
+| `ActivityExecutionInfoLike` | deferred — n/a: upstream's shared trait over `ActivityExecutionInfo` and `ActivityExecutionDescription`. Both types now have the accessors (2027-01-02); the trait shape is still not expressible (no trait objects). Not a service stand-in |
+| `ActivityHandle` | different — **partial** (2027-01-02): `result` / `describe` / `cancel` / `terminate` call the RPCs and map `failure_info` (`activity_handle.blood`), tested against the scripted caller. **Missing:** the interceptor chain, `retrieve_external_payloads`, and a transforming codec (the three `activity_handle.rs` tokio tests). No `ActivityDefinition` type parameter — `result` is generic at the call |
 | `ActivityHeartbeatResponse` | matched — their `async_activity_handle.rs:504` (a three-field wrapper over both heartbeat protos); ours returns the generated `RecordActivityTaskHeartbeatResponse` from `Client.record_activity_task_heartbeat` (`packages/client/activity_rpc.blood:17`; the by-id variant at `:45`) — the same three fields (`cancel_requested`, `activity_paused`, `activity_reset`) |
-| `ActivityIdConflictPolicy` | deferred — blocked on a client-facing enum wrapper: the generated proto enum `temporal.api.enums.v1.ActivityIdConflictPolicy` exists, but the port has no `temporalio.client` counterpart |
-| `ActivityIdReusePolicy` | deferred — blocked on a client-facing enum wrapper: the generated proto enum `temporal.api.enums.v1.ActivityIdReusePolicy` exists, but the port has no `temporalio.client` counterpart |
 | `ActivityIdentifier` | deferred — the async-activity surface: upstream's enum `{ TaskToken, ByIdWorkflow, ByIdStandalone }` is the DISPATCH that picks between the two RPC arms; the port has separate by-id and task-token wrappers and only the `activity_resource_id` helper, so the dispatch has no carrier |
-| `ActivityInteractionError` | deferred — the standalone-activity surface: the port has no `ActivityHandle`, so the handle's error enum has no carrier |
-| `ActivityListOptions` | deferred — blocked on the activity-visibility surface: the port's `Client.list_activity_executions` takes the raw proto request (`packages/client/activity_visibility_rpc.blood`), with no client-facing options struct |
-| `ActivityResultError` | deferred — the standalone-activity surface: the port has no `ActivityHandle::result` |
-| `ActivityStartOptions` | deferred — the standalone-activity surface: upstream's `Client.start_activity` is not ported, so the `StartActivityExecution` RPC wrapper has no caller (`packages/client/live_integ_tests.blood` notes this) |
-| `ActivityTerminateOptions` | deferred — the standalone-activity surface: the port has no `ActivityHandle::terminate` |
 | `ArchivalState` | deferred — blocked on a client-facing enum wrapper: the generated proto enum `temporal.api.enums.v1.ArchivalState` exists, but the port has no `temporalio.client.ArchivalState` and no `to_proto` (contrast the ported `temporalio.client.WorkflowExecutionStatus`) |
 | `AsyncActivityError` | deferred — the async-activity surface: upstream's `AsyncActivityHandle` is not ported (`packages/client/activity_task_token_rpc.blood` says so) |
 | `AsyncActivityHandle` | deferred — the async-activity surface: upstream's `AsyncActivityHandle` is not ported, so the by-id / task-token RPC wrappers have no caller (`packages/client/activity_task_token_rpc.blood`) |
@@ -9167,7 +9155,7 @@ followed by the reason), which is the shape `tools/count-parity.py` reads as a *
 | `HeartbeatAsyncActivityInput` | deferred — the async-activity surface: upstream's `AsyncActivityHandle` is not ported, so the by-id / task-token RPC wrappers (`packages/client/activity_rpc.blood`, `packages/client/activity_task_token_rpc.blood`) have no caller to carry the activity's identifier + the erased heartbeat details |
 | `HttpConnectProxyOptions` | deferred — blocked on Blood's channel: an HTTP CONNECT tunnel needs a custom connector (upstream's `proxy.rs` drives `hyper` directly); Blood's `http.H2Socket.connect` takes a trust store and a URL, with no proxy seam |
 | `IsWorkerTaskLongPoll` | matched — their `request_extensions.rs:12` (a unit marker); ours `CallType.TaskLongPoll` (`packages/client/retry.blood:146`) + `CallControls.task_long_poll()` (`packages/client/call.blood:54`) — the same retry-classification + long-poll-timeout role |
-| `ListActivitiesStream` | deferred — blocked on the activity-visibility surface: the port returns one raw page plus the token; upstream's lazy paginating stream is not ported (`packages/client/activity_visibility_rpc.blood`) |
+| `ListActivitiesStream` | different — **partial** (2027-01-02): their lazy `Pin<Box<dyn Stream>>` is not expressible. `Client.list_activities` follows pages eagerly and returns `Vec<ActivityExecutionInfo>` (`activity_handle.blood`) — the same eager-vs-lazy gap as `ListSchedulesStream`. The raw one-page RPC remains `Client.list_activity_executions` |
 | `ListNexusOperationsPageInput` | deferred — the Nexus phase decision (docs/NEXUS-SCOPE.md): the port has no Nexus client, so the query / next page token / page size / rpc options has no carrier |
 | `ListNexusOperationsPageOutput` | deferred — the Nexus phase decision (docs/NEXUS-SCOPE.md): the port has no Nexus client, so the operations + the next page token has no carrier |
 | `ListSchedulesPageInput` | matched — their `interceptors.rs:1007`; ours `ListSchedulesOptions` (`packages/client/schedule.blood:284`) + the raw `Client.list_schedules` RPC carries `next_page_token` (`packages/client/schedule_rpc.blood:150`) |
@@ -9179,7 +9167,6 @@ followed by the reason), which is the shape `tools/count-parity.py` reads as a *
 | `NexusRequestIdAlreadyUsed` | deferred — the Nexus phase decision (docs/NEXUS-SCOPE.md): there is no Nexus handler to claim a request id |
 | `PauseScheduleInput` | matched — their `interceptors.rs:1096`; ours `ScheduleHandle.pause(note, opts: PauseScheduleOptions)` (`packages/client/schedule_handle.blood:112`; `PauseScheduleOptions` at `packages/client/schedule.blood:310`) |
 | `PayloadLimitsClient` | different — **partial** (audited 2027-01-02): their `grpc.rs:417` wraps the worker client so EVERY outbound call is validated — the generated `validate_known_payload_limits` covers every payload-bearing request root, blob AND memo classes; ours `WorkerClient.payload_error_limits` + `WorkerClient.with_payload_error_limits` (`packages/core/worker_client.blood:133`, `:194`) enforce at three explicit worker blob sites (`guard_activity_blob`, `:436`) + the heartbeat warn path (`packages/common/payload_limits.blood:206`, used at `packages/core/activities.blood:493`). **Missing:** the per-request dispatch covering the memo class + every request root — our call sites opt in one at a time, the opposite of their "uniformly across all outbound requests — current and future" |
-| `PendingActivityState` | deferred — blocked on a client-facing enum wrapper: the generated proto enum exists, but the port has no `temporalio.client` counterpart |
 | `PluginApplyError` | deferred — n/a: upstream's `{ plugin_name, target, source: PluginError }` carries a trait-object source |
 | `PluginError` | deferred — n/a: upstream's `PluginError(Box<dyn Error + Send + Sync>)` is a boxed trait-object error; Blood has no erased error type. (The port's `WorkflowReplayWorkerError.Plugin` is the replayer-worker's variant — a different subsystem) |
 | `PluginTarget` | deferred — n/a: upstream's enum names the configuration target a plugin failed to modify; it has no role without a plugin mechanism |
@@ -9200,7 +9187,6 @@ followed by the reason), which is the shape `tools/count-parity.py` reads as a *
 | `SignalWithStartWorkflowInput` | matched — their `interceptors.rs:369`; ours `Client.signal_with_start_workflow(workflow, workflow_input, signal, signal_input, options: WorkflowStartOptions)` (`packages/client/signal_with_start.blood:92`) — the request composed inline |
 | `SignalWorkflowInput` | matched — their `interceptors.rs:602`; ours `WorkflowHandle.signal(signal, input, opts: WorkflowSignalOptions)` (`packages/client/workflow_handle.blood:467`; `WorkflowSignalOptions` at `packages/client/options.blood:531`) |
 | `Slot` | matched — their `worker.rs:33` (a trait whose surface is ONE method, `schedule_wft`); ours `temporalio.core.WftSlot` + `WftSlot.schedule_wft` (`packages/core/slot_provider.blood:19`, `:44`) — the same consume-and-dispatch role; the audited trait surface has no second method |
-| `StartActivityError` | deferred — the standalone-activity surface: upstream's `Client.start_activity` is not ported |
 | `StartNexusOperationInput` | deferred — the Nexus phase decision (docs/NEXUS-SCOPE.md): the port has no Nexus client, so the endpoint / service / operation / options / headers / erased args has no carrier |
 | `StartNexusOperationOutput` | deferred — the Nexus phase decision (docs/NEXUS-SCOPE.md): the port has no Nexus client, so the operation id + the run id has no carrier |
 | `StartWorkflowInput` | matched — their `interceptors.rs:169`; ours `Client.start_workflow(workflow: UntypedWorkflow, input: RawValue, options: WorkflowStartOptions)` (`packages/client/client.blood:535`) — the role is served inline; the dedicated wrapper struct is not needed |
@@ -9262,3 +9248,103 @@ followed by the reason), which is the shape `tools/count-parity.py` reads as a *
    `Arc<dyn Any>` or a heterogeneous map), **10 refuted** (9 already expressible → bucket c,
    `ListActivitiesStream` a boxed-`Stream` trait object → bucket d); buckets restated to
    **46 / 4 / 40 / 15 = 105**.
+
+## Standalone activity surface (2027-01-02, `feat/standalone-activity`)
+
+The client-facing layer over the activity RPCs. Every flip below is a **booking, not a
+landing**: the scripted tests pin the request shape and the default-converter decode; they do
+not claim the interceptor chain, external storage, or a transforming codec.
+
+### Divergences (dated 2027-01-02)
+
+1. **No `ActivityDefinition` type parameter.** `ActivityHandle` stores the activity id and an
+   optional run id. `result` / `input` / `outcome` are generic over `std.Json` at the call.
+   `get_activity_handle` and `get_untyped_activity_handle` return the same value. Their split
+   exists so a typed handle's `result` returns `ActivityT::Output`.
+2. **`ActivityCloseTimeouts` is duplicated in the client package.** Their type lives in
+   common-wasm. This port already placed a copy in `temporalio.workflow`. The client does not
+   depend on the workflow package, so `activity_options.blood` keeps the client-facing copy.
+   Same variants.
+3. **`search_attributes` is `Vec<SearchAttributeField>`**, the split `WorkflowStartOptions`
+   already uses, not their typed `SearchAttributes`.
+4. **Unrepresentable timeouts are clamped**, not reported as `StartActivityError.Other`.
+   `duration_to_proto_duration` clamps; their `TryInto` can fail.
+5. **`last_worker_identity` returns `Some` when the string is non-empty.** Their method is
+   `is_empty().then_some(...)`, which is the inverse of the doc comment and of
+   `canceled_reason`. The bug is not copied.
+6. **`ListActivitiesStream` is an eager `Vec`.** Their type is `Pin<Box<dyn Stream>>`. Blood
+   has no trait-object stream. `Client.list_activities` follows pages. The raw one-page RPC
+   stays `Client.list_activity_executions`.
+7. **`ActivityExecutionInfoLike` is not a type.** The shared accessors are methods on both
+   structs. No service stand-in.
+8. **External storage and a transforming codec are not applied.** `retrieve_external_payloads`
+   is not ported. `PayloadCodec` is identity or failing, so a Failure-tree codec walk would not
+   change bytes. The three `activity_handle.rs` tokio tests are deferred for that reason rather
+   than rewritten as weaker identity-codec tests.
+9. **`ActivityContext.cancelled` / `record_heartbeat` are not ported**
+   (`packages/sdk/activities.blood`). `Worker.run_until_completions` counts workflow completions
+   only, and `RegisteredActivity.run` is not Shareable, so the worker cannot be forked beside
+   `ActivityHandle.result` (`packages/sdk/worker.blood`, `lang_loop`). That is why
+   `get_result` / `describe` / `cancel` / `terminate` stay deferred. `list_and_count` does not
+   read the worker; it landed without one (20 consecutive targeted runs, 2027-01-02).
+10. **`ActivityHandle.new` is public.** Theirs is `pub(crate)`. Blood has no crate-private
+    visibility; `WorkflowHandle.new` is already public.
+
+
+### Names ported under their own name
+
+These 15 left the 105-name ledger. That ledger's `matched` rows are the logged
+renames `tools/api-audit-count.py` equates with `AUDITED_RENAMES`; a by-name
+landing cannot sit there without a tools/ edit this lane does not own. The
+header below is still a name-unit table (`upstream name` plus a parenthetical),
+so `count-parity` counts the rows. Each flip is a booking, not a landing.
+
+| upstream name (ported 2027-01-02) | status |
+|---|---|
+| `ActivityCancelOptions` | matched — booking, not a landing (2027-01-02): `{ reason }`, their default empty string (`activity_options.blood`); `ActivityHandle.cancel` sends it |
+| `ActivityCountOptions` | matched — booking, not a landing (2027-01-02): their empty struct (`activity_options.blood`); `Client.count_activities` takes it. The raw RPC remains `Client.count_activity_executions` |
+| `ActivityDescribeOptions` | matched — booking, not a landing (2027-01-02): the four include flags, default false (`activity_options.blood`); `ActivityHandle.describe` copies them onto `DescribeActivityExecutionRequest` |
+| `ActivityExecutionCount` | matched — booking, not a landing (2027-01-02): `{ count, groups }` + `from_response` (`activity_info.blood`); `Client.count_activities` returns it. A negative proto count is 0, matching `WorkflowExecutionCount` |
+| `ActivityExecutionInfo` | matched — booking, not a landing (2027-01-02): wrapper over `ActivityExecutionListInfo` with the eight accessors (`activity_info.blood`); `Client.list_activities` builds one per execution |
+| `ActivityExecutionStatus` | matched — booking, not a landing (2027-01-02): client enum + `from_proto` / `from_raw` (`activity_status.blood`), including proto `Unknown(n)` → unit `Unknown`. Read-only; their `From` has no `to_proto` |
+| `ActivityIdConflictPolicy` | matched — booking, not a landing (2027-01-02): `Fail` (default) / `UseExisting` + `to_proto` (`activity_options.blood`); `Client.start_activity` sends it |
+| `ActivityIdReusePolicy` | matched — booking, not a landing (2027-01-02): `AllowDuplicate` (default) / `AllowDuplicateFailedOnly` / `RejectDuplicate` + `to_proto` (`activity_options.blood`); `Client.start_activity` sends it |
+| `ActivityInteractionError` | matched — booking, not a landing (2027-01-02): `NotFound` / `PayloadConversion` / `Rpc` / `Other` + `from_status` (`errors.blood`). `Other` is a message, not `Box<dyn Error>` — the house reduction. `describe` / `cancel` / `terminate` return it |
+| `ActivityListOptions` | matched — booking, not a landing (2027-01-02): their empty struct (`activity_options.blood`); `Client.list_activities` takes it. The page size stays the server default (`0`), matching their request |
+| `ActivityResultError` | matched — booking, not a landing (2027-01-02): the variants + `from_status` (`errors.blood`). `result` builds `Cancelled` / `Terminated` / `ActivityFailed`; `TimedOut` is on the enum and, as upstream, `result` does not construct it |
+| `ActivityStartOptions` | matched — booking, not a landing (2027-01-02): every field (`activity_options.blood`), defaults matching their builder; `Client.start_activity` sends them. `search_attributes` is the port's `SearchAttributeField` list, not their typed `SearchAttributes` |
+| `ActivityTerminateOptions` | matched — booking, not a landing (2027-01-02): `{ reason }`, their default empty string (`activity_options.blood`); `ActivityHandle.terminate` sends it |
+| `PendingActivityState` | matched — booking, not a landing (2027-01-02): client enum + `from_proto` / `from_raw` (`activity_status.blood`); `ActivityExecutionDescription.run_state` uses it |
+| `StartActivityError` | matched — booking, not a landing (2027-01-02): `AlreadyStarted` only when the `ActivityExecutionAlreadyStartedFailure` detail decodes (`errors.blood`); a bare `AlreadyExists` stays `Rpc`. `Client.start_activity` returns it |
+
+### Legs
+
+| leg | status |
+|---|---|
+| `activity_start_options_defaults_match_their_builder` | matched — their builder defaults; no upstream `#[test]` name (the `Default` derives are the contract) |
+| `activity_close_timeouts_split_both_bounds` | matched — `schedule_to_close` / `start_to_close` |
+| `activity_describe_cancel_terminate_options_default_empty` | matched — include flags false, reasons empty |
+| `priority_round_trips_and_treats_proto_zero_as_inherit` | matched — their `From` both ways; zero proto field is `.None` |
+| `activity_execution_status_maps_every_proto_value_and_unknown` | matched — `From<ProtoActivityExecutionStatus>`, including `Unknown` |
+| `pending_activity_state_maps_every_proto_value_and_unknown` | matched — `From<ProtoPendingActivityState>`, including `Unknown` |
+| `start_activity_error_decodes_already_started_and_leaves_a_bare_already_exists_as_rpc` | matched — their `From<Status>` for `StartActivityError` |
+| `activity_interaction_and_result_errors_map_not_found` | matched — their `From<Status>` for the two handle errors |
+| `start_activity_sends_the_options_and_returns_the_run_id` | matched — `StartActivityExecution` field copy, scripted |
+| `start_activity_with_an_empty_run_id_leaves_the_handle_unpinned` | matched — empty `run_id` is `.None` |
+| `get_activity_handle_and_untyped_handle_do_not_call_the_server` | matched — construction only; their phantom type parameter is not a call |
+| `result_polls_again_when_the_outcome_is_none_then_decodes_the_payload` | matched — their poll loop, scripted |
+| `result_maps_canceled_terminated_and_failed_and_an_unpinned_run_sends_an_empty_run_id` | matched — `CanceledFailureInfo` to `Cancelled`; empty run id on the wire |
+| `result_maps_terminated_and_a_plain_failure_and_not_found` | matched — `Terminated` / `ActivityFailed` / `NotFound` |
+| `describe_sends_the_include_flags_and_reads_status_input_and_outcome` | matched — describe request flags and the accessors, default converter |
+| `describe_without_info_is_other_and_a_negative_attempt_is_zero` | matched — missing `info` is `Other`; negative attempt is 0 |
+| `cancel_and_terminate_send_the_reason_identity_and_a_request_id` | matched — reason, identity, generated request id |
+| `list_activities_follows_pages_and_count_activities_wraps_groups` | matched — eager page follow + `ActivityExecutionCount.from_response` |
+| `activity_execution_info_status_unknown_and_missing_type_are_the_fallbacks` | matched — unknown status, empty type name |
+| `result_decodes_failure_attributes_with_codec` | deferred — `PayloadCodec` has no transforming codec (their `XorCodec`); an identity-codec assertion would pass even if decode were skipped |
+| `describe_decodes_failure_attributes_with_codec` | deferred — same `XorCodec` / Failure-tree codec walk |
+| `describe_leaves_references_to_the_accessor_that_reads_them` | deferred — `retrieve_external_payloads` / `ExternalStorageError::NotConfigured` not ported |
+| `standalone_activity_tests.rs::get_result` | deferred — `Worker.run_until_completions` counts workflow completions only, and `RegisteredActivity.run` is not Shareable (`packages/sdk/worker.blood` `lang_loop`), so the worker cannot run beside `ActivityHandle.result` |
+| `standalone_activity_tests.rs::describe` | deferred — same worker gap; the leg asserts `Completed` after the worker finishes the activity |
+| `standalone_activity_tests.rs::cancel` | deferred — same worker gap, plus `ActivityContext.cancelled` and `ActivityContext.record_heartbeat` are not ported (`packages/sdk/activities.blood`); `wait_for_cancel` needs both |
+| `standalone_activity_tests.rs::terminate` | deferred — same `ActivityContext.cancelled` / `record_heartbeat` |
+| `standalone_activity_tests.rs::list_and_count` | matched — 20 consecutive targeted runs, 2027-01-02. Their `run_test` starts a worker; the assertions do not read it, so this leg does not fork one (divergence 9) |
