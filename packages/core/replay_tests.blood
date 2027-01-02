@@ -320,10 +320,32 @@ pub fn rp_resolve(
 
 /// Record the live run's WFT completion into the history (their `record_wft_completion`):
 /// the WFT-completed event, then every command the machines queued.
+pub fn rp_event_name(e: view temporal.api.history.v1.HistoryEvent) -> str {
+    match e.event_type {
+        .WorkflowExecutionStarted => "WES",
+        .WorkflowTaskScheduled => "WFT-scheduled",
+        .WorkflowTaskStarted => "WFT-started",
+        .WorkflowTaskCompleted => "WFT-completed",
+        .ActivityTaskScheduled => "ATS",
+        .ActivityTaskStarted => "AT-started",
+        .ActivityTaskCancelRequested => "AT-cancel-req",
+        .ActivityTaskCanceled => "AT-canceled",
+        .ActivityTaskCompleted => "AT-completed",
+        .ActivityTaskFailed => "AT-failed",
+        .ActivityTaskTimedOut => "AT-timed-out",
+        .WorkflowExecutionCompleted => "WFE-completed",
+        .MarkerRecorded => "Marker",
+        .TimerStarted => "Timer-started",
+        .TimerFired => "Timer-fired",
+        _ => "?"
+    }
+}
+
 pub fn rd_record_wft_completion(move t: TestHistoryBuilder, mut d: ReplayManager) -> TestHistoryBuilder {
     let _ = TestHistoryBuilder.add_workflow_task_completed(mut t)
     let wft_completed_id = TestHistoryBuilder.current_event_id(t)
     let commands = wm_get_commands(mut d.wfm)
+    let _ = dbg("TEMP REC: command queue len=${commands.len()}")
     let ci: u64 = 0
     while ci < commands.len() {
         let cmd = commands[ci].clone()
@@ -349,9 +371,21 @@ pub fn rd_record_wft_completion(move t: TestHistoryBuilder, mut d: ReplayManager
                 let _ = TestHistoryBuilder.push_event(mut t, .MarkerRecorded, .MarkerRecordedEventAttributes(attrs))
             },
             .Some(.ScheduleActivityTaskCommandAttributes(a)) => {
+                let _ = dbg("TEMP REC: ScheduleActivityTask ${a.activity_id}")
                 let _ = TestHistoryBuilder.add_activity_task_scheduled(mut t, a.activity_id)
             },
+            // PORT DIVERGENCE (dated, docs/CLONE-MAP.md): their `record_wft_completion` panics on
+            // an unexpected command — in THEIR flow a `RequestCancelActivityTask` never sits in
+            // the queue at record time (an SCC cancel COLLAPSES, emitting no command). The port's
+            // immediate-cancel machine emits the cancel command in the same completion as the
+            // schedule, so the command DOES outlive the WFT here: record its consequence event
+            // (the server's `ActivityTaskCancelRequested`) so the replay's command-pop consumes
+            // it instead of mis-routing the next event to the activity machine.
+            .Some(.RequestCancelActivityTaskCommandAttributes(a)) => {
+                let _ = TestHistoryBuilder.add_activity_task_cancel_requested(mut t, a.scheduled_event_id)
+            },
             .Some(.CompleteWorkflowExecutionCommandAttributes(_)) => {
+                let _ = dbg("TEMP REC: CompleteWorkflowExecution")
                 let _ = TestHistoryBuilder.add_workflow_execution_completed(mut t)
             },
             _ => (),
@@ -462,6 +496,11 @@ pub fn rp_replay_matches_live(
         si += 1u64
     }
     hist = rd_record_wft_completion(move hist, mut live)
+    let ei: u64 = 0
+    while ei < hist.events.len() {
+        let _ = dbg("TEMP REC: history[${ei}] id=${hist.events[ei].event_id} ${rp_event_name(hist.events[ei])}")
+        ei += 1u64
+    }
     let replay_activations = rd_replay(hist, .Respond { on_first: on_first })?
     assert rp_activations_eq(replay_activations, live_activations)
     .Ok(())
@@ -488,6 +527,7 @@ pub fn rd_replay(
             return .Ok(activations)
         }
         let names = rd_job_names(activation)
+        let _ = dbg("TEMP REPLAY activation: ${names.len()} job(s) [${names}]")
         let cmds: std.Vec<WFCommand> = match mode {
             .Fanout => rd_fanout_activate(mut fanout, activation),
             .Respond { on_first } => rd_respond(on_first, names),
@@ -868,10 +908,19 @@ test "replay_matches_live_activations" {
     provide { std.tasks.PoolTasks, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
         // activation_without_la_results: cancelling the never-sent regular activity resolves it
         // immediately, in an activation holding no LA results.
-        let _ = rp_replay_matches_live(
+        match rp_replay_matches_live(
             .CancelActivity,
             [.Resolve { seq: 1u32 }, .Activate, .Activate, .Resolve { seq: 2u32 }, .Activate],
-        )?
+        ) {
+            .Ok(()) => (),
+            .Err(e) => {
+                match e {
+                    .Nondeterminism { message } => dbg("TEMP REPLAY-ERR nondet: ${message}"),
+                    .Fatal { message } => dbg("TEMP REPLAY-ERR fatal: ${message}"),
+                }
+                assert false
+            },
+        }
         // la_try_cancel_order: a TryCancel LA cancel resolves immediately, so live delivers
         // LA 2's cancellation before the regular activity's, matching command order.
         let _ = rp_replay_matches_live(
