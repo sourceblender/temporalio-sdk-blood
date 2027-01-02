@@ -10,13 +10,14 @@ the vendored `.proto` trees keep their own upstream licenses.
 is given) or **points at a ledger section**. A *snapshot* says so and carries the SHA it
 was verified at. Nothing here is marketing.
 
-**State as of** `bc1b8b8` (`origin/main`), **2027-01-02**. 114 PRs, 113 merged.
+**State as of** `a37cff1` (`origin/main`), **2027-01-02**. 119 PRs, 118 merged.
 
-*Re-measured 2027-01-02 at `bc1b8b8` (audit #5's second pass). The header previously read
-`13aecb6` / 112 PRs / 111 merged — #113 (the deferred triage) and #114 (the
-`buffer_wft_if_outstanding_work` lane) landed in between. The PR figures come from
-`gh pr list --state all --limit 300 --json number,state,mergedAt --jq 'length'` (114) and
-`--state merged` (113); #16 is the one closed-unmerged PR.*
+*Re-measured 2027-01-02 at `a37cff1` (the upstream-PR lane's cross-check). The header
+previously read `bc1b8b8` / 114 PRs / 113 merged — #115 (audit #5's second pass), #116 (the
+`bump-stream` / shutdown-permit lane), #117 (the `temporalio-common` surface), #118 (the
+parity-unit split) and #119 (the `wait_condition` lane) landed in between. The PR figures
+come from `gh pr list --state all --limit 300 --json number,state,mergedAt --jq 'length'`
+(119) and `--state merged` (118); #16 is the one closed-unmerged PR.*
 
 > **PR #105 (the multi-worker registry) landed while this document was being written,**
 > so every number here is re-measured at the merged state — not at the state this branch
@@ -39,27 +40,32 @@ was verified at. Nothing here is marketing.
 
 | | count | command |
 |---|---:|---|
-| offline passes | **1074** | `blood test` → `passed=1074` |
-| offline skips | **97** | 96 live-gated legs + 1 `TODO(envelope)` leg |
+| offline passes | **1180** | `blood test` → `passed=1180` |
+| offline skips | **98** | 97 live-gated legs + 1 `TODO(envelope)` leg |
 | offline failures | **0** | every run, on every machine |
-| declared | **1171** | `blood test --list` |
-| live passes | **1162** | `TEMPORAL_LIVE=1 blood test` — a *clean* run; see §1.5 |
+| declared | **1278** | `blood test --list` |
+| live passes | **1269** | `TEMPORAL_LIVE=1 blood test` — a *clean* run; see §1.5 |
 | live skips | **9** | 4 Rust-worker-gated + 4 deferred-heartbeat + 1 envelope |
 
-*Re-measured 2027-01-02 at `bc1b8b8` (audit #5's second pass). The table previously read
-1067 offline passes / 96 skips / 1163 declared / 1154 live passes — the `13aecb6` figures.
-**The offline row grew by 7 tests**: #113 (the deferred triage) added **2 new legs** and
-#114 (the `buffer_wft_if_outstanding_work` lane) added its live leg and neighbours. The
-commands above produce the current numbers: `blood test` reports
-`picked=1171 executed=1171 passed=1074 failed=0 skipped=97`, and
-`tools/status.sh --print` measures the live row (1162 passed / 9 skipped / 0 failed).
-The 96 live-gated legs break down as 23 `temporalio.client.live` + 46
-`temporalio.core.live` + 15 `temporalio.sdk.live` + 12 further `temporalio.core.*`
-legs (`core.worker` 7, `core.timer` 2, `core.docker` 2, `core.cache` 1).*
+*Re-measured 2027-01-02 at `a37cff1` (the upstream-PR lane's cross-check). The table
+previously read 1074 offline passes / 97 skips / 1171 declared / 1162 live passes — the
+`bc1b8b8` figures. **The offline row grew by 106 tests** since then: #115 (audit #5's
+second pass) corrected the ledgers rather than adding legs, #116 fixed the shutdown
+permit wait and ported the `temporalio-common` metric instruments, #117 closed the
+common-surface lane (the metrics value types, the core-log consumers, the payload-visitor
+seam, the worker-facing configuration types) and added the name ledger, #118 split the
+roll-up by unit, and #119 landed the `wait_condition` lane. The commands above produce
+the current numbers:
+`blood test` reports `picked=1278 executed=1278 passed=1180 failed=0 skipped=98`, and
+`tools/status.sh --print` measures the live row (1269 passed / 9 skipped / 0 failed).
+The 97 live-gated legs break down as 13 `temporalio.client.live` + 10
+`temporalio.client.live integ` + 17 `temporalio.core.live` + 29 `temporalio.core.live integ` +
+16 `temporalio.sdk.live` + 12 further `temporalio.core.*` legs (the 8 `core.worker_heartbeat*`
+arms, `core.timer` 2, `core.docker` 2, `core.cache` 1).*
 
-*(The `13aecb6` reading — 1067 offline / 96 skips / 1163 declared / 1154 live, with 95
-live-gated legs — and the `dc9b017` one before it — 1039 / 93 / 1132 / 1123 — are the
-prior snapshots.)*
+*(The `bc1b8b8` reading — 1074 offline / 97 skips / 1171 declared / 1162 live, with 96
+live-gated legs — the `13aecb6` one before it — 1067 / 96 / 1163 / 1154, with 95 — and the
+`dc9b017` one before that — 1039 / 93 / 1132 / 1123 — are the prior snapshots.)*
 
 **The offline row is the reliable one.** The **client** live subset — the one CI's
 `live-client` job runs — is stable too: `TEMPORAL_LIVE=1 blood test packages/client -k live`
@@ -85,16 +91,16 @@ its own name so a failure reports as that gate failing, not as a confusing `test
 ### 1.3 The parity roll-up — two scopes, both measured, each split by unit
 
 ```
-contemporaneous: 60 tables, 592 rows, 450 matched, 98 different, 42 deferred, 2 unclassified
-inclusive: 61 tables, 632 rows, 488 matched, 100 different, 42 deferred, 2 unclassified
-contemporaneous (legs): 59 tables, 571 rows, 450 matched, 98 different, 21 deferred, 2 unclassified
+contemporaneous: 60 tables, 592 rows, 450 matched, 100 different, 40 deferred, 2 unclassified
+inclusive: 61 tables, 632 rows, 488 matched, 102 different, 40 deferred, 2 unclassified
+contemporaneous (legs): 59 tables, 571 rows, 450 matched, 100 different, 19 deferred, 2 unclassified
 contemporaneous (names): 1 tables, 21 rows, 0 matched, 0 different, 21 deferred, 0 unclassified
-inclusive (legs): 60 tables, 611 rows, 488 matched, 100 different, 21 deferred, 2 unclassified
+inclusive (legs): 60 tables, 611 rows, 488 matched, 102 different, 19 deferred, 2 unclassified
 inclusive (names): 1 tables, 21 rows, 0 matched, 0 different, 21 deferred, 0 unclassified
 ```
 
 `python3 tools/count-parity.py --totals`. The first two lines are the aggregate.
-They are not a leg count: **42 deferred = 21 legs + 21 names**, and **632 rows =
+They are not a leg count: **40 deferred = 19 legs + 21 names**, and **632 rows =
 611 leg rows + 21 name rows**. The 21 names are one table, CLONE-MAP §"The ledger
 — every remaining name (21 of 89)" (`| upstream name | status |`) — public API
 type names (`CoreMeter`, `CustomMetricAttributes`, …), not 21 newly deferred
@@ -106,16 +112,16 @@ header that matches neither unit pattern is listed as unclassified-unit and not
 counted as legs; the current tree has none. The multi-worker registry lane
 (#105) added its 18-leg parity table, so both scopes moved.
 
-*Re-measured 2027-01-02 at `bc1b8b8` (audit #5's second pass, after #113 and #114).
-**`deferred` fell 29 → 21 and `different` rose 94 → 100 — and that is
-reclassification, not new work.** #113 (the deferred triage) moved **seven** rows from
-`deferred` to a verdict the coverage already had — each of its commits says *"Restated
-`different`. No new test."* — and #114 (the `buffer_wft_if_outstanding_work` lane) flipped
-`queries_handled_before_next_wft` `deferred → different` with its live leg. **`matched`
-moved only 486 → 488**, because the two genuinely *new* rows are #113's two new legs, not
-the reclassified ones. The table and row counts (59 / 571 and 60 / 611) are unchanged.
-Read the fall in `deferred` as "seven ledgers were re-read and restated", not as "seven
-porting gaps closed".*
+*Re-measured 2027-01-02 at `a37cff1` (the upstream-PR lane's cross-check). The
+previous reading was `bc1b8b8`: 100 different / 42 deferred (contemporaneous) and
+100 / 42 (inclusive). **`deferred` fell 21 → 19 and `different` rose 100 → 102 (contemporaneous)
+and 100 → 102 (inclusive) — and that is reclassification, not new work.** #119 (the
+`wait_condition` lane) flipped two rows from `deferred` to `different`: the cancel family's
+`workflow_cancellation_propagates_to_operations` row and its family-table sibling. **`matched`
+moved only 488 → 488**, because neither flipped row was a new port — the surface was already
+landed and the ledger verdict was the thing that moved. The table and row counts (59 / 571 and
+60 / 611) are unchanged. Read the fall in `deferred` as "two ledgers were re-read and restated",
+not as "two porting gaps closed".*
 
 *PR #117, after that re-measurement, added the name ledger. It did not move the
 leg counts — 59 / 571 and 60 / 611 are today's **leg** lines. The aggregate
@@ -193,7 +199,7 @@ rather than a list/status enum. All 5 are **matched** against their upstream ora
 | timer chain — two timers across three workflow tasks, each fire advancing the history | `integ_tests/workflow_tests/timers.rs` |
 | upsert-search-attributes — the patch machinery's upsert lands in the history | `integ_tests/workflow_tests/patches.rs::writes_change_markers` |
 
-**The live suite's flakiness, stated rather than hidden.** `1162 live / 0 failed` is what a
+**The live suite's flakiness, stated rather than hidden.** `1269 live / 0 failed` is what a
 **clean** run reports, and `tools/status.sh` measured exactly that. But four consecutive
 `TEMPORAL_LIVE=1 blood test packages/core` runs on the same dev server gave **2 clean runs
 and 2 runs with a failure**, and the failing leg was **different each time**
@@ -208,11 +214,19 @@ it had 5032 running workflows).** Default `BLOOD_JOBS`: 3/3 clean, 21–22s, 115
 9 skipped. `BLOOD_JOBS=1`: 4/6 clean, 68–157s; the two failures were both
 `worker_heartbeat_failure_metrics` timing out at 30s, which also fails in isolation
 (~1/5). Zero `UnhandledCommand`, zero `namespace rate limit exceeded`. A jobs cap does
-not remove the class and costs 3–7×. The remaining hang is the poll that receives the
-post-activity workflow tasks and never returns an activation
-(`packages/core/workflows.blood`, `Workflows.Stub.next_workflow_activation`) — the
-missing `buffer_wft_if_outstanding_work` path, a production change, not a timeout bump.
-**The offline suite is unaffected.**
+not remove the class and costs 3–7×. **The offline suite is unaffected.**
+
+> **`worker_heartbeat_failure_metrics` is fixed (PR #116).** The experiment above is the
+> *before* picture; the hang it found was a **port bug, not a flake** — `Worker.shutdown`'s
+> permit wait never incremented its `spins` counter, so "don't totally hang" was an infinite
+> 10 ms sleep whenever a poller still held a slot, and the test died at the runner timeout
+> before the pollers could be joined. The fix increments `spins` and bounds the wait at
+> `SHUTDOWN_PERMIT_WAIT_MS` (5 s) — a bound that is *upstream's*, not ours
+> (`worker/mod.rs:1241-1244` wraps `all_done()` in a 5 s `tokio::time::timeout` under the
+> very comment this port quotes). **Proof: 20/20 consecutive after the fix** against a
+> baseline of 4–5/20 timeouts, plus the PR's four query legs 10× each. A reviewer running
+> the live suite twice may still see a *different* leg fail — that is the 2400/s ceiling —
+> but not this one.
 
 **`worker_heartbeat_sticky_cache_miss` is fixed (PR #107)**, which is a different thing from
 the order-sensitive flakiness above. It was a leg bug (the fake lang did not re-issue the
@@ -228,15 +242,15 @@ self-test still reproduces PR #85's published upstream figures exactly.
 | | types | fns | consts | total |
 |---|---:|---:|---:|---:|
 | **their** public surface (sdk-rust `5aee6c9`, 4 crates) | 452 | 662 | 24 | 1138 |
-| **our** `temporalio.client` | 113 | 392 | 18 | 523 |
-| **our** `temporalio.common` | 31 | 167 | 15 | 213 |
-| **our** `temporalio.core` *(out of scope upstream)* | 283 | 896 | 51 | 1230 |
+| **our** `temporalio.client` | 116 | 392 | 18 | 526 |
+| **our** `temporalio.common` | 87 | 289 | 17 | 393 |
+| **our** `temporalio.core` *(out of scope upstream)* | 294 | 896 | 51 | 1241 |
 | **our** `temporalio.sdk` | 51 | 77 | 6 | 134 |
-| **our** `temporalio.workflow` *(out of scope upstream)* | 54 | 89 | 0 | 143 |
+| **our** `temporalio.workflow` *(out of scope upstream)* | 56 | 91 | 0 | 147 |
 
-**Type-level coverage: 30.3 %** — 137 of their 452 public types have a counterpart
-(`temporalio-client` 74/179 = 41.3 %, `temporalio-common` 14/89 = 15.7 %,
-`temporalio-common-wasm` 23/99 = 23.2 %, `temporalio-sdk` 26/85 = 30.6 %).
+**Type-level coverage: 42.5 %** — 192 of their 452 public types have a counterpart
+(`temporalio-client` 74/179 = 41.3 %, `temporalio-common` 68/89 = 76.4 %,
+`temporalio-common-wasm` 24/99 = 24.2 %, `temporalio-sdk` 26/85 = 30.6 %).
 **Ported RPCs: 37 of 241** (37 of 123 `WorkflowService` declarations). The other two
 denominators are 28 proxier-style `WorkflowService::` sites (all ported; not "reachable" —
 `PollWorkflowTaskQueue` is missing from that 28) and 54 any-call-site names in upstream
@@ -244,16 +258,22 @@ client+core source. Commands: [docs/API-AUDIT.md](docs/API-AUDIT.md).
 The metric's **limits are stated in the audit** (`docs/API-AUDIT.md` §0.0) and summarised
 in §5.
 
-*Re-measured 2027-01-02 at `bc1b8b8` (audit #5's second pass). Only the `core` row moved
-since `13aecb6` — 282 / 892 / 51 / **1225** → **283 / 896 / 51 / 1230**, the WFT-buffer
-lane's `tb_buffer` / `tb_take_next` pair. **The coverage figures are unchanged at
-30.3 %** (137 of 452): #113 and #114 added *implementations*, not new mapped type names.
-The current figures come from `python3 tools/api-audit-count.py`, whose `--self-test` still
-reproduces PR #85's published upstream figures exactly.*
+*Re-measured 2027-01-02 at `a37cff1` (the upstream-PR lane's cross-check). **The coverage
+figure moved 30.3 % → 42.5 % (137 → 192 of their 452)** since the `bc1b8b8` reading, and the
+move is real porting, not a measurement change: the `feat/common-surface` lane (#117)
+classified all 89 of upstream's `temporalio-common` public names (68 ported, 21 deferred with
+a counted reason) and ported the cheap majority in seven families — the metrics value types,
+the metric instruments, the core-log consumers, the external-storage value types, the state-machine
+error and transition-result types, the payload-visitor seam, and the worker-facing configuration
+types. `temporalio-common` alone went **15.7 % → 76.4 %**; `temporalio-client` and
+`temporalio-sdk` are unchanged. The `core` row grew 283 → 294 types. The RPC figures are
+unchanged. The current figures come from `python3 tools/api-audit-count.py`, whose `--self-test`
+still reproduces PR #85's published upstream figures exactly.*
 
-*(The `13aecb6` reading — client 112/383/18/**513**, core 281/890/51/**1222**, workflow
-54/86/0/**140**, **30.1 %** coverage (136 of 452), `temporalio-sdk` 25/85 = 29.4 % — is the
-prior snapshot.)*
+*(The `bc1b8b8` reading — client 113/392/18/**523**, common 31/167/15/**213**, core
+283/896/51/**1230**, workflow 54/89/0/**143**, **30.3 %** coverage (137 of 452) — and the
+`13aecb6` one before it — client 112/383/18/**513**, core 281/890/51/**1222**, workflow
+54/86/0/**140**, **30.1 %** (136 of 452) — are the prior snapshots.)*
 
 ---
 
@@ -270,7 +290,7 @@ blood --version          # -> 0.0.28
 
 # 1. the offline suite — ~40s, no server needed
 blood test
-#    -> picked=1171 passed=1074 skipped=97 failed=0
+#    -> picked=1278 executed=1278 passed=1180 failed=0 skipped=98
 
 # 2. the gates that need no server
 blood check
@@ -326,7 +346,7 @@ divergence exists.
 | **No proc macros** → declarative registration | upstream's `crates/macros` (4,166 LOC, of which `workflow_definitions.rs` is 3,893) expands `#[workflow]` / `#[signal]` / `#[query]` / `#[update]` into descriptors; Blood has no proc macros, so the port's `RegisteredWorkflow` / `SignalHandler` / `QueryHandler` / `UpdateHandler` **are** the registration data and the name-based dispatch is hand-written. The **macro surface itself is deferred** — their macro derives the descriptor from the *type*; the port hand-writes the literal with the type name as a string | §"Phase-2 step 5 (M5b-2a-1/Lang)" 2026-12-31 · §"Proc-macro decision" 2027-01-01 |
 | **No `Drop` guard** → shared-cell cancellation chain | upstream returns a slot permit in `Drop`; a Blood permit is plain data and the slot is freed by an explicit idempotent `release`. For cancellation, upstream's child token registers *push* callbacks on the parent; Blood stores no capturing closure, so the child's cell holds a **share of the parent's live cell** and propagation is observed **on read** | §"Phase-2 step 1 — core skeleton" 2026-12-31 · §"M6 Lane 8 stage 2c+2d+2e" 2027-01-01 |
 | **`fn` is not `Portable`** → sequential lang polls | a Blood function value is neither `Shareable` nor `Portable`, so a poll cannot be raced against another poll — **measured**: racing the workflow poll against the activity poll cancels the loser's `Channel.recv`. Polls stay sequential, one task per queue | §"Poll shutdown + client RPC widening" 2027-01-01 · §"Phase-2 step 5 (M5b-2a-1/Lang)" 2026-12-31 |
-| **No `sysinfo`** → the resource-based tuner is deferred | Blood has no CPU/memory sampler (`blood pkg search sysinfo` is empty), so `SlotSupplierOptions.ResourceBased` exists only so the validation rule is real; `build_tuner_holder` fails `ResourceBasedNotImplemented` rather than substituting fixed slots. **13 named upstream legs** are deferred on it | §"M6 L0-d — worker tuner / slot suppliers" → "Resource-based verdict" 2027-01-01 |
+| **No `sysinfo`** → the resource-based tuner is deferred | Blood has no CPU/memory sampler (`blood pkg search sysinfo` is empty), so `SlotSupplierOptions.ResourceBased` exists only so the validation rule is real; `build_tuner_holder` fails `ResourceBasedNotImplemented` rather than substituting fixed slots. **14 named upstream legs** are deferred on it (CLONE-MAP §"Resource-based verdict" lists them by name) | §"M6 L0-d — worker tuner / slot suppliers" → "Resource-based verdict" 2027-01-01 |
 | **>4 MiB send envelope** — an **upstream Blood** gap | grpc 0.0.28 hardcodes `http.H2Config.streaming().max_send_body = 4_259_840`; Temporal's 128 MiB cap is unreachable. A gap in **Blood**, not in the port — and it is the evidence for the upstream Blood PR that exposes an h2 `max_send_body` setter | §"Spike results" → "ENVELOPE BLOCKER (open)" 2026-12-31 |
 
 ### 3.2 Design-chosen — the port's architecture
@@ -385,37 +405,37 @@ re-verified" → "Parity — the leftovers that stay blocked" (2027-01-02).
 *(The table groups 15 rows into 14 lines: the four re-homed `cancel_wf.rs` rows share a
 blocker. The failure-error set is ported; those two live legs no longer share it.)*
 
-*Re-verified 2027-01-02 at `bc1b8b8` (audit #5's second pass). Four more rows had
+*Re-verified 2027-01-02 at `a37cff1` (the upstream-PR lane's cross-check). Four more rows had
 drifted: `wf_completing_with_continue_as_new`, `shutdown_aborts_actively_blocked_poll`,
 `queries_handled_before_next_wft` and `wf_completing_with_cancelled` all read "blocked
 on X" here while the CLONE-MAP's own ledger records them as **LANDED / covered at a
-different layer**. **Ten of the 15 rows are now `different` and five are still
-`deferred`** — the ledger's own split at `bc1b8b8`. The CLONE-MAP is the source of truth
+different layer**. **Eleven of the 15 rows are now `different` and four are still
+`deferred`** — the ledger's own split at `a37cff1`, down from 10/5 at `bc1b8b8` after #119
+(the `wait_condition` lane) flipped the cancel family's
+`workflow_cancellation_propagates_to_operations` row. The CLONE-MAP is the source of truth
 for these verdicts; this table is a summary of it.*
 
 ### 4.2 The deferred parity rows, in total
 
-**21 deferred leg rows** across the roll-up's leg unit (inclusive scope), concentrated in: the INTEG-TAIL
-ledger (5), the worker-descriptor integ legs (4), the tuner (3), the schedules surface (2),
-the activity heartbeat (2), the sticky-queue table (2), and the local-activity /
-update-protocol / options / re-homed-`cancel_wf` tables (1 each).
+**19 deferred leg rows** across the roll-up's leg unit (inclusive scope), concentrated in: the
+worker-descriptor integ legs (4), the INTEG-TAIL ledger (4), the tuner (3), the
+sticky-queue / poller-concurrency table (2), the schedules surface (2), the activity heartbeat
+(2), and the Nexus command annotation / the options table (1 each).
 
-The roll-up's inclusive `deferred` reads **42**, not 21. The other 21 are public
+The roll-up's inclusive `deferred` reads **40**, not 19. The other 21 are public
 API **type names** in CLONE-MAP §"The ledger — every remaining name (21 of 89)"
 — a different unit, not 21 more unported tests. The split is in §5.
 
-*Re-measured 2027-01-02 at `bc1b8b8` (audit #5's second pass). The previous reading said
-**29** deferred rows; the measurement now says **21** — **eight** rows moved from
-`deferred` to `different`, and that is **reclassification, not new work**: #113 (the
-deferred triage) re-read seven ledgers whose coverage already existed (each of its
-commits says *"Restated `different`. No new test."*), and #114 (the
-`buffer_wft_if_outstanding_work` lane) flipped `queries_handled_before_next_wft`
-`deferred → different` with its live leg. The INTEG-TAIL ledger's share fell 10 → **5**.
-The per-table split above is `tools/count-parity.py --json`'s own `deferred` count per
-table, not a hand tally.*
+*Re-measured 2027-01-02 at `a37cff1` (the upstream-PR lane's cross-check). The previous reading
+said **21** deferred leg rows; the measurement now says **19** — **two** rows moved from
+`deferred` to `different`, and that is **reclassification, not new work**: #119 (the
+`wait_condition` lane) flipped the cancel family's `workflow_cancellation_propagates_to_operations`
+row and its family-table sibling. The INTEG-TAIL ledger's share fell 5 → **4**. The per-table
+split above is `tools/count-parity.py --json`'s own `deferred` count per table, not a hand
+tally.*
 
-*(The `13aecb6` reading said 34, then 29 deferred; the 34 was itself the product of five
-`deferred → different` flips by #109 and #112.)*
+*(The `bc1b8b8` reading said 29, then 21 deferred; the 29 was itself the product of eight
+`deferred → different` flips by #113 and #114, and the `13aecb6` one before it said 34.)*
 
 ### 4.3 The known gaps
 
@@ -429,6 +449,7 @@ table, not a hand tally.*
 | **resource-based tuner** | deferred — no `sysinfo` in Blood; `ResourceBasedNotImplemented` is the stand-in (§3.1) |
 | **multi-worker registry** | **LANDED (PR #105) and no longer a gap.** The registry is **multi-worker**: their `slot_providers` + `all_workers` map is ported as one registration-ordered `Vec<ClientWorkerEntry>`, the registration lifecycle (`Worker.register_on` … `finalize_shutdown`) and the N-worker eager-start selection are ported, and **18 of their `worker.rs` legs pass by name** + 5 lifecycle legs + a live two-workers-on-one-queue leg (CLONE-MAP §"Client worker registry — multi-worker", 2027-01-01). **What remains is only the production shuffle order** — upstream's `worker_ids_in_selection_order` returns registration order in a `cfg!(test)` build and a *shuffle* in production; the port is always registration-ordered, which only reorders which same-queue worker answers an eager reservation |
 | **`worker_heartbeat_sticky_cache_miss` is fixed (PR #107)** | was a **leg bug**, not a port bug in the sticky-cache-miss refetch: the fake lang did not re-issue the timer on replay init, so `wm_handle_command_event` raised `No command scheduled for event`. A two-run sample was not proof (1 in 5 at `f2c81bf`, 0 in 4 at `0037750`); the gate's tooling fix is what made the failure legible. **20/20 clean** after the fix. The live row's "0 failed" is still a clean-run figure for the *other* order-sensitive legs (§1.5) |
+| **`worker_heartbeat_failure_metrics` is fixed (PR #116)** | was a **port bug**, not a flake: `Worker.shutdown`'s permit wait never incremented its `spins` counter, so "don't totally hang" was an infinite 10 ms sleep whenever a poller still held a slot, and the test died at the runner timeout before the pollers could be joined. The fix increments `spins` and bounds the wait at `SHUTDOWN_PERMIT_WAIT_MS` (5 s) — upstream's own bound (`worker/mod.rs:1241-1244`). **20/20 consecutive** after the fix against a baseline of 4–5/20 timeouts (§1.5) |
 | **Nexus** | phased by decision (§3.3) |
 | **the >4 MiB envelope** | an upstream Blood gap (§3.1) |
 
@@ -456,7 +477,7 @@ Listed because a submission that hides its weak numbers is not reviewable.
 
 1. **Parity rows are not all the same unit, and leg rows are not unique upstream tests.**
    The inclusive aggregate is **632 rows = 611 leg rows + 21 name rows**, and
-   **42 deferred = 21 legs + 21 names**. The 21 name rows are one table — CLONE-MAP
+   **40 deferred = 19 legs + 21 names**. The 21 name rows are one table — CLONE-MAP
    §"The ledger — every remaining name (21 of 89)" (`| upstream name | status |`) —
    public API type names (`CoreMeter`, `CustomMetricAttributes`, …), all `deferred`.
    They are not 21 unported tests. Every other counted status table is a **leg**
@@ -480,20 +501,25 @@ Listed because a submission that hides its weak numbers is not reviewable.
    "same name", 10 variants such as `` `gap_la_marker_tests.blood` same name ``)
    and 40 carry a prose description instead of a name. The 21 name rows have no
    "ours" cell; they are not in that 125.*
+   *Re-confirmed 2027-01-02 at `a37cff1`: the leg population is unchanged (60 leg
+   tables, 610 well-formed leg rows, 125 "same name"), so the `bc1b8b8` figures
+   still hold. The 40-prose count is the audit's own hand-rule and is not
+   re-derivable from the tool alone; it is carried forward unchanged and flagged
+   here for that reason.*
 2. **The API coverage is name-level, not shape-level.** A port type that covers an upstream
    type's role under a different name scores as a *gap* unless the rename is logged; a port
    type that merely shares a name scores as a *port* even if its shape is a strict subset.
-   **30.3 % is a name-matching figure.** `docs/API-AUDIT.md` §3's mapping tables are the
+   **42.5 % is a name-matching figure.** `docs/API-AUDIT.md` §3's mapping tables are the
    shape-accurate view, and the two do not agree row-for-row.
 3. **Two scopes, and within each scope two units.** Quote both. `contemporaneous`
    excludes the reconstructed Lane 1 table (40 leg rows); `inclusive` adds it back.
-   The inclusive aggregate is 632 rows / 42 deferred; the leg unit is 611 rows / 21
-   deferred (571 / 21 contemporaneous). The 21 name rows sit in both scopes — the
+   The inclusive aggregate is 632 rows / 40 deferred; the leg unit is 611 rows / 19
+   deferred (571 / 19 contemporaneous). The 21 name rows sit in both scopes — the
    name table is not the reconstructed one. **Neither the aggregate nor the leg
    sub-count is "the" number** — say which unit and which scope.
 4. **Type coverage has a per-crate denominator; the port's surface is per-package.** The port
-   has packages with **no upstream crate** (`temporalio.core` — 282 types,
-   `temporalio.workflow` — 54). Those port-side types cannot raise the coverage number; they
+   has packages with **no upstream crate** (`temporalio.core` — 294 types,
+   `temporalio.workflow` — 56). Those port-side types cannot raise the coverage number; they
    appear in the "ours" column only.
 5. **Generic specialisations collapse.** Upstream has `WorkflowHandle<CT,W>` **and**
    `UntypedWorkflowHandle<CT>` as two types; the port has one non-generic `WorkflowHandle`.
@@ -510,6 +536,16 @@ Listed because a submission that hides its weak numbers is not reviewable.
    > predated PR #105. The gate's tooling fix is what made that failure legible. **20/20
    > clean** after the fix. A reviewer who runs the live suite twice may still see a
    > *different* leg fail on the 2400/s ceiling. They should not see this one.
+   >
+   > **`worker_heartbeat_failure_metrics` is also fixed (PR #116).** It was the leg the
+   > 2027-01-02 experiment kept losing: a **port bug**, not a flake — `Worker.shutdown`'s
+   > permit wait never incremented its `spins` counter, so "don't totally hang" was an
+   > infinite 10 ms sleep whenever a poller still held a slot, and the test died at the
+   > runner timeout before the pollers could be joined. The fix increments `spins` and
+   > bounds the wait at `SHUTDOWN_PERMIT_WAIT_MS` (5 s) — upstream's own bound
+   > (`worker/mod.rs:1241-1244` wraps `all_done()` in a 5 s `tokio::time::timeout` under
+   > the very comment this port quotes). Measured **4–5/20 timeouts before, 20/20 clean
+   > after**.
 
    **The offline row is the reliable number.**
 7. **The machine inventory claims the *tables* match, not that the machines behave
@@ -525,6 +561,8 @@ Listed because a submission that hides its weak numbers is not reviewable.
 
 ## 6. Where the detail lives
 
+**[docs/UPSTREAM-PR.md](UPSTREAM-PR.md)** — the postable upstream PR description: the shorter
+cover letter, aimed at a Temporal maintainer who has never seen Blood. ·
 `docs/CLONE-MAP.md` — the **divergence log** (every dated entry, per-slice, plus the per-lane
 parity tables and the deferred ledgers) · `docs/COUNTS.md` — the parity roll-up's home
 (measured by `tools/count-parity.py`) · `docs/API-AUDIT.md` — the public-API diff against
