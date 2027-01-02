@@ -1,7 +1,7 @@
 # The leg inventory — the denominator, measured (2027-01-02, branch `feat/leg-inventory`)
 
 **The question.** "How done is the port?" had no measured answer. `tools/count-parity.py`
-books **682 leg rows** (the ledger's own unit) and the upstream SDK declares **1,675 test
+books **709 leg rows** (the ledger's own unit) and the upstream SDK declares **1,675 test
 functions** — more than twice the ledger's denominator — and the 1,174-fn difference had never
 been classified. Every prior audit found the difference is not what it looks like (46 of 105
 "missing" client names were false absences; 10 of 21 "blocked" legs already landed), so the
@@ -36,29 +36,29 @@ disagrees with a fresh measurement).
 leg-inventory derivation (python3 tools/leg-inventory.py):
   upstream attribute lines: 613 #[test] + 1024 #[tokio::test] + 241 rstest = 1878; minus 203 dual-attributed fns (rstest AND tokio, one test) = 1675 declared test fns
   rstest cases under those families: 465 (reported, not denominated — a family is one behavior)
-  booked leg rows: 682 (count-parity leg unit, inclusive)
+  booked leg rows: 709 (count-parity leg unit, inclusive)
 
 | crate | declared | booked | unmatched | rstest families |
 |---|---:|---:|---:|---:|
 | changelog-release-notes | 48 | 0 | 48 | 0 |
-| client | 198 | 138 | 60 | 22 |
+| client | 198 | 141 | 57 | 22 |
 | common | 120 | 36 | 84 | 1 |
 | common-wasm | 119 | 17 | 102 | 12 |
 | core-history | 8 | 0 | 8 | 0 |
 | macros | 14 | 1 | 13 | 1 |
 | protos | 6 | 1 | 5 | 0 |
 | sdk | 89 | 0 | 89 | 15 |
-| sdk-core | 944 | 430 | 514 | 187 |
+| sdk-core | 944 | 434 | 510 | 187 |
 | sdk-core-c-bridge | 19 | 0 | 19 | 0 |
 | streams | 14 | 0 | 14 | 0 |
 | workflow | 96 | 38 | 58 | 3 |
 
-match kinds of the booked: 142 qualified · 1 fn-only · 395 bare · 123 grouping
+match kinds of the booked: 146 qualified · 1 fn-only · 398 bare · 123 grouping
 
 five buckets — declared = i + ii + iii + iv + v:
   i   booked-and-landed (a matched/different row names it)
   ii  landed-but-unbooked — THIS inventory's bookings: the
-      false absences the §115 search found (13.6% of the pre-inventory residue)
+      false absences the §115 search found (13.7% of the pre-inventory residue)
   iii inapplicable to a Blood port (module rule, reasoned)
   iv  duplicate/gated (secondary-harness variants)
   v   genuinely unlanded (incl. the booked-as-deferred)
@@ -73,25 +73,41 @@ five buckets — declared = i + ii + iii + iv + v:
 | macros | 14 | 0 | 0 | 13 | 0 | 1 | yes |
 | protos | 6 | 0 | 1 | 0 | 0 | 5 | yes |
 | sdk | 89 | 0 | 0 | 0 | 0 | 89 | yes |
-| sdk-core | 944 | 313 | 92 | 14 | 18 | 507 | yes |
+| sdk-core | 944 | 314 | 92 | 14 | 18 | 506 | yes |
 | sdk-core-c-bridge | 19 | 0 | 0 | 19 | 0 | 0 | yes |
 | streams | 14 | 0 | 0 | 0 | 0 | 14 | yes |
 | workflow | 96 | 37 | 0 | 0 | 0 | 59 | yes |
-| **total** | **1675** | **472** | **160** | **102** | **18** | **923** | yes |
+| **total** | **1675** | **473** | **160** | **102** | **18** | **922** | yes |
 
-the (v) residue is an ESTIMATE-bound, not adjudicated: 301 of its 923 fns
+the (v) residue is an ESTIMATE-bound, not adjudicated: 305 of its 922 fns
 carry a >=50% word-overlap candidate among the port's test names (the
-scenario search continues — the next slice; 172 weak, 450 likely truly unlanded).
+scenario search continues — the next slice; 173 weak, 444 likely truly unlanded).
 ```
+
+### Refresh 2027-01-02 (gatekeeper, at the merge of `feat/verify-walkthrough`)
+
+Re-measured, not transcribed: **booked leg rows 682 → 709**, per-crate `booked` for `client`
+(138 → 141) and `sdk-core` (430 → 434), and the bucket totals with them — **i 472 → 473**,
+**v 923 → 922**, and inside (v) the booked-as-`deferred` piece **29 → 35** with the tail
+**893 → 886**. The delta is PR #134's 27 leg rows: that lane booked the standalone-activity
+surface, and every booking anywhere in the tree moves this denominator because the join reads
+`count-parity`'s row population.
+
+**Why this is a gatekeeper note and not a lane's:** the drift happened *after* #136 landed, and
+nothing went red — `leg-inventory --check` existed, self-tested, and was **in no CI job**. That
+is the repo's own oldest lesson ("a check never observed red is a guess") in its inverse form:
+**a check that is never *run* is a guess that happens to be true until it isn't.** The
+`leg-inventory` CI job is added in the same commit as this note, with the same whole-string
+standard `parity` holds `docs/COUNTS.md` to, and it is the eighth gate.
 
 ## The five buckets — what each one is, and the rulings inside it
 
-**The scope sentence this measures.** Of 1,675 declared upstream test fns: **632 are booked**
-(472 booked-and-landed by a pre-inventory row + 160 booked by this inventory), **102 are
-inapplicable**, **18 are duplicate/gated harness legs**, and **923 are genuinely unlanded** —
-of which 29 are booked as `deferred` with a named blocker, 1 is a false-name-hit ruling, and
-893 are the measured tail. A denominator you never measured is how a 40 %-done port reads as
-95 % done: the ledger's 682 rows are honest about WHAT they count, but the count was a scope,
+**The scope sentence this measures.** Of 1,675 declared upstream test fns: **633 are booked**
+(473 booked-and-landed by a pre-inventory row + 160 booked by this inventory), **102 are
+inapplicable**, **18 are duplicate/gated harness legs**, and **922 are genuinely unlanded** —
+of which 35 are booked as `deferred` with a named blocker, 1 is a false-name-hit ruling, and
+886 are the measured tail. A denominator you never measured is how a 40 %-done port reads as
+95 % done: the ledger's 709 rows are honest about WHAT they count, but the count was a scope,
 never a completeness proof.
 
 **(i) booked-and-landed — 472.** A counted row with a landed verdict (`matched` / `different`)
