@@ -1243,8 +1243,8 @@ they disagree with the script, the script is right and this document is stale.
 <!-- The two lines below are the MACHINE-CHECKED totals. `tools/count-parity.py
      --check` requires them to match the CLONE-MAP exactly, verbatim. Edit them
      by hand only together with the CLONE-MAP, and re-run the script. -->
-contemporaneous: 57 tables, 542 rows, 421 matched, 86 different, 34 deferred, 1 unclassified
-inclusive: 58 tables, 582 rows, 459 matched, 88 different, 34 deferred, 1 unclassified
+contemporaneous: 57 tables, 544 rows, 424 matched, 86 different, 33 deferred, 1 unclassified
+inclusive: 58 tables, 584 rows, 462 matched, 88 different, 33 deferred, 1 unclassified
 
 ```sh
 # the whole roll-up, as a markdown table (this is what COUNTS.md quotes)
@@ -1452,8 +1452,8 @@ once.** Everything above is a dated snapshot and is left as it was written.
 
 | table | rows | matched | different | deferred | what it is |
 |---|---:|---:|---:|---:|---|
-| *Parity — the 5 ported legs (their name → ours)* | 5 | 4 | 1 | 0 | the INTEG-TAIL lane's live legs in `packages/core/live_integ_tail_tests.blood` |
-| *Parity — the leftovers that stay blocked (re-verified, with the CURRENT symbol)* | 16 | 0 | 0 | 16 | the sweep's leftovers, re-checked against the tree, each with its CURRENT blocker and owning lane |
+| *Parity — the 8 ported legs (their name → ours)* | 8 | 7 | 1 | 0 | the INTEG-TAIL lane's live legs in `packages/core/live_integ_tail_tests.blood` |
+| *Parity — the leftovers that stay blocked (re-verified, with the CURRENT symbol)* | 15 | 0 | 0 | 15 | the sweep's leftovers, re-checked against the tree, each with its CURRENT blocker and owning lane |
 
 The second table is new in KIND for this document: a **deferred row that names the
 symbol it waits on**. The sweep (PR #91) classified 472 leftovers in prose; this
@@ -1468,21 +1468,21 @@ Against PR #92's figures (56 tables / 561 rows inclusive):
 | | tables | rows | matched | different | deferred | unclassified |
 |---|---:|---:|---:|---:|---:|---:|
 | before (`2536161`) | 56 | 561 | 455 | 87 | 18 | 1 |
-| after (`feat/integ-tail-2`) | 58 | 582 | 459 | 88 | 34 | 1 |
+| after (`feat/integ-tail-2`) | 58 | 584 | 462 | 88 | 33 | 1 |
 
-**+2 tables, +21 rows, +4 matched, +1 different, +16 deferred.** The arithmetic is
-exact: the two new tables carry 5 + 16 = 21 rows, of which 4 are `matched`, 1 is
-`different` and 16 are `deferred`.
+**+2 tables, +23 rows, +7 matched, +1 different, +15 deferred.** The arithmetic is
+exact: the two new tables carry 8 + 15 = 23 rows, of which 7 are `matched`, 1 is
+`different` and 15 are `deferred`.
 
-### Why 16 deferrals is not a regression
+### Why 15 deferrals is not a regression
 
 A `deferred` row is **not** a lost row — it is a leg whose blocker is **named at
 the symbol level**, so the next lane can check it in one `rg`. Before this pass
-those 16 blockers lived only in the sweep's prose (or in nothing at all, which is
+those 15 blockers lived only in the sweep's prose (or in nothing at all, which is
 what PR #97's absence sweep found). The count of deferred rows went UP because
 the deferrals became **countable**, not because more legs were abandoned.
 
-The **seven blockers that dissolved** are in the CLONE-MAP's §"The blockers that
+The **TEN blockers that dissolved** are in the CLONE-MAP's §"The blockers that
 DID dissolve" list, and the two **absence claims that were half-stale** (the
 search-attribute carry-over and the continue-as-new suggestion) are in its §"What
 the re-verification found on the ABSENCE side". Both halves of the standing rule —
@@ -1493,7 +1493,7 @@ check before porting AND before deferring — are recorded there.
 Measured on this branch, `main` @ `2536161`:
 
 ```
-offline:  1015 passed / 87 skipped   (the 5 new legs are TEMPORAL_LIVE-gated skips)
-live:     the "live integ:" family  37/37 green against the dev server
+offline:  1015 passed / 90 skipped   (the 8 new legs are TEMPORAL_LIVE-gated skips)
+live:     the "live integ:" family  40/40 green against the dev server
 lint:     3 advice (the baseline; 0 new)
 ```
