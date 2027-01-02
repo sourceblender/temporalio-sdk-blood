@@ -21,8 +21,9 @@ was verified at. Nothing here is marketing.
 > a live two-workers-on-one-queue leg (CLONE-MAP §"Client worker registry — multi-worker",
 > 2027-01-01). The single-worker reading this document previously carried is **gone**.
 >
-> **One lane is still in flight:** `feat/sticky-flake` is on the
-> `worker_heartbeat_sticky_cache_miss` flake named in §5. It is **not** counted as fixed.
+> **`worker_heartbeat_sticky_cache_miss` is fixed (PR #107).** It was a leg bug: the fake
+> lang did not re-issue the timer on replay init. A two-run sample was not proof — the gate's
+> tooling fix is what made the failure legible. 20/20 clean after the fix. See §5.
 
 ---
 
@@ -154,10 +155,11 @@ the practical rule). **The offline suite is unaffected**, and the `packages/clie
 subset was green in every measurement (19 passed / 4 skipped / 0 failed) — the flakiness is
 confined to the `packages/core` live legs.
 
-**One live leg is known to be intermittently failing**, which is a different thing from
-order-sensitive flakiness and is named separately in §5:
-`worker_heartbeat_sticky_cache_miss` fails ~1 run in 4–5, and it **pre-dates** the recent
-landings.
+**`worker_heartbeat_sticky_cache_miss` is fixed (PR #107)**, which is a different thing from
+the order-sensitive flakiness above. It was a leg bug (the fake lang did not re-issue the
+timer on replay init), not a port bug in the sticky-cache-miss refetch. A two-run sample was
+not proof; the gate's tooling fix is what made that failure legible. 20/20 clean after the
+fix. Named in §5.
 
 ### 1.6 The public-API audit
 
@@ -325,7 +327,7 @@ the activity heartbeat (2), and the local-activity / sticky-queue / replay / upd
 | **ephemeral server / operator surface** | all 15 `OperatorService` RPCs are absent, so a custom search attribute cannot be registered on a stock dev server — which is why the lang-issued `UpsertWorkflowSearchAttributes` cannot be proven live there: the server rejects a custom key, and a direct version upsert sends an empty `indexed_fields` map — **upstream does the same** |
 | **resource-based tuner** | deferred — no `sysinfo` in Blood; `ResourceBasedNotImplemented` is the stand-in (§3.1) |
 | **multi-worker registry** | **LANDED (PR #105) and no longer a gap.** The registry is **multi-worker**: their `slot_providers` + `all_workers` map is ported as one registration-ordered `Vec<ClientWorkerEntry>`, the registration lifecycle (`Worker.register_on` … `finalize_shutdown`) and the N-worker eager-start selection are ported, and **18 of their `worker.rs` legs pass by name** + 5 lifecycle legs + a live two-workers-on-one-queue leg (CLONE-MAP §"Client worker registry — multi-worker", 2027-01-01). **What remains is only the production shuffle order** — upstream's `worker_ids_in_selection_order` returns registration order in a `cfg!(test)` build and a *shuffle* in production; the port is always registration-ordered, which only reorders which same-queue worker answers an eager reservation |
-| **`worker_heartbeat_sticky_cache_miss` is FLAKY** | an **intermittent** live leg: ~1 failure in 4–5 isolated runs, with `workflows.blood:2051: machines failed on completion: No command scheduled for event`. Verified to **pre-date** the recent landings (1 in 5 at `f2c81bf`, 0 in 4 at `0037750`), so it is not a regression from PR #105 — but it is **not clean**, and the live row's "0 failed" is a clean-run figure. **Under investigation**; a sibling lane (`feat/sticky-flake`) is on it. See §5 |
+| **`worker_heartbeat_sticky_cache_miss` is fixed (PR #107)** | was a **leg bug**, not a port bug in the sticky-cache-miss refetch: the fake lang did not re-issue the timer on replay init, so `wm_handle_command_event` raised `No command scheduled for event`. A two-run sample was not proof (1 in 5 at `f2c81bf`, 0 in 4 at `0037750`); the gate's tooling fix is what made the failure legible. **20/20 clean** after the fix. The live row's "0 failed" is still a clean-run figure for the *other* order-sensitive legs (§1.5) |
 | **Nexus** | phased by decision (§3.3) |
 | **the >4 MiB envelope** | an upstream Blood gap (§3.1) |
 
@@ -364,19 +366,19 @@ Listed because a submission that hides its weak numbers is not reviewable.
    `UntypedWorkflowHandle<CT>` as two types; the port has one non-generic `WorkflowHandle`.
    The identifier match counts the first and misses the second (via a reviewed, logged
    rename — not a guess).
-6. **The live figure is a clean-run figure, not a guarantee.** 1123/0 is what a clean run
-   reports; the suite flakes (§1.5) — and one live leg is **known to be intermittently
-   failing**, not merely order-sensitive:
+6. **The live figure is a clean-run figure, not a guarantee.** A clean run reports 0
+   failed; the suite still flakes on *other* legs (§1.5) when the dev server is busy.
+   `worker_heartbeat_sticky_cache_miss` is **not** one of those anymore:
 
-   > **`worker_heartbeat_sticky_cache_miss` is FLAKY.** It fails roughly **1 run in 4–5**
-   > in isolation, with `packages/core/workflows.blood:2051: machines failed on
-   > completion: No command scheduled for event`. It is **not** a regression from the
-   > recent landings: it was measured at **1 failure in 5 at `f2c81bf`** and **0 in 4 at
-   > `0037750`**, i.e. it predates PR #105. It is **under investigation** — a sibling lane
-   > (`feat/sticky-flake`) is on it — and it is **not** claimed clean. A reviewer who runs
-   > the live suite twice will likely see it.
+   > **`worker_heartbeat_sticky_cache_miss` is fixed (PR #107).** It was a leg bug: the fake
+   > lang did not re-issue the timer on replay init, so completion raised `No command
+   > scheduled for event`. A two-run sample was not proof — measured **1 failure in 5 at
+   > `f2c81bf`** and **0 in 4 at `0037750`**, which is why it looked intermittent and
+   > predated PR #105. The gate's tooling fix is what made that failure legible. **20/20
+   > clean** after the fix. A reviewer who runs the live suite twice may still see a
+   > *different* leg fail on the 2400/s ceiling. They should not see this one.
 
-   **1039/0 offline is the reliable number.**
+   **The offline row is the reliable number.**
 7. **The machine inventory claims the *tables* match, not that the machines behave
    identically.** And it is **14 of 15** that match exactly: the `ACTIVITY` table carries
    **4 port-only rows** for the immediate-cancel divergence (§1.4). `docs/MACHINE-INV.md`
