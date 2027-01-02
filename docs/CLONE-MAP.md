@@ -2466,7 +2466,7 @@ server returns a partial WFT. There is no `no_sticky` field in their `WorkerConf
 | `sticky_priority_respects_poller_target` (allow predicate only) | `sticky_allow_poll_reserves_a_first_of_each_kind` | different (decision table, not the async wake) |
 | `sends_appropriate_sticky_task_queue_responses` | same name | matched |
 | incremental `wft_from_complete` against a cached run | `sticky_returned_partial_history_applies_to_cached_run` | matched (partial history applied, no second poll, no cache-miss fetch) |
-| `both_normal_and_sticky_pollers_poll_concurrently` | — | deferred (concurrent pool + mock that records `sticky_queue_name`) |
+| `both_normal_and_sticky_pollers_poll_concurrently` | `gap_sticky_poll_tests.blood::both_normal_and_sticky_pollers_poll_concurrently` | different — the test exists (one task per queue, not their ratio balancer). The "not ported" cell was stale |
 | `wft_poller.rs` `target_change_wakes_balancer`, `small_cache_does_not_starve_nonsticky_poller` | — | deferred (async watch / permit-starvation race) |
 | `wft_poller.rs` timeout / shutdown / poll-error legs | `parked empty buffer poll returns promptly when the sink closes`, `empty_response_after_shutdown_terminates_stream`, `parked buffer poll keeps a task when shutdown closes the sink` | different (the behaviors are covered by three named port tests; upstream's `new_wft_poller` STREAM wrapper is not ported — the port's poller feeds a `std.sync.Sink` channel, so there is no `Stream::next()` to assert on. docs/API-AUDIT.md §7.8 item 2) |
 | `timer_workflow_not_sticky` | `gap_s8_live_tests.blood` | matched (cache 0; one `TimerStarted`; workflow completed) |
@@ -8355,3 +8355,31 @@ PR #117 ported `WorkerDeploymentVersion` and `WorkerDeploymentOptions` in
 `versioning_build_id`, mapped to that `None` arm — a different symbol, and it
 would not replay the previous worker's version after a sticky reset (the leg's
 `1.0` then `2.0` asserts). Stopped on `WorkerVersioningStrategy.WorkerDeploymentBased`.
+
+## Deferred-leg sweep after the prefix (2027-01-05, `feat/core-seams`)
+
+Re-checked the 19 counted deferred leg rows. One landed (the prefix commit).
+One counted cell was stale and is restated `different` — the test already
+existed. The other 17 are still blocked; the symbol is what is missing now.
+
+| their leg | verdict |
+|---|---|
+| `queries_tests.rs::fail_legacy_query` (`with_nde: true`) | **landed** — `live integ: fail_legacy_query (with_nde)` |
+| `both_normal_and_sticky_pollers_poll_concurrently` | **dissolved** as a deferral — `gap_sticky_poll_tests.blood` already says `different` (one task per queue). Counted cell restated |
+| `wft_poller.rs` `target_change_wakes_balancer`, `small_cache_does_not_starve_nonsticky_poller` | still blocked — no such test; `StickyPollerShared`'s async `watch` is not ported |
+| `cancel_nexus_operation_command_is_annotated` | still blocked — no Nexus machine (`NEXUS_*_TRANSITIONS` absent) |
+| `tuner_holder_options_nexus_resource_based` | still blocked — `TunerError.ResourceBasedNotImplemented` (`ResourceBasedSlotSupplier` absent; no sysinfo) |
+| `tuner_holder_options_nexus_custom` | still blocked — no trait objects (`Arc<dyn SlotSupplier>`) |
+| `tuner_holder_options_all_slot_types` | still blocked — `ResourceBasedSlotSupplier` |
+| `schedule_updates_do_not_store_a_retained_action_again` | still blocked — `experimental` external storage (not in `packages/client/schedule_tests.blood`) |
+| `schedule_update_stores_a_replacement_action` | still blocked — same `experimental` external-storage surface |
+| `child_versioning_overrides_map_to_command` | still blocked — `VersioningOverride` is not ported (`ChildWorkflowOptions.versioning_override` absent). `WorkerDeploymentVersion` existing does not supply the override enum; `packages/workflow` owns the field |
+| `heartbeat_reports_auto_enroll_after_worker_starts` | still blocked — in-memory poller meter. `activity_poller_info` is filled only from an attached snapshot, not auto-enroll |
+| `worker_command_cancel_activity` | still blocked — nexus command poller; `WorkerConfig.validate` still fails `enable_nexus` |
+| `docker_worker_heartbeat_basic` | still blocked — heartbeat does not collect `PluginInfo` / `StorageDriverInfo`; no docker OTEL exporter (the live test still skips) |
+| `worker_heartbeat_without_exporter` | still blocked — `PluginInfo` / `StorageDriverInfo` not collected |
+| `docker_worker_heartbeat_tuner` | still blocked — `ResourceBasedSlotSupplier` |
+| `worker_heartbeat_reports_storage_driver_types` | still blocked — `WorkerConfig.storage_drivers` absent (`worker.blood` deferred-config list) |
+| `wft_timeout_doesnt_create_unsolvable_autocomplete` | still blocked — remote-activity WFT-timeout heartbeat. `la_heartbeat_deadline_ns` is the local-activity hold |
+| `slow_completes_with_small_cache` | still blocked — `WorkerInterceptor.on_workflow_activation_completion` (no trait object; the leg's observable is the sleep) |
+| `deployment_version_correct_in_wf_info` | still blocked — `WorkerVersioningStrategy.WorkerDeploymentBased` (section above) |
