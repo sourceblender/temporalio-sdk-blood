@@ -2148,7 +2148,7 @@ Parity oracle:
 | `local_timeouts` | same name | matched |
 | `local_timeout_heartbeating` | same name | matched |
 | `start_to_close_fires_when_heartbeat_timeout_shorter` | same name | matched |
-| `per_worker_ratelimit` | — | not this slice (rate limiter, not heartbeats) |
+| `per_worker_ratelimit` | `packages/core/poll_rate_limiter_tests.blood::per_worker_ratelimit` | matched — the leg landed in the RATE-LIMITER slice (`poll_rate_limiter_tests.blood::per_worker_ratelimit`, two polls, ≥ 0.5 s apart and < 1 s — `Clock.Test` is exact where their `>` includes scheduler overhead); this table is the HEARTBEAT slice, and "not this slice" was a booking pointer, not an absence (leg-inventory 2027-01-02) |
 | `complete_act_with_fail_includes_latest_heartbeat` | same name, scripted RPC | matched |
 | `activity_failure_request_includes_last_heartbeat_details` | already in `worker_client_tests.blood` | matched (client encoding; runtime path is the test above) |
 
@@ -5549,6 +5549,79 @@ argument for REPORTING rather than silently recounting: a table that carries a l
 `status` column is not a parity table, and folding it in would change the denominator silently
 (the failure the report exists to replace with a different failure). So the fix is a **booking**,
 not a recount — and the booking is what makes the 21 visible.
+
+### Parity — the leg-inventory bookings (2027-01-02, branch `feat/leg-inventory`)
+
+**What this table is.** `tools/leg-inventory.py` measured the denominator: **1,675 declared
+upstream test fns** against this ledger's 642 booked leg rows, and classified every declared fn
+into five buckets — docs/LEG-INVENTORY.md carries the canonical block. The legs below are bucket
+(ii): **landed but unbooked**, the §115 search's false absences (143 by name + 17 adjudicated by
+scenario). A row is a **booking, not a landing** (PR #117 rule): every `matched` / `different`
+row names the port test that already carries the leg. The rows carry the leg-inventory marker
+(this section's heading), so the bucket classification SURVIVES the booking: these fns stay
+visible as (ii) — the false-absence rate — instead of silently joining (i).
+
+**The method.** The port's convention is "ported by name": a landed leg's port test carries the
+upstream fn's name (or a recorded prefix/renaming). The name search is the MECHANICAL half of
+§115's scenario search; the two scenario clusters (the failure decode, the payload visitor) are
+adjudicated from the port files' own oracle headers. The family rows book through the tool's
+GUARDED grouping rule: a family claim ("the N tests ported by name") books only the fns whose
+names the port actually carries (and not as a skip stub) — a partial file is never booked whole.
+
+| their leg | ours | status |
+|---|---|---|
+| `crates/sdk-core/src/worker/workflow/history_update.rs` `mod tests` — the 30 tests ported by name | `packages/core/history_update_tests.blood` (14), `packages/core/history_paginator_tests.blood` (12), `packages/core/history_unchunked_tests.blood` (4) | matched — every leg BY NAME; the file's three test surfaces split across the three port files exactly as the port's history lane splits them (update / paginator / unchunked). The chunking + pagination machinery is their arch docs' #1 complexity source — the ledger had never booked a single one of its legs |
+| `crates/sdk-core/src/abstractions.rs` `mod tests` — the 8 tests ported by name | `packages/core/abstractions_tests.blood` | matched — every leg BY NAME: the closable-semaphore family + the slot-reservation surfaces |
+| `crates/sdk-core/src/internal_flags.rs` `mod tests` — the 5 tests ported by name | `packages/core/internal_flags_tests.blood` | matched — every leg BY NAME |
+| `crates/common-wasm/src/retry_policy.rs` `mod tests` — the 4 tests ported by name | `packages/common/retry_policy_tests.blood` | matched — every leg BY NAME. The namesake collision is ruled: the port's setters leg exercises RetryPolicy's setters, so the workflow-execution file's namesake is a FALSE NAME HIT (docs/LEG-INVENTORY.md), not a landing |
+| `crates/protos/src/protos/task_token.rs` `mod tests` — the 1 test ported by name | `packages/common/task_token_tests.blood` | matched — BY NAME (`read_scheduled_event_id_from_field_four`; the Phase-1 move of `TaskToken` into `packages/common` re-homed it) |
+| `crates/sdk-core/src/replay/history_info.rs` `mod tests` — the 2 tests ported by name | `packages/core/replay_tests.blood` | matched — every leg BY NAME |
+| `crates/sdk-core/src/core_tests/activity_tasks.rs` `mod tests` — the 4 tests ported by name | `packages/core/core_activity_tasks_tests.blood` (3) + `packages/core/gap_hung_rpc_tests.blood` (1: the flush-on-shutdown leg) | matched — every leg BY NAME; the flush-on-shutdown leg rides the hung-RPC file (it is a park-then-shape leg) |
+| `crates/client/src/errors.rs` `mod tests` — the 3 tests ported by name | `packages/client/client_errors_tests.blood` | matched — every leg BY NAME (the update-with-start error attributes) |
+| `crates/sdk-core/tests/integ_tests/workflow_tests/signals.rs` — the 2 tests ported by name | `packages/core/workflow_machines_tests.blood` | matched — every leg BY NAME (`cancels_before_sending`, `sends_signal` — the signal legs re-homed to the machines lane, where the signal machinery is pinned) |
+| `crates/sdk-core/tests/integ_tests/workflow_tests/cancel_external.rs` — the 1 test ported by name | `packages/core/workflow_machines_tests.blood` | matched — BY NAME (`sends_cancel_canned`) |
+| `crates/sdk-core/src/core_tests/workers.rs` `mod tests` — the 1 test ported by name | `packages/core/core_tests_worker_evictions.blood` | matched — BY NAME (`shutdown_evicts_cached_runs_only_when_enabled`) |
+| `crates/sdk-core/src/pollers/poll_buffer.rs` `mod tests` — the 10 tests ported by name | `packages/core/pollers_tests.blood` | matched — every leg BY NAME: the poll-buffer autoscaler family. (The file declares 12; the 2 the port does not carry by name stay unbooked.) |
+| `crates/sdk-core/src/worker/client.rs` `mod tests` (L1260-2194) — the 9 tests ported by name | `packages/core/worker_client_tests.blood` | matched — every leg BY NAME: the paginated-completion + buffer-loss family. The `client.rs` basename collides with the c-bridge's; the cited range + the `mod tests` open resolve the row to the WORKER file. (The file declares 14; the 5 the port does not carry by name stay unbooked.) |
+| `crates/sdk-core/src/worker/workflow/managed_run.rs` `mod tests` — the 5 tests ported by name | `packages/core/replay_tests.blood` | matched — every leg BY NAME. (The file declares 19; the rest stay unbooked.) |
+| `crates/common-wasm/src/data_converters.rs` `mod tests` — the 5 tests ported by name | `packages/common/data_converter_tests.blood` | matched — every leg BY NAME |
+| `crates/common-wasm/src/memo.rs` `mod tests` — the 3 tests ported by name | `packages/common/data_converter_tests.blood` | matched — every leg BY NAME; the memo legs are co-homed in the converter test file (the port's wire-type tests live together) |
+| `crates/common/src/envconfig.rs` `mod tests` (L1113-1907) — the 24 tests ported by name | `packages/client/envconfig_tests.blood` | matched — every leg BY NAME. The §"envconfig" section (2027-01-01) describes the landing in prose but its tables carry no unit word; THIS row books the 24. The three envconfig.rs namesakes (client, common, c-bridge) are disambiguated by the cited range + the `mod tests` open: the COMMON file's tests mod opens at L1113 inside the cited range; the client file's at L369 and the c-bridge's at L360, both outside it (the client file's 13 are the §envconfig table's other family; the c-bridge's are bucket (iii)) |
+| `crates/client/src/lib.rs` `mod tests` — the 7 header/system-info legs (`applies_headers`, `invalid_ascii_header_key`, `invalid_ascii_header_value`, `invalid_binary_header_key`, `get_system_info_missing_method_falls_back_to_empty_capabilities`, `get_system_info_non_missing_unimplemented_fails_connect`, `rpc_metadata_combines_with_and_overrides_connection_defaults`) ported by name | `packages/client/call_tests.blood` | matched — every leg BY NAME |
+| `crates/client/src/lib.rs` `mod tests` — the 4 update-with-start legs (`execute_update_with_start_requests_completion`, `update_with_start_builds_multi_operation_request`, `update_with_start_rejects_malformed_operation_responses`, `update_with_start_retries_until_update_is_accepted`) ported by name | `packages/client/update_with_start_tests.blood` | matched — every leg BY NAME |
+| `crates/sdk-core/src/pollers/mod.rs` + `crates/sdk-core/src/worker/mod.rs` — the 2 tests ported by name | `packages/core/pollers_tests.blood` (`empty_response_before_shutdown_retries`) + `packages/core/worker_tests.blood` (`max_polls_zero_is_err`) | matched — BY NAME. The `mod.rs` basenames collide across the tree, so these are booked by name, not by a family row |
+| `crates/sdk-core/src/core_tests/child_workflows.rs` — the 2 tests (`child_cancel_wait_requested_acknowledged_before_start`, `child_cancel_wait_requested_resolves_on_acknowledgment`) ported by name | `packages/core/workflow_machines_tests.blood` | matched — every leg BY NAME (the child-cancel wait-requested ack family). The `child_workflows.rs` basename collides with the INTEG file and NEITHER file opens a nested `mod tests`, so the row books by NAME, not by a family row |
+| `timer_state_machine.rs::cancels_ignored_terminal` | `packages/core/machines_tests.blood::cancels_ignored_terminal` | matched — BY NAME. The port's bare-name test IS the timer machine's (its own comment says so) — the three machines' namesake legs are disambiguated in the rows below and in the 2026-12-31 divergence log |
+| `child_workflow_state_machine.rs` — the 5 exact-name tests ported by name (`cancel_after_started_targets_latest_run`, `cancel_in_start_event_recorded`, `child_start_failure_activation`, `child_versioning_override_command`, `immediately_cancelled_ok_with_terminal_events`) | `packages/core/machines_tests.blood` | matched — every leg BY NAME |
+| `child_workflow_state_machine.rs::cancels_ignored_terminal` | `packages/core/machines_tests.blood::child_cancels_ignored_terminal` | different — the port carries it UNDER THE `child_` PREFIX (the logged divergence 2026-12-31: "their child machine's `cancels_ignored_terminal` shares its name with the timer machine's — the child's carries the `child_` prefix"). The behavior is the child machine's cancel-ignored-terminal sweep |
+| `activity_state_machine.rs` — the 2 exact-name tests ported by name (`cancel_in_schedule_command_created_for_abandon`, `late_events_after_cancellation`) | `packages/core/machines_tests.blood` | matched — every leg BY NAME |
+| `activity_state_machine.rs::cancels_ignored_terminal` | `packages/core/machines_tests.blood::activity_cancels_ignored_terminal` | different — the port carries it UNDER THE `activity_` PREFIX (the same name-collision divergence; the machine file's own booking notes "`activity_cancels_ignored_terminal` is that leg") |
+| `signal_external_state_machine.rs::cancels_ignored_after_signal_failure` | `packages/core/machines_tests.blood::cancels_ignored_after_signal_failure` | matched — BY NAME |
+| `failure_converter.rs` — the 5 decode-core legs (`failure_info_decodes_to_expected_incoming_error`, `timeout_error_exposes_timeout_info_fields`, `cancelled_error_exposes_details`, `failure_converter_encodes_and_decodes_cause_chain`, `application_failures_decode_with_metadata_and_proto`) | `packages/common/failure_tests.blood` — the file header names `failure_converter.rs` (`decode_failure`) as its parity oracle | different — the port carries the decode scenarios under DESCRIPTIVE names ("a timeout failure decodes to Timeout with its timeout type", "the cause chain is decoded recursively", …). This is the §115 scenario search's second half: the file landed with no ledger mention; the oracle header is the adjudication. The remaining 32 legs (the nexus + decode-hint slices) stay unlanded below |
+| `payload_visitor.rs` `mod tests` — the 12 legs (`test_fields_can_be_transformed_concurrently`, `test_direct_visitor_records_paths`, `test_encode_workflow_activation_completion_with_schedule_activity`, `test_decode_workflow_activation_with_initialize`, `test_decode_workflow_activation_with_resolve_activity`, `test_search_attributes_skipped_on_encode`, `test_search_attributes_skipped_on_decode`, `test_encode_single_payload`, `test_decode_single_payload`, `test_encode_payloads_message`, `test_codec_errors_stop_subsequent_codec_invocations`, `test_encode_failure_encodes_application_failure_details`) | `packages/common/payload_visitor_tests.blood` — the file header lists ALL 12 upstream legs as its oracle | different — the port asserts the SAME rule at the SAME seam: the generated per-message walker is NOT ported (Blood has no proc macros), so the legs that drove it assert over the field list the port reaches (the file header: "the SAME rule, at the SAME seam"). The file landed with no ledger mention |
+
+### The leg-inventory deferred bookings — the (v) clusters that name their symbol
+
+**Why these rows exist.** The inventory's bucket (v) is 940 fns — too many for one row each, so
+the clusters whose blocking symbol is NAMED get counted `deferred` rows here (the 21-legs
+table's rule: every known-unlanded leg names its blocker), and the rest is the measured tail
+docs/LEG-INVENTORY.md's (v) table lists by file. These rows are BOOKINGS of the tail's shape,
+not of every fn: a cluster row stands for its cluster's count, the way the ledger's family rows
+stand for their files.
+
+| their leg | ours | status |
+|---|---|---|
+| the `external_storage` legs — 68 fns (`crates/common/src/external_storage/*` + the integ `external_storage_tests.rs`) | — | deferred — the external-storage runner: the crate table defers `external_storage`/`payload_limits` together; the port has no runner, no references walker, no external-storage integ legs |
+| the `payload_limits` legs — 18 fns (`crates/common/src/payload_limits.rs`) | — | deferred — the payload-LIMITS module's config surface; the port's payload-limit surface is the error path (`gap_wft_limits_tests.blood`), not the limits module |
+| the `metrics_tests.rs` legs — 27 fns (`crates/sdk-core/tests/integ_tests/metrics_tests.rs`) | — | deferred — the metrics legs: the port's telemetry lane is `std.Log` + metrics shims (the crate table's ~80-shim plan); no prometheus/otel exporter for these legs to assert |
+| the Nexus legs — 60 fns (`crates/sdk/src/nexus.rs`, `crates/workflow/src/nexus/*`, the nexus-named legs elsewhere) | — | deferred — Nexus: not ported, by decision (docs/NEXUS-SCOPE.md); the 21-legs table's `test_task_type_combinations_unified` row names `enable_nexus` as the blocker |
+| the `streams` legs — 14 fns (`crates/streams/src/*`) | — | deferred — Phase 4+: the crate table reclassifies `temporalio-streams` as the experimental Streams protocol (append-only log, StreamStore, fencing/offsets), deferred to Phase 4+ |
+| the `search_attributes` legs — 45 fns (`crates/common-wasm/src/search_attributes.rs`) | — | deferred — the `SearchAttributes` wire type: the port carries search attributes only as proto fields (the failure/history_json paths), no module for these legs to test |
+| the `failure_converter.rs` residue — 32 fns | — | deferred — the failure_converter's nexus + decode-hint slices: the nexus failure shapes need the Nexus machinery; the activity/cancel/child/signal decode hints are the port's error-conversion surface still to come. The decode CORE (5 legs) is booked above |
+| the `workflow_context.rs` residue — 32 fns | — | deferred — the WorkflowContext's unported slices: named-random streams, memo/search-attribute upserts, async context values, outbound interceptors. The event-groups + timer/patch/child slices ARE ported (`packages/sdk/workflows.blood`, M6 Lane 8) |
+| the sdk driver surface — 25 fns (`crates/sdk/src/lib.rs`) | — | deferred — the sdk package's driver surface: `run_until` lifecycle, registration/duplicate errors, plugin merge, client-identity resolution. `packages/sdk` exists (hello_world/fake_sdk) but these 25 legs are unlanded |
+| the sdk package's remaining surfaces — 64 fns (`opentelemetry`, `plugins`, `testing`, `workflow_executor`, `activities`, `runtime`, `workflow_future`, `workflow_wasm`) | — | deferred — the sdk package's port is the hello-world slice; these surfaces are unlanded |
+| the `integ_tests` residue — ~250 fns (`local_activities.rs` 62, `activities.rs` 33, `child_workflows.rs` 23, `worker_tests.rs` 21, `update_tests.rs` 16, `interceptors.rs` 16, `data_converter_tests.rs` 15, …) | — | deferred — the dev-server legs beyond the port's live lane (hello-world + the booked live-integ tails); the port's canned-history + live lanes carry the booked surface, the rest of the integ suite is unlanded |
 
 ## M6 Lane 8 stage 6 — the event-groups half: context API, LA backoff chain, handler contract (2027-01-01, branch `feat/m6-lane8-stage6-event-groups`)
 
