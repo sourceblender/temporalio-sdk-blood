@@ -58,11 +58,25 @@
 #
 # Cost
 # ----
-# The offline run is ~40s warm on a developer laptop; the live run is ~16s warm
-# (~40s cold). Both are dominated by `blood test`, not by this script. That is too
-# slow to run twice on every PR, so CI uses the offline path for the gate and the
-# live path only where a dev server already exists (the `live-client` job starts
-# one). See the CI step in .github/workflows/ci.yml.
+# The offline run is ~40s cold on CI (no verdict cache to restore) and ~11s warm
+# when the verdict cache answers. This script does not use that cache: every
+# `blood test` it runs sets `BLOOD_NO_VERDICT_CACHE=1` (`blood test -h`: "bypass
+# cached verdicts"). Measured on a warm laptop, cacheless offline re-execution
+# was 118s (object cache kept; 1101 executed, cached=0) against 11s cached.
+# That is not minutes, and CI is already cold, so the flag does not add a
+# cacheless-only job — CI runs the same path. See the status job comment in
+# .github/workflows/ci.yml.
+#
+# Why the cache is off
+# --------------------
+# The verdict cache is keyed by cone digest and can serve a tally computed
+# BEFORE a merge. Observed twice at the gate, and again in commit 2e4b135:
+# right after merging origin/main, `status.sh --write` printed no "rewrote"
+# line (the block matched the stale tally) while the next `--check` exited 1
+# with "Status block drifted". `BLOOD_NO_VERDICT_CACHE=1 status.sh --write`
+# then rewrote. A gate whose measurement changes between two invocations is
+# worse than no gate. The flag is WriteOnly in the toolchain (it still records
+# fresh verdicts); it only refuses to READ them for this measurement.
 set -eu
 
 repo_root=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)
@@ -148,21 +162,64 @@ print(d["picked"], d["passed"], d["skipped"], d.get("failed", 0), sep=" ")
 PY
 }
 
+# run_measured_suite <offline|live> <json-path> <command...>
+#
+# `set -e` used to kill the script at `blood test` itself when a live leg
+# failed (a sibling lane's namespace throttle, for one), so the diagnostic on
+# the next line never ran and the gate exited 1 with no message. Capture the
+# exit (`|| exit_code=$?`, the same idiom as the CI test job) and then say
+# which of the two failures it was:
+#   (a) the JSON is readable and failed>0 — a suite failure, not README drift
+#   (b) the JSON is absent or unreadable — the measurement itself broke
+# A nonzero exit with a readable tally of 0 failures is (b) as well: the
+# command failed and the tally does not explain it.
+run_measured_suite() {
+    which=$1
+    json_path=$2
+    shift 2
+    exit_code=0
+    "$@" > "$json_path" || exit_code=$?
+    json_ok=0
+    # A failing `read_counts` must not trip `set -e`; the `if` test is exempt.
+    if [ ! -s "$json_path" ] || ! read_counts "$json_path" > "$json_path.counts"; then
+        json_ok=1
+    fi
+    if [ "$json_ok" -ne 0 ]; then
+        echo "::error title=${which} suite measurement broken::blood test exited ${exit_code} and the JSON was unreadable or absent. This is not README drift." >&2
+        die "the $which suite's JSON was unreadable or absent (blood test exited ${exit_code}) — the measurement is broken, not a README drift"
+    fi
+    read -r _declared _passed _skipped failed_n < "$json_path.counts"
+    if [ "${failed_n:-0}" -ne 0 ]; then
+        echo "::error title=${which} suite failed::${failed_n} failing test(s). This is a suite failure, not README drift." >&2
+        die "the $which suite has ${failed_n} failing test(s) — this is a suite failure, not README drift"
+    fi
+    if [ "$exit_code" -ne 0 ]; then
+        echo "::error title=${which} suite measurement broken::blood test exited ${exit_code} with 0 failing tests in the JSON. This is not README drift." >&2
+        die "the $which suite's measurement exited ${exit_code} with 0 failing tests — the measurement is broken, not a README drift"
+    fi
+}
+
 tmpdir=$(mktemp -d)
 trap 'rm -rf "$tmpdir"' EXIT
 
 command -v blood >/dev/null 2>&1 || die "blood is not on PATH (run 'tools/ci-setup.sh blood' first)"
 command -v python3 >/dev/null 2>&1 || die "python3 is required to read blood's JSON output"
 
-say "measuring the offline suite (blood test)"
-blood test --format=json > "$tmpdir/offline.json"
-read_counts "$tmpdir/offline.json" > "$tmpdir/offline.counts"
+# Bypass cached verdicts for every measurement this process makes, including
+# the self-test's fresh-file case (it inherits the export). See the header.
+# `blood test -h` names the variable: "BLOOD_NO_VERDICT_CACHE=1 (bypass cached
+# verdicts)". Confirmed against the toolchain: it selects VerdictAccess.WriteOnly
+# (re-execute, do not read). A cheaper alternative (trust the cache when the
+# store head matches) is what no-op'd `--write` after a merge — the head the
+# cache was keyed on was the pre-merge one.
+export BLOOD_NO_VERDICT_CACHE=1
+
+say "measuring the offline suite (blood test, verdict cache bypassed)"
+run_measured_suite offline "$tmpdir/offline.json" blood test --format=json
 # `read` with a here-doc-free form: the counts file is four whitespace-separated
 # integers, so `read` splits it into the four variables without word-splitting
 # surprises.
-read -r offline_declared offline_passed offline_skipped offline_failed < "$tmpdir/offline.counts"
-
-[ "${offline_failed:-0}" -eq 0 ] || die "the offline suite has ${offline_failed} failing test(s); the README cannot claim a green tree"
+read -r offline_declared offline_passed offline_skipped offline_failed < "$tmpdir/offline.json.counts"
 
 # The skip count a LIVE run would have, measured without a server: point the
 # client at a dead address and run with TEMPORAL_LIVE=1. The live legs then
@@ -229,11 +286,9 @@ PY
 fi
 
 if [ "$live_source" = measured ]; then
-    say "dev server answers on ${status_addr} — measuring the live suite"
-    TEMPORAL_LIVE=1 blood test --format=json > "$tmpdir/live.json"
-    read_counts "$tmpdir/live.json" > "$tmpdir/live.counts"
-    read -r live_declared live_passed live_skipped live_failed < "$tmpdir/live.counts"
-    [ "${live_failed:-0}" -eq 0 ] || die "the live suite has ${live_failed} failing test(s)"
+    say "dev server answers on ${status_addr} — measuring the live suite (verdict cache bypassed)"
+    TEMPORAL_LIVE=1 run_measured_suite live "$tmpdir/live.json" blood test --format=json
+    read -r live_declared live_passed live_skipped live_failed < "$tmpdir/live.json.counts"
     [ "$live_declared" -eq "$offline_declared" ] \
         || die "live and offline disagree on the declared count ($live_declared vs $offline_declared)"
     # The derived fallback's identity, checked against the measurement:
@@ -257,7 +312,7 @@ else
     # is added or removed. `live_passed = declared - live_skipped` is what a
     # measured live run reports (1050 - 5 = 1045), and the live job re-measures
     # the row against a real server to prove it.
-    say "no dev server on ${status_addr:-127.0.0.1:7233} — measuring the live skip set against a dead address"
+    say "no dev server on ${status_addr:-127.0.0.1:7233} — measuring the live skip set against a dead address (verdict cache bypassed)"
     TEMPORAL_LIVE=1 TEMPORAL_ADDRESS="http://${status_host}:1" \
         blood test --format=compact > "$tmpdir/deadserver.txt" 2>&1 || true
     live_skipped=$(live_skip_set_count "$tmpdir/deadserver.txt")
@@ -424,7 +479,10 @@ compare_readme() {
 # passes. It is the same standard the build gate held itself to: a gate that
 # has never been seen red is not a gate.
 #
-# It reuses THIS run's measurement, so it costs no extra test runs.
+# The README cases reuse THIS run's measurement. The fresh-file case is a
+# tiny package, not a second workspace suite — it is the case that would have
+# caught a measurement that does not change when a file appears after the
+# verdict cache was warmed.
 if [ "$mode" = self-test ]; then
     scratch="$tmpdir/README.self-test.md"
     cp "$README" "$scratch"
@@ -469,6 +527,115 @@ if [ "$mode" = self-test ]; then
             say "self-test: a README with a wrong '$case_name' number is rejected"
         fi
     done
+
+    # fresh-file: a measurement that ignores a file added after the verdict
+    # cache was warm is the class that no-op'd `--write` and failed `--check`
+    # after a merge. Warm a one-test package WITHOUT the bypass, add a file,
+    # then measure the way this script measures (the exported
+    # BLOOD_NO_VERDICT_CACHE). The new test must be picked, and a repeat of
+    # the same sources must not answer from the cache (cached=0). Removing
+    # the export fails the cached=0 assert even if selection happens to see
+    # the file.
+    fresh="$tmpdir/fresh-file-pkg"
+    mkdir -p "$fresh"
+    printf 'Package { name: "status_fresh_file", version: "0.1.0" }\n' > "$fresh/package.blood"
+    printf 'namespace status_fresh_file\n\ntest "one" { assert true }\n' > "$fresh/one_tests.blood"
+    # Two runs with the bypass unset: the second must actually hit the verdict
+    # cache, or this case is not testing a warm cache.
+    if ! (cd "$fresh" && env -u BLOOD_NO_VERDICT_CACHE blood test --format=json > "$tmpdir/fresh-warm1.json" \
+        && env -u BLOOD_NO_VERDICT_CACHE blood test --format=json > "$tmpdir/fresh-warm.json"); then
+        say "self-test: FAILED — could not warm a scratch package"
+        fail=1
+    else
+        warm_cached=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["cached"])' "$tmpdir/fresh-warm.json")
+        if [ "$warm_cached" -lt 1 ]; then
+            say "self-test: FAILED — the scratch package did not warm the verdict cache (cached=$warm_cached)"
+            fail=1
+        fi
+        printf 'namespace status_fresh_file\n\ntest "two" { assert true }\n' > "$fresh/two_tests.blood"
+        if ! (cd "$fresh" && blood test --format=json > "$tmpdir/fresh-measured.json"); then
+            say "self-test: FAILED — the script's measurement did not run on the fresh file"
+            fail=1
+        else
+            fresh_counts=$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print(d["picked"], d["cached"])' "$tmpdir/fresh-measured.json")
+            fresh_picked=${fresh_counts%% *}
+            fresh_cached=${fresh_counts##* }
+            if [ "$fresh_picked" -ne 2 ]; then
+                say "self-test: FAILED — a file added after the cache was warm did not change the measurement (picked=$fresh_picked, want 2)"
+                fail=1
+            elif [ "$fresh_cached" -ne 0 ]; then
+                say "self-test: FAILED — the measurement answered from the verdict cache (cached=$fresh_cached) after a fresh file"
+                fail=1
+            else
+                say "self-test: a file added after the cache was warm changes the measurement (picked=$fresh_picked, cached=$fresh_cached)"
+            fi
+            # A second pass of the SAME sources must still bypass the cache.
+            # That is the regression for deleting the export: selection can
+            # see a new file and still serve a stale pass for everything else.
+            if ! (cd "$fresh" && blood test --format=json > "$tmpdir/fresh-repeat.json"); then
+                say "self-test: FAILED — the repeat measurement did not run"
+                fail=1
+            else
+                repeat_cached=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["cached"])' "$tmpdir/fresh-repeat.json")
+                if [ "$repeat_cached" -ne 0 ]; then
+                    say "self-test: FAILED — a repeat measurement served cached verdicts (cached=$repeat_cached); BLOOD_NO_VERDICT_CACHE is not in effect"
+                    fail=1
+                else
+                    say "self-test: a repeat measurement does not serve cached verdicts"
+                fi
+            fi
+        fi
+    fi
+
+    # suite-failure-speaks: a live (or offline) `blood test` that exits
+    # nonzero must not vanish under `set -e`. A stub that exits 1 with valid
+    # JSON and failed>0 must produce the suite-failure message, naming the
+    # count and saying it is not README drift. A stub that exits 1 and writes
+    # nothing must say the JSON was absent — the other case, so the two
+    # cannot be confused.
+    stub_fail="$tmpdir/failing-measure.sh"
+    cat > "$stub_fail" << 'EOF'
+#!/bin/sh
+printf '%s\n' '{"picked": 4, "passed": 2, "skipped": 0, "failed": 2}'
+exit 1
+EOF
+    chmod +x "$stub_fail"
+    suite_msg=$(run_measured_suite live "$tmpdir/stub-fail.json" "$stub_fail" 2>&1) && suite_rc=0 || suite_rc=$?
+    case "$suite_msg" in
+        *"2 failing test(s)"*"suite failure, not README drift"*)
+            if [ "$suite_rc" -eq 0 ]; then
+                say "self-test: FAILED — the suite-failure message appeared but the measurement exited 0"
+                fail=1
+            else
+                say "self-test: a nonzero measurement with failed>0 names the count and says it is not README drift"
+            fi
+            ;;
+        *)
+            say "self-test: FAILED — a nonzero measurement with failed>0 did not speak (rc=$suite_rc): ${suite_msg:-<no output>}"
+            fail=1
+            ;;
+    esac
+    stub_absent="$tmpdir/absent-measure.sh"
+    cat > "$stub_absent" << 'EOF'
+#!/bin/sh
+exit 1
+EOF
+    chmod +x "$stub_absent"
+    absent_msg=$(run_measured_suite offline "$tmpdir/stub-absent.json" "$stub_absent" 2>&1) && absent_rc=0 || absent_rc=$?
+    case "$absent_msg" in
+        *"JSON was unreadable or absent"*"not a README drift"*)
+            if [ "$absent_rc" -eq 0 ]; then
+                say "self-test: FAILED — the absent-JSON message appeared but the measurement exited 0"
+                fail=1
+            else
+                say "self-test: a nonzero measurement that writes no JSON says the measurement is broken, not README drift"
+            fi
+            ;;
+        *)
+            say "self-test: FAILED — an absent JSON measurement did not speak (rc=$absent_rc): ${absent_msg:-<no output>}"
+            fail=1
+            ;;
+    esac
 
     if [ "$fail" -ne 0 ]; then
         die "self-test failed: the check does not have teeth"

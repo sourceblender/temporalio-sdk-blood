@@ -7261,3 +7261,44 @@ autoscaler already uses — and does not forward it. The caller's observable wai
 charged. Other codes are still forwarded, matching `SimpleMaximum`. Offline proof:
 `simple_maximum_does_not_forward_namespace_throttle`. Divergence dated here: we do not
 surface a namespace throttle as a failed activation.
+
+## The three query legs — the NDE is the empty command queue, not the throttle (2027-01-03, branch `feat/status-cacheless`)
+
+Re-checked in tree after PR #101, not re-ported. The query-alongside pump and the job-name
+responder still do not unlock these three. The remaining blocker is history-apply
+nondeterminism, narrowed to one symbol.
+
+| their leg | still blocked on |
+|---|---|
+| `core_tests/queries.rs::query_replay_with_continue_as_new_doesnt_reply_empty_command` | the same NDE, below |
+| `core_tests/queries.rs::legacy_query_combined_with_timer_fire_repro` | the same |
+| `core_tests/queries.rs::a_cached_run_takes_the_next_task_after_a_legacy_query_fails_to_catch_up` | the same. Two of three asserts already matched on the gap-fixes-7 drive; the third (zero query RPCs) does not |
+
+**The symbol.** `nondeterminism("No command scheduled for event")`, raised by
+`wm_handle_command_event` when the command queue is empty
+(`packages/core/workflow_machines.blood:1241`, the same string again at `:1246`). Upstream's
+`WorkflowMachines::handle_command_event` raises the same error on the same empty pop
+(`crates/sdk-core/src/worker/workflow/machines/workflow_machines.rs:1198`). Not a different
+check.
+
+**Why the query RPC fires.** `wf_autofail_history_apply` (`workflows.blood:641`) turns that
+error into `complete_failed_activation` with reason `.Nondeterminism`.
+`is_no_report_query_fail` is true only for `.Unspecified` / `.PaginationOrHistoryFetch`, so a
+pending legacy query takes kind `.LegacyQuery` and `respond_legacy_query` answers it. That is
+the same kind table as their `failed_completion` (`managed_run.rs:698`). Suppressing the arm
+would diverge from that function. The legs do not land `different`: the observable they pin
+(zero query RPCs, or a completion that is not a query failure) is the thing that does not match.
+
+**Not PR #101.** `simple_maximum_does_not_forward_namespace_throttle` swallows
+`ResourceExhausted` on a live `SimpleMaximum` poll (`PollScaler.poll_result`). These three
+legs are offline canned histories. The failure string is the machine NDE, not a gRPC status.
+A throttle code was never the activation these legs failed on.
+
+**One order bug, not the unlock.** Upstream's `_incoming_wft` checks "Query expired"
+(`started_id == 0 && previous_wft_started_id < last_wft_started_id`) and AutoFails with
+`Fatal("Query expired")` *before* `new_work_from_server` (`managed_run.rs:254`). We apply
+history first (`workflows.blood` `wm_new_work_from_server`, then the expired check at
+`:1116`). A query the run has already moved past can therefore NDE instead of expiring. The
+driven catch-up failure was the NDE, not "Query expired", and the expired path already answers
+via `LegacyQuery` (divergence 2027-01-01). Reordering does not by itself make the third assert
+hold. Not fixed here.
