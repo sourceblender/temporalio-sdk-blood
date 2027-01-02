@@ -90,13 +90,13 @@ The two aggregate scope lines stay the sum of every counted status table, so
 the form CI already quotes does not change meaning underneath a reader. They
 are not a leg count. The split at this measurement:
 
-- inclusive **rows are 746 = 620 leg rows + 126 name rows**
-- inclusive **deferred is 97 = 17 legs + 80 names**
+- inclusive **rows are 768 = 642 leg rows + 126 name rows**
+- inclusive **deferred is 109 = 29 legs + 80 names**
 - contemporaneous is the same split minus the reconstructed Lane 1 table
-  (40 leg rows, none of them deferred): **705 = 579 leg rows + 126 name
-  rows**, and the same **97 = 17 + 80** deferred
+  (40 leg rows, none of them deferred): **728 = 602 leg rows + 126 name
+  rows**, and the same **109 = 29 + 80** deferred
 
-A reviewer who asks why `deferred` jumped gets that number: **80 of the 97 are
+A reviewer who asks why `deferred` jumped gets that number: **80 of the 109 are
 names**, from two tables — CLONE-MAP §"The ledger — every remaining name (21 of
 89)" and §"The `temporalio-client` surface — the 105 unexamined names, ledgered"
 (`| upstream name | status |`). The second table landed 2026-01-06 and it is
@@ -108,6 +108,30 @@ mixed unit. `--totals` prints the two aggregate lines and then the per-unit
 lines; `--check` rejects a document whose unit sub-counts are wrong even
 when their sum still matches the aggregate. That is the failure a mixed-unit
 table would otherwise hide.
+
+**The 29 deferred legs — the honest denominator (2027-01-02, `feat/unbooked-legs`).**
+**29 legs are booked as deferred, each naming its blocking symbol; 0 more
+upstream legs are known-unlanded and were never booked** — the 12 that were
+unbooked on 2027-01-01 are booked now, so the two halves agree. Before this
+pass the roll-up said **17 deferred leg rows** while **21 upstream legs named
+as blocked or unportable in the non-counted blocker tables appeared in NO
+counted row**: the headline was accurate about what it measured and smaller
+than the honest denominator, in the flattering direction. Two tables now book
+them (CLONE-MAP §"Parity — the 21 legs the blocker tables never counted"): **22
+rows, 10 `matched` / `different` (a booking for behavior the port already
+carries) + 12 `deferred` (6 core/queries + 6 macro)**. The roll-up moved from
+**620 → 642 leg rows** and **17 → 29 deferred legs**.
+
+**A denominator is only honest if the search for its own omissions is
+MECHANICAL.** PR #127's report — the tables that carry a leg/name header but no
+`status` column, listed with the row count they would add if counted — is what
+made these 21 discoverable. That is the argument for **reporting** rather than
+silently recounting: a blocker inventory is not a parity table, and folding it in
+would change the denominator silently. So the fix is a **booking**, not a
+recount, and the booking is what makes the 21 visible. The report line stays
+in the canonical block below (`status-less unit tables (not counted): 19 (167
+rows would be added)`) so a future lane that adds such a table is forced to
+acknowledge it. See [docs/LEDGER-AUDIT.md](LEDGER-AUDIT.md) §9 and §11.
 
 Not folded into that total:
 
@@ -807,16 +831,16 @@ delta than a dozen new lanes would suggest.
 
 ### The headline
 
-> **746 parity rows across 64 parity tables: 540 matched · 107 different · 97
+> **768 parity rows across 66 parity tables: 545 matched · 112 different · 109
 > deferred · 2 unclassified.** Those rows are **two different units**, and since
-> PR #118 the tool reports them separately: **620 rows are upstream *test legs*
-> (494 matched · 107 different · 17 deferred · 2 unclassified)** and **126 rows
+> PR #118 the tool reports them separately: **642 rows are upstream *test legs*
+> (502 matched · 109 different · 29 deferred · 2 unclassified)** and **126 rows
 > are *public API type names* in two deferral ledgers (46 matched · 80
 > deferred)** — the 46 matched are names ported under another shape, not 46
-> newly-passing tests.** The **contemporaneous** scope — the 61 tables that are not the
-> reconstructed Lane 1 table — is **600 rows: 456 matched · 104 different · 38
-> deferred · 2 unclassified** (legs only: 579 rows, 456 matched · 104 different ·
-> 17 deferred); the **inclusive** scope adds the reconstructed table's 40 rows
+> newly-passing tests.** The **contemporaneous** scope — the 63 tables that are not the
+> reconstructed Lane 1 table — is **622 rows: 464 matched · 107 different · 51
+> deferred · 2 unclassified** (legs only: 602 rows, 464 matched · 107 different ·
+> 29 deferred); the **inclusive** scope adds the reconstructed table's 40 rows
 > (38 matched · 2 different). 120 PRs merged (122 opened, #16 closed-unmerged,
 > #122 this lane).
 > The suite is **1188 offline passed / 99 skipped** and **1278 live passed / 9
@@ -1342,12 +1366,12 @@ they disagree with the script, the script is right and this document is stale.
      other two exception-count lines `--totals` prints (`unclassified-unit
      tables`, `ambiguous-unit tables`) are not part of this block; both are
      0 on this tree. -->
-contemporaneous: 63 tables, 706 rows, 499 matched, 108 different, 97 deferred, 2 unclassified
-inclusive: 64 tables, 746 rows, 537 matched, 110 different, 97 deferred, 2 unclassified
-contemporaneous (legs): 61 tables, 580 rows, 456 matched, 105 different, 17 deferred, 2 unclassified
+contemporaneous: 65 tables, 728 rows, 507 matched, 110 different, 109 deferred, 2 unclassified
+inclusive: 66 tables, 768 rows, 545 matched, 112 different, 109 deferred, 2 unclassified
+contemporaneous (legs): 63 tables, 602 rows, 464 matched, 107 different, 29 deferred, 2 unclassified
 contemporaneous (names): 2 tables, 126 rows, 43 matched, 3 different, 80 deferred, 0 unclassified
 contemporaneous (unclassified-unit): 0 tables, 0 rows, 0 matched, 0 different, 0 deferred, 0 unclassified
-inclusive (legs): 62 tables, 620 rows, 494 matched, 107 different, 17 deferred, 2 unclassified
+inclusive (legs): 64 tables, 642 rows, 502 matched, 109 different, 29 deferred, 2 unclassified
 inclusive (names): 2 tables, 126 rows, 43 matched, 3 different, 80 deferred, 0 unclassified
 inclusive (unclassified-unit): 0 tables, 0 rows, 0 matched, 0 different, 0 deferred, 0 unclassified
 status-less unit tables (not counted): 19 (167 rows would be added)
@@ -1773,6 +1797,66 @@ Inclusive **63 tables / 745 rows → 64 / 746**; leg rows **619 → 620**;
 `different` **106 → 107**. Deferred legs stay **17**. Name rows stay **126**
 (two tables) — this booking is in the leg unit, so it moved nothing there.
 No test was added.
+
+### Refresh 2027-01-02 (`feat/unbooked-legs`) — the 21 legs the roll-up never counted
+
+PR #127 made `count-parity.py` **report** the tables that carry a leg/name
+header but no `status` column (19 tables, 167 rows, not counted). Running that
+report against the ledger showed what nobody had seen: **21 distinct upstream
+legs are named as blocked or unportable in those tables and appear in NO counted
+row.** The "17 deferred leg rows" headline was accurate about what it measured
+and **smaller than the honest denominator** — in the flattering direction, which
+is the one a reviewer checks.
+
+Each of the 21 was adjudicated against the port by the §115 rule (**search by
+scenario, not by name**) and against the READ-ONLY reference at
+`~/Projects/sdk-rust` @ `5aee6c9`, and **booked** in a counted row (a booking,
+not a landing — PR #117's rule, no new test). Two new tables in
+[CLONE-MAP.md](CLONE-MAP.md) §"Parity — the 21 legs the blocker tables never
+counted":
+
+- **16 distinct core/queries legs** (the 21 names dedupe to 16 by upstream
+  function name — several rows spell the same leg with two path prefixes).
+  **10 landed under another name** (8 `matched`, 2 `different`) — the port
+  already carries each one by its own upstream name in `packages/`:
+  `continue_as_new_legs_tests.blood::continue_as_new_preserves_some_values`,
+  `gap_wft_limits_tests.blood::{payloads_too_large_doesnt_spam_task_fails,
+  grpc_message_too_large_doesnt_spam_task_fails}`,
+  `gap_cache_cap_tests.blood::slot_provider_cant_hand_out_more_permits_than_cache_size`,
+  `gap_wft_heartbeat_tests.blood::wft_heartbeat_carries_lang_versioning_behavior`,
+  `gap_hung_rpc_tests.blood::worker_shutdown_awaits_activity_completion_flushing_result`,
+  `core_activity_tasks_tests.blood::graceful_shutdown`,
+  `queries_tests.blood::{query_replay_with_continue_as_new_doesnt_reply_empty_command,
+  legacy_query_combined_with_timer_fire_repro}`, and
+  `core_updates_tests.blood::ux_persisted_update_completion_replays_deterministically`.
+  **6 genuinely blocked** (each names its blocking symbol): the page-fetch gate
+  (`jobless_replay_autocompletions_resume_in_fetch_completion_order`), the
+  spinning poller (`buffered_work_drained_on_shutdown`), the permit-accounting
+  race (`no_race_acquiring_permits`), the late-successful-reload discard
+  (`ignores_reload_for_timed_out_task_after_retry_advances_cache`), production
+  GAP 5 (`retryable_net_error_exhaustion_is_nonfatal`), and Nexus
+  (`test_task_type_combinations_unified`).
+- **6 macro-crate legs** — booked `deferred`, language-forced (Job 2's symmetry
+  ruling: the roll-up counts 80 deferred NAMES, so a deferred LEG belongs in it
+  too; each of these pins a **compile-time** observable, which is not a runtime
+  behavior at all).
+
+**One path correction.** `replay_persisted_update_completion` was booked under
+`core_tests/workflow_tasks.rs`; upstream it is a **HELPER** in
+`crates/sdk-core/src/core_tests/updates.rs:569`, not a `workflow_tasks.rs` test
+(`rg -n "replay_persisted_update_completion" crates/` → `updates.rs` only). The
+verdict is `different` (the port pins the update half; their patch half is a
+production gap).
+
+**The arithmetic.** Inclusive **64 → 66 tables**, **746 → 768 rows**; leg rows
+**620 → 642**; `matched` **494 → 502**; `different` **107 → 109**; deferred legs
+**17 → 29**; deferred names **80** (unchanged — both new tables are in the leg
+unit). Contemporaneous: **63 → 65 tables**, **706 → 728 rows**, leg rows
+**580 → 602**, `matched` **456 → 464**, `different` **105 → 107**, deferred legs
+**17 → 29**. **The status-less exception line does not move** (19 tables / 167
+rows) — the fix was a **booking**, not a recount. No test was added; the
+offline suite is unchanged at **1193**.
+
 ### Refresh 2027-01-06 (the `feat/client-names` lane — the 105 `temporalio-client` names)
 **Leg rows UNCHANGED at 619. No leg row was added, moved or flipped by this lane** — the
 §9a check: the lane appends one table, and it is a **name** table, so the leg unit does not

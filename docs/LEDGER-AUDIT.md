@@ -979,3 +979,106 @@ nobody audits.**
 At the tip where the line was first required, the measurement was **17 tables,
 161 rows, not counted.** The classification of those 17 — inventory or lost
 column — is a reading of the rows, not a property of the counter.
+
+---
+
+## 12. Audit 2027-01-02 — the 21 legs the roll-up never counted (`feat/unbooked-legs`)
+
+**The §11.12 rule, run to its conclusion.** §11.12 said: *an inclusion rule that isn't in the
+output is a denominator nobody audits*, and the fix was to REPORT the status-less tables. PR
+#127 landed that report (`tools/count-parity.py --totals` prints the 19 status-less unit tables
+and the 167 rows they would add if they were counted). **Nothing read the report against the
+ledger** — so the report existed and the omission was still invisible.
+
+**What the report showed, when it was read against the ledger.** **21 distinct upstream legs are
+named as blocked or unportable in the status-less tables and appear in NO counted row.** The
+roll-up's "17 deferred leg rows" was therefore accurate about what it measured and **smaller than
+the honest denominator** — and the flattering direction is the one a reviewer checks. This is
+§11.12's own failure mode, one layer up: the rule was *implemented* but not *applied*.
+
+### The two rules this pass adds
+
+**Rule 1 — A denominator is only honest if the search for its own omissions is MECHANICAL.**
+
+A report that a human has to remember to read is not a mechanism. The mechanical form is a
+**cross-check between two independent inventories**: every leg named in a blocker table must
+appear in a counted row, or the blocker table must be listed as an exemption with a reason. The
+tool's report (19 tables / 167 rows) is the input to that cross-check; the cross-check itself is
+a reading, and it must be re-run whenever the status-less set changes.
+
+The concrete shape, applied here:
+
+1. **Enumerate** the status-less tables (the tool's report: 19 tables, 167 rows).
+2. **Extract** every upstream leg NAME those tables name as blocked or unportable.
+3. **Dedupe by upstream function name**, not by path spelling — the same leg appears as
+   `core_tests/queries.rs::x` and `crates/sdk-core/src/core_tests/queries.rs::x`.
+4. **Adjudicate each** by the §9 rule (**search by scenario, not by our strings**), against the
+   port AND against the READ-ONLY reference (`~/Projects/sdk-rust`, with a `file:line` for every
+   claim of absence).
+5. **Book** each — a booking, not a landing (PR #117's rule: no new test). The booking is a
+   COUNTED row with a verdict, so the omission can never be invisible again.
+
+**Rule 2 — The conservative direction is not a reason to skip the search.** §11.12 said the
+under-count direction is why nothing went red. The 21 unbooked legs are the same: the roll-up
+under-stated the work, so no gate complained. Under-booking is a defect with the same weight as
+inflation, because the reader who trusts the denominator is misled in BOTH directions — and the
+one this repo shipped under-stated by 21 legs (17 deferred claimed, 29 real).
+
+### What the cross-check found
+
+| | count |
+|---|---:|
+| upstream legs named as blocked/unportable in the status-less tables | **21** |
+| — distinct after dedupe by upstream function name | **16** core/queries + **6** macro |
+| — **landed under another name** (already carried by the port; booked `matched` / `different`) | **10** |
+| — **genuinely blocked** (booked `deferred`, each naming its blocking symbol) | **6** core/queries |
+| — **macro-crate legs** (booked `deferred`, language-forced) | **6** |
+| — **stale** (the leg does not exist upstream / a duplicate of a booked row) | **0** |
+
+**One path correction.** `replay_persisted_update_completion` was booked under
+`core_tests/workflow_tasks.rs`; upstream it is a **HELPER** at
+`crates/sdk-core/src/core_tests/updates.rs:569`, not a `workflow_tasks.rs` test
+(`rg -n "replay_persisted_update_completion" crates/` → `updates.rs` only). The verdict is
+`different` (the port pins the update half; their patch half is a production gap). The row is
+**not stale** — the leg's observable IS ported — but the citation was, and a stale citation in a
+row that now moves a headline is worth fixing at the same time.
+
+### The macro-leg symmetry (Job 2)
+
+The roll-up counted **80 deferred *names*** (two `| upstream name | status |` tables) and left
+**6 unportable *legs*** in a non-counted table. **If a name deferral belongs in the roll-up, a leg
+deferral does too** — these six are upstream TEST legs, the same unit as the counted leg rows.
+
+The ruling: **BOOK them as `deferred` leg rows.** The reason they are deferred is NOT "no macro" —
+it is that each pins a **compile-time** observable (a `trybuild` compile-fail expectation, or a
+macro-time validation), which is not a runtime behavior at all. That distinction matters: a
+leg whose *mechanism* is a proc-macro but whose *observable* is a runtime behavior would be
+`different` (the port has a different mechanism for the same behavior), and a leg whose
+observable is a compile diagnostic can only ever be `deferred`.
+
+### The arithmetic
+
+- Inclusive: **63 → 66 tables**, **746 → 768 rows**; leg rows **620 → 642**; `matched`
+  **494 → 502**; `different` **107 → 109**; deferred legs **17 → 29**; deferred names **80**
+  (unchanged).
+- Contemporaneous: **63 → 65 tables**, **706 → 728 rows**; leg rows **580 → 602**; `matched`
+  **456 → 464**; `different` **105 → 107**; deferred legs **17 → 29**.
+- **The status-less exception line does NOT move** (19 tables / 167 rows). The fix was a
+  **booking**, not a recount — §11.12's "do not fix the skip by counting the skipped tables"
+  still holds, because a blocker inventory is not a verdict table.
+- **No test was added.** The offline suite is unchanged at **1193**; `blood lint` stays **3**.
+
+### The new sentence (Job 3)
+
+> **29 legs are booked as deferred, each naming its blocking symbol; 0 more upstream legs are
+> known-unlanded and were never booked — here they are.**
+
+The second clause is now true because the 21 were booked. It was false before, and the sentence
+was written to make it checkable: a reader can now ask "what is known-unlanded and not booked?"
+and the answer is nothing, because the report that found it has been consumed.
+
+**Never let the count silently grow because someone finally looked.** The count moved **17 → 29**
+in this pass — and it moved because 12 legs that were ALREADY named as blocked became COUNTED
+rows, not because 12 new gaps were found. A reader must be able to tell those two apart, which
+is why the arithmetic above names the split (10 bookings + 12 deferrals, 22 rows) rather than
+just the total.
