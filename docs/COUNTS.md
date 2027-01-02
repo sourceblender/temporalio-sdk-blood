@@ -90,34 +90,40 @@ The two aggregate scope lines stay the sum of every counted status table, so
 the form CI already quotes does not change meaning underneath a reader. They
 are not a leg count. The split at this measurement:
 
-- inclusive **rows are 808 = 682 leg rows + 126 name rows**
-- inclusive **deferred is 120 = 40 legs + 80 names**
+- inclusive **rows are 936 = 810 leg rows + 126 name rows**
+- inclusive **deferred is 142 = 81 legs + 61 names**
 - contemporaneous is the same split minus the reconstructed Lane 1 table
-  (40 leg rows, none of them deferred): **768 = 642 leg rows + 126 name
-  rows**, and the same **120 = 40 + 80** deferred
+  (40 leg rows, none of them deferred): **896 = 770 leg rows + 126 name
+  rows**, and the same **142 = 81 + 61** deferred
 
-A reviewer who asks why `deferred` jumped gets that number: **80 of the 120 are
+A reviewer who asks why `deferred` is large gets that number: **61 of the 142 are
 names**, from two tables — CLONE-MAP §"The ledger — every remaining name (21 of
 89)" and §"The `temporalio-client` surface — the 105 unexamined names, ledgered"
 (`| upstream name | status |`). The second table landed 2027-01-02 (PR #125, `e5a750b`) and it is
 **not** 105 more deferrals: **46 of its 105 rows are `matched`** (the client
 crate's names the port serves under a different name or shape) and **59 are
-`deferred`**. The older caveat — rows are sums of rows,
+`deferred`** — a figure later audits cut to 61 net, so the sentence that used to
+lead with "80 of 120" now leads with 61 of 142. The remaining **81 deferred legs** are
+mostly `feat/leg-adjudication`'s: 34 bookings that name a blocking symbol, added to the
+47 the leg-inventory had already counted. The older caveat — rows are sums of rows,
 not unique upstream tests — covers a leg cited twice. It does not cover a
 mixed unit. `--totals` prints the two aggregate lines and then the per-unit
 lines; `--check` rejects a document whose unit sub-counts are wrong even
 when their sum still matches the aggregate. That is the failure a mixed-unit
 table would otherwise hide.
 
-**The leg denominator, measured (2027-01-02, `feat/leg-inventory`).** `tools/leg-inventory.py`
-joins every declared upstream test fn against the ledger's booked rows: **1,675 declared ·
-632 booked (472 landed-by-verdict + 160 booked by this inventory) · 102 inapplicable · 18
-duplicate/gated · 923 genuinely unlanded**. [docs/LEG-INVENTORY.md](LEG-INVENTORY.md) carries
-the canonical block and the five-bucket table; `--check` gates it. The 160 booked-by-this-inventory
-legs are the §115 search's false absences — a 13.6 % false-absence rate over the pre-inventory
-residue — booked in CLONE-MAP §"Parity — the leg-inventory bookings" (a booking, not a landing).
-The **29 deferred legs are the whole known-unlanded BOOKED set** (each naming its blocking
-symbol), but they were never the whole LEG set: 893 more fns are the measured tail.
+**The leg denominator, measured (2027-01-02, `feat/leg-inventory` + `feat/leg-adjudication`).**
+`tools/leg-inventory.py` joins every declared upstream test fn against the ledger's booked rows:
+**1,675 declared · 702 booked (473 landed-by-verdict + 229 booked by this inventory and the
+scenario adjudication) · 102 inapplicable · 16 duplicate/gated · 855 genuinely unlanded**.
+[docs/LEG-INVENTORY.md](LEG-INVENTORY.md) carries the canonical block and the five-bucket table;
+`--check` gates it. The 229 booked-by-this-inventory legs are the §115 search's false absences —
+a 20.2 % false-absence rate over the residue — booked in CLONE-MAP §"Parity — the leg-inventory
+bookings" + §"Parity — the leg-adjudication bookings" (a booking, not a landing; the adjudication
+half worked the ≥70 % word-overlap band WHOLE + a 50–70 % spread sample, 111 fns, and converted
+67 of them out of the residue). The **68 deferred legs are the known-unlanded BOOKED set** (each
+naming its blocking symbol), but they were never the whole LEG set: 786 more fns are the measured
+tail.
 Before that pass the roll-up said **17 deferred leg rows** while **21 upstream legs named
 as blocked or unportable in the non-counted blocker tables appeared in NO counted row**: the
 headline was accurate about what it measured and smaller than the honest denominator, in the
@@ -1371,18 +1377,24 @@ they disagree with the script, the script is right and this document is stale.
      other two exception-count lines `--totals` prints (`unclassified-unit
      tables`, `ambiguous-unit tables`) are not part of this block; both are
      0 on this tree. -->
-contemporaneous: 69 tables, 795 rows, 568 matched, 118 different, 108 deferred, 1 unclassified
-inclusive: 70 tables, 835 rows, 606 matched, 120 different, 108 deferred, 1 unclassified
-contemporaneous (legs): 66 tables, 669 rows, 510 matched, 111 different, 47 deferred, 1 unclassified
+contemporaneous: 71 tables, 896 rows, 580 matched, 173 different, 142 deferred, 1 unclassified
+inclusive: 72 tables, 936 rows, 618 matched, 175 different, 142 deferred, 1 unclassified
+contemporaneous (legs): 68 tables, 770 rows, 522 matched, 166 different, 81 deferred, 1 unclassified
 contemporaneous (names): 3 tables, 126 rows, 58 matched, 7 different, 61 deferred, 0 unclassified
 contemporaneous (unclassified-unit): 0 tables, 0 rows, 0 matched, 0 different, 0 deferred, 0 unclassified
-inclusive (legs): 67 tables, 709 rows, 548 matched, 113 different, 47 deferred, 1 unclassified
+inclusive (legs): 69 tables, 810 rows, 560 matched, 168 different, 81 deferred, 1 unclassified
 inclusive (names): 3 tables, 126 rows, 58 matched, 7 different, 61 deferred, 0 unclassified
 inclusive (unclassified-unit): 0 tables, 0 rows, 0 matched, 0 different, 0 deferred, 0 unclassified
 status-less unit tables (not counted): 19 (167 rows would be added)
      one occurrence. The two exception-count lines `--totals` prints after
      these (`unclassified-unit tables`, `ambiguous-unit tables`) are not part
      of this block; both are 0 on this tree. -->
+
+> **Refresh (2027-01-02, branch `feat/leg-adjudication`).** These totals are re-measured at the
+> merged tip after the leg-adjudication bookings: the leg unit grew 709 → 810 rows (the scenario
+> adjudication booked 67 landed legs + 34 deferred legs into it) and the inclusive aggregate
+> 835 → 936 rows / 70 → 72 tables (the two new booking tables). Reproduce with
+> `tools/count-parity.py --totals`; `--check` is green.
 
 ```sh
 # the whole roll-up, as a markdown table (this is what COUNTS.md quotes)

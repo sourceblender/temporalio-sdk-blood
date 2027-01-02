@@ -49,33 +49,35 @@ scratch. The one divergent table (`ACTIVITY`, 4 port-only rows) is a dated, deli
 --totals`.)*
 
 ```
-contemporaneous: 69 tables, 795 rows, 568 matched, 118 different, 108 deferred, 1 unclassified
-inclusive: 70 tables, 835 rows, 606 matched, 120 different, 108 deferred, 1 unclassified
-contemporaneous (legs): 66 tables, 669 rows, 510 matched, 111 different, 47 deferred, 1 unclassified
+contemporaneous: 71 tables, 896 rows, 580 matched, 173 different, 142 deferred, 1 unclassified
+inclusive: 72 tables, 936 rows, 618 matched, 175 different, 142 deferred, 1 unclassified
+contemporaneous (legs): 68 tables, 770 rows, 522 matched, 166 different, 81 deferred, 1 unclassified
 contemporaneous (names): 3 tables, 126 rows, 58 matched, 7 different, 61 deferred, 0 unclassified
 contemporaneous (unclassified-unit): 0 tables, 0 rows, 0 matched, 0 different, 0 deferred, 0 unclassified
-inclusive (legs): 67 tables, 709 rows, 548 matched, 113 different, 47 deferred, 1 unclassified
+inclusive (legs): 69 tables, 810 rows, 560 matched, 168 different, 81 deferred, 1 unclassified
 inclusive (names): 3 tables, 126 rows, 58 matched, 7 different, 61 deferred, 0 unclassified
 inclusive (unclassified-unit): 0 tables, 0 rows, 0 matched, 0 different, 0 deferred, 0 unclassified
 status-less unit tables (not counted): 19 (167 rows would be added)
 ```
 
 **Do not blur these.** `contemporaneous` excludes the reconstructed Lane 1 table; `inclusive` adds it
-back. Within each scope **709 leg rows ≠ 835 rows**: the extra 126 are public API *type names* in three
+back. Within each scope **810 leg rows ≠ 936 rows**: the extra 126 are public API *type names* in three
 tables (`CoreMeter`, `CustomMetricAttributes`, `Slot`, `StartWorkflowInput`, …) — a different unit,
-not 126 unported tests. So **deferred is 47 legs + 61 names = 108**, neither 108 legs nor 47. The 1 `unclassified` figure is a
+not 126 unported tests. So **deferred is 81 legs + 61 names = 142**, neither 142 legs nor 81. The 1 `unclassified` figure is a
 verdict cell with no verdict word; it is reported by name, never dropped. The status-less line
 is unit tables with no `status` column — blocker inventories, not verdicts, and not in the
 denominator. Leg rows are also not unique upstream tests — the roll-up keys on *(upstream name, leg)*.
 
-**The leg denominator is measured: 1,675 declared, 632 booked, 102 inapplicable, 18 duplicates,
-923 genuinely unlanded.** `tools/leg-inventory.py` joins every declared upstream test fn against the
+**The leg denominator is measured: 1,675 declared, 702 booked, 102 inapplicable, 16 duplicates,
+855 genuinely unlanded.** `tools/leg-inventory.py` joins every declared upstream test fn against the
 ledger's booked rows and classifies the residue into five buckets ([docs/LEG-INVENTORY.md](LEG-INVENTORY.md)
-carries the canonical block; `--check` gates it). Of the 632 booked, **160 are this lane's §115
-search's false absences** — landed-but-unbooked, a 13.6 % false-absence rate over the pre-inventory
-residue — and every one is now booked (a booking, not a landing). The **29 deferred legs are the
-whole known-unlanded BOOKED set** (each naming its blocking symbol), but they were never the whole
-LEG set: 893 more fns are the measured tail. Before 2027-01-02 the roll-up said **17 deferred leg
+carries the canonical block; `--check` gates it, as the eighth CI job since PR #139). Of the 702
+booked, **229 are §115-search false absences** — landed-but-unbooked — booked by the inventory
+itself (160, a 13.6 % rate over its residue) and by the scenario adjudication that followed
+(69 more; the ≥70 % word-overlap band converted 34.9 % full-landing, the 50–70 % band 0 %).
+Every one is a booking, not a landing. The **68 deferred legs are the known-unlanded BOOKED set**
+(each naming its blocking symbol), but they were never the whole LEG set: 786 more fns are the
+measured tail. Before 2027-01-02 the roll-up said **17 deferred leg
 rows** while **21 upstream legs named as blocked or unportable in the non-counted blocker tables
 appeared in NO counted row** — the headline was accurate about what it measured and smaller than
 the honest denominator, in the flattering direction. Those 21 are now booked (10 of them were
@@ -216,8 +218,13 @@ dropped: upstream delivers server-initiated activity cancellation over the **Nex
 
 ## What is **not** done
 
-- **47 deferred leg rows** *(from `tools/count-parity.py --verbose`; the leg unit of the
+- **81 deferred leg rows** *(from `tools/count-parity.py --totals`, the leg unit of the
   inclusive scope)*. Every one names the symbol it waits on — no folklore, no bare "not yet".
+  *(Re-measured 2027-01-02 at the `feat/leg-adjudication` merge: 47 → 81 — the inventory's
+  cluster bookings took it to 40, #134's standalone-activity bookings and the adjudication's
+  34 named-symbol deferrals took it to 81. The line-by-line mapping below is the 47-row
+  derivation, kept as the dated reading it is; the 34 new rows are individually named in
+  CLONE-MAP §"Parity — the leg-adjudication deferred bookings".)*
   **The mapping to the table below, measured:** **47 ledger rows** are shown as **38 table
   lines** — of the 47, **11 are CLUSTER rows** (each books a family of upstream legs and names
   the family's blocker; they are listed as a group below, not one line each), and the other
