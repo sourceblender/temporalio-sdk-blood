@@ -511,6 +511,45 @@ rg -n -i -e 'no upstream' -e 'no counterpart' -e 'port-only' -e 'no dedicated' -
 
 ---
 
+## 9a. Resolving a CLONE-MAP conflict: union is for prose, dedupe is for table rows (2027-01-02)
+
+**The drift flag, banked from the gatekeeper's discovery at the #114 merge.** When two lanes
+touch the same CLONE-MAP section, git hands back a conflict and the tempting resolution is
+**union** — take both sides. **Union is correct for prose and wrong for table rows.** A
+markdown table's rows are *counted*: `tools/count-parity.py` reads every body row of every
+status table and tallies its verdict. Unioning two versions of the same table therefore
+**duplicates the rows**, and a duplicated row is counted twice — so the roll-up inflates
+without any human adding a test.
+
+At the #114 gate this produced a **phantom +4 rows** (615 against a real 611) before
+`tools/count-parity.py --totals` exposed it. The fix was a separate commit
+(`52103de` — "Dedupe the ledger rows my union merge duplicated; re-measure (611 rows,
+21 deferred — the +4 was my merge artifact)").
+
+**The rule.**
+
+- **Union resolves append-only prose.** Two lanes each adding a dated divergence entry, a
+  paragraph, a bullet — both belong; take both.
+- **Dedupe by key resolves table rows.** A table row is identified by its **key** (the
+  upstream leg's name, usually the first cell). Two versions of the same key are **one row**,
+  and the *later* verdict is the one that counts — because the later lane re-read the ledger
+  and knows more. Take the row with the newer verdict and the newer "blocked on" text; drop
+  the duplicate. **Never keep both.**
+- **Re-measure `--totals` after ANY conflict inside a table.** The conflict marker is not the
+  signal; the *count* is. `python3 tools/count-parity.py --totals` before and after is the
+  whole check, and it takes a second.
+
+**Why this belongs next to §9.** §9's rule is "a null is only credible if the query is
+visible" — a conflict resolution is the same class of silent edit. A union merge is a
+**null-shaped edit**: it produces no conflict marker, no warning, no test failure — it just
+adds rows to a table that a tool counts. The one thing that catches it is a tool, and the
+tool has to be *run*. **A count that a tool owns can still drift if the tool is not re-run
+after a merge** — which is the same failure as a hand-tallied number, wearing a gate's
+clothes.
+
+
+---
+
 ## 10. The absence-claim sweep, classified (2027-01-03)
 
 **The population.** The one-liner above returns **59 hits** in the docs at this commit
@@ -582,9 +621,10 @@ lane — flagged here, **not edited**.
 
 ---
 
-## 11. Audit 2027-01-02 — the six-landings drift (`main` @ `13aecb6`)
+## 11. Audit 2027-01-02 — the six-landings drift (`main` @ `13aecb6`, re-measured at `bc1b8b8`)
 
-**Run 2027-01-02 on `origin/main` @ `13aecb6`, branch `feat/audit-5`, Blood 0.0.28.**
+**Run 2027-01-02 on `origin/main` @ `13aecb6`, branch `feat/audit-5`, Blood 0.0.28.
+Re-measured the same day at `bc1b8b8` after #113 and #114 landed** (see §11.8).
 
 The four prior audits (PRs #84 / #92 / #94 / #96) corrected 9 contradicted claims, 4 false
 absence claims and 7 stale blockers. Since #106 the repo took **six** landings —
@@ -747,3 +787,55 @@ by our strings"; this pass's rule is the same discipline applied to pointers: **
 is re-verified, re-derive the pointer in the same pass and write down the search that
 settles it.** A pointer that has not been re-derived since the target moved is not
 evidence — it is decoration.
+
+### 11.8 The second pass — the tree moved again (`bc1b8b8`)
+
+**Re-measured 2027-01-02 at `bc1b8b8`, after #113 (the deferred triage) and #114 (the
+`buffer_wft_if_outstanding_work` lane) landed.** The first pass's figures were already
+dated to their SHA — the `verified at <SHA>` convention did its job and made the staleness
+*legible* rather than silent — but a submission artifact should quote the current commit,
+so the whole set was re-derived and refreshed.
+
+| | at `13aecb6` | at `bc1b8b8` | what moved |
+|---|---:|---:|---|
+| offline passes | 1067 | **1074** | +7 tests: #113's 2 new legs + #114's live leg and neighbours |
+| offline skips | 96 | **97** | one more live-gated leg (96 live-gated now) |
+| declared | 1163 | **1171** | |
+| live passes | 1154 | **1162** | |
+| parity `matched` (inclusive) | 486 | **488** | the 2 genuinely new rows |
+| parity `different` (inclusive) | 94 | **100** | +6 reclassified |
+| parity `deferred` (inclusive) | 29 | **21** | −8 reclassified (**not** eight gaps closed) |
+| our `temporalio.core` | 282 / 892 / 51 / 1225 | **283 / 896 / 51 / 1230** | the WFT-buffer lane's `tb_buffer` / `tb_take_next` |
+| type coverage | 30.3 % (137/452) | **30.3 % (137/452)** | unchanged — implementations, not new mapped names |
+| ported RPCs | 37 of 241 | **37 of 241** | unchanged |
+| machines | 15 / 173 | **15 / 173** | unchanged |
+| PRs opened / merged | 112 / 111 | **114 / 113** | |
+
+**The `deferred` fall is reclassification, and the docs now say so in one clause.** #113
+moved **seven** rows from `deferred` to a verdict the coverage already had — each of its
+commits says *"Restated `different`. No new test."* — and #114 flipped
+`queries_handled_before_next_wft` `deferred → different` with the WFT-buffer lane's live
+leg. **`matched` moved only 486 → 488**, because the two *new* rows are #113's two new legs.
+So `deferred` fell 29 → 21 **because eight ledgers were re-read**, not because eight porting
+gaps closed. §1.3 (SUBMISSION), §4.2 (SUBMISSION) and §"The headline" (COUNTS.md) each
+carry that clause.
+
+**Also refreshed:** the API-AUDIT's §7.1 per-lane table gained a `bc1b8b8` column and
+§0.1's snapshot table gained one (the trend line is the table's value, so the history
+columns stay); SUBMISSION's §1.1 / §1.3 / §1.5 / §1.6 / §2 / §4.1 / §4.2 / §5.1; README's
+prose skip count (96 → **97**); COUNTS.md's headline note.
+
+**What was already current at `bc1b8b8`** (main had regenerated them, so they were left
+alone): README's **generated** Status block, COUNTS.md's two canonical lines and its
+two-scope table, and the machine inventory.
+
+### 11.9 The rule this second pass adds
+
+**A merge is an edit, and it must be measured like one.** §11.7 said a claim and its
+location must be re-derived together. This pass adds the merge-time case: **a conflict
+resolved by union inside a parity table duplicates rows and inflates the count** — a
+**phantom +4** at the #114 gate, caught only because `count-parity --totals` was run
+afterwards. §9a has the rule in full: **union for prose, dedupe by key for table rows, and
+re-measure `--totals` after any conflict inside a table.** The generalisation: **a
+conflict marker is not a signal — the count is.** The tool that owns the number has to be
+re-run after the merge, or the number drifts wearing the gate's clothes.
