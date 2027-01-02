@@ -4364,7 +4364,7 @@ production edit.
 | 9 | `replay_shutdown_worker` | same name | matched — `UniqueShutdownWorker` records 1 task queue |
 | 10 | `multiple_histories_replay` | same name | matched assertion (2 unique run ids), both rstest values. The feeder value collects `HistoryFeeder` then preloads (divergence) |
 | 11 | `multiple_histories_can_handle_dupe_run_ids` | same name | matched — three copies of one history, one run id |
-| 12 | `replay_old_patch_format` | — | **deferred to stage 2e** (`ChangesWf` / `ctx.patched` / `NotifyHasPatch`). Not 2b |
+| 12 | `replay_old_patch_format` | same name | matched — `old_change_marker_format.bin` through `ChangesWf`; the legacy `patch_id` bytes decode and the replay is clean |
 | 13 | `replay_ends_with_empty_wft` | same name | matched — `ends_empty_wft_complete.bin`, schedule activity, empty completion, eviction |
 
 **deferred-to-2b: 0.** No `replay.rs` leg queries. The replayer's `waiting` query stays with stage 2b (in flight); not reimplemented here.
@@ -7774,3 +7774,15 @@ rows cannot see the attribute. Offline, no server. One targeted run green.
   timer then `continue_as_new` on the same future. The port re-executes; `timer()` returns
   `.Fired` once `apply_jobs` has recorded `FireTimer`, then issues the terminal command. The
   wire pair (StartTimer, then ContinueAsNew with AutoUpgrade) is their assert.
+
+## Deferred triage — `replay_old_patch_format` (2027-01-03, branch `feat/deferred-triage`)
+
+The 2027-01-01 deferral said `apply_jobs` still skips `NotifyHasPatch` and `ctx.patched` was
+stage 2e. Both have since landed (`apply_jobs`'s `NotifyHasPatch` arm, `WorkflowContext.patched`,
+`decode_change_marker_details`'s legacy `patch_id` / `deprecated` bytes). The fixture
+`old_change_marker_format.bin` was the only missing piece.
+
+`packages/sdk/fake_sdk_tests.blood::replay_old_patch_format` replays that history through
+`ChangesWf` (`writes_change_markers`, patch id `integ_test_change_name`, the 100/200/100 ms
+timer shape). A clean replay is their `worker.run().unwrap()`. Offline, one targeted run green.
+The completion payload is an empty `Payload` (their `Ok(())`); the history accepted it.
