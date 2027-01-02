@@ -90,19 +90,22 @@ The two aggregate scope lines stay the sum of every counted status table, so
 the form CI already quotes does not change meaning underneath a reader. They
 are not a leg count. The split at this measurement:
 
-- inclusive **rows are 808 = 682 leg rows + 126 name rows**
-- inclusive **deferred is 120 = 40 legs + 80 names**
+- inclusive **rows are 936 = 810 leg rows + 126 name rows**
+- inclusive **deferred is 142 = 81 legs + 61 names**
 - contemporaneous is the same split minus the reconstructed Lane 1 table
-  (40 leg rows, none of them deferred): **768 = 642 leg rows + 126 name
-  rows**, and the same **120 = 40 + 80** deferred
+  (40 leg rows, none of them deferred): **896 = 770 leg rows + 126 name
+  rows**, and the same **142 = 81 + 61** deferred
 
-A reviewer who asks why `deferred` jumped gets that number: **80 of the 120 are
+A reviewer who asks why `deferred` is large gets that number: **61 of the 142 are
 names**, from two tables — CLONE-MAP §"The ledger — every remaining name (21 of
 89)" and §"The `temporalio-client` surface — the 105 unexamined names, ledgered"
 (`| upstream name | status |`). The second table landed 2027-01-02 (PR #125, `e5a750b`) and it is
 **not** 105 more deferrals: **46 of its 105 rows are `matched`** (the client
 crate's names the port serves under a different name or shape) and **59 are
-`deferred`**. The older caveat — rows are sums of rows,
+`deferred`** — a figure later audits cut to 61 net, so the sentence that used to
+lead with "80 of 120" now leads with 61 of 142. The remaining **81 deferred legs** are
+mostly `feat/leg-adjudication`'s: 34 bookings that name a blocking symbol, added to the
+47 the leg-inventory had already counted. The older caveat — rows are sums of rows,
 not unique upstream tests — covers a leg cited twice. It does not cover a
 mixed unit. `--totals` prints the two aggregate lines and then the per-unit
 lines; `--check` rejects a document whose unit sub-counts are wrong even

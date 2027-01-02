@@ -9,8 +9,8 @@
 > rates are in the (v) section. `leg-inventory.py --check` is green again.
 
 **The question.** "How done is the port?" had no measured answer. `tools/count-parity.py`
-books **682 leg rows** (the ledger's own unit) and the upstream SDK declares **1,675 test
-functions** — more than twice the ledger's denominator — and the 1,174-fn difference had never
+books **810 leg rows** (the ledger's own unit) and the upstream SDK declares **1,675 test
+functions** — more than twice the ledger's denominator — and the ~865-fn difference had never
 been classified. Every prior audit found the difference is not what it looks like (46 of 105
 "missing" client names were false absences; 10 of 21 "blocked" legs already landed), so the
 prior is: most of the difference is not unported behavior. This inventory proves or refutes
@@ -92,6 +92,21 @@ the (v) residue is an ESTIMATE-bound, banded by best word-overlap against the po
   (238 of 855 carry a >=50% candidate — the scenario half of §115, adjudicated top-band-first)
 ```
 
+### Refresh 2027-01-02 (gatekeeper, at the merge of `feat/verify-walkthrough`)
+
+Re-measured, not transcribed: **booked leg rows 682 → 709**, per-crate `booked` for `client`
+(138 → 141) and `sdk-core` (430 → 434), and the bucket totals with them — **i 472 → 473**,
+**v 923 → 922**, and inside (v) the booked-as-`deferred` piece **29 → 35** with the tail
+**893 → 886**. The delta is PR #134's 27 leg rows: that lane booked the standalone-activity
+surface, and every booking anywhere in the tree moves this denominator because the join reads
+`count-parity`'s row population.
+
+**Why this is a gatekeeper note and not a lane's:** the drift happened *after* #136 landed, and
+nothing went red — `leg-inventory --check` existed, self-tested, and was **in no CI job**. That
+is the repo's own oldest lesson ("a check never observed red is a guess") in its inverse form:
+**a check that is never *run* is a guess that happens to be true until it isn't.** The
+`leg-inventory` CI job is added in the same commit as this note, with the same whole-string
+standard `parity` holds `docs/COUNTS.md` to, and it is the eighth gate.
 
 ## The five buckets — what each one is, and the rulings inside it
 
@@ -100,8 +115,9 @@ the (v) residue is an ESTIMATE-bound, banded by best word-overlap against the po
 and the scenario adjudication), **102 are inapplicable**, **16 are duplicate/gated harness
 legs**, and **855 are genuinely unlanded** — of which 68 are booked as `deferred` with a named
 blocker, 1 is a false-name-hit ruling, and 786 are the measured tail. A denominator you never
-measured is how a 40 %-done port reads as 95 % done: the ledger's 682 rows are honest about
-WHAT they count, but the count was a scope, never a completeness proof.
+measured is how a 40 %-done port reads as 95 % done: the ledger's rows are honest about WHAT
+they count, but the count was a scope, never a completeness proof.
+
 
 **(i) booked-and-landed — 473.** A counted row with a landed verdict (`matched` / `different`)
 names the fn. These are the ledger's own successes, re-confirmed by the join: every one is

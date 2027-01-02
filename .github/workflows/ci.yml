@@ -291,8 +291,11 @@ jobs:
   # stamp outside the repository's own commit-date interval is unfounded, in
   # either direction. A future-only ceiling waves a year typo straight through
   # (docs/COUNTS.md "landed 2026-01-06", four months before the first commit).
-  # `tools/doc-dates.py --check` fails when an ISO date in a doc is outside
-  # [first commit, HEAD] and names the offending file:line and which bound.
+  # `tools/doc-dates.py --check` fails when an ISO date in a scanned doc, or
+  # in a string a tools/**/*.py report prints, is outside [first commit, HEAD]
+  # and names the offending file:line and which bound. A date in a tools/*.py
+  # comment or docstring is NOT-EMITTED, not a clean result: the scope line
+  # counts those, and --verbose lists them.
   #
   # A separate job, not a step in `test`: the `test` matrix is [ubuntu, macos],
   # so the gate would measure the tree twice, and this job needs its OWN
@@ -301,9 +304,10 @@ jobs:
   # `doc-dates`.
   #
   # No toolchain: `tools/doc-dates.py` is stdlib-only Python 3 (no `blood`,
-  # no network, no dev server). It reads markdown plus `git log -1` for HEAD
-  # and `git log --reverse --format=%ad --date=short | head -1` for the first
-  # commit. So this job SKIPS `tools/ci-setup.sh blood` and `blood pkg fetch`.
+  # no network, no dev server). It reads markdown and tools/**/*.py plus
+  # `git log -1` for HEAD and `git log --reverse --format=%ad --date=short |
+  # head -1` for the first commit. So this job SKIPS `tools/ci-setup.sh blood`
+  # and `blood pkg fetch`.
   # A shallow checkout is NOT enough: depth 1 makes the lower bound equal
   # HEAD, and every historical stamp fails. fetch-depth: 0.
   doc-dates:
@@ -319,7 +323,7 @@ jobs:
           # and a shallow clone does not have that commit.
           fetch-depth: 0
 
-      - name: No doc date may fall outside [first commit, HEAD]
+      - name: No scanned date may fall outside [first commit, HEAD]
         shell: bash
         run: |
           set -euo pipefail
@@ -329,11 +333,62 @@ jobs:
       # writes scratch content dated after HEAD and a year typo before the
       # first commit (the class the ceiling missed) and asserts the check
       # rejects each, naming file:line and which bound; a date inside the
-      # interval must pass. The standard the `status` and `parity` gates hold
-      # themselves to.
-      - name: The doc-date check must reject a year typo and a future date
+      # interval must pass. It also rejects a printed string in a tools/*.py
+      # file and asserts a comment date there is NOT-EMITTED, not clean. The
+      # standard the `status` and `parity` gates hold themselves to.
+      - name: The doc-date check must reject a year typo, a future date, and a printed string
         shell: bash
         run: python3 tools/doc-dates.py --self-test
+  # The leg-denominator gate. docs/LEG-INVENTORY.md claims a measured split of
+  # upstream's declared test surface (1,675 fns) into booked / false-absence /
+  # inapplicable / duplicate / genuinely-unlanded. That claim is derived by
+  # joining upstream's declared test fns against count-parity's leg-row
+  # population, so it goes stale the moment a lane books a row anywhere else in
+  # the tree — which is exactly what happened once: the doc shipped at 682 booked
+  # rows and a landing two PRs later moved the measurement to 709 with nothing
+  # red, because no CI job ran the check.
+  #
+  # A separate job, not a step in `test`: it needs the upstream checkout, and it
+  # gets its own required check name so a stale denominator reports as
+  # `leg-inventory` failing rather than as a confusing `test` failure.
+  leg-inventory:
+    name: leg-inventory (docs/LEG-INVENTORY.md denominator)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+
+      - name: Checkout temporalio/sdk-rust (pinned reference commit)
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          repository: temporalio/sdk-rust
+          ref: "5aee6c924f036acff448acb07422745c7e348a95"
+          path: .sdk-rust
+          persist-credentials: false
+
+      # The doc must carry the canonical block the tool derives — the same
+      # whole-string standard `parity` holds COUNTS.md to.
+      - name: The leg denominator must match the measurement
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 tools/leg-inventory.py --upstream "$PWD/.sdk-rust" --check
+
+      # A gate never seen red is a guess. The self-test breaks one figure at a
+      # time in a scratch copy of the doc and asserts the check REJECTS each,
+      # plus the join's own failure modes: a renamed booking goes red, rstest
+      # families count as families, a skip stub is not a landing, and a
+      # false name hit is ruled unlanded rather than booked.
+      - name: The leg-inventory check must reject a wrong number
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 tools/leg-inventory.py --upstream "$PWD/.sdk-rust" --self-test
+
+
 
   # The API-audit method-drift gate. docs/API-AUDIT.md's coverage figures are
   # measured by tools/api-audit-count.py, and they are only comparable with the
@@ -480,6 +535,50 @@ jobs:
           set -euo pipefail
           machines="$PWD/.sdk-rust/crates/sdk-core/src/worker/workflow/machines"
           python3 tools/machine-compare.py --self-test --upstream-dir "$machines"
+
+  # The meta-gate. The eight gate jobs above (test, build, status, parity,
+  # doc-dates, leg-inventory, api-audit, machine-compare) each exist because
+  # a class of defect reached main while it was unguarded. This is that hole
+  # one level up: PR #136 shipped tools/leg-inventory.py with a working
+  # --check and no job running it, and two landings later the doc was stale
+  # with nothing red. Before that, the gate list in the docs had drifted
+  # from the jobs that actually run. A check never run is a guess.
+  #
+  # `tools/gate-inventory.py --check` enumerates tools/*.{py,sh}, classifies
+  # each usage block, and fails when a tool exposes --check or --self-test
+  # and no CI step runs that flag — including this job's own steps, so the
+  # inventory finds itself. An unclassifiable usage block is a classification
+  # failure, not a clean row. A step that names a tool that is not there fails
+  # the same way.
+  #
+  # A separate job, like `parity`: it needs its OWN required check name so an
+  # unwired flag reports as `gate-inventory` failing rather than as a
+  # confusing `test` failure. No toolchain: stdlib-only Python 3, no `blood`,
+  # no network, no dev server. This is the ninth gate job.
+  gate-inventory:
+    name: gate-inventory (tools --check is a CI step)
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+
+      - name: Every tools/ --check and --self-test must be a CI step
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 tools/gate-inventory.py --check
+
+      # A gate that has never been seen red is not a gate. The self-test
+      # writes a scratch tool that declares --check and asserts the check
+      # REJECTS it until a step runs that flag, REJECTS a usage block it
+      # cannot classify (not a clean row), and REJECTS a step that names a
+      # tool that is not there. The standard the other gates hold themselves to.
+      - name: The gate-inventory check must reject an unwired tool
+        shell: bash
+        run: python3 tools/gate-inventory.py --self-test
 
   codegen-reproducible:
     name: codegen-reproducible

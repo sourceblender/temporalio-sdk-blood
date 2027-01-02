@@ -16,7 +16,21 @@ file and `AGENTS.md` disagree on porting rules, follow `AGENTS.md`.
 
 ## Development
 
-Install Blood 0.0.28 as described in the README, then:
+Install Blood 0.0.28 as described in the README — or, better, let the repo install
+the pinned version for you:
+
+```sh
+sh tools/ci-setup.sh blood    # reads the pin out of workspace.blood; the CI path
+export PATH="$HOME/.blood/bin:$PATH"
+blood --version               # blood 0.0.28
+```
+
+`curl -fsSL https://blood-lang.org/install.sh | sh` installs the **latest** Blood, and
+Blood refuses a checkout pinned below its minimum allowed checkout pin — so the
+floating installer gets you a hard error on the first command. `tools/ci-setup.sh
+blood` installs the pinned version from the matching tag. It needs Clang 16+.
+
+Then:
 
 ```sh
 blood test
@@ -42,6 +56,13 @@ against a freshly restarted dev server** — each time killing a long-lived
 `temporal server start-dev` and starting one with empty state — and both runs
 were clean (**1283 passed / 9 skipped / 0 failed**, 1292 declared). The same
 suite had just passed on a server with 4 h 36 m of uptime.
+
+**A third clean run, independently, at `946d8f9`** — by a reviewer who had not seen
+this repo, executing the walkthrough in a fresh clone
+([docs/VERIFY-LOG.md](docs/VERIFY-LOG.md)): `picked=1312 passed=1303 failed=0
+skipped=9`, 28 s, against a dev server **a sibling lane was also using**. The
+counts moved because lanes landed (1283 → 1303), not because the measurement
+changed; the *clean-run* property held on a **shared** bucket too.
 
 So server uptime and accumulated namespace state are **not** confounders, and the
 suite has no dependency on state a previous run left behind. When a live leg
@@ -191,7 +212,8 @@ blood map --sig 'std.*<keyword>*'
   line. This repo's lanes have drifted 3–4 days forward twice.
   A brief's date is not evidence of the date.
   `python3 tools/doc-dates.py --check` rejects a stamp later than HEAD
-  (CI job `doc-dates`).
+  (CI job `doc-dates`). It needs the **full** history — on a `--depth 1` clone it
+  refuses, because the lower bound is the first commit's author date.
 - Wait for checks and review before merging.
 
 Never put credentials, private hostnames, personal data, conversation text,
