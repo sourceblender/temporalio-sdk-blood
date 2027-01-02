@@ -390,22 +390,31 @@ jobs:
 
 
 
-  # The API-audit method-drift gate. docs/API-AUDIT.md's coverage figures are
-  # measured by tools/api-audit-count.py, and they are only comparable with the
-  # earlier snapshots while the METHOD is unchanged. This job proves it is:
-  # it measures the upstream tree at the PINNED sdk-rust ref and asserts the
-  # figures are byte-for-byte PR #85's published ones (179/232/4, 89/85/10,
-  # 99/211/8, 85/134/2). A regex edit, a path change or a truncated-file-rule
-  # change that silently moved the method fails here rather than quietly
-  # restating the coverage percentage.
+  # The API-audit gate. Two steps, and the distinction matters:
+  #   * `--self-test` proves the METHOD. It measures the upstream tree at the
+  #     PINNED sdk-rust ref and asserts the figures are byte-for-byte PR #85's
+  #     published ones (179/232/4, 89/85/10, 99/211/8, 85/134/2). A regex edit,
+  #     a path change or a truncated-file-rule change that silently moved the
+  #     method fails here. It also proves `--check` has teeth.
+  #   * `--check` proves the DOCS. docs/API-AUDIT.md must carry the per-crate
+  #     coverage block verbatim. A landing that credits a name moves the
+  #     measurement; a doc left at the old figure fails here. A self-test with
+  #     no check proved the method and left the docs unguarded — that is the
+  #     hole this step closes.
   #
-  # A separate job, like `parity`, because it needs a DIFFERENT checkout
-  # (temporalio/sdk-rust at the pinned ref) and no Blood toolchain — the
-  # measurement is stdlib-only Python 3 over .rs files.
+  # The block's one home is docs/API-AUDIT.md. The other docs quote derived
+  # prose, not a second copy: a self-test that mutates one occurrence cannot
+  # police a duplicate.
+  #
+  # Needs the pinned sdk-rust checkout (the method half reads .rs files) AND
+  # the Blood toolchain (`blood map --sig` is the port's public surface). The
+  # job was red on main while it claimed to need no toolchain: `--self-test`
+  # calls `blood map` and the runner had no `blood`. Installing the pinned
+  # toolchain is what lets either step finish.
   api-audit:
     name: api-audit (docs/API-AUDIT.md method)
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 15
     steps:
       - name: Checkout
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
@@ -423,9 +432,26 @@ jobs:
           path: .sdk-rust
           persist-credentials: false
 
+      # `blood map --sig` is the port's public surface. Without the toolchain
+      # the job dies in FileNotFoundError before either gate runs — that is
+      # how main's api-audit job was red.
+      - name: Install the pinned Blood toolchain
+        run: tools/ci-setup.sh blood
+
+      - name: Fetch locked dependencies
+        run: blood pkg fetch
+
       # The script reads the upstream tree from ~/Projects/sdk-rust by default
       # (the developer's local checkout — READ-ONLY). In CI the checkout lands
-      # in .sdk-rust, so point it there.
+      # in .sdk-rust, so point it there. --check compares docs/API-AUDIT.md's
+      # canonical coverage block, whole-string, against that measurement.
+      - name: The API-audit coverage block must match the measurement
+        shell: bash
+        run: |
+          set -euo pipefail
+          API_AUDIT_UPSTREAM_ROOT="$PWD/.sdk-rust/crates" \
+            python3 tools/api-audit-count.py --check
+
       - name: The API-audit method must reproduce PR #85's published figures
         shell: bash
         run: |

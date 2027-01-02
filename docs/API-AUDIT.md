@@ -213,7 +213,8 @@ python3 tools/api-audit-count.py                  # the tables, as markdown
 python3 tools/api-audit-count.py --json           # machine-readable
 python3 tools/api-audit-count.py --ours-only      # just OUR public surface counts
 python3 tools/api-audit-count.py --ours-column    # §7.5's "ours"-column census
-python3 tools/api-audit-count.py --self-test      # prove the method did not drift
+python3 tools/api-audit-count.py --check          # the §5.1 block must match the measurement
+python3 tools/api-audit-count.py --self-test      # the method, and the proof that --check has teeth
 ```
 
 **The check that the method did not drift:** the script reproduces PR #85's *upstream*
@@ -222,7 +223,9 @@ figures **exactly** — `temporalio-client` 179 / 232 / 4, `temporalio-common` 8
 **452 / 662 / 24 / 1138**. If a future edit to the script breaks that reproduction, the
 script is wrong, not the older document. **This self-test is CI's `api-audit` job** — it
 checks the upstream tree at the *pinned* sdk-rust ref, so a moved ref fails the gate
-rather than quietly restating the coverage percentage.
+rather than quietly restating the coverage percentage. **`--check` is the other half of
+that job.** It compares §5.1's canonical block, whole-string, against a fresh
+measurement. The self-test proves the method; it does not prove the docs still quote it.
 
 **The `--ours-column` mode (added 2027-01-01)** measures §7.5's census — how many
 parity rows point at a test that exists in the tree. It was **hand-tallied** before, and
@@ -1114,6 +1117,25 @@ rename for it. The two numbers are not directly comparable row-for-row; the refr
 reproducible one.
 
 ### 5.1 By crate
+
+The block below is the canonical coverage table. `tools/api-audit-count.py --check`
+requires it **verbatim** — crate, their public types, ported, deferred, coverage, and
+the total. Re-run `python3 tools/api-audit-count.py` and paste that table when the
+measurement moves. The wide table under it is history (snapshot columns). It is not a
+second copy of the block, and a digit it shares with this one does not satisfy the check.
+`docs/SUBMISSION.md` and `docs/UPSTREAM-PR.md` quote the percentage in prose; they do
+not carry the block. A second verbatim copy would survive `--self-test`'s
+one-occurrence mutation.
+
+| crate | their public types | ported | deferred | coverage |
+|---|---:|---:|---:|---:|
+| `temporalio-client` | 179 | 135 | 44 | **75.4 %** |
+| `temporalio-common` | 89 | 68 | 21 | **76.4 %** |
+| `temporalio-common-wasm` | 99 | 25 | 74 | **25.3 %** |
+| `temporalio-sdk` | 85 | 26 | 59 | **30.6 %** |
+| **total** | **452** | **254** | **198** | **56.2 %** |
+
+The columns to the right of `coverage` below are dated snapshots, not the current measurement.
 
 | crate | their public types | ported | deferred | coverage | *2027-01-02 snapshot* | *2027-01-02 snapshot* | *2027-01-02 snapshot* | *2027-01-01 snapshot* | *2027-01-01 snapshot* | *2027-01-01 snapshot* |
 |---|---:|---:|---:|---:|---|---|---|---|---|---|
@@ -2315,6 +2337,16 @@ The README's counts were also stale (it quoted `ecfcc1b`'s 858 / 43 / 901; the t
 runs 962 / 45 / 1007, and 1002 pass live), and its `git grep` command was the broken
 basic-regex form above. All three are fixed, and every command the README shows was
 run end to end.
+
+### 7.9 The coverage block is gated (2027-01-02)
+
+§5.1's per-crate table is the canonical block `tools/api-audit-count.py --check`
+requires verbatim. The wide table under it is history — extra snapshot columns, not a
+second copy. `docs/SUBMISSION.md` and `docs/UPSTREAM-PR.md` quote the percentage in
+prose and do not carry the block: `--self-test` mutates one occurrence, and a second
+verbatim copy would survive that mutation. A tool whose self-test proves the method
+and whose check is missing proves the method is sound and the docs are not. CI's
+`api-audit` job runs both.
 
 ---
 
