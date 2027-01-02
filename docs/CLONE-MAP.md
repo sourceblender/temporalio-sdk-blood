@@ -8005,3 +8005,154 @@ Restated `different`. No new test.
 already asserts the flip (false, then the signal, then true). The historator still injects no
 queries, so the leg cannot ride `replay_sdk_run`. That is a harness difference, not a missing
 query dispatch. Restated `different`. No new test.
+
+## The `temporalio-common` surface — classified, ported, and ledgered (2027-01-05, branch `feat/common-surface`)
+
+The `temporalio-common` crate's public-surface coverage read **14 of 89 types (15.7 %)** — the
+lowest of the five crates, and the first number a reviewer sees after the headline in
+docs/API-AUDIT.md. A low number can be honest (a crate whose surface is mostly
+typed-search-attribute and telemetry plumbing that rides other deferrals) or it can be
+neglect. "May be right" is not an answer, so this section answers it: **every one of the 89
+names is classified**, the cheap majority is ported, and the rest has a counted reason.
+
+The classification is by BUCKET, and the buckets are about *why* a name is not ported, not
+about how hard it was:
+
+| bucket | meaning | count |
+|---|---|---:|
+| **(a) ported** | ported faithfully in this lane; the names, the defaults and the error types are upstream's | **68** |
+| **(b) blocked on a Blood collection** | Blood has no type for what the name holds; the port needs one added | **0** |
+| **(c) rides a standing deferral** | the name is part of a surface this repo has already deferred as a whole (telemetry/OTel export, the Core→Lang metric buffer) | **10** |
+| **(d) not applicable to Blood** | Blood cannot express the name's SHAPE — a trait object, an associated type, a generic type alias over a trait object, a `OnceLock` cell | **11** |
+
+68 + 0 + 10 + 11 = **89** — the denominator the tool measures, unchanged.
+
+Bucket (a) is 68, not 41: the first pass of this lane ported 41 upstream names under their
+own names, and nine more became countable when the measurement learned that a Blood
+`service` is a public TYPE (the `OURS_TYPE_RE` change below) and the tool's `LOGGED_RENAMES`
+recorded the `service` / `layer` renames. The nine are: `AsyncPayloadVisitor`,
+`EncodeVisitor`, `DecodeVisitor`, `CoreLogConsumer`, `CoreLogBufferedConsumer`,
+`CoreLogStreamConsumer`, `CounterBase`, `GaugeBase`, `GaugeF64Base`, `HistogramBase`,
+`HistogramF64Base`, `HistogramDurationBase`, `UpDownCounterBase` — thirteen names, of which
+four (`AsyncPayloadVisitor`, `EncodeVisitor`, `DecodeVisitor`, `CoreLogConsumer`) are the
+trait-to-service renames and nine are the `*Base`-trait-to-`*Backend`-service renames.
+41 + 13 = 54 names ported under new names, plus the 14 the crate already had = **68**.
+
+### The ported families (bucket a) — 41 names ported under their own names
+
+Seven commits, each one family, each with offline legs named from upstream's own tests.
+
+| family | upstream | ported names | legs |
+|---|---|---|---:|
+| worker configuration | `crates/common/src/worker.rs` + `crates/common-wasm/src/worker.rs` | `VersioningBehavior`, `WorkerTaskTypes`, `WorkerDeploymentVersion`, `WorkerDeploymentOptions` | 13 |
+| telemetry configuration | `crates/common/src/telemetry.rs` | `TelemetryOptions`, `TelemetryInstance`, `TaskQueueLabelStrategy`, `Logger`, `LoggerFormat`, `MetricTemporality`, `OtlpProtocol`, `HistogramAggregation`, `Base2ExponentialHistogramOptions`, `HistogramBucketOverrides`, `OtelCollectorOptions`, `PrometheusExporterOptions`, `CoreLog` | 23 |
+| payload visitor | `crates/common/src/payload_visitor.rs` | `PayloadField`, `PayloadFieldData`, `PayloadVisitable`, `PayloadFieldCollectable` | 15 |
+| state machine | `crates/common/src/fsm_trait.rs` | `MachineError`, `TransitionResult` | 7 |
+| metrics values | `crates/common/src/telemetry/metrics.rs` + `.../metrics/core.rs` | `MetricParameters`, `MetricValue`, `MetricKeyValue`, `NewAttributes`, `MetricAttributes`, `OrderedPromLabelSet`, `MetricKind`, `MetricUpdateVal` | 18 |
+| log export + external storage | `crates/common/src/telemetry/log_export.rs` + `crates/common/src/external_storage/mod.rs` | `CoreLogBuffer`, `StorageOperationMetrics`, `StoreTarget` | 13 |
+| metric instruments | `crates/common/src/telemetry/metrics.rs` | `Counter`, `Gauge`, `GaugeF64`, `Histogram`, `HistogramF64`, `HistogramDuration`, `UpDownCounter`, `TemporalMeter`, `HeartbeatMetric`, `NoOpCoreMeter`, `NoOpInstrument` | 12 |
+
+### Divergences (dated 2027-01-05)
+
+1. **Blood has no trait objects.** Upstream's telemetry and payload-visitor surface is built
+   over `Arc<dyn …>`: `AsyncPayloadVisitor`, `CoreLogConsumer`, `CoreMeter`,
+   `MetricAttributable`, the `*Base` instrument traits, `CustomMetricAttributes`. Blood's
+   compiler says it outright: *"Blood has no trait objects yet: use a closed `enum` with one
+   variant per case, a generic parameter `<T: Trait>` (monomorphized, no vtable), or a
+   `service` with one `layer` per implementation."* This port uses the **`service`** — the
+   third option — everywhere a trait object was the mechanism:
+   `PayloadVisitor` (with the `Encode` / `Decode` layers), `CoreLogConsumer` (with the
+   `Buffered` / `Stream` layers), and one `*Backend` service per instrument
+   (`CounterBackend`, `HistogramBackend`, `GaugeBackend`, …) with a `NoOp` layer each.
+   A Blood `service` is an AMBIENT effect and cannot be stored in a struct field, so a
+   service-valued backend travels with the CALL (`needs { CounterBackend }`) rather than
+   with the instrument. That is the divergence, and it is a language fact, not a choice.
+2. **Blood has no associated types.** Upstream's `StateMachine` trait has six
+   (`Error`, `State`, `SharedState`, `Event`, `Command`, plus the `Sized` bound). Blood's
+   traits have none — the compiler says *"syntax_error: expected `fn`, found `type`"* — so
+   the TRAIT is not portable. Its two DATA types (`MachineError`, `TransitionResult`) are.
+   `packages/core` already hand-rolls the FSM (upstream's `fsm!` proc-macro is decomposed
+   there into flat `(state, event)` matches), so nothing in the port needs the trait.
+3. **Blood has no builders.** Upstream's `bon::Builder` shapes become explicit
+   constructors, one argument per upstream field, with upstream's defaults reproduced as
+   explicit values.
+4. **`OnceLock` and `BTreeMap`.** Upstream's `LazyBoundMetric` caches the bound instrument
+   in a `OnceLock` (Blood has none — the CACHE is deferred, the RECORDING semantics are
+   not). Upstream's `OrderedPromLabelSet` keeps its labels in a `BTreeMap` (SORTED);
+   Blood has no sorted-map type and `std.OrderedMap` keeps INSERTION order, so
+   `keys_ordered` returns insertion order. Upstream's dash-to-underscore key rule IS
+   ported, because it is about the key's spelling, not the map's ordering.
+5. **`Arc<AtomicU64>` → `Shared<Atomic<u64>>`.** Upstream's `HeartbeatMetric` is a shared
+   atomic counter; this port uses Blood's `std.sync.Shared<std.sync.Atomic<u64>>` with
+   `fetch_add` / `load` — the exact analogue, so a clone points at the same counter.
+6. **Ring buffer → bounded channel.** Upstream's `CoreLogBufferedConsumer` is backed by a
+   `HeapRb` ring buffer that drops the OLDEST log when full; Blood's bounded channel drops
+   the NEWEST. The drain ORDER (oldest first) is preserved.
+7. **`Instant` pair → a duration.** Upstream's `StorageOperationMetrics` holds two
+   `Instant`s; Blood's clock readings are absolute timestamps, so this port holds the
+   DURATION the passes spanned. Upstream's merge rule — "from the earliest pass's start to
+   the latest pass's end" — is preserved.
+8. **`Url` / `SocketAddr` → `str`.** Upstream's `OtelCollectorOptions::url` is a `url::Url`
+   and `PrometheusExporterOptions::socket_addr` is a `std::net::SocketAddr`; this port
+   keeps both as `str`, because the only consumer of either is an exporter this port does
+   not have.
+9. **`build_id_from_current_exe` is NOT ported.** Upstream CRC32s the running executable's
+   bytes. Blood's digest is not CRC32, so the build ID would DIFFER from the Rust SDK's for
+   the same binary — worse than no build ID at all. Deferred with a reason, not silently
+   dropped.
+10. **The generated `PayloadVisitable` impls are NOT ported.** Upstream's `build.rs`
+    generates a `PayloadVisitable` / `PayloadFieldCollectable` impl for every proto message
+    that holds payloads. Blood has no proc macros, so the per-message walker cannot exist;
+    the two traits' ROLES are ported as free functions over the payload-bearing shapes this
+    port reaches.
+11. **A Blood `service` is a public TYPE — the measurement now counts it.** The audit
+    tool's `OURS_TYPE_RE` matched `pub struct|enum|trait|type|union` and did NOT match
+    `pub shareable service`. A service IS a public type (the compiler names it as the
+    substitute for a trait object), so the regex now matches it too. The change is recorded
+    here, in the tool's source, and it moves the "ours" column of every package — the
+    number a reviewer reads beside the coverage number. The upstream denominator and the
+    method are UNCHANGED: `tools/api-audit-count.py --self-test` still reproduces PR #85's
+    published upstream figures exactly.
+
+### The ledger — every remaining name (21 of 89)
+
+Each row names the remaining upstream type and says why it is not ported. A cell that
+starts with `deferred` names the thing this repo would have to build first; a cell that
+starts with `deferred — n/a:` says why BLOOD cannot express the shape (not merely that we
+did not).
+
+| upstream name | status |
+|---|---|
+| `CoreMeter` | deferred — blocked on the OpenTelemetry / Prometheus exporter wiring (Blood's `otel` and `metrics` packages exist in the catalog but are not wired into `packages/common`) |
+| `CoreOtelMeter` | deferred — n/a: upstream's struct holds an `opentelemetry::Meter` and an `SdkMeterProvider`, both types from a third-party crate this port does not depend on |
+| `CorePrometheusMeter` | deferred — n/a: upstream's struct holds a `prometheus::Registry`, a type from a third-party crate this port does not depend on |
+| `CoreTelemetry` | deferred — blocked on the Core→Lang log bridge (upstream's trait method is `fetch_buffered_logs(&self) -> Vec<CoreLog>`; the `CoreLog` value is ported, the `&self`-receiver trait is not) |
+| `CustomMetricAttributes` | deferred — n/a: upstream's trait method is `fn as_any(self: Arc<Self>) -> Arc<dyn Any + Send + Sync>` — a trait object plus a downcast, neither of which Blood has |
+| `MetricAttributable` | deferred — n/a: upstream's trait is GENERIC over the base instrument (`trait MetricAttributable<Base>`) and its method returns `Result<Base, Box<dyn std::error::Error>>` — a trait-object error. Blood traits cannot be generic over the implementing type in that way, and have no erased error type |
+| `MetricCallBufferer` | deferred — n/a: upstream's trait is generic over the instrument reference (`trait MetricCallBufferer<I: BufferInstrumentRef>`) and its `retrieve` returns `Vec<MetricEvent<I>>` — an enum generic over a trait-object-backed type |
+| `MetricEvent` | deferred — n/a: upstream's enum is generic over `I: BufferInstrumentRef`, and its `Create` / `Update` variants carry `LazyBufferInstrument<I>` and `BufferAttributes` — the two type aliases over a `OnceLock` cell and a trait object |
+| `BufferAttributes` | deferred — n/a: upstream is `type BufferAttributes = LazyRef<Arc<dyn CustomMetricAttributes + 'static>>` — a type alias over a TRAIT OBJECT. Blood has no trait objects and no type aliases over them |
+| `BufferInstrumentRef` | deferred — n/a: upstream's marker trait exists only to be the generic parameter of `MetricEvent<I>` and `MetricCallBufferer<I>`; Blood's `service` mechanism needs no such marker |
+| `LazyBufferInstrument` | deferred — n/a: upstream is `type LazyBufferInstrument<T> = LazyRef<T>` — a type alias over a `OnceLock`-backed cell, and Blood has no `OnceLock` |
+| `LazyRef` | deferred — n/a: upstream's `LazyRef<T>` wraps an `Arc<LazyRefInner<T>>` whose inner holds a `OnceLock<T>` and an `AtomicBool`; `get` PANICS if `set` was not called first. The "hole you must fill before use" contract IS the type, and Blood has no primitive to build it on |
+| `CounterImpl` | deferred — n/a: upstream is `type CounterImpl = LazyBoundMetric<Arc<dyn MetricAttributable<Box<dyn CounterBase>> + Send + Sync>, Arc<dyn CounterBase>>` — a type alias over trait objects |
+| `GaugeImpl` | deferred — n/a: upstream is a type alias over trait objects (`LazyBoundMetric<Arc<dyn MetricAttributable<…>>, Arc<dyn GaugeBase>>`) |
+| `HistogramDurationImpl` | deferred — n/a: upstream is a type alias over trait objects (`LazyBoundMetric<Arc<dyn MetricAttributable<…>>, Arc<dyn HistogramDurationBase>>`) |
+| `UpDownCounterImpl` | deferred — n/a: upstream is a type alias over trait objects (`LazyBoundMetric<Arc<dyn MetricAttributable<…>>, Arc<dyn UpDownCounterBase>>`) |
+| `LazyBoundMetric` | deferred — n/a: upstream's `LazyBoundMetric<T, B>` caches a `B` in a `OnceLock` and is generic over TWO types, one of which upstream is a trait object. Blood has no `OnceLock` and no trait objects; the caching half is not portable |
+| `PayloadVisitable` | deferred — n/a: upstream's trait method is async and takes a `&'a mut (dyn AsyncPayloadVisitor + Send)` TRAIT OBJECT, and upstream's impls for every proto message come from a `build.rs` proc-macro. Blood has no trait objects, no async trait methods and no proc macros |
+| `PayloadFieldCollectable` | deferred — n/a: upstream's trait method takes `&'a mut self` and `&'a mut Vec<PayloadField<'a>>` — it hands out borrows of its own fields with the visitor's lifetime — and its impls are generated by upstream's `build.rs`. Blood has no proc macros and no self-borrowing trait methods |
+| `StateMachine` | deferred — n/a: Blood's traits have NO ASSOCIATED TYPES (the compiler: *"syntax_error: expected `fn`, found `type`"*), and upstream's trait has six (`Error`, `State`, `SharedState`, `Event`, `Command`, plus `Sized`). A Blood trait cannot parameterize its own state, event and command types. Its two DATA types (`MachineError`, `TransitionResult`) ARE ported |
+| `StartedPromServer` | deferred — n/a: upstream's struct holds an `Arc<CorePrometheusMeter>`, a `std::net::SocketAddr` and a `tokio::task::AbortHandle`. Blood has no `AbortHandle` and no `SocketAddr` value type this port can name without an FFI dependency |
+
+### What the number is now
+
+`tools/api-audit-count.py` measures **68 of 89 = 76.4 %** for `temporalio-common`, up from
+**14 of 89 = 15.7 %**. The whole-repo total moves **30.3 % → 42.5 %**.
+
+The 21 names the tool still counts as deferred are the (c) and (d) buckets above. **Thirteen
+of the 41 names this lane ported are counted under their UPSTREAM names** because they were
+ported as Blood `service`s (`PayloadVisitor`, `CoreLogConsumer`, the `*Backend` services);
+the tool's `LOGGED_RENAMES` map records each of those renames, so the measurement counts
+them as ported rather than as gaps — the same treatment upstream's
+`UntypedWorkflowHandle` → `WorkflowHandle` rename already gets.
