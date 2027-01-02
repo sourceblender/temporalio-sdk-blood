@@ -12,6 +12,18 @@ was verified at. Nothing here is marketing.
 
 **State as of** `f2c81bf` (`origin/main`), **2027-01-03**. 103 PRs, 102 merged.
 
+> **Two lanes are in flight and are NOT in this document's numbers.** At the time of
+> writing, two sibling branches carry work that is not yet on `main`:
+>
+> | branch | what it lands | what it changes |
+> |---|---|---|
+> | `feat/multi-worker-registry` | the **multi-worker** `ClientWorkerSet` (a registration-ordered map), `Worker.register_on`, the worker-set lifecycle legs, and the **18-leg** parity table by name — closing the ~21 `worker.rs` ledger rows | 1039 offline / 1115 live; parity 57 tables / 548 rows contemporaneous and 58 / 588 inclusive; the "the registry holds one worker" reading below is **superseded** |
+> | `feat/status-cacheless` | `tools/status.sh` measures the README gate **without the verdict cache**, and a failing live suite says so instead of exiting 1 in silence | no number — the Status block is unchanged (1017 / 1100 / 30 / 173) |
+>
+> **Everything below is the `main` state**, because that is what a reviewer clones. Where a
+> sibling lane changes a claim, the claim says so and says what the lane does instead —
+> it does not describe work as landed that is not.
+
 ---
 
 ## 1. Evidence
@@ -303,7 +315,7 @@ the activity heartbeat (2), and the local-activity / sticky-queue / replay / upd
 | **deployment versioning** | the **build-id arm only** — `WorkerVersioningStrategy::None { build_id }`. `WorkerDeploymentBased` is absent, and `WorkerConfig.deployment_options` is a named blocker |
 | **ephemeral server / operator surface** | all 15 `OperatorService` RPCs are absent, so a custom search attribute cannot be registered on a stock dev server — which is why the lang-issued `UpsertWorkflowSearchAttributes` cannot be proven live there: the server rejects a custom key, and a direct version upsert sends an empty `indexed_fields` map — **upstream does the same** |
 | **resource-based tuner** | deferred — no `sysinfo` in Blood; `ResourceBasedNotImplemented` is the stand-in (§3.1) |
-| **multi-worker registry** | the client-side worker registry (`ClientWorkerSet` / `NamespaceDescriptionSource` / the slot-reservation registry) is **landed** as a *single*-worker registry: "**`ClientWorkerSet` holds one worker.** … A second `register` fails even when task types would not overlap and even when `skip_client_worker_set_check` is set." The flag is accepted but **still does not admit a second worker**. Upstream's ~21 `worker.rs` tests in that area are therefore deferred. (`packages/client/worker_registry.blood` and `packages/client/worker_descriptor_rpc.blood` are in the tree; the *multi*-worker admission is not. CLONE-MAP §"Client worker registry + eager activities" 2027-01-01.) |
+| **multi-worker registry** | **on `main`: the registry holds ONE worker** — "**`ClientWorkerSet` holds one worker.** … A second `register` fails even when task types would not overlap and even when `skip_client_worker_set_check` is set", so upstream's multi-worker `ClientWorkerSet` behaviour is not reachable and upstream's ~21 `worker.rs` tests in that area are deferred. **The `feat/multi-worker-registry` lane supersedes this**: it lands the registration-ordered map, `Worker.register_on`, the lifecycle legs and an 18-leg parity table, closing those rows (CLONE-MAP §"Client worker registry — multi-worker", 2027-01-01). |
 | **Nexus** | phased by decision (§3.3) |
 | **the >4 MiB envelope** | an upstream Blood gap (§3.1) |
 
