@@ -46,8 +46,10 @@ WHAT IT MEASURES
             global-metric) of behaviors the ledger already counts;
       (v)   genuinely unlanded — the residue, INCLUDING the fns a counted row
             booked as `deferred` (booked, not landed; the row names the
-            blocker). The (v) residue is estimate-bound: `--json`'s
-            scenario_residual reports the fuzzy scenario-search candidates.
+            blocker). The (v) residue is estimate-bound: `--candidates`
+            (and `--json`'s scenario_candidates) lists EVERY (v) fn with its
+            best word-overlap candidate, banded — the §115 scenario half's
+            adjudication queue, top band first.
     declared = i + ii + iii + iv + v closes per crate, and the tool says by
     how much (and why) when it does not.
 
@@ -56,6 +58,9 @@ USAGE
   tools/leg-inventory.py --buckets       # ... with the bucket reasons
   tools/leg-inventory.py --json          # machine-readable
   tools/leg-inventory.py --unmatched     # the residue, by crate and module
+  tools/leg-inventory.py --candidates    # the (v) residue's scenario candidates,
+                                         #   descending, banded (N caps it;
+                                         #   -1 = all) — the §115 adjudication queue
   tools/leg-inventory.py --check         # fail if docs/LEG-INVENTORY.md's
                                          # canonical block disagrees
   tools/leg-inventory.py --self-test     # prove the join can fail
@@ -390,6 +395,15 @@ def landed_test_names(packages_dir):
     return _scan_port_tests(packages_dir)[1]
 
 
+# The inventory lane's booking-section markers: a leg table under a heading
+# carrying one of these marks its rows as THIS lane's bookings, so the bucket
+# classification SURVIVES the booking. "leg-inventory" is PR #136's section;
+# "leg-adjudication" is this lane's continuation (the §115 scenario half,
+# feat/leg-adjudication). Both book false absences the §115 search found —
+# bucket (ii) — not the ledger's pre-existing successes (bucket (i)).
+INVENTORY_MARKERS = ("leg-inventory", "leg-adjudication")
+
+
 def booked_names(clone_map_path, packages_dir="packages"):
     """The leg rows of the CLONE-MAP, with the upstream names each row cites.
 
@@ -437,14 +451,15 @@ def booked_names(clone_map_path, packages_dir="packages"):
                 "heading": t["heading"],
                 "line": d["line"],
                 "verdict": d["verdict"],
-                # The leg-inventory marker: a row added by THIS inventory's
-                # booking section (the section heading names it). A landed fn
-                # booked by such a row is bucket (ii) — the false absence the
-                # inventory found — while the same row pre-inventory would be
-                # bucket (i). The marker is the difference the bucket table
-                # reports, and it is why the classification survives the
-                # booking: the rows move fns from ii to i only in name.
-                "inventory": "leg-inventory" in t["heading"],
+                # The inventory marker: a row added by the inventory lane's
+                # booking section (the section heading names it —
+                # INVENTORY_MARKERS). A landed fn booked by such a row is
+                # bucket (ii) — the false absence the §115 search found —
+                # while the same row pre-inventory would be bucket (i). The
+                # marker is the difference the bucket table reports, and it is
+                # why the classification survives the booking: the rows move
+                # fns from ii to i only in name.
+                "inventory": any(m in t["heading"] for m in INVENTORY_MARKERS),
                 "row": row,
                 "cited_fns": cited_fns,
                 "bare_fns": bare,
@@ -716,48 +731,101 @@ def _word_set(s):
                if len(w) > 2 and w not in _STOP_WORDS)
 
 
-def scenario_residual(joined, landed_names):
-    """How much of the (v) residue the §115 scenario search may still cover.
+def _best_overlap(fn_name, port_words):
+    """The best word-overlap of `fn_name` against the port's test names.
 
-    The name rule is the MECHANICAL half of the search; the scenario half is
-    not adjudicated fn by fn here (that is the next slice). This ESTIMATE
-    reports, for every bucket-(v) fn, its best word-overlap against the
-    port's test names: >= 50% is a strong candidate (the port may carry the
-    scenario under a renamed test), 34-50% weak, below that likely genuinely
-    unlanded. An estimate, cited as such — never a booking.
+    overlap = |words(fn) ∩ words(candidate)| / |words(fn)| — the fraction of
+    the UPSTREAM fn's own words the candidate carries. Ties resolve to the
+    first candidate in sorted order, so the ruler is deterministic.
+    """
+    fw = _word_set(fn_name)
+    best, best_name = 0.0, None
+    if fw:
+        for name, pw in port_words:
+            if not pw:
+                continue
+            ov = len(fw & pw) / len(fw)
+            if ov > best:
+                best, best_name = ov, name
+    return best, best_name
+
+
+# The candidate bands. The band boundaries are INCLUSIVE on the lower edge
+# (an overlap of exactly 0.70 is in the top band, 0.50 in the strong band,
+# 0.34 in the weak band) — the self-test pins each boundary.
+BANDS = (("ge_70pct", 0.70),
+         ("50_to_70pct", 0.50),
+         ("34_to_50pct", 0.34),
+         ("lt_34pct", 0.0))
+
+
+def _band_of(overlap):
+    for name, floor in BANDS:
+        if overlap >= floor:
+            return name
+    return "lt_34pct"
+
+
+BAND_LABELS = {
+    "ge_70pct": ">=70% — the TOP band: adjudicated first (feat/leg-adjudication)",
+    "50_to_70pct": "50-70% — strong candidates (the port may carry the scenario "
+                   "under a renamed test)",
+    "34_to_50pct": "34-50% — weak candidates",
+    "lt_34pct": "<34% — likely genuinely unlanded",
+}
+
+
+def scenario_candidates(joined, landed_names):
+    """EVERY bucket-(v) fn with its best word-overlap candidate, descending.
+
+    The name rule is the MECHANICAL half of the §115 search; this is its
+    ESTIMATE half, fn by fn: for every (v) fn, the port test name carrying
+    the highest word-overlap with it. An estimate, cited as such — never a
+    booking; the adjudication (read both test bodies, rule) is what books.
+    Sorted by overlap DESCENDING, ties by crate/file/fn, so "the top N" is
+    deterministic.
     """
     port_words = [(n, _word_set(n)) for n in sorted(landed_names)]
-    counts = collections.Counter()
-    examples = []
-    v_total = 0
+    out = []
     for f in joined:
         b, _ = bucket_of(f, landed_names)
         if b != "v":
             continue
-        v_total += 1
-        fw = _word_set(f["fn"])
-        best, best_name = 0.0, None
-        if fw:
-            for name, pw in port_words:
-                if not pw:
-                    continue
-                ov = len(fw & pw) / len(fw)
-                if ov > best:
-                    best, best_name = ov, name
-        if best >= 0.5:
-            counts["strong"] += 1
-            if len(examples) < 8:
-                examples.append({"fn": f["fn"], "overlap": round(best, 2),
-                                 "candidate": best_name})
-        elif best >= 0.34:
-            counts["weak"] += 1
-        else:
-            counts["none"] += 1
-    return {"v_total": v_total,
-            "fuzzy_ge_50pct": counts["strong"],
-            "fuzzy_34_to_50pct": counts["weak"],
-            "fuzzy_lt_34pct": counts["none"],
+        best, best_name = _best_overlap(f["fn"], port_words)
+        out.append({"crate": f["crate"], "file": f["file"], "fn": f["fn"],
+                    "kind": f["kind"], "overlap": round(best, 4),
+                    "candidate": best_name})
+    out.sort(key=lambda c: (-c["overlap"], c["crate"], c["file"], c["fn"]))
+    bands = collections.Counter()
+    for c in out:
+        bands[_band_of(c["overlap"])] += 1
+    return {"bands": {name: bands.get(name, 0) for (name, _) in BANDS},
+            "list": out}
+
+
+def scenario_residual_from(sc):
+    """The aggregate over a precomputed `scenario_candidates` result."""
+    counts = collections.Counter(sc["bands"])
+    examples = [{"fn": c["fn"], "overlap": round(c["overlap"], 2),
+                 "candidate": c["candidate"]}
+                for c in sc["list"] if c["overlap"] >= 0.5][:8]
+    return {"v_total": len(sc["list"]),
+            "fuzzy_ge_50pct": (counts["ge_70pct"]
+                               + counts["50_to_70pct"]),
+            "fuzzy_ge_70pct": counts["ge_70pct"],
+            "fuzzy_50_to_70pct": counts["50_to_70pct"],
+            "fuzzy_34_to_50pct": counts["34_to_50pct"],
+            "fuzzy_lt_34pct": counts["lt_34pct"],
             "strong_examples": examples}
+
+
+def scenario_residual(joined, landed_names):
+    """How much of the (v) residue the §115 scenario search may still cover.
+
+    The per-fn estimates live in `scenario_candidates` (one ruler, so the
+    counts and the list can never disagree — §11.11); this aggregates them.
+    """
+    return scenario_residual_from(scenario_candidates(joined, landed_names))
 
 
 def canonical_block(percrate, derivation, match_kinds, buck, residual):
@@ -828,14 +896,15 @@ def canonical_block(percrate, derivation, match_kinds, buck, residual):
                      tdecl[0], tdecl[1], tdecl[2], tdecl[3], tdecl[4],
                      tdecl[5], tcloses))
     lines.append("")
-    lines.append("the (v) residue is an ESTIMATE-bound, not adjudicated: %d of "
-                  "its %d fns" % (residual["fuzzy_ge_50pct"],
-                                  residual["v_total"]))
-    lines.append("carry a >=50% word-overlap candidate among the port's test "
-                 "names (the")
-    lines.append("scenario search continues — the next slice; %d weak, %d "
-                 "likely truly unlanded)."
-                 % (residual["fuzzy_34_to_50pct"], residual["fuzzy_lt_34pct"]))
+    lines.append("the (v) residue is an ESTIMATE-bound, banded by best "
+                 "word-overlap against the port's test names:")
+    lines.append("  >=70%% TOP band: %d · 50-70%% strong: %d · 34-50%% weak: %d "
+                 "· <34%%: %d" % (
+                     residual["fuzzy_ge_70pct"], residual["fuzzy_50_to_70pct"],
+                     residual["fuzzy_34_to_50pct"], residual["fuzzy_lt_34pct"]))
+    lines.append("  (%d of %d carry a >=50%% candidate — the scenario half "
+                 "of §115, adjudicated top-band-first)" % (
+                     residual["fuzzy_ge_50pct"], residual["v_total"]))
     lines.append("```")
     return "\n".join(lines)
 
@@ -858,6 +927,10 @@ def main(argv=None):
                     help="the five-bucket classification, per crate")
     ap.add_argument("--check", action="store_true")
     ap.add_argument("--self-test", action="store_true")
+    ap.add_argument("--candidates", nargs="?", const=-1, type=int, default=None,
+                    metavar="N",
+                    help="the (v) residue's scenario candidates, descending; "
+                         "N caps the listing (-1 = all)")
     args = ap.parse_args(argv)
 
     up = extract_upstream(args.upstream)
@@ -866,6 +939,10 @@ def main(argv=None):
     percrate = per_crate(joined["joined"], up["derivation"], booked)
     landed = landed_test_names(args.packages)
     buck = buckets(joined["joined"], landed)
+    # ONE ruler: the per-fn candidate list, from which the residual aggregate
+    # is derived (§11.11 — the counts and the list can never disagree).
+    sc = scenario_candidates(joined["joined"], landed)
+    residual = scenario_residual_from(sc)
     BOOKED_ROWS_CACHE[:] = booked["rows"]
 
     if args.json:
@@ -883,26 +960,53 @@ def main(argv=None):
                 "reasons": {b: {w: dict(cc) for w, cc in rs.items()}
                             for b, rs in buck["reasons"].items()},
             },
-            "scenario_residual": scenario_residual(joined["joined"], landed),
+            "scenario_residual": residual,
+            "scenario_candidates": {"bands": sc["bands"], "list": sc["list"]},
         }, indent=2))
         return 0
 
     if args.check:
         return check_doc(args.inventory_doc, canonical_block(
             percrate, up["derivation"], joined["match_kinds"], buck,
-            scenario_residual(joined["joined"], landed)))
+            residual))
 
     if args.self_test:
         return self_test(args, up, booked, joined, percrate)
 
     print(canonical_block(percrate, up["derivation"], joined["match_kinds"],
-                          buck, scenario_residual(joined["joined"], landed)))
+                          buck, residual))
     print()
     if args.buckets:
         print_bucket_reasons(buck)
     if args.unmatched:
         print_unmatched(joined["joined"])
+    if args.candidates is not None:
+        print_candidates(sc, args.candidates)
     return 0
+
+
+def print_candidates(sc, cap):
+    """The (v) residue's scenario candidates, descending, banded.
+
+    `cap` is the max number of rows to print (-1 = all). The bands are the
+    ruler's own; the list is sorted overlap-descending so "the top N" is the
+    adjudication queue the feat/leg-adjudication slice works in order.
+    """
+    print("scenario candidates — the (v) residue's %d fns, best "
+          "word-overlap first:" % len(sc["list"]))
+    for name, _ in BANDS:
+        print("  %-14s %4d   %s" % (name, sc["bands"].get(name, 0),
+                                    BAND_LABELS[name]))
+    print()
+    rows = sc["list"] if cap < 0 else sc["list"][:cap]
+    print("%6s  %-58s  %s" % ("overlap", "the (v) fn", "best port candidate"))
+    for c in rows:
+        print("%6.2f  %s/%s::%s  ->  %s" % (
+            c["overlap"], c["crate"], os.path.basename(c["file"]), c["fn"],
+            c["candidate"] or "(none)"))
+    if cap >= 0 and cap < len(sc["list"]):
+        print("  … %d more (pass --candidates -1 for all)"
+              % (len(sc["list"]) - cap))
 
 
 def print_bucket_reasons(buck):
@@ -1150,6 +1254,67 @@ test "real_one" {
         b_hit, why_hit = bucket_of(fh_hit, {"setters_update_raw_proto"})
         expect(b_hit == "v" and "retry_policy" in why_hit,
                "a false name hit is ruled (v), not booked (ii)")
+
+        # (6) The candidate banding: the boundaries are INCLUSIVE (0.70 is the
+        # top band, 0.50 the strong band), the list is overlap-descending, and
+        # the ruler CAN fail — dropping the port's best candidate moves fns
+        # down a band.
+        def _mk_v(fn):
+            return {"crate": "demo", "file": "crates/demo/src/x.rs", "fn": fn,
+                    "kind": "test", "booked": False, "match_kind": None,
+                    "row_verdict": None, "row_inventory": False}
+
+        def _w(*ns):
+            return " ".join("w%02d" % n for n in ns)
+
+        p8 = _w(1, 2, 3, 4, 5, 6, 7, 8)
+        p6 = _w(1, 2, 3, 4, 5, 6)
+        p5 = _w(1, 2, 3, 4, 5)
+        p4 = _w(1, 2, 3, 4)
+        p3 = _w(1, 2, 3)
+        landed6 = {p8, p6, p5, p4, p3, "solo"}
+        fn_a = _w(1, 2, 3, 4, 5, 6, 7, 8, 9, 10)               # 8/10 -> top
+        fn_f = _w(1, 2, 3, 4, 5, 6, 7) + " x01 x02 x03"        # 7/10 -> top
+        fn_b = _w(1, 2, 3, 4, 5, 6) + " y01 y02 y03 y04"       # 6/10
+        fn_c = _w(1, 2, 3, 4, 5) + " z01 z02 z03 z04 z05"      # 5/10 -> strong
+        fn_d = _w(1, 2, 3, 4) + " u01 u02 u03 u04 u05 u06"     # 4/10
+        fn_e = _w(1, 2, 3) + " v01 v02 v03 v04 v05 v06 v07"    # 3/10
+        six = [_mk_v(f) for f in (fn_a, fn_f, fn_b, fn_c, fn_d, fn_e)]
+        sc6 = scenario_candidates(six, landed6)
+        expect(sc6["bands"] == {"ge_70pct": 2, "50_to_70pct": 2,
+                                "34_to_50pct": 1, "lt_34pct": 1},
+               "the banding puts an overlap of exactly 0.70 in the TOP band "
+               "and 0.50 in the strong band (got %s)" % sc6["bands"])
+        expect(sc6["list"][0]["fn"] == fn_a
+               and sc6["list"][0]["overlap"] == 0.8
+               and sc6["list"][0]["candidate"] == p8,
+               "the candidate list is overlap-descending and names the best "
+               "candidate (got %s)" % sc6["list"][0])
+        sc6b = scenario_candidates(six, landed6 - {p8})
+        expect(sc6b["bands"]["ge_70pct"] == 0
+               and sc6b["bands"]["50_to_70pct"] == 4,
+               "dropping the port's best candidate moves fns DOWN a band — "
+               "the ruler can fail (got %s)" % sc6b["bands"])
+
+        # (7) The inventory marker covers the leg-adjudication sections too:
+        # the scenario half's bookings stay bucket (ii), like #136's.
+        marker_path = os.path.join(tmp, "CLONE-MAP-marker.md")
+        with open(args.clone_map) as fh:
+            base_doc = fh.read()
+        base_doc += '''
+## Parity — the leg-adjudication bookings (self-test)
+
+| their leg | ours | status |
+|---|---|---|
+| `crates/demo/src/x.rs::plain_test` | `packages/demo/demo_tests.blood` | matched — BY NAME |
+'''
+        with open(marker_path, "w") as fh:
+            fh.write(base_doc)
+        hit_m = [r for r in booked_names(marker_path, args.packages)["rows"]
+                 if any(fn == "plain_test" for (_f, fn) in r["cited_fns"])]
+        expect(len(hit_m) == 1 and hit_m[0]["inventory"],
+               "a leg-adjudication heading carries the inventory marker — "
+               "its bookings survive as bucket (ii)")
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 
@@ -1159,7 +1324,9 @@ test "real_one" {
     print("self-test: the join rejects a renamed booking; the extractor counts "
           "rstest families as families; a skip stub is not a landing; a "
           "family row books only port-carried fns; a §115 ruling overrides "
-          "the name search")
+          "the name search; the candidate banding is inclusive, descending, "
+          "and can fail; the leg-adjudication sections carry the inventory "
+          "marker")
     return 0
 
 
