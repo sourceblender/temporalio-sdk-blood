@@ -99,7 +99,7 @@ are not a leg count. The split at this measurement:
 A reviewer who asks why `deferred` jumped gets that number: **80 of the 109 are
 names**, from two tables — CLONE-MAP §"The ledger — every remaining name (21 of
 89)" and §"The `temporalio-client` surface — the 105 unexamined names, ledgered"
-(`| upstream name | status |`). The second table landed 2026-01-06 and it is
+(`| upstream name | status |`). The second table landed 2027-01-02 (PR #125, `e5a750b`) and it is
 **not** 105 more deferrals: **46 of its 105 rows are `matched`** (the client
 crate's names the port serves under a different name or shape) and **59 are
 `deferred`**. The older caveat — rows are sums of rows,
