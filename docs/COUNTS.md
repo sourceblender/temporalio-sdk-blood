@@ -1336,12 +1336,12 @@ they disagree with the script, the script is right and this document is stale.
      other two exception-count lines `--totals` prints (`unclassified-unit
      tables`, `ambiguous-unit tables`) are not part of this block; both are
      0 on this tree. -->
-contemporaneous: 61 tables, 600 rows, 456 matched, 104 different, 38 deferred, 2 unclassified
-inclusive: 62 tables, 640 rows, 494 matched, 106 different, 38 deferred, 2 unclassified
-contemporaneous (legs): 60 tables, 579 rows, 456 matched, 104 different, 17 deferred, 2 unclassified
+contemporaneous: 62 tables, 601 rows, 456 matched, 105 different, 38 deferred, 2 unclassified
+inclusive: 63 tables, 641 rows, 494 matched, 107 different, 38 deferred, 2 unclassified
+contemporaneous (legs): 61 tables, 580 rows, 456 matched, 105 different, 17 deferred, 2 unclassified
 contemporaneous (names): 1 tables, 21 rows, 0 matched, 0 different, 21 deferred, 0 unclassified
 contemporaneous (unclassified-unit): 0 tables, 0 rows, 0 matched, 0 different, 0 deferred, 0 unclassified
-inclusive (legs): 61 tables, 619 rows, 494 matched, 106 different, 17 deferred, 2 unclassified
+inclusive (legs): 62 tables, 620 rows, 494 matched, 107 different, 17 deferred, 2 unclassified
 inclusive (names): 1 tables, 21 rows, 0 matched, 0 different, 21 deferred, 0 unclassified
 inclusive (unclassified-unit): 0 tables, 0 rows, 0 matched, 0 different, 0 deferred, 0 unclassified
 status-less unit tables (not counted): 17 (161 rows would be added)
@@ -1749,3 +1749,20 @@ revealed, measured, not estimated: **17 unit tables with no `status` column,
 rows were not folded into the denominator. The canonical aggregate lines
 above did not move. The decision — which of those 17 are inventories and
 which lost a column — is the next commit, not this one.
+
+### Refresh 2027-01-02 (`feat/parity-blind`) — the booking
+
+Re-measured after the booking, by re-running `--totals`, not by hand. The
+17 status-less tables were each read. None had lost a `status` column: the
+headers are the ones they were written with, and the cells are blocker
+prose, pin lists, location maps, or `landed` / `dissolved` / `still blocked`
+— not `matched` / `different` / `deferred`, except six `DEFERRED` cells in
+the macro-omission ledger, which is not a parity table. They stay
+un-counted. The exception line does not move.
+
+What moved is one booked row, not a landing. `build_id_set_properly_on_query_on_first_task`
+was already an offline pass (PR #124) and lived only in the harvest's
+blocker inventory. It is now a counted leg row, `different — the layer/mocks`.
+Inclusive **62 tables / 640 rows → 63 / 641**; leg rows **619 → 620**;
+`different` **106 → 107**. Deferred legs stay **17**. Names stay **21**.
+No test was added.
